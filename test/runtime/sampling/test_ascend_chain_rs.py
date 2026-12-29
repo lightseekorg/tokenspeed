@@ -760,5 +760,5 @@ def test_per_request_batch_invariance_and_draft_domain_separation():
     dc_alone = draft_draws(alone, [1], frontiers_alone, [1])
     dc_batch = draft_draws(batched, [4, 2, 3, 1], frontiers_batch, [2, 3, 1, 1])
     assert torch.equal(dc_alone[0], dc_batch[2])
-    # Same (seed=4242, position=13), verify vs draft must differ due to _DRAFT_SEED_DOMAIN.
+    # Same (seed=4242, position=13), verify vs draft must differ due to DRAFT_SEED_DOMAIN.
     assert not torch.equal(dc_alone[0], vc_alone[0, :3])

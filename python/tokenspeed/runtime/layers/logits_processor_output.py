@@ -104,6 +104,28 @@ class LogitsProcessorOutput:
         return self.next_token_ids.shape[0]
 
 
+@dataclasses.dataclass(frozen=True)
+class DeferredVerifyResult:
+    """Outcome of a fused ``DeferredLogitsOutput.verify_deferred`` call.
+
+    Attributes:
+        predict: Verified token IDs flattened to ``[B * W]``.
+        accept_length: Per-request accepted counts ``[B]``.
+        counts_and_tail_applied: Set ``True`` only when the fused kernel has
+            both zeroed every rejected tail column past ``accept_length``
+            (required by ``NanGuard.merge_oov``) and accumulated the accepted
+            prefix into ``backend._counts``. Requires ``backend._tp_pg is None``.
+        remote_anchor_consumed: Set ``True`` when the fused kernel consumed
+            ``backend._pending_remote_anchor`` into ``backend._counts`` and
+            cleared the pending flags for the batch.
+    """
+
+    predict: torch.Tensor
+    accept_length: torch.Tensor
+    counts_and_tail_applied: bool = False
+    remote_anchor_consumed: bool = False
+
+
 @dataclasses.dataclass
 class DeferredLogitsOutput(LogitsProcessorOutput):
     """Logits output whose LM-head projection is deferred until sampling/verify.
@@ -113,19 +135,17 @@ class DeferredLogitsOutput(LogitsProcessorOutput):
     in to deferred ``NanGuard`` auditing and ``verify_deferred(...)`` to run a
     fused target-head projection or end-to-end verification.
 
-    When ``verify_deferred`` returns ``(predict, accept_length)`` directly, it
-    leaves TP broadcast and accepted-prefix count updates to the sampling
-    backend by default. A fused kernel running without TP sync
-    (``backend._tp_pg is None``) may additionally zero rejected tail columns
-    and update ``backend._counts`` in-kernel (setting
-    ``_deferred_counts_applied = True``), and may opt into consuming
-    ``backend._pending_remote_anchor`` in-kernel by overriding
-    ``can_consume_remote_anchor_in_deferred_verify`` and setting
-    ``_deferred_remote_anchor_consumed = True``.
+    Returning ``None`` from ``verify_deferred`` leaves remote-anchor
+    consumption, TP synchronization, rejected-tail zeroing, and accepted-prefix
+    count updates to the host backend; a call that returns ``None`` must not
+    consume ``backend._pending_remote_anchor``. Returning a
+    :class:`DeferredVerifyResult` reports explicitly whether the fused kernel
+    already applied both rejected-tail zeroing and ``backend._counts``
+    accumulation (``counts_and_tail_applied=True``, only valid when
+    ``backend._tp_pg is None``) and whether it consumed
+    ``backend._pending_remote_anchor`` (``remote_anchor_consumed=True``, paired
+    with ``can_consume_remote_anchor_in_deferred_verify`` returning ``True``).
     """
-
-    _deferred_counts_applied: bool = False
-    _deferred_remote_anchor_consumed: bool = False
 
     def can_defer_nan_audit(self, ctx: Any) -> bool:
         return False
@@ -150,5 +170,5 @@ class DeferredLogitsOutput(LogitsProcessorOutput):
         candidates: torch.Tensor,
         *,
         query_start_loc: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    ) -> DeferredVerifyResult | None:
         return None
