@@ -251,6 +251,30 @@ def test_prefill_kv_workspace_on_pool_bind_and_rebind(role):
             assert workspace.dtype == torch.bfloat16
 
 
+def test_v41_rebind_rejects_mismatched_kv_layout_before_replacing_pool():
+    backend = _backend("cpu", 2)
+    original = backend.cache_pool
+    recipe = _recipe("cpu")
+    spec = recipe.attn_config.component(DeepseekV41Config)
+    recipe.attn_config = replace(
+        recipe.attn_config, components=(replace(spec, cache_format="v41_interleaved"),)
+    )
+    with pytest.raises(ValueError, match="cache field"):
+        backend.set_cache_pool(_pool(recipe, "cpu"))
+    assert backend.cache_pool is original
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_v41_rejects_cache_layout_incompatible_with_active_kernels():
+    recipe = _recipe("cuda")
+    layout = "v41" if dsv41.INTERLEAVED_KV else "v41_interleaved"
+    spec = replace(recipe.attn_config.component(DeepseekV41Config), cache_format=layout)
+    recipe.attn_config = replace(recipe.attn_config, components=(spec,))
+    backend = DeepseekV41AttentionBackend(recipe.attn_config, spec)
+    with pytest.raises(ValueError, match="active kernels"):
+        backend.set_cache_pool(_pool(recipe, "cuda"))
+
+
 def test_rebinding_cache_pool_drops_pool_derived_state():
     backend = _backend("cpu", 2)
     old_buffers = backend._decode_buffers
