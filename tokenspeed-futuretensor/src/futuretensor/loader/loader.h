@@ -30,6 +30,7 @@
 #include "futuretensor/gpu/nccl.h"
 #include "futuretensor/io/io_backend.h"
 #include "futuretensor/io/io_types.h"
+#include "futuretensor/io/mooncake_backend.h"
 #include "futuretensor/loader/load_entry.h"
 #include "futuretensor/loader/load_outcome.h"
 #include "futuretensor/loader/load_stats.h"
@@ -68,6 +69,7 @@ struct LoaderConfig {
   // Every rank must adopt a window of device_buffer_size or all must start fresh.
   std::optional<TransferWindow> adopted_window{};
   bool keep_window{false};
+  MooncakeReader mooncake_reader{};
 };
 
 struct ReadyEntry {
