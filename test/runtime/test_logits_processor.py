@@ -2351,7 +2351,11 @@ def test_packed_key_argmax_reduces_through_a_prepared_word_max(monkeypatch, redu
     monkeypatch.setattr(
         logits_processor_module,
         "get_global_backend",
-        lambda: SimpleNamespace(try_word_max=fake_word_max),
+        # No one-launch vocabulary argmax: the keys path runs.
+        lambda: SimpleNamespace(
+            vocab_argmax=lambda logits, group, vocab_offset: None,
+            try_word_max=fake_word_max,
+        ),
     )
     monkeypatch.setattr(logits_processor_module, "all_reduce", fake_all_reduce)
 
