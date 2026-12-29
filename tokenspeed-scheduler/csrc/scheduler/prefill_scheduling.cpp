@@ -80,8 +80,8 @@ std::int32_t Scheduler::PrefillContext::EstimateRemaining(Request& request) {
 }
 
 std::optional<std::int32_t> Scheduler::PrefillContext::WholePromptTokens(Request& request, Request* resident_holder) {
-    if (Config().role == Role::kFused &&
-        (!resident_holder || !PrefillAllowed(request) || !scheduler_.canCarryFusedPrompt(*resident_holder, request))) {
+    if (Config().role == Role::kFused && resident_holder &&
+        (!PrefillAllowed(request) || !scheduler_.canCarryFusedPrompt(*resident_holder, request))) {
         return std::nullopt;
     }
     bool has_state_group = false;
