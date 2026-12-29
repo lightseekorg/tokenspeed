@@ -315,6 +315,7 @@ class GlmDsaDecodeTopK:
     dcp_index: Any = None
     dcp_source: Any = None
     dcp_q_len: int = 0
+    dcp_q_dtype: torch.dtype | None = None
     dcp_capturing: bool = False
     # Under a cache placement whose ranks each selected their own share: that
     # placement. ``topk_indices`` then holds this rank's local cache slots,
@@ -1019,6 +1020,7 @@ class GlmDsaSparseAttentionMixin:
                 placement=placement,
                 page_table=page_table,
                 q_len_per_req=q_len_per_req,
+                q_dtype=q.dtype,
                 rows=q.shape[0],
                 capturing=capturing,
                 max_logits_bytes=max_logits_bytes,
@@ -1121,6 +1123,7 @@ class GlmDsaSparseAttentionMixin:
             dcp_index=dcp_index,
             dcp_source=None if dcp_index is None else metadata,
             dcp_q_len=q_len_per_req,
+            dcp_q_dtype=q.dtype,
             dcp_capturing=capturing,
             owned_placement=owned_placement,
             gathered_query=gathered_query,
@@ -1134,6 +1137,7 @@ class GlmDsaSparseAttentionMixin:
         placement: Any,
         page_table: torch.Tensor,
         q_len_per_req: int,
+        q_dtype: torch.dtype,
         rows: int,
         capturing: bool,
         max_logits_bytes: int | None,
@@ -1142,8 +1146,8 @@ class GlmDsaSparseAttentionMixin:
 
         The shared top-k is cleared whenever a forward's metadata is built,
         so its decode record is this forward's. Its metadata is reused when
-        it was built from the same decode metadata, page table, rows and
-        logits budget, in the same capture state: an eager step followed by a
+        it was built from the same decode metadata, page table, rows, query
+        dtype and logits budget, in the same capture state: an eager step followed by a
         capture on the same metadata (as a graph runner's warm-up does when
         the share is not cleared in between) must not bake the eager build
         into the graph, whose replays refresh lengths in place. A draft
@@ -1159,6 +1163,7 @@ class GlmDsaSparseAttentionMixin:
             or prev.dcp_source is not metadata
             or prev.dcp_capturing != capturing
             or prev.dcp_q_len != q_len_per_req
+            or prev.dcp_q_dtype != q_dtype
             or index.placement != placement
             or index.query_requests.shape[0] != rows
             or index.max_logits_bytes != max_logits_bytes
