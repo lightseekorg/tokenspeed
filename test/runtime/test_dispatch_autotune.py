@@ -543,6 +543,11 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         assert not tuning_module.is_autotuning()
         events.append("draft")
 
+    class ExtraExtends:
+        def extra_extend_warmup_rows(self, max_rows, kv_dtype):
+            assert (max_rows, kv_dtype) == (16, torch.float8_e4m3fn)
+            return (12, 6)
+
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(
             chunked_prefill_size=16,
@@ -583,11 +588,17 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         "save_autotune_cache",
         lambda *args: events.append("save"),
     )
+    executor.model_runner.model = ExtraExtends()
+    executor.token_to_kv_pool = torch.empty(0, dtype=torch.float8_e4m3fn)
     ModelExecutor.warm_kernels(executor)
     assert events == [
         "scrub",
         ("target", 16),
         ("draft_extend", 16),
+        ("target", 12),
+        ("draft_extend", 12),
+        ("target", 6),
+        ("draft_extend", 6),
         ("draft_experts", 16),
         *([] if prefill_graph_max_tokens else _eager_extend_events(16, True)),
         "draft",
