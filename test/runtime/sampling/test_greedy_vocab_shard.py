@@ -31,8 +31,8 @@ The expected ids are computed here by definition, not by the whole-row kernel:
 row without a number above -inf. The sampler on whole rows is compared only
 where a row has one finite maximum, on which every kernel agrees.
 
-On a GPU the shard selection and the merge are the real kernels. On a CPU a
-torch reference of their contract stands in, so only the sampler is tested.
+On a GPU the shard selection and the merge are the real kernels. On a CPU
+their torch references stand in, so only the sampler is tested.
 """
 
 from __future__ import annotations
@@ -51,6 +51,11 @@ sys.path.insert(
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
+
+from tokenspeed_kernel.numerics.torch.sampling import (  # noqa: E402
+    torch_vocab_shard_topk,
+    torch_vocab_topk_merge,
+)
 
 from tokenspeed.runtime.grammar.base_grammar_backend import (  # noqa: E402
     get_apply_vocab_mask_func,
@@ -101,53 +106,6 @@ def _finish(raw: torch.Tensor) -> torch.Tensor:
 def _allowed(mask: torch.Tensor, start: int, columns: int) -> torch.Tensor:
     token = torch.arange(start, start + columns, device=mask.device)
     return ((mask[:, token // 32] >> (token % 32)) & 1) != 0
-
-
-def _reference_topk(
-    logits,
-    k,
-    logit_scale,
-    vocab_start,
-    out,
-    *,
-    softcap,
-    softcap_form,
-    vocab_mask,
-    values_out,
-    halo_out,
-    skip_nan,
-) -> None:
-    assert values_out is None and halo_out is None and skip_nan
-    if softcap is None:
-        assert (logit_scale, softcap_form) == (None, None)
-        x = logits.float()
-    else:
-        assert (logit_scale, softcap, softcap_form) == (SCALE, SOFTCAP, "sigmoid")
-        x = _finish(logits).float()
-    if vocab_mask is not None:
-        x = x.masked_fill(~_allowed(vocab_mask, vocab_start, x.shape[1]), float("-inf"))
-    ids = (torch.arange(x.shape[1], device=x.device) + vocab_start).expand_as(x)
-    _best_numbers(x, ids.float(), k, out[:, k:], out[:, :k])
-
-
-def _best_numbers(values, ids, k, ids_out, values_out) -> None:
-    """The ``k`` best non-NaN values, first column first among equal ones."""
-    assert k == 1
-    is_nan = values.isnan()
-    top = values.masked_fill(is_nan, float("-inf")).max(-1, keepdim=True).values
-    first = ((values == top) & ~is_nan).int().argmax(-1, keepdim=True)
-    empty = is_nan.all(-1, keepdim=True)
-    ids_out.copy_(ids.gather(1, first).masked_fill(empty, -1).to(ids_out.dtype))
-    values_out.copy_(top.masked_fill(empty, float("nan")))
-
-
-def _reference_merge(pairs, k, softcap, ids_out, values_out, skip_nan) -> None:
-    assert softcap is None and skip_nan
-    ranks, rows, _ = pairs.shape
-    by_row = pairs.transpose(0, 1)
-    values = by_row[:, :, :k].reshape(rows, ranks * k)
-    ids = by_row[:, :, k:].reshape(rows, ranks * k)
-    _best_numbers(values, ids, k, ids_out, values_out)
 
 
 class _Group:
@@ -289,8 +247,8 @@ def _group(monkeypatch, device, logits, mask, rows) -> _Group:
     raw = _raw_logits(logits, rows, device)
     group = _Group(raw, _mask_rows(mask, raw))
     if device == "cpu":
-        monkeypatch.setattr(shard_module, "vocab_shard_topk", _reference_topk)
-        monkeypatch.setattr(shard_module, "vocab_topk_merge", _reference_merge)
+        monkeypatch.setattr(shard_module, "vocab_shard_topk", torch_vocab_shard_topk)
+        monkeypatch.setattr(shard_module, "vocab_topk_merge", torch_vocab_topk_merge)
     monkeypatch.setattr(shard_module, "all_gather_single", group.all_gather_single)
     return group
 
