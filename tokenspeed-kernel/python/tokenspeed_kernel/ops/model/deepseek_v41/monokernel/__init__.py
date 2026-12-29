@@ -53,6 +53,7 @@ __all__ = [
     "deepseek_v41_layer_compile",
     "deepseek_v41_layer_decode",
     "deepseek_v41_peer_embed",
+    "deepseek_v41_woa_codes",
     "prepare_deepseek_v41_draft_context",
     "prepare_deepseek_v41_draft_walk",
     "prepare_deepseek_v41_ffn",
@@ -217,6 +218,33 @@ def _select(mode: str, max_rows: int):
     return select_kernel("monokernel", mode, signature, traits={"rows": max_rows})
 
 
+def deepseek_v41_woa_codes(
+    woa: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Encode a BF16 wo_a as the layer launch reads it.
+
+    Args:
+        woa: BF16 ``[groups, 1024, 4096]``.
+
+    Returns:
+        The group-32 E4M3 codes ``[groups, 1024, 4096]`` and UE8M0
+        exponents ``[groups, 1024, 128]`` that dequantize to ``woa``
+        exactly (a group's exponent is the smallest whose scale brings its
+        largest magnitude within 448), as a dequantized FP8 checkpoint holds
+        it; None when no such codes exist.
+    """
+    x = woa.float().view(*woa.shape[:-1], woa.shape[-1] // 32, 32)
+    amax = x.abs().amax(dim=-1)
+    bits = (amax / 448.0).view(torch.int32)
+    e = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    e = torch.where(amax > 0, e, torch.full_like(e, 127))
+    scale = (e << 23).view(torch.float32)
+    codes = (x / scale[..., None]).to(torch.float8_e4m3fn)
+    if not torch.equal((codes.float() * scale[..., None]).bfloat16(), woa.view_as(x)):
+        return None
+    return codes.view(woa.shape).contiguous(), e.to(torch.uint8).contiguous()
+
+
 def prepare_deepseek_v41_ffn(
     max_rows: int, tensors: dict[str, Any], world: int
 ) -> FusedFfnLayer:
@@ -272,9 +300,10 @@ def prepare_deepseek_v41_ffn(
             * ``head`` (optional): the output projections that a launch from
               the attention output runs first (``proj``): ``woa`` E4M3
               ``[groups, 1024, 4096]`` and ``woa_s`` UE8M0 ``[groups, 1024,
-              128]`` (the launch runs wo_a in E4M3 on the E4M3-rounded
-              attention output), ``wob`` E4M3 ``[H, groups 1024]`` and
-              ``wob_s`` UE8M0 ``[H, groups 32]``.
+              128]`` (:func:`deepseek_v41_woa_codes`; the launch runs wo_a in
+              E4M3 on the E4M3-rounded attention output), or ``woa`` BF16
+              without ``woa_s``, which packing encodes (a copy), ``wob`` E4M3
+              ``[H, groups 1024]`` and ``wob_s`` UE8M0 ``[H, groups 32]``.
         world: Ranks of the tensor-parallel group.
 
     Returns:

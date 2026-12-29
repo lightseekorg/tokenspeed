@@ -55,6 +55,7 @@ from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     deepseek_v41_layer_compile,
     deepseek_v41_layer_decode,
     deepseek_v41_peer_embed,
+    deepseek_v41_woa_codes,
     prepare_deepseek_v41_draft_context,
     prepare_deepseek_v41_draft_walk,
     prepare_deepseek_v41_ffn,
@@ -82,22 +83,9 @@ if not current_platform().is_npu:
     )
 
 
-def _woa_codes(attn) -> tuple[torch.Tensor, torch.Tensor] | None:
-    # wo_a's group-32 E4M3 codes and UE8M0 exponents that dequantize to its
-    # BF16 weight exactly (a group's exponent is the smallest whose scale
-    # brings its largest magnitude within 448), as a dequantized FP8
-    # checkpoint holds it; None for a weight they cannot hold.
-    w = attn.wo_a.weight.view(attn.n_local_groups, 1024, -1)
-    x = w.float().view(*w.shape[:-1], w.shape[-1] // 32, 32)
-    amax = x.abs().amax(dim=-1)
-    bits = (amax / 448.0).view(torch.int32)
-    e = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-    e = torch.where(amax > 0, e, torch.full_like(e, 127))
-    scale = (e << 23).view(torch.float32)
-    codes = (x / scale[..., None]).to(torch.float8_e4m3fn)
-    if not torch.equal((codes.float() * scale[..., None]).bfloat16(), w.view_as(x)):
-        return None
-    return codes.view(w.shape).contiguous(), e.to(torch.uint8).contiguous()
+def _woa(attn) -> torch.Tensor:
+    # wo_a as the layer launch's groups: BF16 [groups, 1024, 4096].
+    return attn.wo_a.weight.view(attn.n_local_groups, 1024, -1)
 
 
 class DeepseekV41Monokernel:
@@ -167,7 +155,7 @@ class DeepseekV41Monokernel:
         # its last launch may then end without the join, so it does not run
         # token parallel.
         self._capture = False
-        # The fronted layers' wo_a E4M3 codes and exponents (_woa_codes).
+        # The fronted layers' wo_a E4M3 codes and exponents.
         self._woa: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         # The next layer's Engram hash ids and row mask of an engram-joining
         # launch: the model sets them before the layer runs (run reads them).
@@ -229,19 +217,20 @@ class DeepseekV41Monokernel:
         self.layers = []
         layers = self.model.layers
         # Layers that run as one launch from the attention front: a BF16 wo_a
-        # that its E4M3 codes hold exactly (the launch reads the codes), and
-        # an indexer that reads the front's q latent codes. The attention
-        # core reads a whole local KV cache (no KV parallelism).
-        self._woa = {}
-        for i, layer in enumerate(layers):
-            if (
-                self.mapping.attn.kvp_size == 1
-                and not layer.attn.wo_a_fp8
-                and layer.attn.indexer_reads_fp8
-            ):
-                codes = _woa_codes(layer.attn)
-                if codes is not None:
-                    self._woa[i] = codes
+        # that its E4M3 codes hold exactly on every rank (the launch reads
+        # the codes), and an indexer that reads the front's q latent codes.
+        # The attention core reads a whole local KV cache (no KV
+        # parallelism).
+        eligible = [
+            i
+            for i, layer in enumerate(layers)
+            if self.mapping.attn.kvp_size == 1
+            and not layer.attn.wo_a_fp8
+            and layer.attn.indexer_reads_fp8
+        ]
+        codes = [deepseek_v41_woa_codes(_woa(layers[i].attn)) for i in eligible]
+        exact = self._on_every_rank([c is not None for c in codes])
+        self._woa = {i: c for i, c, ok in zip(eligible, codes, exact) if ok}
         self._fronted = set(self._woa)
         self._indexed = {
             i: (
@@ -490,18 +479,41 @@ class DeepseekV41Monokernel:
                     ),
                 )
 
+    def _on_every_rank(self, flags: list[bool]) -> list[bool]:
+        # Each flag ANDed over the attention TP group: the ranks pack and
+        # launch alike.
+        if not flags or self.world == 1:
+            return flags
+        mask = torch.tensor(flags, dtype=torch.int32)
+        dist.all_reduce(
+            mask,
+            op=dist.ReduceOp.MIN,
+            group=pg_manager.get_process_group("gloo", self.mapping.attn.tp_group),
+        )
+        return [bool(flag) for flag in mask.tolist()]
+
     def refresh(self) -> None:
         # After a weight update: the copies the launches read, in place
         # (captured graphs hold them).
-        for i, (codes, scales) in self._woa.items():
-            fresh = _woa_codes(self.model.layers[i].attn)
-            if fresh is None:
-                raise ValueError(
-                    f"--decode-monokernel: layer {i}'s updated wo_a is not E4M3 "
-                    "codes of group-32 power-of-two scales, which its launch reads"
-                )
-            codes.copy_(fresh[0])
-            scales.copy_(fresh[1])
+        layers = sorted(self._woa)
+        fresh = [
+            deepseek_v41_woa_codes(_woa(self.model.layers[i].attn)) for i in layers
+        ]
+        exact = self._on_every_rank([codes is not None for codes in fresh])
+        if not all(exact):
+            raise ValueError(
+                "--decode-monokernel: the updated wo_a of layers "
+                f"{[i for i, ok in zip(layers, exact) if not ok]} is not E4M3 "
+                "codes of group-32 power-of-two scales, which their launches read"
+            )
+        for i, codes in zip(layers, fresh):
+            self._woa[i][0].copy_(codes[0])
+            self._woa[i][1].copy_(codes[1])
+        self.refresh_embedding()
+
+    def refresh_embedding(self) -> None:
+        # The heap copy of the embedding shard, after the shard changed (a
+        # DSpark draft shares its target's).
         if self.embedding_table is not None:
             self.embedding_table.copy_(self.model.embed_tokens.weight.data)
 

@@ -35,7 +35,10 @@ from tokenspeed_kernel.signature import format_signatures
 # an installed one propagates.
 if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     # The package defines its dataclasses before it imports this module.
-    from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import CompressorWrite
+    from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
+        CompressorWrite,
+        deepseek_v41_woa_codes,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
         _extract_gluon_raw_s,
         _extract_gluon_raw_w,
@@ -581,11 +584,20 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         if head is None:
             return None
         g = _dsv41_head.groups(world)
-        woa, woa_s = head["woa"], head["woa_s"]
+        woa, woa_s = head["woa"], head.get("woa_s")
         wob, wob_s = head["wob"], head["wob_s"]
+        if woa_s is None and woa.dtype == torch.bfloat16:
+            codes = deepseek_v41_woa_codes(woa)
+            _require(
+                codes is not None,
+                "wo_a's BF16 weights are not E4M3 codes of group-32 power-of-two "
+                "scales",
+            )
+            woa, woa_s = codes
         _require(
             woa.dtype == torch.float8_e4m3fn
             and woa.shape == (g, 1024, 4096)
+            and woa_s is not None
             and woa_s.dtype == torch.uint8
             and woa_s.shape == (g, 1024, 128)
             and wob.dtype == torch.float8_e4m3fn
@@ -917,7 +929,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             world: Ranks of the tensor-parallel group.
 
         Returns:
-            The packed weights (the weights are referenced, not copied), the
+            The packed weights (the weights are referenced, not copied,
+            but for a BF16 wo_a's codes), the
             int64 mailbox pairs the widest launch needs, and the most rows
             of a launch that writes the next layer's Engram.
 

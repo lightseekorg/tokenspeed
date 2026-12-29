@@ -37,6 +37,9 @@ if not is_cdna4():
 
 from monokernel_testing import payloads, words  # noqa: E402
 from test_deepseek_v41_shared_gfx950 import _e4m3, _regular_mm  # noqa: E402
+from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (  # noqa: E402
+    deepseek_v41_woa_codes,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     head,
     layer,
@@ -172,3 +175,20 @@ def test_output_projections_match_regular_kernels(rows, dims):
         rtol=2**-6,
         atol=2**-7 * want.float().abs().max().item(),
     )
+
+
+def test_woa_codes_hold_a_dequantized_fp8_weight_exactly():
+    """A BF16 wo_a dequantized from group-32 E4M3 codes and power-of-two
+    scales encodes back to codes that dequantize to it exactly; a group no
+    such codes hold (1.0 next to 1.0078125) has none."""
+    g = torch.Generator().manual_seed(17)
+    codes, scales = _e4m3((2 * 1024, 4096), g)
+    woa = dequantize_groups(codes, scales).bfloat16().view(2, 1024, 4096)
+    encoded = deepseek_v41_woa_codes(woa)
+    assert encoded is not None
+    got_codes, got_scales = encoded
+    assert got_codes.dtype == torch.float8_e4m3fn and got_codes.shape == woa.shape
+    assert got_scales.dtype == torch.uint8 and got_scales.shape == (2, 1024, 128)
+    assert torch.equal(dequantize_groups(got_codes, got_scales).bfloat16(), woa)
+    woa[0, 0, :2] = torch.tensor([1.0, 1.0078125], dtype=torch.bfloat16)
+    assert deepseek_v41_woa_codes(woa) is None
