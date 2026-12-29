@@ -1993,7 +1993,7 @@ class MuseSparkMoE(nn.Module):
             raise ValueError("Muse Spark runs Gluon Petit only under attention DP")
         # The fused decode router reuses the selected backend's per-layer metadata.
         self.prepared_routing: dict[int, _PreparedExpertRouting | None] = {}
-        self.expert_return_stream: torch.cuda.Stream | None = None
+        self.expert_return: tuple[int, torch.cuda.Stream] | None = None
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -2278,7 +2278,7 @@ class MuseSparkMoE(nn.Module):
             and isinstance(compressed, tuple)
             and prepared is None
             and norm_weight is not None
-            and num_global_tokens == topk_ids.shape[0] == 16384
+            and num_global_tokens == topk_ids.shape[0]
         ):
             norm = self.post_expert_norm
             split = iris.split_routed_sum(
@@ -3313,9 +3313,11 @@ class MuseSparkDecoderLayer(nn.Module):
                 owned_global_rows,
                 project=not project_in_boundary,
                 return_stream=(
-                    self.mlp.expert_return_stream
-                    if owned_global_rows == 16384
-                    and ctx.input_num_tokens == 16384
+                    self.mlp.expert_return[1]
+                    if self.mlp.expert_return is not None
+                    and owned_global_rows
+                    == ctx.input_num_tokens
+                    == self.mlp.expert_return[0]
                     and not ctx.is_prefill_graph_dummy
                     and not is_warming_up()
                     and ctx.forward_mode.is_extend()
@@ -3994,52 +3996,13 @@ def shard_expert_projection(
 
 
 def _prepare_expert_return(
-    layers: nn.ModuleList, iris: MuseIrisState, group: tuple[int, ...]
+    layers: nn.ModuleList, iris: MuseIrisState, group: tuple[int, ...], rows: int
 ) -> None:
-    """Agree on the split once per layer and warm the shared launch shapes."""
-    from tokenspeed_kernel.ops.moe.gluon import supports_split_routes
+    """Warm a full prefill chunk and agree on each layer before any peer waits."""
+    from tokenspeed_kernel.ops.moe.gluon import has_current_prefill_aliases
 
-    # Missing weight aliases on even one rank require a single pull on all
-    # ranks. The attention TP group is the full expert group here.
-    rank = iris.all_reduce.rank_in_group
     device = iris.all_reduce.device
-    eligible = []
-    for layer in layers:
-        mlp = layer.mlp
-        weight = mlp.post_expert_norm.weight
-        eligible.append(
-            mlp.expert_quant_kind == "mxfp4"
-            and mlp.experts.peer_weights is None
-            and mlp.experts._weights_processed
-            and mlp.experts.supports_prequantized_input
-            and weight is not None
-            and weight.device == device
-            and weight.shape == (4096,)
-            and weight.is_contiguous()
-            and weight.dtype == torch.bfloat16
-            and supports_split_routes(mlp.experts.plan, mlp.experts, rank)
-        )
-    mask = torch.tensor(eligible, device="cpu", dtype=torch.int32)
-    dist.all_reduce(
-        mask,
-        op=dist.ReduceOp.MIN,
-        group=process_group_manager.get_process_group("gloo", group),
-    )
-    enabled = mask.tolist()
-    if not any(enabled):
-        for layer in layers:
-            layer.mlp.expert_return_stream = None
-        return
-    first = layers[enabled.index(1)]
-    stream = first.mlp.expert_return_stream
-    if stream is None:
-        stream = torch.cuda.Stream(device=device, priority=-1)
-
-    # Compile the two consumers without starting a peer wait during JIT.
-    # The regular warm forward may never reach the full 16K shape.
-    mlp = first.mlp
-    norm = mlp.post_expert_norm
-    rows = 16384
+    stream = torch.cuda.Stream(device=device, priority=-1)
     scores = torch.full((rows, 8), 0.125, device=device, dtype=torch.float32)
     ids = (
         torch.arange(rows * 8, device=device, dtype=torch.int32)
@@ -4047,24 +4010,55 @@ def _prepare_expert_return(
         .view(rows, 8)
     )
     codes = torch.zeros((rows, 2048), device=device, dtype=torch.uint8)
-    scales = torch.full((512, 4096), 127, device=device, dtype=torch.uint8).T
-    split = iris.split_routed_sum(
-        scores, norm.weight, norm.eps, norm.weight_offset, stream, compile_only=True
+    scales = torch.full((rows // 32, 4096), 127, device=device, dtype=torch.uint8).T
+    eligible = []
+    for layer in layers:
+        mlp = layer.mlp
+        experts = mlp.experts
+        norm = mlp.post_expert_norm
+        # Only this plan accepts a split as its prepared routing. The actual
+        # expert launch checks the loaded weights and the selected schedule.
+        split = None
+        if (
+            mlp.expert_quant_kind == "mxfp4"
+            and experts.peer_weights is None
+            and experts._weights_processed
+            and experts.supports_prequantized_input
+            and experts.plan["apply_kernel_name"]
+            == "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
+            and experts.plan.get("prepare_routing") is None
+            and norm.weight is not None
+            and has_current_prefill_aliases(experts)
+        ):
+            split = iris.split_routed_sum(
+                scores,
+                norm.weight,
+                norm.eps,
+                norm.weight_offset,
+                stream,
+                compile_only=True,
+            )
+            if split is not None:
+                experts(
+                    hidden_states=(codes, scales),
+                    topk_output=StandardTopKOutput(scores, ids, None),
+                    num_global_tokens=rows,
+                    max_num_tokens_per_gpu=rows // 4,
+                    do_finalize=False,
+                    routing_prepared=split,
+                    routing_staged=False,
+                )
+        eligible.append(split is not None and split.output is not None)
+
+    # A decline on any rank keeps that layer on the original single pull.
+    mask = torch.tensor(eligible, device="cpu", dtype=torch.int32)
+    dist.all_reduce(
+        mask,
+        op=dist.ReduceOp.MIN,
+        group=process_group_manager.get_process_group("gloo", group),
     )
-    assert split is not None
-    mlp.experts(
-        hidden_states=(codes, scales),
-        topk_output=StandardTopKOutput(scores, ids, None),
-        num_global_tokens=rows,
-        max_num_tokens_per_gpu=rows // 4,
-        do_finalize=False,
-        routing_prepared=split,
-        routing_staged=False,
-    )
-    if split.output is None:
-        raise RuntimeError("the prepared expert split did not run during warmup")
-    for layer, active in zip(layers, enabled, strict=True):
-        layer.mlp.expert_return_stream = stream if active else None
+    for layer, active in zip(layers, mask.tolist(), strict=True):
+        layer.mlp.expert_return = (rows, stream) if active else None
 
 
 def _iris_unprepared(mapping: Mapping, backend, group) -> str | None:
@@ -4334,12 +4328,11 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             and mapping.moe.tp_size == 1
             and global_server_args_dict["disable_prefill_graph"]
             and global_server_args_dict["prefill_collective_payload"] == "bf16"
-            and owned_rows >= 16384
             and mapping.pp_size == 1
-            and state.can_use_owned_rows(16384)
-            and state.can_use_owned_rows(8192)
+            and owned_rows == global_server_args_dict["chunked_prefill_size"]
+            and owned_rows in (16384, 24576)
         ):
-            _prepare_expert_return(self.model.layers, state, group)
+            _prepare_expert_return(self.model.layers, state, group, owned_rows)
         if state.can_skip_owned_exit_waits(MUSE_OWNED_ROWS_MIN_TOKENS):
             # Only decode layers in the owned-row window skip their exit
             # waits, and decode capture may not reach that window.
@@ -4653,7 +4646,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         # The ranks agreed on the old weight aliases. Return to one pull
         # until communication preparation checks the replacement banks.
         for layer in self.model.layers:
-            layer.mlp.expert_return_stream = None
+            layer.mlp.expert_return = None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())

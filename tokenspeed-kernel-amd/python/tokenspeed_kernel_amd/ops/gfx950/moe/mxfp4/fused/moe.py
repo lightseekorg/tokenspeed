@@ -2315,6 +2315,7 @@ class SplitRoutePlan:
     """
 
     rank: int
+    rows: int
     stream: torch.cuda.Stream
     consume: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]
     output: torch.Tensor | None = field(init=False, default=None)
@@ -3369,6 +3370,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     out: torch.Tensor | None = None,
     deferred_out: torch.Tensor | None = None,
     out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
+    split: SplitRoutePlan | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
     """Dispatch precomputed routes through dynamic A4W4 gfx950 experts.
 
@@ -3380,108 +3382,12 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     ``out`` is the finalized ``[tokens, hidden]`` destination; with
     ``do_finalize=False``, ``deferred_out`` may be a contiguous BF16
     ``[tokens * top_k, hidden]`` route destination that overlaps no input.
+    ``split`` optionally consumes deferred routes in two passes by owner.
     ``out_addend`` produces rows added to the finalized output: the package
     path's atomic down GEMM calls ``out_addend(out)`` after the gate/up GEMM
     and adds onto the rows it leaves there; other paths add the tensor
     ``out_addend(None)`` returns to their output.
     """
-    return _apply_precomputed_mxfp4(
-        hidden_states,
-        topk_weights,
-        topk_ids,
-        w13_weight,
-        w2_weight,
-        split=None,
-        w13_mx_scale=w13_mx_scale,
-        w2_mx_scale=w2_mx_scale,
-        expert_start=expert_start,
-        global_num_experts=global_num_experts,
-        do_finalize=do_finalize,
-        x_quantized=x_quantized,
-        w13_bias=w13_bias,
-        w2_bias=w2_bias,
-        out_dtype=out_dtype,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_limit=swiglu_limit,
-        swiglu_beta=swiglu_beta,
-        out=out,
-        deferred_out=deferred_out,
-        out_addend=out_addend,
-    )
-
-
-def _matches_ep4_package(weight: torch.Tensor, scale: torch.Tensor, n: int) -> bool:
-    """Require both load-time aliases to describe the current route-tile operands."""
-    aliases = _package_prefill_weights(weight, required=False)
-    if aliases is None:
-        return False
-    packed, scales = aliases
-    # Only inspect storage on materialized operands. Tensor subclasses may
-    # model devices without real storage (e.g. FakeTensor).
-    if any(
-        type(t) not in (torch.Tensor, torch.nn.Parameter) or t.is_meta
-        for t in (weight, scale, packed, scales)
-    ):
-        return False
-    # Undo preprocess.attach_prefill_aliases with views. is_set_to checks
-    # storage, offset, shape and strides without reading device data.
-    return (
-        _extract_gluon_raw_w(weight) is weight
-        and weight.shape == (64, 2048, n)
-        and weight.dtype == torch.uint8
-        and getattr(weight, "is_shuffled_for_gluon_dot", False)
-        and getattr(weight, "gluon_dot_block_k_pk", None) == 128
-        and getattr(weight, "gluon_dot_block_n", None) == 128
-        and getattr(weight, "original_k_pk", 2048) == 2048
-        and getattr(weight, "original_n", n) == n
-        and packed.shape == (64, n, 2048)
-        and packed.dtype == getattr(torch, "float4_e2m1fn_x2", torch.uint8)
-        and packed.is_contiguous()
-        and packed.view(torch.uint8).view_as(weight).is_set_to(weight)
-        and scale.dtype == scales.dtype == torch.uint8
-        and scales.shape == (64, n, 128)
-        and scales.is_contiguous()
-        and scales.data_ptr() % 4 == 0
-        and scales.view(64, n // 32, 4096).mT.is_set_to(scale)
-    )
-
-
-def _has_ep4_gdot128_aliases(
-    w13_weight: torch.Tensor,
-    w13_scale: torch.Tensor,
-    w2_weight: torch.Tensor,
-    w2_scale: torch.Tensor,
-) -> bool:
-    """Warm the same schedule that the live weight and scale views select."""
-    return _matches_ep4_package(w13_weight, w13_scale, 8192) and _matches_ep4_package(
-        w2_weight, w2_scale, 4096
-    )
-
-
-def _apply_precomputed_mxfp4(
-    hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    w13_weight: torch.Tensor,
-    w2_weight: torch.Tensor,
-    *,
-    split: SplitRoutePlan | None,
-    w13_mx_scale: torch.Tensor,
-    w2_mx_scale: torch.Tensor,
-    expert_start: int,
-    global_num_experts: int,
-    do_finalize: bool,
-    x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
-    w13_bias: Optional[torch.Tensor],
-    w2_bias: Optional[torch.Tensor],
-    out_dtype: torch.dtype,
-    swiglu_alpha: float,
-    swiglu_limit: float,
-    swiglu_beta: float,
-    out: torch.Tensor | None,
-    deferred_out: torch.Tensor | None,
-    out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None,
-) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
     if do_finalize and deferred_out is not None:
         raise ValueError("deferred_out requires do_finalize=False")
     if out_addend is not None and not do_finalize:
@@ -3558,7 +3464,7 @@ def _apply_precomputed_mxfp4(
     if split is not None and not (
         not do_finalize
         and (n_tokens, hidden_dim, num_experts, global_num_experts, top_k)
-        == (16384, 4096, 64, 256, 8)
+        == (split.rows, 4096, 64, 256, 8)
         and expert_start == split.rank * 64
         and isinstance(hidden_states, tuple)
         and input_dtype == out_dtype == torch.bfloat16
@@ -3567,10 +3473,9 @@ def _apply_precomputed_mxfp4(
         and topk_weights.dtype == torch.float32
         and topk_weights.is_contiguous()
         and (swiglu_alpha, swiglu_limit, swiglu_beta) == (1.0, 0.0, 0.0)
-        and hidden_states[1].shape == (4096, 512)
+        and hidden_states[1].shape == (4096, n_tokens // 32)
         and hidden_states[1].stride() == (1, 4096)
         and hidden_states[1].data_ptr() % 4 == 0
-        and _has_ep4_gdot128_aliases(w13_weight, w13_mx_scale, w2_weight, w2_mx_scale)
         and not torch.cuda.is_current_stream_capturing()
     ):
         split = None

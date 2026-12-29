@@ -1897,7 +1897,6 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
         SplitRoutePlan,
-        _apply_precomputed_mxfp4,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
         A4W4PreparedRouting,
@@ -2292,7 +2291,7 @@ if platform.is_amd:
             or routing_prepared.output is not None
         ):
             raise ValueError("expected an unused split route plan")
-        return _apply_precomputed_mxfp4(
+        return gluon_mxfp_precomputed_mxfp4_fused_moe(
             x,
             topk_weights,
             topk_ids,
@@ -2316,30 +2315,27 @@ if platform.is_amd:
             split=routing_prepared,
         )
 
-    def supports_split_routes(plan: dict, w: torch.nn.Module, rank: int) -> bool:
-        """Check the loaded expert layout before ranks agree on the split."""
-        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
-            _has_ep4_gdot128_aliases,
-        )
+    def has_current_prefill_aliases(w: torch.nn.Module) -> bool:
+        """Check storage identity before probing the deferred EP4 schedule.
 
-        return (
-            plan["apply_kernel_name"]
-            == "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
-            and plan.get("prepare_routing") is None
-            and w.ep_rank == rank
-            and w.num_experts == 256
-            and w.num_local_experts == 64
-            and w.top_k == 8
-            and w.hidden_size == w.intermediate_size == 4096
-            and _swiglu_args(w) == (1.0, 0.0, 0.0)
-            and w.w2_precision_config.out_dtype in (None, torch.bfloat16)
-            and _has_ep4_gdot128_aliases(
-                w.w13_weight_triton_tensor,
-                w.w13_precision_config.b_mx_scale,
-                w.w2_weight_triton_tensor,
-                w.w2_precision_config.b_mx_scale,
-            )
-        )
+        The package launch reads both aliases attached to each weight. A
+        probe can succeed with a stale scale alias after a scale replacement.
+        """
+        for weight, scale in (
+            (w.w13_weight_triton_tensor, w.w13_precision_config.b_mx_scale),
+            (w.w2_weight_triton_tensor, w.w2_precision_config.b_mx_scale),
+        ):
+            packed = getattr(weight, "gluon_package_prefill_weight", None)
+            scales = getattr(weight, "gluon_package_prefill_scale", None)
+            if (
+                packed is None
+                or scales is None
+                or packed.data_ptr() != weight.data_ptr()
+                or scales.data_ptr() != scale.data_ptr()
+                or scales.data_ptr() % 4
+            ):
+                return False
+        return True
 
     def _warmup_a4w4_ep_deferred(plan: dict, w: torch.nn.Module) -> None:
         """Compile Muse's bounded row families using the processed expert layout."""

@@ -824,6 +824,7 @@ def _muse_tp_owned_forward_worker(
     quantized: bool,
     down_columns: bool,
     expert_ep_size: int,
+    chunk_size: int,
 ):
     """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
 
@@ -940,9 +941,8 @@ def _muse_tp_owned_forward_worker(
         moe.experts.w2_weight.normal_(0, 0.02)
     moe.experts.process_weights_after_loading(moe.experts)
     moe.gate.process_weights_after_loading(moe.gate)
-    capacity = 24576 if down_columns else 8192
+    capacity = chunk_size
     if expert_ep_size == 4:
-        capacity = 16384
         global_server_args_dict["disable_prefill_graph"] = True
         pgm.process_group_manager.register_process_group(
             "gloo", group, dist.new_group(backend="gloo")
@@ -972,9 +972,11 @@ def _muse_tp_owned_forward_worker(
 
         # Compare both halves through the post-expert projection. Reset the
         # counters only while all peers are idle to cross wrap in the split.
-        assert moe.expert_return_stream is not None
-        local = torch.randn(4096, 8192, device=device)
-        args = (local, local.float(), capacity, 4096, capacity)
+        assert moe.expert_return is not None
+        rows, stream = moe.expert_return
+        assert rows == capacity
+        local = torch.randn(rows // 4, 8192, device=device)
+        args = (local, local.float(), rows, rows // 4, rows)
         reference, _ = moe(*args, project=True, payload="bf16", exit_wait=True)
         reference = reference.clone()
         torch.cuda.synchronize()
@@ -995,7 +997,7 @@ def _muse_tp_owned_forward_worker(
                 project=True,
                 payload="bf16",
                 exit_wait=True,
-                return_stream=moe.expert_return_stream,
+                return_stream=stream,
             )
         assert torch.equal(reference.view(torch.int16), combined.view(torch.int16))
         assert bool((flags == 2).all())
@@ -2075,6 +2077,7 @@ def test_muse_tp8_column_routes_release():
                 quantized=False,
                 down_columns=False,
                 expert_ep_size=1,
+                chunk_size=8192,
             ),
             "nccl",
             id="tp_owned_forward",
@@ -2104,6 +2107,7 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
                 quantized=True,
                 down_columns=down_columns,
                 expert_ep_size=1,
+                chunk_size=24576 if down_columns else 8192,
             ),
             "nccl",
         ),
@@ -2111,7 +2115,8 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
     )
 
 
-def test_muse_owned_expert_return():
+@pytest.mark.parametrize("chunk_size", [16384, 24576])
+def test_muse_owned_expert_return(chunk_size):
     world_size = 4
     _skip_if_unsupported(world_size, "Muse A4W4 expert return")
     _spawn_and_collect(
@@ -2124,6 +2129,7 @@ def test_muse_owned_expert_return():
                 quantized=True,
                 down_columns=False,
                 expert_ep_size=world_size,
+                chunk_size=chunk_size,
             ),
             "nccl",
         ),

@@ -100,11 +100,14 @@ def _max_padded_route_capacity(
 
 
 @gluon.jit
-def _route_chunk(pid, SPLIT_OWNERS: gl.constexpr):
-    # Each owner has 32 chunks. Visit all four owners' first 16 chunks
-    # before their last 16 so every expert starts with its early routes.
-    if SPLIT_OWNERS:
-        return ((pid % 64) // 16) * 32 + (pid // 64) * 16 + pid % 16
+def _route_chunk(pid, HALF_OWNER_CHUNKS: gl.constexpr):
+    # Visit all four owners' early halves before any late half. Counts
+    # and scatter share this permutation, keeping route IDs physical.
+    if HALF_OWNER_CHUNKS:
+        half = pid // HALF_OWNER_CHUNKS
+        return (
+            (half % 4) * 2 + half // 4
+        ) * HALF_OWNER_CHUNKS + pid % HALF_OWNER_CHUNKS
     return pid
 
 
@@ -121,7 +124,7 @@ def _moe_sorting_stage1_kernel(
     ROUTE_TILE: gl.constexpr,
     EXPERT_PAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SPLIT_OWNERS: gl.constexpr,
+    HALF_OWNER_CHUNKS: gl.constexpr,
 ):
     """Vectorized per-program expert histogram.
 
@@ -130,7 +133,7 @@ def _moe_sorting_stage1_kernel(
     program order even when the programs visit chunks out of order.
     """
     pid = gl.program_id(0)
-    input_chunk = _route_chunk(pid, SPLIT_OWNERS)
+    input_chunk = _route_chunk(pid, HALF_OWNER_CHUNKS)
     route_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     expert_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     route = gl.arange(0, ROUTE_TILE, layout=route_layout)
@@ -351,7 +354,7 @@ def _moe_sorting_stage4_kernel(
     SINGLE_CHUNK: gl.constexpr,
     WRITE_RANKS: gl.constexpr,
     WRITE_LOCAL_MAP: gl.constexpr,
-    SPLIT_OWNERS: gl.constexpr,
+    HALF_OWNER_CHUNKS: gl.constexpr,
 ):
     """Fill ``expert_ids`` block map and scatter routed rows + weights.
 
@@ -391,7 +394,7 @@ def _moe_sorting_stage4_kernel(
             )
 
     if pid < num_programs:
-        input_chunk = _route_chunk(pid, SPLIT_OWNERS)
+        input_chunk = _route_chunk(pid, HALF_OWNER_CHUNKS)
         route_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
         route = gl.arange(0, ROUTE_TILE, layout=route_layout)
         one = gl.full([ROUTE_TILE], 1, gl.int32, layout=route_layout)
@@ -631,16 +634,16 @@ def gluon_moe_sorting(
             runtime_rows=runtime_rows,
         )
     if owner_rows is not None and (
-        owner_rows != 4096
+        owner_rows * 4 != M
+        or owner_rows % 256
         or deterministic_order
-        or (M, topk, E, block_size, num_programs, tokens_per_program)
-        != (16384, 8, 64, 64, 128, 1024)
+        or (topk, E, block_size, tokens_per_program) != (8, 64, 64, 1024)
         or single_chunk
         or route_rank is not None
         or local_route_map is not None
     ):
         raise ValueError(
-            "split owners require 128 chunks of 1024 routes and a separate route map"
+            "split owners require whole 1024-route chunks per half and a separate route map"
         )
     expert_pad = triton.next_power_of_2(E + 1)
     program_pad = triton.next_power_of_2(num_programs)
@@ -674,7 +677,7 @@ def gluon_moe_sorting(
             E,
             numel,
             tokens_per_program,
-            SPLIT_OWNERS=owner_rows is not None,
+            HALF_OWNER_CHUNKS=0 if owner_rows is None else owner_rows // 256,
             EXPERT_START=int(expert_start),
             ROUTE_TILE=route_tile,
             EXPERT_PAD=expert_pad,
@@ -715,7 +718,7 @@ def gluon_moe_sorting(
         numel,
         tokens_per_program,
         int(topk),
-        SPLIT_OWNERS=owner_rows is not None,
+        HALF_OWNER_CHUNKS=0 if owner_rows is None else owner_rows // 256,
         EXPERT_START=int(expert_start),
         ROUTE_TILE=route_tile,
         NUM_WARPS=_SCAN_NUM_WARPS,

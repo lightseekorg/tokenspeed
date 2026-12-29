@@ -1361,11 +1361,16 @@ class MuseIrisState:
         Each pass writes the same producer prefix. The consumer stream orders
         the first pull's exit wait before the second pass overwrites it.
         """
+        rows = route_weights.shape[0]
+        half_rows = rows // 2
+        owner_rows = rows // 4
+        half_owner_rows = owner_rows // 2
         if not (
-            self.world_size == 4
-            and self.can_use_owned_rows(16384)
-            and self.can_use_owned_rows(8192)
-            and route_weights.shape == (16384, 8)
+            rows in (16384, 24576)
+            and self.world_size == 4
+            and self.can_use_owned_rows(rows)
+            and self.can_use_owned_rows(half_rows)
+            and route_weights.shape == (rows, 8)
             and route_weights.dtype == torch.float32
             and route_weights.is_contiguous()
             and norm_weight.shape == (4096,)
@@ -1380,8 +1385,10 @@ class MuseIrisState:
             return None
 
         producer = self.all_reduce.producer.data
-        source = producer[: 8192 * 4096]
-        output = self.all_reduce.producer_pull.scratch[: 4096 * 4096].view(4096, 4096)
+        source = producer[: half_rows * 4096]
+        output = self.all_reduce.producer_pull.scratch[: owner_rows * 4096].view(
+            owner_rows, 4096
+        )
         self._check_local_write(source)
         self._check_local_write(output)
 
@@ -1390,11 +1397,9 @@ class MuseIrisState:
         ) -> torch.Tensor:
             if half == 0:
                 assert (
-                    routes.shape == (16384 * 8, 4096) and routes.dtype == torch.bfloat16
+                    routes.shape == (rows * 8, 4096) and routes.dtype == torch.bfloat16
                 )
-                assert (
-                    route_map.shape == (16384 * 8,) and route_map.dtype == torch.int32
-                )
+                assert route_map.shape == (rows * 8,) and route_map.dtype == torch.int32
                 for value in (routes, route_map, route_weights, norm_weight):
                     assert (
                         value.device == self.all_reduce.device and value.is_contiguous()
@@ -1422,16 +1427,17 @@ class MuseIrisState:
                 INT8_BLOCK16=False,
                 WAIT_STORES=self._arch.wait_stores,
                 OWNER_HALF=half,
+                HALF_OWNER_ROWS=half_owner_rows,
                 num_warps=8,
             )
             if compile_only:
-                kernel.warmup(*args, grid=(8192,), **options)
+                kernel.warmup(*args, grid=(half_rows,), **options)
             else:
-                kernel[(8192,)](*args, **options)
+                kernel[(half_rows,)](*args, **options)
                 self._record_peer_reads(source, exit_wait=True)
             self._launch_pull_reduce_scatter(
-                output[half * 2048 : (half + 1) * 2048],
-                8192,
+                output[half * half_owner_rows : (half + 1) * half_owner_rows],
+                half_rows,
                 4096,
                 int8_block16=False,
                 writes_through=True,
@@ -1440,7 +1446,7 @@ class MuseIrisState:
             )
             return output
 
-        return SplitRoutePlan(self.all_reduce.rank_in_group, stream, consume)
+        return SplitRoutePlan(self.all_reduce.rank_in_group, rows, stream, consume)
 
     def reduce_scatter_owned_routed_rmsnorm_sum(
         self,
@@ -1515,6 +1521,7 @@ class MuseIrisState:
             num_warps=8,
             WAIT_STORES=self._arch.wait_stores,
             OWNER_HALF=-1,
+            HALF_OWNER_ROWS=0,
         )
         # Otherwise the local producer uses write-through stores; peer reads
         # need no cache writeback.

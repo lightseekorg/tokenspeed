@@ -1729,6 +1729,7 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
     APPLY_ROUTED_WEIGHT: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     OWNER_HALF: gl.constexpr,
+    HALF_OWNER_ROWS: gl.constexpr,
     WEIGHT_NT: gl.constexpr = False,
 ):
     """Reduce-mode E2M1 stage 2 on 64-row x 256-column tiles, 4 waves.
@@ -1782,12 +1783,12 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
         return
 
     if OWNER_HALF >= 0:
-        # The sort puts each owner's first 2048 rows before any later
+        # The sort puts each owner's first half before any later
         # rows of the same expert. Finish a straddling tile in pass zero.
         first = gl.load(sorted_token_ids_ptr + pid_m * BLOCK_M) & 0xFFFFFF
         if first >= token_num:
             return
-        if (first % 4096) // 2048 != OWNER_HALF:
+        if (first // HALF_OWNER_ROWS) % 2 != OWNER_HALF:
             return
 
     acc_group0, acc_group1 = _wide_tile_gemm(
@@ -2249,7 +2250,8 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
         and not do_finalize
         and not initialize_unowned_routes
         and SORT_BLOCK_M == 64
-        and (token_num, topk, N, K) == (16384, 8, 4096, 4096)
+        and token_num % 1024 == 0
+        and (topk, N, K) == (8, 4096, 4096)
         and (owner_half == 0 or deferred_out is not None)
     ):
         raise ValueError(
@@ -2307,6 +2309,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             NUM_XCDS=_NUM_XCDS,
             WEIGHT_NT=weight_nt,
             OWNER_HALF=-1 if owner_half is None else owner_half,
+            HALF_OWNER_ROWS=0 if owner_half is None else token_num // 8,
             num_warps=4,
         )
     else:
