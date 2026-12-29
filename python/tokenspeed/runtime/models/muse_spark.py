@@ -78,7 +78,7 @@ from tokenspeed_kernel.ops.residual import (
     post_norm_residual_pre_norm_bf16_fp8,
     residual_gate_coefficients,
 )
-from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.ops.tuning import is_warming_up, kernel_warmup
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import resolve_kernel_override
 from torch import nn
@@ -124,6 +124,7 @@ from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
 from tokenspeed.runtime.layers.paged_attention import (
     PagedAttention,
     RMSNormOutputGate,
+    head_norm,
     hf_sliding_window_to_window_left,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -1240,6 +1241,36 @@ class MuseSparkAttention(nn.Module):
             else mv(x, linear.weight, out=output)
         )
 
+    def _transpose_fp8_qkv(
+        self,
+        projected: torch.Tensor,
+        positions: torch.Tensor,
+        rows: int,
+        ctx: ForwardContext,
+    ) -> torch.Tensor | None:
+        """Exchange prepared heads on equal TP4 shards of a cached extend."""
+        # One K/V transfer tile covers 16 local rows on each of four ranks.
+        if rows < 8192 or rows % 64 or positions.shape != (rows,):
+            return None
+        if not ctx.attn_backend.can_prepare_cached_extend(self.attn):
+            return None
+        cache = self.attn.fp8_extend_target(ctx, rows)
+        if cache is None:
+            return None
+        iris = self.iris_state
+        assert iris is not None
+        rotary = None
+        if self.rotary_emb is not None:
+            # Each local token has one bundle per destination in projection order.
+            local = positions.chunk(self.tp_size)[iris.all_reduce.rank_in_group]
+            rotary = self.rotary_emb.as_rotary(local.repeat_interleave(self.tp_size))
+        query = iris.all_to_all_fp8_qkv(
+            projected, head_norm(self.q_norm, self.k_norm), rotary, cache
+        )
+        # A fresh warmup exercises both exchanges on the actual symmetric heap
+        # and cache. Its attention still consumes the original BF16 rows.
+        return None if is_warming_up() else query
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1321,16 +1352,27 @@ class MuseSparkAttention(nn.Module):
                     normalized, owned_global_rows, self.qkv_proj.weight, owned.qkv
                 )
             elif owned_global_rows is not None:
-                qkv_gate = iris.all_to_all_transpose_qkvg(
-                    projected,
-                    owned_global_rows,
-                    payload=_collective_payload(ctx.forward_mode),
-                    gate=not heads_to_owners,
-                )
-                if heads_to_owners:
-                    q, k, v = qkv_gate.split(
-                        (self.q_size, self.kv_size, self.kv_size), dim=-1
+                query = (
+                    self._transpose_fp8_qkv(
+                        projected, positions, owned_global_rows, ctx
                     )
+                    if defer_gate
+                    else None
+                )
+                if query is None:
+                    qkv_gate = iris.all_to_all_transpose_qkvg(
+                        projected,
+                        owned_global_rows,
+                        payload=_collective_payload(ctx.forward_mode),
+                        gate=not heads_to_owners,
+                    )
+                if heads_to_owners:
+                    if query is None:
+                        q, k, v = qkv_gate.split(
+                            (self.q_size, self.kv_size, self.kv_size), dim=-1
+                        )
+                    else:
+                        q, k, v = query, None, None
                     if defer_gate:
                         # The transpose retires all ranks' previous reads.
                         target = iris.acquire_owner_heads(owned_global_rows)

@@ -20,6 +20,11 @@ Use the following table to select weight, activation, and KV-cache precision and
 
 ## KV cache formats
 
+On Muse Spark TP4 with `--owned-attention-output all-to-all`, unit-scale FP8 KV
+and the BF16 collective payload, large cached prefills on equal shards can
+normalize, rotate and convert Q/K/V before exchanging them. Q still rounds
+through BF16. Each head rank writes K/V to its own cache slots.
+
 Format availability depends on the model and attention backend.
 
 | Value | K/V storage |

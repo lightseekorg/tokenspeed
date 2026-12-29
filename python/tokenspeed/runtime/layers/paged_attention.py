@@ -354,6 +354,25 @@ class PagedAttention(nn.Module):
             return None
         return ctx.attn_backend.decode_kv_view(self, ctx.token_to_kv_pool)
 
+    def fp8_extend_target(self, ctx: ForwardContext, rows: int) -> HeadKVCache | None:
+        """Expose the unscaled FP8 write target when every input row has a local slot."""
+        backend = ctx.attn_backend
+        if self.fp8_kv_scales is not None or backend.cache_placement(self) is not None:
+            return None
+        slots = backend.forward_write_locations(self, ctx.forward_mode)
+        if slots.shape != (rows,) or not slots.is_contiguous():
+            return None
+        cache = self._local_target(slots, ctx)
+        if (
+            not isinstance(cache, HeadKVCache)
+            or cache.scales is not None
+            or cache.format is not KVCacheFormat.FP8
+            or not cache.k_cache.is_contiguous()
+            or not cache.v_cache.is_contiguous()
+        ):
+            return None
+        return cache
+
     def prologue(
         self,
         q: torch.Tensor,
