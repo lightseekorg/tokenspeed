@@ -135,7 +135,9 @@ class TestFilterSafetensorsFilesByWeightNames:
 
 
 class TestLoaderSkipsFilteredShards:
-    @pytest.mark.parametrize("load_format", ["auto", "safetensors"])
+    @pytest.mark.parametrize(
+        "load_format", ["auto", "safetensors", "futuretensor", "mooncake"]
+    )
     def test_exact_files_preserve_selection_outside_target_index(
         self, tmp_path, load_format
     ):
@@ -282,6 +284,348 @@ class TestLoaderSkipsFilteredShards:
                     list(weights)
             else:
                 assert torch.equal(dict(weights)["weight"], expected)
+
+
+class TestFutureTensorLoader:
+    """Behavior of FutureTensor/Mooncake weight loading, filtering, and validation."""
+
+    def test_futuretensor_matches_safetensors_with_filter_and_glob_chars(
+        self, tmp_path
+    ):
+        pytest.importorskip("futuretensor")
+        if not torch.cuda.is_available():
+            pytest.skip("requires FutureTensor and CUDA")
+        from safetensors.torch import save_file
+
+        # Three shards: one filtered out by header scan (no index), one with glob
+        # metacharacters in the tensor name, and one with mixed weights.
+        save_file(
+            {"unused.layer.weight": torch.arange(8, dtype=torch.float32)},
+            tmp_path / "shard-0.safetensors",
+        )
+        save_file(
+            {
+                "mtp.layers.[0].w*": torch.arange(6, dtype=torch.float32).reshape(2, 3),
+                "other.weight": torch.ones(4, dtype=torch.float32),
+            },
+            tmp_path / "shard-1.safetensors",
+        )
+        save_file(
+            {"mtp.head.bias?": torch.tensor([1.5, -2.5, 3.0], dtype=torch.float32)},
+            tmp_path / "shard-2.safetensors",
+        )
+
+        def collect(load_format: str, model: object) -> dict[str, torch.Tensor]:
+            loader = DefaultModelLoader(
+                LoadConfig(
+                    load_format=load_format,
+                    weight_loader_prefetch_checkpoints=False,
+                )
+            )
+            return {
+                name: tensor.cpu()
+                for name, tensor in loader.get_checkpoint_weights(
+                    str(tmp_path), None, model, Mapping(rank=0)
+                )
+            }
+
+        unfiltered = SimpleNamespace(
+            fall_back_to_pt_during_load=False, secondary_weights=()
+        )
+        filtered = SimpleNamespace(
+            checkpoint_weight_name_filter=lambda name: name.startswith("mtp."),
+            fall_back_to_pt_during_load=False,
+            secondary_weights=(),
+        )
+        empty_match = SimpleNamespace(
+            checkpoint_weight_name_filter=lambda name: name.startswith("missing."),
+            fall_back_to_pt_during_load=False,
+            secondary_weights=(),
+        )
+
+        for model in (unfiltered, filtered, empty_match):
+            expected = collect("safetensors", model)
+            actual = collect("futuretensor", model)
+            assert set(actual) == set(expected)
+            for name in expected:
+                assert torch.equal(actual[name], expected[name])
+
+    def test_futuretensor_group_selection_and_local_limits(self, tmp_path, monkeypatch):
+        ft = pytest.importorskip("futuretensor")
+        from safetensors.torch import save_file
+
+        from tokenspeed.runtime.distributed.process_group_manager import (
+            process_group_manager,
+        )
+
+        save_file(
+            {"weight": torch.arange(16, dtype=torch.float32)},
+            tmp_path / "a.safetensors",
+        )
+        secondary = tmp_path / "secondary"
+        secondary.mkdir()
+        save_file(
+            {"aux": torch.arange(8, dtype=torch.float32)}, secondary / "b.safetensors"
+        )
+
+        calls: list[dict] = []
+
+        class _FakeStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+            def checkpoint_shapes(self):
+                return {"weight": (16,)}
+
+            def tensors(self):
+                yield "weight", torch.zeros(16)
+
+        def fake_safe_open(files, **kwargs):
+            calls.append({"files": list(files), **kwargs})
+            return _FakeStream()
+
+        world_sentinel = object()
+        monkeypatch.setattr(ft, "safe_open", fake_safe_open)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda.nccl, "version", lambda: (2, 29, 0))
+        monkeypatch.setattr(
+            process_group_manager,
+            "get_device_process_group",
+            lambda group: world_sentinel,
+        )
+        mapping = Mapping(rank=0, world_size=4, nprocs_per_node=4)
+
+        # Unfiltered primary startup load enters the collective world group.
+        loader = DefaultModelLoader(LoadConfig(load_format="futuretensor"))
+        model = SimpleNamespace(
+            fall_back_to_pt_during_load=False,
+            secondary_weights=(
+                DefaultModelLoader.Source(str(secondary), None, None, prefix="sec."),
+            ),
+        )
+        list(loader.get_checkpoint_weights(str(tmp_path), None, model, mapping))
+        assert len(calls) == 2
+        assert calls[0]["process_group"] is world_sentinel
+        assert calls[0]["staging_buffer_size"] is None
+        assert calls[0]["io_depth"] is None
+        # Secondary source stays independent with bounded local staging/io_depth.
+        assert calls[1]["process_group"] is None
+        assert calls[1]["staging_buffer_size"] is not None
+        assert calls[1]["io_depth"] is not None
+
+        # Filtered primary load and rank-local reload stay independent and bounded.
+        calls.clear()
+        filtered_model = SimpleNamespace(
+            checkpoint_weight_name_filter=lambda name: name == "weight",
+            fall_back_to_pt_during_load=False,
+            secondary_weights=(),
+        )
+        list(
+            loader.get_checkpoint_weights(str(tmp_path), None, filtered_model, mapping)
+        )
+        assert len(calls) == 1
+        assert calls[0]["process_group"] is None
+        assert calls[0]["staging_buffer_size"] is not None
+        assert calls[0]["io_depth"] is not None
+
+        calls.clear()
+        loader.rank_local_reload = True
+        plain_model = SimpleNamespace(
+            fall_back_to_pt_during_load=False, secondary_weights=()
+        )
+        list(loader.get_checkpoint_weights(str(tmp_path), None, plain_model, mapping))
+        assert len(calls) == 1
+        assert calls[0]["process_group"] is None
+        assert calls[0]["staging_buffer_size"] is not None
+        assert calls[0]["io_depth"] is not None
+
+        # Pinned per-worker CPU slices vs shared cpusets, and URING/MMAP + page-cache.
+        import futuretensor._C as ft_c
+        from futuretensor import Backend
+
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)))
+        monkeypatch.setattr(ft_c, "is_file_in_memory", lambda _p: False)
+        monkeypatch.setattr(ft_c, "page_cache_bytes", lambda _p: (0, 1024, True))
+        monkeypatch.setattr(ft_c, "uring_unavailable_reason", lambda: "")
+        monkeypatch.delenv("TOKENSPEED_WORKER_DEDICATED_CPUS", raising=False)
+        calls.clear()
+        list(
+            loader.get_checkpoint_weights(
+                str(tmp_path),
+                None,
+                plain_model,
+                Mapping(rank=0, world_size=8, nprocs_per_node=8),
+            )
+        )
+        assert calls[0]["backend"] is Backend.URING
+        assert calls[0]["io_depth"] == 512 // 8
+
+        # Shared 8-CPU cpuset across 8 ranks under MMAP divides affinity by local_ranks.
+        monkeypatch.setattr(ft_c, "uring_unavailable_reason", lambda: "disabled")
+        calls.clear()
+        list(
+            loader.get_checkpoint_weights(
+                str(tmp_path),
+                None,
+                plain_model,
+                Mapping(rank=0, world_size=8, nprocs_per_node=8),
+            )
+        )
+        assert calls[0]["backend"] is Backend.MMAP
+        assert calls[0]["io_depth"] == 1
+
+        # Dedicated 16-CPU worker slice under page-cached MMAP applies the 2/3 rule.
+        monkeypatch.setenv("TOKENSPEED_WORKER_DEDICATED_CPUS", "1")
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(16)))
+        monkeypatch.setattr(ft_c, "uring_unavailable_reason", lambda: "")
+        monkeypatch.setattr(ft_c, "page_cache_bytes", lambda _p: (1024, 1024, True))
+        calls.clear()
+        list(
+            loader.get_checkpoint_weights(
+                str(tmp_path),
+                None,
+                plain_model,
+                Mapping(rank=0, world_size=8, nprocs_per_node=8),
+            )
+        )
+        assert calls[0]["backend"] is Backend.MMAP
+        assert calls[0]["io_depth"] == 10
+
+    def test_futuretensor_rejects_non_cuda_old_nccl_and_host_resident_params(
+        self, tmp_path, monkeypatch
+    ):
+        pytest.importorskip("futuretensor")
+        from tokenspeed.runtime.configs.load_config import LoadFormat
+        from tokenspeed.runtime.model_loader import loader as loader_module
+
+        # Non-CUDA device fails before model initialization.
+        initialized = False
+
+        def fail_if_initialized(*args, **kwargs):
+            nonlocal initialized
+            initialized = True
+            return torch.nn.Linear(2, 2)
+
+        monkeypatch.setattr(loader_module, "_initialize_model", fail_if_initialized)
+        loader = DefaultModelLoader(LoadConfig(load_format="futuretensor"))
+        model_config = SimpleNamespace(
+            model_path=str(tmp_path),
+            revision=None,
+            dtype=torch.float32,
+            mapping=Mapping(rank=0),
+        )
+        with pytest.raises(ValueError, match="requires CUDA"):
+            loader.load_model(
+                model_config=model_config,
+                device_config=SimpleNamespace(device="cpu"),
+            )
+        assert not initialized
+
+        # Old NCCL version fails when collective loading is requested.
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.distributed, "is_nccl_available", lambda: True)
+        monkeypatch.setattr(torch.cuda.nccl, "version", lambda: (2, 28, 3))
+        with pytest.raises(ValueError, match="2.29 or newer"):
+            loader_module.validate_futuretensor_environment(
+                LoadFormat.FUTURETENSOR,
+                device=torch.device("cuda"),
+                collective=True,
+            )
+
+        # Models with host-resident parameters are rejected.
+        host_model = torch.nn.Linear(2, 2)
+        host_model.weight.host_resident = True
+        with pytest.raises(ValueError, match="host-resident parameters"):
+            list(
+                loader.get_checkpoint_weights(
+                    str(tmp_path), None, host_model, Mapping(rank=0)
+                )
+            )
+
+    def test_disk_reload_closes_stream_before_session_error_agreement(
+        self, tmp_path, monkeypatch
+    ):
+        ft = pytest.importorskip("futuretensor")
+        from safetensors.torch import save_file
+
+        from tokenspeed.runtime.engine.io_struct import UpdateWeightFromDiskReqInput
+        from tokenspeed.runtime.execution.model_runner import ModelRunner
+        from tokenspeed.runtime.models.base import weight_update
+
+        save_file(
+            {"w1": torch.ones(4), "w2": torch.ones(4)},
+            tmp_path / "model.safetensors",
+        )
+        events: list[str] = []
+
+        class _TrackedStream:
+            def __enter__(self):
+                events.append("open")
+                return self
+
+            def __exit__(self, *_exc):
+                events.append("close")
+                return None
+
+            def tensors(self):
+                yield "w1", torch.ones(4)
+                yield "w2", torch.ones(4)
+
+        monkeypatch.setattr(ft, "safe_open", lambda *args, **kwargs: _TrackedStream())
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            torch,
+            "get_device_module",
+            lambda _dev: SimpleNamespace(synchronize=lambda _gpu: None),
+        )
+        orig_agree = weight_update._agree_group_errors
+
+        def tracked_agree(cpu_group, local_error, phase):
+            events.append(f"agree:{phase}")
+            return orig_agree(cpu_group, local_error, phase)
+
+        monkeypatch.setattr(weight_update, "_agree_group_errors", tracked_agree)
+
+        class _FailingModel(torch.nn.Module):
+            def load_weights(self, weights):
+                for name, _ in weights:
+                    events.append(f"load:{name}")
+                    raise RuntimeError("rejected tensor")
+
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.model = _FailingModel()
+        runner.device = "cuda"
+        runner.gpu_id = 0
+        runner.checkpoint_load_group = None
+        runner.mapping = Mapping(rank=0)
+        runner.model_config = SimpleNamespace(
+            model_path=str(tmp_path), mapping=runner.mapping, revision=None
+        )
+        runner.server_args = SimpleNamespace(
+            enable_memory_saver=False,
+            kvstore_storage_backend=None,
+            weight_memory_policy=None,
+            peer_prefix_port=None,
+            model_update_config=None,
+            load_format="futuretensor",
+            download_dir=None,
+            model_loader_extra_config={},
+            ext_yaml=None,
+            weight_loader_prefetch_checkpoints=False,
+            weight_loader_prefetch_num_threads=1,
+        )
+        runner._disk_reload_shapes = {}
+
+        ok, message = runner.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(
+                model_path=str(tmp_path), load_format="futuretensor"
+            )
+        )
+        assert not ok and "rejected tensor" in message
+        assert events.index("close") < events.index("agree:before post-load")
 
 
 class TestNextNModelFilters:

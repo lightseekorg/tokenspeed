@@ -3863,6 +3863,22 @@ class ServerArgs:
                         "checkpoints always stream live bucket state"
                     )
 
+    def _validate_futuretensor_options(self) -> None:
+        if self.load_format not in ("futuretensor", "mooncake"):
+            return
+        import torch
+
+        from tokenspeed.runtime.configs.load_config import LoadFormat
+        from tokenspeed.runtime.model_loader.loader import (
+            validate_futuretensor_environment,
+        )
+
+        validate_futuretensor_environment(
+            LoadFormat(self.load_format),
+            device=torch.device(self.device),
+            collective=False,
+        )
+
     def _parse_model_loader_extra_config(self) -> None:
         raw = self.model_loader_extra_config
         if raw is None or raw == "":
@@ -4411,6 +4427,7 @@ class ServerArgs:
 
         self.validate_model_update_options()
         self._validate_object_store_options()
+        self._validate_futuretensor_options()
         self._parse_model_loader_extra_config()
 
         if (
@@ -4603,6 +4620,8 @@ class ServerArgs:
                 "auto",
                 "pt",
                 "safetensors",
+                "futuretensor",
+                "mooncake",
                 "runai_streamer",
                 "npcache",
                 "dummy",
@@ -4614,6 +4633,8 @@ class ServerArgs:
             "is not available. "
             '"pt" will load the weights in the pytorch bin format. '
             '"safetensors" will load the weights in the safetensors format. '
+            '"futuretensor" loads safetensors directly to CUDA. '
+            '"mooncake" reads prewarmed safetensors through FutureTensor. '
             '"runai_streamer" streams safetensors weights from local storage '
             "or cloud object stores (gs://, s3://) via Run:ai Model Streamer. "
             '"npcache" will load the weights in pytorch format and store '

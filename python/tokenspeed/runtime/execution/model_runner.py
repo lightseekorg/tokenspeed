@@ -700,11 +700,12 @@ class ModelRunner:
         the model holds would fail partway through the load. A failure after
         tensors have reached the model says the weights may be partial.
         """
-        from tokenspeed.runtime.configs.load_config import LoadConfig
+        from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
         from tokenspeed.runtime.model_loader.loader import (
             DefaultModelLoader,
             RunaiModelStreamerLoader,
             get_model_loader,
+            validate_futuretensor_environment,
         )
         from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
 
@@ -769,6 +770,19 @@ class ModelRunner:
                     and self.mapping.world_size > 1
                 ):
                     loader.rank_local_reload = True
+                elif loader.load_config.load_format in (
+                    LoadFormat.FUTURETENSOR,
+                    LoadFormat.MOONCAKE,
+                ):
+                    validate_futuretensor_environment(
+                        loader.load_config.load_format,
+                        device=torch.device(self.device),
+                        collective=False,
+                    )
+                    # Keep live FutureTensor/Mooncake disk reloads rank-local so
+                    # independent DP replicas never deadlock and a read failure
+                    # cannot abort the shared serving NCCL communicator.
+                    loader.rank_local_reload = True
                 folder, shapes, problem = self._check_disk_reload(
                     loader, model_path, ignored_disk_names
                 )
@@ -812,6 +826,9 @@ class ModelRunner:
                             "Device synchronization after a failed disk load"
                         )
                     raise
+                finally:
+                    if weights is not None:
+                        weights.close()
                 # Observe asynchronous copy errors before post-load hooks.
                 device_module.synchronize(self.gpu_id)
                 if remappable_peer:
