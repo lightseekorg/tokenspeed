@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from types import SimpleNamespace
 from unittest import mock
 
@@ -316,8 +317,11 @@ def test_init_expert_location_form_is_decided_by_shape_not_by_glob_characters(
         seen["logical_count"] = logical_count
         return "eplb"
 
-    def fake_init_by_mapping(server_args, model_config, physical_to_logical_map):
+    def fake_init_by_mapping(
+        server_args, model_config, physical_to_logical_map, *, draft
+    ):
         seen["map"] = physical_to_logical_map
+        seen["draft"] = draft
         return "mapping"
 
     def compute(data):
@@ -404,6 +408,7 @@ def test_build_expert_placement_refuses_models_that_do_not_opt_in():
 
     args = SimpleNamespace(
         ep_num_redundant_experts=2,
+        draft_ep_num_redundant_experts=None,
         init_expert_location="trivial",
         expert_distribution_recorder_mode="stat",
         ep_dispatch_algorithm="static",
@@ -468,6 +473,7 @@ def test_build_expert_placement_owns_the_all_to_all_static_dispatch_map(
 
     args = SimpleNamespace(
         ep_num_redundant_experts=2,
+        draft_ep_num_redundant_experts=None,
         init_expert_location="trivial",
         expert_distribution_recorder_mode=None,
         ep_dispatch_algorithm=algorithm,
@@ -717,3 +723,103 @@ def test_compute_placement_maps_is_host_only_and_init_by_eplb_wraps_it():
     assert seen["ep_size"] == 4 and seen["num_physical_experts"] == 12
     assert placement.ep_rank == 2 and placement.ep_rank_nodes == (0, 0, 0, 0)
     assert torch.equal(placement.physical_to_logical_map, phy2log)
+
+
+def test_draft_ep_num_redundant_experts_overrides_target_redundancy():
+    """Draft placement uses draft_ep_num_redundant_experts independently."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    # Target: 384 routed + 96 redundant = 480 (divisible by 24).
+    # Draft: 128 routed + 64 redundant = 192 (divisible by 24; +96 would fail).
+    args = ServerArgs(
+        model="x",
+        device="cpu",
+        nnodes=6,
+        data_parallel_size=24,
+        ep_size=24,
+        ep_num_redundant_experts=96,
+        draft_ep_num_redundant_experts=64,
+    )
+    args.mapping.rank = 0
+    target_geom = expert_location.ModelConfigForExpertLocation(
+        num_layers=2, num_logical_experts=384
+    )
+    draft_geom = expert_location.ModelConfigForExpertLocation(
+        num_layers=1, num_logical_experts=128
+    )
+    with mock.patch.object(
+        expert_location.ModelConfigForExpertLocation,
+        "from_model_config",
+        staticmethod(lambda cfg: cfg),
+    ):
+        target = ExpertLocationMetadata.init_trivial(args, target_geom, draft=False)
+        draft = ExpertLocationMetadata.init_trivial(args, draft_geom, draft=True)
+        assert target.num_physical_experts == 480
+        assert target.num_local_physical_experts == 20
+        assert draft.num_physical_experts == 192
+        assert draft.num_local_physical_experts == 8
+
+        # Without the override, draft inherits target redundancy (128+96=224),
+        # which does not divide evenly across ep_size=24.
+        no_override = dataclasses.replace(args, draft_ep_num_redundant_experts=None)
+        no_override.mapping.rank = 0
+        with pytest.raises(ValueError, match="do not divide"):
+            ExpertLocationMetadata.init_trivial(no_override, draft_geom, draft=True)
+
+
+def test_build_expert_placement_draft_only_and_no_balance_draft():
+    """Draft-only redundancy skips target placement and draft load counters."""
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    class DraftPlaced(BaseCausalLM):
+        supports_expert_placement = True
+        supports_draft_eplb = True
+
+        @classmethod
+        def get_model_config_for_expert_location(cls, config):
+            return expert_location.ModelConfigForExpertLocation(
+                num_layers=1, num_logical_experts=4
+            )
+
+    model_config = SimpleNamespace(hf_config=None)
+    # Only draft redundancy set: target stays unplaced, draft gets static slots.
+    draft_only = ServerArgs(
+        model="x",
+        device="cpu",
+        data_parallel_size=2,
+        ep_size=2,
+        draft_ep_num_redundant_experts=2,
+    )
+    draft_only.mapping.rank = 0
+    with mock.patch.object(
+        expert_location,
+        "get_model_architecture",
+        return_value=(DraftPlaced, "DraftPlaced"),
+    ):
+        assert build_expert_placement(draft_only, model_config, draft=False) is None
+        draft_pl = build_expert_placement(draft_only, model_config, draft=True)
+        assert draft_pl is not None
+        assert draft_pl.num_physical_experts == 6
+        assert draft_pl.physical_load is None
+
+        # --enable-eplb with --no-eplb-balance-draft and draft redundancy must
+        # keep draft load recording disabled while still placing draft slots.
+        no_bal = ServerArgs(
+            model="x",
+            device="cpu",
+            data_parallel_size=2,
+            ep_size=2,
+            ep_num_redundant_experts=2,
+            draft_ep_num_redundant_experts=2,
+            enable_eplb=True,
+            eplb_balance_draft=False,
+            expert_distribution_recorder_mode="stat",
+            eplb_rebalance_num_iterations=100,
+        )
+        no_bal.mapping.rank = 0
+        target_pl = build_expert_placement(no_bal, model_config, draft=False)
+        draft_static = build_expert_placement(no_bal, model_config, draft=True)
+        assert target_pl is not None and target_pl.physical_load is not None
+        assert draft_static is not None and draft_static.num_physical_experts == 6
+        assert draft_static.physical_load is None

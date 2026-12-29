@@ -547,6 +547,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda _tokens: None,
+        lamport_two_shot_capacities=lambda max_decode_tokens: {},
     )
     built = SimpleNamespace(
         attn_backend=None,

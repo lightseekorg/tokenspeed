@@ -476,6 +476,39 @@ def torch_latent_input(
 
 @register_kernel(
     "moe",
+    "latent_route_input",
+    name="torch_latent_route_input",
+    solution="torch",
+    signatures=frozenset(
+        {
+            format_signature(
+                hidden_states=dense_tensor_format(dtype),
+                router_weight=dense_tensor_format(dtype),
+                routed_weight=dense_tensor_format(dtype),
+            )
+            for dtype in (torch.bfloat16, torch.float16)
+        }
+    ),
+    priority=Priority.REFERENCE,
+)
+def torch_latent_route_input(
+    *,
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    routed_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The router and routed projections of a latent-MoE input.
+
+    Returns:
+        ``(router_logits, routed_input)``: FP32 router logits and the routed
+        latent in the input dtype.
+    """
+    router_logits = F.linear(hidden_states.float(), router_weight.float())
+    return router_logits, F.linear(hidden_states, routed_weight)
+
+
+@register_kernel(
+    "moe",
     "finalize",
     name="torch_moe_finalize",
     solution="torch",

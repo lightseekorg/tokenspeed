@@ -23,11 +23,13 @@
 from __future__ import annotations
 
 import gc
+import os
 import sys
 import time
 import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import psutil
 import torch.distributed as dist
@@ -44,9 +46,15 @@ from tokenspeed_kernel.hot_reload import (
     reload_modules,
 )
 
-from tokenspeed.runtime.engine.gc_hooks import freeze_startup_heap
+from tokenspeed.runtime.engine.gc_hooks import (
+    freeze_startup_heap,
+    keep_capture_heap_frozen,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.native_reload import NativeReload
 
 logger = get_colorful_logger(__name__)
 
@@ -70,6 +78,32 @@ def _reloadable(name: str) -> bool:
     )
 
 
+_NATIVE_RELOAD_ENV_VARS = (
+    "TOKENSPEED_RELOAD_DIR",
+    "TOKENSPEED_RELOAD_FUSED_TOPK_TOPP",
+    "TOKENSPEED_RELOAD_MHC_BIG_FUSE",
+)
+
+
+def _read_native_reload() -> NativeReload | None:
+    """Snapshot configured native builds, tolerating older kernel packages for Python-only reloads."""
+    try:
+        from tokenspeed_kernel.native_reload import NativeReload
+    except ModuleNotFoundError as exc:
+        if exc.name != "tokenspeed_kernel.native_reload":
+            raise
+        if any(key in os.environ for key in _NATIVE_RELOAD_ENV_VARS):
+            from tokenspeed_kernel.platform import current_platform
+
+            if current_platform().is_nvidia:
+                raise RuntimeError(
+                    "native forward reload requires a newer tokenspeed-kernel "
+                    "package with tokenspeed_kernel.native_reload"
+                ) from exc
+        return None
+    return NativeReload.read()
+
+
 @dataclass(frozen=True)
 class ReloadPlan:
     """What every rank re-executes, as the planning rank read it."""
@@ -78,6 +112,7 @@ class ReloadPlan:
     changed: list[str]
     restart_required: list[str]
     refusal: str | None = None
+    native: NativeReload | None = None
 
 
 class ForwardReloader:
@@ -106,8 +141,13 @@ class ForwardReloader:
         *,
         warm: Callable[[], None],
         recapture: Callable[[], None],
+        retire_native: Callable[[], None] | None = None,
     ) -> tuple[bool, str]:
-        """Reload ``modules`` (every changed module when None), ``warm`` the kernels, then ``recapture``; returns the outcome and a report."""
+        """Reload changed or named modules, warm and recapture, and report the result.
+
+        Only a caller that replaces all affected graphs may pass ``retire_native``.
+        Omit it to keep older builds available for replay.
+        """
         started = time.perf_counter()
         plan = self._broadcast(self._safe_plan(modules) if self._is_planner else None)
         if plan.refusal is not None:
@@ -121,6 +161,30 @@ class ForwardReloader:
                 f"forward reload failed and the previous definitions were restored "
                 f"(top-level side effects of the failed source are not undone): {error}"
             )
+        if plan.native is None:
+            retire_native = None
+        else:
+            # A peer may reject the binary. Agree before any rank enters
+            # model collectives, and undo both edits on every failed phase.
+            undo, error = self._agree(plan.native.install)
+            if undo is not None:
+                report.undo.append(undo)
+            if error is not None:
+                self._restore(report, retire_native)
+                return (
+                    False,
+                    f"native forward reload failed for {plan.native.describe()}, "
+                    f"previous code restored: {error}",
+                )
+
+        def capture_and_retire() -> None:
+            with keep_capture_heap_frozen():
+                recapture()
+            # Retirement synchronizes outstanding launches and can fail on
+            # just one rank. Keep it inside the existing capture agreement.
+            if retire_native is not None:
+                retire_native()
+
         before = compile_stats()
         reopen_startup(report.modules)
         # Startup froze the old graphs out of collection; their pools free only once collectable.
@@ -131,16 +195,19 @@ class ForwardReloader:
             # capture still allocates its buffers under its own startup policy.
             _, error = self._agree(maybe_inference_mode()(warm))
             if error is not None:
-                self._restore(report)
+                self._restore(report, retire_native)
                 return False, (
                     f"warming the reloaded code failed, the previous code serves on "
                     f"with its graphs: {error}"
                 )
             capture_started = time.perf_counter()
-            _, error = self._agree(recapture)
+            _, error = self._agree(capture_and_retire)
             if error is not None:
-                self._restore(report)
-                _, again = self._agree(recapture)
+                # A peer can veto after local capture. Make its cycles
+                # collectable and pin the candidate until rollback replaces it.
+                gc.unfreeze()
+                self._restore(report, None)
+                _, again = self._agree(capture_and_retire)
                 if again is not None:
                     raise RuntimeError(
                         f"recapture failed with the reloaded code ({error}) and again "
@@ -186,11 +253,24 @@ class ForwardReloader:
             reloadable = changed
         restart_required = [name for name in changed if name not in reloadable]
         names = dependent_modules(reloadable, RELOADABLE_PACKAGES) if reloadable else []
-        return ReloadPlan(self._tracker.read(names), reloadable, restart_required)
+        return ReloadPlan(
+            self._tracker.read(names),
+            reloadable,
+            restart_required,
+            native=_read_native_reload() if modules is None else None,
+        )
 
-    def _restore(self, report: ReloadReport) -> None:
-        """Undo this rank's reload with every peer; a rank that cannot is fatal."""
-        _, error = self._agree(report.revert)
+    def _restore(
+        self, report: ReloadReport, retire_native: Callable[[], None] | None
+    ) -> None:
+        """Undo on every rank and retire candidates that never reached capture."""
+
+        def revert() -> None:
+            report.revert()
+            if retire_native is not None:
+                retire_native()
+
+        _, error = self._agree(revert)
         if error is not None:
             raise RuntimeError(f"restoring the previous code failed: {error}")
 
@@ -245,7 +325,9 @@ def _summary(
             f"module(s), {report.patched} object(s) patched in {reload_seconds:.2f} s"
         ]
     else:
-        parts = ["no reloadable module changed"]
+        parts = [] if plan.native is not None else ["no reloadable module changed"]
+    if plan.native is not None:
+        parts.append(plan.native.describe())
     parts.append(f"warmed in {warm_seconds:.1f} s")
     parts.append(f"recaptured in {capture_seconds:.1f} s")
     after = compile_stats()

@@ -353,9 +353,12 @@ class BeamQuantPolicy:
                 entry = pending.setdefault(module, {})
                 if leaf in entry or module in done:
                     raise ValueError(f"Duplicate quantized tensor: {name}")
-                entry[leaf] = tensor
-                if len(entry) < 2:
+                if not entry:
+                    # The stream owns ``tensor`` only until the next one is
+                    # requested: the half that waits is kept as a copy.
+                    entry[leaf] = tensor.clone()
                     continue
+                entry[leaf] = tensor
                 del pending[module]
                 done.add(module)
                 if self.fmt == "mxfp4":

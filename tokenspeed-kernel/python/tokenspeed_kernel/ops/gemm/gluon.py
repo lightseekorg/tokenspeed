@@ -115,6 +115,9 @@ if platform.is_amd:
         TALL_MAX_M as _GEMV_A16W16_MAX_M,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        launch_gluon_gate_gemv_gated_norm_gfx950 as _gate_gemv_gated_norm_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         launch_gluon_gated_norm_gemv_a16w16_gfx950 as _gated_norm_gemv_a16w16_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
@@ -134,6 +137,9 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         prefers_gluon_rmsnorm_gemv_a16w16_gfx950 as _prefers_rmsnorm_gemv,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        supports_gluon_gate_gemv_gated_norm_gfx950 as _supports_gate_gemv_gated_norm,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         supports_gluon_gated_norm_gemv_a16w16_gfx950 as _supports_gated_norm_gemv,
@@ -158,6 +164,9 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
         supports_gluon_mm_a16w16_prefill_gfx950 as _supports_mm_a16w16_prefill,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        compile_gluon_grouped_mm_a16w16_decode_gfx950 as _compile_grouped_decode,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         compile_gluon_mm_a16w16_decode_gfx950 as _compile_mm_a16w16_decode,
@@ -1045,6 +1054,45 @@ if platform.is_amd:
         """Dispatch gated decode rows to the gfx950 MFMA GEMV."""
         return _gated_norm_gemv_a16w16_impl(x, gate, norm_weight, weight, out, eps)
 
+    def _gate_gemv_gated_norm_filter(m: int, n: int, k: int) -> bool:
+        # Heads are 128 wide; the GEMV's tiling follows the CU count.
+        cus = torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+        return _supports_gate_gemv_gated_norm(m, n, k, 128, cus)
+
+    @register_kernel(
+        "gemm",
+        "mv_gate_rmsnorm_gated_sigmoid",
+        name="gluon_gate_gemv_gated_norm_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.bfloat16),
+                    gate_input=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "mnk_problem_filter": frozenset({_gate_gemv_gated_norm_filter}),
+            "head_dim": frozenset({128}),
+        },
+    )
+    def gluon_gate_gemv_gated_norm_gfx950(
+        x: torch.Tensor,
+        gate_input: torch.Tensor,
+        weight: torch.Tensor,
+        norm_weight: torch.Tensor,
+        out: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        """Dispatch decode rows whose gate is the gfx950 MFMA GEMV."""
+        return _gate_gemv_gated_norm_impl(x, gate_input, weight, norm_weight, out, eps)
+
     def _rmsnorm_gemv_a16w16_filter(m: int, n: int, k: int) -> bool:
         return _prefers_rmsnorm_gemv(m, n, k) and _supports_rmsnorm_gemv(m, n, k)
 
@@ -1298,6 +1346,12 @@ if platform.is_amd:
             or not _supports_grouped_decode(m, batch, n, k)
         ):
             return _torch_bmm_a16w16(A, B, out_dtype, alpha=alpha, out=out)
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            # The other row buckets' binaries, so a row count the startup
+            # forward did not run compiles nothing while serving.
+            _compile_grouped_decode(
+                x, B, False, out=None if out is None else out.transpose(0, 1)
+            )
         counters = zeroed_state(
             _grouped_decode_counters(m, batch, n, k), dtype=torch.int32, device=A.device
         )

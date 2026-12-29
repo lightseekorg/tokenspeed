@@ -68,6 +68,7 @@ from tokenspeed.runtime.configs.utils import get_rope_parameters
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
+from tokenspeed.runtime.engine.gc_hooks import freeze_gc
 from tokenspeed.runtime.engine.scheduler_utils import engram_context_len
 from tokenspeed.runtime.execution.accept_simulation import (
     ACCEPT_LENGTH_SCALE,
@@ -92,7 +93,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
-from tokenspeed.runtime.execution.forward_step import ForwardStepRunner, freeze_gc
+from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
 from tokenspeed.runtime.execution.model_runner import ModelRunner
@@ -743,13 +744,13 @@ class ModelExecutor:
             enable=config.enable_memory_saver, device=config.device
         )
         register_kernel_workspace_region(
-            partial(self.memory_saver_adapter.named_region, "workspace")
+            partial(self.memory_saver_adapter.named_region, "kernel_state")
         )
         register_hc_workspace_region(self.memory_saver_adapter)
         # Split-K and arrival counters (eager buffers and capture arenas) keep
         # their zeros and addresses across a release.
         set_zeroed_state_region(
-            partial(self.memory_saver_adapter.named_region, "workspace")
+            partial(self.memory_saver_adapter.named_region, "kernel_state")
         )
         self.model_runner = model_runner
         self.sampling_backend = sampling_backend
@@ -1021,6 +1022,9 @@ class ModelExecutor:
                 )
             if self.drafter is not None:
                 self.drafter.prepare_communication()
+        # Decode and prefill share this stream across graph rebuilds. Kernels
+        # cache scratch by stream, so a new one per rebind retains old buffers.
+        self._capture_stream = self.device_module.Stream()
         self._build_graph_owners()
 
         # Encoder graphs are installed before KV-cache sizing and retained by
@@ -1234,6 +1238,7 @@ class ModelExecutor:
             sampling_backend=self.sampling_backend,
             runtime_states=self.runtime_states,
             decode_graph_supported=self._graph_support.decode_graph,
+            capture_stream=self._capture_stream,
             moe_source_rows=tuple(
                 rows
                 for runner in (self.model_runner, self._draft_model_runner)
@@ -2194,6 +2199,18 @@ class ModelExecutor:
             )
         # State groups are masked in place on the dense upload; never compact.
         return target - frozenset(self._state_group_ids())
+
+    def _incremental_decode_slot_tables(
+        self, forward_op, admission_ids: tuple[int, ...] | None
+    ):
+        if self.draft_attn_backend not in (None, self.attn_backend):
+            return None
+        return (
+            self.attn_backend.prepare_incremental_decode_tables(
+                forward_op, admission_ids
+            )
+            or None
+        )
 
     @nvtx_range("sampling", color="yellow")
     def _run_sampling(
@@ -3342,6 +3359,11 @@ class ModelExecutor:
                     if num_extends == 0
                     else frozenset()
                 )
+                slot_tables = (
+                    self._incremental_decode_slot_tables(forward_op, admission_ids)
+                    if num_extends == 0 and not self._validate_page_ids
+                    else None
+                )
                 # Check the per-group tables' structure and pack them once for
                 # this batch; the page IDs only under the diagnostic.
                 cache_metadata = build_managed_cache_metadata(
@@ -3354,6 +3376,7 @@ class ModelExecutor:
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
                     compact_group_ids=compact_group_ids,
+                    slot_tables=slot_tables,
                 )
                 block_tables = cache_metadata.tables(active_forward_op=forward_op)
                 if num_extends > 0:

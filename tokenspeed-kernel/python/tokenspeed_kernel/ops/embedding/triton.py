@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import cached_launch, tl, triton
 from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -322,6 +322,7 @@ def _mla_rope_set_kv_buffer_token(
 
 
 # num_tokens is unspecialized so counts of 1 or multiples of 16 share one binary.
+@cached_launch
 @triton.jit(do_not_specialize=["num_tokens"])
 def _mla_rope_set_kv_buffer_kernel(
     q_rope_ptr,

@@ -27,8 +27,6 @@ scales is numerically valid only on the bf16 path.
 
 from __future__ import annotations
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import (
     load_prebuilt_library,
@@ -46,7 +44,6 @@ FLOAT4_E2M1F_ID = (2) | (1 << 8) | (1 << 16) | (0 << 17) | (1 << 49) | (0 << 50)
 _MAX_THREAD_N = 256
 
 
-@functools.cache
 def _load_marlin_moe_module():
     """Load the pre-compiled marlin_moe shared library via TVM FFI."""
     return load_prebuilt_library("marlin_moe")

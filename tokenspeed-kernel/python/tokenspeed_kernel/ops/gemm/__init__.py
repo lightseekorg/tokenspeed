@@ -113,6 +113,10 @@ __all__ = [
     "swiglu_mm_fp8_blockscale",
     "plan_fp8_projection",
     "plan_grouped_fp8_output_projection",
+    "GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS",
+    "grouped_fp8_output_projection_eligible",
+    "grouped_fp8_output_projection_eligible_rows",
+    "warmup_grouped_fp8_output_projection",
     "fp8_projection",
     "grouped_fp8_projection",
     "grouped_fp8_projection_quantize_fp8",
@@ -126,6 +130,8 @@ __all__ = [
     "mv",
     "MV_FP8_WEIGHT_MAX_M",
     "mv_fp8_weight",
+    "mv_gate_rmsnorm_gated_sigmoid",
+    "mv_gate_rmsnorm_gated_sigmoid_supported",
     "mv_rmsnorm",
     "mv_rmsnorm_supported",
     "mv_rmsnorm_gated_sigmoid",
@@ -2531,6 +2537,109 @@ def warmup_fp8_projections(
     torch.cuda.synchronize(device)
 
 
+GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS = 2048
+
+
+# The fused Blackwell output projection compiles per 256-token M bucket and is
+# dispatched for row counts up to GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS.
+def grouped_fp8_output_projection_eligible_rows(num_tokens: int) -> bool:
+    """Returns whether ``num_tokens`` uses the fused output projection."""
+    return 0 < num_tokens <= GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS
+
+
+def grouped_fp8_output_projection_eligible(
+    codes: torch.Tensor, scales: torch.Tensor
+) -> bool:
+    """Returns whether ``codes`` and ``scales`` satisfy the fused layout."""
+    if (
+        codes.ndim != 3
+        or codes.dtype != _fp8_dtype
+        or not codes.is_contiguous()
+        or not grouped_fp8_output_projection_eligible_rows(codes.shape[0])
+    ):
+        return False
+    tokens, groups, width = codes.shape
+    if width % 128 != 0:
+        return False
+    words = width // 128
+    if (
+        scales.ndim != 3
+        or scales.dtype != torch.int32
+        or scales.shape != (tokens, groups, words)
+    ):
+        return False
+    aligned = (tokens + 3) // 4 * 4
+    return (
+        (scales.stride(0) == 1 or tokens == 1)
+        and scales.stride(2) >= aligned
+        and scales.stride(2) % 4 == 0
+        and scales.stride(1) == scales.stride(2) * words
+    )
+
+
+def warmup_grouped_fp8_output_projection(
+    grouped_weight: torch.Tensor,
+    grouped_weight_scales: torch.Tensor,
+    output_weight: torch.Tensor,
+    output_weight_scales: torch.Tensor,
+    max_tokens: int,
+    *,
+    plan: KernelPlan | None = None,
+) -> None:
+    """Compile the fused output projection for each reachable M bucket.
+
+    Args:
+        grouped_weight: E4M3 ``[groups, rank, input_dim]`` permuted ``wo_a``
+            codes.
+        grouped_weight_scales: Packed int32 scales for ``grouped_weight``.
+        output_weight: E4M3 ``[hidden_size, groups * rank]`` ``wo_b`` codes.
+        output_weight_scales: Packed int32 scales for ``output_weight``.
+        max_tokens: Largest token count a forward can carry.
+        plan: Optional plan from ``plan_grouped_fp8_output_projection``.
+    """
+    if max_tokens < 1 or grouped_weight_scales.dtype != torch.int32:
+        return
+    selected = (
+        plan.kernel
+        if plan is not None
+        else plan_grouped_fp8_output_projection(grouped_weight, output_weight).kernel
+    )
+    groups, _rank, input_dim = grouped_weight.shape
+    device = grouped_weight.device
+    upper = min(max_tokens, GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS)
+    bucket_rows = sorted(
+        {
+            min(m, upper)
+            for m in range(256, upper + 256, 256)
+            if grouped_fp8_output_projection_eligible_rows(min(m, upper))
+        },
+        reverse=True,
+    )
+    if not bucket_rows:
+        return
+    largest = bucket_rows[0]
+    padded = (largest + 3) // 4 * 4
+    codes = torch.zeros((largest, groups, input_dim), dtype=_fp8_dtype, device=device)
+    words = input_dim // 128
+    scale_storage = torch.full(
+        (groups * words * padded,), 0x7F7F7F7F, dtype=torch.int32, device=device
+    )
+    for tokens in bucket_rows:
+        aligned = (tokens + 3) // 4 * 4
+        x_scales = scale_storage.as_strided(
+            (tokens, groups, words), (1, words * aligned, aligned)
+        )
+        selected(
+            codes[:tokens],
+            x_scales,
+            grouped_weight,
+            grouped_weight_scales,
+            output_weight,
+            output_weight_scales,
+        )
+    torch.cuda.synchronize(device)
+
+
 def warmup_fp8_projection(
     weight: torch.Tensor, weight_scales: torch.Tensor, max_tokens: int
 ) -> None:
@@ -3365,6 +3474,131 @@ def mv_rmsnorm_gated_sigmoid(
             f"gate {tuple(gate.shape)}, weight {tuple(weight.shape)}"
         )
     return kernel(x, gate, norm_weight, weight, out, eps)
+
+
+def _select_mv_gate_rmsnorm_gated_sigmoid(
+    gate_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+) -> SelectedKernel | None:
+    """Select the one-launch gate GEMV and gated norm for ``gate_input``'s
+    rows, or None."""
+    if (
+        not gate_input.is_cuda
+        or gate_input.ndim != 2
+        or gate_weight.ndim != 2
+        or gate_weight.shape[1] != gate_input.shape[1]
+        or norm_weight.ndim != 1
+        or not norm_weight.is_contiguous()
+        or norm_weight.device != gate_input.device
+        or gate_weight.device != gate_input.device
+        or resolve_kernel_override("gemm", "mm", None) is not None
+    ):
+        return None
+    m, (n, k), head_dim = gate_input.shape[0], gate_weight.shape, norm_weight.shape[0]
+    if head_dim == 0 or n % head_dim:
+        return None
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mv_gate_rmsnorm_gated_sigmoid",
+            dense_format_signature(
+                ("x", "gate_input", "weight"),
+                (gate_input.dtype, gate_input.dtype, gate_weight.dtype),
+            ),
+            traits={"m": m, "n": n, "k": k, "head_dim": head_dim},
+        )
+    except NoKernelFoundError:
+        return None
+    # The launch reproduces the GEMV that mm runs on the gate's rows and
+    # rmsnorm_gated_sigmoid bit for bit, so it only stands in where mm takes
+    # that GEMV (row-strided rows included).
+    if not _use_mv(gate_input, gate_weight, None):
+        return None
+    gemv = _select_mv(
+        m,
+        n,
+        k,
+        True,
+        gate_input.dtype,
+        gate_weight.dtype,
+        False,
+        *_mv_alignment(gate_input, gate_weight, None),
+    )
+    if gemv is not KernelRegistry.get().get_impl("gluon_gemv_a16w16_gfx950"):
+        return None
+    return kernel
+
+
+def mv_gate_rmsnorm_gated_sigmoid_supported(
+    gate_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+) -> bool:
+    """Return whether :func:`mv_gate_rmsnorm_gated_sigmoid` serves these rows.
+
+    A registered kernel must take the shape, and ``mm`` must select the GEMV
+    it reproduces for the gate projection.
+
+    Args:
+        gate_input: ``[M, K]`` input of the gate projection with a unit inner
+            stride.
+        gate_weight: Gate projection weight ``[num_heads * head_dim, K]``.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+
+    Returns:
+        ``True`` when one launch can replace ``mm`` on the gate input followed
+        by ``rmsnorm_gated_sigmoid``.
+    """
+    return (
+        _select_mv_gate_rmsnorm_gated_sigmoid(gate_input, gate_weight, norm_weight)
+        is not None
+    )
+
+
+def mv_gate_rmsnorm_gated_sigmoid(
+    x: torch.Tensor,
+    gate_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Project the gate and normalize and gate rows in one launch.
+
+    Computes ``rmsnorm_gated_sigmoid(x, mm(gate_input, gate_weight),
+    norm_weight, eps, ...)`` bit for bit where
+    :func:`mv_gate_rmsnorm_gated_sigmoid_supported` holds.
+
+    Args:
+        x: BF16 rows ``[M, num_heads * head_dim]`` with a unit inner stride.
+        gate_input: ``[M, K]`` input of the gate projection with a unit inner
+            stride.
+        gate_weight: ``[num_heads * head_dim, K]`` gate projection weight.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+        eps: Epsilon added to each per-head variance.
+        out: Optional ``[M, num_heads * head_dim]`` destination.
+
+    Returns:
+        The gated rows (``out`` when given).
+    """
+    kernel = _select_mv_gate_rmsnorm_gated_sigmoid(gate_input, gate_weight, norm_weight)
+    if (
+        kernel is None
+        or x.ndim != 2
+        or x.shape != (gate_input.shape[0], gate_weight.shape[0])
+        or x.dtype != gate_input.dtype
+        or x.stride(1) != 1
+    ):
+        raise ValueError(
+            "mv_gate_rmsnorm_gated_sigmoid needs supported rows (see "
+            f"mv_gate_rmsnorm_gated_sigmoid_supported), got x {tuple(x.shape)}, "
+            f"gate input {tuple(gate_input.shape)}, gate weight "
+            f"{tuple(gate_weight.shape)}"
+        )
+    if out is None:
+        out = torch.empty_like(x)
+    return kernel(x, gate_input, gate_weight, norm_weight, out, eps)
 
 
 def _select_mv_rmsnorm(
@@ -4371,10 +4605,13 @@ def kimi3_mla_qkv_gate_projection(
 def kimi3_mla_gate_projection(
     hidden_states: torch.Tensor, weight: torch.Tensor, qkv_width: int
 ) -> torch.Tensor:
-    """The gate rows of ``kimi3_mla_qkv_gate_projection``'s split schedule alone.
+    """``weight``'s rows past ``qkv_width`` projected: the gate rows of
+    ``kimi3_mla_qkv_gate_projection``'s split schedule, alone or followed by
+    the rows packed after them (K3.1's indexer key and head-weight rows).
 
-    For callers that already hold the QKV-a rows; the gate keeps the split
-    schedule's kernel, so its bits do not change.
+    For callers that already hold the QKV-a rows. The large-M kernel, where it
+    serves, gives each output column the same bits whatever rows follow; the
+    gate alone keeps the split schedule's kernel.
     """
     gate_weight = weight[qkv_width:]
     gate = _try_gluon_largem_gfx950(hidden_states, gate_weight)

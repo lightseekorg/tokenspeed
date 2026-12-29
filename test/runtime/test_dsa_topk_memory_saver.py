@@ -394,3 +394,66 @@ def test_topk_workspace_survives_release() -> None:
             check=True,
             timeout=600,
         )
+
+
+def _check_decode_topk_workspaces_survive_release() -> None:
+    """Release and resume the decode top-k workspaces a DSA layer prepares
+    before its first forward: no ordinary segment, the same storage, and a
+    full decode batch reuses it."""
+    from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    class Layer(GlmDsaSparseAttentionMixin):
+        def __init__(self) -> None:
+            self.index_topk = 2048
+            self._decode_topk_indices_buffer = None
+            self._decode_topk_lens_buffer = None
+            self._retired_decode_workspaces = []
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    device = torch.device("cuda", torch.cuda.current_device())
+    layer = Layer()
+    with saver.named_region("runtime_states"):
+        layer.prepare_decode_topk_workspaces(2048, device)
+    indices = layer._get_decode_topk_workspace(2048, 2048, device, None)
+    lens = layer._get_decode_topk_lens_workspace(2048, device, fill=False)
+    pointers = (indices.data_ptr(), lens.data_ptr())
+    for _ in range(3):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        saver.pause()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary_bytes = _ordinary_bytes()
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume()
+        for rows in (8, 2048):
+            assert (
+                layer._get_decode_topk_workspace(rows, 2048, device, -1).data_ptr(),
+                layer._get_decode_topk_lens_workspace(rows, device).data_ptr(),
+            ) == pointers
+    assert not layer._retired_decode_workspaces
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_decode_topk_workspaces_survive_release() -> None:
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    # Preload hooks must be installed before CUDA initializes in the child.
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_dsa_topk_memory_saver import "
+                "_check_decode_topk_workspaces_survive_release; "
+                "_check_decode_topk_workspaces_survive_release()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=600,
+        )

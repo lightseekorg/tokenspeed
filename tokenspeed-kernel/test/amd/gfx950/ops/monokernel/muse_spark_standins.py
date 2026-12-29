@@ -39,9 +39,9 @@ The fixed peer regions (``Plan.fixed``: moe_tail's ``ffz``, ``ffzs``,
 form. ``rz`` carries ``rr``'s words from 2 to 8 rows
 (moe_experts.zs_partials), so its stand-ins are ``rr``'s: a request's rows
 read the same values in launches of every width; so are ``cmbz``'s, which
-carries ``cmb``'s words at 8 rows (moe_tail.zs_cmb), ``cmb``'s. A launch that
-reads no word of a fixed peer region (``rz`` at one row and past 8 rows,
-``cmbz`` at other widths than 8) gets no
+carries ``cmb``'s words at 8 or 16 rows (moe_tail.zs_cmb), ``cmb``'s. A launch
+that reads no word of a fixed peer region (``rz`` at one row and past 8 rows,
+``cmbz`` at other widths than 8 and 16) gets no
 stand-ins there: an absent rank would put none, and no reader would zero
 them, so they would outlast the launch.
 Their plan names the absent ranks (``Plan.standins``), so that comb1 leaves
@@ -80,9 +80,12 @@ def absent_columns(n: int, width: int, present) -> torch.Tensor:
 # flag, rather than tagged pairs.
 WORD_REGIONS = ("xin",)
 # Regions whose stand-ins are another region's: rz holds rr's words from 2
-# to 8 rows (moe_experts.zs_partials), and cmbz cmb's at 8 rows
+# to 8 rows (moe_experts.zs_partials), and cmbz cmb's at 8 or 16 rows
 # (moe_tail.zs_cmb).
 KEY_REGIONS = {"rz": "rr", "cmbz": "cmb"}
+# The draft layer's coefficient partials (draft_mlp): one rank-ordered block
+# a K part, two of them.
+COEF_REGIONS = ("acpart", "cpart")
 
 
 def _segments(plan, region: str):
@@ -93,6 +96,8 @@ def _segments(plan, region: str):
         words = moe_tail.fixed_row_words(region)
         return list(moe_tail.rank_blocks(region, words))
     size = dict(plan.regions)[region]
+    if region in COEF_REGIONS:
+        return [(0, size // 2), (size // 2, size // 2)]
     blocks = moe_tail.rank_blocks(region, size)
     # xin's blocks count pairs of two words.
     if region in WORD_REGIONS:

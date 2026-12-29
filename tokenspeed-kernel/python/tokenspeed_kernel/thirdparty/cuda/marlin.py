@@ -23,13 +23,10 @@
 Provides Marlin helper ops for GPTQ repacking.
 """
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-@functools.cache
 def _load_marlin_module():
     """Load the pre-compiled marlin shared library via TVM FFI."""
     return load_prebuilt_library("marlin")

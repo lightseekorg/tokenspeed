@@ -130,7 +130,7 @@ def regions(splits: int) -> tuple[tuple[str, int], ...]:
     )
 
 
-PEERS = ("ared", "ass", "ahin")
+PEERS = ("ared", "ass", "ahin", "acpart")
 # The regions that hold plain words (Plan.words).
 WORDS = ("apart", "alse")
 
@@ -154,9 +154,7 @@ def stages(bases: dict[str, int], splits: int, rows: int) -> tuple[Stage, ...]:
         bases, names
     )
     tasks = int(draft_mlp.SUM_TASKS) * rows
-    coefs = (
-        int(draft_mlp.COEF_KPARTS) * int(draft_mlp.COEFS) // int(draft_mlp.COEF_ROWS)
-    )
+    coefs = int(draft_mlp.COEF_TASKS)
     return (
         Stage("iscat", int(draft_mlp.SCAT_TASKS), iscat, writes=("ared",)),
         Stage("isum1", tasks, isum, reads=("ared",), writes=("ass",)),
@@ -413,21 +411,25 @@ def attn_stage(
         :, None
     ]
 
-    # q of the 8 heads of every row, and the block's keys and values.
+    # Every split needs the 8 query heads of each row.
     pl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [nw, 1], [1, 0])
     qr = gl.arange(0, QM, gl.SliceLayout(1, pl))[:, None]
-    kr = gl.arange(0, KT, gl.SliceLayout(1, pl))[:, None]
     pp = gl.arange(0, HEAD // 2, gl.SliceLayout(0, pl))[None, :]
     q_row = gl.minimum(qr // Q_HEADS, R - 1)
-    k_row = gl.minimum(kr, R - 1)
-    got_q, got_k, got_v = mb.poll_many(
-        ("qh", "kb", "vb"),
-        (
-            mb.row_offset(q_row) + (qr % Q_HEADS) * (HEAD // 2) + pp,
-            mb.row_offset(k_row) + pp,
-            mb.row_offset(k_row) + pp,
-        ),
-    )
+    # The last split takes the whole current block even if its cached
+    # range is empty. The other splits would mask every key in the block.
+    # kb and vb are local tagged pairs with no other use in this launch.
+    # Merge still waits for every split's flag, including the last one.
+    got_q = mb.poll("qh", mb.row_offset(q_row) + (qr % Q_HEADS) * (HEAD // 2) + pp)
+    if s == SPLITS - 1:
+        kr = gl.arange(0, KT, gl.SliceLayout(1, pl))[:, None]
+        k_row = gl.minimum(kr, R - 1)
+        got_k, got_v = mb.poll_many(
+            ("kb", "vb"), (mb.row_offset(k_row) + pp, mb.row_offset(k_row) + pp)
+        )
+    else:
+        got_k = gl.full([KT, HEAD // 2], 0, gl.int32, pl)
+        got_v = gl.full([KT, HEAD // 2], 0, gl.int32, pl)
     mb.stamp(STAGE, trace.READY)
     q = _bf16_rows(got_q)
     q = gl.where(
@@ -436,42 +438,38 @@ def attn_stage(
         0.0,
     )
     q = gl.convert_layout(q.to(gl.bfloat16), q_layout)
-    cur_k = gl.allocate_shared_memory(gl.bfloat16, [KT, HEAD], plain)
-    cur_v = gl.allocate_shared_memory(gl.bfloat16, [KT, HEAD], plain)
-    cur_k.store(_bf16_rows(got_k).to(gl.bfloat16))
-    cur_v.store(_bf16_rows(got_v).to(gl.bfloat16))
-
     m = gl.full([QM], float("-inf"), gl.float32, gl.SliceLayout(1, qk_mma))
     l = gl.zeros([QM], gl.float32, gl.SliceLayout(1, qk_mma))
     acc = gl.zeros([QM, HEAD], gl.float32, pv_mma)
     # A split's cached keys fit one chunk (see the static assert): no loop,
     # and no second chunk's registers.
-    # Every wave's LDS stores above (v_smem, cur_k, cur_v) land before any
-    # wave loads them.
+    # Let every wave finish storing the cached values before reading them.
     gl.barrier()
     m, l, acc = softmax_step(
         q, keys, v_smem.load(v_layout), valid, m, l, acc, p_layout, QK_SCALE
     )
-    # The block's keys, for every row (the block is non-causal). The other
-    # splits mask every key, so for them the step leaves m, l and acc as
-    # they were.
-    # Every wave is done with the first step's LDS reads (v_smem and its
-    # layout changes) before the block's step writes LDS again.
-    gl.barrier()
     qi = gl.arange(0, QM, gl.SliceLayout(1, qk_mma))
-    u = gl.arange(0, KT, gl.SliceLayout(0, qk_mma))
-    own = (u[None, :] < R) & (qi >= 0)[:, None] & (s == SPLITS - 1)
-    m, l, acc = softmax_step(
-        q,
-        cur_k.permute([1, 0]).load(gl.DotOperandLayout(1, qk_mma, 8)),
-        cur_v.load(v_layout),
-        own,
-        m,
-        l,
-        acc,
-        p_layout,
-        QK_SCALE,
-    )
+    if s == SPLITS - 1:
+        # Finish reading the cached chunk before reusing LDS for the block.
+        gl.barrier()
+        cur_k = gl.allocate_shared_memory(gl.bfloat16, [KT, HEAD], plain)
+        cur_v = gl.allocate_shared_memory(gl.bfloat16, [KT, HEAD], plain)
+        cur_k.store(_bf16_rows(got_k).to(gl.bfloat16))
+        cur_v.store(_bf16_rows(got_v).to(gl.bfloat16))
+        gl.barrier()
+        u = gl.arange(0, KT, gl.SliceLayout(0, qk_mma))
+        own = (u[None, :] < R) & (qi >= 0)[:, None]
+        m, l, acc = softmax_step(
+            q,
+            cur_k.permute([1, 0]).load(gl.DotOperandLayout(1, qk_mma, 8)),
+            cur_v.load(v_layout),
+            own,
+            m,
+            l,
+            acc,
+            p_layout,
+            QK_SCALE,
+        )
     mb.stamp(STAGE, trace.COMPUTED)
     l_acc = gl.convert_layout(l, gl.SliceLayout(1, pv_mma))
     out = acc / gl.where(l_acc > 0, l_acc, 1.0)[:, None]

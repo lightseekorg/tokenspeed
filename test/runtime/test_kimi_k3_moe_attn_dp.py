@@ -438,12 +438,19 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
+        packed_route_projection_weight=None,
         shared_experts=mock.Mock(side_effect=shared),
         _routed_experts=experts,
         routed_expert_norm=norm if with_norm else None,
         routed_expert_up_proj=SimpleNamespace(forward_add3=up),
     )
     monkeypatch.setattr(kimi_k3, "all_gather", gather)
+    # Attention TP 1 builds no 2-part pack, so the front keeps the separate projections.
+    monkeypatch.setattr(
+        kimi_k3,
+        "try_latent_moe_route_projections",
+        mock.Mock(side_effect=AssertionError("the packed front needs the 2-part pack")),
+    )
     layer.shared_experts.shared_parallel = object() if shared_tp else None
     layer.shared_experts.shared_communication = SimpleNamespace(
         gather_inputs=shared_gather, reduce_outputs=shared_reduce
@@ -455,7 +462,9 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     ctx = SimpleNamespace(
         collective_global_num_tokens=list(counts), global_num_tokens=[99, 99]
     )
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
 
     expected_latent = latent[rank, :rows] * 3
     if with_norm:
@@ -502,8 +511,14 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         ]
     else:
         if rows:
-            before_bmm = expected_events.index("experts")
-            expected_events[before_bmm:before_bmm] = ["branch", "shared", "branch_done"]
+            # The shared branch opens after the routed front, before routed communication.
+            before_send = 1 if nvfp4 else 0
+            expected_events[before_send:before_send] = [
+                "branch_after_main",
+                "branch",
+                "shared",
+                "branch_done",
+            ]
         expected_events = ["fork", *expected_events, "join"]
     if rows:
         expected_events.append("up")
@@ -640,6 +655,7 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
+        packed_route_projection_weight=None,
         shared_experts=mock.Mock(side_effect=lambda value, *, down_out: value * 3),
         _routed_experts=experts,
         routed_expert_norm=None,
@@ -651,7 +667,9 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
     ctx = SimpleNamespace(
         collective_global_num_tokens=list(counts), global_num_tokens=[99, 99]
     )
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
 
     expected_latent = latent[rank, :rows] * 3
     torch.testing.assert_close(
@@ -676,7 +694,9 @@ def test_attn_dp_all_idle_skips_collectives(monkeypatch) -> None:
         )
     )
     ctx = SimpleNamespace(collective_global_num_tokens=None, global_num_tokens=[0, 0])
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, hidden, ctx, prefix_is_sharded=False, next_mix=None
+    )
     assert result is hidden
     forbidden.assert_not_called()
 
@@ -848,6 +868,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             ),
             gate=gate,
             routed_expert_down_proj=lambda value: (value[:, :2], None),
+            packed_route_projection_weight=None,
             shared_experts=_SharedPartials(tp_size),
             _routed_experts=lambda routed, routing, **_: routed * 2,
             routed_expert_norm=None,
@@ -862,7 +883,14 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         )
 
         with kernel_warmup(enabled=mode in {"tune", "extend_tune"}):
-            result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden + 10, ctx)
+            result = KimiLinearMoE._forward_attn_dp(
+                layer,
+                hidden,
+                hidden + 10,
+                ctx,
+                prefix_is_sharded=False,
+                next_mix=None,
+            )
 
         # Only graphs whose branches overlap split the projection from add3;
         # warmup tunes it for them, and an extend needs one row to do so.
@@ -931,7 +959,9 @@ def test_attn_dp_forward_bypasses_tp_tail() -> None:
         prefix_is_sharded=False,
     )
     assert result is hidden
-    dp_forward.assert_called_once_with(hidden, hidden, ctx)
+    dp_forward.assert_called_once_with(
+        hidden, hidden, ctx, prefix_is_sharded=False, next_mix=None
+    )
 
 
 @pytest.mark.parametrize(
@@ -954,7 +984,12 @@ def test_attn_dp_rejects_invalid_token_metadata_before_collectives(
     ctx = SimpleNamespace(collective_global_num_tokens=counts, global_num_tokens=None)
     with pytest.raises(ValueError, match="matching collective token counts"):
         KimiLinearMoE._forward_attn_dp(
-            layer, torch.ones(1, 4), torch.ones(1, prefix_width), ctx
+            layer,
+            torch.ones(1, 4),
+            torch.ones(1, prefix_width),
+            ctx,
+            prefix_is_sharded=False,
+            next_mix=None,
         )
     forbidden.assert_not_called()
 
@@ -995,10 +1030,20 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     events = []
 
     @contextmanager
+    def branch():
+        events.append("branch")
+        yield
+
+    @contextmanager
+    def branch_after_main():
+        events.append("branch_after_main")
+        yield
+
+    @contextmanager
     def scope(**kwargs):
         yield SimpleNamespace(
-            branch=nullcontext,
-            branch_after_main=nullcontext,
+            branch=branch,
+            branch_after_main=branch_after_main,
             record_checkpoint=lambda: events.append("record_gather"),
             join_checkpoint=lambda: events.append("join_gather"),
             join=lambda: events.append("join"),
@@ -1022,6 +1067,7 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         expert_dispatch_info=None,
         gate=mock.Mock(return_value=torch.zeros(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent, None)),
+        packed_route_projection_weight=None,
         experts=SimpleNamespace(
             plan={"weight_dtype": weight_dtype},
             input_buffers=lambda num_tokens, max_tokens: (None, None, ids, weights),
@@ -1050,17 +1096,24 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     ctx = SimpleNamespace(
         collective_global_num_tokens=[rows, 3], global_num_tokens=None
     )
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
     if shared_tp:
         assert events == [
+            "branch",
             "gather",
             "record_gather",
             "join_gather",
             "join",
             "join",
             "experts",
+            "branch_after_main",
             "reduce",
         ]
+    elif rows:
+        # MegaMoE owns the dispatch: the shared branch still starts with the scope.
+        assert events == ["branch", "join", "experts"]
     else:
         assert events == ["join", "experts"]
     routed.assert_called_once()
@@ -1078,3 +1131,78 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def _projection(rows: int, narrowed: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False),
+        narrowed=narrowed,
+    )
+
+
+@pytest.mark.parametrize(
+    "attn_tp_size, narrowed, packs",
+    [(4, False, True), (4, True, False), (1, False, False)],
+)
+def test_only_a_replicated_latent_under_attention_tp_packs_with_the_router(
+    attn_tp_size: int, narrowed: bool, packs: bool
+) -> None:
+    """The router and routed rows share a tensor where the shared experts read the replica's rows instead."""
+    from tokenspeed_kernel.ops.moe import packed_projection_weight_view
+
+    gate, routed = _projection(4), _projection(6, narrowed)
+    weights = [gate.weight.detach().clone(), routed.weight.detach().clone()]
+    layer = SimpleNamespace(gate=gate, routed_expert_down_proj=routed)
+    mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=attn_tp_size))
+
+    packed = KimiLinearMoE._route_projection_pack(layer, mapping)
+
+    assert (packed is not None) is packs
+    assert (
+        packed_projection_weight_view(gate.weight, routed.weight) is not None
+    ) is packs
+    assert torch.equal(gate.weight, weights[0]) and torch.equal(
+        routed.weight, weights[1]
+    )
+
+
+def test_repacking_after_a_live_update_keeps_the_route_pack_storage() -> None:
+    gate, routed = _projection(4), _projection(6)
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=4)),
+        gate=gate,
+        routed_expert_down_proj=routed,
+        shared_experts=SimpleNamespace(gate_up_proj=_projection(10)),
+        packed_input_projection_weight=None,
+        packed_route_projection_weight=None,
+    )
+    layer.packed_route_projection_weight = KimiLinearMoE._route_projection_pack(
+        layer, layer.mapping
+    )
+    packed = layer.packed_route_projection_weight
+    updated = torch.randn_like(gate.weight)
+    gate.weight.data = updated
+
+    KimiLinearMoE.pack_input_projection_weights(layer)
+
+    assert layer.packed_route_projection_weight is packed
+    assert torch.equal(packed[:4], updated)
+    assert gate.weight.data_ptr() == packed.data_ptr()
+    assert layer.packed_input_projection_weight is None
+
+
+def test_attention_tp1_keeps_the_three_way_pack() -> None:
+    gate, routed, shared = _projection(4), _projection(6), _projection(10)
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=1)),
+        gate=gate,
+        routed_expert_down_proj=routed,
+        shared_experts=SimpleNamespace(gate_up_proj=shared),
+        packed_input_projection_weight=None,
+        packed_route_projection_weight=None,
+    )
+
+    KimiLinearMoE.pack_input_projection_weights(layer)
+
+    assert layer.packed_route_projection_weight is None
+    assert layer.packed_input_projection_weight is not None

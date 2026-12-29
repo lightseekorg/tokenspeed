@@ -32,7 +32,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -51,6 +51,7 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (  # isort: ski
 )
 from tokenspeed_kernel_amd._triton import gl, gluon  # isort: skip
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.topk_gather_merge import (  # isort: skip
+    gluon_dsa_topk_gather_merge_gfx950,
     mailbox_words,
     rider_capacity,
     topk_gather_merge_row,
@@ -358,10 +359,11 @@ def _ranks_worker(rank: int, port: int) -> None:
     merge = IrisTopkGatherMerge(peers, max_rows, RIDER_CAPACITY)
     peers.finish_prepare()
 
-    def merged(tables, positions, scores, requests, riders=None):
+    def merged(tables, positions, scores, requests, riders=None, first=0):
+        # A mixed batch's decode rows follow its `first` prefill rows.
         rows = scores.shape[1]
-        out = torch.full((rows, TOPK), 7, device=device, dtype=torch.int32)
-        lens = torch.full((rows,), 7, device=device, dtype=torch.int32)
+        out = torch.full((first + rows, TOPK), 7, device=device, dtype=torch.int32)
+        lens = torch.full((first + rows,), 7, device=device, dtype=torch.int32)
         gathered = None if riders is None else torch.zeros_like(riders)
         merge.select(
             scores[rank].contiguous(),
@@ -369,12 +371,12 @@ def _ranks_worker(rank: int, port: int) -> None:
             tables[rank],
             requests,
             page_size=PAGE,
-            out=out,
-            lens_out=lens,
+            out=out[first:],
+            lens_out=lens[first:],
             rider=None if riders is None else riders[rank],
             gathered_rider=gathered,
         )
-        return out, lens, gathered
+        return out[first:], lens[first:], gathered
 
     def assert_same(actual, expected, riders=None):
         torch.testing.assert_close(actual[1], expected[1], atol=0, rtol=0)
@@ -416,10 +418,12 @@ def _ranks_worker(rank: int, port: int) -> None:
     torch.cuda.synchronize()
     dist.barrier()
     results = []
-    for call, (inputs, riders, _) in enumerate(calls):
-        if rank == 5 and call % 3 == 1:
-            torch.cuda._sleep(500_000)
-        results.append(merged(*inputs, riders))
+    # Rows at any offset of the caller's buffers reuse the binary served above.
+    with assert_no_triton_compile(gluon_dsa_topk_gather_merge_gfx950):
+        for call, (inputs, riders, _) in enumerate(calls):
+            if rank == 5 and call % 3 == 1:
+                torch.cuda._sleep(500_000)
+            results.append(merged(*inputs, riders, first=call % 4))
     torch.cuda.synchronize()
     for result, (_, riders, expected) in zip(results, calls):
         assert_same(result, expected, riders)

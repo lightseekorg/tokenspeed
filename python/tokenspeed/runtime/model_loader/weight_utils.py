@@ -1465,7 +1465,9 @@ def split_kv_cache_scales(
     for name, tensor in weights:
         if name.endswith(KV_CACHE_SCALE_SUFFIXES):
             if not bool(torch.all(tensor == 1)):
-                scales[name] = tensor
+                # Read after the stream ends, which owns ``tensor`` only until
+                # the next one is requested.
+                scales[name] = tensor.clone()
             continue
         yield name, tensor
 

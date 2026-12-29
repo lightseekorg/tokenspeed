@@ -25,6 +25,7 @@
     "gfx950/glm54/moe.json",
     "gfx950/glm54/gemm.json",
     "gfx950/glm54/projection.json",
+    "gfx950/glm54/quantized.json",
     "gfx950/dsv41_flash/gemm.json",
     "gfx950/dsv41_flash/attention.json",
     "gfx950/dsv41_flash/moe.json",
