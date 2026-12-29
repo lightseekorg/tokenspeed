@@ -124,7 +124,6 @@ from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
 from tokenspeed.runtime.layers.paged_attention import (
     PagedAttention,
     RMSNormOutputGate,
-    head_norm,
     hf_sliding_window_to_window_left,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -1249,24 +1248,23 @@ class MuseSparkAttention(nn.Module):
         ctx: ForwardContext,
     ) -> torch.Tensor | None:
         """Exchange prepared heads on equal TP4 shards of a cached extend."""
-        # One K/V transfer tile covers 16 local rows on each of four ranks.
-        if rows < MUSE_FP8_QKV_MIN_TOKENS or rows % 64 or positions.shape != (rows,):
+        iris = self.iris_state
+        assert iris is not None
+        if not iris.can_exchange_fp8_qkv(rows) or positions.shape != (rows,):
             return None
         if not ctx.attn_backend.can_prepare_cached_extend(self.attn):
             return None
         cache = self.attn.fp8_extend_target(ctx, rows)
         if cache is None:
             return None
-        iris = self.iris_state
-        assert iris is not None
-        rotary = None
+        # Each local token has one bundle per destination in projection order.
+        local = None
         if self.rotary_emb is not None:
-            # Each local token has one bundle per destination in projection order.
-            local = positions.chunk(self.tp_size)[iris.all_reduce.rank_in_group]
-            rotary = self.rotary_emb.as_rotary(local.repeat_interleave(self.tp_size))
-        query = iris.all_to_all_fp8_qkv(
-            projected, head_norm(self.q_norm, self.k_norm), rotary, cache
-        )
+            shard = positions.chunk(self.tp_size)[iris.all_reduce.rank_in_group]
+            local = shard.repeat_interleave(self.tp_size)
+        norm, rotary = self.attn.head_steps(local)
+        assert norm is not None
+        query = iris.all_to_all_fp8_qkv(projected, norm, rotary, cache)
         # A fresh warmup exercises both exchanges on the actual symmetric heap
         # and cache. Its attention still consumes the original BF16 rows.
         return None if is_warming_up() else query
@@ -1359,20 +1357,20 @@ class MuseSparkAttention(nn.Module):
                     if defer_gate
                     else None
                 )
-                if query is None:
+                if query is not None:
+                    q, k, v = query, None, None
+                else:
                     qkv_gate = iris.all_to_all_transpose_qkvg(
                         projected,
                         owned_global_rows,
                         payload=_collective_payload(ctx.forward_mode),
                         gate=not heads_to_owners,
                     )
-                if heads_to_owners:
-                    if query is None:
+                    if heads_to_owners:
                         q, k, v = qkv_gate.split(
                             (self.q_size, self.kv_size, self.kv_size), dim=-1
                         )
-                    else:
-                        q, k, v = query, None, None
+                if heads_to_owners:
                     if defer_gate:
                         # The transpose retires all ranks' previous reads.
                         target = iris.acquire_owner_heads(owned_global_rows)
@@ -1618,7 +1616,6 @@ OUTPUT_GAIN_OFFSET = 0.0
 RESIDUAL_GATE_EPS = 1e-3
 MUSE_OWNED_ROWS_MIN_TOKENS = 192
 MUSE_OWNED_QKVG_MIN_TOKENS = 2048
-MUSE_FP8_QKV_MIN_TOKENS = 8192
 # NVIDIA owns rows from here; below it the split collectives cost more than they save.
 MUSE_OWNED_PROJECTIONS_MIN_TOKENS = 2048
 # The owned-row layout serves forwards up to the prefill chunk the server is
@@ -4071,20 +4068,19 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         # A full dummy extend may miss the FP8 exchange on a tail or above
         # the owned-row limit. Use the same projection, heap and cache as serving.
         iris = self.model.iris_state
-        rows = MUSE_FP8_QKV_MIN_TOKENS
+        if iris is None:
+            return ()
+        rows = iris.FP8_QKV_MIN_ROWS
         if (
             max_rows <= rows
             or kv_dtype != torch.float8_e4m3fn
-            or iris is None
-            or not iris.can_return_owner_heads(rows)
+            or not iris.can_exchange_fp8_qkv(rows)
             or self.model.layers[0].self_attn.owned_output_proj is None
             or global_server_args_dict["prefill_collective_payload"] != "bf16"
         ):
             return ()
-        if (
-            max_rows % 64 == 0
-            and iris.can_return_owner_heads(max_rows)
-            and (self.mapping.moe.tp_size == 1 or max_rows <= iris.owned_route_max_rows)
+        if iris.can_exchange_fp8_qkv(max_rows) and (
+            self.mapping.moe.tp_size == 1 or max_rows <= iris.owned_route_max_rows
         ):
             return ()
         return (rows,)

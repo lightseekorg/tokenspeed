@@ -229,6 +229,9 @@ class MuseIrisState:
     owned-row collective.
     """
 
+    # Sliding attention lost 3.59% at 2048 rows. The first measured win was at 8192.
+    FP8_QKV_MIN_ROWS = 8192
+
     @staticmethod
     def heap_bytes(
         max_numel: int,
@@ -878,6 +881,16 @@ class MuseIrisState:
             <= self.all_reduce.producer_direct_max_numel
         )
 
+    def can_exchange_fp8_qkv(self, rows: int) -> bool:
+        # One K/V transfer tile covers 16 local rows on each of four ranks.
+        return (
+            rows >= self.FP8_QKV_MIN_ROWS
+            and rows % 64 == 0
+            and self.can_return_owner_heads(rows)
+            # The largest AMD buffer offset is the last byte of the FP8 packet.
+            and rows * 2560 < 2**31
+        )
+
     def _owner_heads_buffer(self, rows: int) -> torch.Tensor:
         assert self.can_return_owner_heads(rows)
         local_rows = rows // self.world_size
@@ -904,9 +917,7 @@ class MuseIrisState:
         per row for returned heads. The gate stays live in the projection.
         """
         rows = cache.slots.numel()
-        assert rows % 64 == 0 and cache.scales is None
-        # The largest AMD buffer offset is the last byte of the FP8 packet.
-        assert rows * 2560 < 2**31
+        assert self.can_exchange_fp8_qkv(rows) and cache.scales is None
         expected = self.acquire_owned_qkvg_output(rows)
         assert (
             projected.shape == expected.shape

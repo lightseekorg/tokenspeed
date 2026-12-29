@@ -390,7 +390,7 @@ class PagedAttention(nn.Module):
             The prepared query, and the key/value rows unless the forward
             decodes (decode attention reads the cache).
         """
-        norm, rotary = self._steps(positions)
+        norm, rotary = self.head_steps(positions)
         return gqa_prologue(
             q,
             k,
@@ -414,7 +414,7 @@ class PagedAttention(nn.Module):
         ctx: ForwardContext,
     ) -> None:
         """The prologue's head steps, writing K/V to ``slots`` (0 for a padded row)."""
-        norm, rotary = self._steps(positions)
+        norm, rotary = self.head_steps(positions)
         gqa_prologue(
             q,
             k,
@@ -484,7 +484,7 @@ class PagedAttention(nn.Module):
             override=None,
         )
 
-    def _steps(
+    def head_steps(
         self, positions: torch.Tensor | None
     ) -> tuple[HeadNorm | None, Rotary | None]:
         norm = self.qk_norm
