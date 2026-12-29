@@ -4834,6 +4834,57 @@ prep into the GEMM stages, and staging weights through LDS. The block stages
 remain limited by L2 traffic from weight re-reads and by dependency waits,
 not by MFMA throughput.
 
+### RDNA4 dynamic-MXFP4 (A4W4) experts
+
+`gluon_mxfp4_moe_gfx120x` runs the routed experts of dynamic-MXFP4 checkpoints
+(`internal_activation_dtype="mxfp4"`, for example Quark MXFP4) on gfx1201, from
+one token to long prefills.
+
+#### Contract
+
+- BF16 `x [M, H]`, `H` a multiple of 512 up to 8192, precomputed top-k ids
+  (int32 or int64) and weights, and packed E2M1 banks in checkpoint order with
+  one UE8M0 scale per 32 values: `w13 [E, 2I, H/2]` (gate rows first) and
+  `w2 [E, H, I/2]`, `I` 128, 256 or 512. SiLU or standard SwiGLU; no clamp, bias
+  or EP.
+- For finite inputs, numerics follow the portable experts bit for bit up to
+  FP32 accumulation order: activations are quantized as `mxfp4_quantize` does,
+  and gate, up, SiLU and their product are rounded to BF16 before the
+  intermediate is requantized. The portable combine sums the BF16 route rows.
+- Expert ids outside `[0, E)` contribute zero. Plans that need a deferred
+  finalize select the portable experts.
+- Row and route counts are runtime arguments of the kernel.
+
+#### Algorithm
+
+The portable routing lists every expert's routes, and the dense decode GEMM's
+quantizer writes the activations as int8 at twice their value. Then one launch
+computes all route rows. A program takes a block of up to 32 routes of one
+expert, which it finds from the experts' route counts, and runs the whole
+expert, so it reads the weights once and keeps the intermediate in shared
+memory. A wave computes 32 gate and 32 up columns and later 32 output columns
+at a time.
+
+Weights are expanded to int8 as well, with two `v_perm_b32` lookups for four
+values, and multiplied with `v_wmma_i32_16x16x16_iu8`. A 32-value group is exact
+in int32; it is scaled and added in FP32. The portable experts use the BF16
+WMMA, which is slower and needs twice the registers for its operands.
+
+Three things keep the program from waiting for memory:
+
+- Each wave loads eight groups of a weight row, one 128-byte cache line, at a
+  time. Loading group by group rereads most lines from memory, because the other
+  programs evict them in between.
+- Blocks of up to 16 routes, the usual size in decode, load the next line while
+  they multiply the current one. Their run time is mostly the time to read the
+  weights. Larger blocks spend the registers on 32 rows instead.
+- The activations of a block are copied to shared memory, up to 32 KiB at a
+  time, so that no wave reads them again or holds their addresses.
+
+The program takes at most 192 registers per wave, which lets two programs of 16
+waves (`I` 512) run on each workgroup processor. At `I` 128 and 256 shared
+memory sets the limit, 24 waves.
+
 ### gfx950 slot-sum MoE finalize
 
 `gluon_moe_finalize_add_shared_gfx950` serves `moe_finalize_add_shared` for
