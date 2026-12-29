@@ -227,6 +227,23 @@ sharing the hardware capacity query. This keeps CuTe's
 occupancy-query kernel compilation in startup and preserves the serving JIT
 checks when batch geometry changes.
 
+## SM107 inline NVFP4 target prefill
+
+For BF16 Q with 16 query heads and two D256 KV heads, the six-query
+union can read inline NVFP4 directly. Two producer warpgroups unpack K
+and V separately. Each decodes the E2M1 values and multiplies by the
+matching E4M3 scale in groups of 16 channels before storing BF16 MMA
+operands in shared memory. No expanded KV cache is materialized in HBM.
+The four operand stages and reader masks fit with 48 columns per KV head.
+
+The reader requires aligned contiguous inputs, logical selections of at
+most 512 four-token blocks, device request offsets and a page size divisible
+by four. Logical blocks, pages and device offsets use int32. The equivalent
+physical slots may be int32 or int64. Automatic selection starts at 128 query
+rows. An explicit kernel override can use smaller target prefills with the
+same layout. Physical-slot-only calls, separate scales, mixed batches, draft,
+verification, decode and bitwise modes keep their existing dispatch.
+
 ## SM90 FlashInfer default (NVFP4 / FP8 / BF16)
 
 On SM90, `flashinfer_sparse_qsa_sparse_attention` dispatches D256 QSA (up
@@ -618,7 +635,9 @@ sparse attention.
 Each CTA serves up to six query rows and one KV head. It reads the union in
 tiles of 128 tokens and converts the E4M3FN keys and values once per tile.
 The MMA spans 48 columns for 16 query heads and 72 columns for 24 query
-heads. The kernel writes BF16 results to the original rows in the reserved
+heads. At 48 columns K and V have separate producers, with room for three
+gathers in flight. At 72 columns each producer handles one half of both
+operands. The kernel writes BF16 results to the original rows in the reserved
 output. An empty group executes one zero-masked tile and writes zeros.
 The temporary union and packed queries are released after the call. The
 grouped reduction order can change rounding relative to the physical-slot

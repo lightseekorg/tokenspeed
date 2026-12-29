@@ -156,7 +156,8 @@ def test_byte_union_prefill_independent_membership_and_dynamic_rows(query_heads)
         assert torch.count_nonzero(out3).item() == 0
 
 
-def test_byte_union_prefill_disjoint_full_selections():
+@pytest.mark.parametrize("query_heads", [16, 24])
+def test_byte_union_prefill_disjoint_full_selections(query_heads):
     # Six disjoint sets have 12288 full-block tokens, beyond a typical 24K
     # replay's union. Give every query an additional private tail of length three.
     rows, topk, page_size = 6, 512, 128
@@ -169,7 +170,7 @@ def test_byte_union_prefill_disjoint_full_selections():
     page_table = torch.arange(1, pages + 1, device="cuda", dtype=torch.int32).view(
         1, -1
     )
-    q = torch.zeros((rows, 24, 256), device="cuda", dtype=torch.bfloat16)
+    q = torch.zeros((rows, query_heads, 256), device="cuda", dtype=torch.bfloat16)
     k = torch.zeros(
         ((pages + 1) * page_size, 2, 256), device="cuda", dtype=torch.float8_e4m3fn
     )
@@ -201,12 +202,13 @@ def test_byte_union_prefill_disjoint_full_selections():
     )
 
 
-def test_byte_union_prefill_large_physical_offset():
+@pytest.mark.parametrize("query_heads", [16, 24])
+def test_byte_union_prefill_large_physical_offset(query_heads):
     # The two touched rows are distant by >2^31 bytes in the physical arena.
     # torch.empty does not initialize its intermediate 2 GiB of unused rows.
     pagesize = 4
     far = 2**31 // (2 * 256) + pagesize
-    q = torch.zeros((2, 24, 256), dtype=torch.bfloat16, device="cuda")
+    q = torch.zeros((2, query_heads, 256), dtype=torch.bfloat16, device="cuda")
     k = torch.empty((far + 4, 2, 256), dtype=torch.float8_e4m3fn, device="cuda")
     v = torch.empty_like(k)
     for offset, value in ((4, 2), (far, 7)):
@@ -352,12 +354,15 @@ def test_byte_union_pv_reuse_after_independent_warpgroup_transitions():
         )
 
 
-def test_byte_union_prefill_head_stripes_with_ragged_private_tails():
+@pytest.mark.parametrize("query_heads", [16, 24])
+def test_byte_union_prefill_head_stripes_with_ragged_private_tails(query_heads):
     # Each GQA head has distinct logits, including both sides of each
     # eight-head copy and the boundary between adjacent query rows.
     rows, page = 9, 16
     rng = torch.Generator(device="cuda").manual_seed(413)
-    q = torch.randn((rows, 24, 256), device="cuda", dtype=torch.bfloat16, generator=rng)
+    q = torch.randn(
+        (rows, query_heads, 256), device="cuda", dtype=torch.bfloat16, generator=rng
+    )
     k = torch.randn((80, 2, 256), device="cuda", generator=rng).to(torch.float8_e4m3fn)
     v = torch.randn((80, 2, 256), device="cuda", generator=rng).to(torch.float8_e4m3fn)
     # Page zero is reserved. A padded gather must not propagate its FP8 NaNs.
@@ -708,3 +713,54 @@ def test_byte_union_runs_on_query_device_when_another_device_is_current():
         assert torch.cuda.current_device() == other
         assert out.device == q.device
         torch.testing.assert_close(out, torch.full_like(q, 3), rtol=0, atol=0)
+
+
+def test_byte_union_gather_ring_replay():
+    # Move the end of the stream across the prefetch depth and ring wrap.
+    # Every D half and operand has distinct data. Page zero poisons stray reads.
+    rows, page = 6, 128
+    pages = [4, 3, 7, 2, 5, 1, 6]
+    rng = torch.Generator(device="cuda").manual_seed(91)
+    q = torch.randn((rows, 16, 256), device="cuda", dtype=torch.bfloat16, generator=rng)
+    k, v = (
+        torch.randn(((len(pages) + 1) * page, 2, 256), device="cuda", generator=rng).to(
+            torch.float8_e4m3fn
+        )
+        for _ in range(2)
+    )
+    for operand in (k, v):
+        operand[:page].view(torch.uint8).fill_(0x7F)
+    blocks = i32([[-1] * 512] * rows)
+    pos = i32([page * len(pages) - 1] * rows)
+    table, cu = i32([pages]), i32([0, rows])
+    out = torch.empty_like(q)
+
+    def run():
+        return cute_dsl_qsa_byte_union_prefill(
+            q,
+            k,
+            v,
+            blocks,
+            pos,
+            table,
+            cu,
+            extend_lens=(rows,),
+            page_size=page,
+            scale=1 / 16,
+            enable_pdl=True,
+            out=out,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with assert_no_cute_compile(), torch.cuda.graph(graph):
+        run()
+    for tile_count in (1, 2, 3, 7, 0, 4):
+        count = tile_count * (page // 4)
+        chosen = list(range(count)) * 2
+        blocks.copy_(i32([chosen + [-1] * (512 - len(chosen))] * rows))
+        graph.replay()
+        slots = [p * page + i for p in pages[:tile_count] for i in range(page)]
+        torch.testing.assert_close(
+            out.double(), oracle(q, k, v, [slots] * rows), atol=0.012, rtol=0.02
+        )
