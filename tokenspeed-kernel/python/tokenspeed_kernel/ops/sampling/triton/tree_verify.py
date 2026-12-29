@@ -94,7 +94,7 @@ def verify_tree(
             ``-1`` past the path.
         candidates: ``[bs, N]`` int32 node tokens, node 0 the root.
         parent: ``[bs, N]`` int32 parent node index, ``-1`` for the root.
-        target: ``[bs * N]`` int32 target pick at every node (greedy argmax
+        target: ``[bs * N]`` int32 or int64 target pick at every node (greedy argmax
             or a sampled pick).
     """
     bs, num_nodes = candidates.shape

@@ -1,0 +1,55 @@
+name: FutureTensor sanitizers
+
+on:
+  pull_request:
+    paths:
+      - "tokenspeed-futuretensor/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: futuretensor-sanitizers-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: FutureTensor ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ASan + UBSan
+            sanitizer: address,undefined
+          - name: TSan
+            sanitizer: thread
+    defaults:
+      run:
+        working-directory: tokenspeed-futuretensor
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          sparse-checkout: tokenspeed-futuretensor
+          persist-credentials: false
+
+      - name: Install Clang and sanitizer runtimes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libclang-rt-18-dev ninja-build
+
+      - name: Build C++ tests
+        env:
+          CXX: clang++-18
+          SANITIZER: ${{ matrix.sanitizer }}
+        run: |
+          cmake -S . -B build -G Ninja -DFUTURETENSOR_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS_DEBUG="-O1 -gline-tables-only -fno-omit-frame-pointer -fsanitize=$SANITIZER -fno-sanitize-recover=all"
+          cmake --build build --target futuretensor_tests --parallel 2
+
+      - name: Run Catch2 tests
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 60

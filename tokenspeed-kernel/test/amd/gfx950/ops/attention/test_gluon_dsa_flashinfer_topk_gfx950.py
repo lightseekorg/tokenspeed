@@ -35,12 +35,17 @@ import json
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import torch
 from dsa_helpers import make_dsa_decode_plan
-from utils import assert_warmup_covers, dsa_tie_rule_topk, is_cdna4
+from utils import (
+    assert_warmup_covers,
+    dsa_tie_rule_topk,
+    is_cdna4,
+    launched_constexpr,
+    recorded_kernel_launches,
+)
 
 if not is_cdna4():
     pytest.skip(
@@ -929,7 +934,7 @@ def test_prefill_scores_and_picks_equal_the_one_row_scorer(
     if far_pages:
         plane, workspace = _past_2gib(plane, workspace, page_stride_bytes)
     scorer = standard_cache_logits.gluon_dsa_prefill_topk_fp8_rows_gfx950
-    with patch.object(scorer, "run", wraps=scorer.run) as scorer_run:
+    with recorded_kernel_launches(scorer) as (scorer_launches,):
         actual = sparse_mla._fp8_rows_prefill_logits(
             q,
             q_scales,
@@ -945,11 +950,15 @@ def test_prefill_scores_and_picks_equal_the_one_row_scorer(
             logits_width=base,
             warm_relative=(),
         )
-    scorer_run.assert_called_once()
-    launch = scorer_run.call_args.kwargs
-    assert launch["Q_FORMAT"] == ("bf16" if q_scales is None else "fp8_e4m3")
-    assert launch["USE_BUFFER_LOAD"] is not far_pages
-    assert launch["USE_BUFFER_STORE"] is (requests != "wide_chunk")
+    assert len(scorer_launches) == 1
+    (launched,) = scorer_launches
+    assert launched_constexpr(scorer, launched, "Q_FORMAT") == (
+        "bf16" if q_scales is None else "fp8_e4m3"
+    )
+    assert launched_constexpr(scorer, launched, "USE_BUFFER_LOAD") is not far_pages
+    assert launched_constexpr(scorer, launched, "USE_BUFFER_STORE") is (
+        requests != "wide_chunk"
+    )
     for row, (start, end) in enumerate(zip(starts, ends)):
         assert torch.equal(
             actual[row, start:end].view(torch.int32),

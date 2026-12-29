@@ -66,11 +66,13 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.final import (
     stage_up,
 )
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.latent import (
+    issue_latq,
     load_latq,
     stage_lnorm,
 )
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.mix import (
     slice_loads,
+    stage_block_partials,
     stage_gate,
     stage_mix,
     stage_slice_delta,
@@ -122,7 +124,36 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.contract import (
 
 
 def _launch_metadata(grid, kernel, args):
-    return {"name": f"{kernel.name} (rows={args['S']}, blocks={args['NB']})"}
+    """Proton metadata of one rank's launch. The routed experts' bytes count
+    every pick as a distinct expert (at most all 896): the union size is
+    known only on the device."""
+    rows = args["S"]
+    # This rank's dense weights: the output projection, its router and latent
+    # down rows, the shared expert and its latent up rows, as (outputs, inputs).
+    dense = (
+        (HIDDEN, ATTENTION),
+        (EXPERTS // TP, HIDDEN),
+        (LATENT // TP, HIDDEN),
+        (2 * SHARED, HIDDEN),
+        (HIDDEN, SHARED),
+        (HIDDEN // TP, LATENT),
+    )
+    dense_macs = sum(n * k for n, k in dense)
+    experts = min(EXPERTS, rows * 16)
+    # One expert's MXFP4 gate/up and down rows of this rank with their E8M0
+    # scales (the down scales padded to 16 columns).
+    expert_bytes = 2 * ROUTED * (LATENT // 2 + LATENT // 32) + LATENT * (
+        ROUTED // 2 + 16
+    )
+    expert_macs = 2 * ROUTED * LATENT + LATENT * ROUTED
+    # The attention output rows, the incoming stream, the snapshots read, the
+    # prefix and output written.
+    act_bytes = rows * (ATTENTION + (args["NB"] + 3) * HIDDEN) * 2
+    return {
+        "name": f"{kernel.name} (rows={rows}, blocks={args['NB']})",
+        "flops": 2 * rows * (dense_macs + 16 * expert_macs),
+        "bytes": 2 * dense_macs + experts * expert_bytes + act_bytes,
+    }
 
 
 @gluon.jit(
@@ -366,6 +397,7 @@ def gluon_kimi_k3_moe_tail_gfx950(
         preloads = slice_loads(
             prefix_in, blocks, ares_nw, ares_qk, in_nw, bid, blk_sm, blk_sr, S, NB
         )
+        stage_block_partials(scratch + PART, vals, bid, tag, S, NB, preloads)
         stage_reduce(ar_own, delta, bid, epoch, own, peers, rank, S, FLAGS_OFFSET)
         stage_slice_delta(
             prefix, scratch + PART, vals, delta, bid, tag, S, NB, RESET, preloads
@@ -439,18 +471,25 @@ def gluon_kimi_k3_moe_tail_gfx950(
     )
     total = nu * 12
     task = 255 - bid
-    ops_a = ug_loads(w13, w13s, route_expert, gl.minimum(task, total - 1))
+    # The quantized latent rows' first poll, then this workgroup's first
+    # task's weights, whose loads overlap the wait for the rows.
+    latq = own + peer_parity * PEER_HALF + LATQ
+    first_latq = issue_latq(latq, S)
+    gl.amd.hint.sched_barrier()
+    ops_a = ug_loads(w13, w13s, route_expert, gl.minimum(task, total - 1), task < total)
+    gl.amd.hint.sched_barrier()
     load_latq(
-        own + peer_parity * PEER_HALF + LATQ,
+        latq,
         integers,
         tag,
         S,
         (epoch, own, peers, rank, FLAGS_OFFSET, 11),
+        first_latq,
     )
     av = floats
     # Alternate full tasks so a prefetch can stay in its matrix operand registers.
     while task + 256 < total:
-        ops_b = ug_loads(w13, w13s, route_expert, task + 256)
+        ops_b = ug_loads(w13, w13s, route_expert, task + 256, True)
         stage_ug(
             integers,
             red,
@@ -465,7 +504,14 @@ def gluon_kimi_k3_moe_tail_gfx950(
         )
         gl.amd.hint.sched_barrier()
         next_task = task + 512
-        ops_a = ug_loads(w13, w13s, route_expert, gl.minimum(next_task, total - 1))
+        # A task past the union reads nothing.
+        ops_a = ug_loads(
+            w13,
+            w13s,
+            route_expert,
+            gl.minimum(next_task, total - 1),
+            next_task < total,
+        )
         stage_ug(
             integers,
             red,

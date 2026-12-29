@@ -85,9 +85,20 @@ else:
     except ImportError:
         proton = None
 
+if torch.version.hip:
+    from tokenspeed_kernel_amd.launch_cache import cached_launch
+else:
+
+    def cached_launch(kernel):
+        """Return ``kernel``: the launch-key cache serves ROCm's per-tensor
+        specialization callback, which other platforms do not have."""
+        return kernel
+
+
 __all__ = [
     "TensorDescriptor",
     "aggregate",
+    "cached_launch",
     "get_hip_runtime_path",
     "gl",
     "gluon",

@@ -37,7 +37,7 @@ def test_ple_host_gather_uses_device_visible_table_pointer(monkeypatch) -> None:
         "current_platform",
         lambda: SimpleNamespace(device_visible_data_ptr=pointer),
     )
-    monkeypatch.setattr(ple, "_ple_host_gather_kernel", kernel)
+    monkeypatch.setattr(ple, "_ple_gather_kernel", kernel)
 
     assert ple.ple_host_gather(table, ids, out, 0, 4, None, None, table_shards=4) is out
     pointer.assert_called_once_with(table)
@@ -59,7 +59,7 @@ def test_ple_host_gather_empty_ids_skip_pointer_mapping(monkeypatch) -> None:
         "current_platform",
         lambda: SimpleNamespace(device_visible_data_ptr=pointer),
     )
-    monkeypatch.setattr(ple, "_ple_host_gather_kernel", kernel)
+    monkeypatch.setattr(ple, "_ple_gather_kernel", kernel)
 
     assert ple.ple_host_gather(table, ids, out, 0, 4, None, None, table_shards=4) is out
     pointer.assert_not_called()
@@ -80,7 +80,7 @@ def test_ple_host_gather_empty_ids_skip_pointer_mapping(monkeypatch) -> None:
 )
 def test_host_gather_decode_and_prefill(head_dim, table_shards, scale_mode):
     from tokenspeed_kernel.ops.ple.triton import (
-        _ple_host_gather_kernel,
+        _ple_gather_kernel,
         _ple_host_gather_persistent_kernel,
     )
     from utils import assert_no_triton_compile
@@ -118,7 +118,7 @@ def test_host_gather_decode_and_prefill(head_dim, table_shards, scale_mode):
     for tokens in (1, 16, 8192):
         check(tokens)
     with assert_no_triton_compile(
-        _ple_host_gather_kernel, _ple_host_gather_persistent_kernel
+        _ple_gather_kernel, _ple_host_gather_persistent_kernel
     ):
         for tokens in (4, 32, 16384):
             check(tokens)

@@ -20,6 +20,12 @@
 
 """Greedy DSpark point walks over two vocabulary shards draw the gathered walk's tokens,
 from supplied block logits and through the head's own projection (BF16 or FP32 logits).
+
+On NVIDIA the walk exchanges its keys through the NCCL backend's gather. On
+gfx950 it runs the Gluon Markov step (BF16 logits, a rank of 32) and reduces
+the keys through the Iris word MAX: on two ranks the pull exchange's
+(``IrisBackend._pull_word_max``), the arm the Lamport word MAX leaves to
+groups it does not serve.
 """
 
 import sys
@@ -37,7 +43,8 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
-_VOCAB, _RANK, _ROWS, _WIDTH, _HIDDEN = 8192, 16, 9, 8, 64
+# A rank of 32 selects the gfx950 Markov step for the BF16 logits.
+_VOCAB, _RANK, _ROWS, _WIDTH, _HIDDEN = 8192, 32, 9, 8, 64
 _GROUP = (0, 1)
 
 
@@ -102,6 +109,19 @@ def _block_logits(device: torch.device, seed: int) -> torch.Tensor:
     return logits.to(device, torch.bfloat16)
 
 
+def _iris_exchange_epoch() -> int | None:
+    """The group's pull exchange epoch on AMD (it advances per exchange), else None."""
+    if torch.version.hip is None:
+        return None
+    from tokenspeed.runtime.distributed.comm_backend.registry import (
+        get_global_backend,
+    )
+
+    exchange = get_global_backend().iris.pull_exchange(_GROUP)
+    torch.cuda.synchronize()
+    return int(exchange.state[0])
+
+
 def _case(rank: int) -> None:
     device = torch.device("cuda", rank)
     torch.manual_seed(11)
@@ -144,10 +164,24 @@ def _case(rank: int) -> None:
         rows = min(count, edge.numel())
         assert (actual[:rows, 1:] == edge[:rows, None]).all()
 
+    if torch.version.hip is not None:
+        from tokenspeed_kernel.selection import select_kernel
+        from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+        selected = select_kernel(
+            "sampling",
+            "draft_markov_shard_keys",
+            format_signature(logits=dense_tensor_format(torch.bfloat16)),
+            traits={"rank_multiple_of_32": _RANK % 32 == 0},
+        )
+        assert selected.name == "gluon_draft_markov_shard_keys_gfx950"
     for count in (_ROWS, 1, 2, _ROWS):
         dense_states.reset_draft_probs(slots)
+        epoch = _iris_exchange_epoch()
         walk(count)
         check(count)
+        # Every greedy step's keys went through the Iris word MAX.
+        assert epoch is None or _iris_exchange_epoch() != epoch
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -199,7 +233,6 @@ def _projection_case(rank: int, *, fp32_logits: bool) -> None:
 
 def _worker(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
-    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
@@ -214,7 +247,23 @@ def _worker(rank: int, rendezvous: str) -> None:
         timeout=timedelta(seconds=120),
     )
     process_group_manager.register_process_group("nccl", _GROUP, dist.group.WORLD)
-    set_global_backend(NcclBackend())
+    if torch.version.hip is None:
+        from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+
+        set_global_backend(NcclBackend())
+    else:
+        from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+        process_group_manager.register_process_group(
+            "gloo", _GROUP, dist.new_group(backend="gloo")
+        )
+        backend = AutoBackend()
+        backend.configure(use_pynccl=False)
+        set_global_backend(backend)
+        # The walk's keys of one step: an even row count of int64 words.
+        key_bytes = (_ROWS + _ROWS % 2) * 8
+        backend.reserve_pull_exchange(_GROUP, key_bytes)
+        assert backend.prepare_pull_exchange(_GROUP, key_bytes)
     with torch.inference_mode():
         _case(rank)
         for fp32_logits in (False, True):
@@ -224,8 +273,13 @@ def _worker(rank: int, rendezvous: str) -> None:
 
 
 def test_shard_walk_draws_the_gathered_walks_tokens_on_replay(tmp_path):
-    if torch.version.cuda is None or torch.cuda.device_count() < 2:
-        pytest.skip("requires two NVIDIA GPUs")
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    if torch.version.hip is not None:
+        from tokenspeed_kernel.platform import current_platform
+
+        if not current_platform().is_cdna4:
+            pytest.skip("the AMD case takes the gfx950 Markov step and Iris")
     mp.spawn(
         _worker,
         args=(f"file://{tmp_path / 'rendezvous'}",),
