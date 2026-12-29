@@ -1459,9 +1459,27 @@ class IrisAllReduceShardedState:
     gathers finish all peer reads before the next producer can reuse the input.
     """
 
-    # moe_tail_mix projects by an ungathered next_weight only over whole
-    # large-M GEMM row tiles on each of the 8 ranks.
-    NEXT_PROJECTION_ROW_TILE = 8 * _LARGEM_ROW_TILE
+    # moe_tail_mix projects by an ungathered next_weight beside the gather
+    # that lands its rows (projects_next_rows). The large-M GEMM takes whole
+    # row tiles on each of the 8 ranks at any row count. From the rows where
+    # the row-sharded MoE inputs start, it also takes the rows those take:
+    # whole 32-row scale blocks a rank, the last GEMM tile partial. With fewer
+    # rows, or while a graph is captured (the gather then runs on the calling
+    # stream, _gather_side_stream), a partial tile costs the projection more
+    # than the overlap saves.
+    NEXT_PROJECTION_ROW_TILE = MOE_INPUT_ROW_ALIGN
+    NEXT_PROJECTION_WHOLE_TILE = 8 * _LARGEM_ROW_TILE
+    NEXT_PROJECTION_PARTIAL_MIN_ROWS = 4096
+
+    @classmethod
+    def projects_next_rows(cls, rows: int) -> bool:
+        """Whether ``moe_tail_mix`` projects ``rows`` gathered rows by a
+        column-sharded ``next_weight`` beside the gather."""
+        return rows % cls.NEXT_PROJECTION_WHOLE_TILE == 0 or (
+            rows % cls.NEXT_PROJECTION_ROW_TILE == 0
+            and rows >= cls.NEXT_PROJECTION_PARTIAL_MIN_ROWS
+            and not torch.cuda.is_current_stream_capturing()
+        )
 
     @staticmethod
     def validate_capacity(
@@ -2083,8 +2101,8 @@ class IrisAllReduceShardedState:
         weight (``gather_next_projection``, the MLA q_a/kv_a rows) is applied
         to the own rows only and the projection gathers into borrowed storage.
         A column-sharded weight (the KDA input projection) projects every row
-        tile with the large-M GEMM as the gather lands it, into new storage;
-        that needs the rows to tile by ``8 * 256``. ``shared_reduced`` (from
+        tile with the large-M GEMM as the gather lands it, into new storage,
+        for the row counts ``projects_next_rows`` takes. ``shared_reduced`` (from
         ``project_moe_shared``) already reduces the shared rows.
         """
         self.join_moe_shared(shared_reduced, shared_partial)
@@ -2141,7 +2159,7 @@ class IrisAllReduceShardedState:
                     or rows > self.qkv_output.shape[0]
                 )
             )
-            or (not gather_next_projection and rows % self.NEXT_PROJECTION_ROW_TILE)
+            or (not gather_next_projection and not self.projects_next_rows(rows))
         ):
             return None
         protected = (

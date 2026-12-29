@@ -197,7 +197,8 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
         )
 
     warmed = set()
-    for rows in (848, 1024, 2048, 8192):
+    # 2304 and 4352 rows: 288 and 544 a rank, the last 256-row tile partial.
+    for rows in (848, 1024, 2048, 2304, 4352, 8192):
         local = rows // 8
         first = rank * local
         routed, shared = state.acquire_outputs(((rows, 3584), (rows, 7168)))
@@ -223,8 +224,10 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
                 (4, -1, "local"),
                 (1, 1, "local"),
             ):
-                if project == "local" and rows % 2048:
-                    # The column-sharded projection tiles whole 256-row blocks.
+                if project == "local" and (rows % 2048 and (rows % 256 or rows < 4096)):
+                    # The column-sharded projection takes whole 2048-row
+                    # tiles, and from 4096 rows whole 32-row scale blocks a
+                    # rank.
                     assert (
                         k3_state.moe_tail_mix(
                             routed,
