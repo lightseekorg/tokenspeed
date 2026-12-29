@@ -1834,6 +1834,11 @@ if platform.is_amd:
 
 
 _ROUTE_DIRECT_DECODE_MAX_TOKENS = 16
+# The route-direct RDNA4 experts read an expert bank per route, the grouped ones
+# a bank per block of routes that share an expert. On banks of 32 to 256 experts
+# with hidden 2048, route-direct is at least 1.1x faster at this limit, and the
+# two break even at 0.7 or more routes per expert.
+_GFX120X_ROUTE_DIRECT_MAX_ROUTES_PER_EXPERT = 0.5
 _GFX1250_DECODE_MAX_AVERAGE_BPE = 16
 _warmed_a4w4_ep_families: set[tuple] = set()
 
@@ -1873,6 +1878,7 @@ def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
 if platform.is_amd:
     from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx120x.moe import mxfp4 as _rdna4_moe
+    from tokenspeed_kernel_amd.ops.gfx120x.moe import mxfp4_decode as _rdna4_decode
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4 import (
         preshuffle_mxfp4_weight as _preshuffle_dense_mxfp4_weight,
     )
@@ -2048,24 +2054,32 @@ if platform.is_amd:
             or activation == "situ"
             or expert_start != 0
             or not do_finalize
+            or w.w13_weight.shape[1] // 2 not in _rdna4_moe.INTERMEDIATE_SIZES
         ):
             raise ValueError(
                 "RDNA4 MXFP4 experts require BF16 input, dynamic MXFP4 with SiLU "
-                "or SwiGLU, an immediate rank-order combine and one local bank"
+                "or SwiGLU, an immediate rank-order combine and one local bank of "
+                "a registered intermediate size"
             )
         if x.shape[0] == 0:
             return torch.empty_like(x)
-        expert_route_ids, expert_counts = _routing(ids, experts, 0)
-        routes = _rdna4_moe.launch_gluon_mxfp4_moe_gfx120x(
-            x,
-            w.w13_weight,
-            w.w13_weight_scale,
-            w.w2_weight,
-            w.w2_weight_scale,
-            expert_route_ids,
-            expert_counts,
-            ids.shape[1],
-        )
+        banks = (w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale)
+        max_direct = _GFX120X_ROUTE_DIRECT_MAX_ROUTES_PER_EXPERT * experts
+        has_direct = x.shape[1] == _rdna4_decode.HIDDEN
+        if (
+            has_direct
+            and is_warming_up()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Startup runs a large batch only; compile the small ones' kernels too.
+            _rdna4_decode.launch_gluon_mxfp4_moe_decode_gfx120x(x[:1], *banks, ids[:1])
+        if has_direct and ids.numel() <= max_direct:
+            routes = _rdna4_decode.launch_gluon_mxfp4_moe_decode_gfx120x(x, *banks, ids)
+        else:
+            expert_route_ids, expert_counts = _routing(ids, experts, 0)
+            routes = _rdna4_moe.launch_gluon_mxfp4_moe_gfx120x(
+                x, *banks, expert_route_ids, expert_counts, ids.shape[1]
+            )
         output = torch.empty_like(x)
         # Routes with ids outside the bank have no output row: skip them here.
         _combine(routes, weights, output, ids, experts)

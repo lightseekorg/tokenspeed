@@ -4895,6 +4895,26 @@ The program takes at most 192 registers per wave, which lets two programs of 16
 waves (`I` 512) run on each workgroup processor. At `I` 128 and 256 shared
 memory sets the limit, 24 waves.
 
+#### Small batches
+
+With `H` 2048 and up to half a route per expert (16 rows at top-8 for 256
+experts) few routes share an expert, so the op runs each route on its own
+instead of grouping them: quantizer, gate/up projection, requantization
+(`gluon_mxfp4_moe_decode_swiglu_quantize_gfx120x`) and down projection. A
+program of `gluon_mxfp4_moe_decode_gfx120x` reads its route's expert id and
+reduces its rows with the dense decode GEMM's integer E2M1 dot and
+`v_ldexp_f32`. A wave holds one gate/up row, two groups to a lane; the 512-,
+256- and 128-wide down reductions split it into two, four and eight rows. Every
+route adds two idle programs to a projection: a launch of exactly 2048 waves,
+which one token at `I` 128 would need, takes about 10 us longer on the R9700
+than a slightly larger one.
+
+A route reads its expert's whole bank, so the cost grows with the route count,
+while the grouped experts read a bank once per block of routes. With the routes
+of real prompts on 256 experts the two break even at 0.7 to 0.9 routes per
+expert, with random routes on 32 to 256 experts at 1.3 or more. At the limit
+running each route on its own is at least 1.1x faster.
+
 ### gfx950 slot-sum MoE finalize
 
 `gluon_moe_finalize_add_shared_gfx950` serves `moe_finalize_add_shared` for
