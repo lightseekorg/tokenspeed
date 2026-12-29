@@ -23,7 +23,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops.ple import ple_device_gather, ple_ngram_ids
-from tokenspeed_kernel.ops.ple.triton import _ngram_ids_kernel, _ple_host_gather_kernel
+from tokenspeed_kernel.ops.ple.triton import _ngram_ids_kernel, _ple_gather_kernel
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from utils import assert_no_triton_compile
 
@@ -96,7 +96,7 @@ def test_device_gather_reuses_kernel_at_large_table_offsets():
     # Warmup prepares the four-row prefill tile as well as the decode tile.
     with kernel_warmup(enabled=True):
         check(1)
-    with assert_no_triton_compile(_ple_host_gather_kernel):
+    with assert_no_triton_compile(_ple_gather_kernel):
         check(16)
         check(513)
 

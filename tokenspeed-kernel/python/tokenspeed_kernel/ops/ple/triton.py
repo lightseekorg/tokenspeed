@@ -262,7 +262,7 @@ def _ple_page_scatter_kernel(
 
 
 @triton.jit
-def _ple_host_gather_rows(
+def _ple_gather_rows(
     table_address,
     ids_ptr,
     scale_value,
@@ -353,7 +353,7 @@ def _ple_host_gather_rows(
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _ple_host_gather_kernel(
+def _ple_gather_kernel(
     table_address,
     ids_ptr,
     scale_value,
@@ -373,12 +373,12 @@ def _ple_host_gather_kernel(
     """Gather ``rows`` n-gram IDs from device or mapped host storage.
 
     Each program gathers one ``BLOCK_R``-row tile into ``out_ptr`` through
-    :func:`_ple_host_gather_rows`, whose docstring covers the unified
+    :func:`_ple_gather_rows`, whose docstring covers the unified
     addressing, shard masking and dequant contract.
     """
 
     row = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
-    _ple_host_gather_rows(
+    _ple_gather_rows(
         table_address,
         ids_ptr,
         scale_value,
@@ -399,7 +399,7 @@ def _ple_host_gather_kernel(
     )
 
 
-# (BLOCK_R, num_warps) row tiles of _ple_host_gather_kernel, one warp per row.
+# (BLOCK_R, num_warps) row tiles of _ple_gather_kernel, one warp per row.
 # Short decode gathers launch one single-warp program per row; from
 # _GATHER_TILE_MIN_ROWS rows on, four-row tiles cut the program count of
 # prefill gathers.
@@ -420,7 +420,7 @@ def _gather_tile(rows: int) -> tuple[int, int]:
 
 
 register_triton_warmup(
-    _ple_host_gather_kernel,
+    _ple_gather_kernel,
     variants=tuple(
         {"BLOCK_R": (block_rows,), "num_warps": (num_warps,)}
         for block_rows, num_warps in (_GATHER_ROW_TILE, _GATHER_PREFILL_TILE)
@@ -443,7 +443,7 @@ def triton_ple_device_gather(table, ids, out, scale, shard_range):
         start, end = (None, table.shape[0]) if shard_range is None else shard_range
         head_dim = table.shape[1]
         block_rows, num_warps = _gather_tile(rows)
-        kernel_launcher(_ple_host_gather_kernel, (triton.cdiv(rows, block_rows),))(
+        kernel_launcher(_ple_gather_kernel, (triton.cdiv(rows, block_rows),))(
             table,
             ids,
             scale,
@@ -487,7 +487,7 @@ def _ple_host_gather_persistent_kernel(
     The launcher sorts the ids first; programs walk the sorted ids in
     grid-stride steps of ``grid * BLOCK_R`` rows and scatter each gathered
     row to its original position through the ``destination_ptr``
-    indirection. Used instead of :func:`_ple_host_gather_kernel` when a
+    indirection. Used instead of :func:`_ple_gather_kernel` when a
     complete table serves at least 131,072 ids, where sorted host reads
     stream better than direct gathers. The shared row helper's docstring
     covers the unified addressing, shard masking and dequant contract.
@@ -495,7 +495,7 @@ def _ple_host_gather_persistent_kernel(
 
     for base in tl.range(tl.program_id(0).to(tl.int64) * BLOCK_R, rows, grid * BLOCK_R):
         row = base + tl.arange(0, BLOCK_R)
-        _ple_host_gather_rows(
+        _ple_gather_rows(
             table_address,
             ids_ptr,
             scale_value,

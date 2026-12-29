@@ -435,24 +435,8 @@ class PLELookup(nn.Module):
         # An FP8 table on a GPU gathers, scales and casts in one kernel. Other
         # tables use the module lookup below.
         if self.embed_store_dtype == torch.float8_e4m3fn and table.weight.is_cuda:
-            from tokenspeed.runtime.layers.vocab_parallel_embedding import (
-                UnquantizedEmbeddingMethod,
-            )
-
-            # __init__ builds a plain FP8 row table and start() passes
-            # contiguous [tokens, ngram_heads] IDs on its device. Raise on a
-            # broken invariant (ple_device_gather checks the table dtype and
-            # layout, and the IDs' device and layout) rather than take the
-            # slower lookup.
-            if (
-                type(table.quant_method) is not UnquantizedEmbeddingMethod
-                or table.num_added_embeddings
-            ):
-                raise RuntimeError(
-                    "PLE FP8 table must be unquantized without added vocabulary"
-                )
-            if ids.ndim != 2 or ids.shape[1] != self.ngram_heads:
-                raise ValueError("PLE IDs must have shape [tokens, ngram_heads]")
+            # __init__ builds a plain row table without added vocabulary.
+            # ple_device_gather raises on IDs of the wrong size or layout.
             shard = table.shard_indices
             return ple_device_gather(
                 table.weight,

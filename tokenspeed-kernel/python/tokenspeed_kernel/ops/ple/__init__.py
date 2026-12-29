@@ -44,7 +44,7 @@ from tokenspeed_kernel.ops.ple.triton import (
     _ngram_ids_kernel,
     _ple_conv_state_kernel,
     _ple_gate_norm_kernel,
-    _ple_host_gather_kernel,
+    _ple_gather_kernel,
     _ple_host_gather_persistent_kernel,
     _ple_page_gather_pair_kernel,
     _ple_page_scatter_kernel,
@@ -190,7 +190,7 @@ def ple_host_gather(
         )
         return out
     block_rows, num_warps = _gather_tile(rows)
-    kernel_launcher(_ple_host_gather_kernel, (_triton.cdiv(rows, block_rows),))(
+    kernel_launcher(_ple_gather_kernel, (_triton.cdiv(rows, block_rows),))(
         (
             current_platform().device_visible_data_ptr(table)
             if shard_ptrs is None
