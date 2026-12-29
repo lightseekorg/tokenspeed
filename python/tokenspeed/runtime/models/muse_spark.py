@@ -4168,6 +4168,12 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 0.0 if next_input_norm is None else next_input_norm.eps,
                 0.0 if next_input_norm is None else next_input_norm.weight_offset,
             )
+        # A short prefill takes a form of the one-shot routed sum that no warm
+        # forward may reach; every layer shares the routed norm's eps and center.
+        routed_norm = self.model.layers[0].mlp.post_expert_norm
+        state.warmup_routed_lamport(
+            routed_norm.weight, routed_norm.eps, routed_norm.weight_offset
+        )
         # A gathered projection takes the column gather only past what its
         # fused paths serve (rows past _GATHER_MXFP4_MAX_ROWS when the
         # owned-row layout is not taken, such as a mixed round), which startup

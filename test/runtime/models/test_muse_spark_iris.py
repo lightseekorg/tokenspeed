@@ -137,6 +137,26 @@ def _muse_boundary_norms(device):
     return post_norm, pre_norm
 
 
+def _muse_routed_norm(device):
+    """A Muse layer's norm of the routed expert outputs, on device in BF16."""
+    from tokenspeed.runtime.models.muse_spark import (
+        ZERO_CENTERED_GAIN_OFFSET,
+        MuseSparkRMSNorm,
+    )
+
+    norm = MuseSparkRMSNorm(
+        hidden_size=4096,
+        eps=1e-6,
+        has_weight=True,
+        weight_offset=ZERO_CENTERED_GAIN_OFFSET,
+    ).to(device=device, dtype=torch.bfloat16)
+    # Equal on every rank, without moving the caller's random stream.
+    generator = torch.Generator(device=device).manual_seed(9)
+    with torch.no_grad():
+        norm.weight.normal_(std=0.1, generator=generator)
+    return norm
+
+
 def _prepare_muse_backend(
     world_size, projection, moe, *, expert_tp_size, max_num_tokens=8192
 ):
@@ -151,19 +171,19 @@ def _prepare_muse_backend(
     backend = initialize_comm_backend()
     if projection is None:
         projection = SimpleNamespace(iris_state=None)
+    device = torch.device("cuda", torch.cuda.current_device())
     if moe is None:
         moe = SimpleNamespace(
             iris_state=None,
             pre_expert_proj=None,
             post_expert_proj=None,
             down_columns=None,
+            post_expert_norm=_muse_routed_norm(device),
         )
     # Preparation warms the attention boundary with the first layer's norms and
     # the MLP boundary with its post-feedforward norm and the next layer's input
     # norm. Both have a weight, like the pre-feedforward norm.
-    post_norm, pre_norm = _muse_boundary_norms(
-        torch.device("cuda", torch.cuda.current_device())
-    )
+    post_norm, pre_norm = _muse_boundary_norms(device)
     layer = SimpleNamespace(
         iris_state=None,
         self_attn=SimpleNamespace(
@@ -1815,6 +1835,10 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
         iris_columns_lamport_allgather_muse_moetail,
     )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
+        iris_fused_lamport_allreduce_routed_rmsnorm_sum,
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
+    )
     from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
         triton_post_norm_residual_pre_norm,
     )
@@ -1912,6 +1936,28 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
                         0.0 if next_norm is None else next_norm.eps,
                         0.0 if next_norm is None else next_norm.weight_offset,
                     )
+        torch.cuda.synchronize()
+        dist.barrier()
+        # And both routed sums past 16 rows: a prefill of 17 to 23 rows takes
+        # another form of the one-shot kernel than the decode rows below it.
+        norm = _muse_routed_norm(device)
+        with assert_no_triton_compile(
+            iris_fused_lamport_allreduce_routed_rmsnorm_sum,
+            iris_fused_lamport_twoshot_routed_rmsnorm_sum,
+        ):
+            for rows in (17, 23, 24, 64):
+                args = (
+                    torch.randn(rows * 8, 4096, device=device).bfloat16(),
+                    torch.arange(rows * 8, dtype=torch.int32, device=device),
+                    rows,
+                    8,
+                    torch.rand(rows, 8, device=device),
+                    norm.weight,
+                )
+                assert state.can_all_reduce_routed_rmsnorm_sum(
+                    *args, norm.weight_offset
+                )
+                state.all_reduce_routed_rmsnorm_sum(*args, norm.eps, norm.weight_offset)
         torch.cuda.synchronize()
         dist.barrier()
     # Exit-free decode layers write their next input into the row gather's

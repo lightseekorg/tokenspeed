@@ -123,6 +123,9 @@ _MUSE_BOUNDARY_ROTATE_MIN_ROWS = 5
 # Largest row count for the fused routed Lamport when the TP8 Lamport two-shot
 # is prepared; above it, the separate routed norm plus the two-shot is faster.
 _MUSE_ROUTED_LAMPORT_TWO_SHOT_MAX_ROWS = 32
+# From this many rows the one-shot routed sum multiplies and adds in the order
+# of the separate routed norm and reduction (its PORTABLE_MATH form).
+_MUSE_ROUTED_PORTABLE_MATH_MIN_ROWS = 17
 _MUSE_ROW_BOUNDARY_MIN_ROWS = 512
 _MUSE_OWNED_MIN_ROWS = 192
 _MUSE_ROW_SCATTER_PROGRAMS = 24
@@ -3225,26 +3228,14 @@ class MuseIrisState:
             and num_tokens * 4096 <= self.reduction.lamport_max_numel
         ):
             assert self.gather.output is not None
-            iris_fused_lamport_allreduce_routed_rmsnorm_sum[
-                (num_tokens * (4096 // 512),)
-            ](
+            self._launch_routed_lamport(
                 routes,
                 route_map,
                 route_weights,
                 norm_weight,
-                self.gather.output,
-                self.reduction.lamport_region,
-                self.reduction.lamport_epochs,
-                self.reduction.lamport_peer_addresses[: self.world_size],
-                RANK=self.all_reduce.rank_in_group,
-                WIDTH=4096,
-                row_stride=routes.stride(0),
-                EPS=eps,
-                MAX_ELEMENTS=self.reduction.lamport_capacity,
-                PORTABLE_MATH=num_tokens > 16,
-                PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
-                num_warps=1,
-                WAIT_STORES=self._arch.wait_stores,
+                num_tokens,
+                eps,
+                compile_only=False,
             )
             return self.gather.output[: num_tokens * 4096].view(num_tokens, 4096)
         assert self.all_reduce.producer.data is not None
@@ -3402,6 +3393,86 @@ class MuseIrisState:
             compile_only=False,
         )
         return output
+
+    def _launch_routed_lamport(
+        self,
+        routes: torch.Tensor,
+        route_map: torch.Tensor,
+        route_weights: torch.Tensor,
+        norm_weight: torch.Tensor,
+        num_tokens: int,
+        eps: float,
+        *,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_fused_lamport_allreduce_routed_rmsnorm_sum
+        args = (
+            routes,
+            route_map,
+            route_weights,
+            norm_weight,
+            self.gather.output,
+            self.reduction.lamport_region,
+            self.reduction.lamport_epochs,
+            self.reduction.lamport_peer_addresses[: self.world_size],
+        )
+        options = dict(
+            RANK=self.all_reduce.rank_in_group,
+            WIDTH=_MUSE_ROUTE_WIDTH,
+            row_stride=routes.stride(0),
+            EPS=eps,
+            MAX_ELEMENTS=self.reduction.lamport_capacity,
+            PORTABLE_MATH=num_tokens >= _MUSE_ROUTED_PORTABLE_MATH_MIN_ROWS,
+            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
+            num_warps=1,
+            WAIT_STORES=self._arch.wait_stores,
+        )
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(num_tokens * (_MUSE_ROUTE_WIDTH // 512),)](*args, **options)
+
+    def warmup_routed_lamport(
+        self, norm_weight: torch.Tensor, eps: float, weight_offset: float
+    ) -> None:
+        """Compile the one-shot routed sum's PORTABLE_MATH form without running it.
+
+        Few batches take it, such as a TP8 prefill of 17 to 23 rows, and
+        startup's warmup prefill and decode capture may reach none of them.
+        """
+        rows = min(
+            self.routed_lamport_max_rows,
+            self.reduction.lamport_max_numel // _MUSE_ROUTE_WIDTH,
+        )
+        if rows < _MUSE_ROUTED_PORTABLE_MATH_MIN_ROWS:
+            return
+        device = self.all_reduce.device
+        routes = torch.empty(
+            (rows * _MUSE_TOPK, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
+        )
+        route_map = torch.empty((rows * _MUSE_TOPK,), dtype=torch.int32, device=device)
+        route_weights = torch.empty(
+            (rows, _MUSE_TOPK), dtype=torch.float32, device=device
+        )
+        if not self.can_all_reduce_routed_rmsnorm_sum(
+            routes,
+            route_map,
+            rows,
+            _MUSE_TOPK,
+            route_weights,
+            norm_weight,
+            weight_offset,
+        ):
+            return
+        self._launch_routed_lamport(
+            routes,
+            route_map,
+            route_weights,
+            norm_weight,
+            rows,
+            eps,
+            compile_only=True,
+        )
 
     def _warmup_routed_twoshot(self) -> None:
         """Compile both TP4 fused Lamport two-shot routed-sum variants at startup."""
