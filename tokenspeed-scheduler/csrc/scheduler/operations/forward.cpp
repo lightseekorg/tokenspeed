@@ -2602,9 +2602,9 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
         const auto budget_before = build.token_budget;
         early_prefill = early_prefill_search_.TrySchedule(context);
         if (early_prefill) {
-            spdlog::info("[Scheduler] early prefill: {} requests, {} input tokens, {} decodes served",
-                         build.prefilled.size(), budget_before - build.token_budget,
-                         config_.prefill_decode_interval - prefill_deferral_rounds_left_);
+            spdlog::debug("[Scheduler] early prefill: {} requests, {} input tokens, {} decodes served",
+                          build.prefilled.size(), budget_before - build.token_budget,
+                          config_.prefill_decode_interval - prefill_deferral_rounds_left_);
         }
     }
     if (config_.enable_mixed_prefill_decode) {

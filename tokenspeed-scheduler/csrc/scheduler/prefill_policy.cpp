@@ -354,11 +354,12 @@ bool EarlyPrefillSearch::TrySchedule(PrefillSchedulingContext& context) {
     std::vector<WholePrompt> prompts;
     for (const auto i : waiting) {
         auto* request = candidates[i];
+        // A prompt that leaves no page for a second one cannot pair, however
+        // few input tokens its cached prefix leaves.
+        const auto pages = CeilDiv(request->PrefillSize(), context.Config().prefix_granularity);
+        if (context.Config().max_kv_page_num > 0 && pages >= budget.kv_pages) continue;
         const auto tokens = context.WholePromptTokens(*request, nullptr);
-        if (tokens && *tokens <= limit) {
-            prompts.push_back(
-                {i, request, *tokens, CeilDiv(request->PrefillSize(), context.Config().prefix_granularity)});
-        }
+        if (tokens && *tokens <= limit) prompts.push_back({i, request, *tokens, pages});
     }
     std::ranges::stable_sort(prompts, {}, &WholePrompt::tokens);
     previous_best_id_.reset();

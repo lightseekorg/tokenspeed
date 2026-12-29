@@ -2335,6 +2335,22 @@ TEST_F(EarlyPrefillSuite, ReusedPrefixDoesNotConsumeTheEarlyInputBudget) {
     EXPECT_EQ(Round(), "P:bc");
 }
 
+TEST_F(EarlyPrefillSuite, CachedPromptAtThePageCapDoesNotBlockAShortPair) {
+    auto cfg = MakeConfig();
+    cfg.max_kv_page_num = 5;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+    Submit(MakeRequestSpec("h", 4, 10000));
+    ASSERT_EQ(Round(), "P:h");
+    SendFinish("h");
+    StartDecode();
+    // Four of its five pages are cached, so it has the fewest input tokens,
+    // but no second prompt fits beside it.
+    Submit(MakeRequestSpec("g", 5, 10000));
+    Submit({MakeRequestSpec("b", 2, 20000), MakeRequestSpec("c", 2, 30000)});
+    Decode(48, "a");
+    EXPECT_EQ(Round(), "P:bc");
+}
+
 TEST_F(EarlyPrefillSuite, NoEarlyRoundWithOnlyOneFreeSlot) {
     auto cfg = MakeConfig();
     cfg.max_resident_requests = cfg.max_batch_size = 2;
