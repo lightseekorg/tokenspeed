@@ -441,14 +441,15 @@ class TestFutureTensorLoader:
         assert calls[0]["staging_buffer_size"] is not None
         assert calls[0]["io_depth"] is not None
 
-        # Pinned per-worker CPU affinity must not be double-divided by local_ranks.
+        # Pinned per-worker CPU slices vs shared cpusets, and URING/MMAP + page-cache.
         import futuretensor._C as ft_c
+        from futuretensor import Backend
 
-        monkeypatch.setattr(os, "cpu_count", lambda: 64)
         monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)))
         monkeypatch.setattr(ft_c, "is_file_in_memory", lambda _p: False)
         monkeypatch.setattr(ft_c, "page_cache_bytes", lambda _p: (0, 1024, True))
         monkeypatch.setattr(ft_c, "uring_unavailable_reason", lambda: "")
+        monkeypatch.delenv("TOKENSPEED_WORKER_DEDICATED_CPUS", raising=False)
         calls.clear()
         list(
             loader.get_checkpoint_weights(
@@ -458,8 +459,10 @@ class TestFutureTensorLoader:
                 Mapping(rank=0, world_size=8, nprocs_per_node=8),
             )
         )
+        assert calls[0]["backend"] is Backend.URING
         assert calls[0]["io_depth"] == 512 // 8
 
+        # Shared 8-CPU cpuset across 8 ranks under MMAP divides affinity by local_ranks.
         monkeypatch.setattr(ft_c, "uring_unavailable_reason", lambda: "disabled")
         calls.clear()
         list(
@@ -470,7 +473,25 @@ class TestFutureTensorLoader:
                 Mapping(rank=0, world_size=8, nprocs_per_node=8),
             )
         )
-        assert calls[0]["io_depth"] == 4
+        assert calls[0]["backend"] is Backend.MMAP
+        assert calls[0]["io_depth"] == 1
+
+        # Dedicated 16-CPU worker slice under page-cached MMAP applies the 2/3 rule.
+        monkeypatch.setenv("TOKENSPEED_WORKER_DEDICATED_CPUS", "1")
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(16)))
+        monkeypatch.setattr(ft_c, "uring_unavailable_reason", lambda: "")
+        monkeypatch.setattr(ft_c, "page_cache_bytes", lambda _p: (1024, 1024, True))
+        calls.clear()
+        list(
+            loader.get_checkpoint_weights(
+                str(tmp_path),
+                None,
+                plain_model,
+                Mapping(rank=0, world_size=8, nprocs_per_node=8),
+            )
+        )
+        assert calls[0]["backend"] is Backend.MMAP
+        assert calls[0]["io_depth"] == 10
 
     def test_futuretensor_rejects_non_cuda_old_nccl_and_host_resident_params(
         self, tmp_path, monkeypatch

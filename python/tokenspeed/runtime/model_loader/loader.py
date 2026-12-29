@@ -414,8 +414,8 @@ def _futuretensor_local_limits(
     load_format: LoadFormat,
     selected_names: set[str] | None,
     local_ranks: int,
-) -> tuple[int, int]:
-    """Bound per-rank host staging and I/O depth when local ranks load without a group."""
+) -> tuple[Any, int, int]:
+    """Choose backend, host staging, and I/O depth when local ranks load without a group."""
     page_size = os.sysconf("SC_PAGE_SIZE")
     largest_span = page_size
     total_staging = 0
@@ -459,27 +459,33 @@ def _futuretensor_local_limits(
     desired_staging = min(per_rank_cap, max(total_staging, page_size))
     staging_buffer_size = max(smallest_staging, desired_staging)
 
+    selected_backend: Any = None
     uses_mmap = False
-    in_memory = False
+    cached_or_in_memory = False
     if load_format == LoadFormat.FUTURETENSOR:
         import futuretensor._C as ft_c
+        from futuretensor import Backend
 
         in_memory = all(ft_c.is_file_in_memory(path) for path in files)
         cached_bytes, total_bytes, on_block = ft_c.page_cache_bytes(files)
         in_page_cache = (
             total_bytes > 0 and cached_bytes >= (0.5 if on_block else 1.0) * total_bytes
         )
-        uses_mmap = in_memory or in_page_cache or bool(ft_c.uring_unavailable_reason())
+        cached_or_in_memory = in_memory or in_page_cache
+        uses_mmap = cached_or_in_memory or bool(ft_c.uring_unavailable_reason())
+        selected_backend = Backend.MMAP if uses_mmap else Backend.URING
 
     if uses_mmap:
         affinity_cpus = len(os.sched_getaffinity(0))
-        total_cpus = os.cpu_count() or affinity_cpus or 1
-        allow_cpus = max(min(affinity_cpus, total_cpus // local_ranks), 1)
-        reader_cpus = allow_cpus * 2 // 3 if in_memory else allow_cpus
+        if os.environ.get("TOKENSPEED_WORKER_DEDICATED_CPUS") == "1":
+            allow_cpus = max(affinity_cpus, 1)
+        else:
+            allow_cpus = max(affinity_cpus // local_ranks, 1)
+        reader_cpus = allow_cpus * 2 // 3 if cached_or_in_memory else allow_cpus
         io_depth = max(min(32, allow_cpus - 4, reader_cpus), 1)
     else:
         io_depth = max(512 // local_ranks, 3)
-    return staging_buffer_size, io_depth
+    return selected_backend, staging_buffer_size, io_depth
 
 
 def _prepend_weight_prefix(
@@ -540,10 +546,11 @@ def futuretensor_weights_iterator(
             return
         files = matched_files
 
+    selected_backend: Any = None
     staging_buffer_size: int | None = None
     io_depth: int | None = None
     if process_group is None and local_world_size > 1:
-        staging_buffer_size, io_depth = _futuretensor_local_limits(
+        selected_backend, staging_buffer_size, io_depth = _futuretensor_local_limits(
             files,
             load_format=load_format,
             selected_names=selected_names,
@@ -563,7 +570,7 @@ def futuretensor_weights_iterator(
                     files,
                     device=torch.cuda.current_device(),
                     process_group=process_group,
-                    backend=reader,
+                    backend=selected_backend if reader is None else reader,
                     tensor_filter=tensor_filter,
                     staging_buffer_size=staging_buffer_size,
                     io_depth=io_depth,
@@ -937,7 +944,7 @@ class DefaultModelLoader(BaseModelLoader):
         mapping: Mapping,
         *,
         prefetch_run_dir: str | None = None,
-        capture_shapes: bool,
+        capture_shapes: bool = False,
     ) -> Generator[_PreparedWeights, None, None]:
         self.checkpoint_sources.clear()
         if (
