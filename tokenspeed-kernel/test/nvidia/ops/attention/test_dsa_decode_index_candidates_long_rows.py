@@ -76,7 +76,13 @@ def _bound_counts(keys: torch.Tensor) -> tuple[int, int]:
     return int((maxima >= low).sum()), int((keys >= low).sum())
 
 
-def _exact(logits: torch.Tensor, start: int, length: int, columns: torch.Tensor):
+def _exact(
+    logits: torch.Tensor,
+    start: int,
+    length: int,
+    columns: torch.Tensor,
+    topk: int = TOPK,
+):
     """Row ``[start, start + length)`` of the scratch: its top-k keys (ties to the
     lowest) in key order -> (logical positions, FP32 logits)."""
     row = logits[start : start + length]
@@ -86,7 +92,7 @@ def _exact(logits: torch.Tensor, start: int, length: int, columns: torch.Tensor)
     order = torch.argsort(
         (keys << length.bit_length()) + (length - 1 - index), descending=True
     )
-    chosen = torch.sort(order[:TOPK]).values
+    chosen = torch.sort(order[:topk]).values
     logical = columns[chosen // PAGE].to(torch.int64) * PAGE + chosen % PAGE
     return logical.to(torch.int32), row[chosen]
 
@@ -129,9 +135,9 @@ def _correlated_inputs(length: int, kind: str, seed: int, degree=8, rank=3):
     return plane, table, requests, causal.int(), q, weights
 
 
-def _select(select, logits, tops, row_ends, global_ends, columns, rows):
-    positions = torch.full((rows, TOPK), 7, dtype=torch.int32, device="cuda")
-    scores = torch.full((rows, TOPK), 7.0, dtype=torch.float32, device="cuda")
+def _select(select, logits, tops, row_ends, global_ends, columns, rows, topk=TOPK):
+    positions = torch.full((rows, topk), 7, dtype=torch.int32, device="cuda")
+    scores = torch.full((rows, topk), 7.0, dtype=torch.float32, device="cuda")
     select(logits, tops, row_ends[GROUP - 1 :: GROUP], row_ends, global_ends,
            columns, positions, scores)  # fmt: skip
     torch.cuda.synchronize()
@@ -231,4 +237,43 @@ def test_rows_past_two_gib_of_logits_select_the_exact_top_k():
         assert torch.equal(positions[GROUP + j], want_positions), j
         assert torch.equal(
             scores[GROUP + j].view(torch.int32), want_scores.view(torch.int32)
+        ), j
+
+
+@pytest.mark.parametrize("topk", [1024, 2048, 3072, 4096])
+@pytest.mark.parametrize("tied", [False, True], ids=["distinct", "tied"])
+def test_rows_of_every_bound_select_the_exact_top_k(topk, tied):
+    # Rows from just past top-k keys to past 2 * top-k vectors: bounds from the
+    # keys (some held in registers, at top-k up to 2048) and from the vector
+    # maxima, short and long candidate lists, and (tied) many ties at the k-th key.
+    vectors = 2 * topk
+    lengths = [topk + 1, 3 * topk, 4 * topk + 5, 8 * vectors - 9, 8 * vectors - 1]
+    lengths += [8 * vectors + 3, 12 * vectors + 1, 16 * vectors]
+    row_ends = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    span = -(-lengths[-1] // 128) * 128
+    g = torch.Generator(device="cuda").manual_seed(topk + tied)
+    logits = torch.randn(GROUP * span, device="cuda", generator=g)
+    if tied:
+        # Adding +0 turns -0 into +0, which the select emits for both.
+        logits = torch.round(logits * 4) / 4 + 0.0
+    tops = torch.zeros(logits.numel() // 8, dtype=torch.int32, device="cuda")
+    for j, end in enumerate(lengths):
+        # As the scorer writes them: keys past the row's end count as order key 0.
+        keys = _order_keys(logits[j * span : (j + 1) * span])
+        keys[end:] = 0
+        tops[j * span // 8 : (j + 1) * span // 8] = (
+            keys.view(-1, 8).max(1).values.to(torch.int32)
+        )
+    columns = torch.arange(span // PAGE, device="cuda", dtype=torch.int32)[None]
+    _, select = indexer.compile_candidates(
+        GROUP, topk, platform.current_platform().sm_count, False
+    )
+    positions, scores = _select(
+        select, logits, tops, row_ends, row_ends * 8, columns, GROUP, topk
+    )
+    for j, end in enumerate(lengths):
+        want_positions, want_scores = _exact(logits, j * span, end, columns[0], topk)
+        assert torch.equal(positions[j], want_positions), j
+        assert torch.equal(
+            scores[j].view(torch.int32), want_scores.view(torch.int32)
         ), j

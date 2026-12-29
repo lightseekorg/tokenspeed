@@ -35,6 +35,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import current_platform
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -170,7 +171,10 @@ def _runner(
     wrapper._padded_bs = lambda bs, ctx: 4
     wrapper._prepare_decode_metadata = lambda *args, **kwargs: events.append("metadata")
     wrapper._init_forward_metadata = lambda *args, **kwargs: events.append("metadata")
-    wrapper._cuda_graph_key = lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs)
+    wrapper._cuda_graph_key = lambda bs, *, verify_layout: (
+        CUDA_GRAPH_VARIANT_DEFAULT,
+        bs,
+    )
     wrapper._prepare_request_token_history_graph_inputs = lambda **kwargs: None
     wrapper._expert_load_rows = None
     wrapper._mega_moe_live_requests = None
@@ -462,17 +466,8 @@ def test_whole_batch_layouts_are_attention_tp_1_or_the_moe_size(
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize(
-    "attn_tp_size,moe_ep_size,armed",
-    # Whole-batch layouts arm the pair; Qwen3.5's DP4/TP2/EP8 does not.
-    [(4, 4, True), (1, 8, True), (2, 8, False)],
-)
-def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
-    monkeypatch, attn_tp_size, moe_ep_size, armed
-):
-    from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
-
+def _runner_live_pair(monkeypatch, moe_backend, attn_tp_size, moe_ep_size):
+    """A CUDA ForwardStepRunner's live-request pair under ``moe_backend``."""
     from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
     from tokenspeed.runtime.layers.moe import utils as moe_utils
 
@@ -480,7 +475,7 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         def init_cuda_graph_state(self, *args, **kwargs):
             pass
 
-    monkeypatch.setattr(moe_utils, "MOE_BACKEND", moe_utils.MoeBackend.MEGA_MOE)
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", moe_backend)
     world_size = max(attn_tp_size, moe_ep_size)
     config = ModelExecutorConfig(
         max_req_pool_size=5,
@@ -508,6 +503,7 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
+        enable_adaptive_verify=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
@@ -527,10 +523,61 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         input_buffers=object(),
         config=config,
     )
+    return runner._mega_moe_live_requests
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "attn_tp_size,moe_ep_size,armed",
+    # Whole-batch layouts arm the pair; Qwen3.5's DP4/TP2/EP8 does not.
+    [(4, 4, True), (1, 8, True), (2, 8, False)],
+)
+def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
+    monkeypatch, attn_tp_size, moe_ep_size, armed
+):
+    from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
+
+    from tokenspeed.runtime.layers.moe.utils import MoeBackend
+
+    pair = _runner_live_pair(
+        monkeypatch, MoeBackend.MEGA_MOE, attn_tp_size, moe_ep_size
+    )
     # Armed, the runner's padded replays write the very pair every MegaMoE
     # staging reads; otherwise it writes none and MegaMoE routes every row.
-    expected = mega_moe_live_requests(config.device) if armed else None
-    assert runner._mega_moe_live_requests is expected
+    expected = mega_moe_live_requests("cuda") if armed else None
+    assert pair is expected
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="Gluon Petit runs on an AMD CDNA4 GPU",
+)
+@pytest.mark.parametrize(
+    "attn_tp_size,moe_ep_size,armed",
+    # DeepSeek V4.1 serves Petit at attention DP with TP 1 (DEP4, DEP8).
+    [(1, 4, True), (1, 8, True), (2, 8, False)],
+)
+def test_runner_arms_gluon_petit_live_rows_only_for_whole_batch_layouts(
+    monkeypatch, attn_tp_size, moe_ep_size, armed
+):
+    from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
+
+    from tokenspeed.runtime.layers.moe.utils import MoeBackend
+
+    pair = _runner_live_pair(
+        monkeypatch, MoeBackend.GLUON_PETIT, attn_tp_size, moe_ep_size
+    )
+    # Armed, a padded decode replay writes the pair every Petit launch reads
+    # (its Stage1 dispatch and Combine take num_tokens * live // padded rows),
+    # so the replay's filler rows reach no expert.
+    expected = (
+        gluon_petit_live_requests(torch.device("cuda", torch.cuda.current_device()))
+        if armed
+        else None
+    )
+    assert pair is expected
+    if armed:
+        assert pair.dtype == torch.int32 and pair.tolist() == [1, 1]
 
 
 @pytest.mark.parametrize("mode", ["chain", "packed", "tree", "overlap", "dependent"])
@@ -554,7 +601,7 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
             return binding
 
     def forward(*, bs, ctx, sampling_info):
-        # The warmups and capture reuse the same context. Snapshot each value.
+        # The warmup and capture reuse the same context. Snapshot each value.
         forwards.append((forward_step.get_is_capture_mode(), ctx.graph_state_commit))
         return ()
 
@@ -592,8 +639,8 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
     recorded = runner._capture_one(plan, observer=nullcontext())
 
     expected = binding if mode == "chain" else None
-    assert prepared == ([(plan.bs, 4)] if mode == "chain" else [])
-    assert forwards == [(False, None)] * 4 + [(True, expected)]
+    assert prepared == ([(plan.bs, 1)] if mode == "chain" else [])
+    assert forwards == [(False, None), (True, expected)]
     assert recorded.state_commit is expected
 
 
@@ -633,6 +680,76 @@ def _runner_with_graph_commit():
     del runner._cuda_graph_key
     runner.sampling_backend = None
     return runner, recorded, writes
+
+
+def test_profile_and_metrics_follow_the_replayed_decode_graph():
+    from prometheus_client import CollectorRegistry
+
+    from tokenspeed.runtime.execution.device import DeviceHandle
+    from tokenspeed.runtime.execution.types import PlannedForward
+    from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
+
+    runner, recorded, _ = _runner_with_graph_commit()
+    capacities = iter((16, 16, 6, 16))
+    runner.drafter.prepare_decode_graph_token_layout = lambda *a, **kw: next(capacities)
+
+    class CPUExecutor:
+        device = "cpu"
+        forward_step = runner
+
+        def execute_forward_op(self, op, *args, **kwargs):
+            if not sum(op.input_lengths):  # Fully cached prefill skips the step.
+                return
+            return _run(self.forward_step, ForwardMode.DECODE)
+
+    executor = CPUExecutor()
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    batch = SimpleNamespace(
+        num_extends=lambda: 0,
+        request_ids=["a", "b"],
+        input_lengths=[1, 1],
+        prefill_lengths=[],
+        extend_prefix_lens=[],
+    )
+    plan = PlannedForward(batch, (1, 2), [], None, None, None, None, None, None, 0, ())
+    handle._launch_forward(plan)  # startup
+    registry = CollectorRegistry()
+    handle.attach_decode_graph_metrics(
+        DecodeGraphMetrics(model_name="test", app_key="", dp_rank=1, registry=registry)
+    )
+    labels = dict(model_name="test", app_key="", dp_rank="1", padded_bs="4")
+
+    def replays(variant):
+        return registry.get_sample_value(
+            "tokenspeed:decode_graph_replays_total", dict(labels, variant=variant)
+        )
+
+    assert replays("default") == replays("default:query6") == 0
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        handle._launch_forward(plan)
+        handle._launch_forward(plan)
+        recorded.graph.fail_after_write = True
+        with pytest.raises(RuntimeError, match="failed after publication"):
+            handle._launch_forward(plan)
+        runner._can_use_graph = lambda bs, ctx: False
+        handle._launch_forward(plan)  # eager after a replay must not reuse its key
+    executor.forward_step, _, _ = _runner_with_graph_commit()
+    handle._launch_forward(plan)  # same bucket after recapture, profiler off
+    cached = SimpleNamespace(num_extends=lambda: 2, input_lengths=[0, 0])
+    handle._launch_forward(replace(plan, forward_op=cached))
+
+    markers = [
+        e for e in profile.events() if e.name.startswith("tokenspeed.decode_graph.v1:")
+    ]
+    assert [e.name for e in markers] == [
+        "tokenspeed.decode_graph.v1:padded_bs=4,variant=default",
+        "tokenspeed.decode_graph.v1:padded_bs=4,variant=default:query6",
+    ]
+    assert all(e.cpu_parent.name.startswith("tokenspeed.forward.v1:") for e in markers)
+    assert replays("default") == 2
+    assert replays("default:query6") == 1
 
 
 def test_startup_profile_cannot_bypass_state_commit_preparation():

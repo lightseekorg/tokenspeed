@@ -21,13 +21,15 @@
 
 """Direct-input launch for FlashInfer's nonpersistent Rubin retained GDN kernel."""
 
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import torch
 
 
 @lru_cache(maxsize=128)
-def _compile(device, tokens, heads, value_heads, pitches, heads_per_cta):
+def _compile(
+    device, tokens, heads, value_heads, pitches, heads_per_cta, paged, packed_page_bits
+):
     from cutlass import BFloat16, Float16, Float32, Int32, cute
     from flashinfer.gdn_kernels import gdn_replay_mtp_umma_rubin as fi
 
@@ -47,17 +49,37 @@ def _compile(device, tokens, heads, value_heads, pitches, heads_per_cta):
     row = dense(Int32, (batch,), 1)
     decay = dense(Float32, (value_heads,), 1)
     out = dense(BFloat16, (batch, tokens, value_heads, 128), 8)
-    kernel = fi.GdnReplayMtpUmmaRubin(
+    replay = fi.GdnReplayMtpUmmaRubin
+    if paged:
+        from tokenspeed_kernel.thirdparty.flashinfer.gdn_paged_history import (
+            PagedGdnReplay,
+        )
+
+        replay = partial(PagedGdnReplay, packed_page_bits=packed_page_bits)
+    # At T=4 with three value heads per CTA, the shorter FI read-modify-
+    # write loop keeps mixed flush and verify batches close to dense replay.
+    # On this build small_b selects the loop and its FP16 x FP32 FMAs.
+    compact_flush = (
+        packed_page_bits is not None
+        and tokens == 4
+        and heads_per_cta == 3
+        and (target.major, target.minor) in fi._FHFMA2_CC
+    )
+    kernel = replay(
         tokens,
         heads,
         value_heads,
         u_bf16=False,
         hpc=heads_per_cta,
         mixed_fma=(target.major, target.minor) in fi._FHFMA2_CC,
-        small_b=fi._small_b_build(target, heads, value_heads),
+        small_b=compact_flush or fi._small_b_build(target, heads, value_heads),
     )
-    # Neither row order nor stochastic rounding is active. Describe their unread
-    # arguments with the same type as 'row' so the caller can reuse its pointer.
+    if compact_flush:
+        # FI splits each 64-column half into TMEM reads of ldn columns.
+        kernel.ldn = 16
+        kernel.ngrp = 64 // kernel.ldn
+    # Row reordering and stochastic rounding are off. The paged adapter
+    # uses the row_order operand for its independent state indices.
     opts = fi.gdn_compile_options(device, cute.EnableTVMFFI(True))
     return cute.compile[opts](
         kernel,
@@ -66,7 +88,7 @@ def _compile(device, tokens, heads, value_heads, pitches, heads_per_cta):
         gate,
         decay,
         decay,
-        dense(Float16, (pool, value_heads, 128, 128), 8),
+        dense(Float16, (cute.sym_int() if paged else pool, value_heads, 128, 128), 8),
         row,
         dense(BFloat16, (pool, heads, 32, 128), 8),
         dense(Float16, (pool, value_heads, 32, 128), 8),
@@ -84,7 +106,9 @@ def _compile(device, tokens, heads, value_heads, pitches, heads_per_cta):
 
 
 @lru_cache(maxsize=32)
-def _compile_tiers(device, tokens, heads, value_heads, pitches):
+def _compile_tiers(
+    device, tokens, heads, value_heads, pitches, paged, packed_page_bits
+):
     # FlashInfer picks the value heads per CTA from the batch size: 1, then 2
     # when it divides the value heads of a key head, then all of them. Compile
     # every tier with the first launch, so that a batch size seen later cannot
@@ -92,7 +116,9 @@ def _compile_tiers(device, tokens, heads, value_heads, pitches):
     heads_per_key = value_heads // heads
     tiers = {1, heads_per_key, 2 if heads_per_key % 2 == 0 else 1}
     return {
-        hpc: _compile(device, tokens, heads, value_heads, pitches, hpc)
+        hpc: _compile(
+            device, tokens, heads, value_heads, pitches, hpc, paged, packed_page_bits
+        )
         for hpc in sorted(tiers)
     }
 
@@ -116,13 +142,19 @@ def verify_fp16_history(
     output,
     scale,
     flush_min,
+    state_pages=None,
+    packed_page_bits=None,
 ):
     """Apply a retained FI verify round into a caller-owned contiguous BF16 output.
 
     Q/K/V are BF16 request-major views with dense head dimensions. The BF16 gates
     a and b share a row layout, including views into a wider projection. State
-    is [slots, HV, 128, 128] in FP16; the BF16 K, FP16 U and FP32 log-decay
-    buffers have 32 ring entries per head. Pages, lengths and bases are
+    is [slots, HV, 128, 128] in FP16. With a separate int32 state_pages
+    vector, its first dimension indexes physical pages with a padded stride.
+    With packed_page_bits, pages contains the physical page in the low
+    bits and the execution slot above them. Negative words skip the row.
+    The BF16 K, FP16 U and FP32 log-decay buffers have 32 ring entries
+    per execution slot and head. Pages, lengths and bases are
     batch-indexed int32 vectors. A_log and dt_bias are contiguous FP32 vectors.
     Negative pages leave their output rows untouched. The caller owns the output
     until its last consumer, handles padding, and advances cursors after acceptance.
@@ -171,9 +203,37 @@ def verify_fp16_history(
         or any(g.dtype != torch.bfloat16 or g.device != device for g in (a, b))
     ):
         raise ValueError("expected BF16 gates with matching nonoverlapping row strides")
-    pool = state.shape[0]
+    pool = keys.shape[0]
+    if packed_page_bits is not None and (
+        state_pages is not None
+        or not 1 <= packed_page_bits <= 30
+        or state.size(0) > 1 << packed_page_bits
+        or pool - 2 >= 1 << (31 - packed_page_bits)
+    ):
+        raise ValueError("invalid packed GDN page or slot range")
+    paged = state_pages is not None or packed_page_bits is not None
+    if not paged:
+        if state.shape != (pool, hv, dim, dim) or not state.is_contiguous():
+            raise ValueError("expected dense state per execution slot")
+    elif (
+        (
+            state_pages is not None
+            and (
+                state_pages.shape != (batch,)
+                or state_pages.device != device
+                or state_pages.dtype != torch.int32
+                or not state_pages.is_contiguous()
+            )
+        )
+        or state.shape[1:] != (hv, dim, dim)
+        or state.stride()[1:] != (dim * dim, dim, 1)
+        or state.stride(0) < hv * dim * dim
+        or state.stride(0) % 8
+    ):
+        raise ValueError("expected aligned head-dense state pages and int32 page IDs")
+    if state.dtype != torch.float16 or state.device != device:
+        raise ValueError(f"expected FP16 state on {device}")
     for x, shape, dtype in (
-        (state, (pool, hv, dim, dim), torch.float16),
         (keys, (pool, heads, 32, dim), torch.bfloat16),
         (updates, (pool, hv, 32, dim), torch.float16),
         (gates, (pool, hv, 32), torch.float32),
@@ -205,7 +265,13 @@ def verify_fp16_history(
         whole_device=True,
     )
     fn = _compile_tiers(
-        device, tokens, heads, hv, tuple(x.stride(1) // dim for x in (q, k, v))
+        device,
+        tokens,
+        heads,
+        hv,
+        tuple(x.stride(1) // dim for x in (q, k, v)),
+        paged,
+        packed_page_bits,
     )[hpc]
     fn(
         q,
@@ -222,7 +288,7 @@ def verify_fp16_history(
         gates,
         lengths,
         bases,
-        pages,
+        pages if state_pages is None else state_pages,
         output,
         pages,
         scale,

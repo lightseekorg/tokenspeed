@@ -442,6 +442,43 @@ class CachePoolBinding:
             *(child.deferred_decode_state_groups() for child in self.child_backends())
         )
 
+    def compact_decode_block_table_groups(self) -> frozenset[str]:
+        """Return cache groups refreshed directly from compact decode windows.
+
+        Groups listed here skip full-width expansion during pure decode; every
+        pure-decode consumer must read the persistent decode table populated by
+        ``refresh_decode_metadata`` rather than indexing ``block_tables[gid]``.
+        Default: none.
+        """
+        return frozenset()
+
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> Mapping[str, object]:
+        """Upload per-slot page-table deltas for eligible pure-decode groups.
+
+        Args:
+            forward_op: Active scheduler forward operation.
+            admission_ids: Admission ID per request row in ``forward_op``.
+
+        Returns:
+            Mapping from cache group ID to its ``SlotBlockTable`` view; empty
+            when the backend uses dense or compact-window uploads only.
+        """
+        del forward_op, admission_ids
+        return {}
+
+    def adjust_profile_context(self, context: int, *, verify_width: int) -> int:
+        """Choose a representative context compatible with every cache owner."""
+        for backend in self.child_backends():
+            context = backend.adjust_profile_context(context, verify_width=verify_width)
+        return context
+
+    def prepare_profile_blocks(self, blocks, *, prefix_len: int) -> None:
+        """Seed recurrent headers outside each synthetic replay's timer."""
+        for backend in self.child_backends():
+            backend.prepare_profile_blocks(blocks, prefix_len=prefix_len)
+
     def slot_state_exporters(self) -> tuple[CachePoolBinding, ...]:
         """This node and every node below it, each imaging its own rows.
 
@@ -570,6 +607,10 @@ class AttentionBackend(CachePoolBinding, ABC):
     # cannot attend a shard refuses one (``reject_query_shard``). A subclass that
     # skips ``__init__`` sets it from its config or the child it wraps.
     query_sharded: bool = False
+
+    supports_packed_verify = False
+    # ACLGraph backends with device-resident lengths can opt out.
+    requires_npu_graph_update = True
 
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:

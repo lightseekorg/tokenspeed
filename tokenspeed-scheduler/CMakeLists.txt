@@ -55,7 +55,9 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/operations/prefill_chunk.cpp
 
     csrc/scheduler/capacity_model.cpp
+    csrc/scheduler/held_write_backs.cpp
     csrc/scheduler/kv_cache_events.cpp
+    csrc/scheduler/kv_event_reconciler.cpp
     csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
@@ -73,7 +75,6 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/gds_rank_worker.cpp
     csrc/cache/coordinator/publication_preview.cpp
     csrc/cache/coordinator/gds_tiered.cpp
-    csrc/cache/coordinator/recovery_index.cpp
     csrc/cache/coordinator/cache_evictor.cpp
     csrc/cache/coordinator/admission_history.cpp
     csrc/cache/coordinator/host_cache.cpp
@@ -155,6 +156,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_PYTHON)
 endif()
 
 if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
+    target_compile_definitions(tokenspeed_scheduler_core PRIVATE TOKENSPEED_SCHEDULER_TESTING)
     enable_testing()
     FetchContent_Declare(
         googletest
@@ -164,7 +166,9 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(tokenspeed_scheduler_tests
+        tests/cpp/test_held_write_backs.cpp
         tests/cpp/test_kv_event_prefix_view.cpp
+        tests/cpp/test_kv_event_reconciler.cpp
         tests/cpp/test_prefix_hasher.cpp
         tests/cpp/test_profile_span.cpp
         tests/cpp/test_prefix_index.cpp
@@ -252,7 +256,6 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     add_executable(tokenspeed_scheduler_gds_benchmark tests/cpp/benchmark_gds_recovery.cpp)
     target_link_libraries(tokenspeed_scheduler_gds_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_gds_benchmark PRIVATE csrc tests/cpp)
-    target_compile_definitions(tokenspeed_scheduler_gds_benchmark PRIVATE TOKENSPEED_PERSISTENT_RECOVERY_BENCHMARK)
 
     add_executable(tokenspeed_scheduler_gds_intervals_benchmark tests/cpp/benchmark_gds_intervals.cpp)
     target_link_libraries(tokenspeed_scheduler_gds_intervals_benchmark PRIVATE tokenspeed_scheduler_core)
@@ -261,6 +264,12 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     add_executable(tokenspeed_scheduler_hybrid_policy_benchmark tests/cpp/benchmark_hybrid_policy.cpp)
     target_link_libraries(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE csrc tests/cpp)
+
+    add_executable(tokenspeed_scheduler_hybrid_chain_eviction_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_hybrid_chain_eviction.cpp
+    )
+    target_link_libraries(tokenspeed_scheduler_hybrid_chain_eviction_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_hybrid_chain_eviction_benchmark PRIVATE csrc tests/cpp)
 
     add_executable(tokenspeed_scheduler_cache_scan_benchmark
         tests/cpp/benchmark_cache_scans.cpp
@@ -382,7 +391,13 @@ endif()
 # leave members at their defaults are idiomatic here, hence
 # -Wno-missing-field-initializers.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(tokenspeed_scheduler_warning_flags -Wall -Wextra -Wno-missing-field-initializers)
+    set(tokenspeed_scheduler_warning_flags
+        -Wall
+        -Wextra
+        -Wno-missing-field-initializers
+        -Wnon-virtual-dtor
+        -Woverloaded-virtual
+    )
     if(TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS)
         list(APPEND tokenspeed_scheduler_warning_flags -Werror)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

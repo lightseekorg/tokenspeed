@@ -193,6 +193,7 @@ def test_remote_slot_preparation_orders_behind_the_default_stream(monkeypatch):
     executor.default_stream = "default"
     executor.execution_stream = _Stream()
     executor.attn_backend = _Backend()
+    executor.draft_attn_backend = None
     monkeypatch.setattr(
         torch.cuda,
         "stream",
@@ -511,6 +512,7 @@ def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatc
     executor.forward_step = SimpleNamespace(draft_overlap=None)
     executor.nan_guard = SimpleNamespace(reset=lambda _bs: None)
     executor.attn_backend = _Backend()
+    executor.draft_attn_backend = None
     executor.runtime_states = SimpleNamespace(
         bind_stop_criteria=lambda *_a: torch.tensor([3, 5], dtype=torch.int64)
     )

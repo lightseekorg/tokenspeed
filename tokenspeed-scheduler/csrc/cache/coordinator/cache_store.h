@@ -43,12 +43,12 @@
 #include "cache/cache_group.h"
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/eviction_policy.h"
-#include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/group_geometry.h"
 #include "cache/core/active_parents.h"
 #include "cache/core/block_pool.h"
 #include "cache/prefix/boundary_tree.h"
 #include "cache/prefix/checkpoint_tree.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -94,48 +94,13 @@ public:
     // candidates for the write-back policy.
     CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool, BlockPool* host_pool,
                BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-               std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
+               std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound);
     CacheStore(const CacheStore&) = delete;
     ~CacheStore() { ClearGroups(); }
     CacheStore& operator=(const CacheStore&) = delete;
     CacheStore(CacheStore&&) = delete;
     CacheStore& operator=(CacheStore&&) = delete;
 
-    void ConfigureEviction(PrefixCacheEvictionConfig config) {
-        _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
-        config.Validate();
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
-        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument(
-                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
-            (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
-            throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
-        _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
-                "GDS requires at least one State cache group");
-        eviction_config_ = std::move(config);
-        checkpoints_.SetGdsEnabled(UsesGds());
-        checkpoints_.SetRecoveryIndex(UsesGds() ? &recovery_index_ : nullptr);
-        initGdsRanker();
-    }
-    GdsEvictionStats GdsStats() const {
-        auto stats = gds_stats_;
-        stats.watermark = checkpoints_.Watermark();
-        stats.host_watermark = checkpoints_.HostWatermark();
-        const auto dependencies = recovery_index_.GetStats();
-        stats.ready_units = dependencies.ready;
-        stats.device_ready_units = dependencies.device_ready;
-        stats.pending_units = dependencies.pending;
-        stats.disk_recoverable_units = dependencies.disk_recoverable;
-        stats.disk_route_losses = dependencies.disk_route_losses;
-        stats.broken_units = dependencies.broken;
-        stats.dependency_points = dependencies.points;
-        stats.dependency_ranges = dependencies.ranges;
-        stats.dependency_leaves = dependencies.leaves;
-        return stats;
-    }
-    void CommitGdsStats(const GdsEvictionStats& stats) { gds_stats_.Add(stats); }
     std::vector<CacheReleaseStats> ReleaseStats() const {
         std::vector<CacheReleaseStats> result;
         for (std::size_t group = 0; group < Groups().size(); ++group) {
@@ -151,26 +116,11 @@ public:
     }
     const PrefixCacheEvictionConfig& EvictionConfig() const { return eviction_config_; }
     bool WritesBackEvictions() const { return write_back_evictions_; }
+    bool UsesDevicePinnedEntryBound() const noexcept {
+        return use_pinned_entry_bound_ && boundary_tree_.RanksDeviceSegments();
+    }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
-    const RecoveryIndex& RecoveryDependencies() const { return recovery_index_; }
-    GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
-
-    class GdsPlanningRoundGuard {
-    public:
-        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker) noexcept : ranker_{ranker} {
-            if (ranker_) ranker_->BeginRound();
-        }
-        ~GdsPlanningRoundGuard() {
-            if (ranker_) ranker_->EndRound();
-        }
-        GdsPlanningRoundGuard(const GdsPlanningRoundGuard&) = delete;
-        GdsPlanningRoundGuard& operator=(const GdsPlanningRoundGuard&) = delete;
-
-    private:
-        GdsRankWorker* ranker_{nullptr};
-    };
-
-    GdsPlanningRoundGuard BeginGdsPlanningRound() const noexcept { return GdsPlanningRoundGuard{gds_ranker_.get()}; }
+    PrefixMutationSink* PrefixMutations() const noexcept { return checkpoints_.PrefixMutations(); }
 
     std::vector<CacheGroup>& Groups() { return groups_; }
     const std::vector<CacheGroup>& Groups() const { return groups_; }
@@ -398,17 +348,12 @@ public:
     // Drops every group, and with them the index entries holding the trees'
     // nodes, while whoever their entries point at still exists.
     void ClearGroups() {
-        // Shut down the async ranker first so tearing down checkpoints/groups
-        // never pushes into a dying worker or races with background reads.
-        checkpoints_.SetGdsRanker(nullptr);
-        if (gds_ranker_) {
-            gds_ranker_->Shutdown();
-        }
-        // Stop dependency observers before destroying matchers/geometry that
-        // their callbacks read. Entry RAII still releases residency afterward.
+        // Stop observers before destroying checkpoints and groups that their
+        // callbacks read. Entry RAII still releases residency afterward.
+        checkpoints_.SetPrefixMutationSink(nullptr);
+        boundary_tree_.SetDiskGdsObserver({});
         checkpoints_.Clear();
         groups_.clear();
-        gds_ranker_.reset();
     }
 
 private:
@@ -422,7 +367,6 @@ private:
         std::int32_t num_state_groups{0};
     };
     static GroupMetadata buildGroupMetadata(std::span<const CacheGroup> groups, std::int32_t prefix_granularity);
-    void initGdsRanker();
 
     // Reuse the caller's key storage and expand only the selected groups.
     template <typename GroupRange, typename Visit>
@@ -449,12 +393,31 @@ private:
     // its page's chain hash below the full pages, the tail hash from there on.
     CacheKey historyBlockKey(std::size_t group_index, const CompletedPages& completed, std::int32_t block) const;
 
+    friend class CacheCoordinator;
     friend class CacheEvictor;
+    // Coordinator-only entry so store, evictor, and disk stay configured together.
+    void ConfigureEviction(PrefixCacheEvictionConfig config) {
+        _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
+        config.Validate();
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
+            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
+        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
+            throw std::invalid_argument(
+                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+            (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
+            throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
+        _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
+                "GDS requires at least one State cache group");
+        eviction_config_ = std::move(config);
+        checkpoints_.SetGdsEnabled(UsesGds());
+        boundary_tree_.SetGdsEnabled(UsesGds());
+    }
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
     std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
-    GdsEvictionStats gds_stats_;
     bool write_back_evictions_;
+    const bool use_pinned_entry_bound_;
     PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
     BlockPool& pool_;
     BlockPool* const host_pool_;
@@ -463,13 +426,11 @@ private:
     const std::int32_t prefix_granularity_;
     // Built before the groups and dropped after them: their index entries
     // hold the trees' nodes.
-    RecoveryIndex recovery_index_;
     CheckpointTree checkpoints_;
     BoundaryTree boundary_tree_;
     std::vector<CacheGroup> groups_;
     const GroupMetadata metadata_;
     ActiveParents active_parents_;
-    std::unique_ptr<GdsRankWorker> gds_ranker_;
     CacheMutationSink mutation_sink_;
     std::int32_t disk_cleaning_min_tokens_{0};
     std::uint64_t qualifying_host_inserts_{0};

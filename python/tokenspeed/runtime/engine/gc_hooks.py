@@ -44,8 +44,16 @@ from __future__ import annotations
 
 import gc
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 
-__all__ = ["FULL_COLLECTION_INTERVAL", "GcHooks", "freeze_startup_heap"]
+__all__ = [
+    "FULL_COLLECTION_INTERVAL",
+    "GcHooks",
+    "freeze_startup_heap",
+    "freeze_gc",
+    "keep_capture_heap_frozen",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +86,41 @@ def freeze_startup_heap() -> None:
         f"Froze {gc.get_freeze_count():d} startup objects out of garbage "
         "collection; full collections now run between rounds"
     )
+
+
+# On a reload, capture hands the frozen heap directly back to serving.
+# Ordinary startup still unfreezes it between the probe and final capture.
+_keep_frozen = ContextVar("keep_capture_heap_frozen", default=False)
+
+
+@contextmanager
+def keep_capture_heap_frozen():
+    """Let the final serving collection walk only what capture created."""
+    token = _keep_frozen.set(True)
+    try:
+        yield
+    finally:
+        _keep_frozen.reset(token)
+
+
+@contextmanager
+def freeze_gc(enable_cudagraph_gc: bool):
+    """
+    Optimize garbage collection during CUDA graph capture.
+    Clean up, then freeze all remaining objects from being included
+    in future collections if GC is disabled during capture.
+    """
+    gc.collect()
+    should_freeze = not enable_cudagraph_gc
+    if should_freeze:
+        gc.freeze()
+    try:
+        yield
+    finally:
+        if should_freeze:
+            if not _keep_frozen.get():
+                gc.unfreeze()
+            gc.collect()
 
 
 class GcHooks:

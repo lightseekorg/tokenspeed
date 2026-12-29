@@ -150,9 +150,22 @@ def test_mtp_pd_uses_the_loaded_chain_implementation(role, tp, steps):
     assert needs_pd_draft_probs(args, Mtp)
 
 
-def test_ascend_refuses_chains_without_a_draft_probability_kernel():
-    with pytest.raises(ValueError, match="draft probabilities"):
-        _args(sampling_backend="ascend_full")
+@pytest.mark.parametrize("algorithm", ["MTP", "EAGLE3", "DFLASH", "DSPARK", "DUMMY"])
+def test_ascend_chain_w8(algorithm):
+    args = _args(
+        sampling_backend="ascend_full",
+        speculative_algorithm=algorithm,
+        speculative_draft_model_path=None if algorithm == "DUMMY" else "draft",
+        speculative_num_steps=7,
+        speculative_num_draft_tokens=8,
+    )
+    assert args.speculative_num_draft_tokens == 8
+    assert args.speculative_rejection_sample_method == "standard"
+
+
+def test_ascend_cannot_sample_static_eagle4_candidate_heads():
+    with pytest.raises(ValueError, match="does not expose full chain proposal logits"):
+        _args(sampling_backend="ascend_full", speculative_algorithm="EAGLE4")
 
 
 @pytest.mark.parametrize("backend", ["flashinfer", "triton"])
@@ -433,3 +446,29 @@ def test_removed_cli_options_are_refused(options):
         parser.parse_args(["--model", "x"]).speculative_rejection_sample_method
         == "standard"
     )
+
+
+@pytest.mark.parametrize("backend", ["triton", "flashinfer", "greedy"])
+def test_greedy_drafts_resolve_on_mtp_chains(backend):
+    args = _args(speculative_algorithm="MTP", sampling_backend=backend)
+    assert args.speculative_greedy_drafts is False
+    args = _args(
+        speculative_algorithm="MTP",
+        sampling_backend=backend,
+        speculative_greedy_drafts=True,
+    )
+    assert args.sampling_backend == backend
+    assert args.speculative_rejection_sample_method == "standard"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(speculative_algorithm=None),
+        dict(speculative_algorithm="DSPARK"),
+        dict(speculative_algorithm="MTP", sampling_backend="ascend_full"),
+    ],
+)
+def test_greedy_drafts_refuse_everything_but_an_mtp_chain(overrides):
+    with pytest.raises(ValueError, match="--speculative-greedy-drafts requires"):
+        _args(speculative_greedy_drafts=True, **overrides)

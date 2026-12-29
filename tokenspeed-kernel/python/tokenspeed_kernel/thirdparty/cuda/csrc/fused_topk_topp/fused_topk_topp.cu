@@ -203,7 +203,6 @@ __device__ void compactTile(const float* probs, Bounds* b, uint64_t* keys, int l
         const auto* vec = reinterpret_cast<const float4*>(src);
         const float4 a = vec[threadIdx.x];
         const float4 b4 = vec[threadIdx.x + 256];
-        if (clear) clearTile(clear + base, Tile);
         const int i = threadIdx.x * 4;
         collect(a.x, i);
         collect(a.y, i + 1);
@@ -213,9 +212,14 @@ __device__ void compactTile(const float* probs, Bounds* b, uint64_t* keys, int l
         collect(b4.y, i + 1025);
         collect(b4.z, i + 1026);
         collect(b4.w, i + 1027);
+        // Each thread clears exactly the two vectors it has consumed.
+        clearTile(clear + base, Tile);
     } else {
         nv::air_topk_stable::vectorized_process(threadIdx.x, blockDim.x, src, n, collect);
-        if (clear) clearTile(clear + base, n);
+        // The unaligned reader and writer can assign lanes differently.
+        // Finish reading this CTA's tile before clearing it in place.
+        __syncthreads();
+        clearTile(clear + base, n);
     }
     __syncthreads();
     const int count = size;
@@ -233,7 +237,7 @@ __global__ void compactKeys(const float* probs, Bounds* bounds, uint64_t* keys, 
                             float* clear) {
     cudaGridDependencySynchronize();
     Bounds* b = bounds + blockIdx.y;
-    if (clear) clear += size_t(blockIdx.y) * len;
+    clear += size_t(blockIdx.y) * len;
     if (!b->k) return;
     for (int tile = blockIdx.x; tile < capacity(len) / K_TOPK_MAX; tile += gridDim.x) {
         compactTile(probs, b, keys, len, tile * Tile, clear);
@@ -391,24 +395,6 @@ __launch_bounds__(BLOCK_SIZE) __global__ void applyKernel(
     __shared__ float s_cumsum[MAX_K];
     __shared__ int s_cutoff_j;
     __shared__ float s_inv_factor;
-
-    if constexpr (IN_PLACE) {
-        // In place: clear the row (the sort's barriers order the scatter after it).
-        float* row = out_probs + static_cast<size_t>(b) * vocab_size;
-        const int head = min(
-            static_cast<int>(((16u - (reinterpret_cast<uintptr_t>(row) & 15u)) & 15u) >> 2),
-            vocab_size);
-        const int vec_count = (vocab_size - head) >> 2;
-        const int tail_start = head + vec_count * 4;
-        if (static_cast<int>(threadIdx.x) < head) row[threadIdx.x] = 0.0f;
-        float4* row_v = reinterpret_cast<float4*>(row + head);
-        for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
-            row_v[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
-        if (tail_start + static_cast<int>(threadIdx.x) < vocab_size) {
-            row[tail_start + threadIdx.x] = 0.0f;
-        }
-    }
 
     // Build packed keys, sort ascending → descending val, ascending idx on ties.
     uint64_t t_keys[ITEMS_PER_THREAD];
@@ -659,7 +645,7 @@ void invokeFusedTopKTopP(float const* probs, SizeType32 const* topKs, float cons
                  probs, outProbs, vocabSize, topKs, topPs, toppCounters);
 
     launchKernel(enable_pdl, compactKeys, dim3(blocks, batchSize), dim3(256), 0, mainStream,
-                 probs, bounds, candidates, vocabSize, inPlaceSkip ? nullptr : outProbs);
+                 probs, bounds, candidates, vocabSize, outProbs);
     launchKernel(enable_pdl, selectKeys, dim3(batchSize), dim3(256), 0, mainStream,
                  bounds, candidates, vocabSize, topKVals, topKIdx);
 

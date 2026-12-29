@@ -37,6 +37,7 @@ import time
 from dataclasses import replace
 from datetime import timedelta
 from multiprocessing import shared_memory
+from pathlib import Path
 
 import pytest
 import torch
@@ -49,10 +50,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu", exclusive_group="process-groups")
 
-from tokenspeed.runtime.cache.embedding_cache import (  # noqa: E402
-    EmbeddingCache,
-    TieredEmbeddingCache,
-)
+from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage  # noqa: E402
 from tokenspeed.runtime.engine.gc_hooks import (  # noqa: E402
     FULL_COLLECTION_INTERVAL,
     freeze_startup_heap,
@@ -64,7 +62,6 @@ from tokenspeed.runtime.epd.encode_host import (  # noqa: E402
     SendRing,
     assign_encoded_embeddings,
     embedding_cache_bytes,
-    make_embedding_cache,
 )
 from tokenspeed.runtime.epd.encode_worker import EncodeRequest  # noqa: E402
 from tokenspeed.runtime.multimodal.embedder import EncoderSpec  # noqa: E402
@@ -107,6 +104,8 @@ def test_native_encode_settings_report_the_group_local_metric_rank(
         ring_deepstack_base=0,
         max_batch_tokens=128,
         max_batch_items=2,
+        cache_device_bytes=1024,
+        cache_host_pages=0,
         metrics_enabled=True,
         metrics_prometheus_dir=None,
         metrics_relay_endpoint=None,
@@ -163,8 +162,10 @@ def _plane(
     slots=4,
     slot_bytes=1024,
     cache_bytes=1 << 20,
+    host_bytes=0,
     deepstack=False,
     metrics_options=None,
+    tp_cpu_group=None,
 ):
     ring = SendRing(
         slots=slots,
@@ -175,10 +176,10 @@ def _plane(
     )
     plane = EncodeDataPlane(
         model=tower,
-        cache=EmbeddingCache(cache_bytes),
+        cache=EmbeddingStorage(cache_bytes, host_bytes, torch.device("cpu")),
         ring=ring,
         device="cpu",
-        tp_cpu_group=None,
+        tp_cpu_group=tp_cpu_group,
         metrics_options=metrics_options,
     )
     return plane, ring
@@ -199,12 +200,7 @@ def _slot(ring: SendRing, slot: int, rows: int) -> torch.Tensor:
 def test_a_batch_runs_the_tower_once_and_lands_in_its_slots():
     tower = _Tower()
     plane, ring = _plane(tower)
-    assert plane.admit(
-        [(1, _frames(_item(7, 3), room=1)), (2, _frames(_item(8, 2), room=2))]
-    ) == [
-        False,
-        False,
-    ]
+    plane.admit([(1, _frames(_item(7, 3), room=1)), (2, _frames(_item(8, 2), room=2))])
     plane.encode([(1, 2), (2, 0)])
     assert tower.calls == [[7, 8]]
     # Copies on the host finish at once.
@@ -223,8 +219,9 @@ def test_a_cached_image_skips_the_tower_but_still_lands():
     plane.admit([(1, _frames(_item(7, 3), room=1))])
     plane.encode([(1, 0)])
     plane.encoded()
-    # The same image again: the cache answers at admission.
-    assert plane.admit([(2, _frames(_item(7, 3), room=2))]) == [True]
+    plane.apply_cache([], [], (1, 7), [], [])
+    plane.admit([(2, _frames(_item(7, 3), room=2))])
+    plane.apply_cache([], [(2, 7)], None, [], [])
     plane.encode([(2, 1)])
     assert tower.calls == [[7]]
     assert plane.encoded()[0][:3] == (2, None, 3)
@@ -243,11 +240,19 @@ def test_a_cached_image_keeps_its_deepstack_rows():
         def separate_deepstack_embeds(embedding):
             return embedding[:, :HIDDEN], embedding[:, HIDDEN:]
 
-    plane, ring = _plane(DeepTower(), deepstack=True)
+    plane, ring = _plane(
+        DeepTower(), deepstack=True, cache_bytes=64, host_bytes=2 << 20
+    )
     plane.admit([(1, _frames(_item(5, 2), room=1))])
     plane.encode([(1, 0)])
     assert plane.encoded()[0][6:] == (HIDDEN, 2 * HIDDEN * 4)
-    assert plane.admit([(2, _frames(_item(5, 2), room=2))]) == [True]
+    plane.apply_cache([], [], (1, 5), [], [])
+    plane.admit([(3, _frames(_item(6, 2)))])
+    plane.encode([(3, 0)])
+    plane.encoded()
+    plane.apply_cache([], [], (3, 6), [(5, [0])], [])
+    plane.admit([(2, _frames(_item(5, 2), room=2))])
+    plane.apply_cache([(5, [0])], [(2, 5)], None, [(6, [0])], [])
     plane.encode([(2, 1)])
     # Both halves go out on a hit.
     assert plane.encoded()[0][6:] == (HIDDEN, 2 * HIDDEN * 4)
@@ -281,10 +286,18 @@ def test_an_item_larger_than_its_slot_fails_alone():
 def test_a_request_with_two_items_is_taken_but_not_kept():
     plane, _ = _plane(_Tower())
     # The host refuses it and releases it; the cache is not consulted.
-    assert plane.admit([(1, _frames(_item(7, 1), _item(8, 1), room=1))]) == [False]
-    plane.release([1])
-    with pytest.raises(KeyError):
-        plane.encode([(1, 0)])
+    item = _item(7, 1)
+    handle = ShmTensorHandle.publish(item.feature)
+    item.feature, item.feature_shm = None, handle
+    try:
+        plane.admit([(1, _frames(item, _item(8, 1), room=1))])
+        assert not Path("/dev/shm", handle.shm_name).exists()
+        assert handle.shm_name not in Path("/proc/self/maps").read_text()
+        plane.release([1])
+        with pytest.raises(KeyError):
+            plane.encode([(1, 0)])
+    finally:
+        handle.release()
 
 
 def test_a_full_collection_runs_every_interval_of_batches():
@@ -301,7 +314,7 @@ def test_a_full_collection_runs_every_interval_of_batches():
 
     gc.callbacks.append(record)
     try:
-        plane, _ = _plane(_Tower())
+        plane, _ = _plane(_Tower(), cache_bytes=0)
         for batch in range(1, 2 * FULL_COLLECTION_INTERVAL + 1):
             plane.admit([(batch, _frames(_item(7, 1), room=batch))])
             plane.encode([(batch, 0)])
@@ -322,14 +335,14 @@ def test_a_copy_is_reported_only_once_it_finished():
     )
     plane = EncodeDataPlane(
         model=tower,
-        cache=EmbeddingCache(1 << 20),
+        cache=EmbeddingStorage(1 << 20, 0, torch.device("cuda")),
         ring=ring,
         device="cuda",
         tp_cpu_group=None,
     )
     item = _item(7, 3)
     item.feature = item.feature.cuda()
-    plane._items[1] = item
+    plane._items[1] = (item, False)
     torch.cuda.synchronize()
     # Hold the stream behind a long kernel so the copy is still queued.
     torch.cuda._sleep(1 << 30)
@@ -342,6 +355,62 @@ def test_a_copy_is_reported_only_once_it_finished():
 # --- shared-memory pixels across the TP ranks ---
 
 
+@pytest.mark.parametrize("name", ["", "/", ".", "..", "a/b", "/a/b"])
+def test_admission_rejects_invalid_pixel_segment_names(name):
+    plane, _ = _plane(_Tower())
+    item = _item(7, 3)
+    item.feature_shm = ShmTensorHandle(
+        name, tuple(item.feature.shape), item.feature.dtype
+    )
+    item.feature = None
+    with pytest.raises(ValueError, match="Invalid pixel SHM name"):
+        plane.admit([(1, _frames(item))])
+
+
+def test_queued_pixels_keep_only_the_mapping_until_hit_miss_or_release():
+    class PinnedTower(_Tower):
+        def image_encoder(self, items):
+            assert all(item.feature.is_pinned() for item in items)
+            return super().image_encoder(items)
+
+    tower = PinnedTower()
+    plane, ring = _plane(tower)
+    plane._cache.stage(0, (torch.full((3, HIDDEN), 7.0), None))
+    plane.apply_cache([], [], (0, 7), [], [])
+    handles = {}
+
+    def mapped():
+        regions = Path("/proc/self/maps").read_text()
+        return {key for key, handle in handles.items() if handle.shm_name in regions}
+
+    try:
+        requests = []
+        for key in (7, 8, 9):
+            item = _item(key, 3)
+            handles[key] = ShmTensorHandle.publish(item.feature)
+            item.feature, item.feature_shm = None, handles[key]
+            requests.append((key, _frames(item, room=key)))
+        plane.admit(requests)
+        assert mapped() == {7, 8, 9}
+        targets = [fd.resolve().name for fd in Path("/proc/self/fd").iterdir()]
+        for handle in handles.values():
+            assert not Path("/dev/shm", handle.shm_name).exists()
+            assert all(handle.shm_name not in target for target in targets)
+
+        plane.release([9])
+        assert mapped() == {7, 8}
+        plane.apply_cache([], [(7, 7)], None, [], [])
+        assert mapped() == {8}
+        plane.encode([(7, 0), (8, 1)])
+        assert not mapped()
+        assert tower.calls == [[8]]
+        assert torch.equal(_slot(ring, 0, 3), torch.full((3, HIDDEN), 7.0))
+        assert torch.equal(_slot(ring, 1, 3), torch.full((3, HIDDEN), 8.0))
+    finally:
+        for handle in handles.values():
+            handle.release()
+
+
 def _admit_on_rank(rank, rendezvous, metadata, cached):
     dist.init_process_group(
         "gloo",
@@ -351,18 +420,10 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         timeout=timedelta(seconds=20),
     )
     try:
-        cache = EmbeddingCache(1 << 20)
+        plane, ring = _plane(_Tower(), slots=1, tp_cpu_group=dist.group.WORLD)
         if cached:
-            cache.put(0, (torch.zeros(3, HIDDEN), None), 48)
-        plane = EncodeDataPlane(
-            model=_Tower(),
-            cache=cache,
-            ring=SendRing(
-                slots=1, slot_bytes=1024, deepstack=False, device="cpu", http_rvq=False
-            ),
-            device="cpu",
-            tp_cpu_group=dist.group.WORLD,
-        )
+            plane._cache.stage(10, (torch.zeros(3, HIDDEN), None))
+            plane.apply_cache([], [], (10, 0), [], [])
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
             hash=0,
@@ -373,16 +434,41 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         # opened it.
         if rank == 1:
             time.sleep(0.5)
-        assert plane.admit([(1, _frames(item))]) == [cached]
-        if not cached:
-            assert torch.equal(plane._items[1].feature, torch.arange(12).reshape(3, 4))
+        # Both requests refer to one publication. Reuse its name while the
+        # original pixels are still queued on both ranks.
+        plane.admit([(1, _frames(item)), (2, _frames(item, room=2))])
+        dist.barrier()
+        if rank == 0:
+            replacement = shared_memory.SharedMemory(
+                name=metadata[0], create=True, size=3
+            )
+            replacement.buf[:] = b"new"
+            replacement.close()
+        dist.barrier()
+        second, _ = plane._items[2]
+        assert torch.equal(
+            second.feature, torch.arange(12, dtype=torch.float32).reshape(3, HIDDEN)
+        )
+        del second
+        plane.release([2])
+        if cached:
+            plane.apply_cache([], [(1, 0)], None, [], [])
+        plane.encode([(1, 0)])
+        expected = (
+            torch.zeros(3, HIDDEN)
+            if cached
+            else torch.arange(12, dtype=torch.float32).reshape(3, HIDDEN)
+        )
+        assert torch.equal(_slot(ring, 0, 3), expected)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["cache-miss", "cache-hit"])
-def test_the_ranks_open_every_segment_before_any_consumes_one(tmp_path, cached):
-    handle = ShmTensorHandle.publish(torch.arange(12).reshape(3, 4))
+def test_ranks_keep_original_pixels_when_the_producer_reuses_a_name(tmp_path, cached):
+    handle = ShmTensorHandle.publish(
+        torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    )
     try:
         mp.spawn(
             _admit_on_rank,
@@ -393,9 +479,72 @@ def test_the_ranks_open_every_segment_before_any_consumes_one(tmp_path, cached):
             ),
             nprocs=2,
         )
-        # Consumed on a hit too.
-        with pytest.raises(FileNotFoundError):
-            shared_memory.SharedMemory(name=handle.shm_name)
+        replacement = shared_memory.SharedMemory(name=handle.shm_name)
+        try:
+            assert bytes(replacement.buf) == b"new"
+        finally:
+            replacement.close()
+    finally:
+        handle.release()
+
+
+def _pin_failure_on_rank(rank, rendezvous, metadata):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        tower = _Tower()
+        plane, ring = _plane(tower, tp_cpu_group=dist.group.WORLD)
+        plane._cache.stage(0, (torch.full((3, HIDDEN), 7.0), None))
+        plane.apply_cache([], [], (0, 7), [], [])
+        miss = _item(8, 3)
+        miss.feature, miss.feature_shm = None, ShmTensorHandle(*metadata)
+        plane.admit([(1, _frames(miss)), (2, _frames(_item(7, 3), room=2))])
+        plane.apply_cache([], [(2, 7)], None, [], [])
+
+        # Simulate one rank running out of pinned memory. The sender must
+        # already be able to collect the hit when pinning starts.
+        ready = []
+
+        def out_of_memory(tensor):
+            ready.extend(plane.encoded())
+            raise RuntimeError("pinned memory exhausted")
+
+        with pytest.MonkeyPatch.context() as patch:
+            if rank == 1:
+                patch.setattr(torch.Tensor, "pin_memory", out_of_memory)
+            plane.encode([(1, 0), (2, 1)])
+        if rank == 1:
+            assert [result[0] for result in ready] == [2]
+        hit, failed = ready + plane.encoded()
+        assert hit[:2] == (2, None)
+        assert torch.equal(_slot(ring, 1, 3), torch.full((3, HIDDEN), 7.0))
+        assert failed[0] == 1 and "pin" in failed[1]
+        assert tower.calls == []
+
+        plane.admit([(3, _frames(_item(9, 3), room=3))])
+        plane.encode([(3, 0)])
+        assert plane.encoded()[0][:2] == (3, None)
+        assert tower.calls == [[9]]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_a_pin_failure_on_one_rank_preserves_hits_and_skips_the_tower(tmp_path):
+    handle = ShmTensorHandle.publish(torch.full((3, HIDDEN), 8.0))
+    try:
+        mp.spawn(
+            _pin_failure_on_rank,
+            args=(
+                f"file://{tmp_path / 'rendezvous'}",
+                (handle.shm_name, handle.shape, handle.dtype),
+            ),
+            nprocs=2,
+        )
     finally:
         handle.release()
 
@@ -432,10 +581,24 @@ def test_the_cache_capacity_knobs(monkeypatch):
     monkeypatch.setenv(field.name, "-5")
     with pytest.raises(ValueError, match=field.name):
         embedding_cache_bytes(field)
-    tiered = make_embedding_cache(4 << 30, 8 << 30, "cuda:0")
-    assert type(tiered) is TieredEmbeddingCache
-    assert (tiered.l1.capacity_bytes, tiered.l2.capacity_bytes) == (4 << 30, 8 << 30)
-    assert type(make_embedding_cache(4 << 30, 0, "cuda:0")) is EmbeddingCache
+
+
+def test_mixed_batch_publishes_hits_even_if_the_tower_fails():
+    tower = _Tower()
+    plane, ring = _plane(tower)
+    plane.admit([(1, _frames(_item(7, 3)))])
+    plane.encode([(1, 0)])
+    plane.encoded()
+    plane.apply_cache([], [], (1, 7), [], [])
+    tower._fail = RuntimeError("bad grid")
+    plane.admit([(2, _frames(_item(9, 3))), (3, _frames(_item(7, 3)))])
+    plane.apply_cache([], [(3, 7)], None, [], [])
+    plane.encode([(2, 0), (3, 1)])
+    hit, miss = plane.encoded()
+    assert hit[:2] == (3, None)
+    assert miss[0] == 2 and "bad grid" in miss[1]
+    assert torch.equal(_slot(ring, 1, 3), torch.full((3, HIDDEN), 7.0))
+    assert tower.calls == [[7], [9]]
 
 
 def test_npu_encode_lands_rows_on_selected_device():
@@ -449,7 +612,7 @@ def test_npu_encode_lands_rows_on_selected_device():
     )
     plane = EncodeDataPlane(
         model=tower,
-        cache=EmbeddingCache(1 << 20),
+        cache=EmbeddingStorage(1 << 20, 0, device),
         ring=ring,
         device=device,
         tp_cpu_group=None,
@@ -461,7 +624,7 @@ def test_npu_encode_lands_rows_on_selected_device():
         item = _item(7, 3)
         item.feature = item.feature.to(device)
         # Admission reads CPU wire frames; seed an NPU tensor to test the device copy.
-        plane._items[1] = item
+        plane._items[1] = (item, False)
         plane.encode([(1, 0)])
         torch.npu.synchronize()
         assert plane.encoded()[0][:3] == (1, None, 3)
@@ -497,7 +660,10 @@ def test_metric_observer_sees_cached_admissions_and_disables_on_failure():
     plane, _ = _plane(Tower(), metrics_options={})
     plane.enter_forward_thread()
     for admission in (1, 2):
-        assert plane.admit([(admission, _frames(_item(7, 2)))]) == [admission == 2]
+        plane.admit([(admission, _frames(_item(7, 2)))])
+        if admission == 2:
+            plane.apply_cache([], [], (1, 7), [], [])
+            plane.apply_cache([], [(2, 7)], None, [], [])
         plane.encode([(admission, 0)])
         assert plane.encoded()[0][1] is None
     assert calls == [("start", 0), ("admit", 1), ("encoded", 0)]

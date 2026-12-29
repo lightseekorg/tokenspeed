@@ -32,6 +32,7 @@
 
 #include "cache/coordinator/eviction_policy.h"
 #include "cache/coordinator/gds_rank_types.h"
+#include "cache/prefix/prefix_mutation.h"
 
 namespace tokenspeed {
 
@@ -65,7 +66,7 @@ struct GdsRankConfig {
 // Never dereferences live CacheStore/BlockPool/PrefixCacheIndex memory.
 // Guarantees 100% deterministic TP8 snapshots by tagging every batch with a monotonic
 // commit_epoch and serving exact target_epoch snapshots.
-class GdsRankWorker {
+class GdsRankWorker final : public PrefixMutationSink {
 public:
     explicit GdsRankWorker(GdsRankConfig config);
     ~GdsRankWorker();
@@ -75,8 +76,10 @@ public:
     // Must be called on the main scheduler thread before CacheStore tears down groups/trees.
     void Shutdown() noexcept;
 
-    // Main-thread O(1) mutation ingestion. Ignored after Shutdown().
-    void PushEvent(GdsMutationEvent event) noexcept {
+    void Emit(PrefixMutationEvent event) noexcept override { PushEvent(std::move(event)); }
+
+    // Main-thread O(1) mutation ingestion without taking the queue lock. Ignored after Shutdown().
+    void PushEvent(PrefixMutationEvent event) noexcept {
         if (!accepting_) return;
         pending_events_.push_back(std::move(event));
     }
@@ -86,9 +89,10 @@ public:
     // Scheduler planning round lifecycle (deterministic TP8 1-round pipeline):
     // BeginRound() pins the target epoch to the batch already submitted at the end of the
     // previous round (so NPU forward execution overlaps background ranking).
-    // EndRound() submits all mutations accumulated during the round asynchronously.
+    // EndRound(flush_on_end) submits accumulated mutations asynchronously when flush_on_end is
+    // true and a structural cache mutation (or periodic refresh stride) occurred.
     void BeginRound() noexcept;
-    void EndRound() noexcept;
+    void EndRound(bool flush_on_end) noexcept;
 
     // Submits pending events asynchronously and returns their assigned commit_epoch.
     std::uint64_t FlushAsync() noexcept;
@@ -103,41 +107,54 @@ public:
     //   flushes pending events and returns the up-to-date snapshot.
     std::shared_ptr<const GdsRankSnapshot> CurrentSnapshot();
 
-    // Deterministic wait for an exact epoch (from the ring buffer or latest if already >= epoch).
+    // Non-blocking read of the most recently completed background snapshot.
+    // Never flushes pending events and never waits for the worker thread; used for
+    // telemetry/metrics export so periodic stat scrapes do not stall the event loop.
+    std::shared_ptr<const GdsRankSnapshot> LatestSnapshot() const;
+
+    // Deterministic wait for an exact epoch from the snapshot ring buffer.
     std::shared_ptr<const GdsRankSnapshot> SnapshotAt(std::uint64_t target_epoch);
+
+    // Test-only reference oracle: synchronizes the worker to a quiescent epoch and builds a
+    // full-tree snapshot directly from MirrorState to verify equivalence with the unified
+    // production O(N_mem) snapshot path.
+    std::shared_ptr<const GdsRankSnapshot> SnapshotFullTreeForTest();
 
     const GdsRankConfig& Config() const noexcept { return config_; }
 
 private:
     struct PendingBatch {
         std::uint64_t epoch{0};
-        std::vector<GdsMutationEvent> events;
+        std::vector<PrefixMutationEvent> events;
     };
 
     struct MirrorState;
 
     void workerLoop();
     void applyBatch(const PendingBatch& batch);
-    std::shared_ptr<const GdsRankSnapshot> buildSnapshot(std::uint64_t epoch);
+    std::shared_ptr<const GdsRankSnapshot> buildSnapshot(std::uint64_t epoch, bool force_full_tree = false) const;
 
     GdsRankConfig config_;
     bool accepting_{true};
 
-    // Main-thread-only event staging and round state (zero lock on PushEvent!).
-    std::vector<GdsMutationEvent> pending_events_;
+    // Main-thread-only event staging and round state (no queue lock on Emit/PushEvent).
+    std::vector<PrefixMutationEvent> pending_events_;
     std::uint64_t submitted_epoch_{0};
     std::optional<std::uint64_t> round_target_epoch_;
     std::size_t round_depth_{0};
 
     // Shared between main thread and worker thread.
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable worker_cv_;
     std::condition_variable ready_cv_;
     std::deque<PendingBatch> queue_;
     bool stop_{false};
     std::uint64_t completed_epoch_{0};
+    std::optional<std::uint64_t> pinned_epoch_;
+    std::optional<std::uint64_t> waiting_epoch_;
+    std::shared_ptr<const GdsRankSnapshot> empty_snapshot_;
     std::shared_ptr<const GdsRankSnapshot> latest_snapshot_;
-    static constexpr std::size_t kRingSize = 8;
+    static constexpr std::size_t kRingSize = 32;
     std::deque<std::shared_ptr<const GdsRankSnapshot>> snapshot_ring_;
 
     std::unique_ptr<MirrorState> mirror_;

@@ -18,103 +18,141 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Unit tests for the EPD vision-embedding cache.
+"""Tensor and Host page lifetime under ordered encoder cache plans."""
 
-These exercise pure Python logic (no GPU, no model, no torch import): the
-bytes-bounded LRU and the two-tier (L1 VRAM + L2 host DRAM) cache that let
-duplicate images skip the vision tower.
-"""
+import sys
+from pathlib import Path
 
-from __future__ import annotations
+import pytest
+import torch
 
-from tokenspeed.runtime.cache.embedding_cache import (
-    EmbeddingCache,
-    TieredEmbeddingCache,
+from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage
+from tokenspeed.runtime.cache.l2 import embedding
+from tokenspeed.runtime.cache.l2.embedding import PAGE_BYTES
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
+
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or torch.version.cuda is None,
+                reason="needs NVIDIA CUDA",
+            ),
+        ),
+    ]
 )
+def device(request):
+    return request.param
 
 
-# --------------------------------------------------------------------------- #
-# EmbeddingCache
-# --------------------------------------------------------------------------- #
-def test_cache_hit_miss_and_counters():
-    c = EmbeddingCache(capacity_bytes=1000)
-    assert c.get("a") is None
-    assert c.misses == 1
-    c.put("a", "embA", nbytes=100)
-    assert c.get("a") == "embA"
-    assert c.hits == 1
-    assert len(c) == 1
-    assert c.current_bytes == 100
+def test_capacity_is_whole_pages():
+    cpu = torch.device("cpu")
+    assert EmbeddingStorage(128, 0, cpu).host is None
+    assert EmbeddingStorage(0, 8 << 20, cpu).host is None
+    for mib, pages in [(1, 1), (2, 1), (3, 1), (4, 2)]:
+        storage = EmbeddingStorage(128, mib << 20, cpu)
+        assert storage.host.page_count == pages
+        assert storage.host.buffer.nbytes == pages * PAGE_BYTES
 
 
-def test_cache_lru_eviction_by_bytes():
-    c = EmbeddingCache(capacity_bytes=250)
-    c.put("a", "A", 100)
-    c.put("b", "B", 100)
-    # Touch "a" so "b" becomes the LRU victim.
-    assert c.get("a") == "A"
-    c.put("c", "C", 100)  # 300 > 250 -> evict LRU ("b")
-    assert "a" in c
-    assert "c" in c
-    assert "b" not in c
-    assert c.current_bytes == 200
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires pinned memory")
+def test_pinned_l2_fits_its_budget_after_allocator_rounding():
+    from tokenspeed.runtime.cache.transfer.lanes import pinned_host_bytes
+
+    budget = 3 * PAGE_BYTES
+    buffer = embedding._allocate_pinned(budget)
+    assert buffer.is_pinned()
+    assert buffer.nbytes > 0 and buffer.nbytes % PAGE_BYTES == 0
+    assert pinned_host_bytes(buffer.nbytes) <= budget
+    assert pinned_host_bytes(buffer.nbytes + PAGE_BYTES) > budget
 
 
-def test_cache_skips_item_larger_than_capacity():
-    c = EmbeddingCache(capacity_bytes=50)
-    c.put("a", "A", 10)
-    c.put("big", "B", 100)  # too big to ever retain; must not evict "a"
-    assert "big" not in c
-    assert "a" in c
-    assert c.current_bytes == 10
+def test_minimum_host_cache_can_evict_and_reload_the_same_hit(device):
+    value = torch.arange(16, dtype=torch.float32, device=device)
+    other = value + 1
+    storage = EmbeddingStorage(value.nbytes, 1 << 20, torch.device(device))
+    storage.stage(1, (value, None))
+    storage.apply([], [], (1, 7), [], [])
+    storage.stage(2, (other, None))
+    if device == "cuda":
+        torch.cuda.synchronize()  # The send-slot event fences the outputs in serving.
+    storage.apply([], [], (2, 8), [(7, [0])], [])
+    # Both hits need to survive even though only one fits in L1.
+    hits = storage.apply([(7, [0])], [(3, 7), (4, 8)], None, [(7, [0])], [])
+    assert torch.equal(hits[0][1][0], value)
+    assert torch.equal(hits[1][1][0], other)
+    [(_, (restored, _))] = storage.apply([(7, [0])], [(5, 7)], None, [(8, [0])], [])
+    assert torch.equal(restored, value)
 
 
-# --------------------------------------------------------------------------- #
-# TieredEmbeddingCache (L1 VRAM + L2 host DRAM)
-#
-# Inject identity / tagging copy functions so the tiering logic is exercised
-# without a GPU (the production defaults call .cpu()/.to(device) on real
-# tensors). Sizes are tiny so eviction is easy to drive.
-# --------------------------------------------------------------------------- #
-def _tiered(l1, l2, *, to_host=lambda v: v, to_device=lambda v: v):
-    return TieredEmbeddingCache(l1, l2, to_host=to_host, to_device=to_device)
+@pytest.mark.parametrize("deepstack", [False, True])
+def test_one_cached_item_does_not_retain_the_packed_tower_output(device, deepstack):
+    packed = torch.arange(64, dtype=torch.float32, device=device).reshape(8, 8)
+    row = packed[3:4]
+    # Even a column slice is contiguous for a single token.
+    main, deep = (row[:, :2], row[:, 2:]) if deepstack else (row, None)
+    storage = EmbeddingStorage(row.nbytes, 0, torch.device(device))
+    storage.stage(1, (main, deep))
+    storage.apply([], [], (1, 42), [], [])
+    [(_, cached)] = storage.apply([], [(2, 42)], None, [], [])
+    for actual, expected in zip(cached, (main, deep), strict=True):
+        if expected is None:
+            assert actual is None
+        else:
+            assert torch.equal(actual, expected)
+            assert actual.untyped_storage().nbytes() == expected.nbytes
 
 
-def test_tiered_demote_on_l1_eviction():
-    # L1 holds one 100B entry; the second put evicts the first down to L2.
-    tc = _tiered(150, 1000)
-    tc.put("a", "A", 100)
-    tc.put("b", "B", 100)  # 200 > 150 -> "a" demoted to L2
-    assert "a" not in tc.l1 and "a" in tc.l2  # exclusive
-    assert "b" in tc.l1 and "b" not in tc.l2
-    assert tc.demotions == 1
-    # Aggregate views span both tiers.
-    assert "a" in tc and "b" in tc  # TieredEmbeddingCache.__contains__
-    assert len(tc) == 2  # __len__ = len(l1) + len(l2)
+def test_admitted_tensors_survive_a_same_key_replacement():
+    storage = EmbeddingStorage(32, 0, torch.device("cpu"))
+    first = torch.arange(8, dtype=torch.int32)
+    second = first + 10
+    storage.stage(1, (first, None))
+    storage.apply([], [], (1, 0), [], [])
+    [(_, (previous, _))] = storage.apply([], [(22, 0)], None, [], [])
+    storage.stage(2, (second, None))
+    storage.apply([], [], (2, 0), [], [])
+    [(_, (current, _))] = storage.apply([], [(23, 0)], None, [], [])
+    assert torch.equal(previous, first)
+    assert torch.equal(current, second)
 
 
-def test_tiered_promote_on_l2_hit_is_exclusive():
-    tc = _tiered(150, 1000)
-    tc.put("a", "A", 100)
-    tc.put("b", "B", 100)  # "a" -> L2
-    # Hit on "a": promoted back to L1, removed from L2; "b" (now LRU) demotes.
-    assert tc.get("a") == "A"
-    assert (tc.l1_hits, tc.l2_hits, tc.misses) == (0, 1, 0)
-    assert tc.promotions == 1
-    assert "a" in tc.l1 and "a" not in tc.l2
-    assert "b" in tc.l2 and "b" not in tc.l1
-    assert tc.demotions == 2  # "a" out, then "b" out
-    # Aggregate `hits` includes L2 hits (here l1_hits=0, l2_hits=1).
-    assert tc.hits == 1
-
-
-def test_tiered_l2_disabled_behaves_single_tier():
-    # L2 capacity 0: demote is a no-op, nothing is ever promoted.
-    tc = _tiered(150, 0)
-    tc.put("a", "A", 100)
-    tc.put("b", "B", 100)  # "a" evicted; L2 can't hold it -> truly dropped
-    assert "a" not in tc.l1 and "a" not in tc.l2
-    assert tc.demotions == 0
-    assert tc.get("a") is None
-    assert tc.misses == 1
-    assert "b" in tc.l1
+def test_load_before_reusing_pages_with_deepstack(device, monkeypatch):
+    # Force separate registrations for adjacent pages without allocating GiBs.
+    monkeypatch.setattr(embedding, "_REGISTER_CHUNK_BYTES", PAGE_BYTES)
+    storage = EmbeddingStorage(3 * PAGE_BYTES, 3 * PAGE_BYTES, torch.device(device))
+    rows = PAGE_BYTES // 4 + 8
+    first = (
+        torch.arange(rows, device=device, dtype=torch.float32).reshape(-1, 4),
+        torch.full((rows, 3), -2, device=device, dtype=torch.float16),
+    )
+    second = (torch.full((rows, 2), 9, device=device, dtype=torch.float32), None)
+    storage.stage(1, first)
+    storage.stage(2, second)
+    storage.apply([], [], (1, 1), [], [])
+    if device == "cuda":
+        assert storage.host.buffer.is_pinned()
+        torch.cuda.synchronize()
+        previous = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        storage.apply([], [], (2, 2), [(1, [2, 0, 1])], [])
+        restored = storage.apply(
+            [(1, [2, 0, 1])], [(3, 1), (4, 1)], None, [(2, [1, 2, 0])], []
+        )
+        again = storage.apply([(2, [1, 2, 0])], [(5, 2)], None, [(1, [2, 1, 0])], [])
+    finally:
+        if device == "cuda":
+            torch.cuda.set_sync_debug_mode(previous)
+    for _, (main, deep) in restored:
+        assert torch.equal(main, first[0])
+        assert torch.equal(deep, first[1])
+    assert torch.equal(again[0][1][0], second[0])
+    assert again[0][1][1] is None

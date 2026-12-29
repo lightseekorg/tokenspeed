@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Block-scaled experts preserve portable rounding, remote rows and graph inputs."""
+"""Test block-scaled expert projections, remote rows and graph inputs."""
 
 import pytest
 import torch
@@ -102,6 +102,8 @@ _EXPERT_MM_SHAPES = {
             ("mxfp8", False, False, 2, "ragged"),
             ("mxfp8", False, True, 3, "whole"),
             ("mxfp8", False, False, 0, "few-programs"),
+            ("mxfp8", False, False, 2, "few-programs"),
+            ("mxfp8", False, False, 3, "few-programs"),
             ("mxfp8", True, True, 1, "ragged"),
             ("mxfp8", True, False, 2, "whole"),
             ("mxfp8", True, True, 3, "few-programs"),
@@ -164,15 +166,6 @@ def test_expert_mm_masking_and_runtime_rows(
             per_token,
             fmt == "nvfp4",
         )
-        _expert_mm[(programs,)](
-            *args,
-            16,
-            64,
-            64,
-            num_warps=4,
-            num_stages=2,
-            enable_fp_fusion=False,
-        )
         # BF16 activations: the exact values of the codes the reference decodes.
         x_operand = xb if bf16_x else q
         gluon_block_scaled_moe_routes_mm_gfx950[(programs,)](
@@ -187,7 +180,31 @@ def test_expert_mm_masking_and_runtime_rows(
             enable_fp_fusion=False,
             **GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         )
-        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+        if fmt == "mxfp8" and not bf16_x:
+            values = dequantize_fp8_groups(q, qs, 32)
+            bank = dequantize_fp8_groups(w, ws, 32)
+            for expert in (0, 1):
+                rows = torch.where(ids.flatten() == 10 + expert)[0]
+                source = rows // top_k if per_token else rows
+                expected = values[source] @ bank[expert].T
+                # Scaled MFMA sums to about 2^-17 of the row norm, not FP32
+                # exactly, so bound the error by the row norm, not the value.
+                error = (actual[rows].float() - expected.bfloat16().float()).abs()
+                limit = 2**-7 * expected.abs() + 2**-14 * expected.norm(
+                    dim=1, keepdim=True
+                )
+                assert (error <= limit).all()
+        else:
+            _expert_mm[(programs,)](
+                *args,
+                16,
+                64,
+                64,
+                num_warps=4,
+                num_stages=2,
+                enable_fp_fusion=False,
+            )
+            torch.testing.assert_close(actual, reference, atol=0, rtol=0)
         assert actual.view(tokens, top_k, n)[ids == 13].count_nonzero() == 0
 
     execute(8)
@@ -197,9 +214,9 @@ def test_expert_mm_masking_and_runtime_rows(
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
-# No tokens, one, a partial second row tile, and both sides of the switch to
-# prefill tiles at 1024 tokens.
-@pytest.mark.parametrize("tokens", [0, 1, 17, 1023, 1024])
+# No tokens, one, a partial second row tile, and both sides of the switches to
+# 32-row MXFP8 tiles at 512 tokens and to prefill tiles at 1024 tokens.
+@pytest.mark.parametrize("tokens", [0, 1, 17, 511, 512, 1023, 1024])
 # Ragged widths take the masked loop; 256-wide ones whole ring tiles.
 @pytest.mark.parametrize("hidden,intermediate", [(160, 96), (256, 256)])
 def test_registered_routes_preserve_bf16_boundaries(fmt, tokens, hidden, intermediate):
@@ -235,8 +252,15 @@ def test_registered_routes_preserve_bf16_boundaries(fmt, tokens, hidden, interme
     reference = routes("triton")
     actual = routes("gluon")
     automatic = routes(None)
-    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
-    torch.testing.assert_close(automatic, reference, atol=0, rtol=0)
+    if fmt == "mxfp8" and tokens >= 1024:
+        # Prefill takes scaled MFMA. A different FP32 sum can move a SwiGLU
+        # code across a midpoint.
+        error = (actual.float() - reference.float()).norm()
+        assert error <= 2**-7 * reference.float().norm()
+        assert actual[ids == 13].count_nonzero() == 0
+    else:
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+    torch.testing.assert_close(automatic, actual, atol=0, rtol=0)
 
 
 def test_expert_graph_replay_reads_changed_routes_and_values():

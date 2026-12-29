@@ -37,6 +37,7 @@ from tokenspeed.runtime.grammar.inkling2_json import (
     json_framing,
 )
 from tokenspeed.runtime.grammar.reasoning_structural_tag import reasoning_grammar
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
 
 xgrammar = pytest.importorskip("xgrammar")
 
@@ -162,8 +163,9 @@ def test_framing_reserves_the_protocol_tokens(tokenizer):
 
 
 @pytest.mark.parametrize("parser", ["inkling2", "inkling", "qwen3", None])
-def test_only_the_inkling2_parser_frames_json_answers(tokenizer, parser):
-    framing = inkling2_json_framing(parser, tokenizer, len(tokenizer))
+def test_only_the_inkling2_parser_frames_json_answers(tokenizer, parser, tmp_path):
+    tokenizer.save_pretrained(tmp_path)
+    framing = inkling2_json_framing(parser, SmgTokenizer(str(tmp_path)), len(tokenizer))
 
     if parser == "inkling2":
         assert framing == json_framing(tokenizer, _decoded(tokenizer))

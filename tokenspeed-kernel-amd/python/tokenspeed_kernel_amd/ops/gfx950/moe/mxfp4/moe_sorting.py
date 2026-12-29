@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 # Warp count for the vectorized (prefix-sum) stages. Must match the hardcoded
 # ``warps_per_cta`` (the ``4`` in ``gl.BlockedLayout([1], [64], [4], [0])``)
@@ -98,6 +99,7 @@ def _max_padded_route_capacity(
     return upper_bound // block_size * block_size
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("numel", "tokens_per_program"))
 def _moe_sorting_stage1_kernel(
     topk_ids_ptr,  # (numel,) int32, row-major (M, TOPK)
@@ -215,6 +217,7 @@ def gluon_mxfp4_moe_sort_histogram_prefix_gfx950(
     gl.store(num_valid_ids_ptr + 1, m_total)
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("num_programs",))
 def _moe_sorting_stage2_kernel(
     tokens_cnts_ptr,  # (num_programs + 1, E) int32
@@ -240,6 +243,7 @@ def _moe_sorting_stage2_kernel(
     gl.store(tokens_cnts_ptr + offs, inclusive, mask=mask)
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("m_total", "num_programs", "block_shift"))
 def _moe_sorting_stage3_kernel(
     num_valid_ids_ptr,  # (2,) int32
@@ -310,6 +314,7 @@ def _earlier_same_expert_routes(
     return gl.convert_layout(count, route_layout)
 
 
+@cached_launch
 @gluon.jit(
     do_not_specialize=("num_programs", "block_shift", "numel", "tokens_per_program")
 )

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Shared per-stream workspace guard for DeepGEMM persistent barriers."""
+"""Shared per-stream workspace guard for DeepGEMM persistent allocations."""
 
 from __future__ import annotations
 
@@ -33,13 +33,13 @@ _T = TypeVar("_T")
 
 
 class DeepGemmStreamWorkspace:
-    """Guard first-launch DeepGEMM barrier allocations per CUDA stream.
+    """Guard first-launch DeepGEMM persistent allocations per CUDA stream.
 
-    DeepGEMM caches one split or score barrier per ``(device, cuda_stream)``
-    in its C++ state on that stream's first launch. Running the first launch
-    inside ``persistent_workspace_region`` keeps the barrier's address and
-    contents across memory releases instead of pinning an ordinary allocator
-    segment.
+    DeepGEMM caches per-stream barriers or cuBLASLt workspaces keyed by
+    ``(device, cuda_stream)`` in its C++ state on that stream's first launch.
+    Running the first launch inside ``persistent_workspace_region`` keeps the
+    allocation's address and contents across memory releases instead of
+    pinning an ordinary allocator segment.
     """
 
     def __init__(self, kernel_name: str) -> None:
@@ -61,7 +61,7 @@ class DeepGemmStreamWorkspace:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 f"{self._kernel_name} needs an uncaptured launch on this CUDA "
-                "stream before graph capture, so its per-stream barrier is "
+                "stream before graph capture, so its per-stream workspace is "
                 "allocated in the workspace region"
             )
         with self._lock:

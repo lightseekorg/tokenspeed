@@ -60,13 +60,14 @@ order, retry, or second dense read is needed. The final CTA selects the
 exact requested rank using only this contiguous list. The apply stage sorts
 its winners before the original FP32 Top-P prefix scan.
 
-Out-of-place Top-K clearing shares the tile traversal. The main stream owns
-Top-K rows through scatter, and the side stream owns Top-P-only rows through
-writeback. Both wait for initialization and join before the next consumer.
-In-place writes follow the last reduction or selection reading that row;
-greedy and uncut rows remain untouched in this mode. Out-of-place output
-must not overlap the input. Empty batches are a no-op; the vocabulary must
-be nonempty.
+Each Top-K CTA clears its output tile as it collects candidates. In place,
+a thread can clear the two aligned vectors it just consumed. For a tail or
+an unaligned tile, all threads finish reading before any thread clears it.
+The main stream owns Top-K rows through scatter, and the side stream owns
+Top-P-only rows through writeback. Both wait for initialization and join
+before the next consumer. Greedy and uncut rows remain untouched in place.
+Out-of-place output must not overlap the input. Empty batches are a no-op.
+The vocabulary must be nonempty.
 
 The eager and captured paths use the same kernel boundaries. With PDL,
 each consumer waits via `cudaGridDependencySynchronize()` before reading its
@@ -85,6 +86,26 @@ arithmetic and residual scan, replacing the batch gather with 64-bit row
 addressing so every sampling backend (chain, block, synthetic, and full) reads
 the proposal pool directly without a gather buffer.
 
+For draft-probability chain verification at large vocabularies
+(`vocab_size >= 32768` and `2 <= num_draft <= 8`),
+`tokenspeed_kernel.ops.sampling.cuda.chain_speculative_sampling_target_only`
+dispatches to a three-launch tiled Triton path (`BLOCK_V = 8192`) with PDL
+synchronization and `evict_first` streaming loads instead of FlashInfer's
+single-CTA-per-row loop. Launch 1 evaluates per-row prefix acceptance; launch 2
+parallelizes per-tile `max(q - p, 0)` (or bonus `q`) mass reductions across
+`(batch_size, tiles)` CTAs; launch 3 locates the winning tile and draws the
+final token with 64-bit row/slot offsets and fresh per-call `tile_mass`
+scratch, reserving `vocab_size - 1` for genuinely zero residual mass and
+falling back on FP32 scan misses to the last positive tile and token. Because
+every row reduces over fixed tiles independently of batch size, the path is
+batch-invariant across all row counts. Smaller vocabularies and target-only
+verification stay on the FlashInfer CUDA kernel.
+
+For finite top-k, Triton's `target_probs_from_pools` clears each tile of the
+dense target row while selecting that tile's candidates. The next launch
+merges candidates, applies top-p and scatters the normalized probabilities.
+This keeps excluded tokens at zero when the output buffer is reused.
+
 ## Packed probability sampling
 
 `sample_probs` draws from already filtered and normalized FP32 rows.
@@ -102,7 +123,7 @@ The CuTe implementation operates on normalized probabilities; its RNG and
 FP32 scan have the explicit contracts described in the following paragraphs.
 
 Verification accepts a proposal `x` when `u < min(1, p(x) / q(x))`.
-At the first rejection it samples `max(p - exp(-5e-5) * q, 0)` normalized by
+At the first rejection it samples `max(p - q, 0)` normalized by
 its total mass. A recorded `q(x) > reject_draft_prob_threshold` marks an
 unavailable proposal and samples the full target law instead. When every
 proposal passes, the last target
@@ -113,8 +134,9 @@ the fixed candidate width: `accept_length` includes the final token;
 and -1 after it, while unused `predicts` entries are zero.
 
 The NVIDIA CuTe leaf uses one 256-thread CTA per request. Threads sum the
-vocabulary cooperatively and scan 1024-token tiles until the inverse CDF
-crosses the draw. It selects the first strict `CDF > u * total_mass` crossing,
+vocabulary cooperatively, retaining the 1024-token tile masses in shared
+memory. The inverse CDF uses those masses in the same FP32 order and only
+rereads tiles containing a possible crossing. It selects the first strict `CDF > u * total_mass` crossing,
 with the lowest-index argmax of the sampled weights as a roundoff fallback.
 A genuinely zero residual mass falls back to the target's lowest argmax.
 Proposal rows are read from the request-slot pool using `draft_pool_indices`;
@@ -200,32 +222,65 @@ path the only difference is the FP32 summation order of the bias, which can
 flip a BF16 rounding and so a near-tie. In-shard exact ties go to the lowest
 id; `distributed_argmax`'s per-thread scan does not guarantee that.
 
+## Greedy DSpark walk over vocabulary shards
+
+`draft_markov_shard_keys` is one position of the same walk as a family op over
+this rank's vocabulary shard. It records the previous position's tokens (the
+anchors, or the decoded keys of every shard), adds their Markov bias to the
+shard's base logits and keys each row as `draft_greedy_shard_keys` does, with
+the top bit flipped so that an int64 MAX over the shards (the group's word
+MAX, or a gather) is the greedy draw; `draft_markov_pick` decodes the last
+position. The DSpark drafter's greedy shard walk is one step launch and one
+exchange per position. The portable solution is the unfused gather, bias GEMM
+and shard keys; gfx950 runs one Gluon launch (see the AMD ops README), whose
+bias differs from the GEMM's only in its FP32 summation order.
+
 ## Sampled DSpark Markov step
 
 V4.1 DSpark records each draft step's normalized FP32 distribution in
 `RuntimeStates.draft_probs` for rejection sampling. A `top_k == 1` row records
 a point mass at the canonical argmax. Other rows draw from the distribution.
 
-* `dspark_markov_softmax` folds the Markov bigram lookup (`embedding[anchor]`),
-  FP32-accumulated bigram projection (`embedding @ projection.T`), addition to
-  `base_logits[:, step]`, per-row temperature scaling (`exp2`), and
-  normalization into a single preallocated `workspace.probs` buffer (writing
-  `1.0` at the lowest-index argmax for `top_k == 1`), optionally prefetched
-  from pool scalars on step 0. The projection uses
-  `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs and an
-  FP32-accumulating Triton fallback otherwise, with IEEE dot products for FP32
+* `dspark_markov_softmax` adds the bigram bias to the step logits, applies
+  the request temperature, and normalizes the probabilities in FP32.
+  It uses `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs
+  and an FP32-accumulating Triton fallback with IEEE dot products for FP32
   inputs.
-* Optional in-place Top-K / Top-P renormalization (`fused_topk_topp_renorm`
-  with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
-  `workspace.probs` using static scratch, leaving greedy and uncut rows
-  untouched.
-* `dspark_probs_scatter_and_sample` scatters normalized probabilities directly
-  into `draft_probs[write_slots, step, :vocab]` (using `int64` offsets for
-  tables above `2**31` elements), scans per-block masses, draws tokens using
-  the same `Philox4x32-10` counter contract (`RNG_TAG_DRAFT`) and strict
-  `CDF > u * mass` rule as `packed_verify.py` (with lowest-index argmax
-  fallback), writes `next_tokens_out[:, step]`, and prefetches the next step's
-  bigram embedding into `workspace.markov_embed`.
+* With fused in-place filtering outside bitwise envelopes, normalization
+  writes greedy and unfiltered rows directly to
+  `draft_probs[write_slots, step, :vocab]`. It records the block mass, maximum
+  and lowest winning token ID in separate scratch because other tiles still
+  need the softmax partials. This costs 12 bytes per padded tile per request.
+  Only rows that need a cut go through `workspace.probs` and the filter.
+* `dspark_probs_scatter_and_sample` records the remaining rows and their draw
+  statistics, then samples from the completed table. Both kernels read
+  the current filters on device on each replay. Vocabulary size and row
+  alignment guide vectorized loads and stores, including the last masked
+  tile. Misaligned views retain masked scalar access where required.
+* Without direct recording, scatter records every row, reuses the softmax
+  partials and draws from the filtered workspace. Both paths use 64-bit
+  pool offsets, the same `Philox4x32-10` counter (`RNG_TAG_DRAFT`), and the
+  strict `CDF > u * mass` rule with lowest-index argmax fallback. The draw
+  writes `next_tokens_out[:, step]` and prefetches the next bigram embedding.
+
+For direct recording (`record_uncut_rows=True`) on the CUDA matrix-multiply
+path, `dspark_markov_sample_workspace` selects 4096-token vocabulary blocks
+(`num_warps=8` on stage 1, stage 2, and scatter) and enables PDL handoffs
+between stage 1, stage 2, and the following filter. Callers that own
+`base_logits` can opt into `dspark_markov_softmax_inplace`: on aligned BF16
+embeddings and FP32 `base_logits` with pairwise-disjoint step slices and
+DeepGEMM available, it accumulates the bigram bias into
+`base_logits[:rows, step, :vocab_size]` in place via `cublaslt_gemm_nt` and
+runs a read-only stage-1 reduction directly over `base_logits`, eliminating the
+intermediate logit write to `workspace.probs`. Because DeepGEMM caches one
+persistent cuBLASLt workspace per CUDA stream, each capture stream must run an
+uncaptured launch first so that workspace lands in
+`persistent_workspace_region()`. The read-only
+`dspark_markov_softmax` entry (and overlapping layouts) keeps `base_logits`
+unmodified via `torch.mm`. Workspaces without direct recording (bitwise and
+non-fused calls) retain the original 2048-token block geometry, `num_warps=4`,
+and reduction layout. Large-vocab streaming loads and direct-recording stores
+use `evict_first` so intermediate probability buffers do not thrash L2.
 
 ## Synthetic verify outputs
 
@@ -251,10 +306,12 @@ For vocabularies of at least 24,576 tokens,
 `tokenspeed_kernel.ops.sampling.flashinfer.softmax` dispatches through the
 kernel registry (`("sampling", "large_vocab_softmax")`) to
 `triton_large_vocab_softmax` (`ops/sampling/triton/large_vocab_softmax.py`):
-pass 1 computes per-tile `(max, sum_exp)` partials across `BLOCK = 2048` tiles,
+pass 1 computes per-tile `(max, sum_exp)` partials across `BLOCK = 8192` tiles
+(`num_warps=8`, `evict_first` streaming loads),
 and pass 2 reduces the tile partials per row and writes normalized FP32
-probabilities (returning `NaN` on all-`-inf` or nonfinite rows, matching Torch
-and CUDA softmax). On SM103 GPUs, the two-pass Triton kernel is faster than the
+probabilities with `evict_first` stores (returning `NaN` on all-`-inf` or
+nonfinite rows, matching Torch and CUDA softmax). On SM103 GPUs, the two-pass
+Triton kernel is faster than the
 single-CTA CUDA `OnlineSoftmaxFusedKernel` (and its map-reduce tier) across
 measured vocabularies from 32,768 through 129,280 and batch sizes from 16 to
 640 rows (SM90 and SM100 shared-memory-cached rows at 32k–49k with >128 rows
@@ -266,6 +323,17 @@ large-vocabulary path is natively batch-invariant across all row counts,
 supports `skip_greedy_top_ks`, and honors PDL (`gdc_wait` before reading
 temperatures, skip flags, or logits). Smaller vocabularies stay on the vendored
 CUDA `OnlineSoftmaxFusedKernel` wrapper (`thirdparty/cuda/flashinfer_softmax.py`).
+
+Dense FlashInfer block and synthetic verification can use `verify_top_ks`
+for vocabularies of at least 65,536 tokens. Smaller vocabularies keep the
+regular filter because in-place Top-K was slower at 32,768 tokens.
+The two softmax passes also write greedy rows. Pass 1 stores each tile's
+maximum and the bit pattern of the lowest matching int32 token ID in the
+existing maximum and sum buffers. Pass 2 finds the lowest winning ID across
+tiles and writes a one-hot row. NaNs cannot win. An all-NaN row has no
+valid ID and remains zero. The alternative `skip_greedy_top_ks` mode still
+leaves greedy outputs untouched. Both read the current limits on device
+during graph replay.
 
 ## Vocabulary-parallel top-k
 
@@ -354,6 +422,14 @@ selected scores in the packing kernel. `FullVocabScores.logprobs` materializes
 a head for inspection; normal packing avoids that launch and allocation.
 Explicitly supplied head values still retain their original bits.
 
+
+### Packed chain verification
+
+The Triton CSR chain writer consumes native per-row decisions. The output
+stays in request-major candidate-width storage; empty intervals produce zero
+accepted length and the final live row always emits a bonus token. Dense
+proposal feedback reduces only the selected request slots, using tiled
+vocabulary maxima rather than materializing a second copy of the distributions.
 
 ## Packed chain verification with Sonic
 

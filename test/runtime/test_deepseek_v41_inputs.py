@@ -1077,6 +1077,7 @@ def test_executor_input_capacity_covers_decode_capture(
         vocab_size=VOCAB_SIZE,
         output_length=width,
         enable_nan_detection=False,
+        enable_adaptive_verify=False,
         state_checkpoint_in_forward=False,
         enforce_eager=False,
         acl_graph_memory_policy="discard",
@@ -1192,7 +1193,12 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     @contextmanager
     def tuner(*, tune_mode, tuning_buckets, round_up):
         nonlocal tuning
-        assert (tune_mode, tuning_buckets, round_up) == (True, None, None)
+        assert (tuning_buckets, round_up) == (None, None)
+        if not tune_mode:
+            # The decode warmup inside the tuning block only looks up.
+            assert tuning
+            yield
+            return
         events.append("tuner-enter")
         tuning = True
         yield
@@ -1238,8 +1244,12 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         assert "engram_token_mask" not in vars(ctx)
         events.append("forward")
 
+    class Model(nn.Module):
+        def forward(self, ctx, input_ids, positions, **kwargs):
+            return forward(ctx, input_ids, positions, **kwargs)
+
     runner = ModelRunner.__new__(ModelRunner)
-    runner.model = SimpleNamespace(forward=forward)
+    runner.model = Model()
     runner.is_generation = True
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = ib.device
@@ -1292,7 +1302,11 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         warmup_sampling_offsets=lambda valid_cache_lengths: None
     )
     executor.prefill_graph = pg
-    executor.forward_step = SimpleNamespace(capture_query_sizes=lambda: ())
+    executor.forward_step = SimpleNamespace(
+        capture_query_sizes=lambda: (),
+        max_decode_bs=2,
+        warmup_decode_path=lambda **kwargs: events.append(("decode", kwargs)),
+    )
     monkeypatch.setattr(model_executor, "autotune", tuner)
     monkeypatch.setattr(
         model_executor,
@@ -1327,6 +1341,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         "tuner-enter",
         "metadata",
         "forward",
+        ("decode", {"batch_sizes": (2,), "graph_phase": False}),
         "tuner-exit",
         ("group", None),
         ("save", None, None, 0),
@@ -1534,7 +1549,9 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         assert value is tokenizer
         events.append("initialize")
 
-    model = SimpleNamespace(initialize_engram=initialize) if has_engram else object()
+    model = nn.Module()
+    if has_engram:
+        model.initialize_engram = initialize
 
     @contextmanager
     def region(tag, enable_cpu_backup):
@@ -1547,16 +1564,14 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         events.append("load")
         return model
 
-    def get_tokenizer(path, **kwargs):
+    def get_tokenizer_dir(path, **kwargs):
         assert path == "configured-tokenizer"
-        assert kwargs == dict(
-            tokenizer_mode="auto",
-            trust_remote_code=False,
-            revision="revision",
-            architectures=["DeepseekV41ForCausalLM"],
-            download_dir=None,
-        )
+        assert kwargs == dict(revision="revision", download_dir=None)
         events.append("tokenizer")
+        return "tokenizer-dir"
+
+    def load_tokenizer(path):
+        assert path == "tokenizer-dir"
         return tokenizer
 
     class FixtureLoader:
@@ -1569,7 +1584,8 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
     monkeypatch.setattr(
         weight_loader, "get_model_loader", lambda config: FixtureLoader()
     )
-    monkeypatch.setattr(weight_loader, "get_tokenizer", get_tokenizer)
+    monkeypatch.setattr(weight_loader, "get_tokenizer_dir", get_tokenizer_dir)
+    monkeypatch.setattr(weight_loader, "SmgTokenizer", load_tokenizer)
     monkeypatch.setattr(weight_loader, "get_available_gpu_memory", lambda *args: 1.0)
     monkeypatch.setattr(weight_loader, "set_cuda_arch", lambda: None)
     monkeypatch.setattr(weight_loader, "LoadConfig", lambda **kwargs: kwargs)

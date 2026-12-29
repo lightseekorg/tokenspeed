@@ -327,9 +327,13 @@ class DSAConfig(MLAConfig):
     # Storage of the index-key plane, one of INDEX_K_FORMATS.
     index_k_format: str
     indexer_logits_dtype: torch.dtype
+    # Local cache layers storing index keys. None keeps a plane on every layer.
+    index_layer_ids: frozenset[int] | None = None
     index_kpool: int | None = None
     # The DSA leaf admits breakable prefill graphs (dsa_padded_prefill_replay).
     padded_prefill_replay: bool = False
+    # Registry features the decode top-k leaf must declare.
+    indexer_topk_features: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         # None is a DSA configure-attention hook that named no plane.
@@ -380,4 +384,11 @@ class DSAConfig(MLAConfig):
 
     def cache_cell_size(self, config: AttnConfig) -> int:
         index_k_cell_size = index_k_row_bytes(self.index_head_dim, self.index_k_format)
+        if self.index_layer_ids is not None:
+            num_layers = len(self.cache_layer_types)
+            if not num_layers:
+                raise ValueError("index_layer_ids requires per-layer cache_layer_types")
+            index_k_cell_size = (
+                index_k_cell_size * len(self.index_layer_ids) + num_layers - 1
+            ) // num_layers
         return super().cache_cell_size(config) + index_k_cell_size

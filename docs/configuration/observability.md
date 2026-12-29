@@ -92,6 +92,34 @@ To send observations to another monitoring system, install and select a
 [metric output plugin](../guides/metrics-plugins.md). Selecting only external outputs
 does not start a Prometheus endpoint.
 
+## Memory resume diagnostics
+
+The host reads `TOKENSPEED_MEMORY_RESUME_DUMP_TIMEOUT_SECS` once at startup.
+The default is 30 seconds per phase. Set it to `0` to disable sampling and
+keep stage timings. Use a non-negative integer in seconds. Invalid values
+such as `30s` fail startup with the variable name in the error.
+
+| Phase | What the rank is doing |
+|---|---|
+| `resume_memory` | Restoring memory regions and any peer registrations |
+| `all_rank_gate` | Waiting for all ranks during a coordinated wake |
+| `finish_memory_resume` | Restoring communication resources and recapturing graphs |
+
+Search for `memory resume stalled` and match the rank and PID with
+`memory resume stack`. Each Python thread reports up to 64 frames.
+Compare the last `memory resume` stage start and end on each rank to find
+which region, communication owner, agreement, DP projection or graph capture
+is still pending. Elapsed times measure host work.
+
+Sampling requires GNU `timeout` on `PATH`. The host looks for `py-spy`
+beside the running Python interpreter first, then on `PATH`. On Linux with
+Yama `ptrace_scope=1`, the rank temporarily designates its sampler process
+and its descendants as the debugger. Linux has a single such slot per
+process. Disable sampling if another debugger needs to retain it.
+Other container or OS restrictions may still prevent inspection.
+A failed sample logs `memory resume stack unavailable` and leaves wake
+handling unchanged.
+
 ## Prometheus metrics
 
 With `--enable-metrics` and the `prometheus` reporter, every engine rank on a
@@ -114,6 +142,29 @@ Where the endpoint lives depends on the launch mode:
 - **Multi-node**: every node's launcher serves its own node's `/metrics` the
   same way. Scrape every node — the multiprocess directory is node-local, so
   no single endpoint covers the whole cluster.
+
+### Decode graph replays
+
+With `--enable-metrics` and the Prometheus reporter, each attention DP rank
+counts successful host forwards that replay a target decode graph. The counter
+excludes startup, capture, idle padding and eager forwards. It does not wait
+for GPU completion. Captured graphs start at zero when serving begins.
+Recapturing the same `padded_bs` and `variant` continues the same series.
+
+For the replay distribution over five minutes, filter to the desired model
+and sum the per-series increases. Divide each count by their sum for its
+share of graph replays.
+
+```promql
+sum by (padded_bs, variant) (
+  increase(tokenspeed:decode_graph_replays_total{model_name="my-model"}[5m])
+)
+```
+
+To inspect one request, include CPU activity in a profile and find its
+`tokenspeed.forward.v1` range by request ID. A nested marker such as
+`tokenspeed.decode_graph.v1:padded_bs=96,variant=default` identifies the graph
+after the host replay call returns. Use GPU activity for kernel timings.
 
 ## Request metrics
 

@@ -448,6 +448,43 @@ def test_qscale_weight_conversion_without_cuda_host_sync() -> None:
     assert torch.equal(out_map["mlp.w2.weight_scale_inv"], e8m0)
 
 
+def test_qscale_weight_conversion_copies_the_tensor_that_waits() -> None:
+    """A stream owns each tensor only until the next one is requested."""
+    torch.manual_seed(13)
+    w_bf16 = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16) * 0.25
+    qscale = _pow2_qscale_for_weight(w_bf16)
+    qweight, e8m0 = quantize_weight_to_mxfp8(w_bf16, qscale)
+
+    def stream():
+        # w1: weight before its scale; w2: scale before its weight.
+        for name, tensor in (
+            ("mlp.w1.weight", w_bf16),
+            ("mlp.w1.qscale_weight", qscale),
+            ("mlp.w2.qscale_weight", qscale),
+            ("mlp.w2.weight", w_bf16),
+        ):
+            reused = tensor.clone()
+            yield name, reused
+            # The stream reuses the memory. One is a valid scale and weight,
+            # so a missing copy fails the comparison, not a device assert.
+            reused.fill_(1)
+
+    out_map = {
+        name: tensor.clone()
+        for name, tensor in preprocess_mxfp8_mxfp4_weights(
+            stream(),
+            Mxfp8Mxfp4Config(linear_quant="mxfp8"),
+            mxfp8_modules={"mlp.w1", "mlp.w2"},
+        )
+    }
+
+    for module in ("mlp.w1", "mlp.w2"):
+        assert torch.equal(
+            out_map[f"{module}.weight"].view(torch.uint8), qweight.view(torch.uint8)
+        )
+        assert torch.equal(out_map[f"{module}.weight_scale_inv"], e8m0)
+
+
 @pytest.mark.parametrize("linear_quant", ["bf16", "mxfp8"])
 def test_clamped_relu2_mlp_matches_reference(linear_quant: str) -> None:
     hidden, intermediate, clamp_scale = 256, 512, 16.0

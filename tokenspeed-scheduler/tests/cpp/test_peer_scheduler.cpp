@@ -24,7 +24,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -33,9 +32,7 @@
 #include <variant>
 #include <vector>
 
-#include "cache/coordinator/admission_planner.h"
 #include "cache/prefix/prefix_hasher.h"
-#include "cache/tier/peer_exports.h"
 #include "cache_test_access.h"
 #include "integration_test_helper.h"
 #include "cache_event_test_sink.h"
@@ -82,8 +79,6 @@ SchedulerConfig PeerConfigFor(const std::string& name, bool hybrid = false) {
     cfg.peer_config = PeerConfig{.name = name,
                                  .incarnation = 7,
                                  .max_leases = 8,
-                                 .soft_pin_us = 1000,
-                                 .hard_pin_us = 1000,
                                  .lookup_timeout_us = kLookupTimeoutUs,
                                  .min_fetch_tokens = kP,
                                  .landing_tier = PeerLandingTier::kHost,
@@ -132,85 +127,29 @@ std::vector<std::pair<std::string, std::int32_t>> PrefillRows(const ExecutionPla
     return rows;
 }
 
-// The holder's runtime half, as the engine host runs it: every message is
-// answered at once from the scheduler's reads, and what it changes is queued
-// for the next round's head, ahead of every other event.
-class HolderServicer {
-public:
-    explicit HolderServicer(Scheduler& holder) : holder_{holder} {}
+PeerAnswer AnswerLookup(const Scheduler& holder, const PeerLookupRequest& request) {
+    return holder.AnswerPeerLookup({.lease = request.lease,
+                                    .prefix_hashes = request.prefix_hashes,
+                                    .tokens = request.tokens,
+                                    .max_tokens = request.max_tokens},
+                                   /*pending_new_leases=*/0, /*include_disk=*/true);
+}
 
-    PeerAnswer Lookup(const PeerLookupRequest& request) {
-        const cache::PeerLookup lookup{.lease = request.lease,
-                                       .prefix_hashes = request.prefix_hashes,
-                                       .tokens = request.tokens,
-                                       .max_tokens = request.max_tokens};
-        const std::size_t pending_new =
-            unsynced_new_leases_.size() - (unsynced_new_leases_.contains(request.lease) ? 1u : 0u);
-        const PeerAnswer answer = holder_.AnswerPeerLookup(lookup, pending_new, /*include_disk=*/true);
-        if (answer.num_tokens > 0 && !holder_.PeerLeaseCanPin(request.lease) && !holder_.PeerLeaseHeld(request.lease)) {
-            unsynced_new_leases_.insert(request.lease);
-        }
-        lookups_.insert_or_assign(request.lease.id, Record{.lookup = lookup, .answer = answer, .lookup_synced = false});
-        pinned_at_.erase(request.lease.id);
-        if (answer.num_tokens > 0 || holder_.PeerLeaseCanPin(request.lease)) {
-            pending_.With(lookup);
-        }
-        return answer;
-    }
-    PeerAnswer Pin(const PeerLeaseId& lease) {
-        const auto& record = lookups_.at(lease.id);
-        const bool can_pin =
-            record.answer.num_tokens > 0 &&
-            (!record.lookup_synced || holder_.PeerLeaseCanPin(lease) || holder_.PeerLeaseHeld(lease)) &&
-            holder_.PeerPagesMatch(record.lookup, record.answer.num_tokens, record.answer.pages);
-        if (can_pin && pinned_at_.try_emplace(lease.id, holder_.PlanCalls()).second) {
-            pending_.With(
-                cache::PeerPin{.lease = lease, .num_tokens = record.answer.num_tokens, .pages = record.answer.pages});
-        }
-        return PeerAnswer{.lease = lease,
-                          .kind = PeerAnswerKind::kPin,
-                          .num_tokens = record.answer.num_tokens,
-                          .pages = record.answer.pages,
-                          .held = can_pin};
-    }
-    PeerAnswer Release(const PeerLeaseId& lease, bool demote) {
-        // Untouched from the pin: no plan or cache clear ran since it, or its pin held.
-        const auto pinned = pinned_at_.find(lease.id);
-        const bool held =
-            pinned != pinned_at_.end() && (holder_.PlanCalls() == pinned->second || holder_.PeerLeaseHeld(lease));
-        lookups_.erase(lease.id);
-        pinned_at_.erase(lease.id);
-        pending_.With(cache::PeerRelease{.lease = lease, .demote = demote && held});
-        return PeerAnswer{.lease = lease, .kind = PeerAnswerKind::kRelease, .held = held};
-    }
-    // The next round's head: the clock, then the queued changes in order.
-    void Head(std::int64_t now_us = 0) {
-        ExecutionEvent event;
-        event.With(cache::PeerTick{.now_us = now_us});
-        for (auto& queued : pending_.Events()) {
-            std::visit([&](auto& inner) { event.With(std::move(inner)); }, queued);
-        }
-        pending_ = ExecutionEvent{};
-        for (auto& [id, record] : lookups_) {
-            record.lookup_synced = true;
-        }
-        unsynced_new_leases_.clear();
-        holder_.Advance(std::move(event));
-    }
-    const PeerAnswer& Answer(const PeerLeaseId& lease) const { return lookups_.at(lease.id).answer; }
-
-private:
-    struct Record {
-        cache::PeerLookup lookup;
-        PeerAnswer answer;
-        bool lookup_synced{false};
-    };
-    Scheduler& holder_;
-    ExecutionEvent pending_;
-    std::map<std::uint64_t, Record> lookups_;
-    std::map<std::uint64_t, std::int64_t> pinned_at_;
-    std::unordered_set<PeerLeaseId, PeerLeaseIdHash> unsynced_new_leases_;
+struct Offer {
+    cache::PeerLookup checkpoint;
+    PeerAnswer answer;
 };
+
+// As in the Rust offer protocol, revalidate only the answered prefix.
+Offer MakeOffer(const Scheduler& holder, const PeerLookupRequest& request) {
+    auto answer = AnswerLookup(holder, request);
+    const auto end = answer.num_tokens;
+    return {.checkpoint = {.lease = request.lease,
+                           .prefix_hashes = {request.prefix_hashes.begin(), request.prefix_hashes.begin() + end / kP},
+                           .tokens = {request.tokens.begin(), request.tokens.begin() + end},
+                           .max_tokens = end},
+            .answer = std::move(answer)};
+}
 
 class PeerPrefillProgressTest : public ::testing::TestWithParam<PrefillSchedulingPolicyKind> {
 protected:
@@ -376,51 +315,41 @@ INSTANTIATE_TEST_SUITE_P(SerialPolicies, PeerPrefillProgressTest,
 // runtime would.
 class PeerPair {
 protected:
-    PeerPair(const SchedulerConfig& holder, const SchedulerConfig& reader)
-        : holder_{holder}, reader_{reader}, servicer_{holder_} {}
+    PeerPair(const SchedulerConfig& holder, const SchedulerConfig& reader) : holder_{holder}, reader_{reader} {}
 
-    // Relays the reader's lookups to the holder and the answers back.
-    void RelayLookups() {
-        for (const PeerLookupRequest& lookup : reader_.TakePeerLookups()) {
-            EXPECT_EQ(lookup.holder, "holder");
-            const PeerAnswer answer = servicer_.Lookup(lookup);
-            Send(reader_, cache::PeerLookupAnswered{.lease = answer.lease, .num_tokens = answer.num_tokens});
-        }
+    void RelayLookup() {
+        const auto lookups = reader_.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        ASSERT_EQ(lookups.front().holder, "holder");
+        offer_ = MakeOffer(holder_, lookups.front());
+        Send(reader_, cache::PeerLookupAnswered{.lease = offer_.answer.lease, .num_tokens = offer_.answer.num_tokens});
     }
 
-    // Runs a landing as the runtime does: pins it at the holder, (reads,)
-    // releases it and reports the boundary confirmed. The holder's head runs
-    // between the pin and the release when `head_between` is set.
-    std::int32_t Fetch(const PeerFetchOperation& fetch, bool read_succeeds, bool head_between = false) {
-        const PeerAnswer pinned = servicer_.Pin(fetch.lease);
-        // Every destination has a holder page at its slot.
-        const PeerAnswer& looked_up = servicer_.Answer(fetch.lease);
-        const std::int32_t looked_up_tokens = looked_up.num_tokens;
+    std::int32_t Fetch(const PeerFetchOperation& fetch, bool read_succeeds) {
+        const auto& answer = offer_.answer;
+        EXPECT_EQ(answer.lease, fetch.lease);
+        EXPECT_EQ(answer.num_tokens, fetch.end_tokens);
         for (const PeerPage& destination : fetch.destinations) {
-            EXPECT_TRUE(std::ranges::any_of(looked_up.pages,
+            EXPECT_TRUE(std::ranges::any_of(answer.pages,
                                             [&](const PeerPage& page) {
                                                 return page.group_id == destination.group_id &&
                                                        page.slot == destination.slot;
                                             }))
                 << "slot " << destination.slot;
         }
-        if (head_between) {
-            servicer_.Head();
-            Plan(holder_);
-        }
-        // Release erases the lookup entry that `looked_up` references.
-        const PeerAnswer released = servicer_.Release(fetch.lease, read_succeeds && pinned.held);
-        const std::int32_t confirmed =
-            read_succeeds && pinned.held && released.held && looked_up_tokens == fetch.end_tokens ? fetch.end_tokens
-                                                                                                  : fetch.begin_tokens;
-        Send(reader_, cache::PeerFetchDone{.request_id = fetch.request_id, .num_tokens = confirmed});
-        servicer_.Head();
+        const bool pinned = holder_.PinPeerOffer(offer_.checkpoint, answer, /*now_us=*/1);
+        EXPECT_TRUE(pinned);
+        Plan(holder_);
+        EXPECT_TRUE(holder_.ClosePeerOffer(answer.lease, /*now_us=*/2));
+        const std::int32_t confirmed = read_succeeds && pinned ? fetch.end_tokens : fetch.begin_tokens;
+        Send(reader_,
+             cache::PeerFetchDone{.request_id = fetch.request_id, .num_tokens = confirmed, .lease = fetch.lease});
         return confirmed;
     }
 
     Scheduler holder_;
     Scheduler reader_;
-    HolderServicer servicer_;
+    Offer offer_;
 };
 
 // A holder that computed the prompt itself, on full-history and hybrid group
@@ -482,46 +411,27 @@ TEST_P(PeerSchedulerTest, RenewedPinRequiresExactCheckpointAndEveryOriginalBlock
     Plan(reader_);
     const auto lookups = reader_.TakePeerLookups();
     ASSERT_EQ(lookups.size(), 1u);
-    const auto& request = lookups.front();
-    cache::PeerLookup checkpoint{.lease = request.lease,
-                                 .prefix_hashes = request.prefix_hashes,
-                                 .tokens = request.tokens,
-                                 .max_tokens = request.max_tokens};
-    const auto answer = holder_.AnswerPeerLookup(checkpoint, /*pending_new_leases=*/0, /*include_disk=*/true);
-    ASSERT_GT(answer.num_tokens, 0);
-    checkpoint.max_tokens = answer.num_tokens;
-    checkpoint.prefix_hashes.resize(answer.num_tokens / kP);
-    checkpoint.tokens.resize(answer.num_tokens);
-    ASSERT_TRUE(holder_.ApplyPeerExport(checkpoint, 1));
-    cache::PeerPin pin{.lease = request.lease, .num_tokens = answer.num_tokens, .pages = answer.pages};
-    const auto mapping = pin.pages;
-    ASSERT_FALSE(mapping.empty());
-    pin.pages.back().block_id += 1;
-    holder_.ApplyPeerExport(pin, 4'000'001, &checkpoint);
-    EXPECT_FALSE(holder_.PeerLeaseHeld(pin.lease));
-    EXPECT_EQ(holder_.GetPeerStats().pinned_blocks, 0u);
-    pin.pages = mapping;
-    --pin.num_tokens;
-    holder_.ApplyPeerExport(pin, 4'000'002, &checkpoint);
-    EXPECT_FALSE(holder_.PeerLeaseHeld(pin.lease));
-    ++pin.num_tokens;
-    holder_.ApplyPeerExport(pin, 4'000'003, &checkpoint);
-    EXPECT_TRUE(holder_.PeerLeaseHeld(pin.lease));
-    holder_.ApplyPeerExport(cache::PeerRelease{.lease = pin.lease}, 4'000'004);
+    auto [checkpoint, answer] = MakeOffer(holder_, lookups.front());
+    ASSERT_FALSE(answer.pages.empty());
+    EXPECT_EQ(holder_.GetPeerStats().leases, 0u);
+
+    ++answer.pages.back().block_id;
+    EXPECT_FALSE(holder_.PinPeerOffer(checkpoint, answer, 1));
+    --answer.pages.back().block_id;
+    --answer.num_tokens;
+    EXPECT_FALSE(holder_.PinPeerOffer(checkpoint, answer, 2));
+    ++answer.num_tokens;
     EXPECT_EQ(holder_.GetPeerStats().pinned_blocks, 0u);
 
-    pin.pages.back().block_id += 1;
-    EXPECT_FALSE(holder_.PinPeerOffer(checkpoint, pin, 4'000'005));
-    pin.pages = mapping;
-    ASSERT_TRUE(holder_.PinPeerOffer(checkpoint, pin, 4'000'006));
-    EXPECT_FALSE(holder_.PinPeerOffer(checkpoint, pin, 4'000'007));
-    const auto held = holder_.GetPeerStats().pinned_blocks;
-    ASSERT_GT(held, 0u);
-    holder_.ApplyPeerExport(cache::PeerRelease{.lease = pin.lease}, 4'000'008);
-    Send(holder_, cache::PeerTick{.now_us = 100'000'000});
-    EXPECT_EQ(holder_.GetPeerStats().pinned_blocks, held);
-    EXPECT_TRUE(holder_.ClosePeerOffer(pin.lease, 100'000'001));
-    EXPECT_TRUE(holder_.ClosePeerOffer(pin.lease, 100'000'002));
+    ASSERT_TRUE(holder_.PinPeerOffer(checkpoint, answer, 3));
+    EXPECT_FALSE(holder_.PinPeerOffer(checkpoint, answer, 4));
+    EXPECT_EQ(holder_.GetPeerStats().leases, 1u);
+    // Neither another plan nor a reader clock tick can retire a read.
+    Plan(holder_);
+    Send(holder_, cache::PeerTick{.now_us = 2000});
+    EXPECT_EQ(holder_.GetPeerStats().pinned_blocks, answer.pages.size());
+    EXPECT_TRUE(holder_.ClosePeerOffer(answer.lease, 2003));
+    EXPECT_TRUE(holder_.ClosePeerOffer(answer.lease, 2004));
     EXPECT_EQ(holder_.GetPeerStats().pinned_blocks, 0u);
 }
 
@@ -535,11 +445,11 @@ TEST_P(PeerSchedulerTest, LookupBoundCanExcludeAPublishedTailCheckpoint) {
     auto lookups = reader_.TakePeerLookups();
     ASSERT_EQ(lookups.size(), 1u);
     auto query = lookups.front();
-    const auto wide = servicer_.Lookup(query).num_tokens;
+    const auto wide = AnswerLookup(holder_, query).num_tokens;
     query.max_tokens = 6 * kP;
     query.tokens.resize(query.max_tokens);
     query.prefix_hashes.resize(query.max_tokens / kP);
-    const auto bounded = servicer_.Lookup(query).num_tokens;
+    const auto bounded = AnswerLookup(holder_, query).num_tokens;
     EXPECT_EQ(wide, static_cast<int>(published.size()));
     EXPECT_LT(bounded, wide);
 }
@@ -741,40 +651,6 @@ TEST(VersionedPeerLanding, AnOfferAlreadyQueuedBeforeFreezeFallsBackWithoutAnoth
     EXPECT_EQ(reader.GetPeerStats().landing_requests, 0u);
 }
 
-TEST(PeerSchedulerConfigTest, RankedAdmissionRechecksPeerPinsBeforeTheOwnerCallback) {
-    auto config = PeerConfigFor("holder");
-    config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
-    config.device_allocator.total_pages = config.cache_groups.front().total_pages = 2;
-    Scheduler scheduler{config};
-    auto& cache = SchedulerTestAccess::Coordinator(scheduler);
-    auto& device = SchedulerTestAccess::Pool(scheduler);
-    const auto& tree = cache.Store().Boundaries();
-    ASSERT_TRUE(tree.RanksDeviceSegments());
-    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"peer"}};
-    auto pins = device.AcquireBlocks(0, 1);
-    ASSERT_EQ(pins.size(), 1u);
-    cache.CacheDeviceBlock(pins.front(), key, 0, CacheBoundaryKind::kChunk, 1);
-    std::vector<BlockTable> tables(1);
-    ASSERT_FALSE(AdmitForTest(cache, tables, kP));
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
-
-    // The peer has dropped its reference. The counter still includes the
-    // pending callback until the owner closes the ticket before commit.
-    PeerPinRelease ticket(pins);
-    ASSERT_TRUE(ticket.Release());
-    EXPECT_EQ(cache.GroupPrefixIndex(0).NumPinnedEntries(device), 1);
-    const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{kP}}};
-    auto plan = planAdmission(cache.Store(), CheckpointAging{}, cache.Prober().ProbePrefix({}), demands, std::nullopt,
-                              std::nullopt, {}, {}, /*evicts_segments=*/true);
-    ticket.Close();
-    ASSERT_TRUE(plan);
-    ASSERT_EQ(plan->eviction.victims.size(), 1u);
-    CacheCoordinatorTestAccess::CommitAdmission(cache, std::move(*plan), demands, RequestProgress{},
-                                                CacheCoordinatorTestAccess::NextAccessEpoch(cache));
-    EXPECT_EQ(tables[0].NumBlocks(), 1);
-    cache.Free(tables);
-}
-
 TEST(PeerSchedulerConfigTest, ReadersRejectDeviceLandingEvenWithEnoughDevicePages) {
     auto cfg = PeerConfigFor("reader");
     cfg.peer_config->landing_tier = PeerLandingTier::kDevice;
@@ -793,7 +669,7 @@ TEST_P(PeerSchedulerTest, AReaderLandsTheHoldersPrefixAndComputesTheRest) {
     // The first plan asks the holder and holds the prompt back meanwhile.
     EXPECT_TRUE(PrefillRows(Plan(reader_)).empty());
     EXPECT_EQ(reader_.GetPeerStats().looking_requests, 1u);
-    RelayLookups();
+    RelayLookup();
 
     // The landing rides beside the batch, which does not carry the prompt.
     const ExecutionPlan landing_plan = Plan(reader_);
@@ -822,7 +698,7 @@ TEST_P(PeerSchedulerTest, AReaderLandsTheHoldersPrefixAndComputesTheRest) {
     EXPECT_TRUE(PrefillRows(Plan(reader_)).empty()) << "nothing reads a landing's pages";
 
     EXPECT_EQ(reader_.GetHostCacheStats().prefix_hits.prompt_tokens, 0u);
-    EXPECT_EQ(Fetch(fetch, /*read_succeeds=*/true, /*head_between=*/true), fetch.end_tokens);
+    EXPECT_EQ(Fetch(fetch, /*read_succeeds=*/true), fetch.end_tokens);
     EXPECT_EQ(reader_.GetHostCacheStats().prefix_hits.peer_hit_tokens, 0u);
     EXPECT_EQ(PrefillRows(Plan(reader_)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", fetch.end_tokens}}));
     const auto hits = reader_.GetHostCacheStats().prefix_hits;
@@ -847,7 +723,7 @@ TEST_P(PeerSchedulerTest, ALandedPromptEndingInsideAPagePublishesItsEnd) {
     reader_.SubmitRequests(
         {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = longer, .max_new_tokens = 4}});
     Plan(reader_);
-    RelayLookups();
+    RelayLookup();
     const ExecutionPlan landing_plan = Plan(reader_);
     ASSERT_EQ(landing_plan.peer_fetches.size(), 1u);
     const PeerFetchOperation fetch = landing_plan.peer_fetches.front();
@@ -879,7 +755,7 @@ TEST_P(PeerSchedulerTest, AShortLandingIsAdmittedAgainFromTheLocalHit) {
     longer.insert(longer.end(), {901, 902});
     reader_.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = longer}});
     Plan(reader_);
-    RelayLookups();
+    RelayLookup();
     const ExecutionPlan landing_plan = Plan(reader_);
     ASSERT_EQ(landing_plan.peer_fetches.size(), 1u);
 
@@ -930,7 +806,7 @@ TEST_P(PeerSchedulerTest, AnAbortWhileLandingWaitsForTheFetchToEnd) {
     longer.insert(longer.end(), {901, 902});
     reader_.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = longer}});
     Plan(reader_);
-    RelayLookups();
+    RelayLookup();
     const ExecutionPlan landing_plan = Plan(reader_);
     ASSERT_EQ(landing_plan.peer_fetches.size(), 1u);
     ASSERT_EQ(reader_.ActiveLcmBlocks(), 0);
@@ -943,52 +819,6 @@ TEST_P(PeerSchedulerTest, AnAbortWhileLandingWaitsForTheFetchToEnd) {
     EXPECT_EQ(reader_.ActiveLcmBlocks(), 0);
     EXPECT_EQ(reader_.GetPeerStats().landing_requests, 0u);
     EXPECT_EQ(reader_.GetHostCacheStats().prefix_hits.peer_hit_tokens, 0u);
-}
-
-TEST_P(PeerSchedulerTest, AHolderAnswersBetweenRoundsAndItsPinHoldsAcrossAPlan) {
-    const std::vector<std::int32_t> tokens = MakeAlignedTokens(8, kP);
-    HolderComputes(tokens);
-    std::vector<std::int32_t> longer = tokens;
-    longer.insert(longer.end(), {901, 902});
-    reader_.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = longer}});
-    Plan(reader_);
-    RelayLookups();
-    EXPECT_EQ(holder_.GetPeerStats().leases, 0u) << "answering changes nothing until the head";
-    servicer_.Head();
-    EXPECT_EQ(holder_.GetPeerStats().leases, 1u);
-    const ExecutionPlan landing_plan = Plan(reader_);
-    ASSERT_EQ(landing_plan.peer_fetches.size(), 1u);
-    const PeerLeaseId lease = landing_plan.peer_fetches.front().lease;
-
-    ASSERT_TRUE(servicer_.Pin(lease).held);
-    servicer_.Head();
-    EXPECT_GT(holder_.GetPeerStats().pinned_blocks, 0u);
-    // A plan between the pin and the release: the pin held the pages.
-    Plan(holder_);
-    EXPECT_TRUE(servicer_.Release(lease, /*demote=*/false).held);
-    servicer_.Head();
-    EXPECT_EQ(holder_.GetPeerStats().leases, 0u);
-    EXPECT_EQ(holder_.GetPeerStats().pinned_blocks, 0u);
-}
-
-TEST_P(PeerSchedulerTest, AReleaseAfterAPlanThePinMissedIsNotHeld) {
-    const std::vector<std::int32_t> tokens = MakeAlignedTokens(8, kP);
-    HolderComputes(tokens);
-    std::vector<std::int32_t> longer = tokens;
-    longer.insert(longer.end(), {901, 902});
-    reader_.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = longer}});
-    Plan(reader_);
-    RelayLookups();
-    servicer_.Head();
-    const ExecutionPlan landing_plan = Plan(reader_);
-    ASSERT_EQ(landing_plan.peer_fetches.size(), 1u);
-    const PeerLeaseId lease = landing_plan.peer_fetches.front().lease;
-    ASSERT_TRUE(servicer_.Pin(lease).held);
-    // The lookup's soft pin expired before the head applied the pin, which
-    // then holds nothing; a plan ran since the pin's answer.
-    servicer_.Head(/*now_us=*/1'000'000);
-    Plan(holder_);
-    EXPECT_FALSE(servicer_.Release(lease, /*demote=*/true).held);
 }
 
 TEST_P(PeerSchedulerTest, AHolderPinsLoadedDevicePagesOnlyAfterTheirLoadAcknowledgment) {
@@ -1020,32 +850,25 @@ TEST_P(PeerSchedulerTest, AHolderPinsLoadedDevicePagesOnlyAfterTheirLoadAcknowle
     Plan(reader_);
     const auto lookups = reader_.TakePeerLookups();
     ASSERT_EQ(lookups.size(), 2u);
+    std::vector<Offer> offers;
     for (const PeerLookupRequest& lookup : lookups) {
-        const PeerAnswer answer = servicer_.Lookup(lookup);
-        ASSERT_GT(answer.num_tokens, 0);
-        ASSERT_TRUE(
-            std::ranges::any_of(answer.pages, [](const PeerPage& page) { return page.tier == CacheTier::kDevice; }));
+        auto& offer = offers.emplace_back(MakeOffer(holder_, lookup));
+        ASSERT_GT(offer.answer.num_tokens, 0);
+        ASSERT_TRUE(std::ranges::any_of(offer.answer.pages,
+                                        [](const PeerPage& page) { return page.tier == CacheTier::kDevice; }));
         const bool ready = lookup.tokens.front() == ready_tokens.front();
-        auto lease = lookup.lease;
-        lease.reader += "-repin";
-        cache::PeerLookup checkpoint{.lease = lease,
-                                     .prefix_hashes = lookup.prefix_hashes,
-                                     .tokens = lookup.tokens,
-                                     .max_tokens = answer.num_tokens};
-        checkpoint.prefix_hashes.resize(answer.num_tokens / kP);
-        checkpoint.tokens.resize(answer.num_tokens);
-        cache::PeerPin repin{.lease = lease, .num_tokens = answer.num_tokens, .pages = answer.pages};
-        holder_.ApplyPeerExport(repin, 4'000'000, &checkpoint);
-        EXPECT_EQ(holder_.PeerLeaseHeld(lease), ready);
-        holder_.ApplyPeerExport(cache::PeerRelease{.lease = lease}, 4'000'001);
-        EXPECT_EQ(servicer_.Pin(lookup.lease).held, ready)
+        EXPECT_EQ(holder_.PinPeerOffer(offer.checkpoint, offer.answer, 1), ready)
             << "the Device index alone does not establish that H2D has completed";
+        if (ready) {
+            EXPECT_TRUE(holder_.ClosePeerOffer(offer.answer.lease, 1));
+        }
     }
     for (const std::uint32_t id : loads) {
         Send(holder_, cache::LoadBackDone{.op_id = id});
     }
-    for (const PeerLookupRequest& lookup : lookups) {
-        EXPECT_TRUE(servicer_.Pin(lookup.lease).held);
+    for (const auto& offer : offers) {
+        EXPECT_TRUE(holder_.PinPeerOffer(offer.checkpoint, offer.answer, 2));
+        EXPECT_TRUE(holder_.ClosePeerOffer(offer.answer.lease, 3));
     }
 }
 
@@ -1062,7 +885,6 @@ TEST(PeerStateCommitTest, ARetractedDecodeEndpointIsPinnedOnlyAfterItsCommit) {
         cfg.debug_force_retraction_interval = 1;
         Scheduler holder{std::move(cfg)};
         Scheduler reader{PeerConfigFor("reader", /*hybrid=*/true)};
-        HolderServicer servicer{holder};
 
         holder.SubmitRequests({RequestSpec{.request_id = "seed", .tokens = {11, 12, 13}, .max_new_tokens = 8}});
         ASSERT_EQ(PrefillRows(Plan(holder)).size(), 1u);
@@ -1083,28 +905,301 @@ TEST(PeerStateCommitTest, ARetractedDecodeEndpointIsPinnedOnlyAfterItsCommit) {
         Plan(reader);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
-        const auto answer = servicer.Lookup(lookups.front());
+        const auto [checkpoint, answer] = MakeOffer(holder, lookups.front());
         ASSERT_EQ(answer.num_tokens, 4);
-        const auto& lookup = lookups.front();
-        auto lease = lookup.lease;
-        lease.reader += "-repin";
-        cache::PeerLookup checkpoint{.lease = lease,
-                                     .prefix_hashes = lookup.prefix_hashes,
-                                     .tokens = lookup.tokens,
-                                     .max_tokens = answer.num_tokens};
-        checkpoint.tokens.resize(answer.num_tokens);
-        checkpoint.prefix_hashes.resize(answer.num_tokens / kP);
-        cache::PeerPin repin{.lease = lease, .num_tokens = answer.num_tokens, .pages = answer.pages};
-        holder.ApplyPeerExport(repin, 4'000'000, &checkpoint);
-        EXPECT_EQ(holder.PeerLeaseHeld(lease), !deferred);
-        EXPECT_EQ(servicer.Pin(lookups.front().lease).held, !deferred);
+        EXPECT_EQ(holder.PinPeerOffer(checkpoint, answer, 1), !deferred);
         if (deferred) {
             Send(holder, cache::StateCommitDone{.op_id = *retraction->state_commit_fence});
-            holder.ApplyPeerExport(repin, 4'000'001, &checkpoint);
-            EXPECT_TRUE(holder.PeerLeaseHeld(lease));
-            EXPECT_TRUE(servicer.Pin(lookups.front().lease).held);
+            EXPECT_TRUE(holder.PinPeerOffer(checkpoint, answer, 2));
+        }
+        EXPECT_TRUE(holder.ClosePeerOffer(answer.lease, 3));
+    }
+}
+
+namespace {
+
+constexpr std::int32_t kCompactionPage = 8;
+constexpr std::int32_t kCompactionParents = 29;
+
+SchedulerConfig CompactionPeerConfig(const std::string& name, bool with_peer) {
+    SchedulerConfig cfg{};
+    cfg.prefix_granularity = kCompactionPage;
+    cfg.device_allocator.total_pages = kCompactionParents + 1;
+    cfg.host_allocator.total_pages = 33;
+    cfg.disable_l2_cache = false;
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.enable_l3_storage = false;
+    cfg.snapshot_allocator.total_pages = 1;
+    cfg.max_retracted_requests = 0;
+    cfg.max_scheduled_tokens = 64;
+    cfg.max_batch_size = 64;
+    cfg.max_resident_requests = cfg.max_batch_size;
+    cfg.decode_input_tokens = 1;
+    cfg.overlap_schedule_depth = 0;
+    cfg.disable_prefix_cache = false;
+    cfg.role = Role::kFused;
+    cfg.cache_groups.push_back(CacheGroupConfig{.group_id = "full_attention",
+                                                .block_granularity = kCompactionPage,
+                                                .total_pages = (kCompactionParents + 1) * 2,
+                                                .cache_blocks_per_lcm_block = 2,
+                                                .attn_kind = AttnKind::kFull,
+                                                .transfer_policy = CacheTransferPolicy::FullSuffix});
+    cfg.cache_groups.push_back(CacheGroupConfig{.group_id = "sliding",
+                                                .block_granularity = kCompactionPage,
+                                                .total_pages = kCompactionParents + 1,
+                                                .attn_kind = AttnKind::kSlidingWindow,
+                                                .sliding_window_tokens = 64,
+                                                .transfer_policy = CacheTransferPolicy::FullSuffix});
+    if (with_peer) {
+        cfg.peer_config = PeerConfig{.name = name,
+                                     .incarnation = 7,
+                                     .max_leases = 16,
+                                     .lookup_timeout_us = kLookupTimeoutUs,
+                                     .min_fetch_tokens = kCompactionPage,
+                                     .landing_tier = PeerLandingTier::kHost,
+                                     .max_host_landing_bytes = 64,
+                                     .host_ready_timeout_us = 1000,
+                                     .versioned_shards = true,
+                                     .host_block_bytes = {1, 1},
+                                     .host_rank_count = 1};
+    }
+    return WithHostPackingFromDevice(cfg);
+}
+
+void AckWriteBacks(Scheduler& scheduler, const ExecutionPlan& plan) {
+    for (const std::uint32_t id : CacheOpIds<WriteBackBatch>(plan)) {
+        Send(scheduler, cache::WriteBackDone{.op_id = id});
+    }
+}
+
+void LandCompactionPlan(Scheduler& scheduler, const ExecutionPlan& plan, std::int32_t& next_token) {
+    AckWriteBacks(scheduler, plan);
+    const ForwardBatch* batch = FindForwardBatch(plan);
+    if (batch == nullptr || batch->request_ids.empty()) {
+        return;
+    }
+    ExecutionEvent results;
+    std::vector<std::string> finishes;
+    for (std::size_t i = 0; i < batch->request_ids.size(); ++i) {
+        const bool mid_chunk = i < batch->NumExtends() &&
+                               batch->extend_prefix_lens[i] + batch->input_lengths[i] < batch->prefill_lengths[i];
+        results.With(forward::ExtendResult{
+            .request_id = batch->request_ids[i],
+            .tokens = mid_chunk ? std::vector<std::int32_t>{} : std::vector<std::int32_t>{++next_token}});
+        if (!mid_chunk) {
+            finishes.push_back(batch->request_ids[i]);
         }
     }
+    for (const std::string& id : finishes) {
+        results.With(forward::Finish{.request_id = id});
+    }
+    scheduler.Advance(std::move(results));
+}
+
+Offer MakeCompactionOffer(const Scheduler& holder, Scheduler& reader, const std::string& req_id,
+                          const std::vector<std::int32_t>& prefix) {
+    std::vector<std::int32_t> prompt = prefix;
+    prompt.push_back(999'999);
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = req_id, .peer_holder = "holder", .tokens = std::move(prompt), .max_new_tokens = 1}});
+    Plan(reader);
+    auto lookups = reader.TakePeerLookups();
+    EXPECT_EQ(lookups.size(), 1u);
+    const PeerLookupRequest& lookup = lookups.front();
+    auto answer = AnswerLookup(holder, lookup);
+    const auto end = answer.num_tokens;
+    Offer offer{
+        .checkpoint = {.lease = lookup.lease,
+                       .prefix_hashes = {lookup.prefix_hashes.begin(),
+                                         lookup.prefix_hashes.begin() + end / kCompactionPage},
+                       .tokens = {lookup.tokens.begin(), lookup.tokens.begin() + end},
+                       .max_tokens = end},
+        .answer = std::move(answer),
+    };
+    Send(reader, forward::Abort{.request_id = req_id});
+    Plan(reader);
+    return offer;
+}
+
+std::vector<std::int32_t> MakeSeqTokens(std::int32_t count, std::int32_t start) {
+    std::vector<std::int32_t> tokens(static_cast<std::size_t>(count));
+    for (std::int32_t i = 0; i < count; ++i) {
+        tokens[static_cast<std::size_t>(i)] = start + i;
+    }
+    return tokens;
+}
+
+}  // namespace
+
+// Lone-request compaction relocates published Device pages by copy; until the
+// plan's state_commit_fence is acknowledged, peer PINs referencing any
+// relocated destination page are refused while unrelated settled Device pages
+// remain pinnable. Covers both a successful retry and a copies-only plan with
+// no forward.
+TEST(PeerStateCommitTest, ACompactionRelocatedPageIsPinnedOnlyAfterItsCommitFence) {
+    for (const bool copies_only : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "copies_only=" << copies_only);
+        Scheduler holder{CompactionPeerConfig("holder", /*with_peer=*/true)};
+        Scheduler reader{CompactionPeerConfig("reader", /*with_peer=*/true)};
+        std::int32_t next_token = 5000;
+
+        // Fragment the pool with eight one-page prompts: eight [cached | hole]
+        // history parents and eight cached sliding parents.
+        std::vector<RequestSpec> seeds;
+        for (std::int32_t k = 0; k < 8; ++k) {
+            seeds.push_back(RequestSpec{.request_id = "a" + std::to_string(k),
+                                        .tokens = MakeSeqTokens(kCompactionPage, 100 + 50 * k),
+                                        .max_new_tokens = 1});
+        }
+        holder.SubmitRequests(std::move(seeds));
+        for (int round = 0; round < 4 && holder.RequestTokenSize("a7") != -1; ++round) {
+            LandCompactionPlan(holder, Plan(holder), next_token);
+        }
+        ASSERT_EQ(holder.RequestTokenSize("a7"), -1);
+
+        // Pin all eight seed prefixes via real peer leases so R's chunk 1 fills
+        // the eight history holes and chunk 2 triggers publish-first.
+        std::vector<PeerLeaseId> seed_leases;
+        for (std::int32_t k = 0; k < 8; ++k) {
+            const Offer offer = MakeCompactionOffer(holder, reader, "pin-a" + std::to_string(k),
+                                                    MakeSeqTokens(kCompactionPage, 100 + 50 * k));
+            ASSERT_EQ(offer.answer.num_tokens, kCompactionPage);
+            ASSERT_TRUE(holder.PinPeerOffer(offer.checkpoint, offer.answer, 1));
+            seed_leases.push_back(offer.answer.lease);
+        }
+
+        const std::vector<std::int32_t> prompt = MakeSeqTokens(126, 3000);
+        holder.SubmitRequests({RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1}});
+        LandCompactionPlan(holder, Plan(holder), next_token);
+        const ExecutionPlan publishes = Plan(holder);
+        ASSERT_TRUE(FindForwardBatch(publishes)->request_ids.empty());
+        ASSERT_FALSE(publishes.state_commit_fence.has_value());
+
+        // Release enough seed leases for compaction to relocate R's published
+        // history page into a cleared slot. Keeping three seeds pinned (a0, a6,
+        // a7) leaves the retry short of sliding parents, yielding a copies-only
+        // plan with no forward; keeping only a0 lets the retry run.
+        const std::size_t keep_end = copies_only ? 6u : 8u;
+        for (std::size_t k = 1; k < keep_end; ++k) {
+            ASSERT_TRUE(holder.ClosePeerOffer(seed_leases[k], 2));
+        }
+
+        const ExecutionPlan compaction = Plan(holder);
+        const auto& copies = compaction.pages_to_copy.at("full_attention");
+        ASSERT_FALSE(copies.empty());
+        EXPECT_EQ(holder.GetHostCacheStats().lone_compactions, 1u);
+        EXPECT_EQ(FindForwardBatch(compaction)->request_ids.empty(), copies_only);
+        ASSERT_TRUE(compaction.state_commit_fence.has_value());
+        const std::uint32_t fence_id = *compaction.state_commit_fence;
+        AckWriteBacks(holder, compaction);
+
+        if (copies_only) {
+            // Abort R so no request and no forward ever runs after the
+            // copies-only compaction plan.
+            Send(holder, forward::Abort{.request_id = "R"});
+            const ExecutionPlan drained = Plan(holder);
+            ASSERT_TRUE(FindForwardBatch(drained)->request_ids.empty());
+            AckWriteBacks(holder, drained);
+        }
+
+        const std::vector<std::int32_t> relocated_prefix(prompt.begin(), prompt.begin() + 64);
+        const Offer relocated_offer = MakeCompactionOffer(holder, reader, "relocated", relocated_prefix);
+        ASSERT_EQ(relocated_offer.answer.num_tokens, 64);
+        const bool includes_copy_dest = std::ranges::any_of(relocated_offer.answer.pages, [&](const PeerPage& page) {
+            return page.group_id == 0 && page.tier == CacheTier::kDevice &&
+                   std::ranges::any_of(copies, [&](const auto& pair) { return pair.second == page.block_id; });
+        });
+        ASSERT_TRUE(includes_copy_dest);
+        EXPECT_FALSE(holder.PinPeerOffer(relocated_offer.checkpoint, relocated_offer.answer, 3));
+
+        // Unrelated settled Device pages remain pinnable while the fence is open.
+        const Offer unrelated_offer =
+            MakeCompactionOffer(holder, reader, "unrelated", MakeSeqTokens(kCompactionPage, 100));
+        ASSERT_EQ(unrelated_offer.answer.num_tokens, kCompactionPage);
+        EXPECT_TRUE(holder.PinPeerOffer(unrelated_offer.checkpoint, unrelated_offer.answer, 3));
+        EXPECT_TRUE(holder.ClosePeerOffer(unrelated_offer.answer.lease, 4));
+
+        // Acknowledging the device-ordered commit fence makes the relocated
+        // pages pinnable immediately, even with no following forward.
+        Send(holder, cache::StateCommitDone{.op_id = fence_id});
+        EXPECT_TRUE(holder.PinPeerOffer(relocated_offer.checkpoint, relocated_offer.answer, 5));
+        EXPECT_TRUE(holder.ClosePeerOffer(relocated_offer.answer.lease, 6));
+
+        EXPECT_TRUE(holder.ClosePeerOffer(seed_leases[0], 7));
+        if (copies_only) {
+            EXPECT_TRUE(holder.ClosePeerOffer(seed_leases[6], 7));
+            EXPECT_TRUE(holder.ClosePeerOffer(seed_leases[7], 7));
+        }
+    }
+}
+
+// Request-private copies (such as prompt-end copy-in on first decode) never
+// put their destination into the prefix index, so they emit no commit fence
+// and do not block unrelated Device PINs.
+TEST(PeerStateCommitTest, APrivateTailCopyEmitsNoCommitFenceAndDoesNotBlockDevicePins) {
+    Scheduler holder{PeerConfigFor("holder")};
+    Scheduler reader{PeerConfigFor("reader")};
+
+    holder.SubmitRequests({RequestSpec{.request_id = "settled", .tokens = {1, 2, 3, 4}, .max_new_tokens = 1}});
+    ASSERT_EQ(PrefillRows(Plan(holder)).size(), 1u);
+    Send(holder, forward::ExtendResult{.request_id = "settled", .tokens = {5}});
+    Send(holder, forward::Finish{.request_id = "settled"});
+    const ExecutionPlan finish = Plan(holder);
+    AckWriteBacks(holder, finish);
+
+    // Unaligned prompt with max_new_tokens=2: first decode publishes the
+    // partial prompt-end block and copies it into a request-private block.
+    holder.SubmitRequests({RequestSpec{.request_id = "copy-owner", .tokens = {11, 12, 13}, .max_new_tokens = 2}});
+    ASSERT_EQ(PrefillRows(Plan(holder)).size(), 1u);
+    Send(holder, forward::ExtendResult{.request_id = "copy-owner", .tokens = {14}});
+    const ExecutionPlan first_decode = Plan(holder);
+    ASSERT_FALSE(first_decode.pages_to_copy.at("full_attention").empty());
+    EXPECT_FALSE(first_decode.state_commit_fence.has_value());
+
+    reader.SubmitRequests({RequestSpec{.request_id = "hit", .peer_holder = "holder", .tokens = {1, 2, 3, 4, 90}}});
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    const auto [checkpoint, answer] = MakeOffer(holder, lookups.front());
+    ASSERT_EQ(answer.num_tokens, 4);
+    EXPECT_TRUE(holder.PinPeerOffer(checkpoint, answer, 1));
+    EXPECT_TRUE(holder.ClosePeerOffer(answer.lease, 2));
+}
+
+// Without peer sharing configured, compaction moves emit no state_commit_fence.
+TEST(PeerStateCommitTest, CompactionWithoutPeerConfigEmitsNoCommitFence) {
+    Scheduler holder{CompactionPeerConfig("holder", /*with_peer=*/false)};
+    std::int32_t next_token = 5000;
+
+    std::vector<RequestSpec> seeds;
+    for (std::int32_t k = 0; k < 8; ++k) {
+        seeds.push_back(RequestSpec{.request_id = "a" + std::to_string(k),
+                                    .tokens = MakeSeqTokens(kCompactionPage, 100 + 50 * k),
+                                    .max_new_tokens = 1});
+    }
+    holder.SubmitRequests(std::move(seeds));
+    for (int round = 0; round < 4 && holder.RequestTokenSize("a7") != -1; ++round) {
+        LandCompactionPlan(holder, Plan(holder), next_token);
+    }
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(holder);
+    const BlockPool& pool = SchedulerTestAccess::Pool(holder);
+    std::vector<CacheBlockRef> held;
+    for (std::int32_t k = 0; k < 8; ++k) {
+        for (const CacheKey& key :
+             holder.ExpandPrefixKeys(holder.PrefixHashesForTokens(MakeSeqTokens(kCompactionPage + 1, 100 + 50 * k)))) {
+            held.push_back(coordinator.GroupPrefixIndex(static_cast<std::int32_t>(key.group_id)).Find(pool, key));
+        }
+    }
+    const std::vector<std::int32_t> prompt = MakeSeqTokens(126, 3000);
+    holder.SubmitRequests({RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1}});
+    LandCompactionPlan(holder, Plan(holder), next_token);
+    ASSERT_TRUE(FindForwardBatch(Plan(holder))->request_ids.empty());
+    held.erase(held.begin() + 2, held.end());
+
+    const ExecutionPlan compaction = Plan(holder);
+    ASSERT_FALSE(compaction.pages_to_copy.at("full_attention").empty());
+    EXPECT_EQ(holder.GetHostCacheStats().lone_compactions, 1u);
+    EXPECT_FALSE(compaction.state_commit_fence.has_value());
 }
 
 // A local hit that ends inside a page (a tail) ends inside a block, which a
@@ -1134,9 +1229,8 @@ TEST(PeerLoadOwnershipTest, HostPrefixLoadUsesTheAllocatedLandingSlot) {
     reader.SubmitRequests(
         {RequestSpec{.request_id = "r", .admission_id = 22, .peer_holder = "holder", .tokens = tokens}});
     Plan(reader);
-    HolderServicer servicer{holder};
     for (const auto& lookup : reader.TakePeerLookups()) {
-        const auto answer = servicer.Lookup(lookup);
+        const auto answer = AnswerLookup(holder, lookup);
         Send(reader, cache::PeerLookupAnswered{.lease = answer.lease, .num_tokens = answer.num_tokens});
     }
     const auto plan = Plan(reader);
@@ -1172,9 +1266,8 @@ TEST(PeerLandingAlignmentTest, ALocalTailHitKeepsItsExactMatchedBoundary) {
     }
     reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = tokens}});
     Plan(reader);
-    HolderServicer servicer{holder};
     for (const PeerLookupRequest& lookup : reader.TakePeerLookups()) {
-        const PeerAnswer answer = servicer.Lookup(lookup);
+        const PeerAnswer answer = AnswerLookup(holder, lookup);
         ASSERT_GT(answer.num_tokens, 2 * kP);
         Send(reader, cache::PeerLookupAnswered{.lease = answer.lease, .num_tokens = answer.num_tokens});
     }
@@ -1230,13 +1323,13 @@ TEST_F(PeerDecodeHolderTest, TheNextTurnReadsThePreviousReplyFromTheDecodeReplic
     reader_.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = next_turn}});
 
     EXPECT_TRUE(PrefillRows(Plan(reader_)).empty());
-    RelayLookups();
+    RelayLookup();
     const ExecutionPlan landing_plan = Plan(reader_);
     ASSERT_EQ(landing_plan.peer_fetches.size(), 1u);
     const PeerFetchOperation fetch = landing_plan.peer_fetches.front();
     EXPECT_EQ(fetch.begin_tokens, 0);
     EXPECT_EQ(fetch.end_tokens, history) << "the prompt and the reply the replica computed";
-    EXPECT_EQ(Fetch(fetch, /*read_succeeds=*/true, /*head_between=*/true), history);
+    EXPECT_EQ(Fetch(fetch, /*read_succeeds=*/true), history);
     EXPECT_EQ(PrefillRows(Plan(reader_)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", history}}));
     EXPECT_EQ(holder_.GetPeerStats().leases, 0u);
 }
@@ -1296,7 +1389,7 @@ protected:
     PeerFetchOperation StartLanding(const std::vector<std::int32_t>& longer) {
         reader_.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = longer}});
         EXPECT_TRUE(PrefillRows(Plan(reader_)).empty());
-        RelayLookups();
+        RelayLookup();
         const ExecutionPlan plan = Plan(reader_);
         EXPECT_TRUE(PrefillRows(plan).empty()) << "the prompt waits for its landing before its admission";
         EXPECT_EQ(plan.peer_fetches.size(), 1u);
@@ -1613,10 +1706,9 @@ TEST(PeerLifecycleAccountingTest, PeerLookingAndPeerLandingCountInSizesAndCanAbo
     Send(reader, forward::Abort{.request_id = "r2"});
     EXPECT_EQ(reader.WaitingSize(), 1u);
 
-    HolderServicer servicer{holder};
     for (const PeerLookupRequest& lookup : reader.TakePeerLookups()) {
         if (lookup.request_id == "r1") {
-            const PeerAnswer ans = servicer.Lookup(lookup);
+            const PeerAnswer ans = AnswerLookup(holder, lookup);
             Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
         }
     }
@@ -1826,8 +1918,7 @@ TEST(PeerDiskInterleavingTest, DiskCreditsAndLookingReadyHoldCoordinateCleanlyWi
 
     // Holder answers 16 tokens -> startPeerHostLanding keeps Disk storage_hold
     // alive while landing [4, 16) so [0, 4) cannot be evicted under Host pressure.
-    HolderServicer servicer{holder};
-    const PeerAnswer ans = servicer.Lookup(lookups[0]);
+    const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
     Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
     for (int i = 0; i < 4; ++i) Send(reader, forward::ExtendResult{.request_id = "blk", .tokens = {7}});
     Send(reader, forward::Finish{.request_id = "blk"});
@@ -1902,8 +1993,7 @@ TEST(PeerDiskInterleavingTest, DiskReadyHoldSurvivesFailedPeerHostLandingAsFallb
     const auto lookups = reader.TakePeerLookups();
     ASSERT_EQ(lookups.size(), 1u);
 
-    HolderServicer servicer{holder};
-    const PeerAnswer ans = servicer.Lookup(lookups[0]);
+    const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
     Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
     const ExecutionPlan p_land = Plan(reader);
     ASSERT_EQ(p_land.peer_fetches.size(), 1u);
@@ -1989,8 +2079,7 @@ TEST(PeerDiskInterleavingTest, DiskReadyHoldSurvivesASuccessfulPeerHostLandingUn
     const auto lookups = reader.TakePeerLookups();
     ASSERT_EQ(lookups.size(), 1u);
 
-    HolderServicer servicer{holder};
-    const PeerAnswer ans = servicer.Lookup(lookups[0]);
+    const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
     Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
     const ExecutionPlan p_land = Plan(reader);
     ASSERT_EQ(p_land.peer_fetches.size(), 1u);
@@ -2080,7 +2169,7 @@ TEST(PeerDiskInterleavingTest, AsyncHostPeerWithDiskReadyHoldCompletesAndPreserv
         Scheduler reader = make_async_reader();
         ASSERT_TRUE(reader.EnableAsyncHostPeer());
         Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1});
         SeedAndCleanToDisk(reader, {{"s1", short_prefix}});
         ASSERT_TRUE(SchedulerTestAccess::Coordinator(reader).ClearDeviceCache());
         EvictHostTokens(reader, short_prefix);
@@ -2099,8 +2188,7 @@ TEST(PeerDiskInterleavingTest, AsyncHostPeerWithDiskReadyHoldCompletesAndPreserv
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
 
-        HolderServicer servicer{holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
         ASSERT_EQ(ans.num_tokens, 8);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
 
@@ -2151,7 +2239,7 @@ TEST(PeerDiskInterleavingTest, AsyncHostPeerWithDiskReadyHoldCompletesAndPreserv
         Scheduler reader = make_async_reader();
         ASSERT_TRUE(reader.EnableAsyncHostPeer());
         Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1});
         SeedAndCleanToDisk(reader, {{"s1", short_prefix}});
         ASSERT_TRUE(SchedulerTestAccess::Coordinator(reader).ClearDeviceCache());
         EvictHostTokens(reader, short_prefix);
@@ -2169,8 +2257,7 @@ TEST(PeerDiskInterleavingTest, AsyncHostPeerWithDiskReadyHoldCompletesAndPreserv
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
 
-        HolderServicer servicer{holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
         bool retry = true;
         ASSERT_TRUE(reader.ReservePeerHost(ans.lease, ans.num_tokens, retry).has_value());
@@ -2226,7 +2313,7 @@ TEST(PeerDiskInterleavingTest, LandingReadyHoldExpiryAndAbortDropBothLandingAndD
 
     auto land_with_base_hold = [&](Scheduler& reader, const std::string& rid) {
         Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1});
         SeedAndCleanToDisk(reader, {{"s1", short_prefix}});
         ASSERT_TRUE(SchedulerTestAccess::Coordinator(reader).ClearDeviceCache());
         EvictHostTokens(reader, short_prefix);
@@ -2242,8 +2329,7 @@ TEST(PeerDiskInterleavingTest, LandingReadyHoldExpiryAndAbortDropBothLandingAndD
         Plan(reader);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
-        HolderServicer servicer{holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
         const ExecutionPlan p_land = Plan(reader);
         ASSERT_EQ(p_land.peer_fetches.size(), 1u);
@@ -2256,7 +2342,7 @@ TEST(PeerDiskInterleavingTest, LandingReadyHoldExpiryAndAbortDropBothLandingAndD
     {
         Scheduler reader = make_reader();
         land_with_base_hold(reader, "r-expire");
-        Send(reader, cache::PeerTick{.now_us = 100, .expire = true});
+        Send(reader, cache::PeerTick{.now_us = 100});
         EXPECT_EQ(reader.GetDiskStats().held_host_blocks, 0u);
         EXPECT_EQ(reader.GetDiskStats().ready_requests, 0u);
         EXPECT_FALSE(reader.StoragePending());
@@ -2273,49 +2359,161 @@ TEST(PeerDiskInterleavingTest, LandingReadyHoldExpiryAndAbortDropBothLandingAndD
     }
 }
 
-TEST(PeerSchedulerLeaseSafetyTest, ExpiredSoftPinMaxLeasesOverflowAndFusedAbortSafety) {
-    // 1. max_leases overflow & expired soft pin never phantom-pin or vouch across ClearCache.
-    SchedulerConfig cfg = PeerConfigFor("holder");
-    cfg.peer_config->max_leases = 2;
-    cfg.peer_config->soft_pin_us = 10;
-    cfg.peer_config->hard_pin_us = 100;
+TEST(PeerSchedulerLeaseSafetyTest, PinnedOffersBlockClearUntilCloseAndStaleOffersCannotPin) {
+    auto cfg = PeerConfigFor("holder");
+    cfg.peer_config->max_leases = 1;
     Scheduler holder{cfg};
-    HolderServicer servicer{holder};
-
-    const std::vector<std::int32_t> prefix = MakeAlignedTokens(4, kP, 100);
-    std::vector<std::int32_t> warm = prefix;
+    auto tokens = MakeAlignedTokens(4, kP);
+    auto warm = tokens;
     warm.push_back(999);
     WarmOnHolder(holder, warm);
-    const auto hashes = holder.PrefixHashesForTokens(warm);
-    const auto mk = [&](std::uint64_t id) {
-        return PeerLookupRequest{.request_id = "r" + std::to_string(id),
-                                 .deadline_us = 1000,
-                                 .lease = PeerLeaseId{.reader = "reader", .id = id},
-                                 .holder = "holder",
-                                 .prefix_hashes = hashes,
-                                 .tokens = prefix,
-                                 .max_tokens = 8};
-    };
-    const PeerAnswer a1 = servicer.Lookup(mk(1));
-    EXPECT_EQ(a1.num_tokens, 8);
-    EXPECT_EQ(servicer.Lookup(mk(2)).num_tokens, 8);
-    EXPECT_EQ(servicer.Lookup(mk(3)).num_tokens, 0) << "3rd unsynced lookup past max_leases=2";
-    servicer.Head(5);
-    EXPECT_EQ(servicer.Lookup(mk(4)).num_tokens, 0) << "synced max_leases=2 overflow";
-    servicer.Head(20);  // past soft_pin_us = 10
-    EXPECT_FALSE(servicer.Pin(a1.lease).held) << "expired soft pin must not return held=true";
-
-    const PeerAnswer a5 = servicer.Lookup(mk(5));
-    ASSERT_TRUE(servicer.Pin(a5.lease).held);
-    const std::int64_t before = holder.PlanCalls();
-    ASSERT_TRUE(holder.ClearL1Cache());
+    const PeerLookupRequest lookup{.lease = {.reader = "reader", .id = 1},
+                                   .prefix_hashes = holder.PrefixHashesForTokens(warm),
+                                   .tokens = tokens,
+                                   .max_tokens = 4 * kP};
+    const auto first = MakeOffer(holder, lookup);
+    auto other = lookup;
+    ++other.lease.id;
+    const auto second = MakeOffer(holder, other);
+    ASSERT_TRUE(holder.PinPeerOffer(first.checkpoint, first.answer, 1));
+    EXPECT_FALSE(holder.PinPeerOffer(second.checkpoint, second.answer, 2));
+    EXPECT_FALSE(holder.ClearCache());
+    ASSERT_TRUE(holder.ClosePeerOffer(first.answer.lease, 3));
+    ASSERT_TRUE(holder.PinPeerOffer(second.checkpoint, second.answer, 4));
+    ASSERT_TRUE(holder.ClosePeerOffer(second.answer.lease, 5));
     ASSERT_TRUE(holder.ClearCache());
-    EXPECT_GT(holder.PlanCalls(), before);
-    EXPECT_FALSE(servicer.Release(a5.lease, true).held);
+    EXPECT_FALSE(holder.PinPeerOffer(first.checkpoint, first.answer, 6));
+    EXPECT_EQ(holder.GetPeerStats().leases, 0u);
+}
 
-    // A cancelled Host transfer keeps its DMA targets until the fetch retires.
-    Scheduler h2{PeerConfigFor("holder")};
-    WarmOnHolder(h2, warm);
+TEST(PeerSchedulerLeaseSafetyTest, WriteBackRemembersBlockedSubtreeUntilLastOfferCloses) {
+    auto cfg = PeerConfigFor("holder");
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.device_allocator.total_pages = cfg.cache_groups[0].total_pages = 9;
+    Scheduler holder{cfg};
+    const auto tokens = MakeAlignedTokens(4, kP);
+    auto warm = tokens;
+    warm.push_back(999);
+    WarmOnHolder(holder, warm);
+
+    PeerLookupRequest lookup{.lease = {.reader = "reader", .id = 1},
+                             .prefix_hashes = holder.PrefixHashesForTokens(warm),
+                             .tokens = tokens,
+                             .max_tokens = 4 * kP};
+    const auto first = MakeOffer(holder, lookup);
+    ASSERT_TRUE(holder.PinPeerOffer(first.checkpoint, first.answer, 1));
+    ++lookup.lease.id;
+    const auto second = MakeOffer(holder, lookup);
+    ASSERT_TRUE(holder.PinPeerOffer(second.checkpoint, second.answer, 2));
+
+    WarmOnHolder(holder, MakeAlignedTokens(2, kP, 100));
+    auto& cache = SchedulerTestAccess::Coordinator(holder);
+    const auto& tree = cache.Store().Boundaries();
+    const auto* root = tree.Find(ContentHash{lookup.prefix_hashes.front()});
+    ASSERT_NE(root, nullptr);
+
+    // Four of eight pages are pinned. An impossible request keeps the peer
+    // scan, while a smaller one can skip the pins and evict newer pages.
+    std::vector<BlockTable> tables(1);
+    EXPECT_FALSE(AdmitForTest(cache, tables, 5 * kP));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
+    ASSERT_TRUE(AdmitForTest(cache, tables, 4 * kP));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
+
+    std::vector<BlockTable> waiting(1);
+    ASSERT_TRUE(holder.ClosePeerOffer(first.answer.lease, 3));
+    EXPECT_FALSE(AdmitForTest(cache, waiting, kP));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
+    ASSERT_TRUE(holder.ClosePeerOffer(second.answer.lease, 4));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
+    EXPECT_TRUE(AdmitForTest(cache, waiting, kP));
+}
+
+TEST(PeerSchedulerLeaseSafetyTest, FailedPeerWriteBackAdmissionRemembersAndReusesBlockedSubtreePin) {
+    auto cfg = PeerConfigFor("holder");
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.device_allocator.total_pages = cfg.cache_groups[0].total_pages = 8;  // 7 usable pages
+    Scheduler holder{cfg};
+    auto& cache = SchedulerTestAccess::Coordinator(holder);
+    const BlockPool& pool = SchedulerTestAccess::Pool(holder);
+    ASSERT_FALSE(cache.Store().UsesDevicePinnedEntryBound());
+    ASSERT_TRUE(cache.Store().Boundaries().RanksDeviceSegments());
+
+    // Branch A (2 aligned pages, oldest) is pinned by a peer offer.
+    const auto a_tokens = MakeAlignedTokens(2, kP, 1);
+    WarmOnHolder(holder, a_tokens);
+    auto a_for_hashes = a_tokens;
+    a_for_hashes.push_back(991);
+    const auto a_hashes = holder.PrefixHashesForTokens(a_for_hashes);
+    ASSERT_EQ(a_hashes.size(), 2u);
+    PeerLookupRequest lookup{
+        .lease = {.reader = "reader", .id = 1}, .prefix_hashes = a_hashes, .tokens = a_tokens, .max_tokens = 2 * kP};
+    const auto offer = MakeOffer(holder, lookup);
+    ASSERT_TRUE(holder.PinPeerOffer(offer.checkpoint, offer.answer, 1));
+
+    // Branch B (3 aligned pages) and Branch C (1 aligned page) are unpinned,
+    // leaving 1 empty parent and 4 unpinned cached pages.
+    const auto b_tokens = MakeAlignedTokens(3, kP, 200);
+    WarmOnHolder(holder, b_tokens);
+    auto b_for_hashes = b_tokens;
+    b_for_hashes.push_back(992);
+    const auto b_hashes = holder.PrefixHashesForTokens(b_for_hashes);
+    ASSERT_EQ(b_hashes.size(), 3u);
+    WarmOnHolder(holder, MakeAlignedTokens(1, kP, 400));
+    ASSERT_EQ(cache.NumEmptyLcmBlocks(), 1);
+    ASSERT_EQ(cache.GroupPrefixIndex(0).NumEntries(pool), 6);
+    ASSERT_EQ(cache.GroupPrefixIndex(0).NumPinnedEntries(pool), 2);
+
+    const auto& tree = cache.Store().Boundaries();
+    const auto* root_a = tree.Find(ContentHash{a_hashes.front()});
+    const auto* root_b = tree.Find(ContentHash{b_hashes.front()});
+    ASSERT_NE(root_a, nullptr);
+    ASSERT_NE(root_b, nullptr);
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root_a));
+
+    // Request hits Branch B (3 protected pages) and needs 3 fresh pages.
+    // 4 unpinned entries + 1 empty >= 3 -> reuse_pins is true, so the ranked scan
+    // discovers Branch A's peer pin, skips protected Branch B, evicts only Branch C
+    // (2 < 3), and fails while still recording RememberDevicePin on Branch A.
+    std::vector<BlockTable> tables(1);
+    const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{3 * kP}}};
+    const AdmissionOutcome failed =
+        cache.Admit(cache.Prober().ProbePrefix(b_hashes), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
+                    /*cache_group_id=*/{});
+    const auto* shortfall = std::get_if<AdmissionShortfall>(&failed);
+    ASSERT_NE(shortfall, nullptr);
+    EXPECT_EQ(*shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root_a))
+        << "failed peer-mode admission must still remember discovered subtree pins";
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root_b))
+        << "request-local prefix protection must not be recorded as a shared pin";
+
+    // A later admission reuses the remembered pin on Branch A and succeeds by
+    // evicting Branch C without unblocking Branch A.
+    std::vector<BlockTable> small(1);
+    const AdmissionOutcome reused = AdmitOutcomeForTest(cache, small, 2 * kP);
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(reused));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root_a));
+    cache.Free(small);
+
+    // Closing the peer offer clears the remembered pin so Branch A can be evicted.
+    ASSERT_TRUE(holder.ClosePeerOffer(offer.answer.lease, 2));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root_a));
+    const AdmissionOutcome retried =
+        cache.Admit(cache.Prober().ProbePrefix(b_hashes), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
+                    /*cache_group_id=*/{});
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(retried));
+    cache.Free(tables);
+}
+
+TEST(PeerSchedulerLeaseSafetyTest, FusedAbortKeepsHostTargetsUntilFetchCompletion) {
+    Scheduler holder{PeerConfigFor("holder")};
+    const auto prefix = MakeAlignedTokens(4, kP, 100);
+    auto warm = prefix;
+    warm.push_back(999);
+    WarmOnHolder(holder, warm);
     Scheduler reader{PeerConfigFor("reader")};
     std::vector<std::int32_t> prompt = prefix;
     prompt.push_back(502);
@@ -2324,8 +2522,7 @@ TEST(PeerSchedulerLeaseSafetyTest, ExpiredSoftPinMaxLeasesOverflowAndFusedAbortS
     Plan(reader);
     const auto lookups = reader.TakePeerLookups();
     ASSERT_EQ(lookups.size(), 1u);
-    HolderServicer s2{h2};
-    const PeerAnswer ans = s2.Lookup(lookups[0]);
+    const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
     Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
     ASSERT_EQ(Plan(reader).peer_fetches.size(), 1u);
     Send(reader, forward::Abort{.request_id = "ab"});
@@ -2356,7 +2553,336 @@ TEST(PeerDeadlineTest, SaturatesOverflowAndHandlesNegativeClock) {
     EXPECT_EQ(PeerDeadline(kMin, kMin), kMin);
 }
 
-TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDisplacementReportReasons) {
+TEST(AsyncWarmLanding, RechecksTheWindowAtTheExactLandingBoundary) {
+    for (const int tail : {0, 1}) {
+        SCOPED_TRACE(tail);
+        auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
+        cfg.peer_config->min_fetch_tokens = 1;
+        Scheduler reader{cfg};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        const auto prompt = MakeAlignedTokens(6, kP);
+        const std::vector<std::int32_t> seed(prompt.begin(), prompt.begin() + 4 * kP);
+        WarmOnHolder(reader, seed);
+        auto& coord = SchedulerTestAccess::Coordinator(reader);
+        std::vector<std::span<const std::int32_t>> pages;
+        for (int off = 0; off < 4 * kP; off += kP) pages.emplace_back(seed.data() + off, kP);
+        const auto key = coord.Store().KeysForGroup(ComputePrefixHashes(pages, ""), 1).back();
+        const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coord, 1, key);
+        ASSERT_TRUE(loc);
+        if (coord.Store().LocationOf(*coord.Store().HostPool(), 1, key)) {
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
+        }
+        reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt}});
+        Plan(reader);
+        const auto lookup = reader.TakePeerLookups().at(0);
+        bool retry = false;
+        const int end = tail ? 4 * kP + tail : 5 * kP;
+        const auto fetch = reader.ReservePeerHost(lookup.lease, end, retry);
+        ASSERT_TRUE(fetch);
+        ASSERT_EQ(fetch->end_tokens, end);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coord, 1, *loc));
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = end});
+        ASSERT_TRUE(PrefillRows(Plan(reader)).empty());
+        const auto repair = reader.TakePeerLookups();
+        ASSERT_EQ(repair.size(), 1u);
+        ASSERT_NE(repair[0].lease, lookup.lease);
+        const auto second = reader.ReservePeerHost(repair[0].lease, end, retry);
+        ASSERT_TRUE(second);
+        ASSERT_EQ(second->destinations.size(), 1u);
+        EXPECT_EQ(second->destinations.front().group_id, 1);
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = end});
+        EXPECT_EQ(PrefillRows(Plan(reader)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", end}}));
+        EXPECT_TRUE(reader.TakePeerLookups().empty());
+    }
+}
+
+TEST(AsyncWarmLanding, ReopensForAnEvictedStateEvenWithCompleteHistory) {
+    Scheduler reader{PeerConfigFor("reader", /*hybrid=*/true)};
+    ASSERT_TRUE(reader.EnableAsyncHostPeer());
+    const auto prompt = MakeAlignedTokens(6, kP);
+    const std::vector<std::int32_t> seed(prompt.begin(), prompt.begin() + 4 * kP);
+    WarmOnHolder(reader, seed);
+    auto& coord = SchedulerTestAccess::Coordinator(reader);
+    std::vector<std::span<const std::int32_t>> pages;
+    for (int off = 0; off < 4 * kP; off += kP) pages.emplace_back(seed.data() + off, kP);
+    const auto hashes = ComputePrefixHashes(pages, "");
+    const CacheKey checkpoint{.group_id = 2, .content_hash = ContentHash{hashes.back()}};
+    const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coord, 2, checkpoint);
+    ASSERT_TRUE(loc);
+    const auto history = coord.Store().KeysForGroup(hashes, 0).back();
+    const auto page = CacheCoordinatorTestAccess::DeviceLocationOf(coord, 0, history);
+    ASSERT_TRUE(page);
+    // Remove only the page, leaving a Device checkpoint on the boundary.
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(coord, 0, *page,
+                                                           &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    for (const auto& key : {history, checkpoint}) {
+        if (coord.Store().LocationOf(*coord.Store().HostPool(), key.group_id, key)) {
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
+        }
+    }
+    reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt}});
+    Plan(reader);
+    const auto lookup = reader.TakePeerLookups().at(0);
+    bool retry = false;
+    const auto fetch = reader.ReservePeerHost(lookup.lease, 4 * kP, retry);
+    ASSERT_TRUE(fetch);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::DeviceLocationOf(coord, 2, checkpoint));
+    ASSERT_TRUE(std::ranges::none_of(fetch->destinations, [](const PeerPage& page) { return page.group_id == 2; }));
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coord, 2, *loc));
+    Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = fetch->end_tokens});
+    ASSERT_TRUE(PrefillRows(Plan(reader)).empty());
+    const auto repair = reader.TakePeerLookups();
+    ASSERT_EQ(repair.size(), 1u);
+    const auto second = reader.ReservePeerHost(repair[0].lease, 4 * kP, retry);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->destinations.size(), 1u);
+    EXPECT_EQ(second->destinations.front().group_id, 2);
+    Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = second->end_tokens});
+    EXPECT_EQ(PrefillRows(Plan(reader)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", 4 * kP}}));
+}
+
+TEST(AsyncWarmLanding, RepairsSkippedDeviceTailWhileTheBoundaryIsPublished) {
+    for (const std::uint32_t missing : {2u, 0u}) {
+        SCOPED_TRACE(missing);
+        auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
+        cfg.peer_config->min_fetch_tokens = 1;
+        Scheduler reader{cfg};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        const auto prompt = MakeAlignedTokens(5, kP);
+        constexpr int end = 4 * kP + 1;
+        WarmOnHolder(reader, {prompt.begin(), prompt.begin() + end});
+        auto& coord = SchedulerTestAccess::Coordinator(reader);
+        const auto hashes = reader.PrefixHashesForTokens(prompt);
+        const auto hash = HashPrefixPage(std::span{prompt}.subspan(4 * kP, 1), ContentHash{hashes[3]});
+        const auto key = [&](int group) { return coord.Store().TailKeysForGroup(group, hash, 1).at(0); };
+        // Leave either the State checkpoint or all KV on Device. The
+        // opposite part of the tail must arrive via the first Host read.
+        const int other = missing == 2 ? 0 : 2;
+        for (const int group : {0, 1, 2}) {
+            if (coord.Store().LocationOf(*coord.Store().HostPool(), group, key(group))) {
+                ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key(group)));
+            }
+        }
+        const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coord, other, key(other));
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(coord, other, *loc,
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+        reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt}});
+        Plan(reader);
+        const auto first = reader.TakePeerLookups();
+        ASSERT_EQ(first.size(), 1u);
+        bool retry = false;
+        const auto fetch = reader.ReservePeerHost(first[0].lease, end, retry);
+        ASSERT_TRUE(fetch);
+        ASSERT_EQ(fetch->end_tokens, end);
+        ASSERT_TRUE(
+            std::ranges::none_of(fetch->destinations, [&](const PeerPage& p) { return p.group_id == missing; }));
+        const auto skipped = CacheCoordinatorTestAccess::DeviceLocationOf(coord, missing, key(missing));
+        ASSERT_TRUE(skipped);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coord, missing, *skipped));
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = end});
+        ASSERT_EQ(coord.Store().Boundaries().Tails().TailTokensOf(hash), 1);
+        ASSERT_TRUE(PrefillRows(Plan(reader)).empty());
+        const auto repair = reader.TakePeerLookups();
+        ASSERT_EQ(repair.size(), 1u);
+        const auto second = reader.ReservePeerHost(repair[0].lease, end, retry);
+        ASSERT_TRUE(second);
+        EXPECT_TRUE(
+            std::ranges::any_of(second->destinations, [&](const PeerPage& p) { return p.group_id == missing; }));
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = end});
+        EXPECT_EQ(PrefillRows(Plan(reader)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", end}}));
+        EXPECT_TRUE(reader.TakePeerLookups().empty());
+    }
+}
+
+TEST(AsyncWarmLanding, ReopensOnceForALostDeviceDependencyOnlyWhileReady) {
+    enum class Outcome { Repair, Miss, SecondGap, Expired, Exhausted, Frozen };
+    for (const auto outcome :
+         {Outcome::Repair, Outcome::Miss, Outcome::SecondGap, Outcome::Expired, Outcome::Exhausted, Outcome::Frozen}) {
+        SCOPED_TRACE(static_cast<int>(outcome));
+        auto cfg = PeerConfigFor("reader");
+        Scheduler reader{cfg};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        const auto prompt = MakeAlignedTokens(6, kP);
+        const std::vector<std::int32_t> seed(prompt.begin(), prompt.begin() + 3 * kP);
+        WarmOnHolder(reader, seed);
+        EvictHostTokens(reader, seed);
+        auto& coord = SchedulerTestAccess::Coordinator(reader);
+        const auto keys = coord.Store().KeysForGroup(
+            ComputePrefixHashes(std::vector<std::span<const std::int32_t>>{std::span{prompt}.first(kP),
+                                                                           std::span{prompt}.subspan(kP, kP)},
+                                ""),
+            0);
+        const auto evict = [&](int i) {
+            const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coord, 0, keys[i]);
+            ASSERT_TRUE(loc);
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coord, 0, *loc));
+        };
+
+        reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt}});
+        Plan(reader);
+        const auto lookup = reader.TakePeerLookups().at(0);
+        bool retry = false;
+        const auto fetch = reader.ReservePeerHost(lookup.lease, 5 * kP, retry);
+        ASSERT_TRUE(fetch);
+        ASSERT_GE(fetch->begin_tokens, 2 * kP);
+        evict(1);
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = fetch->end_tokens});
+        if (outcome == Outcome::Exhausted) {
+            SchedulerTestAccess::ExhaustPeerLeases(reader);
+        } else if (outcome == Outcome::Frozen) {
+            SchedulerTestAccess::FreezePeerTarget(reader, lookup.lease);
+        } else if (outcome == Outcome::Expired) {
+            Send(reader, cache::PeerTick{.now_us = cfg.peer_config->host_ready_timeout_us + 1});
+        } else {
+            ASSERT_TRUE(PrefillRows(Plan(reader)).empty());
+            const auto repair = reader.TakePeerLookups();
+            ASSERT_EQ(repair.size(), 1u);
+            ASSERT_NE(lookup.lease, repair[0].lease);
+            if (outcome == Outcome::Miss) {
+                Send(reader, cache::PeerLookupAnswered{.lease = repair[0].lease, .num_tokens = 0});
+            } else {
+                const auto next = reader.ReservePeerHost(repair[0].lease, 5 * kP, retry);
+                ASSERT_TRUE(next);
+                EXPECT_TRUE(std::ranges::none_of(
+                    next->destinations, [&](const PeerPage& page) { return page.slot >= fetch->begin_tokens / kP; }));
+                if (outcome == Outcome::SecondGap) evict(0);
+                Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = next->end_tokens});
+            }
+        }
+        const auto rows = PrefillRows(Plan(reader));
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows[0].second, outcome == Outcome::Repair ? 5 * kP : outcome == Outcome::SecondGap ? 0 : kP);
+        EXPECT_TRUE(reader.TakePeerLookups().empty());
+    }
+}
+
+TEST(AsyncWarmLanding, SharesWarmHostCreditButStillChargesDistinctDestinations) {
+    // Two 13-block boundaries share ten warm blocks and need three private destinations each.
+    for (int limit : {15, 16, 24}) {
+        auto cfg = PeerConfigFor("reader");
+        cfg.peer_config->max_host_landing_bytes = limit;
+        Scheduler reader{cfg};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        auto prompt = MakeAlignedTokens(14, kP);
+        WarmOnHolder(reader, {prompt.begin(), prompt.begin() + 10 * kP});
+        ASSERT_TRUE(SchedulerTestAccess::Coordinator(reader).ClearDeviceCache());
+        for (int i = 0; i < 2; ++i) {
+            prompt[10 * kP] += i;
+            reader.SubmitRequests(
+                {RequestSpec{.request_id = std::to_string(i), .peer_holder = "holder", .tokens = prompt}});
+            Plan(reader);
+            const auto lookup = reader.TakePeerLookups().at(0);
+            bool retry = false;
+            const auto fetch = reader.ReservePeerHost(lookup.lease, 13 * kP, retry);
+            EXPECT_EQ(fetch.has_value(), i == 0 || limit >= 16);
+            EXPECT_EQ(retry, i == 1 && limit < 16);
+            if (fetch) {
+                EXPECT_EQ(fetch->destinations.size(), 3u);
+            }
+        }
+    }
+}
+
+TEST(AsyncWarmLanding, SharesPublishedDestinationsWithAReadyReader) {
+    // The first reader still holds its ten published destinations. The second
+    // needs those same ten blocks as warm dependencies and three more to land.
+    for (int limit : {12, 13}) {
+        auto cfg = PeerConfigFor("reader");
+        cfg.peer_config->max_host_landing_bytes = limit;
+        Scheduler reader{cfg};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        const auto prompt = MakeAlignedTokens(14, kP);
+        reader.SubmitRequests({RequestSpec{.request_id = "first", .peer_holder = "holder", .tokens = prompt}});
+        Plan(reader);
+        const auto first = reader.TakePeerLookups().at(0);
+        bool retry = false;
+        const auto landing = reader.ReservePeerHost(first.lease, 10 * kP, retry);
+        ASSERT_TRUE(landing);
+        ASSERT_EQ(landing->destinations.size(), 10u);
+        Send(reader, cache::PeerFetchDone{.request_id = "first", .num_tokens = landing->end_tokens});
+
+        reader.SubmitRequests({RequestSpec{.request_id = "second", .peer_holder = "holder", .tokens = prompt}});
+        const auto held = reader.NextExecutionPlan({.allow_prefill = false, .apply_prefill_watermark = false});
+        ASSERT_TRUE(PrefillRows(held).empty());
+        ASSERT_EQ(reader.GetPeerStats().landing_requests, 1u);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        const auto fetch = reader.ReservePeerHost(lookups.front().lease, 13 * kP, retry);
+        EXPECT_EQ(fetch.has_value(), limit == 13);
+        // The second boundary alone needs 13 blocks. Retiring the first cannot help at 12.
+        EXPECT_FALSE(retry);
+        if (fetch) {
+            EXPECT_EQ(fetch->destinations.size(), 3u);
+            EXPECT_EQ(reader.GetPeerStats().landing_requests, 2u);
+        }
+    }
+}
+
+TEST(AsyncWarmLanding, ReleasesWarmHostDependenciesOnFailureAndAbort) {
+    for (bool abort : {false, true}) {
+        Scheduler reader{PeerConfigFor("reader")};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        const auto prompt = MakeAlignedTokens(6, kP);
+        WarmOnHolder(reader, std::vector<std::int32_t>(prompt.begin(), prompt.begin() + 3 * kP));
+        auto& coord = SchedulerTestAccess::Coordinator(reader);
+        ASSERT_TRUE(coord.ClearDeviceCache());
+        const auto hashes =
+            ComputePrefixHashes(std::vector<std::span<const std::int32_t>>{std::span{prompt}.first(kP)}, "");
+        const auto key = coord.Store().KeysForGroup(hashes, 0).front();
+        reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt}});
+        Plan(reader);
+        const auto lookup = reader.TakePeerLookups().at(0);
+        bool retry = false;
+        ASSERT_TRUE(reader.ReservePeerHost(lookup.lease, 5 * kP, retry));
+        ASSERT_FALSE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
+        if (abort) {
+            Send(reader, forward::Abort{.request_id = "r"});
+            EXPECT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
+        }
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = 0});
+        if (!abort) {
+            EXPECT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
+        }
+        EXPECT_EQ(reader.GetPeerStats().landing_requests, 0u);
+    }
+}
+
+TEST(AsyncWarmLanding, KeepsHistoryWithoutAResumableStateUntilAdmission) {
+    auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
+    Scheduler reader{cfg};
+    ASSERT_TRUE(reader.EnableAsyncHostPeer());
+    // The seed shares two history pages but has its checkpoint on a different branch.
+    const auto prompt = MakeAlignedTokens(6, kP);
+    auto seed = MakeAlignedTokens(3, kP);
+    seed.back() += 50;
+    WarmOnHolder(reader, seed);
+    auto& coord = SchedulerTestAccess::Coordinator(reader);
+    ASSERT_TRUE(coord.ClearDeviceCache());
+    reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt}});
+    Plan(reader);
+    const auto lookup = reader.TakePeerLookups().at(0);
+    bool retry = false;
+    const auto fetch = reader.ReservePeerHost(lookup.lease, 5 * kP, retry);
+    ASSERT_TRUE(fetch);
+    ASSERT_EQ(fetch->begin_tokens, 0);
+    const auto hashes = ComputePrefixHashes(std::array{std::span{prompt}.first(kP)}, "");
+    const auto key = coord.Store().KeysForGroup(hashes, 0).front();
+    ASSERT_TRUE(coord.Store().LocationOf(*coord.Store().HostPool(), 0, key));
+    EXPECT_TRUE(std::ranges::none_of(fetch->destinations,
+                                     [](const PeerPage& page) { return page.group_id == 0 && page.slot < 2; }));
+    EXPECT_FALSE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
+    Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = fetch->end_tokens});
+    EXPECT_EQ(reader.GetPeerStats().landed_tokens, 5 * kP);
+    EXPECT_TRUE(reader.CanPrepareStorageClear());
+    EXPECT_FALSE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
+    const auto admitted = Plan(reader);
+    EXPECT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r", 5 * kP}}));
+    for (auto op : CacheOpIds<LoadBackBatch>(admitted)) Send(reader, cache::LoadBackDone{.op_id = op});
+    EXPECT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
+}
+
+TEST(PeerLandingReuseMissTest, ReadyHoldExpiryWarmBaseCacheClearAndTailDisplacement) {
     Scheduler holder{PeerConfigFor("holder", /*hybrid=*/false)};
     const std::vector<std::int32_t> prefix = MakeAlignedTokens(4, kP, 100);
     std::vector<std::int32_t> warm = prefix;
@@ -2403,7 +2929,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
     // 1a. Ready hold expires and landed Host blocks are evicted -> landing_ready_hold_expired.
     {
         Scheduler reader = make_reader();
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1});
         start_blocker(reader);
 
         reader.SubmitRequests(
@@ -2411,15 +2937,19 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         Plan(reader);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
-        HolderServicer servicer{holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
         const ExecutionPlan p_land = Plan(reader);
         ASSERT_EQ(p_land.peer_fetches.size(), 1u);
         Send(reader, cache::PeerFetchDone{.request_id = "r-exp", .num_tokens = p_land.peer_fetches[0].end_tokens});
 
+        // A publication during a DP wait timestamps new holds but must not
+        // expire an unrelated reader's existing hold before the regular tick.
+        Send(reader, cache::PeerPublicationTime{.now_us = 100});
+        EXPECT_EQ(reader.GetPeerStats().landing_requests, 1u);
+
         // Expire ready hold and evict landed Host blocks while blocker still occupies the slot.
-        Send(reader, cache::PeerTick{.now_us = 100, .expire = true});
+        Send(reader, cache::PeerTick{.now_us = 100});
         EvictHostTokens(reader, prefix);
         release_blocker(reader);
 
@@ -2433,7 +2963,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
     // 1b. Ready hold expires, but Host blocks survive -> full reuse, no miss reason.
     {
         Scheduler reader = make_reader();
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1});
         start_blocker(reader);
 
         reader.SubmitRequests(
@@ -2441,14 +2971,13 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         Plan(reader);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
-        HolderServicer servicer{holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
         const ExecutionPlan p_land = Plan(reader);
         ASSERT_EQ(p_land.peer_fetches.size(), 1u);
         Send(reader, cache::PeerFetchDone{.request_id = "r-ok", .num_tokens = p_land.peer_fetches[0].end_tokens});
 
-        Send(reader, cache::PeerTick{.now_us = 100, .expire = true});
+        Send(reader, cache::PeerTick{.now_us = 100});
         release_blocker(reader);
 
         const ExecutionPlan admitted = Plan(reader);
@@ -2458,12 +2987,11 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         EXPECT_TRUE(admitted.peer_local_choices.empty());
     }
 
-    // 2. Pre-existing local Host warm base block is evicted while peer Ready hold is still live ->
-    // landing_evicted.
+    // 2. A landing also depends on already cached Host blocks below the fetched suffix.
     {
         Scheduler reader = make_reader();
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
-        // Warm the first 2 pages on Host only (unpinned warm_blocks dependency during peer landing).
+        Send(reader, cache::PeerTick{.now_us = 1});
+        // Warm the first 2 pages on Host only.
         const std::vector<std::int32_t> local_base(prefix.begin(), prefix.begin() + 2 * kP);
         std::vector<std::int32_t> seed = local_base;
         seed.push_back(555);
@@ -2477,28 +3005,30 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         Plan(reader);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
-        HolderServicer servicer{holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
         const ExecutionPlan p_land = Plan(reader);
         ASSERT_EQ(p_land.peer_fetches.size(), 1u);
         EXPECT_EQ(p_land.peer_fetches[0].begin_tokens, 2 * kP);
         Send(reader, cache::PeerFetchDone{.request_id = "r-base", .num_tokens = p_land.peer_fetches[0].end_tokens});
 
-        // Evict the unpinned local Host warm base prefix while peer Ready hold is still live.
-        EvictHostTokens(reader, local_base);
+        auto& coord = SchedulerTestAccess::Coordinator(reader);
+        auto first = std::span{local_base}.first(kP);
+        const auto hashes = ComputePrefixHashes(std::array{first}, "");
+        const auto key = coord.Store().KeysForGroup(hashes, 0).front();
+        ASSERT_TRUE(coord.Store().LocationOf(*coord.Store().HostPool(), 0, key));
+        EXPECT_FALSE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coord, key));
         release_blocker(reader);
 
         const ExecutionPlan admitted = Plan(reader);
-        ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r-base", 0}}));
-        ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
-        EXPECT_EQ(admitted.peer_local_choices[0], (std::pair<std::string, std::string>{"r-base", "landing_evicted"}));
+        EXPECT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r-base", 4 * kP}}));
+        EXPECT_TRUE(admitted.peer_local_choices.empty());
     }
 
     // 3. CancelStorageForClear + ClearCache invalidates the landed Host prefix -> landing_cache_cleared.
     {
         Scheduler reader = make_reader();
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1});
         start_blocker(reader);
 
         reader.SubmitRequests(
@@ -2506,8 +3036,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         plan_and_ack_wb(reader);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
-        HolderServicer servicer{holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
         const ExecutionPlan p_land = plan_and_ack_wb(reader);
         ASSERT_EQ(p_land.peer_fetches.size(), 1u);
@@ -2528,7 +3057,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
     // Ready hold expiry + eviction as landing_cache_cleared.
     {
         Scheduler reader = make_reader();
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1});
         start_blocker(reader);
 
         reader.SubmitRequests(
@@ -2536,8 +3065,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         plan_and_ack_wb(reader);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
-        HolderServicer servicer{holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
         const ExecutionPlan p_land = plan_and_ack_wb(reader);
         ASSERT_EQ(p_land.peer_fetches.size(), 1u);
@@ -2545,7 +3073,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
 
         release_blocker(reader);
         ASSERT_TRUE(reader.ClearL1Cache());
-        Send(reader, cache::PeerTick{.now_us = 100, .expire = true});
+        Send(reader, cache::PeerTick{.now_us = 100});
         EvictHostTokens(reader, prefix);
 
         const ExecutionPlan admitted = Plan(reader);
@@ -2564,7 +3092,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
             SchedulerConfig cfg = PeerConfigFor(name, /*hybrid=*/false);
             cfg.prefix_granularity = kTailP;
             cfg.cache_groups.front().block_granularity = kTailP;
-            cfg.peer_config->min_fetch_tokens = kTailP;
+            cfg.peer_config->min_fetch_tokens = 1;  // A single missing token qualifies for repair.
             if (is_reader) {
                 cfg.peer_config->host_ready_timeout_us = 50;
                 cfg.max_batch_size = 1;
@@ -2582,7 +3110,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         tail_prompt.push_back(602);  // final recomputed token
 
         Scheduler reader{make_tail_cfg("reader", /*is_reader=*/true)};
-        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1});
         start_blocker(reader);
 
         reader.SubmitRequests(
@@ -2590,8 +3118,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         plan_and_ack_wb(reader);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
-        HolderServicer servicer{tail_holder};
-        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const PeerAnswer ans = AnswerLookup(tail_holder, lookups[0]);
         const std::int32_t expected_tail_end = static_cast<std::int32_t>(tail_prefix.size()) + 1;
         ASSERT_EQ(ans.num_tokens, expected_tail_end);
         Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
@@ -2615,6 +3142,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
 
         release_blocker(reader);
         const ExecutionPlan admitted = Plan(reader);
+        EXPECT_TRUE(reader.TakePeerLookups().empty());
         ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{
                                              {"r-tail", static_cast<std::int32_t>(tail_prefix.size())}}));
         ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
@@ -2628,7 +3156,7 @@ TEST(PeerSchedulerTest, PreparePrefetchAdvancesLandingsAndLookupsWithoutDeviceWo
     WarmOnHolder(holder, prefix);
 
     Scheduler reader{PeerConfigFor("reader")};
-    Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+    Send(reader, cache::PeerTick{.now_us = 1});
 
     std::vector<std::int32_t> prompt = prefix;
     prompt.insert(prompt.end(), {901, 902});
@@ -2644,8 +3172,7 @@ TEST(PeerSchedulerTest, PreparePrefetchAdvancesLandingsAndLookupsWithoutDeviceWo
     ASSERT_EQ(l0.size(), 1u);
     EXPECT_EQ(l0[0].request_id, "r0");
 
-    HolderServicer servicer{holder};
-    const PeerAnswer ans = servicer.Lookup(l0[0]);
+    const PeerAnswer ans = AnswerLookup(holder, l0[0]);
     ASSERT_EQ(ans.num_tokens, static_cast<std::int32_t>(prefix.size()));
     Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
 
@@ -2700,7 +3227,7 @@ TEST(PeerDiskInterleavingTest, PreparePrefetchPreservesDiskPriorityWithFreeSlots
     Scheduler reader{WithNoStoreHold(cfg)};
 
     Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
-    Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+    Send(reader, cache::PeerTick{.now_us = 1});
     const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 3 * kP);
     const std::vector<std::int32_t> other_disk = MakeAlignedTokens(4, kP, 5000);
     SeedAndCleanToDisk(reader, {{"s1", short_prefix}, {"s2", other_disk}});
@@ -2733,7 +3260,7 @@ TEST(PeerDiskInterleavingTest, PreparePrefetchPreservesDiskPriorityWithFreeSlots
 
     // Next PreparePrefetch() now queries the peer holder with local_tokens >=
     // short_prefix.size() (extending the Disk base rather than fetching from 0).
-    Send(reader, cache::PeerTick{.now_us = 15'000, .expire = false});
+    Send(reader, cache::PeerTick{.now_us = 15'000});
     EXPECT_TRUE(reader.PreparePrefetch().peer_fetches.empty());
     const auto l_after = reader.TakePeerLookups();
     ASSERT_EQ(l_after.size(), 1u);
@@ -2752,7 +3279,7 @@ TEST(PeerDiskInterleavingTest, PreparePrefetchPreservesDiskPriorityWithFreeSlots
     reader.SubmitRequests(
         {RequestSpec{.request_id = "hog", .tokens = hog, .max_new_tokens = 1},
          RequestSpec{.request_id = "r-wait", .peer_holder = "holder", .tokens = peer_toks, .max_new_tokens = 1}});
-    Send(reader, cache::PeerTick{.now_us = 100'000, .expire = false});
+    Send(reader, cache::PeerTick{.now_us = 100'000});
     const auto hog_ops = ExtractDiskOps(reader.PreparePrefetch());
     ASSERT_EQ(hog_ops.size(), 1u);
     // `r-wait` defers peer lookup even with AvailableSlots() > 0 while `hog`'s
@@ -2765,7 +3292,7 @@ TEST(PeerDiskInterleavingTest, PreparePrefetchPreservesDiskPriorityWithFreeSlots
     Send(reader, cache::DiskDone{.op_id = hog_ops[0].op_id, .success = true});
     Send(reader, cache::StorageDetach{.request_id = "hog"});
     Send(reader, cache::StorageTick{.now_us = 101'000, .allow_forward = true, .allow_storage = true});
-    Send(reader, cache::PeerTick{.now_us = 101'000, .expire = false});
+    Send(reader, cache::PeerTick{.now_us = 101'000});
     const auto r_wait_ops = ExtractDiskOps(reader.PreparePrefetch());
     ASSERT_EQ(r_wait_ops.size(), 1u);
     EXPECT_TRUE(reader.TakePeerLookups().empty());
@@ -2796,7 +3323,7 @@ TEST(PeerDiskInterleavingTest, PeerDiskWaitUsesPeerClockDeadlineAcrossPollingRou
     Scheduler reader{WithNoStoreHold(cfg)};
 
     Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
-    Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+    Send(reader, cache::PeerTick{.now_us = 1});
     const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 3 * kP);
     const std::vector<std::int32_t> other_disk = MakeAlignedTokens(4, kP, 5000);
     SeedAndCleanToDisk(reader, {{"s1", short_prefix}, {"s2", other_disk}});
@@ -2824,7 +3351,7 @@ TEST(PeerDiskInterleavingTest, PeerDiskWaitUsesPeerClockDeadlineAcrossPollingRou
     // async_complete polling rounds) must not prematurely expire the Disk wait
     // before peer_now_us_ reaches the 10 ms deadline.
     for (int round = 1; round <= 10; ++round) {
-        Send(reader, cache::PeerTick{.now_us = 1 + round * 500, .expire = false});
+        Send(reader, cache::PeerTick{.now_us = 1 + round * 500});
         Plan(reader);
         EXPECT_TRUE(reader.TakePeerLookups().empty()) << "NextExecutionPlan expired disk wait early on round " << round;
         const ExecutionPlan pref = reader.PreparePrefetch();
@@ -2834,7 +3361,7 @@ TEST(PeerDiskInterleavingTest, PeerDiskWaitUsesPeerClockDeadlineAcrossPollingRou
 
     // Once peer_now_us_ reaches the deadline (1 + 10'000 = 10'001),
     // PreparePrefetch proceeds to query the peer holder cleanly.
-    Send(reader, cache::PeerTick{.now_us = 10'001, .expire = false});
+    Send(reader, cache::PeerTick{.now_us = 10'001});
     const ExecutionPlan expired = reader.PreparePrefetch();
     EXPECT_TRUE(expired.peer_fetches.empty());
     const auto lookups = reader.TakePeerLookups();

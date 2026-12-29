@@ -144,8 +144,7 @@ struct StorageReadyHold {
 
 // Resources shared by pre-admission states. Moving a state carries the hold
 // with it, including when a PD bootstrap completes after the L3 read.
-// A holder's answer to a waiting prompt's lookup: the boundary it soft-pinned
-// under the lease (docs/rfcs/0004-peer-prefix-sharing.md).
+// A holder's offered boundary. PIN revalidates the pages before the read.
 struct PeerHit {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};
@@ -181,9 +180,10 @@ struct AdmissionResources {
     // The Ready hold a peer Host landing extended: the landing's hold took
     // `storage_hold`, and the prefix below it stays held for as long.
     std::optional<StorageReadyHold> storage_base_hold;
-    // The request has asked its peer holder once (or has none to ask), and
-    // what the holder answered.
+    // A normal lookup can reopen once if a Device dependency of a live
+    // Host landing disappeared before admission.
     bool peer_prepared{false};
+    bool peer_repair_attempted{false};
     // Deadline on `peer_now_us_` until which `preparePeer` defers querying the
     // peer holder while local Disk read credits are transiently busy.
     std::optional<std::int64_t> peer_disk_wait_deadline_us{std::nullopt};
@@ -396,7 +396,7 @@ struct Retracted {
     CacheProgress cache_progress;
     RetractionImage image;
     // The tails (boundaries in tokens) the image's published slots sit at,
-    // from their KV-event descriptors (Scheduler::kvEventTailsOf): the
+    // from their KV-event descriptors (KvEventReconciler::TailsOf): the
     // restore registers them again before its ACK republishes the slots.
     std::vector<std::int32_t> kv_event_tails;
     // The slot-state blob's slot in the runtime's arena. Shared with the

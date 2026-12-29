@@ -78,6 +78,10 @@ class GrammarStepInputs:
     grammars: list[object | None]
     advance_mask: list[bool] | None = None
 
+    @property
+    def has_matchers(self) -> bool:
+        return any(grammar is not None for grammar in self.grammars)
+
 
 @dataclass(frozen=True)
 class GrammarStepCompletion:

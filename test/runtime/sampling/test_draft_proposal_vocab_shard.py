@@ -69,6 +69,7 @@ from tokenspeed.runtime.layers.sampled_vocab_shard import (  # noqa: E402
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
@@ -211,6 +212,34 @@ def test_each_rank_draws_the_whole_row_token_and_records_its_columns(monkeypatch
         )
         assert _untouched(states, slots), rank
     assert int(expected[2]) == 2 * COLUMNS + 99
+
+
+def test_greedy_drafts_propose_the_whole_row_argmax_on_every_rank(monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "speculative_greedy_drafts", True)
+    torch.manual_seed(17)
+    # Sampled requests only: their own top-k is 128.
+    slots = torch.tensor([1, 2, 4, 5, 7], dtype=torch.int64, device="cuda")
+    pools = _pools()
+    logits = (torch.randn(slots.numel(), VOCAB, device="cuda") * 3).bfloat16()
+    # One clear maximum per row, spread over the shards, barely above the noise.
+    best = torch.tensor([5, 7000, 12001, 23999, 6001], device="cuda")
+    rows = torch.arange(slots.numel(), device="cuda")
+    logits[rows, best] = logits.amax(dim=1) + 0.5
+    one_hot = torch.zeros(slots.numel(), VOCAB, device="cuda")
+    one_hot[rows, best] = 1.0
+
+    for rank in range(RANKS):
+        sampler, states = _sampler(pools, slots, (rank * COLUMNS, COLUMNS))
+        _answer_gather(monkeypatch, logits, rank, slots, pools, states)
+
+        tokens = sampler.propose_vocab_shard(_shard(logits, rank), step=STEP)
+
+        assert torch.equal(tokens.long(), best), rank
+        assert torch.equal(states.draft_sample_ids[slots, STEP].long(), best), rank
+        columns = slice(rank * COLUMNS, (rank + 1) * COLUMNS)
+        assert torch.equal(states.draft_probs[slots, STEP], one_hot[:, columns]), rank
+        assert _untouched(states, slots), rank
+    assert int(pools.top_k[slots].min()) == 128
 
 
 def test_a_hot_token_head_draws_what_whole_rows_draw_and_records_its_columns():

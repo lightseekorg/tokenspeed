@@ -23,8 +23,8 @@ unfused reduction and norm, mailbox reuse across row counts, interleaving
 with another collective on the group, and graph replay under rank skew; the
 variant that folds a MoE layer's deferred slot-sum finalize into the read
 of the partial; and
-the epilogue that also writes the norm output quantized to FP8 per
-128-column group, bitwise the standalone quantizer's reciprocal form."""
+the epilogue that also writes the norm output quantized to FP8 per 128 or 32
+columns, bitwise the standalone quantizer."""
 
 import socket
 import traceback
@@ -259,6 +259,68 @@ def _moe_combine(route_outputs, route_weights, shared_outputs):
     )
 
 
+def _weighted_routes(rank, rows, nonfinite, device):
+    """Route rows that carry their weights, and a shared expert's rows: random
+    values beside the zeros of both signs, denormals and exact cancellations
+    whose sign a second rounding could change. Rank 1 adds nothing, and the
+    first row of the others has no local route. ``nonfinite`` puts NaN and
+    infinities of both signs into the last row."""
+    g = torch.Generator(device=device).manual_seed(1000 * rank + rows)
+    # Zeros, the smallest and largest denormal, the smallest normal, 1, 2**-24.
+    bits = [0x0000, 0x0001, 0x007F, 0x0080, 0x3F80, 0x3380]
+    special = torch.tensor(bits + [b - 0x8000 for b in bits], device=device)
+    special = special.to(torch.int16).view(torch.bfloat16)
+
+    def draw(count):
+        shape = (count, MOE_HIDDEN)
+        values = torch.randn(shape, device=device, generator=g).bfloat16()
+        picks = torch.randint(len(special), shape, device=device, generator=g)
+        # Three of four columns, so that some sums hold only special values.
+        return torch.where(
+            torch.arange(MOE_HIDDEN, device=device) % 4 > 0, special[picks], values
+        )
+
+    routes, shared = draw(rows * MOE_TOP_K), draw(rows)
+    routes[:MOE_TOP_K] = 0
+    if rank == 1:
+        routes.zero_()
+        shared.zero_()
+    if nonfinite:
+        # Alone, in two slots, against the shared expert and across ranks.
+        last = routes[-MOE_TOP_K:]
+        last[2, 0::64] = torch.nan
+        last[3, 1::64] = torch.inf
+        last[5, 2::64] = -torch.inf
+        last[3, 3::64], last[5, 3::64] = torch.inf, -torch.inf
+        last[7, 4::64], shared[-1, 4::64] = -torch.inf, torch.inf
+        shared[-1, 5::64] = torch.nan
+        last[0, 6::64] = torch.inf if rank % 2 else -torch.inf
+    return routes, torch.ones(rows, MOE_TOP_K, device=device), shared
+
+
+def _assert_same_bits(got, want):
+    """Equal bits, and NaN in the same places (their payloads may differ)."""
+    nan = want.isnan()
+    assert torch.equal(got.isnan(), nan)
+    assert torch.equal(got.view(torch.int16)[~nan], want.view(torch.int16)[~nan])
+
+
+def _fold_and_add(route_outputs, shared_outputs):
+    """The two launches that the fused combine of weighted rows replaces."""
+    from tokenspeed_kernel.ops.moe._triton.block_scaled import _fold_routes
+
+    rows = shared_outputs.shape[0]
+    folded = _fold_routes(
+        route_outputs,
+        None,
+        torch.zeros((rows, MOE_TOP_K), device=route_outputs.device, dtype=torch.int32),
+        expert_start=0,
+        num_experts=1,
+        fold_into=None,
+    )
+    return torch.add(folded.squeeze(1), shared_outputs)
+
+
 def _check_moe_combine_across_gpus(rank, world_size, device):
     """The folded finalize on real peers: bitwise the finalize launch, then
     the plain fused reduction, with every mailbox word restored."""
@@ -287,6 +349,21 @@ def _check_moe_combine_across_gpus(rank, world_size, device):
             unfused = state.run(_moe_combine(*routes), residual, weight, EPS)
             for got, want in zip(fused, unfused, strict=True):
                 assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    for rows in range(1, MAX_ROWS + 1):
+        nonfinite = rows % 2 == 0
+        routes, unit, shared = _weighted_routes(rank, rows, nonfinite, device)
+        partial = _fold_and_add(routes, shared)
+        assert bool(partial.isnan().any()) == nonfinite
+        # A loop boundary finalizes in one launch of its own.
+        _assert_same_bits(_moe_combine(routes, unit, shared), partial)
+        for scale in (1.0, 0.0):
+            residual = scale * torch.randn(rows, MOE_HIDDEN, device=device)
+            residual = residual.bfloat16()
+            dist.broadcast(residual, 0)
+            fused = state.run_moe_combine(routes, unit, shared, residual, weight, EPS)
+            unfused = state.run(partial, residual, weight, EPS)
+            for got, want in zip(fused, unfused, strict=True):
+                _assert_same_bits(got, want)
     torch.cuda.synchronize()
     for mailbox in (state.scatter, state.gather):
         assert torch.all(mailbox.view(torch.int32) == -(1 << 31))
@@ -444,24 +521,40 @@ def _quantize_reciprocal(values):
 
 
 def _assert_fp8_matches_quantizer(norm_out, codes, scales):
-    want_codes, want_scales = _quantize_reciprocal(norm_out)
+    if scales.dtype == torch.uint8:
+        # The kernel an MXFP8 GEMM quantizes its BF16 activations with.
+        from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+        want_codes, want_scales = quantize_fp8(
+            norm_out, granularity="token_group", group_size=32, scale_encoding="ue8m0"
+        )
+    else:
+        want_codes, want_scales = _quantize_reciprocal(norm_out)
     assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
-    assert torch.equal(scales.view(torch.int32), want_scales.view(torch.int32))
+    assert torch.equal(scales.view(torch.uint8), want_scales.view(torch.uint8))
 
 
 def _fp8_weight(width, device):
-    """An RMSNorm weight whose 128-column groups span 2^-8 to 2^4, so every
-    group gets its own scale, with one all-zero group (the scale floor)."""
+    """An RMSNorm weight whose 128-column groups span 2^-8 to 2^4 (their
+    32-column quarters another 2^0 to 2^3), so every group gets its own scale,
+    with one all-zero group and one below the UE8M0 form's 1e-4 floor."""
     g = torch.Generator(device=device).manual_seed(width)
     weight = torch.randn(width, device=device, generator=g)
     exponents = (torch.arange(width // 128, device=device) % 13 - 8).float()
     weight *= torch.exp2(exponents).repeat_interleave(128)
+    weight *= torch.exp2((torch.arange(width, device=device) // 32 % 4).float())
     weight[128:256] = 0
+    weight[256:288] *= 1e-6
     return weight.bfloat16()
 
 
+# Columns per scale of the FP8 outputs; 0 for none.
+FP8_GROUPS = (128, 32)
+
+
 def _empty_outputs(rows, width, fp8, device):
-    """Whole ``(norm_out, residual_out, fp8_out, fp8_scales_out)`` outputs."""
+    """Whole ``(norm_out, residual_out, fp8_out, fp8_scales_out)`` outputs,
+    the FP8 ones per ``fp8`` columns."""
     norm_out = torch.empty(rows, width, device=device, dtype=torch.bfloat16)
     if not fp8:
         return norm_out, torch.empty_like(norm_out), None, None
@@ -469,7 +562,11 @@ def _empty_outputs(rows, width, fp8, device):
         norm_out,
         torch.empty_like(norm_out),
         torch.empty(rows, width, device=device, dtype=torch.float8_e4m3fn),
-        torch.empty(rows, width // 128, device=device),
+        torch.empty(
+            (rows, width // fp8),
+            device=device,
+            dtype=torch.uint8 if fp8 == 32 else torch.float32,
+        ),
     )
 
 
@@ -524,32 +621,31 @@ def _check_fp8_outputs_on_one_gpu(world_size):
         return outputs
 
     def check(launch, rows, width):
-        with_fp8 = on_every_rank(
-            lambda rank: _windowed(
-                lambda *a, **o: launch(rank, *a, **o),
-                _empty_outputs(rows, width, True, device),
-                rows,
+        def run(fp8):
+            return on_every_rank(
+                lambda rank: _windowed(
+                    lambda *a, **o: launch(rank, *a, **o),
+                    _empty_outputs(rows, width, fp8, device),
+                    rows,
+                )
             )
-        )
-        without = on_every_rank(
-            lambda rank: _windowed(
-                lambda *a, **o: launch(rank, *a, **o),
-                _empty_outputs(rows, width, False, device),
-                rows,
-            )
-        )
-        for (norm_out, residual_out, codes, scales), plain in zip(
-            with_fp8, without, strict=True
-        ):
-            assert torch.equal(norm_out.view(torch.int16), plain[0].view(torch.int16))
-            assert torch.equal(
-                residual_out.view(torch.int16), plain[1].view(torch.int16)
-            )
-            _assert_fp8_matches_quantizer(norm_out, codes, scales)
-            # The quantizer the routes without the epilogue run.
-            fallback = _empty_outputs(rows, width, True, device)
-            fp8_group_quantize_into(norm_out, fallback[2], fallback[3])
-            _assert_fp8_matches_quantizer(norm_out, fallback[2], fallback[3])
+
+        without = run(0)
+        for fp8 in FP8_GROUPS:
+            for (norm_out, residual_out, codes, scales), plain in zip(
+                run(fp8), without, strict=True
+            ):
+                assert torch.equal(
+                    norm_out.view(torch.int16), plain[0].view(torch.int16)
+                )
+                assert torch.equal(
+                    residual_out.view(torch.int16), plain[1].view(torch.int16)
+                )
+                _assert_fp8_matches_quantizer(norm_out, codes, scales)
+                # The quantizer the routes without the epilogue run.
+                fallback = _empty_outputs(rows, width, fp8, device)
+                fp8_group_quantize_into(norm_out, fallback[2], fallback[3])
+                _assert_fp8_matches_quantizer(norm_out, fallback[2], fallback[3])
 
     # The first row count compiles; the others must not.
     rows_cases = (1, 4, 32, 128)
@@ -635,6 +731,8 @@ def test_fp8_outputs_are_validated():
     scales = torch.empty(4, 2)
     assert not check_fp8_group_outputs(4, 256, None, None)
     assert check_fp8_group_outputs(4, 256, codes, scales)
+    ue8m0 = torch.empty(4, 8, dtype=torch.uint8)
+    assert check_fp8_group_outputs(4, 256, codes, ue8m0)
     for bad in (
         (4, 256, codes, None),
         (4, 256, None, scales),
@@ -644,6 +742,9 @@ def test_fp8_outputs_are_validated():
         (4, 256, codes, scales.double()),
         (4, 256, codes, torch.empty(2, 4).t()),
         (5, 256, codes, scales),
+        # UE8M0 scales come one per 32 columns, FP32 ones per 128.
+        (4, 256, codes, ue8m0[:, :2]),
+        (4, 256, codes, torch.empty(4, 8)),
     ):
         with pytest.raises(ValueError):
             check_fp8_group_outputs(*bad)
@@ -691,29 +792,29 @@ def _check_fp8_outputs_across_gpus(rank, world_size, device):
             rank,
             0,
         )
-        norm_out, residual_out, codes, scales = reduce(partial, residual, True)
-        plain = reduce(partial, residual, False)
-        assert torch.equal(norm_out.view(torch.int16), plain[0].view(torch.int16))
-        assert torch.equal(residual_out.view(torch.int16), plain[1].view(torch.int16))
-        _assert_fp8_matches_quantizer(norm_out, codes, scales)
-
         routes = _moe_routes(rank, rows, True, device)
-        _, _, codes, scales = _empty_outputs(rows, MOE_HIDDEN, True, device)
-        norm_out, residual_out = iris_moe_combine_allreduce_residual_rmsnorm(
-            state,
-            *routes,
-            residual,
-            weight,
-            EPS,
-            fp8_out=codes,
-            fp8_scales_out=scales,
-        )
-        plain = iris_moe_combine_allreduce_residual_rmsnorm(
+        plain = reduce(partial, residual, 0)
+        plain_moe = iris_moe_combine_allreduce_residual_rmsnorm(
             state, *routes, residual, weight, EPS
         )
-        assert torch.equal(norm_out.view(torch.int16), plain[0].view(torch.int16))
-        assert torch.equal(residual_out.view(torch.int16), plain[1].view(torch.int16))
-        _assert_fp8_matches_quantizer(norm_out, codes, scales)
+        for fp8 in FP8_GROUPS:
+            outputs = reduce(partial, residual, fp8)
+            _, _, codes, scales = _empty_outputs(rows, MOE_HIDDEN, fp8, device)
+            moe = iris_moe_combine_allreduce_residual_rmsnorm(
+                state,
+                *routes,
+                residual,
+                weight,
+                EPS,
+                fp8_out=codes,
+                fp8_scales_out=scales,
+            )
+            for got, want in ((outputs, plain), ((*moe, codes, scales), plain_moe)):
+                for out, expected in zip(got[:2], want[:2], strict=True):
+                    assert torch.equal(
+                        out.view(torch.int16), expected.view(torch.int16)
+                    )
+                _assert_fp8_matches_quantizer(got[0], got[2], got[3])
 
     # Captured with one rank late, replayed without host sync.
     partial = torch.empty(32, MOE_HIDDEN, device=device, dtype=torch.bfloat16)
@@ -722,7 +823,7 @@ def _check_fp8_outputs_across_gpus(rank, world_size, device):
     dist.barrier()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = reduce(partial, residual, True)
+        captured = [reduce(partial, residual, fp8) for fp8 in FP8_GROUPS]
     for replay in range(3):
         partial.copy_(torch.randn(32, MOE_HIDDEN, device=device).bfloat16())
         dist.barrier()
@@ -730,7 +831,8 @@ def _check_fp8_outputs_across_gpus(rank, world_size, device):
             torch.cuda._sleep(20000)
         graph.replay()
         torch.cuda.synchronize()
-        _assert_fp8_matches_quantizer(captured[0], captured[2], captured[3])
+        for norm_out, _, codes, scales in captured:
+            _assert_fp8_matches_quantizer(norm_out, codes, scales)
     dist.barrier()
 
 
@@ -757,11 +859,11 @@ def _check_fp8_outputs_without_the_row_owned_kernel(rank, port, error_dict):
         )
         assert state._row_owned is None
         weight = _fp8_weight(MOE_HIDDEN, device)
-        for rows in (1, 4, 32):
+        for rows, fp8 in ((1, 128), (4, 32), (32, 128), (32, 32)):
             partial = torch.randn(rows, MOE_HIDDEN, device=device).bfloat16()
             residual = torch.randn(rows, MOE_HIDDEN, device=device).bfloat16()
             norm_out, residual_out, codes, scales = _empty_outputs(
-                rows, MOE_HIDDEN, True, device
+                rows, MOE_HIDDEN, fp8, device
             )
             iris_allreduce_residual_rmsnorm(
                 state,

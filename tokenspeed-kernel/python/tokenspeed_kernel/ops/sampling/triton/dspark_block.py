@@ -184,10 +184,12 @@ def _block_step_kernel(
         )
         bias = tl.dot(bigram, tl.trans(weight))
         base = tl.load(
-            base_ptr + row_offsets[:, None] * base_row_stride + vocab_offsets[None, :],
+            base_ptr
+            + row_offsets.to(tl.int64)[:, None] * base_row_stride
+            + vocab_offsets[None, :],
             mask=row_mask[:, None] & vocab_mask[None, :],
             other=float("-inf"),
-        )
+        ).to(tl.float32)
         token_rank = _LOW32 - (vocab_start + vocab_offsets).to(tl.int64)
         key = (_orderable_key(base + bias).to(tl.int64) << 32) | token_rank[None, :]
         key = tl.where(vocab_mask[None, :], key, _INT64_MIN)
@@ -269,7 +271,7 @@ def dspark_block_greedy_step(
     """Score this rank's vocabulary shard for one block step.
 
     Args:
-        base_logits: ``[rows, block, local_vocab]`` FP32 base logits of this
+        base_logits: ``[rows, block, local_vocab]`` FP32 or BF16 base logits of this
             rank's shard; column ``v`` is token ``vocab_start + v``.
         step: Block step in ``[0, block)`` being scored.
         anchor_ids: ``[rows]`` int32/int64 tokens preceding step 0, in any
@@ -296,8 +298,11 @@ def dspark_block_greedy_step(
         ValueError: A tensor is not the shape, dtype or layout the kernel
             indexes with, or ``step`` is outside the block.
     """
-    if base_logits.ndim != 3 or base_logits.dtype != torch.float32:
-        raise ValueError("base_logits must be a 3D FP32 tensor")
+    if base_logits.ndim != 3 or base_logits.dtype not in (
+        torch.float32,
+        torch.bfloat16,
+    ):
+        raise ValueError("base_logits must be a 3D FP32 or BF16 tensor")
     if base_logits.stride(2) != 1:
         raise ValueError("base_logits vocabulary axis must be contiguous")
     rows, block, local_vocab = base_logits.shape

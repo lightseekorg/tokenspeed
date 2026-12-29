@@ -23,6 +23,7 @@ import torch
 from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.embedding import host_gather, triton_host_gather
 from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
 
@@ -558,6 +559,144 @@ def test_cuda_canonical_mxfp8_zero_ordinary_pool_occupancy(scale_layout):
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         assert _ordinary_pool_bytes() == baseline
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_canonical_mxfp8_vectorized_high_exponents_and_unaligned_fallback(
+    scale_layout,
+):
+    """Verify 64-bit, 32-bit, and scalar canonical gathers match reference.
+
+    Checks high-bit UE8M0 exponents (>= 128) across power-of-two widths
+    (128 and 256), 8-byte aligned strides, 4-byte aligned strides (including
+    contiguous dim=128 rows of 132 bytes and 4-byte-shifted views), odd
+    unaligned strides, invalid IDs, and zero serving-time recompilation after
+    warmup across all three vector widths.
+    """
+    generator = torch.Generator().manual_seed(19)
+    for dim in (128, 256):
+        raw = _mxfp8_table(48, dim, generator)
+        # Exercise exponent bytes with MSB set (128..245) alongside sub-floor.
+        raw[3:, dim:] = torch.randint(
+            128, 246, (45, dim // 32), dtype=torch.uint8, generator=generator
+        )
+        canonical = raw.clone().pin_memory()
+        host_gather.canonicalize_mxfp8_table(canonical, device="cuda:0")
+        torch.cuda.synchronize("cuda:0")
+
+        # Build an 8-byte-aligned table (vec_bytes=8), a 4-byte-only-aligned
+        # table (vec_bytes=4; contiguous dim=128 has stride 132), and an odd
+        # stride table (vec_bytes=0 scalar fallback).
+        width = canonical.shape[1]
+        aligned8_stride = (width + 7) // 8 * 8
+        aligned8_storage = torch.zeros(
+            (48, aligned8_stride), dtype=torch.uint8
+        ).pin_memory()
+        aligned8_storage[:, :width].copy_(canonical)
+        aligned8_table = aligned8_storage[:, :width]
+        assert aligned8_table.stride(0) % 8 == 0
+        # Row-sliced view starts at an 8-byte (not 16-byte) aligned pointer
+        # when aligned8_stride % 16 == 8 (dim=128 stride=136, dim=256
+        # stride=264), verifying table_ptr is not specialized on 16-byte align.
+        shifted8_table = aligned8_table[1:]
+        assert shifted8_table.data_ptr() % 8 == 0
+        assert shifted8_table.data_ptr() % 16 == 8
+
+        aligned4_stride = width if width % 8 == 4 else width + 4
+        aligned4_storage = torch.zeros(
+            (48, aligned4_stride), dtype=torch.uint8
+        ).pin_memory()
+        aligned4_storage[:, :width].copy_(canonical)
+        aligned4_table = aligned4_storage[:, :width]
+        assert aligned4_table.stride(0) % 8 == 4
+        # Row-sliced view starts at a 4-byte (not 8-byte) aligned pointer.
+        shifted4_table = aligned4_table[1:]
+        assert shifted4_table.data_ptr() % 8 == 4
+
+        odd_storage = torch.zeros((48, width + 1), dtype=torch.uint8).pin_memory()
+        odd_storage[:, :width].copy_(canonical)
+        odd_table = odd_storage[:, :width]
+        assert odd_table.stride(0) % 4 != 0
+
+        warm_ids = torch.randint(0, 48, (2, 4), device="cuda:0", dtype=torch.int64)
+        with kernel_warmup(enabled=True):
+            host_gather.canonical_mxfp8_row_gather(
+                aligned8_table, warm_ids, None, None, scale_layout=scale_layout
+            )
+
+        ids = torch.randint(0, 48, (9, 8), generator=generator, dtype=torch.int64)
+        ids[0, 0], ids[4, 3], ids[8, 7] = -1, 48, 0
+        ids_cuda = ids.to(device="cuda:0")
+        shifted_ids = (ids_cuda - 1).clamp(min=-1)
+        # Keep one pinned host copy alive across both asynchronous UVA gathers.
+        pinned_raw = raw.pin_memory()
+        ref_codes, ref_scales = host_gather.mxfp8_row_gather(
+            pinned_raw, ids_cuda, None, None, scale_layout=scale_layout
+        )
+        ref_shifted_codes, ref_shifted_scales = host_gather.mxfp8_row_gather(
+            pinned_raw[1:],
+            shifted_ids,
+            None,
+            None,
+            scale_layout=scale_layout,
+        )
+        with assert_no_triton_compile(
+            triton_host_gather._host_mxfp8_row_gather_kernel,
+            triton_host_gather._copy_duplicate_rows_kernel,
+        ):
+            vec8_codes, vec8_scales = host_gather.canonical_mxfp8_row_gather(
+                aligned8_table, ids_cuda, None, None, scale_layout=scale_layout
+            )
+            shifted8_codes, shifted8_scales = host_gather.canonical_mxfp8_row_gather(
+                shifted8_table, shifted_ids, None, None, scale_layout=scale_layout
+            )
+            vec4_codes, vec4_scales = host_gather.canonical_mxfp8_row_gather(
+                aligned4_table, ids_cuda, None, None, scale_layout=scale_layout
+            )
+            shifted4_codes, shifted4_scales = host_gather.canonical_mxfp8_row_gather(
+                shifted4_table, shifted_ids, None, None, scale_layout=scale_layout
+            )
+            odd_codes, odd_scales = host_gather.canonical_mxfp8_row_gather(
+                odd_table, ids_cuda, None, None, scale_layout=scale_layout
+            )
+        platform = current_platform()
+        packed = scale_layout == "packed"
+        for tbl, got_codes, got_scales, expected_vec in (
+            (aligned8_table, vec8_codes, vec8_scales, 8),
+            (shifted8_table, shifted8_codes, shifted8_scales, 8),
+            (aligned4_table, vec4_codes, vec4_scales, 4),
+            (shifted4_table, shifted4_codes, shifted4_scales, 4),
+            (odd_table, odd_codes, odd_scales, 0),
+        ):
+            assert (
+                triton_host_gather._vec_gather_bytes(
+                    canonical=True,
+                    dim=dim,
+                    block_dim=dim,
+                    table_ptr=platform.device_visible_data_ptr(tbl),
+                    table_stride=tbl.stride(0),
+                    codes_bytes=got_codes.view(torch.uint8),
+                    scales=got_scales,
+                    packed_scales=packed,
+                )
+                == expected_vec
+            )
+        for got_codes, got_scales in (
+            (vec8_codes, vec8_scales),
+            (vec4_codes, vec4_scales),
+            (odd_codes, odd_scales),
+        ):
+            assert torch.equal(got_codes.view(torch.uint8), ref_codes.view(torch.uint8))
+            assert torch.equal(got_scales, ref_scales)
+        for got_codes, got_scales in (
+            (shifted8_codes, shifted8_scales),
+            (shifted4_codes, shifted4_scales),
+        ):
+            assert torch.equal(
+                got_codes.view(torch.uint8), ref_shifted_codes.view(torch.uint8)
+            )
+            assert torch.equal(got_scales, ref_shifted_scales)
 
 
 @pytest.mark.parametrize(

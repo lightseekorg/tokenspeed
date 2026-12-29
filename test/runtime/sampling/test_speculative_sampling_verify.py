@@ -108,6 +108,40 @@ def _recorded_draft_probs() -> torch.Tensor:
 
 
 @pytest.mark.parametrize("module", [fi, ff], ids=["flashinfer", "flashinfer_full"])
+@pytest.mark.parametrize("vocab", [32, 1023, 1024])
+def test_verify_small_vocab_uses_generic_filters_and_rank_zero_lengths(
+    monkeypatch, module, vocab
+):
+    _fake_kernels(monkeypatch, module, {})
+    backend_cls = (
+        fi.FlashInferSamplingBackend
+        if module is fi
+        else ff.FlashInferFullSamplingBackend
+    )
+    backend = backend_cls(replace(_config(), vocab_size=vocab))
+
+    def fused(probs, top_ks, top_ps, *, in_place_skip):
+        assert probs.shape[1] >= 1024
+        return probs
+
+    # The local chain accepts only the bonus. Simulate a different result on
+    # rank zero to check that the generic path publishes the agreed lengths.
+    monkeypatch.setattr(fi, "_FUSED_TOPK_TOPP_AVAILABLE", True)
+    monkeypatch.setattr(fi, "fused_topk_topp_renorm", fused)
+    monkeypatch.setattr(fi, "pdl_enabled", lambda: False)
+    monkeypatch.setattr(
+        backend, "broadcast_verify_outputs", lambda: backend._accept_length_buf.fill_(N)
+    )
+    _, lengths = backend.verify(
+        LogitsProcessorOutput(next_token_logits=torch.zeros(2 * N, vocab)),
+        replace(_info(torch.full((POOL + 1, N, vocab), 1 / vocab)), vocab_size=vocab),
+        torch.zeros((2, N), dtype=torch.int64),
+        tree=None,
+    )
+    assert lengths.tolist() == [N if vocab < 1024 else 1] * 2
+
+
+@pytest.mark.parametrize("module", [fi, ff], ids=["flashinfer", "flashinfer_full"])
 def test_verify_passes_the_recorded_table_and_request_slots(monkeypatch, module):
     seen: dict = {}
     _fake_kernels(monkeypatch, module, seen)
