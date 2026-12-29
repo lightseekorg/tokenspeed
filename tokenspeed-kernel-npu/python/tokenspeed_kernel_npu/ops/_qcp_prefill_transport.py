@@ -20,8 +20,26 @@
 
 """Bit-preserving QCP Prefill packing and KVP owner-cache writes."""
 
+from typing import NamedTuple
+
 import torch
 from tokenspeed_kernel_npu._triton import tl, triton
+
+
+class KVGeometry(NamedTuple):
+    dtype: torch.dtype
+    kv_width: int
+    kv_words: int
+    lane_block: int
+    run_block: int
+
+
+def kv_geometry(plane: torch.Tensor) -> KVGeometry:
+    if plane.dtype == torch.bfloat16:
+        return KVGeometry(torch.bfloat16, 576, 576, 1024, 32768)
+    if plane.dtype == torch.int8:
+        return KVGeometry(torch.int8, 672, 336, 512, 16384)
+    raise ValueError(f"Prefill requires BF16 or C8 INT8 kv_cache, got {plane.dtype}")
 
 
 @triton.jit(do_not_specialize=("rows",))
@@ -88,7 +106,9 @@ def _gather_history(
             if row < rows:
                 source_row = tl.load(Slots + row).to(tl.int64)
                 lane = tl.arange(0, KV_LANE_BLOCK)
-                kv = tl.load(KV + source_row * KV_WORDS + lane, lane < KV_WORDS, other=0)
+                kv = tl.load(
+                    KV + source_row * KV_WORDS + lane, lane < KV_WORDS, other=0
+                )
                 tl.store(SendKV + row * KV_WORDS + lane, kv, lane < KV_WORDS)
                 if HAS_INDEX:
                     index_lane = tl.arange(0, 128)
@@ -255,14 +275,6 @@ def _store_current(
                                 tl.store(CacheIndex + local * 128 + lane, index)
 
 
-def _kv_geometry(plane):
-    if plane.dtype == torch.bfloat16:
-        return torch.bfloat16, 576, 576, 1024, 32768
-    if plane.dtype == torch.int8:
-        return torch.int8, 672, 336, 512, 16384
-    raise ValueError(f"Unsupported Prefill KV dtype {plane.dtype}")
-
-
 def _plane_matches(plane, rows, width, device, dtype=torch.bfloat16):
     return (
         plane.dtype == dtype
@@ -275,13 +287,13 @@ def _plane_matches(plane, rows, width, device, dtype=torch.bfloat16):
 
 
 def pack_current(kv, index, packet):
-    kv_dtype, kv_width, kv_words, lane_block, _ = _kv_geometry(kv)
+    geom = kv_geometry(kv)
     rows = packet.shape[0]
-    packet_dtype = torch.bfloat16 if index is not None else kv_dtype
-    packet_width = (kv_words + 128) if index is not None else kv_width
+    packet_dtype = torch.bfloat16 if index is not None else geom.dtype
+    packet_width = (geom.kv_words + 128) if index is not None else geom.kv_width
     if (
         not _plane_matches(packet, rows, packet_width, kv.device, packet_dtype)
-        or not _plane_matches(kv, rows, kv_width, kv.device, kv_dtype)
+        or not _plane_matches(kv, rows, geom.kv_width, kv.device, geom.dtype)
         or (index is not None and not _plane_matches(index, rows, 128, kv.device))
     ):
         raise ValueError(
@@ -295,22 +307,22 @@ def pack_current(kv, index, packet):
             packet.view(torch.int16),
             rows,
             HAS_INDEX=index is not None,
-            KV_WORDS=kv_words,
-            KV_LANE_BLOCK=lane_block,
+            KV_WORDS=geom.kv_words,
+            KV_LANE_BLOCK=geom.lane_block,
         )
 
 
 def gather_history(kv, index, slots, send_kv, send_index):
-    kv_dtype, kv_width, kv_words, lane_block, run_block = _kv_geometry(kv)
+    geom = kv_geometry(kv)
     rows = slots.numel()
-    cache_rows = kv.numel() // kv_width
+    cache_rows = kv.numel() // geom.kv_width
     if (
         slots.dtype not in (torch.int32, torch.int64)
         or slots.ndim != 1
         or not slots.is_contiguous()
         or slots.device != kv.device
-        or not _plane_matches(kv, cache_rows, kv_width, kv.device, kv_dtype)
-        or not _plane_matches(send_kv, rows, kv_width, kv.device, kv_dtype)
+        or not _plane_matches(kv, cache_rows, geom.kv_width, kv.device, geom.dtype)
+        or not _plane_matches(send_kv, rows, geom.kv_width, kv.device, geom.dtype)
         or (index is None) != (send_index is None)
         or (
             index is not None
@@ -334,9 +346,9 @@ def gather_history(kv, index, slots, send_kv, send_index):
             ),
             slots.numel(),
             HAS_INDEX=index is not None,
-            KV_WORDS=kv_words,
-            KV_LANE_BLOCK=lane_block,
-            RUN_BLOCK=run_block,
+            KV_WORDS=geom.kv_words,
+            KV_LANE_BLOCK=geom.lane_block,
+            RUN_BLOCK=geom.run_block,
         )
 
 
@@ -357,7 +369,7 @@ def store_current(
     degree,
     rank,
 ):
-    _, kv_width, kv_words, lane_block, _ = _kv_geometry(cache_kv)
+    geom = kv_geometry(cache_kv)
     rows = packet.shape[0]
     if rows:
         _store_current[(triton.cdiv(triton.cdiv(rows, degree), 32), degree)](
@@ -376,12 +388,12 @@ def store_current(
             rows,
             history_rows,
             current_rank_stride,
-            cache_kv.numel() // kv_width,
+            cache_kv.numel() // geom.kv_width,
             virtual_blocks,
             DEGREE=degree,
             RANK=rank,
             BLOCK_ROWS=block_rows,
             HAS_INDEX=index is not None,
-            KV_WORDS=kv_words,
-            KV_LANE_BLOCK=lane_block,
+            KV_WORDS=geom.kv_words,
+            KV_LANE_BLOCK=geom.lane_block,
         )

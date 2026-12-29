@@ -32,7 +32,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def payload(rows, width, seed):
+def payload(rows, width, seed, dtype=torch.bfloat16):
+    if dtype == torch.int8:
+        return torch.randint(
+            -128,
+            128,
+            (rows, width),
+            dtype=torch.int8,
+            generator=torch.Generator().manual_seed(seed),
+        )
     return torch.randint(
         -32768,
         32768,
@@ -43,19 +51,23 @@ def payload(rows, width, seed):
 
 
 def exact(actual, expected):
+    view_dtype = torch.int8 if actual.dtype == torch.int8 else torch.int16
     torch.testing.assert_close(
-        actual.cpu().view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+        actual.cpu().view(view_dtype), expected.view(view_dtype), rtol=0, atol=0
     )
 
 
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.int8])
 @torch.inference_mode()
-def test_prefill_workspace_reuses_caching_allocator_storage(monkeypatch):
+def test_prefill_workspace_reuses_caching_allocator_storage(monkeypatch, kv_dtype):
     import torch.distributed as dist
     from tokenspeed_kernel_npu.ops.qcp_prefill import AscendQCPPrefillTransport
 
     torch.npu.set_device(0)
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
-    cache_host = payload(512, 576, 7)
+    kv_width = 576 if kv_dtype == torch.bfloat16 else 672
+    kv_row_bytes = 1152 if kv_dtype == torch.bfloat16 else 672
+    cache_host = payload(512, kv_width, 7, kv_dtype)
     cache = cache_host.npu()
     slots = torch.arange(128, 384, dtype=torch.int64, device="npu")
     torch.npu.synchronize()
@@ -71,6 +83,7 @@ def test_prefill_workspace_reuses_caching_allocator_storage(monkeypatch):
             null_rows=128,
             degree=1,
             has_index=False,
+            kv_row_bytes=kv_row_bytes,
         ),
     )
     size = runtime.workspace_bytes
@@ -95,10 +108,11 @@ def test_prefill_workspace_reuses_caching_allocator_storage(monkeypatch):
     assert torch.npu.memory_allocated() == allocated
 
 
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.int8])
 @pytest.mark.parametrize("has_index", [False, True])
 @pytest.mark.parametrize("rows", [1, 2, 17, 257, 1024])
 @torch.inference_mode()
-def test_history_and_current_copies_preserve_every_byte(has_index, rows):
+def test_history_and_current_copies_preserve_every_byte(kv_dtype, has_index, rows):
     from tokenspeed_kernel_npu.ops._qcp_prefill_transport import (
         gather_history,
         pack_current,
@@ -107,17 +121,20 @@ def test_history_and_current_copies_preserve_every_byte(has_index, rows):
 
     torch.npu.set_device(0)
     degree, rank, page = 8, 0, 128
-    width = 704 if has_index else 576
+    kv_width = 576 if kv_dtype == torch.bfloat16 else 672
+    kv_words = 576 if kv_dtype == torch.bfloat16 else 336
+    packet_dtype = torch.bfloat16 if has_index else kv_dtype
+    width = (kv_words + 128) if has_index else kv_width
     history_rows = 128 + rows
     current_rank_stride = -(-rows // (degree * 128)) * 128
     attention_plane_rows = history_rows + degree * current_rank_stride
     cache_rows = 256 + -(-rows // (degree * page)) * page
-    kv_host = payload(cache_rows, 576, 17)
+    kv_host = payload(cache_rows, kv_width, 17, kv_dtype)
     index_host = payload(cache_rows, 128, 19) if has_index else None
     kv = kv_host.npu()
     index = index_host.npu() if has_index else None
     source_slots = torch.arange(rows, dtype=torch.int64) % cache_rows
-    send_kv = torch.empty((rows, 576), dtype=torch.bfloat16, device="npu")
+    send_kv = torch.empty((rows, kv_width), dtype=kv_dtype, device="npu")
     send_index = (
         torch.empty((rows, 128), dtype=torch.bfloat16, device="npu")
         if has_index
@@ -128,12 +145,19 @@ def test_history_and_current_copies_preserve_every_byte(has_index, rows):
     if has_index:
         exact(send_index, index_host[source_slots])
 
-    current = payload(rows, 576, 29)
+    current = payload(rows, kv_width, 29, kv_dtype)
     current_index = payload(rows, 128, 31) if has_index else None
-    packet = torch.empty((rows, width), dtype=torch.bfloat16, device="npu")
+    packet = torch.empty((rows, width), dtype=packet_dtype, device="npu")
     pack_current(current.npu(), current_index.npu() if has_index else None, packet)
-    exact(packet, torch.cat((current_index, current), 1) if has_index else current)
-    expected_kv = payload(attention_plane_rows, 576, 37)
+    exact(
+        packet,
+        (
+            torch.cat((current_index, current.view(torch.bfloat16)), 1)
+            if has_index
+            else current
+        ),
+    )
+    expected_kv = payload(attention_plane_rows, kv_width, 37, kv_dtype)
     expected_index = payload(attention_plane_rows, 128, 41) if has_index else None
     plane_kv = expected_kv.npu()
     plane_index = expected_index.npu() if has_index else None
@@ -187,7 +211,7 @@ def test_history_and_current_copies_preserve_every_byte(has_index, rows):
             if has_index:
                 index_host[local] = current_index[token]
     # Compare padding and untouched history too: masked writes must not corrupt
-    # adjacent rows, even when every BF16 bit pattern is present.
+    # adjacent rows, even when every bit pattern is present.
     exact(plane_kv, expected_kv)
     exact(kv, kv_host)
     if has_index:
@@ -327,9 +351,10 @@ def test_cache_addresses_beyond_int32_elements():
     exact(cache[first : first + 1], after)
 
 
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.int8])
 @pytest.mark.parametrize("has_index", [False, True])
 @torch.inference_mode()
-def test_batch_lengths_reuse_compiled_transport_kernels(has_index):
+def test_batch_lengths_reuse_compiled_transport_kernels(kv_dtype, has_index):
     from tokenspeed_kernel_npu.ops._qcp_prefill_transport import (
         _gather_history,
         _pack_current,
@@ -337,12 +362,14 @@ def test_batch_lengths_reuse_compiled_transport_kernels(has_index):
     )
 
     helper = _compile_test_utils()
-    test_history_and_current_copies_preserve_every_byte(has_index, 16)
+    test_history_and_current_copies_preserve_every_byte(kv_dtype, has_index, 16)
     with helper.assert_no_triton_compile(
         _gather_history, _pack_current, _store_current
     ):
         for rows in (1, 17, 513):
-            test_history_and_current_copies_preserve_every_byte(has_index, rows)
+            test_history_and_current_copies_preserve_every_byte(
+                kv_dtype, has_index, rows
+            )
 
 
 def _compile_test_utils():

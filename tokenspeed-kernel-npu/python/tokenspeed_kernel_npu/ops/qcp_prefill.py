@@ -29,6 +29,7 @@ import torch.distributed as dist
 import torch_npu
 from tokenspeed_kernel_npu.ops._qcp_prefill_transport import (
     gather_history,
+    kv_geometry,
     pack_current,
     store_current,
 )
@@ -74,23 +75,15 @@ class AscendQCPPrefillTransport:
         self.degree = len(ranks)
         self.rank = ranks.index(dist.get_rank())
         self.device = kv_cache.device
-        if kv_cache.dtype == torch.bfloat16:
-            self.kv_dtype = torch.bfloat16
-            self.kv_width = 576
-            self._kv_words = 576
-        elif kv_cache.dtype == torch.int8:
-            self.kv_dtype = torch.int8
-            self.kv_width = 672
-            self._kv_words = 336
-        else:
-            raise ValueError(
-                f"Prefill requires BF16 or C8 INT8 kv_cache, got {kv_cache.dtype}"
-            )
+        geom = kv_geometry(kv_cache)
+        self.kv_dtype = geom.dtype
+        self.kv_width = geom.kv_width
+        self._kv_words = geom.kv_words
         self.local_rows = kv_cache.numel() // self.kv_width
         if (
             layout.degree != self.degree
             or layout.has_index != (index_cache is not None)
-            or getattr(layout, "kv_row_bytes", 1152) != self._kv_words * 2
+            or layout.kv_row_bytes != self._kv_words * 2
         ):
             raise ValueError(
                 "Prefill workspace layout must match cache owners, dtype and planes"
@@ -309,9 +302,7 @@ class AscendQCPPrefillTransport:
                 or kv.shape[-1] != self.kv_width
                 or kv.numel() != local_rows * self.kv_width
             ):
-                dtype_label = (
-                    "BF16" if self.kv_dtype == torch.bfloat16 else "C8 INT8"
-                )
+                dtype_label = "BF16" if self.kv_dtype == torch.bfloat16 else "C8 INT8"
                 raise ValueError(
                     f"Current Prefill planes must be contiguous {dtype_label}"
                     " rows on one device"
