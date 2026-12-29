@@ -2915,11 +2915,10 @@ TEST(UnifiedHostPoolTest, HostWatermarkClearCacheResetsBackoffAndRestoreHostOnly
         // reclaimable() is optimistic (4 unpinned / packing 2 == 2 parents), while FitWhole() fails
         // because every parent stays pinned, driving host_shared backoff to skip_rounds == 3.
         std::vector<CacheBlockRef> pins;
-        for (int i = 0; i < 4; ++i) {
+        for (std::uint64_t i = 0; i < 4; ++i) {
             pins.push_back(host_pool.AcquireBlock(/*group_id=*/1));
             ASSERT_TRUE(pins.back());
-            StoreHostL2(coordinator, host_pool, /*group_id=*/1, "l2_" + std::to_string(i),
-                        static_cast<std::uint64_t>(i + 1));
+            StoreHostL2(coordinator, host_pool, /*group_id=*/1, "l2_" + std::to_string(i), i + 1);
         }
         ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
         coordinator.ReclaimDeviceCapacity();  // failure 1 -> skip_rounds = 1
@@ -2932,18 +2931,50 @@ TEST(UnifiedHostPoolTest, HostWatermarkClearCacheResetsBackoffAndRestoreHostOnly
 
         // Fill all 4 Host parents with cold Host-primary entries; ClearCache() must have cleared
         // host_shared backoff so a single ReclaimDeviceCapacity() reclaims down to target immediately.
-        for (int i = 0; i < 8; ++i) {
+        for (std::uint64_t i = 0; i < 8; ++i) {
             CacheBlockRef b = host_pool.AcquireBlock(/*group_id=*/0);
             ASSERT_TRUE(b);
-            coordinator.GroupPrefixIndex(0).Register(host_pool, b, KeyOf(0, "hp_" + std::to_string(i)),
-                                                     static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/0,
-                                                     CacheBoundaryKind::kEndpoint, /*newly_cached=*/nullptr,
-                                                     /*session=*/nullptr);
+            coordinator.GroupPrefixIndex(0).Register(host_pool, b, KeyOf(0, "hp_" + std::to_string(i)), i + 1,
+                                                     /*logical_block_index=*/0, CacheBoundaryKind::kEndpoint,
+                                                     /*newly_cached=*/nullptr, /*session=*/nullptr);
         }
         ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
         coordinator.ReclaimDeviceCapacity();
         EXPECT_GE(host_pool.NumEmptyLcmBlocks(), 2);
         EXPECT_LE(coordinator.GroupPrefixIndex(0).NumEntries(host_pool), 4);
+    }
+
+    // Part 1c: Depleted reserve must not block proactive eviction when a bound
+    // Host-primary parent already holds the removable slot (no new parent needed).
+    {
+        BlockPool device_pool{8, {1, 1}};
+        BlockPool host_pool{2, {2, 1}};
+        host_pool.SetRetractionParentReserve(1);
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/false,
+                                                           /*host_l2=*/false, /*snapshot_pool=*/&host_pool);
+        const std::array<std::int64_t, 2> reference{2, 0};
+        coordinator.ConfigureEvictionWatermark(reference, /*watermark=*/0.5, /*fraction=*/1.0);
+
+        // Fill parent 1 (group 0, packing 2) with 1 pinned + 1 cold block first,
+        // then let a snapshot consume the last reserved parent (0 empty parents).
+        CacheBlockRef pinned = host_pool.AcquireBlock(/*group_id=*/0);
+        ASSERT_TRUE(pinned);
+        {
+            CacheBlockRef cold = host_pool.AcquireBlock(/*group_id=*/0);
+            ASSERT_TRUE(cold);
+            coordinator.GroupPrefixIndex(0).Register(host_pool, cold, KeyOf(0, "hp_cold"), /*access_epoch=*/1u,
+                                                     /*logical_block_index=*/0, CacheBoundaryKind::kEndpoint,
+                                                     /*newly_cached=*/nullptr, /*session=*/nullptr);
+        }
+        CacheBlockRef snap = host_pool.AcquireBlock(/*group_id=*/1, /*allow_reserved_parents=*/true);
+        ASSERT_TRUE(snap);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(host_pool.NumFreeSlots(0), 0);
+        ASSERT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(host_pool), 1);
+
+        coordinator.ReclaimDeviceCapacity();
+        EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(host_pool), 0);
+        EXPECT_EQ(host_pool.NumFreeSlots(0), 1);
     }
 
     // Part 2: Restore() with a HostOnly() shortfall breaks before dropping Device claims,

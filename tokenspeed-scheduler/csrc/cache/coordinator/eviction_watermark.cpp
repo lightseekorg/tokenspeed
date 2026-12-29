@@ -248,6 +248,7 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
     auto goal = top_up(free, policy.host_shared_scale);
     set_host_shared(goal);
     const auto reclaimable = [&] {
+        bool needs_new_parent = false;
         std::int64_t parents_needed = 0;
         for (std::size_t id = 0; id < groups.size(); ++id) {
             const std::int64_t need = store_.IsHostPrimary(id) ? demand[id].TotalBlocks() : 0;
@@ -256,8 +257,15 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
             const std::int64_t packing = host_pool->Packing(static_cast<std::uint32_t>(id));
             const std::int64_t parents_reclaimable =
                 removable / host_pool->MinimumParentOccupancy(static_cast<std::uint32_t>(id));
-            parents_needed +=
-                excess > 0 ? CeilDiv(excess, packing) : -std::min((-excess) / packing, parents_reclaimable);
+            if (excess > 0) {
+                needs_new_parent = true;
+                parents_needed += CeilDiv(excess, packing);
+            } else {
+                parents_needed -= std::min((-excess) / packing, parents_reclaimable);
+            }
+        }
+        if (!needs_new_parent) {
+            return true;
         }
         return parents_needed <= static_cast<std::int64_t>(host_pool->NumEmptyLcmBlocks()) -
                                      static_cast<std::int64_t>(host_pool->RetractionParentReserve());

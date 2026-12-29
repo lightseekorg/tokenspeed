@@ -3222,6 +3222,82 @@ def test_all_independent_serving_arena_respects_max_total_tokens_cap() -> None:
         scheduler.advance(ev)
     assert seen == {"r1", "r2", "r3"}
 
+    # Prefix spanning multiple physical blocks (prefix=128, block=64, packing=1,
+    # max_total_tokens=512 -> 4 prefixes = 8 live pages, NOT 4 live pages).
+    class _MultiBlockPrefixAllIndependentRecipe(_AllIndependentRecipe):
+        family = "all_indep_multi_block_cap"
+
+        @property
+        def prefix_granularity(self) -> int:
+            return 128
+
+    multi_setup = _MultiBlockPrefixAllIndependentRecipe(
+        server_args=_ServerArgsStub(max_total_tokens=512),
+        model_config=_ModelConfigStub(),
+        attn_config=_AttnConfigStub(),
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=1 << 24,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+        probe_batch_rows=None,
+    ).setup()
+    multi_spec = multi_setup.spec
+    assert multi_spec.memory_plan.num_lcm_blocks == 4
+    assert multi_spec.token_capacity == 512
+    assert multi_spec.memory_plan.group("full_attention").page_count == 9
+
+    with patch.object(arena_mod, "SparseKVOffload", _CpuOffStub):
+        multi_arena = arena_mod.CacheArena(
+            multi_spec.memory_plan,
+            "cpu",
+            cache_group_specs=multi_spec.cache_group_specs,
+            token_capacity=multi_spec.token_capacity,
+            storage_plan=multi_spec.storage_plan,
+            host_headroom_bytes=0,
+        )
+    assert multi_arena.unified_host_storage is not None
+    assert multi_arena.unified_host_storage.num_host_lcm_blocks == 8
+    assert multi_arena.runtime_contract.group_page_counts["full_attention"] == 9
+    assert multi_arena.runtime_contract.token_capacity == 512
+
+    multi_pool = _ArenaPoolView(multi_arena)
+    with _fake_exec_env():
+        multi_ex = _make_ex(
+            multi_pool,
+            l2_tier=False,
+            snapshot_pool=NO_SNAP,
+            slot_state_exporters=None,
+            block_alignment=1,
+            host_storage=multi_arena.unified_host_storage,
+            unified_snapshot_storage=False,
+            host_primary_group_ids=("full_attention",),
+        )
+    assert multi_ex.num_host_pages == 9
+
+    multi_geom = scheduler_cache_geometry_from_pool(multi_pool)
+    multi_sched_cfg = make_config(
+        **_sched_kw(
+            num_device_pages=multi_geom.num_device_pages,
+            max_scheduled_tokens=512,
+            max_batch_size=4,
+            max_resident_requests=4,
+            prefix_granularity=128,
+            num_host_pages=multi_ex.num_host_pages,
+            disable_l2_cache=True,
+            num_snapshot_pages=1,
+            max_retracted_requests=0,
+            host_group_packing=multi_ex.host_group_packing,
+            cache_groups=pool_to_cache_groups(multi_pool),
+        )
+    )
+    multi_sched = Scheduler(multi_sched_cfg)
+    assert multi_sched.host_pool_total_blocks() == 8
+    assert multi_sched.cache_group_total_pages("full_attention") == 9
+    assert multi_sched.cache_group_available_pages("full_attention") == 8
+    # 8 live pages - 2 handover - 2 copy-in = 4 pages = 256 tokens (positive).
+    assert multi_sched.max_single_request_tokens() == 256
+
 
 def test_cpu_unpinned_storage_blob_arena_and_init_rollback_guards() -> None:
     """CPU backend allocates unpinned Host storage/blobs cleanly; init failures roll back."""

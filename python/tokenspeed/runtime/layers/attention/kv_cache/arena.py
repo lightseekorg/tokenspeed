@@ -1021,19 +1021,14 @@ class CacheArena:
             spec.group_id in host_primary_set for spec in cache_group_specs
         )
         planned_max_parents = (
-            min(
-                self.plan.num_lcm_blocks,
+            max(
+                1,
                 max(
-                    1,
-                    max(
-                        math.ceil(
-                            (self.plan.group(spec.group_id).page_count - 1) / packing
-                        )
-                        for spec, packing in zip(
-                            cache_group_specs, physical_packing, strict=True
-                        )
-                        if spec.group_id in host_primary_set
-                    ),
+                    math.ceil((self.plan.group(spec.group_id).page_count - 1) / packing)
+                    for spec, packing in zip(
+                        cache_group_specs, physical_packing, strict=True
+                    )
+                    if spec.group_id in host_primary_set
                 ),
             )
             if all_host_primary
