@@ -1437,12 +1437,20 @@ class DSAIndexCandidatePlan:
     schedule: object | None
 
     @functools.cached_property
-    def multicast_schedule(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """The fused scorer needs DeepGEMM metadata, not the paged TRT-LLM plan."""
-        from tokenspeed_kernel.ops.attention.dsa.deep_gemm import _candidate_schedule
+    def multicast_trt_schedule(self) -> torch.Tensor:
+        """Reserve two SMs for query exchange on the measured 152-SM grid."""
+        from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _paged_schedule
 
-        page_size = dict(self.kernel_plan.static_traits)["page_size"]
-        return _candidate_schedule(self.pages, page_size=page_size)
+        assert isinstance(self.schedule, torch.Tensor)
+        if self.schedule.shape != (153, 2):
+            return self.schedule
+        # Other layers may use this tile without multicast. Keep their grid intact.
+        return _paged_schedule(
+            self.pages.lengths.view(-1, self.pages.query_group_size),
+            skip_scoring_up_to=0,
+            out=None,
+            num_sms=150,
+        )
 
 
 @dataclass(frozen=True)

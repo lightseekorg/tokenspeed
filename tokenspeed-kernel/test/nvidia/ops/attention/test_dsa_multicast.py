@@ -21,6 +21,7 @@
 """Four SM103 GPUs: torchrun --standalone --nproc-per-node=4 test_dsa_multicast.py."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -37,7 +38,75 @@ def capture(forward, group):
     return graph, result
 
 
+def check_mqa_grid(group, physical, lengths):
+    """The multicast grid must not replace the ordinary plan or change logits."""
+    from tokenspeed_kernel.ops.attention.dsa import (
+        DSAIndexCandidatePages,
+        plan_dsa_decode_index_candidates,
+    )
+    from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import (
+        _trtllm_candidate_logits,
+    )
+
+    device = physical.device
+    rows, columns = physical.shape
+    positions = torch.arange(columns, device=device, dtype=torch.int32)
+    positions = (positions * group.size() + group.rank()).expand(rows, -1)
+    pages = DSAIndexCandidatePages(None, physical, positions, lengths.view(-1, 1), 6)
+    q = torch.randint(256, (rows, 32, 64), device=device, dtype=torch.uint8)
+    scales = torch.full((rows, 32), 0x7F7F7F7F, device=device, dtype=torch.int32)
+    weights = torch.rand((rows, 32), device=device, dtype=torch.bfloat16)
+    cache = torch.randint(
+        256, ((columns + 1) * 64, 68), device=device, dtype=torch.uint8
+    )
+    cache.view(-1, 64 * 68)[:, 64 * 64 :] = 127
+
+    def score():
+        plan = plan_dsa_decode_index_candidates(
+            q,
+            weights,
+            cache,
+            pages,
+            page_size=64,
+            topk=2048,
+            logits_dtype=weights.dtype,
+            index_k_format="mxfp4",
+        )
+        ordinary = plan.schedule
+        reduced = plan.multicast_trt_schedule
+        assert plan.schedule is ordinary and plan.multicast_trt_schedule is reduced
+        if ordinary.shape == (153, 2):
+            assert reduced.shape == (151, 2)
+        else:
+            assert reduced is ordinary
+        return tuple(
+            _trtllm_candidate_logits(
+                q,
+                weights,
+                cache,
+                pages,
+                query_group_size=6,
+                page_size=64,
+                softmax_scale=1.0,
+                logits_dtype=weights.dtype,
+                q_scales=scales,
+                schedule=schedule,
+            )
+            for schedule in (ordinary, reduced)
+        )
+
+    graph, (reference, actual) = capture(score, group)
+    width = columns * 64
+    for length in (width, width - 513):
+        lengths.fill_(length)
+        graph.replay()
+        assert torch.isfinite(actual[:, :length]).all()
+        assert torch.equal(reference[:, :length], actual[:, :length])
+    lengths.fill_(width)
+
+
 def check(group, device):
+    from tokenspeed_kernel.ops.attention.dsa import trtllm_cutedsl
     from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast import (
         PAGE,
         RANKS,
@@ -67,9 +136,18 @@ def check(group, device):
         eligible=True,
     )
     assert state is not None
-    os.environ["TOKENSPEED_DSA_MULTICAST"] = str(int(rank != 0))
-    assert create_multicast_selection(group, state) is None
-    os.environ["TOKENSPEED_DSA_MULTICAST"] = "1"
+    # One rank without a multicast mapping must disable the path for everyone.
+    multicast_ptr = state.float_multicast_ptr
+    if rank == 0:
+        state.float_multicast_ptr = 0
+    try:
+        assert create_multicast_selection(group, state) is None
+    finally:
+        state.float_multicast_ptr = multicast_ptr
+    # DeepGEMM cannot substitute for a missing TRT-LLM scorer on one peer.
+    scorer = trtllm_cutedsl._paged_mqa if rank != 0 else None
+    with patch.object(trtllm_cutedsl, "_paged_mqa", scorer):
+        assert create_multicast_selection(group, state) is None
     selection = create_multicast_selection(group, state)
     assert selection is not None
     torch.manual_seed(710 + rank)
@@ -84,6 +162,7 @@ def check(group, device):
         torch.rand(ROWS // 6, pages.numel(), device=device).argsort(dim=1).int() + 1
     )
     physical = table[requests.long(), rank::RANKS].contiguous()
+    check_mqa_grid(group, physical, lengths)
     inverse = physical.argsort(dim=1)
     gathered = logits.new_empty((RANKS, ROWS, TOPK))
 
@@ -162,16 +241,11 @@ def test_dsa_multicast():
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
-    previous = os.environ.get("TOKENSPEED_DSA_MULTICAST")
     try:
         group = dist.new_group(backend="gloo")
         with torch.no_grad(), torch.cuda.stream(torch.cuda.Stream()):
             check(group, device)
     finally:
-        if previous is None:
-            os.environ.pop("TOKENSPEED_DSA_MULTICAST", None)
-        else:
-            os.environ["TOKENSPEED_DSA_MULTICAST"] = previous
         dist.destroy_process_group()
 
 

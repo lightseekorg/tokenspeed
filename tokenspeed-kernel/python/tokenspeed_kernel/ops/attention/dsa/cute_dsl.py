@@ -27,8 +27,6 @@ local pages and select the candidates owned by each rank.
 
 from __future__ import annotations
 
-import os
-
 import torch
 from tokenspeed_kernel.ops.attention.dsa import DSAIndexCandidatePages
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
@@ -79,21 +77,20 @@ def _ts_supported_arch() -> bool:
 
 
 def create_multicast_selection(group, exchange):
-    """Collectively prepare the opt-in DCP4 score path before KV sizing."""
+    """Collectively prepare the DCP4 score path before KV sizing."""
     if exchange.ranks != 4 or not exchange.float_cap_bytes:
         return None
-    from tokenspeed_kernel.ops.attention.dsa.deep_gemm import _HAS_DEEP_GEMM
     from tokenspeed_kernel.ops.attention.dsa.gvr_topk import has_gvr_topk
+    from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _paged_mqa
 
     eligible = (
-        os.getenv("TOKENSPEED_DSA_MULTICAST") == "1"
-        and exchange.float_multicast_ptr != 0
+        exchange.float_multicast_ptr != 0
         and torch.cuda.get_device_capability(exchange.device) == (10, 3)
-        and _HAS_DEEP_GEMM
+        and _paged_mqa is not None
         and has_gvr_topk()
         and pdl_enabled()
     )
-    # An opt-in or capability mismatch must never split a collective.
+    # A capability mismatch must never split a collective.
     vote = torch.tensor(int(eligible), dtype=torch.int32)
     torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
     if not vote.item():

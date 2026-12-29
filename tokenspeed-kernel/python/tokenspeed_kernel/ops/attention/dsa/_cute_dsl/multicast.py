@@ -20,8 +20,6 @@
 
 """GVR multicast and fused receive/owned selection for DCP4 decode."""
 
-from contextlib import contextmanager
-
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -50,6 +48,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.indexer import (
 )
 
 RANKS, ROWS, PAGE = 4, 96, 64
+_TRT_SCORER = "trtllm_cutedsl_dsa_decode_index_candidates_mxfp4"
 TOPK = 2 * SELECT_THREADS
 ROW_BYTES = TOPK * 2
 RANK_BYTES = ROWS * ROW_BYTES
@@ -371,26 +370,6 @@ def compile_kernels(device):
     return send, receive
 
 
-@contextmanager
-def _multicast_mqa_plan(plan):
-    from tokenspeed_kernel.ops.attention.dsa.deep_gemm import deep_gemm
-
-    # On the 152-SM configuration, leave room for the concurrent query gather.
-    # DeepGEMM reads the process-wide budget both when planning and at launch.
-    previous = deep_gemm.get_num_sms()
-    budget = 144 if previous == 152 else previous
-    try:
-        if budget != previous:
-            deep_gemm.set_num_sms(budget)
-        lengths, schedule = plan.multicast_schedule
-        if schedule.shape != (budget + 1, 2):
-            raise RuntimeError("Multicast MQA grid changed within a decode tile")
-        yield lengths, schedule
-    finally:
-        if budget != previous:
-            deep_gemm.set_num_sms(previous)
-
-
 class MulticastSelection:
     """A score mailbox separate from the query stream's LL slots and clock."""
 
@@ -414,11 +393,7 @@ class MulticastSelection:
         """Only the measured verify geometry; decide before either stream sends."""
         pages = plan.pages
         return (
-            plan.kernel_plan.spec.name
-            in (
-                "deep_gemm_dsa_index_candidates_mxfp4",
-                "trtllm_cutedsl_dsa_decode_index_candidates_mxfp4",
-            )
+            plan.kernel_plan.spec.name == _TRT_SCORER
             and resolve_kernel_override("attention", plan.kernel_plan.mode, None)
             is None
             and page_size == PAGE
@@ -449,28 +424,23 @@ class MulticastSelection:
         out,
         counts,
     ):
-        from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
-            _dcp_gvr_rows,
-            _dcp_index_logits,
-            _mxfp4_candidate_inputs,
+        from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import (
+            _trtllm_candidate_logits,
         )
 
         pages = plan.pages
-        inputs = _mxfp4_candidate_inputs(
-            q, scales, weights, index_k_cache, softmax_scale, torch.bfloat16, PAGE
+        logits = _trtllm_candidate_logits(
+            q,
+            weights,
+            index_k_cache,
+            pages,
+            query_group_size=pages.query_group_size,
+            page_size=PAGE,
+            softmax_scale=softmax_scale,
+            logits_dtype=torch.bfloat16,
+            q_scales=scales,
+            schedule=plan.multicast_trt_schedule,
         )
-        with _multicast_mqa_plan(plan) as (scoring_lengths, schedule):
-            scores = _dcp_index_logits(
-                *inputs,
-                scoring_lengths,
-                pages.pages,
-                schedule,
-                PAGE,
-                pages.query_group_size,
-            )
-        logits = _dcp_gvr_rows(scores)
-        if logits is None:
-            raise RuntimeError("DeepGEMM must return vector-aligned BF16 rows")
         # Compaction already resolved the physical pages used for scoring.
         # Carry local slots through selection instead of translating logical
         # positions through the request's page table a second time.

@@ -216,21 +216,14 @@ def _check_workspace_survives_release() -> None:
             _, dcp_schedule = dcp_plan.schedule
             decode_schedule = decode_plan.schedule
             if current_platform().arch_version == ArchVersion(10, 3):
-                from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast import (
-                    _multicast_mqa_plan,
-                )
-
-                dg = dsa_deep_gemm.deep_gemm
-                budget = dg.get_num_sms()
-                with _multicast_mqa_plan(decode_plan) as (rows, plan):
-                    expected_sms = 144 if budget == 152 else budget
-                    assert dg.get_num_sms() == expected_sms
-                    assert rows is candidates.scoring_lengths
-                    assert plan.shape == (expected_sms + 1, 2)
-                    multicast_ptr = plan.data_ptr()
-                    expected_multicast = plan.cpu()
-                assert dg.get_num_sms() == budget
-                assert dcp_schedule.shape == (budget + 1, 2)
+                plan = decode_plan.multicast_trt_schedule
+                if decode_schedule.shape == (153, 2):
+                    assert plan.shape == (151, 2)
+                    assert plan.data_ptr() != decode_schedule.data_ptr()
+                else:
+                    assert plan is decode_schedule
+                multicast_ptr = plan.data_ptr()
+                expected_multicast = plan.cpu()
 
     def select_dcp():
         if dcp_plan is None:
@@ -313,10 +306,9 @@ def _check_workspace_survives_release() -> None:
             assert decode_schedule.data_ptr() == decode_ptr
             assert torch.equal(decode_schedule.cpu(), expected_decode)
         if multicast_ptr is not None:
-            with _multicast_mqa_plan(decode_plan) as (_, plan):
-                assert plan.data_ptr() == multicast_ptr
-                assert torch.equal(plan.cpu(), expected_multicast)
-            assert dg.get_num_sms() == budget
+            plan = decode_plan.multicast_trt_schedule
+            assert plan.data_ptr() == multicast_ptr
+            assert torch.equal(plan.cpu(), expected_multicast)
         # Rows [0, length) select the same keys as the decode rows.
         gvr_topk.gvr_prefill_topk(
             logits,
