@@ -572,7 +572,8 @@ def gluon_muse_spark_draft_layer_gfx950(
         dst = mailbox.Mailbox(scratch, mb.tag + 1, PLAN, table_, dst_peers)
         draft_mlp.put_owner(dst, task, y, cols, RANK, "ared")
         # No later launch reads out: it stays an output of the launch, equal
-        # to the unchained one's.
+        # to the unchained one's. The tile holds no padding rows to mask.
+        gl.static_assert(y.shape[0] == schedule.rows(PLAN))
         gl.store(out + r * H + c, y.to(gl.bfloat16))
         mb.stamp("fin", trace.END)
     elif active:

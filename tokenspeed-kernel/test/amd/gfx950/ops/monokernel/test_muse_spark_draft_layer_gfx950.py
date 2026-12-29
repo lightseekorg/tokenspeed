@@ -506,7 +506,8 @@ def test_one_binary_serves_every_layer_step_and_length():
     positions and slots and the page table's width: compiling the launches
     for one GPU's rank finds the first launch's binary. The last layer (it
     runs the final norm) is another plan, which the guard must see
-    compile."""
+    compile. The chained launches are other binaries, one for layers 0 to 3
+    and one for the last: serving compiles the first on layer 0 only."""
     rows, device = 8, torch.device("cuda:0")
     # Compiling alone reads none of these: plain device memory stands in for
     # the symmetric heap and the peers.
@@ -515,7 +516,9 @@ def test_one_binary_serves_every_layer_step_and_length():
     )
     peer_bases = torch.zeros(WORLD, dtype=torch.int64, device=device)
 
-    def compile_launch(layer: int, step: int, prefix: int) -> None:
+    def compile_launch(
+        layer: int, step: int, prefix: int, chained: bool = False
+    ) -> None:
         _, weights, rt = gluon_inputs.draft_layer_inputs(prefix, 0, rows, device)
         if layer == 4:
             rt["out"] = None
@@ -532,16 +535,26 @@ def test_one_binary_serves_every_layer_step_and_length():
             layer=layer,
             trace_buf=None,
             compile_only=True,
+            chained=chained,
         )
 
+    kernel = draft_layer.gluon_muse_spark_draft_layer_gfx950
     compile_launch(2, 31, 3000)
-    with assert_no_triton_compile(draft_layer.gluon_muse_spark_draft_layer_gfx950):
+    with assert_no_triton_compile(kernel):
         for layer, step, prefix in ((3, 32, 3001), (2, 33, 900), (3, 34, 9000)):
             compile_launch(layer, step, prefix)
     # The guard is live: the last layer's plan compiles.
     with pytest.raises(AssertionError, match="compiled 1 new"):
-        with assert_no_triton_compile(draft_layer.gluon_muse_spark_draft_layer_gfx950):
+        with assert_no_triton_compile(kernel):
             compile_launch(4, 35, 3000)
+
+    compile_launch(0, 36, 3000, chained=True)
+    with assert_no_triton_compile(kernel):
+        for layer, step, prefix in ((1, 36, 3000), (2, 36, 900), (3, 37, 9000)):
+            compile_launch(layer, step, prefix, chained=True)
+    with pytest.raises(AssertionError, match="compiled 1 new"):
+        with assert_no_triton_compile(kernel):
+            compile_launch(4, 37, 3000, chained=True)
 
 
 def _chain_worker(rank: int, init_method: str) -> None:
