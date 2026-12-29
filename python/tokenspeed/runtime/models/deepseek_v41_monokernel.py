@@ -67,7 +67,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (
 )
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.models.monokernel import MonokernelState
-from tokenspeed.runtime.utils.env import envs, global_server_args_dict
+from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 # Iris uses Gluon dtypes unavailable on Ascend. Model discovery imports this
@@ -126,11 +126,7 @@ class DeepseekV41Monokernel:
         # Up to 8 requests' DSpark verify blocks. At TP2 the output
         # projection's woa runs one round of 128 tasks a 16-row tile: up to
         # 32 rows.
-        max_rows = (
-            32
-            if self.world == 2
-            else min(48, envs.TOKENSPEED_DSV41_MONOKERNEL_MAX_ROWS.get())
-        )
+        max_rows = 32 if self.world == 2 else 48
         self.rows = tuple(range(tokens_per_request, max_rows + 1, tokens_per_request))
         if not self.rows:
             raise RuntimeError(
