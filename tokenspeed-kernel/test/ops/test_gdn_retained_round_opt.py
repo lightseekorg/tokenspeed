@@ -419,3 +419,32 @@ def test_gdn_retained_round_async_fold_stream_and_scratch():
     for (c0, st0), (c1, st1) in zip(s_sync, states, strict=True):
         assert torch.equal(c0, c1)
         assert torch.equal(st0, st1)
+
+    with pytest.raises(ValueError, match="round_scratch and round_count"):
+        gdn_retained_round(
+            records,
+            ring,
+            slot_state=slot_state,
+            slots=slots,
+            read_pages=read_pages,
+            write_pages=write_pages,
+            request_slots=req_slots,
+            stopped=None,
+            accepted=None,
+            prepared_lengths=prep_len,
+            prepared_heads=prep_head,
+            state_addresses=state_addr,
+            state_strides=state_str,
+            conv_addresses=conv_addr,
+            conv_strides=conv_str,
+            group_indices=group_idx,
+            geometry=(H, HV, K, V),
+            state_dtype=torch.float32,
+            verify_width=verify_width,
+            taps=taps,
+            fold_stream=fold_stream,
+            fold_ready_event=fold_ready,
+            fold_done_event=fold_done,
+            round_scratch=round_scratch,
+            round_count=None,
+        )

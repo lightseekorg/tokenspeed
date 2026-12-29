@@ -941,6 +941,12 @@ class TestDeepseekV4Config:
             query_sharded = False
             cache_consumer_attn_kinds = frozenset({"full_history", "sliding_window"})
 
+            def arm_async_decode_prep(self):
+                pass
+
+            def wait_pending_decode_prep(self):
+                pass
+
             def refresh_decode_metadata(self, *args, **kwargs):
                 captured["args"] = args
                 captured["kwargs"] = kwargs
@@ -983,6 +989,12 @@ class TestDeepseekV4Config:
 
             def __init__(self, key):
                 self.key = key
+
+            def arm_async_decode_prep(self):
+                pass
+
+            def wait_pending_decode_prep(self):
+                pass
 
             def refresh_decode_metadata(self, *args, **kwargs):
                 captured[self.key]["args"] = args
@@ -1102,6 +1114,12 @@ class TestDeepseekV4Config:
             def init_forward_metadata(self, *args, **kwargs):
                 captured[self.key].append((args, kwargs))
 
+            def arm_async_decode_prep(self):
+                pass
+
+            def wait_pending_decode_prep(self):
+                pass
+
             def refresh_decode_metadata(self, *args, **kwargs):
                 captured[self.key].append((args, kwargs))
 
@@ -1159,6 +1177,12 @@ class TestDeepseekV4Config:
 
             def __init__(self, key):
                 self.key = key
+
+            def arm_async_decode_prep(self):
+                pass
+
+            def wait_pending_decode_prep(self):
+                pass
 
             def refresh_decode_metadata(self, *args, **kwargs):
                 captured[self.key].append((args, kwargs))

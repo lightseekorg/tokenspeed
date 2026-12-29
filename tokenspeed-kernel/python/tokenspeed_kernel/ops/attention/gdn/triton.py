@@ -1829,8 +1829,14 @@ def triton_gdn_retained_round(
         torch.float32: tl.float32,
     }[state_dtype]
 
+    if (round_scratch is None) != (round_count is None):
+        raise ValueError(
+            "round_scratch and round_count must both be provided or both omitted"
+        )
     device = write_pages.device
-    if round_scratch is not None and round_count is not None:
+    used_temp_scratch = round_scratch is None
+    if not used_temp_scratch:
+        assert round_scratch is not None and round_count is not None
         selected_rows = round_scratch[0, :batch]
         selected_lens = round_scratch[1, :batch]
         selected_heads = (
@@ -1891,7 +1897,7 @@ def triton_gdn_retained_round(
         caller_stream = torch.cuda.current_stream(device)
         fold_ready_event.record(caller_stream)
         fold_stream.wait_event(fold_ready_event)
-        if round_scratch is None:
+        if used_temp_scratch:
             selected_rows.record_stream(fold_stream)
             selected_lens.record_stream(fold_stream)
             if accepted is not None:
