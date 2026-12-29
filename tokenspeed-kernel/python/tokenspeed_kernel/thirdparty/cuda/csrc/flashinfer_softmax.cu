@@ -36,11 +36,15 @@ __device__ __forceinline__ float scaled_diff(float x, float max_val, float inv_t
   return __fmul_rn(__fsub_rn(x, max_val), inv_temp);
 }
 
-__device__ __forceinline__ float row_inv_temp(float temperature) {
-  // Fast math can flush 1 / T to zero for large finite T. Apply the same
-  // floor as for T == 0 so masked logits and the initial -inf max stay -inf.
-  const float inv_temp = temperature == 0.f ? 0.f : 1.f / temperature;
-  return inv_temp == 0.f ? cuda::std::numeric_limits<float>::min() : inv_temp;
+__device__ __forceinline__ float raw_inv_temp(float temperature) {
+  // Fast math can flush 1 / T to zero for large finite T; treat it the same as
+  // T == 0 so finite logits collapse uniformly to 0 while -inf/+inf/NaN stay intact.
+  return temperature == 0.f ? 0.f : 1.f / temperature;
+}
+
+__device__ __forceinline__ float normalize_zero_inv_temp_logit(float x, bool zero_inv_temp) {
+  if (!zero_inv_temp) return x;
+  return isfinite(x) ? 0.f : x;
 }
 
 struct ScaledFloat2SoftmaxReduceOp {
@@ -71,7 +75,9 @@ __global__ void OnlineSoftmaxFusedKernel(DTypeIn* logits, DTypeOut* output,
   // Greedy rows (top-k 1) leave their output row unwritten; read after the wait.
   if (skip_top_ks != nullptr && skip_top_ks[bx] == 1) return;
   float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = row_inv_temp(temperature);
+  const float r_inv_temp = raw_inv_temp(temperature);
+  const bool zero_inv_temp = r_inv_temp == 0.f;
+  const float inv_temp = zero_inv_temp ? 1.f : r_inv_temp;
 
   using TempStorage = OnlineSoftmaxTempStorage<BLOCK_THREADS>;
   extern __shared__ __align__(alignof(TempStorage)) uint8_t smem[];
@@ -101,7 +107,7 @@ __global__ void OnlineSoftmaxFusedKernel(DTypeIn* logits, DTypeOut* output,
 
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      raw[j] = static_cast<float>(in_vec[j]);
+      raw[j] = normalize_zero_inv_temp_logit(static_cast<float>(in_vec[j]), zero_inv_temp);
     }
 
     if constexpr (CACHE_INPUT) {
@@ -170,7 +176,7 @@ __global__ void OnlineSoftmaxFusedKernel(DTypeIn* logits, DTypeOut* output,
         in_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
 #pragma unroll
         for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-          raw[j] = static_cast<float>(in_vec[j]);
+          raw[j] = normalize_zero_inv_temp_logit(static_cast<float>(in_vec[j]), zero_inv_temp);
         }
       }
 
@@ -204,7 +210,9 @@ __global__ void OnlineSoftmaxMapKernel(DTypeIn* logits,
   // Greedy rows (top-k 1) leave their output row unwritten; read after the wait.
   if (skip_top_ks != nullptr && skip_top_ks[bx] == 1) return;
   float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = row_inv_temp(temperature);
+  const float r_inv_temp = raw_inv_temp(temperature);
+  const bool zero_inv_temp = r_inv_temp == 0.f;
+  const float inv_temp = zero_inv_temp ? 1.f : r_inv_temp;
 
   const uint32_t vec_alignment_elems = alignof(vec_t<DTypeIn, VEC_SIZE>) / sizeof(DTypeIn);
   const uint32_t slice_stride = round_up(ceil_div(d, num_slices), vec_alignment_elems);
@@ -231,7 +239,7 @@ __global__ void OnlineSoftmaxMapKernel(DTypeIn* logits,
     float thread_max = -cuda::std::numeric_limits<float>::infinity();
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      raw[j] = static_cast<float>(in_vec[j]);
+      raw[j] = normalize_zero_inv_temp_logit(static_cast<float>(in_vec[j]), zero_inv_temp);
       thread_max = max(thread_max, raw[j]);
     }
 
@@ -286,7 +294,9 @@ __global__ void OnlineSoftmaxReduceKernel(DTypeIn* logits, DTypeOut* output,
   // Greedy rows (top-k 1) leave their output row unwritten; read after the wait.
   if (skip_top_ks != nullptr && skip_top_ks[bx] == 1) return;
   float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = row_inv_temp(temperature);
+  const float r_inv_temp = raw_inv_temp(temperature);
+  const bool zero_inv_temp = r_inv_temp == 0.f;
+  const float inv_temp = zero_inv_temp ? 1.f : r_inv_temp;
 
   using TempStorage = OnlineSoftmaxTempStorage<BLOCK_THREADS>;
   extern __shared__ __align__(alignof(TempStorage)) uint8_t smem[];
@@ -328,8 +338,9 @@ __global__ void OnlineSoftmaxReduceKernel(DTypeIn* logits, DTypeOut* output,
       in_vec.cast_load(logits + offset + (i * BLOCK_THREADS + tx) * VEC_SIZE);
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        float p = __expf(scaled_diff(static_cast<float>(in_vec[j]), final_max, inv_temp)) *
-                  inv_denominator;
+        const float x =
+            normalize_zero_inv_temp_logit(static_cast<float>(in_vec[j]), zero_inv_temp);
+        float p = __expf(scaled_diff(x, final_max, inv_temp)) * inv_denominator;
         prob_vec[j] = static_cast<DTypeOut>(p);
       }
       prob_vec.cast_store(output + offset + (i * BLOCK_THREADS + tx) * VEC_SIZE);
@@ -475,7 +486,9 @@ __global__ void SparseOnlineSoftmaxFusedKernel(const int32_t* ids, const float* 
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
   const float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = row_inv_temp(temperature);
+  const float r_inv_temp = raw_inv_temp(temperature);
+  const bool zero_inv_temp = r_inv_temp == 0.f;
+  const float inv_temp = zero_inv_temp ? 1.f : r_inv_temp;
 
   constexpr uint32_t TILE_SIZE = BLOCK_THREADS * VEC_SIZE;
   using TempStorage = OnlineSoftmaxTempStorage<BLOCK_THREADS>;
@@ -501,7 +514,7 @@ __global__ void SparseOnlineSoftmaxFusedKernel(const int32_t* ids, const float* 
       if (id >= 0) {
         uint32_t within = static_cast<uint32_t>(id) - tile_start;
         if (within < TILE_SIZE && static_cast<uint32_t>(id) < vocab_size) {
-          scratch[within] = scores[row_base + c];
+          scratch[within] = normalize_zero_inv_temp_logit(scores[row_base + c], zero_inv_temp);
         }
       }
     }
@@ -551,8 +564,8 @@ __global__ void SparseOnlineSoftmaxFusedKernel(const int32_t* ids, const float* 
   const float final_max = running_max;
   const float inv_denominator = 1.0f / temp_storage.shared_state.denominator;
   for (uint32_t c = tx; c < top_k; c += BLOCK_THREADS) {
-    output[row_base + c] =
-        __expf(scaled_diff(scores[row_base + c], final_max, inv_temp)) * inv_denominator;
+    const float s = normalize_zero_inv_temp_logit(scores[row_base + c], zero_inv_temp);
+    output[row_base + c] = __expf(scaled_diff(s, final_max, inv_temp)) * inv_denominator;
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");
@@ -572,7 +585,9 @@ __global__ void SparseOnlineSoftmaxMapKernel(const int32_t* ids, const float* sc
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
   const float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = row_inv_temp(temperature);
+  const float r_inv_temp = raw_inv_temp(temperature);
+  const bool zero_inv_temp = r_inv_temp == 0.f;
+  const float inv_temp = zero_inv_temp ? 1.f : r_inv_temp;
 
   const uint32_t vec_alignment_elems = alignof(vec_t<float, VEC_SIZE>) / sizeof(float);
   const uint32_t slice_stride = round_up(ceil_div(vocab_size, num_slices), vec_alignment_elems);
@@ -605,7 +620,7 @@ __global__ void SparseOnlineSoftmaxMapKernel(const int32_t* ids, const float* sc
     if (id >= 0) {
       uint32_t within = static_cast<uint32_t>(id) - slice_start;
       if (within < slice_size) {
-        scratch[within] = scores[row_base + c];
+        scratch[within] = normalize_zero_inv_temp_logit(scores[row_base + c], zero_inv_temp);
       }
     }
   }
@@ -676,7 +691,9 @@ __global__ void SparseOnlineSoftmaxReduceKernel(const float* scores, float* outp
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
   const float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = row_inv_temp(temperature);
+  const float r_inv_temp = raw_inv_temp(temperature);
+  const bool zero_inv_temp = r_inv_temp == 0.f;
+  const float inv_temp = zero_inv_temp ? 1.f : r_inv_temp;
 
   using PairReduce = cub::BlockReduce<float2, REDUCE_THREADS>;
   __shared__ typename PairReduce::TempStorage reduce_tmp;
@@ -699,8 +716,8 @@ __global__ void SparseOnlineSoftmaxReduceKernel(const float* scores, float* outp
   const float inv_denominator = final_norm.y;
   const uint64_t row_base = static_cast<uint64_t>(bx) * top_k;
   for (uint32_t c = tx; c < top_k; c += REDUCE_THREADS) {
-    output[row_base + c] =
-        __expf(scaled_diff(scores[row_base + c], final_max, inv_temp)) * inv_denominator;
+    const float s = normalize_zero_inv_temp_logit(scores[row_base + c], zero_inv_temp);
+    output[row_base + c] = __expf(scaled_diff(s, final_max, inv_temp)) * inv_denominator;
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");

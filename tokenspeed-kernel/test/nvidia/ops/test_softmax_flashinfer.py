@@ -274,8 +274,8 @@ def test_large_vocab_softmax_scalar_temperature_and_all_masked_rows(
     assert torch.isnan(actual[3]).all()
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6, equal_nan=True)
 
-    # Zero temperature floors inv_t to FLT_MIN: masked -inf lanes stay 0.0
-    # (uniform over finite lanes) while +inf lanes still poison the row to NaN.
+    # Zero temperature collapses finite logits uniformly to 0.0: masked -inf
+    # lanes stay 0.0 while +inf and NaN lanes still poison the row to NaN.
     zero_logits = torch.randn(4, vocab, dtype=torch.bfloat16, device=device)
     zero_logits[1, 10] = float("-inf")
     zero_logits[2, 2048:4096] = float("-inf")
@@ -306,6 +306,28 @@ def test_large_vocab_softmax_scalar_temperature_and_all_masked_rows(
     torch.testing.assert_close(
         zero_actual, zero_cuda, rtol=1e-5, atol=1e-6, equal_nan=True
     )
+
+    # Large finite spreads (e.g. 0 vs -2**126) stay exactly uniform at T=0 and
+    # agree across the Triton and CUDA softmax backends.
+    wide_zero = torch.zeros((2, vocab), dtype=torch.float32, device=device)
+    wide_zero[:, 1::2] = -float(2**126)
+    wide_zero[1, 0] = float("-inf")
+    wide_actual = softmax(wide_zero, temperature=0.0, enable_pdl=False)
+    wide_cuda = cuda_softmax(wide_zero, temperature=0.0, enable_pdl=False)
+    torch.testing.assert_close(
+        wide_actual[0],
+        torch.full((vocab,), 1.0 / vocab, dtype=torch.float32, device=device),
+        rtol=1e-6,
+        atol=0.0,
+    )
+    assert wide_actual[1, 0].item() == 0.0
+    torch.testing.assert_close(
+        wide_actual[1, 1:],
+        torch.full((vocab - 1,), 1.0 / (vocab - 1), dtype=torch.float32, device=device),
+        rtol=1e-6,
+        atol=0.0,
+    )
+    torch.testing.assert_close(wide_actual, wide_cuda, rtol=1e-6, atol=0.0)
 
     # Non-2048-multiple vocab at zero temperature leaves masked -inf lanes at 0.0
     # without poisoning finite rows from out-of-bounds padding.
@@ -654,23 +676,37 @@ def test_softmax_low_temperature_near_tie_shift_invariance(
 
 @pytest.mark.parametrize("vocab", [4096, 163840])
 def test_softmax_masked_rows_at_extreme_temperatures(vocab: int, device: str) -> None:
-    """A zero or underflowed inverse temperature must leave masked tokens at zero."""
-    temps = torch.tensor([0.0, 1.0, 1e38], dtype=torch.float32, device=device)
-    ids = torch.tensor([[0, 128, vocab - 1]], dtype=torch.int32, device=device).repeat(
-        3, 1
+    """Zero or underflowed inverse temperature yields uniform mass on finite lanes."""
+    temps = torch.tensor(
+        [0.0, 1.0, 1e38, 0.0, float("inf")], dtype=torch.float32, device=device
     )
-    scores = torch.tensor([[1.0, 0.0, -torch.inf]], device=device).repeat(3, 1)
-    dense = torch.full((3, vocab), -torch.inf, device=device)
+    ids = torch.tensor([[0, 128, vocab - 1]], dtype=torch.int32, device=device).repeat(
+        5, 1
+    )
+    scores = torch.tensor(
+        [
+            [1.0, 0.0, -torch.inf],
+            [1.0, 0.0, -torch.inf],
+            [1.0, 0.0, -torch.inf],
+            [0.0, -float(2**126), -torch.inf],
+            [0.0, -float(2**126), -torch.inf],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    dense = torch.full((5, vocab), -torch.inf, device=device)
     dense.scatter_(1, ids.long(), scores)
 
     got_dense = softmax_batch_invariant(dense, temperature=temps)
     got_sparse = sparse_softmax_batch_invariant(
         ids, scores, vocab_size=vocab, temperature=temps
     )
+    got_cuda = cuda_softmax(dense, temperature=temps)
     expected = torch.zeros_like(dense)
     expected[:, [0, 128]] = 0.5
     expected[1] = torch.softmax(dense[1], dim=-1)
     torch.testing.assert_close(got_dense, expected, rtol=1e-6, atol=0)
+    torch.testing.assert_close(got_cuda, expected, rtol=1e-6, atol=0)
     assert torch.equal(
         got_sparse.view(torch.int32), got_dense.gather(1, ids.long()).view(torch.int32)
     )

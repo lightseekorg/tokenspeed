@@ -342,8 +342,9 @@ without materializing `[rows, vocab_size]` buffers: vocabularies of at least
 `triton_sparse_large_vocab_softmax` (matching `triton_large_vocab_softmax`
 0-ULP across 8,192-token tiles with zero persistent workspace), and smaller
 vocabularies use the vendored CUDA `SparseOnlineSoftmax` kernel (matching
-`OnlineSoftmaxFusedKernel` 0-ULP). Both tiers floor a zero or underflowed
-inverse temperature to `FLT_MIN` so masked `-inf` lanes retain zero probability.
+`OnlineSoftmaxFusedKernel` 0-ULP). At zero or underflowed inverse temperature,
+both tiers collapse finite logits to `0.0` (exact uniform mass regardless of
+magnitude) while keeping masked `-inf` lanes at `0.0` and propagating `+inf`/`NaN`.
 
 On NVIDIA CUDA, `chain_speculative_sampling_sparse_q` (two-stage tiled chain
 verify) and `block_speculative_sampling_sparse_q` (three-stage tiled Sun et al.

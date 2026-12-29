@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <cstdint>
+
 #include <flashinfer/sampling.cuh>
 
 #include "tvm_ffi_utils.h"
@@ -47,7 +49,21 @@ struct SparseChainInputs {
   uint32_t top_k;
   uint32_t vocab_size;
   uint32_t num_tiles;
+  bool target_aligned;
 };
+
+template <uint32_t VEC_SIZE>
+__device__ __forceinline__ void load_target_vec(const float* ptr, bool aligned,
+                                                vec_t<float, VEC_SIZE>& dst) {
+  if (aligned) {
+    dst.load(ptr);
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+      dst[j] = ptr[j];
+    }
+  }
+}
 
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE>
 __device__ __forceinline__ void sparse_subtract_tile(
@@ -60,8 +76,9 @@ __device__ __forceinline__ void sparse_subtract_tile(
 
   dst.fill(0.0f);
   if (col < a.vocab_size) {
-    dst.load(a.target_probs + (static_cast<uint64_t>(b) * a.num_draft_tokens + r) * a.vocab_size +
-             col);
+    load_target_vec<VEC_SIZE>(
+        a.target_probs + (static_cast<uint64_t>(b) * a.num_draft_tokens + r) * a.vocab_size + col,
+        a.target_aligned, dst);
   }
 
   if (!subtract_q || r >= a.num_draft_tokens - 1) {
@@ -422,6 +439,7 @@ struct SparseBlockInputs {
   uint32_t header_size;
   uint32_t row_stride;
   bool strict_sums;
+  bool target_aligned;
 };
 
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE>
@@ -435,8 +453,9 @@ __device__ __forceinline__ void sparse_block_subtract_tile(
 
   dst.fill(0.0f);
   if (col < a.vocab_size) {
-    dst.load(a.target_probs + (static_cast<uint64_t>(b) * a.num_draft_tokens + r) * a.vocab_size +
-             col);
+    load_target_vec<VEC_SIZE>(
+        a.target_probs + (static_cast<uint64_t>(b) * a.num_draft_tokens + r) * a.vocab_size + col,
+        a.target_aligned, dst);
   }
 
   if (r >= m) {
@@ -1266,6 +1285,8 @@ void chain_speculative_sampling_sparse_q(
   TVM_FFI_ICHECK_EQ(scratch.size(0), meta.batch_size);
   TVM_FFI_ICHECK_GE(scratch.size(1), static_cast<int64_t>(num_tiles));
 
+  const bool target_aligned =
+      (reinterpret_cast<uintptr_t>(target_probs.data_ptr()) % (vec_size * sizeof(float))) == 0;
   SparseChainInputs inputs{
       static_cast<int32_t*>(predicts.data_ptr()),
       static_cast<int32_t*>(accept_index.data_ptr()),
@@ -1287,6 +1308,7 @@ void chain_speculative_sampling_sparse_q(
       meta.top_k,
       meta.vocab_size,
       num_tiles,
+      target_aligned,
   };
 
   cudaSetDevice(target_probs.device().device_id);
@@ -1339,6 +1361,8 @@ void block_speculative_sampling_sparse_q(
   TVM_FFI_ICHECK_EQ(scratch.size(0), meta.batch_size);
   TVM_FFI_ICHECK_GE(scratch.size(1), static_cast<int64_t>(row_stride));
 
+  const bool target_aligned =
+      (reinterpret_cast<uintptr_t>(target_probs.data_ptr()) % (vec_size * sizeof(float))) == 0;
   SparseBlockInputs inputs{
       static_cast<int32_t*>(predicts.data_ptr()),
       static_cast<int32_t*>(accept_index.data_ptr()),
@@ -1363,6 +1387,7 @@ void block_speculative_sampling_sparse_q(
       header_size,
       row_stride,
       strict_sums,
+      target_aligned,
   };
 
   cudaSetDevice(target_probs.device().device_id);

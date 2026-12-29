@@ -2156,3 +2156,86 @@ def test_sparse_verify_addresses_pool_offsets_past_int32() -> None:
                 )
             assert accept_num.tolist() == expected_acc
             assert predicts.tolist() == expected_toks
+
+
+@pytest.mark.parametrize("vocab,offset", [(256, 1), (256, 2), (258, 1)])
+def test_sparse_verify_accepts_unaligned_contiguous_target_probs(
+    vocab: int, offset: int
+) -> None:
+    """Offset contiguous target_probs views must not fault on vector loads."""
+    torch.manual_seed(vocab + offset)
+    bs, width, top_k = 2, 4, 8
+    raw = torch.empty(offset + bs * width * vocab, dtype=torch.float32, device="cuda")
+    target_unaligned = raw[offset:].view(bs, width, vocab)
+    assert target_unaligned.is_contiguous()
+    assert target_unaligned.data_ptr() % 16 != 0
+
+    logits = torch.randn((bs * width, vocab), dtype=torch.float32, device="cuda") * 2.0
+    target_aligned = softmax_batch_invariant(
+        logits, temperature=torch.ones(bs * width, device="cuda")
+    ).view(bs, width, vocab)
+    target_unaligned.copy_(target_aligned)
+
+    draft_q = torch.zeros((bs, width - 1, top_k), dtype=torch.float32, device="cuda")
+    draft_q_ids = torch.zeros((bs, width - 1, top_k), dtype=torch.int32, device="cuda")
+    draft_q_slot = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
+    draft_q_pos = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
+    candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
+    candidates[:, 0] = 3
+    for b in range(bs):
+        for step in range(width - 1):
+            c_ids = torch.randperm(vocab, device="cuda")[:top_k].to(torch.int32)
+            c_probs = torch.softmax(torch.randn(top_k, device="cuda"), dim=0)
+            draft_q[b, step] = c_probs
+            draft_q_ids[b, step] = c_ids
+            draft_q_slot[b, step + 1] = step
+            draft_q_pos[b, step + 1] = 0
+            candidates[b, step + 1] = c_ids[0]
+
+    u = torch.rand((bs, width), dtype=torch.float32, device="cuda")
+    u_final = torch.rand((bs,), dtype=torch.float32, device="cuda")
+
+    for use_block in (False, True):
+        outputs = []
+        for target in (target_aligned, target_unaligned):
+            predicts = torch.full((bs * width,), -1, dtype=torch.int32, device="cuda")
+            accept_index = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
+            accept_num = torch.full((bs,), -1, dtype=torch.int32, device="cuda")
+            if use_block:
+                block_speculative_sampling_sparse_q(
+                    predicts=predicts,
+                    accept_index=accept_index,
+                    accept_token_num=accept_num,
+                    candidates=candidates,
+                    uniform_samples=u,
+                    uniform_samples_for_final_sampling=u_final,
+                    target_probs=target,
+                    draft_q=draft_q,
+                    draft_q_ids=draft_q_ids,
+                    draft_q_slot=draft_q_slot,
+                    draft_q_pos=draft_q_pos,
+                    strict_sums=True,
+                    deterministic=True,
+                    enable_pdl=False,
+                )
+            else:
+                chain_speculative_sampling_sparse_q(
+                    predicts=predicts,
+                    accept_index=accept_index,
+                    accept_token_num=accept_num,
+                    candidates=candidates,
+                    uniform_samples=u,
+                    uniform_samples_for_final_sampling=u_final,
+                    target_probs=target,
+                    draft_q=draft_q,
+                    draft_q_ids=draft_q_ids,
+                    draft_q_slot=draft_q_slot,
+                    draft_q_pos=draft_q_pos,
+                    deterministic=True,
+                    enable_pdl=False,
+                )
+            outputs.append((predicts, accept_index, accept_num))
+        (p_ref, ai_ref, an_ref), (p_got, ai_got, an_got) = outputs
+        assert torch.equal(an_got, an_ref)
+        assert torch.equal(ai_got, ai_ref)
+        assert torch.equal(p_got, p_ref)

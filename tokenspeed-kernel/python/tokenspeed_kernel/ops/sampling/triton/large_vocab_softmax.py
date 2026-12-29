@@ -28,7 +28,6 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 _LOG2E = tl.constexpr(1.4426950408889634)
-_FLT_MIN = tl.constexpr(1.1754943508222875e-38)
 _SOFTMAX_BLOCK = 8192
 
 
@@ -80,10 +79,12 @@ def _triton_softmax_pass1(
         temp = tl.load(temp_arr_ptr + row).to(tl.float32)
     else:
         temp = temp_val + tl.zeros((), dtype=tl.float32)
-    # Floor zero or underflowed reciprocal to FLT_MIN so masked -inf lanes keep
-    # zero probability instead of producing (-inf) * 0 = NaN.
+    # At zero or underflowed reciprocal temperature, collapse finite logits to
+    # 0.0 (exact uniform mass regardless of magnitude) while preserving -inf
+    # masks and propagating +inf and NaN.
     raw_inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
-    inv_t = tl.where(raw_inv_t == 0.0, _FLT_MIN, raw_inv_t)
+    zero_inv_t = raw_inv_t == 0.0
+    inv_t = tl.where(zero_inv_t, 1.0, raw_inv_t)
     cols = tile * block_size + tl.arange(0, block_size)
     mask = cols < vocab_size
     x = tl.load(
@@ -92,6 +93,7 @@ def _triton_softmax_pass1(
         other=-float("inf"),
         eviction_policy="evict_first",
     ).to(tl.float32)
+    x = tl.where(zero_inv_t & (tl.abs(x) < float("inf")), 0.0, x)
     blk_max = tl.max(x, axis=0)
     blk_exp = tl.where(
         mask & (x != -float("inf")),
@@ -161,7 +163,8 @@ def _triton_softmax_pass2(
     else:
         temp = temp_val + tl.zeros((), dtype=tl.float32)
     raw_inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
-    inv_t = tl.where(raw_inv_t == 0.0, _FLT_MIN, raw_inv_t)
+    zero_inv_t = raw_inv_t == 0.0
+    inv_t = tl.where(zero_inv_t, 1.0, raw_inv_t)
 
     t_offs = tl.arange(0, pad_tiles)
     t_mask = t_offs < tiles
@@ -188,6 +191,7 @@ def _triton_softmax_pass2(
         other=-float("inf"),
         eviction_policy="evict_first",
     ).to(tl.float32)
+    x = tl.where(zero_inv_t & (tl.abs(x) < float("inf")), 0.0, x)
     probs = tl.where(
         has_mass,
         tl.where(
@@ -396,7 +400,8 @@ def _triton_sparse_softmax_pass1(
     else:
         temp = temp_val + tl.zeros((), dtype=tl.float32)
     raw_inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
-    inv_t = tl.where(raw_inv_t == 0.0, _FLT_MIN, raw_inv_t)
+    zero_inv_t = raw_inv_t == 0.0
+    inv_t = tl.where(zero_inv_t, 1.0, raw_inv_t)
 
     tile_start = tile * block_size
     tile_end = tl.minimum(tile_start + block_size, vocab_size)
@@ -423,6 +428,9 @@ def _triton_sparse_softmax_pass1(
     elif hit_count == 1:
         hit_score = tl.load(scores_ptr + row_k_base + first_hit.to(tl.int64)).to(
             tl.float32
+        )
+        hit_score = tl.where(
+            zero_inv_t & (tl.abs(hit_score) < float("inf")), 0.0, hit_score
         )
         blk_max = tl.where(hit_score == hit_score, hit_score, -float("inf"))
         blk_sum = tl.where(
@@ -455,6 +463,7 @@ def _triton_sparse_softmax_pass1(
             if (cid >= tile_start) & (cid < tile_end):
                 val = tl.load(scores_ptr + row_k_base + c64).to(tl.float32)
                 x = tl.where(cols == cid, val, x)
+        x = tl.where(zero_inv_t & (tl.abs(x) < float("inf")), 0.0, x)
         blk_max = tl.max(x, axis=0)
         blk_exp = tl.where(
             mask & (x != -float("inf")),
@@ -507,7 +516,8 @@ def _triton_sparse_softmax_pass2(
     else:
         temp = temp_val + tl.zeros((), dtype=tl.float32)
     raw_inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
-    inv_t = tl.where(raw_inv_t == 0.0, _FLT_MIN, raw_inv_t)
+    zero_inv_t = raw_inv_t == 0.0
+    inv_t = tl.where(zero_inv_t, 1.0, raw_inv_t)
 
     t_offs = tl.arange(0, pad_tiles)
     t_mask = t_offs < tiles
@@ -535,6 +545,7 @@ def _triton_sparse_softmax_pass2(
         x = tl.load(scores_ptr + k_addr, mask=k_mask, other=-float("inf")).to(
             tl.float32
         )
+        x = tl.where(zero_inv_t & (tl.abs(x) < float("inf")), 0.0, x)
         in_vocab = (cid >= 0) & (cid < vocab_size)
         probs = tl.where(
             has_mass,
