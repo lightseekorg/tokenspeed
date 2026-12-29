@@ -15,7 +15,10 @@ the numbers are in situ. The warp split-K (many small co-resident CTAs keep the 
 stream at HBM speed) re-reads the activations once per output tile, so it serves the
 rows whose re-reads stay within half its weight bytes (``warp_rows``: up to 8 rows of
 16-row tiles, 16 of 32-row tiles), and the cluster split-K, which reads them once per
-K split, the rest. The cluster split-K is prepared for
+K split, the rest, where it splits K. Where it cannot (KDA's 99 weight tiles on a
+148- or 152-SM GPU), its grid is one CTA per tile and leaves SMs idle, and back to
+back the warp split-K led at 10 KDA rows there (14.64 against 15.30 us), so the warp
+split-K keeps all of its rows. The cluster split-K is prepared for
 every row count: it also takes the operands the warp split-K cannot (a weight that is
 not packed BF16 or not 32 B aligned, strided or misaligned activations or outputs).
 Both accumulate BF16 products in FP32 and round once to BF16; only the order in which
@@ -39,10 +42,11 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.warp_splitk import (
 WARP_ROWS = 16  # warp split-K up to here; cluster split-K past it
 
 
-def warp_rows(rows, tactic):
+def warp_rows(rows, tactic, split):
     """Whether the warp split-K ``tactic`` serves ``rows``: its activation re-reads,
-    ``rows / output_tile`` of its weight bytes, stay within half of them."""
-    return 2 * rows <= tactic.output_tile
+    ``rows / output_tile`` of its weight bytes, stay within half of them, or the
+    cluster split-K the rows would get instead does not split K (``split`` 1)."""
+    return 2 * rows <= tactic.output_tile or split == 1
 
 
 def warp_tactic(m, n, k, sms):
@@ -144,7 +148,7 @@ class DecodeProjection:
         if warp_weight(weight):
             sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
             tactics = {b: warp_tactic(b, n, k, sms) for b in batches if b <= WARP_ROWS}
-            warp = {b: t for b, t in tactics.items() if warp_rows(b, t)}
+            warp = {b: t for b, t in tactics.items() if warp_rows(b, t, policies[b][2])}
         self.warp = PreparedWarpSplitK(weight, warp) if warp else None
         split = {b: policies[b] for b in batches}
         self.split = PreparedProjection(weight, split).prepare()

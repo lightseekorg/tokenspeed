@@ -21,9 +21,9 @@
 """The Kimi-K3 decode chain's attention input projection (``DecodeProjection``).
 
 The projection runs the warp split-K while twice the rows fit its output tile (up to
-8 rows for KDA's 16-row tiles, 16 for MLA's and DSA's 32-row tiles) and the cluster
-split-K at the other rows, which also takes a weight, activations or outputs the
-warp split-K cannot.
+8 rows for KDA's 16-row tiles, 16 for MLA's and DSA's 32-row tiles), or up to 16 rows
+where the cluster split-K cannot split K, and the cluster split-K at the other rows,
+which also takes a weight, activations or outputs the warp split-K cannot.
 Both multiply BF16, accumulate in FP32, and round once to BF16; only the order in
 which the K partials are summed differs. One TP8 rank's KDA, MLA and Kimi-K3.1 DSA
 shards run on one GPU.
@@ -57,8 +57,6 @@ pytestmark = pytest.mark.skipif(not _is_blackwell(), reason="requires NVIDIA sm1
 WARP_ROWS = tuple(range(1, 17))
 # 17 rows take the cluster split-K's 32-row tactic; 32 and 64 are chain batches.
 BATCHES = (*WARP_ROWS, 17, 32, 64)
-# The most rows each shard's warp split-K serves: half its output tile.
-WARP_LAST = {KDA_ROWS: 8, MLA_ROWS: 16, DSA_ROWS: 16}
 
 
 def _randn(*shape, std, seed):
@@ -88,8 +86,22 @@ def _run(projection, x):
     return projection.run(x, x.new_empty(x.shape[0], projection.weight.shape[0]))
 
 
+def _warp_last(projection):
+    """The most rows the shard's warp split-K serves: half the output tile of its
+    one-row tactic, or all 16 where the cluster split-K does not split K."""
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
+        split_tactic,
+    )
+
+    n, k = projection.weight.shape
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    if split_tactic(16, n, k, sms)[2] == 1:
+        return len(WARP_ROWS)
+    return min(len(WARP_ROWS), projection.warp.tactics[1].output_tile // 2)
+
+
 def _warp(projection, rows):
-    return rows <= WARP_LAST[projection.weight.shape[0]]
+    return rows <= _warp_last(projection)
 
 
 def _strided(t, pad):
@@ -173,13 +185,15 @@ def test_warp_split_k_is_exact_on_small_integers(integer_projection, rows):
     assert torch.equal(integer_projection.run(x, out), expected)
 
 
-@pytest.mark.parametrize("rows", (17, 32, 64))
+@pytest.mark.parametrize("rows", (9, 16, 17, 32, 64))
 def test_cluster_split_k_is_exact_on_small_integers(integer_projection, rows):
     """The cluster split-K is exact on small integers.
 
     A K split read twice or not at all, a dropped peer partial or a second
     rounding changes the result.
     """
+    if _warp(integer_projection, rows):
+        pytest.skip("the warp split-K serves these rows")
     weight = integer_projection.weight
     x = _integers(rows, HIDDEN, seed=200 + rows)
     out = x.new_empty(rows, weight.shape[0])
@@ -191,7 +205,7 @@ def test_cluster_split_k_is_exact_on_small_integers(integer_projection, rows):
 def test_a_rows_output_does_not_depend_on_the_other_rows(projection):
     x = _randn(16, HIDDEN, std=1.0, seed=300)
     alone = [_run(projection, x[r : r + 1]) for r in range(16)]
-    for rows in WARP_ROWS[: WARP_LAST[projection.weight.shape[0]]]:
+    for rows in WARP_ROWS[: _warp_last(projection)]:
         out = _run(projection, x[:rows])
         for r in range(rows):
             assert torch.equal(out[r], alone[r][0]), f"row {r} of {rows}"
@@ -215,7 +229,7 @@ def test_rows_past_the_warp_split_k_run_the_cluster_split_k(projection):
 
 def test_operands_the_warp_split_k_cannot_take_run_the_cluster_split_k(projection):
     n = projection.weight.shape[0]
-    rows = WARP_LAST[n]
+    rows = _warp_last(projection)
     x = _randn(rows, HIDDEN, std=1.0, seed=500)
     out = x.new_empty(rows, n)
     split = projection.split.run(x, torch.empty_like(out))
@@ -250,11 +264,36 @@ def test_a_weight_the_warp_split_k_cannot_take_runs_the_cluster_split_k(projecti
 
 def test_the_warp_split_k_serves_rows_up_to_half_its_output_tile(projection):
     """Past that its activation re-reads, one per output tile, exceed half its weight
-    bytes and the cluster split-K is faster."""
-    last = WARP_LAST[projection.weight.shape[0]]
-    assert projection.warp.tactics[last].output_tile == 2 * last
+    bytes and the cluster split-K is faster where it splits K."""
+    last = _warp_last(projection)
     kinds = [projection.kinds[rows] for rows in WARP_ROWS]
-    assert kinds == ["warp"] * last + ["split_k"] * (16 - last)
+    assert kinds == ["warp"] * last + ["split_k"] * (len(WARP_ROWS) - last)
+
+
+@pytest.mark.parametrize(
+    ("sms", "split", "last"), ((212, 2, 8), (152, 1, 16), (148, 1, 16))
+)
+def test_kda_keeps_the_warp_split_k_where_the_cluster_split_k_cannot_split_k(
+    sms, split, last
+):
+    """KDA's 99 weight tiles split K in two only on a GPU with at least 198 SMs."""
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
+        split_tactic,
+        warp_rows,
+        warp_tactic,
+    )
+
+    assert split_tactic(16, KDA_ROWS, HIDDEN, sms)[2] == split
+    served = [
+        rows
+        for rows in WARP_ROWS
+        if warp_rows(
+            rows,
+            warp_tactic(rows, KDA_ROWS, HIDDEN, sms),
+            split_tactic(rows, KDA_ROWS, HIDDEN, sms)[2],
+        )
+    ]
+    assert served == list(WARP_ROWS[:last])
 
 
 def test_every_weight_the_warp_split_k_takes_gets_a_valid_tactic():
