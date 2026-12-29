@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.ple import ple_host_gather
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.layers.ple_shared_table import PLESharedTable
@@ -301,12 +302,21 @@ class PLELookup(nn.Module):
             out = self.allocate_lookup_buffer(gathered_ids.shape[0], ids.device)
             cache = self._host_cache
             use_cache = cache is not None and cache.can_gather(gathered_ids)
-            if self._gather_stream is None:
-                self._gather_stream = torch.cuda.Stream(device=ids.device)
-            stream = self._gather_stream
-            stream.wait_stream(execution_stream)
-            gathered_ids.record_stream(stream)
-            out.record_stream(stream)
+            # A side stream overlaps the gather with the layers ahead of the
+            # PLE block. A graph captured on RDNA4 keeps it on the forward's
+            # own stream: a second HIP queue in the decode graph can add 12 to
+            # 16 ms to every replay for seconds on end, while the gather of a
+            # decode step takes 20 to 60 us.
+            stream = execution_stream
+            if not (
+                current_platform().is_rdna4 and torch.cuda.is_current_stream_capturing()
+            ):
+                if self._gather_stream is None:
+                    self._gather_stream = torch.cuda.Stream(device=ids.device)
+                stream = self._gather_stream
+                stream.wait_stream(execution_stream)
+                gathered_ids.record_stream(stream)
+                out.record_stream(stream)
             with torch.cuda.stream(stream):
                 if use_cache:
                     cache.gather(
