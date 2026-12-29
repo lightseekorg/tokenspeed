@@ -80,6 +80,7 @@ def write_wheel(directory, name, version="1.2.3", tags=TAGS[0], payload=b"payloa
     )
     entries[f"{dist_info}/RECORD"] = (record + f"{dist_info}/RECORD,,\n").encode()
     with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("futuretensor/", b"")
         for filename, data in entries.items():
             archive.writestr(filename, data)
     return path
@@ -140,7 +141,7 @@ def test_alias_creates_the_other_distribution_name(tmp_path, project_name):
         assert "Name: " + alias_name in metadata
         record = archive.read(f"{dist_info}/RECORD").decode()
         record_files = {line.split(",")[0] for line in record.splitlines()}
-        assert record_files == {*archive.namelist()}
+        assert record_files == set(archive.namelist()) - {"futuretensor/"}
     sdist = next(target_dir.glob("*.tar.gz"))
     with tarfile.open(sdist, "r:gz") as archive:
         members = archive.getmembers()
