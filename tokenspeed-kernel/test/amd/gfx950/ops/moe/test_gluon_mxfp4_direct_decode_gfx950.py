@@ -636,6 +636,7 @@ def test_route_tiled_gemms_preserve_route_slots() -> None:
         PREGROUPED=False,
         PAIR_SCALES=False,
         PACK_MEMBERS=False,
+        SINGLE_JOB=False,
         num_warps=4,
     )
     gluon_mxfp4_moe_stage2_route_tiles_gfx950[(64,)](
@@ -1163,6 +1164,9 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         scale=120,
     )
     w13, s13, w2, s2 = runtime[4:]
+    if ep_size == 4:
+        # Distinguish both N fragments and K steps in every gate/up scale word.
+        s13.random_(118, 123, generator=generator)
     del runtime
     module = SimpleNamespace(
         hidden_size=4096,
@@ -1345,6 +1349,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                         assert torch.equal(mapping, baseline[1])
                     assert gate.call_count == proj.call_count == 1
                     assert gate.call_args.kwargs["PAIR_SCALES"] is True
+                    assert gate.call_args.kwargs["SINGLE_JOB"] is (ep_size == 4)
                     assert proj.call_args.kwargs["PAIR_SCALES"] is paired
 
         run_reference()

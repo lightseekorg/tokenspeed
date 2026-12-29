@@ -1478,7 +1478,22 @@ def _launch_mxfp4_route_tiles(
             BLOCK_M=block_m,
             num_warps=4,
         )
-    gluon_mxfp4_moe_stage1_route_tiles_gfx950[(2048,)](
+    pair_scales = config.stage1.pair_scales and _can_load_scale_pairs(w13_scale)
+    single_job = (
+        config.pack_members
+        and block_m == 32
+        and pair_scales
+        and num_local_experts == 64
+        and 56 <= n_tokens <= 128
+        and w13_scale.stride(0) == 8192 * 128
+        and w13_scale.stride(2) == 4096
+    )
+    programs = 2048
+    if single_job:
+        # Each expert wastes at most BLOCK_M - 1 slots in its last group.
+        groups = (n_tokens * top_k + num_local_experts * (block_m - 1)) // block_m
+        programs = groups * (2 * inter_dim // config.stage1.block_n)
+    gluon_mxfp4_moe_stage1_route_tiles_gfx950[(programs,)](
         q_hidden,
         q_hidden_scale,
         w13_runtime,
@@ -1511,7 +1526,8 @@ def _launch_mxfp4_route_tiles(
         NUM_EXPERTS=num_local_experts,
         MAX_ROWS=max_rows,
         PREGROUPED=pregrouped,
-        PAIR_SCALES=config.stage1.pair_scales and _can_load_scale_pairs(w13_scale),
+        PAIR_SCALES=pair_scales,
+        SINGLE_JOB=single_job,
         PACK_MEMBERS=config.pack_members,
         num_warps=config.stage1.num_warps,
     )

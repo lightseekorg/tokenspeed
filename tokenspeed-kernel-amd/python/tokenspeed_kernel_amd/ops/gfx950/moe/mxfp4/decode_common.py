@@ -233,6 +233,30 @@ def _direct_mxfp4_load_tile(
 
 
 @gluon.jit
+def _direct_scale_words(
+    w_scale_ptr,
+    s_expert_off,
+    n_cols_s,
+    kt,
+    bsk,
+    stride_snb: gl.constexpr,
+):
+    # The two 16-column fragments of each K step share a scale word.
+    offset = (
+        (s_expert_off >> 2)
+        + (n_cols_s.to(gl.int64) >> 4) * (stride_snb // 4)
+        + kt * 64
+        + bsk * 16
+        + (n_cols_s % 16)
+    )
+    words = gl.amd.cdna4.buffer_load(
+        ptr=w_scale_ptr.to(gl.pointer_type(gl.uint32), bitcast=True),
+        offsets=offset.to(gl.int32),
+    )
+    return words
+
+
+@gluon.jit
 def _direct_mxfp4_load_weight_tile(
     kt,
     bk,
@@ -257,6 +281,10 @@ def _direct_mxfp4_load_weight_tile(
     """Load one K tile of the gdot128-shuffled weight and its scales."""
     k_pack_b = kt * BLOCK_K_PACKED + bk
     k_scale_b = kt * BLOCK_K_SCALE + bsk
+    if n_cols_s.shape[0] != n_cols.shape[1]:
+        words = _direct_scale_words(
+            w_scale_ptr, s_expert_off, n_cols_s, kt, bsk, stride_snb
+        )
     b_off = _gluon_dot_preshuffled_w_offset(w_expert_off, k_pack_b, n_cols, N_PHYS)
     b_scale_off = _cdna4_swizzled_mxfp4_scale_offset(
         s_expert_off,
@@ -276,7 +304,20 @@ def _direct_mxfp4_load_weight_tile(
         # route and keeps them cached for its other routes.
         cache=".cs" if STREAM_WEIGHTS else None,
     )
-    if PAIR_SCALES:
+    if n_cols_s.shape[0] != n_cols.shape[1]:
+        # The gate/up tile indexes one word for two neighboring N fragments.
+        gl.static_assert(PAIR_SCALES and BLOCK_K_SCALE == 8 and stride_slin == 1)
+        gl.static_assert(n_cols_s.shape[0] == 128 and n_cols.shape[1] == 256)
+        scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+            b.type.layout, [256, 8]
+        )
+        low = gl.join(words.to(gl.uint8), (words >> 8).to(gl.uint8))
+        high = gl.join((words >> 16).to(gl.uint8), (words >> 24).to(gl.uint8))
+        # The byte index selects N+16 and K+128, in that order.
+        scales = gl.join(low, high).reshape((8, 16, 4, 2, 2))
+        scales = gl.permute(scales, [0, 3, 1, 4, 2])
+        b_scale = gl.convert_layout(scales.reshape((256, 8)), scale_layout)
+    elif PAIR_SCALES:
         # A 256-wide K tile contains two 128-wide MFMA steps. Load the
         # first step's four scale columns and their partners at byte +2.
         gl.static_assert(BLOCK_K_SCALE == 8)
