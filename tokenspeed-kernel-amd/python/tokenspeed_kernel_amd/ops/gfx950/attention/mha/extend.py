@@ -1443,10 +1443,7 @@ def gluon_mha_extend_gfx950(
         RAGGED,
         (
             cache_seqlens_ptr
-            if NUM_WARPS == 8
-            and IS_FP8
-            and WINDOW_LEFT < 0
-            and _NUM_XCDS % N_KV_HEADS == 0
+            if NUM_WARPS == 8 and WINDOW_LEFT < 0 and _NUM_XCDS % N_KV_HEADS == 0
             else None
         ),
         cfg.BLOCK_Q,

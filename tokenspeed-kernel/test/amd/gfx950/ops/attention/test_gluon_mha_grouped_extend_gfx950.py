@@ -1147,7 +1147,8 @@ _PLACEMENT_CASES = {
         # 8 XCDs (129 blocks a request), alone and batched.
         pytest.param([4112] * 3, [9000 + 5] * 3, id="rect-tail"),
         pytest.param([4096] * 2, [12000 + 3] * 2, id="rect"),
-        pytest.param([4100, 6000, 4500], [9000 + 7, 12000, 8500 + 1], id="ragged"),
+        # Put the longest context first in the input, last under plain reversal.
+        pytest.param([4100, 6000, 4500], [24000 + 7, 12000, 8500 + 1], id="ragged"),
     ],
     2047: [
         pytest.param([2100] * 2, [9000 + 5] * 2, id="rect"),
