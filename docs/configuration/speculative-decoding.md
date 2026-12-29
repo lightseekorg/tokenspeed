@@ -192,7 +192,7 @@ retain that backend's q storage.
 
 | Backend | Verification scope |
 | --- | --- |
-| `flashinfer` and `flashinfer_full` | Pool-indexed FP32 chains. Full also applies penalties, bias and min-p. FlashInfer supports recursive trees. |
+| `flashinfer` and `flashinfer_full` | Pool-indexed FP32 chains and, on NVIDIA CUDA, sparse `DFlash2` selector chains (`future_draft_q`, plus `N <= 32` sparse block verification on `flashinfer`; adaptive packed verification retains dense rows). Full also applies penalties, bias and min-p. FlashInfer supports recursive trees. |
 | `triton` and `triton_full` | Dense chain rejection sampling, including top-p-only and mixed batches. Full applies the supported logit processors. Triton also supports sparse selector chains and recursive trees. |
 | `sonic` | Chain rejection against the full target softmax for unfiltered requests. Filtered draws use the top 128 candidates. Recursive tree rejection is unsupported. |
 | `ascend_full` | Single-step sampling and standard chain rejection sampling for stepwise and block proposals with full-vocabulary FP32 proposal rows and matching sampled IDs for PD handoff. The target-only fused operator runs only for single-step sampling. |
@@ -319,15 +319,20 @@ The distribution is the softmax of the outgoing edge scores at the request's
 temperature, conditional on the previous pick. A greedy row records one-hot
 mass. A top-p-only request still samples the proposal.
 
-For the DFlash2 selector with standard rejection, Triton stores `K` FP32
-probabilities and `K` token IDs per step. It expands only the active batch
-for filters requiring a dense target. Dense verifiers
-and block verification use the shared proposal sampler with scores of
-negative infinity outside the candidate set. The `greedy` backend walks the
-best edges and stores token IDs only; an exact score tie goes to the lowest
-token ID, as on dense rows. Across PD, omitted vocabulary
-columns are zero. Decode reconstructs all nonzero entries or invalidates a
-row whose support exceeds the selector width.
+For the DFlash2 selector with standard rejection, Triton and (on NVIDIA CUDA,
+outside `--enable-adaptive-verify`) `flashinfer` / `flashinfer_full` store `K`
+FP32 probabilities and `K` token IDs per step in `RuntimeStates.future_draft_q`.
+On NVIDIA CUDA, `flashinfer` also verifies sparse `future_draft_q` rows under
+`--speculative-rejection-sample-method block` up to verify width `32`, using
+`sparse_softmax_batch_invariant` to match the dense canonical softmax order
+bit-for-bit. Other dense verifiers (`sonic`, non-NVIDIA FlashInfer, Triton block
+verification, adaptive packed verification, and FlashInfer block verification
+wider than `32`) use the shared proposal sampler with scores of negative
+infinity outside the candidate set. The `greedy` backend walks the best edges
+and stores token IDs only; an exact score tie goes to the lowest token ID, as on
+dense rows. Across PD, omitted vocabulary columns are zero. Decode reconstructs
+all nonzero entries or invalidates a row whose support exceeds the selector
+width.
 
 Triton block rejection uses dense proposals on Prefill, Decode and fused
 workers, even though Prefill only needs a single target sampling row.
@@ -432,10 +437,10 @@ vocabulary-shard candidate selection and, unless the batch's top-k bounds the
 candidates, sorts whole rows. The JSON key is `rejection_sample_method`.
 Block verification supports `DSPARK`, `EAGLE3` with `--speculative-eagle-topk 1`
 and `DFLASH` chains. EAGLE3 records its hot-token distribution
-over the full vocabulary with zeros outside the draft vocabulary. Every
-`DFLASH` draft records a dense, whole-vocabulary `q` here; a DFlash2 walk's is
-zero outside each step's `K` edges and a Domino corrector's outside its
-candidate pool. The
+over the full vocabulary with zeros outside the draft vocabulary. Base `DFLASH`
+and `DFlash2Domino` record dense, whole-vocabulary `q` rows here; a `DFlash2`
+selector records sparse `future_draft_q` rows on NVIDIA CUDA `flashinfer` up to
+verify width `32` (and dense rows on Triton or wider windows). The
 verifier supports attention DP and PD decode; the FlashInfer backend also
 supports DP sampling. Prefill-only workers perform no verification.
 [Dense proposals across PD](#dense-proposals-across-pd) describes when Prefill

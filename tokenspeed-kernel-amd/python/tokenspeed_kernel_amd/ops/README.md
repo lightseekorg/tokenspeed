@@ -518,6 +518,13 @@ tile's programs can run on different XCDs, so partials are stored and loaded
 at system scope, which bypasses the per-XCD L2. Weight loads are
 non-temporal.
 
+For the 8192-wide router over 256 experts, the split-K plan with a
+256-element K chunk loads in groups of 16 lanes. Each lane reads four
+adjacent FP32 values. A wave reads four rows of each operand per load.
+This layout also applies when the router shares a launch with the BF16
+projection. It leaves the K splits and the order of the MFMA operations
+unchanged.
+
 ### gfx950 FP32 router with a decode GEMM
 
 `gluon_fp32_router_gemv_mm_a16w16_gfx950` (`gemm/fp32/router_gemv.py`) runs
@@ -3456,6 +3463,17 @@ the partials by LSE.
   cache pointers are not specialized, so one binary serves startup's small
   probe arena and the full arena sized after it, whichever side of 2 GB
   each falls on; the kernels state the alignment instead.
+- With an optional `owner_heads` destination, a TP4 sender can store
+  BF16 heads directly into its columns on each token owner. This requires
+  causal, unsplit FP8 E4M3 queries and KV with 32 query heads, 4 KV heads,
+  head dim 64, equal row shards, no sinks and no LSE. Each shard must
+  hold at least one query block so a store crosses at most one boundary.
+  This applies to the eight-wave full-attention tile and the single-buffered
+  four-wave 2,048-key sliding window. Other schedules return local heads
+  for the ordinary exchange. The sliding grid interleaves complete pairs
+  of query blocks across row shards and leaves the tail in place.
+  Both grids split a store crossing a shard boundary and drain write-through
+  stores before the caller joins the senders.
 
 #### Algorithm
 

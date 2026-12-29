@@ -31,6 +31,9 @@ std::unique_ptr<IoBackend> MakeIoBackend(Backend backend, IoContext& context) {
   if (backend == Backend::kUring) {
     return std::make_unique<IoBackend>(std::in_place_type<UringBackend>, context);
   }
+  if (backend == Backend::kMooncake) {
+    return std::make_unique<IoBackend>(std::in_place_type<MooncakeBackend>, context);
+  }
   return std::make_unique<IoBackend>(std::in_place_type<MmapBackend>, context);
 }
 
