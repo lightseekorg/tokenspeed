@@ -25,6 +25,7 @@ import json
 import os
 import shutil
 import sys
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -164,6 +165,7 @@ def test_remappable_bootstrap_identifies_loaded_snapshot_with_updater(
     [
         ("auto", "local"),
         ("dummy", "local"),
+        ("mooncake", "local"),
         ("runai_streamer", "local"),
         ("auto", "hub"),
     ],
@@ -173,6 +175,14 @@ def test_disk_reload_keeps_shape_validation_after_initial_source_is_removed(
 ):
     if startup_format == "runai_streamer":
         pytest.importorskip("runai_model_streamer")
+    if startup_format == "mooncake":
+        ft = pytest.importorskip("futuretensor")
+        if not torch.cuda.is_available() or not hasattr(ft, "MooncakeBackend"):
+            pytest.skip("requires FutureTensor with Mooncake support and CUDA")
+        # Use the real index and CUDA loader with local storage in place of a Store.
+        monkeypatch.setattr(
+            ft.MooncakeBackend, "for_checkpoint", lambda _: nullcontext()
+        )
     initial = tmp_path / "initial"
     _write_checkpoint(initial, scale=1)
     model_type = _CheckpointLinear

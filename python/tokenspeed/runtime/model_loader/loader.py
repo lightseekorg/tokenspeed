@@ -339,6 +339,7 @@ def futuretensor_weights_iterator(
     load_format: LoadFormat,
     weight_name_filter: Callable[[str], bool] | None,
     process_group: torch.distributed.ProcessGroup | None,
+    checkpoint_shapes: dict[str, tuple[int, ...]] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     if not files:
         return
@@ -361,13 +362,22 @@ def futuretensor_weights_iterator(
         backend = MooncakeBackend.for_checkpoint(directory)
 
     with backend as reader:
-        with safe_open(
-            files,
-            device=torch.cuda.current_device(),
-            process_group=process_group,
-            backend=reader,
-            tensor_filter=tensor_filter,
-        ) as weights:
+        try:
+            stream = safe_open(
+                files,
+                device=torch.cuda.current_device(),
+                process_group=process_group,
+                backend=reader,
+                tensor_filter=tensor_filter,
+            )
+        except (ValueError, OSError, RuntimeError):
+            if checkpoint_shapes is not None:
+                # Preserve the loader's diagnostic for malformed or truncated shards.
+                safetensors_tensor_shapes(files)
+            raise
+        with stream as weights:
+            if checkpoint_shapes is not None:
+                checkpoint_shapes.update(weights.checkpoint_shapes())
             yield from weights.tensors()
 
 
@@ -394,6 +404,7 @@ class DefaultModelLoader(BaseModelLoader):
         """Whether .pt weights can be used."""
 
         primary: bool = False
+        checkpoint_shapes: dict[str, tuple[int, ...]] | None = None
 
     def __init__(self, load_config: LoadConfig) -> None:
         super().__init__(load_config)
@@ -632,6 +643,7 @@ class DefaultModelLoader(BaseModelLoader):
                     else None
                 ),
                 process_group=group,
+                checkpoint_shapes=source.checkpoint_shapes,
             )
         elif self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -700,6 +712,7 @@ class DefaultModelLoader(BaseModelLoader):
         mapping: Mapping,
         *,
         prefetch_run_dir: str | None = None,
+        checkpoint_shapes: dict[str, tuple[int, ...]] | None = None,
     ) -> Generator[_PreparedWeights, None, None]:
         self.checkpoint_sources.clear()
         # Draft (NextN/MTP) models embedded in the target checkpoint expose
@@ -740,25 +753,34 @@ class DefaultModelLoader(BaseModelLoader):
             prefix="",
             fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", False),
         )
-        yield self._get_weights_iterator(
-            primary_weights,
-            weight_name_filter,
-            checkpoint_load_group,
-            mapping,
-            prefetch_run_dir=prefetch_run_dir,
-        )
+        if (
+            checkpoint_shapes is not None
+            and self.load_config.load_format == LoadFormat.MOONCAKE
+            and weight_name_filter is None
+        ):
+            from futuretensor import safe_open
 
-        secondary_weights = cast(
-            Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
-        )
-        for source in secondary_weights:
-            yield self._get_weights_iterator(
+            if hasattr(safe_open, "checkpoint_shapes"):
+                primary_weights.checkpoint_shapes = checkpoint_shapes
+
+        def prepare(source: DefaultModelLoader.Source) -> _PreparedWeights:
+            prepared = self._get_weights_iterator(
                 source,
                 weight_name_filter,
                 checkpoint_load_group,
                 mapping,
                 prefetch_run_dir=prefetch_run_dir,
             )
+            if checkpoint_shapes is not None and source.checkpoint_shapes is None:
+                checkpoint_shapes.update(prepared.read_shapes())
+            return prepared
+
+        yield prepare(primary_weights)
+        secondary_weights = cast(
+            Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
+        )
+        for source in secondary_weights:
+            yield prepare(source)
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
@@ -795,8 +817,8 @@ class DefaultModelLoader(BaseModelLoader):
                         model,
                         model_config.mapping,
                         prefetch_run_dir=self.load_config.weight_loader_prefetch_run_dir,
+                        checkpoint_shapes=checkpoint_shapes,
                     ):
-                        checkpoint_shapes.update(prepared.read_shapes())
                         yield from prepared.weights
 
                 model.load_weights(

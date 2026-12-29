@@ -56,6 +56,8 @@ For both formats, ranks loading the same full primary checkpoint share one
 read plan. Each rank reads its assigned ranges into host staging and forwards
 weights over NCCL. Filtered, stage-specific, and secondary sources load
 independently. Plain `futuretensor` loading does not require Mooncake.
+For unfiltered primary checkpoints, `mooncake` reuses FutureTensor's index
+to retain the original tensor shapes for disk reloads when supported.
 
 <a id="run-ai-model-streamer-options"></a>
 ### Run:ai model streamer options
