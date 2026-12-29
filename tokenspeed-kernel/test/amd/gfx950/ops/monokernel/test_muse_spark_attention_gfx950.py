@@ -90,7 +90,7 @@ def attention_kernel(
         task, half, active = attention.attn_task(
             PLAN,
             gl.load(seq_len),
-            k_cache.dtype.element_ty.primitive_bitwidth == 8,
+            attention.is_fp8(k_cache.dtype.element_ty),
         )
         if active:
             attention.attn_stage(
@@ -476,6 +476,22 @@ def test_attention_reaches_pages_past_2_31_cache_elements(
         page_base=FAR_PAGE,
         position_base=0,
         paired=False,
+    )
+
+
+def test_long_splits_reach_pages_past_2_31_cache_elements():
+    """The same for one request from LONG_SPLIT_KEYS cached keys of an FP8
+    cache, whose waves copy their own pages (kv_waves)."""
+    _check_attention(
+        int(attention.LONG_SPLIT_KEYS) + 1,
+        0,
+        FULL_SPLITS,
+        8,
+        1,
+        torch.float8_e4m3fn,
+        page_base=FAR_PAGE,
+        position_base=0,
+        paired=True,
     )
 
 

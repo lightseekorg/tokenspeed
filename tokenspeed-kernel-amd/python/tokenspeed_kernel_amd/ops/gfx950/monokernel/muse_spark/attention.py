@@ -151,6 +151,11 @@ WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own includ
 SLIDING_SPLITS = 16
 EPS = gl.constexpr(1e-5)
 Q_GAIN = gl.constexpr(5.473006248474121)  # qk_scale_factor as an FP32 norm gain
+# _long_split keeps no running softmax maximum (kv_waves.py). A score is at most
+# this product, in log2 units: at 64, a million keys' sum of exp2(score) times
+# an FP8 v stays below 2^93. FP32 holds 2^127, which leaves room for the FP8
+# rounding of q and k.
+assert Q_GAIN * HEAD * QK_SCALE < 64
 HEAD_TASKS = KV_HEADS
 MERGE_TASKS = Q_HEADS
 # The most rows of a launch whose attn tasks hand their outputs to the merge
@@ -280,6 +285,12 @@ def has_paired_splits(plan, splits):
     each, one a key group (:func:`stages`' ``paired``)."""
     p = plan.plan
     return 2 * p.stage("attn").tasks == p.rows // p.chain * int(KV_HEADS) * splits
+
+
+@gluon.constexpr_function
+def is_fp8(dtype):
+    """Whether a KV cache of element type ``dtype`` is FP8, not BF16."""
+    return dtype.primitive_bitwidth == 8
 
 
 @gluon.constexpr_function
@@ -1127,6 +1138,17 @@ def _rope_rows(cos_sin, L0, q_tok, k_tok, qp):
 
 
 @gluon.jit
+def _runs_wide_tasks(n, FP8: gl.constexpr):
+    """Whether the ``attn_wide`` tasks of a launch run at ``n`` cached keys
+    (``FP8``: of an FP8 cache). attn_task starts the tasks by it, and
+    attn_stage cuts the keys of an FP8 cache by it: if the two disagreed, the
+    merge would wait for a split that no task publishes. An SGPR, so that the
+    stage's CTAs branch on a scalar."""
+    start: gl.constexpr = LONG_SPLIT_KEYS if FP8 else WIDE_KEYS
+    return wave_uniform_i32((n >= start).to(gl.int32)) != 0
+
+
+@gluon.jit
 def attn_task(plan: gl.constexpr, length, FP8: gl.constexpr):
     """``(task, half, active)`` of attn_stage on this CTA, for a plan with two
     splits a task (:func:`has_paired_splits`). ``length`` is ``seq_len`` of
@@ -1142,9 +1164,7 @@ def attn_task(plan: gl.constexpr, length, FP8: gl.constexpr):
         if on_wide:
             task = wide_task
             half = 1
-            # An SGPR, so that the stage's CTAs branch on a scalar.
-            start: gl.constexpr = LONG_SPLIT_KEYS if FP8 else WIDE_KEYS
-            active = wave_uniform_i32((length - 1 >= start).to(gl.int32)) != 0
+            active = _runs_wide_tasks(length - 1, FP8)
     return task, half, active
 
 
@@ -1244,9 +1264,11 @@ def _long_split(
     FP32 to the cache's FP8, as in the regular path's prologue."""
     C: gl.constexpr = schedule.chain(mb.plan)
     gl.static_assert(C * GROUP == kv_waves.ROWS, "the waves take 64 rows")
+    gl.static_assert(SPLITS % 16 == 0, "_split_of takes tasks in groups of 16")
     KT: gl.constexpr = kv_waves.OWN_KEYS
     nw: gl.constexpr = gl.num_warps()
     kv_dtype: gl.constexpr = k_cache.dtype.element_ty
+    gl.static_assert(is_fp8(kv_dtype), "kv_waves counts a cached key as KV bytes")
     g, s = _split_of(task, half)
     lo, hi = _split_keys(n, s, SPLITS)
     k_ring, v_ring = kv_waves.ring(kv_dtype)
@@ -1341,10 +1363,11 @@ def attn_stage(
     :func:`_attn_round` describes the other arguments.
     """
     _stamp(mb, half, STAGE, trace.START)
-    FP8: gl.constexpr = k_cache.dtype.element_ty.primitive_bitwidth == 8
+    FP8: gl.constexpr = is_fp8(k_cache.dtype.element_ty)
     if has_long_splits(mb.plan, SPLITS, FP8):
+        gl.static_assert(not ROPE, "_long_split has no RoPE")
         n = gl.load(seq_len) - 1
-        if wave_uniform_i32((n >= LONG_SPLIT_KEYS).to(gl.int32)) != 0:
+        if _runs_wide_tasks(n, FP8):
             _long_split(
                 mb,
                 task,
@@ -1538,7 +1561,7 @@ def _attn_round(
     # A BF16 cache's chunks copy a page at a time (whole-page splits).
     PAGES: gl.constexpr = k_cache.dtype.element_ty.primitive_bitwidth == 16
     # The key groups score an FP8 cache's keys as stored (FP8 MFMAs).
-    FP8QK: gl.constexpr = k_cache.dtype.element_ty.primitive_bitwidth == 8
+    FP8QK: gl.constexpr = is_fp8(k_cache.dtype.element_ty)
     if GROUPED:
         # A long context takes the key groups (a BF16 cache with whole pages
         # a split, so a chunk is two whole pages). Uniform (an SGPR), so the

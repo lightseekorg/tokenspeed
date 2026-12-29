@@ -736,7 +736,7 @@ def gluon_muse_spark_layer_gfx950(
     if attention.has_paired_splits(PLAN, SPLITS):
         # Two splits an attn task (_paired_splits): one task a CTA, in one
         # round. attn_stage divides the splits of two requests by length.
-        FP8: gl.constexpr = k_cache.dtype.element_ty.primitive_bitwidth == 8
+        FP8: gl.constexpr = attention.is_fp8(k_cache.dtype.element_ty)
         task, half, active = attention.attn_task(PLAN, length, FP8)
         if active:
             attention.attn_stage(
