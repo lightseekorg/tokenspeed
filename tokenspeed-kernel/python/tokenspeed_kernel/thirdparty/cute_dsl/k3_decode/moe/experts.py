@@ -375,6 +375,10 @@ class ExpertsKernel(ExpertsGeometry):
         self.dynamic = dynamic and self.static
         # ``split``: warp 3, idle after FC1's x gathers, takes every other FC2 job.
         self.split = split and self.steal and self.paired
+        # Each FC2 MMA warp owns two H-scale TMEM buffers, below the x scales (256).
+        assert (
+            not self.split or 128 + 8 * self.stages + 4 * self.w2_scale_columns <= 256
+        )
         self.jobs = 14 if self.paired else 28  # FC2 jobs per unit
         self.grain, self.zone, self.victims = (1 if self.paired else 3, 8, 3)
         self.threads = 384
@@ -1602,6 +1606,8 @@ class ExpertsKernel(ExpertsGeometry):
             commit(hempty.iterator + (held & 1))
         for o in cutlass.range(held + 1, upto, unroll=1):
             self.sync(hfull.iterator + (o & 1), o >> 1 & 1)
+            # No lane may still wait on this phase once the buffer can refill.
+            cute.arch.sync_warp()
             if lane == 0:
                 cute.arch.mbarrier_arrive(hempty.iterator + (o & 1))
 
@@ -1644,7 +1650,8 @@ class ExpertsKernel(ExpertsGeometry):
                 hbuffer = held & 1
                 hd = h0 + hbuffer * (self.h_image_bytes // 16)
                 hs = hsf0 + hbuffer * (self.h_scale_bytes // 16)
-                sfbc = tmem + 128 + 8 * stages + hbuffer * self.w2_scale_columns
+                sfbc = tmem + 128 + 8 * stages
+                sfbc += (2 * role + hbuffer) * self.w2_scale_columns
                 for t in cutlass.range_constexpr(2):  # chunks 0-1 of tiles tile, + 1
                     if cutlass.const_expr(t == 1):
                         slot = (n + 1) % stages
