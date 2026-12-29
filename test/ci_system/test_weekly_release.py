@@ -365,7 +365,7 @@ def test_weekly_schedule_and_failure_resume_contract():
     upload = reusable["jobs"]["stage"]["steps"][-1]
     assert upload["if"] == "always()" and upload["with"]["overwrite"] is True
     assert reusable["jobs"]["stage"]["steps"][0]["with"]["persist-credentials"] is False
-    for component in ("scheduler", "mla"):
+    for component in ("scheduler", "mla", "futuretensor"):
         pipeline = yaml.safe_load(
             (ROOT / f".github/workflows/release-{component}.yml").read_text()
         )
@@ -865,6 +865,7 @@ def version_repository(release_module, tmp_path, monkeypatch):
         *sum(release_module.PR_FILES.values(), []),
         release_module.PROJECTS["tokenspeed-scheduler"],
         release_module.PROJECTS["tokenspeed-mla"],
+        release_module.PROJECTS["tokenspeed-futuretensor"],
         "tokenspeed-kernel/python/requirements/cuda-thirdparty.txt",
     }:
         path = source / name
@@ -1304,7 +1305,7 @@ def test_component_failed_publication_blocks_dependency_and_resumes_same_run(
     )
 
 
-@pytest.mark.parametrize("component", ["scheduler", "mla"])
+@pytest.mark.parametrize("component", ["scheduler", "mla", "futuretensor"])
 def test_component_version_rerun_keeps_reservation(
     release_module, version_repository, tmp_path, monkeypatch, component
 ):
@@ -1316,8 +1317,11 @@ def test_component_version_rerun_keeps_reservation(
     controller_type = {
         "scheduler": release_module.SchedulerRelease,
         "mla": release_module.MLARelease,
+        "futuretensor": release_module.FutureTensorRelease,
     }[component]
-    package = f"tokenspeed-{component}"
+    package = (
+        "futuretensor" if component == "futuretensor" else f"tokenspeed-{component}"
+    )
     current = release_module.read_version(package)
     expected = release_module.next_version(current, current, "")
     reserved = []
