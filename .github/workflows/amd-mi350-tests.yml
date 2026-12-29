@@ -156,7 +156,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.model_test_matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.name == 'eval-glm-5.4-mxfp8-mtp-aime26-amd' && 120 || 60 }}
+    # DeepSeek V4.1's decode monokernel compiles for about 23 minutes at a cold
+    # start before its readiness wait ends.
+    timeout-minutes: ${{ (matrix.name == 'eval-glm-5.4-mxfp8-mtp-aime26-amd' || matrix.name == 'eval-deepseek-v4.1-flash-dspark-gsm8k-amd') && 120 || 60 }}
     continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Checkout CI actions

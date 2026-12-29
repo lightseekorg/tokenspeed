@@ -125,7 +125,9 @@ concurrent sessions:
 - `--decode-monokernel` runs each decoder layer as persistent kernels on
   gfx950 in decode steps of up to 48 token rows (8 requests of 6 DSpark verify
   rows). Larger steps take the regular path. It is on by default for this
-  layout; `--no-decode-monokernel` turns it off.
+  layout; `--no-decode-monokernel` turns it off. At startup it compiles its
+  launches for about 23 minutes with a cold Triton cache: keep the cache
+  directory (`TRITON_CACHE_DIR`) on persistent storage to pay this once.
 - `--deepseek-v41-indexer-query-parallel-size 4` splits the long-prefill
   indexer's query projections and scoring over the four attention ranks. The
   KV cache stays replicated.
