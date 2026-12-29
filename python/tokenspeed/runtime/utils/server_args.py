@@ -4603,6 +4603,8 @@ class ServerArgs:
                 "auto",
                 "pt",
                 "safetensors",
+                "futuretensor",
+                "mooncake",
                 "runai_streamer",
                 "npcache",
                 "dummy",
@@ -4614,6 +4616,8 @@ class ServerArgs:
             "is not available. "
             '"pt" will load the weights in the pytorch bin format. '
             '"safetensors" will load the weights in the safetensors format. '
+            '"futuretensor" loads safetensors directly to CUDA. '
+            '"mooncake" reads prewarmed safetensors through FutureTensor. '
             '"runai_streamer" streams safetensors weights from local storage '
             "or cloud object stores (gs://, s3://) via Run:ai Model Streamer. "
             '"npcache" will load the weights in pytorch format and store '
@@ -6660,8 +6664,8 @@ class ServerArgs:
             action="store_false",
             default=ServerArgs.weight_loader_prefetch_checkpoints,
             help=(
-                "Disable prefetching safetensors checkpoint shards into the OS "
-                "page cache. Prefetch is enabled by default: shards are read "
+                "Disable next-shard prefetch for Mooncake or OS page cache "
+                "prefetch for safetensors. By default, safetensors shards are read "
                 "in parallel ranges a bounded window ahead of weight loading "
                 "(min(40 GiB, 25%% of available host memory)), so weight copies "
                 "hit the cache at streaming bandwidth instead of demand-faulting "

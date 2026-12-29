@@ -687,6 +687,13 @@ class TestStorageKeyTest:
                 hf_config=SimpleNamespace(),
                 revision="",
             )
+            for load_format in ("futuretensor", "mooncake"):
+                assert safetensors_id == self._checkpoint_id(
+                    directory,
+                    load_format=load_format,
+                    hf_config=SimpleNamespace(),
+                    revision="",
+                )
             bin_id = self._checkpoint_id(
                 directory,
                 load_format="npcache",

@@ -17,7 +17,7 @@ The following table lists the parameters for selecting model and tokenizer sourc
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
 | `--tokenizer-mode` | Accepted for compatibility and ignored: the engine always reads the gateway's tokenizer. |
-| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
+| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `futuretensor`, `mooncake`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
 | `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` options, see [Run:ai model streamer options](#run-ai-model-streamer-options) on this page. |
 | `--trust-remote-code` | Allow custom model code from the model repository. `ts serve` forwards this flag to SMG when enabled, allowing its Python chat renderer fallback. Disabled by default on the CLI. |
 | `--revision` | Model branch, tag, or commit. |
@@ -31,6 +31,30 @@ own quantization metadata; the target's override, including an explicit
 `--speculative-draft-model-quantization`. Other HF overrides still apply to
 both models. For a BF16 draft with a quantized target, use a BF16 draft
 checkpoint and `--dtype bfloat16` without selecting draft quantization.
+
+### FutureTensor
+
+Install FutureTensor to load safetensors directly to the current CUDA device.
+Each rank reads its own selection of weights. The model can be a local
+directory or a Hugging Face repo ID.
+
+```bash
+ts serve ./model --load-format futuretensor
+```
+
+To reuse weights across server restarts, preload the checkpoint into a
+running Mooncake Store once with `python -m futuretensor.mooncake ./model --master MASTER_IP:50051`.
+Keep the Store running and the original files accessible. Each reader needs
+the same resolved checkpoint directory and access to the preloader's manifest
+cache. For a Hugging Face ID, preload the corresponding local snapshot.
+
+```bash
+ts serve ./model --load-format mooncake
+```
+
+Mooncake stages one complete shard in host memory and prefetches the next.
+Use `--disable-weight-loader-prefetch-checkpoints` to hold only one shard
+at a time. Plain `futuretensor` loading does not require Mooncake.
 
 <a id="run-ai-model-streamer-options"></a>
 ### Run:ai model streamer options

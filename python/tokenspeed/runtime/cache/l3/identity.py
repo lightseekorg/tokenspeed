@@ -277,7 +277,7 @@ def checkpoint_id(
         fmt = "safetensors"
     else:
         extra_for_id = model_loader_extra_config
-        fmt = raw_fmt
+        fmt = "safetensors" if raw_fmt in ("futuretensor", "mooncake") else raw_fmt
     extra_json = json.dumps(extra_for_id, sort_keys=True, separators=(",", ":"))
     ext_digest = _extensible_fingerprint(ext_yaml, load_format=fmt)
     # A live reload can replace files under the same path. Its caller retains

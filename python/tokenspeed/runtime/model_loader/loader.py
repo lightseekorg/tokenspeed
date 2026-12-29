@@ -328,6 +328,55 @@ class _PreparedWeights:
         }
 
 
+_FUTURETENSOR_FORMATS = (LoadFormat.FUTURETENSOR, LoadFormat.MOONCAKE)
+
+
+def futuretensor_weights_iterator(
+    directory: str,
+    files: list[str],
+    *,
+    load_format: LoadFormat,
+    weight_name_filter: Callable[[str], bool] | None,
+    prefetch: bool,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    if not files:
+        return
+
+    from futuretensor import safe_open
+
+    def tensor_filter(paths: list[str]) -> list[str] | None:
+        if weight_name_filter is None:
+            return None
+        # FutureTensor treats each filter as a glob, even for exact names.
+        return [
+            glob.escape(name)
+            for name in safetensors_tensor_shapes(paths)
+            if weight_name_filter(name)
+        ]
+
+    device = torch.cuda.current_device()
+    if load_format == LoadFormat.FUTURETENSOR:
+        with safe_open(
+            files, device=device, tensor_filter=tensor_filter(files)
+        ) as weights:
+            yield from weights.tensors()
+        return
+
+    from futuretensor import MooncakeBackend
+
+    with MooncakeBackend.for_checkpoint(directory) as backend:
+        for index, path in enumerate(files):
+            with safe_open(
+                path,
+                device=device,
+                backend=backend,
+                tensor_filter=tensor_filter([path]),
+            ) as shard:
+                if prefetch and index + 1 < len(files):
+                    backend.prefetch(files[index + 1])
+                yield from shard.tensors()
+
+
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
 
@@ -417,6 +466,7 @@ class DefaultModelLoader(BaseModelLoader):
             if load_format not in (
                 LoadFormat.AUTO,
                 LoadFormat.SAFETENSORS,
+                *_FUTURETENSOR_FORMATS,
                 LoadFormat.RUNAI_STREAMER,
             ):
                 raise ValueError(
@@ -449,6 +499,7 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns = ["*.safetensors", "*.bin"]
         elif load_format in (
             LoadFormat.SAFETENSORS,
+            *_FUTURETENSOR_FORMATS,
             LoadFormat.RUNAI_STREAMER,
         ):
             use_safetensors = True
@@ -464,7 +515,7 @@ class DefaultModelLoader(BaseModelLoader):
         else:
             raise ValueError(f"Unknown load_format: {load_format}")
 
-        if fall_back_to_pt:
+        if fall_back_to_pt and load_format not in _FUTURETENSOR_FORMATS:
             allow_patterns += ["*.pt"]
 
         if not is_local:
@@ -562,7 +613,19 @@ class DefaultModelLoader(BaseModelLoader):
                 index_file,
                 lambda name: weight_name_filter(source.prefix + name),
             )
-        if self.load_config.load_format == LoadFormat.NPCACHE:
+        if self.load_config.load_format in _FUTURETENSOR_FORMATS:
+            weights_iterator = futuretensor_weights_iterator(
+                hf_folder,
+                hf_weights_files,
+                load_format=self.load_config.load_format,
+                weight_name_filter=(
+                    (lambda name: weight_name_filter(source.prefix + name))
+                    if weight_name_filter is not None
+                    else None
+                ),
+                prefetch=self.load_config.weight_loader_prefetch_checkpoints,
+            )
+        elif self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             if use_safetensors:
                 raise ValueError("np_cache only supports PyTorch checkpoint shards.")
