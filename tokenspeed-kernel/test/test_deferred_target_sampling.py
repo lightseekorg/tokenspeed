@@ -57,17 +57,26 @@ def _row_stats_from_logits(
     for row in range(rows):
         x = logits[row].to(torch.float32)
         temp = float(temperatures[row].item())
-        inv_t = 0.0 if temp == 0.0 else _LOG2E / temp
-        zero_inv_t = inv_t == 0.0
-        gmax = float(x.max().item()) if not torch.isnan(x).any() else float("nan")
+        raw_inv_t = 0.0 if temp == 0.0 else _LOG2E / temp
+        zero_inv_t = raw_inv_t == 0.0
+        x_eval = torch.where(zero_inv_t & (x.abs() < float("inf")), 0.0, x)
+        gmax = (
+            float(x_eval.max().item())
+            if not torch.isnan(x_eval).any()
+            else float("nan")
+        )
         gshift = 0.0 if zero_inv_t else gmax
-        valid = (x != float("-inf")) | zero_inv_t
-        exps = torch.where(valid, torch.exp2((x - gshift) * inv_t), torch.zeros_like(x))
+        eval_inv_t = 1.0 if zero_inv_t else raw_inv_t
+        exps = torch.where(
+            x_eval != float("-inf"),
+            torch.exp2((x_eval - gmax) * eval_inv_t),
+            torch.zeros_like(x_eval),
+        )
         gsum = float(exps.sum().item())
         has_mass = (gmax != float("-inf")) and (gsum > 0.0)
         inv_sum = (1.0 / gsum) if has_mass else float("nan")
         stats[row, 0] = gshift
-        stats[row, 1] = inv_t
+        stats[row, 1] = raw_inv_t
         stats[row, 2] = inv_sum
     return stats
 
@@ -146,7 +155,7 @@ def test_materialize_deferred_rows_matches_reference_across_modes(
     # Row 3: uncut all -inf (must produce NaN).
     logits[3].fill_(float("-inf"))
     # Row 4: uncut zero-temperature finite (uniform 1 / vocab).
-    # Row 5: uncut zero-temperature with one -inf (must produce NaN).
+    # Row 5: uncut zero-temperature with one -inf (uniform finite, 0 masked).
     logits[5, 3] = float("-inf")
     # Row 6: deferred greedy with winner token 9.
     # Row 7: deferred greedy all-NaN sentinel (winner == vocab, all zeros).
@@ -186,7 +195,8 @@ def test_materialize_deferred_rows_matches_reference_across_modes(
     expected[2] = torch.softmax(logits[2].float() / 1.3, dim=-1)
     expected[3].fill_(float("nan"))
     expected[4].fill_(1.0 / vocab)
-    expected[5].fill_(float("nan"))
+    expected[5].fill_(1.0 / (vocab - 1))
+    expected[5, 3] = 0.0
     expected[6, 9] = 1.0
     # Row 7 stays all zeros.
 

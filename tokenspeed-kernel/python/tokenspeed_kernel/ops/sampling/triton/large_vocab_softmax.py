@@ -346,7 +346,7 @@ def _triton_softmax_pass2_deferred(
     probs = tl.where(
         has_mass,
         tl.where(
-            mask & ((x != -float("inf")) | zero_inv_t),
+            mask & (x != -float("inf")),
             tl.exp2((x - gshift) * inv_t) * inv_sum,
             0.0,
         ),

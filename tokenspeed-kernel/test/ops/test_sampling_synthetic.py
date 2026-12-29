@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.sampling._deferred_target import (
     materialize_deferred_rows_torch,
 )
 from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
+    triton_large_vocab_softmax,
     triton_large_vocab_softmax_deferred,
 )
 from tokenspeed_kernel.ops.sampling.triton.synthetic import (
@@ -318,6 +319,8 @@ def test_synthetic_target_draw_deferred_matches_materialized_and_no_recompile():
     logits = torch.randn((rows * width, vocab), device="cuda", generator=gen).bfloat16()
     # Mask trailing half on uncut rows 4..7 to cover deferred zero-tile skips.
     logits[4 * width : 8 * width, vocab // 2 :] = float("-inf")
+    # Uncut zero-temperature row with a masked -inf token on request 2.
+    logits[2 * width : 3 * width, vocab - 1] = float("-inf")
     # All-NaN greedy sentinel on request 1.
     logits[width : 2 * width].fill_(float("nan"))
 
@@ -333,6 +336,7 @@ def test_synthetic_target_draw_deferred_matches_materialized_and_no_recompile():
         device="cuda",
     )
     temps = torch.linspace(0.6, 1.4, rows * width, device="cuda", dtype=torch.float32)
+    temps[2 * width : 3 * width] = 0.0
     top_ks = top_ks_req.repeat_interleave(width)
     top_ps = top_ps_req.repeat_interleave(width)
 
@@ -349,6 +353,19 @@ def test_synthetic_target_draw_deferred_matches_materialized_and_no_recompile():
     )
     poisoned_3d = poisoned.view(rows, width, vocab)
     materialized = materialize_deferred_rows_torch(poisoned_3d, deferred)
+    dense_ref = triton_large_vocab_softmax(
+        logits,
+        torch.empty_like(poisoned),
+        temp_arr=temps,
+        temp_val=0.0,
+        skip_greedy_top_ks=None,
+        verify_top_ks=top_ks,
+        enable_pdl=False,
+    ).view(rows, width, vocab)
+    torch.testing.assert_close(
+        materialized[2], dense_ref[2], rtol=1e-6, atol=1e-7, equal_nan=True
+    )
+    assert materialized[2, :, vocab - 1].eq(0.0).all()
 
     lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
     slots = torch.arange(rows, device="cuda", dtype=torch.int64).flip(0)

@@ -115,13 +115,12 @@ def _synthetic_target_partials(
                 eviction_policy="evict_first",
             ).to(tl.float32)
             has_mass = inv_sum == inv_sum
-            zero_inv_t = inv_t == 0.0
             p = tl.where(
                 mask,
                 tl.where(
                     has_mass,
                     tl.where(
-                        (x != -float("inf")) | zero_inv_t,
+                        x != -float("inf"),
                         tl.exp2((x - gshift) * inv_t) * inv_sum,
                         0.0,
                     ),

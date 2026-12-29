@@ -777,7 +777,7 @@ def test_deferred_verify_softmax_matches_materialized_across_row_modes(
     # Row 6: uncut all -inf.
     logits[6].fill_(float("-inf"))
     # Row 7: uncut zero-temperature finite (uniform).
-    # Row 8: uncut zero-temperature with one -inf (all NaN).
+    # Row 8: uncut zero-temperature with one -inf (uniform on finite, 0 masked).
     logits[8, vocab - 1] = float("-inf")
     # Row 9: filtered top-k=50.
     # Row 10: filtered top-p=0.95.

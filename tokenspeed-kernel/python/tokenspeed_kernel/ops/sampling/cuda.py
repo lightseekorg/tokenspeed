@@ -164,11 +164,10 @@ if current_platform().is_nvidia:
                                 logits_ptr + flat_row * logits_row_stride + draft_id
                             ).to(tl.float32)
                             has_mass = inv_sum == inv_sum
-                            zero_inv_t = inv_t == 0.0
                             t_prob = tl.where(
                                 has_mass,
                                 tl.where(
-                                    (x != -float("inf")) | zero_inv_t,
+                                    x != -float("inf"),
                                     tl.exp2((x - gshift) * inv_t) * inv_sum,
                                     0.0,
                                 ),
@@ -311,13 +310,12 @@ if current_platform().is_nvidia:
                         eviction_policy="evict_first",
                     ).to(tl.float32)
                     has_mass = inv_sum == inv_sum
-                    zero_inv_t = inv_t == 0.0
                     q = tl.where(
                         mask,
                         tl.where(
                             has_mass,
                             tl.where(
-                                (x != -float("inf")) | zero_inv_t,
+                                x != -float("inf"),
                                 tl.exp2((x - gshift) * inv_t) * inv_sum,
                                 0.0,
                             ),
@@ -473,13 +471,12 @@ if current_platform().is_nvidia:
                                 other=-float("inf"),
                             ).to(tl.float32)
                             has_mass = inv_sum == inv_sum
-                            zero_inv_t = inv_t == 0.0
                             q = tl.where(
                                 mask,
                                 tl.where(
                                     has_mass,
                                     tl.where(
-                                        (x != -float("inf")) | zero_inv_t,
+                                        x != -float("inf"),
                                         tl.exp2((x - gshift) * inv_t) * inv_sum,
                                         0.0,
                                     ),

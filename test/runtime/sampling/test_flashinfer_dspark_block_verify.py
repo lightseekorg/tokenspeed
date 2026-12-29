@@ -771,9 +771,7 @@ def test_large_vocab_deferred_verify_cuda_graph_filter_transitions(
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 graph.replay()
-            stream.synchronize()
-            got_p, got_l = g_predict.clone(), g_lengths.clone()
-            with torch.cuda.stream(stream):
+                got_p, got_l = g_predict.clone(), g_lengths.clone()
                 eager_p, eager_l = run_verify()
             stream.synchronize()
             assert torch.equal(got_p, eager_p)

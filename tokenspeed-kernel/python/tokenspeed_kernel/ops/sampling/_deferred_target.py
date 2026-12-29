@@ -176,12 +176,10 @@ def materialize_deferred_rows_torch(
         inv_t = stats[:, 1:2]
         inv_sum = stats[:, 2:3]
         has_mass = ~torch.isnan(inv_sum)
-        zero_inv_t = inv_t == 0.0
         scaled = torch.exp2((x - gshift) * inv_t) * inv_sum
-        valid_logit = (x != float("-inf")) | zero_inv_t
         probs_uncut = torch.where(
             has_mass,
-            torch.where(valid_logit, scaled, torch.zeros_like(scaled)),
+            torch.where(x != float("-inf"), scaled, torch.zeros_like(scaled)),
             torch.full_like(scaled, float("nan")),
         )
         out[uncut] = probs_uncut
