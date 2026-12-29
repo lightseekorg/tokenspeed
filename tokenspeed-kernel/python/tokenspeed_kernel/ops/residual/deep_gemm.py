@@ -102,6 +102,7 @@ def mega_mhc_direct_staging_eligible() -> bool:
     "mhc_shifted_post_pre_norm",
     name="deep_gemm_mhc_shifted_post_pre_norm",
     solution="deep_gemm",
+    features={"canonical_mhc_boundary"},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
         max_arch_version=ArchVersion(10, 9),
@@ -151,6 +152,7 @@ def deep_gemm_mhc_shifted_post_pre_norm(
     "mhc_shifted_post_pre_norm_quantize_fp8",
     name="deep_gemm_mhc_shifted_post_pre_norm_quantize_fp8",
     solution="deep_gemm",
+    features={"canonical_mhc_boundary"},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
         max_arch_version=ArchVersion(10, 9),
@@ -304,7 +306,9 @@ if platform.is_ascend_950 and has_optional_package("deep_gemm"):
             mode,
             name=name,
             features=(
-                {"routed_fp8_output"} if mode.endswith("quantize_fp8") else frozenset()
+                {"canonical_mhc_boundary", "routed_fp8_output"}
+                if mode.endswith("quantize_fp8")
+                else {"canonical_mhc_boundary"}
             ),
             solution="deep_gemm",
             capability=CapabilityRequirement(vendors=frozenset({"ascend"})),

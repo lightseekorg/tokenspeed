@@ -101,14 +101,16 @@ splits compute the rows, o_proj senders push straight into the
 reduce-scatter slots, and other workgroups reduce, all-gather and finish the
 attention boundary. The tail uses its own region, with each workgroup's epoch
 as the stage.
-Muse's TP4 attention boundary past the one-shot push's rows, up to the
-two-shot's last row (whole rows a rank), takes the same route without the
-attention part: one launch whose sender programs run the two-shot's tile steps
-unchanged and whose last programs, one per row, wait for their reduced row in
-the all-gather slots and apply the boundary. It is bitwise equivalent to the
-two-shot followed by the Triton boundary, and uses its own region and
-per-sender / per-row stage words, so the plain two-shot's counters stay
-untouched.
+
+Past the one-shot window, Muse can fuse the attention output all-reduce
+with the residual update and normalization when each rank owns whole rows
+and there is no post-norm weight. TP4 uses the full two-shot capacity.
+TP8 uses up to 80 rows. Four sender workgroups per shard row push and
+reduce the tiles in the plain two-shot's FP32 order (pairwise at TP4,
+rank order at TP8). One finisher per output row reads the BF16 sum from
+the all-gather slots and applies the boundary, avoiding a separate write
+and read of the reduced tensor. The fused kernel has its own mailboxes
+and per-sender and per-row stage counters.
 
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
@@ -242,9 +244,10 @@ The attention output returns to the token owners either as per-rank partial
 projections reduce-scattered by row, or, with `all_to_all_heads_to_owners`, as
 each rank's heads of the owner's rows, which the owner projects through the
 whole output weight.
-With expert TP8 (EP1), batches whose routes outgrow the Lamport two-shot
-all-reduce (44 rows) and stay below the owned-row cutoff reduce-scatter each
-token's raw routes onto its owner through the owned-row route staging,
+With expert TP8 (EP1), canonical routes use the owned-row route staging
+once they exceed the Lamport two-shot window (from 44 rows). Column owners
+complete up to 64 rows with the full TP8 heap. Larger batches below the
+owned-row cutoff reduce-scatter each token's raw routes onto its owner,
 normalize them there, and gather the 8x smaller sums through the Lamport
 one-shot mailbox. With Muse's output-column-split down copy, owned-row batches
 instead gather the sorted MXFP4 intermediate slices, and ranks add their FP32
@@ -264,11 +267,32 @@ window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
 column-split intermediate exchange and each forward's last gather keep their
 exit waits.
 
-Batches below the reduce-scatter range complete their routes column-owned in
-one launch, with its own mailboxes and per-(token, owner) stages: rank q sums
+The MoE input gather copies a 2048-byte packet tile with two 64-lane
+subgroups at 16 bytes per lane on TP4 and for TP8 MXFP4. TP8 BF16 retains
+four subgroups. Both launches use the same packet layout and peer waits.
+
+The column-owned path completes routes in one launch with its own mailboxes
+and per-(token, owner) stages. Rank q sums
 the partials of columns [512q, 512q + 512) of every route and publishes them
 with their partial sums of squares, then every rank normalizes, weights,
-and sums all columns.
+and sums all columns. The final BF16 sum preserves the sign of zero through
+the two-shot window (up to 43 rows). Only a full two-shot heap serves larger
+batches on this path. For rows 44 through 64, it converts negative zero to
+positive zero to match the token-owner gather.
+
+For TP4 prefill with BF16 exchanges and FP8 attention, Muse can offer a
+return destination when all four ranks own the same number of rows.
+The QKVG projection occupies the first 18,432 elements per owned row
+of the producer buffer. The next contiguous region
+holds all 8,192 head features per owned row, so gating can read the
+projection's original gate columns. The QKVG transpose waits at entry and
+exit before senders can reuse the return region. After write-through stores,
+`iris_join_owner_heads` advances both epochs of the regular return exchange
+before consumption. Startup gates one local row from the producer because
+the Iris heap can select a different Triton specialization than the copied
+gate and exchange output. The caller reads the result on the same stream and
+consumes it before the next transpose. Unsupported schedules copy out the
+gate and use the regular exchange. This placement requires eager execution.
 
 The owned-row prefill collectives (the QKVG all-to-all and the attention and
 expert reduce-scatters) take an explicit payload encoding. `bf16` pulls the

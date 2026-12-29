@@ -24,6 +24,7 @@
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.attention.mha import OwnerHeads
 from tokenspeed_kernel.ops.communication._iris import (
     HEAP_HEADROOM_BYTES,
     MIN_HEAP_BYTES,
@@ -53,6 +54,7 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.all_to_all import (
     iris_a2a_heads_to_owners,
     iris_a2a_transpose_qkvg,
     iris_fused_a2a_transpose_qkvg_norm_rope,
+    iris_join_owner_heads,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
     iris_fused_lamport_allreduce_muse_attntail,
@@ -83,8 +85,9 @@ from tokenspeed_kernel.ops.communication._iris.reduce_scatter import (
     iris_pull_reduce_scatter,
 )
 from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.moe import gather_moe_routes
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 if current_platform().is_cdna4:
     from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -103,6 +106,12 @@ if current_platform().is_cdna4:
     )
 
 _MUSE_BOUNDARY_MAX_ROWS = 26
+# The extra three-stage mailbox costs 96 KiB per row on every rank.
+# Keep TP8 at 7.5 MiB for up to ten 8-row verification requests. Extending
+# to all 168 whole-shard rows would reserve 15.75 MiB even on smaller runs.
+# Projection through normalization was faster at 32–80 rows on MI355X.
+# Larger batches use the plain two-shot and a separate boundary.
+_MUSE_TP8_TWOSHOT_BOUNDARY_MAX_ROWS = 80
 _MUSE_WEIGHTED_BOUNDARY_MAX_ROWS = 25
 _MUSE_BOUNDARY_WIDTH = 8192
 # Workgroups that push each small-boundary row; one more waits and normalizes.
@@ -127,6 +136,9 @@ MUSE_PAYLOADS = ("bf16", "int8-block16")
 _MUSE_ROW_GATHER_PROGRAMS = 128
 _MUSE_TOPK = 8
 _MUSE_ROUTE_WIDTH = 4096
+# TP8 column-owned completion beat token-owner scatter and gather through
+# 64 rows in MI355X graph replay. Each extra row costs 366 KiB per rank.
+_MUSE_COLUMN_ROUTES_MAX_ROWS = 64
 _MUSE_EXPERTS = 256
 _MUSE_INTERMEDIATE = 4096
 # In an 8-rank gather of an 8192-token prefill's intermediate, 48-64
@@ -291,17 +303,17 @@ class MuseIrisState:
     def _twoshot_boundary_max_rows(
         max_numel: int, *, world_size: int, enable_lamport: bool
     ) -> int:
-        """Most rows the fused two-shot boundary serves (TP4 gfx950), or 0.
-
-        That is the Lamport two-shot's last whole-rows-a-rank count, if it is
-        past the one-shot boundary's rows.
-        """
-        if not (current_platform().is_cdna4 and world_size == 4 and enable_lamport):
+        """Last whole-row batch per rank in the fused two-shot window, or 0."""
+        if not (
+            current_platform().is_cdna4 and world_size in (4, 8) and enable_lamport
+        ):
             return 0
         two_shot = ProducerAllReduce.lamport_two_shot_capacity(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         )
         rows = two_shot // _MUSE_BOUNDARY_WIDTH // world_size * world_size
+        if world_size == 8:
+            rows = min(rows, _MUSE_TP8_TWOSHOT_BOUNDARY_MAX_ROWS)
         return rows if rows > _MUSE_BOUNDARY_MAX_ROWS else 0
 
     @staticmethod
@@ -360,15 +372,20 @@ class MuseIrisState:
     ) -> int:
         """Most tokens the column-owned expert TP8 route completion serves, or 0.
 
-        It replaces the Lamport two-shot all-reduce of the routes, so it
-        covers the same tokens.
+        Keep smaller heaps within their two-shot window. A full two-shot
+        heap also serves larger batches directly from route staging.
         """
         two_shot = ProducerAllReduce.lamport_two_shot_capacity(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         )
         if world_size != 8 or not owned_route_max_rows or not two_shot:
             return 0
-        return min(two_shot // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH), owned_route_max_rows)
+        rows = two_shot // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
+        # The column finisher uses the full two-shot limit to decide when
+        # to clear negative zero. Only a full heap may cross that limit.
+        if two_shot == ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS:
+            rows = max(rows, _MUSE_COLUMN_ROUTES_MAX_ROWS)
+        return min(rows, owned_route_max_rows)
 
     @staticmethod
     def _column_routes_words(max_rows: int, world_size: int) -> int:
@@ -490,12 +507,9 @@ class MuseIrisState:
         self.owned_gate: torch.Tensor | None = None
         # Expert TP stages raw routes separately from the producer buffer.
         self.owned_route_max_rows = owned_route_max_rows
-        # Expert TP8 completes routes on token owners, normalizes there and
-        # gathers the 8x smaller sums once the route all-reduce outgrows the
-        # Lamport two-shot (44 rows). Below that the all-reduce plus replicated
-        # norm stays faster (measured in 8-rank graph replay on MI350X). The
-        # start is tied to the two-shot capacity on purpose:
-        # retuning LAMPORT_TWO_SHOT_MAX_ELEMENTS means re-measuring it.
+        # Expert TP8 stages routes once they outgrow the Lamport two-shot.
+        # Both column and token owners can complete routes from this buffer.
+        # For the overlapping rows the model selects column owners first.
         self.route_scatter_min_rows: int | None = (
             self.reduction.lamport_two_shot_max_numel
             // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
@@ -555,8 +569,8 @@ class MuseIrisState:
             self.intermediate_gather_flags,
             self.column_norm_flags,
         ) = buffers
-        # Expert TP8 decode batches below the reduce-scatter window complete
-        # each route's 512-column slice on its owner rank (see
+        # Small expert TP8 decode batches complete each route's 512-column
+        # slice on its owner rank (see
         # reduce_column_routed_rmsnorm_sum).
         self.column_routes_max_rows = self._column_routes_max_rows(
             all_reduce.producer_direct_max_numel,
@@ -662,7 +676,9 @@ class MuseIrisState:
                 for address in peers.addresses[: self.world_size]
             )
             self.twoshot_boundary_sender_epochs = torch.zeros(
-                self.twoshot_boundary_max_rows, dtype=torch.int32, device=peers.device
+                4 * (self.twoshot_boundary_max_rows // self.world_size),
+                dtype=torch.int32,
+                device=peers.device,
             )
             # [owner][row slot], row slot < max rows / world size.
             self.twoshot_boundary_finisher_epochs = torch.zeros(
@@ -858,6 +874,65 @@ class MuseIrisState:
         )
         return output
 
+    def can_return_owner_heads(self, rows: int) -> bool:
+        """Whether equal shards of QKVG and all heads fit in the producer."""
+        return (
+            self.world_size == 4
+            and rows % self.world_size == 0
+            and self.can_use_owned_rows(rows)
+            and rows // self.world_size * (18432 + _MUSE_BOUNDARY_WIDTH)
+            <= self.all_reduce.producer_direct_max_numel
+        )
+
+    def acquire_owner_heads(self, rows: int) -> OwnerHeads:
+        """Borrow a return destination after the QKVG transpose's exit wait.
+
+        On TP4 the QKVG projection and returned heads fit side by side in
+        the producer. Keep the projection's gate columns live until gating,
+        and consume the result before reusing the producer. The next
+        transpose must wait for every owner before the next peer store.
+        """
+        assert self.can_return_owner_heads(rows)
+        local_rows = rows // self.world_size
+        data = self.all_reduce.producer.data
+        start = local_rows * 18432
+        end = start + local_rows * _MUSE_BOUNDARY_WIDTH
+        assert end <= self.all_reduce.producer_direct_max_numel <= data.numel()
+        assert data.is_contiguous() and data.dtype == torch.bfloat16
+        heads = data[start:end].view(local_rows, _MUSE_BOUNDARY_WIDTH)
+        self._check_local_write(heads)
+        # Resolve from this invocation's live heap. Only the addresses,
+        # never the peer directory or a captured graph, travel to attention.
+        rank = self.all_reduce.rank_in_group
+        heaps = self.all_reduce.peers.addresses[: self.world_size]
+        column = rank * (_MUSE_BOUNDARY_WIDTH // self.world_size)
+        offset = heads.data_ptr() - heaps[rank] + column * heads.element_size()
+        addresses = tuple(base + offset for base in heaps)
+        assert len(set(addresses)) == self.world_size
+        assert all(p > 2**32 and p % 32 == 0 for p in addresses)
+        return OwnerHeads(addresses, heads, self._wait_owner_heads)
+
+    def _wait_owner_heads(self) -> None:
+        """Join the peer writes with the same two epochs as the return exchange."""
+        self._join_owner_heads(compile_only=False)
+        self._record_peer_reads(self.all_reduce.producer.data, True)
+
+    def _join_owner_heads(self, *, compile_only: bool) -> None:
+        args = (
+            self.row_gather_flags,
+            self.all_reduce.peers.addresses[: self.world_size],
+        )
+        options = dict(
+            RANK=self.all_reduce.rank_in_group,
+            NUM_WARPS=4,
+            WAIT_VMEM=self._arch.wait_vmem,
+            num_warps=4,
+        )
+        if compile_only:
+            iris_join_owner_heads.warmup(*args, grid=(1,), **options)
+        else:
+            iris_join_owner_heads[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
+
     def prepare_owned_gate(self) -> None:
         """Allocate the token owners' gate buffer once, for every row count
         the owned-row layout serves.
@@ -868,11 +943,36 @@ class MuseIrisState:
         """
         if self.owned_gate is not None:
             return
+        # Startup's largest forward can exceed the owned-row capacity.
+        if self.world_size == 4:
+            self._join_owner_heads(compile_only=True)
         max_rows = self.all_reduce.producer_direct_max_numel // _MUSE_BOUNDARY_WIDTH
         self.owned_gate = torch.empty(
             (triton.cdiv(max_rows, self.world_size), _MUSE_BOUNDARY_WIDTH),
             dtype=torch.bfloat16,
             device=self.all_reduce.device,
+        )
+
+    def warmup_owner_head_gate(self, eps: float) -> None:
+        """Warm the gate on one local row of the initialized producer.
+
+        Triton specializes both inputs on whether their storage fits in
+        2 GiB. Other reservations can take the shared heap past that limit
+        even when the ordinary exchange and copied gate fit.
+        The TP4 gate uses 32 local heads of width 64.
+
+        Args:
+            eps: The attention layers' RMSNorm epsilon. It must match the
+                serving value because Triton specializes the kernel on it.
+        """
+        rows = _MUSE_OWNED_MIN_ROWS
+        if not self.can_return_owner_heads(rows):
+            return
+        projection = self.acquire_owned_qkvg_output(rows).view(-1, 4608)
+        heads = self.acquire_owner_heads(rows).output.view(-1, 2048)
+        out = self.acquire_owned_gate(rows).view(-1, 2048)
+        weightless_rmsnorm_gated_sigmoid(
+            heads[:1], projection[:1, 2560:], 32, 64, eps, pdl_enabled(), out=out[:1]
         )
 
     def acquire_owned_gate(self, rows: int) -> torch.Tensor:
@@ -1799,6 +1899,12 @@ class MuseIrisState:
         )
         return result, output_ids, output_weights
 
+    @staticmethod
+    def _moe_input_gather_num_warps(world_size: int, *, quantized: bool) -> int:
+        # At 16 bytes per lane, two subgroups cover the 2048-byte tile.
+        # Four repeat the peer loads but still help some TP8 BF16 batches.
+        return 2 if world_size == 4 or (world_size == 8 and quantized) else 4
+
     def _launch_moe_input_gather(
         self,
         packet: torch.Tensor,
@@ -1823,14 +1929,17 @@ class MuseIrisState:
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
         )
+        num_warps = self._moe_input_gather_num_warps(
+            self.world_size, quantized=quantized
+        )
         options = dict(
             RANK=self.all_reduce.rank_in_group,
             QUANTIZED=quantized,
             EXIT_BARRIER=exit_wait,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
             BLOCK=2048,
-            NUM_WARPS=4,
-            num_warps=4,
+            NUM_WARPS=num_warps,
+            num_warps=num_warps,
             WAIT_VMEM=self._arch.wait_vmem,
         )
         if compile_only:
@@ -2312,7 +2421,9 @@ class MuseIrisState:
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
-            kernel[(2 * rows,)](*args, **options)
+            # Four 2048-element senders cover each shard row on every rank.
+            senders = 4 * (rows // self.world_size)
+            kernel[(senders + rows,)](*args, **options)
 
     def _sliding_attention_config(
         self,
@@ -2868,7 +2979,9 @@ class MuseIrisState:
         applies the routed RMSNorm (gain first; inverse RMS bitwise equal to
         the portable kernel's) and the weighted route sum (within one BF16 ULP
         of the portable kernel's). Returns independent BF16 ``[rows, 4096]``,
-        equal on every rank.
+        equal on every rank. The final BF16 sum retains the sign of zero
+        through the two-shot window. Above it, negative zero becomes
+        positive zero to match the token-owner gather.
         """
         rows = route_weights.shape[0]
         assert self.can_reduce_column_routed_rmsnorm_sum(rows)
@@ -2907,7 +3020,7 @@ class MuseIrisState:
         return output
 
     def can_reduce_scatter_routed_rmsnorm_sum_all_gather(self, rows: int) -> bool:
-        """Whether expert TP8 completes ``rows`` tokens' routes on their owners.
+        """Whether expert TP8 can complete ``rows`` tokens' routes on their owners.
 
         Depends only on the row count and prepared capacity, so every rank
         decides alike; a producer may then write into
@@ -3388,6 +3501,14 @@ def prepare_muse_communication(
     if capacity * torch.bfloat16.itemsize > 2**31 - 1:
         raise ValueError(
             f"Muse producer capacity of {capacity} BF16 elements exceeds the "
+            f"{2**31 - 1} bytes 32-bit buffer offsets address"
+        )
+    # Route reduce-scatter uses the same 32-bit byte offsets into a
+    # separate BF16 buffer, with all routes for one token in each row.
+    route_elements = owned_route_max_rows * _MUSE_TOPK * _MUSE_ROUTE_WIDTH
+    if route_elements * torch.bfloat16.itemsize > 2**31 - 1:
+        raise ValueError(
+            f"Muse route capacity of {owned_route_max_rows} rows exceeds the "
             f"{2**31 - 1} bytes 32-bit buffer offsets address"
         )
     size = MuseIrisState.heap_bytes(
