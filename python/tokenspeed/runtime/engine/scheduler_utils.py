@@ -934,6 +934,22 @@ class CompactWindowTable(NamedTuple):
     columns: int
 
 
+class SlotBlockTable(NamedTuple):
+    """One cache group's incrementally updated slot-indexed GPU page table.
+
+    Attributes:
+        slot_table: Persistent ``[num_slots, max_cols]`` int32 device table.
+        row_slots: ``[rows]`` int32 request slot index per batch row.
+        row_pages: ``[rows]`` int32 valid page count per batch row.
+        columns: Logical absolute column width reported by the scheduler.
+    """
+
+    slot_table: torch.Tensor
+    row_slots: torch.Tensor
+    row_pages: torch.Tensor
+    columns: int
+
+
 class PackedBlockTables(NamedTuple):
     """One batch's per-group block tables, uploaded once.
 
@@ -983,6 +999,7 @@ def packed_block_tables_from_forward_op(
     max_page_id: int | None = None,
     max_page_ids: Mapping[str, int] | None = None,
     compact_group_ids: frozenset[str] = frozenset(),
+    skip_group_ids: frozenset[str] = frozenset(),
 ) -> PackedBlockTables:
     """Bridge the per-group block tables to GPU int32 tensors.
 
@@ -1028,6 +1045,9 @@ def packed_block_tables_from_forward_op(
         compact_group_ids: Optional group IDs to return as unexpanded
             ``CompactWindowTable`` views instead of dense expanded tables.
             Cannot be combined with ``host_tables=True``.
+        skip_group_ids: Optional cache group IDs already updated incrementally
+            outside this upload. Cannot overlap ``compact_group_ids`` or be
+            combined with ``host_tables=True``.
 
     Returns:
         Device and (with ``host_tables``) host per-group tensor views in
@@ -1042,6 +1062,10 @@ def packed_block_tables_from_forward_op(
         raise ValueError("pass max_page_id or max_page_ids, not both")
     if compact_group_ids and host_tables:
         raise ValueError("compact_group_ids cannot be combined with host_tables")
+    if skip_group_ids and host_tables:
+        raise ValueError("skip_group_ids cannot be combined with host_tables")
+    if skip_group_ids & compact_group_ids:
+        raise ValueError("skip_group_ids cannot overlap compact_group_ids")
     strict_validation = (
         expected_group_ids is not None
         or max_page_id is not None
@@ -1098,6 +1122,16 @@ def packed_block_tables_from_forward_op(
                 "compact_group_ids contains unknown cache groups: "
                 f"{sorted(unknown_compact)}"
             )
+    if skip_group_ids:
+        unknown_skip = skip_group_ids - {key for key, _, _ in ordered_items}
+        if unknown_skip:
+            raise ValueError(
+                "skip_group_ids contains unknown cache groups: "
+                f"{sorted(unknown_skip)}"
+            )
+        ordered_items = [
+            item for item in ordered_items if item[0] not in skip_group_ids
+        ]
     if strict_validation:
         for group_id, arr, _ in ordered_items:
             if not isinstance(arr, np.ndarray):

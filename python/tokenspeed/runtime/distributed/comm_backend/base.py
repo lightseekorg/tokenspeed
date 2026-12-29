@@ -116,6 +116,12 @@ class CommBackend(ABC):
         """
         return False
 
+    def prepare_token_rsag(self, group: Group, width: int, max_rows: int) -> bool:
+        """Collectively prepare one-shot states for token reduce-scatters and
+        activation all-gathers of ``width``-wide rows, up to ``max_rows`` rows
+        per rank; False keeps the backend's ordinary token collectives."""
+        return False
+
     def prepare_shard_exchange(
         self, group: Group, channels: int, max_rows: int, dtype: torch.dtype
     ) -> bool:
@@ -451,6 +457,10 @@ class CommBackend(ABC):
 
         return False
 
+    def can_prepare_all_reduce_buffers(self, group: Group, dtype: torch.dtype) -> bool:
+        """Whether the backend permits preparation of fast all-reduce buffers."""
+        return False
+
     def prepare_all_reduce_buffers(
         self,
         group: Group,
@@ -465,6 +475,31 @@ class CommBackend(ABC):
 
     def prepare_all_reduce_runtime(self, group: Group, dtype: torch.dtype) -> bool:
         """Prepare ordinary reductions that may first be selected by a small batch."""
+        return False
+
+    def reserve_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> None:
+        """Reserve the memory :meth:`prepare_lamport_two_shot` takes for
+        ``group``, before the backend's shared buffers exist. Nothing where
+        the backend prepares none."""
+
+    def prepare_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> bool:
+        """Collectively prepare ``group``'s Lamport two-shot all-reduce.
+
+        Payloads of up to ``max_numel`` elements then reduce through it, with
+        data as the ready signal instead of device barriers: producer-direct
+        outputs (``all_reduce``) and ``all_reduce_mhc_post``, which then also
+        takes partials in ordinary memory. Every rank of ``group`` calls this
+        in the same order, before graph capture, after
+        :meth:`reserve_lamport_two_shot`.
+
+        Returns:
+            Whether the group's Lamport two-shot serves ``max_numel``
+            elements; False keeps the group's other reductions.
+        """
         return False
 
     def can_acquire_all_reduce_outputs(
@@ -606,6 +641,15 @@ class CommBackend(ABC):
         """
         return None
 
+    def score_gather_takes_rider(
+        self, rows: int, score_row_bytes: int, rider_row_bytes: int, group: Group
+    ) -> bool:
+        """Whether :meth:`prepare_score_gather` of ``rows`` rows of
+        ``score_row_bytes`` scores should carry a rider of ``rider_row_bytes``
+        per row, rather than the rider gathered on its own (``all_gather_single``)
+        beside the scoring. Host values only, alike on every rank of ``group``."""
+        return True
+
     def supports_gather_owned_topk(
         self, rows: int, topk: int, group: Group, rider_bytes: int
     ) -> bool:
@@ -713,9 +757,15 @@ class CommBackend(ABC):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        addends: tuple[torch.Tensor, torch.Tensor],
+        addends: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
-        """Add the three local contributions before gathering the rows."""
+        """Gather activation rows, adding the two local addends first when given.
+
+        A zero may arrive with either sign; rows that must keep their bytes
+        travel through ``token_all_gather``.
+        """
+        if addends is None:
+            return self.token_all_gather(tensor, group, scattered_num_tokens)
         from tokenspeed_kernel.ops.activation import add3
 
         return self.token_all_gather(

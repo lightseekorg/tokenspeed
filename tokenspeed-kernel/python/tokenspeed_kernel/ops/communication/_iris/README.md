@@ -78,6 +78,22 @@ reads peer memory, which is slow across trays, so for a group spanning trays
 `AutoBackend` hands out producer-direct outputs only while the mailbox serves
 the payload. Other payloads stay ordinary tensors and take the ordinary
 all-reduce route, which is RCCL past the staged limit.
+
+On gfx950, a TP4 group's BF16 state can also own a Lamport two-shot
+(`IrisAllReduce.enable_lamport_two_shot`): a reduce-scatter and all-gather
+through Lamport mailboxes, summing in FP32 in the two-shot pull's order. It
+reads its input locally, so ordinary partials need no staging copy, and it can
+fold a second partial and the hc=4 mHC post (bitwise `gluon_mhc_post_gfx950`)
+into the same launch. It beats the pull at decode sizes: up to its capacity it
+serves the producer-direct reductions (`all_reduce_symmetric`,
+`all_reduce_symmetric_mhc_post`) and `all_reduce_mhc_post_local`, and larger
+payloads keep the pull. Its mailboxes take 12 bytes of heap per element of
+capacity, reserved before the heap exists, so models size it for decode
+payloads only: DeepSeek-V4.1 through `prepare_v41_all_reduce_buffers`, and
+models declaring `lamport_two_shot_capacities` (GLM-5.3-Flash) through the
+runtime's `reserve_lamport_two_shot` and `prepare_lamport_two_shot` at
+startup. It keeps the communication lifecycle, like the state's other buffers.
+
 The TP8 two-shot's phases are device functions taking the stage, so a fused
 kernel that produces the partials itself reuses its mailbox layout and
 reduction. Muse's sliding attention tail does this: in one launch, attention
@@ -104,6 +120,25 @@ up to 288 rows, as far as the producer-direct heap allows, and stays off from
 faster. The gathered MoE tail's finishers likewise mix the next layer's
 attention input over its snapshots and store the residual into the snapshot a
 block-write layer owes, so that layer skips its own mix.
+
+A row-sharded Kimi K3 prefill MoE tail that projects its gathered AttnRes mix
+by the next layer's column-sharded weight (the KDA input projection) gathers
+the mix on a side stream by pulling (`iris_k3_pull_gather_rows`): the mix lands
+in this rank's rows of the symmetric output, and every rank reads the other
+owners' rows. Remote stores into a GPU slow the GEMMs running on it; remote
+loads do not. Rows land in 256-row tiles counted from each owner's
+first row, tile ``c`` of every owner before tile ``c + 1``, each with a local
+arrival counter, and `gluon_mm_a16w16_prefill_wait_rows_gfx950` projects each
+tile as it lands instead of after the whole gather. The calling stream zeroes
+the counters before the gather, after every reader of the last gather's
+counts, so each call's target is the gather's program count and a captured
+graph replays it unchanged. An entry exchange orders each program's rows
+before the peers' pulls of them, and an exit exchange ends every peer's reads
+before the launch completes, so the next mix may overwrite the rows. The
+attention mix's gather keeps the push: it lands before the MoE's sort and
+gate/up kernels, which a pull's longer run slowed. So does the MoE tail's
+gather for an MLA layer, whose replicated q_a/kv_a weight projects only this
+rank's rows: no GEMM takes its gathered tiles as they land.
 
 ## Residual normalization and quantization
 

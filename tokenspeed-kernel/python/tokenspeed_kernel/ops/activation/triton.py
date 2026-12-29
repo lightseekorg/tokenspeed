@@ -27,7 +27,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
-from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel._triton import cached_launch, libdevice, tl, triton
 from tokenspeed_kernel.ops._triton_l2 import prefetch_l2
 from tokenspeed_kernel.ops._triton_ptx import mul_rn_f32
 from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
@@ -548,6 +548,7 @@ register_triton_warmup(
 )
 
 
+@cached_launch
 @triton.jit
 def _sigmoid_mul_kernel(
     x_ptr,
@@ -1469,6 +1470,7 @@ def _rmsnorm_gated_kernel(
     tl.store(out_row + idx, y.to(out_ptr.dtype.element_ty), mask=mask_h[:, None])
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["total_rows"])
 def _rmsnorm_gated_rows_kernel(
     x_ptr,
@@ -1575,6 +1577,7 @@ def rmsnorm_gated_sigmoid(
     return out
 
 
+@cached_launch
 @triton.jit
 def _add3_kernel(
     a_ptr,

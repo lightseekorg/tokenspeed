@@ -267,9 +267,18 @@ class _WalkPools:
 _WALK_VOCAB = 1000
 
 
-def _walk(candidate_ids, scores, anchors, pools: _WalkPools, *, incremental=False):
+def _walk(
+    candidate_ids,
+    scores,
+    anchors,
+    pools: _WalkPools,
+    *,
+    point_ids: bool,
+    incremental: bool = False,
+):
     """Run the walk; returns ``(tokens, q, lanes [bs, L], has_proposal [bs])``
-    after checking its chain tables against the draft-q layout."""
+    after checking its chain tables against the draft-q layout, or only
+    ``tokens`` with point ids."""
     bs, steps, top_k = candidate_ids.shape
     device = candidate_ids.device
     rows = pools.table_size
@@ -306,17 +315,26 @@ def _walk(candidate_ids, scores, anchors, pools: _WalkPools, *, incremental=Fals
                 else nullcontext()
             )
             with check:
-                dflash2_sample_step(candidate_ids, row, *args, step=step)
-            previous = pos[pools.table_rows, step + 1].long()
+                dflash2_sample_step(
+                    candidate_ids, row, *args, step=step, point_ids=point_ids
+                )
+            if point_ids:
+                # Point steps record no lane; the next row follows the token.
+                picked = tokens[:, step + 1].long().unsqueeze(1)
+                previous = (candidate_ids[:, step].long() == picked).int().argmax(1)
+            else:
+                previous = pos[pools.table_rows, step + 1].long()
             assert (tokens[:, step + 2 :] == -5).all()
             assert (q[:, step + 1 :] == -1).all()
     else:
-        dflash2_sample_path(candidate_ids, scores, *args)
-    # Rows no request writes keep their contents.
+        dflash2_sample_path(candidate_ids, scores, *args, point_ids=point_ids)
+    # Rows no request writes keep their contents; point ids write no row.
     untouched = torch.ones(rows, dtype=torch.bool, device=device)
-    untouched[pools.table_rows] = False
+    untouched[pools.table_rows] = point_ids
     assert (q[untouched] == -1.0).all() and (q_ids[untouched] == -5).all()
     assert (pos[untouched] == -5).all() and (slot[untouched] == -5).all()
+    if point_ids:
+        return tokens
     q, q_ids = q[pools.table_rows], q_ids[pools.table_rows]
     pos, slot = pos[pools.table_rows], slot[pools.table_rows]
     # Node 0 is the anchor; node l + 1 reads q row l, or every node is -1.
@@ -378,7 +396,9 @@ def test_dflash2_sample_path_matches_the_reference(
     candidate_ids, scores, anchors = _lattice(6, steps, top_k, device, seed=steps)
     pools = _WalkPools(**_MIXED_WALK, device=device)
 
-    tokens, q, lanes, has_proposal = _walk(candidate_ids, scores, anchors, pools)
+    tokens, q, lanes, has_proposal = _walk(
+        candidate_ids, scores, anchors, pools, point_ids=False
+    )
     ref_tokens, ref_q, ref_lanes, ref_has = _walk_reference(
         candidate_ids, scores, anchors, pools
     )
@@ -398,8 +418,8 @@ def test_dflash2_incremental_walk_matches_full_path(steps, width, device):
     scores[1, steps // 2, :, 0] = float("nan")
     scores[2, steps - 1, :, -1] = float("nan")
     scores[0].zero_()
-    expected = _walk(ids, scores, anchors, pools)
-    actual = _walk(ids, scores, anchors, pools, incremental=True)
+    expected = _walk(ids, scores, anchors, pools, point_ids=False)
+    actual = _walk(ids, scores, anchors, pools, point_ids=False, incremental=True)
     for result, reference in zip(actual, expected, strict=True):
         assert torch.equal(result, reference)
     # Non-contiguous column view (e.g. block_ids[:, 0]) must preserve every row's anchor.
@@ -408,9 +428,31 @@ def test_dflash2_incremental_walk_matches_full_path(steps, width, device):
     strided_anchors = block[:, 0]
     assert not strided_anchors.is_contiguous()
     for incremental in (False, True):
-        strided = _walk(ids, scores, strided_anchors, pools, incremental=incremental)
+        strided = _walk(
+            ids,
+            scores,
+            strided_anchors,
+            pools,
+            point_ids=False,
+            incremental=incremental,
+        )
         for result, reference in zip(strided, expected, strict=True):
             assert torch.equal(result, reference)
+
+
+@pytest.mark.parametrize(("steps", "width"), [(1, 3), (5, 6), (7, 16)])
+def test_dflash2_incremental_point_walk_matches_full_path(steps, width, device):
+    ids, scores, anchors = _lattice(6, steps, width, device, seed=23)
+    pools = _WalkPools([1.0] * 6, [1] * 6, [1.0] * 6, device=device)
+    # All-tied rows take the lowest id; a non-finite last step stores -1
+    # without any state carried from the earlier launches.
+    scores[0].zero_()
+    scores[2, steps - 1, :, -1] = float("nan")
+    expected = _walk(ids, scores, anchors, pools, point_ids=True)
+    actual = _walk(ids, scores, anchors, pools, point_ids=True, incremental=True)
+    assert torch.equal(actual, expected)
+    assert int(expected[2, steps]) == -1
+    assert expected[0, 1:].tolist() == ids[0].min(dim=1).values.tolist()
 
 
 def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None:
@@ -437,11 +479,11 @@ def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None
     row = scores[:, 0, 0].contiguous()
     for bad_step in (-1, 4, True, 0.0, None):
         with pytest.raises(ValueError, match="step must be"):
-            dflash2_sample_step(ids, row, *args, step=bad_step)
+            dflash2_sample_step(ids, row, *args, step=bad_step, point_ids=False)
     with pytest.raises(ValueError, match="scores shape"):
-        dflash2_sample_step(ids, scores, *args, step=0)
+        dflash2_sample_step(ids, scores, *args, step=0, point_ids=False)
     with pytest.raises(ValueError, match="scores shape"):
-        dflash2_sample_path(ids, row, *args)
+        dflash2_sample_path(ids, row, *args, point_ids=False)
 
 
 def test_dflash2_sample_path_greedy_rows_match_the_old_walk(device: str) -> None:
@@ -454,7 +496,9 @@ def test_dflash2_sample_path_greedy_rows_match_the_old_walk(device: str) -> None
         device=device,
     )
 
-    tokens, q, lanes, has_proposal = _walk(candidate_ids, scores, anchors, pools)
+    tokens, q, lanes, has_proposal = _walk(
+        candidate_ids, scores, anchors, pools, point_ids=False
+    )
 
     assert tokens.tolist() == _old_greedy_walk(candidate_ids, scores, anchors)
     assert has_proposal.tolist() == [0] * 5
@@ -472,7 +516,7 @@ def test_dflash2_sample_path_follows_the_selected_predecessor(device: str) -> No
     anchors = torch.tensor([7], device=device)
     pools = _WalkPools([1.0], [1], [1.0], device=device)
 
-    tokens, _, lanes, _ = _walk(candidate_ids, scores, anchors, pools)
+    tokens, _, lanes, _ = _walk(candidate_ids, scores, anchors, pools, point_ids=False)
 
     assert tokens[0].tolist() == [7, 11, 20]
     assert lanes[0].tolist() == [1, 0]
@@ -500,8 +544,12 @@ def test_dflash2_sample_path_ignores_the_lane_order(device: str) -> None:
         dim=1,
     )
 
-    tokens, q, lanes, has_proposal = _walk(candidate_ids, scores, anchors, pools)
-    p_tokens, p_q, p_lanes, p_has = _walk(permuted_ids, permuted_scores, anchors, pools)
+    tokens, q, lanes, has_proposal = _walk(
+        candidate_ids, scores, anchors, pools, point_ids=False
+    )
+    p_tokens, p_q, p_lanes, p_has = _walk(
+        permuted_ids, permuted_scores, anchors, pools, point_ids=False
+    )
 
     assert p_tokens.tolist() == tokens.tolist()
     assert p_has.tolist() == has_proposal.tolist()
@@ -523,7 +571,7 @@ def test_dflash2_sample_path_clamps_tokens_to_the_vocabulary(device: str) -> Non
     anchors = torch.tensor([_WALK_VOCAB + 9], device=device)
     pools = _WalkPools([1.0], [1], [1.0], device=device)
 
-    tokens, _, lanes, _ = _walk(candidate_ids, scores, anchors, pools)
+    tokens, _, lanes, _ = _walk(candidate_ids, scores, anchors, pools, point_ids=False)
 
     assert lanes[0].tolist() == [0, 0]
     assert tokens[0].tolist() == [_WALK_VOCAB - 1, _WALK_VOCAB - 1, 0]
@@ -536,7 +584,9 @@ def test_dflash2_sample_path_non_finite_rows_propose_nothing(device: str) -> Non
     scores[2, 3, :, 5] = float("nan")
     pools = _WalkPools([1.0] * 3, [TOP_K_DISABLED] * 3, [1.0] * 3, device=device)
 
-    tokens, q, lanes, has_proposal = _walk(candidate_ids, scores, anchors, pools)
+    tokens, q, lanes, has_proposal = _walk(
+        candidate_ids, scores, anchors, pools, point_ids=False
+    )
 
     assert has_proposal.tolist() == [0, 0, 0]
     assert lanes.min() >= 0 and lanes.max() < 8
@@ -546,6 +596,43 @@ def test_dflash2_sample_path_non_finite_rows_propose_nothing(device: str) -> Non
     assert int(lanes[0, 2]) == 0 and float(q[0, 2, 0]) == 1.0
     assert int(lanes[1, 1]) == 3 and float(q[1, 1, 3]) == 1.0
     assert float(q[2, 3].sum()) == 1.0
+
+
+def test_dflash2_sample_path_point_ids_break_ties_by_id(device: str) -> None:
+    """The tied lane decides the next step's row, so a wrong pick shows twice."""
+    candidate_ids = torch.tensor([[[41, 3], [7, 9]]], dtype=torch.int32, device=device)
+    scores = torch.zeros(1, 2, 2, 2, device=device)
+    scores[0, 1, 0, 0] = 1.0
+    scores[0, 1, 1, 1] = 1.0
+    anchors = torch.tensor([5], device=device)
+    pools = _WalkPools([1.0], [1], [1.0], device=device)
+
+    by_lane = _walk(candidate_ids, scores, anchors, pools, point_ids=False)
+    by_id = _walk(candidate_ids, scores, anchors, pools, point_ids=True)
+
+    assert by_lane[0].tolist() == [[5, 41, 7]]
+    assert by_id.tolist() == [[5, 3, 9]]
+
+
+def test_dflash2_sample_path_point_ids_mark_invalid_steps(device: str) -> None:
+    candidate_ids, scores, anchors = _lattice(4, 4, 8, device, seed=11)
+    scores[0, 2, :, :] = float("-inf")
+    scores[1, 1, :, 3] = float("inf")
+    scores[2, 3, :, 5] = float("nan")
+    candidate_ids[3, 0] = _WALK_VOCAB
+    pools = _WalkPools([1.0] * 4, [1] * 4, [1.0] * 4, device=device)
+
+    marked = _walk(candidate_ids, scores, anchors, pools, point_ids=True)
+    plain = _walk(candidate_ids, scores, anchors, pools, point_ids=False)
+
+    expected = plain[0].clone()
+    for request, step in ((0, 2), (1, 1), (2, 3), (3, 0)):
+        expected[request, step + 1] = -1
+    # All lanes of request 0's bad step tie at -inf. The modes break that tie
+    # differently, so they may go on from different lanes.
+    assert torch.equal(marked[0, :4], expected[0, :4])
+    # In the other requests the marks change ids only, not the lanes.
+    assert torch.equal(marked[1:], expected[1:])
 
 
 # ---------------------------------------------------------------------------

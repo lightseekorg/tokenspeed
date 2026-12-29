@@ -126,6 +126,24 @@ class KdaPrefillConv:
 
 
 @dataclass(frozen=True)
+class KdaPrefillGateProjection:
+    """The low-rank decay-gate projection a prefill kernel applies itself.
+
+    The raw gate is ``f_a @ f_b.T``, rounded to the activation dtype as a
+    separate projection would produce it.
+
+    Attributes:
+        f_a: ``[total_tokens, rank]`` low-rank gate activations; rows may be
+            strided (such as columns of a wider projection output), columns
+            contiguous.
+        f_b: ``[heads * key_dim, rank]`` contiguous up-projection weight.
+    """
+
+    f_a: torch.Tensor
+    f_b: torch.Tensor
+
+
+@dataclass(frozen=True)
 class KdaOutputNorm:
     """The gated RMSNorm a KDA (or sigmoid-gated GDN) layer applies to its
     attention output.
@@ -437,11 +455,13 @@ def kda_paged_prefill(
     plan_layer: int,
     conv: KdaPrefillConv | None = None,
     state_checkpoints: GdnStateCheckpoints | None = None,
+    gate_projection: KdaPrefillGateProjection | None = None,
 ) -> KdaPrefillResult:
     """Run packed KDA prefill through capability-based kernel selection.
 
     Args:
-        q/k/g_raw: Packed tensors ``[1, total_tokens, heads, key_dim]``.
+        q/k/g_raw: Packed tensors ``[1, total_tokens, heads, key_dim]``;
+            ``g_raw`` is None with ``gate_projection``.
         v: Values ``[1, total_tokens, heads, value_dim]``.
         beta_logits: Raw beta logits ``[1, total_tokens, heads]``.
         A_log/dt_bias: FP32 gate parameters.
@@ -473,6 +493,9 @@ def kda_paged_prefill(
             describes, or None. Only kernels for which
             ``kda_paged_prefill_stores_state_checkpoints`` holds accept it;
             its interval is a multiple of ``KDA_STATE_CHECKPOINT_GRANULARITY``.
+        gate_projection: The low-rank projection whose output is the raw
+            gate, in place of ``g_raw``. Only kernels for which
+            ``kda_paged_prefill_projects_gate`` holds accept it.
 
     Returns:
         Packed output and FP32 final state, in the caller's
@@ -484,7 +507,9 @@ def kda_paged_prefill(
     # Prefill scans take and return FP32 state. A BF16 state pool is widened
     # here, and the caller narrows the final state when writing it back.
     initial_state = initial_state.float()
-    if k.shape != q.shape or g_raw.shape != q.shape:
+    if (g_raw is None) == (gate_projection is None):
+        raise ValueError("KDA prefill takes exactly one of g_raw and gate_projection")
+    if k.shape != q.shape or (g_raw is not None and g_raw.shape != q.shape):
         raise ValueError("KDA q, k, and g_raw must have identical shapes")
     if v.ndim != 4 or v.shape[:3] != q.shape[:3]:
         raise ValueError("KDA v must match q through the head dimension")
@@ -530,6 +555,10 @@ def kda_paged_prefill(
         if spec is None or True not in spec.traits.get("prefill_conv", ()):
             raise ValueError("Selected KDA kernel does not apply a prefill conv")
         kernel_kwargs["conv"] = conv
+    if gate_projection is not None:
+        if spec is None or True not in spec.traits.get("prefill_gate_projection", ()):
+            raise ValueError("Selected KDA kernel does not project the gate")
+        kernel_kwargs["gate_projection"] = gate_projection
     stores_checkpoints = spec is not None and True in spec.traits.get(
         "state_checkpoints", ()
     )
@@ -612,6 +641,19 @@ def kda_paged_prefill_fuses_conv(
         return False
     spec = KernelRegistry.get().get_by_name(kernel.name)
     return spec is not None and True in spec.traits.get("prefill_conv", ())
+
+
+def kda_paged_prefill_projects_gate(
+    dtype: torch.dtype, *, solution: str | None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects accepts ``gate_projection``.
+
+    When it holds, the caller may pass the low-rank gate activations and the
+    up-projection weight instead of materializing the raw gate.
+    """
+    return _kda_paged_prefill_has_trait(
+        dtype, "prefill_gate_projection", solution=solution
+    )
 
 
 def _kda_paged_prefill_has_trait(
@@ -1210,6 +1252,7 @@ import tokenspeed_kernel.ops.attention.kda.gluon  # noqa: E402,F401
 __all__ = [
     "KdaOutputNorm",
     "KdaPrefillConv",
+    "KdaPrefillGateProjection",
     "KdaPrefillPlan",
     "KdaPrefillResult",
     "apply_kda_output_norm",
@@ -1232,6 +1275,7 @@ __all__ = [
     "kda_recurrent_layout",
     "kda_paged_prefill",
     "kda_paged_prefill_fuses_conv",
+    "kda_paged_prefill_projects_gate",
     "kda_paged_prefill_stores_state_checkpoints",
     "kda_paged_prefill_supports_capacity",
     "KDA_STATE_CHECKPOINT_GRANULARITY",

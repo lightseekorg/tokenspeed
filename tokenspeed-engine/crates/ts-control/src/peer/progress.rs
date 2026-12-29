@@ -37,9 +37,12 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum CacheWait {
+    // Control agreement and batch agreement can occur in the same forward.
+    ControlGate = 5,
     Execute = 1,
     DataParallel = 2,
     Complete = 3,
+    Idle = 4,
 }
 
 type Point = [i64; 3];
@@ -60,6 +63,17 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    #[cfg(test)]
+    pub(super) fn from_results(results: mpsc::Receiver<Result<PeerRound, PeerError>>) -> Self {
+        Self {
+            point: Arc::new(Mutex::new(None)),
+            stop: Arc::new(AtomicBool::new(false)),
+            interrupt: None,
+            thread: None,
+            results,
+        }
+    }
+
     pub fn start(
         mut mesh: Option<(Mesh, Group)>,
         control: Arc<Mutex<Control>>,
@@ -95,7 +109,8 @@ impl Progress {
                             if stopped.load(Ordering::Acquire) {
                                 break;
                             }
-                            if point_worker.lock().is_none() || !control.lock().has_work() {
+                            let pending = *point_worker.lock();
+                            if pending.is_none_or(|_| !control.lock().has_work()) {
                                 thread::park();
                                 continue;
                             }
@@ -131,15 +146,17 @@ impl Progress {
                             now_us: now,
                             ..PeerRound::default()
                         };
+                        let scheduler = cache.as_deref_mut().unwrap();
                         let reads = reads.as_ref().map(|r| r.lock());
-                        c.advance(
-                            reports,
-                            cache.as_deref_mut().unwrap(),
-                            reads.as_deref(),
-                            &mut round,
-                        )?;
+                        c.advance(reports, scheduler, reads.as_deref(), &mut round)?;
                         if round.has_feedback() && tx.send(Ok(round)).is_err() {
                             break;
+                        }
+                        // A vote produced by this pass is input to the
+                        // next one. Skip the polling delay once, but reacquire the
+                        // scheduler and agree on the window as usual.
+                        if leader && c.has_pending_votes() {
+                            thread::current().unpark();
                         }
                     }
                     Ok(())
@@ -171,6 +188,7 @@ impl Progress {
         loop {
             match self.results.try_recv() {
                 Ok(Ok(result)) => {
+                    round.now_us = round.now_us.max(result.now_us);
                     round.decisions.extend(result.decisions);
                     round.events.extend(result.events);
                     round.landed.extend(result.landed);

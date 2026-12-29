@@ -31,6 +31,7 @@
 #include "cache/coordinator/planned_eviction.h"
 
 namespace tokenspeed {
+class GdsRankWorker;
 // The complete transaction, including Host capacity needed before Device reuse.
 // All locations and keys are non-owning until CacheEvictor prepares the plan.
 struct TieredGdsPlan {
@@ -67,10 +68,11 @@ struct HostCleaningCandidate {
     std::vector<std::int32_t> disk_dependency_boundary_tokens;
 };
 // Stop at the write budget without expanding the remaining candidate paths.
-void VisitGdsHostCleaningCandidates(const CacheStore& store, const std::function<bool(HostCleaningCandidate)>& visit);
+void VisitGdsHostCleaningCandidates(const CacheStore& store, GdsRankWorker* ranker,
+                                    const std::function<bool(HostCleaningCandidate)>& visit);
 
 PlannedEviction TieredVictims(std::shared_ptr<const TieredGdsPlan> plan, std::pmr::memory_resource* resource);
-std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
+std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store, GdsRankWorker* ranker,
                                                         const AdmissionCandidateConstraints& constraints,
                                                         std::span<const BlockPlacementDemand> demands,
                                                         std::pmr::memory_resource* resource);
@@ -81,7 +83,8 @@ std::optional<PlannedEviction> PlanTieredCompaction(const CacheStore& store,
                                                     const CacheKey& key, std::pmr::memory_resource* resource);
 // A segment ends at the given exclusive row. With prefix=false a rejected
 // segment does not prevent a later one, in another bucket, from being placed.
-TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span<const std::uint32_t> groups,
+TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, GdsRankWorker* ranker,
+                                              std::span<const std::uint32_t> groups,
                                               std::span<const std::int32_t> buckets,
                                               std::span<const std::size_t> segment_ends, bool allow_logical_loss,
                                               bool prefix);

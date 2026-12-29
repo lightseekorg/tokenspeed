@@ -15,23 +15,23 @@ from lib.moe.rocm.fused_moe import (
 )
 from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
-    MegaMoECombineKernel,
     MegaMoEStage1,
     MegaMoEStage2,
-    MegaMoETwoStageCommComputeKernel,
+    combine_kernel,
     raw_lds_attrs,
+    stage1_kernel,
+    stage2_kernel,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
     MegaMoEConfigSelector,
-    MegaMoEStage1M64W4Config,
-    MegaMoEStage1M64W8Config,
     kMegaMoETwoStageMxFp4ClampedSiluSolutionId,
     kMegaMoETwoStageMxFp4KimiSituSolutionId,
     kMegaMoETwoStageMxFp4SiluSolutionId,
     kMegaMoETwoStageMxFp4SolutionId,
 )
 from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
+from lib.tal.device import source_key
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
 
@@ -183,21 +183,16 @@ def _MegaMoESolutions():
 
 class MegaMoESolutionAdapter:
     def __init__(self, solution):
+        self.solution_id = solution.Repr()
         self.Config = MegaMoEConfigSelector(solution)
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
     def Kernels(self, external, m64, w8, reduce_routes):
-        Config = self.Config
-        SelectedStage1 = (
-            MegaMoEStage1M64W8Config(Config)
-            if w8
-            else MegaMoEStage1M64W4Config(Config) if m64 else Config
-        )
         return (
-            MegaMoETwoStageCommComputeKernel(SelectedStage1, external),
-            MegaMoETwoStageCommComputeKernel(Config, external),
-            MegaMoECombineKernel(Config, reduce_routes),
+            stage1_kernel(self.solution_id, external, m64, w8),
+            stage2_kernel(self.solution_id, external),
+            combine_kernel(self.solution_id, reduce_routes),
         )
 
     def GetWorkspaceInfo(self, rank):
@@ -251,9 +246,12 @@ class MegaMoESolutionAdapter:
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
-        stage1, stage2, combine = self.Kernels(
-            external_input_count == 3, *self.Stage1Tile(p.num_tokens), p.reduce_routes
-        )
+        external = external_input_count == 3
+        m64, w8 = self.Stage1Tile(p.num_tokens)
+        stage1, stage2, combine = self.Kernels(external, m64, w8, p.reduce_routes)
+        # Include the plain Python device helpers that Triton's JIT does not hash.
+        sources = source_key()
+        import torch
         from lib.streams import native_stream
 
         def Launch(kernel, grid):
@@ -277,7 +275,11 @@ class MegaMoESolutionAdapter:
                 p.input_topk_ids,
                 p.input_topk_weights,
                 live_rows,
-                stage1,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                EXTERNAL=external,
+                M64=m64,
+                W8=w8,
                 num_warps=stage1.kNumWarps,
                 enable_fp_fusion=False,
                 llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -289,7 +291,9 @@ class MegaMoESolutionAdapter:
                 p.w2_bias,
                 p.workspace,
                 p.rank,
-                stage2,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                EXTERNAL=external,
                 num_warps=stage2.kNumWarps,
                 enable_fp_fusion=False,
                 llvm_fn_attrs=raw_lds_attrs(stage2),
@@ -302,7 +306,9 @@ class MegaMoESolutionAdapter:
                 p.workspace,
                 p.rank,
                 live_rows,
-                combine,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                REDUCE_ROUTES=p.reduce_routes,
                 num_warps=combine.kNumWarps,
                 enable_fp_fusion=False,
                 **Grid((combine.kNumSMs,)),

@@ -23,8 +23,11 @@
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
-from tokenspeed_kernel.ops.attention.dsv41.triton import _dspark_workspace_kernel
-from utils import assert_no_triton_compile
+from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    _dspark_workspace_current_kernel,
+    _dspark_workspace_kernel,
+)
+from utils import assert_no_triton_compile, recorded_triton_launches
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 
@@ -122,8 +125,11 @@ def test_workspace_matches_separate_producers(batch, block, with_rope, strided):
 
 
 def test_workspace_runtime_geometry_does_not_compile():
+    """Varying batch, block, history and strides must not recompile."""
     _workspace(_inputs(1, 1, 64, False), 1, True)
-    with assert_no_triton_compile(_dspark_workspace_kernel):
+    with assert_no_triton_compile(
+        _dspark_workspace_kernel, _dspark_workspace_current_kernel
+    ):
         for batch, block, history in [(2, 6, 128), (4, 1, 96), (32, 6, 64), (3, 5, 7)]:
             args = _inputs(batch, block, history, True)
             torch.testing.assert_close(
@@ -132,6 +138,91 @@ def test_workspace_runtime_geometry_does_not_compile():
                 rtol=0,
                 atol=0,
             )
+        # Empty history skips the history-copy launch without recompiling.
+        values, positions, table, window, page, row, indices = _inputs(2, 4, 4, True)
+        empty_args = (
+            values,
+            positions,
+            table,
+            window,
+            page[:, :0],
+            row[:, :0],
+            indices,
+        )
+        torch.testing.assert_close(
+            _workspace(empty_args, 4, True),
+            _reference(empty_args, 4, True),
+            rtol=0,
+            atol=0,
+        )
+
+
+def test_workspace_unaligned_window_fallback():
+    """Non-16-byte-aligned window strides fall back cleanly and match ref."""
+    batch, block, history = 4, 4, 33
+    values, positions, table, window, page, row, indices = _inputs(
+        batch, block, history, False
+    )
+    # Stride 514 BF16 elements (1028 bytes) is not 16-byte aligned.
+    padded = torch.randn(
+        window.shape[0], window.shape[1], 514, device="cuda", dtype=torch.bfloat16
+    )
+    padded[:, :, :512].copy_(window)
+    unaligned_window = padded[:, :, :512]
+    assert unaligned_window.stride(1) % 8 != 0
+    args = (values, positions, table, unaligned_window, page, row, indices)
+    with recorded_triton_launches() as launches:
+        actual = _workspace(args, block, True)
+    names = set(launches)
+    assert "_dspark_workspace_kernel" in names
+    assert "_dspark_workspace_current_kernel" in names
+    torch.testing.assert_close(actual, _reference(args, block, True), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("row_stride", [512, 514])
+def test_workspace_window_offsets_past_int32(row_stride):
+    """History gathers address window pages past 2**31 kernel offset units."""
+    device = torch.device("cuda")
+    page_stride, guard = 2**30, 2**33 if row_stride == 512 else 2**31
+    page_rows, width = 4, 512
+    # Vectorized uint64 path divides BF16 strides by 4, so reach page 8
+    # (8 * 2**28 = 2**31 uint64 elements) and guard 2**31 uint64 elements
+    # (2**33 BF16 elements) before window when row_stride == 512.
+    last_page = 8 if row_stride == 512 else 2
+    num_pages = last_page + 1
+    needed = guard + last_page * page_stride + page_rows * row_stride
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info(device)[0] < needed * 2 + (256 << 20):
+        pytest.skip("insufficient free device memory for >2**31 offset test")
+    torch.manual_seed(64)
+    storage = None
+    window = None
+    sentinel = None
+    try:
+        storage = torch.empty(needed, dtype=torch.bfloat16, device=device)
+        storage[: page_rows * width].fill_(7.0)
+        window = storage[guard:].as_strided(
+            (num_pages, page_rows, width), (page_stride, row_stride, 1)
+        )
+        for p in (0, 1, last_page):
+            window[p].copy_(
+                torch.randn((page_rows, width), dtype=torch.bfloat16, device=device)
+            )
+        page = torch.tensor(
+            [[0, last_page, 1, last_page]], dtype=torch.int32, device=device
+        )
+        row = torch.tensor([[0, 3, 1, 2]], dtype=torch.int32, device=device)
+        values = torch.randn((2, width), dtype=torch.bfloat16, device=device)
+        actual = dsv41.dspark_workspace(
+            values, None, None, None, None, window, page, row, 2
+        )
+        expected = _reference((values, None, None, window, page, row, None), 2, False)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        sentinel = storage[: page_rows * width]
+        torch.testing.assert_close(sentinel, torch.full_like(sentinel, 7.0))
+    finally:
+        del storage, window, sentinel
+        torch.cuda.empty_cache()
 
 
 def test_workspace_eager_capture_replay_eager_own_their_outputs():

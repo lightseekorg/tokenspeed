@@ -22,9 +22,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 from tokenspeed_kernel_amd._extern import arithmetic_fence, extern_compile_options
-from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon
 
 async_copy = gl.amd.cdna4.async_copy
 
@@ -515,12 +517,23 @@ def gluon_rowcta_bf16_gemv_gfx950(
         raise ValueError("out must be contiguous BF16 [M, N] beside x")
     if k <= 0:
         raise ValueError("K must be positive")
+    if m > 1 and _rows_config(m, n, k) is None:
+        raise ValueError(f"no measured {m}-row rowcta GEMV for [{n}, {k}]")
+    _launch(x, weight, out, compile_only=False)
+    return out
+
+
+def _launch(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, *, compile_only: bool
+) -> None:
+    """Launch the row-CTA GEMV for ``x``'s rows, or with ``compile_only``
+    only compile and load the binary that launch would take."""
+    m, k = x.shape
+    n = weight.shape[0]
     if m == 1:
         block_k, num_warps = _rowcta_config(n, k)
-        _rowcta_bf16_gemv_kernel[(n,)](
-            x,
-            weight,
-            out,
+        kernel, grid, args = _rowcta_bf16_gemv_kernel, (n,), (x, weight, out)
+        options = dict(
             K=k,
             BLOCK_K=block_k,
             NUM_WARPS=num_warps,
@@ -528,27 +541,50 @@ def gluon_rowcta_bf16_gemv_gfx950(
             num_warps=num_warps,
             waves_per_eu=0,
         )
-        return out
-    config = _rows_config(m, n, k)
-    if config is None:
-        raise ValueError(f"no measured {m}-row rowcta GEMV for [{n}, {k}]")
-    block_k, waves, outputs_per_wave, num_warps = config
-    gluon_rowcta_bf16_gemv_rows_gfx950[(n // (num_warps // waves * outputs_per_wave),)](
-        x,
-        weight,
-        out,
-        m,
-        n,
-        K=k,
-        BLOCK_M=1 << (m - 1).bit_length(),
-        BLOCK_K=block_k,
-        WAVES_PER_OUTPUT=waves,
-        OUTPUTS_PER_WAVE=outputs_per_wave,
-        NUM_WARPS=num_warps,
-        num_warps=num_warps,
-        **extern_compile_options(),
-    )
-    return out
+    else:
+        block_k, waves, outputs_per_wave, num_warps = _rows_config(m, n, k)
+        kernel = gluon_rowcta_bf16_gemv_rows_gfx950
+        grid = (n // (num_warps // waves * outputs_per_wave),)
+        args = (x, weight, out, m, n)
+        options = dict(
+            K=k,
+            BLOCK_M=1 << (m - 1).bit_length(),
+            BLOCK_K=block_k,
+            WAVES_PER_OUTPUT=waves,
+            OUTPUTS_PER_WAVE=outputs_per_wave,
+            NUM_WARPS=num_warps,
+            num_warps=num_warps,
+            **extern_compile_options(),
+        )
+    if compile_only:
+        compile_ahead(kernel, *args, **options)
+    else:
+        kernel[grid](*args, **options)
+
+
+def compile_gluon_rowcta_bf16_gemv_gfx950(
+    weight: torch.Tensor, row_counts: Iterable[int]
+) -> None:
+    """Compile and load, without launching, the binaries
+    :func:`gluon_rowcta_bf16_gemv_gfx950` launches for ``weight`` at
+    ``row_counts`` (one a row bucket), for startup warmup.
+
+    The binaries are compiled for new contiguous activation and output rows,
+    the layout every launch takes.
+
+    Args:
+        weight: Contiguous BF16 ``[N, K]`` weight.
+        row_counts: Row counts the caller launches, each one this GEMV
+            supports for the weight (``supports_gluon_rowcta_bf16_gemv_gfx950``).
+    """
+    n, k = weight.shape
+    buckets = {1 if m == 1 else 1 << (m - 1).bit_length() for m in row_counts}
+    for bucket in sorted(buckets):
+        if not supports_gluon_rowcta_bf16_gemv_gfx950(bucket, n, k):
+            raise ValueError(f"no {bucket}-row rowcta GEMV for [{n}, {k}]")
+        x = weight.new_empty((bucket, k))
+        out = weight.new_empty((bucket, n))
+        _launch(x, weight, out, compile_only=True)
 
 
 # (N, K, heads) where one gated launch beat the gated norm plus this GEMV by
@@ -809,6 +845,7 @@ def prefers_gluon_rowcta_bf16_gemv_gfx950(n: int, k: int) -> bool:
 
 
 __all__ = [
+    "compile_gluon_rowcta_bf16_gemv_gfx950",
     "launch_gluon_gated_rowcta_bf16_gemv_gfx950",
     "gluon_rowcta_bf16_gemv_geometry_gfx950",
     "gluon_rowcta_bf16_gemv_gfx950",
