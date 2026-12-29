@@ -45,6 +45,7 @@ dependencies = [
     "dill",
     "einops",
     "fastapi>=0.165.2",
+    "futuretensor",
     "hf_transfer",
     "httpx",
     "huggingface_hub",
