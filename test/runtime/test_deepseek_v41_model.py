@@ -7873,18 +7873,10 @@ def test_v41_decoder_layer_decode_elides_y_bf16_only_on_fp8_only_attn(monkeypatc
 def test_v41_elided_y_bf16_real_attention_ignores_nan_pending_x(monkeypatch):
     """Verify real DeepseekV41Attention ignores NaN hidden_states if elided."""
     torch.manual_seed(31)
-    monkeypatch.setattr(
-        v41,
-        "current_platform",
-        lambda: SimpleNamespace(
-            is_hopper=False,
-            is_nvidia=True,
-            is_blackwell=True,
-            is_cdna4=False,
-            is_cdna5=False,
-            is_ascend_950=False,
-        ),
+    blackwell = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 0)
     )
+    monkeypatch.setattr(v41, "current_platform", lambda: blackwell)
     config = _config()
     config.num_hidden_layers = 4
     config.index_source_layer_ids = []
@@ -7998,20 +7990,31 @@ def test_v41_elided_y_bf16_real_attention_ignores_nan_pending_x(monkeypatch):
     torch.testing.assert_close(elided_post.x, ref_post.x, rtol=0, atol=0)
 
 
+class _DecodeMhcWarmupHost(BaseCausalLM):
+    """Minimal BaseCausalLM host for V4.1 decode mHC warmup tests."""
+
+    def __init__(self, layer: DeepseekV41DecoderLayer):
+        super().__init__(
+            config=SimpleNamespace(), mapping=_mapping(0, 1, 1), encoder_only=True
+        )
+        self.layer = layer
+        self.monokernel = None
+
+    def post_load_weights(self) -> None:
+        """Delegate post-load preparation to DeepseekV41ForCausalLM."""
+        DeepseekV41ForCausalLM.post_load_weights(self)
+
+    def post_quant_warmup(self) -> None:
+        """Delegate post-quant warmup to DeepseekV41ForCausalLM."""
+        DeepseekV41ForCausalLM.post_quant_warmup(self)
+
+
 def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
     """Verify prepare_decode_mhc_weights passes only reachable CuTe variants."""
-    monkeypatch.setattr(
-        v41,
-        "current_platform",
-        lambda: SimpleNamespace(
-            is_hopper=False,
-            is_nvidia=True,
-            is_blackwell=True,
-            is_cdna4=False,
-            is_cdna5=False,
-            is_ascend_950=False,
-        ),
+    blackwell = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 0)
     )
+    monkeypatch.setattr(v41, "current_platform", lambda: blackwell)
     config = _config()
     config.num_hidden_layers = 4
     config.index_source_layer_ids = [2]
@@ -8113,11 +8116,7 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
     fp8_layer.hc_ffn_packed_weight = None
     mega_moe_ffn.shared_expert_fused = False
 
-    host = nn.Module()
-    host.layer = fp8_layer
-    host.model = None
-    host.monokernel = None
-    host.post_load_weights = lambda: v41.DeepseekV41ForCausalLM.post_load_weights(host)
+    host = _DecodeMhcWarmupHost(fp8_layer)
     monkeypatch.setattr(fp8_layer.attn, "prepare_output_projections", lambda: None)
     monkeypatch.setattr(fp8_layer.attn, "prepare_fused_decode", lambda: None)
     monkeypatch.setattr(fp8_layer.attn, "prepare_joint_query", lambda: None)
@@ -8132,6 +8131,7 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
     monkeypatch.setattr(v41, "_max_forward_tokens", lambda: 64)
     monkeypatch.setattr(v41, "_decode_all_reduce_rows", lambda: 16)
     monkeypatch.setattr(mega_moe_ffn, "warmup", lambda: None)
+    monkeypatch.setattr(mega_moe_ffn, "warmup_router", lambda _max_tokens: None)
 
     refresh_outs: list[tuple[bool, torch.Tensor | None, object]] = []
 
@@ -8142,12 +8142,12 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
     monkeypatch.setattr(v41, "prepare_mhc_decode_weight", track_prepare)
 
     # First post_load_weights (before run_post_load_hooks / fuse_shared_expert).
-    v41.DeepseekV41ForCausalLM.post_load_weights(host)
+    host.post_load_weights()
     assert refresh_outs == []
 
     # Fusion completes, then post_quant_warmup warms the final variants.
     mega_moe_ffn.shared_expert_fused = True
-    v41.DeepseekV41ForCausalLM.post_quant_warmup(host)
+    host.post_quant_warmup()
     assert refresh_outs == [
         (True, None, (("packed", True),)),
         (False, None, (("mega_moe", True),)),
@@ -8158,7 +8158,7 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
 
     # Subsequent post_load_weights (weight reload) refreshes existing buffers.
     refresh_outs.clear()
-    v41.DeepseekV41ForCausalLM.post_load_weights(host)
+    host.post_load_weights()
     assert refresh_outs == [
         (True, attn_buf, (("packed", True),)),
         (False, ffn_buf, (("mega_moe", True),)),
