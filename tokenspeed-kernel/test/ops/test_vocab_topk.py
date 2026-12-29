@@ -192,6 +192,22 @@ def test_skip_nan_keeps_the_best_numbers(dtype, k, device: str) -> None:
     assert ids[2, 0] == 5 and ids[4, 0] == 7
 
 
+def test_merge_of_any_pairs_skips_nans_and_ties_signed_zeros(device: str) -> None:
+    """Pairs no shard selection wrote: a NaN with a token id and a -0.0."""
+    nan = float("nan")
+    # [2 ranks, 3 rows, value and id].
+    pairs = torch.tensor(
+        [[[-0.0, 3], [nan, 4], [nan, 5]], [[0.0, 13], [-7.0, 14], [nan, 15]]],
+        device=device,
+    )
+    for merge in (vocab_topk_merge, torch_vocab_topk_merge):
+        ids = torch.empty((3, 1), dtype=torch.int32, device=device)
+        values = torch.empty((3, 1), device=device)
+        merge(pairs, 1, None, ids, values, skip_nan=True)
+        assert ids.flatten().tolist() == [3, 14, -1]
+        assert values[0] == 0 and values[1] == -7 and values[2].isnan()
+
+
 @pytest.mark.parametrize("k", [128, 64])
 @pytest.mark.parametrize("levels", [None, 2])
 def test_shard_topk_splits_a_shard_wider_than_one_program(

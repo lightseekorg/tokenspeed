@@ -380,9 +380,12 @@ def _vocab_topk_merge_kernel(
     value = tl.load(pair, mask=valid, other=0.0)
     # Value key above, reversed rank-major slot below: lowest slot first
     # among equal values.
-    key = (_ordered_key32(value) << 16) | (BLOCK - 1 - slot)
+    order = _ordered_key32(value)
     if SKIP_NAN:
+        # -0.0 ties with +0.0, and NaNs are no candidates, as in the shard.
+        order = tl.where(order == 0x7FFFFFFF, 0x80000000, order)
         valid = valid & (value == value)
+    key = (order << 16) | (BLOCK - 1 - slot)
     key = tl.where(valid, key, -1)
     best = tl.topk(key, K_PAD)
     source = BLOCK - 1 - (best & (BLOCK - 1))

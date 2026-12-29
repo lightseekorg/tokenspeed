@@ -577,7 +577,10 @@ def torch_vocab_topk_merge(
     ids = pairs[:, :, k:].transpose(0, 1).reshape(rows, ranks * k)
     order = _descending_order(values, skip_nan)[:, :k]
     kept = torch.gather(values, 1, order)
+    ids = torch.gather(ids, 1, order)
+    if skip_nan:
+        ids = ids.masked_fill(kept.isnan(), -1.0)
     if softcap is not None:
         kept = softcap * torch.tanh(kept / softcap)
-    ids_out.copy_(torch.gather(ids, 1, order).to(ids_out.dtype))
+    ids_out.copy_(ids.to(ids_out.dtype))
     values_out.copy_(kept)

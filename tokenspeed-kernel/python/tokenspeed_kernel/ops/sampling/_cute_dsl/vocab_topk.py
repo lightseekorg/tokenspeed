@@ -322,11 +322,14 @@ def cute_dsl_gvr_vocab_shard_topk(
     from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.workspace import gvr_workspace
 
     rows, columns = logits.shape
-    if any(
+    if skip_nan or any(
         arg is not None
         for arg in (softcap, softcap_form, vocab_mask, values_out, halo_out)
     ):
-        raise ValueError("GVR vocabulary top-k requires uncapped, unmasked pair output")
+        raise ValueError(
+            "GVR vocabulary top-k requires uncapped, unmasked pair output that "
+            "ranks NaNs"
+        )
     if not 1 <= k <= columns <= (1 << 24) or logits.dtype not in (
         torch.float16,
         torch.bfloat16,
