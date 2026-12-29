@@ -3044,7 +3044,17 @@ def _owner_heads_worker(rank, world_size, device):
             _weightless_rmsnorm_gated_sigmoid_kernel,
         ):
             target = state.acquire_owner_heads(rows)
+            if direct:
+                saved_gate = gate.clone()
+                alias = source.view(rows, 4608)[:, 2560:]
+                if rank == 0:
+                    torch.cuda._sleep(2_000_000)
             returned = mha_extend_with_kvcache(**inputs, owner_heads=target)
+            if direct:
+                assert returned is target.output
+                # Read the peer writes before graph replay or another exchange
+                # can give a late sender time to finish.
+                actual = norm(returned, alias, out=gate.view(rows, 2048))
             if window < 0 and prefix == 8192 and rows == 24576 and len(lengths) == 1:
                 # A graph must not retain the eager peer addresses.
                 graph = torch.cuda.CUDAGraph()
@@ -3059,18 +3069,11 @@ def _owner_heads_worker(rank, world_size, device):
                 returned = state.all_to_all_heads_to_owners(
                     returned.view(rows, -1), rows
                 )
-            else:
-                assert returned is target.output
-                # Compare the strided gate against the copy before the
-                # reference exchange reuses the projection.
-                reference = norm(returned.clone(), gate)
-                alias = source.view(rows, 4608)[:, 2560:]
-                actual = norm(returned, alias, out=gate.view(rows, 2048))
-                assert torch.equal(
-                    actual.view(torch.int16), reference.view(torch.int16)
-                )
         expected = state.all_to_all_heads_to_owners(local.view(rows, -1), rows)
         assert torch.equal(returned.view(torch.int16), expected.view(torch.int16))
+        if direct:
+            reference = norm(expected, saved_gate)
+            assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
 
     # Warmup sees only strided queries and no owner destination.
     with kernel_warmup(enabled=True):

@@ -1275,9 +1275,9 @@ class MuseSparkAttention(nn.Module):
                 # Uneven shards need the exchange to zero their padding.
                 defer_gate = (
                     owned_global_rows == heads_to_owners_rows
-                    and iris.can_return_owner_heads(owned_global_rows)
                     and ctx.forward_mode.is_extend()
                     and ctx.token_to_kv_pool.dtype == torch.float8_e4m3fn
+                    and iris.can_return_owner_heads(owned_global_rows)
                     and _collective_payload(ctx.forward_mode) == "bf16"
                     and not get_is_capture_mode()
                     and not torch.cuda.is_current_stream_capturing()

@@ -946,6 +946,11 @@ class MuseIrisState:
         Triton specializes both inputs on whether their storage fits in
         2 GiB. Other reservations can take the shared heap past that limit
         even when the ordinary exchange and copied gate fit.
+        The TP4 gate uses 32 local heads of width 64.
+
+        Args:
+            eps: The attention layers' RMSNorm epsilon. It must match the
+                serving value because Triton specializes the kernel on it.
         """
         rows = _MUSE_OWNED_MIN_ROWS
         if not self.can_return_owner_heads(rows):
