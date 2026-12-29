@@ -685,10 +685,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # layer view actually reads; compressor tails are addressed in int64.
         read_groups = {
             cache_pool.arena.plan.field(field_id).group_id
-            for (_, plane), field_id in cache_pool.layer_fields.items()
-            if plane in {"swa", "global_kv"}
+            for field_id in cache_pool.layer_fields.values()
         }
-        for gid in read_groups:
+        for gid in read_groups & {
+            V41_SWA_GROUP_ID,
+            V41_GLOBAL_R1_GROUP_ID,
+            V41_GLOBAL_R2_GROUP_ID,
+        }:
             page_count = (
                 cache_pool.arena.runtime_contract.virtual_block_counts[gid]
                 if gid in (V41_GLOBAL_R1_GROUP_ID, V41_GLOBAL_R2_GROUP_ID)

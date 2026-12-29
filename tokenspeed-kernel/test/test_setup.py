@@ -167,6 +167,7 @@ def test_release_candidate_is_refused_outside_nightly_builds(
 
 
 def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None:
+    monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
     install_requires = _capture_install_requires(monkeypatch, "cuda")
 
     assert install_requires == _expected_install_requires("cuda")
@@ -196,6 +197,18 @@ def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None
     assert "tokenspeed-triton-kernels" not in requirements
     assert requirements["nvidia-cutlass-dsl"].extras == {"cu13"}
     assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.34.0"
+
+
+def test_cu129_uses_the_pybind_flashmla_pin(monkeypatch) -> None:
+    monkeypatch.setenv("TOKENSPEED_KERNEL_CUDA_VARIANT", "cu130")
+    cuda13 = _requirements_by_name(_capture_install_requires(monkeypatch, "cuda"))
+    monkeypatch.setenv("TOKENSPEED_KERNEL_CUDA_VARIANT", "cu129")
+    cuda12 = _requirements_by_name(_capture_install_requires(monkeypatch, "cuda"))
+
+    pin = cuda12["tokenspeed-flashmla"].specifier
+    assert "tokenspeed-flashmla-legacy" not in cuda12
+    assert pin == cuda13["tokenspeed-flashmla-legacy"].specifier
+    assert pin != cuda13["tokenspeed-flashmla"].specifier
 
 
 def test_cuda_thirdparty_requirements_are_exactly_pinned() -> None:
@@ -249,6 +262,7 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
         "tokenspeed-fa4",
         "tokenspeed-fast-hadamard-transform",
         "tokenspeed-flashmla",
+        "tokenspeed-flashmla-legacy",
         "tokenspeed-mla",
         "tokenspeed-triton-kernels",
     }.isdisjoint(requirements)

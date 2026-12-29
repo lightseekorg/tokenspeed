@@ -31,6 +31,7 @@ there, never publishing them.
 """
 
 from collections.abc import Mapping, Sequence
+from math import lcm
 
 from typing_extensions import override
 
@@ -42,6 +43,8 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_GROUP_GEOMETRY,
     V41_HEAD_DIM,
     V41_INDEX_HEAD_DIM,
+    V41_INTERLEAVED_GLOBAL,
+    V41_INTERLEAVED_SWA,
     V41_PREFILL_QUERY_TILE,
     V41_SWA_GROUP_ID,
     V41_WINDOW_SIZE,
@@ -171,6 +174,10 @@ class DeepseekV41Recipe(CacheRecipe):
                 name == "index_k" and rows.index_kernel_format == "index"
             ):
                 stride_alignment = 512
+            if rows.interleaved_kv and name in ("swa", "global_kv"):
+                # PD matches field IDs. Both encodings have identical shapes.
+                name = V41_INTERLEAVED_SWA if name == "swa" else V41_INTERLEAVED_GLOBAL
+                stride_alignment = lcm(stride_alignment, shape[-1])
             fields[gid].append(
                 CacheFieldSpec(
                     field_id=f"layer.{layer}.{name}",

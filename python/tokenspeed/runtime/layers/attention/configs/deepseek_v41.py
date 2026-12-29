@@ -36,6 +36,15 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
 )
 
 
+def v41_cache_format() -> str:
+    """Select the physical cache ABI used by the target's attention kernels."""
+    from tokenspeed_kernel.ops.attention.dsv41 import INTERLEAVED_KV
+
+    if current_platform().is_hopper:
+        return "v4"
+    return "v41_interleaved" if INTERLEAVED_KV else "v41"
+
+
 def is_deepseek_v41_config(hf_config) -> bool:
     """Recognize the text or composite V4.1 configuration at the attention boundary."""
     text = getattr(hf_config, "text_config", hf_config)
@@ -207,11 +216,7 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             max_query_tokens=max(
                 int(server_args.chunked_prefill_size), kwargs["max_bs"] * verify_width
             ),
-            # The cache rows are the checkpoint's own V4.1 encoding wherever a
-            # reader exists for them. Hopper's FlashMLA reads the V4 layout but
-            # not V4.1, and the portable kernels read either, so sm90 stores the
-            # wider V4 rows and trades token capacity for the native reader.
-            cache_format="v4" if current_platform().is_hopper else "v41",
+            cache_format=v41_cache_format(),
         )
         return AttnConfig(
             components=(spec,),

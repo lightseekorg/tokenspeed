@@ -32,8 +32,9 @@ swa_v4/global_v4 rows are the same 512D content in FlashMLA's V4 layout: a
 and an 8-byte scale row of E8M0 per64 with a pad byte. They exist for targets
 whose FlashMLA reads V4 only.
 
-Paged fields use page-planar storage: all64 value rows, then all64 scale rows.
-Their uint8 [pages,64,row_bytes] shape describes storage, not decoded row axes.
+When INTERLEAVED_KV is true, paged swa and global fields store one complete
+record per token. Other paged fields store all 64 value rows before the scales.
+Both layouts have shape uint8 [pages,64,row_bytes].
 Portable codecs honor every byte stride; native kernels require contiguous
 page bytes and aligned page strides. Physical slots address a particular field;
 invalid slots read zero or skip writes. Callers own mapping, causal lengths,
@@ -71,10 +72,12 @@ from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_format_signature
+from tokenspeed_kernel.thirdparty.flash_mla import INTERLEAVED_KV
 
 VERIFY_LAYOUT_MAX_TOKENS = 4096
 
 __all__ = [
+    "INTERLEAVED_KV",
     "VERIFY_LAYOUT_MAX_TOKENS",
     "IndexKeyInput",
     "IndexQueryInput",
@@ -182,7 +185,7 @@ def index_key_norm_rope(values, weight, positions, cos_sin_cache, eps):
 
 
 def global_rope_scatter(values, positions, cos_sin_cache, cache, slots):
-    """Rotate BF16 [T,512] global keys and write page-planar FP4 cache rows.
+    """Rotate BF16 [T,512] global keys and write paged FP4 cache rows.
 
     positions and slots are integer [T]; cos_sin_cache is FP32 [max_position,64].
     cache is uint8 [pages,64,288]. Negative positions use table row zero; negative
@@ -328,7 +331,7 @@ def swa_rope_scatter(
     *,
     out_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
-    """Rotate normalized BF16 SWA rows and quantize directly into planar pages.
+    """Rotate normalized BF16 SWA rows and quantize directly into cache pages.
 
     values is [T,512], positions and physical slots are integer [T], and the
     FP32 RoPE table is [max_position,64]. cache is the LCM uint8 [pages,64,R]
@@ -784,7 +787,7 @@ def h16_decode(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Attend with 16 post-RoPE heads and produce the canonical FP8 projection input.
 
-    Uses the page-planar SWA and global fields, lengths, physical slots, sink and
+    Uses the paged SWA and global fields, lengths, physical slots, sink and
     QK scale of selected_attention. Positions index the inverse RoPE table.
     Returns the same code and packed scale layouts as rope_quantize_fp8_grouped
     with two groups of eight heads. All scratch is owned by this invocation.
@@ -824,7 +827,7 @@ def h16_decode(
             or cache.data_ptr() % (16 if width == 528 else 8)
             or cache.stride(0) % (16 if width == 528 else 8)
         ):
-            raise ValueError(f"Expected page-planar uint8 [pages,64,{width}] KV")
+            raise ValueError(f"Expected paged uint8 [pages,64,{width}] KV")
         if (
             slots is None
             or lens is None

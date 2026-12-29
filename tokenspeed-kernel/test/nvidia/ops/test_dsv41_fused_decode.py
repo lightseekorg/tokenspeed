@@ -24,6 +24,7 @@ import importlib.util
 
 import pytest
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
     is_flash_mla_fused_decode_available,
@@ -40,7 +41,7 @@ from tokenspeed_kernel.platform import pdl_enabled
 
 pytestmark = pytest.mark.skipif(
     not is_flash_mla_fused_decode_available(),
-    reason="requires fused FlashMLA on SM100 or SM103",
+    reason="requires fused FlashMLA on SM100, SM103 or SM107",
 )
 
 _FP8 = torch.float8_e4m3fn
@@ -178,7 +179,7 @@ def _assert_quantized_projection(bf16, codes, scales):
 
 
 @pytest.mark.parametrize(
-    "layout,heads", [("swa", 64), ("global", 128), ("workspace", 64)]
+    "layout,heads", [("swa", 64), ("global", 64), ("global", 128), ("workspace", 64)]
 )
 @pytest.mark.parametrize("use_output", [False, True])
 def test_fused_decode_projection_and_graph(
@@ -209,13 +210,15 @@ def test_fused_decode_projection_and_graph(
         workspace_slots = slots
         swa_args = (None, None, None)
     else:
-        cache = torch.empty((2, 64, 528), device=device, dtype=torch.uint8)
+        cache = torch.empty((2, 96, 528), device=device, dtype=torch.uint8)[:, :64]
         dsv41.cache_scatter(rows, cache, torch.arange(128, device=device), "swa")
         workspace, workspace_slots = None, None
         swa_args = (cache, slots, lens)
         slots[3, 0] = 39  # Valid physical slot beyond the declared zero length.
     if layout == "global":
-        global_cache = torch.empty((2, 64, 288), device=device, dtype=torch.uint8)
+        global_cache = torch.empty((2, 80, 288), device=device, dtype=torch.uint8)[
+            :, :64
+        ]
         dsv41.cache_scatter(
             rows.flip(0) * 1.5, global_cache, torch.arange(128, device=device), "global"
         )
@@ -408,6 +411,35 @@ def test_fused_decode_zero_capacity(device, layout, tokens):
     assert codes.shape == (tokens, 8, 4096) and codes.dtype == _FP8
     assert scales.shape == (tokens, 8, 32) and scales.dtype == torch.int32
     assert not codes.float().count_nonzero().item()
+
+
+@pytest.mark.skipif(
+    not has_optional_package("flash_mla", "flash_mla._build_info"),
+    reason="requires the stable-ABI FlashMLA wheel",
+)
+def test_fused_decode_rejects_fractional_tma_page_stride(device):
+    # A 512-byte gap preserves planar alignment but splits a 528-byte TMA row.
+    cache = torch.empty_strided(
+        (2, 64, 528), (64 * 528 + 512, 528, 1), dtype=torch.uint8, device=device
+    )
+    with pytest.raises(ValueError, match="page stride"):
+        dsv41.selected_attention_fp8(
+            torch.zeros((1, 64, 512), dtype=torch.bfloat16, device=device),
+            cache,
+            torch.zeros((1, 128), dtype=torch.int32, device=device),
+            torch.ones(1, dtype=torch.int32, device=device),
+            None,
+            None,
+            None,
+            None,
+            _SOFTMAX_SCALE,
+            torch.zeros(1, dtype=torch.int32, device=device),
+            torch.zeros((1, 64), dtype=torch.float32, device=device),
+            8,
+            None,
+            None,
+            positions_nonnegative=True,
+        )
 
 
 def test_fused_decode_rejects_unsupported_output_group_width(device):

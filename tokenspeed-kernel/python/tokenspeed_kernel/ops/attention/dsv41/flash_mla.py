@@ -26,7 +26,6 @@ from types import ModuleType
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedRoPEPositions
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
@@ -35,7 +34,6 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _copy_attention_heads as _triton_copy_attention_heads,
 )
-from tokenspeed_kernel.ops.attention.mla.cuda import flash_mla_sparse_fwd
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -43,14 +41,11 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.thirdparty.flash_mla import INTERLEAVED_KV
+from tokenspeed_kernel.thirdparty.flash_mla import api as _FLASH_MLA_API
+from tokenspeed_kernel.thirdparty.flash_mla import fused_api as _FUSED_FLASH_MLA_API
 
-_FLASH_MLA_API: ModuleType | None = None
-if (
-    current_platform().is_hopper_plus or current_platform().is_ascend_950
-) and has_optional_package("flash_mla"):
-    import flash_mla.flash_mla_interface as _FLASH_MLA_API
-
-if current_platform().is_ascend_950 and has_optional_package("flash_mla"):
+if current_platform().is_ascend_950 and _FLASH_MLA_API is not None:
     register_kernel(
         "attention",
         "dsv41_selected_attention",
@@ -67,15 +62,6 @@ _FUSED_DECODE_CAPABILITY = CapabilityRequirement(
     max_arch_version=ArchVersion(10, 7),
     vendors=frozenset({"nvidia"}),
 )
-_FUSED_FLASH_MLA_API: ModuleType | None = None
-if (
-    _FUSED_DECODE_CAPABILITY.satisfied_by(current_platform())
-    or current_platform().is_ascend_950
-):
-    try:
-        from flash_mla import fused_norm_rope_attn_rope_cast as _FUSED_FLASH_MLA_API
-    except ImportError:
-        pass
 
 
 if current_platform().is_ascend_950 and _FUSED_FLASH_MLA_API is not None:
@@ -187,9 +173,11 @@ def _paged(cache, role, stride_alignment):
         or cache.stride(1) != row_bytes
         or cache.stride(2) != 1
     ):
-        raise ValueError(
-            "FlashMLA requires contiguous bytes within each page-planar field"
-        )
+        raise ValueError("FlashMLA requires contiguous bytes within each cache page")
+    if INTERLEAVED_KV:
+        if widths[row_bytes] != role:
+            raise ValueError(f"Interleaved FlashMLA requires V4.1 {role} rows")
+        stride_alignment = row_bytes
     if cache.stride(0) < 64 * row_bytes or cache.stride(0) % stride_alignment:
         raise ValueError("FlashMLA page stride has incompatible alignment")
     if cache.data_ptr() % 16:
@@ -345,7 +333,7 @@ def flashmla_selected_attention_fp8(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate BF16 Q, attend selected cache rows, and inverse-RoPE FP8 output.
 
-    SWA and optional global cache inputs are page-planar fields with physical
+    SWA and optional global cache inputs are paged fields with physical
     slots [T, capacity] and lengths [T]; a BF16 workspace [rows, 1, 512] and
     its indices [T, capacity] may replace them. Empty selections produce zero.
 
@@ -358,10 +346,10 @@ def flashmla_selected_attention_fp8(
         q: Permuted BF16 [T, H, 512] query tensor. Paged decode
             (``prefill_kv is None``) accepts 16-byte-aligned strided token
             rows with dense ``[H, 512]`` heads.
-        swa_cache: Page-planar SWA cache, or None with ``prefill_kv``.
+        swa_cache: Paged SWA cache, or None with ``prefill_kv``.
         swa_slots: Physical SWA slots [T, capacity], or None with workspace.
         swa_lens: SWA selection lengths [T], or None with workspace.
-        global_cache: Optional page-planar global cache, or None.
+        global_cache: Optional paged global cache, or None.
         global_slots: Optional physical global slots [T, capacity], or None.
         global_lens: Optional global selection lengths [T], or None.
         attn_sink: Optional FP32 [H] attention sink logits.
@@ -737,11 +725,7 @@ def selected_attention(
     return out
 
 
-if (
-    current_platform().is_nvidia
-    and current_platform().is_hopper_plus
-    and has_optional_package("flash_mla")
-):
+if current_platform().is_hopper_plus and _FLASH_MLA_API is not None:
 
     @register_kernel(
         "attention",
@@ -796,7 +780,7 @@ if (
             The BF16 attention output shaped like q. If out is given, the result
             is copied into out and out is returned.
         """
-        result, _, _ = flash_mla_sparse_fwd(
+        result, _, _ = flash_mla_api().flash_mla_sparse_fwd(
             q=q,
             kv=kv.reshape(-1, 1, q.shape[-1]),
             indices=indices.unsqueeze(1),

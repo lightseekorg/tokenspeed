@@ -47,7 +47,10 @@ from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     V41PrefillSpan,
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
-from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import DeepseekV41Config
+from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import (
+    DeepseekV41Config,
+    v41_cache_format,
+)
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_CACHE_FORMATS,
 )
@@ -120,9 +123,7 @@ def _config(device, *, role="null"):
         # The geometry assertions in this file pin the checkpoint's own rows,
         # so CPU fixtures stay on them; a test that runs real kernels has to
         # store the rows this GPU's FlashMLA can actually read.
-        cache_format=(
-            "v4" if device != "cpu" and current_platform().is_hopper else "v41"
-        ),
+        cache_format="v41" if device == "cpu" else v41_cache_format(),
     )
     return AttnConfig(
         device=device,
@@ -1866,7 +1867,8 @@ def _group_fields(contract, group_id: str) -> set[str]:
 
 
 @pytest.mark.parametrize("dspark", [False, True])
-def test_pd_contract_describes_every_group_and_field(dspark):
+@pytest.mark.parametrize("cache_format", ["v41", "v41_interleaved"])
+def test_pd_contract_describes_every_group_and_field(dspark, cache_format):
     """The contract a V4.1 rank publishes: the engine host plans its routes,
     manifests and copies (``ts-pd``, whose planning fixtures include this
     contract's)."""
@@ -1875,7 +1877,12 @@ def test_pd_contract_describes_every_group_and_field(dspark):
     )
 
     recipe = _dspark_recipe("cpu") if dspark else _recipe("cpu")
-    recipe.attn_config = replace(recipe.attn_config, pd_disaggregation_enabled=True)
+    spec = recipe.attn_config.component(DeepseekV41Config)
+    recipe.attn_config = replace(
+        recipe.attn_config,
+        components=(replace(spec, cache_format=cache_format),),
+        pd_disaggregation_enabled=True,
+    )
     pool = _pool(recipe, "cpu")
     assert pool.arena.supports_disaggregation is True
     contract, base_addr = build_arena_cache_transfer_contract(pool.arena)
@@ -1889,19 +1896,27 @@ def test_pd_contract_describes_every_group_and_field(dspark):
     for gid in (SWA, TAIL):
         assert specs_by_id[gid].replayable
     assert all(spec.transfer_policy == "full_suffix" for spec in contract.group_specs)
-    swa_fields = {f"layer.{i}.swa" for i in range(40)}
+    suffix = "_interleaved" if cache_format == "v41_interleaved" else ""
+    swa_fields = {f"layer.{i}.swa{suffix}" for i in range(40)}
+    assert pool.swa(3).data_ptr() == contract.field_addresses[f"layer.3.swa{suffix}"]
+    assert (
+        pool.global_kv(2).data_ptr()
+        == contract.field_addresses[f"layer.2.global_kv{suffix}"]
+    )
     if dspark:
         swa_fields.update(f"layer.39.dspark_kv{stage}" for stage in range(3))
     assert _group_fields(contract, SWA) == swa_fields
     assert _group_fields(contract, R2) == {
-        f"layer.{o}.{name}" for o in (2, 8, 14) for name in ("global_kv", "index_k")
+        f"layer.{o}.{name}"
+        for o in (2, 8, 14)
+        for name in ("global_kv" + suffix, "index_k")
     }
     assert _group_fields(contract, TAIL) == {
         f"layer.{o}.compressor_tail" for o in (2, 8, 14)
     }
 
 
-@pytest.mark.parametrize("cache_format", ["v41", "v4"])
+@pytest.mark.parametrize("cache_format", V41_CACHE_FORMATS)
 @pytest.mark.parametrize("dspark", [False, True])
 def test_every_cache_format_packs_to_the_plane_it_declares(cache_format, dspark):
     """Each format's frozen packing must be what the planner derives from it."""
@@ -1924,10 +1939,16 @@ def test_every_cache_format_packs_to_the_plane_it_declares(cache_format, dspark)
     assert layout.plane_bytes == (("flatkv", expected_plane),)
     assert dict(layout.group_packing) == dict(expected_packing)
     widths = {f.field_id.split(".")[-1]: f.shape[-1] for f in layout.fields}
-    assert widths["swa"] == rows.swa_row_bytes
-    assert widths["global_kv"] == rows.global_row_bytes
+    suffix = "_interleaved" if cache_format == "v41_interleaved" else ""
+    assert widths["swa" + suffix] == rows.swa_row_bytes
+    assert widths["global_kv" + suffix] == rows.global_row_bytes
     assert widths["index_k"] == rows.index_row_bytes
-    if cache_format == "v41":
+    if cache_format == "v41_interleaved":
+        for field in layout.fields:
+            if field.field_id.endswith("_interleaved"):
+                assert field.page_stride_bytes % field.shape[-1] == 0
+                assert field.field_offset_bytes % 16 == 0
+    if cache_format != "v4":
         # Native sparse index scoring reads both ordinary and DSpark arenas.
         assert all(
             f.page_stride_bytes % 512 == 0
@@ -2512,7 +2533,7 @@ def _stage_host_global_page_and_tail(
     src_slots = torch.arange(
         ops.src_page * 64, (ops.src_page + 1) * 64, dtype=torch.int32, device="cuda"
     )
-    raw_global = pool.arena.field(f"layer.{owner_layer}.global_kv")
+    raw_global = pool.global_kv(owner_layer)
     raw_index = pool.arena.field(f"layer.{owner_layer}.index_k")
 
     new_main = torch.randn(hit, 512, dtype=torch.bfloat16, device="cuda") + 2.0
@@ -6372,10 +6393,15 @@ def _meta_read_capacity_pool(recipe, parents, *, packing_overrides=None):
 
 @pytest.mark.parametrize("degree", [1, 4])
 @pytest.mark.parametrize("overflow", [False, True])
-def test_v41_read_range_checks_raw_stored_rows(degree, overflow):
+@pytest.mark.parametrize("cache_format", V41_CACHE_FORMATS)
+def test_v41_read_range_checks_raw_stored_rows(degree, overflow, cache_format):
     recipe = _recipe("cpu")
+    spec = recipe.attn_config.component(DeepseekV41Config)
     recipe.attn_config = replace(
-        recipe.attn_config, kvp_size=degree, kvp_group=tuple(range(degree))
+        recipe.attn_config,
+        components=(replace(spec, cache_format=cache_format),),
+        kvp_size=degree,
+        kvp_group=tuple(range(degree)),
     )
     parents = ((1 << 31) // 64 - 1) // degree + int(overflow)
     pool = _meta_read_capacity_pool(recipe, parents)

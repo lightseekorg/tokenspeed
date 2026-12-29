@@ -235,17 +235,17 @@ def _selected_install_requires() -> list[str]:
         _read_requirements(REQUIREMENTS_DIR / f"{backend}-thirdparty.txt")
     )
 
-    # The cu129 source recipe supplies CUDA 12 dependencies before building.
-    # Keep all checkout pins, replacing only the CUDA-specific CuTe runtime.
+    # The cu129 index serves the legacy pybind ABI under the flash_mla import.
     if (
         backend == "cuda"
         and os.environ.get("TOKENSPEED_KERNEL_CUDA_VARIANT") == "cu129"
     ):
         requirements = [
-            requirement.replace(
-                "nvidia-cutlass-dsl[cu13]", "nvidia-cutlass-dsl"
-            ).replace("nvidia-cutlass-dsl-libs-cu13", "nvidia-cutlass-dsl-libs-cu12")
+            requirement.replace("nvidia-cutlass-dsl[cu13]", "nvidia-cutlass-dsl")
+            .replace("nvidia-cutlass-dsl-libs-cu13", "nvidia-cutlass-dsl-libs-cu12")
+            .replace("tokenspeed-flashmla-legacy==", "tokenspeed-flashmla==")
             for requirement in requirements
+            if not requirement.startswith("tokenspeed-flashmla==")
         ]
 
     deduped = []

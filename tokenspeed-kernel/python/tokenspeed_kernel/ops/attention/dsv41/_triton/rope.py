@@ -32,7 +32,8 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _e2m1_encode,
     _global_e4m3_scale,
     _integers,
-    _planar_offset,
+    _page_offset,
+    _row_offsets,
     _same_device,
     _ue8m0_exponent,
     _ue8m0_inverse,
@@ -433,12 +434,12 @@ def _index_key_norm_rope_scatter(
     data_offset = (slots % 64)[:, None] * 64 + tl.arange(0, 64)[None, :]
     scale_offset = 4096 + (slots % 64)[:, None] * 4 + tl.arange(0, 4)[None, :]
     tl.store(
-        base[:, None] + _planar_offset(data_offset, CR, CB, 68),
+        base[:, None] + _page_offset(data_offset, CR, CB, 68),
         packed,
         valid[:, None],
     )
     tl.store(
-        base[:, None] + _planar_offset(scale_offset, CR, CB, 68),
+        base[:, None] + _page_offset(scale_offset, CR, CB, 68),
         exponent.to(tl.uint8),
         valid[:, None],
     )
@@ -766,14 +767,15 @@ def _global_rope_scatter(
         lo, hi = tl.split(tl.reshape(_e2m1_encode(scaled), (256, 2)))
         base = CACHE + (slot // 64) * C0
         page_row = slot % 64
-        payload = page_row * 256 + tl.arange(0, 256)
+        data_start, scale_start = _row_offsets(page_row, 64, 256, 32, True)
+        payload = data_start + tl.arange(0, 256)
         payload_offset = (
             payload * C2
             if CONTIGUOUS_ROW
             else (payload // 288) * C1 + (payload % 288) * C2
         )
         tl.store(base + payload_offset, lo | (hi << 4))
-        scales = 64 * 256 + page_row * 32 + tl.arange(0, 32)
+        scales = scale_start + tl.arange(0, 32)
         scales_offset = (
             scales * C2
             if CONTIGUOUS_ROW
@@ -800,7 +802,7 @@ def triton_dsv41_global_rope_scatter(
     cache: torch.Tensor,
     slots: torch.Tensor,
 ) -> None:
-    """Rotate global keys, quantize to FP4, and write their page-planar cache.
+    """Rotate global keys, quantize to FP4, and write their paged cache.
 
     Blackwell selects the warp count from the input row count, including
     rows whose slots are masked, so dispatch needs no device readback.

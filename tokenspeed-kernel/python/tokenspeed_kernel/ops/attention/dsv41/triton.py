@@ -61,6 +61,7 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.thirdparty.flash_mla import INTERLEAVED_KV
 from tokenspeed_kernel.warmup import (
     compile_registered_variants,
     kernel_launcher,
@@ -90,6 +91,7 @@ _PAGED_FORMATS = {
     "index": {68: "index", 132: "index_v4"},
 }
 _CAPABILITY = CapabilityRequirement(vendors=frozenset({"nvidia", "amd"}))
+_INTERLEAVED_KV = tl.constexpr(INTERLEAVED_KV)
 _ASCEND_DSPARK = tl.constexpr(current_platform().is_ascend_950)
 _CACHE_CAPABILITY = (
     CapabilityRequirement(vendors=frozenset({"ascend"}))
@@ -142,9 +144,23 @@ def _decode_positive_e4m3(byte):
 
 
 @triton.jit
-def _planar_offset(byte, CR: tl.constexpr, CB: tl.constexpr, ROW_BYTES: tl.constexpr):
-    # Byte offsets are page-planar, while the external field retains its LCM
-    # [pages, rows, row_bytes] shape. Honor even noncontiguous portable views.
+def _row_offsets(
+    row,
+    rows: tl.constexpr,
+    data: tl.constexpr,
+    scales: tl.constexpr,
+    is_v41_kv: tl.constexpr,
+):
+    # Units are bytes for the codecs and uint32 words for the vector gathers.
+    if _INTERLEAVED_KV and is_v41_kv:
+        start = row * (data + scales)
+        return start, start + data
+    return row * data, rows * data + row * scales
+
+
+@triton.jit
+def _page_offset(byte, CR: tl.constexpr, CB: tl.constexpr, ROW_BYTES: tl.constexpr):
+    # Byte offsets address the logical page, including noncontiguous views.
     if CR == ROW_BYTES * CB:
         return byte * CB
     return (byte // ROW_BYTES) * CR + (byte % ROW_BYTES) * CB
@@ -210,20 +226,23 @@ def _pack_kernel(
         y = tl.div_rn(x, scale[:, None]).reshape(D)
         base = C + (slot // PAGE_ROWS) * CP
         page_row = slot % PAGE_ROWS
-        # A page holds PAGE_ROWS data rows and then PAGE_ROWS scale rows. The
-        # unquantized RoPE bytes sit inside the data row, after its values.
         ROPE: tl.constexpr = D - QUANTIZED
         DATA_BYTES: tl.constexpr = VALUES + ROPE * 2
         ROW_BYTES: tl.constexpr = DATA_BYTES + SCALE_BYTES
-        data_byte = page_row * DATA_BYTES
+        data_byte, scale_byte_offset = _row_offsets(
+            page_row,
+            PAGE_ROWS,
+            DATA_BYTES,
+            SCALE_BYTES,
+            FORMAT == "swa" or FORMAT == "global",
+        )
         rope_byte = data_byte + VALUES
-        scale_byte_offset = PAGE_ROWS * DATA_BYTES + page_row * SCALE_BYTES
         if FORMAT == "global" or FORMAT == "index":
             codes = _e2m1_encode(y).reshape(D // 2, 2)
             lo, hi = tl.split(codes)
             tl.store(
                 base
-                + _planar_offset(data_byte + tl.arange(0, D // 2), CR, CB, ROW_BYTES),
+                + _page_offset(data_byte + tl.arange(0, D // 2), CR, CB, ROW_BYTES),
                 lo | (hi << 4),
             )
         else:
@@ -233,7 +252,7 @@ def _pack_kernel(
                 tl.clamp(y, -448.0, 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
             )
             tl.store(
-                base + _planar_offset(data_byte + d, CR, CB, ROW_BYTES),
+                base + _page_offset(data_byte + d, CR, CB, ROW_BYTES),
                 encoded,
                 mask=d < QUANTIZED,
             )
@@ -246,11 +265,11 @@ def _pack_kernel(
                     .to(tl.uint16, bitcast=True)
                 )
                 tl.store(
-                    base + _planar_offset(rope_byte + r * 2, CR, CB, ROW_BYTES),
+                    base + _page_offset(rope_byte + r * 2, CR, CB, ROW_BYTES),
                     (word & 0xFF).to(tl.uint8),
                 )
                 tl.store(
-                    base + _planar_offset(rope_byte + r * 2 + 1, CR, CB, ROW_BYTES),
+                    base + _page_offset(rope_byte + r * 2 + 1, CR, CB, ROW_BYTES),
                     (word >> 8).to(tl.uint8),
                 )
         if FORMAT == "index_v4":
@@ -259,7 +278,7 @@ def _pack_kernel(
             word = tl.sum(scale.to(tl.int32, bitcast=True))
             b = tl.arange(0, 4)
             tl.store(
-                base + _planar_offset(scale_byte_offset + b, CR, CB, ROW_BYTES),
+                base + _page_offset(scale_byte_offset + b, CR, CB, ROW_BYTES),
                 ((word >> (b * 8)) & 0xFF).to(tl.uint8),
             )
         else:
@@ -268,7 +287,7 @@ def _pack_kernel(
             # stores as pad.
             s = tl.arange(0, SCALE_BYTES)
             tl.store(
-                base + _planar_offset(scale_byte_offset + s, CR, CB, ROW_BYTES),
+                base + _page_offset(scale_byte_offset + s, CR, CB, ROW_BYTES),
                 tl.where(s < QUANTIZED // GROUP, scale_byte, 0),
             )
     if enable_pdl:
@@ -309,14 +328,21 @@ def _gather_kernel(
     ROPE: tl.constexpr = D - QUANTIZED
     DATA_BYTES: tl.constexpr = VALUES + ROPE * 2
     ROW_BYTES: tl.constexpr = DATA_BYTES + SCALE_BYTES
-    data_byte = page_row * DATA_BYTES + tl.where(VALUES == D, d, d // 2)
-    scale_byte_offset = PAGE_ROWS * DATA_BYTES + page_row * SCALE_BYTES + d // GROUP
+    data_start, scale_start = _row_offsets(
+        page_row,
+        PAGE_ROWS,
+        DATA_BYTES,
+        SCALE_BYTES,
+        FORMAT == "swa" or FORMAT == "global",
+    )
+    scale_byte_offset = scale_start + d // GROUP
     if FORMAT == "global" or FORMAT == "index":
+        data_byte = data_start + d // 2
         byte = tl.load(
-            base + _planar_offset(data_byte, CR, CB, ROW_BYTES), valid, other=0
+            base + _page_offset(data_byte, CR, CB, ROW_BYTES), valid, other=0
         )
         scale_byte = tl.load(
-            base + _planar_offset(scale_byte_offset, CR, CB, ROW_BYTES), valid, other=0
+            base + _page_offset(scale_byte_offset, CR, CB, ROW_BYTES), valid, other=0
         )
         if FORMAT == "global":
             scale = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
@@ -330,7 +356,7 @@ def _gather_kernel(
         value = _e2m1_decode((byte >> ((d % 2) * 4)) & 15) * scale
     elif FORMAT == "index_v4":
         byte = tl.load(
-            base + _planar_offset(page_row * DATA_BYTES + d, CR, CB, ROW_BYTES),
+            base + _page_offset(data_start + d, CR, CB, ROW_BYTES),
             valid,
             other=0,
         )
@@ -338,8 +364,8 @@ def _gather_kernel(
         b = tl.arange(0, 4)
         raw = tl.load(
             base
-            + _planar_offset(
-                PAGE_ROWS * DATA_BYTES + page_row * SCALE_BYTES + b,
+            + _page_offset(
+                scale_start + b,
                 CR,
                 CB,
                 ROW_BYTES,
@@ -352,12 +378,12 @@ def _gather_kernel(
     else:
         quantized = valid & (d < QUANTIZED)
         byte = tl.load(
-            base + _planar_offset(page_row * DATA_BYTES + d, CR, CB, ROW_BYTES),
+            base + _page_offset(data_start + d, CR, CB, ROW_BYTES),
             quantized,
             other=0,
         )
         scale_byte = tl.load(
-            base + _planar_offset(scale_byte_offset, CR, CB, ROW_BYTES),
+            base + _page_offset(scale_byte_offset, CR, CB, ROW_BYTES),
             quantized,
             other=0,
         )
@@ -370,16 +396,14 @@ def _gather_kernel(
         if ROPE > 0:
             # Halves were stored little-endian; rebuild the BF16 word in place.
             rope = valid & (d >= QUANTIZED)
-            rope_byte = (
-                page_row * DATA_BYTES + VALUES + tl.maximum(d - QUANTIZED, 0) * 2
-            )
+            rope_byte = data_start + VALUES + tl.maximum(d - QUANTIZED, 0) * 2
             lo = tl.load(
-                base + _planar_offset(rope_byte, CR, CB, ROW_BYTES),
+                base + _page_offset(rope_byte, CR, CB, ROW_BYTES),
                 rope,
                 other=0,
             )
             hi = tl.load(
-                base + _planar_offset(rope_byte + 1, CR, CB, ROW_BYTES),
+                base + _page_offset(rope_byte + 1, CR, CB, ROW_BYTES),
                 rope,
                 other=0,
             )
@@ -413,7 +437,7 @@ def _gather_fp4_u32_kernel(
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    # Vectorized 2D gather for 16-byte-aligned page-planar FP4 caches
+    # Vectorized 2D gather for 16-byte-aligned paged FP4 caches
     # ("global" and "index") into contiguous BF16 outputs. Passing cp_vec in
     # 16-byte (4x uint32) units keeps 64-row strided LCM pages on the fast
     # path while preserving 128-bit coalesced loads and stores.
@@ -429,11 +453,12 @@ def _gather_fp4_u32_kernel(
     prow = slot % 64
     pbase = c_u32 + (page[:, None] * (zero64 + cp_vec)) * 4
 
+    data, scales = _row_offsets(prow, 64, words, scale_words, is_global)
     w = tl.arange(0, words)[None, :]
-    word = tl.load(pbase + prow[:, None] * words + w, mask=valid[:, None], other=0)
+    word = tl.load(pbase + data[:, None] + w, mask=valid[:, None], other=0)
     grp = w // words_per_group
     sw_word = tl.load(
-        pbase + 64 * words + prow[:, None] * scale_words + (grp // 4),
+        pbase + scales[:, None] + (grp // 4),
         mask=valid[:, None],
         other=0,
     )
@@ -538,7 +563,7 @@ def _gather_swa_u32_kernel(
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    # Vectorized 2D gather for 16-byte-aligned page-planar FP8 SWA caches
+    # Vectorized 2D gather for 16-byte-aligned paged FP8 SWA caches
     # (512 FP8 bytes = 128 u32 data words + 16 UE8M0 bytes = 4 u32 scale
     # words). cp_vec is in 16-byte (4x uint32) units.
     c_u32 = c_ptr.to(tl.pointer_type(tl.uint32))
@@ -553,11 +578,12 @@ def _gather_swa_u32_kernel(
     prow = slot % 64
     pbase = c_u32 + (page[:, None] * (zero64 + cp_vec)) * 4
 
+    data, scales = _row_offsets(prow, 64, 128, 4, True)
     w = tl.arange(0, 128)[None, :]
-    word = tl.load(pbase + prow[:, None] * 128 + w, mask=valid[:, None], other=0)
+    word = tl.load(pbase + data[:, None] + w, mask=valid[:, None], other=0)
     grp = w // 8
     sw_word = tl.load(
-        pbase + 64 * 128 + prow[:, None] * 4 + (grp // 4),
+        pbase + scales[:, None] + (grp // 4),
         mask=valid[:, None],
         other=0,
     )
@@ -1101,7 +1127,7 @@ def _paged_selected_attention(
     lse,
     compact_attention,
 ):
-    """Read page-planar rows in bounded tiles and pass physical selections to compact attention."""
+    """Read paged rows in bounded tiles and pass physical selections to compact attention."""
     if q.ndim != 3 or q.shape[-1] != 512 or q.dtype != torch.bfloat16 or q.shape[1] < 1:
         raise ValueError("q must be BF16 [tokens, heads, 512]")
     if query_chunk_size < 1:
@@ -1380,7 +1406,7 @@ def _index_scan_kernel(
             ROW_BYTES: tl.constexpr = 132
             byte = tl.load(
                 base[None, :]
-                + _planar_offset(row[None, :] * 128 + d[:, None], CR, CB, ROW_BYTES),
+                + _page_offset(row[None, :] * 128 + d[:, None], CR, CB, ROW_BYTES),
                 valid[None, :],
                 other=0,
             )
@@ -1389,7 +1415,7 @@ def _index_scan_kernel(
             word = tl.full(row.shape, 0, tl.int32)
             for shift in tl.static_range(4):
                 part_byte = tl.load(
-                    base + _planar_offset(scale_base + shift, CR, CB, ROW_BYTES),
+                    base + _page_offset(scale_base + shift, CR, CB, ROW_BYTES),
                     valid,
                     other=0,
                 ).to(tl.int32)
@@ -1399,16 +1425,14 @@ def _index_scan_kernel(
             ROW_BYTES: tl.constexpr = 68
             byte = tl.load(
                 base[None, :]
-                + _planar_offset(
-                    row[None, :] * 64 + d[:, None] // 2, CR, CB, ROW_BYTES
-                ),
+                + _page_offset(row[None, :] * 64 + d[:, None] // 2, CR, CB, ROW_BYTES),
                 valid[None, :],
                 other=0,
             )
             value = _e2m1_decode((byte >> ((d[:, None] % 2) * 4)) & 15)
             scale_byte = tl.load(
                 base[None, :]
-                + _planar_offset(
+                + _page_offset(
                     64 * 64 + row[None, :] * 4 + d[:, None] // 32, CR, CB, ROW_BYTES
                 ),
                 valid[None, :],
@@ -2139,19 +2163,22 @@ def _swa_rope_insert_row(
             tl.store(OUT + out_row * O0 + d * O1, restored.to(tl.bfloat16))
     page = tl.maximum(slot, 0) // P
     row = tl.maximum(slot, 0) % P
+    data_start, scale_start = _row_offsets(
+        row, P, DATA_BYTES, SCALE_BYTES, ROPE_BYTES == 0
+    )
     tl.store(
-        CACHE + page * C0 + row * DATA_BYTES + d,
+        CACHE + page * C0 + data_start + d,
         quantized.to(tl.uint8, bitcast=True),
         live & (d < VALUES),
     )
     if ROPE_BYTES > 0:
         word = rotated.to(tl.bfloat16).to(tl.uint16, bitcast=True)
-        rope_byte = CACHE + page * C0 + row * DATA_BYTES + VALUES + (d - VALUES) * 2
+        rope_byte = CACHE + page * C0 + data_start + VALUES + (d - VALUES) * 2
         tl.store(rope_byte, (word & 0xFF).to(tl.uint8), live & (d >= VALUES))
         tl.store(rope_byte + 1, (word >> 8).to(tl.uint8), live & (d >= VALUES))
     s = tl.arange(0, SCALE_BYTES)
     tl.store(
-        CACHE + page * C0 + P * DATA_BYTES + row * SCALE_BYTES + s,
+        CACHE + page * C0 + scale_start + s,
         tl.where(s < VALUES // GROUP, exponent, 0).to(tl.uint8),
         live,
     )

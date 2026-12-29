@@ -2985,11 +2985,25 @@ which machine it is on. The choice is made once where the model's attention
 config is generated (`configs/deepseek_v41.py`), recorded on the spec, and
 read back by everyone who needs it: the recipe sizes fields and looks up the
 packing from it, the backend names its kernel cache formats from it. Row
-width forces the packing and the plane, so each format owns its own frozen
+width and stride alignment determine the packing. Each format owns frozen
 `group_packing` / `lcm_block_bytes` tables (`deepseek_v41_geometry.py`); the
 geometry module is a table keyed by format name and knows nothing about
 architectures. Adding a platform probe below the config layer would give one
 parent two possible sizes with no single place that decided which.
+
+For V4.1 on Blackwell, the FlashMLA implementation also selects the placement
+of scales. The `v41_interleaved` format stores each token's scale bytes
+immediately after its values. SWA and global pages therefore need strides
+divisible by 528 and 288 bytes respectively for TMA row coordinates.
+The indexer still reads separate value and scale planes with a 512-byte
+page alignment. The recipe packs these constraints together in one FlatKV
+plane. Its parent size is 6,842,880 bytes without DSpark and 14,446,080
+bytes with the three DSpark stages.
+
+The two encodings have identical tensor shapes. The interleaved fields use
+`swa_interleaved` and `global_kv_interleaved` in the transfer contract and
+storage identity. All peers must agree on the encoding before sharing pages.
+Whole-page reads, copies and restores preserve the encoded bytes.
 
 ### Storage vs. visibility
 
