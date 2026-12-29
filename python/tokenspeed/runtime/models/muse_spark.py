@@ -1942,6 +1942,14 @@ class MuseSparkMoE(nn.Module):
             ),
         )
         self.expert_quant_kind = self.experts._quant_kind
+        if (
+            self.expert_quant_kind == "mxfp4"
+            and current_platform().is_cdna4
+            and self.ep_size == 4
+            and mapping.attn.tp_size == 4
+        ):
+            # Select the measured route distribution before warmup and capture.
+            self.experts.plan["routing_profile"] = "muse_spark"
         if self.quantized_experts and self.expert_quant_kind not in {"mxfp4", "nvfp4"}:
             raise ValueError(
                 "Muse Spark quantized experts require NVFP4 or MXFP4 weights"
@@ -3999,7 +4007,7 @@ def _prepare_expert_return(
     layers: nn.ModuleList, iris: MuseIrisState, group: tuple[int, ...], rows: int
 ) -> None:
     """Warm a full prefill chunk and agree on each layer before any peer waits."""
-    from tokenspeed_kernel.ops.moe.gluon import has_current_prefill_aliases
+    from tokenspeed_kernel.ops.moe.gluon import _has_ep4_gdot128_aliases
 
     device = iris.all_reduce.device
     stream = torch.cuda.Stream(device=device, priority=-1)
@@ -4028,7 +4036,12 @@ def _prepare_expert_return(
             == "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
             and experts.plan.get("prepare_routing") is None
             and norm.weight is not None
-            and has_current_prefill_aliases(experts)
+            and _has_ep4_gdot128_aliases(
+                experts.w13_weight_triton_tensor,
+                experts.w13_precision_config.b_mx_scale,
+                experts.w2_weight_triton_tensor,
+                experts.w2_precision_config.b_mx_scale,
+            )
         ):
             split = iris.split_routed_sum(
                 scores,

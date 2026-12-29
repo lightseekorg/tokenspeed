@@ -25,6 +25,7 @@ import importlib.util
 import os
 import sys
 import traceback
+from contextlib import nullcontext
 from functools import partial
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
@@ -63,7 +64,8 @@ def _kernel_test_utils():
     return utils
 
 
-assert_no_triton_compile = _kernel_test_utils().assert_no_triton_compile
+_utils = _kernel_test_utils()
+assert_no_triton_compile = _utils.assert_no_triton_compile
 
 
 def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
@@ -942,7 +944,8 @@ def _muse_tp_owned_forward_worker(
     moe.experts.process_weights_after_loading(moe.experts)
     moe.gate.process_weights_after_loading(moe.gate)
     capacity = chunk_size
-    if expert_ep_size == 4:
+    split_return = expert_ep_size == 4 and chunk_size > 8192
+    if split_return:
         global_server_args_dict["disable_prefill_graph"] = True
         pgm.process_group_manager.register_process_group(
             "gloo", group, dist.new_group(backend="gloo")
@@ -955,7 +958,7 @@ def _muse_tp_owned_forward_worker(
         expert_tp_size=world_size // expert_ep_size,
         max_num_tokens=capacity,
     )
-    if expert_ep_size == 4:
+    if split_return:
         from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
             iris_routed_rmsnorm_weighted_sum_write_through,
         )
@@ -1076,7 +1079,18 @@ def _muse_tp_owned_forward_worker(
             exit_free = run_owned(exit_wait=False).clone()
             # The waiting run's first collective also closes whatever source
             # the exit-free run left open.
-            actual = run_owned(exit_wait=True).clone()
+            record = expert_ep_size == 4 and rows == 192 and step == 0
+            with (
+                _utils.recorded_triton_launches() if record else nullcontext()
+            ) as launches:
+                actual = run_owned(exit_wait=True)
+            if launches is not None:
+                for stage in (1, 2):
+                    wide = f"gluon_mxfp4_moe_stage{stage}_e2m1_wide_gfx950"
+                    direct = f"gluon_mxfp4_moe_stage{stage}_route_tiles_gfx950"
+                    assert launches.count(wide) == 1, launches
+                    assert direct not in launches, launches
+            actual = actual.clone()
             repeat = run_owned(exit_wait=True)
             if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
                 # Only waits differ, so a run that repeats its bits keeps them.
@@ -2112,6 +2126,26 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
             "nccl",
         ),
         8,
+    )
+
+
+def test_muse_ep4_owned_a4w4_forward():
+    _skip_if_unsupported(4, "Muse EP4 A4W4 owned forward")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            4,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=4,
+                chunk_size=8192,
+            ),
+            "nccl",
+        ),
+        4,
     )
 
 

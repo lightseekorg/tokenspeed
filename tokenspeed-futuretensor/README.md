@@ -1,6 +1,6 @@
 # FutureTensor
 
-FutureTensor is a fast distributed safetensors loader for SSD, memory, and RDMA.
+FutureTensor is a fast distributed safetensors loader for SSD, NFS, memory, and RDMA.
 It is published under the `futuretensor` distribution name and its
 `tokenspeed-futuretensor` compatibility name; either installs the `futuretensor`
 Python module.
@@ -13,7 +13,7 @@ Python module.
 | Linux | Linux only. Kernel 5.6 or later for `URING` (io_uring read); Linux 6.5 or later for page-cache detection (`cachestat`). `MMAP` works on older kernels. |
 | NCCL / RCCL | NCCL 2.29 or later, or RCCL 2.29 or later, with host RMA and symmetric windows for multi-rank loading. Single-rank loads and CPU-only preload do not require NCCL or RCCL. |
 | Hardware | NVIDIA GPUs with CUDA and AMD GPUs with ROCm/HIP. Mooncake RDMA needs RDMA-capable NICs; active InfiniBand ports are selected automatically. |
-| Backends | `URING` reads local SSD/NVMe files with direct I/O via io_uring. `MMAP` reads memory files (tmpfs/ramfs) and page-cached files, and is the fallback when io_uring is unavailable. `MOONCAKE` reads preloaded weights from Mooncake Store over RDMA, with TCP also supported. |
+| Backends | `URING` reads local SSD/NVMe and NFS files with direct I/O via io_uring. `MMAP` reads memory files (tmpfs/ramfs) and page-cached files, and is the fallback when io_uring is unavailable. `MOONCAKE` reads preloaded weights from Mooncake Store over RDMA, with TCP also supported. |
 
 ## Design acknowledgements
 

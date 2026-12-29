@@ -491,10 +491,13 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             IrisTopkGatherMerge,
         )
 
+        kvp_size = self.mapping.attn.kvp_size
         if (
             max_rows <= 0
             or not self.owned_decode_topk
-            or not IrisTopkGatherMerge.supported(self.mapping.attn.kvp_size)
+            or not IrisTopkGatherMerge.supported(kvp_size)
+            # Groups whose packets cannot hold the top-k keep the gather: no mailbox.
+            or not IrisTopkGatherMerge.packets_cover_topk(kvp_size, self.index_topk)
         ):
             return 0, 0
         rows = IrisTopkGatherMerge.max_rows_for(max_rows, self.index_topk)
