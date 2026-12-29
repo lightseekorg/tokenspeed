@@ -51,13 +51,14 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 import torch
+
 from tokenspeed_kernel.op_profile import (
     CostRegistry,
     ProfileSession,
@@ -307,6 +308,10 @@ def parse_ascend_profiler_output(ascend_output_dir: str | Path) -> AscendParsedT
     )  # id -> [(dev_pid, dev_tid, dev_ts_ns)]
     h2d_flow_starts: dict[str, tuple[int, int]] = {}  # id -> (tid, ts_ns)
     h2d_flow_ends: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+    trace_hccl_events: list[tuple[int, int, int, int, str, str, int, int, int | None]] = (
+        []
+    )  # (dev_id, mid, sid, task_id, name, op_type, start_ns, end_ns, conn_id)
+    next_hccl_task_id = -1000000
 
     for ev in trace_events:
         if not isinstance(ev, dict):
@@ -358,6 +363,42 @@ def parse_ascend_profiler_output(ascend_output_dir: str | Path) -> AscendParsedT
         conn_id = _parse_int(args.get("connection_id"))
         pid_i = _parse_int(ev.get("pid")) or 0
         tid_i = _parse_int(ev.get("tid")) or 0
+
+        # Top-level device-side HCCL collective ops in trace_view.json (e.g.,
+        # hcom_allGather__, hcom_broadcast__) omit Task Type and use lowercase
+        # "model id". Match only top-level hcom_* spans so low-level HCCL sub-tasks
+        # (Notify_Wait, Notify_Record, Memcpy) carrying group/transport args are
+        # never double-counted as separate kernels.
+        if name.startswith("hcom_") and not (
+            cat in ("cpu_op", "user_annotation", "Operator")
+            or name.startswith(("AscendCL@", "Node@", "__ts_npu_", "tokenspeed."))
+        ):
+            mid_h = _parse_int(args.get("Model Id"))
+            if mid_h is None:
+                mid_h = _parse_int(args.get("model id"))
+            if mid_h is None:
+                mid_h = EAGER_MODEL_ID
+            sid_h = _parse_int(args.get("Physic Stream Id"))
+            if sid_h is None:
+                sid_h = _parse_int(args.get("Stream Id"))
+            if sid_h is None:
+                sid_h = -1
+            tid_h = _parse_int(args.get("Task Id"))
+            if tid_h is None:
+                tid_h = next_hccl_task_id
+                next_hccl_task_id -= 1
+            dev_h = _parse_int(args.get("Device Id")) or 0
+            op_type_h = str(args.get("Task Type") or "COMMUNICATION").strip() or "COMMUNICATION"
+            dev_events_by_loc[(pid_i, tid_i, start_ns)].append(
+                (mid_h, sid_h, tid_h, conn_id)
+            )
+            if conn_id is not None:
+                dev_conn_by_key[(mid_h, sid_h, tid_h)].append((start_ns, conn_id))
+                conn_to_device_keys[conn_id].append((mid_h, sid_h, tid_h, start_ns))
+            trace_hccl_events.append(
+                (dev_h, mid_h, sid_h, tid_h, name, op_type_h, start_ns, end_ns, conn_id)
+            )
+            continue
 
         # Device-side tasks carry Model Id / Task Type in Ascend trace_view.json.
         if "Model Id" in args and "Task Type" in args:
@@ -428,9 +469,8 @@ def parse_ascend_profiler_output(ascend_output_dir: str | Path) -> AscendParsedT
                     if cid is None:
                         cid = next_synth_conn
                         next_synth_conn -= 1
-                        if sid >= 0 and task_id >= 0:
-                            dev_conn_by_key[(mid, sid, task_id)].append((loc[2], cid))
-                            conn_to_device_keys[cid].append((mid, sid, task_id, loc[2]))
+                        dev_conn_by_key[(mid, sid, task_id)].append((loc[2], cid))
+                        conn_to_device_keys[cid].append((mid, sid, task_id, loc[2]))
                     cpu_launch_links.append((cpu_tid, cpu_ts_ns, cid))
 
     kernels: list[NpuKernelEvent] = []
@@ -440,9 +480,18 @@ def parse_ascend_profiler_output(ascend_output_dir: str | Path) -> AscendParsedT
         with kcsv.open("r", encoding="utf-8", newline="") as fp:
             reader = csv.DictReader(fp)
             for row in reader:
+                name = str(row.get("Name") or "").strip()
+                op_type = str(row.get("Type") or "").strip()
+                core = str(row.get("Accelerator Core") or "").strip()
                 mid = _parse_int(row.get("Model ID"))
                 start_ns = _us_to_ns(row.get("Start Time(us)"))
                 dur_us = _parse_float(row.get("Duration(us)"))
+                if mid is None and (
+                    core.upper() in ("HCCL", "COMMUNICATION")
+                    or name.startswith("hcom_")
+                    or op_type.lower().startswith("hcom_")
+                ):
+                    mid = EAGER_MODEL_ID
                 if mid is None or start_ns is None or dur_us is None:
                     continue
                 dur_ns = max(0.0, dur_us * 1000.0)
@@ -450,10 +499,7 @@ def parse_ascend_profiler_output(ascend_output_dir: str | Path) -> AscendParsedT
                 dev_id = _parse_int(row.get("Device_id")) or 0
                 sid = _parse_int(row.get("Stream ID"))
                 tid = _parse_int(row.get("Task ID"))
-                name = str(row.get("Name") or "").strip()
-                op_type = str(row.get("Type") or "").strip()
                 op_state = str(row.get("OP State") or "").strip()
-                core = str(row.get("Accelerator Core") or "").strip()
                 shapes = str(row.get("Input Shapes") or "").strip()
                 is_summary = sid is None or tid is None
                 conn_id: int | None = None
@@ -494,6 +540,59 @@ def parse_ascend_profiler_output(ascend_output_dir: str | Path) -> AscendParsedT
                     summary_comm_rows.append(ev_obj)
                 else:
                     kernels.append(ev_obj)
+
+    # Merge HCCL collective events observed in trace_view.json (e.g., hcom_allGather__,
+    # hcom_broadcast__) that were omitted from kernel_details.csv or only appeared as
+    # Stream/Task-less summary rows, preserving async_npu flow connection_ids.
+    if trace_hccl_events:
+        existing_by_name: dict[str, list[int]] = defaultdict(list)
+        for k in kernels:
+            existing_by_name[k.name].append(k.start_ns)
+        for (
+            dev_h,
+            mid_h,
+            sid_h,
+            tid_h,
+            name_h,
+            op_type_h,
+            start_h,
+            end_h,
+            orig_conn_h,
+        ) in trace_hccl_events:
+            # Avoid injecting synthetic negative task IDs into captured graph
+            # model IDs whose static task maps require stable (model, stream, task) keys.
+            if mid_h != EAGER_MODEL_ID and (sid_h < 0 or tid_h < 0):
+                continue
+            if any(abs(ts - start_h) <= 50_000 for ts in existing_by_name.get(name_h, ())):
+                continue
+            conn_h = orig_conn_h
+            if conn_h is None:
+                cands = dev_conn_by_key.get((mid_h, sid_h, tid_h))
+                if cands:
+                    cand_list = list(cands)
+                    _, conn_h = cand_list.pop(0)
+                    dev_conn_by_key[(mid_h, sid_h, tid_h)] = deque(cand_list)
+            kernels.append(
+                NpuKernelEvent(
+                    device_id=dev_h,
+                    model_id=mid_h,
+                    stream_id=sid_h,
+                    task_id=tid_h,
+                    name=name_h,
+                    normalized_name=normalize_npu_kernel_name(name_h),
+                    op_type=op_type_h,
+                    op_state="dynamic",
+                    accelerator_core="COMMUNICATION",
+                    start_ns=start_h,
+                    end_ns=end_h,
+                    duration_ns=float(max(0, end_h - start_h)),
+                    input_shapes="",
+                    hardware_pmu=None,
+                    connection_id=conn_h,
+                    is_summary_row=False,
+                )
+            )
+            existing_by_name[name_h].append(start_h)
 
     kernels.sort(key=lambda k: (k.start_ns, k.stream_id, k.task_id))
     model_executes.sort(key=lambda m: m.start_ns)
@@ -736,9 +835,54 @@ def attribute_eager_kernels(
                 assigned_kernel_ids.add(id(k))
                 result[owner].append(k)
 
-    # Secondary fallback: if a kernel lacked connection_id in trace_view.json,
-    # fall back only when exactly one non-overlapping target scope overlaps its
-    # launch window (common in minimal synthetic unit fixtures).
+    # Secondary fallback:
+    # (a) When HCCL collectives (either in kernels or summary_comm_rows) lacked an
+    #     explicit async_npu flow link, match them to an unmatched target scope whose
+    #     CPU span overlaps or launches immediately before the collective.
+    # (b) In minimal synthetic CSV-only fixtures with no connection_ids at all,
+    #     fall back to enclosing CPU span overlap.
+    unassigned_hccl: list[NpuKernelEvent] = [
+        k
+        for k in eager_kernels
+        if id(k) not in assigned_kernel_ids
+        and (
+            k.accelerator_core.upper() in ("HCCL", "COMMUNICATION")
+            or k.name.startswith("hcom_")
+        )
+    ]
+    hccl_existing_spans = [(k.name, k.start_ns) for k in eager_kernels]
+    for sc in parsed.summary_comm_rows:
+        if (
+            sc.model_id == EAGER_MODEL_ID
+            and sc.name.startswith("hcom_")
+            and not any(
+                nm == sc.name and abs(ts - sc.start_ns) <= 50_000
+                for nm, ts in hccl_existing_spans
+            )
+        ):
+            unassigned_hccl.append(sc)
+    if unassigned_hccl:
+        unmatched_ranges = [r for r in target_ranges if r.name not in result]
+        for k in unassigned_hccl:
+            cands = [
+                r
+                for r in unmatched_ranges
+                if r.start_ns - 50_000 <= k.start_ns <= r.end_ns + 5_000_000
+                and k.end_ns >= r.start_ns
+            ]
+            if not cands:
+                continue
+            cands.sort(
+                key=lambda r: (
+                    0 if r.start_ns <= k.start_ns <= r.end_ns else 1,
+                    abs(k.start_ns - r.start_ns),
+                    r.end_ns - r.start_ns,
+                )
+            )
+            owner = cands[0].name
+            assigned_kernel_ids.add(id(k))
+            result[owner].append(k)
+
     unassigned = [k for k in eager_kernels if id(k) not in assigned_kernel_ids]
     if unassigned and not by_conn:
         for k in unassigned:
@@ -1129,6 +1273,8 @@ class _NpuEagerObserver:
         max_metadata_bytes: int | None = None,
     ) -> None:
         self.max_metadata_bytes = max_metadata_bytes
+        self.scopes: list[dict[str, Any]] = []
+        self._stack: list[int] = []
         self._pending: list[tuple[dict, str, torch.Tensor, Any | None]] = []
         self._pending_bytes = 0
         self._discarded = False
@@ -1139,9 +1285,22 @@ class _NpuEagerObserver:
 
     @contextmanager
     def record_func(self, label: str, *, display_name: str) -> Iterator[None]:
-        del display_name
-        with torch.profiler.record_function(label):
-            yield
+        scope_id = len(self.scopes)
+        parent = self._stack[-1] if self._stack else None
+        self.scopes.append(
+            {
+                "scope_id": scope_id,
+                "parent_scope_id": parent,
+                "trace_label": label,
+                "display_name": display_name,
+            }
+        )
+        self._stack.append(scope_id)
+        try:
+            with torch.profiler.record_function(label):
+                yield
+        finally:
+            self._stack.pop()
 
     def snapshot_integer_values(
         self, source: torch.Tensor, target: dict[str, Any], name: str
@@ -1579,7 +1738,10 @@ class NpuAclprofTimelineSession:
         for session, observer in self._pending_eager:
             observer.resolve_pending()
             if session.ops or session.layers:
-                self._eager_sessions.append(session.report(costs=self.costs))
+                erep = session.report(costs=self.costs)
+                if getattr(observer, "scopes", None):
+                    erep["eager_scopes"] = list(observer.scopes)
+                self._eager_sessions.append(erep)
         self._pending_eager.clear()
 
         for replay in self._replays:
@@ -2000,10 +2162,31 @@ class NpuAclprofTimelineSession:
             for ev_list in eager_op_evs.values():
                 covered_event_ids.update(id(e) for e in ev_list)
 
-            # Map layer -> descendant ops via (iter_id, layer_id, occurrence).
+            # Map layer/model -> descendant ops using the recorded eager scope tree
+            # (separating target vs draft models cleanly); fall back to
+            # (iter_id, layer_id, occurrence) only for fixtures without eager_scopes.
             layer_desc: dict[str, list[str]] = {}
+            eager_scopes_raw = erep.get("eager_scopes") or ()
+            if eager_scopes_raw:
+                es_id_to_label = {
+                    s["scope_id"]: s["trace_label"]
+                    for s in eager_scopes_raw
+                    if "scope_id" in s
+                }
+                es_children: dict[int, list[int]] = defaultdict(list)
+                for s in eager_scopes_raw:
+                    pid = s.get("parent_scope_id")
+                    if pid is not None and "scope_id" in s:
+                        es_children[pid].append(s["scope_id"])
+                for s in eager_scopes_raw:
+                    if "scope_id" in s:
+                        layer_desc[s["trace_label"]] = _descendant_ops(
+                            s["scope_id"], es_children, es_id_to_label, e_op_labels
+                        )
             for ly in erep["layers"]:
                 ly_lbl = ly["trace_label"]
+                if ly_lbl in layer_desc:
+                    continue
                 if ly.get("layer_id") is None:
                     layer_desc[ly_lbl] = [
                         op["trace_label"]

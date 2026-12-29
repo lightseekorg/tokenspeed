@@ -1456,3 +1456,331 @@ def test_ascend_rmsnorm_x_arg_and_silu_mul_costs():
     assert res_rms_cost.compute_type == "fp32_vector"
     assert res_rms_cost.estimated_hbm_bytes == 4 * 8 * 4096 * 2 + 4096 * 4
 
+
+def test_eager_hccl_collectives_and_multi_model_scope_isolation(tmp_path):
+    """Verify HCCL hcom_* collectives and multi-model eager_scopes isolation."""
+    from tokenspeed_kernel.profile_costs import default_cost_registry
+    from tokenspeed_kernel.profile_npu_aclprof import (
+        EAGER_MODEL_ID,
+        NpuAclprofTimelineSession,
+        parse_ascend_profiler_output,
+    )
+
+    # Synthetic eager trace matching real CANN Ascend schema:
+    # - Target model runs 1 AI_CORE GEMM + 1 HCCL allGather (lowercase "model id",
+    #   connection_id via Node@launch, Stream/Task N/A in kernel_details.csv)
+    # - Draft model runs 1 AI_CORE GEMM + 1 HCCL broadcast (queued far behind CPU launch)
+    # - Low-level HCCL sub-tasks (Notify_Wait with group name / transport type) MUST
+    #   NOT be double-counted as separate kernels.
+    t0 = 10000
+    kcsv_rows = [
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "10",
+            "Stream ID": "5",
+            "Name": "aclnnMatmul_MatMulV3",
+            "Type": "MatMulV3",
+            "OP State": "dynamic",
+            "Accelerator Core": "AI_CORE",
+            "Start Time(us)": f"{t0 + 10}.0",
+            "Duration(us)": "100.0",
+            "aic_mac_ratio": "0.50",
+        },
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "N/A",
+            "Stream ID": "N/A",
+            "Name": "hcom_allGather__001",
+            "Type": "hcom_allGather_",
+            "OP State": "",
+            "Accelerator Core": "COMMUNICATION",
+            "Start Time(us)": f"{t0 + 120}.0",
+            "Duration(us)": "40.0",
+        },
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "11",
+            "Stream ID": "5",
+            "Name": "aclnnMatmul_MatMulV3",
+            "Type": "MatMulV3",
+            "OP State": "dynamic",
+            "Accelerator Core": "AI_CORE",
+            "Start Time(us)": f"{t0 + 210}.0",
+            "Duration(us)": "20.0",
+            "aic_mac_ratio": "0.25",
+        },
+    ]
+    tevs = [
+        # Target model op 1: MatMul
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "op:target_mm",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0}.0",
+            "dur": 20.0,
+        },
+        {
+            "ph": "X",
+            "name": "AscendCL@aclrtLaunchKernel",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 5}.0",
+            "dur": 2.0,
+            "args": {"Thread Id": 10, "connection_id": 101},
+        },
+        {
+            "ph": "X",
+            "name": "aclnnMatmul_MatMulV3",
+            "pid": 0,
+            "tid": 5,
+            "ts": f"{t0 + 10}.0",
+            "dur": 100.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "AI_CORE",
+                "Physic Stream Id": 5,
+                "Task Id": 10,
+                "connection_id": 101,
+            },
+        },
+        # Target model op 2: HCCL allGather (matches real CANN trace_view.json schema)
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "op:target_gather",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 25}.0",
+            "dur": 25.0,
+        },
+        {
+            "ph": "X",
+            "name": "Node@launch",
+            "pid": 2,
+            "tid": 10,
+            "ts": f"{t0 + 30}.0",
+            "dur": 5.0,
+            "args": {
+                "Thread Id": 10,
+                "Mode": "launch",
+                "item_id": "hcom_allGather_",
+                "connection_id": 102,
+            },
+        },
+        {
+            "ph": "X",
+            "name": "hcom_allGather__001",
+            "pid": 9,
+            "tid": 0,
+            "ts": f"{t0 + 120}.0",
+            "dur": 40.0,
+            "args": {
+                "rank_size": 8,
+                "connection_id": 102,
+                "model id": EAGER_MODEL_ID,
+            },
+        },
+        # Low-level HCCL sub-task that must be ignored
+        {
+            "ph": "X",
+            "name": "Notify_Wait",
+            "pid": 9,
+            "tid": 1,
+            "ts": f"{t0 + 121}.0",
+            "dur": 10.0,
+            "args": {"group name": "tp8", "transport type": "SDMA"},
+        },
+        # Draft model op 1: MatMul
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "op:draft_mm",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 60}.0",
+            "dur": 20.0,
+        },
+        {
+            "ph": "X",
+            "name": "AscendCL@aclrtLaunchKernel",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 65}.0",
+            "dur": 2.0,
+            "args": {"Thread Id": 10, "connection_id": 103},
+        },
+        {
+            "ph": "X",
+            "name": "aclnnMatmul_MatMulV3",
+            "pid": 0,
+            "tid": 5,
+            "ts": f"{t0 + 210}.0",
+            "dur": 20.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "AI_CORE",
+                "Physic Stream Id": 5,
+                "Task Id": 11,
+                "connection_id": 103,
+            },
+        },
+        # Draft model op 2: HCCL broadcast queued well after CPU launch
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "op:draft_bcast",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 90}.0",
+            "dur": 20.0,
+        },
+        {
+            "ph": "X",
+            "name": "Node@launch",
+            "pid": 2,
+            "tid": 10,
+            "ts": f"{t0 + 95}.0",
+            "dur": 4.0,
+            "args": {
+                "Thread Id": 10,
+                "Mode": "launch",
+                "item_id": "hcom_broadcast_",
+                "connection_id": 104,
+            },
+        },
+        {
+            "ph": "X",
+            "name": "hcom_broadcast__002",
+            "pid": 9,
+            "tid": 0,
+            "ts": f"{t0 + 235}.0",
+            "dur": 12.0,
+            "args": {
+                "rank_size": 8,
+                "connection_id": 104,
+                "model id": EAGER_MODEL_ID,
+            },
+        },
+    ]
+    out_dir = _write_ascend_output(tmp_path, kernel_rows=kcsv_rows, trace_events=tevs)
+
+    parsed = parse_ascend_profiler_output(out_dir)
+    hccl_names = {k.name for k in parsed.kernels if k.accelerator_core == "COMMUNICATION"}
+    assert hccl_names == {"hcom_allGather__001", "hcom_broadcast__002"}
+    assert all(k.name != "Notify_Wait" for k in parsed.kernels)
+
+    hw = _ascend_hardware()
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    sess = NpuAclprofTimelineSession(
+        run_id="hccl-multi-model",
+        rank=0,
+        hardware=hw,
+        costs=costs,
+        output_dir=tmp_path,
+    )
+    erep = {
+        "ops": [
+            {
+                "trace_label": "op:target_mm",
+                "op_name": "gemm.mm",
+                "implementation": "ascend_mm",
+                "cost_rule": "mm.v1",
+                "iter_id": 1,
+                "layer_id": 0,
+                "occurrence": 0,
+                "error": None,
+            },
+            {
+                "trace_label": "op:target_gather",
+                "op_name": "longcat.tls_prefill_gather",
+                "implementation": "hccl_allgather",
+                "cost_rule": "comm.v1",
+                "iter_id": 1,
+                "layer_id": 0,
+                "occurrence": 0,
+                "error": None,
+            },
+            {
+                "trace_label": "op:draft_mm",
+                "op_name": "gemm.mm",
+                "implementation": "ascend_mm",
+                "cost_rule": "mm.v1",
+                "iter_id": 1,
+                "layer_id": 0,
+                "occurrence": 1,
+                "error": None,
+            },
+            {
+                "trace_label": "op:draft_bcast",
+                "op_name": "sampling.broadcast_verify",
+                "implementation": "hccl_broadcast",
+                "cost_rule": "comm.v1",
+                "iter_id": 1,
+                "layer_id": None,
+                "occurrence": None,
+                "error": None,
+            },
+        ],
+        "layers": [
+            {
+                "trace_label": "model:target",
+                "module_path": "TargetModel",
+                "module_type": "TargetModel",
+                "iter_id": 1,
+                "layer_id": None,
+                "occurrence": 0,
+                "error": None,
+            },
+            {
+                "trace_label": "model:draft",
+                "module_path": "DraftModel",
+                "module_type": "DraftModel",
+                "iter_id": 1,
+                "layer_id": None,
+                "occurrence": 1,
+                "error": None,
+            },
+        ],
+        "eager_scopes": [
+            {"scope_id": 0, "parent_scope_id": None, "trace_label": "model:target", "display_name": "TargetModel"},
+            {"scope_id": 1, "parent_scope_id": 0, "trace_label": "op:target_mm", "display_name": "mm"},
+            {"scope_id": 2, "parent_scope_id": 0, "trace_label": "op:target_gather", "display_name": "gather"},
+            {"scope_id": 3, "parent_scope_id": None, "trace_label": "model:draft", "display_name": "DraftModel"},
+            {"scope_id": 4, "parent_scope_id": 3, "trace_label": "op:draft_mm", "display_name": "mm"},
+            {"scope_id": 5, "parent_scope_id": 3, "trace_label": "op:draft_bcast", "display_name": "bcast"},
+        ],
+        "analysis": {
+            "ops": [
+                {"trace_label": "op:target_mm", "cost": {"useful_flops": 20_000_000_000, "compute_type": "bf16_cube", "estimated_hbm_bytes": 10_000_000}},
+                {"trace_label": "op:target_gather", "cost": {"useful_flops": 0, "compute_type": None, "estimated_hbm_bytes": 1_000_000}},
+                {"trace_label": "op:draft_mm", "cost": {"useful_flops": 2_000_000_000, "compute_type": "bf16_cube", "estimated_hbm_bytes": 2_000_000}},
+                {"trace_label": "op:draft_bcast", "cost": {"useful_flops": 0, "compute_type": None, "estimated_hbm_bytes": 4096}},
+            ]
+        },
+    }
+    summary = sess.export_from_parsed(
+        parsed,
+        replays=[],
+        eager_sessions=[erep],
+        trace_path=tmp_path / "trace.json.gz",
+        summary_path=tmp_path / "summary.json",
+    )
+    by_lbl = {row["trace_label"]: row for row in summary["scopes"]}
+    assert by_lbl["op:target_gather"]["gpu_duration_ns"] == pytest.approx(40_000.0)
+    assert by_lbl["op:draft_bcast"]["gpu_duration_ns"] == pytest.approx(12_000.0)
+    # TargetModel and DraftModel have distinct wall spans and 100% op coverage!
+    assert by_lbl["model:target"]["covered_op_count"] == 2
+    assert by_lbl["model:target"]["op_count"] == 2
+    assert by_lbl["model:target"]["gpu_duration_ns"] == pytest.approx(150_000.0)
+    assert by_lbl["model:target"]["mfu"] is not None and by_lbl["model:target"]["mfu"] > 0
+    assert by_lbl["model:draft"]["covered_op_count"] == 2
+    assert by_lbl["model:draft"]["op_count"] == 2
+    assert by_lbl["model:draft"]["gpu_duration_ns"] == pytest.approx(37_000.0)
+    assert by_lbl["model:draft"]["mfu"] is not None and by_lbl["model:draft"]["mfu"] > 0
+
+
