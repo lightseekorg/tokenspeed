@@ -10,17 +10,15 @@ TokenSpeed supports opt-in op-, layer-, and model-level MFU, estimated MBU, and 
 
 ## Runtime Usage (`--enable-utilization-profiler` + `/start_profile`)
 
-Launch the server (e.g. a single canary replica) with `--enable-utilization-profiler`:
+Launch the server with `--enable-utilization-profiler`:
 
 ```bash
-python -m tokenspeed.launch_server ... --enable-utilization-profiler
-# Optional overrides:
+tokenspeed serve --model-path <MODEL_PATH> --enable-utilization-profiler
+# Optional override (omitting it auto-matches the active device):
 #   --utilization-hardware-profile docs/hardware-profiles/nvidia-h200-sxm-141gb.yaml
-#   --utilization-profiler-ranks 0
-#   --utilization-capture-graph-snapshots   # opt-in full in-graph integer snapshots
 ```
 
-- At startup, TokenSpeed auto-matches the active GPU against `docs/hardware-profiles/`, captures static CUDA Graph node ownership with **zero in-graph observer GPU nodes and zero snapshot VRAM by default**, and immediately calls `cuptiUnsubscribe()` so idle serving runs unchanged.
+- At startup, every rank auto-matches the active GPU against `docs/hardware-profiles/` (matching `torch.profiler`'s per-rank `/start_profile` lifecycle), captures static CUDA Graph node ownership with **zero in-graph observer GPU nodes and zero snapshot VRAM**, and immediately calls `cuptiUnsubscribe()` so idle serving runs unchanged.
 - Trigger collection on demand via `/start_profile` with `activities: ["UTILIZATION"]` (passing `output_dir`, `profile_id`, `start_step`, and `num_steps` per window), and finish with `/stop_profile` (or automatically after `num_steps`). Exports run asynchronously on a background thread using atomic temp-file replacement to `rank-N.<profile_id>.cupti.{trace.json.gz,utilization.json}`.
 - Because `cuptiUnsubscribe()` releases the process subscriber slot after graph capture, separate `/start_profile` windows alternate cleanly between `activities: ["UTILIZATION"]` (CUPTI) and `activities: ["CPU", "GPU"]` (native `torch.profiler`) without restarting the server.
 

@@ -1512,9 +1512,6 @@ def test_server_args_utilization_profiler_cli_and_validation():
             "--enable-utilization-profiler",
             "--utilization-hardware-profile",
             "docs/hardware-profiles/nvidia-h200-sxm-141gb.yaml",
-            "--utilization-profiler-ranks",
-            "0",
-            "--utilization-capture-graph-snapshots",
         ]
     )
     assert parsed.enable_utilization_profiler is True
@@ -1522,17 +1519,18 @@ def test_server_args_utilization_profiler_cli_and_validation():
         parsed.utilization_hardware_profile
         == "docs/hardware-profiles/nvidia-h200-sxm-141gb.yaml"
     )
-    assert parsed.utilization_profiler_ranks == [0]
-    assert parsed.utilization_capture_graph_snapshots is True
+    for removed_flag in (
+        "--utilization-profiler-ranks",
+        "--utilization-capture-graph-snapshots",
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--model-path", "dummy", removed_flag])
 
     def _run_validate(**overrides):
         obj = SimpleNamespace(
             **{
                 "enable_utilization_profiler": False,
                 "utilization_hardware_profile": None,
-                "utilization_profiler_ranks": None,
-                "utilization_capture_graph_snapshots": False,
-                "mapping": SimpleNamespace(world_size=4),
                 **overrides,
             }
         )
@@ -1540,28 +1538,11 @@ def test_server_args_utilization_profiler_cli_and_validation():
 
     _run_validate()
     _run_validate(enable_utilization_profiler=True)
-    _run_validate(enable_utilization_profiler=True, utilization_profiler_ranks=[0, 2])
-    for bad_kw, msg in (
-        (
-            {"utilization_hardware_profile": "hw.yaml"},
-            "without --enable-utilization-profiler",
-        ),
-        ({"utilization_profiler_ranks": [0]}, "without --enable-utilization-profiler"),
-        (
-            {"utilization_capture_graph_snapshots": True},
-            "without --enable-utilization-profiler",
-        ),
-        (
-            {"enable_utilization_profiler": True, "utilization_profiler_ranks": [0, 0]},
-            "distinct nonnegative integers",
-        ),
-        (
-            {"enable_utilization_profiler": True, "utilization_profiler_ranks": [4]},
-            "outside world_size",
-        ),
-    ):
-        with pytest.raises(ValueError, match=msg):
-            _run_validate(**bad_kw)
+    _run_validate(
+        enable_utilization_profiler=True, utilization_hardware_profile="hw.yaml"
+    )
+    with pytest.raises(ValueError, match="without --enable-utilization-profiler"):
+        _run_validate(utilization_hardware_profile="hw.yaml")
 
 
 def test_runtime_utilization_profile_from_cli_and_dynamic_windows(
@@ -1574,17 +1555,18 @@ def test_runtime_utilization_profile_from_cli_and_dynamic_windows(
     model = torch.nn.Module()
     model.model = _toy_model(lambda: torch.nn.Linear(4, 4))
 
-    assert (
-        RuntimeUtilizationProfile.from_cli(
-            model=model,
-            model_id="toy",
-            rank=1,
-            device="cuda:1",
-            enforce_eager=False,
-            hardware=str(hw_path),
-        )
-        is None
+    # Every rank arms utilization profiling identically to torch.profiler's per-rank lifecycle.
+    prof_rank1 = RuntimeUtilizationProfile.from_cli(
+        model=model,
+        model_id="toy",
+        rank=1,
+        device="cuda:1",
+        enforce_eager=False,
+        hardware=str(hw_path),
     )
+    assert prof_rank1 is not None and prof_rank1.rank == 1
+    assert prof_rank1.config.ranks is None
+    prof_rank1.close()
 
     # Eager mode also uses the unified CUPTI backend (no second torch-utilization path).
     prof_eager = RuntimeUtilizationProfile.from_cli(

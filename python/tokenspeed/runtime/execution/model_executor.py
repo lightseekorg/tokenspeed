@@ -596,8 +596,6 @@ class ModelExecutorConfig:
     # ====== UTILIZATION PROFILER =========
     enable_utilization_profiler: bool = False
     utilization_hardware_profile: str | None = None
-    utilization_profiler_ranks: list[int] | None = None
-    utilization_capture_graph_snapshots: bool = False
 
     @property
     def spec_draft_tree(self) -> bool:
@@ -710,10 +708,6 @@ class ModelExecutorConfig:
             disable_capturable_grammar=server_args.disable_capturable_grammar,
             enable_utilization_profiler=server_args.enable_utilization_profiler,
             utilization_hardware_profile=server_args.utilization_hardware_profile,
-            utilization_profiler_ranks=server_args.utilization_profiler_ranks,
-            utilization_capture_graph_snapshots=(
-                server_args.utilization_capture_graph_snapshots
-            ),
         )
 
 
@@ -776,10 +770,6 @@ class ModelExecutor:
                 device=config.device,
                 enforce_eager=config.enforce_eager,
                 hardware=config.utilization_hardware_profile,
-                ranks=config.utilization_profiler_ranks,
-                capture_graph_integer_snapshots=(
-                    config.utilization_capture_graph_snapshots
-                ),
                 mapping=model_runner.mapping,
             )
             if config.enable_utilization_profiler

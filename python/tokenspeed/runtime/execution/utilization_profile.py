@@ -395,14 +395,13 @@ class RuntimeUtilizationProfile:
         device,
         enforce_eager: bool,
         hardware: str | None = None,
-        ranks: list[int] | None = None,
-        capture_graph_integer_snapshots: bool = False,
         mapping=None,
     ):
         """Construct a utilization profile from --enable-utilization-profiler CLI args.
 
-        Uses one unified TimelineBackend path (CUPTI on CUDA) for both CUDA Graph and
-        eager execution, with zero in-graph observer nodes by default.
+        Uses one unified TimelineBackend path (CUPTI on CUDA) across all ranks
+        (matching torch.profiler's per-rank /start_profile lifecycle), with zero
+        in-graph observer nodes.
         """
         dev_type = torch.device(device).type
         if dev_type == "cuda" and torch.version.hip is not None:
@@ -414,7 +413,6 @@ class RuntimeUtilizationProfile:
         else:
             hw_profile, resolved_path = HardwareProfile.auto_discover(device=device)
             hw_path = str(resolved_path)
-        selected_ranks = [0] if ranks is None else list(ranks)
         config = UtilizationProfileConfig(
             run_id="utilization",
             output_dir="",
@@ -425,10 +423,10 @@ class RuntimeUtilizationProfile:
             max_scopes=8192,
             hbm_policy="logical_io_once",
             backend=backend,
-            ranks=selected_ranks,
+            ranks=None,
             async_export=True,
             allow_repeatable_windows=True,
-            capture_graph_integer_snapshots=capture_graph_integer_snapshots,
+            capture_graph_integer_snapshots=False,
         )
         if torch.distributed.is_initialized():
             from tokenspeed_kernel.profile_communication import (
@@ -451,8 +449,6 @@ class RuntimeUtilizationProfile:
                 device=device,
                 cpu_group=pg_manager.get_process_group("gloo", world_ranks),
             )
-        if rank not in selected_ranks:
-            return None
         return cls(
             config,
             model=model,
