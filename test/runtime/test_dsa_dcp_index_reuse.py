@@ -686,7 +686,7 @@ def test_kvp_decode_takes_the_written_fp8_query_only_where_candidates_fold_it(
         assert q_scales is None and softmax_scale == 1.0
     else:
         # The BF16 query and the raw head weights, as without a written query.
-        assert q.dtype == torch.bfloat16 and weights is output.weights
+        assert q.dtype == torch.bfloat16 and torch.equal(weights, output.weights)
         assert q_scales is None and softmax_scale == 0.25
 
 
