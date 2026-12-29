@@ -1498,6 +1498,7 @@ class ForwardStepRunner:
             _refresh_draft()
             verify_layout = resolve_verify_layout()
 
+        self.attn_backend.arm_async_decode_prep()
         self.attn_backend.refresh_decode_metadata(
             padded_bs,
             actual_bs,
@@ -1922,6 +1923,7 @@ class ForwardStepRunner:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)
             try:
+                self.attn_backend.wait_pending_decode_prep()
                 if captured.state_commit is not None:
                     captured.state_commit.prepare_replay()
                 with (
@@ -1955,6 +1957,7 @@ class ForwardStepRunner:
 
             result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
+            self.attn_backend.wait_pending_decode_prep()
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
         # Adaptive graphs can commit through their layout even without a

@@ -250,6 +250,14 @@ class Qwen4ExpBackend(AttentionBackend):
         for backend in self.child_backends():
             backend.refresh_decode_metadata(*args, **kwargs)
 
+    def arm_async_decode_prep(self) -> None:
+        for backend in self.child_backends():
+            backend.arm_async_decode_prep()
+
+    def wait_pending_decode_prep(self) -> None:
+        for backend in self.child_backends():
+            backend.wait_pending_decode_prep()
+
     def configure_runtime(self, **kwargs) -> None:
         self._full_attn_backend.configure_runtime(**kwargs)
 

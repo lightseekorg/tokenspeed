@@ -1806,6 +1806,11 @@ def triton_gdn_retained_round(
     state_dtype,
     verify_width,
     taps,
+    fold_stream=None,
+    fold_ready_event=None,
+    fold_done_event=None,
+    round_scratch=None,
+    round_count=None,
 ):
     from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
         GDN_HISTORY_TILE,
@@ -1825,14 +1830,25 @@ def triton_gdn_retained_round(
     }[state_dtype]
 
     device = write_pages.device
-    selected_rows = torch.empty((batch,), dtype=torch.int32, device=device)
-    selected_lens = torch.empty((batch,), dtype=torch.int32, device=device)
-    selected_heads = (
-        torch.empty((batch,), dtype=torch.int32, device=device)
-        if accepted is not None
-        else selected_rows
-    )
-    selected_count = torch.empty((1,), dtype=torch.int32, device=device)
+    if round_scratch is not None and round_count is not None:
+        selected_rows = round_scratch[0, :batch]
+        selected_lens = round_scratch[1, :batch]
+        selected_heads = (
+            round_scratch[2, :batch] if accepted is not None else selected_rows
+        )
+        selected_count = round_count
+    else:
+        selected_rows = torch.empty((batch,), dtype=torch.int32, device=device)
+        selected_lens = torch.empty((batch,), dtype=torch.int32, device=device)
+        selected_heads = (
+            torch.empty((batch,), dtype=torch.int32, device=device)
+            if accepted is not None
+            else selected_rows
+        )
+        selected_count = torch.empty((1,), dtype=torch.int32, device=device)
+
+    enable_pdl = pdl_enabled()
+    pdl_kw = {"launch_pdl": True} if enable_pdl else {}
     gdn_retained_round_select_kernel[(1,)](
         slot_state,
         slots,
@@ -1859,88 +1875,124 @@ def triton_gdn_retained_round(
         TAPS=taps,
         ACCEPT=accepted is not None,
         BLOCK=256,
+        ENABLE_PDL=enable_pdl,
         num_warps=4,
+        **pdl_kw,
     )
     platform = current_platform()
     heads, value_heads, key_dim, value_dim = geometry
     single_history_tile = capacity <= GDN_HISTORY_TILE.value
-    if (
-        accepted is None
-        and single_history_tile
-        and state_dtype == torch.float32
-        and key_dim <= 128
-        and value_dim >= 16
-    ):
-        bk = max(16, triton.next_power_of_2(key_dim))
-        bv = 16
-        n_progs = min(16 * platform.sm_count, batch * layers * value_heads)
-        dot_precision = "tf32x3" if platform.is_nvidia else "ieee"
-        gdn_retained_round_head_fold_kernel[(n_progs,)](
+    use_async_stream = (
+        fold_stream is not None
+        and fold_ready_event is not None
+        and fold_done_event is not None
+    )
+    if use_async_stream:
+        caller_stream = torch.cuda.current_stream(device)
+        fold_ready_event.record(caller_stream)
+        fold_stream.wait_event(fold_ready_event)
+        if round_scratch is None:
+            selected_rows.record_stream(fold_stream)
+            selected_lens.record_stream(fold_stream)
+            if accepted is not None:
+                selected_heads.record_stream(fold_stream)
+            selected_count.record_stream(fold_stream)
+        read_pages.record_stream(fold_stream)
+        write_pages.record_stream(fold_stream)
+
+    def _launch_fold() -> None:
+        if (
+            accepted is None
+            and single_history_tile
+            and state_dtype == torch.float32
+            and key_dim <= 128
+            and value_dim >= 16
+        ):
+            bk = max(16, triton.next_power_of_2(key_dim))
+            bv = 16
+            n_progs = min(16 * platform.sm_count, batch * layers * value_heads)
+            dot_precision = "tf32x3" if platform.is_nvidia else "ieee"
+            num_warps = 4 if platform.is_nvidia else 2
+            gdn_retained_round_head_fold_kernel[(n_progs,)](
+                records,
+                slots,
+                read_pages,
+                write_pages,
+                selected_rows,
+                selected_lens,
+                selected_count,
+                state_addresses,
+                state_strides,
+                group_indices,
+                read_pages.stride(0),
+                write_pages.stride(0),
+                records.stride(1),
+                records.stride(0),
+                LAYERS=layers,
+                H=heads,
+                HV=value_heads,
+                K=key_dim,
+                V=value_dim,
+                BK=bk,
+                BV=bv,
+                STATE_DTYPE=state_tl_dtype,
+                DOT_PRECISION=dot_precision,
+                ENABLE_PDL=enable_pdl,
+                num_warps=num_warps,
+                num_stages=2,
+                **pdl_kw,
+            )
+            return
+
+        tiles, _budget, config = _retained_fold_tiles(
+            geometry,
+            state_dtype,
+            capacity,
+            fp32_tile_limit=64 if platform.is_nvidia else 32,
+        )
+        # ACCEPT rarely stops requests (0 in steady decode); cap grid at 2*SM
+        # so empty-exit launches avoid 2K+ CTA startup overhead.
+        grid_mult = 2 if accepted is not None else 16
+        n_progs = min(grid_mult * platform.sm_count, batch * layers * tiles)
+        gdn_retained_round_compact_tile_kernel[(n_progs,)](
             records,
+            ring,
             slots,
             read_pages,
             write_pages,
             selected_rows,
             selected_lens,
+            selected_heads,
             selected_count,
             state_addresses,
             state_strides,
+            conv_addresses,
+            conv_strides,
             group_indices,
             read_pages.stride(0),
             write_pages.stride(0),
             records.stride(1),
             records.stride(0),
+            ring.stride(1),
+            ring.stride(0),
             LAYERS=layers,
-            H=heads,
-            HV=value_heads,
-            K=key_dim,
-            V=value_dim,
-            BK=bk,
-            BV=bv,
+            WIDTH=verify_width,
+            CHANNELS=ring.shape[-1],
+            TAPS=taps,
+            CONV_BLOCK=256,
+            ACCEPT=accepted is not None,
             STATE_DTYPE=state_tl_dtype,
-            DOT_PRECISION=dot_precision,
-            num_warps=2,
-            num_stages=2,
+            ENABLE_PDL=enable_pdl,
+            **config,
+            **pdl_kw,
         )
-        return
 
-    tiles, _budget, config = _retained_fold_tiles(
-        geometry,
-        state_dtype,
-        capacity,
-        fp32_tile_limit=64 if platform.is_nvidia else 32,
-    )
-    n_progs = min(16 * platform.sm_count, batch * layers * tiles)
-    gdn_retained_round_compact_tile_kernel[(n_progs,)](
-        records,
-        ring,
-        slots,
-        read_pages,
-        write_pages,
-        selected_rows,
-        selected_lens,
-        selected_heads,
-        selected_count,
-        state_addresses,
-        state_strides,
-        conv_addresses,
-        conv_strides,
-        group_indices,
-        read_pages.stride(0),
-        write_pages.stride(0),
-        records.stride(1),
-        records.stride(0),
-        ring.stride(1),
-        ring.stride(0),
-        LAYERS=layers,
-        WIDTH=verify_width,
-        CHANNELS=ring.shape[-1],
-        TAPS=taps,
-        CONV_BLOCK=256,
-        ACCEPT=accepted is not None,
-        STATE_DTYPE=state_tl_dtype,
-        **config,
-    )
+    if use_async_stream:
+        with torch.cuda.stream(fold_stream):
+            _launch_fold()
+            fold_done_event.record(fold_stream)
+    else:
+        _launch_fold()
 
 
 @register_kernel(

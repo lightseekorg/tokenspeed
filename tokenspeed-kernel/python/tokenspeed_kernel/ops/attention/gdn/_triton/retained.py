@@ -740,8 +740,11 @@ def gdn_retained_round_select_kernel(
     TAPS: tl.constexpr,
     ACCEPT: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
     """Update per-row retained metadata and compact rows needing dense folding."""
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     count = tl.full((), 0, tl.int32)
     groups = tl.arange(0, GROUP_BLOCK).to(tl.int64)
     gmask = groups < GROUPS
@@ -805,6 +808,8 @@ def gdn_retained_round_select_kernel(
             tl.store(selected_heads + idx, sel_head.to(tl.int32), keep_row)
         count += tl.sum(keep_row.to(tl.int32), axis=0)
     tl.store(selected_count, count)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(
@@ -839,14 +844,19 @@ def gdn_retained_round_head_fold_kernel(
     BV: tl.constexpr,
     STATE_DTYPE: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
     """Work-stealing per-value-head fold for single-tile retained history.
 
     Loads normalized keys and decay weights once per ``(row, layer, value_head)``
     and streams ``BV``-row strips of the dense state with ``evict_first``.
     """
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     count = tl.load(selected_count).to(tl.int64)
     if count <= 0:
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
         return
     NV: tl.constexpr = tl.cdiv(V, BV)
     total_heads = count * LAYERS * HV
@@ -927,6 +937,8 @@ def gdn_retained_round_head_fold_kernel(
                         eviction_policy="evict_first",
                     ).to(tl.float32)
                     tl.store(dst_page + off, state, mask, eviction_policy="evict_first")
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(
@@ -975,10 +987,15 @@ def gdn_retained_round_compact_tile_kernel(
     STATE_DTYPE: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     SINGLE_HISTORY_TILE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
     """General work-stealing compact fold (plus conv tap writeback on ACCEPT)."""
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     count = tl.load(selected_count).to(tl.int64)
     if count <= 0:
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
         return
     NK: tl.constexpr = tl.cdiv(K, BK)
     NV: tl.constexpr = tl.cdiv(V, BV)
@@ -1052,3 +1069,5 @@ def gdn_retained_round_compact_tile_kernel(
                     WIDTH + TAPS,
                     CONV_BLOCK,
                 )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()

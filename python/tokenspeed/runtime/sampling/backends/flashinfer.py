@@ -261,6 +261,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._coin_ring_cursor: int = 0
         self._cpu_coins_ring: torch.Tensor | None = None
         self._cpu_final_coins_ring: torch.Tensor | None = None
+        self._cpu_coins_scratch: torch.Tensor | None = None
         if self._uses_legacy_coins:
             pinned = torch.cuda.is_available()
             self._cpu_coins_ring = torch.empty(
@@ -276,6 +277,10 @@ class FlashInferSamplingBackend(SamplingBackend):
                 (self._coin_ring_slots, self._dp_max_pad_bs),
                 dtype=torch.float32,
                 pin_memory=pinned,
+            )
+            self._cpu_coins_scratch = torch.empty(
+                (self._dp_max_pad_bs, config.max_draft_tokens_per_req + 1),
+                dtype=torch.float32,
             )
         if _FUSED_TOPK_TOPP_AVAILABLE:
             # Pre-create the fused renorm side stream: cudaStreamCreate is
@@ -618,13 +623,25 @@ class FlashInferSamplingBackend(SamplingBackend):
         if not fused_small_k_supports(row_logits, num_draft=1):
             return
         device = row_logits.device
+        slot0 = torch.zeros((1,), dtype=torch.int64, device=device)
+        zero_offsets = torch.zeros(
+            (self._seed_pool.numel(),), dtype=torch.int64, device=device
+        )
+        temperatures, top_ks, top_ps, _, seeds, offsets = gather_and_expand_scalars(
+            slot0,
+            temperature=self._temperature_pool,
+            top_k=self._top_k_pool,
+            top_p=self._top_p_pool,
+            seed=self._seed_pool,
+            offsets=zero_offsets,
+        )
         fused_small_k_sample(
             row_logits,
-            torch.ones((1,), dtype=torch.float32, device=device),
-            torch.ones((1,), dtype=torch.int32, device=device),
-            torch.ones((1,), dtype=torch.float32, device=device),
-            torch.zeros((1,), dtype=torch.int64, device=device),
-            torch.zeros((1,), dtype=torch.int64, device=device),
+            temperatures,
+            top_ks,
+            top_ps,
+            seeds,
+            offsets,
             torch.empty((1,), dtype=torch.int32, device=device),
             max_k=FUSED_SMALL_K_MAX_K,
             enable_pdl=None,
@@ -735,27 +752,49 @@ class FlashInferSamplingBackend(SamplingBackend):
         if (
             self._cpu_coins_ring is not None
             and self._cpu_final_coins_ring is not None
+            and self._cpu_coins_scratch is not None
             and bs <= self._dp_max_pad_bs
         ):
             slot_idx = self._coin_ring_cursor
             self._coin_ring_cursor = (slot_idx + 1) % self._coin_ring_slots
             cpu_coins = self._cpu_coins_ring[slot_idx, :bs, :n]
             cpu_final = self._cpu_final_coins_ring[slot_idx, :bs]
+            scratch = self._cpu_coins_scratch
         else:
             cpu_coins = torch.empty((bs, n), dtype=torch.float32, pin_memory=True)
             cpu_final = torch.empty((bs,), dtype=torch.float32, pin_memory=True)
+            scratch = torch.empty((bs, n + 1), dtype=torch.float32)
 
         assert self._prefill_state is not None
-        for i, pool_idx in enumerate(request_pool_indices):
-            gen = self._cpu_generator_per_slot[pool_idx]
-            if gen is None:
-                raise RuntimeError(
-                    f"sampling slot {pool_idx} was not initialized before "
-                    "coin-buffer refill"
-                )
-            gen = self._prefill_state.generator_for_row(i, gen)
-            cpu_coins[i, :n].uniform_(lo, 1.0, generator=gen)
-            cpu_final[i].uniform_(lo, 1.0, generator=gen)
+        # Draw all n + 1 coins per request in a single uniform_() call into
+        # contiguous scratch; PyTorch's CPU Generator produces bitwise-identical
+        # outputs and final RNG state as separate uniform_(n) + uniform_(1)
+        # calls while halving per-request Python/ATen dispatch overhead.
+        generators = self._cpu_generator_per_slot
+        n_plus_1 = n + 1
+        n_rows = len(request_pool_indices)
+        if self._prefill_state.has_incomplete:
+            for i, pool_idx in enumerate(request_pool_indices):
+                gen = generators[pool_idx]
+                if gen is None:
+                    raise RuntimeError(
+                        f"sampling slot {pool_idx} was not initialized before "
+                        "coin-buffer refill"
+                    )
+                gen = self._prefill_state.generator_for_row(i, gen)
+                scratch[i, :n_plus_1].uniform_(lo, 1.0, generator=gen)
+        else:
+            for i, pool_idx in enumerate(request_pool_indices):
+                gen = generators[pool_idx]
+                if gen is None:
+                    raise RuntimeError(
+                        f"sampling slot {pool_idx} was not initialized before "
+                        "coin-buffer refill"
+                    )
+                scratch[i, :n_plus_1].uniform_(lo, 1.0, generator=gen)
+
+        cpu_coins[:n_rows].copy_(scratch[:n_rows, :n])
+        cpu_final[:n_rows].copy_(scratch[:n_rows, n])
 
         self._coins_buf[:bs, :n].copy_(cpu_coins, non_blocking=True)
         self._final_coins_buf[:bs].copy_(cpu_final, non_blocking=True)

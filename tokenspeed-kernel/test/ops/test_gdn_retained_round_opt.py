@@ -296,3 +296,126 @@ def test_gdn_retained_round_opt_no_recompile_across_batches():
                     base_states=base_states,
                     geometry=(H, HV, K, V),
                 )
+
+
+def test_gdn_retained_round_async_fold_stream_and_scratch():
+    """Side-stream fold with reusable scratch matches synchronous fold bit-for-bit."""
+    device = torch.device("cuda")
+    layers = 4
+    H, HV, K, V = 4, 8, 128, 128
+    channels = 2 * H * K + HV * V
+    taps, verify_width, capacity = 3, 4, 16
+    batch, slot_count, num_pages = 16, 24, 24
+    n_overflow = 6
+    torch.manual_seed(19)
+    records = (
+        torch.randn(
+            (layers, slot_count, capacity, H * K + HV * (V + 1)),
+            device=device,
+            dtype=torch.float32,
+        )
+        * 0.05
+    )
+    ring = (
+        torch.randn(
+            (layers, slot_count, taps + verify_width, channels),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        * 0.05
+    )
+    base_states = [
+        (
+            torch.randn(
+                (num_pages, channels, taps), device=device, dtype=torch.bfloat16
+            )
+            * 0.05,
+            torch.randn((num_pages, HV, V, K), device=device, dtype=torch.float32)
+            * 0.05,
+        )
+        for _ in range(layers)
+    ]
+
+    s_sync, ss_sync, pl_sync, ph_sync = _run_round_case(
+        use_legacy_reference=False,
+        accept_mode=False,
+        batch=batch,
+        n_overflow=n_overflow,
+        state_dtype=torch.float32,
+        capacity=capacity,
+        records=records,
+        ring=ring,
+        base_states=base_states,
+        geometry=(H, HV, K, V),
+    )
+
+    states = [(c.clone(), s.clone()) for c, s in base_states]
+    state_addr = torch.tensor(
+        [s.data_ptr() for _, s in states], device=device, dtype=torch.uint64
+    )
+    state_str = torch.tensor(
+        [s.stride(0) for _, s in states], device=device, dtype=torch.int64
+    )
+    conv_addr = torch.tensor(
+        [c.data_ptr() for c, _ in states], device=device, dtype=torch.uint64
+    )
+    conv_str = torch.tensor(
+        [list(c.stride()) for c, _ in states], device=device, dtype=torch.int64
+    )
+    group_idx = torch.zeros(layers, device=device, dtype=torch.int64)
+    slot_state = torch.zeros((slot_count, 2), device=device, dtype=torch.int32)
+    slot_state[1 : batch + 1, 0] = 5
+    slot_state[1 : 1 + n_overflow, 0] = capacity - verify_width + 1
+    slot_state[1 : batch + 1, 1] = 2
+    slots = torch.arange(1, batch + 1, device=device, dtype=torch.int64)
+    read_pages = torch.arange(1, batch + 1, device=device, dtype=torch.int32).unsqueeze(
+        0
+    )
+    write_pages = read_pages.clone()
+    write_pages[0, n_overflow : n_overflow + 2] = torch.arange(
+        batch + 1, batch + 3, device=device, dtype=torch.int32
+    )
+    req_slots = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
+    prep_len = torch.full((batch,), 5, device=device, dtype=torch.int32)
+    prep_head = torch.full((batch,), 2, device=device, dtype=torch.int32)
+    fold_stream = torch.cuda.Stream(device=device)
+    fold_ready = torch.cuda.Event()
+    fold_done = torch.cuda.Event()
+    round_scratch = torch.empty((3, batch), device=device, dtype=torch.int32)
+    round_count = torch.empty((1,), device=device, dtype=torch.int32)
+
+    gdn_retained_round(
+        records,
+        ring,
+        slot_state=slot_state,
+        slots=slots,
+        read_pages=read_pages,
+        write_pages=write_pages,
+        request_slots=req_slots,
+        stopped=None,
+        accepted=None,
+        prepared_lengths=prep_len,
+        prepared_heads=prep_head,
+        state_addresses=state_addr,
+        state_strides=state_str,
+        conv_addresses=conv_addr,
+        conv_strides=conv_str,
+        group_indices=group_idx,
+        geometry=(H, HV, K, V),
+        state_dtype=torch.float32,
+        verify_width=verify_width,
+        taps=taps,
+        fold_stream=fold_stream,
+        fold_ready_event=fold_ready,
+        fold_done_event=fold_done,
+        round_scratch=round_scratch,
+        round_count=round_count,
+    )
+    torch.cuda.current_stream(device).wait_event(fold_done)
+    torch.cuda.synchronize()
+    assert torch.equal(slot_state, ss_sync)
+    assert torch.equal(prep_len, pl_sync)
+    assert torch.equal(prep_head, ph_sync)
+    for (c0, st0), (c1, st1) in zip(s_sync, states, strict=True):
+        assert torch.equal(c0, c1)
+        assert torch.equal(st0, st1)

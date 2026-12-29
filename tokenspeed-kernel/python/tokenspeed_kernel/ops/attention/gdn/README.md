@@ -559,15 +559,22 @@ runs a two-stage compact work-stealing launch instead of a sparse
 
 1. `gdn_retained_round_select_kernel` updates per-row prepared metadata (or
    `slot_state` on `ACCEPT=True`) and compacts only rows requiring a dense
-   fold (`overflow | (source != dest)` on prepare; ended requests on commit).
+   fold (`overflow | (source != dest)` on prepare; ended requests on commit)
+   into either caller-provided `round_scratch`/`round_count` buffers or the
+   shared Triton workspace.
 2. For single-tile FP32 prepares (`capacity <= 16`, `K <= 128`),
    `gdn_retained_round_head_fold_kernel` distributes `(selected_row, layer,
-   value_head)` work evenly across all SMs, loads normalized keys and decay
-   weights once per value head, and streams `BV = 16` state strips with
-   `evict_first` (eliminating per-CTA serial tile loops and cross-rank wave
-   quantization skew). Other shapes, dtypes, capacities, and `ACCEPT=True`
-   commits with conv-tap writeback use `gdn_retained_round_compact_tile_kernel`
-   over the same compacted row list.
+   value_head)` work evenly across all SMs (`num_warps=4` on NVIDIA), loads
+   normalized keys and decay weights once per value head, and streams `BV = 16`
+   state strips with `evict_first` (eliminating per-CTA serial tile loops and
+   cross-rank wave quantization skew). Other shapes, dtypes, capacities, and
+   `ACCEPT=True` commits with conv-tap writeback use
+   `gdn_retained_round_compact_tile_kernel` over the same compacted row list
+   (with a small `2 * sm_count` grid on `ACCEPT=True` so empty-exit launches
+   complete quickly). When supported, all three stages chain via Programmatic
+   Dependent Launch (PDL), and prepare callers may pass `fold_stream`,
+   `fold_ready_event`, and `fold_done_event` to overlap the dense fold with
+   independent full-attention, draft, and input preparation on the main stream.
 
 Retained verify convolution shares the pre-convolution ring update with
 KDA. GDN seeds an empty execution slot from the dense input page, then

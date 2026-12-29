@@ -105,7 +105,7 @@ def _check_on_cuda():
             verify_logits[:, 42] = 20.0
             sample_snapshot = torch.empty((bs,), dtype=torch.int32, device="cuda")
             candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
-            req_slots = torch.arange(1, bs + 1, dtype=torch.int32, device="cuda")
+            req_slots = torch.arange(1, bs + 1, dtype=torch.int64, device="cuda")
             # GDN retained-round buffers (B1) seeded with known nonzero values.
             layers, H, HV, K, V, cap, taps = 2, 4, 8, 128, 128, 16, 3
             channels = 2 * H * K + HV * V
@@ -178,6 +178,22 @@ def _check_on_cuda():
             ).unsqueeze(0)
             prep_len = torch.zeros(bs, device="cuda", dtype=torch.int32)
             prep_head = torch.zeros(bs, device="cuda", dtype=torch.int32)
+            round_scratch = torch.empty((3, bs), device="cuda", dtype=torch.int32)
+            round_count = torch.empty((1,), device="cuda", dtype=torch.int32)
+            prep_positions = torch.empty(
+                (bs * width,), device="cuda", dtype=torch.int64
+            )
+            prep_seq_lens = torch.empty((bs,), device="cuda", dtype=torch.int32)
+            prep_state_write = torch.empty((bs,), device="cuda", dtype=torch.int64)
+            prep_input_lens = torch.empty((bs,), device="cuda", dtype=torch.int32)
+            prep_input_ids = torch.empty(
+                (bs * width,), device="cuda", dtype=torch.int32
+            )
+            prep_state_tables = torch.ones((2, bs, 2), device="cuda", dtype=torch.int32)
+
+        fold_stream = torch.cuda.Stream()
+        fold_ready = torch.cuda.Event()
+        fold_done = torch.cuda.Event()
 
         assert backend.cuda_graph_capture_variants(1) == (CUDA_GRAPH_VARIANT_DEFAULT,)
         assert backend.cuda_graph_capture_variants(width) == (
@@ -269,6 +285,12 @@ def _check_on_cuda():
             return sample_snapshot, v_pred, v_len
 
         def run_interstep_work(n: int = bs):
+            from tokenspeed.runtime.execution.cache_loc_kernel import (
+                fused_decode_input_prep,
+                gather_decode_input_ids,
+                mask_stopped_state_tables,
+            )
+
             gdn_retained_round(
                 records,
                 ring,
@@ -290,7 +312,34 @@ def _check_on_cuda():
                 state_dtype=torch.float32,
                 verify_width=width,
                 taps=taps,
+                fold_stream=fold_stream,
+                fold_ready_event=fold_ready,
+                fold_done_event=fold_done,
+                round_scratch=round_scratch,
+                round_count=round_count,
             )
+            fused_decode_input_prep(
+                prep_positions[: n * width],
+                prep_seq_lens[:n],
+                gdn_slots[:n],
+                states.valid_cache_lengths,
+                width,
+                state_write_req_pool_indices_out=prep_state_write[:n],
+                input_lengths_out=prep_input_lens[:n],
+            )
+            gather_decode_input_ids(
+                states.future_input_map,
+                gdn_slots[:n],
+                prep_input_ids[: n * width],
+                input_vocab_size=vocab,
+                vocab_size=vocab,
+            )
+            mask_stopped_state_tables(
+                states.stopped,
+                gdn_slots[:n],
+                prep_state_tables[:, :n, :].contiguous(),
+            )
+            torch.cuda.current_stream().wait_event(fold_done)
 
         reset_gdn_inputs(2)
         run_interstep_work(2)
@@ -340,6 +389,14 @@ def _check_on_cuda():
             slot_state,
             prep_len,
             prep_head,
+            round_scratch,
+            round_count,
+            prep_positions,
+            prep_seq_lens,
+            prep_state_write,
+            prep_input_lens,
+            prep_input_ids,
+            prep_state_tables,
             *(t for pair in gdn_states for t in pair),
         ]
         snapshots = [
@@ -569,6 +626,9 @@ def test_flashinfer_small_k_auto_routing():
     from contextlib import ExitStack
     from unittest.mock import patch
 
+    from tokenspeed_kernel.ops.sampling.triton.common import (
+        _gather_and_expand_scalars_kernel,
+    )
     from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
         _small_k_bounds_kernel,
         _small_k_fallback_sample_kernel,
@@ -591,7 +651,7 @@ def test_flashinfer_small_k_auto_routing():
     for s, state_before in zip(range(1, bs + 1), gen_states_before, strict=True):
         assert torch.equal(backend._cpu_generator_per_slot[s].get_state(), state_before)
 
-    req_slots = torch.arange(1, bs + 1, dtype=torch.int32, device="cuda")
+    req_slots = torch.arange(1, bs + 1, dtype=torch.int64, device="cuda")
     sampling_info = SamplingBatchInfo(
         req_pool_indices=req_slots,
         valid_cache_lengths=valid_lens,
@@ -599,6 +659,7 @@ def test_flashinfer_small_k_auto_routing():
         device="cuda",
     )
     sample_kernels = (
+        _gather_and_expand_scalars_kernel,
         _small_k_bounds_kernel,
         _small_k_scan_kernel,
         _small_k_merge_joint_sample_kernel,
@@ -621,6 +682,209 @@ def test_flashinfer_small_k_auto_routing():
         ), f"{k.fn.__name__} compiled {mock.call_count} time(s) on first live prefill"
     assert sampled.shape == (bs,)
     assert lengths.tolist() == [1] * bs
+
+
+def test_interstep_decode_prep_kernels_and_legacy_coins():
+    """Verify fused decode input prep, decode ID gather/clamp, state-table mask, and single-call coins."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from tokenspeed.runtime.execution.cache_loc_kernel import (
+        fused_decode_input_prep,
+        fused_decode_input_prep_kernel,
+        gather_decode_input_ids,
+        gather_decode_input_ids_kernel,
+        mask_stopped_state_tables,
+        mask_stopped_state_tables_kernel,
+    )
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.sampling.utils import coin_eps
+
+    device = torch.device("cuda")
+    pool, width = 32, 4
+    valid_cache_lengths = torch.arange(pool + 1, dtype=torch.int32, device=device) * 7
+    req_slots = torch.tensor([3, 11, 5, 19, 1], dtype=torch.int64, device=device)
+    bs = req_slots.numel()
+
+    positions = torch.empty((bs * width,), dtype=torch.int64, device=device)
+    seq_lens = torch.empty((bs,), dtype=torch.int32, device=device)
+    state_write = torch.empty((bs,), dtype=torch.int64, device=device)
+    input_lens = torch.empty((bs,), dtype=torch.int32, device=device)
+    fused_decode_input_prep(
+        positions,
+        seq_lens,
+        req_slots,
+        valid_cache_lengths,
+        width,
+        state_write_req_pool_indices_out=state_write,
+        input_lengths_out=input_lens,
+    )
+    expected_starts = valid_cache_lengths.index_select(0, req_slots)
+    assert torch.equal(seq_lens, expected_starts + width)
+    assert torch.equal(state_write, req_slots)
+    assert input_lens.tolist() == [width] * bs
+    expected_pos = (
+        expected_starts.to(torch.int64)[:, None]
+        + torch.arange(width, dtype=torch.int64, device=device)[None, :]
+    ).reshape(-1)
+    assert torch.equal(positions, expected_pos)
+
+    # gather_decode_input_ids clamps col 0 to input_vocab_size - 1 and cols >= 1
+    # to min(vocab_size, input_vocab_size) - 1, clamping negatives to 0.
+    future_map = torch.tensor(
+        [
+            [-5, 10, 50, 99],
+            [80, -3, 120, 40],
+            [999, 999, 25, 0],
+            [12, 34, 56, 78],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    gather_slots = torch.tensor([2, 0, 1], dtype=torch.int64, device=device)
+    out_ids = torch.empty((3 * width,), dtype=torch.int32, device=device)
+    gather_decode_input_ids(
+        future_map,
+        gather_slots,
+        out_ids,
+        input_vocab_size=100,
+        vocab_size=60,
+    )
+    expected_ids = torch.tensor(
+        [
+            99,
+            59,
+            25,
+            0,
+            0,
+            10,
+            50,
+            59,
+            80,
+            0,
+            59,
+            40,
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    assert torch.equal(out_ids, expected_ids)
+
+    # mask_stopped_state_tables through RuntimeStates.masked_state_tables.
+    states = RuntimeStates(pool, 100, 60, width, "cuda")
+    states.stopped.zero_()
+    states.stopped[11] = True
+    states.stopped[1] = True
+    backing = torch.arange(2 * bs * 2, dtype=torch.int32, device=device).view(2, bs, 2)
+    tables = {"g0": backing[0], "g1": backing[1]}
+    states.masked_state_tables(tables, req_slots, ("g0", "g1"))
+    for row_idx in range(bs):
+        expected_stopped = req_slots[row_idx].item() in (11, 1)
+        for g in range(2):
+            row_vals = backing[g, row_idx].tolist()
+            if expected_stopped:
+                assert row_vals == [-1, -1]
+            else:
+                assert all(v >= 0 for v in row_vals)
+
+    # No Triton recompilation across different batch sizes, widths, and group counts.
+    kernels = (
+        fused_decode_input_prep_kernel,
+        gather_decode_input_ids_kernel,
+        mask_stopped_state_tables_kernel,
+    )
+    torch.cuda.synchronize()
+    with ExitStack() as stack:
+        mocks = [
+            stack.enter_context(patch.object(k, "_do_compile", wraps=k._do_compile))
+            for k in kernels
+        ]
+        for b in (1, 7, 16):
+            slots_b = torch.arange(b, dtype=torch.int64, device=device)
+            fused_decode_input_prep(
+                torch.empty((b * 2,), dtype=torch.int64, device=device),
+                torch.empty((b,), dtype=torch.int32, device=device),
+                slots_b,
+                valid_cache_lengths,
+                2,
+                state_write_req_pool_indices_out=torch.empty(
+                    (b,), dtype=torch.int64, device=device
+                ),
+                input_lengths_out=torch.empty((b,), dtype=torch.int32, device=device),
+            )
+            gather_decode_input_ids(
+                torch.zeros((pool, 2), dtype=torch.int32, device=device),
+                slots_b,
+                torch.empty((b * 2,), dtype=torch.int32, device=device),
+                input_vocab_size=128,
+                vocab_size=64,
+            )
+            mask_stopped_state_tables(
+                states.stopped,
+                slots_b,
+                torch.ones((3, b, 2), dtype=torch.int32, device=device),
+            )
+        torch.cuda.synchronize()
+    for k, mock in zip(kernels, mocks, strict=True):
+        assert mock.call_count == 0, f"{k.fn.__name__} unexpectedly recompiled"
+
+    # Single-call uniform_(n + 1) in _refill_legacy_coins is bitwise identical
+    # to separate uniform_(n) + uniform_(1) and preserves CPU Generator state.
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="blockwise",
+        enable_packed_verify=False,
+        max_bs=8,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=pool,
+        vocab_size=256,
+        device="cuda",
+    )
+    backend = FlashInferSamplingBackend(cfg)
+    params = [
+        SamplingParams(temperature=0.7, top_k=20, top_p=0.95, seed=1000 + i)
+        for i in range(bs)
+    ]
+    for p in params:
+        p.normalize(None)
+    slot_list = [1, 3, 5, 7, 9]
+    backend.prepare_step([10, 11, 12, 13, 14], slot_list, params, width)
+    # Build exact reference generators cloned BEFORE a fresh refill.
+    ref_gens = [backend._cpu_generator_per_slot[s].clone_state() for s in slot_list]
+    lo = coin_eps(backend._coins_buf.dtype)
+    # Test both pure decode and incomplete prefill row 2.
+    for incomplete in (False, True):
+        if incomplete:
+            backend.set_prefill_chunks(
+                [0, 0, 0, 0, 0], [4, 4, 2, 4, 4], [4, 4, 8, 4, 4]
+            )
+            backend._prefill_state.prepare(capture=False)
+        else:
+            backend._prefill_state.prepare(capture=True)
+        ref_coins = torch.empty((bs, width), dtype=torch.float32)
+        ref_final = torch.empty((bs,), dtype=torch.float32)
+        for i, gen in enumerate(ref_gens):
+            row_gen = gen.clone_state() if (incomplete and i == 2) else gen
+            ref_coins[i].uniform_(lo, 1.0, generator=row_gen)
+            ref_final[i].uniform_(lo, 1.0, generator=row_gen)
+        backend._refill_legacy_coins(
+            num_tokens_per_req=width, bs=bs, request_pool_indices=slot_list
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(backend._coins_buf[:bs, :width].cpu(), ref_coins)
+        assert torch.equal(backend._final_coins_buf[:bs].cpu(), ref_final)
+        for s, ref_g in zip(slot_list, ref_gens, strict=True):
+            assert torch.equal(
+                backend._cpu_generator_per_slot[s].get_state(), ref_g.get_state()
+            )
 
 
 def test_fused_small_k_and_interstep_memory_saver_three_cycles():
