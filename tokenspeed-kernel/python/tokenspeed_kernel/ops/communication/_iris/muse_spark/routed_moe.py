@@ -309,7 +309,8 @@ def iris_fused_lamport_twoshot_routed_rmsnorm_sum(
     WIDTH]``) and phase 2 is skipped. The FP32 sum follows the collective that
     this launch replaces, bit for bit: ``(r0 + r1) + (r2 + r3)`` as in the TP4
     two-shot all-reduce, or ``((r0 + r1) + r2) + r3`` as in the pull
-    reduce-scatter with ``REDUCE_SCATTER_ONLY=True``.
+    reduce-scatter with ``REDUCE_SCATTER_ONLY=True``, except that a negative
+    zero from the pull becomes zero here.
     """
     gl.static_assert(WIDTH == 4096)
     gl.static_assert(WORLD_SIZE == 4)

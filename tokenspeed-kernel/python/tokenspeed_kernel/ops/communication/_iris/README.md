@@ -282,8 +282,9 @@ past the one-shot window, from 44 through 256 in multiples of 4. Other counts
 keep the separate sum and all-reduce. It adds the ranks in the order of the
 collective it replaces, so the result is the same bit for bit: in pairs like
 the plain two-shot, or in rank order like the pull reduce-scatter for owned
-rows. Its mailboxes are separate and take at most 12 MiB on each GPU: three
-stages of both phases for 256 rows. Owned-row layers (from 192 rows) run only
+rows, except that a negative zero from the pull becomes zero here. Its
+mailboxes are separate and take at most 12 MiB on each GPU: three stages of
+both phases for 256 rows. Owned-row layers (from 192 rows) run only
 the reduce-scatter phase and ignore `exit_wait`. The launch pushes its sums
 into the peers' mailboxes, so no peer reads its buffers. Every rank owns at
 least one row and returns only after the parts of all three peers have arrived.
