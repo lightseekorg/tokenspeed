@@ -3403,6 +3403,7 @@ def invoke_gluon_mxfp4_moe_stage1(
     b_layout: int,
     num_warps: int,
     wide_tile: bool,
+    weight_nt: bool | None = None,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 1.
 
@@ -3656,7 +3657,8 @@ def invoke_gluon_mxfp4_moe_stage1(
             f"got block_m={BLOCK_M}, a_format={a_format}"
         )
     NUM_WARPS = num_warps
-    weight_nt = weights_read_once(num_tokens, topk, E_w, BLOCK_M)
+    if weight_nt is None:
+        weight_nt = weights_read_once(num_tokens, topk, E_w, BLOCK_M)
     # Four-wave 64-row E2M1 tiles over N16 weights cover 256 weight columns at
     # two waves per SIMD (see RAW_SCALES in the kernel).
     WIDE_N = (
