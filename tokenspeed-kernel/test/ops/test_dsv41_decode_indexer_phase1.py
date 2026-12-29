@@ -246,7 +246,7 @@ def test_deferred_candidate_extraction_lifecycle_and_cleanup() -> None:
 def test_gvr_decode_eligible_gates_mode_k_dtype_and_alignment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify GVR BF16 decode eligibility across mode, K, dtype, and layout."""
+    """Verify GVR BF16 decode eligibility across mode, K, width, and layout."""
     monkeypatch.setattr(native, "has_gvr_topk", lambda: True)
     valid_scores = _FakeCudaTensor(
         shape=(4, 16384),
@@ -264,20 +264,43 @@ def test_gvr_decode_eligible_gates_mode_k_dtype_and_alignment(
     )
 
     for topk in (512, 1024, 2048):
-        assert native._gvr_decode_eligible(valid_scores, valid_ends, topk, decode=True)
+        assert native._gvr_decode_eligible(
+            valid_scores, valid_ends, topk, max_seq_len=16384, decode=True
+        )
         assert not native._gvr_decode_eligible(
-            valid_scores, valid_ends, topk, decode=False
+            valid_scores, valid_ends, topk, max_seq_len=16384, decode=False
         )
 
     for unsupported_k in (1, 16, 32, 64, 513, 4096):
         assert not native._gvr_decode_eligible(
-            valid_scores, valid_ends, unsupported_k, decode=True
+            valid_scores,
+            valid_ends,
+            unsupported_k,
+            max_seq_len=16384,
+            decode=True,
         )
+
+    # Contexts > 16384 stay on DeepSelect to avoid GVR R=1 sparse-logit cliffs.
+    assert not native._gvr_decode_eligible(
+        valid_scores, valid_ends, 2048, max_seq_len=32768, decode=True
+    )
+    wide_scores = _FakeCudaTensor(
+        shape=(4, 32768),
+        strides=(32768, 1),
+        dtype=torch.bfloat16,
+        ptr=64,
+        storage_nbytes=4 * 32768 * 2,
+    )
+    assert not native._gvr_decode_eligible(
+        wide_scores, valid_ends, 2048, max_seq_len=16384, decode=True
+    )
 
     # Real CPU tensors must be rejected.
     cpu_scores = torch.zeros((4, 16384), dtype=torch.bfloat16)
     cpu_ends = torch.full((4,), 1000, dtype=torch.int32)
-    assert not native._gvr_decode_eligible(cpu_scores, cpu_ends, 512, decode=True)
+    assert not native._gvr_decode_eligible(
+        cpu_scores, cpu_ends, 512, max_seq_len=16384, decode=True
+    )
 
     # FP32 scores, zero width, misaligned row stride/base, short storage, and
     # single-row unaligned width are rejected.
@@ -291,7 +314,9 @@ def test_gvr_decode_eligible_gates_mode_k_dtype_and_alignment(
         _FakeCudaTensor((4, 16384), (16384, 1), torch.bfloat16, 64, 4 * 16384 * 2 - 2),
     )
     for scores in bad_scores:
-        assert not native._gvr_decode_eligible(scores, valid_ends, 512, decode=True)
+        assert not native._gvr_decode_eligible(
+            scores, valid_ends, 512, max_seq_len=16384, decode=True
+        )
 
     # Non-contiguous, wrong-dtype, or wrong-length ends are rejected.
     bad_ends = (
@@ -300,10 +325,14 @@ def test_gvr_decode_eligible_gates_mode_k_dtype_and_alignment(
         _FakeCudaTensor((3,), (1,), torch.int32, 64, 12),
     )
     for ends in bad_ends:
-        assert not native._gvr_decode_eligible(valid_scores, ends, 512, decode=True)
+        assert not native._gvr_decode_eligible(
+            valid_scores, ends, 512, max_seq_len=16384, decode=True
+        )
 
     monkeypatch.setattr(native, "has_gvr_topk", lambda: False)
-    assert not native._gvr_decode_eligible(valid_scores, valid_ends, 512, decode=True)
+    assert not native._gvr_decode_eligible(
+        valid_scores, valid_ends, 512, max_seq_len=16384, decode=True
+    )
 
 
 def test_gvr_row_decode_topk_warmup_and_serving_fallback(

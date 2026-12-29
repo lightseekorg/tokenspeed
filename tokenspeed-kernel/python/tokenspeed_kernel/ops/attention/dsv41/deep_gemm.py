@@ -914,6 +914,11 @@ def index_topk(
 # Vendored GVR BF16 decode dispatch tables (pcw, code_radix, tallws,
 # complement, and 16-bit route overrides) are specialized for these K values.
 _GVR_BF16_DECODE_TOPK = frozenset({512, 1024, 2048})
+# Above 16384 columns, vendored GVR BF16 switches to self-sampling R=1 where
+# sparse or tied ReLU MQA logits overflow SCPB=8192 and fall into slow scalar
+# re-sweeps (+0.2 to +3.1 ms/layer on GB300); <= 16384 stays cliff-free across
+# all distributions (including Reindex 2048x8=16384) and beats DeepSelect.
+_GVR_BF16_DECODE_MAX_SEQ_LEN = 16384
 
 
 def _gvr_decode_eligible(
@@ -921,6 +926,7 @@ def _gvr_decode_eligible(
     ends: torch.Tensor,
     topk: int,
     *,
+    max_seq_len: int,
     decode: bool,
 ) -> bool:
     """Return whether ``scores`` and ``ends`` select via GVR BF16 decode.
@@ -929,6 +935,7 @@ def _gvr_decode_eligible(
         scores: 2-D score matrix ``[rows, columns]``.
         ends: 1-D exclusive per-row valid column bounds ``[rows]``.
         topk: Number of columns selected per row.
+        max_seq_len: Capture-stable upper bound of every row's valid length.
         decode: Whether the call serves decode/verify rather than prefill.
 
     Returns:
@@ -939,10 +946,12 @@ def _gvr_decode_eligible(
         not decode
         or not has_gvr_topk()
         or topk not in _GVR_BF16_DECODE_TOPK
+        or max_seq_len > _GVR_BF16_DECODE_MAX_SEQ_LEN
         or not scores.is_cuda
         or scores.dtype != torch.bfloat16
         or scores.ndim != 2
         or scores.shape[1] == 0
+        or scores.shape[1] > _GVR_BF16_DECODE_MAX_SEQ_LEN
         or scores.stride(1) != 1
         or scores.stride(0) < scores.shape[1]
         or scores.stride(0) % 8 != 0
@@ -982,7 +991,7 @@ def _select_decode_indices(
     Returns:
         Int32 ``[rows, topk]`` unsorted indices for selection finishing.
     """
-    if _gvr_decode_eligible(scores, ends, topk, decode=decode):
+    if _gvr_decode_eligible(scores, ends, topk, max_seq_len=max_seq_len, decode=decode):
         out = torch.empty(
             (scores.shape[0], topk), dtype=torch.int32, device=scores.device
         )
@@ -1016,7 +1025,7 @@ def _select_prepared_row_picks(
         Tuple ``(indices, scores, ends, candidates)`` for finishing, or
         ``None`` when nothing is selectable.
     """
-    if _gvr_decode_eligible(logits, visible, topk, decode=decode):
+    if _gvr_decode_eligible(logits, visible, topk, max_seq_len=capacity, decode=decode):
         indices = _select_decode_indices(
             logits,
             visible,

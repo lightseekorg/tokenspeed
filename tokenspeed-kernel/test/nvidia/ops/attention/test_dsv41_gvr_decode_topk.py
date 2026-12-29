@@ -205,11 +205,11 @@ def _reference_block_scores(
     return block_ref.to(torch.bfloat16), block_ends
 
 
-@pytest.mark.parametrize("pages_per_row", [512, 1536])
+@pytest.mark.parametrize("pages_per_row", [256, 512, 1536])
 def test_dsv41_gvr_decode_topk_full_and_candidates_match_reference(
     pages_per_row: int,
 ) -> None:
-    """Verify GVR BF16 decode Full Top-512 and Candidate Top-2048 accuracy."""
+    """Verify BF16 decode Full Top-512 and Candidate Top-2048 accuracy."""
     tokens = 6
     (
         q,
