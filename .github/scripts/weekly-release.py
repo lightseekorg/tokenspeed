@@ -797,6 +797,7 @@ class Release:
         package = self.packages_by_stage[stage]
         version = self.state["versions"][package]
         branch = self.pr_branch(stage, version)
+        # Ignore closed PRs from earlier attempts so this run can create a fresh one.
         prs = json.loads(
             command(
                 "gh",
@@ -807,7 +808,7 @@ class Release:
                 "--head",
                 branch,
                 "--state",
-                "all",
+                "open",
                 "--json",
                 "number",
             )
@@ -890,7 +891,7 @@ class Release:
                     "--head",
                     branch,
                     "--state",
-                    "all",
+                    "open",
                     "--json",
                     "number",
                 )
