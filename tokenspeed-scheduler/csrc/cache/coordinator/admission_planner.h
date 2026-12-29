@@ -72,6 +72,10 @@ struct AdmissionPlan {
     // Per group, the copy-in blocks the admission reserves, in slot order
     // (AdmissionPlanner::copyInReservations). Empty without a copy-in point.
     std::vector<std::vector<CopyInReservation>> copy_ins;
+    // Per group, planned Host-primary placement demand (with assigned pair
+    // buckets folded in) for Request-Affinity spare-parent budgeting. Empty
+    // when the store has no Host-primary groups.
+    std::vector<BlockPlacementDemand> host_block_demands;
 };
 
 // The table shape a restore rebuilds before its dense demand is placed: how
@@ -113,6 +117,7 @@ struct AdmissionCapacity {
 struct AdmissionDecisions {
     PlannedEviction eviction;
     std::vector<std::vector<CopyInReservation>> copy_ins;
+    std::vector<BlockPlacementDemand> host_block_demands;
 };
 
 struct AdmissionAttempt {
@@ -163,9 +168,20 @@ public:
                 if (copy_in.bucket < 0) copy_in.bucket = *next_pair++;
             }
             _assert(next_pair == pair_buckets.end(), "every pair of the fit has a copy-in slot");
+            if (store_.IsHostPrimary(i)) {
+                for (const std::int32_t bucket : pair_buckets) {
+                    capacity.block_demands[i].blocks_by_bucket[static_cast<std::size_t>(bucket)] += 2;
+                }
+                capacity.block_demands[i].same_bucket_pairs = 0;
+            }
+        }
+        std::vector<BlockPlacementDemand> host_block_demands;
+        if (store_.HasHostPrimaryGroups()) {
+            host_block_demands = std::move(capacity.block_demands);
         }
         return {.decisions = AdmissionDecisions{.eviction = std::move(selection.eviction),
-                                                .copy_ins = std::move(capacity.copy_ins)},
+                                                .copy_ins = std::move(capacity.copy_ins),
+                                                .host_block_demands = std::move(host_block_demands)},
                 .discovered_pins = std::move(selection.discovered_pins)};
     }
 
@@ -210,6 +226,21 @@ protected:
             }
             return *constraints;
         };
+        const auto collect_protected = [](const CacheEvictionCandidates::LocationSet& locations) {
+            std::vector<CacheBlockLocation> out;
+            if (locations.empty()) {
+                return out;
+            }
+            out.reserve(locations.size());
+            locations.ForEach([&](CacheBlockLocation loc) { out.push_back(loc); });
+            std::ranges::sort(out, [](CacheBlockLocation a, CacheBlockLocation b) {
+                if (a.lcm_block_id != b.lcm_block_id) {
+                    return a.lcm_block_id < b.lcm_block_id;
+                }
+                return a.slot_index < b.slot_index;
+            });
+            return out;
+        };
         if (!fitDeviceWithEviction(device_demands, evictions, selection, /*admission_shortfall=*/nullptr,
                                    &get_constraints)) {
             if (admission_shortfall != nullptr) {
@@ -218,14 +249,20 @@ protected:
                 // TierEvictionPlanner check so pure Device OOM never falsely
                 // reports a Host shortfall and triggers CapacityAbort.
                 bool host_fits = ShadowOccupancy{*host_pool_, groups_}.Fits(host_demands);
+                std::vector<CacheBlockLocation> host_protected;
                 if (!host_fits) {
                     const AdmissionCandidateConstraints& host_constraints = get_constraints();
                     std::optional<TierEvictionPlanner> host_planner;
                     host_fits = planHostEviction(host_demands, host_constraints.host_protected_locations, host_planner);
+                    if (!host_fits) {
+                        host_protected = collect_protected(host_constraints.host_protected_locations);
+                    }
                 }
                 *admission_shortfall = AdmissionShortfall{
                     .device = true,
                     .host = !host_fits,
+                    .host_demands = !host_fits ? std::move(host_demands) : std::vector<BlockPlacementDemand>{},
+                    .host_protected_locations = std::move(host_protected),
                 };
             }
             return false;
@@ -235,6 +272,8 @@ protected:
                 *admission_shortfall = AdmissionShortfall{
                     .device = false,
                     .host = true,
+                    .host_demands = std::move(host_demands),
+                    .host_protected_locations = collect_protected(get_constraints().host_protected_locations),
                 };
             }
             return false;

@@ -178,11 +178,22 @@ public:
     // blob_slot is the slot-state blob's arena slot the tail leg exports into;
     // the store shares it with the Retracted state so an abort before the ACK
     // cannot hand the slot to a new victim while the export still writes it.
+    // Stream-ordered: the victim's Device pages and request-pool slot may be
+    // reused in the same round behind the stream fence.
     std::optional<RetractionStores> StartRetractionStores(const std::string& request_id,
                                                           std::int32_t request_pool_index,
                                                           std::shared_ptr<SnapshotSlotIndex> blob_slot,
                                                           std::span<const BlockTable> tables, std::int32_t num_tokens,
                                                           RetractionImageSplit split);
+    // Source-pinned async variant: takes ownership of the victim's
+    // ReqPoolIndex and keeps both legs' Device source blocks alive until their
+    // respective ACKs so the runtime can execute the D2H copies off the forward
+    // stream while peers keep running.
+    std::optional<RetractionStores> StartPinnedRetractionStores(const std::string& request_id,
+                                                                ReqPoolIndex pinned_req_pool_index,
+                                                                std::shared_ptr<SnapshotSlotIndex> blob_slot,
+                                                                std::span<const BlockTable> tables,
+                                                                std::int32_t num_tokens, RetractionImageSplit split);
     // One restore op for both legs: load_pairs are the Host L2 rows (keyed),
     // snapshot_pairs the snapshot-pool rows. Both ends of every pair, the blob
     // slot (shared) and the request-pool row the blob is imported into
@@ -318,12 +329,17 @@ private:
     };
 
     // A tail store pins its snapshot-pool destinations and the blob slot it
-    // exports into until the ACK (the image pins them too, for longer); a
+    // exports into until the ACK (the image pins them too, for longer); when
+    // `guard` is kPinnedUntilAck, it also keeps the victim's Device source
+    // blocks and request-pool slot alive until CompleteSnapshotStore(op_id). A
     // restore pins both ends of every row, the blob slot it imports from and
     // the request-pool row it imports into.
     struct InFlightSnapshotStore {
+        StoreSourceGuard guard{StoreSourceGuard::kStreamOrdered};
+        std::vector<CacheBlockRef> sources;
         std::vector<CacheBlockRef> destinations;
         std::shared_ptr<SnapshotSlotIndex> blob_slot;
+        ReqPoolIndex pinned_req_pool_index;
         // The op's lifetime, as InFlightWriteBack::in_flight.
         std::shared_ptr<const StoreInFlight> in_flight{std::make_shared<StoreInFlight>()};
     };
@@ -365,6 +381,12 @@ private:
         }
         return static_cast<std::uint32_t>(next_op_id_++);
     }
+    std::optional<RetractionStores> startRetractionStores(const std::string& request_id,
+                                                          std::int32_t request_pool_index,
+                                                          ReqPoolIndex pinned_req_pool_index,
+                                                          std::shared_ptr<SnapshotSlotIndex> blob_slot,
+                                                          std::span<const BlockTable> tables, std::int32_t num_tokens,
+                                                          RetractionImageSplit split, StoreSourceGuard source_guard);
     LoadBackOperation startLoadBack(std::vector<BlockTransfer> block_transfers);
     std::vector<CacheTransfer> resolveTransfers(std::span<const BlockTransfer> block_transfers) const;
     // The Host block an unacknowledged store already carries for each key, with

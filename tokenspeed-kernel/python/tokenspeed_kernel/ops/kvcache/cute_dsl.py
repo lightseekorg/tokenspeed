@@ -21,7 +21,11 @@
 """CuTe DSL launchers for sparse KV residency, with cached dynamic-row executors."""
 
 import torch
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -139,6 +143,73 @@ def _launch(key, factory, args, device):
         compiled(*args, stream)
 
 
+def _host_range_tiles(num_ranges: int, max_words: int) -> int:
+    """Return bounded CTA tiles per range for strided mapped-host range kernels."""
+    return min(
+        max(1, (1024 + num_ranges - 1) // num_ranges),
+        (max_words + 255) // 256,
+    )
+
+
+def _launch_host_byte_ranges(
+    backing: torch.Tensor,
+    ranges: list[tuple[int, ...]],
+    *,
+    device: str | torch.device,
+    op_key: str,
+    op_label: str,
+    kernel_cls,
+) -> None:
+    if not ranges:
+        return
+    if backing.dtype != torch.uint8 or not backing.is_contiguous():
+        raise ValueError("backing must be a contiguous uint8 tensor")
+    execution_device = torch.device(device)
+    if execution_device.type != "cuda" or not current_platform().is_nvidia:
+        raise ValueError(f"CuTe host {op_label} requires an NVIDIA CUDA device")
+    if backing.device.type != "cpu" or not backing.is_pinned():
+        raise ValueError(f"CuTe host {op_label} requires pinned host storage")
+
+    import cutlass
+
+    use_vec16 = (backing.data_ptr() & 15) == 0 and all(
+        (value & 15) == 0 for entry in ranges for value in entry
+    )
+    word_bytes = 16 if use_vec16 else 1
+    dtype = cutlass.Uint128 if use_vec16 else cutlass.Uint8
+    scaled_ranges = (
+        [tuple(value // 16 for value in entry) for entry in ranges]
+        if use_vec16
+        else ranges
+    )
+
+    with torch.cuda.device(execution_device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"host range {op_label} must run outside CUDA graph capture"
+            )
+        execution_device = torch.device("cuda", torch.cuda.current_device())
+        table = (
+            torch.tensor(scaled_ranges, dtype=torch.int64)
+            .pin_memory()
+            .to(execution_device, non_blocking=True)
+        )
+        tiles = _host_range_tiles(
+            len(scaled_ranges), max(entry[-1] for entry in scaled_ranges)
+        )
+        _launch(
+            (op_key, word_bytes),
+            lambda: kernel_cls(word_bytes),
+            (
+                _ptr(backing, dtype),
+                _ptr(table, cutlass.Int64),
+                cutlass.Int32(len(scaled_ranges)),
+                cutlass.Int32(tiles),
+            ),
+            execution_device,
+        )
+
+
 @register_kernel(
     "kvcache",
     "zero_host_byte_ranges",
@@ -151,66 +222,42 @@ def _launch(key, factory, args, device):
     priority=Priority.PERFORMANT,
 )
 def cute_dsl_zero_host_byte_ranges(backing, ranges, *, device):
-    """Zero pinned-host byte ranges on device's current CUDA stream.
+    """Zero validated pinned-host byte ranges on device's current CUDA stream."""
+    from tokenspeed_kernel.ops.kvcache._cute_dsl.host_ranges import ZeroHostByteRanges
 
-    ``ranges`` contains (offset, size) pairs relative to the contiguous uint8
-    ``backing`` view, including its storage offset. The caller owns its lifetime
-    through completion. Range counts and sizes do not specialize the kernel.
-    This lifecycle operation consumes CPU metadata outside graph capture.
-    """
-    if not ranges:
-        return
-    if backing.dtype != torch.uint8 or not backing.is_contiguous():
-        raise ValueError("backing must be a contiguous uint8 tensor")
-    if any(
-        offset < 0 or size <= 0 or offset + size > backing.numel()
-        for offset, size in ranges
-    ):
-        raise ValueError("ranges must be non-empty and lie within backing")
-    execution_device = torch.device(device)
-    if execution_device.type != "cuda" or torch.version.hip is not None:
-        raise ValueError("CuTe host zeroing requires an NVIDIA CUDA device")
-    if backing.device.type != "cpu" or not backing.is_pinned():
-        raise ValueError("CuTe host zeroing requires pinned host storage")
-
-    import cutlass
-    from tokenspeed_kernel.ops.kvcache._cute_dsl.zero import ZeroHostByteRanges
-
-    use_vec16 = backing.data_ptr() % 16 == 0 and all(
-        (offset | size) % 16 == 0 for offset, size in ranges
-    )
-    word_bytes = 16 if use_vec16 else 1
-    dtype = cutlass.Uint128 if use_vec16 else cutlass.Uint8
-    scaled_ranges = (
-        [(offset // 16, size // 16) for offset, size in ranges] if use_vec16 else ranges
+    _launch_host_byte_ranges(
+        backing,
+        ranges,
+        device=device,
+        op_key="zero_host_byte_ranges",
+        op_label="clearing",
+        kernel_cls=ZeroHostByteRanges,
     )
 
-    with torch.cuda.device(execution_device):
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "host range clearing must run outside CUDA graph capture"
-            )
-        execution_device = torch.device("cuda", torch.cuda.current_device())
-        table = (
-            torch.tensor(scaled_ranges, dtype=torch.int64)
-            .pin_memory()
-            .to(execution_device, non_blocking=True)
-        )
-        tiles = min(
-            max(1, (1024 + len(scaled_ranges) - 1) // len(scaled_ranges)),
-            (max(size for _, size in scaled_ranges) + 255) // 256,
-        )
-        _launch(
-            ("zero_host_byte_ranges", word_bytes),
-            lambda: ZeroHostByteRanges(word_bytes),
-            (
-                _ptr(backing, dtype),
-                _ptr(table, cutlass.Int64),
-                cutlass.Int32(len(scaled_ranges)),
-                cutlass.Int32(tiles),
-            ),
-            execution_device,
-        )
+
+@register_kernel(
+    "kvcache",
+    "copy_host_byte_ranges",
+    name="cute_dsl_copy_host_byte_ranges",
+    solution="cute_dsl",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 0), vendors=frozenset({"nvidia"})
+    ),
+    signatures=format_signatures("backing", "dense", {torch.uint8}),
+    priority=Priority.PERFORMANT,
+)
+def cute_dsl_copy_host_byte_ranges(backing, ranges, *, device):
+    """Copy validated wave-safe pinned-host byte ranges on device's current CUDA stream."""
+    from tokenspeed_kernel.ops.kvcache._cute_dsl.host_ranges import CopyHostByteRanges
+
+    _launch_host_byte_ranges(
+        backing,
+        ranges,
+        device=device,
+        op_key="copy_host_byte_ranges",
+        op_label="copying",
+        kernel_cls=CopyHostByteRanges,
+    )
 
 
 @register_kernel(

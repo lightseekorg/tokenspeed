@@ -67,6 +67,27 @@ constexpr std::int32_t kRetractionSafeSteps = 4096;
 // Host recovery checks the rest of the queue before aborting a holder.
 constexpr std::size_t kMaxRestoreAttemptsPerRound = 4;
 
+// Shared overlap=1 arm/quiesce flow for forced and proactive retraction.
+template <typename SelectNew>
+Request* takeQuiescentVictim(std::string& armed_id, Request* armed, bool armed_eligible,
+                             std::unordered_set<const Request*>& scheduled, SelectNew&& select_new) {
+    Request* victim = armed_eligible ? armed : nullptr;
+    if (victim == nullptr) {
+        armed_id.clear();
+        victim = select_new();
+        if (victim == nullptr) {
+            return nullptr;
+        }
+    }
+    if (victim->ResultsInFlight() > 0) {
+        armed_id = victim->Id();
+        scheduled.insert(victim);  // sit this round out so its in-flight forward lands
+        return nullptr;
+    }
+    armed_id.clear();
+    return victim;
+}
+
 template <typename Operation>
 void fillBlockTables(Operation& operation, Request& request, const CacheCoordinator& coordinator,
                      std::span<const std::string> group_ids) {
@@ -555,25 +576,33 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
     return match;
 }
 
-void Scheduler::recordAdmittedPages(ExecutionPlan& plan, const AdmissionResult& result) {
-    RecordAdmittedPages(plan, cache_group_ids_, result);
+void Scheduler::recordAdmittedPages(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                    std::span<const BlockTable> tables, const AdmissionResult& result) {
+    RecordAdmittedPages(plan, host_copies, cache_group_ids_, coordinator_.Store(), tables, result);
 }
 
-std::optional<AdmissionResult> Scheduler::recordAdmission(ExecutionPlan& plan, AdmissionFeedback& feedback,
+void Scheduler::recordAdmittedPages(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                    std::span<const GroupDemand> demands, const AdmissionResult& result) {
+    RecordAdmittedPages(plan, host_copies, cache_group_ids_, coordinator_.Store(), demands, result);
+}
+
+std::optional<AdmissionResult> Scheduler::recordAdmission(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                          AdmissionFeedback& feedback,
+                                                          std::span<const GroupDemand> demands,
                                                           AdmissionOutcome outcome) {
-    if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome)) {
+    if (auto* shortfall = std::get_if<AdmissionShortfall>(&outcome)) {
         feedback.admission_failed = true;
-        feedback.last_shortfall = *shortfall;
+        feedback.last_shortfall = std::move(*shortfall);
         return std::nullopt;
     }
     AdmissionResult admission = std::get<AdmissionResult>(std::move(outcome));
     feedback.last_shortfall = {};
-    recordAdmittedPages(plan, admission);
+    recordAdmittedPages(plan, host_copies, demands, admission);
     return admission;
 }
 
-std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                                   Request& request,
+std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                                   AdmissionFeedback& feedback, Request& request,
                                                                    std::span<const GroupDemand> demands,
                                                                    const RequestProgress& progress,
                                                                    std::optional<CopyInPoint> copy_in_point) {
@@ -584,7 +613,7 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
     const StepCopyIns copy_ins = StepCopyInsOf(request, progress, copy_in_point);
     const auto attempt = [&] {
         return recordAdmission(
-            plan, feedback,
+            plan, host_copies, feedback, demands,
             coordinator_.Admit(coordinator_.Prober().ProbePrefix(std::span<const std::string>{}), demands, progress,
                                copy_ins.spent, copy_in_point, cache_progress.access_epoch,
                                /*session_id=*/{}, /*cache_group_id=*/{}));
@@ -600,28 +629,29 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
     return admission;
 }
 
-std::optional<AdmissionResult> Scheduler::admitOptionalRotation(ExecutionPlan& plan, Request& request,
-                                                                std::span<const GroupDemand> demands,
+std::optional<AdmissionResult> Scheduler::admitOptionalRotation(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                                Request& request, std::span<const GroupDemand> demands,
                                                                 const RequestProgress& progress,
                                                                 std::optional<CopyInPoint> copy_in_point) {
     AdmissionFeedback ignored_feedback;
     if (std::optional<AdmissionResult> admission =
-            admitWithKvEventTracking(plan, ignored_feedback, request, demands, progress, copy_in_point)) {
+            admitWithKvEventTracking(plan, host_copies, ignored_feedback, request, demands, progress, copy_in_point)) {
         return admission;
     }
     ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, &request};
     if (!peer_holds.AnyReleased()) {
         return std::nullopt;
     }
-    return admitWithKvEventTracking(plan, ignored_feedback, request, demands, progress, copy_in_point);
+    return admitWithKvEventTracking(plan, host_copies, ignored_feedback, request, demands, progress, copy_in_point);
 }
 
-std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request,
+std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                    AdmissionFeedback& feedback, Request& request,
                                                     StagedCacheProgress& staged, std::span<const GroupDemand> demands,
                                                     const RequestProgress& progress,
                                                     std::optional<CopyInPoint> copy_in_point) {
     if (std::optional<AdmissionResult> admission =
-            admitWithKvEventTracking(plan, feedback, request, demands, progress, copy_in_point)) {
+            admitWithKvEventTracking(plan, host_copies, feedback, request, demands, progress, copy_in_point)) {
         return admission;
     }
     // Optional input-checkpoint holds on peer residents must not force an
@@ -632,13 +662,13 @@ std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, Admissi
         if (peer_holds.AnyReleased()) {
             feedback.admission_failed = false;
             if (std::optional<AdmissionResult> admission =
-                    admitWithKvEventTracking(plan, feedback, request, demands, progress, copy_in_point)) {
+                    admitWithKvEventTracking(plan, host_copies, feedback, request, demands, progress, copy_in_point)) {
                 return admission;
             }
         }
     }
     if (std::optional<AdmissionOutcome> lone =
-            lone_requests_.AdmitStep(plan, request, staged, demands, progress, copy_in_point)) {
+            lone_requests_.AdmitStep(plan, host_copies, request, staged, demands, progress, copy_in_point)) {
         if (auto* admission = std::get_if<AdmissionResult>(&*lone)) {
             feedback.admission_failed = false;
             feedback.last_shortfall = {};
@@ -653,9 +683,9 @@ std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, Admissi
 }
 
 std::optional<Scheduler::ColdFirstChunkOutcome> Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
-    ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
-    std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
-    std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint) {
+    ExecutionPlan& plan, PendingHostCopies& host_copies, Request& request, fsm::PrefillSource source,
+    std::vector<BlockTable>& tables, std::int32_t unyielded_budget, std::int32_t decode_input_tokens,
+    std::int64_t kv_token_limit, std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint) {
     const std::int32_t prompt_tokens = request.PrefillSize();
     const std::int32_t landing_end = source == fsm::PrefillSource::kRemote ? prompt_tokens : 0;
     std::int32_t cold_tokens = landing_end;
@@ -685,8 +715,8 @@ std::optional<Scheduler::ColdFirstChunkOutcome> Scheduler::tryAdmitLoneFirstChun
         coordinator_.Admit(PrefixProbe{empty_probe}, demands, RequestProgress{}, /*copy_in_blocks=*/{}, copy_in_point,
                            /*request_access_epoch=*/std::nullopt, request.SessionId(), request.CacheGroupId());
     if (!std::holds_alternative<AdmissionResult>(outcome)) {
-        if (std::optional<AdmissionOutcome> lone =
-                lone_requests_.AdmitFirstChunk(plan, request, std::move(empty_probe), demands, copy_in_point)) {
+        if (std::optional<AdmissionOutcome> lone = lone_requests_.AdmitFirstChunk(
+                plan, host_copies, request, std::move(empty_probe), demands, copy_in_point)) {
             outcome = std::move(*lone);
         }
     }
@@ -700,9 +730,9 @@ std::optional<Scheduler::ColdFirstChunkOutcome> Scheduler::tryAdmitLoneFirstChun
 }
 
 std::optional<Scheduler::InPlacePrefillAdmission> Scheduler::tryAdmitPrefillWithoutStatePublication(
-    ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request, std::int32_t prefill_tokens,
-    std::int32_t unscheduled, std::int32_t first_pos, std::int32_t reserve_num_tokens_in_next_schedule_event,
-    std::optional<CopyInPoint> copy_in_point) {
+    ExecutionPlan& plan, PendingHostCopies& host_copies, AdmissionFeedback& feedback, Request& request,
+    std::int32_t prefill_tokens, std::int32_t unscheduled, std::int32_t first_pos,
+    std::int32_t reserve_num_tokens_in_next_schedule_event, std::optional<CopyInPoint> copy_in_point) {
     fsm::CacheProgress& cache_progress = request.CacheProgressRef();
     StagedCacheProgress staged{cache_progress};
     if (first_pos >= cache_progress.junction_tokens) {
@@ -731,7 +761,7 @@ std::optional<Scheduler::InPlacePrefillAdmission> Scheduler::tryAdmitPrefillWith
             : cache_progress.shared_l2_covered_prefix_pages;
     feedback.admission_failed = false;
     std::optional<AdmissionResult> admission =
-        admitStep(plan, feedback, request, staged, demands, progress, copy_in_point);
+        admitStep(plan, host_copies, feedback, request, staged, demands, progress, copy_in_point);
     if (!admission) {
         return std::nullopt;
     }
@@ -744,8 +774,9 @@ std::optional<Scheduler::InPlacePrefillAdmission> Scheduler::tryAdmitPrefillWith
     };
 }
 
-bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                               Request& request, std::int32_t num_computed_tokens,
+bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                               AdmissionFeedback& feedback, Request& request,
+                                                               std::int32_t num_computed_tokens,
                                                                std::int32_t reserve_tokens) {
     fsm::ForwardResources& resources = request.ForwardResourcesRef();
     fsm::CacheProgress& cache_progress = resources.cache_progress;
@@ -763,7 +794,7 @@ bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& pl
                                              *progress.completed_pages)
             : cache_progress.shared_l2_covered_prefix_pages;
     feedback.admission_failed = false;
-    if (!admitStep(plan, feedback, request, staged, demands, progress, /*copy_in_point=*/std::nullopt)) {
+    if (!admitStep(plan, host_copies, feedback, request, staged, demands, progress, /*copy_in_point=*/std::nullopt)) {
         return false;
     }
     staged.Commit();
@@ -774,8 +805,9 @@ bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& pl
     return true;
 }
 
-Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                                  Request* request, std::int32_t remaining,
+Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                                  AdmissionFeedback& feedback, Request* request,
+                                                                  std::int32_t remaining,
                                                                   std::int32_t decode_input_tokens,
                                                                   std::int64_t kv_token_limit,
                                                                   std::int32_t yield_tokens, bool must_complete) {
@@ -927,8 +959,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             }
         }
         if (!std::holds_alternative<AdmissionResult>(outcome)) {
-            if (std::optional<AdmissionOutcome> lone =
-                    lone_requests_.AdmitFirstChunk(plan, *request, std::move(match.probe), demands, copy_in_point)) {
+            if (std::optional<AdmissionOutcome> lone = lone_requests_.AdmitFirstChunk(
+                    plan, host_copies, *request, std::move(match.probe), demands, copy_in_point)) {
                 outcome = std::move(*lone);
             }
         }
@@ -945,8 +977,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 && had_state_hit &&
             !last_shortfall.HostOnly() && lone_requests_.QuiescentForFirstChunk()) {
             if (std::optional<ColdFirstChunkOutcome> cold = tryAdmitLoneFirstChunkWithoutPrefixHit(
-                    plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
-                    headroom, state_checkpoint)) {
+                    plan, host_copies, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit,
+                    yield_tokens, headroom, state_checkpoint)) {
                 if (auto* cold_admission = std::get_if<ColdFirstChunkAdmission>(&*cold)) {
                     cold_start_fallback = true;
                     admission = std::move(cold_admission->admission);
@@ -1011,7 +1043,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     _assert(std::max(admission->device_prefix_tokens, admission->host_prefix_tokens) == hit_tokens,
             "an admission claims exactly the prefix it probed");
     _assert(admission->junction_tokens == junction_tokens, "the junction changed between probe and admission");
-    recordAdmittedPages(plan, *admission);
+    recordAdmittedPages(plan, host_copies, tables, *admission);
     // host_prefix_tokens is a boundary: the Host loads the KV that lies beyond
     // the Device's prefix (0 when only checkpoints come from Host), and
     // nothing when the Device won.
@@ -1098,8 +1130,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
 }
 
 std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
-    ExecutionPlan& plan, AdmissionFeedback& feedback, Request* request, std::int32_t remaining,
-    std::int32_t reserve_num_tokens_in_next_schedule_event, std::int64_t kv_token_limit, std::int32_t yield_tokens) {
+    ExecutionPlan& plan, PendingHostCopies& host_copies, AdmissionFeedback& feedback, Request* request,
+    std::int32_t remaining, std::int32_t reserve_num_tokens_in_next_schedule_event, std::int64_t kv_token_limit,
+    std::int32_t yield_tokens) {
     ProfileSpan profile_span{"Scheduler::schedulePrefill"};
     const std::int32_t unscheduled = request->UnscheduledPrefillSize();
     const std::int32_t first_pos = request->PrefillSize() - unscheduled;
@@ -1202,8 +1235,8 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         if (writes_checkpoint) {
             ++checkpoint_stats_->planned;
             AdmissionFeedback checkpoint_feedback;
-            admission = admitWithKvEventTracking(plan, checkpoint_feedback, *request, chunk_demands(checkpoint_plan),
-                                                 progress, copy_in_point);
+            admission = admitWithKvEventTracking(plan, host_copies, checkpoint_feedback, *request,
+                                                 chunk_demands(checkpoint_plan), progress, copy_in_point);
             if (!admission) {
                 ++checkpoint_stats_->chunk_end_fallbacks;
                 checkpoint_plan = checkpoint_plan.WithoutExtraOutput();
@@ -1216,11 +1249,11 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
                 // Chunk-end State rotation is optional when the pool has no
                 // spare State block; try releasing peers' optional holds first
                 // and leave lone-request recovery to the in-place fallback.
-                admission =
-                    admitOptionalRotation(plan, *request, chunk_demands(checkpoint_plan), progress, copy_in_point);
+                admission = admitOptionalRotation(plan, host_copies, *request, chunk_demands(checkpoint_plan), progress,
+                                                  copy_in_point);
             } else {
-                admission = admitStep(plan, feedback, *request, staged, chunk_demands(checkpoint_plan), progress,
-                                      copy_in_point);
+                admission = admitStep(plan, host_copies, feedback, *request, staged, chunk_demands(checkpoint_plan),
+                                      progress, copy_in_point);
             }
         }
         if (admission) {
@@ -1232,9 +1265,9 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         }
     }
     if (!admission && rotates_chunk_state) {
-        if (std::optional<InPlacePrefillAdmission> in_place =
-                tryAdmitPrefillWithoutStatePublication(plan, feedback, *request, prefill_tokens, unscheduled, first_pos,
-                                                       reserve_num_tokens_in_next_schedule_event, copy_in_point)) {
+        if (std::optional<InPlacePrefillAdmission> in_place = tryAdmitPrefillWithoutStatePublication(
+                plan, host_copies, feedback, *request, prefill_tokens, unscheduled, first_pos,
+                reserve_num_tokens_in_next_schedule_event, copy_in_point)) {
             admission = std::move(in_place->admission);
             published_state_checkpoint = in_place->published_materialized_checkpoint;
         }
@@ -1258,8 +1291,8 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     return fsm::SchedulePrefillEvent{prefill_tokens, decode_reserve, config_.role == Role::kP};
 }
 
-std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                                  Request* request) {
+std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                                  AdmissionFeedback& feedback, Request* request) {
     DecodeSlotIndex decode_slot;
     fsm::ForwardResources& resources = request->ForwardResourcesRef();
     if (config_.role == Role::kD && !resources.decode_slot.valid()) {
@@ -1371,10 +1404,12 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         // that rotation is optional if the pool has no spare State block; leave
         // lone-request recovery to the in-place fallback below.
         if (rotates_prompt_end_state) {
-            admitted =
-                admitOptionalRotation(plan, *request, demands, progress, /*copy_in_point=*/std::nullopt).has_value();
+            admitted = admitOptionalRotation(plan, host_copies, *request, demands, progress,
+                                             /*copy_in_point=*/std::nullopt)
+                           .has_value();
         } else {
-            admitted = admitStep(plan, feedback, *request, staged, demands, progress, /*copy_in_point=*/std::nullopt)
+            admitted = admitStep(plan, host_copies, feedback, *request, staged, demands, progress,
+                                 /*copy_in_point=*/std::nullopt)
                            .has_value();
         }
         if (admitted) {
@@ -1384,8 +1419,8 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         }
     }
     if (!admitted && rotates_prompt_end_state) {
-        admitted = tryAdmitFirstDecodeWithoutPromptEndPublication(plan, feedback, *request, num_computed_tokens,
-                                                                  reserve_tokens);
+        admitted = tryAdmitFirstDecodeWithoutPromptEndPublication(plan, host_copies, feedback, *request,
+                                                                  num_computed_tokens, reserve_tokens);
     }
     if (!admitted) {
         // Deferred decode allocation rests on a prompt's remote decode
@@ -1478,25 +1513,23 @@ DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::Sc
     return operation;
 }
 
-std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                                    Request* request, std::int32_t token_budget,
-                                                                    std::int32_t decode_reserve,
-                                                                    std::vector<LoadBackOperation>& load_backs,
-                                                                    std::int32_t kv_page_budget,
-                                                                    std::int32_t yield_tokens, bool must_complete) {
+std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(
+    ExecutionPlan& plan, PendingHostCopies& host_copies, AdmissionFeedback& feedback, Request* request,
+    std::int32_t token_budget, std::int32_t decode_reserve, std::vector<LoadBackOperation>& load_backs,
+    std::int32_t kv_page_budget, std::int32_t yield_tokens, bool must_complete) {
     const std::int64_t kv_token_limit = config_.max_kv_page_num == 0 || config_.role == Role::kD
                                             ? std::numeric_limits<std::int64_t>::max()
                                             : static_cast<std::int64_t>(kv_page_budget) * config_.prefix_granularity;
     if (request->Is<fsm::Prefilling>()) {
         _assert(!must_complete, "only a Submitted prompt is carried whole");
-        if (auto event =
-                schedulePrefill(plan, feedback, request, token_budget, decode_reserve, kv_token_limit, yield_tokens)) {
+        if (auto event = schedulePrefill(plan, host_copies, feedback, request, token_budget, decode_reserve,
+                                         kv_token_limit, yield_tokens)) {
             return applyEventAndBuildOperation(request, std::move(*event));
         }
         return std::nullopt;
     }
-    FirstChunkOutcome outcome = schedulePrefillFirstChunk(plan, feedback, request, token_budget, decode_reserve,
-                                                          kv_token_limit, yield_tokens, must_complete);
+    FirstChunkOutcome outcome = schedulePrefillFirstChunk(plan, host_copies, feedback, request, token_budget,
+                                                          decode_reserve, kv_token_limit, yield_tokens, must_complete);
     if (outcome.event) {
         const auto* reason = std::exchange(request->peer_local_reason, nullptr);
         if (reason) plan.peer_local_choices.emplace_back(request->Id(), reason);
@@ -1594,7 +1627,7 @@ Request* selectRetractedHostVictim(std::span<Request* const> candidates, const C
 }  // namespace
 
 Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
-                                                AdmissionShortfall shortfall) const {
+                                                const AdmissionShortfall& shortfall) const {
     ProfileSpan profile_span{"Scheduler::chooseVictim"};
     // When the Host pool is short, retracting an active resident keeps its
     // Host-primary pages pinned in place and cannot free Host capacity. Prefer
@@ -1661,9 +1694,9 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
         ranked.push_back(candidate.request);
     }
     if (config_.HasRetractionSnapshots() && shortfall.host) {
-        // Host DRAM itself is pinned full: retracting a victim cannot free
-        // HostPool blocks, so fall back directly to CapacityAbort of the
-        // best-ranked retractable resident.
+        // Host DRAM itself is pinned full (even after HostCompact): retracting
+        // a victim cannot free HostPool blocks, so fall back directly to
+        // CapacityAbort of the best-ranked retractable resident.
         return ranked.empty() ? VictimChoice{}
                               : VictimChoice{.victim = ranked.front(), .shortfall = ImageShortfall::kHostPool};
     }
@@ -1792,6 +1825,21 @@ void Scheduler::withholdUncommittedState(const Request& request, std::int32_t st
     }
 }
 
+TierTransferManager::RetractionImageSplit Scheduler::splitRetractionImage(const Request& request) const {
+    fsm::CacheProgress cache_progress = request.CacheProgress();
+    const std::int32_t num_computed_tokens = request.NumComputedTokens();
+    const RequestProgress progress =
+        AdvanceRequestProgress(request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
+                               /*stream_completed_to_host=*/false, PublicationPoint::kFinal,
+                               /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 ||
+                                   (config_.role != Role::kD && num_computed_tokens <= request.PrefillSize()),
+                               /*preserve_source_blocks=*/false,
+                               /*publish_to_cache=*/true);  // as publishCompletedPrefix does
+    return tier_transfers_.SplitRetractionImage(
+        request.BlockTablesRef(), num_computed_tokens,
+        coordinator_.PublishedDataSlotsAfter(request.BlockTablesRef(), num_computed_tokens, progress));
+}
+
 std::optional<ImageShortfall> Scheduler::imageShortfall(const Request& request) const {
     if (!config_.HasRetractionSnapshots()) {
         return ImageShortfall::kNoPool;
@@ -1813,20 +1861,7 @@ std::optional<ImageShortfall> Scheduler::imageShortfall(const Request& request) 
     // publication can then refuse the image.
     // Nothing is mutated: a candidate that does not fit is left as it was,
     // and so is the Host.
-    fsm::CacheProgress cache_progress = request.CacheProgress();
-    const std::int32_t num_computed_tokens = request.NumComputedTokens();
-    const RequestProgress progress =
-        AdvanceRequestProgress(request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
-                               /*stream_completed_to_host=*/false, PublicationPoint::kFinal,
-                               /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 ||
-                                   (config_.role != Role::kD && num_computed_tokens <= request.PrefillSize()),
-                               /*preserve_source_blocks=*/false,
-                               /*publish_to_cache=*/true);  // as publishCompletedPrefix does
-    return tier_transfers_
-        .SplitRetractionImage(
-            request.BlockTablesRef(), num_computed_tokens,
-            coordinator_.PublishedDataSlotsAfter(request.BlockTablesRef(), num_computed_tokens, progress))
-        .shortfall;
+    return splitRetractionImage(request).shortfall;
 }
 
 // Suspends a quiescent victim with its image. First the completed prefix
@@ -1850,11 +1885,13 @@ std::optional<ImageShortfall> Scheduler::imageShortfall(const Request& request) 
 // into (ExecutionPlan::state_folds) before the image or any reader of the
 // publication reads them.
 std::optional<ImageShortfall> Scheduler::retractVictim(Request& victim, PlanBuild& build,
-                                                       std::vector<WriteBackOperation>& write_back_operations) {
+                                                       std::vector<WriteBackOperation>& write_back_operations,
+                                                       StoreSourceGuard source_guard) {
     ProfileSpan profile_span{"Scheduler::retractVictim"};
     if (snapshot_slots_.AvailableSlots() == 0) {
         return ImageShortfall::kBlobSlot;
     }
+    const bool pin_sources = source_guard == StoreSourceGuard::kPinnedUntilAck;
     // Taken before the publication, which may swap a block for another
     // request's equal entry.
     const StateCommitPages live_state = liveDeferredStatePages(victim);
@@ -1873,9 +1910,17 @@ std::optional<ImageShortfall> Scheduler::retractVictim(Request& victim, PlanBuil
     // the restore that imports from it): an abort before either ACK leaves
     // the slot with the op until the copy is done.
     auto blob_slot = std::make_shared<SnapshotSlotIndex>(snapshot_slots_.Allocate());
-    std::optional<TierTransferManager::RetractionStores> stores =
-        tier_transfers_.StartRetractionStores(victim.Id(), victim.RequestPoolIndex(), blob_slot,
-                                              victim.BlockTablesRef(), num_computed_tokens, std::move(split));
+    std::optional<std::pair<std::int32_t, std::uint64_t>> captured_slot;
+    std::optional<TierTransferManager::RetractionStores> stores;
+    if (pin_sources) {
+        ReqPoolIndex& slot = victim.ForwardResourcesRef().req_pool_index;
+        captured_slot.emplace(slot.slot_, slot.generation());
+        stores = tier_transfers_.StartPinnedRetractionStores(
+            victim.Id(), std::move(slot), blob_slot, victim.BlockTablesRef(), num_computed_tokens, std::move(split));
+    } else {
+        stores = tier_transfers_.StartRetractionStores(victim.Id(), victim.RequestPoolIndex(), blob_slot,
+                                                       victim.BlockTablesRef(), num_computed_tokens, std::move(split));
+    }
     if (!stores) {
         return ImageShortfall::kSnapshotPool;  // unreachable: the split held the image
     }
@@ -1885,11 +1930,18 @@ std::optional<ImageShortfall> Scheduler::retractVictim(Request& victim, PlanBuil
     }
     build.snapshot_stores.push_back(std::move(stores->snapshot_store));
     std::vector<std::int32_t> kv_event_tails = kv_events_.TailsOf(stores->image);
-    victim.Apply(fsm::SnapshotRetractEvent{&coordinator_, next_retraction_epoch_++, victim.HasGeneratedOutput(),
-                                           std::move(stores->image), std::move(kv_event_tails), std::move(blob_slot),
-                                           std::move(stores->image_stores)});
-    spdlog::info("[Scheduler] retract: suspended request {} ({} tokens) with its image", victim.Id(),
-                 victim.TokenSize());
+    if (captured_slot) {
+        victim.Apply(fsm::SnapshotRetractEvent{&coordinator_, next_retraction_epoch_++, victim.HasGeneratedOutput(),
+                                               std::move(stores->image), std::move(kv_event_tails),
+                                               std::move(blob_slot), std::move(stores->image_stores),
+                                               captured_slot->first, captured_slot->second});
+    } else {
+        victim.Apply(fsm::SnapshotRetractEvent{&coordinator_, next_retraction_epoch_++, victim.HasGeneratedOutput(),
+                                               std::move(stores->image), std::move(kv_event_tails),
+                                               std::move(blob_slot), std::move(stores->image_stores)});
+    }
+    spdlog::info("[Scheduler] retract{}: suspended request {} ({} tokens) with its image",
+                 pin_sources ? " (async pinned)" : "", victim.Id(), victim.TokenSize());
     return std::nullopt;
 }
 
@@ -1986,6 +2038,139 @@ void Scheduler::onImageDoesNotFit(Request& victim, ImageShortfall shortfall, Pla
 // retracted and restored as often as every other round (the redirect below
 // does not prevent it), until the decodes finish and the grant joins its
 // round.
+std::vector<HostCompactor::Target> Scheduler::collectHostCompactionTargets(std::span<Request* const> candidates,
+                                                                           const PlanBuild& build,
+                                                                           const Request* exclude) const {
+    std::vector<HostCompactor::Target> targets;
+    targets.reserve(candidates.size());
+    for (Request* request : candidates) {
+        if (request == exclude || build.Scheduled(*request) || !request->HoldsPages() ||
+            request->ResultsInFlight() > 0 || pdTransferInFlight(*request) ||
+            request->IsAnyOf<fsm::Retracted, fsm::Restoring>()) {
+            continue;
+        }
+        targets.push_back(HostCompactor::Target{
+            .request_pool_index = request->RequestPoolIndex(),
+            .tables = request->BlockTablesRef(),
+            .copy_in_blocks = request->CopyInBlocksRef(),
+        });
+    }
+    return targets;
+}
+
+bool Scheduler::applyHostCompactionResult(PlanBuild& build, std::span<const HostCompactor::Target> targets,
+                                          const HostCompactor::Result& compacted) {
+    if (compacted.parents_freed == 0) {
+        return false;
+    }
+    std::size_t total_moves = 0;
+    for (std::size_t i = 0; i < compacted.copies.size(); ++i) {
+        for (const HostBlockCopy& copy : compacted.copies[i]) {
+            const CacheBlockRef& dst =
+                targets[copy.target_index].tables[i].Blocks()[static_cast<std::size_t>(copy.table_slot)];
+            if (build.pending_host_copies.RecordCopy(i, copy.source_page, copy.destination_page, copy.source_generation,
+                                                     dst)) {
+                ++total_moves;
+            }
+        }
+    }
+    if (!compacted.compacted_request_slots.empty()) {
+        auto& slots = build.plan.host_compacted_request_slots;
+        slots.insert(slots.end(), compacted.compacted_request_slots.begin(), compacted.compacted_request_slots.end());
+        std::ranges::sort(slots);
+        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+    }
+    spdlog::info("[Scheduler] host compaction: freed {} Host parents, moved {} blocks across {} request slots",
+                 compacted.parents_freed, total_moves, compacted.compacted_request_slots.size());
+    return true;
+}
+
+bool Scheduler::compactHostParentsForDemand(std::span<Request* const> candidates, PlanBuild& build,
+                                            const AdmissionShortfall& shortfall, HostCompactor::Goal goal) {
+    if (!coordinator_.Store().HasHostPrimaryGroups() || shortfall.host_demands.empty()) {
+        return false;
+    }
+    std::vector<HostCompactor::Target> targets = collectHostCompactionTargets(candidates, build, /*exclude=*/nullptr);
+    if (targets.empty()) {
+        return false;
+    }
+    return applyHostCompactionResult(build, targets,
+                                     HostCompactor{coordinator_}.CompactForDemand(
+                                         targets, shortfall.host_demands, shortfall.host_protected_locations,
+                                         /*allow_reserved_parents=*/false, goal));
+}
+
+bool Scheduler::compactHostParentsForSnapshot(std::span<Request* const> candidates, PlanBuild& build,
+                                              const Request& victim, const Request* exclude, HostCompactor::Goal goal) {
+    if (!coordinator_.Store().HasHostPrimaryGroups()) {
+        return false;
+    }
+    std::vector<HostCompactor::Target> targets = collectHostCompactionTargets(candidates, build, exclude);
+    if (targets.empty()) {
+        return false;
+    }
+    const TierTransferManager::RetractionImageSplit split = splitRetractionImage(victim);
+    const HostCompactor::SnapshotDemand demand = HostCompactor::ComputeSnapshotDemand(
+        coordinator_.Store(), victim.BlockTablesRef(), victim.NumComputedTokens(), split.host_slots);
+    if (demand.demands.empty()) {
+        return false;
+    }
+    return applyHostCompactionResult(
+        build, targets,
+        HostCompactor{coordinator_}.CompactForDemand(targets, demand.demands, demand.protected_locations,
+                                                     /*allow_reserved_parents=*/true, goal));
+}
+
+bool Scheduler::filledByPlan(const PlanBuild& build, const Request& request) const {
+    if ((!lone_requests_.ActedInPlan() && !build.pending_host_copies.AnyLiveCopies()) || !request.HoldsPages()) {
+        return false;
+    }
+    const auto& tables = request.BlockTablesRef();
+    const auto& copy_ins = request.CopyInBlocksRef();
+    for (std::size_t i = 0; i < cache_group_ids_.size(); ++i) {
+        if (coordinator_.Store().IsHostPrimary(i)) {
+            if (i < tables.size()) {
+                for (const CacheBlockRef& block : tables[i].Blocks()) {
+                    if (block && build.pending_host_copies.IsFilledByPlan(i, *block)) {
+                        return true;
+                    }
+                }
+            }
+            if (i < copy_ins.size()) {
+                for (const CacheBlockRef& block : copy_ins[i]) {
+                    if (block && build.pending_host_copies.IsFilledByPlan(i, *block)) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        const auto copies_it = build.plan.pages_to_copy.find(cache_group_ids_[i]);
+        const auto zeroes_it = build.plan.pages_to_zero.find(cache_group_ids_[i]);
+        const bool has_copies = copies_it != build.plan.pages_to_copy.end() && !copies_it->second.empty();
+        const bool has_zeroes = zeroes_it != build.plan.pages_to_zero.end() && !zeroes_it->second.empty();
+        if (!has_copies && !has_zeroes) {
+            continue;
+        }
+        // A free slot's page id, 0, is no page of the plan.
+        if (i < tables.size()) {
+            for (const std::int32_t page :
+                 coordinator_.Allocator(static_cast<std::int32_t>(i)).BlockTablePageIds(tables[i])) {
+                if (page <= 0) {
+                    continue;
+                }
+                if ((has_copies &&
+                     std::ranges::find(copies_it->second, page, &std::pair<std::int32_t, std::int32_t>::second) !=
+                         copies_it->second.end()) ||
+                    (has_zeroes && std::ranges::find(zeroes_it->second, page) != zeroes_it->second.end())) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& build,
                                         std::span<Request* const> candidates,
                                         std::vector<WriteBackOperation>& write_back_operations) {
@@ -2019,30 +2204,51 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
     // marked scheduled with nothing dispatched: it stays offered, and is
     // waited for while its earlier forward lands.
     Request* const forced_victim = forced_victim_id_.empty() ? nullptr : findRequest(forced_victim_id_);
+    Request* const proactive_victim = proactive_victim_id_.empty() ? nullptr : findRequest(proactive_victim_id_);
     std::vector<Request*> offered;
     offered.reserve(candidates.size());
-    // Nor one whose blocks this plan's copies or zeroing still fill: its
-    // image's stores would read them, or an abort's grant hand them out,
-    // before the plan has written them (docs/design/scheduler.md §1.4). Only
-    // a lone-request compaction leaves a request the plan did not schedule
-    // with such a block -- what it just moved or re-placed -- so only the
-    // compaction's plan is searched.
-    const auto filled_by_plan = [&](const Request& request) {
-        if (!lone_requests_.ActedInPlan() || !request.HoldsPages()) {
-            return false;
+
+    const auto try_admit_blocker = [&]() -> bool {
+        // On the D role every grant is a remote admission (a Submitted prompt
+        // the peer prefills) or a blocked decode; a fused prefill grant can
+        // join an already-built decode batch only in mixed mode.
+        const bool blocked_on_decode = blocker->Is<fsm::Decoding>() || blocker->Is<fsm::PrefillDone>();
+        const bool remote_grant = config_.role == Role::kD && !blocked_on_decode;
+        if (!blocked_on_decode && !remote_grant && build.pushed_decode &&
+            !(config_.role == Role::kFused && config_.enable_mixed_prefill_decode)) {
+            return true;  // cannot join this round
         }
-        for (std::size_t i = 0; i < cache_group_ids_.size(); ++i) {
-            const auto& copies = build.plan.pages_to_copy.at(cache_group_ids_[i]);
-            const auto& zeroes = build.plan.pages_to_zero.at(cache_group_ids_[i]);
-            // A free slot's page id, 0, is no page of the plan.
-            for (const std::int32_t page :
-                 coordinator_.Allocator(static_cast<std::int32_t>(i)).BlockTablePageIds(request.BlockTablesRef()[i])) {
-                if (std::ranges::find(copies, page, &std::pair<std::int32_t, std::int32_t>::second) != copies.end() ||
-                    std::ranges::find(zeroes, page) != zeroes.end()) {
-                    return true;
+        feedback.admission_failed = false;
+        if (blocked_on_decode) {
+            if (auto event = scheduleDecode(build.plan, build.pending_host_copies, feedback, blocker)) {
+                pushOperation(build, *blocker, applyEventAndBuildOperation(blocker, std::move(*event)));
+                blocker->TrackScheduledForward();
+                return true;
+            }
+        } else {
+            const std::int32_t budget = remote_grant ? blocker->PrefillSize() : build.token_budget;
+            const bool first_admission = blocker->Is<fsm::Submitted>();
+            if (auto admitted = schedulePrefillCandidate(build.plan, build.pending_host_copies, feedback, blocker,
+                                                         budget, config_.decode_input_tokens, build.load_backs,
+                                                         build.kv_page_budget, /*yield_tokens=*/0,
+                                                         /*must_complete=*/false)) {
+                if (remote_grant) {
+                    build.scheduled.insert(blocker);
+                    build.remote_prefill.emplace_back(std::move(*admitted));
+                } else {
+                    if (first_admission) {
+                        prefill_policy_->FirstAdmissionSucceeded(candidates, *blocker);
+                    }
+                    pushOperation(build, *blocker, std::move(*admitted));
+                    blocker->TrackScheduledForward();
                 }
+                return true;
             }
         }
+        if (!feedback.admission_failed) {
+            return true;  // not a capacity failure (zero-token alignment); stop retracting
+        }
+        blocker_shortfall = feedback.last_shortfall;
         return false;
     };
 
@@ -2069,17 +2275,29 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
         if (build.Full(config_.max_batch_size)) {
             return;
         }
-        // Rebuilt each pass, so it never offers a request a pass scheduled.
+        // Safe-point HostCompact fallback when HostPool is fragmented on a
+        // Host shortfall: plan donor parent vacates that actually reduce
+        // `blocker_shortfall.host_demands` after accounting for the reserve
+        // and lost bound holes, then retry admission.
+        if (blocker_shortfall.host && coordinator_.Store().HasHostPrimaryGroups() &&
+            compactHostParentsForDemand(candidates, build, blocker_shortfall, HostCompactor::Goal::kReduceShortfall)) {
+            if (try_admit_blocker()) {
+                return;
+            }
+        }
+        // Rebuilt each pass, so it never offers a request a pass scheduled, nor
+        // one whose blocks this plan's copies or zeroing still fill (docs/design/scheduler.md §1.4).
         offered.clear();
         std::ranges::copy_if(candidates, std::back_inserter(offered), [&](Request* request) {
-            return (!build.Scheduled(*request) || request == forced_victim) && !filled_by_plan(*request);
+            return (!build.Scheduled(*request) || request == forced_victim || request == proactive_victim) &&
+                   !filledByPlan(build, *request);
         });
         // No ranked choice can run while every offered resident is still
         // being written -- a result of an earlier round still landing. Avoid
         // hashing and planning images that would all wait. With any quiescent
         // one, retain the full ranking and fit probe: a better-ranked busy
         // victim must not be bypassed.
-        if (std::ranges::none_of(offered, [this, blocker_shortfall](const Request* request) {
+        if (std::ranges::none_of(offered, [this, &blocker_shortfall](const Request* request) {
                 if (config_.HasRetractionSnapshots() && blocker_shortfall.host && hasRetainedInPlaceSlots(*request)) {
                     return true;
                 }
@@ -2101,6 +2319,16 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
             // Nothing is retractable under the exemption and the round runs
             // nothing: the empty-round retraction (docs/design/scheduler.md §2).
             choice = chooseVictim(offered, /*ignore_exemption=*/true, blocker_shortfall);
+        }
+        // Unified HostPool snapshot fallback: if Snapshot Retract failed due
+        // to HostPool fragmentation, compact sparse Host-primary parents in one
+        // demand-checked pass to reclaim empty Host parents for the image.
+        if (choice.victim != nullptr && choice.shortfall == ImageShortfall::kSnapshotPool &&
+            coordinator_.UsesUnifiedHostSnapshotPool() &&
+            compactHostParentsForSnapshot(candidates, build, *choice.victim, /*exclude=*/nullptr,
+                                          HostCompactor::Goal::kReduceShortfall)) {
+            std::erase_if(offered, [&](const Request* request) { return filledByPlan(build, *request); });
+            choice = chooseVictim(offered, /*ignore_exemption=*/empty_round, blocker_shortfall);
         }
         Request* victim = choice.victim;
         if (victim == nullptr) {
@@ -2163,7 +2391,7 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
         // publishing, is aborted: the last resort frees its pages all the same.
         std::optional<ImageShortfall> shortfall = choice.shortfall;
         if (!shortfall) {
-            shortfall = retractVictim(*victim, build, write_back_operations);
+            shortfall = retractVictim(*victim, build, write_back_operations, StoreSourceGuard::kStreamOrdered);
         }
         if (shortfall) {
             onImageDoesNotFit(*victim, *shortfall, build);
@@ -2181,56 +2409,9 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
         if (build.Full(config_.max_batch_size)) {
             return;
         }
-
-        // On the D role every grant is a remote admission (a Submitted prompt
-        // the peer prefills) or a blocked decode; a fused prefill grant can
-        // join an already-built decode batch only in mixed mode.
-        const bool blocked_on_decode = blocker->Is<fsm::Decoding>() || blocker->Is<fsm::PrefillDone>();
-        const bool remote_grant = config_.role == Role::kD && !blocked_on_decode;
-        if (!blocked_on_decode && !remote_grant && build.pushed_decode &&
-            !(config_.role == Role::kFused && config_.enable_mixed_prefill_decode)) {
+        if (try_admit_blocker()) {
             return;
         }
-
-        feedback.admission_failed = false;
-        if (blocked_on_decode) {
-            if (auto event = scheduleDecode(build.plan, feedback, blocker)) {
-                pushOperation(build, *blocker, applyEventAndBuildOperation(blocker, std::move(*event)));
-                blocker->TrackScheduledForward();
-                return;
-            }
-        } else {
-            // A D-role prompt admission is remote by construction: the whole
-            // prompt admits at once and the peer's prefill rides
-            // plan.remote_prefill beside whatever batch this round built.
-            // Everything else is local prefill work joining the model batch.
-            // No chunk yield: it is a P-role option, and the P role never
-            // retracts.
-            const std::int32_t budget = remote_grant ? blocker->PrefillSize() : build.token_budget;
-            const bool first_admission = blocker->Is<fsm::Submitted>();
-            if (auto admitted =
-                    schedulePrefillCandidate(build.plan, feedback, blocker, budget, config_.decode_input_tokens,
-                                             build.load_backs, build.kv_page_budget, /*yield_tokens=*/0,
-                                             /*must_complete=*/false)) {
-                if (remote_grant) {
-                    // The blocker is now RemotePrefilling: the peer's prefill
-                    // is out against its pages (pdTransferInFlight).
-                    build.scheduled.insert(blocker);
-                    build.remote_prefill.emplace_back(std::move(*admitted));
-                } else {
-                    if (first_admission) {
-                        prefill_policy_->FirstAdmissionSucceeded(candidates, *blocker);
-                    }
-                    pushOperation(build, *blocker, std::move(*admitted));
-                    blocker->TrackScheduledForward();
-                }
-                return;
-            }
-        }
-        if (!feedback.admission_failed) {
-            return;  // not a capacity failure (zero-token alignment); stop retracting
-        }
-        blocker_shortfall = feedback.last_shortfall;
     }
 }
 
@@ -2292,40 +2473,98 @@ void Scheduler::maybeForceRetraction(PlanBuild& build, std::span<Request* const>
         const bool is_kind = interval > 0 ? request.Is<fsm::Decoding>() : request.Is<fsm::Prefilling>();
         return is_kind && (!limit || request.ForcedRetractions() < *limit);
     };
-    Request* armed = forced_victim_id_.empty() ? nullptr : findRequest(forced_victim_id_);
-    if (armed != nullptr && !eligible(*armed)) {
-        armed = nullptr;  // finished, moved on, or exhausted its forced budget
-    }
-    if (armed == nullptr) {
-        forced_victim_id_.clear();
-        if (plan_calls_ % std::abs(std::int64_t{interval}) != 0) {
-            return;
-        }
-        const auto candidate = std::ranges::find_if(candidates, [&](Request* request) {
-            return eligible(*request) && !pdTransferInFlight(*request) && !build.Scheduled(*request);
+    Request* const armed = forced_victim_id_.empty() ? nullptr : findRequest(forced_victim_id_);
+    Request* const victim = takeQuiescentVictim(
+        forced_victim_id_, armed, armed != nullptr && eligible(*armed), build.scheduled, [&]() -> Request* {
+            if (plan_calls_ % std::abs(std::int64_t{interval}) != 0) {
+                return nullptr;
+            }
+            const auto candidate = std::ranges::find_if(candidates, [&](Request* request) {
+                return eligible(*request) && !pdTransferInFlight(*request) && !build.Scheduled(*request);
+            });
+            return candidate == candidates.end() ? nullptr : *candidate;
         });
-        if (candidate == candidates.end()) {
-            return;
-        }
-        armed = *candidate;
-        forced_victim_id_ = armed->Id();
-    }
-    if (armed->ResultsInFlight() > 0) {
-        build.scheduled.insert(armed);  // sit this round out so the forward lands
+    if (victim == nullptr) {
         return;
     }
-    forced_victim_id_.clear();
     // The knob is not capacity pressure: a victim the probe refuses runs on
     // with nothing published; one retractVictim refuses after its
     // publication is aborted (see retractVictim).
-    if (imageShortfall(*armed)) {
-        spdlog::info("[Scheduler] forced retraction of request {} refused: its image does not fit", armed->Id());
+    if (std::optional<ImageShortfall> probe_shortfall = imageShortfall(*victim)) {
+        if (probe_shortfall == ImageShortfall::kSnapshotPool && coordinator_.UsesUnifiedHostSnapshotPool() &&
+            compactHostParentsForSnapshot(candidates, build, *victim, /*exclude=*/victim,
+                                          HostCompactor::Goal::kEliminateShortfall)) {
+            probe_shortfall = imageShortfall(*victim);
+        }
+        if (probe_shortfall) {
+            spdlog::info("[Scheduler] forced retraction of request {} refused: its image does not fit", victim->Id());
+            return;
+        }
+    }
+    if (const std::optional<ImageShortfall> shortfall =
+            retractVictim(*victim, build, write_back_operations, StoreSourceGuard::kStreamOrdered)) {
+        onImageDoesNotFit(*victim, *shortfall, build);
+    } else {
+        victim->NoteForcedRetracted();
+    }
+}
+
+void Scheduler::maybeProactiveAsyncRetract(PlanBuild& build, std::span<Request* const> candidates,
+                                           std::vector<WriteBackOperation>& write_back_operations) {
+    const std::int32_t headroom = config_.async_retract_device_headroom_parents;
+    // Check O(1) gates before querying Device reclaimable parents.
+    if (headroom <= 0 || !config_.HasRetractionSnapshots() || snapshot_slots_.AvailableSlots() == 0 ||
+        tier_transfers_.HasLoadBacksInFlight() || tier_transfers_.HasPinnedStoresInFlight() ||
+        coordinator_.HasDeviceReclaimableParentsAbove(headroom)) {
+        proactive_victim_id_.clear();
         return;
     }
-    if (const std::optional<ImageShortfall> shortfall = retractVictim(*armed, build, write_back_operations)) {
-        onImageDoesNotFit(*armed, *shortfall, build);
-    } else {
-        armed->NoteForcedRetracted();
+    // Never proactively retract a lone surviving page-holder: freeing its
+    // pages serves no peer and would ping-pong with its own readmission.
+    const auto active_holders = std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
+        return request->HoldsPages() && !request->Is<fsm::Finishing>();
+    });
+    if (active_holders < 2) {
+        proactive_victim_id_.clear();
+        return;
+    }
+    ProfileSpan profile_span{"Scheduler::maybeProactiveAsyncRetract"};
+
+    Request* const armed = proactive_victim_id_.empty() ? nullptr : findRequest(proactive_victim_id_);
+    const bool armed_eligible = armed != nullptr && !build.Scheduled(*armed) && !pdTransferInFlight(*armed) &&
+                                armed->IsAnyOf<fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>() &&
+                                !armed->ReserveCoversGeneration(kRetractionSafeSteps);
+    bool freshly_selected = false;
+    Request* const victim =
+        takeQuiescentVictim(proactive_victim_id_, armed, armed_eligible, build.scheduled, [&]() -> Request* {
+            std::vector<Request*> offered;
+            offered.reserve(candidates.size());
+            std::ranges::copy_if(candidates, std::back_inserter(offered), [&](Request* request) {
+                return !build.Scheduled(*request) && !pdTransferInFlight(*request) && !filledByPlan(build, *request);
+            });
+            const VictimChoice choice =
+                chooseVictim(offered, /*ignore_exemption=*/false, AdmissionShortfall{.device = true});
+            // Proactive retraction NEVER aborts or triggers destructive HostCompact
+            // on image shortfall: it is strictly best-effort with zero Host prefix
+            // eviction or live-page relocation on failure.
+            if (choice.victim == nullptr || choice.shortfall.has_value()) {
+                return nullptr;
+            }
+            freshly_selected = true;
+            return choice.victim;
+        });
+    if (victim == nullptr) {
+        return;
+    }
+    if (!freshly_selected && (filledByPlan(build, *victim) || imageShortfall(*victim).has_value())) {
+        return;
+    }
+    if (const std::optional<ImageShortfall> shortfall =
+            retractVictim(*victim, build, write_back_operations, StoreSourceGuard::kPinnedUntilAck)) {
+        // Rare post-publication refusal: the victim's partial/state blocks were
+        // already published, so it must be aborted (same contract as
+        // maybeForceRetraction).
+        onImageDoesNotFit(*victim, *shortfall, build);
     }
 }
 
@@ -2345,10 +2584,9 @@ std::vector<Request*> Scheduler::rankedReadmissions(std::span<Request* const> ca
 // adding a KV-capacity barrier. With no row, newcomers cannot enter either.
 // With no decode permit, a D node may still admit remote prefills into free
 // resident rows unless an earlier KV failure already sealed new admission.
-bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build,
-                                    std::span<Request* const> candidates) {
+bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build) {
     ProfileSpan profile_span{"Scheduler::scheduleReadmission"};
-    build.readmissions = rankedReadmissions(candidates);
+    build.readmissions = rankedReadmissions(build.candidates);
     const auto landed = std::span<Request* const>{build.readmissions};
     return tryReadmissions(feedback, build, landed.first(std::min(landed.size(), kMaxRestoreAttemptsPerRound)));
 }
@@ -2372,6 +2610,39 @@ bool Scheduler::tryReadmissions(AdmissionFeedback& feedback, PlanBuild& build, s
     return new_prompts_sealed;
 }
 
+bool Scheduler::restoreBlockedByProactiveHeadroom(const Request& request, const RetractionImage& image,
+                                                  std::span<const GroupDemand> demands) const {
+    if (config_.async_retract_device_headroom_parents <= 0 || !OthersHoldPages(requests_, request)) {
+        return false;
+    }
+    std::int64_t image_device_parents = 0;
+    std::vector<std::int64_t> by_bucket;
+    std::vector<std::int64_t> zero_holes;
+    for (std::size_t g = 0; g < image.tables.size(); ++g) {
+        if (coordinator_.Store().IsHostPrimary(g)) {
+            continue;
+        }
+        const GroupAllocator& allocator = coordinator_.Allocator(static_cast<std::int32_t>(g));
+        const auto shards = static_cast<std::size_t>(allocator.ShardCount());
+        by_bucket.assign(shards, 0);
+        zero_holes.assign(shards, 0);
+        for (const ImageSlot& slot : image.tables[g].slots) {
+            ++by_bucket[static_cast<std::size_t>(allocator.BucketOf(slot.block->Location()))];
+        }
+        const std::int64_t reserve_blocks = coordinator_.GroupIsState(g)
+                                                ? 0
+                                                : coordinator_.Store().Geometry()[g].BlocksNeededBeyond(
+                                                      image.tables[g].available_tokens, demands[g].reserve_tokens);
+        // Zero holes: holes on inactive reclaimable parents are already counted
+        // in HasDeviceReclaimableParentsAbove, so placing into them turns those
+        // parents active and reduces reclaimable headroom.
+        image_device_parents += ParentsNeededForBuckets(by_bucket, zero_holes, reserve_blocks,
+                                                        block_pool_.Packing(static_cast<std::uint32_t>(g)));
+    }
+    return !coordinator_.HasDeviceReclaimableParentsAbove(
+        static_cast<std::int64_t>(config_.async_retract_device_headroom_parents) + image_device_parents);
+}
+
 // The readmission: fresh Device pages for the whole image, in the imaged
 // buckets, plus the reserve the resumed state needs -- decided once per
 // group, by kind, in ReservePrefillDemands exactly as a first chunk's is: the
@@ -2386,13 +2657,6 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     if (req_pool_allocator_.AvailableSlots() == 0) {
         spdlog::debug("[Scheduler] restore blocked: rid={} no free request slot", request->Id());
         return false;
-    }
-    DecodeSlotIndex decode_slot;
-    if (config_.role == Role::kD && std::holds_alternative<fsm::ResumeDecoding>(retracted->shape)) {
-        if (decode_slots_.AvailableSlots() == 0) {
-            return false;  // Waiting for execution must not seal KV admission.
-        }
-        decode_slot = decode_slots_.Allocate();
     }
     const auto* resumes_prefilling = std::get_if<fsm::ResumePrefilling>(&retracted->shape);
     const std::int32_t resume_reserve =
@@ -2414,6 +2678,23 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     std::vector<GroupDemand> demands = MakeGroupDemands(
         tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{0}}, StateStep{StateStep::Kind::kKeep});
     ReservePrefillDemands(demands, config_.cache_groups, reserve);
+    // Hysteresis against soft-watermark ping-pong: when proactive async
+    // retraction is enabled and peer requests hold Device pages, wait until
+    // restoring this image (including its post-restore reserve blocks) leaves
+    // Device reclaimable parents strictly above the soft watermark. A lone
+    // request (no peers) is never held back.
+    if (restoreBlockedByProactiveHeadroom(*request, retracted->image, demands)) {
+        feedback.admission_failed = true;
+        feedback.last_shortfall = AdmissionShortfall{.device = true, .host = false};
+        return false;
+    }
+    DecodeSlotIndex decode_slot;
+    if (config_.role == Role::kD && std::holds_alternative<fsm::ResumeDecoding>(retracted->shape)) {
+        if (decode_slots_.AvailableSlots() == 0) {
+            return false;  // Waiting for execution must not seal KV admission.
+        }
+        decode_slot = decode_slots_.Allocate();
+    }
 
     // A victim taken before its first decode resumes its prompt: the restore
     // reserves the prompt end's copy-in blocks for the slots it rebuilds or
@@ -2423,20 +2704,29 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
         std::holds_alternative<fsm::ResumeDecoding>(retracted->shape)
             ? std::nullopt
             : promptEndCopyInPoint(*request, retracted->cache_progress.resume_tokens);
-    AdmissionOutcome outcome =
-        coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
-    if (!std::holds_alternative<AdmissionResult>(outcome)) {
-        ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, /*exclude=*/nullptr};
-        if (peer_holds.AnyReleased()) {
-            outcome =
-                coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
+    const auto try_restore_once = [&]() -> AdmissionOutcome {
+        AdmissionOutcome attempt =
+            coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
+        if (!std::holds_alternative<AdmissionResult>(attempt)) {
+            ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, /*exclude=*/nullptr};
+            if (peer_holds.AnyReleased()) {
+                attempt = coordinator_.Restore(retracted->image, demands, copy_in_point,
+                                               retracted->cache_progress.access_epoch);
+            }
         }
-    }
-    if (!std::holds_alternative<AdmissionResult>(outcome)) {
-        if (std::optional<AdmissionOutcome> lone = lone_requests_.Restore(
-                *request, retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch)) {
-            outcome = std::move(*lone);
+        if (!std::holds_alternative<AdmissionResult>(attempt)) {
+            if (std::optional<AdmissionOutcome> lone = lone_requests_.Restore(
+                    *request, retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch)) {
+                attempt = std::move(*lone);
+            }
         }
+        return attempt;
+    };
+    AdmissionOutcome outcome = try_restore_once();
+    if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
+        shortfall != nullptr && shortfall->HostOnly() && coordinator_.Store().HasHostPrimaryGroups() &&
+        compactHostParentsForDemand(build.candidates, build, *shortfall, HostCompactor::Goal::kEliminateShortfall)) {
+        outcome = try_restore_once();
     }
     if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome)) {
         spdlog::debug("[Scheduler] restore blocked: rid={} reserve_tokens={} headroom_tokens={}", request->Id(),
@@ -2447,7 +2737,7 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     }
     AdmissionResult result = std::get<AdmissionResult>(std::move(outcome));
     feedback.last_shortfall = {};
-    recordAdmittedPages(build.plan, result);
+    recordAdmittedPages(build.plan, build.pending_host_copies, tables, result);
     // The restore op owns the request-pool row it imports the blob into until
     // its ACK hands it to the resumed state (an abort meanwhile must not
     // re-grant a row still being written), and shares the blob slot.
@@ -2583,7 +2873,7 @@ void Scheduler::scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& buil
             continue;
         }
         feedback.admission_failed = false;
-        if (auto event = scheduleDecode(build.plan, feedback, request)) {
+        if (auto event = scheduleDecode(build.plan, build.pending_host_copies, feedback, request)) {
             pushOperation(build, *request, applyEventAndBuildOperation(request, std::move(*event)));
             request->TrackScheduledForward();
         } else if (feedback.admission_failed) {
@@ -2619,14 +2909,17 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
     // against its own forwards, and the peer's decode writes none of them;
     // its fence is the PD ACK.
     for (Request* request : candidates) {
-        if (request->Is<fsm::PrefillDone>()) {
-            if (auto event = scheduleDecode(build.plan, feedback, request)) {
+        if (request->Is<fsm::PrefillDone>() && !build.Scheduled(*request)) {
+            feedback.admission_failed = false;
+            if (auto event = scheduleDecode(build.plan, build.pending_host_copies, feedback, request)) {
                 build.scheduled.insert(request);
                 DecodeOperation operation = applyEventAndBuildOperation(request, std::move(*event));
                 // The peer decodes it on an execution slot of its own.
                 operation.execution_slot = -1;
                 operation.execution_slot_fresh = false;
                 build.remote_decode.emplace_back(std::move(operation));
+            } else if (feedback.admission_failed) {
+                feedback.NoteCapacityBlocked(request);
             }
         }
     }
@@ -2646,6 +2939,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                                       std::vector<WriteBackOperation>& write_back_operations) {
     ProfileSpan profile_span{"Scheduler::buildDecodeWorkerPlan"};
     maybeForceRetraction(build, candidates, write_back_operations);
+    maybeProactiveAsyncRetract(build, candidates, write_back_operations);
 
     // Phase 1: the one readmission this round may restore. It resumes a
     // streaming client, so it takes capacity ahead of fresh work. A restore
@@ -2653,7 +2947,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
     // (swapping it with a victim is pure thrash) and never stalls the decodes
     // below -- but it seals the remote admission: a newcomer taking the pages
     // it waits for would starve it.
-    const bool new_prompts_sealed = scheduleReadmission(feedback, build, candidates);
+    const bool new_prompts_sealed = scheduleReadmission(feedback, build);
 
     // Phase 2: the decode batch. Running requests keep their permits; ready
     // prefills use only the remaining execution capacity.
@@ -2678,9 +2972,9 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                 continue;
             }
             feedback.admission_failed = false;
-            if (auto admitted = schedulePrefillCandidate(build.plan, feedback, request, request->PrefillSize(),
-                                                         config_.decode_input_tokens, build.load_backs,
-                                                         build.kv_page_budget, /*yield_tokens=*/0,
+            if (auto admitted = schedulePrefillCandidate(build.plan, build.pending_host_copies, feedback, request,
+                                                         request->PrefillSize(), config_.decode_input_tokens,
+                                                         build.load_backs, build.kv_page_budget, /*yield_tokens=*/0,
                                                          /*must_complete=*/false)) {
                 build.scheduled.insert(request);
                 build.remote_prefill.emplace_back(std::move(*admitted));
@@ -2734,8 +3028,9 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
                                std::vector<WriteBackOperation>& write_back_operations) {
     ProfileSpan profile_span{"Scheduler::buildFusedPlan"};
     maybeForceRetraction(build, candidates, write_back_operations);
+    maybeProactiveAsyncRetract(build, candidates, write_back_operations);
 
-    const bool new_prompts_sealed = scheduleReadmission(feedback, build, candidates);
+    const bool new_prompts_sealed = scheduleReadmission(feedback, build);
     const bool interval_owes_decodes =
         intervalDecodingThresholdMet(candidates)
             ? (prefill_min_rounds_left_ > 0 || (prefill_deferral_rounds_left_ > 0 &&
@@ -2868,14 +3163,16 @@ bool Scheduler::prefillDeferralExhausted(std::span<Request* const> candidates) c
     });
 }
 
-Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
+Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan,
+                                                             PendingHostCopies& pending_host_copies,
+                                                             std::vector<Request*> candidates,
                                                              std::vector<WriteBackOperation>& write_back_operations,
                                                              PlanOptions options, bool has_prefilling_request) {
     ProfileSpan profile_span{"Scheduler::buildForwardOperations"};
     // The candidates arrive in submission order (requests_ is the FIFO),
     // identical on every rank -- so within a phase, older requests win.
     AdmissionFeedback feedback;
-    PlanBuild build{plan, options};
+    PlanBuild build{plan, pending_host_copies, options, candidates};
     build.has_prefilling_request = has_prefilling_request;
     build.token_budget = config_.max_scheduled_tokens;
     build.kv_page_budget = config_.max_kv_page_num;

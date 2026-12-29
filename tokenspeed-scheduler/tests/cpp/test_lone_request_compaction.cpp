@@ -2400,6 +2400,7 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
     LoneRequestRecovery recovery{coordinator, transfers, requests, config, group_ids};
     recovery.StartPlan();
     ExecutionPlan plan;
+    PendingHostCopies host_copies{group_ids.size()};
     for (const std::string& id : group_ids) {
         plan.pages_to_zero[id];
         plan.pages_to_copy[id];
@@ -2421,7 +2422,7 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
     // foreign pins, publishCompletedPagesFirst succeeds via zero-growth Admit,
     // and the returned AdmissionOutcome must retain the failed shared shortfall.
     const std::optional<AdmissionOutcome> outcome =
-        recovery.AdmitStep(plan, request, staged, demands, progress, /*copy_in_point=*/std::nullopt);
+        recovery.AdmitStep(plan, host_copies, request, staged, demands, progress, /*copy_in_point=*/std::nullopt);
     ASSERT_TRUE(outcome.has_value());
     const auto* shortfall = std::get_if<AdmissionShortfall>(&*outcome);
     ASSERT_NE(shortfall, nullptr);
@@ -2455,9 +2456,12 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
         /*awaits_result=*/false});
     recovery.StartPlan();
     StagedCacheProgress peer_staged{request.CacheProgressRef()};
-    EXPECT_FALSE(recovery.AdmitStep(plan, request, peer_staged, demands, RequestProgress{}, std::nullopt).has_value());
-    EXPECT_FALSE(recovery.AdmitFirstChunk(plan, request, coordinator.Prober().ProbePrefix({}), demands, std::nullopt)
+    EXPECT_FALSE(recovery.AdmitStep(plan, host_copies, request, peer_staged, demands, RequestProgress{}, std::nullopt)
                      .has_value());
+    EXPECT_FALSE(
+        recovery
+            .AdmitFirstChunk(plan, host_copies, request, coordinator.Prober().ProbePrefix({}), demands, std::nullopt)
+            .has_value());
     EXPECT_FALSE(recovery.Restore(request, RetractionImage{}, demands, std::nullopt, first->access_epoch).has_value());
 }
 

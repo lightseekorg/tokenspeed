@@ -87,34 +87,95 @@ public:
         return parents / limit + (parents % limit != 0);
     }
 
+    std::int64_t GroupParentsNeeded(std::size_t group_index, const BlockPlacementDemand& demand) const {
+        if (demand.TotalBlocks() == 0) {
+            return 0;
+        }
+        const auto& tails = pool_.HostTails();
+        const auto spill_holes = tails ? holes_by_bucket_[tails->SpillGroupId()].front() : 0;
+        const auto& holes = holes_by_bucket_[group_index];
+        const std::span<std::int64_t> scratch = demand.same_bucket_pairs == 0
+                                                    ? std::span<std::int64_t>{}
+                                                    : std::span<std::int64_t>(pair_scratch_).first(holes.size());
+        const auto blocks = BlocksByBucketWithPairs(demand, holes, scratch);
+        if (!tails) [[likely]] {
+            return ParentsNeededForBuckets(blocks, holes, demand.any_bucket_blocks,
+                                           pool_.Packing(static_cast<std::uint32_t>(group_index)));
+        }
+        return pool_.ParentsNeeded(static_cast<std::uint32_t>(group_index), blocks, holes, demand.any_bucket_blocks,
+                                   spill_holes);
+    }
+
     // Missing empty parents: zero exactly when the demand fits. A Remove lowers
     // it by at most one. It either adds one hole, which shortens any bucket's
     // and the total shortfall by at most one block, or it empties its parent:
     // one more empty parent, and only holes leave.
     std::int64_t ParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
-        _assert(block_demands.size() == groups_.size(), "a shadow fit takes one demand per group");
-        const auto& tails = pool_.HostTails();
-        const auto spill_holes = tails ? holes_by_bucket_[tails->SpillGroupId()].front() : 0;
-        std::int64_t parents_needed = 0;
-        for (std::size_t i = 0; i < groups_.size(); ++i) {
-            const auto& demand = block_demands[i];
-            const auto& holes = holes_by_bucket_[i];
-            const std::span<std::int64_t> scratch = demand.same_bucket_pairs == 0
-                                                        ? std::span<std::int64_t>{}
-                                                        : std::span<std::int64_t>(pair_scratch_).first(holes.size());
-            const auto blocks = BlocksByBucketWithPairs(demand, holes, scratch);
-            if (!tails) [[likely]] {
-                parents_needed += ParentsNeededForBuckets(blocks, holes, demand.any_bucket_blocks,
-                                                          pool_.Packing(static_cast<std::uint32_t>(i)));
-            } else {
-                parents_needed += pool_.ParentsNeeded(static_cast<std::uint32_t>(i), blocks, holes,
-                                                      demand.any_bucket_blocks, spill_holes);
-            }
-        }
+        const std::int64_t parents_needed = totalParentsNeeded(block_demands);
         if (reserved_parent_count_ == 0) [[likely]] {
             return std::max<std::int64_t>(parents_needed - raw_empty_parent_count_, 0);
         }
         return parentShortfallWithReserve(parents_needed);
+    }
+
+    // Minimum additional empty parents needed to bring ParentShortfall to 0,
+    // including replenishing any depleted reserve when parents_needed > 0.
+    std::int64_t EmptyParentsToFit(std::span<const BlockPlacementDemand> block_demands) const {
+        const std::int64_t parents_needed = totalParentsNeeded(block_demands);
+        if (parents_needed == 0) {
+            return 0;
+        }
+        return std::max<std::int64_t>(0, parents_needed + reserved_parent_count_ - raw_empty_parent_count_);
+    }
+
+    void AddEmptyParents(std::int64_t count) noexcept {
+        _assert(count >= 0, "empty parent delta must be non-negative");
+        raw_empty_parent_count_ += count;
+    }
+
+    // Models vacating `count` bound parents of `group_id`: removes their bound
+    // holes and adds `count` empty parents to the pool-wide count.
+    void VacateBoundParents(std::uint32_t group_id, std::int64_t count) noexcept {
+        _assert(count >= 0, "vacated parent count must be non-negative");
+        auto& holes = holes_by_bucket_[group_id];
+        const std::int64_t per_bucket = pool_.Packing(group_id) / static_cast<std::int64_t>(holes.size());
+        for (std::int64_t& h : holes) {
+            _assert(h >= count * per_bucket, "vacated parents exceed bound holes");
+            h -= count * per_bucket;
+        }
+        raw_empty_parent_count_ += count;
+    }
+
+    // Maximum parents `group_id` can vacate (up to `max_possible`) without
+    // increasing its own parent demand for `demand`.
+    std::int32_t MaxDonorVacates(std::uint32_t group_id, const BlockPlacementDemand& demand,
+                                 std::int32_t max_possible) const {
+        if (max_possible <= 0) {
+            return 0;
+        }
+        const auto& holes = holes_by_bucket_[group_id];
+        const std::int64_t per_bucket = pool_.Packing(group_id) / static_cast<std::int64_t>(holes.size());
+        std::int64_t hole_bound = max_possible;
+        for (const std::int64_t h : holes) {
+            hole_bound = std::min(hole_bound, h / per_bucket);
+        }
+        if (demand.TotalBlocks() == 0) {
+            return static_cast<std::int32_t>(hole_bound);
+        }
+        const std::int64_t base_needed = GroupParentsNeeded(group_id, demand);
+        std::vector<std::int64_t> remaining(holes.begin(), holes.end());
+        const std::span<std::int64_t> scratch = demand.same_bucket_pairs == 0
+                                                    ? std::span<std::int64_t>{}
+                                                    : std::span<std::int64_t>(pair_scratch_).first(remaining.size());
+        std::int32_t limit = 0;
+        while (limit < hole_bound) {
+            for (std::int64_t& h : remaining) h -= per_bucket;
+            if (ParentsNeededForBucketsAndPairs(demand, remaining, pool_.Packing(group_id), scratch) > base_needed) {
+                break;
+            }
+            ++limit;
+        }
+        return limit;
     }
 
     // Group i's holes per bucket as the tentative victims would leave them.
@@ -130,6 +191,15 @@ public:
     }
 
 private:
+    std::int64_t totalParentsNeeded(std::span<const BlockPlacementDemand> block_demands) const {
+        _assert(block_demands.size() == groups_.size(), "a shadow fit takes one demand per group");
+        std::int64_t parents_needed = 0;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            parents_needed += GroupParentsNeeded(i, block_demands[i]);
+        }
+        return parents_needed;
+    }
+
     [[gnu::cold, gnu::noinline]] std::int64_t parentShortfallWithReserve(std::int64_t parents_needed) const {
         if (parents_needed == 0) {
             return 0;

@@ -42,6 +42,8 @@ struct BlockPlacementDemand {
         }
         return blocks;
     }
+
+    bool operator==(const BlockPlacementDemand&) const = default;
 };
 
 }  // namespace tokenspeed

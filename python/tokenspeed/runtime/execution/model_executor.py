@@ -1788,17 +1788,10 @@ class ModelExecutor:
             )
 
     def warm_unified_host_zero_kernel(self) -> None:
-        """Warm the CuTeDSL Host byte-zero kernel on unified HostPool Parent 0."""
+        """Warm the GPU Host byte-range zero/copy kernels on unified HostPool Parent 0."""
         if torch.device(self.device).type == "cpu":
             return
-        from tokenspeed.runtime.layers.attention.kv_cache.arena import (
-            CacheArena,
-            can_use_cute_host_byte_ops,
-        )
-
-        if not can_use_cute_host_byte_ops(self.device):
-            return
-        from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
+        from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 
         seen_arenas: set[int] = set()
         for pool in (self.token_to_kv_pool, self.draft_token_to_kv_pool):
@@ -1809,20 +1802,8 @@ class ModelExecutor:
                 continue
             seen_arenas.add(id(arena))
             unified_storage = arena.unified_host_storage
-            if (
-                unified_storage is None
-                or not unified_storage.has_null_parent
-                or not unified_storage._full_buffer.is_pinned()
-            ):
-                continue
-            full_buf = unified_storage._full_buffer
-            parent_bytes = unified_storage.host_lcm_block_bytes
-            if parent_bytes > 0:
-                zero_byte_ranges(full_buf, [(0, parent_bytes)], device=self.device)
-                if unified_storage.host_buffer.data_ptr() % 16 != 0 or any(
-                    b % 16 != 0 for b in unified_storage.host_cache_block_bytes
-                ):
-                    zero_byte_ranges(full_buf, [(0, 1)], device=self.device)
+            if unified_storage is not None:
+                unified_storage.warmup_host_byte_ops(self.device)
 
     def _warmup_prefill_index_topk(self) -> None:
         """Warm the target's sparse prefill index top-k once, on its first
@@ -3732,15 +3713,18 @@ class ModelExecutor:
                     num_extends > 0
                     and global_server_args_dict["enable_prefill_throwaway"]
                 )
-                with nvtx_range(
-                    f"forward_step ext={num_extends} dec={bs - num_extends}",
-                    color="blue",
-                ), dsa_prefill_workspaces(
-                    enabled=use_throwaway,
-                    scratch=(
-                        (workspace_pool(self.device), self.execution_stream)
-                        if use_throwaway
-                        else None
+                with (
+                    nvtx_range(
+                        f"forward_step ext={num_extends} dec={bs - num_extends}",
+                        color="blue",
+                    ),
+                    dsa_prefill_workspaces(
+                        enabled=use_throwaway,
+                        scratch=(
+                            (workspace_pool(self.device), self.execution_stream)
+                            if use_throwaway
+                            else None
+                        ),
                     ),
                 ):
                     self._log_dp_sampling_route(bs, ctx)

@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/host_compactor.h"
 #include "cache/core/block_pool.h"
 #include "cache/tier/transfer_manager.h"
 #include "cache/tier/disk_manager.h"
@@ -55,6 +56,7 @@
 #include "scheduler/kv_cache_events.h"
 #include "scheduler/kv_event_reconciler.h"
 #include "scheduler/lone_request_recovery.h"
+#include "scheduler/operations/admission.h"
 #include "scheduler/operations/cache.h"
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
@@ -531,7 +533,8 @@ private:
         // (NextExecutionPlan).
         bool emit_held_write_backs{false};
     };
-    BuiltOperations buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
+    BuiltOperations buildForwardOperations(ExecutionPlan& plan, PendingHostCopies& pending_host_copies,
+                                           std::vector<Request*> candidates,
                                            std::vector<WriteBackOperation>& write_back_operations, PlanOptions options,
                                            bool has_prefilling_request);
     // What considering a Submitted request for admission produced: the
@@ -549,16 +552,17 @@ private:
     // a chunk's forward; one that would not is skipped (no capacity failure),
     // and one whose in-forward checkpoint block does not fit fails for
     // capacity rather than ending at the checkpoint.
-    FirstChunkOutcome schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback, Request* request,
-                                                std::int32_t remaining, std::int32_t decode_input_tokens,
-                                                std::int64_t kv_token_limit, std::int32_t yield_tokens,
-                                                bool must_complete);
-    std::optional<fsm::SchedulePrefillEvent> schedulePrefill(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                             Request* request, std::int32_t remaining,
+    FirstChunkOutcome schedulePrefillFirstChunk(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                AdmissionFeedback& feedback, Request* request, std::int32_t remaining,
+                                                std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
+                                                std::int32_t yield_tokens, bool must_complete);
+    std::optional<fsm::SchedulePrefillEvent> schedulePrefill(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                             AdmissionFeedback& feedback, Request* request,
+                                                             std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
                                                              std::int64_t kv_token_limit, std::int32_t yield_tokens);
-    std::optional<fsm::ScheduleDecodeEvent> scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                           Request* request);
+    std::optional<fsm::ScheduleDecodeEvent> scheduleDecode(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                           AdmissionFeedback& feedback, Request* request);
 
     LoadBackOperation startPrefixLoad(Request& request, std::vector<BlockTransfer> load_pairs);
     PrefillOperation applyEventAndBuildOperation(Request* request, fsm::SchedulePrefillFirstChunkEvent event,
@@ -573,10 +577,14 @@ private:
     // copy from a block an earlier copy of the plan fills reading that copy's
     // source. Asserts that each copy destination is written once and never
     // zeroed in the plan.
-    void recordAdmittedPages(ExecutionPlan& plan, const AdmissionResult& result);
+    void recordAdmittedPages(ExecutionPlan& plan, PendingHostCopies& host_copies, std::span<const BlockTable> tables,
+                             const AdmissionResult& result);
+    void recordAdmittedPages(ExecutionPlan& plan, PendingHostCopies& host_copies, std::span<const GroupDemand> demands,
+                             const AdmissionResult& result);
     // Records a coordinator admission's pages on the plan, or notes the
     // failure in `feedback`; returns the admission.
-    std::optional<AdmissionResult> recordAdmission(ExecutionPlan& plan, AdmissionFeedback& feedback,
+    std::optional<AdmissionResult> recordAdmission(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                   AdmissionFeedback& feedback, std::span<const GroupDemand> demands,
                                                    AdmissionOutcome outcome);
     // Admits a scheduled request's next step against its live cache progress,
     // which the caller has advanced for the step (and commits on success).
@@ -584,22 +592,24 @@ private:
     // blocks the request holds. A retained input checkpoint is let go when
     // the step does not fit with it. An attempt the step gives up for a
     // smaller one calls this directly; the step's own admission is admitStep.
-    std::optional<AdmissionResult> admitWithKvEventTracking(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                            Request& request, std::span<const GroupDemand> demands,
+    std::optional<AdmissionResult> admitWithKvEventTracking(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                            AdmissionFeedback& feedback, Request& request,
+                                                            std::span<const GroupDemand> demands,
                                                             const RequestProgress& progress,
                                                             std::optional<CopyInPoint> copy_in_point);
     // A later chunk's or a decode's admission: admitWithKvEventTracking, then
     // a scoped retry releasing peers' optional Device input-checkpoint holds,
     // and when that fails, lone_requests_.AdmitStep.
-    std::optional<AdmissionResult> admitStep(ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request,
-                                             StagedCacheProgress& staged, std::span<const GroupDemand> demands,
-                                             const RequestProgress& progress, std::optional<CopyInPoint> copy_in_point);
+    std::optional<AdmissionResult> admitStep(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                             AdmissionFeedback& feedback, Request& request, StagedCacheProgress& staged,
+                                             std::span<const GroupDemand> demands, const RequestProgress& progress,
+                                             std::optional<CopyInPoint> copy_in_point);
     // An optional State rotation (chunk-end or fused prompt-end publication):
     // tries ordinary admission and a scoped retry over peers' optional Device
     // input-checkpoint holds before the caller degrades to in-place kRelease.
     // Never invokes lone-request block-by-block eviction or compaction.
-    std::optional<AdmissionResult> admitOptionalRotation(ExecutionPlan& plan, Request& request,
-                                                         std::span<const GroupDemand> demands,
+    std::optional<AdmissionResult> admitOptionalRotation(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                         Request& request, std::span<const GroupDemand> demands,
                                                          const RequestProgress& progress,
                                                          std::optional<CopyInPoint> copy_in_point);
     // Rare recovery paths when a State group's optional publication or prefix
@@ -612,9 +622,9 @@ private:
     };
     using ColdFirstChunkOutcome = std::variant<ColdFirstChunkAdmission, AdmissionShortfall>;
     std::optional<ColdFirstChunkOutcome> tryAdmitLoneFirstChunkWithoutPrefixHit(
-        ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
-        std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
-        std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint);
+        ExecutionPlan& plan, PendingHostCopies& host_copies, Request& request, fsm::PrefillSource source,
+        std::vector<BlockTable>& tables, std::int32_t unyielded_budget, std::int32_t decode_input_tokens,
+        std::int64_t kv_token_limit, std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint);
     // - Intermediate chunk whose junction/checkpoint rotation cannot fit
     //   degrades to in-place evolution (kRelease, kChunk), skipping State
     //   publication at that boundary.
@@ -623,15 +633,15 @@ private:
         bool published_materialized_checkpoint{false};
     };
     std::optional<InPlacePrefillAdmission> tryAdmitPrefillWithoutStatePublication(
-        ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request, std::int32_t prefill_tokens,
-        std::int32_t unscheduled, std::int32_t first_pos, std::int32_t reserve_num_tokens_in_next_schedule_event,
-        std::optional<CopyInPoint> copy_in_point);
+        ExecutionPlan& plan, PendingHostCopies& host_copies, AdmissionFeedback& feedback, Request& request,
+        std::int32_t prefill_tokens, std::int32_t unscheduled, std::int32_t first_pos,
+        std::int32_t reserve_num_tokens_in_next_schedule_event, std::optional<CopyInPoint> copy_in_point);
     // - Fused first decode whose prompt-end rotation cannot fit degrades to
     //   in-place decode (kRelease, kChunk), skipping prompt-end publication and
     //   releasing any unused prompt-end copy-in blocks.
-    bool tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                        Request& request, std::int32_t num_computed_tokens,
-                                                        std::int32_t reserve_tokens);
+    bool tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                        AdmissionFeedback& feedback, Request& request,
+                                                        std::int32_t num_computed_tokens, std::int32_t reserve_tokens);
     // Finished requests whose forwards have all landed: publish the frontier
     // (state and KV tail) and release the pages. Runs after every batch of
     // events, so a request that finished quiescent settles with its Finish
@@ -799,10 +809,14 @@ private:
     // sees this struct -- it receives build.plan and an AdmissionFeedback --
     // so batch and budget accounting stay behind pushOperation.
     struct PlanBuild {
-        PlanBuild(ExecutionPlan& output_plan, PlanOptions plan_options) : plan{output_plan}, options{plan_options} {}
+        PlanBuild(ExecutionPlan& output_plan, PendingHostCopies& host_copies, PlanOptions plan_options,
+                  std::span<Request* const> plan_candidates = {})
+            : plan{output_plan}, pending_host_copies{host_copies}, options{plan_options}, candidates{plan_candidates} {}
 
         ExecutionPlan& plan;
+        PendingHostCopies& pending_host_copies;
         PlanOptions options;
+        std::span<Request* const> candidates;
         std::vector<ForwardOperation> operations;
         std::vector<ForwardOperation> remote_decode;
         std::vector<ForwardOperation> remote_prefill;
@@ -875,9 +889,9 @@ private:
     // returns nullopt without reporting a capacity failure. `yield_tokens`
     // and `must_complete` as for schedulePrefillFirstChunk (the yield applies
     // to a resumed chunk too).
-    std::optional<PrefillOperation> schedulePrefillCandidate(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                             Request* request, std::int32_t token_budget,
-                                                             std::int32_t decode_reserve,
+    std::optional<PrefillOperation> schedulePrefillCandidate(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                             AdmissionFeedback& feedback, Request* request,
+                                                             std::int32_t token_budget, std::int32_t decode_reserve,
                                                              std::vector<LoadBackOperation>& load_backs,
                                                              std::int32_t kv_page_budget, std::int32_t yield_tokens,
                                                              bool must_complete);
@@ -922,13 +936,15 @@ private:
     // the request to Restoring. False when it does not fit (feedback says
     // whether capacity was the reason): the readmission waits and is never
     // recorded as the capacity blocker.
+    bool restoreBlockedByProactiveHeadroom(const Request& request, const RetractionImage& image,
+                                           std::span<const GroupDemand> demands) const;
     bool scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, Request* request);
     // The restore phase of the D and fused grammars: tries the ranked
     // readmissions in order, a bounded number of them, until one restores
     // (one per round). Returns whether new-prompt admission is sealed this
     // round: true once any landed image waited for Device pages, so a
     // newcomer cannot take the pages it is waiting for.
-    bool scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
+    bool scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build);
     bool tryReadmissions(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> ranked);
 
     // The capacity-retraction entry shared by the D and fused grammars:
@@ -956,19 +972,24 @@ private:
     };
     // `ignore_exemption`: the empty-round retraction (docs/design/scheduler.md §2).
     VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
-                              AdmissionShortfall shortfall) const;
+                              const AdmissionShortfall& shortfall) const;
     // The first half of a retraction: publishes the pages the victim completed
     // since its last admission (see forward.cpp). `live_state` is the
     // victim's liveDeferredStatePages, taken before the publication.
     void publishCompletedPrefix(Request& victim, const StateCommitPages& live_state);
-    // Why the host budgets cannot hold the request's image right now
-    // (projected, nothing mutated), unset when they can (see forward.cpp).
+    // Projected retraction split for `request` without mutating state, and why
+    // the host budgets cannot hold the image right now (unset when they can).
+    TierTransferManager::RetractionImageSplit splitRetractionImage(const Request& request) const;
     std::optional<ImageShortfall> imageShortfall(const Request& request) const;
     // Images the victim and suspends it, or returns the shortfall before
     // anything is acquired or evicted for the image; past the blob-slot check
-    // its completed pages stay published (see forward.cpp).
+    // its completed pages stay published (see forward.cpp). When `source_guard`
+    // is kPinnedUntilAck, the victim's Device source blocks and request-pool
+    // slot stay pinned in TierTransferManager until their store ACKs so the
+    // runtime can execute the D2H copies asynchronously off the forward stream.
     std::optional<ImageShortfall> retractVictim(Request& victim, PlanBuild& build,
-                                                std::vector<WriteBackOperation>& write_back_operations);
+                                                std::vector<WriteBackOperation>& write_back_operations,
+                                                StoreSourceGuard source_guard);
     // The one site of the last-resort policy: a capacity retraction whose
     // victim cannot be imaged aborts that victim instead -- its pages and
     // slot return in this very round and the blocked grant proceeds as after
@@ -984,6 +1005,29 @@ private:
     // refused only after its publication is aborted.
     void maybeForceRetraction(PlanBuild& build, std::span<Request* const> candidates,
                               std::vector<WriteBackOperation>& write_back_operations);
+    // Proactive soft-watermark retraction: when
+    // async_retract_device_headroom_parents > 0 and Device reclaimable parents
+    // drop to or below the configured headroom, retracts one victim
+    // asynchronously (`pin_sources = true`) before hard OOM hits. Never aborts
+    // on image-fit shortfall; under overlap=1 holds the chosen victim out for
+    // one round so it quiesces while peers keep decoding uninterrupted.
+    void maybeProactiveAsyncRetract(PlanBuild& build, std::span<Request* const> candidates,
+                                    std::vector<WriteBackOperation>& write_back_operations);
+    // Safe-point Host parent compaction via HostCompactor: relocates pinned
+    // blocks of primary_tier == kHost packed groups across quiescent
+    // unscheduled requests to reclaim empty HostPool parents.
+    std::vector<HostCompactor::Target> collectHostCompactionTargets(std::span<Request* const> candidates,
+                                                                    const PlanBuild& build,
+                                                                    const Request* exclude) const;
+    bool applyHostCompactionResult(PlanBuild& build, std::span<const HostCompactor::Target> targets,
+                                   const HostCompactor::Result& compacted);
+    bool compactHostParentsForDemand(std::span<Request* const> candidates, PlanBuild& build,
+                                     const AdmissionShortfall& shortfall, HostCompactor::Goal goal);
+    bool compactHostParentsForSnapshot(std::span<Request* const> candidates, PlanBuild& build, const Request& victim,
+                                       const Request* exclude, HostCompactor::Goal goal);
+    // Whether any block currently held by `request` is a copy destination or
+    // freshly zeroed page of `build.plan` in this round.
+    bool filledByPlan(const PlanBuild& build, const Request& request) const;
 
     // The stall diagnostic (docs/design/scheduler.md §2), called once per
     // NextExecutionPlan. It never changes a plan.
@@ -1116,6 +1160,9 @@ private:
     // retracted.
     std::int64_t plan_calls_{0};
     std::string forced_victim_id_;
+    // Overlap=1 victim armed by maybeProactiveAsyncRetract to sit one round out
+    // until its in-flight forward lands, then retract asynchronously.
+    std::string proactive_victim_id_;
 
     // prefill_decode_interval: reset by a prefill round, counted down by a
     // decode round. Derived from the plans alone, so mirrored ranks agree.

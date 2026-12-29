@@ -113,9 +113,9 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
     if (!scheduler_.prefillAllowed(request, build_)) return {PrefillAdmissionStatus::kStopped};
     feedback_.admission_failed = false;
     feedback_.chunk_gave_way = false;
-    auto operation = scheduler_.schedulePrefillCandidate(build_.plan, feedback_, &request, allocation.max_tokens,
-                                                         decode_reserve_, build_.load_backs, build_.kv_page_budget,
-                                                         allocation.yield_tokens, must_complete);
+    auto operation = scheduler_.schedulePrefillCandidate(build_.plan, build_.pending_host_copies, feedback_, &request,
+                                                         allocation.max_tokens, decode_reserve_, build_.load_backs,
+                                                         build_.kv_page_budget, allocation.yield_tokens, must_complete);
     if (!operation) {
         if (!feedback_.admission_failed) return {PrefillAdmissionStatus::kUnavailable};
         if (!must_complete) spdlog::debug("[Scheduler] prefill {} blocked on capacity", request.Id());

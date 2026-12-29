@@ -545,5 +545,52 @@ TEST(CacheBlockRefTest, PinnedCounterBindingCompactLayoutAndRebind) {
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
 }
 
+TEST(CacheBlockRefTest, ReleaseObserverFiresOnceOnLastOwnerAndCoexistsWithUniqueObserver) {
+    BlockPool pool(2, {1});
+    CacheBlockRef block = pool.AcquireBlock(0);
+    CacheBlockRef pin = block;
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 1);
+
+    int unique_calls = 0;
+    int release_calls = 0;
+    int cancelled_calls = 0;
+    bool occupied_at_release = false;
+    struct ReleaseCtx {
+        int* calls{nullptr};
+        const BlockPool* pool{nullptr};
+        CacheBlockLocation loc{};
+        bool* occupied{nullptr};
+        CacheBlockReleaseObserver* sibling{nullptr};
+    };
+    CacheBlockUniqueObserver unique_obs;
+    CacheBlockReleaseObserver release_obs;
+    CacheBlockReleaseObserver sibling_obs;
+    CacheBlockReleaseObserver reset_obs;
+    ReleaseCtx ctx{&release_calls, &pool, block->Location(), &occupied_at_release, &sibling_obs};
+    const auto inc = [](void* p) noexcept { ++(*static_cast<int*>(p)); };
+    const auto on_release = [](void* p) noexcept {
+        auto* c = static_cast<ReleaseCtx*>(p);
+        ++(*c->calls);
+        *c->occupied = c->pool->IsOccupied(c->loc);
+        c->sibling->Reset();
+    };
+    unique_obs.Observe(block, inc, &unique_calls);
+    sibling_obs.Observe(block, inc, &cancelled_calls);
+    release_obs.Observe(block, on_release, &ctx);
+    reset_obs.Observe(block, inc, &cancelled_calls);
+    reset_obs.Reset();
+
+    pin.reset();  // 2 -> 1 triggers unique observer only
+    EXPECT_EQ(unique_calls, 1);
+    EXPECT_EQ(release_calls, 0);
+    EXPECT_EQ(cancelled_calls, 0);
+
+    block.reset();  // 1 -> 0 fires release observer before returning slot to pool
+    EXPECT_EQ(release_calls, 1);
+    EXPECT_TRUE(occupied_at_release);
+    EXPECT_EQ(cancelled_calls, 0);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

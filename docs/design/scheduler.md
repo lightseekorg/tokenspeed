@@ -1657,9 +1657,21 @@ restore whose landed image waits for capacity (`scheduleReadmission`, which
 then seals new prompts) sets the same flag. So no held store stays held past the first round
 a blocked admission or restore waits in: a finish's store, started between
 plans, goes out in the same plan it would have without the hold.
-Stream-ordered stores — both legs of an image, and eviction write-backs —
-hold nothing and gate nothing, and an in-flight restore gates nothing: its
-request is `Restoring`, invisible to `chooseVictim`.
+Stream-ordered stores — emergency retraction images (`source_pinned = false`),
+and eviction write-backs — hold nothing and gate nothing, and an in-flight
+restore gates nothing: its request is `Restoring`, invisible to `chooseVictim`.
+When `async_retract_device_headroom_parents > 0`, proactive async retraction
+arms a victim once Device reclaimable parents drop to or below that watermark
+and issues a **source-pinned** snapshot store (`source_pinned = true`) that
+holds the victim's Device pages and request-pool slot until ACK, gating further
+capacity retraction like any pinned store while overlapping D2H with active
+decode; readmission checks the same headroom plus reserve demands so restores do
+not immediately re-trigger retraction. Under unified HostPool fragmentation of
+packed Host-primary groups, isolated `HostCompactor` recovery consolidates
+quiescent residents' sparse parents into denser same-bucket parents, recording
+Host-primary block moves in `ExecutionPlan::pages_to_copy` (tracked for
+same-round liveness by RAII release observers) and affected request slots in
+`host_compacted_request_slots`.
 
 The forward-out check is a count in `fsm::ForwardResources`, incremented when
 a forward is scheduled and cleared when its result lands. It lives in the

@@ -204,6 +204,8 @@ def make_config(
     kv_cache_proactive_eviction_fraction: float | None = None,
     shared_l2_config: SharedL2Config | None = None,
     retraction_parent_reserve: int = 0,
+    async_retract_device_headroom_parents: int = 0,
+    host_affinity_threshold_pages: int = 32,
 ) -> SchedulerConfig:
     """Build the C++ scheduler's configuration.
 
@@ -357,6 +359,13 @@ def make_config(
             (``--shared-l2-config``), the scheduler's limits on its writes, a
             ``SharedL2Config``: the Host pages are then the pool's proxy and
             hold no bytes. None without a pool.
+        retraction_parent_reserve: Host parent pages reserved for retraction
+            snapshots inside a unified Host pool.
+        async_retract_device_headroom_parents: Device parent headroom kept free
+            for proactive asynchronous source-pinned retractions (0 disables).
+        host_affinity_threshold_pages: Pages a ``primary_tier=Host`` request
+            must reach before graduating from shared tier-0 partial parents to
+            dedicated tier-1 Request-Affinity parents in unified HostPool.
     """
     if prefill_scheduling_policy is not None and enable_short_prefill_first:
         raise ValueError(
@@ -392,6 +401,22 @@ def make_config(
             f"num_snapshot_pages={num_snapshot_pages}, "
             f"max_retracted_requests={max_retracted_requests}."
         )
+    for name, value, minimum, label in (
+        (
+            "async_retract_device_headroom_parents",
+            async_retract_device_headroom_parents,
+            0,
+            "non-negative",
+        ),
+        (
+            "host_affinity_threshold_pages",
+            host_affinity_threshold_pages,
+            1,
+            "positive",
+        ),
+    ):
+        if type(value) is not int or not minimum <= value <= (1 << 31) - 1:
+            raise ValueError(f"{name} must fit a {label} int32; got {value!r}.")
     if (storage_config is not None) != enable_l3_storage:
         raise ValueError("storage_config is required exactly when L3 is enabled")
     if prefill_chunk_yield_tokens < 0:
@@ -412,6 +437,8 @@ def make_config(
     cfg.num_snapshot_pages = num_snapshot_pages
     cfg.host_group_packing = list(host_group_packing)
     cfg.retraction_parent_reserve = retraction_parent_reserve
+    cfg.async_retract_device_headroom_parents = async_retract_device_headroom_parents
+    cfg.host_affinity_threshold_pages = host_affinity_threshold_pages
     cfg.max_retracted_requests = max_retracted_requests
     cfg.debug_force_retraction_interval = debug_force_retraction_interval
     cfg.debug_force_retraction_max_per_request = debug_force_retraction_max_per_request
@@ -714,7 +741,7 @@ def snapshot_ops_from_wire(
     op, *, request_admission: Callable[[str], int]
 ) -> list[SnapshotOp]:
     """One ``SnapshotOp`` per request of a ``Cache.SnapshotOp`` batch."""
-    rows = _check_batch_rows(op, _snapshot_batch_columns(op))
+    rows = _check_batch_rows(op, _snapshot_batch_columns(op) + (op.source_pinned,))
     return [
         SnapshotOp(
             op_id=int(op.op_ids[i]),
@@ -730,6 +757,7 @@ def snapshot_ops_from_wire(
                 None,
                 None,
             ),
+            source_pinned=bool(op.source_pinned[i]),
         )
         for i in range(rows)
     ]
@@ -1146,8 +1174,7 @@ def packed_block_tables_from_forward_op(
         unknown_skip = skip_group_ids - {key for key, _, _ in ordered_items}
         if unknown_skip:
             raise ValueError(
-                "skip_group_ids contains unknown cache groups: "
-                f"{sorted(unknown_skip)}"
+                f"skip_group_ids contains unknown cache groups: {sorted(unknown_skip)}"
             )
         ordered_items = [
             item for item in ordered_items if item[0] not in skip_group_ids

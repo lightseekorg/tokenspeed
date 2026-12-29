@@ -52,6 +52,7 @@ struct SchedulerTestAccess {
     }
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
     static const CacheCoordinator& Coordinator(const Scheduler& scheduler) { return scheduler.coordinator_; }
+    static const TierTransferManager& TierTransfers(const Scheduler& scheduler) { return scheduler.tier_transfers_; }
     static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
     static const BlockPool& Pool(const Scheduler& scheduler) { return scheduler.block_pool_; }
     static BlockPool& Pool(Scheduler& scheduler) { return scheduler.block_pool_; }
@@ -62,7 +63,13 @@ struct SchedulerTestAccess {
         scheduler.kv_events_.RegisterPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
     }
     static void RecordAdmittedPages(Scheduler& scheduler, ExecutionPlan& plan, const AdmissionResult& result) {
-        scheduler.recordAdmittedPages(plan, result);
+        PendingHostCopies host_copies{
+            scheduler.coordinator_.Store().HasHostPrimaryGroups() ? scheduler.cache_group_ids_.size() : 0};
+        scheduler.recordAdmittedPages(plan, host_copies, std::span<const BlockTable>{}, result);
+        host_copies.Flush(plan, scheduler.cache_group_ids_);
+    }
+    static const std::vector<BlockTable>& RequestBlockTables(Scheduler& scheduler, const std::string& request_id) {
+        return scheduler.findRequest(request_id)->BlockTablesRef();
     }
     static std::uint64_t DecodeAdmissions(const Scheduler& scheduler) { return scheduler.decode_admissions_; }
     static std::int32_t ResultsInFlight(Scheduler& scheduler, const std::string& request_id) {
@@ -77,15 +84,24 @@ struct SchedulerTestAccess {
     // (Scheduler::retractVictim), aborting it as its callers do when the image
     // is refused, built into `plan`. Returns the refusal, if any.
     static std::optional<ImageShortfall> RetractVictim(Scheduler& scheduler, const std::string& request_id,
-                                                       ExecutionPlan& plan) {
+                                                       ExecutionPlan& plan, PendingHostCopies& host_copies) {
         Request* victim = scheduler.findRequest(request_id);
-        Scheduler::PlanBuild build{plan,
+        Scheduler::PlanBuild build{plan, host_copies,
                                    Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false}};
         std::vector<WriteBackOperation> write_back_operations;
-        const std::optional<ImageShortfall> shortfall = scheduler.retractVictim(*victim, build, write_back_operations);
+        const std::optional<ImageShortfall> shortfall =
+            scheduler.retractVictim(*victim, build, write_back_operations, StoreSourceGuard::kStreamOrdered);
         if (shortfall) {
             scheduler.onImageDoesNotFit(*victim, *shortfall, build);
         }
+        return shortfall;
+    }
+    static std::optional<ImageShortfall> RetractVictim(Scheduler& scheduler, const std::string& request_id,
+                                                       ExecutionPlan& plan) {
+        PendingHostCopies host_copies{
+            scheduler.coordinator_.Store().HasHostPrimaryGroups() ? scheduler.cache_group_ids_.size() : 0};
+        const std::optional<ImageShortfall> shortfall = RetractVictim(scheduler, request_id, plan, host_copies);
+        host_copies.Flush(plan, scheduler.cache_group_ids_);
         return shortfall;
     }
 };

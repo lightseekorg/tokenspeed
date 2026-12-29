@@ -60,9 +60,10 @@ bool LoneRequestRecovery::QuiescentForFirstChunk() const {
            !hasPendingSharedL2Stores() && !acted_in_plan_;
 }
 
-AdmissionOutcome LoneRequestRecovery::record(ExecutionPlan& plan, AdmissionOutcome outcome) {
+AdmissionOutcome LoneRequestRecovery::record(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                             std::span<const GroupDemand> demands, AdmissionOutcome outcome) {
     if (const auto* admission = std::get_if<AdmissionResult>(&outcome)) {
-        RecordAdmittedPages(plan, cache_group_ids_, *admission);
+        RecordAdmittedPages(plan, host_copies, cache_group_ids_, coordinator_.Store(), demands, *admission);
     }
     return outcome;
 }
@@ -78,9 +79,10 @@ AdmissionOutcome LoneRequestRecovery::record(ExecutionPlan& plan, AdmissionOutco
 // nothing could move; otherwise the retry's AdmissionOutcome.
 template <typename Retry>
 std::optional<AdmissionOutcome> LoneRequestRecovery::compactAndRetry(
-    ExecutionPlan& plan, const Request& request, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-    const RequestProgress& progress, std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-    std::optional<CopyInPoint> copy_in_point, const Retry& retry) {
+    ExecutionPlan& plan, PendingHostCopies& host_copies, const Request& request, PrefixProbe&& prefix,
+    std::span<const GroupDemand> demands, const RequestProgress& progress,
+    std::span<std::vector<CacheBlockRef>> copy_in_blocks, std::optional<CopyInPoint> copy_in_point,
+    const Retry& retry) {
     const std::uint64_t moves_before = admission_.CompactionMoves();
     const std::uint64_t evicted_before = coordinator_.DeviceEvictions().compaction.blocks;
     const std::optional<AdmissionResult> compacted =
@@ -89,7 +91,7 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::compactAndRetry(
         return std::nullopt;
     }
     acted_in_plan_ = true;
-    RecordAdmittedPages(plan, cache_group_ids_, *compacted);
+    RecordAdmittedPages(plan, host_copies, cache_group_ids_, coordinator_.Store(), demands, *compacted);
     if (config_.peer_config) {
         for (std::size_t i = 0; i < compacted->pages_to_copy.size(); ++i) {
             if (coordinator_.Store().IsHostPrimary(i)) {
@@ -111,8 +113,9 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::compactAndRetry(
     return outcome;
 }
 
-std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitFirstChunk(ExecutionPlan& plan, const Request& request,
-                                                                     PrefixProbe prefix,
+std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitFirstChunk(ExecutionPlan& plan,
+                                                                     PendingHostCopies& host_copies,
+                                                                     const Request& request, PrefixProbe prefix,
                                                                      std::span<const GroupDemand> demands,
                                                                      std::optional<CopyInPoint> copy_in_point) {
     if (!alone(request)) {
@@ -127,12 +130,12 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitFirstChunk(ExecutionPl
     AdmissionOutcome outcome = admit_alone(PrefixProbe{prefix});
     // A Submitted request holds no pages, so nothing of its own is in flight;
     // what may scatter is the hit pages, which move with their entries.
-    // Compaction only packs shared GPU parents and cannot relieve a Host-only
+    // Compaction only packs Device parents and cannot relieve a HostPool-only
     // shortfall.
     if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
         shortfall && QuiescentForFirstChunk() && !shortfall->HostOnly()) {
         if (std::optional<AdmissionOutcome> retried =
-                compactAndRetry(plan, request, PrefixProbe{prefix}, demands, RequestProgress{},
+                compactAndRetry(plan, host_copies, request, PrefixProbe{prefix}, demands, RequestProgress{},
                                 /*copy_in_blocks=*/{}, copy_in_point, [&] { return admit_alone(std::move(prefix)); })) {
             outcome = std::move(*retried);
         }
@@ -140,8 +143,8 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitFirstChunk(ExecutionPl
     return outcome;
 }
 
-std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitStep(ExecutionPlan& plan, Request& request,
-                                                               StagedCacheProgress& staged,
+std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitStep(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                               Request& request, StagedCacheProgress& staged,
                                                                std::span<const GroupDemand> demands,
                                                                const RequestProgress& progress,
                                                                std::optional<CopyInPoint> copy_in_point) {
@@ -151,9 +154,10 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitStep(ExecutionPlan& pl
     const StepCopyIns copy_ins = StepCopyInsOf(request, progress, copy_in_point);
     const std::uint64_t access_epoch = request.CacheProgressRef().access_epoch;
     const auto attempt = [&] {
-        return record(plan, admission_.Admit(coordinator_.Prober().ProbePrefix(std::span<const std::string>{}), demands,
-                                             progress, copy_ins.spent, copy_in_point, access_epoch, /*session_id=*/{},
-                                             /*cache_group_id=*/{}));
+        return record(plan, host_copies, demands,
+                      admission_.Admit(coordinator_.Prober().ProbePrefix(std::span<const std::string>{}), demands,
+                                       progress, copy_ins.spent, copy_in_point, access_epoch, /*session_id=*/{},
+                                       /*cache_group_id=*/{}));
     };
     // The Admit that just failed planned exactly what this plans before the
     // block-by-block pass, and changed nothing.
@@ -167,9 +171,9 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitStep(ExecutionPlan& pl
         shortfall && !shortfall->HostOnly() && request.ResultsInFlight() == 0 &&
         !tier_transfers_.HasLoadBacksInFlight() && !tier_transfers_.HasPinnedStoresInFlight() &&
         !hasPendingSharedL2Stores() && !PdTransferInFlight(config_.role, request) && !acted_in_plan_) {
-        if (std::optional<AdmissionOutcome> retried =
-                compactAndRetry(plan, request, coordinator_.Prober().ProbePrefix(std::span<const std::string>{}),
-                                demands, progress, copy_ins.held, copy_in_point, attempt)) {
+        if (std::optional<AdmissionOutcome> retried = compactAndRetry(
+                plan, host_copies, request, coordinator_.Prober().ProbePrefix(std::span<const std::string>{}), demands,
+                progress, copy_ins.held, copy_in_point, attempt)) {
             outcome = std::move(*retried);
         }
         // A page this admission publishes cannot move: the runtime stores it
@@ -180,7 +184,7 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitStep(ExecutionPlan& pl
             retry_shortfall && !retry_shortfall->HostOnly() && progress.completed_pages &&
             progress.completed_pages->first_new_prefix_page <
                 static_cast<std::int32_t>(progress.completed_pages->prefix_hashes.size())) {
-            publishCompletedPagesFirst(plan, request, staged, progress);
+            publishCompletedPagesFirst(plan, host_copies, request, staged, progress);
         }
     }
     return outcome;
@@ -211,7 +215,8 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::Restore(const Request& requ
 // plan is the compaction's own (ActedInPlan): the no-progress
 // abort (NextExecutionPlan) must not take the plan whose publication is what
 // the next plan's compaction moves.
-void LoneRequestRecovery::publishCompletedPagesFirst(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,
+void LoneRequestRecovery::publishCompletedPagesFirst(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                     Request& request, StagedCacheProgress& staged,
                                                      const RequestProgress& progress) {
     RequestProgress pages_only = progress;
     pages_only.completed_pages->tail.reset();
@@ -226,10 +231,10 @@ void LoneRequestRecovery::publishCompletedPagesFirst(ExecutionPlan& plan, Reques
                                              *pages_only.completed_pages)
             : request.CacheProgressRef().shared_l2_covered_prefix_pages;
     if (!std::holds_alternative<AdmissionResult>(record(
-            plan, coordinator_.Admit(coordinator_.Prober().ProbePrefix(std::span<const std::string>{}), publish_only,
-                                     pages_only, /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
-                                     request.CacheProgressRef().access_epoch, /*session_id=*/{},
-                                     /*cache_group_id=*/{})))) {
+            plan, host_copies, publish_only,
+            coordinator_.Admit(coordinator_.Prober().ProbePrefix(std::span<const std::string>{}), publish_only,
+                               pages_only, /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
+                               request.CacheProgressRef().access_epoch, /*session_id=*/{}, /*cache_group_id=*/{})))) {
         return;
     }
     staged.Commit();

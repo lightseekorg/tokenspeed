@@ -45,6 +45,10 @@ public:
     // Distinct LCM parents with at least one live ParentRef.
     std::int32_t Count() const noexcept { return num_active_; }
     bool AnyActive() const noexcept { return num_active_ != 0; }
+    bool IsActive(std::int32_t lcm_block_id) const noexcept {
+        return lcm_block_id > 0 && static_cast<std::size_t>(lcm_block_id) < refs_.size() &&
+               refs_[static_cast<std::size_t>(lcm_block_id)] > 0;
+    }
 
 private:
     friend class ParentRef;

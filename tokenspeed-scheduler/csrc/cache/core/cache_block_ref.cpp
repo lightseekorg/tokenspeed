@@ -94,12 +94,56 @@ void CacheBlockControl::unbindPinnedCounters() noexcept {
     }
 }
 
+void CacheBlockObserverNode::Link(CacheBlockObserverNode*& head, Callback callback, void* context,
+                                  bool on_release) noexcept {
+    Reset();
+    head_ = &head;
+    next_ = head;
+    if (next_ != nullptr) {
+        next_->previous_ = this;
+    }
+    head = this;
+    callback_ = callback;
+    context_ = context;
+    on_release_ = on_release;
+}
+
+void CacheBlockObserverNode::unlink() noexcept {
+    if (previous_ != nullptr) {
+        previous_->next_ = next_;
+    } else {
+        *head_ = next_;
+    }
+    if (next_ != nullptr) {
+        next_->previous_ = previous_;
+    }
+    head_ = nullptr;
+    previous_ = nullptr;
+    next_ = nullptr;
+    callback_ = nullptr;
+    context_ = nullptr;
+    on_release_ = false;
+}
+
 void CacheBlockControl::release() noexcept {
     const auto prior = strong_count_--;
     FatalCheck(prior != 0, "CacheBlockControl release requires a live reference");
     if (prior == 1) {
-        while (unique_observers_ != nullptr) {
-            unique_observers_->Reset();
+        if (observers_ != nullptr) {
+            CacheBlockObserverNode* pending = std::exchange(observers_, nullptr);
+            for (auto* observer = pending; observer != nullptr; observer = observer->next_) {
+                observer->head_ = &pending;
+            }
+            while (pending != nullptr) {
+                const bool fire = pending->on_release_;
+                const auto callback = pending->callback_;
+                void* context = pending->context_;
+                pending->Reset();
+                if (fire) {
+                    FatalCheck(callback != nullptr, "a release observer holds a callback");
+                    callback(context);
+                }
+            }
         }
         FatalCheck(
             pinned_counter_ == nullptr && secondary_pinned_counter_ == nullptr && tertiary_pinned_counter_ == nullptr,
@@ -120,12 +164,35 @@ void CacheBlockControl::release() noexcept {
             FatalCheck(*tertiary_pinned_counter_ > 0, "tertiary pinned entry count underflowed");
             --(*tertiary_pinned_counter_);
         }
-        if (unique_observers_ != nullptr) {
-            // Detach before callbacks: a callback can cancel another observer or
-            // release the last owner, including destroying this control.
-            CacheBlockUniqueObserver* pending = std::exchange(unique_observers_, nullptr);
-            for (auto* observer = pending; observer != nullptr; observer = observer->next_) {
-                observer->head_ = &pending;
+        if (observers_ != nullptr) {
+            // Detach unique-owner observers before callbacks: a callback can
+            // cancel another observer or release the last owner (triggering
+            // release observers and destroying this control). Release observers
+            // stay linked on observers_.
+            CacheBlockObserverNode* pending = nullptr;
+            CacheBlockObserverNode* pending_tail = nullptr;
+            for (CacheBlockObserverNode* cur = observers_; cur != nullptr;) {
+                CacheBlockObserverNode* next = cur->next_;
+                if (!cur->on_release_) {
+                    if (cur->previous_ != nullptr) {
+                        cur->previous_->next_ = next;
+                    } else {
+                        observers_ = next;
+                    }
+                    if (next != nullptr) {
+                        next->previous_ = cur->previous_;
+                    }
+                    cur->head_ = &pending;
+                    cur->previous_ = pending_tail;
+                    cur->next_ = nullptr;
+                    if (pending_tail != nullptr) {
+                        pending_tail->next_ = cur;
+                    } else {
+                        pending = cur;
+                    }
+                    pending_tail = cur;
+                }
+                cur = next;
             }
             while (pending != nullptr) {
                 const auto callback = pending->callback_;
@@ -188,7 +255,7 @@ void CacheBlockRef::swap(CacheBlockRef& other) noexcept {
 }
 
 void CacheBlockUniqueObserver::Observe(const CacheBlockRef& block, Callback callback, void* context) noexcept {
-    Reset();
+    node_.Reset();
     if (!block) {
         return;
     }
@@ -197,30 +264,16 @@ void CacheBlockUniqueObserver::Observe(const CacheBlockRef& block, Callback call
         callback(context);
         return;
     }
-    head_ = &block.control_->unique_observers_;
-    next_ = *head_;
-    if (next_ != nullptr) {
-        next_->previous_ = this;
-    }
-    *head_ = this;
-    callback_ = callback;
-    context_ = context;
+    node_.Link(block.control_->observers_, callback, context, /*on_release=*/false);
 }
 
-void CacheBlockUniqueObserver::unlink() noexcept {
-    if (previous_ != nullptr) {
-        previous_->next_ = next_;
-    } else {
-        *head_ = next_;
+void CacheBlockReleaseObserver::Observe(const CacheBlockRef& block, Callback callback, void* context) noexcept {
+    node_.Reset();
+    if (!block) {
+        return;
     }
-    if (next_ != nullptr) {
-        next_->previous_ = previous_;
-    }
-    head_ = nullptr;
-    previous_ = nullptr;
-    next_ = nullptr;
-    callback_ = nullptr;
-    context_ = nullptr;
+    FatalCheck(callback != nullptr, "a release observer requires a callback");
+    node_.Link(block.control_->observers_, callback, context, /*on_release=*/true);
 }
 
 void CacheBlockPinnedCounterBinding::Bind(const CacheBlockRef& block, std::int32_t* primary, std::int32_t* secondary,

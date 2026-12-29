@@ -110,6 +110,19 @@ inline void CheckBlockPoolInvariants(const BlockPool& pool, const char* name, st
     }
 }
 
+inline void CheckActiveParentsInvariants(const ActiveParents& active, const BlockPool& pool, const char* name,
+                                         std::vector<std::string>& violations) {
+    std::int32_t expected_active = 0;
+    for (std::int32_t i = 0; i < pool.NumLcmBlocks(); ++i) {
+        if (active.IsActive(i + 1)) {
+            ++expected_active;
+        }
+    }
+    if (expected_active != active.Count()) {
+        violations.push_back(std::string{name} + ": ActiveParents::Count drifted");
+    }
+}
+
 inline void CheckCheckpointTreeDistances(const CacheCoordinator& coordinator, std::vector<std::string>& violations) {
     const CheckpointTree& checkpoints = coordinator.Checkpoints();
     const BoundaryTree& boundaries = coordinator.Store().Boundaries();
@@ -295,6 +308,10 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
     }
 
     detail::CheckCheckpointTreeDistances(coordinator, violations);
+    detail::CheckActiveParentsInvariants(store.ActiveParentGauge(), store.DevicePool(), "Device", violations);
+    if (store.HostActiveParentGauge() != nullptr && store.HostPool() != nullptr) {
+        detail::CheckActiveParentsInvariants(*store.HostActiveParentGauge(), *store.HostPool(), "Host", violations);
+    }
 
     if (scheduler.ActiveLcmBlocks() + scheduler.EmptyLcmBlocks() > scheduler.TotalLcmBlocks()) {
         violations.push_back("active and empty parents exceed the Device pool");

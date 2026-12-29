@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -88,22 +89,24 @@ public:
     // sibling children. The runtime clears these exact byte ranges before
     // transfers/forward.
     std::map<std::string, std::vector<std::int32_t>> pages_to_zero;
-    // Device -> Device whole-block copies, per cache group id, as (source,
-    // destination) scheduler virtual block ids: a hitter's private copy of
-    // the shared block containing its boundary, an owner's copy-in block at
-    // a publication point it keeps writing past, or a block a lone request's
-    // compaction moves (docs/design/scheduler.md §1.4). Fire-and-forget like
-    // pages_to_zero: no op id, no ACK. The runtime enqueues them on the
-    // forward thread's default stream after the execution stream's in-flight
-    // forwards and BEFORE this plan's zeroing, so a source re-granted in the
-    // same round is read before it is zeroed, and the execution stream waits
-    // for them, so a later plan's stores read them. Destinations are never
-    // listed in pages_to_zero, and each is written once. Every source is read
-    // as the plan found it, so a copy from a block an earlier copy fills (a
-    // lone request's moved tail block) is listed from that copy's source
-    // instead. Both ends share a residue class under page-cyclic sharding, so
-    // the rank that owns one end owns the other.
+    // Whole-block copies per cache group id as (source, destination) scheduler
+    // virtual block ids: Device -> Device copies for Device-primary groups
+    // (private partial-tail copies, copy-in copies, lone-request compaction
+    // moves) and Host -> Host copies for primary_tier == kHost groups (Host CoW
+    // partial tails and safe-point HostCompact parent relocations).
+    // Fire-and-forget like pages_to_zero: no op id, no ACK. The runtime
+    // partitions by primary_tier so Host-primary copies run on HostCacheStorage
+    // before write-backs and Device copies run on the forward thread's stream
+    // before this plan's zeroing. Destinations are never listed in
+    // pages_to_zero, and each is written once. Every source is read as the plan
+    // found it, so a copy from a block an earlier copy fills is listed from
+    // that copy's source instead. Both ends share a residue class under
+    // page-cyclic sharding, so the rank that owns one end owns the other.
     std::map<std::string, std::vector<std::pair<std::int32_t, std::int32_t>>> pages_to_copy;
+    // Active request_pool_index slots whose Host-primary blocks were relocated
+    // by HostCompact in this plan; the runtime resets their SparseKVOffload
+    // hot-cache tags (seeded[req_slot] = 0) before the next decode step.
+    std::vector<std::int32_t> host_compacted_request_slots;
     // The live State blocks of this plan's retraction victims that the
     // runtime must fold, per deferred-decode-state group id
     // (CacheGroupConfig::deferred_decode_state), as StateFold rows. The
@@ -152,6 +155,10 @@ public:
     // rounds): the last resort of a retraction whose victim could not be
     // imaged.
     std::vector<SchedulerAbort> aborts;
+
+    bool HasPagesToCopy() const noexcept {
+        return std::ranges::any_of(pages_to_copy, [](const auto& entry) { return !entry.second.empty(); });
+    }
 
     bool operator==(const ExecutionPlan&) const = default;
 

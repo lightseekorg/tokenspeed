@@ -380,16 +380,19 @@ def test_unified_retract_restore_e2e_zero_ulp_parity() -> None:
         sched.submit_requests([req])
 
         torch.manual_seed(123)
-        kda_d, swa_d = arena.field("layer.0.recurrent_state"), arena.field(
-            "layer.3.swa_kv"
+        kda_d, swa_d = (
+            arena.field("layer.0.recurrent_state"),
+            arena.field("layer.3.swa_kv"),
         )
         fl1, fl2 = st.field("layer.1.latent_kv"), st.field("layer.2.latent_kv")
-        ek, es = torch.randn_like(kda_d[1]), torch.randn(
-            (2, 64, 576), dtype=swa_d.dtype, device="cuda:0"
+        ek, es = (
+            torch.randn_like(kda_d[1]),
+            torch.randn((2, 64, 576), dtype=swa_d.dtype, device="cuda:0"),
         )
         eb = torch.randn((128,), dtype=torch.bfloat16, device="cuda:0")
-        el1, el2 = torch.randn((96, 576), dtype=torch.bfloat16), torch.randn(
-            (96, 576), dtype=torch.bfloat16
+        el1, el2 = (
+            torch.randn((96, 576), dtype=torch.bfloat16),
+            torch.randn((96, 576), dtype=torch.bfloat16),
         )
         stream = torch.cuda.current_stream("cuda:0")
 
@@ -437,7 +440,7 @@ def test_unified_retract_restore_e2e_zero_ulp_parity() -> None:
                         transfers=rows,
                     )
                     ops.append(
-                        SnapshotOp(**cm)
+                        SnapshotOp(source_pinned=bool(op.source_pinned[i]), **cm)
                         if is_s
                         else RestoreOp(
                             source_tier=tuple(

@@ -347,6 +347,10 @@ public:
         std::span<const BlockTable> tables, std::int32_t num_tokens,
         std::span<const std::vector<ImageSlot>> already_host_cached_slots, std::span<const std::uint32_t> l2_group_ids,
         std::span<const std::int32_t> l2_buckets, std::span<const ImageSlot> l2_slots);
+
+    // Configures the Request-Affinity page threshold for packed Host-primary groups.
+    void SetHostAffinityThresholdPages(std::int32_t threshold) { store_.SetHostAffinityThresholdPages(threshold); }
+
     // Slots covering [0, num_tokens) of a table and the capacity left inside
     // the last of them.
     struct DataSpan {
@@ -431,6 +435,10 @@ public:
     // gauge. Per-step accounting composes NumEmptyLcmBlocks and
     // NumActiveLcmBlocks instead.
     std::int32_t NumAvailableLcmBlocks() const;
+    // Exact equivalent of `NumAvailableLcmBlocks() > threshold`, using O(1)
+    // empty/active bounds and early exit as soon as `threshold + 1` reclaimable
+    // parents are found (or remaining parents cannot exceed `threshold`).
+    bool HasDeviceReclaimableParentsAbove(std::int64_t threshold) const;
     std::int32_t NumEmptyLcmBlocks() const { return store_.DevicePool().NumEmptyLcmBlocks(); }
     std::int32_t TotalLcmBlocks() const { return store_.DevicePool().NumLcmBlocks(); }
     std::int32_t NumAvailableHostLcmBlocks() const;

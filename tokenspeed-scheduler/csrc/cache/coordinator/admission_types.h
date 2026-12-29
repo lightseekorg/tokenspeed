@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "cache/coordinator/session_registry.h"
+#include "cache/core/block_placement_demand.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/core/content_hash.h"
@@ -125,6 +126,17 @@ struct PrefixProbe {
 struct CopyInPoint {
     std::int32_t tokens{0};
 };
+// One Host-primary block copy (CoW or compaction) carrying no strong
+// CacheBlockRef so results never accidentally extend block lifetimes; callers
+// resolve the destination block from its table slot when attaching a
+// PendingHostCopies release observer.
+struct HostBlockCopy {
+    std::int32_t source_page{0};
+    std::int32_t destination_page{0};
+    std::uint64_t source_generation{0};
+    std::int32_t table_slot{0};
+    std::size_t target_index{0};
+};
 struct AdmissionResult {
     std::int32_t device_prefix_tokens{0};
     std::int32_t host_prefix_tokens{0};
@@ -142,12 +154,17 @@ struct AdmissionResult {
     std::vector<BlockTransfer> load_pairs;
     // Restore only: snapshot pool -> Device copies of the private slots.
     std::vector<BlockTransfer> snapshot_pairs;
-    // Fresh device child pages appended by ordinary Acquire, aligned by
-    // group_id, for the plan to zero. Cache hits, copy destinations
-    // (Host hits, a restore's rebuilt slots, the pairs below) and the
-    // blocks a remote landing fills whole (GroupDemand::landed_tokens,
-    // StateStep::kLand's slot 1) are excluded: the copy fills them whole.
+    // Fresh child pages appended by ordinary Acquire, aligned by group_id, for
+    // the plan to zero. Cache hits, copy destinations (Host hits, a restore's
+    // rebuilt slots, the pairs below) and the blocks a remote landing fills
+    // whole (GroupDemand::landed_tokens, StateStep::kLand's slot 1) are
+    // excluded: the copy fills them whole.
     std::vector<std::vector<std::int32_t>> new_page_ids;
+    // Aligned with new_page_ids for primary_tier == kHost groups (empty when
+    // the store has no Host-primary groups): the table slot indices of freshly
+    // allocated Host pages so PendingHostCopies attaches release observers
+    // without AdmissionResult holding extra strong CacheBlockRefs.
+    std::vector<std::vector<std::int32_t>> host_new_block_slots;
     // Device -> Device whole-block copies, aligned by group_id, as
     // (source, destination) virtual block ids: a hitter's private copy of
     // the partial block containing its boundary, or an owner's copy-in at
@@ -155,6 +172,9 @@ struct AdmissionResult {
     // reserved for the slot). Both ends share a bucket; the destination
     // sits in the request's table.
     std::vector<std::vector<std::pair<std::int32_t, std::int32_t>>> pages_to_copy;
+    // Host-primary -> Host-primary whole-block copies, aligned by group_id
+    // (empty when the store has no Host-primary groups).
+    std::vector<std::vector<HostBlockCopy>> host_copies;
     // Aligned by group_id: the fresh block each State group's
     // StateStep::checkpoint acquired outside the table (also listed in
     // new_page_ids), null elsewhere. The caller holds it until the
@@ -181,10 +201,16 @@ struct AdmissionResult {
 };
 
 // Which physical pools lacked capacity on a failed admission or restore
-// attempt (both false for a non-capacity failure).
+// attempt (both false for a non-capacity failure). On Host shortfalls,
+// `host_demands` carries the failed Host-primary placement demand per group and
+// `host_protected_locations` carries Host-pool locations protected by the
+// blocked admission's matched prefix hits so ordinary Host compaction evaluates
+// the exact post-eviction shortfall and never evicts those hits.
 struct AdmissionShortfall {
     bool device{false};
     bool host{false};
+    std::vector<BlockPlacementDemand> host_demands{};
+    std::vector<CacheBlockLocation> host_protected_locations{};
 
     bool HostOnly() const noexcept { return host && !device; }
     bool operator==(const AdmissionShortfall&) const = default;

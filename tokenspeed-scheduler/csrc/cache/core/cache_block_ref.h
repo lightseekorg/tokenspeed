@@ -31,6 +31,7 @@ namespace tokenspeed {
 class BlockPool;
 class CacheBlockRef;
 class CacheBlockUniqueObserver;
+class CacheBlockReleaseObserver;
 class CacheBlockPinnedCounterBinding;
 
 // Stable logical placement of one cache block inside an LCM-sized physical
@@ -71,6 +72,40 @@ private:
 
 namespace internal_cache_block_ref {
 
+class CacheBlockControl;
+
+// Intrusive doubly-linked node shared by unique-owner and release observers so
+// CacheBlockControl keeps a single observer list pointer (64-byte control).
+class CacheBlockObserverNode {
+public:
+    using Callback = void (*)(void*) noexcept;
+
+    CacheBlockObserverNode() noexcept = default;
+    CacheBlockObserverNode(const CacheBlockObserverNode&) = delete;
+    CacheBlockObserverNode& operator=(const CacheBlockObserverNode&) = delete;
+    ~CacheBlockObserverNode() noexcept { Reset(); }
+
+    void Reset() noexcept {
+        if (head_ != nullptr) {
+            unlink();
+        }
+    }
+
+    void Link(CacheBlockObserverNode*& head, Callback callback, void* context, bool on_release) noexcept;
+
+private:
+    friend class CacheBlockControl;
+
+    void unlink() noexcept;
+
+    CacheBlockObserverNode** head_{nullptr};
+    CacheBlockObserverNode* previous_{nullptr};
+    CacheBlockObserverNode* next_{nullptr};
+    Callback callback_{nullptr};
+    void* context_{nullptr};
+    bool on_release_{false};
+};
+
 // Pool-owned, stable shared-ownership control. The embedded CacheBlock is
 // destroyed together with the control when the last CacheBlockRef releases it.
 class CacheBlockControl {
@@ -87,6 +122,7 @@ private:
     friend class ::tokenspeed::BlockPool;
     friend class ::tokenspeed::CacheBlockRef;
     friend class ::tokenspeed::CacheBlockUniqueObserver;
+    friend class ::tokenspeed::CacheBlockReleaseObserver;
     friend class ::tokenspeed::CacheBlockPinnedCounterBinding;
 
     void retain() noexcept;
@@ -105,7 +141,7 @@ private:
 
     CacheBlock object_;
     std::uint32_t strong_count_{1};
-    CacheBlockUniqueObserver* unique_observers_{nullptr};
+    CacheBlockObserverNode* observers_{nullptr};
     // Optional scheduler-thread counters incremented on 1 -> 2 and decremented
     // on 2 -> 1. A CacheBlock belongs to at most one PrefixCacheIndex entry at a time.
     std::int32_t* pinned_counter_{nullptr};
@@ -148,6 +184,7 @@ public:
 private:
     friend class BlockPool;
     friend class CacheBlockUniqueObserver;
+    friend class CacheBlockReleaseObserver;
     friend class CacheBlockPinnedCounterBinding;
 
     explicit CacheBlockRef(internal_cache_block_ref::CacheBlockControl& control) noexcept : control_{&control} {}
@@ -181,28 +218,36 @@ public:
     CacheBlockUniqueObserver() noexcept = default;
     CacheBlockUniqueObserver(const CacheBlockUniqueObserver&) = delete;
     CacheBlockUniqueObserver& operator=(const CacheBlockUniqueObserver&) = delete;
-    ~CacheBlockUniqueObserver() noexcept { Reset(); }
+    ~CacheBlockUniqueObserver() noexcept = default;
 
     // A unique block invokes callback immediately; an empty reference cancels
     // any previous observation. The observer does not keep the block alive.
     void Observe(const CacheBlockRef& block, Callback callback, void* context) noexcept;
-    void Reset() noexcept {
-        // An observer Observe has not linked has every field null already.
-        if (head_ != nullptr) {
-            unlink();
-        }
-    }
+    void Reset() noexcept { node_.Reset(); }
 
 private:
-    friend class internal_cache_block_ref::CacheBlockControl;
+    internal_cache_block_ref::CacheBlockObserverNode node_;
+};
 
-    void unlink() noexcept;
+// One-shot, non-owning notification when a block's last owner releases it
+// (immediately before the block returns to its BlockPool). Like CacheBlockRef,
+// this requires exclusive access to the cache.
+class CacheBlockReleaseObserver {
+public:
+    using Callback = void (*)(void*) noexcept;
 
-    CacheBlockUniqueObserver** head_{nullptr};
-    CacheBlockUniqueObserver* previous_{nullptr};
-    CacheBlockUniqueObserver* next_{nullptr};
-    Callback callback_{nullptr};
-    void* context_{nullptr};
+    CacheBlockReleaseObserver() noexcept = default;
+    CacheBlockReleaseObserver(const CacheBlockReleaseObserver&) = delete;
+    CacheBlockReleaseObserver& operator=(const CacheBlockReleaseObserver&) = delete;
+    ~CacheBlockReleaseObserver() noexcept = default;
+
+    // An empty reference cancels any previous observation. The observer does
+    // not keep the block alive.
+    void Observe(const CacheBlockRef& block, Callback callback, void* context) noexcept;
+    void Reset() noexcept { node_.Reset(); }
+
+private:
+    internal_cache_block_ref::CacheBlockObserverNode node_;
 };
 
 // Binds up to three scheduler-thread pinned-entry counters to a CacheBlock's

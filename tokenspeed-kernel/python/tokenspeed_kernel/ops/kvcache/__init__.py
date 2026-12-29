@@ -20,6 +20,8 @@
 
 """KV cache kernel entry points."""
 
+import functools
+
 import torch
 
 
@@ -72,6 +74,105 @@ def valid_fp4_kv_layout(
     )
 
 
+def _resolve_execution_device(device: str | torch.device) -> torch.device:
+    execution_device = torch.device(device)
+    if execution_device.type != "cpu" and execution_device.index is None:
+        return torch.device(
+            execution_device.type,
+            torch.get_device_module(execution_device).current_device(),
+        )
+    return execution_device
+
+
+def _validate_copy_byte_ranges(
+    backing: torch.Tensor, ranges: list[tuple[int, int, int]]
+) -> None:
+    if backing.dtype != torch.uint8 or not backing.is_contiguous():
+        raise ValueError("backing must be a contiguous uint8 tensor")
+    backing_bytes = backing.numel()
+    for src_offset, dst_offset, size in ranges:
+        if (
+            src_offset < 0
+            or dst_offset < 0
+            or size <= 0
+            or src_offset + size > backing_bytes
+            or dst_offset + size > backing_bytes
+        ):
+            raise ValueError("ranges must be non-empty and lie within backing")
+    # O(N log N) wave-safety check: destinations must be mutually disjoint and
+    # no destination may overlap any source within the same wave.
+    dst_intervals = sorted((dst, dst + size) for _, dst, size in ranges)
+    for index in range(1, len(dst_intervals)):
+        if dst_intervals[index - 1][1] > dst_intervals[index][0]:
+            raise ValueError("copy ranges must have non-overlapping destinations")
+    src_intervals = sorted((src, src + size) for src, _, size in ranges)
+    s_idx = 0
+    d_idx = 0
+    while s_idx < len(src_intervals) and d_idx < len(dst_intervals):
+        s_start, s_end = src_intervals[s_idx]
+        d_start, d_end = dst_intervals[d_idx]
+        if s_start < d_end and d_start < s_end:
+            raise ValueError(
+                "copy ranges must not overlap sources and destinations within one wave"
+            )
+        if s_end <= d_end:
+            s_idx += 1
+        else:
+            d_idx += 1
+
+
+@functools.cache
+def _supports_host_byte_ops(device_type: str, platform) -> bool:
+    if device_type != ("npu" if platform.is_npu else "cuda"):
+        return False
+    from tokenspeed_kernel.ops.kvcache import cute_dsl  # noqa: F401
+    from tokenspeed_kernel.registry import KernelRegistry
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    registry = KernelRegistry.get()
+    signature = format_signature(backing=dense_tensor_format(torch.uint8))
+    return all(
+        bool(
+            registry.get_for_operator(
+                "kvcache", mode, platform=platform, format_signature=signature
+            )
+        )
+        for mode in ("zero_host_byte_ranges", "copy_host_byte_ranges")
+    )
+
+
+def supports_host_byte_ops(device: str | torch.device) -> bool:
+    """Return whether registered GPU host byte-range kernels support ``device``."""
+    device_type = torch.device(device).type
+    if device_type == "cpu":
+        return False
+    from tokenspeed_kernel.platform import current_platform
+
+    try:
+        platform = current_platform()
+    except RuntimeError:
+        return False
+    return _supports_host_byte_ops(device_type, platform)
+
+
+def _dispatch_host_byte_op(
+    mode: str,
+    backing: torch.Tensor,
+    ranges: list[tuple[int, ...]],
+    execution_device: torch.device,
+) -> None:
+    from tokenspeed_kernel.ops.kvcache import cute_dsl  # noqa: F401
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    kernel = select_kernel(
+        "kvcache",
+        mode,
+        format_signature(backing=dense_tensor_format(backing.dtype)),
+    )
+    kernel(backing, ranges, device=execution_device)
+
+
 def zero_byte_ranges(
     backing: torch.Tensor, ranges: list[tuple[int, int]], *, device: str | torch.device
 ) -> None:
@@ -95,24 +196,56 @@ def zero_byte_ranges(
     ):
         raise ValueError("ranges must be non-empty and lie within backing")
 
-    execution_device = torch.device(device)
+    execution_device = _resolve_execution_device(device)
     if execution_device.type == "cpu":
         if backing.device.type != "cpu":
             raise ValueError("CPU zeroing requires host storage")
         for offset, size in ranges:
             backing[offset : offset + size].zero_()
     elif backing.device.type == "cpu":
-        from tokenspeed_kernel.ops.kvcache.cute_dsl import (
-            cute_dsl_zero_host_byte_ranges,
+        _dispatch_host_byte_op(
+            "zero_host_byte_ranges", backing, ranges, execution_device
         )
-
-        cute_dsl_zero_host_byte_ranges(backing, ranges, device=execution_device)
     else:
         from tokenspeed_kernel.ops.kvcache.triton import (
             zero_byte_ranges as zero_device_byte_ranges,
         )
 
         zero_device_byte_ranges(backing, ranges)
+
+
+def copy_byte_ranges(
+    backing: torch.Tensor,
+    ranges: list[tuple[int, int, int]],
+    *,
+    device: str | torch.device,
+) -> None:
+    """Copy wave-safe byte ranges within one contiguous uint8 host allocation.
+
+    Args:
+        backing: Contiguous uint8 host allocation; CUDA execution requires
+            pinned memory.
+        ranges: ``(src_offset, dst_offset, size)`` triples relative to the
+            tensor's ``data_ptr``. Destinations must be mutually disjoint and
+            disjoint from all sources in the wave.
+        device: Execution device. GPU work follows its current stream; callers
+            retain host allocations until that work completes. CPU execution
+            copies CPU allocations synchronously.
+    """
+    if not ranges:
+        return
+    if backing.device.type != "cpu":
+        raise ValueError("copy_byte_ranges requires host storage")
+    _validate_copy_byte_ranges(backing, ranges)
+
+    execution_device = _resolve_execution_device(device)
+    if execution_device.type == "cpu":
+        for src_offset, dst_offset, size in ranges:
+            backing[dst_offset : dst_offset + size].copy_(
+                backing[src_offset : src_offset + size]
+            )
+        return
+    _dispatch_host_byte_op("copy_host_byte_ranges", backing, ranges, execution_device)
 
 
 def zero_page_groups(backing, groups):

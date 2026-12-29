@@ -25,15 +25,20 @@ from __future__ import annotations
 import math
 import mmap
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from typing import Any
 
 import numpy as np
 import torch
 from tokenspeed_kernel import host_memory
-from tokenspeed_kernel.ops.kvcache import zero_byte_ranges, zero_page_groups
+from tokenspeed_kernel.ops.kvcache import (
+    copy_byte_ranges,
+    supports_host_byte_ops,
+    zero_byte_ranges,
+    zero_page_groups,
+)
 from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields
 
 from tokenspeed.runtime.cache.host_allocation import (
@@ -75,16 +80,59 @@ logger = get_colorful_logger(__name__)
 _HOST_RDMA_MAX_CHUNK_BYTES = 4 << 30
 
 
-def can_use_cute_host_byte_ops(device: str | torch.device) -> bool:
-    """Return whether CuTeDSL GPU-driven host byte range kernels are supported."""
-    if torch.device(device).type != "cuda" or torch.version.hip is not None:
-        return False
-    try:
-        from tokenspeed_kernel.platform import current_platform
-
-        return bool(current_platform().is_hopper_plus)
-    except Exception:
-        return False
+def run_unified_host_byte_op(
+    storage,
+    *,
+    device: str | torch.device,
+    op_stream,
+    companion_streams: Sequence[Any],
+    drain_cpu: Callable[[], None],
+    gpu_plan: Callable[[], Sequence[tuple[torch.Tensor, list]] | None],
+    gpu_apply: Callable[[torch.Tensor, list], None],
+    cpu_apply: Callable[[], None],
+    stream_context: Callable[[Any], Any] | None = None,
+    post_companion_streams: Sequence[Any] | None = None,
+) -> None:
+    """Run a unified Host block op via GPU byte-range kernel or drained CPU fallback."""
+    if torch.device(device).type == "cpu":
+        cpu_apply()
+        return
+    waves = (
+        gpu_plan()
+        if supports_host_byte_ops(device) and storage.host_buffer.is_pinned()
+        else None
+    )
+    if waves is None:
+        drain_cpu()
+        cpu_apply()
+        return
+    if not waves:
+        return
+    pre_ordered = (
+        [s for s in companion_streams if s is not None and s is not op_stream]
+        if op_stream is not None
+        else ()
+    )
+    post_src = (
+        companion_streams if post_companion_streams is None else post_companion_streams
+    )
+    post_ordered = (
+        [s for s in post_src if s is not None and s is not op_stream]
+        if op_stream is not None
+        else ()
+    )
+    for stream in pre_ordered:
+        op_stream.wait_stream(stream)
+    ctx = (
+        stream_context(op_stream)
+        if stream_context is not None and op_stream is not None
+        else nullcontext()
+    )
+    with ctx:
+        for buf, items in waves:
+            gpu_apply(buf, items)
+    for stream in post_ordered:
+        stream.wait_stream(op_stream)
 
 
 def _host_rdma_registration_chunks(
@@ -423,16 +471,19 @@ class CacheArena:
                             device="cpu",
                             pin_memory=True,
                         )
-            with self.memory_saver_adapter.kv_cache_region(
-                device=device,
-                has_device_regions=bool(device_regions),
-                enable_cpu_backup=self.backup_device_kv,
-            ), (
-                # A device pool takes the device regions only; Host regions are
-                # pinned Host allocations either way.
-                nullcontext()
-                if device_pool is None
-                else torch.cuda.use_mem_pool(device_pool)
+            with (
+                self.memory_saver_adapter.kv_cache_region(
+                    device=device,
+                    has_device_regions=bool(device_regions),
+                    enable_cpu_backup=self.backup_device_kv,
+                ),
+                (
+                    # A device pool takes the device regions only; Host regions are
+                    # pinned Host allocations either way.
+                    nullcontext()
+                    if device_pool is None
+                    else torch.cuda.use_mem_pool(device_pool)
+                ),
             ):
                 for region in device_regions:
                     with pages_on_node(None):
@@ -1170,37 +1221,6 @@ class CacheArena:
                         streams.append(stream)
         return streams
 
-    @contextmanager
-    def _order_cute_unified_host_op(self, *, sync_l2_streams: bool = True):
-        """Order a CuTe GPU Host byte op across offload and bound L2 streams.
-
-        Standalone callers keep ``sync_l2_streams=True`` for bidirectional
-        ordering against both L2 streams. Scheduler admission clears pass
-        ``sync_l2_streams=False`` so they never wait behind unrelated pinned L2
-        writes while still fencing ``l2.write_stream`` behind the clear
-        (non-blocking for ``cur_stream``) to close any abort-without-forward
-        Host block reuse race.
-        """
-        pre_streams = self._companion_host_streams(include_l2=sync_l2_streams)
-        post_streams = list(pre_streams)
-        if not sync_l2_streams:
-            l2 = self._bound_host_cache_executor()
-            if l2 is not None and l2.write_stream is not None:
-                post_streams.append(l2.write_stream)
-        if (not pre_streams and not post_streams) or torch.device(
-            self.device
-        ).type != "cuda":
-            yield
-            return
-        cur_stream = torch.cuda.current_stream(self.device)
-        for stream in pre_streams:
-            if stream is not cur_stream:
-                cur_stream.wait_stream(stream)
-        yield
-        for stream in post_streams:
-            if stream is not cur_stream:
-                stream.wait_stream(cur_stream)
-
     def _drain_for_cpu_host_ops(
         self, reason: str, *, sync_l2_streams: bool = True
     ) -> None:
@@ -1220,6 +1240,41 @@ class CacheArena:
                     for stream in (l2.write_stream, l2.load_stream):
                         if stream is not None:
                             stream.synchronize()
+
+    def _run_unified_host_op(
+        self,
+        storage,
+        *,
+        reason: str,
+        gpu_plan,
+        gpu_apply,
+        cpu_apply,
+        sync_l2_streams: bool = True,
+    ) -> None:
+        op_stream = (
+            torch.cuda.current_stream(self.device)
+            if torch.device(self.device).type == "cuda"
+            else None
+        )
+        pre_streams = self._companion_host_streams(include_l2=sync_l2_streams)
+        post_streams = list(pre_streams)
+        if not sync_l2_streams:
+            l2 = self._bound_host_cache_executor()
+            if l2 is not None and l2.write_stream is not None:
+                post_streams.append(l2.write_stream)
+        run_unified_host_byte_op(
+            storage,
+            device=self.device,
+            op_stream=op_stream,
+            companion_streams=pre_streams,
+            post_companion_streams=post_streams,
+            drain_cpu=lambda: self._drain_for_cpu_host_ops(
+                reason, sync_l2_streams=sync_l2_streams
+            ),
+            gpu_plan=gpu_plan,
+            gpu_apply=gpu_apply,
+            cpu_apply=cpu_apply,
+        )
 
     def _zero_unified_host_blocks(
         self,
@@ -1247,33 +1302,35 @@ class CacheArena:
             live = flat[~null_mask]
             if live.size > 0:
                 live_blocks[group_id] = live
-
-        use_cute = (
-            can_use_cute_host_byte_ops(self.device) and storage.host_buffer.is_pinned()
-        )
-        if use_cute:
-            live_ranges = storage.block_byte_ranges(live_blocks) if live_blocks else []
-            if live_ranges or null_ranges:
-                with self._order_cute_unified_host_op(sync_l2_streams=sync_l2_streams):
-                    if live_ranges:
-                        zero_byte_ranges(
-                            storage.host_buffer, live_ranges, device=self.device
-                        )
-                    if null_ranges:
-                        zero_byte_ranges(
-                            storage._full_buffer, null_ranges, device=self.device
-                        )
+        if not live_blocks and not null_ranges:
             return
 
-        if live_blocks or null_ranges:
-            self._drain_for_cpu_host_ops(
-                "drain GPU writers before zeroing host-primary KV blocks on CPU",
-                sync_l2_streams=sync_l2_streams,
+        def _gpu_plan():
+            waves = (
+                [(storage.host_buffer, r)]
+                if live_blocks and (r := storage.block_byte_ranges(live_blocks))
+                else []
             )
+            if null_ranges:
+                waves.append((storage._full_buffer, null_ranges))
+            return waves
+
+        def _cpu_apply():
             if live_blocks:
                 storage.zero_blocks(live_blocks)
             for offset, size in null_ranges:
                 storage._full_buffer[offset : offset + size].zero_()
+
+        self._run_unified_host_op(
+            storage,
+            reason="drain GPU writers before zeroing host-primary KV blocks on CPU",
+            gpu_plan=_gpu_plan,
+            gpu_apply=lambda buf, ranges: zero_byte_ranges(
+                buf, ranges, device=self.device
+            ),
+            cpu_apply=_cpu_apply,
+            sync_l2_streams=sync_l2_streams,
+        )
 
     def _copy_unified_host_blocks(
         self, storage, host_primary_pairs: Mapping[str, np.ndarray]
@@ -1281,10 +1338,20 @@ class CacheArena:
         """Copy Host-primary block pairs inside ``unified_host_storage``."""
         has_null = any((pairs == 0).any() for pairs in host_primary_pairs.values())
         if not has_null:
-            self._drain_for_cpu_host_ops(
-                "drain GPU writers before copying host-primary KV blocks on CPU"
+
+            def _gpu_plan():
+                waves, has_cycle = storage.copy_byte_range_waves(host_primary_pairs)
+                return None if has_cycle else [(storage.host_buffer, w) for w in waves]
+
+            self._run_unified_host_op(
+                storage,
+                reason="drain GPU writers before copying host-primary KV blocks on CPU",
+                gpu_plan=_gpu_plan,
+                gpu_apply=lambda buf, wave: copy_byte_ranges(
+                    buf, wave, device=self.device
+                ),
+                cpu_apply=lambda: storage.copy_blocks(host_primary_pairs),
             )
-            storage.copy_blocks(host_primary_pairs)
             return
 
         if not storage.has_null_parent:
@@ -1381,13 +1448,13 @@ class CacheArena:
                 for segment in self.block_byte_segments(group_id, ids.tolist())
             ]
             drained_for_cpu = False
-            use_cute_host = can_use_cute_host_byte_ops(self.device)
+            use_gpu_host = supports_host_byte_ops(self.device)
             for region_id, ranges in self.storage_plan.split_ranges(segments).items():
                 if not ranges:
                     continue
                 region = self.regions[region_id]
                 if region.device.type == "cpu" and (
-                    not use_cute_host or not region.is_pinned()
+                    not use_gpu_host or not region.is_pinned()
                 ):
                     if not drained_for_cpu:
                         self._drain_for_cpu_host_ops(

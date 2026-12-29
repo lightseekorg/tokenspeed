@@ -1021,6 +1021,40 @@ std::int32_t CacheCoordinator::NumAvailableLcmBlocks() const {
     return available;
 }
 
+bool CacheCoordinator::HasDeviceReclaimableParentsAbove(std::int64_t threshold) const {
+    const BlockPool& pool = store_.DevicePool();
+    std::int64_t reclaimable = pool.NumEmptyLcmBlocks();
+    if (reclaimable > threshold) {
+        return true;
+    }
+    const std::int32_t total = pool.NumLcmBlocks();
+    const ActiveParents& active = store_.ActiveParentGauge();
+    if (std::int64_t{total} - active.Count() <= threshold) {
+        return false;
+    }
+    std::int64_t remaining = std::int64_t{total} - reclaimable - active.Count();
+    for (std::int32_t i = 0; i < total && remaining > 0; ++i) {
+        const std::int32_t parent_id = i + 1;
+        if (active.IsActive(parent_id)) {
+            continue;
+        }
+        const std::optional<std::uint32_t> group_id = pool.BoundGroup(parent_id);
+        if (!group_id) {
+            continue;
+        }
+        --remaining;
+        if (store_.Groups()[*group_id].Index().ParentIsFullyEvictable(pool, parent_id, pool.Packing(*group_id))) {
+            if (++reclaimable > threshold) {
+                return true;
+            }
+        }
+        if (reclaimable + remaining <= threshold) {
+            return false;
+        }
+    }
+    return false;
+}
+
 std::int32_t CacheCoordinator::NumAvailableHostLcmBlocks() const {
     const BlockPool* pool = store_.HostPool();
     if (pool == nullptr) {

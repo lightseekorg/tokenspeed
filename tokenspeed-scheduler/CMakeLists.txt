@@ -82,6 +82,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/prefix_prober.cpp
     csrc/cache/coordinator/storage_queries.cpp
     csrc/cache/coordinator/lone_request_admission.cpp
+    csrc/cache/coordinator/host_compactor.cpp
     csrc/cache/coordinator/cache_coordinator.cpp
     csrc/cache/coordinator/host_segments.cpp
     csrc/cache/core/cache_block_ref.cpp

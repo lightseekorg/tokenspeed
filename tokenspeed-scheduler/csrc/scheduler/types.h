@@ -111,6 +111,15 @@ struct SchedulerConfig {
     // Empty HostPool parents reserved strictly for Retraction snapshots (never
     // consumed by normal admissions or L2 write-backs). 0 disables reservation.
     std::int32_t retraction_parent_reserve{0};
+    // Proactive soft-watermark retraction: when > 0 on fused or D roles with
+    // retraction snapshots enabled, triggers a deferred-free async retraction
+    // (`source_pinned = true`) whenever Device reclaimable parents (empty +
+    // fully evictable) drop to or below this headroom. 0 disables it.
+    std::int32_t async_retract_device_headroom_parents{0};
+    // Pages a primary_tier=Host request must reach before graduating from
+    // tier-0 shared partial parents to dedicated tier-1 Request-Affinity
+    // parents in HostPool.
+    std::int32_t host_affinity_threshold_pages{32};
 
     const std::vector<std::int32_t>& SnapshotGroupPacking() const {
         return snapshot_group_packing.empty() ? host_group_packing : snapshot_group_packing;

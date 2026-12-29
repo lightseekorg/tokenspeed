@@ -286,11 +286,16 @@ after it is fixed, including after all blocks are freed. The pool updates its
 per-bucket free-slot counts and bucket indexes together on every occupancy
 transition. A parent with zero occupants is unbound, so its capacity belongs
 to the global empty-parent FIFO rather than any group. An allocated block
-never moves, with one exception: a lone request's compaction
-(`LoneRequestAdmission::Compact`, `scheduler.md` §1.4) gathers the
-request's own blocks of a packed group into fewer of its parents, naming
-the free slot each one takes (`AcquireBlockAt`, the one placement that
-names its slot), so that the parents they leave empty return to the FIFO.
+never moves, with two isolated recovery exceptions: a lone request's Device
+compaction (`LoneRequestAdmission::Compact`, `scheduler.md` §1.4) gathers the
+request's own blocks of a packed group into fewer of its parents, and
+`HostCompactor` (`cache/coordinator/host_compactor.h`) consolidates quiescent
+residents' sparse packed Host-primary parents under unified HostPool pressure,
+each naming the free slot each moved block takes (`AcquireBlockAt`, the one
+placement that names its slot), so that the parents they leave empty return to
+the FIFO. Long Host-primary requests past `host_affinity_threshold_pages`
+graduate from shared partial parents to dedicated parents within the same
+bucket ordering so finishing a long request returns whole parents.
 A parent it keeps never empties between one block leaving it and another
 arriving: it would be unbound at once.
 
@@ -437,7 +442,9 @@ children it tentatively evicts. This makes the common zero-eviction path scale
 with cache groups and request demand rather than total cache capacity.
 A shadow's occupancy state grows only with the parents it touches
 (`ParentOccupancy`), never with pool capacity. A planner's lookup tables live
-for its plan alone, and no plan iterates them, so no decision depends on their
+for its plan alone; `FlatHashMap::ForEachKey` visits keys in an unspecified
+slot order that callers must not rely on (exported protected Host locations are
+sorted by `(lcm_block_id, slot_index)`), so no decision depends on their
 slot or bucket order, whether a table is open-addressed (`FlatHashMap`) or
 node-based. Each shadow and each planner allocates its tables from a monotonic
 arena it owns (`std::pmr::monotonic_buffer_resource`): nothing is freed during
@@ -1164,10 +1171,17 @@ drafter can run decode steps there; transfers an unfenced forward leaves
 pending wait for the next fence.
 Under kernel IO this serializes that round's
 pending pinned writes and full L2 load ahead of the forward, forfeiting
-layerwise load overlap; pure DMA transfers (`--kvstore-io-backend direct` or
-automatic DMA fallback) use copy engines rather than SMs and stay unfenced
-(except snapshot restores carrying slot-state imports), as do Shared L2 RDMA
-reads.
+layerwise load overlap; pure DMA transfers (`--kvstore-io-backend direct`,
+`--kvstore-io-backend hybrid` for fields `>= 256 KiB` coalesced within live
+registration chunk boundaries, or automatic DMA fallback) use copy engines
+rather than SMs and stay unfenced, as do Shared L2 RDMA reads. Under
+`--kvstore-io-backend hybrid`, smaller fields stay on the shared Triton kernel
+table (with DMA groups omitted via empty group ranges rather than a second GPU
+table), and batches touching only small fields retain layer-ready overlap. For
+pinned snapshot writes and restores carrying `slot_state`, the tiny
+`slot_state` export/import runs ahead of the KV-page DMA on the write/load
+stream and records an immediate completion event so cooperative all-SM forwards
+fence any `slot_state` kernel without stalling behind the DMA payload.
 Each submission kind uses its own staging lane (`cache/transfer/lanes.py`:
 the stream-ordered and pinned write-backs, the snapshot store, and the
 restore's two tiers): a lane uploads block metadata asynchronously and
