@@ -251,16 +251,27 @@ def test_prefill_kv_workspace_on_pool_bind_and_rebind(role):
             assert workspace.dtype == torch.bfloat16
 
 
-def test_v41_rebind_rejects_mismatched_kv_layout_before_replacing_pool():
-    backend = _backend("cpu", 2)
-    original = backend.cache_pool
+@pytest.mark.parametrize(
+    "initial_format,other_format",
+    [("v41", "v41_interleaved"), ("v41_interleaved", "v41")],
+)
+def test_v41_rebind_rejects_mismatched_kv_layout_before_replacing_pool(
+    initial_format, other_format
+):
     recipe = _recipe("cpu")
-    spec = recipe.attn_config.component(DeepseekV41Config)
+    config = recipe.attn_config
+    spec = replace(config.component(DeepseekV41Config), cache_format=initial_format)
+    recipe.attn_config = replace(config, components=(spec,))
+    backend = DeepseekV41AttentionBackend(recipe.attn_config, spec)
+    original = _pool(recipe, "cpu")
+    backend.set_cache_pool(original)
+
     recipe.attn_config = replace(
-        recipe.attn_config, components=(replace(spec, cache_format="v41_interleaved"),)
+        config, components=(replace(spec, cache_format=other_format),)
     )
+    replacement = _pool(recipe, "cpu")
     with pytest.raises(ValueError, match="cache field"):
-        backend.set_cache_pool(_pool(recipe, "cpu"))
+        backend.set_cache_pool(replacement)
     assert backend.cache_pool is original
 
 
