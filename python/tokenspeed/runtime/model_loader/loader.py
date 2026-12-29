@@ -459,11 +459,26 @@ def _futuretensor_local_limits(
     desired_staging = min(per_rank_cap, max(total_staging, page_size))
     staging_buffer_size = max(smallest_staging, desired_staging)
 
-    if load_format == LoadFormat.MOONCAKE:
-        io_depth = max(512 // local_ranks, 3)
+    uses_mmap = False
+    in_memory = False
+    if load_format == LoadFormat.FUTURETENSOR:
+        import futuretensor._C as ft_c
+
+        in_memory = all(ft_c.is_file_in_memory(path) for path in files)
+        cached_bytes, total_bytes, on_block = ft_c.page_cache_bytes(files)
+        in_page_cache = (
+            total_bytes > 0 and cached_bytes >= (0.5 if on_block else 1.0) * total_bytes
+        )
+        uses_mmap = in_memory or in_page_cache or bool(ft_c.uring_unavailable_reason())
+
+    if uses_mmap:
+        affinity_cpus = len(os.sched_getaffinity(0))
+        total_cpus = os.cpu_count() or affinity_cpus or 1
+        allow_cpus = max(min(affinity_cpus, total_cpus // local_ranks), 1)
+        reader_cpus = allow_cpus * 2 // 3 if in_memory else allow_cpus
+        io_depth = max(min(32, allow_cpus - 4, reader_cpus), 1)
     else:
-        allow_cpus = max(len(os.sched_getaffinity(0)) // local_ranks, 1)
-        io_depth = max(min(32, allow_cpus), 1)
+        io_depth = max(512 // local_ranks, 3)
     return staging_buffer_size, io_depth
 
 
@@ -764,6 +779,7 @@ class DefaultModelLoader(BaseModelLoader):
         mapping: Mapping,
         *,
         prefetch_run_dir: str | None = None,
+        capture_shapes: bool = False,
     ) -> _PreparedWeights:
         """Prepare the weight stream and its selected metadata files based on the load format.
 
@@ -822,20 +838,23 @@ class DefaultModelLoader(BaseModelLoader):
                     mapping.world_group
                 )
             captured_shapes: dict[str, tuple[int, ...]] | None = None
+            on_shapes: Callable[[dict[str, tuple[int, ...]]], None] | None = None
+            if capture_shapes:
 
-            def record_shapes(shapes: dict[str, tuple[int, ...]]) -> None:
-                nonlocal captured_shapes
-                captured_shapes = shapes
+                def record_shapes(shapes: dict[str, tuple[int, ...]]) -> None:
+                    nonlocal captured_shapes
+                    captured_shapes = shapes
 
-            def read_futuretensor_shapes() -> dict[str, tuple[int, ...]]:
-                if captured_shapes is None:
-                    raise RuntimeError(
-                        "FutureTensor checkpoint shapes are only available "
-                        "after the weight stream opens"
-                    )
-                return captured_shapes
+                def read_futuretensor_shapes() -> dict[str, tuple[int, ...]]:
+                    if captured_shapes is None:
+                        raise RuntimeError(
+                            "FutureTensor checkpoint shapes are only available "
+                            "after the weight stream opens"
+                        )
+                    return captured_shapes
 
-            shapes_reader = read_futuretensor_shapes
+                on_shapes = record_shapes
+                shapes_reader = read_futuretensor_shapes
             weights_iterator = futuretensor_weights_iterator(
                 hf_folder,
                 hf_weights_files,
@@ -847,7 +866,7 @@ class DefaultModelLoader(BaseModelLoader):
                 ),
                 process_group=group,
                 local_world_size=max(len(node_local_ranks), 1),
-                on_shapes=record_shapes,
+                on_shapes=on_shapes,
             )
         elif self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -903,7 +922,7 @@ class DefaultModelLoader(BaseModelLoader):
         always prefetch without consulting the startup claim directory.
         """
         for prepared in self._get_checkpoint_sources(
-            model_path, revision, model, mapping
+            model_path, revision, model, mapping, capture_shapes=False
         ):
             try:
                 yield from prepared.weights
@@ -918,6 +937,7 @@ class DefaultModelLoader(BaseModelLoader):
         mapping: Mapping,
         *,
         prefetch_run_dir: str | None = None,
+        capture_shapes: bool,
     ) -> Generator[_PreparedWeights, None, None]:
         self.checkpoint_sources.clear()
         if (
@@ -974,6 +994,7 @@ class DefaultModelLoader(BaseModelLoader):
             checkpoint_load_group,
             mapping,
             prefetch_run_dir=prefetch_run_dir,
+            capture_shapes=capture_shapes,
         )
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
@@ -985,6 +1006,7 @@ class DefaultModelLoader(BaseModelLoader):
                 checkpoint_load_group,
                 mapping,
                 prefetch_run_dir=prefetch_run_dir,
+                capture_shapes=capture_shapes,
             )
 
     def download_model(self, model_config: ModelConfig) -> None:
@@ -1007,12 +1029,7 @@ class DefaultModelLoader(BaseModelLoader):
             validate_futuretensor_environment(
                 self.load_config.load_format,
                 device=target_device,
-                collective=(
-                    not self.rank_local_reload
-                    and model_config.mapping.world_size > 1
-                    and self.load_config.checkpoint_load_group
-                    in (None, model_config.mapping.world_group)
-                ),
+                collective=False,
             )
         with set_default_torch_dtype(model_config.dtype):
             with startup_phase("weights.allocate"):
@@ -1033,6 +1050,7 @@ class DefaultModelLoader(BaseModelLoader):
                         model,
                         model_config.mapping,
                         prefetch_run_dir=self.load_config.weight_loader_prefetch_run_dir,
+                        capture_shapes=True,
                     ):
                         if prepared.shapes_reader is None:
                             checkpoint_shapes.update(prepared.read_shapes())
@@ -1510,8 +1528,9 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
         mapping: Mapping,
         *,
         prefetch_run_dir: str | None = None,
+        capture_shapes: bool = False,
     ) -> _PreparedWeights:
-        del mapping, prefetch_run_dir
+        del mapping, prefetch_run_dir, capture_shapes
         hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
             source.model_or_path,
             source.revision,

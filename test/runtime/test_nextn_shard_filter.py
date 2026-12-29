@@ -441,11 +441,41 @@ class TestFutureTensorLoader:
         assert calls[0]["staging_buffer_size"] is not None
         assert calls[0]["io_depth"] is not None
 
+        # Pinned per-worker CPU affinity must not be double-divided by local_ranks.
+        import futuretensor._C as ft_c
+
+        monkeypatch.setattr(os, "cpu_count", lambda: 64)
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)))
+        monkeypatch.setattr(ft_c, "is_file_in_memory", lambda _p: False)
+        monkeypatch.setattr(ft_c, "page_cache_bytes", lambda _p: (0, 1024, True))
+        monkeypatch.setattr(ft_c, "uring_unavailable_reason", lambda: "")
+        calls.clear()
+        list(
+            loader.get_checkpoint_weights(
+                str(tmp_path),
+                None,
+                plain_model,
+                Mapping(rank=0, world_size=8, nprocs_per_node=8),
+            )
+        )
+        assert calls[0]["io_depth"] == 512 // 8
+
+        monkeypatch.setattr(ft_c, "uring_unavailable_reason", lambda: "disabled")
+        calls.clear()
+        list(
+            loader.get_checkpoint_weights(
+                str(tmp_path),
+                None,
+                plain_model,
+                Mapping(rank=0, world_size=8, nprocs_per_node=8),
+            )
+        )
+        assert calls[0]["io_depth"] == 4
+
     def test_futuretensor_rejects_non_cuda_old_nccl_and_host_resident_params(
         self, tmp_path, monkeypatch
     ):
         pytest.importorskip("futuretensor")
-        from tokenspeed.runtime.configs.device_config import DeviceConfig
         from tokenspeed.runtime.configs.load_config import LoadFormat
         from tokenspeed.runtime.model_loader import loader as loader_module
 
@@ -467,7 +497,8 @@ class TestFutureTensorLoader:
         )
         with pytest.raises(ValueError, match="requires CUDA"):
             loader.load_model(
-                model_config=model_config, device_config=DeviceConfig("cpu")
+                model_config=model_config,
+                device_config=SimpleNamespace(device="cpu"),
             )
         assert not initialized
 

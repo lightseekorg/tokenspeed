@@ -64,10 +64,11 @@ ts serve ./model --load-format mooncake
 For both formats, ranks loading the same full primary checkpoint at startup
 share one read plan over NCCL or RCCL (requires NCCL/RCCL 2.29 or newer and
 identical checkpoint files on every rank): each rank reads its assigned ranges
-into host staging and forwards weights over the communicator. Filtered,
-stage-specific, and secondary sources, as well as in-place disk reloads
-(`update_weights_from_disk`), load independently per rank. Plain `futuretensor`
-loading does not require Mooncake.
+into host staging and forwards weights over the communicator. Filtered, stage-specific, and secondary sources, as well as in-place disk
+reloads (`update_weights_from_disk`), load independently per rank. Plain
+`futuretensor` loading does not require Mooncake and lets FutureTensor select
+`URING` (direct I/O) or `MMAP` (for files in memory, mostly in the OS page
+cache, or when `io_uring` is unavailable).
 
 <a id="run-ai-model-streamer-options"></a>
 ### Run:ai model streamer options

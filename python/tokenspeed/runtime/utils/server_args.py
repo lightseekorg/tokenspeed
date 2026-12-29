@@ -3876,7 +3876,7 @@ class ServerArgs:
         validate_futuretensor_environment(
             LoadFormat(self.load_format),
             device=torch.device(self.device),
-            collective=self.mapping.world_size > 1,
+            collective=False,
         )
 
     def _parse_model_loader_extra_config(self) -> None:
