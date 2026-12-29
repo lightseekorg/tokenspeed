@@ -328,6 +328,57 @@ def test_row_bounded_candidates_are_the_gathered_selection(rows):
         assert int((positions[3] >= 0).sum()) == topk - 1
 
 
+def test_row_bounded_candidates_of_rows_past_2_31_output_elements():
+    # The last rows' output offsets pass 2**31 int32 elements; they select
+    # what they select launched alone. Only they hold live scores, so the
+    # rows before them read none.
+    topk, page_size, far = 2048, 64, 4
+    width = topk + page_size
+    rows = (1 << 31) // topk + far
+    # FP32 logits and scores, int32 positions and pages.
+    required_bytes = 4 * rows * (width + 2 * topk + width // page_size)
+    if torch.cuda.mem_get_info()[0] < required_bytes + (1 << 30):
+        pytest.skip("requires space for 2**31 output elements")
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.empty((rows, width), device="cuda")
+    logits[-far:] = torch.rand((far, width), device="cuda", generator=generator)
+    lengths = torch.zeros((rows,), device="cuda", dtype=torch.int32)
+    lengths[-far:] = torch.tensor([width, topk + 1, topk - 3, width])
+    pages = torch.zeros((rows, width // page_size), device="cuda", dtype=torch.int32)
+    pages[-far:] = torch.stack(
+        [
+            torch.randperm(1 << 16, device="cuda", generator=generator)[
+                : width // page_size
+            ]
+            for _ in range(far)
+        ]
+    ).int()
+
+    positions, scores = gluon_dsa_row_bounded_candidates_gfx950(
+        logits,
+        lengths,
+        pages,
+        page_size=page_size,
+        topk=topk,
+        scores_out=torch.empty((rows, topk), device="cuda"),
+    )
+    want_positions, want_scores = gluon_dsa_row_bounded_candidates_gfx950(
+        logits[-far:],
+        lengths[-far:],
+        pages[-far:],
+        page_size=page_size,
+        topk=topk,
+        scores_out=torch.empty((far, topk), device="cuda"),
+    )
+
+    got, got_order = positions[-far:].sort(dim=1)
+    want, want_order = want_positions.sort(dim=1)
+    assert torch.equal(got, want)
+    assert torch.equal(
+        scores[-far:].gather(1, got_order), want_scores.gather(1, want_order)
+    )
+
+
 def test_row_bounded_candidates_refuse_rows_no_wider_than_the_topk():
     logits = torch.zeros((2, 2048), device="cuda")
     with pytest.raises(ValueError, match="wider than 2048"):
