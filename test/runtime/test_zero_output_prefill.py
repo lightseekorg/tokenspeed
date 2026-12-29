@@ -610,6 +610,7 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
             target_forward_outputs=lambda ctx, logits_output: logits_output,
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
+            clamps_accept_lengths=False,
         ),
         config=SimpleNamespace(pp_size=1),
         nan_guard=NanGuard(4, "cpu"),
