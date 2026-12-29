@@ -2409,6 +2409,22 @@ kept candidate in candidate order.
 - Registers: 118 VGPRs for 32 candidates per lane, two 8-warp programs per
   CU. 64 per lane on 8 warps took 217 VGPRs and ran up to 14% slower.
 
+### gfx950 KVP decode owned-page candidates
+
+`gluon_dsa_row_bounded_candidates_gfx950` in `dsa/sparse_mla.py` selects
+each row's top-k over the scores of the pages its KVP rank owns, compacted
+from column 0, and returns them as `gather_index_candidates` would from the
+selection's offsets: logical positions (the page's logical index times the
+page size, plus the column within the page) and their scores, `-1` and
+`-inf` where empty. `_select_compact_candidates` takes it when it is asked
+for the scores of an exact top-k of a power-of-two width below the row
+width, in selection order. The one-workgroup radix selection
+(`_dsa_oneblock_manual_radix_topk_kernel` with `CANDIDATE_PAGE`) writes its
+offsets as usual, then, at each of its exits, rereads them and rewrites
+them in place as positions beside their scores, which saves the separate
+gather launch. The order within a row and the choice among scores tied at
+the cutoff are the radix selection's.
+
 ### gfx950 KVP decode top-k gather-merge
 
 `gluon_dsa_topk_gather_merge_gfx950` in `dsa/topk_gather_merge.py` gives

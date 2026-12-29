@@ -3877,6 +3877,50 @@ def _emit_compact_final_topk(
     )
 
 
+@gluon.jit
+def _emit_oneblock_candidates(
+    out,
+    row,
+    candidate_logits,
+    candidate_pages,
+    candidate_scores,
+    candidate_page_stride,
+    candidate_score_stride,
+    out_stride: gl.constexpr,
+    output_layout: gl.constexpr,
+    topk: gl.constexpr,
+    CANDIDATE_PAGE: gl.constexpr,
+):
+    """Replace a row's selected offsets with their logical positions through
+    the row's compact page table ``candidate_pages`` and store their scores,
+    as ``gather_index_candidates`` does: ``-1`` and ``-inf`` where an offset
+    is empty or its score is not above ``-inf``."""
+    # ``out`` was just written by other waves: every wave's stores land
+    # before any reads them back.
+    wait_vmem()
+    gl.barrier()
+    output_offsets = gl.arange(0, topk, layout=output_layout)
+    offsets = gl.load(out + row * out_stride + output_offsets)
+    valid = offsets >= 0
+    score = gl.load(candidate_logits + offsets, mask=valid, other=-float("inf"))
+    page = gl.load(
+        candidate_pages
+        + row.to(gl.int64) * candidate_page_stride
+        + offsets // CANDIDATE_PAGE,
+        mask=valid,
+        other=-1,
+    )
+    valid = valid & (score > -float("inf"))
+    gl.store(
+        out + row * out_stride + output_offsets,
+        gl.where(valid, page * CANDIDATE_PAGE + offsets % CANDIDATE_PAGE, -1),
+    )
+    gl.store(
+        candidate_scores + row.to(gl.int64) * candidate_score_stride + output_offsets,
+        gl.where(valid, score, -float("inf")),
+    )
+
+
 # Prefill slices the row metadata at any row; see _dsa_persistent_radix_topk_kernel.
 @gluon.jit(
     do_not_specialize=(
@@ -3886,6 +3930,8 @@ def _emit_compact_final_topk(
         "lens_out",
         "logits_stride",
         "block_table_cols",
+        "candidate_page_stride",
+        "candidate_score_stride",
     ),
 )
 def _dsa_oneblock_manual_radix_topk_kernel(
@@ -3915,7 +3961,20 @@ def _dsa_oneblock_manual_radix_topk_kernel(
     ALIGNED_ROWS: gl.constexpr,
     HIST_COPIES: gl.constexpr = 1,
     TIE_CAP: gl.constexpr = 0,
+    # With CANDIDATE_PAGE, ``out`` ends as the selected columns' logical
+    # positions through ``candidate_pages`` and ``candidate_scores`` holds
+    # their scores (see _emit_oneblock_candidates).
+    candidate_pages=None,
+    candidate_scores=None,
+    candidate_page_stride=0,
+    candidate_score_stride=0,
+    CANDIDATE_PAGE: gl.constexpr = 0,
 ):
+    gl.static_assert(
+        CANDIDATE_PAGE == 0
+        or not (IS_DECODE or EMIT_POSITIONS or FLASHINFER_TIES or TIE_CAP > 0),
+        "candidates map the logical columns of a row-bounded selection",
+    )
     gl.static_assert(
         HIST_COPIES == 1 or not USE_COMPACT_FINAL,
         "the compact final pass keeps a single histogram copy",
@@ -4055,6 +4114,20 @@ def _dsa_oneblock_manual_radix_topk_kernel(
             out + row * out_stride + output_offsets,
             gl.where(valid, indices, -1),
         )
+        if CANDIDATE_PAGE > 0:
+            _emit_oneblock_candidates(
+                out,
+                row,
+                candidate_logits,
+                candidate_pages,
+                candidate_scores,
+                candidate_page_stride,
+                candidate_score_stride,
+                out_stride,
+                output_layout,
+                topk,
+                CANDIDATE_PAGE,
+            )
         return
 
     shared_histogram.store(slot_zeros)
@@ -4415,6 +4488,20 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         out + row * out_stride + output_offsets,
                         page * page_size + block_offset,
                     )
+                if CANDIDATE_PAGE > 0:
+                    _emit_oneblock_candidates(
+                        out,
+                        row,
+                        candidate_logits,
+                        candidate_pages,
+                        candidate_scores,
+                        candidate_page_stride,
+                        candidate_score_stride,
+                        out_stride,
+                        output_layout,
+                        topk,
+                        CANDIDATE_PAGE,
+                    )
                 return
         if USE_COMPACT_FINAL and pass_index == 1:
             compact_count = selected_bucket_count
@@ -4452,6 +4539,20 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         remaining,
                         out + row * out_stride,
                     )
+            if CANDIDATE_PAGE > 0:
+                _emit_oneblock_candidates(
+                    out,
+                    row,
+                    candidate_logits,
+                    candidate_pages,
+                    candidate_scores,
+                    candidate_page_stride,
+                    candidate_score_stride,
+                    out_stride,
+                    output_layout,
+                    topk,
+                    CANDIDATE_PAGE,
+                )
             return
 
     full_end = candidate_len & -BLOCK_N
@@ -4522,6 +4623,20 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                 remaining,
                 out + row * out_stride,
             )
+    if CANDIDATE_PAGE > 0:
+        _emit_oneblock_candidates(
+            out,
+            row,
+            candidate_logits,
+            candidate_pages,
+            candidate_scores,
+            candidate_page_stride,
+            candidate_score_stride,
+            out_stride,
+            output_layout,
+            topk,
+            CANDIDATE_PAGE,
+        )
 
 
 @gluon.jit
@@ -5608,7 +5723,11 @@ def _dsa_oneblock_topk_indices(
     lens_out: torch.Tensor,
     compile_only: bool,
     waves_per_eu: int | None = None,
+    candidates: tuple[torch.Tensor, torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """``candidates``, ``(pages, scores_out, page_size)``, turns ``out``
+    into the selected columns' logical positions through each row's compact
+    ``pages`` and writes their scores into ``scores_out`` in the same launch."""
     device_index = logits.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
@@ -5668,6 +5787,18 @@ def _dsa_oneblock_topk_indices(
         ),
         TIE_CAP=(
             _ONEBLOCK_DECODE_TIE_CAP if is_decode and not plan.use_compact_final else 0
+        ),
+        **(
+            {}
+            if candidates is None
+            else {
+                "candidate_pages": candidates[0],
+                "candidate_scores": candidates[1],
+                "candidate_page_stride": candidates[0].stride(0),
+                "candidate_score_stride": candidates[1].stride(0),
+                "CANDIDATE_PAGE": candidates[2],
+                **extern_compile_options(),
+            }
         ),
         num_warps=16,
         waves_per_eu=waves_per_eu,
@@ -6276,6 +6407,94 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
     if ascending:
         sort(compile_only=False)
     return out, lens_out
+
+
+def row_bounded_candidates_supported(logits: torch.Tensor, topk: int) -> bool:
+    """Whether :func:`gluon_dsa_row_bounded_candidates_gfx950` serves
+    ``logits``' rows: wider than ``topk``, which the one-workgroup radix
+    selection needs. Host values only."""
+    return logits.shape[1] > int(topk)
+
+
+def gluon_dsa_row_bounded_candidates_gfx950(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    pages: torch.Tensor,
+    *,
+    page_size: int,
+    topk: int,
+    scores_out: torch.Tensor,
+    warm_variants: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`gluon_dsa_row_bounded_logical_topk_gfx950` over rows from
+    column 0, then its selection as ``gather_index_candidates`` returns it,
+    in one launch.
+
+    Args:
+        logits: FP32 ``[rows, cols]`` scores, each row's first ``row_ends``
+            columns live, ``cols`` wider than ``topk``
+            (:func:`row_bounded_candidates_supported`).
+        row_ends: int32 ``[rows]`` live columns of each row.
+        pages: int32 ``[rows, page_cols]`` logical page of each row's
+            ``page_size`` columns, rows contiguous.
+        page_size: Columns of a page.
+        topk: Candidates a row selects.
+        scores_out: FP32 ``[rows, topk]`` (unit inner stride) that receives
+            the selected scores.
+        warm_variants: Also compile, without launching, the variant another
+            row count picks.
+
+    Returns:
+        int32 ``[rows, topk]`` logical positions (``page * page_size +``
+        the column within its page; ``-1`` empty or where the score is not
+        above ``-inf``) and ``scores_out`` (``-inf`` there). The order within
+        a row, and the choice among scores that tie at the cutoff, can differ
+        from launch to launch.
+    """
+    topk = int(topk)
+    if not row_bounded_candidates_supported(logits, topk):
+        raise ValueError(
+            f"row-bounded candidates need rows wider than {topk}, got "
+            f"{logits.shape[1]}"
+        )
+    out, lens_out = _check_logical_topk_args(
+        logits, row_ends, row_ends, topk=topk, out=None, lens_out=None
+    )
+    rows = logits.shape[0]
+    if pages.dtype != torch.int32 or pages.shape[0] != rows or pages.stride(1) != 1:
+        raise ValueError("candidate pages need int32 [rows, pages], rows contiguous")
+    if (
+        scores_out.dtype != torch.float32
+        or scores_out.shape != (rows, topk)
+        or scores_out.stride(1) != 1
+    ):
+        raise ValueError(f"candidate scores need FP32 [{rows}, {topk}] rows")
+    if rows == 0:
+        return out, scores_out
+    select = partial(
+        _dsa_oneblock_topk_indices,
+        logits,
+        # No block table outside decode; any int32 pointer stands in.
+        row_ends,
+        None,
+        row_ends,
+        block_table_cols=0,
+        page_size=1,
+        topk=topk,
+        q_len_per_req=1,
+        is_decode=False,
+        emit_positions=False,
+        flashinfer_ties=False,
+        plan=_ROW_BOUNDED_ONEBLOCK_PLAN,
+        out=out,
+        lens_out=lens_out,
+        candidates=(pages, scores_out, int(page_size)),
+    )
+    if warm_variants:
+        for waves_per_eu in (0, _ONEBLOCK_SHARED_CU_WAVES_PER_EU):
+            select(compile_only=True, waves_per_eu=waves_per_eu)
+    select(compile_only=False)
+    return out, scores_out
 
 
 def _check_logical_topk_args(
