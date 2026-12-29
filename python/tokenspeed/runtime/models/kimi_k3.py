@@ -263,6 +263,7 @@ if TYPE_CHECKING:
     )
 
     from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.prefill_graph import PrefillRowTiles
     from tokenspeed.runtime.multimodal.encoder_cudagraph import (
         EncoderForwardStepRunner,
     )
@@ -4927,12 +4928,13 @@ class KimiLinearDecoderLayer(nn.Module):
             next_weight = self.self_attn.precomputable_qkv_a_weight()
             gather = True
         elif isinstance(self.self_attn, KimiLinearKDA):
-            # Only the Iris row-sharded MoE tail takes it, in whole row tiles.
+            # Only the Iris row-sharded MoE tail takes it, for the row counts
+            # it projects beside its gather.
             state = self.k3_comm.iris_state
             if (
                 state is not None
                 and state.sharded is not None
-                and rows % state.sharded.NEXT_PROJECTION_ROW_TILE == 0
+                and state.sharded.projects_next_rows(rows)
             ):
                 next_weight = self.self_attn.precomputable_projection_weight()
         return _AttnResMixSpec(
@@ -5857,12 +5859,17 @@ class KimiLinearModel(nn.Module):
             mapping.attn.tp_group, mapping.attn.tp_rank, mapping.attn.tp_size, rows
         )
 
-    def prefill_row_tile(self) -> tuple[int, int] | None:
-        """Whole KDA projection tiles, up to the rows the Iris MoE tail holds.
+    def prefill_row_tile(self) -> PrefillRowTiles | None:
+        """The rows the KDA projection beside the MoE tail's gather takes
+        (``projects_next_rows``), up to the rows the Iris MoE tail holds: whole
+        2048-row tiles, and from 4096 rows, where the row-sharded MoE inputs
+        start too, whole 256-row tiles.
 
         Only the TP8 Iris row-sharded MoE tail (gfx950) fuses the next KDA
         projection, so elsewhere a prefill takes any row count.
         """
+        from tokenspeed.runtime.execution.prefill_graph import PrefillRowTiles
+
         state = self.iris_states.get(self.mapping.attn.tp_group)
         if (
             state is None
@@ -5870,7 +5877,13 @@ class KimiLinearModel(nn.Module):
             or not moe_takes_owned_rows(self.mapping)
         ):
             return None
-        return state.sharded.NEXT_PROJECTION_ROW_TILE, state.sharded.output.shape[0]
+        sharded = state.sharded
+        return PrefillRowTiles(
+            tile=sharded.NEXT_PROJECTION_ROW_TILE,
+            tile_from_rows=sharded.NEXT_PROJECTION_PARTIAL_MIN_ROWS,
+            coarse_tile=sharded.NEXT_PROJECTION_WHOLE_TILE,
+            max_rows=sharded.output.shape[0],
+        )
 
     def _output_attn_res_mix(self, block_residual: torch.Tensor) -> _AttnResMixSpec:
         """The model-level output AttnRes mix and final norm."""
