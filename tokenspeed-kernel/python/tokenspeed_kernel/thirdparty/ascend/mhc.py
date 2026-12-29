@@ -132,19 +132,34 @@ def ascend_tile_mhc_mixes(
 
 
 def ascend_tile_normalized_dot_gate(
-    residual, key_value, query_weight, key_weight, mask, eps
+    residual, key_value, query_weight, key_weight, mask, eps, *, out=None
 ):
-    """Apply Ascend TileKernels Engram normalized dot gate for 128-aligned dims."""
+    """Apply Ascend TileKernels Engram normalized dot gate for 128-aligned dims.
+
+    Args:
+        residual: Contiguous BF16 residual streams ``[..., C, H]``.
+        key_value: Contiguous BF16 ``[..., (C + 1) * H]`` keys and value.
+        query_weight: Contiguous BF16 query weights ``[C, H]``.
+        key_weight: Contiguous BF16 key weights ``[C, H]``.
+        mask: Contiguous boolean ``[...]`` participation mask.
+        eps: Positive RMSNorm epsilon.
+        out: Optional contiguous BF16 destination matching ``residual``; may
+            alias ``residual`` to update in place.
+
+    Returns:
+        Contiguous BF16 tensor ``[..., C, H]`` (``out`` when supplied).
+    """
     hc, dim = residual.shape[-2:]
     tokens = residual.numel() // (hc * dim)
     if not tokens:
-        return torch.empty_like(residual)
+        return torch.empty_like(residual) if out is None else out
     # Recompute the small [hc, dim] fused weight rather than holding a global
     # device cache so memory-saver release and in-place weight reload stay
     # stateless with zero retained HBM.
     fused_w = engram_fused_weight(query_weight, key_weight)
     image_token_mask = mask.reshape(tokens).eq(0).contiguous()
-    out, *_ = engram_gate_fwd(
+    in_place = out is not None and out.data_ptr() == residual.data_ptr()
+    result, *_ = engram_gate_fwd(
         residual.reshape(tokens, hc, dim),
         key_value.reshape(tokens, hc + 1, dim),
         fused_w,
@@ -153,6 +168,10 @@ def ascend_tile_normalized_dot_gate(
         1e-6,
         save_for_backward=False,
         image_token_mask=image_token_mask,
-        inplace=False,
+        inplace=in_place,
     )
-    return out.view_as(residual)
+    result = result.view_as(residual)
+    if out is not None and not in_place:
+        out.copy_(result)
+        return out
+    return result

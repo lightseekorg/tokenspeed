@@ -26,6 +26,7 @@ from tokenspeed_kernel import compile_monitor
 from tokenspeed_kernel.ops.gemm import (
     KIMI3_HIDDEN_SIZE,
     KIMI3_ROUTER_SIZE,
+    kimi3_router_logit_partials,
     kimi3_router_projection,
 )
 from tokenspeed_kernel.ops.gemm.cute_dsl import (
@@ -256,6 +257,13 @@ def test_prefill_kernel_warmup_warms_splitk_for_small_serving_batches(
         (
             "kimi3_router_projection",
             lambda x: kimi3_router_projection(x, b, solution="auto"),
+            (5, 8, 16, 17, 24, 32),
+        ),
+        (
+            # The K3 MoE asks for partials first; warmup rows that get them still warm split-K.
+            "kimi3_router_logit_partials",
+            lambda x: kimi3_router_logit_partials(x, b)
+            or kimi3_router_projection(x, b, solution="auto"),
             (5, 8, 16, 17, 24, 32),
         ),
         (

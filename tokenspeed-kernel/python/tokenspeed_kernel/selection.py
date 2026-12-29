@@ -46,6 +46,7 @@ __all__ = [
     "SelectionPolicy",
     "select_kernel",
     "resolve_kernel_override",
+    "override_candidates",
     "set_selection_policy",
     "register_oracle",
     "kernel_override",
@@ -616,6 +617,28 @@ def _filter_by_traits(
     ]
 
 
+def override_candidates(
+    registry: KernelRegistry, family: str, mode: str, override: str
+) -> list[KernelSpec]:
+    """The kernels ``override`` can resolve to for family/mode, as
+    :func:`select_kernel` resolves it.
+
+    Args:
+        registry: The kernel registry.
+        family: Operator family.
+        mode: Operator mode.
+        override: A kernel name, else a solution name.
+
+    Returns:
+        The named kernel; otherwise that solution's kernels for the operator,
+        highest priority first; empty when neither exists.
+    """
+    spec = registry.get_by_name(override)
+    if spec is not None:
+        return [spec]
+    return registry.get_for_operator(family, mode, solution=override)
+
+
 def _resolve_override(
     registry: KernelRegistry,
     family: str,
@@ -635,20 +658,18 @@ def _resolve_override(
     """
 
     def choose() -> KernelSpec:
-        spec = registry.get_by_name(override)
-        if spec is None:
-            candidates = registry.get_for_operator(family, mode, solution=override)
-            if not candidates:
-                raise NoKernelFoundError(
-                    f"Override '{override}' not found for {family}.{mode} "
-                    f"({format_signature})"
-                )
-            # The solution's highest-priority kernel declaring every required
-            # feature; without one, its first kernel names the refusal below.
-            spec = next(
-                (s for s in candidates if features is None or features <= s.features),
-                candidates[0],
+        candidates = override_candidates(registry, family, mode, override)
+        if not candidates:
+            raise NoKernelFoundError(
+                f"Override '{override}' not found for {family}.{mode} "
+                f"({format_signature})"
             )
+        # The solution's highest-priority kernel declaring every required
+        # feature; without one, its first kernel names the refusal below.
+        spec = next(
+            (s for s in candidates if features is None or features <= s.features),
+            candidates[0],
+        )
         if features is not None and not features <= spec.features:
             missing = sorted(features - spec.features)
             raise NoKernelFoundError(

@@ -742,9 +742,16 @@ send-slot lifetime.
 
 The encoder advertises the minimum input limits across TP ranks at
 registration. A frontend using [input reservations](../serving/disaggregation.md#reserve-encoder-inputs-at-the-frontend)
-attaches a ticket to each item. Once the forward thread releases its
-input lease, the next TP exchange carries the ticket. The intake rank
-acknowledges the item when every rank has released it. A withdrawal
+attaches a ticket to each item. For shared inputs the reservation owns
+each segment until its descriptor is dispatched. Cancellation removes
+unsent segments locally. The encoder unlinks dispatched segments on
+refusal or after all TP ranks map them. At shutdown the intake rank also
+discards unadmitted segments from the final round and its socket queue.
+It preserves pixels that a forward thread still needs to open.
+
+Mappings outlive the name. The input stays charged until the forward
+thread releases its lease. The next TP exchange carries the ticket.
+The intake rank acknowledges the item when every rank has released it. A withdrawal
 can remove a queued item. Work already dispatched retires normally.
 Ordinary encode requests carry no ticket and produce no receipt.
 

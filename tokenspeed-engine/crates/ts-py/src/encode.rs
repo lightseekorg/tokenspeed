@@ -58,14 +58,40 @@ impl InputReservation {
 
 #[pymethods]
 impl InputReservation {
-    /// Give an unused reservation back, including on a preparation error.
-    fn close(&mut self) {
-        self.0.take();
+    /// Create the next reserved pixel segment. The caller owns the returned
+    /// file descriptor. The reservation owns the name until dispatch.
+    #[cfg(unix)]
+    fn create_shm(&mut self, py: Python<'_>, nbytes: u64) -> PyResult<(String, i32)> {
+        use std::{io::ErrorKind, os::fd::IntoRawFd};
+
+        let reservation = self
+            .0
+            .as_mut()
+            .ok_or_else(|| engine_error("encoder reservation already consumed"))?;
+        let (name, file) =
+            py.detach(|| reservation.create_shm(nbytes))
+                .map_err(|error| match error.kind() {
+                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                        EncoderOverloaded::new_err("insufficient space in /dev/shm")
+                    }
+                    _ => PyErr::from(error),
+                })?;
+        Ok((name, file.into_raw_fd()))
     }
 
-    /// Start all writes after validating the whole prompt. The send task
-    /// borrows immutable bytes until the transport has finished with them.
-    fn submit(&mut self, items: Vec<Vec<PyBackedBytes>>) -> PyResult<EncodeSubmission> {
+    /// Give an unused reservation back, including on a preparation error.
+    fn close(&mut self, py: Python<'_>) {
+        if let Some(reservation) = self.0.take() {
+            py.detach(move || drop(reservation));
+        }
+    }
+
+    /// Validate and charge the prompt on the worker preparing its tensors.
+    fn prepare(
+        &mut self,
+        py: Python<'_>,
+        items: Vec<Vec<PyBackedBytes>>,
+    ) -> PyResult<PreparedInputs> {
         let reservation = self
             .0
             .take()
@@ -74,10 +100,38 @@ impl InputReservation {
             .into_iter()
             .map(|frames| frames.into_iter().map(Bytes::from_owner).collect())
             .collect();
-        reservation
-            .submit_frames(frames)
-            .map(|s| EncodeSubmission(Some(s)))
+        py.detach(move || reservation.prepare_frames(frames))
+            .map(|inputs| PreparedInputs(Some(inputs)))
             .map_err(input_error)
+    }
+
+    /// Validate the whole prompt and start all writes.
+    fn submit(
+        &mut self,
+        py: Python<'_>,
+        items: Vec<Vec<PyBackedBytes>>,
+    ) -> PyResult<EncodeSubmission> {
+        self.prepare(py, items)?.submit()
+    }
+}
+
+#[pyclass(module = "tokenspeed_engine._native")]
+pub(super) struct PreparedInputs(Option<ts_client::PreparedInputs>);
+
+#[pymethods]
+impl PreparedInputs {
+    fn close(&mut self, py: Python<'_>) {
+        if let Some(inputs) = self.0.take() {
+            py.detach(move || drop(inputs));
+        }
+    }
+
+    fn submit(&mut self) -> PyResult<EncodeSubmission> {
+        let inputs = self
+            .0
+            .take()
+            .ok_or_else(|| engine_error("encoder inputs already consumed"))?;
+        Ok(EncodeSubmission(Some(inputs.submit())))
     }
 }
 

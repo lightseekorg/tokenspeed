@@ -192,6 +192,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                         BLOCK_K_PACKED,
                         BLOCK_K_SCALE,
                         False,
+                        PAIR_SCALES=False,
                     ),
                 )
             updated = ()
@@ -265,6 +266,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                     BLOCK_K_PACKED,
                     BLOCK_K_SCALE,
                     False,
+                    PAIR_SCALES=False,
                 )
                 for kt in range(0, TOTAL_KT - 1):
                     next_a, next_b, next_a_scale, next_b_scale = (
@@ -298,6 +300,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                             BLOCK_K_PACKED,
                             BLOCK_K_SCALE,
                             False,
+                            PAIR_SCALES=False,
                         )
                     )
                     acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
@@ -340,6 +343,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                         BLOCK_K_PACKED,
                         BLOCK_K_SCALE,
                         False,
+                        PAIR_SCALES=False,
                     )
                     acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
             # Match the reference combine epilogue ordering.  Its GEMM kernel first
@@ -522,6 +526,7 @@ def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
     PREFETCH_TILES: gl.constexpr,
     PERSISTENT_PROGRAMS: gl.constexpr,
     SINGLE_ROUND_JOBS: gl.constexpr,
+    PAIR_SCALES: gl.constexpr,
 ):
     """Read expert route tiles and return separate token/slot outputs.
 
@@ -625,6 +630,7 @@ def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
             KS,
             PREFETCH_TILES,
             True,
+            PAIR_SCALES,
         )
         sm = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, mfma))[:, None]
         sn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, mfma))[None, :]

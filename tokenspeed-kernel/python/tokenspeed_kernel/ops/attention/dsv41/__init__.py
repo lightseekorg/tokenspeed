@@ -49,6 +49,8 @@ the block's ids, positions, HC mix and workspace addressing.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 from tokenspeed_kernel import platform
 from tokenspeed_kernel.ops.attention.dsv41._inputs import (
@@ -77,6 +79,7 @@ __all__ = [
     "IndexKeyInput",
     "IndexQueryInput",
     "PreparedIndexQuery",
+    "PreparedRoPEPositions",
     "prepare_index_query",
     "SelectionSlots",
     "decode_rows",
@@ -144,6 +147,7 @@ __all__ = [
     "select_verify_budget",
     "DecodeAddressOutputs",
     "dspark_rows",
+    "dspark_rows_multi",
     "dspark_anchors",
     "dspark_block",
     "dspark_workspace",
@@ -2041,6 +2045,47 @@ def dspark_rows(
     return out
 
 
+def dspark_rows_multi(
+    values: torch.Tensor,
+    norm_weights: Sequence[torch.Tensor] | None,
+    norm_eps: float | None,
+    positions: torch.Tensor | None,
+    cos_sin_cache: torch.Tensor | None,
+    windows: Sequence[torch.Tensor],
+    slots: torch.Tensor,
+) -> None:
+    """Produce all DSpark stages' window rows in a fused multi-stage launch.
+
+    Reads each token's slot, position, and RoPE cosine/sine pair once and
+    applies the exact ``dspark_rows`` chain (optional ``kv_norm``, optional
+    interleaved-tail RoPE, 1x32 E4M3/E8M0 round trip, and masked scatter)
+    across up to four stages per launch, chunking larger stage counts.
+
+    Args:
+        values: BF16 ``[T, stages * 512]`` projected rows with unit column
+            stride; stage ``s`` occupies columns ``[s * 512, (s + 1) * 512)``.
+        norm_weights: Optional sequence of ``stages`` contiguous ``[512]``
+            RMSNorm weights sharing dtype and device; pass with ``norm_eps``
+            or pass ``None`` for both.
+        norm_eps: Optional RMSNorm epsilon, supplied iff ``norm_weights`` is.
+        positions: Optional integer ``[T]`` positions, supplied iff
+            ``cos_sin_cache`` is.
+        cos_sin_cache: Optional FP32 ``[max_positions, even rotary_dim]`` RoPE
+            table shared by all stages.
+        windows: Non-empty sequence of ``stages`` BF16 ``[pages, rows, 512]``
+            window fields sharing shape, ``stride(0)``, ``stride(1)``, and
+            unit channel stride.
+        slots: Integer ``[T]`` physical SWA slots (negative or out-of-field
+            slots skip writes).
+
+    Returns:
+        None; updates each window in ``windows`` in place.
+    """
+    _kernel("dspark_rows_multi", values)(
+        values, norm_weights, norm_eps, positions, cos_sin_cache, windows, slots
+    )
+
+
 def dspark_workspace(
     values: torch.Tensor,
     norm_weight: torch.Tensor | None,
@@ -2188,18 +2233,33 @@ def dspark_block(
     rows_per_page: int,
     hc_mult: int,
     block_size: int,
+    *,
+    rope_positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Expand per-request anchors into one draft block's inputs and addressing.
 
-    ``bonus`` [n] and ``start_pos`` [n] are integer anchors, ``history_slots``
-    [n, window] the requests' context-window slots (negative = absent).
-    Returns ``(ids, positions, pre_mix, request_indices, page, row,
-    indices)``: int32 ids [n*block] (bonus then ``noise_token``), int64
-    positions [n*block] (``start_pos+1..``), fp32 one-hot pre_mix
-    [n*block, hc_mult], int64 request_indices [n*block], int64 page/row
-    [n, window] resolving clamped slots with ``rows_per_page`` rows, and
-    int32 workspace indices [n*block, window+block] selecting each request's
-    history rows (-1 where absent) and its own block rows.
+    Args:
+        bonus: Integer ``[n]`` per-request bonus token IDs.
+        start_pos: Integer ``[n]`` per-request anchor positions.
+        history_slots: Integer ``[n, window]`` context-window slots
+            (negative means absent).
+        noise_token: Fill token ID written to non-anchor block positions.
+        rows_per_page: Number of rows per SWA page.
+        hc_mult: Hyper-Connection stream count.
+        block_size: Proposal block length per request.
+        rope_positions: Optional contiguous int32 ``[n * block_size]``
+            destination receiving ``max(position, 0)`` for reuse by fused
+            attention across stages.
+
+    Returns:
+        Tuple ``(ids, positions, pre_mix, request_indices, page, row,
+        indices)``: int32 ids ``[n*block]`` (bonus then ``noise_token``),
+        int64 positions ``[n*block]`` (``start_pos+1..``), fp32 one-hot
+        ``pre_mix`` ``[n*block, hc_mult]``, int64 ``request_indices``
+        ``[n*block]``, int64 ``page``/``row`` ``[n, window]`` resolving
+        clamped slots with ``rows_per_page`` rows, and int32 workspace
+        ``indices`` ``[n*block, window+block]`` selecting each request's
+        history rows (-1 where absent) and its own block rows.
     """
     if (
         history_slots.ndim != 2
@@ -2214,12 +2274,24 @@ def dspark_block(
             raise ValueError("DSpark block inputs must be int32/int64")
     if history_slots.stride(1) != 1:
         raise ValueError("DSpark history slots need a unit column stride")
+    n, window = history_slots.shape
+    if rope_positions is not None and (
+        rope_positions.shape != (n * block_size,)
+        or rope_positions.device != bonus.device
+        or rope_positions.dtype != torch.int32
+        or not rope_positions.is_contiguous()
+    ):
+        raise ValueError(
+            "RoPE positions must be contiguous int32 with one entry per query"
+        )
     if bonus.device.type == "cpu":
-        n, window = history_slots.shape
         device = bonus.device
         ids = torch.full((n, block_size), noise_token, dtype=torch.int32, device=device)
         ids[:, 0] = bonus
         positions = start_pos.to(torch.int64)[:, None] + 1 + torch.arange(block_size)
+        flat_positions = positions.reshape(-1)
+        if rope_positions is not None:
+            rope_positions.copy_(flat_positions.clamp_min(0).to(torch.int32))
         pre_mix = torch.zeros((n * block_size, hc_mult), dtype=torch.float32)
         pre_mix[:, 0] = 1
         request_indices = torch.arange(n).repeat_interleave(block_size)
@@ -2230,7 +2302,7 @@ def dspark_block(
         indices = indices[:, None, :].expand(-1, block_size, -1).reshape(-1, width)
         return (
             ids.reshape(-1),
-            positions.reshape(-1),
+            flat_positions,
             pre_mix,
             request_indices,
             slots // rows_per_page,
@@ -2238,7 +2310,14 @@ def dspark_block(
             indices,
         )
     return _kernel("dspark_block", history_slots)(
-        bonus, start_pos, history_slots, noise_token, rows_per_page, hc_mult, block_size
+        bonus,
+        start_pos,
+        history_slots,
+        noise_token,
+        rows_per_page,
+        hc_mult,
+        block_size,
+        rope_positions=rope_positions,
     )
 
 
