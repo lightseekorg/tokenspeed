@@ -3699,8 +3699,7 @@ class GvrMainKernel:
         # >> cr_shift.  The sampling-ladder scalars are then re-derived from
         # this row's n by the EXACT route_dynamic() host formulas (the scalar
         # launch args are dead in this mode).
-        # Short decode rows write the result directly. Prefill retains
-        # its zero-work pass and emits the window in the epilogue.
+        # Short rows write the result directly; split rows exit together.
         # Each value below is a pure function of `row`, so all R split CTAs of a
         # row (and all threads) compute identical scalars — grid-uniform per
         # row by construction.
@@ -3766,7 +3765,7 @@ class GvrMainKernel:
                     nv = npad
             n_row = nv
             if nv <= k:
-                if cutlass.const_expr(not self.prefill):
+                if cutlass.const_expr(not self.prefill or not self.split):
                     # All parts see the same length. Exit together before
                     # touching the split-row counters.
                     if part == Int32(0):

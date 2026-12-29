@@ -318,6 +318,38 @@ def test_prefill_selects_the_top_of_each_range(dtype, topk) -> None:
     _prefill_check(logits, row_starts, row_ends, out)
 
 
+@pytest.mark.parametrize("deterministic", [False, True], ids=["ordinary", "det"])
+def test_prefill_rows_of_at_most_k_keys_take_the_identity(deterministic) -> None:
+    # Short rows of either mode return their window at once, from any start,
+    # while the longer rows of the same launch select (sorted when deterministic).
+    topk = 2048
+    starts = [0, 3, 17, 1001, 0, 5]
+    lengths = [0, 1, topk - 1, topk, topk + 1, 40_000]
+    logits, row_starts, row_ends = _prefill_case(
+        starts, lengths, torch.float32, seed=29
+    )
+    previous = pdl_enabled()
+    pdl_enabled(previous and not deterministic)
+    try:
+        out = torch.full(
+            (len(starts), topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda"
+        )
+        gvr_topk.gvr_prefill_topk(
+            logits,
+            row_starts,
+            row_ends,
+            max_row_keys=WIDTH,
+            out=out,
+            deterministic=deterministic,
+        )
+    finally:
+        pdl_enabled(previous)
+    _prefill_check(logits, row_starts, row_ends, out)
+    if deterministic:
+        for row in (4, 5):
+            assert torch.equal(out[row], out[row].sort().values), row
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_prefill_warmup_compiles_every_plan(dtype, pdl_mode) -> None:
     logits, row_starts, row_ends = _prefill_case([0, 0], [2100, 3000], dtype, seed=3)

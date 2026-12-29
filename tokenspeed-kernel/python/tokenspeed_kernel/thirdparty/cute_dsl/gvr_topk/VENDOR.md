@@ -18,5 +18,8 @@ width. Attention and vocabulary selection share the runtime-managed workspace
 in local MIT-licensed `workspace.py` (not from upstream).
 FP32 radix keys map negative zero to the same key as positive zero so ties
 can be resolved by index without rewriting the input logits.
+Prefill rows of at most K candidates write their window and exit as decode
+rows do (`GvrMainKernel`, `not self.prefill or not self.split`) instead of
+running the zero-work pass.
 For more information about the algorithm, see TensorRT-LLM's
 [GVR V2 self-sampling and multi-thresholding article](https://github.com/NVIDIA/TensorRT-LLM/blob/2773d73512f6a04e2ba2eb43ec1d72db76389b3f/docs/source/blogs/tech_blog/blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.md).
