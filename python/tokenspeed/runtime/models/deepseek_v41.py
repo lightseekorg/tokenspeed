@@ -7754,7 +7754,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             # scale a row halves its bytes (LogitsProcessor._project_logits).
             # A weight update refreshes it in place: captured graphs and a
             # DSpark draft sharing the head read these buffers.
-            if getattr(head, "fp8_weight", None) is None:
+            if head.fp8_weight is None:
                 head.fp8_weight, head.fp8_scale = v41_fp8_rows(head.weight)
             else:
                 v41_fp8_rows(head.weight, (head.fp8_weight, head.fp8_scale))

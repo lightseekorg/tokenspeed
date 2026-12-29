@@ -999,8 +999,8 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
         self.set_embed_and_head(embed, lm_head.weight)
         # The block logits read the target head's E4M3 copy when it keeps one
         # (local_base_logits); the target refreshes it in place.
-        self.lm_head.fp8_weight = getattr(lm_head, "fp8_weight", None)
-        self.lm_head.fp8_scale = getattr(lm_head, "fp8_scale", None)
+        self.lm_head.fp8_weight = lm_head.fp8_weight
+        self.lm_head.fp8_scale = lm_head.fp8_scale
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         return name.removeprefix("model.").startswith("mtp.")

@@ -1754,7 +1754,7 @@ class DeepseekV41DSpark(BaseDrafter):
         logits_input = (
             draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
         )
-        fp8 = getattr(self.lm_head, "fp8_weight", None)
+        fp8 = self.lm_head.fp8_weight
         base_logits = self.model.local_base_logits(
             logits_input,
             self.lm_head.weight,
