@@ -334,7 +334,7 @@ def test_router_with_mm_skips_decode_gemm_buckets_with_a_row_tail() -> None:
     launch's tile; the shared launch has no row tail, so those rows decline it
     (dispatch and warmup raised on that config before), while the 32- and
     64-row buckets keep it."""
-    plan = _router_plan()
+    plan = _router_plan(256)
     x, weight = _problem(64, 8192, 256, 37)
     prepared = fp32_router_gemv_process_weight(plan, weight)
     mm_b = (torch.randn(6288, 7168, device="cuda") * 0.02).bfloat16()
