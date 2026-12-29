@@ -2977,6 +2977,81 @@ TEST(UnifiedHostPoolTest, HostWatermarkClearCacheResetsBackoffAndRestoreHostOnly
         EXPECT_EQ(host_pool.NumFreeSlots(0), 1);
     }
 
+    // Part 1d: With packing == 1 under a depleted reserve, evicting any block
+    // empties its parent into the reserve, so reclaimable must keep the signed
+    // reserve check and reduce the goal instead of stalling in backoff.
+    {
+        BlockPool device_pool{8, {1, 1}};
+        BlockPool host_pool{5, {1, 1}};
+        host_pool.SetRetractionParentReserve(1);
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/false,
+                                                           /*host_l2=*/false, /*snapshot_pool=*/&host_pool);
+        const std::array<std::int64_t, 2> reference{4, 0};
+        coordinator.ConfigureEvictionWatermark(reference, /*watermark=*/0.5, /*fraction=*/1.0);
+
+        std::vector<CacheBlockRef> pins;
+        for (int i = 0; i < 2; ++i) {
+            pins.push_back(host_pool.AcquireBlock(/*group_id=*/0));
+            ASSERT_TRUE(pins.back());
+        }
+        for (std::uint64_t i = 0; i < 2; ++i) {
+            CacheBlockRef cold = host_pool.AcquireBlock(/*group_id=*/0);
+            ASSERT_TRUE(cold);
+            coordinator.GroupPrefixIndex(0).Register(host_pool, cold, KeyOf(0, "hp1d_" + std::to_string(i)), i + 1,
+                                                     /*logical_block_index=*/0, CacheBoundaryKind::kEndpoint,
+                                                     /*newly_cached=*/nullptr, /*session=*/nullptr);
+        }
+        CacheBlockRef snap = host_pool.AcquireBlock(/*group_id=*/1, /*allow_reserved_parents=*/true);
+        ASSERT_TRUE(snap);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+
+        // Target is 2, but emptying both cold single-slot parents restores the
+        // reserve and leaves 1 usable parent; goal must reduce to 1 and reclaim.
+        coordinator.ReclaimDeviceCapacity();
+        EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(host_pool), 0);
+        EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 2);
+        EXPECT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 1);
+    }
+
+    // Part 1e: When the bound-hole shortcut overestimates packed parents under a
+    // depleted reserve (all cold entries sit in all-cold parents) and FitWhole
+    // fails, retry the smaller target from the signed reserve check before backoff.
+    {
+        BlockPool device_pool{8, {1, 1}};
+        BlockPool host_pool{5, {2, 1}};
+        host_pool.SetRetractionParentReserve(1);
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/false,
+                                                           /*host_l2=*/false, /*snapshot_pool=*/&host_pool);
+        const std::array<std::int64_t, 2> reference{8, 0};
+        // Nonreserved capacity = 4 parents * 2 = 8; watermark 0.625 -> target = 3.
+        coordinator.ConfigureEvictionWatermark(reference, /*watermark=*/0.625, /*fraction=*/1.0);
+
+        // 2 parents filled with 4 pinned blocks, 2 parents filled with 4 cold blocks,
+        // and 1 reserved parent held by a snapshot.
+        std::vector<CacheBlockRef> pins;
+        for (int i = 0; i < 4; ++i) {
+            pins.push_back(host_pool.AcquireBlock(/*group_id=*/0));
+            ASSERT_TRUE(pins.back());
+        }
+        for (std::uint64_t i = 0; i < 4; ++i) {
+            CacheBlockRef cold = host_pool.AcquireBlock(/*group_id=*/0);
+            ASSERT_TRUE(cold);
+            coordinator.GroupPrefixIndex(0).Register(host_pool, cold, KeyOf(0, "hp1e_" + std::to_string(i)), i + 1,
+                                                     /*logical_block_index=*/0, CacheBoundaryKind::kEndpoint,
+                                                     /*newly_cached=*/nullptr, /*session=*/nullptr);
+        }
+        CacheBlockRef snap = host_pool.AcquireBlock(/*group_id=*/1, /*allow_reserved_parents=*/true);
+        ASSERT_TRUE(snap);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(host_pool.NumAvailableSlots(0), 0);
+
+        // Target 3 cannot fit (at most 2 bound holes or 1 usable empty parent),
+        // so FitWhole(3) fails and the fallback retries signed_goal == 2.
+        coordinator.ReclaimDeviceCapacity();
+        EXPECT_GE(host_pool.NumAvailableSlots(0), 2);
+        EXPECT_LE(coordinator.GroupPrefixIndex(0).NumEntries(host_pool), 2);
+    }
+
     // Part 2: Restore() with a HostOnly() shortfall breaks before dropping Device claims,
     // preserving HostOnly() instead of overwriting to {device=true, host=true}.
     {

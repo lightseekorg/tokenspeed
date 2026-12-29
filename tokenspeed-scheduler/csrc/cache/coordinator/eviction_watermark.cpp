@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -247,8 +248,10 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
     const auto free = largest_fit(0, policy.host_shared_scale, fits);
     auto goal = top_up(free, policy.host_shared_scale);
     set_host_shared(goal);
-    const auto reclaimable = [&] {
-        bool needs_new_parent = false;
+    const std::int64_t signed_empty = static_cast<std::int64_t>(host_pool->NumEmptyLcmBlocks()) -
+                                      static_cast<std::int64_t>(host_pool->RetractionParentReserve());
+    const bool reserve_depleted = signed_empty < 0;
+    const auto reclaimable_signed = [&] {
         std::int64_t parents_needed = 0;
         for (std::size_t id = 0; id < groups.size(); ++id) {
             const std::int64_t need = store_.IsHostPrimary(id) ? demand[id].TotalBlocks() : 0;
@@ -257,34 +260,55 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
             const std::int64_t packing = host_pool->Packing(static_cast<std::uint32_t>(id));
             const std::int64_t parents_reclaimable =
                 removable / host_pool->MinimumParentOccupancy(static_cast<std::uint32_t>(id));
-            if (excess > 0) {
-                needs_new_parent = true;
-                parents_needed += CeilDiv(excess, packing);
-            } else {
-                parents_needed -= std::min((-excess) / packing, parents_reclaimable);
-            }
+            parents_needed +=
+                excess > 0 ? CeilDiv(excess, packing) : -std::min((-excess) / packing, parents_reclaimable);
         }
-        if (!needs_new_parent) {
-            return true;
-        }
-        return parents_needed <= static_cast<std::int64_t>(host_pool->NumEmptyLcmBlocks()) -
-                                     static_cast<std::int64_t>(host_pool->RetractionParentReserve());
+        return parents_needed <= signed_empty;
     };
+    // Under a depleted reserve, a packed group (packing > 1) can still reclaim
+    // holes inside already-bound parents without opening an empty parent; a
+    // single-slot parent (packing == 1) always empties on eviction and must
+    // pass the signed reserve check.
+    const auto could_fit_in_bound_holes = [&] {
+        for (std::size_t id = 0; id < groups.size(); ++id) {
+            if (!store_.IsHostPrimary(id)) continue;
+            const std::int64_t need = demand[id].TotalBlocks();
+            if (need == 0) continue;
+            const auto group_id = static_cast<std::uint32_t>(id);
+            if (host_pool->Packing(group_id) <= 1) return false;
+            if (need > static_cast<std::int64_t>(host_pool->NumFreeSlots(group_id)) + unpinned[id]) return false;
+        }
+        return true;
+    };
+    const auto reclaimable = [&] { return reclaimable_signed() || (reserve_depleted && could_fit_in_bound_holes()); };
     if (!reclaimable()) {
         goal = largest_fit(free, goal, reclaimable);
         if (goal == free) return;
         set_host_shared(goal);
     }
 
-    TierEvictionPlanner host_planner{store_, history_, *host_pool, CacheTier::kHost};
-    if (!host_planner.FitWhole(demand)) {
+    std::optional<TierEvictionPlanner> host_planner;
+    host_planner.emplace(store_, history_, *host_pool, CacheTier::kHost);
+    bool planned_fits = host_planner->FitWhole(demand);
+    if (!planned_fits && reserve_depleted && !reclaimable_signed()) {
+        // The bound-hole shortcut can overestimate when cold entries sit in
+        // all-cold packed parents whose eviction empties into the reserve.
+        // Fall back to the signed-reserve target before entering backoff.
+        const auto signed_goal = largest_fit(free, goal, reclaimable_signed);
+        if (signed_goal > free) {
+            set_host_shared(signed_goal);
+            host_planner.emplace(store_, history_, *host_pool, CacheTier::kHost);
+            planned_fits = host_planner->FitWhole(demand);
+        }
+    }
+    if (!planned_fits) {
         backoff.failures = std::min(backoff.failures + 1, 6U);
         backoff.skip_rounds = (1U << backoff.failures) - 1;
         return;
     }
-    host_planner.Minimize(demand);
+    host_planner->Minimize(demand);
     backoff.failures = 0;
-    for (const auto& set : host_planner.Victims()) {
+    for (const auto& set : host_planner->Victims()) {
         for (const auto& member : set.members) {
             evictor_.EvictHostCachedBlock(member.group_id, member.location, &CacheEvictor::HostEvictionStats::lru);
             FatalCheck(!host_pool->IsOccupied(member.location), "host watermark victim changed before eviction");
