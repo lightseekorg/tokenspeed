@@ -1053,7 +1053,16 @@ class InputBuffers:
         raw_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """The inputs the previous draft round writes (decode ids, n-gram
-        inputs), after ``fill_input_buffers`` and once that round completes."""
+        inputs), after ``fill_input_buffers`` and once that round completes.
+
+        Contract: every decode row loads the full native draft width
+        ``W = runtime_states.future_input_map.shape[1]`` (so on pure decode
+        ``total_tokens == batch_size * W``, and on mixed batches
+        ``total_tokens == prefill_tokens + (batch_size - num_extends) * W``).
+        Any adaptive-verify prefix narrowing compacts the full-width input
+        buffer later inside the target forward (see
+        ``docs/design/adaptive-verify.md``).
+        """
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]

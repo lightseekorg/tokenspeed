@@ -222,18 +222,15 @@ def _small_k_scan_kernel(
         vk = _canonical_ordered_key32(xf)
 
     finite_or_nan = xf != -float("inf")
-    if COMPUTE_STATS:
-        hit = valid & finite_or_nan & (vk >= safe_vk)
-    else:
-        # Preserve distinct finite logits within FP32 exp2 rounding tolerance of
-        # safe_val so verify merges and breaks FP32 probability ties by
-        # ascending token ID, matching native softmax + fused_topk_topp_renorm.
-        # Exclude -inf masked tokens (zero weight) so sparse grammar rows never
-        # overflow the candidate buffer when the Kth sampled bound is -inf.
-        safe_val = _decode_key_value(safe_vk, IS_16BIT, IS_BF16)
-        margin = tl.maximum(temp, 0.0) * 1.0e-6
-        near_tie = (safe_val != -float("inf")) & (xf >= safe_val - margin)
-        hit = valid & finite_or_nan & ((vk >= safe_vk) | near_tie)
+    # Preserve distinct finite logits within FP32 exp2 rounding tolerance of
+    # safe_val so both sample() and verify() retain candidates that quantize
+    # to the same FP32 probability (e.g., 0.0 vs -1e-8 at temp=1.0). Exclude
+    # -inf masked tokens (zero weight) so sparse grammar rows never overflow
+    # the candidate buffer when the Kth sampled bound is -inf.
+    safe_val = _decode_key_value(safe_vk, IS_16BIT, IS_BF16)
+    margin = tl.maximum(temp, 0.0) * 1.0e-6
+    near_tie = (safe_val != -float("inf")) & (xf >= safe_val - margin)
+    hit = valid & finite_or_nan & ((vk >= safe_vk) | near_tie)
 
     n_hit = tl.sum(hit.to(tl.int32), axis=0)
     if n_hit == 1:
@@ -367,15 +364,6 @@ def _small_k_merge_joint_sample_kernel(
     ranks = tl.arange(0, K_PAD)
     valid = (best >= 0) & (gcol < vocab_size)
 
-    # Check if ties at the k-th value extend past K_PAD when cnt > K_PAD.
-    kth_val = tl.sum(tl.where(ranks == (k - 1), vals, 0.0), axis=0)
-    last_val = tl.sum(tl.where(ranks == (K_PAD - 1), vals, 0.0), axis=0)
-    if (cnt > K_PAD) & (last_val == kth_val):
-        tl.store(fallback_flags_ptr + row, 1)
-        if ENABLE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
-        return
-
     # Exact full-vocab probabilities for each candidate.
     inv_z = 1.0 / gsum
     p_full = tl.where(
@@ -383,6 +371,17 @@ def _small_k_merge_joint_sample_kernel(
         tl.exp2((vals - gshift) * inv_t) * inv_z,
         0.0,
     )
+
+    # Check if ties at the k-th normalized FP32 probability extend past K_PAD
+    # when cnt > K_PAD (covers both exact logit ties and distinct logits that
+    # quantize to the same FP32 probability).
+    kth_p = tl.sum(tl.where(ranks == (k - 1), p_full, 0.0), axis=0)
+    last_p = tl.sum(tl.where(ranks == (K_PAD - 1), p_full, 0.0), axis=0)
+    if (cnt > K_PAD) & (last_p == kth_p):
+        tl.store(fallback_flags_ptr + row, 1)
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
 
     # Exact FlashInfer "joint" rule:
     # token j survives iff count(m: p[m] > p[j]) < k AND sum(p[m]: p[m] > p[j]) < top_p.

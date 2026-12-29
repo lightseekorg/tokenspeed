@@ -1478,7 +1478,15 @@ class ModelExecutor:
             load_autotune_cache(cache_path, cpu_group, owner_rank)
 
         if self.config.pp_size > 1:
-            # These dummy forwards do not perform pipeline stage transfers.
+            # These dummy forwards do not perform pipeline stage transfers, so
+            # warm sampling kernels on the last pipeline stage with scratch
+            # logits instead of waiting for the first served batch.
+            if torch.device(self.device).type != "cpu" and self._pp_is_last_stage:
+                self._warmup_sampling_with_scratch(
+                    warm_prefill=True,
+                    warm_verify=self.forward_step.disable
+                    and not self.config.prefill_only,
+                )
             logger.info("Kernel warmup and tuning skipped under pipeline parallelism")
             return
         tune_mode = tune and not self.config.disable_autotune
@@ -1750,6 +1758,11 @@ class ModelExecutor:
         self.sampling_backend.warmup_sampling_offsets(
             self.runtime_states.valid_cache_lengths
         )
+        if self._pp_is_last_stage:
+            self._warmup_sampling_with_scratch(
+                warm_prefill=self.config.decode_only_attention,
+                warm_verify=self.forward_step.disable and not self.config.prefill_only,
+            )
 
         # The accepted-input commit of _update_runtime_state.
         tail = self.runtime_states.ngram_accepted_tokens
@@ -1777,6 +1790,35 @@ class ModelExecutor:
                 0,
                 padding_index,
             )
+
+    def _warmup_sampling_with_scratch(
+        self, *, warm_prefill: bool, warm_verify: bool
+    ) -> None:
+        """Warm sampling kernels from scratch logits without running a full forward.
+
+        Used on the PP last stage (where model dummy forwards are skipped), on
+        decode-only workers that skip ``_warm_extend``, and on eager-only runs
+        (``--enforce-eager``) where CUDA graph capture will not compile
+        non-default verify variants.
+        """
+        if (not warm_prefill and not warm_verify) or torch.device(
+            self.device
+        ).type == "cpu":
+            return
+        if warm_prefill:
+            self.sampling_backend.warmup_sampling_offsets(
+                self.runtime_states.valid_cache_lengths
+            )
+        rows = max(1, self.forward_step.max_tokens_per_req if warm_verify else 1)
+        dtype = self.model_runner.model_config.dtype
+        vocab_size = self.sampling_backend.config.vocab_size
+        scratch_logits = torch.zeros(
+            (rows, vocab_size), dtype=dtype, device=self.device
+        )
+        if warm_prefill:
+            self.sampling_backend.warmup_prefill_sampling(scratch_logits)
+        if warm_verify:
+            self.forward_step.warmup_eager_sampling_variants(scratch_logits)
 
     def _warmup_prefill_index_topk(self) -> None:
         """Warm the target's sparse prefill index top-k once, on its first

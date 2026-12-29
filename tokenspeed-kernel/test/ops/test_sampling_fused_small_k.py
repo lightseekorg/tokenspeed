@@ -993,3 +993,266 @@ def test_fused_small_k_chain_verify_int64_far_end_draft_pool():
     torch.cuda.synchronize()
     assert acc_len[0].item() == 3
     assert pred.tolist() == [123, 456, 789, 999]
+
+
+def test_fused_small_k_sample_fp32_prob_tie_overflow_triggers_fallback():
+    """Distinct logits that collapse to identical FP32 probabilities past K_PAD must trigger fallback."""
+    from tokenspeed_kernel._triton import triton
+    from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
+        _FUSED_SMALL_K_CAP,
+        _FUSED_SMALL_K_COUNT_STRIDE,
+        _FUSED_SMALL_K_LANES,
+        _FUSED_SMALL_K_MERGE_BLOCK,
+        _FUSED_SMALL_K_SAMPLE_SCAN_BLOCK,
+        _FUSED_SMALL_K_STRIPES,
+        _small_k_bounds_kernel,
+        _small_k_merge_joint_sample_kernel,
+        _small_k_scan_kernel,
+    )
+
+    device = torch.device("cuda")
+    vocab = 32768
+    max_k = 4
+    k = 4
+    sample_k_pad = triton.next_power_of_2(max_k + 1)  # 8
+    total_tied = sample_k_pad + 6  # 14 > K_PAD
+
+    logits = torch.full((1, vocab), float("-inf"), dtype=torch.float32, device=device)
+    logits[0, :k] = 0.0
+    logits[0, k:total_tied] = -1e-8
+
+    temps = torch.ones((1,), dtype=torch.float32, device=device)
+    top_ks = torch.full((1,), k, dtype=torch.int32, device=device)
+    top_ps = torch.ones((1,), dtype=torch.float32, device=device)
+    seeds = torch.tensor([12345], dtype=torch.int64, device=device)
+    offsets = torch.tensor([0], dtype=torch.int64, device=device)
+
+    from tokenspeed_kernel.ops.sampling.flashinfer import (
+        top_k_top_p_sampling_from_probs,
+    )
+
+    # Confirm FlashInfer softmax collapses all 14 logits to identical FP32 probability.
+    probs_ref = softmax(logits, temperature=temps)
+    assert torch.all(probs_ref[0, :total_tied] == probs_ref[0, 0])
+    assert torch.all(probs_ref[0, total_tied:] == 0.0)
+
+    # Directly inspect fallback_flags after bounds -> scan -> merge_joint_sample.
+    tiles = triton.cdiv(vocab, _FUSED_SMALL_K_SAMPLE_SCAN_BLOCK)
+    pad_tiles = triton.next_power_of_2(tiles)
+    safe_bounds = torch.empty((1,), dtype=torch.int64, device=device)
+    row_counts = torch.empty(
+        (_FUSED_SMALL_K_COUNT_STRIDE.value,), dtype=torch.int32, device=device
+    )
+    fallback_flags = torch.empty((1,), dtype=torch.int32, device=device)
+    cand_keys = torch.empty((1, _FUSED_SMALL_K_CAP), dtype=torch.int64, device=device)
+    pmax = torch.empty((1, tiles), dtype=torch.float32, device=device)
+    psum = torch.empty((1, tiles), dtype=torch.float32, device=device)
+    out_probe = torch.empty((1,), dtype=torch.int32, device=device)
+
+    _small_k_bounds_kernel[(1,)](
+        logits,
+        top_ks,
+        safe_bounds,
+        row_counts,
+        fallback_flags,
+        vocab_size=vocab,
+        logits_row_stride=logits.stride(0),
+        MAX_K=max_k,
+        K_PAD=triton.next_power_of_2(max_k),
+        NUM_LANES=_FUSED_SMALL_K_LANES,
+        STRIPES=_FUSED_SMALL_K_STRIPES,
+        NUM_DRAFT=1,
+        IS_16BIT=False,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    _small_k_scan_kernel[(1, tiles)](
+        logits,
+        safe_bounds,
+        cand_keys,
+        row_counts,
+        pmax,
+        psum,
+        temps,
+        vocab_size=vocab,
+        tiles=tiles,
+        logits_row_stride=logits.stride(0),
+        CAP=_FUSED_SMALL_K_CAP,
+        BLOCK_V=_FUSED_SMALL_K_SAMPLE_SCAN_BLOCK,
+        COMPUTE_STATS=True,
+        INCLUSIVE_TIES=True,
+        IS_16BIT=False,
+        IS_BF16=False,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    _small_k_merge_joint_sample_kernel[(1,)](
+        cand_keys,
+        row_counts,
+        safe_bounds,
+        fallback_flags,
+        pmax,
+        psum,
+        temps,
+        top_ks,
+        top_ps,
+        seeds,
+        offsets,
+        out_probe,
+        vocab_size=vocab,
+        tiles=tiles,
+        PAD_TILES=pad_tiles,
+        CAP=_FUSED_SMALL_K_CAP,
+        K_PAD=sample_k_pad,
+        MERGE_BLOCK=max(_FUSED_SMALL_K_MERGE_BLOCK, sample_k_pad),
+        IS_16BIT=False,
+        IS_BF16=False,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    assert (
+        row_counts[0].item() == total_tied
+    ), f"expected scan to keep all {total_tied} near-tie candidates, got {row_counts[0].item()}"
+    assert (
+        fallback_flags[0].item() == 1
+    ), "FP32 probability tie overflow past K_PAD must set fallback_flags=1"
+
+    # End-to-end sample distribution over many seeds must cover all 14 tied
+    # candidates uniformly, matching FlashInfer's candidate support and distribution.
+    n_draws = 2800
+    logits_batch = logits.expand(n_draws, vocab).contiguous()
+    out = torch.empty((n_draws,), dtype=torch.int32, device=device)
+    fused_small_k_sample(
+        logits_batch,
+        torch.ones((n_draws,), dtype=torch.float32, device=device),
+        torch.full((n_draws,), k, dtype=torch.int32, device=device),
+        torch.ones((n_draws,), dtype=torch.float32, device=device),
+        torch.arange(1, n_draws + 1, dtype=torch.int64, device=device),
+        torch.zeros((n_draws,), dtype=torch.int64, device=device),
+        out,
+        max_k=max_k,
+        enable_pdl=False,
+    )
+    fi_out = top_k_top_p_sampling_from_probs(
+        probs_ref.expand(n_draws, vocab).contiguous(),
+        torch.full((n_draws,), k, dtype=torch.int32, device=device),
+        torch.ones((n_draws,), dtype=torch.float32, device=device),
+        filter_apply_order="joint",
+    )
+    torch.cuda.synchronize()
+
+    got_counts = torch.bincount(out.long(), minlength=vocab)
+    fi_counts = torch.bincount(fi_out.long(), minlength=vocab)
+    assert got_counts[total_tied:].sum().item() == 0
+    assert fi_counts[total_tied:].sum().item() == 0
+    assert torch.all(got_counts[:total_tied] > 0)
+    assert torch.all(fi_counts[:total_tied] > 0)
+    got_probs = got_counts[:total_tied].float() / n_draws
+    fi_probs = fi_counts[:total_tied].float() / n_draws
+    expected_u = torch.full((total_tied,), 1.0 / total_tied, device=device)
+    assert (got_probs - expected_u).abs().max().item() < 0.035
+    assert (got_probs - fi_probs).abs().max().item() < 0.04
+
+
+def test_fused_small_k_verify_profile_params_avoid_fallback():
+    """Verify Adaptive DFlash small-K profile parameters (top_k=20, top_p=0.95) stay on the fused path."""
+    from tokenspeed_kernel._triton import triton
+    from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
+        _FUSED_SMALL_K_CAP,
+        _FUSED_SMALL_K_COUNT_STRIDE,
+        _FUSED_SMALL_K_LANES,
+        _FUSED_SMALL_K_MERGE_BLOCK,
+        _FUSED_SMALL_K_STRIPES,
+        _FUSED_SMALL_K_VERIFY_SCAN_BLOCK,
+        _small_k_bounds_kernel,
+        _small_k_scan_kernel,
+        _small_k_verify_merge_renorm_kernel,
+    )
+
+    device = torch.device("cuda")
+    bs, n, vocab = 4, 4, 32768
+    rows = bs * n
+    max_k = FUSED_SMALL_K_MAX_K
+    torch.manual_seed(2026)
+    logits = _make_logits(rows, vocab, device, 2026, torch.bfloat16)
+    temps = torch.ones((rows,), dtype=torch.float32, device=device)
+    top_ks = torch.full((rows,), 20, dtype=torch.int32, device=device)
+    top_ps = torch.full((rows,), 0.95, dtype=torch.float32, device=device)
+
+    k_pad = triton.next_power_of_2(max_k)
+    merge_k_pad = triton.next_power_of_2(max_k + 1)
+    tiles = triton.cdiv(vocab, _FUSED_SMALL_K_VERIFY_SCAN_BLOCK)
+    safe_bounds = torch.empty((rows,), dtype=torch.int64, device=device)
+    row_counts = torch.empty(
+        (rows * _FUSED_SMALL_K_COUNT_STRIDE.value,), dtype=torch.int32, device=device
+    )
+    req_fallback = torch.zeros((bs,), dtype=torch.int32, device=device)
+    cand_keys = torch.empty(
+        (rows, _FUSED_SMALL_K_CAP), dtype=torch.int64, device=device
+    )
+    sparse_ids = torch.empty((rows, k_pad), dtype=torch.int32, device=device)
+    sparse_probs = torch.empty((rows, k_pad), dtype=torch.float32, device=device)
+
+    _small_k_bounds_kernel[(rows,)](
+        logits,
+        top_ks,
+        safe_bounds,
+        row_counts,
+        req_fallback,
+        vocab_size=vocab,
+        logits_row_stride=logits.stride(0),
+        MAX_K=max_k,
+        K_PAD=k_pad,
+        NUM_LANES=_FUSED_SMALL_K_LANES,
+        STRIPES=_FUSED_SMALL_K_STRIPES,
+        NUM_DRAFT=n,
+        IS_16BIT=True,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    _small_k_scan_kernel[(rows, tiles)](
+        logits,
+        safe_bounds,
+        cand_keys,
+        row_counts,
+        cand_keys,
+        cand_keys,
+        temps,
+        vocab_size=vocab,
+        tiles=tiles,
+        logits_row_stride=logits.stride(0),
+        CAP=_FUSED_SMALL_K_CAP,
+        BLOCK_V=_FUSED_SMALL_K_VERIFY_SCAN_BLOCK,
+        COMPUTE_STATS=False,
+        INCLUSIVE_TIES=True,
+        IS_16BIT=True,
+        IS_BF16=True,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    _small_k_verify_merge_renorm_kernel[(rows,)](
+        cand_keys,
+        row_counts,
+        safe_bounds,
+        req_fallback,
+        temps,
+        top_ks,
+        top_ps,
+        sparse_ids,
+        sparse_probs,
+        vocab_size=vocab,
+        CAP=_FUSED_SMALL_K_CAP,
+        MERGE_K_PAD=merge_k_pad,
+        OUT_K_PAD=k_pad,
+        MERGE_BLOCK=max(_FUSED_SMALL_K_MERGE_BLOCK, merge_k_pad),
+        NUM_DRAFT=n,
+        IS_16BIT=True,
+        IS_BF16=True,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    assert (
+        req_fallback.tolist() == [0] * bs
+    ), f"small-K profile parameters unexpectedly fell back: {req_fallback.tolist()}"

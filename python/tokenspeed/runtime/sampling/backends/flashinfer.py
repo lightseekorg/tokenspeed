@@ -254,6 +254,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._all_small_k_batch: bool = False
         self._small_k_epoch: int = -1
         self._fused_small_k_sample_warmed: bool = False
+        self._fused_small_k_verify_warmed: bool = False
         # Reusable 4-slot contiguous CPU pinned ring buffers for legacy coin H2D
         # refills (eliminates 2x per-step cudaHostAlloc/cudaFreeHost on
         # ts-forward; resides strictly in host pinned RAM with 0 B GPU memory).
@@ -647,6 +648,77 @@ class FlashInferSamplingBackend(SamplingBackend):
             enable_pdl=None,
         )
         self._fused_small_k_sample_warmed = True
+
+    def warmup_verify_sampling(
+        self,
+        logits: torch.Tensor | None,
+        *,
+        num_tokens_per_req: int,
+        draft_probs: torch.Tensor | None,
+        variants: Sequence[str] | None = None,
+    ) -> None:
+        """Compile fused small-K verify kernels on a 1-request scratch call."""
+        active_variants = (
+            self.cuda_graph_capture_variants(num_tokens_per_req)
+            if variants is None
+            else tuple(variants)
+        )
+        if (
+            CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K not in active_variants
+            or self._fused_small_k_verify_warmed
+            or logits is None
+            or logits.ndim != 2
+            or logits.shape[0] < num_tokens_per_req
+            or draft_probs is None
+            or not self._can_use_fused_small_k_verify(num_tokens_per_req)
+        ):
+            return
+        verify_logits = logits[:num_tokens_per_req]
+        if not fused_small_k_supports(verify_logits, num_draft=num_tokens_per_req):
+            return
+        raw_draft_probs = self._validate_draft_probs(draft_probs, num_tokens_per_req)
+        assert raw_draft_probs is not None
+        device = verify_logits.device
+        slot0 = torch.zeros((1,), dtype=torch.int64, device=device)
+        temperatures, top_ks, top_ps, _, _, _ = gather_and_expand_scalars(
+            slot0,
+            temperature=self._temperature_pool,
+            top_k=self._top_k_pool,
+            top_p=self._top_p_pool,
+            n=num_tokens_per_req,
+        )
+        fused_small_k_chain_verify(
+            logits=verify_logits,
+            temperatures=temperatures,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            candidates=torch.zeros(
+                (1, num_tokens_per_req), dtype=torch.int32, device=device
+            ),
+            coins=torch.full(
+                (1, num_tokens_per_req),
+                0.5,
+                dtype=self._coins_buf.dtype,
+                device=device,
+            ),
+            final_coins=torch.full(
+                (1,), 0.5, dtype=self._final_coins_buf.dtype, device=device
+            ),
+            draft_probs=raw_draft_probs,
+            draft_pool_indices=torch.zeros((1,), dtype=torch.int32, device=device),
+            predicts=torch.empty(
+                (num_tokens_per_req,), dtype=torch.int32, device=device
+            ),
+            accept_index=torch.full(
+                (1, num_tokens_per_req), -1, dtype=torch.int32, device=device
+            ),
+            accept_token_num=torch.empty((1,), dtype=torch.int32, device=device),
+            max_k=FUSED_SMALL_K_MAX_K,
+            reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+            seed_unscored_argmax=self.config.enable_output_logprobs,
+            enable_pdl=None,
+        )
+        self._fused_small_k_verify_warmed = True
 
     def _set_small_k_mode(self, enabled: bool) -> None:
         if enabled == self._all_small_k_batch:
@@ -1181,6 +1253,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                     seed_unscored_argmax=self.config.enable_output_logprobs,
                     enable_pdl=None,
                 )
+                self._fused_small_k_verify_warmed = True
             else:
                 target_probs = self._native_verify_probabilities(
                     logits, temperatures, top_ks, top_ps
@@ -1468,8 +1541,12 @@ class FlashInferSamplingBackend(SamplingBackend):
         return probabilities
 
     def packed_profile_sampling_parameters(self, variant: str) -> tuple[int, float]:
-        # One graph variant handles all row filters. Profile the nucleus path
-        # rather than only the cheaper unfiltered case.
+        if variant == CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K:
+            # Profile the small-K graph variant on its fused fast path rather
+            # than disabling top-k and measuring the full-vocab fallback.
+            return 20, 0.95
+        # Default graph variant handles all row filters; profile the nucleus
+        # path rather than only the cheaper unfiltered case.
         return 1 << 30, 0.95
 
     def packed_verify_kinds(self):
