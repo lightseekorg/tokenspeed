@@ -306,9 +306,10 @@ def iris_fused_lamport_twoshot_routed_rmsnorm_sum(
     ``(owner, local_row)`` so changing ``num_tokens`` between launches keeps
     every rank's stage in lockstep. With ``REDUCE_SCATTER_ONLY=True``, only
     each rank's owned rows are written to ``output`` (``[num_tokens // 4,
-    WIDTH]``) and phase 2 is skipped. Addition order is ``(r0 + r1) + (r2 +
-    r3)``, matching the TP4 two-shot all-reduce and pull reduce-scatter bit
-    for bit.
+    WIDTH]``) and phase 2 is skipped. The FP32 sum follows the collective that
+    this launch replaces, bit for bit: ``(r0 + r1) + (r2 + r3)`` as in the TP4
+    two-shot all-reduce, or ``((r0 + r1) + r2) + r3`` as in the pull
+    reduce-scatter with ``REDUCE_SCATTER_ONLY=True``.
     """
     gl.static_assert(WIDTH == 4096)
     gl.static_assert(WORLD_SIZE == 4)
@@ -419,6 +420,7 @@ def iris_fused_lamport_twoshot_routed_rmsnorm_sum(
             WORLD_SIZE,
             MAX_SHARD_ELEMENTS,
             pack_layout,
+            TP4_RANK_ORDER=REDUCE_SCATTER_ONLY,
         )
         if REDUCE_SCATTER_ONLY:
             gl.amd.cdna4.buffer_store(reduced, output, pack_offsets)

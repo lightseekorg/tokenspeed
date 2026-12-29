@@ -280,8 +280,9 @@ At TP4 with EP4, one launch normalizes and sums each token's local routes and
 reduces the sums across the ranks with a Lamport two-shot. It serves the rows
 past the one-shot window, from 44 through 256 in multiples of 4. Other counts
 keep the separate sum and all-reduce. It adds the ranks in the order of the
-plain two-shot and of the pull reduce-scatter, so the result is the same bit
-for bit. Its mailboxes are separate and take at most 12 MiB on each GPU: three
+collective it replaces, so the result is the same bit for bit: in pairs like
+the plain two-shot, or in rank order like the pull reduce-scatter for owned
+rows. Its mailboxes are separate and take at most 12 MiB on each GPU: three
 stages of both phases for 256 rows. Owned-row layers (from 192 rows) run only
 the reduce-scatter phase and ignore `exit_wait`. The launch pushes its sums
 into the peers' mailboxes, so no peer reads its buffers. Every rank owns at

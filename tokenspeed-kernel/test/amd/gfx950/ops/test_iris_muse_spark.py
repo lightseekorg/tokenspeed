@@ -2277,6 +2277,19 @@ def _muse_lamport_gather_mxfp4_topk_worker(rank, world_size, device):
     assert bool((region == -(2**31)).all())
 
 
+def _set_routed_order_case(routes, mapping, weights, norm, rank):
+    """Rank r adds 1, 2^-8, 2^-24, 2^-24. In rank order each 2^-24 is lost and
+    the sum rounds to 1.0; added in pairs, they push it up to 1.0078125."""
+    routes.fill_(1.0)
+    norm.zero_()
+    mapping.fill_(-1)
+    mapping[rank::8].fill_(0)
+    weights.zero_()
+    weights[:, 0].fill_(1.0)
+    weights[:, 1].fill_(2.0**-8)
+    weights[:, 2:4].fill_(2.0**-24)
+
+
 def _muse_routed_lamport_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
@@ -2543,6 +2556,7 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 (168, False),
                 (192, False),
                 (192, True),
+                (208, True),
                 (240, True),
                 (256, True),
             )
@@ -2555,7 +2569,6 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             weights /= weights.sum(-1, keepdim=True)
             norm = torch.randn(4096, device=device).bfloat16() * 0.1
             indices = torch.arange(rows * 8, dtype=torch.int32, device=device)
-            shard = rows // world_size
 
             def update_ts(phase):
                 owner = (indices + phase) % (
@@ -2604,16 +2617,17 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                     single_pass=False,
                     enable_pdl=False,
                 )
-                expected_full = state.reduction.run(
-                    local,
-                    state.gather.output[: rows * 4096].view(rows, 4096),
-                    rows * 4096,
-                ).clone()
-                expected = (
-                    expected_full[rank * shard : (rank + 1) * shard]
-                    if owned_rs
-                    else expected_full
-                )
+                if owned_rs:
+                    # The pull adds in rank order, the all-reduce in pairs.
+                    expected = state.reduce_scatter_owned_rows(
+                        local, payload="bf16", exit_wait=True
+                    ).clone()
+                else:
+                    expected = state.reduction.run(
+                        local,
+                        state.gather.output[: rows * 4096].view(rows, 4096),
+                        rows * 4096,
+                    ).clone()
                 return actual, expected
 
             update_ts(0)
@@ -2626,12 +2640,17 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 actual, expected = run_ts()
-            for phase in range(4):
-                update_ts(phase)
+            for phase in range(5):
+                if phase == 4:
+                    _set_routed_order_case(routes, mapping, weights, norm, rank)
+                else:
+                    update_ts(phase)
                 if rank == phase % world_size:
                     torch.cuda._sleep(20000)
                 graph.replay()
                 torch.cuda.synchronize()
+                if phase == 4:
+                    assert bool((actual == (1.0 if owned_rs else 1.0078125)).all())
                 assert bool(torch.isfinite(actual).all())
                 torch.testing.assert_close(
                     actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
