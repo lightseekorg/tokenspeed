@@ -132,7 +132,10 @@ bool StorageTransferManager::CanRetainForClear(std::span<const std::uint64_t> re
 void StorageTransferManager::RetainForClear() {
     FatalCheck(std::ranges::all_of(operations_, [](const auto& item) { return item.second.detached; }),
                "request leases and backups detach before old storage operations are retained");
-    for (auto& [id, ticket] : operations_) ticket.retained_after_clear = true;
+    for (auto& [id, ticket] : operations_) {
+        FatalCheck(!ticket.recovery_metadata, "detached storage operations release recovery metadata before clear");
+        ticket.retained_after_clear = true;
+    }
     clearMetadata();
 }
 
@@ -308,6 +311,9 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
         if (event.retired && !ticket.detached && ticket.tail) {
             coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
         }
+        // Published Host entries now own boundary/checkpoint residency; failed,
+        // detached, and quarantined GETs will never publish.
+        ticket.recovery_metadata.Reset();
     }
     if (!event.retired) return;  // Quarantine is charged until a process/transport teardown proves safety.
     if (kind == StorageKind::kPut && !ticket.detached) {
@@ -324,6 +330,7 @@ void StorageTransferManager::detach(std::uint64_t id) noexcept {
     FatalCheck(it != operations_.end() && !it->second.detached, "a storage lease names an attached operation");
     Ticket& ticket = it->second;
     ticket.detached = true;
+    ticket.recovery_metadata.Reset();
     if (ticket.quarantined) return;
     if (ticket.Completed()) {
         operations_.erase(it);

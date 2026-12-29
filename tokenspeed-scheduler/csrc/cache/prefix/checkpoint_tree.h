@@ -265,6 +265,7 @@ public:
             return *this;
         }
         ~MetadataHold() { Reset(); }
+        explicit operator bool() const noexcept { return tree_ != nullptr; }
         void Reset() noexcept {
             if (!tree_) return;
             const auto it = tree_->nodes_.find(hash_);
