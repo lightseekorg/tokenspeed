@@ -356,6 +356,8 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             pack_members=False,
         ),
     ),
+    # Packing the lookup saved 1.07–2.19% at 56–128 rows on these 32-route
+    # tiles. It slowed the earlier 16-route EP4 tiles at 56 and 64 rows.
     (
         56,
         64,
