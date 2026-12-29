@@ -7463,8 +7463,8 @@ def test_v41_decode_capture_threads_live_token_mask_dspark(monkeypatch):
     assert [mask for _, mask in seen_draft_masks] == [None, None, None]
 
 
-def test_v41_engram_mhc_post_fusion_and_packed_pre_norm_selection(monkeypatch):
-    """Verify Engram mHC-post fusion, CPU parity, and packed pre-norm."""
+def test_v41_engram_mhc_post_fusion_and_post_carry(monkeypatch):
+    """Verify Engram mHC-post fusion, CPU parity, and CED post carry."""
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     torch.manual_seed(17)
     config = _ced_stage_carry_config(engram_layers=[1])
@@ -7611,6 +7611,11 @@ def test_v41_engram_mhc_post_fusion_and_packed_pre_norm_selection(monkeypatch):
 
 def test_v41_hc_input_fp8_scale_layout_platform_selection(monkeypatch):
     """Verify _v41_hc_input_fp8_scale_layout across Blackwell, CDNA4, Hopper."""
+    base = current_platform()
+    blackwell = replace(base, vendor="nvidia", arch_version=ArchVersion(10, 0))
+    cdna4 = replace(base, vendor="amd", arch_version=ArchVersion(9, 5))
+    hopper = replace(base, vendor="nvidia", arch_version=ArchVersion(9, 0))
+    monkeypatch.setattr(v41, "current_platform", lambda: blackwell)
     method = v41._ReferenceFp8LinearMethod(
         v41.v41_mxfp8_config(
             Fp8Config(
@@ -7622,16 +7627,6 @@ def test_v41_hc_input_fp8_scale_layout_platform_selection(monkeypatch):
         )
     )
     cuda_res = torch.randn(2, 4, 256, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
-    monkeypatch.setattr(
-        v41,
-        "current_platform",
-        lambda: SimpleNamespace(
-            is_cdna4=False,
-            is_cdna5=False,
-            is_ascend_950=False,
-            is_blackwell=True,
-        ),
-    )
     method.projection_weight_scales = None
     assert v41._v41_hc_input_fp8_scale_layout(cuda_res, method) is None
     method.projection_weight_scales = torch.zeros(2, 2, dtype=torch.int32)
@@ -7640,29 +7635,11 @@ def test_v41_hc_input_fp8_scale_layout_platform_selection(monkeypatch):
     odd_res = torch.randn(2, 4, 64, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
     assert v41._v41_hc_input_fp8_scale_layout(odd_res, method) is None
 
-    monkeypatch.setattr(
-        v41,
-        "current_platform",
-        lambda: SimpleNamespace(
-            is_cdna4=True,
-            is_cdna5=False,
-            is_ascend_950=False,
-            is_blackwell=False,
-        ),
-    )
+    monkeypatch.setattr(v41, "current_platform", lambda: cdna4)
     method.projection_weight_scales = None
     assert v41._v41_hc_input_fp8_scale_layout(cuda_res, method) == "canonical"
 
-    monkeypatch.setattr(
-        v41,
-        "current_platform",
-        lambda: SimpleNamespace(
-            is_cdna4=False,
-            is_cdna5=False,
-            is_ascend_950=False,
-            is_blackwell=False,
-        ),
-    )
+    monkeypatch.setattr(v41, "current_platform", lambda: hopper)
     method.projection_weight_scales = torch.zeros(2, 2, dtype=torch.int32)
     assert v41._v41_hc_input_fp8_scale_layout(cuda_res, method) is None
 
