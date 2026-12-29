@@ -494,21 +494,25 @@ class DeepseekV41Monokernel:
 
     def refresh(self) -> None:
         # After a weight update: the copies the launches read, in place
-        # (captured graphs hold them).
+        # (captured graphs hold them). Every rank checks its shards first,
+        # then each layer encodes and copies alone (one temporary at a time).
         layers = sorted(self._woa)
-        fresh = [
-            deepseek_v41_woa_codes(_woa(self.model.layers[i].attn)) for i in layers
-        ]
-        exact = self._on_every_rank([codes is not None for codes in fresh])
+        exact = self._on_every_rank(
+            [
+                deepseek_v41_woa_codes(_woa(self.model.layers[i].attn)) is not None
+                for i in layers
+            ]
+        )
         if not all(exact):
             raise ValueError(
                 "--decode-monokernel: the updated wo_a of layers "
                 f"{[i for i, ok in zip(layers, exact) if not ok]} is not E4M3 "
                 "codes of group-32 power-of-two scales, which their launches read"
             )
-        for i, codes in zip(layers, fresh):
-            self._woa[i][0].copy_(codes[0])
-            self._woa[i][1].copy_(codes[1])
+        for i in layers:
+            codes, scales = deepseek_v41_woa_codes(_woa(self.model.layers[i].attn))
+            self._woa[i][0].copy_(codes)
+            self._woa[i][1].copy_(scales)
         self.refresh_embedding()
 
     def refresh_embedding(self) -> None:
