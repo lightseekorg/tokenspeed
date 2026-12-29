@@ -113,13 +113,16 @@ from tokenspeed.runtime.engine.logprobs import LogprobServability
 from tokenspeed.runtime.engine.memory_occupation import memory_regions
 from tokenspeed.runtime.engine.profiler import Profiler
 from tokenspeed.runtime.engine.rank_setup import (
+    configured_archive,
     init_distributed,
+    initialize_archive,
     load_model_config,
     maybe_warm_cupti_for_graph_capture,
     rank_process_title,
     request_length_limits,
     resolve_chunked_prefill_size,
     scheduler_config_from_args,
+    uses_draft_position_hash,
 )
 from tokenspeed.runtime.engine.result_buffers import (
     completed_result,
@@ -143,6 +146,7 @@ from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
     maybe_control_plane_guard,
+    memory_resume_stage,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.types import (
@@ -164,6 +168,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
     ReasoningGrammar,
     reasoning_grammar,
 )
+from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
 from tokenspeed.runtime.metrics.multiprocess import mark_process_dead
@@ -184,6 +189,7 @@ from tokenspeed.runtime.pd.host_peer import (
 from tokenspeed.runtime.pd.kv_events import KVEventsConfig
 from tokenspeed.runtime.plugins.registry import (
     TraceProvider,
+    create_host_l2_allocator,
     get_trace_provider,
 )
 from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
@@ -193,7 +199,10 @@ from tokenspeed.runtime.utils import (
     get_colorful_logger,
 )
 from tokenspeed.runtime.utils.env import envs
-from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
+from tokenspeed.runtime.utils.hf_transformers_utils import (
+    get_tokenizer_dir,
+    resolve_architecture,
+)
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
     install_jit_compile_check,
@@ -208,6 +217,7 @@ from tokenspeed.runtime.utils.network import (
 )
 from tokenspeed.runtime.utils.process import set_parent_death_signal
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -595,12 +605,12 @@ class GrammarSettings:
     json_framing: JsonFraming | None
 
 
-def grammar_tokenizer_info(tokenizer, vocab_size: int, eos_token_ids) -> str:
+def grammar_tokenizer_info(
+    tokenizer: SmgTokenizer, vocab_size: int, eos_token_ids
+) -> str:
     """The vocabulary the grammar compiler works over, serialized: as
     xgrammar's Hugging Face integration builds it, ending a grammar on the model's
     EOS ids and the tokenizer's own and extra stop ids."""
-    from xgrammar import TokenizerInfo
-
     stop_token_ids = None
     if eos_token_ids:
         stop_token_ids = set(eos_token_ids)
@@ -611,9 +621,7 @@ def grammar_tokenizer_info(tokenizer, vocab_size: int, eos_token_ids) -> str:
             getattr(tokenizer, "additional_stop_token_ids", None) or ()
         )
         stop_token_ids = sorted(stop_token_ids)
-    return TokenizerInfo.from_huggingface(
-        tokenizer, vocab_size=vocab_size, stop_token_ids=stop_token_ids
-    ).serialize_json()
+    return tokenizer.grammar_vocabulary(vocab_size, stop_token_ids).serialize_json()
 
 
 @dataclass(frozen=True)
@@ -1404,7 +1412,8 @@ class HostDataPlane:
 
     def resume_memory(self, tags: list[str]) -> None:
         """Restore memory regions, in order."""
-        self._transition_memory(tags, release=False)
+        with memory_resume_stage("apply_regions"):
+            self._transition_memory(tags, release=False)
 
     def _transition_memory(self, tags: list[str], *, release: bool) -> None:
         completion = (
@@ -1420,7 +1429,11 @@ class HostDataPlane:
         ):
             for tag in tags:
                 region = self._regions[tag]
-                (region.release if release else region.resume)()
+                if release:
+                    region.release()
+                else:
+                    with memory_resume_stage(f"region.{tag}"):
+                        region.resume()
             if release:
                 # Return eager cache before the replica reports release complete.
                 self._device.empty_cache()
@@ -1430,7 +1443,8 @@ class HostDataPlane:
 
     def finish_memory_resume(self) -> None:
         """Rebuild resources after the scheduler's all-rank wake gate."""
-        self._device.finish_memory_resume()
+        with memory_resume_stage("finish_memory_resume"):
+            self._device.finish_memory_resume()
 
     def set_grammar_entries(self, entries: list[tuple[str, int]]) -> None:
         """The host's matcher entries, before serving starts."""
@@ -1668,6 +1682,7 @@ def _peer_sharing_settings(
         incarnation=incarnation[0],
         deployment_id=deployment_id,
         weight_version=str(server_args.weight_version),
+        preconnect=server_args.peer_prefix_preconnect,
         answer_timeout_s=server_args.peer_prefix_answer_timeout_ms / 1000,
         quarantine_s=QUARANTINE_S,
         push_timeout_s=PUSH_TIMEOUT_S,
@@ -1754,15 +1769,23 @@ class HostBootstrap:
                 )
             else:
                 draft_model_config = None
+            tokenizer_kwargs = model_config.tokenizer_kwargs
+            ignored_kwargs = sorted(set(tokenizer_kwargs) - {"eos_token"})
+            if ignored_kwargs:
+                logger.warning(
+                    "The engine reads the gateway's tokenizer, which ignores these "
+                    f"ModelProfile.tokenizer_kwargs: {', '.join(ignored_kwargs)}"
+                )
             # Read source-directory metadata before post-model-init hooks run.
-            tokenizer = get_tokenizer(
-                server_args.tokenizer,
-                tokenizer_mode=server_args.tokenizer_mode,
-                trust_remote_code=server_args.trust_remote_code,
-                revision=server_args.revision,
-                architectures=model_config.hf_config.architectures,
-                download_dir=server_args.download_dir,
-                **model_config.tokenizer_kwargs,
+            # The gateway's tokenizer: the ids the engine resolves here are
+            # matched against the prompts it sends.
+            tokenizer = SmgTokenizer(
+                get_tokenizer_dir(
+                    server_args.tokenizer,
+                    revision=server_args.revision,
+                    download_dir=server_args.download_dir,
+                ),
+                eos_token=tokenizer_kwargs.get("eos_token"),
             )
             resolve_chunked_prefill_size(server_args, model_config, draft_model_config)
             ngram_context_len = engram_context_len(model_config.hf_text_config)
@@ -1772,6 +1795,11 @@ class HostBootstrap:
                     "Engram input history requires PP=1 and in-flight depth <= 1"
                 )
 
+            host_l2_allocator = (
+                create_host_l2_allocator(server_args)
+                if server_args.enable_kvstore and server_args.shared_l2_config is None
+                else None
+            )
             before_memory_profile = None
             if server_args.device == "npu":
 
@@ -1780,6 +1808,7 @@ class HostBootstrap:
                     memory_protocol.check_memory_protocol(
                         pg_manager.get_process_group("gloo", mapping.world_group),
                         replica_memory_transitions=replica_memory_transitions,
+                        host_l2_allocator=host_l2_allocator,
                     )
                     if replica_memory_transitions:
                         from tokenspeed.runtime.utils.ascend_memory_saver_adapter import (
@@ -1793,12 +1822,21 @@ class HostBootstrap:
                         )
 
                 before_memory_profile = prepare_npu_memory
+            # Only this boot owns the archive. A forward reload records fresh graphs.
+            prefill_archive = configured_archive(
+                rank=global_rank if mapping.world_size > 1 else None
+            )
             min_per_gpu_mem = init_distributed(
                 server_args,
                 port_args,
                 gpu_id=gpu_id,
                 global_rank=global_rank,
                 hidden_size=model_config.hidden_size,
+                before_process_group=(
+                    functools.partial(initialize_archive, prefill_archive, server_args)
+                    if prefill_archive is not None
+                    else None
+                ),
                 before_memory_profile=before_memory_profile,
             )
             overlap_schedule_depth = int(
@@ -1827,6 +1865,7 @@ class HostBootstrap:
             )
             device = build_device_side(
                 server_args=server_args,
+                prefill_archive=prefill_archive,
                 model_config=model_config,
                 draft_model_config=draft_model_config,
                 gpu_id=gpu_id,
@@ -1844,6 +1883,7 @@ class HostBootstrap:
                     peer_outbox if server_args.peer_prefix_port is not None else None
                 ),
                 shared_l2_handle=shared_l2_handle,
+                host_l2_allocator=host_l2_allocator,
             )
             validate_kv_events_cache_groups(
                 server_args.kv_events_config, device.specs.cache_groups
@@ -1967,6 +2007,17 @@ class HostBootstrap:
                 context_len=model_config.context_len,
                 max_single_request_tokens=self._max_single_request_tokens,
                 decode_input_tokens=decode_input_tokens,
+                use_draft_position_hash=uses_draft_position_hash(
+                    speculative_algorithm=spec_algorithm,
+                    sampling_backend=server_args.sampling_backend,
+                    enable_adaptive_verify=server_args.enable_adaptive_verify,
+                    enable_dsv41_adaptive_dspark=server_args.enable_dsv41_adaptive_dspark,
+                    draft_architecture=(
+                        resolve_architecture(draft_model_config.hf_config)
+                        if draft_model_config is not None
+                        else None
+                    ),
+                ),
                 max_kv_page_num=scheduler_config.max_kv_page_num,
                 prefix_granularity=geometry.prefix_granularity,
             )
@@ -2333,6 +2384,19 @@ class HostBootstrap:
         mark_jit_compile_serving()
         freeze_startup_heap()
         self._start_memory_metrics()
+        # One representative per attention DP rank, after all startup requests.
+        if (
+            self.config.engine_metrics
+            and self.config.metrics_prometheus_dir is not None
+            and self._server_args.mapping.pp_rank == 0
+        ):
+            self._device.attach_decode_graph_metrics(
+                DecodeGraphMetrics(
+                    model_name=self.config.metrics_model_name,
+                    app_key=self.config.metrics_app_key,
+                    dp_rank=self.config.dp_rank,
+                )
+            )
 
     def close(self) -> None:
         """Release the device side's caches, once the forward thread and the

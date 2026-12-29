@@ -1,5 +1,13 @@
 # GDN kernels
 
+## Decode workspace
+
+FlashInfer caches two index arrays for each batch size and device in its
+pretransposed decode path. The audited host adapter allocates these arrays
+in the registered persistent workspace region, including batch sizes seen
+after warmup. Only these cached arrays need to survive release and resume.
+The output and other temporary tensors retain their usual allocator.
+
 ## Indexed prefill state
 
 `gdn_chunk_prefill` accepts `GdnPrefillStatePages` when the selected scan
@@ -543,6 +551,11 @@ the history capacity fits in one tile, each CTA prepares the rank-one
 updates before loading the dense checkpoint and folds them without a
 history loop.
 The NVIDIA BF16 dot path uses a wider value tile in this case.
+
+A retained round updates the dense state when the next window would
+overflow the arena, a page moves or a request ends. On gfx950, the workgroups
+for each page are adjacent in the launch grid. Even a single active request
+can distribute its checkpoint tiles across the device.
 
 Retained verify convolution shares the pre-convolution ring update with
 KDA. GDN seeds an empty execution slot from the dense input page, then

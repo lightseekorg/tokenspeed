@@ -47,9 +47,10 @@ std::uint64_t PeerHostLandings::nextId() {
 std::vector<const CacheBlockRef*> PeerHostLandings::HeldHostBlockRefs() const {
     std::vector<const CacheBlockRef*> refs;
     for (const auto& [id, landing] : landings_) {
-        for (const CacheBlockRef& block : landing.host_blocks) {
+        for (const auto& block : landing.host_blocks) {
             if (block) refs.push_back(&block);
         }
+        for (const auto& block : landing.warm_host) refs.push_back(&block.ref);
     }
     return refs;
 }
@@ -67,10 +68,21 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
         coordinator_.Storage().SharedPrefixKeys(prompt, std::numeric_limits<std::size_t>::max());
     if (boundary.max_tokens != prompt.max_tokens) return std::nullopt;
     const std::vector<std::int64_t> zero(config_.host_rank_count, 0);
-    HostLandingBudget budget{config_.max_host_landing_bytes, config_.host_block_bytes, zero, zero, zero};
+    HostLandingBudget budget{config_.max_host_landing_bytes, config_.host_block_bytes, zero, zero};
+    // Two live landings can depend on the same warm Host entry, including a
+    // published destination still held by its first reader. Count physical
+    // blocks, not keys: in-flight writes to the same key are still distinct.
+    const auto hold = [&](std::uint32_t group, const CacheBlockRef& ref) {
+        if (!ref || !budget.pinned.insert(&*ref).second) return;
+        const auto& cache_group = coordinator_.Store().Groups()[group];
+        const auto bucket = cache_group.Allocator().BucketOf(ref->Location());
+        for (std::size_t rank = bucket; rank < budget.held.size(); rank += cache_group.Spec().shard_count)
+            budget.held[rank] += budget.block_bytes[group];
+    };
     for (const auto& [id, landing] : landings_) {
-        for (std::size_t rank = 0; rank < landing.bytes_by_rank.size(); ++rank)
-            budget.held[rank] += landing.bytes_by_rank[rank];
+        for (std::size_t i = 0; i < landing.host_blocks.size(); ++i)
+            hold(landing.keys[i].group_id, landing.host_blocks[i]);
+        for (const auto& block : landing.warm_host) hold(block.group, block.ref);
     }
     StorageReservation reservation = coordinator_.Storage().ReserveExactStoragePrefix(prompt, boundary.keys, budget);
     if (reservation.keys.empty()) {
@@ -106,7 +118,7 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
                               .end_tokens = prompt.max_tokens,
                               .keys = std::move(reservation.keys),
                               .host_blocks = std::move(reservation.blocks),
-                              .bytes_by_rank = std::move(budget.destinations),
+                              .warm_host = std::move(reservation.warm_host),
                               .prefix_hashes = std::vector<std::string>(landed_hashes.begin(), landed_hashes.end()),
                               .tail_prior = std::move(reservation.tail_prior),
                               .tail = std::move(reservation.tail),
@@ -159,8 +171,8 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
     } else {
         spdlog::debug("[Peer] rid={} Host landing confirmed {} of {} tokens; its blocks go back", request_id,
                       num_tokens, landing.end_tokens);
+        landing.warm_host.clear();
         landing.host_blocks.clear();
-        landing.bytes_by_rank.clear();
     }
     // A request still holds the published entries until its admission takes
     // them (the Ready hold); one that let go is done with them.
@@ -172,6 +184,9 @@ void PeerHostLandings::detach(std::uint64_t id) noexcept {
     const auto it = landings_.find(id);
     FatalCheck(it != landings_.end() && !it->second.detached, "a peer Host landing lease names an attached landing");
     it->second.detached = true;
+    // A cancelled read can still be writing its destinations. The warm
+    // entries are not written and need no retirement fence.
+    it->second.warm_host.clear();
     if (it->second.completed) landings_.erase(it);
 }
 

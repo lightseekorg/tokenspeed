@@ -168,6 +168,7 @@ def test_storage_registration_boundaries_preserve_cache_transfers(backend):
         num_host_lcm_blocks=7,
         block_alignment=1,
         align_host_buffer=True,
+        host_l2_allocator=None,
         register_chunk_bytes=8 * mmap.PAGESIZE,
         register_serialize=False,
         numa_node=None,

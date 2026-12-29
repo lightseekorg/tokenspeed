@@ -29,7 +29,9 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -234,6 +236,103 @@ struct CacheCoordinatorTestAccess {
         if (tracked_checkpoints != checkpoints.Size()) {
             mismatches.push_back("the checkpoint tree tracks a checkpoint without a boundary node");
         }
+        if (!tree.GdsEnabled()) {
+            if (tree.FirstDiskOrphan() != nullptr) {
+                mismatches.push_back("non-null FirstDiskOrphan while GDS is disabled");
+            }
+            std::vector<const BoundaryTree::Node*> stack;
+            for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+                stack.push_back(root);
+            }
+            while (!stack.empty()) {
+                const BoundaryTree::Node* node = stack.back();
+                stack.pop_back();
+                if (node->ChildrenWithAnyCkpt() != 0 || node->ChildrenWithLowerCkpt() != 0 ||
+                    node->ChildrenWithHostCkpt() != 0 || node->ChildrenWithDevCkpt() != 0 ||
+                    node->prev_disk_orphan != nullptr || node->next_disk_orphan != nullptr) {
+                    mismatches.push_back("non-zero GDS field on " + node->hash.ToString() + " while GDS is disabled");
+                }
+                for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
+                     child = child->next_sibling) {
+                    stack.push_back(child);
+                }
+            }
+        } else {
+            // Post-order brute-force verification of all four OR reachability trackers and the Disk orphan list.
+            std::vector<std::pair<const BoundaryTree::Node*, bool>> stack;
+            for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+                stack.emplace_back(root, false);
+            }
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_any;
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_lower;
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_host;
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_dev;
+            std::unordered_set<const BoundaryTree::Node*> exp_orphans;
+            while (!stack.empty()) {
+                const auto [node, visited] = stack.back();
+                stack.pop_back();
+                if (!visited) {
+                    stack.emplace_back(node, true);
+                    for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
+                         child = child->next_sibling) {
+                        stack.emplace_back(child, false);
+                    }
+                    continue;
+                }
+                std::int32_t ch_any = 0;
+                std::int32_t ch_lower = 0;
+                std::int32_t ch_host = 0;
+                std::int32_t ch_dev = 0;
+                for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
+                     child = child->next_sibling) {
+                    if (exp_any.at(child)) ++ch_any;
+                    if (exp_lower.at(child)) ++ch_lower;
+                    if (exp_host.at(child)) ++ch_host;
+                    if (exp_dev.at(child)) ++ch_dev;
+                }
+                const bool has_any = node->HasAnyCheckpoint() || ch_any > 0;
+                const bool has_lower = node->HasLowerCheckpoint() || ch_lower > 0;
+                const bool has_host = node->HasHostCheckpoint() || ch_host > 0;
+                const bool has_dev = (node->OnDevice() && has_any) || ch_dev > 0;
+                exp_any.emplace(node, has_any);
+                exp_lower.emplace(node, has_lower);
+                exp_host.emplace(node, has_host);
+                exp_dev.emplace(node, has_dev);
+                if (node->OnDisk() && !has_any) {
+                    exp_orphans.insert(node);
+                } else if (node->prev_disk_orphan != nullptr || node->next_disk_orphan != nullptr) {
+                    mismatches.push_back("non-orphan retains disk_orphan pointers on " + node->hash.ToString());
+                }
+                if (node->ChildrenWithAnyCkpt() != ch_any || node->HasAnyCkptInSubtree() != has_any) {
+                    mismatches.push_back("any-tier OR reachability mismatch on " + node->hash.ToString());
+                }
+                if (node->ChildrenWithLowerCkpt() != ch_lower || node->HasLowerCkptInSubtree() != has_lower) {
+                    mismatches.push_back("lower-tier OR reachability mismatch on " + node->hash.ToString());
+                }
+                if (node->ChildrenWithHostCkpt() != ch_host || node->HasHostCkptInSubtree() != has_host) {
+                    mismatches.push_back("host OR reachability mismatch on " + node->hash.ToString());
+                }
+                if (node->ChildrenWithDevCkpt() != ch_dev || node->HasDevCkptInSubtree() != has_dev) {
+                    mismatches.push_back("device OR reachability mismatch on " + node->hash.ToString());
+                }
+            }
+            std::unordered_set<const BoundaryTree::Node*> seen_orphans;
+            const BoundaryTree::Node* prev = nullptr;
+            for (const BoundaryTree::Node* cur = tree.FirstDiskOrphan(); cur != nullptr; cur = cur->next_disk_orphan) {
+                if (cur->prev_disk_orphan != prev) {
+                    mismatches.push_back("broken prev_disk_orphan link on " + cur->hash.ToString());
+                    break;
+                }
+                if (!seen_orphans.insert(cur).second || seen_orphans.size() > tree.Size()) {
+                    mismatches.push_back("cycle in disk_orphan list");
+                    break;
+                }
+                prev = cur;
+            }
+            if (seen_orphans != exp_orphans) {
+                mismatches.push_back("disk_orphan list disagrees with brute-force set");
+            }
+        }
         return mismatches;
     }
 };
@@ -280,11 +379,11 @@ inline void CacheCompletedBlocksForTest(CacheCoordinator& coordinator, std::span
 // holds for the point its progress publishes (OwnerTail::kCopiedIn), and
 // reserves those of `copy_in_point` for the slots whose blocks it allocates
 // (AdmissionResult::copy_in_blocks).
-inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,
-                                                   PrefixProbe&& prefix, GroupDemand prototype,
-                                                   const RequestProgress& progress, StateStep state_step,
-                                                   std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                                   std::optional<CopyInPoint> copy_in_point) {
+inline AdmissionOutcome AdmitOutcomeForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,
+                                            PrefixProbe&& prefix, GroupDemand prototype,
+                                            const RequestProgress& progress, StateStep state_step,
+                                            std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                            std::optional<CopyInPoint> copy_in_point) {
     std::vector<GroupDemand> demands;
     demands.reserve(tables.size());
     for (std::size_t i = 0; i < tables.size(); ++i) {
@@ -298,6 +397,27 @@ inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator
     }
     return coordinator.Admit(std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
                              /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+}
+
+inline AdmissionOutcome AdmitOutcomeForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,
+                                            std::int32_t num_tokens) {
+    return AdmitOutcomeForTest(coordinator, tables, coordinator.Prober().ProbePrefix({}),
+                               GroupDemand{.extent = DenseGrowth{num_tokens}}, RequestProgress{},
+                               StateStep{StateStep::Kind::kRotate}, /*copy_in_blocks=*/{},
+                               /*copy_in_point=*/std::nullopt);
+}
+
+inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,
+                                                   PrefixProbe&& prefix, GroupDemand prototype,
+                                                   const RequestProgress& progress, StateStep state_step,
+                                                   std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                                   std::optional<CopyInPoint> copy_in_point) {
+    AdmissionOutcome outcome = AdmitOutcomeForTest(coordinator, tables, std::move(prefix), prototype, progress,
+                                                   state_step, copy_in_blocks, copy_in_point);
+    if (auto* result = std::get_if<AdmissionResult>(&outcome)) {
+        return std::move(*result);
+    }
+    return std::nullopt;
 }
 
 inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,

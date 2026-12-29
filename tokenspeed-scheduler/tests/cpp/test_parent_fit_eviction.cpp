@@ -90,7 +90,8 @@ TEST(DeviceEvictionPlannerTest, RejectsInt64MaxDemandWithoutRoundingOverflow) {
     const std::array specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kPage}};
     auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
-    const DeviceEvictionPlanner planner{cache.Store(), CheckpointAging{}, /*evicts_segments=*/false};
+    const DeviceEvictionPlanner planner{cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{},
+                                        /*evicts_segments=*/false};
     std::array<BlockPlacementDemand, 1> demand{};
     demand[0].any_bucket_blocks = std::numeric_limits<std::int64_t>::max();
     EXPECT_FALSE(planner.CouldFitAfterEviction(demand, [](std::size_t) { return 0; }, nullptr));
@@ -363,17 +364,18 @@ TEST(DeviceSegmentAdmissionTest, AllPinnedPoolRejectsBeforeScanningAndRetriesAft
     std::vector<BlockTable> tables(1);
 
     // The capacity bound rejects the request before the scan can record a pin.
-    ASSERT_FALSE(AdmitForTest(cache, tables, kPage));
+    const AdmissionOutcome rejected = AdmitOutcomeForTest(cache, tables, kPage);
+    const auto* shortfall = std::get_if<AdmissionShortfall>(&rejected);
+    ASSERT_NE(shortfall, nullptr);
     const auto& tree = cache.Store().Boundaries();
     EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
-    EXPECT_TRUE(cache.LastAdmissionShortfall().shared);
-    EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
+    EXPECT_TRUE(shortfall->shared);
+    EXPECT_FALSE(shortfall->l1_mapped_host);
     EXPECT_EQ(tables[0].NumBlocks(), 0);
 
     pin.reset();
-    ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
-    EXPECT_FALSE(cache.LastAdmissionShortfall().shared);
-    EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
+    const AdmissionOutcome admitted = AdmitOutcomeForTest(cache, tables, kPage);
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admitted));
     cache.Free(tables);
 }
 
@@ -388,11 +390,17 @@ TEST(DeviceSegmentAdmissionTest, IneligibleWriteBackLayoutsStillEvictThroughTheB
         const CacheKey key{.group_id = 0, .content_hash = ContentHash{"old"}};
         auto block = device.AcquireBlock(0);
         cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, 1);
-        block.reset();
         // A cold request needs one parent per group, including the cached one.
         std::vector<BlockTable> tables(specs.size());
+        // On an unranked layout the walk discovers the pin and sets it aside.
+        const auto& index = cache.GroupPrefixIndex(0);
+        ASSERT_EQ(index.PotentiallyEvictableEntries(device), 1u);
+        ASSERT_FALSE(AdmitForTest(cache, tables, 1));
+        EXPECT_EQ(index.PotentiallyEvictableEntries(device), 0u);
+        block.reset();
+        EXPECT_EQ(index.PotentiallyEvictableEntries(device), 1u);
         ASSERT_TRUE(AdmitForTest(cache, tables, 1));
-        EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(device, key));
+        EXPECT_FALSE(index.Contains(device, key));
         cache.Free(tables);
     };
     const CacheGroupSpec full{.attn_kind = AttnKind::kFull, .block_granularity = kPage};
@@ -431,7 +439,8 @@ TEST_F(PinnedDeviceSubtreeTest, PlanningReportsPinsWithoutUpdatingTheTree) {
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{PrefixGranularity()}}};
     const auto prefix = cache.Prober().ProbePrefix({});
     const AdmissionPlanner planner{cache.Store(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
-    const DeviceEvictionPlanner evictions{cache.Store(), CheckpointAging{}, /*evicts_segments=*/true};
+    const DeviceEvictionPlanner evictions{cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{},
+                                          /*evicts_segments=*/true};
     std::pmr::monotonic_buffer_resource resource;
     const auto attempt = planner.Plan(evictions, &resource);
     ASSERT_TRUE(attempt.decisions);
@@ -464,8 +473,7 @@ TEST_F(PinnedDeviceSubtreeTest, AReleasedDescendantUnblocksItsAncestorsAcrossPla
     leaf.reset();
     PlanOnce();
     EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
-    ASSERT_TRUE(AdmitForTest(cache, tables, PrefixGranularity()));
-    EXPECT_FALSE(cache.LastAdmissionShortfall().shared);
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(AdmitOutcomeForTest(cache, tables, PrefixGranularity())));
     cache.Free(tables);
 }
 
@@ -585,9 +593,11 @@ TEST(DeviceSegmentAdmissionTest, AProtectedDescendantBlocksItsPathButLeavesASibl
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{kPage}}};
     const std::array claims{std::pair{0u, tip}};
-    const auto plan = planAdmission(cache.Store(), CheckpointAging{}, cache.Prober().ProbePrefix({}), demands,
-                                    std::nullopt, std::nullopt, {}, claims, /*evicts_segments=*/true);
-    ASSERT_TRUE(plan);
+    const auto outcome =
+        planAdmission(cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{}, cache.Prober().ProbePrefix({}),
+                      demands, std::nullopt, std::nullopt, {}, claims, /*evicts_segments=*/true);
+    const auto* plan = std::get_if<AdmissionPlan>(&outcome);
+    ASSERT_NE(plan, nullptr);
     ASSERT_EQ(plan->eviction.victims.size(), 1u);
     ASSERT_EQ(plan->eviction.victims.front().members.size(), 1u);
     EXPECT_EQ(plan->eviction.victims.front().members.front().location, other);
@@ -705,6 +715,50 @@ std::vector<std::vector<Member>> VictimsOf(const AdmissionPlan& plan) {
     return victims;
 }
 
+TEST(DeviceSegmentAdmissionTest, PinnedChainKeepsAnInterleavedSiblingInVictimOrder) {
+    BlockPool device(6, {1});
+    BlockPool host(6, {1});
+    const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    auto& tree = cache.Store().Boundaries();
+    const std::vector<std::string> left{"root", "middle", "tip"};
+    const std::vector<std::string> right{"root", "sibling", "tail"};
+    const auto first = tree.LinkPublication(CompletedPages{.prefix_hashes = left, .first_new_prefix_page = 0});
+    const auto second = tree.LinkPublication(CompletedPages{.prefix_hashes = right, .first_new_prefix_page = 1});
+    const auto add = [&](const std::string& hash, int position, std::uint64_t epoch) {
+        auto block = device.AcquireBlock(0);
+        cache.CacheDeviceBlock(block, {.group_id = 0, .content_hash = ContentHash{hash}}, position,
+                               CacheBoundaryKind::kChunk, epoch);
+        return block;
+    };
+    // The pin skips middle immediately. The shared root ranks after the
+    // sibling, so the scan must still remember it is blocked.
+    add("root", 0, 4);
+    add("middle", 1, 2);
+    auto pin = add("tip", 2, 1);
+    add("sibling", 1, 3);
+    add("tail", 2, 6);
+    add("other", 0, 5);
+
+    BlockTable table;
+    const std::array demands{GroupDemand{.table = &table, .extent = DenseGrowth{3 * kPage}}};
+    const auto plan = [&]<typename Planner>() {
+        const Planner evictions{cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{},
+                                /*evicts_segments=*/true};
+        return planAdmissionWith(cache.Store(), evictions, cache.Prober().ProbePrefix({}), demands, std::nullopt,
+                                 std::nullopt, {}, {}, nullptr);
+    };
+    const auto expected_outcome = plan.template operator()<WalkPlanner>();
+    const auto* expected = std::get_if<AdmissionPlan>(&expected_outcome);
+    ASSERT_NE(expected, nullptr);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto ranked_outcome = plan.template operator()<DeviceEvictionPlanner>();
+        const auto* ranked = std::get_if<AdmissionPlan>(&ranked_outcome);
+        ASSERT_NE(ranked, nullptr);
+        EXPECT_EQ(VictimsOf(*ranked), VictimsOf(*expected));
+    }
+}
+
 struct Request {
     std::vector<std::int32_t> tokens;
     std::vector<std::string> hashes;
@@ -740,21 +794,24 @@ protected:
         const std::vector<GroupDemand> replayed =
             Coordinator().Store().ReplayedDemands(Coordinator().Prober().ProbePrefix(probed), demands);
         const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
-            return planAdmissionWith<Planner>(
-                Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
-                Coordinator().Prober().ProbePrefix(probed), replayed.empty() ? demands : replayed, computed,
-                copy_in_point, /*shapes=*/{}, /*planned_claim_locations=*/{},
-                /*evicts_segments=*/std::get<1>(GetParam()), nullptr);
+            const Planner evictions{Coordinator().Store(), Coordinator().Evictor().GdsRanker(),
+                                    Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+                                    /*evicts_segments=*/std::get<1>(GetParam())};
+            return planAdmissionWith(Coordinator().Store(), evictions, Coordinator().Prober().ProbePrefix(probed),
+                                     replayed.empty() ? demands : replayed, computed, copy_in_point, /*shapes=*/{},
+                                     /*planned_claim_locations=*/{}, nullptr);
         };
         const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
-            const std::optional<AdmissionPlan> shortcut = plan.template operator()<CountingPlanner>(copy_in_point);
-            const std::optional<AdmissionPlan> walk = plan.template operator()<WalkPlanner>(copy_in_point);
-            EXPECT_EQ(shortcut.has_value(), walk.has_value());
-            if (shortcut && walk) {
+            const AdmissionPlanOutcome shortcut_outcome = plan.template operator()<CountingPlanner>(copy_in_point);
+            const AdmissionPlanOutcome walk_outcome = plan.template operator()<WalkPlanner>(copy_in_point);
+            const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
+            const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
+            EXPECT_EQ(shortcut != nullptr, walk != nullptr);
+            if (shortcut != nullptr && walk != nullptr) {
                 EXPECT_EQ(VictimsOf(*shortcut), VictimsOf(*walk));
                 EXPECT_EQ(CopyInsOf(*shortcut), CopyInsOf(*walk));
             }
-            return walk.has_value();
+            return walk != nullptr;
         };
         const bool fits = expect_same_plan(std::nullopt);
         // A prompt ending inside a page also reserves copy-in blocks, in
@@ -764,13 +821,14 @@ protected:
             expect_same_plan(prompt_tokens);
         }
 
-        const std::optional<AdmissionResult> result = Coordinator().Admit(
+        const AdmissionOutcome outcome = Coordinator().Admit(
             Coordinator().Prober().ProbePrefix(probed), demands,
             first_chunk ? RequestProgress{} : RequestProgress{.num_computed_tokens = request.computed}, {},
             std::nullopt, first_chunk ? std::nullopt : std::optional<std::uint64_t>{request.access_epoch},
             /*session_id=*/{}, /*cache_group_id=*/{});
-        EXPECT_EQ(result.has_value(), fits);
-        if (!result) {
+        const auto* result = std::get_if<AdmissionResult>(&outcome);
+        EXPECT_EQ(result != nullptr, fits);
+        if (result == nullptr) {
             return false;
         }
         if (first_chunk) {
@@ -970,20 +1028,24 @@ protected:
         const std::vector<GroupDemand> replayed =
             Coordinator().Store().ReplayedDemands(Coordinator().Prober().ProbePrefix(probed), demands);
         const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
-            return planAdmissionWith<Planner>(
-                Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
-                Coordinator().Prober().ProbePrefix(probed), replayed.empty() ? demands : replayed, computed,
-                copy_in_point, /*shapes=*/{}, /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
+            const Planner evictions{Coordinator().Store(), Coordinator().Evictor().GdsRanker(),
+                                    Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+                                    /*evicts_segments=*/false};
+            return planAdmissionWith(Coordinator().Store(), evictions, Coordinator().Prober().ProbePrefix(probed),
+                                     replayed.empty() ? demands : replayed, computed, copy_in_point, /*shapes=*/{},
+                                     /*planned_claim_locations=*/{}, nullptr);
         };
         const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
-            const std::optional<AdmissionPlan> shortcut = plan.template operator()<CountingPlanner>(copy_in_point);
-            const std::optional<AdmissionPlan> walk = plan.template operator()<WalkPlanner>(copy_in_point);
-            EXPECT_EQ(shortcut.has_value(), walk.has_value());
-            if (shortcut && walk) {
+            const AdmissionPlanOutcome shortcut_outcome = plan.template operator()<CountingPlanner>(copy_in_point);
+            const AdmissionPlanOutcome walk_outcome = plan.template operator()<WalkPlanner>(copy_in_point);
+            const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
+            const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
+            EXPECT_EQ(shortcut != nullptr, walk != nullptr);
+            if (shortcut != nullptr && walk != nullptr) {
                 EXPECT_EQ(VictimsOf(*shortcut), VictimsOf(*walk));
                 EXPECT_EQ(CopyInsOf(*shortcut), CopyInsOf(*walk));
             }
-            return walk.has_value();
+            return walk != nullptr;
         };
         const bool fits = expect_same_plan(std::nullopt);
         const auto prompt_tokens = static_cast<std::int32_t>(request.tokens.size());
@@ -991,13 +1053,14 @@ protected:
             expect_same_plan(prompt_tokens);
         }
 
-        const std::optional<AdmissionResult> result = Coordinator().Admit(
+        const AdmissionOutcome outcome = Coordinator().Admit(
             Coordinator().Prober().ProbePrefix(probed), demands,
             first_chunk ? RequestProgress{} : RequestProgress{.num_computed_tokens = request.computed}, {},
             std::nullopt, first_chunk ? std::nullopt : std::optional<std::uint64_t>{request.access_epoch},
             /*session_id=*/{}, /*cache_group_id=*/{});
-        EXPECT_EQ(result.has_value(), fits);
-        if (!result) {
+        const auto* result = std::get_if<AdmissionResult>(&outcome);
+        EXPECT_EQ(result != nullptr, fits);
+        if (result == nullptr) {
             return false;
         }
         if (first_chunk) {

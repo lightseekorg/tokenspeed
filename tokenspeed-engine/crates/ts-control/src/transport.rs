@@ -41,12 +41,18 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::runtime::Runtime;
+use tokio::{
+    runtime::Runtime,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 use ts_wire::{
     control::ControlReplySlim,
     decode_frames, encode_frames,
-    frames::{REQ_TYPE_CONTROL, REQ_TYPE_ENCODE},
-    handshake::{STATUS_HELLO, STATUS_READY},
+    frames::{
+        EncodeInputsReleased, REQ_TYPE_CONTROL, REQ_TYPE_ENCODE, REQ_TYPE_ENCODE_TRACKED,
+        REQ_TYPE_ENCODE_WITHDRAW,
+    },
+    handshake::{EncoderCapacity, EncoderInit, EncoderReady, STATUS_HELLO, STATUS_READY},
     BatchTokenIDOutSlim, ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineOutput,
     EngineRequest, HandshakeInitMessage, ReadyMessage,
 };
@@ -107,7 +113,8 @@ async fn dial(
     engine_index: u16,
     ready: &EngineCoreReadyResponse,
     init_timeout: Duration,
-) -> Result<(DealerSocket, PushSocket), TransportError> {
+    capacity: Option<EncoderCapacity>,
+) -> Result<(DealerSocket, PushSocket, bool), TransportError> {
     let identity = ts_wire::engine_identity(engine_index);
     let mut handshake = DealerSocket::with_options(options(identity));
     handshake.connect(handshake_address).await?;
@@ -123,18 +130,31 @@ async fn dial(
         .await
         .map_err(|_| TransportError::InitTimeout(init_timeout))??
         .into_vec();
-    let init: HandshakeInitMessage = decode_frames(&init[init.len() - 1..])?;
-    let ready_status = ReadyMessage {
-        status: Some(STATUS_READY.to_owned()),
-        ..hello
+    let payload = &init[init.len() - 1..];
+    let (addresses, tracked) = if capacity.is_some() {
+        let init: EncoderInit = decode_frames(payload)?;
+        (init.addresses, init.encode_input_window_v1)
+    } else {
+        (
+            decode_frames::<HandshakeInitMessage>(payload)?.addresses,
+            false,
+        )
     };
-    handshake
-        .send(message(encode_frames(&ready_status)))
-        .await?;
-    let (Some(input_address), Some(output_address)) = (
-        init.addresses.inputs.first(),
-        init.addresses.outputs.first(),
-    ) else {
+    let status = if tracked {
+        encode_frames(&EncoderReady {
+            status: STATUS_READY.to_owned(),
+            encode_input_window_v1: capacity,
+        })
+    } else {
+        encode_frames(&ReadyMessage {
+            status: Some(STATUS_READY.to_owned()),
+            ..hello
+        })
+    };
+    handshake.send(message(status)).await?;
+    let (Some(input_address), Some(output_address)) =
+        (addresses.inputs.first(), addresses.outputs.first())
+    else {
         return Err(TransportError::NoAddresses);
     };
 
@@ -149,7 +169,7 @@ async fn dial(
         output_address,
         "connected to the frontend"
     );
-    Ok((input, output))
+    Ok((input, output, tracked))
 }
 
 /// A message for the output socket.
@@ -194,11 +214,13 @@ fn spawn_output(runtime: &Runtime, mut output: PushSocket, engine_index: u16) ->
 
 /// Tell the frontend this engine is gone, so it fails what waits on it, and
 /// close the sockets.
-fn hang_up(outputs: &OutgoingSender, runtime: Option<Runtime>) {
+fn hang_up(outputs: &OutgoingSender, runtime: Option<Runtime>, drain: impl FnOnce(Instant)) {
     let _ = outputs.send(Outgoing::Frames(EngineOutput::Dead.to_frames()));
     if let Some(runtime) = runtime {
-        // Give the sentinel a moment to leave before the sockets close.
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+        // Give the sentinel time to leave even if the input reader exited.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        drain(deadline);
+        runtime.block_on(async { tokio::time::sleep_until(deadline.into()).await });
         runtime.shutdown_timeout(Duration::from_secs(1));
     }
 }
@@ -249,8 +271,13 @@ impl EngineTransport {
         init_timeout: Duration,
     ) -> Result<Self, TransportError> {
         let runtime = runtime("ts-transport")?;
-        let (mut input, output) =
-            runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
+        let (mut input, output, _) = runtime.block_on(dial(
+            handshake_address,
+            engine_index,
+            &ready,
+            init_timeout,
+            None,
+        ))?;
 
         let (request_tx, requests) = mpsc::channel();
         runtime.spawn(async move {
@@ -571,17 +598,57 @@ impl Frontend for EngineTransport {
 
 impl Drop for EngineTransport {
     fn drop(&mut self) {
-        hang_up(&self.outputs, self.runtime.take());
+        hang_up(&self.outputs, self.runtime.take(), |_| {});
+    }
+}
+
+// Limit the socket-to-loop backlog and the bytes put in one TP exchange.
+// One large inline video can travel alone. Small descriptors still take a
+// full unit so a burst cannot queue an unlimited number of them.
+const INTAKE_UNITS: usize = 1024;
+const INTAKE_UNIT_BYTES: usize = 64 << 10;
+
+fn intake_units(frames: &[Bytes]) -> u32 {
+    let bytes = frames.iter().map(Bytes::len).sum::<usize>();
+    bytes.div_ceil(INTAKE_UNIT_BYTES).clamp(1, INTAKE_UNITS) as u32
+}
+
+type QueuedInput = (Vec<Bytes>, Option<OwnedSemaphorePermit>);
+
+/// If the runtime stops while this message waits for capacity, hand it to
+/// the shutdown drain too. Its pixels may already be in shared memory.
+struct WaitingInput<'a> {
+    frames: Vec<Bytes>,
+    queue: &'a mpsc::Sender<QueuedInput>,
+}
+
+impl WaitingInput<'_> {
+    async fn enqueue(mut self, capacity: std::sync::Arc<Semaphore>) -> bool {
+        let permit = capacity
+            .acquire_many_owned(intake_units(&self.frames))
+            .await
+            .expect("intake semaphore is never closed");
+        let frames = std::mem::take(&mut self.frames);
+        self.queue.send((frames, Some(permit))).is_ok()
+    }
+}
+
+impl Drop for WaitingInput<'_> {
+    fn drop(&mut self) {
+        if !self.frames.is_empty() {
+            let _ = self.queue.send((std::mem::take(&mut self.frames), None));
+        }
     }
 }
 
 /// An EPD encode server's connection to its frontend: the first encode
-/// rank's. It takes encode requests, each as its frames without the type
-/// frame (`[payload, aux...]`), for the encode loop to decode and relay;
+/// rank's. Legacy requests carry just their payload frames for the
+/// loop to decode. Tracked inputs retain their ticket envelope;
 /// a control call is answered as one this server does not take, and any
 /// other message is dropped.
 pub struct EncodeIntake {
-    messages: mpsc::Receiver<Vec<Bytes>>,
+    engine_index: u16,
+    messages: mpsc::Receiver<QueuedInput>,
     outputs: OutgoingSender,
     runtime: Option<Runtime>,
 }
@@ -595,11 +662,28 @@ impl EncodeIntake {
         ready: EngineCoreReadyResponse,
         init_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::connect_with_capacity(handshake_address, engine_index, ready, init_timeout, None)
+    }
+
+    /// Offer the common input limits to frontends requesting admission.
+    pub fn connect_with_capacity(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        capacity: Option<EncoderCapacity>,
+    ) -> Result<Self, TransportError> {
         let runtime = runtime("ts-encode-intake")?;
-        let (mut input, output) =
-            runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
+        let (mut input, output, tracked) = runtime.block_on(dial(
+            handshake_address,
+            engine_index,
+            &ready,
+            init_timeout,
+            capacity,
+        ))?;
         let outputs = spawn_output(&runtime, output, engine_index);
         let (incoming, messages) = mpsc::channel();
+        let capacity = std::sync::Arc::new(Semaphore::new(INTAKE_UNITS));
         let replies = outputs.clone();
         runtime.spawn(async move {
             loop {
@@ -611,9 +695,27 @@ impl EncodeIntake {
                     }
                 };
                 match frames.first().map(|frame| frame.as_ref()) {
-                    Some([REQ_TYPE_ENCODE]) => {
-                        frames.remove(0);
-                        if incoming.send(frames).is_err() {
+                    Some(
+                        [kind @ (REQ_TYPE_ENCODE
+                        | REQ_TYPE_ENCODE_TRACKED
+                        | REQ_TYPE_ENCODE_WITHDRAW)],
+                    ) => {
+                        if *kind == REQ_TYPE_ENCODE && !tracked {
+                            frames.remove(0);
+                        } else if !tracked
+                            || *kind == REQ_TYPE_ENCODE
+                            || !frames.get(1).is_some_and(|ticket| ticket.len() == 8)
+                            || (*kind == REQ_TYPE_ENCODE_WITHDRAW && frames.len() != 2)
+                            || (*kind == REQ_TYPE_ENCODE_TRACKED && frames.len() < 3)
+                        {
+                            tracing::warn!("dropping an invalid encoder ticket");
+                            continue;
+                        }
+                        let waiting = WaitingInput {
+                            frames,
+                            queue: &incoming,
+                        };
+                        if !waiting.enqueue(capacity.clone()).await {
                             return;
                         }
                     }
@@ -644,6 +746,7 @@ impl EncodeIntake {
             }
         });
         Ok(Self {
+            engine_index,
             messages,
             outputs,
             runtime: Some(runtime),
@@ -652,19 +755,54 @@ impl EncodeIntake {
 }
 
 impl Intake for EncodeIntake {
+    fn shutdown(&mut self, discard: &mut dyn FnMut(Vec<Bytes>)) {
+        // Release permits as we go so the reader can reach descriptors
+        // behind a full queue while the frontend receives the sentinel.
+        hang_up(&self.outputs, self.runtime.take(), |deadline| {
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                let Ok((frames, _)) = self.messages.recv_timeout(left) else {
+                    break;
+                };
+                discard(frames);
+            }
+        });
+        // The socket reader owns the only sender. Its last WaitingInput
+        // can arrive during cancellation, even after shutdown_timeout.
+        for (frames, _) in &self.messages {
+            discard(frames);
+        }
+    }
+
+    fn inputs_released(
+        &mut self,
+        tickets: Vec<u64>,
+    ) -> Result<(), crate::event_loop::DataPlaneError> {
+        let reply = EncodeInputsReleased {
+            engine_index: self.engine_index,
+            tickets,
+        };
+        self.outputs
+            .send(Outgoing::Frames(encode_frames(&reply)))
+            .map_err(|_| crate::event_loop::DataPlaneError("encoder output channel closed".into()))
+    }
+
     fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>> {
         let first = if wait.is_zero() {
             self.messages.try_recv().ok()
         } else {
             self.messages.recv_timeout(wait).ok()
         };
-        first.into_iter().chain(self.messages.try_iter()).collect()
+        // Keep the permits until the entire batch has been selected.
+        let batch: Vec<_> = first.into_iter().chain(self.messages.try_iter()).collect();
+        batch.into_iter().map(|(frames, _)| frames).collect()
     }
 }
 
 impl Drop for EncodeIntake {
     fn drop(&mut self) {
-        hang_up(&self.outputs, self.runtime.take());
+        if let Some(runtime) = self.runtime.take() {
+            hang_up(&self.outputs, Some(runtime), |_| {});
+        }
     }
 }
 
@@ -692,6 +830,66 @@ mod tests {
             runtime: None,
         };
         (transport, request_tx, sent)
+    }
+
+    #[test]
+    fn shutdown_drains_inputs_behind_a_full_queue() {
+        let (incoming, messages) = mpsc::channel();
+        let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = runtime("intake-stop").unwrap();
+        let capacity = std::sync::Arc::new(Semaphore::new(1));
+        let (ready, waiting) = mpsc::channel();
+        runtime.spawn(async move {
+            for id in [1u8, 2, 3] {
+                let input = WaitingInput {
+                    frames: vec![Bytes::from(vec![id])],
+                    queue: &incoming,
+                };
+                ready.send(id).unwrap();
+                input.enqueue(capacity.clone()).await;
+            }
+        });
+        for id in [1, 2] {
+            assert_eq!(waiting.recv_timeout(Duration::from_secs(3)).unwrap(), id);
+        }
+        let mut intake = EncodeIntake {
+            engine_index: 0,
+            messages,
+            outputs,
+            runtime: Some(runtime),
+        };
+        let mut drained = Vec::new();
+        intake.shutdown(&mut |frames| drained.push(frames[0][0]));
+        assert_eq!(drained, [1, 2, 3]);
+    }
+
+    #[test]
+    fn encode_intake_holds_capacity_until_handoff() {
+        let (incoming, messages) = mpsc::channel();
+        let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
+        let mut intake = EncodeIntake {
+            engine_index: 0,
+            messages,
+            outputs,
+            runtime: None,
+        };
+        let capacity = std::sync::Arc::new(Semaphore::new(3));
+        let header = Bytes::from_static(b"image");
+        let frames = vec![header.clone(), Bytes::from(vec![0; INTAKE_UNIT_BYTES])];
+        for message in [vec![header.clone()], frames.clone()] {
+            let permit = capacity
+                .clone()
+                .try_acquire_many_owned(intake_units(&message))
+                .unwrap();
+            incoming.send((message, Some(permit))).unwrap();
+        }
+        assert!(capacity.try_acquire().is_err());
+        assert_eq!(intake.receive(Duration::ZERO), [vec![header], frames]);
+        assert_eq!(capacity.available_permits(), 3);
+
+        // Many references to one frame model a large multipart video.
+        let video = vec![Bytes::from(vec![0; INTAKE_UNIT_BYTES]); INTAKE_UNITS + 1];
+        assert_eq!(intake_units(&video) as usize, INTAKE_UNITS);
     }
 
     fn call(call_id: i64, method: &str, args: Vec<Value>) -> EngineRequest {

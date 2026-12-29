@@ -39,6 +39,8 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     _select_mv,
     _use_mv,
     mm,
+    mv_gate_rmsnorm_gated_sigmoid,
+    mv_gate_rmsnorm_gated_sigmoid_supported,
     mv_rmsnorm,
     mv_rmsnorm_gated_sigmoid,
     mv_rmsnorm_gated_sigmoid_supported,
@@ -61,6 +63,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
     _PREFERRED_LAST_M,
     _ROWS_PER_PROGRAM,
     _config,
+    gluon_gate_gemv_gated_norm_gfx950,
     gluon_gated_norm_gemv_a16w16_gfx950,
     gluon_gemv_a16w16_gfx950,
     gluon_rmsnorm_gemv_a16w16_gfx950,
@@ -68,6 +71,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
     launch_gluon_gemv_a16w16_gfx950,
     launch_gluon_rmsnorm_gemv_a16w16_gfx950,
     prefers_gluon_gemv_a16w16_gfx950,
+    supports_gluon_rmsnorm_gemv_a16w16_gfx950,
 )
 
 # The kernel accumulates in FP32 and rounds once, so it differs from the FP32
@@ -95,15 +99,19 @@ def _reference(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return torch_mm(x.double(), w.double(), None, None, x.dtype)
 
 
-# Every shape on the single-row FMA tile and the 2..16-row MFMA tile in both
-# dtypes, and BF16 on a partial and a full MFMA tile; row counts inside the
-# MFMA bucket are a runtime argument of one binary. The measured shapes' tile
-# height per row bucket: test_measured_tile_heights_match_reference.
+# Every shape on the single-row FMA tile, the 2..16-row MFMA tile and the
+# tall 32- and 64-row tiles in both dtypes, and BF16 on a partial and a full
+# tile of each; row counts inside a bucket are a runtime argument of one
+# binary. The measured shapes' tile height per row bucket:
+# test_measured_tile_heights_match_reference.
 @pytest.mark.parametrize(
     "m,dtype",
     [
-        *(pytest.param(m, torch.bfloat16, id=f"{m}-bf16") for m in (1, 5, 16)),
-        *(pytest.param(m, torch.float16, id=f"{m}-fp16") for m in (1, 2)),
+        *(
+            pytest.param(m, torch.bfloat16, id=f"{m}-bf16")
+            for m in (1, 5, 16, 17, 32, 40, 64)
+        ),
+        *(pytest.param(m, torch.float16, id=f"{m}-fp16") for m in (1, 2, 24, 48)),
     ],
 )
 @pytest.mark.parametrize("n,k", _SHAPES)
@@ -172,8 +180,8 @@ def test_gemv_honors_activation_and_output_row_strides():
 def test_gemv_rejects_unsupported_shapes():
     w = torch.empty(64, 128, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="does not support"):
-        x = torch.empty(17, 128, device="cuda", dtype=torch.bfloat16)
-        launch_gluon_gemv_a16w16_gfx950(x, w, x.new_empty(17, 64))
+        x = torch.empty(65, 128, device="cuda", dtype=torch.bfloat16)
+        launch_gluon_gemv_a16w16_gfx950(x, w, x.new_empty(65, 64))
     with pytest.raises(ValueError, match="contiguous"):
         x = torch.empty(1, 64, device="cuda", dtype=torch.bfloat16)
         launch_gluon_gemv_a16w16_gfx950(x, w[:, :64], x.new_empty(1, 64))
@@ -280,11 +288,11 @@ def test_gemv_compiles_once_per_row_bucket():
         x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
         launch_gluon_gemv_a16w16_gfx950(x, w, x.new_empty(m, n))
 
-    # Warm the M = 1 and M = 2..16 buckets.
-    run(1)
-    run(2)
+    # Warm the M = 1, M = 2..16, 17..32 and 33..64 buckets.
+    for m in (1, 2, 17, 33):
+        run(m)
     with assert_no_triton_compile(gluon_gemv_a16w16_gfx950):
-        for m in range(1, 17):
+        for m in range(1, 65):
             run(m)
 
 
@@ -373,19 +381,25 @@ def test_gemv_caps_the_tile_of_a_wide_weight():
 
 
 # Row counts each M bucket of _PREFERRED_BUCKETS covers.
-_BUCKET_ROWS = {1: range(1, 2), 4: range(2, 5), 16: range(5, 17)}
+_BUCKET_ROWS = {
+    1: range(1, 2),
+    4: range(2, 5),
+    16: range(5, 17),
+    32: range(17, 33),
+    64: range(33, 65),
+}
 
 
 def test_selection_takes_the_gemv_on_every_listed_bucket():
     # A listed entry the GEMV cannot serve (say a K that is not a multiple of
-    # 16) or a bucket other than 1, 4 or 16 would never be selected, silently
+    # 16) or a bucket other than 1, 4, 16, 32 or 64 would never be selected, silently
     # keeping the slower default. Row counts with a measured row-CTA tile
     # keep that tile.
     for (n, k), buckets in _PREFERRED_BUCKETS.items():
         for bucket in buckets:
             assert bucket in _BUCKET_ROWS, ((n, k), bucket)
             for m in _BUCKET_ROWS[bucket]:
-                if m > _PREFERRED_LAST_M.get((n, k), 16):
+                if m > _PREFERRED_LAST_M.get((n, k), 64):
                     continue
                 selected = _select_mv(
                     m,
@@ -425,7 +439,7 @@ def _row_strided(m, width, k, offset):
     return wide[:, offset : offset + k]
 
 
-@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 12, 16])
+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 12, 16, 17, 24, 32, 33, 48, 64])
 def test_mm_takes_the_gemv_for_row_strided_rows(m):
     """A column slice of wider rows takes the GEMV that the same rows,
     contiguous, take, and gives the same bits."""
@@ -455,6 +469,39 @@ def test_row_strided_rows_compile_nothing_new():
             launch_gluon_gemv_a16w16_gfx950(x.contiguous(), w, expected)
             assert torch.equal(mm(x, w), expected), width
         torch.cuda.synchronize()
+
+
+def test_warmup_prepares_every_row_strided_gate_row_count():
+    """Under warmup a chunk-sized mm on the gate's weight, which the GEMV
+    never takes, compiles the GEMV of every row count 1-64 that the gate's
+    row-strided input sends it, tall tiles included."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from utils import assert_warmup_covers
+
+    w = torch.randn(_GATE_N, _GATE_K, device="cuda", dtype=torch.bfloat16) / 11
+    x = _row_strided(64, _PROJ, _GATE_K, _PROJ - _GATE_K)
+    chunk = torch.randn(1024, _GATE_K, device="cuda", dtype=torch.bfloat16)
+
+    def run(m):
+        assert _use_mv(x[:m], w, None), m
+        mm(x[:m], w)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            mm(chunk, w)
+
+    assert_warmup_covers((gluon_gemv_a16w16_gfx950,), warm, run, tuple(range(1, 65)))
+
+
+def test_gate_rows_do_not_depend_on_the_batch_in_a_tall_bucket():
+    """A tall bucket's tile is fixed, so inside one a row's bits do not
+    depend on the batch's row count."""
+    w = torch.randn(_GATE_N, _GATE_K, device="cuda", dtype=torch.bfloat16) / 11
+    x = _row_strided(64, _PROJ, _GATE_K, _PROJ - _GATE_K)
+    for rows in ((17, 24, 32), (33, 48, 64)):
+        outs = [mm(x[:m], w) for m in rows]
+        for out in outs[1:]:
+            assert torch.equal(out[: rows[0]], outs[0]), rows
 
 
 def test_row_strided_rows_take_the_gemv_only_where_it_serves():
@@ -556,6 +603,89 @@ def test_gated_norm_gemv_leaves_other_rows_and_heads_to_two_launches():
     assert not mv_rmsnorm_gated_sigmoid_supported(gate, norm_weight[:64], weight)
 
 
+def _kda_output(m: int, generator: torch.Generator):
+    """GLM-5.3-Flash's TP4 KDA output norm inputs: core rows of 16 heads with
+    per-head scales, the output gate's up-projection input as the strided
+    last columns of the fused projection, its weight and the norm weight."""
+    heads, head_dim = _GATE_N // 128, 128
+    scale = torch.rand((m, heads, 1), device="cuda", generator=generator) * 4 + 0.05
+    x = torch.randn((m, heads, head_dim), device="cuda", generator=generator)
+    x = (x * scale).to(torch.bfloat16).reshape(m, _GATE_N)
+    projected = torch.randn(
+        (m, _PROJ), dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+    g_a = projected[:, _PROJ - _GATE_K :]
+    weight = (
+        torch.randn(
+            (_GATE_N, _GATE_K), dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        / 8
+    )
+    norm_weight = torch.randn(head_dim, device="cuda", generator=generator) * 0.2 + 1
+    return x, g_a, weight, norm_weight.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("m", [2, 3, 6, 8, 12, 16])
+def test_gate_gemv_gated_norm_matches_the_gemv_then_the_gated_norm(m):
+    """One launch reproduces ``mm`` on the gate input (the decode GEMV, with
+    the input a strided view as the KDA projection leaves it) and
+    ``rmsnorm_gated_sigmoid`` bit for bit."""
+    generator = torch.Generator(device="cuda").manual_seed(20261224 + m)
+    x, g_a, weight, norm_weight = _kda_output(m, generator)
+    assert not g_a.is_contiguous()
+    assert mv_gate_rmsnorm_gated_sigmoid_supported(g_a, weight, norm_weight)
+    expected = rmsnorm_gated_sigmoid(
+        x, mm(g_a, weight), norm_weight, 1e-6, _GATE_N // 128, 128, enable_pdl=False
+    )
+    actual = torch.full_like(expected, float("nan"))
+    mv_gate_rmsnorm_gated_sigmoid(x, g_a, weight, norm_weight, 1e-6, actual)
+    assert torch.equal(actual, expected)
+    # Without a destination it allocates one.
+    assert torch.equal(
+        mv_gate_rmsnorm_gated_sigmoid(x, g_a, weight, norm_weight, 1e-6), expected
+    )
+
+
+@pytest.mark.parametrize("m", [1, 17, 48, 64])
+def test_gate_gemv_gated_norm_leaves_other_rows_to_two_launches(m):
+    """A single row takes the GEMV's FMA tile and past 16 rows mm takes its own
+    GEMM: neither is the MFMA tile the launch reproduces."""
+    generator = torch.Generator(device="cuda").manual_seed(7 + m)
+    _, g_a, weight, norm_weight = _kda_output(m, generator)
+    assert not mv_gate_rmsnorm_gated_sigmoid_supported(g_a, weight, norm_weight)
+
+
+def test_gate_gemv_gated_norm_leaves_unsupported_heads_and_layouts():
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    _, g_a, weight, norm_weight = _kda_output(6, generator)
+    # Heads narrower than 128 values.
+    assert not mv_gate_rmsnorm_gated_sigmoid_supported(g_a, weight, norm_weight[:64])
+    # A gate input mm does not take the GEMV for (rows 6 elements past a
+    # multiple of 16 apart).
+    assert not mv_gate_rmsnorm_gated_sigmoid_supported(
+        _row_strided(6, _PROJ + 6, _GATE_K, 0), weight, norm_weight
+    )
+
+
+def test_gate_gemv_gated_norm_compiles_once_for_every_row_count():
+    """Rows and row strides are runtime arguments of one binary."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+
+    def run(m, width=_PROJ):
+        x, _, weight, norm_weight = _kda_output(m, generator)
+        g_a = _row_strided(m, width, _GATE_K, width - _GATE_K)
+        mv_gate_rmsnorm_gated_sigmoid(x, g_a, weight, norm_weight, 1e-6)
+
+    run(2)
+    torch.cuda.synchronize()
+    with assert_no_triton_compile(gluon_gate_gemv_gated_norm_gfx950):
+        for m in range(2, 17):
+            run(m)
+        run(6, 4096)
+        run(12, 8192)
+        torch.cuda.synchronize()
+
+
 # Both row buckets (2..4 and 5..8), each with and without the KV norm.
 @pytest.mark.parametrize("m,with_kv", [(3, True), (8, True), (2, False), (5, False)])
 def test_rmsnorm_gemv_matches_the_fused_norm_then_mm(m, with_kv):
@@ -629,6 +759,15 @@ def test_rmsnorm_gemv_compiles_once_per_norm_bucket():
     with assert_no_triton_compile(gluon_rmsnorm_gemv_a16w16_gfx950):
         for m in range(2, 9):
             run(m)
+
+
+def test_rmsnorm_gemv_takes_only_the_sixteen_row_tile():
+    """The RMSNorm GEMV runs the 16-row MFMA tile only, not the GEMV's tall
+    tiles past 16 rows."""
+    n, k = 6400, 1536
+    assert supports_gluon_rmsnorm_gemv_a16w16_gfx950(16, n, k)
+    assert not supports_gluon_rmsnorm_gemv_a16w16_gfx950(17, n, k)
+    assert not supports_gluon_rmsnorm_gemv_a16w16_gfx950(64, n, k)
 
 
 def test_rmsnorm_gemv_leaves_other_rows_to_two_launches():

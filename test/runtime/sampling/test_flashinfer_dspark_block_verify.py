@@ -54,6 +54,7 @@ register_cuda_ci(
     disabled_on_runners_reason="The flashinfer sampling backend runs on NVIDIA GPUs.",
 )
 
+from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available  # noqa: E402
 from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
     block_verify,
     common,
@@ -63,6 +64,7 @@ from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
     verify_coins,
 )
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from tokenspeed_kernel.thirdparty.deepgemm import has_cublaslt_gemm_nt  # noqa: E402
 
 from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
     LogitsProcessorOutput,
@@ -76,6 +78,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (  # noqa: E402
     DSparkVanillaMarkov,
     dspark_sampled_workspace,
     sample_dspark_block_sampled,
+    sample_dspark_block_sampled_inplace,
 )
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackendConfig,
@@ -279,8 +282,11 @@ def test_verify_target_law_on_filter_changes(
         assert torch.equal(actual, target())
 
 
+@pytest.mark.parametrize("base_dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
-def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
+def test_block_verified_markov_drafts_follow_the_target_joint_law(
+    monkeypatch, base_dtype: torch.dtype
+):
     """Two emitted tokens follow the target's joint law under block verify.
 
     Each round samples a two-step Markov chain per request and block-verifies
@@ -311,7 +317,7 @@ def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
     # Proposals: the first two target rows plus noise on the same support.
     base_logits = target[:BLOCK].repeat(rows, 1, 1)
     base_logits[..., :SUPPORT] += torch.randn(rows, BLOCK, SUPPORT) * 0.7
-    base_logits = base_logits.cuda()
+    base_logits = base_logits.to(device="cuda", dtype=base_dtype)
     markov = _markov_head()
     workspace = _workspace(backend, rows)
     draft_probs = _draft_probs()
@@ -461,15 +467,20 @@ def _busy_round(
 
 
 def _run_round(state: _Round, capacity: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Draft and block-verify the first ``capacity`` rows, as one graph does.
+    """Draft in place and block-verify the first ``capacity`` rows.
+
+    Clones the active slice of ``state.base_logits`` inside the captured
+    region so ``sample_dspark_block_sampled_inplace`` mirrors the drafter's
+    in-place accumulation into freshly produced base logits.
 
     Returns:
         The verifier's ``[capacity * WIDTH]`` int32 predictions and
         ``[capacity]`` int32 emitted lengths, views of its output buffers.
     """
     rows = slice(0, capacity)
-    sample_dspark_block_sampled(
-        state.base_logits[rows],
+    step_logits = state.base_logits[rows].clone()
+    sample_dspark_block_sampled_inplace(
+        step_logits,
         state.candidates[rows, 0],
         state.markov,
         state.slots[rows],
@@ -505,24 +516,30 @@ def _assert_emitted_tokens_valid(predict: torch.Tensor, lengths: torch.Tensor) -
 
 
 def _assert_busy_replay_matches_eager(
-    state: _Round, capacity: int
+    state: _Round, capacity: int, stream: torch.cuda.Stream
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """A captured round reproduces the eager round's outputs and laws.
 
     Returns:
         ``(predict, lengths)`` from the verified eager round.
     """
-    predict, lengths = (t.clone() for t in _run_round(state, capacity))
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        predict, lengths = (t.clone() for t in _run_round(state, capacity))
+    stream.synchronize()
     proposals = state.candidates[:capacity].clone()
     laws = state.draft_probs.clone()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=stream):
         graph_predict, graph_lengths = _run_round(state, capacity)
     state.candidates[:capacity, 1:] = -1
     # Drafting writes only the BLOCK proposal columns; the bonus column stays
     # zero.
     state.draft_probs[state.slots[:capacity], :BLOCK] = -5.0
-    graph.replay()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
     torch.testing.assert_close(graph_predict, predict, rtol=0, atol=0)
     torch.testing.assert_close(graph_lengths, lengths, rtol=0, atol=0)
     torch.testing.assert_close(state.candidates[:capacity], proposals, rtol=0, atol=0)
@@ -533,7 +550,7 @@ def _assert_busy_replay_matches_eager(
 
 
 def _assert_idle_replay_stays_on_padding(
-    state: _Round, capacity: int
+    state: _Round, capacity: int, stream: torch.cuda.Stream
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """A round over padding rows only leaves every live slot's laws alone.
 
@@ -545,11 +562,16 @@ def _assert_idle_replay_stays_on_padding(
     """
     state.slots[:capacity] = POOL
     live_laws = state.draft_probs[:POOL].clone()
-    _run_round(state, capacity)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _run_round(state, capacity)
+    stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=stream):
         predict, lengths = _run_round(state, capacity)
-    graph.replay()
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
     _assert_emitted_tokens_valid(predict, lengths)
     torch.testing.assert_close(state.draft_probs[:POOL], live_laws, rtol=0, atol=0)
     graph.reset()
@@ -572,8 +594,16 @@ def test_dp_local_capacities_replay_drafting_and_block_verify(monkeypatch):
         rejection_method="block",
         synthetic_acceptance_length=None,
     )
-    _run_round(state, 4)
-    torch.cuda.synchronize()
+    utils = _kernel_test_utils()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with utils.recorded_triton_launches() as launched:
+        with torch.cuda.stream(stream):
+            _run_round(state, 4)
+    stream.synchronize()
+    if fused_topk_topp_available and has_cublaslt_gemm_nt():
+        assert state.workspace.kernel_ws.draw_stats is not None
+        assert "_dspark_markov_stage1_readonly_kernel" in launched
     kernels = (
         block_verify._prefix_ratios,
         block_verify._residual_mass,
@@ -584,15 +614,17 @@ def test_dp_local_capacities_replay_drafting_and_block_verify(monkeypatch):
         verify_coins._chain_verify_coins,
         dspark_markov._dspark_markov_init_kernel,
         dspark_markov._dspark_markov_stage1_kernel,
+        dspark_markov._dspark_markov_stage1_vector_kernel,
+        dspark_markov._dspark_markov_stage1_readonly_kernel,
         dspark_markov._dspark_markov_stage1_triton_dot_kernel,
         dspark_markov._dspark_markov_stage2_norm_kernel,
         dspark_markov._dspark_scatter_and_mass_kernel,
         dspark_markov._dspark_scatter_filtered_kernel,
         dspark_markov._dspark_select_and_embed_kernel,
     )
-    with _kernel_test_utils().assert_no_triton_compile(*kernels):
-        _assert_busy_replay_matches_eager(state, 4)
-        _assert_idle_replay_stays_on_padding(state, 2)
+    with utils.assert_no_triton_compile(*kernels):
+        _assert_busy_replay_matches_eager(state, 4, stream)
+        _assert_idle_replay_stays_on_padding(state, 2, stream)
 
 
 @torch.inference_mode()
@@ -611,8 +643,16 @@ def test_dp_local_capacities_replay_drafting_and_synthetic_verify(monkeypatch):
         rejection_method="synthetic",
         synthetic_acceptance_length=2.0,
     )
-    _run_round(state, 4)
-    torch.cuda.synchronize()
+    utils = _kernel_test_utils()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with utils.recorded_triton_launches() as launched:
+        with torch.cuda.stream(stream):
+            _run_round(state, 4)
+    stream.synchronize()
+    if fused_topk_topp_available and has_cublaslt_gemm_nt():
+        assert state.workspace.kernel_ws.draw_stats is not None
+        assert "_dspark_markov_stage1_readonly_kernel" in launched
     kernels = (
         synthetic._synthetic_target_partials,
         synthetic._synthetic_target_reduce,
@@ -622,15 +662,17 @@ def test_dp_local_capacities_replay_drafting_and_synthetic_verify(monkeypatch):
         verify_coins._chain_verify_coins,
         dspark_markov._dspark_markov_init_kernel,
         dspark_markov._dspark_markov_stage1_kernel,
+        dspark_markov._dspark_markov_stage1_vector_kernel,
+        dspark_markov._dspark_markov_stage1_readonly_kernel,
         dspark_markov._dspark_markov_stage1_triton_dot_kernel,
         dspark_markov._dspark_markov_stage2_norm_kernel,
         dspark_markov._dspark_scatter_and_mass_kernel,
         dspark_markov._dspark_scatter_filtered_kernel,
         dspark_markov._dspark_select_and_embed_kernel,
     )
-    with _kernel_test_utils().assert_no_triton_compile(*kernels):
-        _, busy_lengths = _assert_busy_replay_matches_eager(state, 4)
-        _, idle_lengths = _assert_idle_replay_stays_on_padding(state, 2)
+    with utils.assert_no_triton_compile(*kernels):
+        _, busy_lengths = _assert_busy_replay_matches_eager(state, 4, stream)
+        _, idle_lengths = _assert_idle_replay_stays_on_padding(state, 2, stream)
     assert (busy_lengths == 2).all()
     assert (idle_lengths == 2).all()
 

@@ -1635,13 +1635,13 @@ def _gdn_selected_requests(mask, selected, B, BLOCK: tl.constexpr):
     tl.store(selected + B, count)
 
 
-def _retained_fold_tiles(geometry, state_dtype, capacity):
+def _retained_fold_tiles(geometry, state_dtype, capacity, *, fp32_tile_limit):
     platform = current_platform()
     heads, value_heads, key_dim, value_dim = geometry
     use_bf16_dot = platform.is_nvidia and state_dtype != torch.float32
     single_history_tile = capacity <= GDN_HISTORY_TILE.value
     wide_values = use_bf16_dot and single_history_tile
-    key_tile_limit = 64 if use_bf16_dot else 32
+    key_tile_limit = 64 if use_bf16_dot else fp32_tile_limit
     value_tile_limit = 128 if wide_values else key_tile_limit
     bk = max(16, min(triton.next_power_of_2(key_dim), key_tile_limit))
     bv = max(16, min(triton.next_power_of_2(value_dim), value_tile_limit))
@@ -1699,7 +1699,7 @@ def triton_gdn_retained_commit(
             request_mask, request_workspace, batch, BLOCK=128, num_warps=4
         )
     tiles, cta_budget, config = _retained_fold_tiles(
-        geometry, state_dtype, records.shape[2]
+        geometry, state_dtype, records.shape[2], fp32_tile_limit=32
     )
     enable_pdl = pdl_enabled()
     ctas_per_layer = min(batch * tiles, triton.cdiv(cta_budget, layers))
@@ -1775,6 +1775,22 @@ def triton_gdn_retained_conv_update(
     )
 
 
+def _retained_round_launch(geometry, state_dtype, capacity, layers, batch):
+    platform = current_platform()
+    split_first = platform.is_cdna4
+    tiles, budget, config = _retained_fold_tiles(
+        geometry, state_dtype, capacity, fp32_tile_limit=64 if split_first else 32
+    )
+    splits = triton.cdiv(budget, layers * batch)
+    if split_first:
+        # A single request can overflow or end in an otherwise idle batch.
+        # Keep adjacent splits of each page busy even if its neighbors skip I/O.
+        splits = max(splits, triton.cdiv(platform.sm_count, layers))
+    splits = min(tiles, splits)
+    grid = (splits, layers, batch) if split_first else (batch, layers, splits)
+    return grid, dict(config, SPLIT_FIRST=split_first)
+
+
 @register_kernel(
     "attention",
     "gdn_retained_round",
@@ -1815,9 +1831,10 @@ def triton_gdn_retained_round(
     if batch == 0:
         return
     layers, slot_count, capacity, _ = records.shape
-    tiles, budget, config = _retained_fold_tiles(geometry, state_dtype, capacity)
-    splits = min(tiles, triton.cdiv(budget, layers * batch))
-    gdn_retained_round_kernel[(batch, layers, splits)](
+    grid, config = _retained_round_launch(
+        geometry, state_dtype, capacity, layers, batch
+    )
+    gdn_retained_round_kernel[grid](
         records,
         ring,
         slot_state,
@@ -1888,7 +1905,9 @@ def triton_gdn_retained_prefill(
     if batch == 0:
         return
     slot_count, capacity, _ = records.shape
-    tiles, budget, config = _retained_fold_tiles(geometry, initial.dtype, capacity)
+    tiles, budget, config = _retained_fold_tiles(
+        geometry, initial.dtype, capacity, fp32_tile_limit=32
+    )
     splits = min(tiles, triton.cdiv(budget, batch))
     gdn_retained_prefill_kernel[(batch, splits)](
         records,

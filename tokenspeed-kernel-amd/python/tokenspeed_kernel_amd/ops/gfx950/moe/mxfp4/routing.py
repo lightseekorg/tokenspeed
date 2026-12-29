@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 cdna4 = gl.amd.cdna4
 _ROUTE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -659,6 +660,7 @@ def sigmoid_bias_topk_row_gfx950(
     )
 
 
+@cached_launch
 @gluon.jit
 def gluon_sigmoid_bias_topk_gfx950(
     logits_ptr,

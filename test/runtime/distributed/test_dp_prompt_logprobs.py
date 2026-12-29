@@ -143,6 +143,7 @@ def _check_prompt_chunks(rank: int, device: torch.device, *, attn_tp_size: int):
     # NcclBackend looks up this key for torch.distributed collectives.
     # The registered process group selects Gloo for CPU tensors.
     process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+    process_group_manager.init_process_group(group, backend="gloo", name="lm_head_rows")
     set_global_backend(NcclBackend())
     vocab, hidden_size = 32768, 8
     # Dyadic products make the reference independent of cuBLAS's tiling.

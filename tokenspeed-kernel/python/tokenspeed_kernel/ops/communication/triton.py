@@ -27,6 +27,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.communication._triton.vocab_projection import VocabProjection
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 logger = logging.getLogger(__file__)
@@ -100,6 +101,7 @@ def triton_pack_channel_shards_for_a2a(
 
 
 __all__ = [
+    "VocabProjection",
     "triton_pack_channel_shards_for_a2a",
     "create_state",
     "TritonRSAGState",
@@ -415,11 +417,11 @@ def blockwise_barrier(
         block_id = get_flat_bid()
     flat_tid = get_flat_tid()
 
-    remote_ranks = tl.arange(0, world_size)
+    remote_ranks = tl.arange(0, triton.next_power_of_2(world_size))
     signal_pad_ptrs = signal_pad_ptrs.to(tl.pointer_type(tl.uint64))
-    remote_signal_pad_addrs = tl.load(signal_pad_ptrs + remote_ranks).to(
-        tl.pointer_type(tl.uint32)
-    )
+    remote_signal_pad_addrs = tl.load(
+        signal_pad_ptrs + remote_ranks, mask=remote_ranks < world_size, other=0
+    ).to(tl.pointer_type(tl.uint32))
     send_addrs = remote_signal_pad_addrs + block_id * world_size + rank
 
     local_signal_pad_addr = tl.load(signal_pad_ptrs + rank).to(

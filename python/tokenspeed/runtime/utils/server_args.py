@@ -145,6 +145,10 @@ def expert_placement_requested(server_args) -> bool:
     """
     return (
         server_args.ep_num_redundant_experts > 0
+        or (
+            server_args.draft_ep_num_redundant_experts is not None
+            and server_args.draft_ep_num_redundant_experts > 0
+        )
         or server_args.init_expert_location != "trivial"
         or server_args.expert_distribution_recorder_mode is not None
         or server_args.enable_eplb
@@ -181,13 +185,13 @@ def _checkpoint_architectures(
     elif is_object_store_uri(model):
         return None
     else:
-        import huggingface_hub.constants
-        from huggingface_hub import hf_hub_download, try_to_load_from_cache
-
+        from tokenspeed.runtime import model_hub
         from tokenspeed.runtime.utils.env import envs
 
         try:
-            path = try_to_load_from_cache(model, "config.json", revision=revision)
+            path = model_hub.try_to_load_from_cache(
+                model, "config.json", revision=revision
+            )
             if (
                 not isinstance(path, str)
                 and download
@@ -196,11 +200,11 @@ def _checkpoint_architectures(
                 from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
                 with get_lock(model):
-                    path = hf_hub_download(
+                    path = model_hub.hf_hub_download(
                         model,
                         "config.json",
                         revision=revision,
-                        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                        local_files_only=model_hub.is_offline(),
                     )
         except Exception:  # not a repo id, offline and not cached, unreachable
             return None
@@ -222,6 +226,7 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
     "Glm53FlashForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -253,6 +258,7 @@ DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
 # draft, a Muse Spark target's other drafts) keeps its regular layers.
 DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
+    "GlmLoopForConditionalGenerationNextN": ("GlmLoopForConditionalGeneration",),
     # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
     # draft's architecture to it).
     "Qwen4ExpForCausalLMNextN": (
@@ -693,6 +699,7 @@ class ServerArgs:
     ep_size: int = 1
     init_expert_location: str = "trivial"
     ep_num_redundant_experts: int = 0
+    draft_ep_num_redundant_experts: int | None = None
     ep_dispatch_algorithm: (
         Literal[
             "static",
@@ -763,6 +770,7 @@ class ServerArgs:
     # the node's replica leaders share for external control messages;
     # None turns it off.
     peer_prefix_port: int | None = None
+    peer_prefix_preconnect: bool = False
     # The host other replicas and the router reach this replica's endpoint at;
     # its name is host:port. None takes this host's detected address.
     peer_prefix_host: str | None = None
@@ -921,6 +929,7 @@ class ServerArgs:
     speculative_rejection_sample_method: Literal["standard", "block", "synthetic"] = (
         "standard"
     )
+    speculative_greedy_drafts: bool = False
     enable_replay_ssm: bool = True
     gdn_verify_backend: str = "triton"
     enable_deferred_gdn_state: bool = False
@@ -1535,6 +1544,12 @@ class ServerArgs:
 
         self.resolve_config_aliases()
 
+        if self.tokenizer_mode == "slow":
+            logger.warning(
+                "--tokenizer-mode slow is ignored: the engine always reads the "
+                "gateway's tokenizer."
+            )
+
         # Set missing default values
         if self.tokenizer is None:
             self.tokenizer = self.model
@@ -1542,7 +1557,13 @@ class ServerArgs:
         if self.served_model_name is None:
             self.served_model_name = self.model
 
-        if self.ep_num_redundant_experts > 0 and self.ep_dispatch_algorithm is None:
+        if (
+            self.ep_num_redundant_experts > 0
+            or (
+                self.draft_ep_num_redundant_experts is not None
+                and self.draft_ep_num_redundant_experts > 0
+            )
+        ) and self.ep_dispatch_algorithm is None:
             self.ep_dispatch_algorithm = "static"
 
         if self.seed is None:
@@ -2705,6 +2726,17 @@ class ServerArgs:
                     "and recorded, but the accepted length is forced and the "
                     "verify outcome is discarded."
                 )
+        if self.speculative_greedy_drafts and (
+            self.speculative_algorithm != "MTP"
+            or self.speculative_eagle_topk != 1
+            or self.speculative_draft_tree
+            or self.sampling_backend == "ascend_full"
+        ):
+            raise ValueError(
+                "--speculative-greedy-drafts requires an MTP chain "
+                "(--speculative-eagle-topk 1) and does not support the "
+                "ascend_full sampling backend"
+            )
         if self.speculative_algorithm is not None:
             self._validate_speculative_sampling()
 
@@ -2787,15 +2819,22 @@ class ServerArgs:
             )
 
     def resolve_communication(self):
+        from tokenspeed_kernel.ops.communication.iris_support import (
+            iris_kernels_supported,
+        )
+
         # Auto-enable allreduce fusion on supported single-node TP configurations,
         # and for Beam on Hopper or newer at any node count: across nodes Beam's
         # boundaries fuse only where the attention TP group has an MNNVL
         # workspace and keep the unfused chain otherwise (beam_sandwich_fusion.py).
+        # On AMD the fused all-reduce + norm runs on Iris; on GPUs outside Iris's
+        # architectures it is no faster than the unfused chain, so only GPUs
+        # with Iris kernels qualify.
         platform = current_platform()
         if (
             not self.enable_allreduce_fusion
             and not self.emulate_rank_zero
-            and (current_platform().is_hopper_plus or platform.is_amd)
+            and (platform.is_hopper_plus or iris_kernels_supported(platform))
             and (
                 self.mapping.nnodes == 1
                 or (self._beam_checkpoint and platform.is_hopper_plus)
@@ -3259,6 +3298,14 @@ class ServerArgs:
     def validate_peer_prefix_options(self):
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
+        decode_only = self.disaggregation_mode == "decode"
+        if self.peer_prefix_preconnect and (
+            self.peer_prefix_port is None or not self.enable_memory_saver or decode_only
+        ):
+            logger.warning(
+                "Skipping --peer-prefix-preconnect because there are no peer links "
+                "to warm on KV resume"
+            )
         if self.peer_prefix_port is None:
             if self.peer_prefix_max_host_landing_size is not None:
                 raise ValueError(
@@ -3269,7 +3316,6 @@ class ServerArgs:
                     "--peer-prefix-landing-tier requires --peer-prefix-port"
                 )
             return
-        decode_only = self.disaggregation_mode == "decode"
         # Decode only exports cached prefixes. Accept tier values from older launchers.
         if not decode_only or self.peer_prefix_landing_tier is not None:
             _require_choice(
@@ -4014,6 +4060,22 @@ class ServerArgs:
                 f"layers run with ep_size={self.mapping.moe.ep_size}; enable "
                 "expert parallelism (--ep-size > 1) or drop the redundant experts."
             )
+        if self.draft_ep_num_redundant_experts is not None:
+            if self.draft_ep_num_redundant_experts < 0:
+                raise ValueError(
+                    "--draft-ep-num-redundant-experts must be non-negative"
+                )
+            if (
+                self.draft_ep_num_redundant_experts > 0
+                and self.mapping.moe.ep_size <= 1
+            ):
+                raise ValueError(
+                    "--draft-ep-num-redundant-experts "
+                    f"{self.draft_ep_num_redundant_experts} replicates draft "
+                    "experts across expert-parallel ranks, but the MoE layers "
+                    f"run with ep_size={self.mapping.moe.ep_size}; enable "
+                    "expert parallelism (--ep-size > 1) or drop the redundant experts."
+                )
         if expert_placement_requested(self):
             if self.ep_dispatch_algorithm is None:
                 raise ValueError(
@@ -4064,9 +4126,13 @@ class ServerArgs:
         if self.engram_group_store is not None:
             # Reject malformed tcp://HOST:PORT before the model starts loading.
             tcp_store_address(self.engram_group_store)
-        if self.engram_group_size < self.mapping.world_size:
+        if (
+            self.engram_group_size < self.mapping.world_size
+            and self.mapping.world_size % self.engram_group_size != 0
+        ):
             raise ValueError(
-                "Engram group size must include all GPUs of the participating engines"
+                "Engram group size must either divide the engine world size "
+                "or include all GPUs of the participating engines"
             )
         if self.disaggregation_mode == "encode":
             raise ValueError("An encoder-only engine has no Engram tables to share")
@@ -4492,9 +4558,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.tokenizer_mode,
             choices=["auto", "slow"],
-            help="Tokenizer mode. 'auto' will use the fast "
-            "tokenizer and model-specific tokenizer hooks if available, "
-            "'slow' will always use the slow tokenizer.",
+            help="Accepted for compatibility and ignored: the engine always "
+            "reads the gateway's tokenizer.",
         )
         parser.add_argument(
             "--language-model-only",
@@ -4976,8 +5041,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.kvstore_size,
             help="The size of the KVStore host memory pool in gigabytes, which will override kvstore_ratio if set. "
-            "Refused at startup if it does not fit in this rank's share of the Host memory its node has available, "
-            "or if the ranks resolve it to different page counts, as pipeline stages may (use --kvstore-ratio there).",
+            "An external Host L2 allocator caps it to the smallest requested or available block count across ranks. "
+            "With the built-in allocator, refused at startup if it does not fit in this rank's share of Host memory, "
+            "or if ranks resolve different page counts, as pipeline stages may (use --kvstore-ratio there).",
         )
         parser.add_argument(
             "--kvstore-io-backend",
@@ -5081,6 +5147,11 @@ class ServerArgs:
             help="JSON object of extra L3 backend settings. For mooncake: "
             "master_server_address, local_hostname, metadata_server, "
             "global_segment_size, protocol, device_name, tenant_id.",
+        )
+        parser.add_argument(
+            "--peer-prefix-preconnect",
+            action="store_true",
+            help="Warm reader links within the memory domain on KV resume. Skipped for decode-only workers.",
         )
         parser.add_argument(
             "--peer-prefix-port",
@@ -5552,6 +5623,14 @@ class ServerArgs:
             "of hot experts; the total must divide over the EP size.",
         )
         parser.add_argument(
+            "--draft-ep-num-redundant-experts",
+            type=int,
+            default=ServerArgs.draft_ep_num_redundant_experts,
+            help="Override --ep-num-redundant-experts for the draft model's MoE "
+            "layers when target and draft expert counts have different "
+            "remainders modulo ep_size.",
+        )
+        parser.add_argument(
             "--ep-dispatch-algorithm",
             type=str,
             default=ServerArgs.ep_dispatch_algorithm,
@@ -5940,8 +6019,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.deepseek_v4_indexer_prefill_max_logits_mb,
             help=(
-                "Sparse indexer prefill workspace cap (MiB) for the "
-                "softplus_sqrt logits buffer."
+                "Sparse indexer workspace cap (MiB) for one logits tile of a "
+                "prefill or mixed forward: its extend rows, and under KV "
+                "parallelism a mixed forward's decode rows."
             ),
         )
         parser.add_argument(
@@ -5959,6 +6039,8 @@ class ServerArgs:
             type=int,
             default=ServerArgs.engram_group_size,
             help="Workers sharing V4.1 Engram tables in one NVLink or Ascend scale-up domain. "
+            "On CUDA, a value dividing the engine world size partitions the engine into "
+            "disjoint contiguous shard groups (for example, one group per node). "
             "NVLink workers require a shared IMEX channel and --engram-group-store.",
         )
         parser.add_argument(
@@ -6313,6 +6395,14 @@ class ServerArgs:
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
             "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
+        )
+        parser.add_argument(
+            "--speculative-greedy-drafts",
+            action="store_true",
+            default=ServerArgs.speculative_greedy_drafts,
+            help="Propose each MTP draft step's most likely token instead of a sample "
+            "from the draft distribution. The target still samples, so the output "
+            "distribution is unchanged; sampled requests usually accept fewer drafts.",
         )
         parser.add_argument(
             "--gdn-verify-backend",
@@ -7150,7 +7240,10 @@ class ServerArgs:
             "--comm-fusion-max-num-tokens",
             type=int,
             default=ServerArgs.comm_fusion_max_num_tokens,
-            help="Max num tokens for communication fusion workspace",
+            help=(
+                "Maximum tokens for the communication fusion workspace. "
+                "A value of 0 also disables the staged Iris prefill reduction."
+            ),
         )
         parser.add_argument(
             "--allreduce-quantization",

@@ -28,14 +28,13 @@ region or argument bug."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -329,12 +328,22 @@ def _state(inputs, rows, device):
 
 
 def _worker(
-    rank, port, d, rows, chain, first, experts, boundary, layer0, full_splits, n_terms
+    rank,
+    init_method,
+    d,
+    rows,
+    chain,
+    first,
+    experts,
+    boundary,
+    layer0,
+    full_splits,
+    n_terms,
 ):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=600),
@@ -481,26 +490,24 @@ def test_local_layer_launch_equals_its_stage_slices(
 ):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _worker,
-        args=(
-            port,
-            d,
-            rows,
-            chain,
-            first,
-            experts,
-            boundary,
-            layer0,
-            full_splits,
-            n_terms,
-        ),
-        nprocs=WORLD,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(
+                init_method,
+                d,
+                rows,
+                chain,
+                first,
+                experts,
+                boundary,
+                layer0,
+                full_splits,
+                n_terms,
+            ),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
 def _request(inputs, q, chain):
@@ -531,7 +538,7 @@ def _request(inputs, q, chain):
 
 def _requests_worker(
     rank,
-    port,
+    init_method,
     d,
     rows,
     chain,
@@ -546,7 +553,7 @@ def _requests_worker(
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=600),
@@ -634,34 +641,32 @@ def test_rows_equal_one_request_launches(
     alone."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _requests_worker,
-        args=(
-            port,
-            d,
-            rows,
-            chain,
-            1500,
-            padded,
-            experts,
-            boundary,
-            layer0,
-            full_splits,
-            n_terms,
-        ),
-        nprocs=WORLD,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _requests_worker,
+            args=(
+                init_method,
+                d,
+                rows,
+                chain,
+                1500,
+                padded,
+                experts,
+                boundary,
+                layer0,
+                full_splits,
+                n_terms,
+            ),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
-def _part_worker(rank, port, d, rows, chain, first, experts, full_splits, part):
+def _part_worker(rank, init_method, d, rows, chain, first, experts, full_splits, part):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=600),
@@ -770,21 +775,19 @@ def test_later_pass_parts_equal_their_stage_slices(
     same bits."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _part_worker,
-        args=(
-            port,
-            ip.GEOMETRIES[1],
-            rows,
-            chain,
-            first,
-            experts,
-            full_splits,
-            part,
-        ),
-        nprocs=WORLD,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _part_worker,
+            args=(
+                init_method,
+                ip.GEOMETRIES[1],
+                rows,
+                chain,
+                first,
+                experts,
+                full_splits,
+                part,
+            ),
+            nprocs=WORLD,
+            join=True,
+        )

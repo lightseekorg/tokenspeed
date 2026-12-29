@@ -53,6 +53,10 @@ impl PagePusher for NoPush {
 }
 
 fn scheduler(name: &str, budget: Duration) -> Arc<Mutex<Scheduler>> {
+    scheduler_for(name, budget, 8)
+}
+
+fn scheduler_for(name: &str, budget: Duration, width: usize) -> Arc<Mutex<Scheduler>> {
     crate::init_test_scheduler();
     Python::attach(|py| {
         let globals = PyDict::new(py);
@@ -60,6 +64,7 @@ fn scheduler(name: &str, budget: Duration) -> Arc<Mutex<Scheduler>> {
             .set_item("ts", ts_scheduler::python_module(py).unwrap())
             .unwrap();
         globals.set_item("name", name).unwrap();
+        globals.set_item("width", width).unwrap();
         globals
             .set_item("timeout_us", budget.as_micros() as u64)
             .unwrap();
@@ -77,10 +82,10 @@ cfg.num_host_pages = 64
 cfg.host_group_packing = [8]
 cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity=4, total_pages=64, cache_blocks_per_lcm_block=8,
-    attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix, shard_count=8)]
+    attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix, shard_count=width)]
 cfg.peer_config = ts.PeerConfig(name=name, incarnation=1, max_leases=8,
     lookup_timeout_us=timeout_us, min_fetch_tokens=4,
-    landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes=128, host_block_bytes=[1], host_rank_count=8, host_ready_timeout_us=1000000,
+    landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes=128, host_block_bytes=[1], host_rank_count=width, host_ready_timeout_us=1000000,
     versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#;
@@ -97,6 +102,10 @@ fn layout() -> Arc<Replica> {
 }
 
 fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
+    layout_for(base, disk, 8)
+}
+
+fn layout_for(base: u64, disk: bool, width: usize) -> Arc<Replica> {
     let wire = serde_json::json!({
         "plan":{"prefix_granularity":4,"lcm_block_bytes":64,"num_lcm_blocks":63,
           "groups":[{"group_id":"full","cache_blocks_per_lcm_block":1,"page_count":64}],
@@ -104,9 +113,9 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
           "fields":[{"group_id":"full","field_id":"kv","plane_id":"kv","shape":[4,16],"dtype":"uint8","field_offset_bytes":0,"page_stride_bytes":64}],
           "resident_block_bytes":null},
         "group_specs":[{"group_id":"full","attn_kind":"full_history","rows_per_page":4,"entry_stride_tokens":1,
-            "sliding_window_tokens":null,"replayable":false,"transfer_policy":"full_suffix","shard_count":8}],
+            "sliding_window_tokens":null,"replayable":false,"transfer_policy":"full_suffix","shard_count":width}],
         "transfer_schema":{"fields":[]},"field_addresses":null});
-    let members = (0..8)
+    let members = (0..width)
         .map(|rank| {
             let address = base + rank as u64 * 4096;
             let geometry = RankGeometry {
@@ -385,10 +394,127 @@ fn eight_schedulers_keep_timely_sharded_answers_across_a_long_forward() {
 
 #[test]
 fn four_seconds_after_lookup_repin_requires_every_original_shard() {
-    delayed_checkpoint_reads(|| 4_000_001);
+    delayed_checkpoint_reads(|| 4_000_001, false);
 }
 
-fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
+#[test]
+fn gate_publishes_only_successful_checkpoint_reads() {
+    delayed_checkpoint_reads(|| 4_000_001, true);
+}
+
+#[test]
+fn control_gate_replays_deferred_reader_feedback_in_order() {
+    use super::super::{landing::Timeouts, read::Arena, Peer, PeerSettings, PeerTransfers};
+    use crate::event_loop::publish_gate_landings;
+    let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let name = format!("127.0.0.1:{}", listener.port());
+    let scheduler = scheduler_for(&name, Duration::from_secs(1), 1);
+    let settings = PeerSettings {
+        name,
+        incarnation: 1,
+        deployment_id: "test".into(),
+        weight_version: "v1".into(),
+        timeouts: Timeouts {
+            answer_us: 1_000_000,
+            quarantine_us: 1_000_000,
+            push_us: 1_000_000,
+        },
+        record_lifetime: Duration::from_secs(10),
+    };
+    let mut reader = Peer::start(
+        settings,
+        0,
+        layout_for(4096, false, 1),
+        Some(listener),
+        scheduler.clone(),
+        PeerTransfers {
+            reader: Arc::new(Arena::new(1)),
+            pusher: Arc::new(NoPush),
+        },
+        300_000,
+    )
+    .unwrap();
+    // Supply precisely ordered worker results while the control window is open.
+    // This avoids wall-time races between the protocol thread and the all-reduce.
+    let (tx, rx) = mpsc::channel();
+    reader.set_test_results(rx);
+    let mut scheduler = scheduler.lock();
+    let pending = |id: &str, now_us| {
+        let mut b = super::super::gate_batch_checks::done(id);
+        b.now_us = now_us;
+        Ok(b)
+    };
+    let clear = [0i64; 12];
+    let window = reader
+        .cache_window(super::super::CacheWait::ControlGate, 1)
+        .unwrap();
+    // A sibling reservation can start while confirmed reads are waiting.
+    let mut start = super::super::PeerRound::default();
+    start.decisions.push(("sibling".to_owned(), "landing"));
+    tx.send(Ok(start)).unwrap();
+    tx.send(pending("first", 7_000_000)).unwrap();
+    tx.send(pending("second", 6_000_000)).unwrap();
+    drop(window);
+    let batch = publish_gate_landings(&mut reader, &mut scheduler, 1, &clear)
+        .unwrap()
+        .unwrap();
+    assert!(batch.now_us >= 7_000_000);
+    assert_eq!(batch.decisions, [("sibling".to_owned(), "landing")]);
+    assert_eq!(
+        batch.landed,
+        [("first".to_owned(), 0, 8), ("second".to_owned(), 0, 8)]
+    );
+    let report = reader.report();
+    assert!(reader
+        .agree_with_scheduler(&[report], &mut scheduler)
+        .unwrap()
+        .landed
+        .is_empty());
+
+    for index in [0, 2, 5, 7, 8] {
+        let mut blocked = clear;
+        blocked[index] = 1;
+        tx.send(pending("deferred", 8_000_000)).unwrap();
+        assert!(
+            publish_gate_landings(&mut reader, &mut scheduler, 2, &blocked)
+                .unwrap()
+                .is_none()
+        );
+        let report = reader.report();
+        let next = reader
+            .agree_with_scheduler(&[report], &mut scheduler)
+            .unwrap();
+        assert_eq!(next.landed, [("deferred".to_owned(), 0, 8)]);
+    }
+
+    let mut mixed = super::super::gate_batch_checks::done("before");
+    mixed.decisions.push(("failed".into(), "lookup_miss"));
+    mixed.now_us = 9_000_000;
+    tx.send(Ok(mixed)).unwrap();
+    assert!(
+        publish_gate_landings(&mut reader, &mut scheduler, 3, &clear)
+            .unwrap()
+            .is_none()
+    );
+    tx.send(pending("after", 8_000_000)).unwrap();
+    assert!(
+        publish_gate_landings(&mut reader, &mut scheduler, 4, &clear)
+            .unwrap()
+            .is_none()
+    );
+    let report = reader.report();
+    let next = reader
+        .agree_with_scheduler(&[report], &mut scheduler)
+        .unwrap();
+    assert!(next.now_us >= 9_000_000);
+    assert_eq!(
+        next.landed,
+        [("before".to_owned(), 0, 8), ("after".to_owned(), 0, 8)]
+    );
+    assert_eq!(next.decisions, [("failed".to_owned(), "lookup_miss")]);
+}
+
+fn delayed_checkpoint_reads(wait: impl Fn() -> i64, gate: bool) {
     use super::super::{offers::Offers, v1::Disposition, wire::Prompt};
     use ts_scheduler::{ForwardEvent, ForwardEventKind};
     let layout = layout();
@@ -658,7 +784,25 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             let mut result = PeerRound::default();
             a.ack(&k, id, d, c, &mut result);
             if rank == 0 {
-                sched.advance_peer(now + 1, &result.events).unwrap();
+                if gate {
+                    assert_eq!(result.only_landings(), ok);
+                    if ok {
+                        sched
+                            .publish_peer_landings(now + 1, &result.events)
+                            .unwrap();
+                        // Publication must have advanced the scheduler's clock
+                        // even though only a regular peer round runs expiry.
+                        assert!(sched.advance_peer(now, &[]).is_err());
+                        sched.advance_peer(now + 2, &[]).unwrap();
+                    } else {
+                        assert!(sched
+                            .publish_peer_landings(now + 1, &result.events)
+                            .is_err());
+                        sched.advance_peer(now + 1, &result.events).unwrap();
+                    }
+                } else {
+                    sched.advance_peer(now + 1, &result.events).unwrap();
+                }
                 assert_eq!(
                     sched.peer_stats().landed_tokens,
                     if ok {
@@ -862,6 +1006,44 @@ fn layout_replies_are_scoped_to_one_live_discovery_and_its_deadline() {
 }
 
 #[test]
+fn only_uncollected_votes_need_an_immediate_pass() {
+    let layout = layout();
+    let (attempt, key, offer, _, reply) = tiered_offer(&layout, [PeerTier::Device; 2], 0);
+    let query = Attempt::new(attempt.lookup)
+        .query(&key.reader, &layout, &key.holder, layout.clone())
+        .unwrap();
+    let (mut c, _) = Control::new(
+        Instant::now(),
+        layout,
+        0,
+        key.holder.clone(),
+        None,
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    assert!(!c.has_pending_votes());
+    c.proposals.push((0, query, reply));
+    assert!(c.has_work());
+    assert!(!c.has_pending_votes());
+    assert_eq!(Report::decode(&c.report()).unwrap().proposals.len(), 1);
+    assert!(!c.has_pending_votes());
+    c.votes.push(Vote {
+        key,
+        offer: offer.id,
+        stage: PINNED,
+        value: 1,
+    });
+    assert!(c.has_work());
+    assert!(c.has_pending_votes());
+    assert_eq!(Report::decode(&c.report()).unwrap().votes.len(), 1);
+    assert!(!c.has_pending_votes());
+    assert!(!c.has_work());
+}
+
+#[test]
 fn an_offer_must_extend_the_local_prefix() {
     let layout = layout();
     for (local_tokens, expected) in [(7, 8), (8, 0), (9, 0)] {
@@ -963,4 +1145,240 @@ fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
     };
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), disk)).is_some());
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), layout())).is_none());
+}
+
+#[test]
+fn pause_admission_clears_soft_offers_and_proposals_before_kv_resume() {
+    use super::super::net::PeerNet;
+    use ts_scheduler::{ForwardEvent, ForwardEventKind};
+
+    let layout = layout();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let reader_net = PeerNet::start("127.0.0.1", 0, reply_tx).unwrap();
+    let reader_gen = Generation {
+        name: format!("127.0.0.1:{}", reader_net.port()),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let holder_listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let holder_gen = Generation {
+        name: format!("127.0.0.1:{}", holder_listener.port()),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let mut leader_ch = Some(holder_listener.versioned_channel());
+
+    let spec = |id: &str, peer: &str| RequestSpec {
+        admission_id: 0,
+        request_id: id.into(),
+        session_id: String::new(),
+        cache_group_id: String::new(),
+        shared_prefix_tokens: vec![],
+        peer_holder: peer.into(),
+        tokens: (1..=133).collect(),
+        max_new_tokens: 4,
+        max_cached_prefix_tokens: i32::MAX,
+    };
+    let event = |kind, id: &str, tokens| ForwardEvent {
+        kind,
+        request_id: id.into(),
+        tokens,
+        spec_candidate_ids: vec![],
+        reserve_num_tokens: 0,
+        bootstrap_token: -1,
+    };
+
+    let caches: Vec<_> = (0..8)
+        .map(|_| {
+            let s = scheduler(&holder_gen.name, Duration::from_secs(1));
+            let mut c = s.lock();
+            c.submit_requests(&[spec("seed", "")]).unwrap();
+            c.advance(&[event(ForwardEventKind::PdBootstrapped, "seed", vec![])])
+                .unwrap();
+            assert!(!c
+                .next_execution_plan(true, false)
+                .forward_batches()
+                .is_empty());
+            c.advance(&[event(ForwardEventKind::ExtendResult, "seed", vec![1])])
+                .unwrap();
+            c.next_execution_plan(true, false);
+            c.advance(&[event(ForwardEventKind::PdSucceeded, "seed", vec![])])
+                .unwrap();
+            drop(c);
+            s
+        })
+        .collect();
+
+    let origin = Instant::now();
+    let mut controls: Vec<_> = (0..8)
+        .map(|rank| {
+            Control::new(
+                origin,
+                layout.clone(),
+                rank,
+                holder_gen.clone(),
+                if rank == 0 { leader_ch.take() } else { None },
+                Arc::default(),
+                Arc::new(NoPush),
+                0,
+                5_000_000,
+                Duration::from_secs(1),
+            )
+            .0
+        })
+        .collect();
+
+    let reader_sched = scheduler(&reader_gen.name, Duration::from_secs(1));
+    let lookups: Vec<_> = {
+        let mut s = reader_sched.lock();
+        s.submit_requests(&[
+            spec("r-installed", &holder_gen.name),
+            spec("r-pinned", &holder_gen.name),
+            spec("r-queued", &holder_gen.name),
+        ])
+        .unwrap();
+        s.advance(&[
+            event(ForwardEventKind::PdBootstrapped, "r-installed", vec![]),
+            event(ForwardEventKind::PdBootstrapped, "r-pinned", vec![]),
+            event(ForwardEventKind::PdBootstrapped, "r-queued", vec![]),
+        ])
+        .unwrap();
+        s.next_execution_plan(true, false);
+        s.take_peer_lookups()
+            .into_iter()
+            .map(|q| {
+                let mut a = Attempt::new(q);
+                let msg = a
+                    .query(&reader_gen, &layout, &holder_gen, layout.clone())
+                    .unwrap();
+                let Message::Lookup(ref key, ..) = msg else {
+                    unreachable!()
+                };
+                (key.clone(), msg)
+            })
+            .collect()
+    };
+    assert_eq!(lookups.len(), 3);
+    let (k_installed, lookup_installed) = lookups[0].clone();
+    let (k_pinned, lookup_pinned) = lookups[1].clone();
+    let (k_queued, lookup_queued) = lookups[2].clone();
+
+    let step_all = |controls: &mut [Control], now_us: i64, inbound: Option<Message>| {
+        let raw: Vec<_> = controls.iter_mut().map(Control::report).collect();
+        for (ctrl, cache) in controls.iter_mut().zip(&caches) {
+            let mut reports = Control::unpack(&raw).unwrap();
+            if let Some(m) = &inbound {
+                reports[0].messages.push((now_us, m.clone()));
+            }
+            let mut round = PeerRound {
+                now_us,
+                ..Default::default()
+            };
+            ctrl.advance(reports, &mut cache.lock(), None, &mut round)
+                .unwrap();
+        }
+    };
+    let recv_reply = || {
+        let frames = reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected reply from leader");
+        Message::decode(&frames[1], true).unwrap()
+    };
+
+    // Round 1: create soft offer for `k_installed` on leader.
+    step_all(&mut controls, 1_000, Some(lookup_installed));
+    let Message::Offered(_, Some((offer_installed, _, _))) = recv_reply() else {
+        panic!("expected offer for k_installed");
+    };
+    // Round 2: followers install `k_installed` as Soft; leader creates `k_pinned`.
+    step_all(&mut controls, 2_000, Some(lookup_pinned));
+    let Message::Offered(_, Some((offer_pinned, _, _))) = recv_reply() else {
+        panic!("expected offer for k_pinned");
+    };
+    // Round 3: followers install `k_pinned` as Soft.
+    step_all(&mut controls, 3_000, None);
+    // Round 4: pin `k_pinned` on all ranks.
+    step_all(
+        &mut controls,
+        4_000,
+        Some(Message::Pin(k_pinned.clone(), offer_pinned.clone())),
+    );
+    // Round 5: tally PINNED votes for `k_pinned` (now Granted with held=true)
+    // and issue `k_queued` so its proposal is still sitting in `controls[0].proposals`.
+    step_all(&mut controls, 5_000, Some(lookup_queued));
+    let (mut offer_queued, mut saw_grant) = (None, false);
+    for _ in 0..2 {
+        match recv_reply() {
+            Message::Offered(k, Some((o, _, _))) if k == k_queued => offer_queued = Some(o),
+            Message::Grant(k, o, true) if k == k_pinned && o == offer_pinned => saw_grant = true,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    let offer_queued = offer_queued.expect("expected offer for k_queued");
+    assert!(saw_grant);
+    assert!(!controls[0].proposals.is_empty());
+
+    // Pause admission across the replica: unpinned Soft offers and queued
+    // proposals must be removed while the active pinned offer remains intact.
+    for ctrl in &mut controls {
+        ctrl.pause_admission();
+        assert!(ctrl.proposals.is_empty());
+        assert!(ctrl.offers.offer_id(&k_installed).is_none());
+        assert!(ctrl.offers.offer_id(&k_queued).is_none());
+        assert_eq!(ctrl.offers.offer_id(&k_pinned), Some(offer_pinned.id));
+        assert_eq!(ctrl.len(), 1);
+    }
+
+    // Drain the active pinned offer to reach memory_drained (`len() == 0`).
+    step_all(
+        &mut controls,
+        6_000,
+        Some(Message::Release(
+            k_pinned.clone(),
+            offer_pinned.id,
+            Disposition::Complete,
+        )),
+    );
+    step_all(&mut controls, 7_000, None);
+    assert_eq!(
+        recv_reply(),
+        Message::Ack(
+            k_pinned,
+            offer_pinned.id,
+            Disposition::Complete,
+            Closure::Closed
+        )
+    );
+    for (ctrl, cache) in controls.iter().zip(&caches) {
+        assert_eq!(ctrl.len(), 0);
+        assert_eq!(cache.lock().peer_stats().pinned_blocks, 0);
+    }
+
+    // Late Release(Abort) messages during KV sleep for previously cleared Soft
+    // offers must answer Closure::Gone without recreating Phase::Closing.
+    for (idx, (key, offer)) in [(k_installed, offer_installed), (k_queued, offer_queued)]
+        .into_iter()
+        .enumerate()
+    {
+        step_all(
+            &mut controls,
+            8_000 + idx as i64 * 1_000,
+            Some(Message::Release(key.clone(), offer.id, Disposition::Abort)),
+        );
+        assert_eq!(
+            recv_reply(),
+            Message::Ack(key, offer.id, Disposition::Abort, Closure::Gone)
+        );
+        for ctrl in &controls {
+            assert_eq!(ctrl.len(), 0);
+            assert!(ctrl.votes.is_empty());
+        }
+    }
+
+    // KV resume installs the new layout cleanly without panicking and bumps epoch.
+    let restored = layout_at(8192, false);
+    for ctrl in &mut controls {
+        ctrl.install_layout(restored.clone());
+        assert_eq!(ctrl.gen.epoch, 2);
+    }
 }

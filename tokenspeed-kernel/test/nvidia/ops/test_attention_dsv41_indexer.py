@@ -34,9 +34,11 @@ from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
 from tokenspeed_kernel.ops.attention.dsv41 import deep_gemm
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
+    _block_max_from_logits,
     _sparse_candidate_scores,
+    block_max_from_logits,
     clean_logits_and_block_max,
-    gather_index_pages,
+    gather_index_pages_with_invalid_flag,
 )
 from tokenspeed_kernel.ops.attention.dsv41.deep_select import (
     _native_indices,
@@ -59,6 +61,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     pack_index_inputs,
     pack_index_queries,
     prepare_scores,
+    safe_metadata_with_invalid_flag,
     write_selection,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -310,7 +313,9 @@ def test_reindex_chunked_graph_matches_sparse_reference(
 
     monkeypatch.setattr(deep_gemm, "_paged_scores", forbid_full_scores)
     monkeypatch.setattr(deep_gemm, "_dense_scores", forbid_full_scores)
-    monkeypatch.setattr(deep_gemm, "gather_index_pages", forbid_full_scores)
+    monkeypatch.setattr(
+        deep_gemm, "gather_index_pages_with_invalid_flag", forbid_full_scores
+    )
 
     native = api.fp8_fp4_paged_sparse_mqa_logits
 
@@ -490,7 +495,10 @@ def test_full_score_bf16_producer_masking_and_selection(
         torch.testing.assert_close(actual_ends, ends, rtol=0, atol=0)
     else:
         table = table[-1:].expand(4, -1)
-        keys = gather_index_pages(cache, table[0], 64)
+        data, scales, has_invalid = gather_index_pages_with_invalid_flag(
+            cache, table[0], 64
+        )
+        keys = (data, scales)
         reference = api.fp8_fp4_mqa_logits(
             q=(queries[0].view(torch.int8), queries[1]),
             kv=(keys[0].view(torch.int8), keys[1]),
@@ -513,6 +521,7 @@ def test_full_score_bf16_producer_masking_and_selection(
             table[0],
             None,
             0,
+            has_invalid,
         )
         torch.testing.assert_close(actual_ends, ends, rtol=0, atol=0)
         blocks = None
@@ -527,19 +536,17 @@ def test_full_score_bf16_producer_masking_and_selection(
     expected = (
         reference[:, :capacity].to(torch.bfloat16).masked_fill(~valid, -torch.inf)
     )
-    if prepare_blocks and paged:
-        torch.testing.assert_close(scores, expected, rtol=0, atol=0)
-    else:
-        # Selection reads [0, end) only, so later columns are unspecified.
-        # Invalid pages inside that range must already be -inf.
-        within = position < ends[:, None]
-        torch.testing.assert_close(
-            scores[:, :capacity][within], expected[within], rtol=0, atol=0
-        )
-        selected = _select_topk_prepared(scores, ends, 512)
-        _check_selection(expected, ends, selected)
-        if not prepare_blocks:
-            return
+    # Selection reads [0, end) only, so later columns are unspecified for both
+    # dense and aligned zero-copy paged scoring. Invalid pages inside [0, end)
+    # must already be -inf.
+    within = position < ends[:, None]
+    torch.testing.assert_close(
+        scores[:, :capacity][within], expected[within], rtol=0, atol=0
+    )
+    selected = _select_topk_prepared(scores, ends, 512)
+    _check_selection(expected, ends, selected)
+    if not prepare_blocks:
+        return
     if blocks is not None:
         assert blocks[0].dtype == torch.bfloat16
     expected_blocks = expected.float().reshape(4, -1, 8).amax(dim=-1)
@@ -583,6 +590,7 @@ def test_dense_history_tiles_reuse_warmup_across_offset_alignments():
     origins = torch.tensor([0, 64] * 4, device="cuda", dtype=torch.int32)
     table = torch.tensor([0, -1], device="cuda", dtype=torch.int32)
     lengths = torch.full((4,), 64, device="cuda", dtype=torch.int32)
+    flag_one = torch.ones((), device="cuda", dtype=torch.int32)
 
     def run(begin):
         offsets = origins[begin : begin + 4]
@@ -590,7 +598,7 @@ def test_dense_history_tiles_reuse_warmup_across_offset_alignments():
         torch.testing.assert_close(starts, offsets)
         torch.testing.assert_close(ends, offsets + lengths)
         logits = torch.zeros((4, 64), device="cuda", dtype=torch.bfloat16)
-        mask_invalid_pages(logits, lengths, table, offsets, 1, 64)
+        mask_invalid_pages(logits, lengths, table, offsets, 1, 64, flag_one)
         assert torch.equal(
             torch.isneginf(logits), (offsets[:, None] == 64).expand_as(logits)
         )
@@ -605,6 +613,7 @@ def test_dense_history_tiles_reuse_warmup_across_offset_alignments():
 
 def test_mask_invalid_pages_in_place_without_recompiling():
     pages = 16
+    flag_one = torch.ones((), device="cuda", dtype=torch.int32)
 
     def run(histories, rows_per_history, width, stride):
         history_table = torch.randint(
@@ -624,7 +633,7 @@ def test_mask_invalid_pages_in_place_without_recompiling():
         page = history_table[history][:, position[0] // 64]
         hole = (position < lengths[:, None]) & ((page < 0) | (page >= pages))
         out = mask_invalid_pages(
-            values, lengths, history_table.reshape(-1), starts, pages, 64
+            values, lengths, history_table.reshape(-1), starts, pages, 64, flag_one
         )
         assert out.data_ptr() == values.data_ptr()
         torch.testing.assert_close(
@@ -642,13 +651,67 @@ def test_mask_invalid_pages_in_place_without_recompiling():
     lengths = torch.full((3,), 5 * 64, device="cuda", dtype=torch.int32)
     values = torch.zeros((3, 5 * 64), device="cuda", dtype=torch.bfloat16)
     mask_invalid_pages(
-        values, lengths, table[:, 1], torch.zeros_like(lengths), pages, 64
+        values, lengths, table[:, 1], torch.zeros_like(lengths), pages, 64, flag_one
     )
     hole = ((table[:, 1] < 0) | (table[:, 1] >= pages)).repeat_interleave(64)
     assert torch.equal(torch.isinf(values), hole[None, :].expand(3, -1))
     with assert_no_triton_compile(_mask_invalid_pages):
         for histories, rows, width in ((3, 17, 70), (1, 1, 1), (2, 33, 600)):
             run(histories, rows, width, width * 64 + 64)
+
+
+def test_mask_invalid_pages_flagged_fast_exit_and_graph_replay():
+    """Verify dense page masking fast-exits cleanly and replays in a graph.
+
+    Toggles gathered history pages between all-valid (has_invalid == 0) and
+    holed (has_invalid == 1) inside a CUDA graph, verifying bitwise parity and
+    zero recompilation across varying shapes and strided history tables.
+    """
+    pages, rows, width = 8, 6, 129
+    capacity = width * 64
+    cache = torch.randint(0, 256, (pages, 4352), device="cuda", dtype=torch.uint8)
+    history_pages = torch.empty((width,), device="cuda", dtype=torch.int32)
+    starts = torch.zeros((rows,), device="cuda", dtype=torch.int32)
+    lengths = torch.tensor(
+        [0, 1, 64, 65, capacity - 3, capacity], device="cuda", dtype=torch.int32
+    )
+    storage = torch.empty((rows, capacity + 64), device="cuda", dtype=torch.bfloat16)
+    values = storage[:, :capacity]
+
+    def prepare(has_hole: bool):
+        storage.normal_()
+        storage[:, capacity:] = torch.nan
+        history_pages.copy_(torch.randint(0, pages, (width,), device="cuda"))
+        if has_hole:
+            history_pages[0] = -1
+            history_pages[width - 1] = pages + 2
+        expected = storage.clone()
+        expanded = history_pages[None, :].expand(rows, -1)
+        dsv41_mask_table_pages(expected[:, :capacity], lengths, expanded, pages, 64)
+        return expected
+
+    exp0 = prepare(False)
+    _, _, f0 = gather_index_pages_with_invalid_flag(cache, history_pages, 64)
+    assert int(f0.item()) == 0
+    mask_invalid_pages(values, lengths, history_pages, starts, pages, 64, f0)
+    assert torch.equal(storage.view(torch.int16), exp0.view(torch.int16))
+
+    exp1 = prepare(True)
+    _, _, f1 = gather_index_pages_with_invalid_flag(cache, history_pages, 64)
+    assert int(f1.item()) == 1
+    mask_invalid_pages(values, lengths, history_pages, starts, pages, 64, f1)
+    assert torch.equal(storage.view(torch.int16), exp1.view(torch.int16))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _, _, g_flag = gather_index_pages_with_invalid_flag(cache, history_pages, 64)
+        mask_invalid_pages(values, lengths, history_pages, starts, pages, 64, g_flag)
+    with assert_no_triton_compile(_mask_invalid_pages):
+        for hole in (False, True, False, True):
+            expected = prepare(hole)
+            graph.replay()
+            assert int(g_flag.item()) == int(hole)
+            assert torch.equal(storage.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -674,7 +737,10 @@ def test_mask_invalid_table_pages_matches_the_cleaned_copy(dtype):
             values, ends, table, pages, capacity, 64, alignment
         )
         before = storage.clone()
-        out = mask_invalid_table_pages(values, ends, table, pages, 64)
+        _, _, has_invalid = safe_metadata_with_invalid_flag(
+            table, ends, pages, capacity, 64
+        )
+        out = mask_invalid_table_pages(values, ends, table, pages, 64, has_invalid)
         assert out.data_ptr() == values.data_ptr()
         position = torch.arange(storage.shape[1], device="cuda")[None, :]
         within = position < ends[:, None]
@@ -728,6 +794,8 @@ def test_mask_invalid_table_pages_graph_replay_matches_the_reference(strided):
             table[row, max(live - 1, 0)] = pages
             table[row, live : live + 2] = -2
 
+    flag_one = torch.ones((), device="cuda", dtype=torch.int32)
+
     def check(rows, width, ends, graph=None, inputs=None):
         storage, lengths, table = inputs or (
             torch.empty((rows, width * 64 + 128), device="cuda", dtype=torch.bfloat16),
@@ -739,7 +807,7 @@ def test_mask_invalid_table_pages_graph_replay_matches_the_reference(strided):
         values = storage[:, : width * 64]
         dsv41_mask_table_pages(expected, lengths, table, pages, 64)
         if graph is None:
-            mask_invalid_table_pages(values, lengths, table, pages, 64)
+            mask_invalid_table_pages(values, lengths, table, pages, 64, flag_one)
         else:
             graph.replay()
         assert torch.equal(storage.view(torch.int16), expected.view(torch.int16))
@@ -755,7 +823,9 @@ def test_mask_invalid_table_pages_graph_replay_matches_the_reference(strided):
     storage, lengths, table = inputs
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        mask_invalid_table_pages(storage[:, :capacity], lengths, table, pages, 64)
+        mask_invalid_table_pages(
+            storage[:, :capacity], lengths, table, pages, 64, flag_one
+        )
     with assert_no_triton_compile(_mask_invalid_table_pages):
         for ends in (
             [0, 1, 63, 64, 65, 65536, 65537, 131065, 703001, 703001, capacity - 1],
@@ -766,6 +836,80 @@ def test_mask_invalid_table_pages_graph_replay_matches_the_reference(strided):
             span = 64 * small_width + 9
             ends = [(7 + 613 * row) % span - 2 for row in range(small_rows)]
             check(small_rows, small_width, ends)
+
+
+def test_mask_invalid_table_pages_flagged_fast_exit_and_graph_replay():
+    """Verify flagged masking fast-exits on clean tables and masks live holes.
+
+    Covers CUDA graph replay toggling between clean tables (has_invalid=0,
+    including invalid entries strictly past each row's length) and tables with
+    live invalid pages (has_invalid=1), plus zero recompilation across shapes
+    and strided tables.
+    """
+    pages, rows, width = 70, 12, 2050
+    capacity = width * 64
+    storage = torch.empty((rows, capacity + 64), device="cuda", dtype=torch.bfloat16)
+    lengths = torch.empty(rows, device="cuda", dtype=torch.int32)
+    table = torch.empty((rows, width), device="cuda", dtype=torch.int32)
+    values = storage[:, :capacity]
+
+    def run_step(has_live_hole: bool, graph=None):
+        storage.normal_()
+        storage[:, capacity:] = torch.nan
+        ends = [0, 1, 64, 65, 1024 * 64 + 7, capacity - 3] + [capacity] * (rows - 6)
+        lengths.copy_(torch.tensor(ends, device="cuda", dtype=torch.int32))
+        table.copy_(torch.randint(0, pages, table.shape, device="cuda"))
+        # Invalid pages strictly beyond a row's length must not trip the flag.
+        table[0, 0] = -1
+        table[2, 1:] = -1
+        if has_live_hole:
+            table[4, 1024] = -1
+            table[5, width - 1] = pages
+        expected = storage.clone()
+        dsv41_mask_table_pages(expected[:, :capacity], lengths, table, pages, 64)
+        if graph is None:
+            _, safe_lens, flag = safe_metadata_with_invalid_flag(
+                table, lengths, pages, capacity, 64
+            )
+            mask_invalid_table_pages(values, safe_lens, table, pages, 64, flag)
+            return int(flag.item()), expected
+        graph.replay()
+        return None, expected
+
+    flag0, exp0 = run_step(False)
+    assert flag0 == 0
+    assert torch.equal(storage.view(torch.int16), exp0.view(torch.int16))
+    flag1, exp1 = run_step(True)
+    assert flag1 == 1
+    assert torch.equal(storage.view(torch.int16), exp1.view(torch.int16))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _, g_lens, g_flag = safe_metadata_with_invalid_flag(
+            table, lengths, pages, capacity, 64
+        )
+        mask_invalid_table_pages(values, g_lens, table, pages, 64, g_flag)
+    with assert_no_triton_compile(_mask_invalid_table_pages):
+        for hole in (False, True, False, True):
+            _, exp = run_step(hole, graph=graph)
+            assert int(g_flag.item()) == int(hole)
+            assert torch.equal(storage.view(torch.int16), exp.view(torch.int16))
+        # Varying shapes and strided tables must not trigger recompilation.
+        for r, w, col_stride in ((1, 3, 1), (17, 65, 2), (5, 1100, 1)):
+            s_tbl = torch.randint(
+                0, pages, (r, w * col_stride), device="cuda", dtype=torch.int32
+            )[:, ::col_stride]
+            s_tbl[0, 0] = -1
+            s_len = torch.full((r,), w * 64, device="cuda", dtype=torch.int32)
+            s_val = torch.randn((r, w * 64), device="cuda", dtype=torch.bfloat16)
+            exp = s_val.clone()
+            dsv41_mask_table_pages(exp, s_len, s_tbl, pages, 64)
+            _, safe_l, flg = safe_metadata_with_invalid_flag(
+                s_tbl, s_len, pages, w * 64, 64
+            )
+            assert int(flg.item()) == 1
+            mask_invalid_table_pages(s_val, safe_l, s_tbl, pages, 64, flg)
+            assert torch.equal(s_val.view(torch.int16), exp.view(torch.int16))
 
 
 @pytest.mark.parametrize("history_rows", [(5,), (2, 3), (1, 1, 3)])
@@ -1231,6 +1375,115 @@ def test_clean_block_max_replay_changes_lengths_pages_and_scores(dtype):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_block_max_from_logits_matches_clean_and_replays_without_recompile(dtype):
+    """Verify block_max_from_logits matches clean_logits_and_block_max.
+
+    Covers exact 1024-token tile boundaries, zero lengths, NaN propagation in
+    the newest block, live holes masked in place, CUDA graph replay, and zero
+    Triton recompilation across varying row counts and capacities.
+    """
+    torch.manual_seed(194)
+    alignment = deep_select_alignment()[0]
+    capacity, pages = 4096, 8
+    width = capacity // 64
+    rows = 6
+    stride_cols = capacity + 512
+    storage = torch.randn((rows, stride_cols), device="cuda", dtype=dtype) - 10
+    storage[:, capacity:] = torch.nan
+    values = storage[:, :capacity]
+    # Include 0, partial block, exact 1024-token tile boundary, and full width.
+    lengths = torch.tensor(
+        [0, 1, 67, 1024, 2051, capacity + 5], device="cuda", dtype=torch.int32
+    )
+    # Inject a NaN inside the newest block of row 2 to verify NaN propagation.
+    values[2, 65] = float("nan")
+    table = torch.randint(0, pages, (rows, width), device="cuda", dtype=torch.int32)
+    table[3, 1] = -1
+    table[4, 16] = pages + 1
+
+    _, ref_blocks, ref_ends = clean_logits_and_block_max(
+        values, lengths, table, pages, capacity, 64, alignment
+    )
+    masked = values.clone()
+    _, safe_lens, flag = safe_metadata_with_invalid_flag(
+        table, lengths, pages, capacity, 64
+    )
+    mask_invalid_table_pages(masked, safe_lens, table, pages, 64, flag)
+    got_blocks, got_ends = block_max_from_logits(masked, safe_lens, capacity, alignment)
+    assert torch.equal(
+        got_blocks.view(torch.uint16 if dtype == torch.bfloat16 else torch.uint32),
+        ref_blocks.view(torch.uint16 if dtype == torch.bfloat16 else torch.uint32),
+    )
+    torch.testing.assert_close(got_ends, ref_ends, rtol=0, atol=0)
+
+    # CUDA graph replay toggling clean/hole tables and lengths.
+    g_vals = storage[:, :capacity].clone()
+    g_lens = lengths.clone()
+    g_tbl = table.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _, g_safe, g_flag = safe_metadata_with_invalid_flag(
+            g_tbl, g_lens, pages, capacity, 64
+        )
+        mask_invalid_table_pages(g_vals, g_safe, g_tbl, pages, 64, g_flag)
+        g_blocks, g_ends = block_max_from_logits(g_vals, g_safe, capacity, alignment)
+    with assert_no_triton_compile(_block_max_from_logits):
+        for cur_lens, inject_hole in (
+            ([0, 0, 1024, 1025, 4096, 17], False),
+            ([1, 64, 1024, 2048, 3071, 4096], True),
+        ):
+            g_vals.normal_().sub_(10)
+            g_lens.copy_(torch.tensor(cur_lens, device="cuda", dtype=torch.int32))
+            g_tbl.copy_(torch.randint(0, pages, g_tbl.shape, device="cuda"))
+            if inject_hole:
+                g_tbl[2, 0] = -1
+            _, exp_b, exp_e = clean_logits_and_block_max(
+                g_vals.clone(), g_lens, g_tbl, pages, capacity, 64, alignment
+            )
+            graph.replay()
+            torch.testing.assert_close(g_blocks, exp_b, rtol=0, atol=0)
+            torch.testing.assert_close(g_ends, exp_e, rtol=0, atol=0)
+        # Varying row counts and capacities must reuse the compiled binary.
+        for r, cap in ((1, 512), (17, 2048), (9, 8192)):
+            s_vals = torch.randn((r, cap + 512), device="cuda", dtype=dtype)[:, :cap]
+            s_lens = torch.full((r,), cap - 3, device="cuda", dtype=torch.int32)
+            b_got, e_got = block_max_from_logits(s_vals, s_lens, cap, alignment)
+            _, b_exp, e_exp = clean_logits_and_block_max(
+                s_vals, s_lens, None, 1, cap, 64, alignment
+            )
+            torch.testing.assert_close(b_got, b_exp, rtol=0, atol=0)
+            torch.testing.assert_close(e_got, e_exp, rtol=0, atol=0)
+
+
+def test_block_max_from_logits_rows_past_int32():
+    """block_max_from_logits reads rows whose offsets pass 2**31 elements.
+
+    Three rows a 2**30 stride apart put the last row at 2**31 elements; a
+    guard before the base holds a sentinel that a wrapped read would pick up.
+    """
+    stride, guard, capacity = 2**30, 2**31, 1024
+    needed = guard + 2 * stride + capacity
+    if torch.cuda.mem_get_info()[0] < needed * 2 + (256 << 20):
+        pytest.skip("requires 9 GiB of free device memory")
+    alignment = deep_select_alignment()[0]
+    storage = torch.empty(needed, dtype=torch.bfloat16, device="cuda")
+    storage[:capacity].fill_(100.0)
+    values = storage[guard:].as_strided((3, capacity), (stride, 1))
+    values.fill_(-5.0)
+    values[2, 16:24] = torch.tensor(
+        [-3.0, -2.0, -1.0, 2.5, -4.0, -5.0, -6.0, -7.0],
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    lengths = torch.tensor([64, 128, capacity], dtype=torch.int32, device="cuda")
+    blocks, ends = block_max_from_logits(values, lengths, capacity, alignment)
+    assert ends.tolist() == [8, 16, 128]
+    assert float(blocks[2, 2].item()) == 2.5
+    assert torch.isposinf(blocks[2, 127])
+    assert float(blocks[2, 0].item()) == -5.0
+
+
 def _live_logits_inputs():
     capacity = 4160
     values = -torch.arange(
@@ -1492,8 +1745,13 @@ def test_full_metadata_reuses_schedule_and_refreshes_live_inputs(monkeypatch):
         assert schedule.call_count == before + 1
         graph.replay()
         assert schedule.call_count == before + 1
-        torch.testing.assert_close(eager, expected, rtol=0, atol=0)
-        torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+        for candidate in (eager, captured):
+            for (g_scores, g_lens, g_blocks), (e_scores, e_lens, e_blocks) in zip(
+                candidate, expected, strict=True
+            ):
+                _check_full_live_scores(g_scores, e_scores, e_lens)
+                torch.testing.assert_close(g_lens, e_lens, rtol=0, atol=0)
+                torch.testing.assert_close(g_blocks, e_blocks, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -1627,7 +1885,9 @@ def test_packed_prefill_graph_tracks_changed_history_ranges(full_mqa_dtype):
     weights = weights.to(full_mqa_dtype)
     table = torch.cat((pages[:1].expand(3, -1), pages[1:2].expand(4, -1)))
     width = table.shape[1] * 64
-    keys, history, starts = deep_gemm._pack_index_keys(cache, table, (3, 4), None)
+    keys, history, starts, has_invalid = deep_gemm._pack_index_keys(
+        cache, table, (3, 4), None
+    )
 
     def score():
         return deep_gemm._dense_scores(
@@ -1641,6 +1901,7 @@ def test_packed_prefill_graph_tracks_changed_history_ranges(full_mqa_dtype):
             history,
             None,
             0,
+            has_invalid,
         )[0]
 
     stream = torch.cuda.Stream()

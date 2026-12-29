@@ -12,6 +12,10 @@ activation paths through two kernel families:
   using `RaggedTensorMetadata` and gather/scatter index tensors for
   communication.
 
+The squared-ReLU expert routes of `relu2_moe_routes` (`relu2_routes.py`,
+grouped by `relu2_routes_plan.py`) stand apart from both families; their
+contract is in `tokenspeed_kernel_amd/ops/README.md`.
+
 The fused dispatch policy in `fused/moe.py` is the entry point. It calls the
 staged package for shapes where that implementation performs better, including
 package prefill for `M >= 9` and staged MFMA decode. Dependencies therefore

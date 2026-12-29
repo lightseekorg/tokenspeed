@@ -31,12 +31,14 @@ order of the startup steps -- not the shape of the production source.
 from __future__ import annotations
 
 import gc
+import importlib.util
 import json
 import os
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -55,6 +57,7 @@ from tokenspeed_kernel.ops import tuning as tuning_module  # noqa: E402
 from tokenspeed_kernel.ops.gemm import flashinfer as fi_gemm_module  # noqa: E402
 from tokenspeed_kernel.ops.gemm import triton as gemm_triton_module  # noqa: E402
 from tokenspeed_kernel.ops.moe import flashinfer as mxfp4_module  # noqa: E402
+from tokenspeed_kernel.platform import current_platform  # noqa: E402
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec  # noqa: E402
 from tokenspeed_kernel.selection import (  # noqa: E402
     SelectedKernel,
@@ -236,6 +239,7 @@ class _AutotuneConfig:
     attention_tp_size: int = 1
     chunked_prefill_size: int = -1
     context_len: int = 4
+    physical_context_len: int = 4
     world_size: int = 1
     world_group: tuple[int, ...] | None = (0,)
     global_rank: int = 0
@@ -263,6 +267,7 @@ def _eager_extend_events(span, speculative):
 class _ModelRunnerDouble:
     def __init__(self, forward):
         self.forward = forward
+        self.model = None
 
 
 class _InputBuffersDouble:
@@ -420,15 +425,17 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
         if failure:
             raise RuntimeError("profiling failed")
 
-    def draft(*, batch_sizes, graph_phase):
-        # One request per attention TP peer, within the decode state.
-        assert batch_sizes == (min(attention_tp_size, max_decode_bs),)
+    def decode(*, batch_sizes, graph_phase):
+        expected_bs = (
+            min(attention_tp_size, max_decode_bs) if speculative else max_decode_bs
+        )
+        assert batch_sizes == (expected_bs,)
         assert tuning_module.is_autotuning() is (
-            not disabled and tuning_module._autotuner is not None
+            speculative and not disabled and tuning_module._autotuner is not None
         )
         assert graph_phase is False
         assert tuning_module.is_warming_up()
-        events.append("draft")
+        events.append("decode")
 
     def prefill_batch(num_tokens, batch_size):
         assert batch_size == -(-num_tokens // 4)
@@ -454,7 +461,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
         prefill_graph=_PrefillGraphDouble(make_dummy_batch=prefill_batch),
         # Deliberately no capture_bs or graph-enabled flag: neither controls tuning.
         forward_step=_ForwardStepDouble(
-            warmup_decode_path=draft, max_decode_bs=max_decode_bs
+            warmup_decode_path=decode, max_decode_bs=max_decode_bs
         ),
         drafter=_DrafterDouble(events) if speculative else None,
         model_input_kwargs=lambda n, bs, rows: {
@@ -512,7 +519,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
                 else []
             ),
             *_eager_extend_events(32 if chunk_size < 0 else chunk_size, speculative),
-            *(["draft"] if speculative and not prefill_only else []),
+            *(["decode"] if not prefill_only else []),
             ("runtime_kernels",),
             ("group", None),
             *(["save"] if not disabled else []),
@@ -839,7 +846,7 @@ class _PrefillCaptureDouble:
         self.disable = disable
         self._on_capture = on_capture
 
-    def capture(self, runner, *, entries, observer):
+    def capture(self, runner, *, entries, observer, prefill_archive):
         self._on_capture(runner)
 
     def captured_hidden_spec(self):
@@ -2439,7 +2446,9 @@ def test_extend_warmup_scores_full_vocab_before_serving(
         prefill_graph=_PrefillGraphDouble(
             make_dummy_batch=lambda n, bs: _DummyBatch(bs=bs, query_shard=None)
         ),
-        forward_step=_ForwardStepDouble(),
+        forward_step=_ForwardStepDouble(
+            warmup_decode_path=lambda **kwargs: None, max_decode_bs=1
+        ),
         drafter=None,
         model_input_kwargs=lambda n, bs, rows: {},
         events=[],
@@ -2462,3 +2471,109 @@ def test_extend_warmup_scores_full_vocab_before_serving(
         )
     else:
         assert scorer.scores is None
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4 or not torch.cuda.is_available(),
+    reason="The Gluon expert kernels need a CDNA4 GPU.",
+)
+@pytest.mark.parametrize("disable_prefill_graph", [False, True])
+def test_startup_compiles_every_row_class_of_the_experts(disable_prefill_graph):
+    """The model names no warmup rows, so the kernel must cover them itself."""
+    from tokenspeed_kernel.ops.moe._triton import block_scaled
+    from tokenspeed_kernel.ops.moe.block_scaled import (
+        block_scaled_moe_routes,
+        block_scaled_moe_routes_plan,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
+        gluon_block_scaled_moe_routes_mm_gfx950,
+    )
+
+    spec = importlib.util.spec_from_file_location(
+        "kernel_test_utils",
+        Path(__file__).resolve().parents[2] / "tokenspeed-kernel/test/utils.py",
+    )
+    helpers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helpers)
+
+    # A hidden width that no other test in this file compiles.
+    chunk, experts, hidden, intermediate, top_k = 2048, 4, 768, 256, 8
+    plan = block_scaled_moe_routes_plan(
+        formats=("mxfp8", "mxfp8"),
+        hidden=hidden,
+        intermediate=intermediate,
+        device=torch.device("cuda"),
+        solution=None,
+    )
+
+    def weight(rows, columns):
+        codes = torch.zeros(
+            (experts, rows, columns), device="cuda", dtype=torch.float8_e4m3fn
+        )
+        scales = torch.full(
+            (experts, rows, columns // 32), 127, device="cuda", dtype=torch.uint8
+        )
+        return codes, scales, None, None
+
+    w13, w2 = weight(2 * intermediate, hidden), weight(hidden, intermediate)
+
+    def run(rows):
+        routes = torch.arange(rows * top_k, device="cuda", dtype=torch.int32)
+        block_scaled_moe_routes(
+            plan,
+            torch.ones((rows, hidden), device="cuda", dtype=torch.bfloat16),
+            *w13,
+            *w2,
+            torch.ones((rows, top_k), device="cuda"),
+            routes.view(rows, top_k) % experts,
+            experts=experts,
+            expert_start=0,
+            gate_cap=4.0,
+            up_cap=25.0,
+            zero_remote_routes=True,
+            fold_slots=False,
+            fold_into=None,
+        )
+
+    forwards = []
+
+    def forward(**kwargs):
+        forwards.append(kwargs["input_ids"].numel())
+        run(forwards[-1])
+
+    executor = _AutotuneExecutor(
+        config=_AutotuneConfig(
+            chunked_prefill_size=chunk,
+            context_len=chunk,
+            physical_context_len=chunk,
+            disable_autotune=True,
+            disable_prefill_graph=disable_prefill_graph,
+            prefill_graph_max_tokens=64,
+        ),
+        forward=forward,
+        input_buffers=_InputBuffersDouble(
+            input_ids_buf=torch.ones(chunk, dtype=torch.int64),
+            positions_buf=torch.arange(chunk),
+            max_bs=1,
+            max_num_tokens=chunk,
+            on_fill_dummy=lambda **kwargs: None,
+        ),
+        prefill_graph=_PrefillGraphDouble(
+            make_dummy_batch=lambda n, bs: _DummyBatch(bs=bs, query_shard=None)
+        ),
+        forward_step=_ForwardStepDouble(
+            warmup_decode_path=lambda **kwargs: None, max_decode_bs=1
+        ),
+        drafter=None,
+        model_input_kwargs=lambda n, bs, rows: {},
+        events=[],
+    )
+    ModelExecutor.warm_kernels(executor)
+    assert forwards[0] == chunk and 1024 not in forwards
+    with helpers.assert_no_triton_compile(
+        block_scaled._route_and_block_quantize,
+        block_scaled._swiglu_quantize,
+        gluon_block_scaled_moe_routes_mm_gfx950,
+    ):
+        for rows in (3, 16, 17, 128, 129, 511, 512, 513, 1023, 1024, 1025, 2047):
+            run(rows)

@@ -106,7 +106,13 @@ def _graph(
     )
     graph._captures = {}
     graph._encoders = {}
-    graph._capture_bucket = lambda bucket, _wrapper, _observer: ("graph", bucket)
+    graph.num_warmup = 3
+    graph._capture_bucket = (
+        lambda bucket, _wrapper, _observer, *, num_warmup, archive: (
+            bucket,
+            num_warmup,
+        )
+    )
     graph._capture_encoder = lambda bucket, _wrapper, _observer: ("encoder", bucket)
     return graph
 
@@ -118,6 +124,29 @@ def test_the_request_count_is_the_ceil_it_replaced() -> None:
             assert dummy_batch_size(num_tokens, context_len) == -(
                 -num_tokens // max(1, int(context_len))
             ), (num_tokens, context_len)
+
+
+@pytest.mark.parametrize(
+    "setting,entries,expected",
+    [(None, None, 1), ("0", None, 3), (None, 1, 3)],
+)
+def test_warmups_for_ordinary_and_inline_captures(
+    monkeypatch, setting, entries, expected
+):
+    key = "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP"
+    if setting is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, setting)
+    graph = _graph(
+        [64],
+        sizes=[4],
+        query=lambda *_: True,
+        command=lambda *_: True,
+    )
+    graph._capture_all_buckets(None, entries, NULL_MEMORY_DELTA_OBSERVER)
+
+    assert graph._captures == {(64, None): (64, expected), (64, 4): (64, expected)}
 
 
 def test_only_admitted_shapes_reach_the_command() -> None:

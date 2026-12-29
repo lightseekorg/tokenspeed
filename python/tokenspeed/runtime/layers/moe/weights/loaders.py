@@ -37,6 +37,9 @@ def preserve_e8m0_bytes_for_uint8_param(
     e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
     if e8m0_dtype is not None and dst.dtype == torch.uint8 and src.dtype == e8m0_dtype:
         return src.view(torch.uint8)
+    if dst.dtype == torch.uint8 and src.is_floating_point():
+        # A value cast would store almost every scale as exponent zero.
+        raise ValueError(f"Expert tensor needs UE8M0 or uint8 bytes, got {src.dtype}")
     return src
 
 

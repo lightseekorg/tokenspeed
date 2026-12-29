@@ -52,6 +52,22 @@ pub const REQ_TYPE_ABORT: u8 = 0x01;
 pub const REQ_TYPE_CONTROL: u8 = 0x02;
 /// Type byte of an ENCODE message.
 pub const REQ_TYPE_ENCODE: u8 = 0x03;
+/// A little-endian u64 ticket followed by ordinary EncodeRequest frames.
+/// Available when the encoder advertises `encode_input_window_v1`.
+pub const REQ_TYPE_ENCODE_TRACKED: u8 = 0x04;
+/// Withdraw a queued item by its ticket, without an EncodeRequest.
+pub const REQ_TYPE_ENCODE_WITHDRAW: u8 = 0x05;
+
+wire_struct! {
+    /// Input storage released by every TP rank, independent of embedding delivery.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EncodeInputsReleased: array("EncodeInputsReleasedV1") {
+        /// Source engine.
+        pub engine_index: u16,
+        /// Tickets in completion order.
+        pub tickets: Vec<u64>,
+    }
+}
 
 /// `request_types` names: what an engine lists in its ready response for
 /// the request types it takes.

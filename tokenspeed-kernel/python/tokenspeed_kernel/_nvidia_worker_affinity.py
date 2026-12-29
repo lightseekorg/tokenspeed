@@ -23,10 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import subprocess
 import sys
-import tempfile
-import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -36,6 +33,8 @@ from tokenspeed_kernel.worker_affinity import (
     AFFINITY_SWITCH,
     affinity_enabled,
     affinity_for_spawn,
+    parse_cpu_list,
+    run_device_probe,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,55 +48,11 @@ class WorkerPlacement(NamedTuple):
     numa_node: int | None
 
 
-def _wait_for_probe(
-    probe: subprocess.Popen, stop_requested: Callable[[], bool] | None
-) -> int:
-    timeout_s = 60
-    if stop_requested is None:
-        return probe.wait(timeout=timeout_s)
-    deadline = time.monotonic() + timeout_s
-    while True:
-        if stop_requested():
-            raise InterruptedError("CUDA affinity probe cancelled by launcher shutdown")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired(probe.args, timeout_s)
-        try:
-            return probe.wait(timeout=min(0.1, remaining))
-        except subprocess.TimeoutExpired:
-            continue
-
-
 def _read_placements(
     device_ids: tuple[int, ...], *, stop_requested: Callable[[], bool] | None = None
 ) -> dict[int, WorkerPlacement]:
-    # A new interpreter sees the same device order as the upcoming exec, even
-    # if an embedding launcher initialized CUDA under a different environment.
-    try:
-        with tempfile.TemporaryDirectory(prefix="tokenspeed-cuda-affinity-") as tmp:
-            result = Path(tmp) / "cpus.json"
-            command = [
-                sys.executable,
-                "-m",
-                "tokenspeed_kernel._nvidia_worker_affinity",
-                str(result),
-                *map(str, device_ids),
-            ]
-            with subprocess.Popen(command) as probe:
-                try:
-                    status = _wait_for_probe(probe, stop_requested)
-                except BaseException:
-                    probe.kill()
-                    raise  # Popen.__exit__ reaps the child before propagating.
-                if status:
-                    raise subprocess.CalledProcessError(status, command)
-            probed = json.loads(result.read_text())
-    except InterruptedError:
-        raise
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning(f"CUDA worker affinity probe unavailable: {exc}")
-        return {}
-    if not probed["cpus"]:
+    probed = run_device_probe(__name__, device_ids, stop_requested=stop_requested)
+    if probed is None or not probed["cpus"]:
         return {}
     return {
         i: WorkerPlacement(tuple(cpus), node)
@@ -110,13 +65,7 @@ def _read_placements(
 
 def _online_cpus() -> set[int]:
     try:
-        online = set()
-        for span in (
-            Path("/sys/devices/system/cpu/online").read_text().strip().split(",")
-        ):
-            first, _, last = span.partition("-")
-            online.update(range(int(first), int(last or first) + 1))
-        return online
+        return parse_cpu_list(Path("/sys/devices/system/cpu/online").read_text())
     except (OSError, ValueError):
         # Preserve inherited placement when the host CPU set is unavailable.
         return set()

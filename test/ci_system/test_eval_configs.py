@@ -67,7 +67,7 @@ DATASETS = {
         "dataset_args": {"dataset_id": "math-ai/aime25"},
     },
     "aime26": {
-        "count": 16,
+        "count": 17,
         "dataset_args": {"dataset_id": "math-ai/aime26"},
     },
     "gpqa_diamond": {
@@ -282,6 +282,35 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
     )
     assert generation_config["extra_body"]["reasoning_effort"] == "high"
     assert task["score_threshold"] == 0.91
+
+
+def test_glm54_aime26_samples_each_problem_twice_and_retries_once():
+    path = EVAL_CONFIG_DIR / "glm-5.4-mxfp8-mtp-evalscope-aime26-amd.yaml"
+    task = yaml.safe_load(path.read_text(encoding="utf-8"))
+    server_tokens = shlex.split(task["server"]["command"])
+    eval_tokens = shlex.split(task["eval"]["command"])
+    generation_config = json.loads(flag_value(eval_tokens, "--generation-config"))
+
+    assert task["triggers"] == ["manual"]
+    assert task["runner"]["labels"] == ["amd-mi350-8gpu"]
+    assert task["retries"] == 1
+    # AMD samples only with this backend; the default ignores temperature and top_p.
+    assert flag_value(server_tokens, "--sampling-backend") == "triton"
+    assert generation_config["temperature"] == 1.0
+    assert generation_config["top_p"] == 0.95
+    assert generation_config["max_tokens"] < int(
+        flag_value(server_tokens, "--max-model-len")
+    )
+    assert flag_value(eval_tokens, "--timeout") == flag_value(
+        server_tokens, "--request-timeout-secs"
+    )
+    # One monokernel launch serves 16 rows; a larger batch takes the regular kernels.
+    assert "--decode-monokernel" in server_tokens
+    rows_per_request = int(flag_value(server_tokens, "--speculative-num-draft-tokens"))
+    assert int(flag_value(eval_tokens, "--eval-batch-size")) * rows_per_request == 16
+    # EvalScope reports the share of right answers with four decimals.
+    answers = 30 * int(flag_value(eval_tokens, "--repeats"))
+    assert round(51 / answers, 4) < task["score_threshold"] <= round(52 / answers, 4)
 
 
 def test_qwen38_flash_next_runs_gsm8k_with_kvstore_enabled():

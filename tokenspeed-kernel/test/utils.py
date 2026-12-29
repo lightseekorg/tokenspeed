@@ -23,6 +23,7 @@ from __future__ import annotations
 import ctypes
 import math
 import re
+import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from typing import Any
@@ -189,6 +190,43 @@ def recorded_triton_launches() -> Iterator[list[str]]:
         hooks.remove(record)
 
 
+@contextmanager
+def recorded_kernel_launches(*kernels: Any) -> Iterator[list[list[Any]]]:
+    """Collect, per kernel, the compiled kernels it launches in the block, in
+    launch order.
+
+    Every launch passes Triton's launch hook, whether ``kernel[grid](...)``
+    goes through ``JITFunction.run`` or a ``cached_launch`` hit that skips it,
+    so this observes both alike; the hook names the loaded binary by its
+    function handle. A compiled kernel records what the launch selected: its
+    constexpr values (``launched_constexpr``) and launch options
+    (``compiled.metadata``, such as ``num_stages`` or ``waves_per_eu``).
+    """
+    launches: list[list[Any]] = [[] for _ in kernels]
+
+    def record(metadata: Any) -> None:
+        function = metadata.data["function"]
+        for kernel, launched in zip(kernels, launches, strict=True):
+            for cache in kernel.device_caches.values():
+                for compiled in cache[0].values():
+                    if compiled.function == function:
+                        launched.append(compiled)
+                        return
+
+    hooks = triton.knobs.runtime.launch_enter_hook
+    hooks.add(record)
+    try:
+        yield launches
+    finally:
+        hooks.remove(record)
+
+
+def launched_constexpr(kernel: Any, compiled: Any, name: str) -> Any:
+    """The value of ``kernel``'s constexpr parameter ``name`` that the
+    compiled kernel ``compiled`` was specialized for."""
+    return compiled.src.constants[(kernel.arg_names.index(name),)]
+
+
 def assert_warmup_covers(
     kernels: Iterable[Any],
     warm: Callable[[], Any],
@@ -232,6 +270,21 @@ def assert_no_cute_compile() -> Iterator[None]:
         f"traced CuTe DSL kernel(s) {', '.join(kernels)} {traces.call_count} "
         "time(s); a per-batch value likely keys the compile cache"
     )
+
+
+@contextmanager
+def file_rendezvous() -> Iterator[str]:
+    """Yield an ``init_method`` for the process group of the ranks a test
+    spawns: a file store in a new directory, removed when the block ends.
+
+    Use it in place of a probed TCP port. A probed port is free only while
+    the probe holds it: rank 0's store binds it later, and another process
+    can take it in between. On a shared host, another test's probe can also
+    return the same port. The ranks then fail in the rendezvous, before any
+    kernel launch. A file in a new directory has no such race.
+    """
+    with tempfile.TemporaryDirectory(prefix="rendezvous-") as directory:
+        yield f"file://{directory}/store"
 
 
 def assert_kpool_selections_match(
@@ -297,6 +350,33 @@ def assert_kpool_selections_match(
                 f"row {row} swaps pool {pool} scoring {float(scores[pool])} "
                 f"away from its threshold {threshold}"
             )
+
+
+def dsa_tie_rule_topk(
+    scores: torch.Tensor, lens: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """The gfx950 DSA top-``topk`` of each row of FP32 ``scores``, ties included.
+
+    Row ``r`` selects among ``scores[r, :lens[r]]`` by the 32-bit order keys
+    of the scores, so ``-0.0`` ranks below ``+0.0``. When more keys equal the
+    ``topk``-th key than places remain, the tied keys of offset ``p`` fill
+    them in ascending ``(p % 1024, p)``. Returns int64 ``[rows, topk]`` offsets
+    in ascending order, ``-1`` past ``min(lens[r], topk)``.
+    """
+    rows, cols = scores.shape
+    assert cols < 1 << 30, "the tie ranks take 30 bits"
+    offsets = torch.arange(cols, device=scores.device).expand(rows, cols)
+    rank = (offsets % 1024) * math.ceil(cols / 1024) + offsets // 1024
+    bits = scores.contiguous().view(torch.int32).long() & 0xFFFFFFFF
+    keys = torch.where(bits >= 1 << 31, bits ^ 0xFFFFFFFF, bits | 1 << 31)
+    order = torch.where(
+        offsets < lens[:, None], (keys << 30) + ((1 << 30) - 1 - rank), -1
+    )
+    picked = torch.sort(order, dim=1, descending=True).indices[:, :topk]
+    picked = torch.cat((picked, picked.new_full((rows, topk - picked.shape[1]), 0)), 1)
+    kept = torch.arange(topk, device=scores.device) < lens.clamp(max=topk)[:, None]
+    ascending = torch.sort(torch.where(kept, picked, cols), dim=1).values
+    return torch.where(kept, ascending, -1)
 
 
 def move_pages_past_int32(

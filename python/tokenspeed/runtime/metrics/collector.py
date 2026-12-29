@@ -22,10 +22,45 @@ import math
 from typing import TYPE_CHECKING
 
 from tokenspeed.runtime.metrics.events import MetricEventSink
-from tokenspeed.runtime.metrics.reporter import MetricFactory
+from tokenspeed.runtime.metrics.reporter import Metric, MetricFactory
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.compile_monitor import CompileStats
+
+
+class DecodeGraphMetrics:
+    """Prometheus replay counts keyed by the serving worker's captured shapes."""
+
+    def __init__(
+        self, *, model_name: str, app_key: str, dp_rank: int, registry=None
+    ) -> None:
+        self._labels = dict(
+            model_name=model_name, app_key=app_key, dp_rank=str(dp_rank)
+        )
+        self._replays = MetricFactory(
+            enabled=True, reporters=["prometheus"], registry=registry
+        ).counter(
+            name="tokenspeed:decode_graph_replays",
+            documentation="Target decode graph replays returned on the host, excluding idle padding.",
+            labelnames=[*self._labels, "padded_bs", "variant"],
+        )
+        self._by_graph: dict[tuple[str, int], Metric] = {}
+
+    def bind(self, key: tuple[str, int]) -> Metric:
+        """Bind the replay counter for a captured (variant, padded batch size)."""
+        variant, padded_bs = key
+        counter = self._replays.labels(
+            **self._labels, padded_bs=str(padded_bs), variant=variant
+        )
+        self._by_graph[key] = counter
+        return counter
+
+    def record(self, key: tuple[str, int]) -> None:
+        """Count one replay, including new keys introduced by recapture."""
+        counter = self._by_graph.get(key)
+        if counter is None:
+            counter = self.bind(key)
+        counter.inc()
 
 
 class EngineMetrics:

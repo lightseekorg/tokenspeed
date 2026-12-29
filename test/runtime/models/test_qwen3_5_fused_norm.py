@@ -158,7 +158,7 @@ def test_layer_norms_pick_the_fused_copy(
     calls = []
 
     def comm_norm(name):
-        def run(hidden_states, residual, *ctx):
+        def run(hidden_states, residual, ctx):
             calls.append(name)
             return hidden_states, hidden_states if residual is None else residual
 
