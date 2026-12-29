@@ -37,7 +37,9 @@ server:
     --port 8000
   ready:
     url: http://127.0.0.1:8000/readiness
-    timeout: 1800
+    # The decode monokernel (on by default here) compiles its launches at
+    # startup: about 23 minutes with a cold Triton cache.
+    timeout: 3600
     interval: 10
 eval:
   install:
