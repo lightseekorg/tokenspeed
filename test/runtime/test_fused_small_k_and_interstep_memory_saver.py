@@ -728,7 +728,7 @@ def test_flashinfer_small_k_auto_routing():
     assert lengths_snapshot.tolist() == [1] * bs
     assert v_pred.shape == (bs * width,)
     assert v_len.shape == (bs,)
-    assert ((v_len >= 0) & (v_len <= width)).all()
+    assert v_len.tolist() == [1] * bs
 
     # ForwardStepRunner.warmup_eager_sampling_variants skips work when CUDA
     # graphs are enabled (capture warms all variants) and warms when disabled.

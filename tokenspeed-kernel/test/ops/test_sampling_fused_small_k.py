@@ -1300,7 +1300,7 @@ def test_fused_small_k_sample_zero_mass_tail_does_not_fallback():
     cand_keys = torch.empty((1, _FUSED_SMALL_K_CAP), dtype=torch.int64, device=device)
     pmax = torch.empty((1, tiles), dtype=torch.float32, device=device)
     psum = torch.empty((1, tiles), dtype=torch.float32, device=device)
-    out = torch.empty((1,), dtype=torch.int32, device=device)
+    out = torch.full((1,), -1, dtype=torch.int32, device=device)
 
     _small_k_bounds_kernel[(1,)](
         logits,
