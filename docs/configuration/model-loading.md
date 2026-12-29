@@ -35,7 +35,7 @@ checkpoint and `--dtype bfloat16` without selecting draft quantization.
 ### FutureTensor
 
 Install FutureTensor to load safetensors directly to the current CUDA device.
-Each rank reads its own selection of weights. The model can be a local
+The model can be a local
 directory or a Hugging Face repo ID.
 
 ```bash
@@ -52,9 +52,10 @@ cache. For a Hugging Face ID, preload the corresponding local snapshot.
 ts serve ./model --load-format mooncake
 ```
 
-Mooncake stages one complete shard in host memory and prefetches the next.
-Use `--disable-weight-loader-prefetch-checkpoints` to hold only one shard
-at a time. Plain `futuretensor` loading does not require Mooncake.
+For both formats, ranks loading the same full primary checkpoint share one
+read plan. Each rank reads its assigned ranges into host staging and forwards
+weights over NCCL. Filtered, stage-specific, and secondary sources load
+independently. Plain `futuretensor` loading does not require Mooncake.
 
 <a id="run-ai-model-streamer-options"></a>
 ### Run:ai model streamer options

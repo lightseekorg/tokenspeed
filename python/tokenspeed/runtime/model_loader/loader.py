@@ -31,7 +31,7 @@ import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Protocol, cast, runtime_checkable
 
 import torch
@@ -44,6 +44,7 @@ from tokenspeed.runtime.configs.device_config import DeviceConfig
 from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
 from tokenspeed.runtime.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -337,44 +338,37 @@ def futuretensor_weights_iterator(
     *,
     load_format: LoadFormat,
     weight_name_filter: Callable[[str], bool] | None,
-    prefetch: bool,
+    process_group: torch.distributed.ProcessGroup | None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     if not files:
         return
 
     from futuretensor import safe_open
 
-    def tensor_filter(paths: list[str]) -> list[str] | None:
-        if weight_name_filter is None:
-            return None
+    tensor_filter = None
+    if weight_name_filter is not None:
         # FutureTensor treats each filter as a glob, even for exact names.
-        return [
+        tensor_filter = [
             glob.escape(name)
-            for name in safetensors_tensor_shapes(paths)
+            for name in safetensors_tensor_shapes(files)
             if weight_name_filter(name)
         ]
 
-    device = torch.cuda.current_device()
-    if load_format == LoadFormat.FUTURETENSOR:
+    backend = nullcontext()
+    if load_format == LoadFormat.MOONCAKE:
+        from futuretensor import MooncakeBackend
+
+        backend = MooncakeBackend.for_checkpoint(directory)
+
+    with backend as reader:
         with safe_open(
-            files, device=device, tensor_filter=tensor_filter(files)
+            files,
+            device=torch.cuda.current_device(),
+            process_group=process_group,
+            backend=reader,
+            tensor_filter=tensor_filter,
         ) as weights:
             yield from weights.tensors()
-        return
-
-    from futuretensor import MooncakeBackend
-
-    with MooncakeBackend.for_checkpoint(directory) as backend:
-        for index, path in enumerate(files):
-            with safe_open(
-                path,
-                device=device,
-                backend=backend,
-                tensor_filter=tensor_filter([path]),
-            ) as shard:
-                if prefetch and index + 1 < len(files):
-                    backend.prefetch(files[index + 1])
-                yield from shard.tensors()
 
 
 class DefaultModelLoader(BaseModelLoader):
@@ -398,6 +392,8 @@ class DefaultModelLoader(BaseModelLoader):
 
         fall_back_to_pt: bool = True
         """Whether .pt weights can be used."""
+
+        primary: bool = False
 
     def __init__(self, load_config: LoadConfig) -> None:
         super().__init__(load_config)
@@ -614,6 +610,18 @@ class DefaultModelLoader(BaseModelLoader):
                 lambda name: weight_name_filter(source.prefix + name),
             )
         if self.load_config.load_format in _FUTURETENSOR_FORMATS:
+            # Only a shared checkpoint may enter a collective read plan.
+            group = None
+            if (
+                source.primary
+                and mapping.world_size > 1
+                and weight_name_filter is None
+                and source.weight_files is None
+                and checkpoint_load_group in (None, mapping.world_group)
+            ):
+                group = process_group_manager.get_device_process_group(
+                    mapping.world_group
+                )
             weights_iterator = futuretensor_weights_iterator(
                 hf_folder,
                 hf_weights_files,
@@ -623,7 +631,7 @@ class DefaultModelLoader(BaseModelLoader):
                     if weight_name_filter is not None
                     else None
                 ),
-                prefetch=self.load_config.weight_loader_prefetch_checkpoints,
+                process_group=group,
             )
         elif self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -728,6 +736,7 @@ class DefaultModelLoader(BaseModelLoader):
             model_path,
             revision,
             weight_files=weight_files,
+            primary=True,
             prefix="",
             fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", False),
         )

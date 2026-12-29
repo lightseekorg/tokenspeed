@@ -6664,8 +6664,8 @@ class ServerArgs:
             action="store_false",
             default=ServerArgs.weight_loader_prefetch_checkpoints,
             help=(
-                "Disable next-shard prefetch for Mooncake or OS page cache "
-                "prefetch for safetensors. By default, safetensors shards are read "
+                "Disable prefetching safetensors checkpoint shards into the OS "
+                "page cache. Prefetch is enabled by default: shards are read "
                 "in parallel ranges a bounded window ahead of weight loading "
                 "(min(40 GiB, 25%% of available host memory)), so weight copies "
                 "hit the cache at streaming bandwidth instead of demand-faulting "
