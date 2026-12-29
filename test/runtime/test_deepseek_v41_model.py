@@ -74,7 +74,7 @@ from tokenspeed_kernel.ops.moe import (
 )
 from tokenspeed_kernel.ops.quantization import MXFP8Rows
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
-from tokenspeed_kernel.selection import NoKernelFoundError
+from tokenspeed_kernel.selection import NoKernelFoundError, kernel_override
 from torch import nn
 
 from tokenspeed.runtime.configs.load_config import LoadConfig
@@ -7958,37 +7958,41 @@ def test_v41_elided_y_bf16_real_attention_ignores_nan_pending_x(monkeypatch):
     ctx_elided = _ctx(
         _Backend(positions, torch.zeros_like(positions)), rows, ForwardMode.DECODE
     )
-    _, _, elided_post, _, _ = layer(
-        residual,
-        pre,
-        positions,
-        None,
-        ctx_elided,
-        pending_post=nan_pending,
-        allow_ffn_reduce_fusion=False,
-        capture_input=False,
-        engram_prefetch=None,
-    )
-    assert seen_store_flags == [False]
-    assert elided_post is not None and torch.isfinite(elided_post.x).all()
+    # Scope the reference block-scale GEMM so CPU projections work on GPU hosts.
+    with kernel_override("gemm", "mm", "torch_mm_fp8_blockscale"):
+        _, _, elided_post, _, _ = layer(
+            residual,
+            pre,
+            positions,
+            None,
+            ctx_elided,
+            pending_post=nan_pending,
+            allow_ffn_reduce_fusion=False,
+            capture_input=False,
+            engram_prefetch=None,
+        )
+        assert seen_store_flags == [False]
+        assert elided_post is not None and torch.isfinite(elided_post.x).all()
 
-    # Non-elided baseline supplies clean_x to the same real attention forward.
-    monkeypatch.setattr(layer.attn, "reads_bf16_hidden_states", lambda *a, **k: True)
-    clean_pending = v41.V41HCPost(clean_x, post, comb, None)
-    ctx_ref = _ctx(
-        _Backend(positions, torch.zeros_like(positions)), rows, ForwardMode.DECODE
-    )
-    _, _, ref_post, _, _ = layer(
-        residual,
-        pre,
-        positions,
-        None,
-        ctx_ref,
-        pending_post=clean_pending,
-        allow_ffn_reduce_fusion=False,
-        capture_input=False,
-        engram_prefetch=None,
-    )
+        # Non-elided baseline gives clean_x to the same real attention forward.
+        monkeypatch.setattr(
+            layer.attn, "reads_bf16_hidden_states", lambda *a, **k: True
+        )
+        clean_pending = v41.V41HCPost(clean_x, post, comb, None)
+        ctx_ref = _ctx(
+            _Backend(positions, torch.zeros_like(positions)), rows, ForwardMode.DECODE
+        )
+        _, _, ref_post, _, _ = layer(
+            residual,
+            pre,
+            positions,
+            None,
+            ctx_ref,
+            pending_post=clean_pending,
+            allow_ffn_reduce_fusion=False,
+            capture_input=False,
+            engram_prefetch=None,
+        )
     assert seen_store_flags == [False, True]
     assert ref_post is not None
     torch.testing.assert_close(elided_post.x, ref_post.x, rtol=0, atol=0)
@@ -8090,3 +8094,72 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
             (True, (("packed", True),)),
             (False, expected_ffn),
         ]
+
+    # Decode monokernel adds ("none", True) on FP8 attention for _front_entry.
+    recorded.clear()
+    fp8_layer.decode_monokernel = True
+    mega_moe_ffn.shared_expert_fused = True
+    fp8_layer.prepare_decode_mhc_weights()
+    assert recorded == [
+        (True, (("packed", True), ("none", True))),
+        (False, (("mega_moe", True),)),
+    ]
+
+    # post_load_weights before fuse_shared_expert must not prematurely warm
+    # ("none", True) on FFN; post_quant_warmup warms only ("mega_moe", True)
+    # once fusion runs, and later post_load_weights refreshes in place.
+    fp8_layer.decode_monokernel = False
+    fp8_layer.hc_attn_packed_weight = None
+    fp8_layer.hc_ffn_packed_weight = None
+    mega_moe_ffn.shared_expert_fused = False
+
+    host = nn.Module()
+    host.layer = fp8_layer
+    host.model = None
+    host.monokernel = None
+    host.post_load_weights = lambda: v41.DeepseekV41ForCausalLM.post_load_weights(host)
+    monkeypatch.setattr(fp8_layer.attn, "prepare_output_projections", lambda: None)
+    monkeypatch.setattr(fp8_layer.attn, "prepare_fused_decode", lambda: None)
+    monkeypatch.setattr(fp8_layer.attn, "prepare_joint_query", lambda: None)
+    monkeypatch.setattr(fp8_layer.attn, "prepare_joint_compressor", lambda: None)
+    monkeypatch.setattr(fp8_layer, "prepare_shifted_mhc_weights", lambda: None)
+    monkeypatch.setattr(
+        v41._ReferenceFp8LinearMethod,
+        "prepare_weight_scales",
+        lambda self, _m: None,
+    )
+    monkeypatch.setattr(v41, "_warmup_query_projections", lambda *a, **k: None)
+    monkeypatch.setattr(v41, "_max_forward_tokens", lambda: 64)
+    monkeypatch.setattr(v41, "_decode_all_reduce_rows", lambda: 16)
+    monkeypatch.setattr(mega_moe_ffn, "warmup", lambda: None)
+
+    refresh_outs: list[tuple[bool, torch.Tensor | None, object]] = []
+
+    def track_prepare(weight, sinkhorn_iters, *, out, variants=None):
+        refresh_outs.append((weight is fp8_layer.hc_attn_fn, out, variants))
+        return torch.zeros(1, dtype=torch.int32) if out is None else out
+
+    monkeypatch.setattr(v41, "prepare_mhc_decode_weight", track_prepare)
+
+    # First post_load_weights (before run_post_load_hooks / fuse_shared_expert).
+    v41.DeepseekV41ForCausalLM.post_load_weights(host)
+    assert refresh_outs == []
+
+    # Fusion completes, then post_quant_warmup warms the final variants.
+    mega_moe_ffn.shared_expert_fused = True
+    v41.DeepseekV41ForCausalLM.post_quant_warmup(host)
+    assert refresh_outs == [
+        (True, None, (("packed", True),)),
+        (False, None, (("mega_moe", True),)),
+    ]
+    attn_buf = fp8_layer.hc_attn_packed_weight
+    ffn_buf = fp8_layer.hc_ffn_packed_weight
+    assert attn_buf is not None and ffn_buf is not None
+
+    # Subsequent post_load_weights (weight reload) refreshes existing buffers.
+    refresh_outs.clear()
+    v41.DeepseekV41ForCausalLM.post_load_weights(host)
+    assert refresh_outs == [
+        (True, attn_buf, (("packed", True),)),
+        (False, ffn_buf, (("mega_moe", True),)),
+    ]

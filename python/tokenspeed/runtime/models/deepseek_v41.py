@@ -802,34 +802,6 @@ class DeepseekV41RotaryEmbedding(nn.Module):
         self.prefill_cos_sin_cache = table
         return table
 
-    def reads_bf16_hidden_states(
-        self,
-        rows: V41RowPlan,
-        ctx: ForwardContext,
-        *,
-        has_hidden_fp8: bool,
-        decoder_view: V41DecoderView | None,
-    ) -> bool:
-        """Return whether forward reads BF16 hidden_states values.
-
-        When False, forward only inspects ``hidden_states`` for shape, dtype,
-        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
-        """
-        backend = ctx.attn_backend
-        return (
-            not has_hidden_fp8
-            or ctx.forward_mode is None
-            or not ctx.forward_mode.is_decode()
-            or decoder_view is not None
-            or rows.keep_rows is not None
-            or self.indexer is not None
-            or self.compressor is not None
-            or (
-                isinstance(backend, DeepseekV41AttentionBackend)
-                and backend.prefill_stage is not None
-            )
-        )
-
     def forward(
         self, x: torch.Tensor, positions: torch.Tensor, inverse: bool
     ) -> torch.Tensor:
@@ -1459,34 +1431,6 @@ class DeepseekV41Compressor(nn.Module):
         """Normalize ratio-1 compressor projections once rows are local."""
         return _attention_norm(projected, self.norm)
 
-    def reads_bf16_hidden_states(
-        self,
-        rows: V41RowPlan,
-        ctx: ForwardContext,
-        *,
-        has_hidden_fp8: bool,
-        decoder_view: V41DecoderView | None,
-    ) -> bool:
-        """Return whether forward reads BF16 hidden_states values.
-
-        When False, forward only inspects ``hidden_states`` for shape, dtype,
-        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
-        """
-        backend = ctx.attn_backend
-        return (
-            not has_hidden_fp8
-            or ctx.forward_mode is None
-            or not ctx.forward_mode.is_decode()
-            or decoder_view is not None
-            or rows.keep_rows is not None
-            or self.indexer is not None
-            or self.compressor is not None
-            or (
-                isinstance(backend, DeepseekV41AttentionBackend)
-                and backend.prefill_stage is not None
-            )
-        )
-
     def forward(
         self,
         x,
@@ -1598,34 +1542,6 @@ class DeepseekV41Indexer(nn.Module):
             RMSNorm(self.head_dim, eps=config.rms_norm_eps).to(dtype=torch.bfloat16)
             if owns_k
             else None
-        )
-
-    def reads_bf16_hidden_states(
-        self,
-        rows: V41RowPlan,
-        ctx: ForwardContext,
-        *,
-        has_hidden_fp8: bool,
-        decoder_view: V41DecoderView | None,
-    ) -> bool:
-        """Return whether forward reads BF16 hidden_states values.
-
-        When False, forward only inspects ``hidden_states`` for shape, dtype,
-        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
-        """
-        backend = ctx.attn_backend
-        return (
-            not has_hidden_fp8
-            or ctx.forward_mode is None
-            or not ctx.forward_mode.is_decode()
-            or decoder_view is not None
-            or rows.keep_rows is not None
-            or self.indexer is not None
-            or self.compressor is not None
-            or (
-                isinstance(backend, DeepseekV41AttentionBackend)
-                and backend.prefill_stage is not None
-            )
         )
 
     def forward(
@@ -4735,6 +4651,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.register_buffer("hc_ffn_shifted_weight", None, persistent=False)
         # Set when --decode-monokernel launches this layer's FFN half.
         self.monokernel: DeepseekV41Monokernel | None = None
+        self.decode_monokernel = bool(config.decode_monokernel)
 
     def prepare_shifted_mhc_weights(self) -> None:
         """Prepare the mixers for the shifted join, when its kernel needs it.
@@ -4755,6 +4672,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
 
     def prepare_decode_mhc_weights(self) -> None:
+        """Pack decode mHC mixers and warm only the reachable CuTe variants."""
         # The packed join reads BF16 and changes the mixer's reduction order.
         if (
             self.ffn_norm.weight.dtype != torch.bfloat16
@@ -4775,6 +4693,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                 attn_variants: list[tuple[str, bool]] = [("packed", True)]
                 if self.attn.indexer is None and self.attn.compressor is None:
                     attn_variants.append(("packed", False))
+                if self.decode_monokernel:
+                    # _front_entry uses quantize_fp8=False on monokernel decode.
+                    attn_variants.append(("none", True))
             else:
                 attn_variants = [("none", True)]
             self.hc_attn_packed_weight = prepare_mhc_decode_weight(
@@ -4797,33 +4718,13 @@ class DeepseekV41DecoderLayer(nn.Module):
             variants=ffn_variants,
         )
 
-    def reads_bf16_hidden_states(
-        self,
-        rows: V41RowPlan,
-        ctx: ForwardContext,
-        *,
-        has_hidden_fp8: bool,
-        decoder_view: V41DecoderView | None,
-    ) -> bool:
-        """Return whether forward reads BF16 hidden_states values.
-
-        When False, forward only inspects ``hidden_states`` for shape, dtype,
-        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
-        """
-        backend = ctx.attn_backend
-        return (
-            not has_hidden_fp8
-            or ctx.forward_mode is None
-            or not ctx.forward_mode.is_decode()
-            or decoder_view is not None
-            or rows.keep_rows is not None
-            or self.indexer is not None
-            or self.compressor is not None
-            or (
-                isinstance(backend, DeepseekV41AttentionBackend)
-                and backend.prefill_stage is not None
-            )
-        )
+    def refresh_decode_mhc_weights(self) -> None:
+        """Refresh already-prepared packed decode mHC buffers in place."""
+        if (
+            self.hc_attn_packed_weight is not None
+            or self.hc_ffn_packed_weight is not None
+        ):
+            self.prepare_decode_mhc_weights()
 
     def forward(
         self,
@@ -6011,34 +5912,6 @@ class DeepseekV41Model(nn.Module):
             )
         elif self.engram_group is not None:
             self.engram_group.publish_loaded()
-
-    def reads_bf16_hidden_states(
-        self,
-        rows: V41RowPlan,
-        ctx: ForwardContext,
-        *,
-        has_hidden_fp8: bool,
-        decoder_view: V41DecoderView | None,
-    ) -> bool:
-        """Return whether forward reads BF16 hidden_states values.
-
-        When False, forward only inspects ``hidden_states`` for shape, dtype,
-        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
-        """
-        backend = ctx.attn_backend
-        return (
-            not has_hidden_fp8
-            or ctx.forward_mode is None
-            or not ctx.forward_mode.is_decode()
-            or decoder_view is not None
-            or rows.keep_rows is not None
-            or self.indexer is not None
-            or self.compressor is not None
-            or (
-                isinstance(backend, DeepseekV41AttentionBackend)
-                and backend.prefill_stage is not None
-            )
-        )
 
     def forward(
         self,
@@ -7717,14 +7590,16 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 module.prepare_fused_decode()
             elif isinstance(module, DeepseekV41Engram):
                 module.prepare_mxfp8_rows(sync=False)
-        # Linear and MoE postprocessing above choose the native projection and
-        # MegaMoE fused-shared layouts before warming packed mHC boundaries.
+        # Linear postprocessing above chooses the native projection layout.
+        # Initial decode mHC warming runs in post_quant_warmup once
+        # run_post_load_hooks finishes DeepseekV4MoE.fuse_shared_expert; here
+        # we only refresh already-prepared packed buffers in place on reloads.
         for module in self.modules():
             if isinstance(module, DeepseekV41Attention):
                 module.prepare_joint_query()
                 module.prepare_joint_compressor()
             elif isinstance(module, DeepseekV41DecoderLayer):
-                module.prepare_decode_mhc_weights()
+                module.refresh_decode_mhc_weights()
                 module.prepare_shifted_mhc_weights()
         if (
             self.model is not None
@@ -7742,6 +7617,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         # state loader post-processes modules before copying the saved state
         # in, so scales prepared during post-processing are stale there.
         self.post_load_weights()
+        for module in self.modules():
+            if isinstance(module, DeepseekV41DecoderLayer):
+                module.prepare_decode_mhc_weights()
         for module in self.modules():
             if isinstance(module, DeepseekV41Model) and module.config.decode_monokernel:
                 if self.monokernel is None:
