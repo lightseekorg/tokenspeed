@@ -335,16 +335,22 @@ to each encode worker.
 --encoder-storage-backend-extra-config '{
   "processor_id": "vision-preprocess-v1",
   "master_server_address": "master:50051",
+  "local_hostname": "10.0.0.2",
   "protocol": "tcp"
 }'
 ```
 
+Set `local_hostname` to this node's reachable address.
 Set `processor_id` to a stable identifier and change it when preprocessing
 changes. Replicas must agree on checkpoint, weight version, output layout,
 parallelism and processor. The frontend must supply stable content hashes.
 Only share embeddings that are interchangeable across batches and replicas.
+If automatic backend selection yields incompatible outputs on different
+hardware, use separate Mooncake tenants.
 Mooncake stores each page independently, so different producers can supply
-pages of the same embedding.
+pages of the same embedding. The last page stores only the remaining
+embedding bytes. For example, a 512 KiB embedding occupies one 2 MiB page
+in L2 and transfers 512 KiB per reading rank.
 The `memory` backend shares objects only within a process and is for tests.
 
 The store uses the [KV L3 connection and worker settings](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3).

@@ -133,7 +133,10 @@ def embedding_l3(
         )
     # Rank-local checkpoint shards may differ. The store, key namespace,
     # transfer limits and output contract must still agree.
+    # Different page formats cannot share a TP group or a namespace.
+    page_format = ("epd-embedding-v1", PAGE_BYTES)
     contract = (
+        page_format,
         args.encoder_storage_backend,
         (mooncake.master_server_address, mooncake.tenant_id) if mooncake else None,
         args.weight_version,
@@ -159,13 +162,12 @@ def embedding_l3(
 
     identity = json.dumps(
         [
-            "epd-embedding-v1",
+            page_format,
             model_checkpoint_id(args, config),
             processor,
             config.model_override_args,
             widths,
             str(dtype),
-            PAGE_BYTES,
             l3_cache_quantization_id(
                 quantization=str(config.quantization or ""),
                 quantization_param_path=str(args.quantization_param_path or ""),

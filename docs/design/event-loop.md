@@ -782,8 +782,9 @@ on the copy stream before consuming a restored tensor. The send-slot event
 fences a tower output before Rust schedules its first store. No cache copy
 requires a host wait.
 
-For shared embeddings, TP0 batches existence queries for each round of
-ready misses. Every rank reads complete objects into its own L2 pages.
+For shared embeddings, TP0 queries each distinct object once per round
+of ready misses. Requests for the same object share the result and can
+cancel independently. Every rank reads complete objects into its own L2 pages.
 Concurrent requests for the same key can share an in-flight read. After
 a successful vote every rank uses the shared result, replacing any older
 local copy. The readiness exchange includes the leader clock and each rank's
@@ -792,8 +793,13 @@ executor rejects a submitted operation, the loop reports the protocol
 error and stops. Reads reserve pages after batch selection to preserve
 the voted local hits.
 Only TP0 mirrors a tower fill to L2 and submits a PUT after its copy event.
-Each transfer keeps its pages until the copy event or storage completion,
-including cancelled reads. Unretired I/O quarantines the affected pages
+Both directions use the byte count derived from the rows, output widths
+and dtype. The last Host page stays fully reserved, but only its valid
+prefix goes to storage. Unused bytes need no clearing. A GET must return
+the exact expected size of every page.
+Each GET counts once against the L3 page budget until the last reader
+and Host-to-device copy release its pages. Cancelled reads keep their
+pages until I/O retires. Unretired I/O quarantines the affected pages
 and retains the registered arena until process exit. The affected rank
 votes against new shared lookups before TP0 queries the store. Local hits
 still take precedence.

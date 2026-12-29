@@ -24,7 +24,7 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -126,8 +126,13 @@ fn blocks(entry: &HostEntry) -> Result<Vec<i32>, ExecutorError> {
         .collect()
 }
 
+struct QueryObject {
+    pages: usize,
+    waiters: Vec<u64>,
+}
+
 enum Job {
-    Query(Vec<(u64, usize)>),
+    Query(Vec<QueryObject>),
     Get {
         key: u64,
         waiters: HashSet<u64>,
@@ -194,6 +199,9 @@ pub struct EmbeddingStorage {
     next_id: u64,
     pressured: bool,
     jobs: HashMap<u64, Job>,
+    // One per GET, regardless of how many admissions share it. The job,
+    // its waiters and the H2D fence own the pages in turn.
+    reads: Vec<Weak<HostEntry>>,
     copies: HashMap<u64, Copy>,
     lookups: HashMap<u64, Lookup>,
     quarantine: Vec<Arc<HostEntry>>,
@@ -229,6 +237,7 @@ impl EmbeddingStorage {
             next_id: 0,
             pressured: false,
             jobs: HashMap::new(),
+            reads: Vec::new(),
             copies: HashMap::new(),
             lookups: HashMap::new(),
             quarantine: Vec::new(),
@@ -283,36 +292,40 @@ impl EmbeddingStorage {
         {
             return false;
         }
-        let issued = self
-            .jobs
-            .values()
-            .map(|job| match job {
-                Job::Query(_) => 0,
-                Job::Get { entry, .. } | Job::Put(entry) => entry.pages.len(),
-            })
-            .sum::<usize>();
-        // Several admissions can be waiting on the same completed GET.
-        let mut counted = HashSet::new();
+        // A completed GET releases its operation credit at dispatch, but
+        // its pages stay charged until the last copy or waiter lets go.
         let held = self
             .lookups
             .values()
-            .map(|lookup| match &lookup.phase {
-                Phase::Loaded(entry) | Phase::Ready(entry) if counted.insert(entry.pages[0]) => {
-                    entry.pages.len()
-                }
+            .filter_map(|lookup| match &lookup.phase {
+                Phase::Loaded(entry) | Phase::Ready(entry) => Some(entry.pages[0]),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        if self.jobs.len() + held.len() >= self.executor.config().max_operations {
+            return false;
+        }
+        let reads = self
+            .reads
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|entry| entry.pages.len())
+            .sum::<usize>();
+        let writes = self
+            .jobs
+            .values()
+            .map(|job| match job {
+                Job::Put(entry) => entry.pages.len(),
                 _ => 0,
             })
             .sum::<usize>();
-        if self.jobs.len() + counted.len() >= self.executor.config().max_operations {
-            return false;
-        }
         let staging = self
             .copies
             .values()
             .filter_map(|copy| copy.publish.as_ref())
             .map(|(object, _)| object.count)
             .sum::<usize>();
-        issued + held + staging + count <= self.config.max_host_blocks
+        reads + writes + staging + count <= self.config.max_host_blocks
     }
 
     /// The caller has already fenced the tower output via the send ring.
@@ -398,18 +411,19 @@ impl EmbeddingStorage {
             match job {
                 Job::Query(batch) => {
                     let mut answers = done.success.into_iter();
-                    for (id, count) in batch {
-                        let found = answers.by_ref().take(count).filter(|v| *v).count() == count;
-                        if let Some(lookup) = self
-                            .lookups
-                            .get_mut(&id)
-                            .filter(|l| matches!(&l.phase, Phase::Query(op) if **op == done.op_id))
-                        {
-                            lookup.phase = if done.retired && found {
-                                Phase::Found
-                            } else {
-                                Phase::Miss
-                            };
+                    for QueryObject { pages, waiters } in batch {
+                        // Consume the whole page range even after a miss.
+                        let found = answers.by_ref().take(pages).filter(|v| *v).count() == pages;
+                        for id in waiters {
+                            if let Some(lookup) = self.lookups.get_mut(&id).filter(
+                                |l| matches!(&l.phase, Phase::Query(op) if **op == done.op_id),
+                            ) {
+                                lookup.phase = if done.retired && found {
+                                    Phase::Found
+                                } else {
+                                    Phase::Miss
+                                };
+                            }
                         }
                     }
                 }
@@ -441,13 +455,17 @@ impl EmbeddingStorage {
                 continue;
             }
             let op_id = self.id();
-            self.executor.submit(&[Operation::Put {
-                op_id,
-                keys: object.keys().collect(),
-                host_blocks: blocks(&entry)?,
-            }])?;
+            self.executor.submit_object(
+                &Operation::Put {
+                    op_id,
+                    keys: object.keys().collect(),
+                    host_blocks: blocks(&entry)?,
+                },
+                object.bytes,
+            )?;
             self.jobs.insert(op_id, Job::Put(entry));
         }
+        self.reads.retain(|entry| entry.strong_count() != 0);
         Ok(())
     }
 
@@ -527,15 +545,30 @@ impl EmbeddingStorage {
         queries: Vec<u64>,
         requests: &HashMap<u64, super::Admitted>,
     ) -> Result<(), ExecutorError> {
+        // Group the whole round before splitting it into operations. A late
+        // duplicate still belongs to the first occurrence's query.
+        let mut positions = HashMap::new();
+        let mut objects = Vec::new();
+        for id in queries {
+            let object = requests[&id].object.as_ref().expect("L3 query");
+            let index = positions.entry(object.digest.as_str()).or_insert_with(|| {
+                objects.push((object, Vec::new()));
+                objects.len() - 1
+            });
+            objects[*index].1.push(id);
+        }
+
         let max_keys = self.executor.config().max_keys_per_operation;
         let mut batch = Vec::new();
         let mut keys = Vec::new();
-        for id in queries {
-            let object = requests[&id].object.as_ref().expect("L3 query");
+        for (object, waiters) in objects {
             if keys.len() + object.count > max_keys {
                 self.query(std::mem::take(&mut batch), std::mem::take(&mut keys))?;
             }
-            batch.push((id, object.count));
+            batch.push(QueryObject {
+                pages: object.count,
+                waiters,
+            });
             keys.extend(object.keys());
         }
         if !batch.is_empty() {
@@ -546,19 +579,19 @@ impl EmbeddingStorage {
 
     fn query(
         &mut self,
-        batch: Vec<(u64, usize)>,
+        batch: Vec<QueryObject>,
         keys: Vec<StorageKey>,
     ) -> Result<(), ExecutorError> {
         if self.can_transfer(0) {
             let op_id = self.id();
             self.executor.submit(&[Operation::Query { op_id, keys }])?;
             let query = Arc::new(op_id);
-            for (id, _) in &batch {
+            for id in batch.iter().flat_map(|object| &object.waiters) {
                 self.lookups.get_mut(id).unwrap().phase = Phase::Query(query.clone());
             }
             self.jobs.insert(op_id, Job::Query(batch));
         } else {
-            for (id, _) in batch {
+            for id in batch.into_iter().flat_map(|object| object.waiters) {
                 self.lookups.get_mut(&id).unwrap().phase = Phase::Miss;
             }
         }
@@ -605,11 +638,15 @@ impl EmbeddingStorage {
             return Ok(None);
         };
         let op_id = self.id();
-        self.executor.submit(&[Operation::Get {
-            op_id,
-            keys: object.keys().collect(),
-            host_blocks: blocks(&entry)?,
-        }])?;
+        self.executor.submit_object(
+            &Operation::Get {
+                op_id,
+                keys: object.keys().collect(),
+                host_blocks: blocks(&entry)?,
+            },
+            object.bytes,
+        )?;
+        self.reads.push(Arc::downgrade(&entry));
         self.jobs.insert(
             op_id,
             Job::Get {

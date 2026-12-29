@@ -70,7 +70,7 @@ class EmbeddingStorage:
         return self.host
 
     def publish(self, key: int, pages: list[int]) -> None:
-        self.require_host().publish(key, pages, self._resident[key])
+        self.require_host().store(key, pages, self._resident[key])
 
     def apply(
         self,

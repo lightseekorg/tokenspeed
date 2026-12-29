@@ -121,16 +121,6 @@ class HostEmbeddingStorage:
             (torch.Size((rows, width)), dtype) for width in widths if width
         )
 
-    def publish(self, key: int, pages: list[int], value: Embedding) -> None:
-        # A PUT transfers whole pages. This synchronous CPU write completes
-        # before the copy stream starts filling the rest of the page.
-        used = sum(t.nbytes for t in value if t is not None) % PAGE_BYTES
-        if used:
-            self.buffer.narrow(
-                0, pages[-1] * PAGE_BYTES + used, PAGE_BYTES - used
-            ).zero_()
-        self.store(key, pages, value)
-
     def record_event(self):
         return self._stream.record_event() if self._stream is not None else None
 

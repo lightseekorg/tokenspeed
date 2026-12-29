@@ -589,7 +589,7 @@ def test_encoder_store_reuses_complete_pages_across_replicas(tmp_path, monkeypat
 
     source, target = plane(writer, first), plane(reader, second)
     put, get = L3Executor(first.store), L3Executor(second.store)
-    rows = PAGE_BYTES // 32 // 2 + 1
+    rows = 2 * PAGE_BYTES // 64
     main = torch.ones((rows, 16), dtype=torch.bfloat16)
     deep = torch.full_like(main, -2)
     keys = [(0, "image", 0), (0, "image", 1)]
@@ -613,7 +613,6 @@ def test_encoder_store_reuses_complete_pages_across_replicas(tmp_path, monkeypat
         [(_, restored)] = reader.apply([], [(2, 1)], None, [], [])
         assert torch.equal(restored[0], main)
         assert torch.equal(restored[1], deep)
-        assert reader.host.buffer[3 * PAGE_BYTES + 64 :].count_nonzero() == 0
         assert put.delete_namespace()
     finally:
         get.close(5.0)

@@ -167,10 +167,14 @@ def test_storage_fence_covers_split_main_and_deepstack(device):
     storage.apply([], [], (1, 5), [], [])
     if device == "cuda":
         torch.cuda.synchronize()
+    storage.host.buffer.fill_(0xAB)
     storage.publish(5, [3, 0])
     event = storage.host.record_event()
     if event is not None:
         event.synchronize()
+    # The last 16 bytes of the embedding occupy the start of page 0.
+    # No CPU write or DMA should touch the unused part of the page.
+    assert torch.all(storage.host.buffer[16:PAGE_BYTES] == 0xAB)
     storage.host.restore(6, rows, (2, 2), main.dtype)
     recovered = storage.host.load(6, [3, 0])
     assert torch.equal(recovered[0], main)

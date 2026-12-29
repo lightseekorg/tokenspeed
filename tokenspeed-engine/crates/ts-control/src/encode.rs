@@ -207,15 +207,18 @@ pub enum EncodeError {
     /// The data plane failed.
     #[error(transparent)]
     DataPlane(#[from] DataPlaneError),
-    /// The L3 executor rejected an invalid operation.
-    #[error("encoder L3: {0}")]
-    Storage(#[from] ts_l3::ExecutorError),
     /// The ranks could not exchange the round.
     #[error(transparent)]
     Collective(#[from] ts_collective::Error),
     /// A rank's part of the round did not decode.
     #[error("an encode round's exchange is cut short")]
     Exchange,
+}
+
+impl From<ts_l3::ExecutorError> for EncodeError {
+    fn from(error: ts_l3::ExecutorError) -> Self {
+        Self::DataPlane(DataPlaneError(format!("encoder L3: {error}")))
+    }
 }
 
 /// One admitted request, until its rows go to the sender.
@@ -341,6 +344,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         page_bytes: NonZeroU64,
     ) -> Self {
         self.cache = EmbeddingCache::new(device_bytes, host_pages, page_bytes);
+        self.cache.shared = self.storage.is_some();
         self
     }
 
@@ -1722,7 +1726,7 @@ mod tests {
     ) -> Vec<Rank> {
         let mut ranks = ranks(2, delays, vec![vec![request]]);
         for rank in &mut ranks {
-            attach_storage(rank, Box::new(store.clone()), wait_us);
+            attach_storage(rank, Box::new(store.clone()), wait_us, 32);
         }
         ranks
     }
@@ -1731,11 +1735,12 @@ mod tests {
         rank: &mut Rank,
         store: Box<dyn ts_l3::Store>,
         wait_us: u64,
+        page_bytes: usize,
     ) -> std::sync::Weak<Vec<u8>> {
         use ts_l3::{
             ExecutorConfig, GroupLayout, HostBuffer, HostLayout, Namespace, StoragePressure,
         };
-        let mut arena = vec![0u8; 256];
+        let mut arena = vec![0u8; 8 * page_bytes];
         let executor = ts_l3::Executor::start(
             store,
             HostBuffer {
@@ -1745,10 +1750,10 @@ mod tests {
             HostLayout {
                 groups: vec![GroupLayout {
                     packing: 1,
-                    block_bytes: 32,
+                    block_bytes: page_bytes,
                     shard_count: 1,
                 }],
-                lcm_block_bytes: 32,
+                lcm_block_bytes: page_bytes,
                 num_lcm_blocks: 8,
                 owner_rank: 0,
                 tp_rank: 0,
@@ -1783,7 +1788,8 @@ mod tests {
             },
             pressure_low: StoragePressure::default(),
         };
-        rank.encode.cache = EmbeddingCache::new(64, 8, NonZeroU64::new(32).unwrap());
+        let page_bytes = NonZeroU64::new(page_bytes as u64).unwrap();
+        rank.encode.cache = EmbeddingCache::new(64, 8, page_bytes);
         rank.encode.cache.shared = true;
         let arena = Arc::new(arena);
         let owner = Arc::downgrade(&arena);
@@ -1791,7 +1797,7 @@ mod tests {
             executor,
             config,
             rank.encode.group.index() == 0,
-            NonZeroU64::new(32).unwrap(),
+            page_bytes,
             64,
             Box::new(arena),
         ));
@@ -1818,6 +1824,48 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "encoder did not drain");
         }
+    }
+
+    #[test]
+    fn short_last_page_restores_with_either_cache_setup_order() {
+        use ts_l3::{HostBuffer, Range, Store};
+
+        let store = Arc::new(ts_l3::MemoryStore::new());
+        let launch = || {
+            let frame = ts_wire::encode_frames(&shared_image());
+            let mut rank = ranks(2, &[0], vec![vec![frame]]).pop().unwrap();
+            attach_storage(&mut rank, Box::new(store.clone()), 5_000_000, 48);
+            rank
+        };
+        let mut writer = launch();
+        drain(std::slice::from_mut(&mut writer));
+
+        // The 64-byte embedding uses two 48-byte pages in L2. Read it
+        // independently so a writer and reader that both pad cannot pass.
+        let mut bytes = [0u8; 64];
+        let host = HostBuffer {
+            base: bytes.as_mut_ptr() as usize,
+            len: bytes.len(),
+        };
+        let ranges = [
+            Range {
+                offset: 0,
+                size: 48,
+            },
+            Range {
+                offset: 48,
+                size: 16,
+            },
+        ];
+        let result = store.batch_get_into(&store.keys(), host, &ranges).unwrap();
+        assert_eq!(result.success, [true, true]);
+
+        let mut reader = launch();
+        reader.encode = reader
+            .encode
+            .with_embedding_cache(64, 8, NonZeroU64::new(48).unwrap());
+        drain(std::slice::from_mut(&mut reader));
+        assert_eq!(reader.log.lock().unwrap().restored, 1);
     }
 
     #[test]
@@ -1849,7 +1897,8 @@ mod tests {
             };
             assert!(matches!(
                 error,
-                EncodeError::Storage(ts_l3::ExecutorError::Layout(_))
+                EncodeError::DataPlane(DataPlaneError(message))
+                    if message.starts_with("encoder L3: Host block ") && message.contains("out of range")
             ));
         }
     }
@@ -1902,8 +1951,8 @@ mod tests {
         drain(&mut shared_ranks(&store, second.clone(), &[0], 5_000_000));
 
         let mut ranks = ranks(2, &[0, 0], vec![vec![first]]);
-        let leader = attach_storage(&mut ranks[0], Box::new(store), 5_000_000);
-        let peer = attach_storage(&mut ranks[1], Box::new(UnretiredReader), 5_000_000);
+        let leader = attach_storage(&mut ranks[0], Box::new(store), 5_000_000, 32);
+        let peer = attach_storage(&mut ranks[1], Box::new(UnretiredReader), 5_000_000, 32);
         drain(&mut ranks);
         // Two pages remain owned by the unretired GET.
         let cache = &mut ranks[1].encode.cache;
@@ -1975,6 +2024,41 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_images_share_the_first_query_across_batch_boundaries() {
+        let store = Arc::new(ts_l3::MemoryStore::new());
+        let image = shared_image();
+        drain(&mut shared_ranks(
+            &store,
+            ts_wire::encode_frames(&image),
+            &[0],
+            5_000_000,
+        ));
+
+        // The first query fits a miss and a hit. A third object exhausts
+        // the operation budget, but later repeats still share the first hit.
+        let requests = (1..=34)
+            .map(|id| {
+                let mut request = image.clone();
+                request.bootstrap_room = 100 + id;
+                if id == 1 || id == 3 {
+                    request.items[0].hash = Some(100 + id);
+                }
+                ts_wire::encode_frames(&request)
+            })
+            .collect();
+        let mut ranks = ranks(34, &[0, 0], vec![requests]);
+        for rank in &mut ranks {
+            attach_storage(rank, Box::new(store.clone()), 5_000_000, 32);
+        }
+        drain(&mut ranks);
+        for rank in ranks {
+            let log = rank.log.lock().unwrap();
+            assert_eq!(log.hits, (2..=34).filter(|&id| id != 3).collect::<Vec<_>>());
+            assert_eq!(log.restored, 1);
+        }
+    }
+
+    #[test]
     fn duplicate_rooms_share_a_read_and_replace_one_sided_local_hits() {
         let store = Arc::new(ts_l3::MemoryStore::new());
         let mut image = shared_image();
@@ -2028,6 +2112,38 @@ mod tests {
                 assert_eq!(log.restored, 1);
             }
         }
+    }
+
+    #[test]
+    fn restored_pages_count_until_the_host_to_device_copy_completes() {
+        let store = Arc::new(ts_l3::MemoryStore::new());
+        let mut rank = ranks(2, &[0], vec![]).pop().unwrap();
+        attach_storage(&mut rank, Box::new(store.clone()), 5_000_000, 32);
+        let mut pending = Vec::new();
+        for id in 1..=4 {
+            let mut request = shared_image();
+            request.bootstrap_room = id;
+            request.items[0].hash = Some(id);
+            let frames = ts_wire::encode_frames(&request);
+            drain(&mut shared_ranks(&store, frames.clone(), &[0], 5_000_000));
+
+            // Two pending two-page loads exhaust the four-page L3 budget.
+            // Complete the first copy just in time for the fourth GET.
+            if id == 4 {
+                rank.log.lock().unwrap().fences.push(pending.remove(0));
+            }
+            rank.encode.step(false, vec![frames]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while rank.sends.lock().unwrap().sent.len() < id as usize {
+                assert!(Instant::now() < deadline);
+                rank.encode.step(false, vec![]).unwrap();
+                std::thread::yield_now();
+            }
+            pending.append(&mut rank.log.lock().unwrap().fences);
+        }
+        rank.log.lock().unwrap().fences = pending;
+        drain(std::slice::from_mut(&mut rank));
+        assert_eq!(rank.log.lock().unwrap().hits, [1, 2, 4]);
     }
 
     #[test]
