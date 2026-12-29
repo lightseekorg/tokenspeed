@@ -358,9 +358,9 @@ def _leave_old_sums(scratch, plan) -> None:
 def _check_fixed_regions(scratch, plan) -> None:
     """After a launch: its out tasks zeroed every ``ffz`` word of its rows (p
     and ``alpha h'``, each word's one reader) and every ``cmbz`` word (comb2's
-    at 8 or 16 rows with all ranks). The comb tasks zeroed every ``rz`` word
-    (the host's route partials from 2 to 8 rows). Unused words stay zero.
-    Its rows of ``ffzs`` hold every rank's sums, which
+    at 8 or 16 rows). The comb tasks zeroed every ``rz`` word (the host's
+    route partials from 2 to 8 rows). Unused words stay zero. Its rows of
+    ``ffzs`` hold every rank's sums, which
     stay until the next launch's comb1; the rows past the launch's are
     untouched (zero)."""
     for region, _ in plan.fixed:
