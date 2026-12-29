@@ -369,8 +369,9 @@ def _vocab_topk_merge_kernel(
     SKIP_NAN: tl.constexpr,
     STRIDE_UNIT: tl.constexpr,
 ):
-    stride_rank = stride_rank * STRIDE_UNIT
-    stride_row = stride_row * STRIDE_UNIT
+    # A count of units fits int32 where the stride itself may not.
+    stride_rank = stride_rank.to(tl.int64) * STRIDE_UNIT
+    stride_row = stride_row.to(tl.int64) * STRIDE_UNIT
     row = tl.program_id(0).to(tl.int64)
     slot = tl.arange(0, BLOCK)
     valid = slot < RANKS * K
@@ -475,7 +476,8 @@ def _launch_merge(
     """One program per row over ``[B, M, 2 * k]`` pair blocks; ids are stored
     in ``ids_out``'s dtype (int64, or fp32 to pack them again)."""
     blocks, rows = pairs.shape[:2]
-    stride_unit = math.gcd(pairs.stride(0), pairs.stride(1))
+    # Both strides are 0 for one row expanded over the ranks and rows.
+    stride_unit = math.gcd(pairs.stride(0), pairs.stride(1)) or 1
     # B, k and the row width are fixed per server, so the merge compiles once.
     _vocab_topk_merge_kernel[(rows,)](
         pairs,

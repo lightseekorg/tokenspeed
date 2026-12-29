@@ -312,6 +312,35 @@ def test_merge_sorts_every_rank_candidates_lowest_slot_first(
         torch.testing.assert_close(values_out, expected_values, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("skip_nan", [False, True])
+def test_merge_takes_one_pair_row_for_every_rank_and_row(skip_nan, device: str) -> None:
+    """An expanded view: the rank stride and the row stride are both zero."""
+    pairs = torch.tensor([[[3.0, 7.0]]], device=device).expand(2, 3, 2)
+    ids = torch.empty((3, 1), dtype=torch.int64, device=device)
+    values = torch.empty((3, 1), device=device)
+    vocab_topk_merge(pairs, 1, None, ids, values, skip_nan=skip_nan)
+    assert ids.flatten().tolist() == [7, 7, 7]
+    assert values.flatten().tolist() == [3.0, 3.0, 3.0]
+
+
+def test_merge_reads_ranks_past_int32_element_offsets(device: str) -> None:
+    """The second rank's pairs start 2**32 elements in, past int32 even though
+    the stride in units of the row width fits. Only both ends are touched."""
+    stride = 2**32
+    if torch.cuda.mem_get_info()[0] < stride * 4 + 2**30:
+        pytest.skip("needs 17 GiB of free device memory")
+    storage = torch.empty(stride + 8, device=device)
+    pairs = storage.as_strided((2, 2, 4), (stride, 4, 1))
+    # Value, value, id, id: the second rank holds the best value of each row.
+    pairs[0] = torch.tensor([[5.0, 1.0, 10, 11], [6.0, 2.0, 12, 13]], device=device)
+    pairs[1] = torch.tensor([[7.0, 3.0, 20, 21], [8.0, 4.0, 22, 23]], device=device)
+    ids = torch.empty((2, 2), dtype=torch.int64, device=device)
+    values = torch.empty((2, 2), device=device)
+    vocab_topk_merge(pairs, 2, None, ids, values)
+    assert ids.tolist() == [[20, 10], [22, 12]]
+    assert values.tolist() == [[7.0, 5.0], [8.0, 6.0]]
+
+
 @pytest.mark.parametrize("k", [16, 1])
 def test_row_counts_and_shard_offsets_never_recompile(k, device: str) -> None:
     logits = _logits(24, 1, device, None, _SHARD)
