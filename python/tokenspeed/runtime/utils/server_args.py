@@ -1939,8 +1939,8 @@ class ServerArgs:
         target on gfx950 whose layout its monokernel serves (attention and MoE
         TP of one size, 2 or 4, on one host without rank emulation, MoE EP 1,
         no attention DP, one pipeline stage, no quantized draft MoE), unless
-        the launch asks for deterministic collectives or a bitwise numerics
-        envelope; it serves 1 to 8 requests faster than the regular decode
+        the launch asks for deterministic or batch-invariant collectives or a
+        bitwise numerics envelope; it serves 1 to 8 requests faster than the regular decode
         path (that path still takes wider steps). Off otherwise. It stays
         unresolved while the checkpoint's architectures are unknown; engine
         setup resolves it again after the download."""
@@ -1958,6 +1958,7 @@ class ServerArgs:
             and not mapping.attn.has_dp
             and mapping.pp_size == 1
             and not self.force_deterministic_rsag
+            and not self.batch_invariant_collectives
             and self.numerics not in BITWISE_ENVELOPES
             and self.speculative_draft_moe_quantization == "none"
         )
