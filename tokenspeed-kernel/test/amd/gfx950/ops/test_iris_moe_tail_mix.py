@@ -133,6 +133,7 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
         prepare_k3_communication,
     )
     from tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded import (
+        iris_k3_pull_gather_rows,
         iris_k3_push_gather_partition,
         iris_k3attn_pull_scatter,
         iris_k3attn_push_gather,
@@ -143,7 +144,7 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
     from tokenspeed_kernel.ops.residual import attn_res_fwd
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
         gluon_mm_a16w16_prefill_gfx950,
-        gluon_mm_a16w16_prefill_skip_rows_gfx950,
+        gluon_mm_a16w16_prefill_wait_rows_gfx950,
         launch_gluon_mm_a16w16_prefill_gfx950,
     )
 
@@ -281,8 +282,9 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
                             k3moe_residual_mix_rows,
                             iris_k3attn_push_gather,
                             iris_k3_push_gather_partition,
+                            iris_k3_pull_gather_rows,
                             gluon_mm_a16w16_prefill_gfx950,
-                            gluon_mm_a16w16_prefill_skip_rows_gfx950,
+                            gluon_mm_a16w16_prefill_wait_rows_gfx950,
                         ):
                             stack.enter_context(assert_no_triton_compile(kernel))
                     result = k3_state.moe_tail_mix(
@@ -312,7 +314,7 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
                             rtol=0,
                         )
                 elif project == "local":
-                    # Own rows first, the rest after the gather: the large-M GEMM's bits.
+                    # Each row tile as the gather lands it: the large-M GEMM's bits.
                     torch.testing.assert_close(
                         projection,
                         launch_gluon_mm_a16w16_prefill_gfx950(
@@ -447,6 +449,7 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
     shared.copy_(sources[1])
     flags_before = state.producer_pull.ready_flags.clone()
     gather_flags_before = sharded.gather_flags.clone()
+    pull_flags_before = sharded.pull_gather_flags.clone()
     rejected = (
         mix_kwargs(blocks, 3, 4),
         mix_kwargs(blocks, 8, 8),
@@ -483,6 +486,7 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
     )
     torch.testing.assert_close(state.producer_pull.ready_flags, flags_before)
     torch.testing.assert_close(sharded.gather_flags, gather_flags_before)
+    torch.testing.assert_close(sharded.pull_gather_flags, pull_flags_before)
     dist.barrier()
 
 
