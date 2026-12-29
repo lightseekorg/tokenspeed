@@ -61,8 +61,10 @@ At 192–256 rows, Muse Spark's TP4/EP4 plan uses the wide tiles for
 prequantized E2M1 input, 4096 hidden and intermediate columns, and eight
 routes per token across 256 experts. It streams the packed weights in
 both projections and writes the local route map during the scatter. Both
-GDOT128 aliases must match the current weights and scales. Generic plans
-retain route tiles because more uniform routing can favor smaller tiles.
+GDOT128 aliases must match the current weights and scales. If an activation
+scale panel starts at a byte offset that is not divisible by four, the
+plan keeps route tiles. Generic plans retain route tiles because more
+uniform routing can favor smaller tiles.
 
 At 257–288 rows, the deferred EP4 path for prequantized E2M1 input
 (4096 hidden and intermediate columns, 64 of 256 experts per rank, top-8)

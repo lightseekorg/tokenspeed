@@ -79,6 +79,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     B_LAYOUT_GDOT128,
     B_LAYOUT_MFMA16,
     B_LAYOUT_N16,
+    WideTile,
+    _stream_weights,
     _wide_tile_gemm,
     a_operand_lds_layout,
     lds_copy_layout,
@@ -1948,14 +1950,13 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     deferred_out: torch.Tensor | None = None,
     *,
     b_layout: int,
-    wide_tile: bool,
+    wide_tile: WideTile,
     out_initialized: bool,
-    stream_weights: bool,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
 
-    Only the wide E2M1 tile supports streaming packed weight loads with
-    ``stream_weights=True``.
+    Set ``wide_tile="streaming"`` to stream packed weights on the wide
+    E2M1 tile. Boolean choices keep the regular weight loads.
 
     ``out_initialized`` says ``out`` already holds its base rows (zeros or
     rows to add onto), so the atomic epilogue skips zeroing it and accumulates
@@ -2021,10 +2022,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     ``splitk not in {0, 1, None}``; ``sorted_weights=None``.
     """
     # Step 1: validate inputs and reject unsupported modes.
-    if stream_weights and (not wide_tile or a_format != "e2m1"):
-        raise ValueError(
-            "stream_weights requires the wide stage-2 tile with E2M1 input"
-        )
+    stream_weights = _stream_weights(wide_tile, a_format)
     if splitk not in (0, 1, None):
         raise NotImplementedError(f"splitk in {{0, 1}} expected, got {splitk!r}")
     if sorted_weights is None or sorted_weights.numel() == 0:

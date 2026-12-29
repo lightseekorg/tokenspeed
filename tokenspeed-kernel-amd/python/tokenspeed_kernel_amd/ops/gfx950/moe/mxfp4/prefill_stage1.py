@@ -84,6 +84,8 @@ in for indexing only; the C-side is ``I_r``.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.launch_cache import cached_launch
@@ -3345,6 +3347,18 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
     )
 
 
+WideTile = bool | Literal["streaming"]
+
+
+def _stream_weights(wide_tile: WideTile, a_format: str) -> bool:
+    """Decode the wide tile selection before either stage can dispatch."""
+    if isinstance(wide_tile, bool):
+        return False
+    if wide_tile != "streaming" or a_format != "e2m1":
+        raise ValueError("Expected a boolean wide_tile or 'streaming' with E2M1 input")
+    return True
+
+
 def invoke_gluon_mxfp4_moe_stage1(
     hidden_states,
     w1,
@@ -3375,13 +3389,12 @@ def invoke_gluon_mxfp4_moe_stage1(
     *,
     b_layout: int,
     num_warps: int,
-    wide_tile: bool,
-    stream_weights: bool,
+    wide_tile: WideTile,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 1.
 
-    Only the wide E2M1 tile supports streaming packed weight loads with
-    ``stream_weights=True``.
+    Set ``wide_tile="streaming"`` to stream packed weights on the wide
+    E2M1 tile. Boolean choices keep the regular weight loads.
 
     ``num_warps`` explicitly selects the stage's subgroup geometry.
     ``wide_tile`` selects ``gluon_mxfp4_moe_stage1_e2m1_wide_gfx950`` (64-row x
@@ -3432,10 +3445,7 @@ def invoke_gluon_mxfp4_moe_stage1(
       ``dst_type != bfloat16``.
     """
     # Step 1: validate inputs and reject unsupported modes.
-    if stream_weights and (not wide_tile or a_format != "e2m1"):
-        raise ValueError(
-            "stream_weights requires the wide stage-1 tile with E2M1 input"
-        )
+    stream_weights = _stream_weights(wide_tile, a_format)
     if splitk not in (0, 1, None):
         raise NotImplementedError(
             "invoke_gluon_mxfp4_moe_stage1: splitk in {0, 1} expected "

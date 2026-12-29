@@ -119,6 +119,9 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
     gluon_mxfp4_moe_stage2_reduce_kernel,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale import (
+    can_gather_scale_words,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
     MXFP4_BLOCK,
     empty_swizzled_cdna4_mxfp4_scale,
@@ -2769,6 +2772,7 @@ def _package_prefill_gate_up(
             activation_format,
             b_layout,
             input_sorted,
+            stream_weights=stream_weights,
         ),
         b_preshuffled=True,
         b_layout=b_layout,
@@ -2784,7 +2788,6 @@ def _package_prefill_gate_up(
         output_format=activation_format,
         input_sorted=input_sorted,
         source_tokens=n_tokens,
-        stream_weights=stream_weights,
     )
     routes = MXFP4SortedRoutes(
         sorted_ids,
@@ -2863,8 +2866,8 @@ def _package_prefill_down(
             activation_format,
             b_layout,
             reduces=not do_finalize or force_reduce,
+            stream_weights=stream_weights,
         ),
-        stream_weights=stream_weights,
     )
 
 
@@ -3494,16 +3497,18 @@ def _apply_precomputed_mxfp4(
         )
 
     shape = (hidden_dim, w13_raw.shape[2] // 2, num_experts, global_num_experts, top_k)
+    packed_input = hidden_states if isinstance(hidden_states, tuple) else x_quantized
     stream_weights = (
         muse_routes
         and not do_finalize
-        and (isinstance(hidden_states, tuple) or x_quantized is not None)
+        and packed_input is not None
         and topk_ids.is_contiguous()
         and input_dtype == out_dtype == torch.bfloat16
         and w13_bias is None
         and w2_bias is None
         and (swiglu_alpha, swiglu_limit, swiglu_beta) == (1.0, 0.0, 0.0)
         and n_tokens in _MUSE_EP4_WIDE_ROWS.get(shape, ())
+        and can_gather_scale_words(packed_input[1])
         and _has_muse_ep4_aliases(w13_weight, w13_mx_scale, w2_weight, w2_mx_scale)
     )
     direct_max_m = _DECODE_MAX_M if do_finalize else _DEFERRED_DIRECT_DECODE_MAX_M

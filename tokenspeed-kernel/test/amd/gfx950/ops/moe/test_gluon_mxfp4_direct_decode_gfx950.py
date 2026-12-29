@@ -1370,15 +1370,15 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 PIPELINE_K=False,
             )
 
-        def run_actual(active_plan, output):
+        def run_actual(active_plan, output, input_scales):
             # Exercise both forms of the same prequantized input at the boundary.
             separate = ep_size == 4 and rows in (192, 194, 288) and output is not None
             return moe_apply(
                 active_plan,
-                hidden if separate else (packed, scales),
+                hidden if separate else (packed, input_scales),
                 module,
                 None,
-                x_quantized=(packed, scales) if separate else None,
+                x_quantized=(packed, input_scales) if separate else None,
                 topk_weights=weights,
                 topk_ids=ids,
                 do_finalize=False,
@@ -1387,17 +1387,35 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             )
 
         run_reference()
+        if ep_size == 4 and rows == 192:
+            # The route tiles read bytes. The wide gather needs aligned words
+            # at the start of every panel, including the first one.
+            for offset, padding in ((1, 0), (0, 1)):
+                width, panels = scales.shape
+                storage = scales.new_empty((panels, width + 1))
+                view = storage.as_strided(scales.shape, (1, width + padding), offset)
+                view.copy_(scales)
+                for output in (None, destination):
+                    with recorded_triton_launches() as fallback:
+                        result, _, mapping = run_actual(plan, output, view)
+                    for kernel in (
+                        gluon_mxfp4_moe_stage1_route_tiles_gfx950,
+                        gluon_mxfp4_moe_stage2_route_tiles_gfx950,
+                    ):
+                        assert kernel.fn.__name__ in fallback
+                    torch.testing.assert_close(mapping, reference_map, atol=0, rtol=0)
+                    torch.testing.assert_close(result, reference, atol=0, rtol=0)
         with assert_no_triton_compile(*kernels):
             if ep_size == 4 and rows == 192:
                 with recorded_triton_launches() as generic_launches:
-                    generic_result, _, generic_map = run_actual(generic, None)
+                    generic_result, _, generic_map = run_actual(generic, None, scales)
                 assert (
                     gluon_mxfp4_moe_stage1_route_tiles_gfx950.fn.__name__
                     in generic_launches
                 )
             with recorded_triton_launches() as launches:
-                allocated, _, allocated_map = run_actual(plan, None)
-                supplied, _, supplied_map = run_actual(plan, destination)
+                allocated, _, allocated_map = run_actual(plan, None, scales)
+                supplied, _, supplied_map = run_actual(plan, destination, scales)
             if ep_size == 4 and rows == 192:
                 owned = allocated_map[allocated_map >= 0]
                 torch.testing.assert_close(
@@ -1430,7 +1448,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 run_reference()
-                actual, _, actual_map = run_actual(plan, destination)
+                actual, _, actual_map = run_actual(plan, destination, scales)
         assert actual.data_ptr() == destination.data_ptr()
         for phase in range(3):
             hidden.copy_(_exact_mxfp4_activation(rows, 4096, generator))

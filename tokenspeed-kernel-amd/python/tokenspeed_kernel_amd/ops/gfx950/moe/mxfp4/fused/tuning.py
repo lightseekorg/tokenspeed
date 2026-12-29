@@ -34,7 +34,10 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _SWIZZLE_K_S_INNER,
     _TCP_INFLIGHT_CAP_BYTES,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import B_LAYOUT_GDOT128
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
+    B_LAYOUT_GDOT128,
+    WideTile,
+)
 
 
 class _GroupedMoEConfig(NamedTuple):
@@ -81,6 +84,14 @@ _GROUPED_FINALIZE_MOE_CONFIGS = {
 }
 
 
+def _wide_tile_mode(wide_tile: bool, stream_weights: bool) -> WideTile:
+    if not stream_weights:
+        return wide_tile
+    if not wide_tile:
+        raise ValueError("Streaming weight loads require a wide tile")
+    return "streaming"
+
+
 def _stage1_wide_tile(
     wide_tiles: bool,
     block_m: int,
@@ -89,11 +100,15 @@ def _stage1_wide_tile(
     activation_format: str,
     b_layout: int,
     input_sorted: bool,
-) -> bool:
-    """Whether stage 1 takes its wide tile: the configuration asks for it and
-    the call fits the tile (E2M1 rows from token order, GDOT128 weights, the
-    sort block and shape). Other calls keep the general kernel."""
-    return (
+    *,
+    stream_weights: bool,
+) -> WideTile:
+    """Select the gate/up tile for token-order E2M1 rows and GDOT128 weights.
+
+    Streaming loads require the wide tile. Otherwise calls outside its
+    supported shapes use the general kernel.
+    """
+    enabled = (
         wide_tiles
         and activation_format == "e2m1"
         and b_layout == B_LAYOUT_GDOT128.value
@@ -103,6 +118,7 @@ def _stage1_wide_tile(
         and hidden_dim >= 512
         and inter_dim % 128 == 0
     )
+    return _wide_tile_mode(enabled, stream_weights)
 
 
 def _stage2_wide_tile(
@@ -113,11 +129,15 @@ def _stage2_wide_tile(
     activation_format: str,
     b_layout: int,
     reduces: bool,
-) -> bool:
-    """Whether stage 2 (``out_dim`` columns, ``k``-wide rows) takes its wide
-    tile: the configuration asks for it, in reduce mode on 64-row sort
-    blocks over GDOT128 weights. Other calls keep the general kernel."""
-    return (
+    *,
+    stream_weights: bool,
+) -> WideTile:
+    """Select the down tile for E2M1 rows and GDOT128 weights.
+
+    Streaming loads require the wide tile, which runs in reduce mode on
+    64-row sort blocks.
+    """
+    enabled = (
         wide_tiles
         and reduces
         and block_m == 64
@@ -127,6 +147,7 @@ def _stage2_wide_tile(
         and k % 256 == 0
         and k >= 512
     )
+    return _wide_tile_mode(enabled, stream_weights)
 
 
 # Key: hidden width, intermediate width, padded W2 K, local/global experts, top-k.

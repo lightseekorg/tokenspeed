@@ -403,7 +403,6 @@ def test_stage1_rejects_rows_past_32_bit_offsets() -> None:
             b_layout=prefill_stage1.B_LAYOUT_GDOT128.value,
             num_warps=2,
             wide_tile=False,
-            stream_weights=False,
         )
 
 
@@ -462,7 +461,6 @@ def _stage1(
         output_k=INTER,
         source_tokens=tokens,
         **activation,
-        stream_weights=False,
     )
     return data, out_scales
 
@@ -670,20 +668,24 @@ def test_wide_stage1_tile_compiles_once_per_sort_block() -> None:
 
 
 @pytest.mark.parametrize(
-    "block_m, num_warps, gdot128, wide_tile, stream_weights",
+    "block_m, num_warps, gdot128, wide_tile, a_format",
     [
-        (32, 1, True, True, False),
-        (64, 4, True, True, False),
-        (64, 2, False, True, False),
-        (64, 2, True, False, True),
+        (32, 1, True, True, "e2m1"),
+        (64, 4, True, True, "e2m1"),
+        (64, 2, False, True, "e2m1"),
+        (64, 2, True, "streaming", "e4m3"),
     ],
 )
 def test_wide_stage1_tile_rejects_what_it_does_not_serve(
-    block_m: int, num_warps: int, gdot128: bool, wide_tile: bool, stream_weights: bool
+    block_m: int,
+    num_warps: int,
+    gdot128: bool,
+    wide_tile: prefill_stage1.WideTile,
+    a_format: str,
 ) -> None:
     g = torch.Generator(device="cuda").manual_seed(5)
     rows = 256
-    with pytest.raises(ValueError, match="wide stage-1 tile"):
+    with pytest.raises(ValueError, match="wide stage-1 tile|streaming"):
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             _codes(g, rows, HIDDEN // 2),
             _codes(g, 1, 2 * INTER, HIDDEN // 2),
@@ -710,7 +712,7 @@ def test_wide_stage1_tile_rejects_what_it_does_not_serve(
             ),
             num_warps=num_warps,
             wide_tile=wide_tile,
-            stream_weights=stream_weights,
+            a_format=a_format,
         )
 
 
@@ -774,7 +776,6 @@ def _stage2(
         a_format="e2m1",
         wide_tile=wide_tile,
         out_initialized=False,
-        stream_weights=False,
     )
     return result.view(torch.int16)
 
@@ -1014,19 +1015,19 @@ def test_wide_stage2_tile_compiles_once_per_sort_block() -> None:
 
 
 @pytest.mark.parametrize(
-    "block_m, do_finalize, force_reduce, wide_tile, stream_weights",
+    "block_m, do_finalize, force_reduce, wide_tile, a_format",
     [
-        (128, False, True, True, False),  # the wide tile is 64 rows
-        (64, True, False, True, False),  # atomic combine, not reduce mode
-        (64, False, True, False, True),
+        (128, False, True, True, "e2m1"),  # the wide tile is 64 rows
+        (64, True, False, True, "e2m1"),  # atomic combine, not reduce mode
+        (64, False, True, "streaming", "e4m3"),
     ],
 )
 def test_wide_stage2_tile_rejects_what_it_does_not_serve(
     block_m: int,
     do_finalize: bool,
     force_reduce: bool,
-    wide_tile: bool,
-    stream_weights: bool,
+    wide_tile: prefill_stage1.WideTile,
+    a_format: str,
 ) -> None:
     g = torch.Generator(device="cuda").manual_seed(75)
     w2, w2_scale = _down_bank(g, INTER)
@@ -1034,7 +1035,7 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
     inter, inter_scale, sorted_ids, sorted_weights, expert_ids, valid = (
         _sorted_stage2_inputs(rows, INTER, 128, "uniform")
     )
-    with pytest.raises(ValueError, match="wide stage-2 tile"):
+    with pytest.raises(ValueError, match="wide stage-2 tile|streaming"):
         prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
             inter,
             w2,
@@ -1054,10 +1055,9 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
             sort_block_m=128,
             force_reduce=force_reduce,
             input_sorted=True,
-            a_format="e2m1",
+            a_format=a_format,
             wide_tile=wide_tile,
             out_initialized=False,
-            stream_weights=stream_weights,
         )
 
 
@@ -1258,10 +1258,12 @@ def test_wide_tiles_serve_only_gdot128_banks_from_token_order(
 
     gdot128 = b_layout == prefill_stage1.B_LAYOUT_GDOT128.value
     assert tuning._stage1_wide_tile(
-        True, 64, 4096, 4096, "e2m1", b_layout, input_sorted
+        True, 64, 4096, 4096, "e2m1", b_layout, input_sorted, stream_weights=False
     ) == (gdot128 and not input_sorted)
     assert (
-        tuning._stage2_wide_tile(True, 64, 4096, 4096, "e2m1", b_layout, reduces=True)
+        tuning._stage2_wide_tile(
+            True, 64, 4096, 4096, "e2m1", b_layout, reduces=True, stream_weights=False
+        )
         == gdot128
     )
 
