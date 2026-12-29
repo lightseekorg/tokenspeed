@@ -39,7 +39,7 @@ def capture(forward, group):
 
 
 def check(group, device):
-    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast import (
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast_owned_topk import (
         PAGE,
         RANKS,
         ROWS,

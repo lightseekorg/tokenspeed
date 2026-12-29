@@ -95,7 +95,7 @@ def create_multicast_selection(group, exchange):
     torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
     if not vote.item():
         return None
-    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast import (
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast_owned_topk import (
         MulticastSelection,
     )
 
