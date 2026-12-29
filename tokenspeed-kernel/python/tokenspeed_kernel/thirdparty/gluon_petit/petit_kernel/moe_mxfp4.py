@@ -174,6 +174,67 @@ def _repack_native_mxfp4(
     )
 
 
+def repack_padded_native_mxfp4(
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    rows: int,
+    columns: int,
+    parts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack the local experts, padding each projection independently.
+
+    Args:
+        weight: Contiguous checkpoint bytes [experts, parts * N, K / 2].
+        scales: E8M0 bytes [experts, parts * N, K / 32].
+        rows: Padded output rows per projection.
+        columns: Padded input columns in MXFP4 elements.
+        parts: Two for consecutive gate and up projections, one for down.
+
+    Returns:
+        Contiguous native weights and scales with the padded dimensions.
+    """
+    _require(parts in (1, 2), "expected one or two projections per expert")
+    experts, total_rows, row_bytes = weight.shape
+    n = total_rows // parts
+    k = row_bytes * 2
+    _require(
+        weight.dtype == torch.uint8 and scales.dtype == torch.uint8,
+        "MXFP4 weights and scales must be uint8",
+    )
+    _require(
+        total_rows == parts * n and n % 16 == 0 and k % 32 == 0,
+        "expected whole 16 by 32 weight tiles",
+    )
+    _require(scales.shape == (experts, total_rows, k // 32), "scale shape mismatch")
+    _require(
+        n <= rows and k <= columns and rows % 32 == 0 and columns % 256 == 0,
+        "invalid padded MXFP4 shape",
+    )
+
+    # Native order groups 16 rows of 32 values (16 bytes) per tile. Copy
+    # whole words unless the checkpoint slice starts between words.
+    batches = experts * parts
+    dtype = torch.int32 if weight.storage_offset() % 4 == 0 else torch.uint8
+    tile_words = 4 if dtype == torch.int32 else 16
+    src = weight.view(dtype).view(batches, n // 16, 16, k // 32, tile_words)
+    packed = weight.new_empty((experts, parts * rows, columns // 2))
+    tiles = packed.view(dtype).view(batches, rows // 16, columns // 32, 16, tile_words)
+    tiles[:, : n // 16, : k // 32].copy_(src.transpose(2, 3))
+    if rows > n:
+        tiles[:, n // 16 :].zero_()
+    if columns > k:
+        tiles[:, : n // 16, k // 32 :].zero_()
+
+    # A scale tile spans 256 columns, so the last one may be partial.
+    if rows > n or columns > k:
+        scales = torch.nn.functional.pad(
+            scales.view(batches, n, k // 32), (0, (columns - k) // 32, 0, rows - n)
+        )
+    packed_scales = _pack_native_mxfp4_scale_kernel_layout(scales.flatten(0, 1))
+    return packed, packed_scales.view(experts, parts * rows, columns // 32)
+
+
 def _repack_petit_mxfp4(
     qweight_u8: torch.Tensor,
     scales_e8m0: torch.Tensor,

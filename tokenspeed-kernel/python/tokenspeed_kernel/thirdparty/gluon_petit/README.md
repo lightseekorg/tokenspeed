@@ -47,6 +47,15 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
+## Expert weight loading
+
+The native MXFP4 layout stores tiles of 16 rows by 32 columns. At load time
+Petit copies these tiles directly into their packed positions, then zeroes
+only the extra rows and columns. Gate and up receive separate padding so
+their rows stay in the correct half of each expert. Scales retain their
+existing layout and padding. The packed weights and the serving kernels
+are unchanged.
+
 ## Workspace addressing
 
 The symmetric heap holds every rank's control record, every rank's receive slot
