@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -208,3 +209,78 @@ def test_glm53_flash_verify_launches_take_the_draft_tokens(tmp_path) -> None:
     tokens = model_config(args).hf_text_config.decode_tokens_per_request
     assert tokens == 6
     assert served_rows(tokens) == (6, 12)
+
+
+def _dsv41_default(monkeypatch, checkpoints, **changes):
+    """The switch that resolve_decode_monokernel picks when neither flag is
+    given, for a DeepSeek V4.1 checkpoint on gfx950 at TP4 (the layout its
+    monokernel serves), with ``changes`` to the platform, the checkpoint, the
+    layout or the launch's fields."""
+    args = server_args(checkpoints["other"])
+    layout = dict(
+        cdna4=True, dsv41=True, tp=4, moe_tp=4, ep=1, attn_dp=False, pp=1, nnodes=1
+    )
+    fields = {key: value for key, value in changes.items() if key not in layout}
+    layout.update({key: value for key, value in changes.items() if key in layout})
+    monkeypatch.setattr(
+        server_args_module,
+        "current_platform",
+        lambda: SimpleNamespace(is_cdna4=layout["cdna4"]),
+    )
+    args.mapping = SimpleNamespace(
+        attn=SimpleNamespace(tp_size=layout["tp"], has_dp=layout["attn_dp"]),
+        moe=SimpleNamespace(tp_size=layout["moe_tp"], ep_size=layout["ep"]),
+        pp_size=layout["pp"],
+        nnodes=layout["nnodes"],
+    )
+    args._dsv41_checkpoint = layout["dsv41"]
+    args.decode_monokernel = None
+    for key, value in fields.items():
+        setattr(args, key, value)
+    args.resolve_decode_monokernel()
+    return args.decode_monokernel
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_dsv41_default_is_on_for_a_served_layout(monkeypatch, checkpoints, tp):
+    assert _dsv41_default(monkeypatch, checkpoints, tp=tp, moe_tp=tp) is True
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(cdna4=False),
+        dict(dsv41=False),
+        dict(tp=8, moe_tp=8),
+        dict(tp=1, moe_tp=1),
+        dict(moe_tp=2),
+        dict(ep=2),
+        dict(attn_dp=True),
+        dict(pp=2),
+        dict(nnodes=2),
+        dict(emulate_rank_zero=True),
+        dict(force_deterministic_rsag=True),
+        dict(numerics="rl-bitwise"),
+        dict(speculative_draft_moe_quantization="mxfp4"),
+    ],
+)
+def test_dsv41_default_is_off_elsewhere(monkeypatch, checkpoints, changes):
+    assert _dsv41_default(monkeypatch, checkpoints, **changes) is False
+
+
+def test_dsv41_default_waits_for_the_architectures(monkeypatch, checkpoints):
+    """A hub id the cache does not hold yet: engine setup resolves the
+    switch after it downloads the config."""
+    assert _dsv41_default(monkeypatch, checkpoints, dsv41=None) is None
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_an_explicit_switch_decides(monkeypatch, checkpoints, switch):
+    args = server_args(checkpoints["other"])
+    monkeypatch.setattr(
+        server_args_module, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
+    )
+    args._dsv41_checkpoint = True
+    args.decode_monokernel = switch
+    args.resolve_decode_monokernel()
+    assert args.decode_monokernel is switch

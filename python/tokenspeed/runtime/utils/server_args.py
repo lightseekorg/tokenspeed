@@ -1139,6 +1139,9 @@ class ServerArgs:
     _beam_checkpoint: bool | None = dataclasses.field(
         default=False, init=False, repr=False
     )
+    _dsv41_checkpoint: bool | None = dataclasses.field(
+        default=False, init=False, repr=False
+    )
     _beam_grammar_none_warned: bool = dataclasses.field(
         default=False, init=False, repr=False
     )
@@ -1640,7 +1643,7 @@ class ServerArgs:
             None if architectures is None else "BeamForCausalLM" in architectures
         )
         self._dsv41_checkpoint = (
-            architectures is not None and "DeepseekV41ForCausalLM" in architectures
+            None if architectures is None else "DeepseekV41ForCausalLM" in architectures
         )
         if self._beam_checkpoint and not self.disable_tf32:
             self.disable_tf32 = True
@@ -1934,20 +1937,28 @@ class ServerArgs:
     def resolve_decode_monokernel(self):
         """--decode-monokernel when it is not given: on for a DeepSeek V4.1
         target on gfx950 whose layout its monokernel serves (attention and MoE
-        TP of one size past 1, MoE EP 1, no attention DP, one pipeline stage,
-        no quantized draft MoE), which serves 1 to 8 requests faster than the
-        regular decode path (that path still takes wider steps); off
-        otherwise."""
-        if self.decode_monokernel is not None:
+        TP of one size, 2 or 4, on one host without rank emulation, MoE EP 1,
+        no attention DP, one pipeline stage, no quantized draft MoE), unless
+        the launch asks for deterministic collectives or a bitwise numerics
+        envelope; it serves 1 to 8 requests faster than the regular decode
+        path (that path still takes wider steps). Off otherwise. It stays
+        unresolved while the checkpoint's architectures are unknown; engine
+        setup resolves it again after the download."""
+        if self.decode_monokernel is not None or self._dsv41_checkpoint is None:
             return
         mapping = self.mapping
         self.decode_monokernel = bool(
-            getattr(self, "_dsv41_checkpoint", False)
+            self._dsv41_checkpoint
             and current_platform().is_cdna4
-            and mapping.attn.tp_size == mapping.moe.tp_size > 1
+            and not self.emulate_rank_zero
+            and mapping.nnodes == 1
+            and mapping.attn.tp_size == mapping.moe.tp_size
+            and mapping.attn.tp_size in (2, 4)
             and mapping.moe.ep_size == 1
             and not mapping.attn.has_dp
             and mapping.pp_size == 1
+            and not self.force_deterministic_rsag
+            and self.numerics not in BITWISE_ENVELOPES
             and self.speculative_draft_moe_quantization == "none"
         )
 
