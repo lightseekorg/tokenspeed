@@ -32,7 +32,12 @@ from tokenspeed_kernel.ops.attention.gdn._triton.index import (
 )
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.selection import select_kernel
-from utils import assert_warmup_covers, recorded_triton_launches
+from utils import (
+    assert_warmup_covers,
+    launched_constexpr,
+    recorded_kernel_launches,
+    recorded_triton_launches,
+)
 
 _RDNA35 = current_platform().is_amd and current_platform().arch_version == ArchVersion(
     11, 5
@@ -162,6 +167,20 @@ def test_strided_prefill(heads):
 
 
 @_gpu
+def test_prefill_skips_unrequested_final_state():
+    from tokenspeed_kernel_amd.ops.gfx1151 import gdn
+
+    data = _inputs([65, 0, 3], heads=(2, 4), dtype=torch.bfloat16)
+    kernel = gdn.gluon_gdn_chunk_prefill_state_gfx1151
+    with recorded_kernel_launches(kernel) as (launches,):
+        actual = _run(data, final=False)
+    _equal(actual, _run(data, solution="triton", final=False))
+    # The wrapper could discard the result after the kernel already wrote it.
+    (launch,) = launches
+    assert launched_constexpr(kernel, launch, "Final") is None
+
+
+@_gpu
 def test_prefill_launcher_rejects_wrong_geometry():
     from tokenspeed_kernel_amd.ops.gfx1151.gdn import (
         launch_gluon_gdn_chunk_prefill_gfx1151,
@@ -184,6 +203,7 @@ def test_prefill_launcher_rejects_wrong_geometry():
             offsets=cu,
             scale=1.0,
             qk_l2norm=True,
+            output_final_state=True,
         )
 
     with pytest.raises(ValueError, match="128-wide"):
@@ -195,7 +215,8 @@ def test_prefill_launcher_rejects_wrong_geometry():
 
 
 @_gpu
-def test_prefill_replay_rewrites_chunk_plan():
+@pytest.mark.parametrize("final", [True, False])
+def test_prefill_replay_rewrites_chunk_plan(final):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -203,12 +224,12 @@ def test_prefill_replay_rewrites_chunk_plan():
         data = _inputs(lens)
         cu = data[-1]
         try:
-            _run(data)
+            _run(data, final=final)
             graph = torch.cuda.CUDAGraph()
             clear_chunk_plan_cache()
             set_total_chunks_hint(lens, cu)
             with torch.cuda.graph(graph, stream=stream):
-                got = _run(data)
+                got = _run(data, final=final)
             for lengths in ([64, 64, 128, 0], [128, 64, 0, 64], [1, 127, 128, 0], lens):
                 cu.copy_(
                     torch.tensor(
@@ -219,17 +240,18 @@ def test_prefill_replay_rewrites_chunk_plan():
                 data[5].normal_()
                 graph.replay()
                 clear_chunk_plan_cache()
-                _equal(got, _run(data, solution="triton"))
+                _equal(got, _run(data, solution="triton", final=final))
         finally:
             clear_chunk_plan_cache()
 
 
 @_gpu
-def test_prefill_warmup_covers_lengths():
+@pytest.mark.parametrize("final", [True, False])
+def test_prefill_warmup_covers_lengths(final):
     from tokenspeed_kernel_amd.ops.gfx1151 import gdn
 
     def run(lengths):
-        return _run(_inputs(lengths))
+        return _run(_inputs(lengths), final=final)
 
     assert_warmup_covers(
         [getattr(gdn, name) for name in _NAMES],

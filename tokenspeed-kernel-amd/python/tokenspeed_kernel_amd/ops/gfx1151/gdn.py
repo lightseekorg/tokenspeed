@@ -309,8 +309,9 @@ def gluon_gdn_chunk_prefill_state_gfx1151(
         s1 = gl.amd.rdna3.wmma(
             gl.convert_layout(gl.permute(k1, (1, 0)), DA), delta, s1 * gl.exp(last)
         )
-    gl.store(Final + origin, gl.convert_layout(s0, R))
-    gl.store(Final + origin + 64, gl.convert_layout(s1, R))
+    if Final is not None:
+        gl.store(Final + origin, gl.convert_layout(s0, R))
+        gl.store(Final + origin + 64, gl.convert_layout(s1, R))
 
 
 @gluon.jit(launch_metadata=_prefill_metadata, do_not_specialize=["rows"])
@@ -430,8 +431,9 @@ def launch_gluon_gdn_chunk_prefill_gfx1151(
     offsets: torch.Tensor,
     scale: float,
     qk_l2norm: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return BF16 token outputs and the FP32 K-last recurrent state."""
+    output_final_state: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return BF16 token outputs and, if requested, the FP32 K-last state."""
     validate_prefill_inputs(q, k, v, g, beta, initial_state, cu_seqlens)
     h, hg = v.shape[2], k.shape[2]
     n = len(cu_seqlens) - 1
@@ -489,7 +491,9 @@ def launch_gluon_gdn_chunk_prefill_gfx1151(
     del ai
     states = k.new_empty(1, nt, h, 128, 128)
     resid = torch.empty_like(v)
-    final = k.new_empty(n, h, 128, 128, dtype=torch.float32)
+    final = (
+        k.new_empty(n, h, 128, 128, dtype=torch.float32) if output_final_state else None
+    )
     gluon_gdn_chunk_prefill_state_gfx1151[(n * h * 4,)](
         k,
         w,

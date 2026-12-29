@@ -496,10 +496,9 @@ if current_platform().is_amd:
             subchunks=prepare_chunk_indices(cu_seqlens, 16),
             offsets=prepare_chunk_offsets(cu_seqlens, 64),
             qk_l2norm=qk_l2norm,
+            output_final_state=output_final_state,
         )
-        return GdnChunkPrefillResult(
-            out=out, final_state=final if output_final_state else None
-        )
+        return GdnChunkPrefillResult(out=out, final_state=final)
 
     @register_kernel(
         "attention",
