@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import (
@@ -51,6 +51,156 @@ __all__ = ["REQUEST_ENDED", "apply_stop_conditions"]
 REQUEST_ENDED = 1
 
 _BLOCK = 64
+_ASCEND_MAX_PROGRAMS = 65535
+
+
+def _on_ascend() -> bool:
+    """Whether the active host platform is Ascend."""
+    return current_platform().vendor == "ascend"
+
+
+@triton.jit(
+    do_not_specialize=[
+        "batch_size",
+        "num_extends",
+        "num_prefill_outputs",
+        "decode_width",
+        "num_stop_ids",
+        "padding_index",
+    ],
+    do_not_specialize_on_alignment=[
+        "output_tokens_ptr",
+        "accept_lengths_ptr",
+        "input_lengths_ptr",
+        "prompt_lengths_ptr",
+        "stop_token_ids_ptr",
+    ],
+)
+def _apply_stop_conditions_ascend_kernel(
+    req_pool_indices_ptr,
+    output_tokens_ptr,
+    accept_lengths_ptr,
+    input_lengths_ptr,
+    prompt_lengths_ptr,
+    valid_cache_lengths_ptr,
+    stop_token_ids_ptr,
+    token_limits_ptr,
+    stopped_ptr,
+    request_ends_ptr,
+    batch_size,
+    num_extends,
+    num_prefill_outputs,
+    decode_width,
+    num_stop_ids,
+    padding_index,
+    ENDED: tl.constexpr,
+):
+    # Scalar row-wise loop mirrors _advance_accepted_frontier_ascend_kernel and
+    # avoids the 2D static_range int1 reduction that is non-deterministic under
+    # BiShengIR on Ascend 910B.
+    for row in range(tl.program_id(0), batch_size, tl.num_programs(0)):
+        row_i64 = row.to(tl.int64)
+        slot = tl.load(req_pool_indices_ptr + row_i64).to(tl.int64)
+        if slot == padding_index:
+            tl.store(request_ends_ptr + row_i64, 0)
+        elif row < num_extends:
+            stops = False
+            if row < num_prefill_outputs:
+                valid = tl.load(valid_cache_lengths_ptr + slot).to(tl.int32)
+                inp_len = tl.load(input_lengths_ptr + row_i64).to(tl.int32)
+                prompt_len = tl.load(prompt_lengths_ptr + row_i64).to(tl.int32)
+                if valid + inp_len == prompt_len:
+                    limit = tl.load(token_limits_ptr + slot).to(tl.int32)
+                    tok = tl.load(output_tokens_ptr + row_i64).to(tl.int32)
+                    matched = False
+                    stop_base = slot * num_stop_ids.to(tl.int64)
+                    for k in range(num_stop_ids):
+                        stop_id = tl.load(stop_token_ids_ptr + stop_base + k).to(
+                            tl.int32
+                        )
+                        matched = matched | ((stop_id >= 0) & (tok == stop_id))
+                    stops = matched | (prompt_len + 1 >= limit)
+            tl.store(stopped_ptr + slot, stops.to(tl.int1))
+            tl.store(request_ends_ptr + row_i64, ENDED if stops else 0)
+        else:
+            already_stopped = tl.load(stopped_ptr + slot) != 0
+            if already_stopped:
+                tl.store(accept_lengths_ptr + row_i64, 0)
+                tl.store(request_ends_ptr + row_i64, ENDED)
+            else:
+                valid = tl.load(valid_cache_lengths_ptr + slot).to(tl.int32)
+                limit = tl.load(token_limits_ptr + slot).to(tl.int32)
+                accepted = tl.load(accept_lengths_ptr + row_i64).to(tl.int32)
+                start = num_prefill_outputs.to(tl.int64) + (
+                    row_i64 - num_extends.to(tl.int64)
+                ) * decode_width.to(tl.int64)
+                stop_base = slot * num_stop_ids.to(tl.int64)
+                first_stop = decode_width
+                for j in range(accepted):
+                    tok = tl.load(output_tokens_ptr + start + j).to(tl.int32)
+                    for k in range(num_stop_ids):
+                        stop_id = tl.load(stop_token_ids_ptr + stop_base + k).to(
+                            tl.int32
+                        )
+                        hit = (stop_id >= 0) & (tok == stop_id)
+                        first_stop = tl.where(
+                            hit, tl.minimum(first_stop, j), first_stop
+                        )
+                budget = tl.maximum(limit - valid - 1, 0)
+                kept = tl.minimum(tl.minimum(accepted, first_stop + 1), budget)
+                stops = (first_stop < kept) | (kept >= budget)
+                tl.store(accept_lengths_ptr + row_i64, kept)
+                tl.store(stopped_ptr + slot, stops.to(tl.int1))
+                tl.store(request_ends_ptr + row_i64, ENDED if stops else 0)
+
+
+@register_kernel(
+    "metadata",
+    "apply_stop_conditions",
+    name="ascend_triton_apply_stop_conditions",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures=format_signatures("req_pool_indices", "dense", {torch.int64}),
+    priority=Priority.PORTABLE,
+    availability=_on_ascend,
+)
+def ascend_triton_apply_stop_conditions(
+    req_pool_indices,
+    output_tokens,
+    accept_lengths,
+    input_lengths,
+    prompt_lengths,
+    valid_cache_lengths,
+    stop_token_ids,
+    token_limits,
+    stopped,
+    request_ends,
+    num_extends,
+    num_prefill_outputs,
+    decode_width,
+    padding_index,
+) -> None:
+    """Apply stop conditions deterministically on Ascend using one AIV loop kernel."""
+    batch_size = req_pool_indices.shape[0]
+    _apply_stop_conditions_ascend_kernel[(min(batch_size, _ASCEND_MAX_PROGRAMS),)](
+        req_pool_indices,
+        output_tokens if output_tokens.numel() else request_ends,
+        accept_lengths,
+        input_lengths,
+        prompt_lengths if prompt_lengths.numel() else request_ends,
+        valid_cache_lengths,
+        stop_token_ids if stop_token_ids.numel() else request_ends,
+        token_limits,
+        stopped,
+        request_ends,
+        batch_size,
+        num_extends,
+        num_prefill_outputs,
+        int(decode_width),
+        int(stop_token_ids.shape[1]),
+        padding_index,
+        ENDED=REQUEST_ENDED,
+    )
 
 
 @triton.jit(do_not_specialize=["batch_size", "num_extends", "num_prefill_outputs"])
@@ -363,7 +513,7 @@ def apply_stop_conditions(
     "apply_stop_conditions",
     name="triton_apply_stop_conditions",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "ascend"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     signatures=format_signatures("req_pool_indices", "dense", {torch.int64}),
     priority=Priority.PORTABLE,
 )

@@ -28,6 +28,8 @@ from tokenspeed_kernel.ops.metadata import REQUEST_ENDED, apply_stop_conditions
 from tokenspeed_kernel.ops.metadata.stop_conditions import (
     _apply_stop_conditions_kernel,
     _apply_stop_conditions_torch,
+    ascend_triton_apply_stop_conditions,
+    triton_apply_stop_conditions,
 )
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import KernelRegistry, Priority, register_kernel
@@ -42,21 +44,42 @@ _STOP = 7
 def test_ascend_selects_portable_fallback_and_prefers_device_plugin(
     monkeypatch, h100_platform
 ):
-    # Keep the real built-in registration, but isolate device plugins and the
+    # Keep both real built-in registrations, but isolate device plugins and the
     # selection cache so the fallback is exercised even on plugin-enabled hosts.
-    builtin = KernelRegistry.get().get_by_name("triton_apply_stop_conditions")
+    global_registry = KernelRegistry.get()
     registry = KernelRegistry()
-    registry.register(
-        builtin, KernelRegistry.get().get_impl("triton_apply_stop_conditions")
-    )
+    for name, impl in (
+        ("triton_apply_stop_conditions", triton_apply_stop_conditions),
+        ("ascend_triton_apply_stop_conditions", ascend_triton_apply_stop_conditions),
+    ):
+        registry.register(global_registry.get_by_name(name), impl)
+    builtin = global_registry.get_by_name("ascend_triton_apply_stop_conditions")
     monkeypatch.setattr(KernelRegistry, "_instance", registry)
-    ascend = replace(h100_platform, vendor="ascend", device_name="Ascend")
     signature = format_signature(req_pool_indices=dense_tensor_format(torch.int64))
 
+    # On NVIDIA, even a solution="triton" override must skip the Ascend leaf.
+    monkeypatch.setattr(
+        "tokenspeed_kernel.ops.metadata.stop_conditions.current_platform",
+        lambda: h100_platform,
+    )
+    selected_gpu = select_kernel(
+        "metadata",
+        "apply_stop_conditions",
+        signature,
+        platform=h100_platform,
+        override="triton",
+    )
+    assert selected_gpu.name == "triton_apply_stop_conditions"
+
+    ascend = replace(h100_platform, vendor="ascend", device_name="Ascend")
+    monkeypatch.setattr(
+        "tokenspeed_kernel.ops.metadata.stop_conditions.current_platform",
+        lambda: ascend,
+    )
     selected = select_kernel(
         "metadata", "apply_stop_conditions", signature, platform=ascend
     )
-    assert selected.name == "triton_apply_stop_conditions"
+    assert selected.name == "ascend_triton_apply_stop_conditions"
 
     # CPU reference stands in for the unavailable device implementation; the
     # real registry must invalidate its cached fallback and prefer the plugin.
