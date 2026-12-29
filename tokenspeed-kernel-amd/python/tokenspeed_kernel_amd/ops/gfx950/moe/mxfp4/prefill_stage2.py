@@ -1958,6 +1958,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     b_layout: int,
     wide_tile: bool,
     out_initialized: bool,
+    weight_nt: bool | None = None,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
 
@@ -2139,7 +2140,8 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             f"stage2 1x2 block_m must be 32, 64, 128, or 16 for E2M1; got {BLOCK_M}"
         )
     SORT_BLOCK_M = BLOCK_M if sort_block_m is None else int(sort_block_m)
-    weight_nt = weights_read_once(token_num, topk, E_w, BLOCK_M)
+    if weight_nt is None:
+        weight_nt = weights_read_once(token_num, topk, E_w, BLOCK_M)
     if SORT_BLOCK_M not in (16, 32, 64, 128) or SORT_BLOCK_M % BLOCK_M != 0:
         raise NotImplementedError(
             "stage2 1x2 sort_block_m must be one of 16, 32, 64, 128 "
