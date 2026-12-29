@@ -1775,22 +1775,6 @@ def triton_gdn_retained_conv_update(
     )
 
 
-def _retained_round_launch(geometry, state_dtype, capacity, layers, batch):
-    platform = current_platform()
-    split_first = platform.is_cdna4
-    tiles, budget, config = _retained_fold_tiles(
-        geometry, state_dtype, capacity, fp32_tile_limit=64 if split_first else 32
-    )
-    splits = triton.cdiv(budget, layers * batch)
-    if split_first:
-        # A single request can overflow or end in an otherwise idle batch.
-        # Keep adjacent splits of each page busy even if its neighbors skip I/O.
-        splits = max(splits, triton.cdiv(platform.sm_count, layers))
-    splits = min(tiles, splits)
-    grid = (splits, layers, batch) if split_first else (batch, layers, splits)
-    return grid, dict(config, SPLIT_FIRST=split_first)
-
-
 @register_kernel(
     "attention",
     "gdn_retained_round",
@@ -1824,19 +1808,32 @@ def triton_gdn_retained_round(
     taps,
 ):
     from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
-        gdn_retained_round_kernel,
+        GDN_HISTORY_TILE,
+        gdn_retained_round_compact_tile_kernel,
+        gdn_retained_round_head_fold_kernel,
+        gdn_retained_round_select_kernel,
     )
 
     groups, batch = write_pages.shape
     if batch == 0:
         return
     layers, slot_count, capacity, _ = records.shape
-    grid, config = _retained_round_launch(
-        geometry, state_dtype, capacity, layers, batch
+    state_tl_dtype = {
+        torch.float16: tl.float16,
+        torch.bfloat16: tl.bfloat16,
+        torch.float32: tl.float32,
+    }[state_dtype]
+
+    device = write_pages.device
+    selected_rows = torch.empty((batch,), dtype=torch.int32, device=device)
+    selected_lens = torch.empty((batch,), dtype=torch.int32, device=device)
+    selected_heads = (
+        torch.empty((batch,), dtype=torch.int32, device=device)
+        if accepted is not None
+        else selected_rows
     )
-    gdn_retained_round_kernel[grid](
-        records,
-        ring,
+    selected_count = torch.empty((1,), dtype=torch.int32, device=device)
+    gdn_retained_round_select_kernel[(1,)](
         slot_state,
         slots,
         read_pages,
@@ -1846,32 +1843,102 @@ def triton_gdn_retained_round(
         accepted,
         prepared_lengths,
         prepared_heads,
+        selected_rows,
+        selected_lens,
+        selected_heads,
+        selected_count,
+        batch,
+        slot_count,
+        0 if stopped is None else stopped.numel(),
+        read_pages.stride(0),
+        write_pages.stride(0),
+        GROUPS=groups,
+        GROUP_BLOCK=triton.next_power_of_2(groups),
+        WIDTH=verify_width,
+        CAPACITY=capacity,
+        TAPS=taps,
+        ACCEPT=accepted is not None,
+        BLOCK=256,
+        num_warps=4,
+    )
+    platform = current_platform()
+    heads, value_heads, key_dim, value_dim = geometry
+    single_history_tile = capacity <= GDN_HISTORY_TILE.value
+    if (
+        accepted is None
+        and single_history_tile
+        and state_dtype == torch.float32
+        and key_dim <= 128
+        and value_dim >= 16
+    ):
+        bk = max(16, triton.next_power_of_2(key_dim))
+        bv = 16
+        n_progs = min(16 * platform.sm_count, batch * layers * value_heads)
+        dot_precision = "tf32x3" if platform.is_nvidia else "ieee"
+        gdn_retained_round_head_fold_kernel[(n_progs,)](
+            records,
+            slots,
+            read_pages,
+            write_pages,
+            selected_rows,
+            selected_lens,
+            selected_count,
+            state_addresses,
+            state_strides,
+            group_indices,
+            read_pages.stride(0),
+            write_pages.stride(0),
+            records.stride(1),
+            records.stride(0),
+            LAYERS=layers,
+            H=heads,
+            HV=value_heads,
+            K=key_dim,
+            V=value_dim,
+            BK=bk,
+            BV=bv,
+            STATE_DTYPE=state_tl_dtype,
+            DOT_PRECISION=dot_precision,
+            num_warps=2,
+            num_stages=2,
+        )
+        return
+
+    tiles, _budget, config = _retained_fold_tiles(
+        geometry,
+        state_dtype,
+        capacity,
+        fp32_tile_limit=64 if platform.is_nvidia else 32,
+    )
+    n_progs = min(16 * platform.sm_count, batch * layers * tiles)
+    gdn_retained_round_compact_tile_kernel[(n_progs,)](
+        records,
+        ring,
+        slots,
+        read_pages,
+        write_pages,
+        selected_rows,
+        selected_lens,
+        selected_heads,
+        selected_count,
         state_addresses,
         state_strides,
         conv_addresses,
         conv_strides,
         group_indices,
-        slot_count,
-        0 if stopped is None else stopped.numel(),
         read_pages.stride(0),
         write_pages.stride(0),
         records.stride(1),
         records.stride(0),
         ring.stride(1),
         ring.stride(0),
-        GROUPS=groups,
-        GROUP_BLOCK=triton.next_power_of_2(groups),
+        LAYERS=layers,
         WIDTH=verify_width,
-        CAPACITY=capacity,
         CHANNELS=ring.shape[-1],
         TAPS=taps,
         CONV_BLOCK=256,
         ACCEPT=accepted is not None,
-        STATE_DTYPE={
-            torch.float16: tl.float16,
-            torch.bfloat16: tl.bfloat16,
-            torch.float32: tl.float32,
-        }[state_dtype],
+        STATE_DTYPE=state_tl_dtype,
         **config,
     )
 

@@ -47,6 +47,12 @@ from tokenspeed_kernel.ops.sampling.draft import (
     draft_sample_workspace,
 )
 from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
+from tokenspeed_kernel.ops.sampling.fused_small_k import (
+    FUSED_SMALL_K_MAX_K,
+    fused_small_k_chain_verify,
+    fused_small_k_sample,
+    fused_small_k_supports,
+)
 from tokenspeed_kernel.ops.sampling.logprob import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.positions import prepare_sampling_offsets
 from tokenspeed_kernel.ops.sampling.synthetic import (
@@ -75,7 +81,11 @@ __all__ = [
     "eagle4_shard_topk",
     "blockwise_logprobs",
     "chain_verify_coins",
+    "FUSED_SMALL_K_MAX_K",
     "FullVocabTopK",
+    "fused_small_k_chain_verify",
+    "fused_small_k_sample",
+    "fused_small_k_supports",
     "prepare_sampling_offsets",
     "sample_synthetic_targets",
     "VOCAB_SHARD_DRAFT_BLOCK",

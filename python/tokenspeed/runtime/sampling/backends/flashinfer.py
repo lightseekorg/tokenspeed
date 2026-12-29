@@ -20,12 +20,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.sampling import (
+    FUSED_SMALL_K_MAX_K,
+)
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
-from tokenspeed_kernel.ops.sampling import chain_verify_coins
+from tokenspeed_kernel.ops.sampling import (
+    chain_verify_coins,
+    fused_small_k_chain_verify,
+    fused_small_k_sample,
+    fused_small_k_supports,
+)
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
     chain_speculative_sampling_target_only,
@@ -58,6 +67,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.tree_verify import (
 )
 from tokenspeed.runtime.execution.slot_state import aligned_slot_state_bytes
 from tokenspeed.runtime.sampling.backends.base import (
+    CUDA_GRAPH_VARIANT_DEFAULT,
     SPECULATIVE_ACCEPT_THRESHOLD_ACC,
     SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
     SamplingBackend,
@@ -170,6 +180,9 @@ def canonical_greedy_verify(
     )
 
 
+CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K = "flashinfer_small_k"
+
+
 class FlashInferSamplingBackend(SamplingBackend):
     """Fast backend: fused softmax(temperature) + top_k_top_p_sampling_from_probs
     for stochastic single-step sampling; cuda chain kernels (greedy +
@@ -193,6 +206,7 @@ class FlashInferSamplingBackend(SamplingBackend):
     supports_packed_verify: bool = True
     supports_packed_verify_filters: bool = True
     _SUPPORTS_DP_VERIFY = True
+    _SUPPORTS_FUSED_SMALL_K = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     # Only over sampled drafts (speculative sampling); checked in __init__.
     _SUPPORTS_SYNTHETIC_ACCEPTANCE = True
@@ -231,6 +245,34 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._init_shared_buffers(config)
         self._init_pool_scalars(config)
         self._tree_sampler = TreeRejectionSampler(self._dp_max_pad_bs, config.device)
+        # Auto-routing state for direct-from-logits small-K fusion (both eager
+        # and CUDA-graph variant selection). Refreshed only when batch
+        # membership changes in prepare_step().
+        self._all_small_k_batch: bool = False
+        self._small_k_epoch: int = -1
+        # Reusable 4-slot contiguous CPU pinned ring buffers for legacy coin H2D
+        # refills (eliminates 2x per-step cudaHostAlloc/cudaFreeHost on
+        # ts-forward; resides strictly in host pinned RAM with 0 B GPU memory).
+        self._coin_ring_slots: int = 4
+        self._coin_ring_cursor: int = 0
+        self._cpu_coins_ring: torch.Tensor | None = None
+        self._cpu_final_coins_ring: torch.Tensor | None = None
+        if self._uses_legacy_coins:
+            pinned = torch.cuda.is_available()
+            self._cpu_coins_ring = torch.empty(
+                (
+                    self._coin_ring_slots,
+                    self._dp_max_pad_bs,
+                    config.max_draft_tokens_per_req,
+                ),
+                dtype=torch.float32,
+                pin_memory=pinned,
+            )
+            self._cpu_final_coins_ring = torch.empty(
+                (self._coin_ring_slots, self._dp_max_pad_bs),
+                dtype=torch.float32,
+                pin_memory=pinned,
+            )
         if _FUSED_TOPK_TOPP_AVAILABLE:
             # Pre-create the fused renorm side stream: cudaStreamCreate is
             # illegal inside capture, and verify() runs from the captured graph.
@@ -536,6 +578,85 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         return token_ids, self._top_k_pool.index_select(0, pool_indices)
 
+    def _can_use_fused_small_k_backend(self, num_tokens_per_req: int) -> bool:
+        """Whether this backend configuration can route small-K batches to the fused path."""
+        if (
+            not self._SUPPORTS_FUSED_SMALL_K
+            or self._dspark_sampling
+            or self.config.sampling_stream == "per-request"
+            or self.config.draft_tree
+            or self._dp_comm is not None
+        ):
+            return False
+        if num_tokens_per_req > 1 and (
+            self._block_verify or self.config.synthetic_acceptance_length is not None
+        ):
+            return False
+        return True
+
+    def _set_small_k_mode(self, enabled: bool) -> None:
+        if enabled == self._all_small_k_batch:
+            return
+        self._all_small_k_batch = enabled
+        # Slot 0 serves dummy capture and CUDA-graph padding rows: keep
+        # top_k=1 on the small-K route so padding never triggers the fallback
+        # kernel, and restore _TOP_K_DISABLED on the default route.
+        self._top_k_pool[0].fill_(1 if enabled else _TOP_K_DISABLED)
+
+    def prepare_step(
+        self,
+        admission_ids: Sequence[int],
+        request_pool_indices: list[int],
+        sampling_params_list: list[SamplingParams],
+        num_tokens_per_req: int = 1,
+    ) -> None:
+        super().prepare_step(
+            admission_ids,
+            request_pool_indices,
+            sampling_params_list,
+            num_tokens_per_req=num_tokens_per_req,
+        )
+        if self._small_k_epoch != self._batch_composition_epoch:
+            all_small_k = bool(sampling_params_list) and all(
+                sp.temperature == 0.0 or (1 <= sp.top_k <= FUSED_SMALL_K_MAX_K)
+                for sp in sampling_params_list
+            )
+            self._set_small_k_mode(all_small_k)
+            self._small_k_epoch = self._batch_composition_epoch
+
+    def prepare_capture(self, bs: int, num_tokens_per_req: int = 1) -> None:
+        self._set_small_k_mode(False)
+        self._small_k_epoch = -1
+        super().prepare_capture(bs=bs, num_tokens_per_req=num_tokens_per_req)
+
+    def cuda_graph_capture_variants(self, num_tokens_per_req: int) -> tuple[str, ...]:
+        if self._can_use_fused_small_k_backend(num_tokens_per_req):
+            return (
+                CUDA_GRAPH_VARIANT_DEFAULT,
+                CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
+            )
+        return (CUDA_GRAPH_VARIANT_DEFAULT,)
+
+    def prepare_capture_variant(
+        self,
+        bs: int,
+        num_tokens_per_req: int,
+        variant: str,
+    ) -> None:
+        if variant not in self.cuda_graph_capture_variants(num_tokens_per_req):
+            raise ValueError(f"Unsupported CUDA graph variant: {variant}")
+        self.prepare_capture(bs=bs, num_tokens_per_req=num_tokens_per_req)
+        self._set_small_k_mode(variant == CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K)
+        # Force refresh on the next real prepare_step even if admissions repeat.
+        self._small_k_epoch = -1
+
+    def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
+        if self._all_small_k_batch and self._can_use_fused_small_k_backend(
+            num_tokens_per_req
+        ):
+            return CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K
+        return CUDA_GRAPH_VARIANT_DEFAULT
+
     def _prepare_step_hook(
         self,
         num_tokens_per_req: int,
@@ -570,8 +691,18 @@ class FlashInferSamplingBackend(SamplingBackend):
             self._final_coins_buf[:bs].uniform_(lo, 1.0, generator=self._capture_gen)
             return
 
-        cpu_coins = torch.empty((bs, n), dtype=torch.float32, pin_memory=True)
-        cpu_final = torch.empty((bs,), dtype=torch.float32, pin_memory=True)
+        if (
+            self._cpu_coins_ring is not None
+            and self._cpu_final_coins_ring is not None
+            and bs <= self._dp_max_pad_bs
+        ):
+            slot_idx = self._coin_ring_cursor
+            self._coin_ring_cursor = (slot_idx + 1) % self._coin_ring_slots
+            cpu_coins = self._cpu_coins_ring[slot_idx, :bs, :n]
+            cpu_final = self._cpu_final_coins_ring[slot_idx, :bs]
+        else:
+            cpu_coins = torch.empty((bs, n), dtype=torch.float32, pin_memory=True)
+            cpu_final = torch.empty((bs,), dtype=torch.float32, pin_memory=True)
 
         assert self._prefill_state is not None
         for i, pool_idx in enumerate(request_pool_indices):
@@ -685,19 +816,37 @@ class FlashInferSamplingBackend(SamplingBackend):
                 seed=self._seed_pool,
                 offsets=self._prepare_sampling_offsets(sampling_info),
             )
-            probs = softmax(
-                logits,
-                temperature=temperatures.view(-1, 1),
-            )
-            batch_next_token_ids = top_k_top_p_sampling_from_probs(
-                probs,
-                top_ks,
-                top_ps,
-                filter_apply_order="joint",
-                seed=seeds,
-                offset=offsets,
-                deterministic=True,
-            )
+            if (
+                self._all_small_k_batch
+                and self._can_use_fused_small_k_backend(1)
+                and fused_small_k_supports(logits, num_draft=1)
+            ):
+                bs = logits.shape[0]
+                batch_next_token_ids = fused_small_k_sample(
+                    logits,
+                    temperatures,
+                    top_ks,
+                    top_ps,
+                    seeds,
+                    offsets,
+                    self._per_request_out[:bs],
+                    max_k=FUSED_SMALL_K_MAX_K,
+                    enable_pdl=None,
+                )
+            else:
+                probs = softmax(
+                    logits,
+                    temperature=temperatures.view(-1, 1),
+                )
+                batch_next_token_ids = top_k_top_p_sampling_from_probs(
+                    probs,
+                    top_ks,
+                    top_ps,
+                    filter_apply_order="joint",
+                    seed=seeds,
+                    offset=offsets,
+                    deterministic=True,
+                )
         if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
             batch_next_token_ids = canonical_greedy_tokens(
                 logits, top_ks, batch_next_token_ids
@@ -916,60 +1065,89 @@ class FlashInferSamplingBackend(SamplingBackend):
                 n=n,
             )
 
-            target_probs = self._native_verify_probabilities(
-                logits, temperatures, top_ks, top_ps
-            ).reshape(bs, n, -1)
-
-            if self.config.enable_output_logprobs and n > 1:
-                # The verifier writes the prefix and bonus; seed the unscored tail.
-                predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
-            # Both chain and block verification read the RuntimeStates proposal
-            # pool directly via pool_indices.
             use_draft_prob = n > 1
             if (self._block_verify or synthetic) and not use_draft_prob:
                 raise RuntimeError(
                     "block verification and synthetic acceptance on this backend "
                     "require recorded draft probabilities"
                 )
-            # Synthetic acceptance mirrors vLLM's rejection_sample_method
-            # "synthetic": the standard draft-probability chain rule below runs
-            # for its cost, then the forced lengths replace its outcome. The
-            # block verifier is a different rejection method and is not run.
-            if self._block_verify and not synthetic:
+            use_fused_small_k_verify = (
+                self._all_small_k_batch
+                and self._can_use_fused_small_k_backend(n)
+                and use_draft_prob
+                and not dp_sampling
+                and raw_draft_probs is not None
+                and fused_small_k_supports(logits, num_draft=n)
+            )
+            if use_fused_small_k_verify:
                 assert raw_draft_probs is not None
-                block_speculative_sampling(
+                fused_small_k_chain_verify(
+                    logits=logits,
+                    temperatures=temperatures,
+                    top_ks=top_ks,
+                    top_ps=top_ps,
+                    candidates=candidates,
+                    coins=coins,
+                    final_coins=final_coins,
+                    draft_probs=raw_draft_probs,
+                    draft_pool_indices=self._req_pool_indices_for_kernels(
+                        pool_indices, bs
+                    ),
                     predicts=predict,
                     accept_index=accept_index,
                     accept_token_num=accept_length,
-                    candidates=candidates,
-                    uniform_samples=coins,
-                    uniform_samples_for_final_sampling=final_coins,
-                    target_probs=target_probs,
-                    draft_probs=raw_draft_probs,
-                    draft_pool_indices=pool_indices,
+                    max_k=FUSED_SMALL_K_MAX_K,
                     reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                    seed_unscored_argmax=self.config.enable_output_logprobs,
+                    enable_pdl=None,
                 )
             else:
-                chain_speculative_sampling_target_only(
-                    predicts=predict,
-                    accept_index=accept_index,
-                    accept_token_num=accept_length,
-                    candidates=candidates,
-                    uniform_samples=coins,
-                    uniform_samples_for_final_sampling=final_coins,
-                    target_probs=target_probs,
-                    draft_probs=raw_draft_probs,
-                    threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
-                    threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
-                    deterministic=per_request_stream or not dp_sampling,
-                    use_draft_prob=use_draft_prob,
-                    draft_pool_indices=(
-                        self._req_pool_indices_for_kernels(pool_indices, bs)
-                        if use_draft_prob
-                        else None
-                    ),
-                    reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
-                )
+                target_probs = self._native_verify_probabilities(
+                    logits, temperatures, top_ks, top_ps
+                ).reshape(bs, n, -1)
+
+                if self.config.enable_output_logprobs and n > 1:
+                    # The verifier writes the prefix and bonus; seed the unscored tail.
+                    predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
+                # Synthetic acceptance mirrors vLLM's rejection_sample_method
+                # "synthetic": the standard draft-probability chain rule below runs
+                # for its cost, then the forced lengths replace its outcome. The
+                # block verifier is a different rejection method and is not run.
+                if self._block_verify and not synthetic:
+                    assert raw_draft_probs is not None
+                    block_speculative_sampling(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        target_probs=target_probs,
+                        draft_probs=raw_draft_probs,
+                        draft_pool_indices=pool_indices,
+                        reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                    )
+                else:
+                    chain_speculative_sampling_target_only(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        target_probs=target_probs,
+                        draft_probs=raw_draft_probs,
+                        threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+                        threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+                        deterministic=per_request_stream or not dp_sampling,
+                        use_draft_prob=use_draft_prob,
+                        draft_pool_indices=(
+                            self._req_pool_indices_for_kernels(pool_indices, bs)
+                            if use_draft_prob
+                            else None
+                        ),
+                        reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                    )
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
                 canonical_greedy_verify(
                     logits=logits,
@@ -1002,7 +1180,9 @@ class FlashInferSamplingBackend(SamplingBackend):
             # verifier meets the same requirement: fixed grids, per-program
             # reductions and no atomics, so equal inputs give equal outputs
             # on every rank.
-            needs_tp_sync = pdl_enabled() or not self._uses_fused_filter(logits)
+            needs_tp_sync = pdl_enabled() or (
+                not use_fused_small_k_verify and not self._uses_fused_filter(logits)
+            )
         logprobs_local = None
         if self.config.enable_output_logprobs and dp_sampling:
             # DP verify logits are still sharded by request at this point.

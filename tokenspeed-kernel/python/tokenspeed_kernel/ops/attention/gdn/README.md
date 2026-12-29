@@ -553,9 +553,21 @@ history loop.
 The NVIDIA BF16 dot path uses a wider value tile in this case.
 
 A retained round updates the dense state when the next window would
-overflow the arena, a page moves or a request ends. On gfx950, the workgroups
-for each page are adjacent in the launch grid. Even a single active request
-can distribute its checkpoint tiles across the device.
+overflow the arena, a page moves or a request ends. `triton_gdn_retained_round`
+runs a two-stage compact work-stealing launch instead of a sparse
+`(batch, layers, splits)` grid:
+
+1. `gdn_retained_round_select_kernel` updates per-row prepared metadata (or
+   `slot_state` on `ACCEPT=True`) and compacts only rows requiring a dense
+   fold (`overflow | (source != dest)` on prepare; ended requests on commit).
+2. For single-tile FP32 prepares (`capacity <= 16`, `K <= 128`),
+   `gdn_retained_round_head_fold_kernel` distributes `(selected_row, layer,
+   value_head)` work evenly across all SMs, loads normalized keys and decay
+   weights once per value head, and streams `BV = 16` state strips with
+   `evict_first` (eliminating per-CTA serial tile loops and cross-rank wave
+   quantization skew). Other shapes, dtypes, capacities, and `ACCEPT=True`
+   commits with conv-tap writeback use `gdn_retained_round_compact_tile_kernel`
+   over the same compacted row list.
 
 Retained verify convolution shares the pre-convolution ring update with
 KDA. GDN seeds an empty execution slot from the dense input page, then
