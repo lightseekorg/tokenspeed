@@ -30,6 +30,33 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 logger = logging.getLogger(__name__)
 
 
+def _normalize_exclude_modules(patterns: list[str] | None) -> list[str]:
+    """Keep raw patterns and add `model.` aliases for VLM prefixes.
+
+    Mirrors ``mxfp4._iter_ignored_layer_pattern_aliases`` so ModelOpt NVFP4 VLM
+    checkpoints (e.g. ``nvidia/GLM-5.3-Flash-NVFP4``) whose text backbone uses
+    ``model.layers.*`` module prefixes exclude unquantized attention, router
+    gate, shared experts, and NextN layers without breaking VLMs that retain
+    ``model.language_model.*`` prefixes.
+    """
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in patterns or ():
+        candidates = [raw]
+        if raw.endswith(".weight"):
+            candidates.append(raw.removesuffix(".weight"))
+        for pat in list(candidates):
+            if pat.startswith("language_model."):
+                candidates.append(pat.removeprefix("language_model."))
+            elif "model.language_model." in pat:
+                candidates.append(pat.replace("model.language_model.", "model."))
+        for pat in candidates:
+            if pat not in seen:
+                seen.add(pat)
+                normalized.append(pat)
+    return normalized
+
+
 class Nvfp4Config(QuantizationConfig):
     """Config class for NVFP4 quantization (ModelOpt-produced checkpoints)."""
 
@@ -91,7 +118,7 @@ class Nvfp4Config(QuantizationConfig):
         return cls(
             kv_cache_quant_algo=kv_cache_quant_algo,
             group_size=group_size,
-            exclude_modules=exclude_modules,
+            exclude_modules=_normalize_exclude_modules(exclude_modules),
         )
 
     @classmethod
