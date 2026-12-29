@@ -1336,7 +1336,13 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         ) % 256
         weights = ids.float() / 256
         packet, all_ids, all_weights = state.gather_owned_moe_inputs(
-            moe_rows, ids, weights, rows, valid, exit_wait=True
+            moe_rows,
+            ids,
+            weights,
+            rows,
+            valid,
+            exit_wait=True,
+            packet_norm=None,
         )
         torch.testing.assert_close(
             bits(packet), bits(hidden[:, :4096].contiguous()), atol=0, rtol=0
@@ -1477,7 +1483,13 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
         local_rows = (rows + world_size - 1) // world_size
         valid = max(0, min(local_rows, rows - rank * local_rows))
         packet, _, _ = state.gather_owned_moe_inputs(
-            case["packet"], case["ids"], case["scores"], rows, valid, exit_wait=True
+            case["packet"],
+            case["ids"],
+            case["scores"],
+            rows,
+            valid,
+            exit_wait=True,
+            packet_norm=None,
         )
         if rank == rows % world_size:
             torch.cuda._sleep(20000)
