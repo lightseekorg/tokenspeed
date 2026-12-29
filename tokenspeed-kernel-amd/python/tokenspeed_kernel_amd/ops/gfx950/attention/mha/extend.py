@@ -120,7 +120,6 @@ def _resolve_grid(
     cu_seqlens_q_ptr,
     num_seqs,
     RAGGED: gl.constexpr,
-    order_lengths,
     BLOCK_Q: gl.constexpr,
     pid_qblock,
     pid_batch,
@@ -131,11 +130,6 @@ def _resolve_grid(
     #   * ragged ``(total_num_q_blocks, ...)``: ``pid_qblock`` is a global q-block
     #     that binary-searches ``cu_seqlens_q`` to find its request.
     if RAGGED:
-        if order_lengths is not None:
-            if num_seqs <= 16:
-                pid_qblock = _order_by_cache_length(
-                    pid_qblock, cu_seqlens_q_ptr, order_lengths, num_seqs, BLOCK_Q
-                )
         batch = _find_seq_idx(cu_seqlens_q_ptr, pid_qblock, num_seqs, BLOCK_Q)
         seq_base = gl.load(cu_seqlens_q_ptr + batch)
         q_block_start = seq_base // BLOCK_Q + batch
@@ -159,6 +153,9 @@ def _resolve_grid(
 _EXTEND_BLOCK_N = 64
 # gfx950 deals workgroup i of a launch (in dispatch order) to XCD i % 8.
 _NUM_XCDS = gl.constexpr(8)
+# Limit the ranking loop to 16 requests to bound its cost. It can handle
+# at most 64 requests because each lane holds one request.
+_MAX_ORDERED_REQUESTS = gl.constexpr(16)
 # The K / V caches' alignment in bytes: the direct-to-LDS page copy needs it.
 _CACHE_ALIGN_BYTES = gl.constexpr(16)
 # (BLOCK_M, NUM_WARPS) of the query tiles, smallest first. The 8-wave tile
@@ -1329,9 +1326,9 @@ def _remap_extend_program(
     launch, the last ``blocks * heads % _NUM_XCDS`` work-groups take each
     head's last blocks, so every (block, head) still runs exactly once; those
     few work-groups are not placed by head.
-    Blocks are then taken last to first: under causal full attention a
-    request's last blocks see the most keys, and the last request's go first,
-    so the shortest work ends the launch. Each work-group computes the same
+    Blocks run in reverse order so later queries within a request go first.
+    For eligible ragged batches, _order_by_cache_length also reorders the
+    request ranges by context length. Each work-group computes the same
     (block, head) wherever it runs, so the output bits do not change.
     """
     per_head: gl.constexpr = _NUM_XCDS // N_KV_HEADS
@@ -1431,21 +1428,18 @@ def gluon_mha_extend_gfx950(
         kv_head = gl.program_id(2)
     pid_batch = 0 if RAGGED else gl.program_id(1)
     if _NUM_XCDS % N_KV_HEADS == 0:
-        # Each KV head on its own XCDs, longest query blocks first, for every
-        # launch shape (_remap_extend_program); the same (block, head) work and
-        # bits on another XCD.
         pid_q, pid_batch, kv_head = _remap_extend_program(
             pid_q, pid_batch, kv_head, RAGGED, N_KV_HEADS
         )
+        if RAGGED and NUM_WARPS == 8 and WINDOW_LEFT < 0:
+            if num_seqs <= _MAX_ORDERED_REQUESTS:
+                pid_q = _order_by_cache_length(
+                    pid_q, cu_seqlens_q_ptr, cache_seqlens_ptr, num_seqs, cfg.BLOCK_Q
+                )
     batch, q_pos_base = _resolve_grid(
         cu_seqlens_q_ptr,
         num_seqs,
         RAGGED,
-        (
-            cache_seqlens_ptr
-            if NUM_WARPS == 8 and WINDOW_LEFT < 0 and _NUM_XCDS % N_KV_HEADS == 0
-            else None
-        ),
         cfg.BLOCK_Q,
         pid_q,
         pid_batch,
@@ -1589,7 +1583,6 @@ def gluon_mha_extend_split_gfx950(
         cu_seqlens_q_ptr,
         num_seqs,
         RAGGED,
-        None,
         cfg.BLOCK_Q,
         pid_qblock,
         gl.program_id(1),
