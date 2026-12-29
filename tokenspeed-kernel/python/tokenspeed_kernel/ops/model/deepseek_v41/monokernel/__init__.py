@@ -270,12 +270,11 @@ def prepare_deepseek_v41_ffn(
               E4M3 ``[5 H, 6144]`` and ``wkv_s`` ``[5 H, 192]``, ``qw`` and
               ``kw`` BF16 ``[4, H]`` and ``eps``;
             * ``head`` (optional): the output projections that a launch from
-              the attention output runs first (``proj``): ``woa`` BF16
-              ``[groups, 1024, 4096]`` (E4M3 codes of group-32 power-of-two
-              scales, as a dequantized FP8 checkpoint holds them: the launch
-              runs wo_a in E4M3 on the E4M3-rounded attention output),
-              ``wob`` E4M3 ``[H, groups 1024]`` and ``wob_s`` UE8M0 ``[H,
-              groups 32]``.
+              the attention output runs first (``proj``): ``woa`` E4M3
+              ``[groups, 1024, 4096]`` and ``woa_s`` UE8M0 ``[groups, 1024,
+              128]`` (the launch runs wo_a in E4M3 on the E4M3-rounded
+              attention output), ``wob`` E4M3 ``[H, groups 1024]`` and
+              ``wob_s`` UE8M0 ``[H, groups 32]``.
         world: Ranks of the tensor-parallel group.
 
     Returns:

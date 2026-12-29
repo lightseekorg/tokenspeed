@@ -7783,6 +7783,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             elif isinstance(module, DeepseekV41DecoderLayer):
                 module.refresh_decode_mhc_weights()
                 module.prepare_shifted_mhc_weights()
+        if self.monokernel is not None:
+            # A weight update: the packed launches' copies of the weights.
+            self.monokernel.refresh()
         if (
             self.model is not None
             and self.model.config.engram_layer_ids

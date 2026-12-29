@@ -581,43 +581,21 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         if head is None:
             return None
         g = _dsv41_head.groups(world)
-        woa, wob, wob_s = head["woa"], head["wob"], head["wob_s"]
+        woa, woa_s = head["woa"], head["woa_s"]
+        wob, wob_s = head["wob"], head["wob_s"]
         _require(
-            woa.dtype == torch.bfloat16
+            woa.dtype == torch.float8_e4m3fn
             and woa.shape == (g, 1024, 4096)
+            and woa_s.dtype == torch.uint8
+            and woa_s.shape == (g, 1024, 128)
             and wob.dtype == torch.float8_e4m3fn
             and wob.shape == (H, g * 1024)
             and wob_s.dtype == torch.uint8
             and wob_s.shape == (H, g * 32)
-            and all(t.is_contiguous() for t in (woa, wob, wob_s)),
+            and all(t.is_contiguous() for t in (woa, woa_s, wob, wob_s)),
             "output projections",
         )
-        return (*_e4m3_groups(woa), wob, wob_s)
-
-    def _e4m3_groups(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return BF16 ``w [..., K]`` as E4M3 codes and UE8M0 exponents.
-
-        Group-32 E4M3 codes ``[..., K]`` and UE8M0 exponents ``[..., K /
-        32]`` of BF16 ``w`` that dequantize to it exactly: a group's
-        exponent is the smallest whose scale brings the group's largest
-        magnitude within 448. A checkpoint's FP8 weights, dequantized by
-        power-of-two scales, come back exactly.
-
-        Raises:
-            ValueError: A weight is no E4M3 code times its group's scale.
-        """
-        x = w.float().view(*w.shape[:-1], w.shape[-1] // 32, 32)
-        amax = x.abs().amax(dim=-1)
-        bits = (amax / 448.0).view(torch.int32)
-        e = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-        e = torch.where(amax > 0, e, torch.full_like(e, 127))
-        scale = (e << 23).view(torch.float32)
-        codes = (x / scale[..., None]).to(torch.float8_e4m3fn)
-        _require(
-            torch.equal((codes.float() * scale[..., None]).bfloat16(), w.view_as(x)),
-            "wo_a's BF16 weights are not E4M3 codes of group-32 power-of-two scales",
-        )
-        return codes.view(w.shape).contiguous(), e.to(torch.uint8).contiguous()
+        return woa, woa_s, wob, wob_s
 
     def _core_ops(core: tuple) -> tuple[tuple, tuple[int, int]]:
         """Return core.CoreOps's fields and the core's widths.

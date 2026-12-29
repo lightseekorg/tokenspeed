@@ -82,6 +82,24 @@ if not current_platform().is_npu:
     )
 
 
+def _woa_codes(attn) -> tuple[torch.Tensor, torch.Tensor] | None:
+    # wo_a's group-32 E4M3 codes and UE8M0 exponents that dequantize to its
+    # BF16 weight exactly (a group's exponent is the smallest whose scale
+    # brings its largest magnitude within 448), as a dequantized FP8
+    # checkpoint holds it; None for a weight they cannot hold.
+    w = attn.wo_a.weight.view(attn.n_local_groups, 1024, -1)
+    x = w.float().view(*w.shape[:-1], w.shape[-1] // 32, 32)
+    amax = x.abs().amax(dim=-1)
+    bits = (amax / 448.0).view(torch.int32)
+    e = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    e = torch.where(amax > 0, e, torch.full_like(e, 127))
+    scale = (e << 23).view(torch.float32)
+    codes = (x / scale[..., None]).to(torch.float8_e4m3fn)
+    if not torch.equal((codes.float() * scale[..., None]).bfloat16(), w.view_as(x)):
+        return None
+    return codes.view(w.shape).contiguous(), e.to(torch.uint8).contiguous()
+
+
 class DeepseekV41Monokernel:
     """The packed layer launches of one DeepSeek V4.1 target and the state
     they share.
@@ -149,6 +167,8 @@ class DeepseekV41Monokernel:
         # its last launch may then end without the join, so it does not run
         # token parallel.
         self._capture = False
+        # The fronted layers' wo_a E4M3 codes and exponents (_woa_codes).
+        self._woa: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         # The next layer's Engram hash ids and row mask of an engram-joining
         # launch: the model sets them before the layer runs (run reads them).
         self.engram_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -208,16 +228,21 @@ class DeepseekV41Monokernel:
         config = self.model.config
         self.layers = []
         layers = self.model.layers
-        # Layers that run as one launch from the attention front: a BF16 wo_a,
-        # and an indexer that reads the front's q latent codes. The attention
+        # Layers that run as one launch from the attention front: a BF16 wo_a
+        # that its E4M3 codes hold exactly (the launch reads the codes), and
+        # an indexer that reads the front's q latent codes. The attention
         # core reads a whole local KV cache (no KV parallelism).
-        self._fronted = {
-            i
-            for i, layer in enumerate(layers)
-            if self.mapping.attn.kvp_size == 1
-            and not layer.attn.wo_a_fp8
-            and layer.attn.indexer_reads_fp8
-        }
+        self._woa = {}
+        for i, layer in enumerate(layers):
+            if (
+                self.mapping.attn.kvp_size == 1
+                and not layer.attn.wo_a_fp8
+                and layer.attn.indexer_reads_fp8
+            ):
+                codes = _woa_codes(layer.attn)
+                if codes is not None:
+                    self._woa[i] = codes
+        self._fronted = set(self._woa)
         self._indexed = {
             i: (
                 "reindex"
@@ -397,7 +422,8 @@ class DeepseekV41Monokernel:
                         "norm": layer.attn_norm.weight,
                     }
                 tensors["head"] = {
-                    "woa": attn.wo_a.weight.view(attn.n_local_groups, 1024, -1),
+                    "woa": self._woa[i][0],
+                    "woa_s": self._woa[i][1],
                     "wob": attn.wo_b.weight,
                     "wob_s": attn.wo_b.weight_scale_inv,
                 }
@@ -463,6 +489,21 @@ class DeepseekV41Monokernel:
                         tuple(self.model.embed_tokens.weight.shape), torch.bfloat16
                     ),
                 )
+
+    def refresh(self) -> None:
+        # After a weight update: the copies the launches read, in place
+        # (captured graphs hold them).
+        for i, (codes, scales) in self._woa.items():
+            fresh = _woa_codes(self.model.layers[i].attn)
+            if fresh is None:
+                raise ValueError(
+                    f"--decode-monokernel: layer {i}'s updated wo_a is not E4M3 "
+                    "codes of group-32 power-of-two scales, which its launch reads"
+                )
+            codes.copy_(fresh[0])
+            scales.copy_(fresh[1])
+        if self.embedding_table is not None:
+            self.embedding_table.copy_(self.model.embed_tokens.weight.data)
 
     def _scratch_pairs(self) -> tuple[int, int]:
         """The layers' mailbox pairs (rounded to a 256-byte line: the walk's
