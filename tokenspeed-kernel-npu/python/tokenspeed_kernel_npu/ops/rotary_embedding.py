@@ -49,10 +49,16 @@ def apply_rope(
         # Select live rows before casting: long-context tables can be hundreds
         # of MB, while a decode touches only a few positions. Local positions
         # address the selected table and preserve the original cast rounding.
-        cache = cache.index_select(0, positions.reshape(-1)).to(native_q.dtype)
+        index = positions.reshape(-1)
+        if index.dtype != torch.int64:
+            index = index.to(torch.int64)
+        cache = cache.index_select(0, index).to(native_q.dtype)
         native_positions = torch.arange(
-            positions.numel(), device=positions.device, dtype=positions.dtype
+            positions.numel(), device=positions.device, dtype=torch.int64
         ).reshape_as(positions)
+    elif native_positions.dtype != torch.int64:
+        # aclnnRopeWithSinCosCacheV2 only supports int64 positions.
+        native_positions = native_positions.to(torch.int64)
     q_out, k_out = torch_npu.npu_mrope(
         native_positions,
         native_q,

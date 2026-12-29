@@ -2118,3 +2118,77 @@ def test_store_kv_cache_writes_an_unaligned_cache():
         rows.append((k_cache[loc].clone(), v_cache[loc].clone()))
     assert torch.equal(rows[0][0], k) and torch.equal(rows[0][1], v)
     assert torch.equal(rows[0][0], rows[1][0]) and torch.equal(rows[0][1], rows[1][1])
+
+
+@pytest.mark.parametrize("page_size", [None, 4])
+@pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
+def test_store_kv_cache_skips_negative_slots(
+    page_size: int | None, loc_dtype: torch.dtype
+):
+    g = torch.Generator().manual_seed(77)
+    heads, dim = 2, 96
+    raw_slots = [4, -1, 1, -7, 3]
+    n_tokens = len(raw_slots)
+    k_src = torch.randn(
+        (n_tokens, heads, dim), dtype=torch.bfloat16, generator=g
+    ).cuda()
+    v_src = torch.randn(
+        (n_tokens, heads, dim), dtype=torch.bfloat16, generator=g
+    ).cuda()
+    loc = torch.tensor(raw_slots, dtype=loc_dtype, device="cuda")
+    sentinel = -9.0
+
+    if page_size is None:
+        guard_rows = 8
+        k_backing = torch.full(
+            (guard_rows + 12, heads + 1, dim),
+            sentinel,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        v_backing = torch.full(
+            (guard_rows + 12, heads + 2, dim),
+            sentinel,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        k_dst = k_backing[guard_rows:, :heads]
+        v_dst = v_backing[guard_rows:, :heads]
+        expected_k = k_backing.cpu().clone()
+        expected_v = v_backing.cpu().clone()
+        for row, slot in enumerate(raw_slots):
+            if slot >= 0:
+                expected_k[guard_rows + slot, :heads] = k_src[row].cpu()
+                expected_v[guard_rows + slot, :heads] = v_src[row].cpu()
+    else:
+        guard_pages = 2
+        k_backing = torch.full(
+            (guard_pages + 4, page_size + 1, heads, dim),
+            sentinel,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        v_backing = torch.full(
+            (guard_pages + 4, page_size + 2, heads, dim),
+            sentinel,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        k_dst = k_backing[guard_pages:, :page_size]
+        v_dst = v_backing[guard_pages:, :page_size]
+        expected_k = k_backing.cpu().clone()
+        expected_v = v_backing.cpu().clone()
+        for row, slot in enumerate(raw_slots):
+            if slot >= 0:
+                expected_k[guard_pages + slot // page_size, slot % page_size] = k_src[
+                    row
+                ].cpu()
+                expected_v[guard_pages + slot // page_size, slot % page_size] = v_src[
+                    row
+                ].cpu()
+
+    store_kv_cache(k_src, v_src, k_dst, v_dst, loc, enable_pdl=False)
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(k_backing.cpu(), expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(v_backing.cpu(), expected_v, rtol=0, atol=0)

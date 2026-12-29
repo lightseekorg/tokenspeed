@@ -97,3 +97,31 @@ def test_apply_rope(
     torch.testing.assert_close(
         k if k_out is None else k_out, expected_k, atol=2e-2, rtol=2e-2
     )
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float32])
+def test_apply_rope_int32_positions(cache_dtype: torch.dtype) -> None:
+    dtype, rotary_dim = torch.bfloat16, 64
+    positions = torch.tensor([0, 7, 3, 15, 2, 9, 1], device="npu", dtype=torch.int32)
+    frequencies = torch.randn(32, rotary_dim // 2, device="npu", dtype=cache_dtype)
+    cos_sin_cache = torch.cat((frequencies.cos(), frequencies.sin()), dim=-1)
+    packed = torch.randn(7, (16 + 8) * 128, device="npu", dtype=dtype)
+    q, k = packed.split((16 * 128, 8 * 128), dim=-1)
+    expected_q = _reference(
+        q, cos_sin_cache.to(dtype), positions.long(), rotary_dim, True
+    )
+    expected_k = _reference(
+        k, cos_sin_cache.to(dtype), positions.long(), rotary_dim, True
+    )
+
+    apply_rope(
+        positions=positions,
+        q=q,
+        k=k,
+        head_size=128,
+        cos_sin_cache=cos_sin_cache,
+        is_neox=True,
+    )
+
+    torch.testing.assert_close(q, expected_q, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(k, expected_k, atol=2e-2, rtol=2e-2)

@@ -2745,6 +2745,8 @@ def _store_kv_cache_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
     dst_row = tl.load(loc_ptr + row).to(tl.int64)
+    if dst_row < 0:
+        return
     k_row = (
         k_dst_ptr
         + (dst_row // dst_page_size) * k_dst_page_stride
@@ -2810,29 +2812,34 @@ def _store_kv_cache_npu_kernel(
     row_end = tl.minimum(row_start + rows_per_prog, n_tokens)
     for row in range(row_start, row_end):
         dst_row = tl.load(loc_ptr + row).to(tl.int64)
-        if PAGE_SHIFT == 0:
-            page_id = dst_row
-            page_off = tl.zeros((), dtype=tl.int64)
-        elif PAGE_SHIFT > 0:
-            page_id = dst_row >> PAGE_SHIFT
-            page_off = dst_row & ((1 << PAGE_SHIFT) - 1)
-        else:
-            page_id = dst_row // dst_page_size
-            page_off = dst_row - page_id * dst_page_size
+        if dst_row >= 0:
+            if PAGE_SHIFT == 0:
+                page_id = dst_row
+                page_off = tl.zeros((), dtype=tl.int64)
+            elif PAGE_SHIFT > 0:
+                page_id = dst_row >> PAGE_SHIFT
+                page_off = dst_row & ((1 << PAGE_SHIFT) - 1)
+            else:
+                page_id = dst_row // dst_page_size
+                page_off = dst_row - page_id * dst_page_size
 
-        k_src_val = tl.load(
-            k_src_ptr + row * k_src_token_stride + offsets, mask=mask, other=0
-        )
-        v_src_val = tl.load(
-            v_src_ptr + row * v_src_token_stride + offsets, mask=mask, other=0
-        )
-        k_row = k_dst_ptr + page_id * k_dst_page_stride + page_off * k_dst_row_stride
-        v_row = v_dst_ptr + page_id * v_dst_page_stride + page_off * v_dst_row_stride
-        if ROWS_ALIGNED:
-            k_row = tl.multiple_of(k_row, _CACHE_ROW_ALIGN_BYTES)
-            v_row = tl.multiple_of(v_row, _CACHE_ROW_ALIGN_BYTES)
-        tl.store(k_row + offsets, k_src_val, mask=mask)
-        tl.store(v_row + offsets, v_src_val, mask=mask)
+            k_src_val = tl.load(
+                k_src_ptr + row * k_src_token_stride + offsets, mask=mask, other=0
+            )
+            v_src_val = tl.load(
+                v_src_ptr + row * v_src_token_stride + offsets, mask=mask, other=0
+            )
+            k_row = (
+                k_dst_ptr + page_id * k_dst_page_stride + page_off * k_dst_row_stride
+            )
+            v_row = (
+                v_dst_ptr + page_id * v_dst_page_stride + page_off * v_dst_row_stride
+            )
+            if ROWS_ALIGNED:
+                k_row = tl.multiple_of(k_row, _CACHE_ROW_ALIGN_BYTES)
+                v_row = tl.multiple_of(v_row, _CACHE_ROW_ALIGN_BYTES)
+            tl.store(k_row + offsets, k_src_val, mask=mask)
+            tl.store(v_row + offsets, v_src_val, mask=mask)
 
 
 def store_kv_cache(
@@ -2846,7 +2853,8 @@ def store_kv_cache(
     """Fused per-token KV cache scatter for one layer.
 
     Replaces ``k_dst[loc] = k_src; v_dst[loc] = v_src`` with a single triton
-    launch handling both k and v rows. The last dim of all four tensors must
+    launch handling both k and v rows. Negative entries in ``loc`` mark padding
+    rows and are skipped without writing. The last dim of all four tensors must
     be contiguous (stride == 1); the leading axis may have any stride — this
     lets src tensors come from a qkv-split view directly (no contiguous copy
     required). Destinations may also be ``[pages, rows, heads, dim]`` fields
