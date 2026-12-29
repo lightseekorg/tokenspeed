@@ -37,7 +37,6 @@
 #include <vector>
 
 #include "cache/coordinator/admission_types.h"
-#include "cache/coordinator/cache_evictor.h"
 #include "cache/coordinator/cache_store.h"
 #include "cache/core/cache_types.h"
 #include "cache/prefix/prefix_hasher.h"
@@ -47,7 +46,7 @@ namespace tokenspeed {
 
 class PrefixProber {
 public:
-    PrefixProber(const CacheStore& store, const CacheEvictor& evictor) : store_{store}, evictor_{evictor} {}
+    explicit PrefixProber(const CacheStore& store) : store_{store} {}
     PrefixProber(const PrefixProber&) = delete;
     PrefixProber& operator=(const PrefixProber&) = delete;
 
@@ -59,6 +58,10 @@ public:
     // probe counts past its hit (kv_tokens, closed_kv_tokens, so the
     // junction) may then be gone from the Device.
     PreparedPrefixKeys PreparePrefixKeys(std::span<const std::string> content_hashes) const;
+    // Check the full KV pages needed at this exact boundary, ignoring a
+    // displaced partial tail and its State. Window and sink ranges can
+    // differ at the adjacent page-aligned boundary.
+    bool CoversHistoryPages(const PrefixProbe& probe, std::int32_t boundary) const;
     PrefixProbe ProbePromptPrefix(const PromptPrefix& prompt) const;
     // Whether recorded or in-flight eviction stores would extend the visible
     // hit using ordinary matching rules. Never acquires unpublished blocks.
@@ -178,7 +181,6 @@ private:
                                          std::span<const std::size_t> history_match_order) const;
 
     const CacheStore& store_;
-    const CacheEvictor& evictor_;
 };
 
 template <typename Visit>

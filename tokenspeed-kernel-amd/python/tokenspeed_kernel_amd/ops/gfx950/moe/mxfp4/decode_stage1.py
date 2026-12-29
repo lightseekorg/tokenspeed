@@ -197,6 +197,7 @@ def _stage1_mxfp4_direct_mfma_gluon(
             BLOCK_K_SCALE,
             PREFETCH_TILES,
             False,
+            PAIR_SCALES=False,
         )
 
         out_tile = _direct_swiglu_reduce(
@@ -432,6 +433,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     NUM_EXPERTS: gl.constexpr,
     MAX_ROWS: gl.constexpr,
     PREGROUPED: gl.constexpr,
+    PAIR_SCALES: gl.constexpr,
 ):
     """Batch one expert's route tile and store intermediates in token/slot order.
 
@@ -567,9 +569,9 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         else:
             reuse = False
         if reuse:
-            acc = _direct_mxfp4_k_loop(*loop_args, *loop_config, False)
+            acc = _direct_mxfp4_k_loop(*loop_args, *loop_config, False, PAIR_SCALES)
         else:
-            acc = _direct_mxfp4_k_loop(*loop_args, *loop_config, True)
+            acc = _direct_mxfp4_k_loop(*loop_args, *loop_config, True, PAIR_SCALES)
         tile = _direct_swiglu_reduce(acc, 1.0, 0.0, 0.0, BLOCK_N // 2)
         packed, scale = _mxfp4_quantize_tile(tile)
         pr = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, packed.type.layout))

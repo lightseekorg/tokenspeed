@@ -175,11 +175,7 @@ class HFRunner:
 
         # Run forward
         while True:
-            prompts, image_data, max_new_tokens, lora_paths, token_ids_logprob = (
-                in_queue.get()
-            )
-            if lora_paths is not None:
-                assert len(prompts) == len(lora_paths)
+            prompts, image_data, max_new_tokens, token_ids_logprob = in_queue.get()
 
             if prompts is not None:
                 if self.model_type == "generation":
@@ -189,8 +185,6 @@ class HFRunner:
                             prompts=prompts,
                             max_new_tokens=max_new_tokens,
                             tokenizer=self.tokenizer,
-                            lora_paths=lora_paths,
-                            torch_dtype=torch_dtype,
                             output_str_only=self.output_str_only,
                             token_ids_logprob=token_ids_logprob,
                             patch_model_do_sample_false=self.patch_model_do_sample_false,
@@ -207,12 +201,9 @@ class HFRunner:
         ] = DEFAULT_PROMPTS,
         image_data: Optional[List[str]] = None,
         max_new_tokens: int = 8,
-        lora_paths: Optional[List[str]] = None,
         token_ids_logprob: Optional[int] = None,
     ):
-        self.in_queue.put(
-            (prompts, image_data, max_new_tokens, lora_paths, token_ids_logprob)
-        )
+        self.in_queue.put((prompts, image_data, max_new_tokens, token_ids_logprob))
         while True:
             try:
                 return self.out_queue.get(timeout=10)
@@ -222,7 +213,7 @@ class HFRunner:
                         f"HFRunner subprocess died with exit code "
                         f"{self.model_proc.exitcode} (likely OOM). "
                         f"Check GPU memory availability."
-                    )
+                    ) from None
 
     def terminate(self):
         self.model_proc.terminate()
@@ -244,8 +235,6 @@ class HFRunner:
         prompts: Union[List[str], List[torch.Tensor]],
         max_new_tokens: int,
         tokenizer,
-        torch_dtype: torch.dtype,
-        lora_paths: Optional[List[str]] = None,
         output_str_only: bool = False,
         token_ids_logprob: Optional[int] = None,
         patch_model_do_sample_false: Optional[bool] = False,
@@ -256,7 +245,7 @@ class HFRunner:
         # token; this is the sampled-token logprob reference.
         output_token_logprobs_lst = []
 
-        for i, p in enumerate(prompts):
+        for p in prompts:
             if isinstance(p, str):
                 # Apply max_model_len truncation if specified
                 if max_model_len is not None:
@@ -276,21 +265,9 @@ class HFRunner:
                 if max_model_len is not None and input_ids.shape[1] > max_model_len:
                     input_ids = input_ids[:, :max_model_len]
 
-            if lora_paths is not None and lora_paths[i] is not None:
-                from peft import PeftModel
-
-                model = PeftModel.from_pretrained(
-                    base_model,
-                    lora_paths[i],
-                    torch_dtype=torch_dtype,
-                    is_trainable=False,
-                )
-            else:
-                model = base_model
-
             if patch_model_do_sample_false:
-                model.generation_config.do_sample = False
-            outputs = model.generate(
+                base_model.generation_config.do_sample = False
+            outputs = base_model.generate(
                 input_ids=input_ids,
                 generation_config=GenerationConfig(
                     do_sample=False,
@@ -327,10 +304,6 @@ class HFRunner:
                     per_token.append((float(lp[tid]), tid))
                 output_token_logprobs_lst.append(per_token)
                 del outputs
-
-            if lora_paths is not None and lora_paths[i] is not None:
-                # Unload the LoRA adapter if it is used
-                model.unload()
 
         return ModelOutput(
             output_strs=output_strs,

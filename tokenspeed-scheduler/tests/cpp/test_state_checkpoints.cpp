@@ -5962,10 +5962,11 @@ TEST(InputCheckpointRetention, RefreshPreservesSessionOwnershipAcrossTiers) {
         {.table = &tables[0], .extent = StateStep{StateStep::Kind::kRotate}},
         {.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}},
     };
-    auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, "session",
-                                      /*cache_group_id=*/{});
-    ASSERT_TRUE(admitted);
+    auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                                     /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, "session",
+                                     /*cache_group_id=*/{});
+    auto* admitted = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admitted, nullptr);
     const std::vector<std::string> hashes{"checkpoint"};
     const CacheKey device_key{.group_id = 0, .content_hash = ContentHash{hashes[0]}};
     const CacheKey host_key{.group_id = 1, .content_hash = ContentHash{hashes[0]}};

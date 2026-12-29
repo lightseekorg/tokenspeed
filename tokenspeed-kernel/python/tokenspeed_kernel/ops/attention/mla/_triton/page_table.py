@@ -253,6 +253,247 @@ def copy_page_table(source: torch.Tensor, out: torch.Tensor, live_rows: int) -> 
 
 @triton.jit(
     do_not_specialize=[
+        "num_runs",
+        "slot_stride",
+        "slot_cols",
+    ],
+    do_not_specialize_on_alignment=[
+        "slot_table_ptr",
+        "run_slots_ptr",
+        "run_starts_ptr",
+        "run_counts_ptr",
+        "run_offsets_ptr",
+        "values_ptr",
+    ],
+)
+def _scatter_slot_block_table_runs_kernel(
+    slot_table_ptr,
+    run_slots_ptr,
+    run_starts_ptr,
+    run_counts_ptr,
+    run_offsets_ptr,
+    values_ptr,
+    num_runs,
+    slot_stride,
+    slot_cols,
+    block_size: tl.constexpr,
+):
+    run = tl.program_id(0)
+    if run >= num_runs:
+        return
+    slot = tl.load(run_slots_ptr + run).to(tl.int64)
+    start = tl.load(run_starts_ptr + run).to(tl.int64)
+    count = tl.load(run_counts_ptr + run)
+    off = tl.load(run_offsets_ptr + run).to(tl.int64)
+    dst_base = slot_table_ptr + slot * slot_stride + start
+    src_base = values_ptr + off
+    for i in range(0, count, block_size):
+        col = i + tl.arange(0, block_size)
+        mask = (col < count) & ((start + col.to(tl.int64)) < slot_cols)
+        val = tl.load(src_base + col.to(tl.int64), mask, other=-1)
+        tl.store(dst_base + col.to(tl.int64), val, mask)
+
+
+def scatter_slot_block_table_runs(
+    slot_table: torch.Tensor,
+    run_slots: torch.Tensor,
+    run_starts: torch.Tensor,
+    run_counts: torch.Tensor,
+    run_offsets: torch.Tensor,
+    values: torch.Tensor,
+) -> None:
+    """Apply contiguous per-slot page-table delta runs into ``slot_table``.
+
+    Args:
+        slot_table: ``[num_slots, slot_cols]`` int32 persistent slot table with
+            unit column stride.
+        run_slots: ``[num_runs]`` int32 destination slot index per run.
+        run_starts: ``[num_runs]`` int32 starting column per run.
+        run_counts: ``[num_runs]`` int32 number of entries per run.
+        run_offsets: ``[num_runs]`` int32 starting offset into ``values``.
+        values: Packed 1-D int32 page IDs referenced by each run.
+    """
+    if (
+        slot_table.dtype != torch.int32
+        or run_slots.dtype != torch.int32
+        or run_starts.dtype != torch.int32
+        or run_counts.dtype != torch.int32
+        or run_offsets.dtype != torch.int32
+        or values.dtype != torch.int32
+    ):
+        raise ValueError("slot block table scatter inputs must be int32")
+    if slot_table.ndim != 2 or slot_table.stride(1) != 1:
+        raise ValueError("slot_table must be 2-D with contiguous columns")
+    num_runs = int(run_slots.shape[0])
+    if (
+        run_slots.ndim != 1
+        or run_starts.shape != (num_runs,)
+        or run_counts.shape != (num_runs,)
+        or run_offsets.shape != (num_runs,)
+        or values.ndim != 1
+    ):
+        raise ValueError("slot block table scatter metadata shapes disagree")
+    if not (
+        run_slots.is_contiguous()
+        and run_starts.is_contiguous()
+        and run_counts.is_contiguous()
+        and run_offsets.is_contiguous()
+        and values.is_contiguous()
+    ):
+        raise ValueError("slot block table scatter vectors must be contiguous")
+    if num_runs == 0:
+        return
+    if not slot_table.is_cuda:
+        slot_cols = slot_table.shape[1]
+        for idx in range(num_runs):
+            slot = int(run_slots[idx].item())
+            start = int(run_starts[idx].item())
+            count = int(run_counts[idx].item())
+            off = int(run_offsets[idx].item())
+            end = min(start + count, slot_cols)
+            if end > start:
+                slot_table[slot, start:end].copy_(values[off : off + (end - start)])
+        return
+    _scatter_slot_block_table_runs_kernel[(num_runs,)](
+        slot_table,
+        run_slots,
+        run_starts,
+        run_counts,
+        run_offsets,
+        values,
+        num_runs,
+        slot_table.stride(0),
+        slot_table.shape[1],
+        block_size=256,
+        num_warps=4,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "live_rows",
+        "source_cols",
+        "slot_stride",
+        "out_cols",
+        "out_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "slot_table_ptr",
+        "row_slots_ptr",
+        "row_pages_ptr",
+        "out_ptr",
+    ],
+)
+def _gather_slot_page_table_kernel(
+    slot_table_ptr,
+    row_slots_ptr,
+    row_pages_ptr,
+    out_ptr,
+    live_rows,
+    source_cols,
+    slot_stride,
+    out_cols,
+    out_stride,
+    block_size: tl.constexpr,
+):
+    row = tl.program_id(0)
+    live = row < live_rows
+    slot = tl.load(row_slots_ptr + row, live, other=0).to(tl.int64)
+    pages = tl.load(row_pages_ptr + row, live, other=0)
+    src = slot_table_ptr + slot * slot_stride
+    out = out_ptr + row.to(tl.int64) * out_stride
+    for block in range(
+        tl.program_id(1), tl.cdiv(out_cols, block_size), tl.num_programs(1)
+    ):
+        col = block * block_size + tl.arange(0, block_size)
+        in_live_pages = live & (col < pages)
+        in_src_pad = live & (col >= pages) & (col < source_cols)
+        value = tl.load(src + col.to(tl.int64), in_live_pages, other=0)
+        value = tl.where(in_src_pad, -1, value)
+        tl.store(out + col.to(tl.int64), value, col < out_cols)
+
+
+def gather_slot_page_table(
+    slot_table: torch.Tensor,
+    row_slots: torch.Tensor,
+    row_pages: torch.Tensor,
+    out: torch.Tensor,
+    live_rows: int,
+    source_cols: int,
+) -> None:
+    """Gather slot-indexed block-table rows into a batch-indexed table.
+
+    Copies ``slot_table[row_slots[r], :row_pages[r]]`` into ``out[r]`` for
+    rows ``0..live_rows-1``, pads ``[row_pages[r], source_cols)`` with ``-1``,
+    and zeroes columns ``[source_cols, out_cols)`` and rows
+    ``[live_rows, rows)``.
+
+    Args:
+        slot_table: ``[num_slots, max_cols]`` int32 slot-indexed table with
+            unit column stride.
+        row_slots: ``[>= live_rows]`` int32 request slot index per batch row.
+        row_pages: ``[>= live_rows]`` int32 valid page count per batch row.
+        out: ``[rows, out_cols]`` int32 batch-indexed destination table with
+            unit column stride.
+        live_rows: Number of active batch rows to populate.
+        source_cols: Logical column width of the batch; columns between
+            ``row_pages[r]`` and ``source_cols`` receive ``-1``.
+    """
+    if (
+        out.dtype != torch.int32
+        or slot_table.dtype != torch.int32
+        or row_slots.dtype != torch.int32
+        or row_pages.dtype != torch.int32
+    ):
+        raise ValueError("page tables must be int32")
+    if (
+        slot_table.ndim != 2
+        or out.ndim != 2
+        or slot_table.stride(1) != 1
+        or out.stride(1) != 1
+        or row_slots.ndim != 1
+        or row_pages.ndim != 1
+        or not row_slots.is_contiguous()
+        or not row_pages.is_contiguous()
+    ):
+        raise ValueError("page table columns and slot vectors must be contiguous")
+    if (
+        not 0 <= live_rows <= min(row_slots.shape[0], row_pages.shape[0], out.shape[0])
+        or source_cols < 0
+        or source_cols > min(slot_table.shape[1], out.shape[1])
+    ):
+        raise ValueError("slot page table gather exceeds capacity")
+    if not out.numel():
+        return
+    if not out.is_cuda:
+        out.zero_()
+        for row in range(live_rows):
+            slot = int(row_slots[row].item())
+            pages = min(max(int(row_pages[row].item()), 0), source_cols)
+            if pages > 0:
+                out[row, :pages].copy_(slot_table[slot, :pages])
+            if pages < source_cols:
+                out[row, pages:source_cols].fill_(-1)
+        return
+    block = _COPY_BLOCK
+    blocks = triton.cdiv(out.shape[1], block)
+    programs = min(blocks, max(1, triton.cdiv(_COPY_PROGRAMS, out.shape[0])))
+    _gather_slot_page_table_kernel[(out.shape[0], programs)](
+        slot_table,
+        row_slots,
+        row_pages,
+        out,
+        live_rows,
+        source_cols,
+        slot_table.stride(0),
+        out.shape[1],
+        out.stride(0),
+        block_size=block,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
         "live_rows",
         "window_width",
         "window_stride",

@@ -829,9 +829,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// Held for the whole round. A peer holder's endpoint answers from the
     /// scheduler between rounds, so the loop lets go of it only where it
     /// waits on something else: a forward's result, an idle frontend, a
-    /// paused round's sleep (when no device copies were just queued), or an
-    /// attention-DP collective / idle forward when no forward or device copy
-    /// batch is still queued on the device.
+    /// paused round's sleep, or an attention-DP collective / idle forward when
+    /// no forward is still queued on the device.
     scheduler: ArcMutexGuard<RawMutex, Scheduler>,
     data_plane: D,
     frontend: F,
@@ -873,10 +872,6 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// Forwards queued on the device and forwards whose results came back.
     forwards_dispatched: u64,
     forwards_completed: u64,
-    /// Set while a dispatched plan's `pages_to_copy` may still be queued on the
-    /// device: the `forwards_dispatched` count whose completion proves, by
-    /// device order, that the copies ran. A later plan never clears it.
-    copies_confirmed_at: Option<u64>,
     cache_ops: CacheOps,
     replay_retirements: Option<ReplayRetirements>,
     controls: Controls,
@@ -978,6 +973,31 @@ struct ReplicaReports {
     replay_completed: Option<u64>,
 }
 
+/// Consume only feedback from an ordinary control agreement. A remote
+/// flush, weight operation, internal operation or memory transition may
+/// have become visible after the reader lent its scheduler.
+pub(crate) fn publish_gate_landings(
+    peer: &mut Peer,
+    scheduler: &mut Scheduler,
+    now_us: i64,
+    reduced: &[i64],
+) -> Result<Option<crate::peer::PeerRound>, LoopError> {
+    if reduced[0] != 0
+        || reduced[2..=3] != [0, 0]
+        || reduced[5..=6] != [0, 0]
+        || reduced[7..=8] != [0, 0]
+    {
+        return Ok(None);
+    }
+    let Some(batch) = peer.gate_landings(now_us)? else {
+        return Ok(None);
+    };
+    scheduler
+        .publish_peer_landings(batch.now_us, &batch.events)
+        .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+    Ok(Some(batch))
+}
+
 impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// A loop over `scheduler`, with `outputs` configured for the engine's
     /// speculation and streaming. `frontend` is used only on the replica's
@@ -1048,7 +1068,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             in_flight: VecDeque::new(),
             forwards_dispatched: 0,
             forwards_completed: 0,
-            copies_confirmed_at: None,
             cache_ops: CacheOps::new(),
             memory_calls: VecDeque::new(),
             cancel_memory: false,
@@ -1415,7 +1434,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // The storage tick disabled forward planning: scheduler aborts arise
             // only in that build, and frozen rounds reset the no-progress streak.
             self.record_scheduler_metrics(None, &cache_ops, 0);
-            let frozen_has_copies = plan.has_pages_to_copy();
             let device_work = plan.needs_device() || retirement_id.is_some();
             busy |= device_work;
             if device_work {
@@ -1427,34 +1445,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     },
                 )?;
             }
-            if device_work && frozen_has_copies {
-                // No forward of its own: the next one dispatched is behind it.
-                self.copies_confirmed_at = Some(self.forwards_dispatched + 1);
-            }
-            let copies_clear = self.copies_confirmed_at.is_none();
             let mut forwarded = false;
-            if let Some(dp) = self.dp_round(None, false, &mut stop, copies_clear)? {
+            if let Some(dp) = self.dp_round(None, false, &mut stop, true)? {
                 if dp.idle_forward && memory_resident {
-                    if !copies_clear {
-                        self.data_plane.idle_forward(&dp)?;
-                    } else {
-                        let data_plane = &mut self.data_plane;
-                        ArcMutexGuard::unlocked(&mut self.scheduler, || {
-                            data_plane.idle_forward(&dp)
-                        })?;
-                    }
+                    let data_plane = &mut self.data_plane;
+                    ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.idle_forward(&dp))?;
                     forwarded = true;
                 }
             }
             busy |= forwarded;
             self.note_forward(forwarded)?;
-            if !copies_clear {
+            ArcMutexGuard::unlocked(&mut self.scheduler, || {
                 std::thread::sleep(PAUSED_IDLE_SLEEP);
-            } else {
-                ArcMutexGuard::unlocked(&mut self.scheduler, || {
-                    std::thread::sleep(PAUSED_IDLE_SLEEP);
-                });
-            }
+            });
         } else {
             self.send_outputs_and_load(Vec::new());
             let async_complete = self.async_complete();
@@ -1667,13 +1670,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         timeout: Duration,
         read_ahead: ReadAhead<'_>,
     ) -> Result<ForwardWaitAction, LoopError> {
-        let window = self
-            .peer
-            .as_ref()
-            .filter(|_| self.copies_confirmed_at.is_none())
-            .and_then(|peer| {
-                peer.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
-            });
+        let window = self.peer.as_ref().and_then(|peer| {
+            peer.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+        });
         if !self.owns_frontend() {
             let ranks = &mut self.ranks;
             let payload = ArcMutexGuard::unlocked(&mut self.scheduler, || {
@@ -1833,7 +1832,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let plan = self
             .scheduler
             .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
-        let has_device_copies = plan.has_pages_to_copy();
         let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
         // Reading the batch crosses FFI and copies its arrays.
@@ -1886,13 +1884,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.outputs.mark_planned(&batch.request_ids, false);
             }
         }
-        // Keep `self.scheduler` locked for coordinated peers and whenever
-        // `pages_to_copy` may still be pending on the device; an autonomous
-        // single-member peer can safely use the scheduler during the DP
-        // collective when no device copy batch is unconfirmed.
-        let dp_unlock = self.peer.as_ref().is_some_and(Peer::lends_scheduler)
-            && !has_device_copies
-            && self.copies_confirmed_at.is_none();
+        // Keep `self.scheduler` locked for coordinated peers without a progress
+        // worker; a peer with a progress window can safely advance during the
+        // DP collective because unready compaction copies are withheld per page
+        // by `Scheduler::peerPagesReady` behind `state_commit_fence`.
+        let dp_unlock = self.peer.as_ref().is_some_and(Peer::lends_scheduler);
         // Share the actual chunk plan with the batch counts, including when a
         // request's scoring range starts in a later chunk.
         let mut logprobs = forward
@@ -1967,7 +1963,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         let has_forward = forward.is_some();
         let mut forwarded = idle_forward;
-        let mut queued = false;
         let device_work = plan.needs_device() || idle_forward || retirement_id.is_some();
         if device_work {
             let prefill = if self.prefill_estimator.is_some() {
@@ -1982,9 +1977,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 None
             };
-            let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
-            let executed = if copies_clear
-                && (idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
+            let executed = if idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler)
             {
                 let _window = self.peer.as_ref().and_then(|p| {
                     p.cache_window(crate::peer::CacheWait::Execute, self.forwards_dispatched)
@@ -2008,13 +2001,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 });
                 self.forwards_dispatched += 1;
                 forwarded = true;
-                queued = true;
             }
-        }
-        if device_work && has_device_copies {
-            // Its own forward runs behind the copies; without one, the next
-            // forward dispatched does.
-            self.copies_confirmed_at = Some(self.forwards_dispatched + u64::from(!queued));
         }
         self.note_forward(forwarded)?;
 
@@ -3108,9 +3095,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 i64::from(memory_timed_out),
             ];
             let row = if coordinated { &row[..] } else { &row[..12] };
-            let reduced = if self.ranks.replica.size() == 1
-                && self.in_flight.is_empty()
-                && self.copies_confirmed_at.is_none()
+            // The round-head peer vote has finished. Lend the scheduler while
+            // waiting for other DP ranks, but only at a normal execution gate.
+            // The worker still requires a matching point on every shard.
+            let window = self.peer.as_ref().and_then(|peer| {
+                if !self.forward_allowed(memory_resident)
+                    || self.collective_resume_pending
+                    || want_flush
+                    || self.controls.weight_head().is_some()
+                    || internal.is_some()
+                    || self.controls.drain().is_some()
+                    || memory_ready
+                    || cancel_memory
+                {
+                    return None;
+                }
+                peer.cache_window(
+                    crate::peer::CacheWait::ControlGate,
+                    self.forwards_dispatched,
+                )
+            });
+            let had_peer_window = window.is_some();
+            let reduced = if had_peer_window
+                || (self.ranks.replica.size() == 1 && self.in_flight.is_empty())
             {
                 // The registered worker applies pin/release under the same scheduler lock.
                 // Cache transitions additionally require the replica to have no live leases.
@@ -3121,6 +3128,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 self.ranks.mesh.all_reduce(world, row, Reduce::Max)?
             };
+            drop(window);
             // A resume reaches DP engines independently. None may forward
             // until every peer can join its device collectives again.
             memory_resident = reduced[7] == 0;
@@ -3132,6 +3140,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 memory_timed_out = reduced[14] != 0;
             }
             want_flush = reduced[0] > 0;
+            // Finish only confirmations already agreed while the scheduler
+            // was unlocked. The ordinary control flow owns all other feedback.
+            if had_peer_window && !memory_ready && !cancel_memory && !memory_timed_out {
+                if let Some(peer) = self.peer.as_mut() {
+                    if let Some(batch) = publish_gate_landings(
+                        peer,
+                        &mut self.scheduler,
+                        self.peer_now_us,
+                        &reduced,
+                    )? {
+                        self.peer_now_us = batch.now_us;
+                        self.record_peer_progress(batch);
+                    }
+                }
+            }
             all_have_head = reduced[1] == -1;
             let reload_heads = reduced[2] == RELOAD_GATE_CODE || -reduced[3] == RELOAD_GATE_CODE;
             if reload_heads {
@@ -3430,10 +3453,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .expect("memory peer")
             .install_registration(prepared.expect("all ranks registered their peer cache"));
         self.memory_all(true)?;
-        self.peer
-            .as_mut()
-            .expect("memory peer")
-            .publish_registration();
+        let (mesh, domain) = self.ranks.memory_domain();
+        let peer = self.peer.as_mut().expect("memory peer");
+        peer.preconnect(mesh, domain).map_err(LoopError::Control)?;
+        peer.publish_registration();
         tracing::info!(
             weight_version = version,
             "peer cache registered after KV resume"
@@ -4472,7 +4495,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let _span = profile::span("Frontend::receive");
         let frontend = &mut self.frontend;
         messages.extend(match wait {
-            Some(_) => ArcMutexGuard::unlocked(&mut self.scheduler, || frontend.receive(wait)),
+            Some(_) => {
+                // A read asks its holder three times. An idle holder that answered only
+                // between its waits would add up to one wait to each. Restricted to
+                // single-rank replicas because followers sample peer reports in relay()
+                // before blocking for rank 0's inputs.
+                let _window = (self.ranks.replica.size() == 1)
+                    .then_some(self.peer.as_ref())
+                    .flatten()
+                    .and_then(|peer| {
+                        peer.cache_window(crate::peer::CacheWait::Idle, self.forwards_completed)
+                    });
+                ArcMutexGuard::unlocked(&mut self.scheduler, || frontend.receive(wait))
+            }
             None => frontend.receive(wait),
         });
         self.local_inputs(stop_requested || self.frontend.closed(), messages)
@@ -4608,14 +4643,26 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         let round = peer.agree_with_scheduler(reports, &mut self.scheduler)?;
         self.peer_now_us = round.now_us;
+        peer.sample_scheduler(&self.scheduler, round.now_us);
+        self.scheduler
+            .advance_peer(round.now_us, &round.events)
+            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        let changed = !round.events.is_empty();
+        self.record_peer_progress(round);
+        Ok(changed)
+    }
+
+    fn record_peer_progress(&mut self, round: crate::peer::PeerRound) {
         if let Some(metrics) = &self.metrics {
             for (rid, result) in round.decisions {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
+                    if result == "landing" {
+                        usage.begin_landing(Instant::now(), &metrics.peer);
+                        continue;
+                    }
                     usage.disposition = result;
                     if result == "admission" {
                         usage.admission_at = Some(Instant::now());
-                    } else if result == "landing" {
-                        usage.admission_at = None;
                     } else if let Some(start) = usage.lookup_at.take() {
                         metrics.peer.stage(
                             "lookup_to_ready",
@@ -4640,11 +4687,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        peer.sample_scheduler(&self.scheduler, round.now_us);
-        self.scheduler
-            .advance_peer(round.now_us, &round.events)
-            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        Ok(!round.events.is_empty())
     }
 
     /// Submit a plan's Host/I/O prefetch operations (L3, Disk, and Peer) along
@@ -4684,14 +4726,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
                 for fetch in &fetches {
                     if let Some(usage) = self.outputs.peer_usage(&fetch.request_id) {
-                        if let Some(start) = usage.admission_at.take() {
-                            metrics.peer.stage(
-                                "admission",
-                                "ok",
-                                now.duration_since(start).as_secs_f64(),
-                            );
-                        }
-                        usage.disposition = "landing";
+                        usage.begin_landing(now, &metrics.peer);
                     }
                 }
             }
@@ -5060,21 +5095,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 
     /// Yield briefly while waiting for the head in-flight prefill forward to
-    /// finish, releasing `self.scheduler` and opening a peer progress window
-    /// when no unconfirmed device copies are pending.
+    /// finish, releasing `self.scheduler` and opening a peer progress window.
+    /// Per-page `state_commit_fence` withholding keeps unconfirmed copies out
+    /// of peer pins while the full protocol window remains available.
     ///
     /// Only reached on `Role::Prefill` under `async_complete()` (where a 500 us
     /// backoff avoids spinning the control loop and replica mesh while keeping
     /// overhead negligible relative to prefill step times, without imposing
     /// 500 us scheduling latency on decode steps).
     fn wait_for_head_forward(&mut self) {
-        let _window = self
-            .peer
-            .as_ref()
-            .filter(|_| self.copies_confirmed_at.is_none())
-            .and_then(|p| {
-                p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
-            });
+        let _window = self.peer.as_ref().and_then(|p| {
+            p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+        });
         ArcMutexGuard::unlocked(&mut self.scheduler, || {
             std::thread::sleep(Duration::from_micros(500));
         });
@@ -5099,13 +5131,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
             let result = {
-                let _window = self
-                    .peer
-                    .as_ref()
-                    .filter(|_| self.copies_confirmed_at.is_none())
-                    .and_then(|p| {
-                        p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
-                    });
+                let _window = self.peer.as_ref().and_then(|p| {
+                    p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+                });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
             if let Some(estimator) = &mut self.prefill_estimator {
@@ -5135,12 +5163,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 );
             }
             self.forwards_completed += 1;
-            if self
-                .copies_confirmed_at
-                .is_some_and(|at| self.forwards_completed >= at)
-            {
-                self.copies_confirmed_at = None;
-            }
             if let Some(shared_l2) = self.shared_l2.as_mut() {
                 shared_l2.forward_landed()?;
             }

@@ -124,6 +124,7 @@ class InputBuffers:
             self.mrope_positions_buf = torch.zeros(
                 (3, max_num_tokens), dtype=torch.int64
             )
+            self.mrope_position_deltas_buf = torch.zeros(max_bs, dtype=torch.int64)
             # Stacked (3, max_bs) slot vectors for single-H2D staging:
             # [0]=fresh execution slots, [1]=execution slots (tail padded to
             # max_bs + 1), [2]=request-pool rows (tail 0).
@@ -1125,6 +1126,7 @@ class InputBuffers:
             self.input_ids_buf[:total_tokens].fill_(1)
             self.positions_buf[:total_tokens].fill_(0)
             self.mrope_positions_buf[:, :total_tokens].zero_()
+        self.mrope_position_deltas_buf.zero_()
         self.reset_row_slots()
         if batch_size > 0:
             self.force_single_token_verify_buf[:batch_size].zero_()

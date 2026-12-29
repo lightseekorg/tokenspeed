@@ -201,6 +201,9 @@ class KimiK25ForConditionalGeneration(torch.nn.Module):
         language stream is exhausted.
         """
         vision_weights = []
+        load_vision = self.vision is not None and not getattr(
+            self.config, "language_only", False
+        )
 
         def language_weights_stream():
             for name, loaded_weight in weights:
@@ -217,7 +220,10 @@ class KimiK25ForConditionalGeneration(torch.nn.Module):
                     name = name.replace("wo.", "attn.proj.")
                     name = name.replace("mm_projector.proj.0", "mm_projector.linear_1")
                     name = name.replace("mm_projector.proj.2", "mm_projector.linear_2")
-                    vision_weights.append((name, loaded_weight))
+                    if load_vision:
+                        # Kept past the language stream, which owns the
+                        # tensor only until the next one is requested.
+                        vision_weights.append((name, loaded_weight.clone()))
                 else:
                     yield name.replace("language_model.", ""), loaded_weight
 
@@ -231,7 +237,7 @@ class KimiK25ForConditionalGeneration(torch.nn.Module):
             if first is not None:
                 self.language_model.load_weights(itertools.chain([first], stream))
 
-        if self.vision is not None and not getattr(self.config, "language_only", False):
+        if load_vision:
             params_dict = dict(self.vision.named_parameters(remove_duplicate=False))
             for name, loaded_weight in dict(vision_weights).items():
                 if name not in params_dict:
