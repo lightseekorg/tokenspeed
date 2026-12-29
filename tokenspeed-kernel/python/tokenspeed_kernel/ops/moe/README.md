@@ -227,9 +227,11 @@ the call and counts the mapped ids into its load counters afterwards.
 With online EPLB, V4.1 MegaMoE stages logical top-k IDs directly into its
 symmetric buffer. The input staging kernel hashes the local token row to a
 replica and increments its physical slot counter for live recording rows.
-Only the first hidden-dimension tile handles routes. Short sampling windows
-use a device flag, and CUDA graph replay reads the current replica tables
-and row mask at stable addresses.
+When staging activations for fewer than 64 rows, the first hidden-dimension
+tile also handles routing. For 64 or more rows, a dedicated column of CTAs
+handles routing so replica lookups can overlap FP8 quantization. Short
+sampling windows use a device flag, and CUDA graph replay reads the current
+replica tables and row mask at stable addresses.
 
 `block_scaled_topk` takes the layer's `ExpertDispatch` and makes the same
 choice inside its own launch: the tables are constant within a forward, so it
@@ -1674,3 +1676,18 @@ bias space for Nano).
 `logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
 selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
 feature so kernels that implement only `"score"` are excluded automatically.
+
+## Router logit partials
+
+`moe_topk(..., score_function="sigmoid")`, `select_experts` and `TopK` also
+take `RouterLogitPartials` (from `tokenspeed_kernel.ops.gemm`): contiguous FP32
+`[slices, tokens, experts]` partial sums of the router logits over K slices.
+Kernels declaring the `logit_partials` feature, the Triton minimax and packed
+K3 top-k, add a row's partials in slice order as they load it: the same FP32
+additions as `partials[0] + partials[1] + ...`, so ids and weights equal those
+of the summed logits bit for bit. The slice count is a runtime argument, so
+no row count compiles a new variant. Routes that read whole logits (softmax,
+grouped or sink routing, expert-id maps, in-kernel routing) refuse partials,
+and `select_experts` returns no `router_logits` for them. Callers check
+`sigmoid_bias_topk_takes_logit_partials()` before projecting partials: an
+override that pins a kernel without the feature keeps the whole logits.

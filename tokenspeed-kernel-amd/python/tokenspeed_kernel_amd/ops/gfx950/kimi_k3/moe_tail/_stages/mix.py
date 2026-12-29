@@ -27,12 +27,13 @@
 
 """The MLP attention-residual mix and the post-attention norm.
 
-Each of 56 workgroups owns a 128-column slice. It adds the reduced attention
-output to the running prefix, then publishes, for every row and source (the
-completed blocks and the prefix), the slice's sum of squares and its dot
-product with the residual norm and projection weights. The first workgroups
-turn them into each row's softmax weights; every slice then mixes its
-columns and applies the post-attention RMS norm.
+Each of 56 workgroups owns a 128-column slice. It publishes, for every row
+and source (the completed blocks and the prefix), the slice's sum of squares
+and its dot product with the residual norm and projection weights: the
+blocks' before the reduced attention output arrives, the prefix's once it has
+added that output to the running prefix. The first workgroups turn them into
+each row's softmax weights; every slice then mixes its columns and applies
+the post-attention RMS norm.
 
 Modified from sgl-amd-mono (https://github.com/sgl-project/sgl-amd-mono, Apache
 License 2.0) at b9f40eb562f449ce08c030df200f97c7ea716511: ``common/ops.py`` and
@@ -70,8 +71,8 @@ def slice_loads(
     NB: gl.constexpr,
 ):
     """Issue the slice's block, prefix and weight loads, kept packed until
-    the reduced attention output is ready, and :func:`stage_mix`'s norm
-    weight words."""
+    their partials are computed, and :func:`stage_mix`'s norm weight
+    words."""
     tid = thread_ids()
     blks, pres = (), ()
     for i in gl.static_range(gl.cdiv(S * (NB + 1) * 32, 512)):
@@ -87,7 +88,11 @@ def slice_loads(
                 + col,
             ),
         )
-        pres += (raw_bf4(prefix_in, t.to(gl.int64) * 7168 + col),)
+    # The incoming stream: one item per row and four-column group.
+    for i in gl.static_range(gl.cdiv(S * 32, 512)):
+        item = gl.minimum(tid + 512 * i, S * 32 - 1)
+        col = task * 128 + item % 32 * 4
+        pres += (raw_bf4(prefix_in, (item // 32).to(gl.int64) * 7168 + col),)
     first = gl.minimum(tid, S * (NB + 1) * 32 - 1)
     col = task * 128 + first % 32 * 4
     return (
@@ -97,6 +102,65 @@ def slice_loads(
         raw_bf4(ares_qk, col),
         raw_bf4(in_nw, task * 128 + tid % 32 * 4),
     )
+
+
+@gluon.jit
+def _partials(v, wn, qk):
+    sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
+    dt = (
+        v[0] * (wn[0] * qk[0])
+        + v[1] * (wn[1] * qk[1])
+        + v[2] * (wn[2] * qk[2])
+        + v[3] * (wn[3] * qk[3])
+    )
+    return butterfly(sq, (16, 8, 4, 2, 1)), butterfly(dt, (16, 8, 4, 2, 1))
+
+
+@gluon.jit
+def _packed(values):
+    # vals[item * 4 + j] holds an item's j-th value.
+    return gl.reshape(
+        gl.join(gl.join(values[0], values[2]), gl.join(values[1], values[3])),
+        [values[0].shape[0] * 4],
+    )
+
+
+@gluon.jit
+def stage_block_partials(
+    part,
+    vals,
+    task,
+    tag,
+    S: gl.constexpr,
+    NB: gl.constexpr,
+    preloads,
+):
+    """Publish the completed blocks' partials of the slice and keep their
+    values for the mix; they do not depend on this layer's attention output,
+    so this runs before its reduction arrives.
+
+    ``preloads`` is :func:`slice_loads`'s packed tuple. The prefix items'
+    values are written by :func:`stage_slice_delta`.
+    """
+    tid = thread_ids()
+    NS: gl.constexpr = NB + 1
+    N: gl.constexpr = S * NS * 32
+    wn, qk = unpack_bf4(preloads[2]), unpack_bf4(preloads[3])
+    for i in gl.static_range(gl.cdiv(N, 512)):
+        item = gl.minimum(tid + 512 * i, N - 1)
+        row = item // 32
+        t, src = row // NS, row % NS
+        live = (tid + 512 * i < N) & (src < NB)
+        bv = unpack_bf4(preloads[0][i])
+        v = ()
+        for j in gl.static_range(4):
+            v += (gl.where(live, bv[j], 0),)
+        vals.slice(i * 2048, 2048).store(_packed(bv))
+        sq, dt = _partials(v, wn, qk)
+        at = ((task * S + t) * NS + src) * 2
+        put_pair(part, at, sq, tag, live & (tid % 32 == 0), "gpu")
+        put_pair(part, at + 1, dt, tag, live & (tid % 32 == 0), "gpu")
+    gl.barrier()
 
 
 @gluon.jit
@@ -113,7 +177,7 @@ def stage_slice_delta(
     preloads,
 ):
     """Update the slice's prefix with the reduced attention output, then
-    publish its partials.
+    publish the prefix's partials.
 
     ``delta_lds`` holds S by 128 FP32, already rounded through BF16, and
     ``preloads`` is :func:`slice_loads`'s packed tuple. A ``RESET`` layer's
@@ -121,24 +185,21 @@ def stage_slice_delta(
     """
     tid = thread_ids()
     NS: gl.constexpr = NB + 1
-    N: gl.constexpr = S * NS * 32
     L: gl.constexpr = gl.BlockedLayout([1, 2], [64, 1], [8, 1], [0, 1])
     wn, qk = unpack_bf4(preloads[2]), unpack_bf4(preloads[3])
-    for i in gl.static_range(gl.cdiv(N, 512)):
-        item = gl.minimum(tid + 512 * i, N - 1)
-        row = item // 32
-        t, src = row // NS, row % NS
+    for i in gl.static_range(gl.cdiv(S * 32, 512)):
+        item = gl.minimum(tid + 512 * i, S * 32 - 1)
+        t = item // 32
         col = task * 128 + item % 32 * 4
-        live = tid + 512 * i < N
-        bv, pv = unpack_bf4(preloads[0][i]), unpack_bf4(preloads[1][i])
-        v, raw, pre = (), (), ()
+        live = tid + 512 * i < S * 32
+        pv = unpack_bf4(preloads[1][i])
+        v, pre, at = (), (), ()
         for j in gl.static_range(4):
             dv = delta_lds.gather(t * 128 + item % 32 * 4 + j, 0)
             p = dv if RESET else bf16_round(pv[j] + dv)
             pre += (p,)
-            value = gl.where(src == NB, p, bv[j])
-            raw += (value,)
-            v += (gl.where(live, value, 0),)
+            v += (gl.where(live, p, 0),)
+            at += (((t * NS + NB) * 32 + item % 32) * 4 + j,)
         p0 = pre[0].to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32) | (
             pre[1].to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32) << 16
         )
@@ -146,29 +207,20 @@ def stage_slice_delta(
             pre[3].to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32) << 16
         )
         words = gl.convert_layout(gl.join(p0, p1), L)
-        at = gl.convert_layout(t * 3584 + col // 2, gl.SliceLayout(1, L))
+        rows = gl.convert_layout(t * 3584 + col // 2, gl.SliceLayout(1, L))
         dd = gl.arange(0, 2, layout=gl.SliceLayout(0, L))
-        mask = gl.convert_layout(live & (src == NB), gl.SliceLayout(1, L))
+        mask = gl.convert_layout(live, gl.SliceLayout(1, L))
         gl.amd.cdna3.buffer.store(
             words,
             descriptor(prefix.to(gl.pointer_type(gl.uint32))),
-            at[:, None] + dd[None, :],
+            rows[:, None] + dd[None, :],
             mask=mask[:, None],
             scope="gpu",
         )
-        packed = gl.reshape(
-            gl.join(gl.join(raw[0], raw[2]), gl.join(raw[1], raw[3])), [2048]
-        )
-        vals.slice(i * 2048, 2048).store(packed)
-        sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
-        dt = (
-            v[0] * (wn[0] * qk[0])
-            + v[1] * (wn[1] * qk[1])
-            + v[2] * (wn[2] * qk[2])
-            + v[3] * (wn[3] * qk[3])
-        )
-        sq, dt = butterfly(sq, (16, 8, 4, 2, 1)), butterfly(dt, (16, 8, 4, 2, 1))
-        at = ((task * S + t) * NS + src) * 2
+        # A dead lane repeats the last live item, with its values.
+        vals.scatter(_packed(pre), _packed(at), 0)
+        sq, dt = _partials(v, wn, qk)
+        at = ((task * S + t) * NS + NB) * 2
         put_pair(part, at, sq, tag, live & (tid % 32 == 0), "gpu")
         put_pair(part, at + 1, dt, tag, live & (tid % 32 == 0), "gpu")
     gl.barrier()

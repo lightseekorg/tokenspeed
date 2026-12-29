@@ -182,8 +182,8 @@ def test_kpool_decode_forwards_configured_context_bound(monkeypatch) -> None:
     weights = torch.zeros((5, 2), dtype=torch.float32)
     seq_lens = torch.tensor([1024, 2048], dtype=torch.int32)
     page_table = torch.zeros((2, 4), dtype=torch.int32)
-    out = torch.empty((5, 2051), dtype=torch.int32)
-    lens_out = torch.empty(5, dtype=torch.int32)
+    out = torch.empty((4, 2051), dtype=torch.int32)
+    lens_out = torch.empty(4, dtype=torch.int32)
 
     KPoolRuntime(pool_size=4, index_topk=2048, tp_group=(0,), tp_rank=0).select_decode(
         query=query,
@@ -204,46 +204,34 @@ def test_kpool_decode_forwards_configured_context_bound(monkeypatch) -> None:
     assert captured["kwargs"]["max_seq_len"] == 131072
     assert captured["kwargs"]["page_size"] == 16
     assert captured["kwargs"]["kv_page_size"] == 64
-    assert captured["kwargs"]["out"].shape == (4, 2051)
-    assert captured["kwargs"]["lens_out"].shape == (4,)
+    assert captured["kwargs"]["out"] is out
+    assert captured["kwargs"]["lens_out"] is lens_out
 
 
 @pytest.mark.parametrize(
-    ("decode_start", "num_decode_tokens", "expected_fill_value", "expected_fill"),
+    ("decode_start", "num_decode_tokens"),
     [
-        pytest.param(0, 4, None, False, id="full-decode"),
-        pytest.param(1, 2, -1, True, id="mixed-prefill"),
+        pytest.param(0, 4, id="full-decode"),
+        pytest.param(1, 2, id="mixed-prefill"),
     ],
 )
-def test_glm53_flash_decode_topk_skips_only_overwritten_workspace_fills(
+def test_glm53_flash_decode_topk_selects_into_the_reserved_decode_rows(
     decode_start: int,
     num_decode_tokens: int,
-    expected_fill_value: int | None,
-    expected_fill: bool,
 ) -> None:
     attention = Glm53FlashAttention.__new__(Glm53FlashAttention)
     attention.index_topk = 12
     attention.index_kpool = 4
     attention.indexer = SimpleNamespace(weights_softmax_scale=0.25)
     attention.attn_mqa = SimpleNamespace(layer_id=3)
+    attention._decode_topk_indices_buffer = None
+    attention._decode_topk_lens_buffer = None
+    attention.reserve_decode_topk_workspace(4, torch.device("cpu"))
     captured = {}
-    topk_indices = torch.empty((4, 15), dtype=torch.int32)
-    topk_lens = torch.empty(4, dtype=torch.int32)
-
-    def get_indices(_rows, _width, _device, *, fill_value):
-        captured["fill_value"] = fill_value
-        return topk_indices
-
-    def get_lens(_rows, _device, *, fill=True):
-        captured["fill"] = fill
-        return topk_lens
 
     def select_decode(**kwargs):
-        captured["out"] = kwargs["out"]
-        captured["lens_out"] = kwargs["lens_out"]
+        captured.update(kwargs)
 
-    attention._get_decode_topk_workspace = get_indices
-    attention._get_decode_topk_lens_workspace = get_lens
     ctx = SimpleNamespace(
         attn_backend=SimpleNamespace(
             require_kpool_runtime=lambda: SimpleNamespace(
@@ -265,18 +253,19 @@ def test_glm53_flash_decode_topk_skips_only_overwritten_workspace_fills(
         page_table=torch.zeros((1, 1), dtype=torch.int32),
         q_len_per_req=1,
         decode_start=decode_start,
-        num_tokens=4,
         num_decode_tokens=num_decode_tokens,
         topk=12,
         query_rider=None,
     )
 
-    assert captured["fill_value"] == expected_fill_value
-    assert captured["fill"] is expected_fill
-    assert captured["out"] is topk_indices
-    assert captured["lens_out"] is topk_lens
-    assert result.topk_indices is topk_indices
-    assert result.topk_lens is topk_lens
+    # The KPool selection fills the decode rows' prefix of the reservation.
+    reserved = attention._decode_topk_indices_buffer
+    assert captured["out"] is result.topk_indices
+    assert captured["lens_out"] is result.topk_lens
+    assert captured["decode_start"] == decode_start
+    assert result.topk_indices.shape == (num_decode_tokens, 15)
+    assert result.topk_indices.data_ptr() == reserved.data_ptr()
+    assert result.row_start == decode_start
 
 
 def _build_model(monkeypatch) -> Glm53FlashForConditionalGeneration:
@@ -732,6 +721,7 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
         return GlmDsaDecodeTopK(
             topk_indices=torch.tensor([[10 * (step + 1)]], dtype=torch.int32),
             topk_lens=torch.ones(1, dtype=torch.int32),
+            row_start=0,
         )
 
     def sparse_attention(_positions, _q, _latent, _ctx, _slots, out, **kwargs):
@@ -758,7 +748,7 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
     assert selections == ([0] if share_indices else list(range(5)))
 
 
-def test_decode_topk_workspaces_reuse_storage_and_retain_grown_buffers() -> None:
+def test_decode_topk_workspace_is_reserved_once_and_never_grows() -> None:
     with torch.device("meta"):
         attention = Glm53FlashAttention(
             _tiny_text_config(),
@@ -768,26 +758,21 @@ def test_decode_topk_workspaces_reuse_storage_and_retain_grown_buffers() -> None
             prefix="model.layers.3.self_attn",
         )
     device = torch.device("cpu")
-    indices = attention._get_decode_topk_workspace(2, 3, device, fill_value=-1)
-    lengths = attention._get_decode_topk_lens_workspace(2, device, fill=True)
+    with pytest.raises(RuntimeError, match="did not run"):
+        attention._decode_topk_workspace(1)
+    columns = attention.index_topk + attention.index_kpool - 1
+    nbytes = attention.reserve_decode_topk_workspace(4, device)
+    assert nbytes == 4 * columns * 4 + 4 * 4
+    indices, lengths = attention._decode_topk_workspace(4)
+    assert indices.shape == (4, columns) and lengths.shape == (4,)
 
-    assert (
-        attention._get_decode_topk_workspace(1, 3, device, fill_value=None).data_ptr()
-        == indices.data_ptr()
-    )
-    assert (
-        attention._get_decode_topk_lens_workspace(1, device, fill=False).data_ptr()
-        == lengths.data_ptr()
-    )
-    assert attention._retired_decode_workspaces == []
-
-    grown_indices = attention._get_decode_topk_workspace(4, 3, device, fill_value=-1)
-    grown_lengths = attention._get_decode_topk_lens_workspace(4, device, fill=True)
-    assert len(attention._retired_decode_workspaces) == 2
-    assert attention._retired_decode_workspaces[0].data_ptr() == indices.data_ptr()
-    assert attention._retired_decode_workspaces[1].data_ptr() == lengths.data_ptr()
-    torch.testing.assert_close(grown_indices, torch.full((4, 3), -1, dtype=torch.int32))
-    torch.testing.assert_close(grown_lengths, torch.zeros(4, dtype=torch.int32))
+    smaller, smaller_lengths = attention._decode_topk_workspace(1)
+    assert smaller.data_ptr() == indices.data_ptr()
+    assert smaller_lengths.data_ptr() == lengths.data_ptr()
+    with pytest.raises(RuntimeError, match="exceeds the 4 rows reserved"):
+        attention._decode_topk_workspace(5)
+    with pytest.raises(RuntimeError, match="already reserved"):
+        attention.reserve_decode_topk_workspace(8, device)
 
 
 def test_nextn_checkpoint_prefix_preserves_bf16_kv_b_projection() -> None:
@@ -854,6 +839,7 @@ def test_nextn_keeps_flat_kv_prefill_slots_when_compacting_topk() -> None:
             [[40, 41, 42], [50, 51, 52], [60, 61, 62]], dtype=torch.int32
         ),
         topk_lens=torch.tensor([3, 3, 3], dtype=torch.int32),
+        row_start=0,
     )
 
     _, selected = (
@@ -872,6 +858,45 @@ def test_nextn_keeps_flat_kv_prefill_slots_when_compacting_topk() -> None:
         selected.topk_lens,
         torch.tensor([3, 2, 3], dtype=torch.int32),
     )
+    assert selected.row_start == 0
+
+
+def test_nextn_gathers_decode_rows_past_a_mixed_rounds_extend_rows() -> None:
+    """A mixed round's decode top-k holds its decode rows only, from forward
+    row ``row_start``: the gather maps forward rows past the extend rows."""
+    prefill = DsaPrefillTopK(
+        topk_lens=torch.tensor([2, 3], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([1, 2], dtype=torch.int32),
+        max_seq_len=0,
+        topk_slots=torch.tensor([[10, 11, -1], [20, 21, 22]], dtype=torch.int32),
+    )
+    # Forward rows 0-1 extend; decode rows 2-4 select [40..], [50..], [60..].
+    decode = GlmDsaDecodeTopK(
+        topk_indices=torch.tensor(
+            [[40, 41, 42], [50, 51, 52], [60, 61, 62]], dtype=torch.int32
+        ),
+        topk_lens=torch.tensor([1, 2, 3], dtype=torch.int32),
+        row_start=2,
+    )
+    gather = Glm53FlashForConditionalGenerationNextN.prepare_dsa_topk_for_mtp_decode
+
+    _, selected = gather(
+        (prefill, decode),
+        torch.tensor([1, 0, 4, 2], dtype=torch.int64),
+        num_prefill_rows=2,
+    )
+
+    torch.testing.assert_close(
+        selected.topk_indices,
+        torch.tensor(
+            [[20, 21, 22], [10, 11, -1], [60, 61, 62], [40, 41, 42]],
+            dtype=torch.int32,
+        ),
+    )
+    torch.testing.assert_close(
+        selected.topk_lens, torch.tensor([3, 2, 3, 1], dtype=torch.int32)
+    )
+    assert selected.row_start == 0
 
 
 def test_nextn_fused_qkv_fp8_scale_uses_block_row_offset() -> None:

@@ -1003,6 +1003,31 @@ struct ReplicaReports {
     health: HealthRelay,
 }
 
+/// Consume only feedback from an ordinary control agreement. A remote
+/// flush, weight operation, internal operation or memory transition may
+/// have become visible after the reader lent its scheduler.
+pub(crate) fn publish_gate_landings(
+    peer: &mut Peer,
+    scheduler: &mut Scheduler,
+    now_us: i64,
+    reduced: &[i64],
+) -> Result<Option<crate::peer::PeerRound>, LoopError> {
+    if reduced[0] != 0
+        || reduced[2..=3] != [0, 0]
+        || reduced[5..=6] != [0, 0]
+        || reduced[7..=8] != [0, 0]
+    {
+        return Ok(None);
+    }
+    let Some(batch) = peer.gate_landings(now_us)? else {
+        return Ok(None);
+    };
+    scheduler
+        .publish_peer_landings(batch.now_us, &batch.events)
+        .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+    Ok(Some(batch))
+}
+
 impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// A loop over `scheduler`, with `outputs` configured for the engine's
     /// speculation and streaming. `frontend` is used only on the replica's
@@ -3143,7 +3168,30 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 i64::from(memory_timed_out),
             ];
             let row = if coordinated { &row[..] } else { &row[..12] };
-            let reduced = if self.ranks.replica.size() == 1 && self.in_flight.is_empty() {
+            // The round-head peer vote has finished. Lend the scheduler while
+            // waiting for other DP ranks, but only at a normal execution gate.
+            // The worker still requires a matching point on every shard.
+            let window = self.peer.as_ref().and_then(|peer| {
+                if !self.forward_allowed(memory_resident)
+                    || self.collective_resume_pending
+                    || want_flush
+                    || self.controls.weight_head().is_some()
+                    || internal.is_some()
+                    || self.controls.drain().is_some()
+                    || memory_ready
+                    || cancel_memory
+                {
+                    return None;
+                }
+                peer.cache_window(
+                    crate::peer::CacheWait::ControlGate,
+                    self.forwards_dispatched,
+                )
+            });
+            let had_peer_window = window.is_some();
+            let reduced = if had_peer_window
+                || (self.ranks.replica.size() == 1 && self.in_flight.is_empty())
+            {
                 // The registered worker applies pin/release under the same scheduler lock.
                 // Cache transitions additionally require the replica to have no live leases.
                 let mesh = &mut self.ranks.mesh;
@@ -3153,6 +3201,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 self.ranks.mesh.all_reduce(world, row, Reduce::Max)?
             };
+            drop(window);
             // A resume reaches DP engines independently. None may forward
             // until every peer can join its device collectives again.
             memory_resident = reduced[7] == 0;
@@ -3164,6 +3213,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 memory_timed_out = reduced[14] != 0;
             }
             want_flush = reduced[0] > 0;
+            // Finish only confirmations already agreed while the scheduler
+            // was unlocked. The ordinary control flow owns all other feedback.
+            if had_peer_window && !memory_ready && !cancel_memory && !memory_timed_out {
+                if let Some(peer) = self.peer.as_mut() {
+                    if let Some(batch) = publish_gate_landings(
+                        peer,
+                        &mut self.scheduler,
+                        self.peer_now_us,
+                        &reduced,
+                    )? {
+                        self.peer_now_us = batch.now_us;
+                        self.record_peer_progress(batch);
+                    }
+                }
+            }
             all_have_head = reduced[1] == -1;
             let reload_heads = reduced[2] == RELOAD_GATE_CODE || -reduced[3] == RELOAD_GATE_CODE;
             if reload_heads {
@@ -3466,10 +3530,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .expect("memory peer")
             .install_registration(prepared.expect("all ranks registered their peer cache"));
         self.memory_all(true)?;
-        self.peer
-            .as_mut()
-            .expect("memory peer")
-            .publish_registration();
+        let (mesh, domain) = self.ranks.memory_domain();
+        let peer = self.peer.as_mut().expect("memory peer");
+        peer.preconnect(mesh, domain).map_err(LoopError::Control)?;
+        peer.publish_registration();
         tracing::info!(
             weight_version = version,
             "peer cache registered after KV resume"
@@ -4669,14 +4733,26 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         let round = peer.agree_with_scheduler(reports, &mut self.scheduler)?;
         self.peer_now_us = round.now_us;
+        peer.sample_scheduler(&self.scheduler, round.now_us);
+        self.scheduler
+            .advance_peer(round.now_us, &round.events)
+            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        let changed = !round.events.is_empty();
+        self.record_peer_progress(round);
+        Ok(changed)
+    }
+
+    fn record_peer_progress(&mut self, round: crate::peer::PeerRound) {
         if let Some(metrics) = &self.metrics {
             for (rid, result) in round.decisions {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
+                    if result == "landing" {
+                        usage.begin_landing(Instant::now(), &metrics.peer);
+                        continue;
+                    }
                     usage.disposition = result;
                     if result == "admission" {
                         usage.admission_at = Some(Instant::now());
-                    } else if result == "landing" {
-                        usage.admission_at = None;
                     } else if let Some(start) = usage.lookup_at.take() {
                         metrics.peer.stage(
                             "lookup_to_ready",
@@ -4701,11 +4777,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        peer.sample_scheduler(&self.scheduler, round.now_us);
-        self.scheduler
-            .advance_peer(round.now_us, &round.events)
-            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        Ok(!round.events.is_empty())
     }
 
     /// Submit a plan's Host/I/O prefetch operations (L3, Disk, and Peer) along
@@ -4745,14 +4816,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
                 for fetch in &fetches {
                     if let Some(usage) = self.outputs.peer_usage(&fetch.request_id) {
-                        if let Some(start) = usage.admission_at.take() {
-                            metrics.peer.stage(
-                                "admission",
-                                "ok",
-                                now.duration_since(start).as_secs_f64(),
-                            );
-                        }
-                        usage.disposition = "landing";
+                        usage.begin_landing(now, &metrics.peer);
                     }
                 }
             }
@@ -5138,6 +5202,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Yield briefly while waiting for the head in-flight prefill forward to
     /// finish, releasing `self.scheduler` and opening a peer progress window.
+    /// Per-page `state_commit_fence` withholding keeps unconfirmed copies out
+    /// of peer pins while the full protocol window remains available.
     ///
     /// Only reached on `Role::Prefill` under `async_complete()` (where a 500 us
     /// backoff avoids spinning the control loop and replica mesh while keeping

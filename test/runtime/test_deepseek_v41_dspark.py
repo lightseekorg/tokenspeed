@@ -28,6 +28,7 @@ import importlib.util
 import json
 import os
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from test.runtime.test_deepseek_v41_engram import _mapping
@@ -48,6 +49,7 @@ import torch
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -189,6 +191,10 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
     backend = _Backend(positions, torch.zeros(2, dtype=torch.int64))
     ctx = _ctx(backend, 2, ForwardMode.EXTEND)
     ctx.capture_hidden_mode = capture_mode
+    sink_calls: list[tuple[int, torch.Tensor]] = []
+    ctx.target_capture_sink = SimpleNamespace(
+        on_target_capture=lambda idx, tap: sink_calls.append((idx, tap.clone()))
+    )
     _, captures = target.model(
         torch.tensor([1, 2]),
         positions,
@@ -209,6 +215,7 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
     ]
     if capture_mode in (None, CaptureHiddenMode.NULL):
         assert captures is None
+        assert sink_calls == []
     else:
         # Layer 36/37/38 outputs + Engram 100/200/300 + unweighted stream mean 5.
         expected = torch.cat(
@@ -218,6 +225,13 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
         assert all(capture.shape == (2, 2) for capture in captures)
         torch.testing.assert_close(
             torch.cat(captures, dim=-1), expected, rtol=0, atol=0
+        )
+        assert [idx for idx, _ in sink_calls] == [0, 1, 2]
+        torch.testing.assert_close(
+            torch.cat([tap for _, tap in sink_calls], dim=-1),
+            expected,
+            rtol=0,
+            atol=0,
         )
 
 
@@ -772,11 +786,14 @@ def test_draft_forward_graph_and_context_seeding(
     written = windows[:, slots // 64, slots % 64]
     assert written.count_nonzero() > 0
     assert windows.count_nonzero() == written.count_nonzero()
-    # The fused row kernel reproduces the eager reference chain (kv_norm,
-    # RoPE, FP8 round trip, masked scatter) bit for bit, and the merged
-    # projection agrees with each stage's own wkv columns.
+    # The fused multi-stage row kernel reproduces the eager reference chain
+    # (kv_norm, RoPE, FP8 round trip, masked scatter) bit for bit, and the
+    # fused main_norm + context_wkv projection agrees with the unfused path and
+    # each stage's own wkv columns.
+    kv = model._context_kv(hidden)
     main_x = model._main_input(hidden)
-    kv, _ = model.context_wkv(main_x, block_scale=None, output_dtype=None)
+    unfused_kv, _ = model.context_wkv(main_x, block_scale=None, output_dtype=None)
+    torch.testing.assert_close(kv, unfused_kv, rtol=0.02, atol=0.02)
     reference = torch.zeros_like(windows)
     for stage, layer in enumerate(model.layers):
         stage_kv = kv[:, stage * 512 : (stage + 1) * 512]
@@ -3359,6 +3376,7 @@ def test_dp_local_device_budget_warmup_avoids_finish_round_compile(monkeypatch):
             block_size=steps,
             target_layer_ids=(0,),
             hidden_size=128,
+            aux_stream=None,
             markov_projection=SimpleNamespace(num_embeddings_per_partition=vocab),
             embed_tokens=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
         ),
@@ -3484,8 +3502,9 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     """
     from tokenspeed_kernel.ops.attention.dsv41.triton import (
         _dspark_anchors_kernel,
-        _dspark_rows_kernel,
+        _dspark_rows_multi_kernel,
     )
+    from tokenspeed_kernel.ops.quantization.triton import _rmsnorm_fp8_group32_ue8m0
     from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
@@ -3501,7 +3520,7 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     config.num_attention_heads = config.o_groups = 2
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
     device = "cuda:0"
-    with torch.device(device):
+    with set_default_torch_dtype(torch.bfloat16), torch.device(device):
         adapter = DeepseekV41ForCausalLMDSpark(
             SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()
         )
@@ -3517,6 +3536,21 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
             module.quant_method.process_weights_after_loading(module)
         elif isinstance(module, MoELayer):
             module.process_weights_after_loading(module)
+    adapter.post_load_weights()
+
+    expects_fused_norm = (
+        isinstance(
+            adapter.model.context_wkv.quant_method, v41._ReferenceFp8LinearMethod
+        )
+        and adapter.model.context_wkv.weight.dtype == torch.float8_e4m3fn
+    )
+    assert adapter.model.main_norm.weight.dtype == torch.bfloat16
+    assert (
+        adapter.model._uses_fused_main_norm_fp8(
+            torch.empty((1, config.hidden_size), dtype=torch.bfloat16, device=device)
+        )
+        == expects_fused_norm
+    )
 
     # As in serving: the windows live in the target's pool, and the drafter
     # owns neither a draft pool nor a draft attention backend.
@@ -3545,14 +3579,31 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     )
     torch.cuda.synchronize()
     _dspark_anchors_kernel.device_caches.clear()
-    _dspark_rows_kernel.device_caches.clear()
-    with kernel_warmup(enabled=True):
+    _dspark_rows_multi_kernel.device_caches.clear()
+    _rmsnorm_fp8_group32_ue8m0.device_caches.clear()
+    with (
+        kernel_warmup(enabled=True),
+        helper.recorded_kernel_launches(
+            _dspark_rows_multi_kernel, _rmsnorm_fp8_group32_ue8m0
+        ) as (warm_rows, warm_norm),
+    ):
         drafter.warmup_extend(16)
+    assert len(warm_rows) >= 1
+    assert (len(warm_norm) >= 1) == expects_fused_norm
 
     # Use 16 pages so a pool whose page count is divisible by 16 is covered.
     windows = torch.zeros(3, 16, 64, 512, dtype=torch.bfloat16, device=device)
     pool = SimpleNamespace(dspark_kv=lambda stage: windows[stage])
-    with helper.assert_no_triton_compile(_dspark_anchors_kernel, _dspark_rows_kernel):
+    with (
+        helper.assert_no_triton_compile(
+            _dspark_anchors_kernel,
+            _dspark_rows_multi_kernel,
+            _rmsnorm_fp8_group32_ue8m0,
+        ),
+        helper.recorded_kernel_launches(
+            _dspark_rows_multi_kernel, _rmsnorm_fp8_group32_ue8m0
+        ) as (serve_rows, serve_norm),
+    ):
         next_tokens = torch.empty((1, 6), dtype=torch.int32, device=device)
         dsv41.dspark_anchors(
             torch.tensor([5], dtype=torch.int32, device=device),
@@ -3584,7 +3635,651 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
             torch.tensor([64, 65], dtype=torch.int64, device=device),
             pool,
         )
+    assert len(serve_rows) == 1
+    assert (len(serve_norm) == 1) == expects_fused_norm
     # Slots 64 and 65 are rows 0 and 1 of page 1 in every stage's window.
     assert windows[:, 1, :2].count_nonzero() > 0
     assert windows[:, 0].count_nonzero() == 0
     assert windows[:, 2:].count_nonzero() == 0
+
+
+class _RecordedEvent:
+    """CPU stand-in for a stream event that appends synchronization steps."""
+
+    def __init__(self, name: str, log: list[tuple[str, ...]]) -> None:
+        self.name = name
+        self._log = log
+
+    def record(self, stream) -> None:
+        """Record this event on ``stream``."""
+        self._log.append(("record", self.name, stream.name))
+
+
+class _RecordedStream:
+    """CPU stand-in for a CUDA stream recording event waits."""
+
+    def __init__(
+        self, name: str, log: list[tuple[str, ...]], device: torch.device
+    ) -> None:
+        self.name = name
+        self.device = device
+        self._log = log
+
+    def wait_event(self, event: _RecordedEvent) -> None:
+        """Order this stream after ``event``."""
+        self._log.append(("wait", self.name, event.name))
+
+
+class _RecordedDeviceModule:
+    """CPU stand-in for ``torch.cuda`` tracking active stream switches."""
+
+    def __init__(self, log: list[tuple[str, ...]], device: torch.device) -> None:
+        self._log = log
+        self.main = _RecordedStream("main", log, device)
+        self.aux = _RecordedStream("aux", log, device)
+        self._active = self.main
+        self._event_names = iter(("fork", "join"))
+
+    def Event(self) -> _RecordedEvent:
+        """Create the fork or join event for the stream double."""
+        return _RecordedEvent(next(self._event_names), self._log)
+
+    def current_stream(self) -> _RecordedStream:
+        """Return the currently active recorded stream."""
+        return self._active
+
+    @contextmanager
+    def stream(self, target: _RecordedStream):
+        """Temporarily switch the active recorded stream to ``target``."""
+        previous = self._active
+        self._active = target
+        self._log.append(("enter_stream", target.name))
+        try:
+            yield
+        finally:
+            self._log.append(("exit_stream", target.name))
+            self._active = previous
+
+
+class _OverlapDraftModel(DeepseekV41DSparkModel):
+    """Test subclass logging which stream executes ``write_context_kv``."""
+
+    def __init__(
+        self,
+        config,
+        mapping,
+        quant_config,
+        prefix: str,
+        *,
+        device_module: _RecordedDeviceModule,
+        log: list[tuple[str, ...]],
+    ) -> None:
+        super().__init__(config, mapping, quant_config, prefix)
+        self.aux_stream = device_module.aux
+        self._device_module = device_module
+        self._log = log
+
+    @override
+    def write_context_kv(
+        self,
+        captured_hidden_states,
+        positions,
+        slots,
+        cache_pool,
+        *,
+        windows=None,
+        rope_tables=None,
+    ) -> None:
+        """Log active stream and delegate to the real ``write_context_kv``."""
+        self._log.append(
+            ("write_context_kv", self._device_module.current_stream().name)
+        )
+        super().write_context_kv(
+            captured_hidden_states,
+            positions,
+            slots,
+            cache_pool,
+            windows=windows,
+            rope_tables=rope_tables,
+        )
+
+
+class _OverlapDrafter(DeepseekV41DSpark):
+    """Test subclass logging stream ordering when ``_draft_blocks`` starts."""
+
+    def __init__(self, *args, log: list[tuple[str, ...]], **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._log = log
+        self.observed_windows: list[torch.Tensor] = []
+
+    @override
+    def _draft_blocks(self, base_ctx, start_pos, next_tokens) -> None:
+        """Record draft-block entry and snapshot the written stage windows."""
+        self._log.append(
+            ("draft_blocks", self._context_device_module.current_stream().name)
+        )
+        self.observed_windows = [
+            base_ctx.token_to_kv_pool.dspark_kv(stage).clone()
+            for stage in range(self.model.num_stages)
+        ]
+        next_tokens[:, 1:].zero_()
+
+
+def _make_cpu_overlap_drafter(monkeypatch, log: list[tuple[str, ...]]):
+    """Build a CPU DSpark drafter wired to recorded main/aux stream doubles."""
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.linear import UnquantizedLinearMethod
+
+    config = _draft_config()
+    config.hidden_size = 256
+    config.moe_intermediate_size = 256
+    config.num_attention_heads = config.o_groups = 2
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    mapping = _mapping(0, 1, 1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setattr(MoELayer, "process_weights_after_loading", Mock())
+    device_module = _RecordedDeviceModule(log, torch.device("cpu"))
+    monkeypatch.setattr(torch, "get_device_module", lambda _device=None: device_module)
+
+    adapter = DeepseekV41ForCausalLMDSpark(
+        SimpleNamespace(text_config=config), mapping, _quant()
+    )
+    adapter.model = _OverlapDraftModel(
+        config,
+        mapping,
+        _quant(),
+        "model",
+        device_module=device_module,
+        log=log,
+    )
+    adapter.load_weights(_draft_checkpoint(adapter.model).items())
+    for linear in (adapter.model.main_proj, adapter.model.context_wkv):
+        scale = linear.weight_scale_inv.data.view(torch.float8_e8m0fnu).float()
+        bf16_weight = (
+            (linear.weight.data.float().unflatten(-1, (-1, 32)) * scale.unsqueeze(-1))
+            .flatten(-2)
+            .to(torch.bfloat16)
+        )
+        linear.weight = nn.Parameter(bf16_weight, requires_grad=False)
+        linear.register_parameter("weight_scale_inv", None)
+        linear.quant_method = UnquantizedLinearMethod()
+    adapter.set_embed_and_head(
+        *(
+            nn.Parameter(torch.full_like(p, 0.05, dtype=torch.bfloat16))
+            for p in (adapter.model.embed_tokens.weight, adapter.lm_head.weight)
+        )
+    )
+    states = RuntimeStates(6, config.vocab_size, config.vocab_size, 6, device="cpu")
+    states.init_point_proposals(6)
+    ib = InputBuffers(2, 128, 6, device="cpu")
+    ib.req_pool_indices_buf[:2].copy_(torch.tensor([1, 2], dtype=torch.int64))
+    ib.state_write_req_pool_indices_buf[:2].copy_(
+        torch.tensor([1, 2], dtype=torch.int64)
+    )
+    drafter = _OverlapDrafter(
+        spec_num_tokens=6,
+        spec_num_steps=5,
+        draft_model_runner=SimpleNamespace(
+            model=adapter, mapping=mapping, device="cpu"
+        ),
+        attn_backend=None,
+        token_to_kv_pool=None,
+        runtime_states=states,
+        input_buffers=ib,
+        vocab_size=config.vocab_size,
+        log=log,
+    )
+    drafter.wire_target(adapter)
+    return config, adapter, drafter, device_module
+
+
+def test_dspark_aux_stream_overlap_ordering_and_parity(monkeypatch):
+    """Verify aux_stream fork/join ordering, parity, and sink guards on CPU."""
+    from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+
+    log: list[tuple[str, ...]] = []
+    config, adapter, drafter, device_module = _make_cpu_overlap_drafter(
+        monkeypatch, log
+    )
+    width = 6
+    positions = torch.cat((torch.arange(10, 16), torch.arange(20, 26)))
+    slots = _paged_slots(positions, 64)
+    view = V41DecoderView(
+        SimpleNamespace(
+            positions=positions,
+            seq_lens=torch.tensor([16, 26], dtype=torch.int32),
+            swa_write_slots=slots,
+            request_indices=torch.tensor([0] * width + [1] * width),
+        ),
+        None,
+        (),
+        None,
+        None,
+    )
+    backend = SimpleNamespace(
+        decoder_view=lambda: view,
+        query_metadata=lambda _mode: view.metadata,
+        window_slots=lambda _gid, start_pos, _req: (
+            _history_slots(start_pos, 128, 64),
+            None,
+        ),
+    )
+    windows_overlap = torch.zeros(3, 4, 64, config.head_dim, dtype=torch.bfloat16)
+    windows_inline = torch.zeros_like(windows_overlap)
+    pool_overlap = SimpleNamespace(dspark_kv=lambda stage: windows_overlap[stage])
+    pool_inline = SimpleNamespace(dspark_kv=lambda stage: windows_inline[stage])
+
+    # Extend, idle, and non-capturing contexts never arm the capture sink.
+    for mode, bs, num_extends, num_tokens, capture_mode in (
+        (ForwardMode.EXTEND, 2, 2, 2 * width, CaptureHiddenMode.FULL),
+        (ForwardMode.IDLE, 0, 0, 0, CaptureHiddenMode.FULL),
+        (ForwardMode.DECODE, 2, 0, 2 * width, CaptureHiddenMode.NULL),
+    ):
+        guarded_ctx = _ctx(backend, num_tokens, mode)
+        guarded_ctx.bs, guarded_ctx.num_extends = bs, num_extends
+        guarded_ctx.capture_hidden_mode = capture_mode
+        guarded_ctx.token_to_kv_pool = pool_overlap
+        drafter.prepare_target_forward(guarded_ctx)
+        assert guarded_ctx.target_capture_sink is None
+
+    decode_ctx = _ctx(backend, 2 * width, ForwardMode.DECODE)
+    decode_ctx.bs, decode_ctx.num_extends = 2, 0
+    decode_ctx.output_layout = ForwardOutputLayout(0, 0, 2, width)
+    decode_ctx.capture_hidden_mode = CaptureHiddenMode.FULL
+    decode_ctx.token_to_kv_pool = pool_overlap
+
+    torch.manual_seed(9)
+    taps = [
+        torch.randn(2 * width, config.hidden_size, dtype=torch.bfloat16)
+        for _ in range(3)
+    ]
+    drafter.prepare_target_forward(decode_ctx)
+    assert decode_ctx.target_capture_sink is drafter
+    assert (
+        LogitsMetadata.from_forward_context(decode_ctx).capture_hidden_mode
+        == CaptureHiddenMode.NULL
+    )
+    for idx, tap in enumerate(taps):
+        decode_ctx.target_capture_sink.on_target_capture(idx, tap)
+    # Target lm_head and sampling run on main while aux writes context KV.
+    log.append(("target_lm_head_and_verify", device_module.current_stream().name))
+
+    output_tokens = torch.arange(1, 2 * width + 1, dtype=torch.int32)
+    accept_lengths = torch.tensor([3, 5], dtype=torch.int32)
+    drafter.run(
+        base_ctx=decode_ctx,
+        logits_output=SimpleNamespace(hidden_states=None),
+        output_tokens=output_tokens,
+        accept_lengths=accept_lengths,
+    )
+    assert drafter._pending_context_write is None
+
+    # Compare written context windows against the inline write path.
+    adapter.model.write_context_kv(
+        torch.cat(taps, dim=-1), positions, slots, pool_inline
+    )
+    for stage in range(3):
+        torch.testing.assert_close(
+            drafter.observed_windows[stage], windows_inline[stage], rtol=0, atol=0
+        )
+    assert windows_overlap[:, slots // 64, slots % 64].count_nonzero() > 0
+
+    # Verify fork before target lm_head/verify and join before draft_blocks.
+    assert log[:7] == [
+        ("record", "fork", "main"),
+        ("enter_stream", "aux"),
+        ("wait", "aux", "fork"),
+        ("write_context_kv", "aux"),
+        ("record", "join", "aux"),
+        ("exit_stream", "aux"),
+        ("target_lm_head_and_verify", "main"),
+    ]
+    assert log.index(("wait", "main", "join")) < log.index(("draft_blocks", "main"))
+
+    # Missing taps must fail explicitly instead of drafting stale windows.
+    incomplete_ctx = _ctx(backend, 2 * width, ForwardMode.DECODE)
+    incomplete_ctx.bs, incomplete_ctx.num_extends = 2, 0
+    incomplete_ctx.output_layout = ForwardOutputLayout(0, 0, 2, width)
+    incomplete_ctx.capture_hidden_mode = CaptureHiddenMode.FULL
+    incomplete_ctx.token_to_kv_pool = pool_overlap
+    drafter.prepare_target_forward(incomplete_ctx)
+    with pytest.raises(RuntimeError, match="never handed over its last tap"):
+        drafter.run(
+            base_ctx=incomplete_ctx,
+            logits_output=SimpleNamespace(hidden_states=None),
+            output_tokens=output_tokens,
+            accept_lengths=accept_lengths,
+        )
+
+
+def test_dspark_aux_stream_skips_globally_mixed_dp_round(monkeypatch):
+    """Verify decode-only DP ranks keep inline writes in mixed DP rounds."""
+    log: list[tuple[str, ...]] = []
+    config, adapter, drafter, _ = _make_cpu_overlap_drafter(monkeypatch, log)
+    width = 6
+    positions = torch.cat((torch.arange(10, 16), torch.arange(20, 26)))
+    slots = _paged_slots(positions, 64)
+    view = V41DecoderView(
+        SimpleNamespace(
+            positions=positions,
+            seq_lens=torch.tensor([16, 26], dtype=torch.int32),
+            swa_write_slots=slots,
+            request_indices=torch.tensor([0] * width + [1] * width),
+        ),
+        None,
+        (),
+        None,
+        None,
+    )
+    backend = SimpleNamespace(
+        decoder_view=lambda: view,
+        query_metadata=lambda _mode: view.metadata,
+        window_slots=lambda _gid, start_pos, _req: (
+            _history_slots(start_pos, 128, 64),
+            None,
+        ),
+    )
+    windows_mixed = torch.zeros(3, 4, 64, config.head_dim, dtype=torch.bfloat16)
+    windows_ref = torch.zeros_like(windows_mixed)
+    pool_mixed = SimpleNamespace(dspark_kv=lambda stage: windows_mixed[stage])
+    pool_ref = SimpleNamespace(dspark_kv=lambda stage: windows_ref[stage])
+
+    # A peer is prefilling, so staged PrefillGraph replay bypasses forward().
+    mixed_ctx = _ctx(backend, 2 * width, ForwardMode.DECODE)
+    mixed_ctx.bs, mixed_ctx.num_extends = 2, 0
+    mixed_ctx.output_layout = ForwardOutputLayout(0, 0, 2, width)
+    mixed_ctx.capture_hidden_mode = CaptureHiddenMode.FULL
+    mixed_ctx.global_num_tokens = [2 * width, 128]
+    mixed_ctx.all_decode_or_idle = False
+    mixed_ctx.token_to_kv_pool = pool_mixed
+    drafter.prepare_target_forward(mixed_ctx)
+    assert mixed_ctx.target_capture_sink is None
+
+    torch.manual_seed(11)
+    hidden = torch.randn(2 * width, 3 * config.hidden_size, dtype=torch.bfloat16)
+    drafter.run(
+        base_ctx=mixed_ctx,
+        logits_output=SimpleNamespace(hidden_states=hidden),
+        output_tokens=torch.arange(1, 2 * width + 1, dtype=torch.int32),
+        accept_lengths=torch.tensor([3, 5], dtype=torch.int32),
+    )
+    assert log == [("write_context_kv", "main"), ("draft_blocks", "main")]
+    adapter.model.write_context_kv(hidden, positions, slots, pool_ref)
+    for stage in range(3):
+        torch.testing.assert_close(
+            drafter.observed_windows[stage], windows_ref[stage], rtol=0, atol=0
+        )
+
+    # A globally decode-or-idle DP round still arms the auxiliary sink.
+    all_decode_ctx = _ctx(backend, 2 * width, ForwardMode.DECODE)
+    all_decode_ctx.bs, all_decode_ctx.num_extends = 2, 0
+    all_decode_ctx.output_layout = ForwardOutputLayout(0, 0, 2, width)
+    all_decode_ctx.capture_hidden_mode = CaptureHiddenMode.FULL
+    all_decode_ctx.global_num_tokens = [2 * width, 2 * width]
+    all_decode_ctx.all_decode_or_idle = True
+    all_decode_ctx.token_to_kv_pool = pool_mixed
+    drafter.prepare_target_forward(all_decode_ctx)
+    assert all_decode_ctx.target_capture_sink is drafter
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dspark_aux_stream_cuda_graph_overlap_and_parity(monkeypatch):
+    """Verify CUDA-graph and eager aux_stream overlap match inline writes."""
+    config = _draft_config()
+    config.hidden_size = 256
+    config.moe_intermediate_size = 256
+    config.head_dim = 512
+    config.qk_rope_head_dim = 64
+    config.q_lora_rank = 128
+    config.num_attention_heads = config.o_groups = 2
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    device = "cuda:0"
+    with set_default_torch_dtype(torch.bfloat16), torch.device(device):
+        adapter = DeepseekV41ForCausalLMDSpark(
+            SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()
+        )
+    adapter.load_weights(_draft_checkpoint(adapter.model).items())
+    adapter.set_embed_and_head(
+        *(
+            nn.Parameter(torch.full_like(p, 0.1, dtype=torch.bfloat16))
+            for p in (adapter.model.embed_tokens.weight, adapter.lm_head.weight)
+        )
+    )
+    for module in adapter.model.modules():
+        if isinstance(module, LinearBase):
+            module.quant_method.process_weights_after_loading(module)
+        elif isinstance(module, MoELayer):
+            module.process_weights_after_loading(module)
+    adapter.post_load_weights()
+    drafter, _ = _make_forward_drafter(
+        adapter, "greedy", synthetic_acceptance_length=None
+    )
+    width = drafter.spec_num_tokens
+    bs = 2
+    req_slots = torch.tensor([1, 2], dtype=torch.int64, device=device)
+    drafter.input_buffers.req_pool_indices_buf[:bs].copy_(req_slots)
+    drafter.input_buffers.state_write_req_pool_indices_buf[:bs].copy_(req_slots)
+    positions = torch.cat(
+        (torch.arange(10, 10 + width), torch.arange(70, 70 + width))
+    ).to(device)
+    slots = _paged_slots(positions, 64)
+    view = V41DecoderView(
+        SimpleNamespace(
+            positions=positions,
+            seq_lens=torch.tensor(
+                [10 + width, 70 + width], dtype=torch.int32, device=device
+            ),
+            swa_write_slots=slots,
+            request_indices=torch.tensor(
+                [0] * width + [1] * width, dtype=torch.int64, device=device
+            ),
+        ),
+        None,
+        (),
+        None,
+        None,
+    )
+    backend = SimpleNamespace(
+        decoder_view=lambda: view,
+        query_metadata=lambda _mode: view.metadata,
+        window_slots=lambda _gid, start_pos, _req: (
+            _history_slots(start_pos, 128, 64).to(device),
+            None,
+        ),
+    )
+    torch.manual_seed(17)
+    taps = [
+        torch.randn(bs * width, config.hidden_size, dtype=torch.bfloat16, device=device)
+        for _ in range(3)
+    ]
+    output_tokens = torch.randint(
+        0, config.vocab_size, (bs * width,), dtype=torch.int32, device=device
+    )
+    accept_lengths = torch.tensor([3, 5], dtype=torch.int32, device=device)
+
+    windows_ref = torch.zeros(3, 6, 64, 512, dtype=torch.bfloat16, device=device)
+    pool_ref = SimpleNamespace(dspark_kv=lambda stage: windows_ref[stage])
+
+    def run_inline() -> torch.Tensor:
+        ctx_ref = _ctx(backend, bs * width, ForwardMode.DECODE)
+        ctx_ref.bs, ctx_ref.num_extends = bs, 0
+        ctx_ref.output_layout = ForwardOutputLayout(0, 0, bs, width)
+        ctx_ref.capture_hidden_mode = CaptureHiddenMode.FULL
+        ctx_ref.token_to_kv_pool = pool_ref
+        return drafter.run(
+            base_ctx=ctx_ref,
+            logits_output=SimpleNamespace(hidden_states=torch.cat(taps, dim=-1)),
+            output_tokens=output_tokens,
+            accept_lengths=accept_lengths,
+        ).clone()
+
+    windows_ov = torch.zeros_like(windows_ref)
+    pool_ov = SimpleNamespace(dspark_kv=lambda stage: windows_ov[stage])
+
+    def run_overlapped() -> torch.Tensor:
+        ctx = _ctx(backend, bs * width, ForwardMode.DECODE)
+        ctx.bs, ctx.num_extends = bs, 0
+        ctx.output_layout = ForwardOutputLayout(0, 0, bs, width)
+        ctx.capture_hidden_mode = CaptureHiddenMode.FULL
+        ctx.token_to_kv_pool = pool_ov
+        drafter.prepare_target_forward(ctx)
+        assert ctx.target_capture_sink is drafter
+        for idx, tap in enumerate(taps):
+            ctx.target_capture_sink.on_target_capture(idx, tap)
+        return drafter.run(
+            base_ctx=ctx,
+            logits_output=SimpleNamespace(hidden_states=None),
+            output_tokens=output_tokens,
+            accept_lengths=accept_lengths,
+        )
+
+    with torch.inference_mode():
+        expected_tokens = run_inline()
+        eager_tokens = run_overlapped().clone()
+        torch.testing.assert_close(windows_ov, windows_ref, rtol=0, atol=0)
+        assert torch.equal(eager_tokens, expected_tokens)
+
+        # Warm up and capture the forked aux_stream branch in a CUDA graph.
+        run_overlapped()
+        torch.cuda.synchronize()
+        windows_ov.zero_()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured_tokens = run_overlapped()
+        windows_ov.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(windows_ov, windows_ref, rtol=0, atol=0)
+        assert torch.equal(captured_tokens, expected_tokens)
+
+        # Updating the captured tap buffers in place must propagate on replay.
+        for tap in taps:
+            tap.neg_()
+        windows_ref.zero_()
+        expected_flipped = run_inline()
+        windows_ov.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(windows_ov, windows_ref, rtol=0, atol=0)
+        assert torch.equal(captured_tokens, expected_flipped)
+        graph.reset()
+
+
+def test_window_attention_passes_prepared_rope_positions(monkeypatch):
+    """Verify _WindowAttention forwards PreparedRoPEPositions on match."""
+    seen: list[object] = []
+
+    def fake_selected_attention_fp8(
+        q,
+        _swa_cache,
+        _swa_slots,
+        _swa_lens,
+        _global_cache,
+        _global_slots,
+        _global_lens,
+        _attn_sink,
+        _softmax_scale,
+        positions,
+        _cos_sin_cache,
+        _num_groups,
+        _prefill_kv,
+        _prefill_indices,
+        *,
+        positions_nonnegative,
+        out,
+    ):
+        del positions_nonnegative, out
+        seen.append(positions)
+        return q, torch.empty((q.shape[0], 1, 1), dtype=torch.int32)
+
+    import tokenspeed.runtime.models.deepseek_v41_dspark as dspark_model
+
+    monkeypatch.setattr(dsv41, "selected_attention_fp8", fake_selected_attention_fp8)
+    monkeypatch.setattr(dspark_model, "rope_inplace", lambda x, *_args: x)
+    positions = torch.tensor([4, 5], dtype=torch.int64)
+    prepared = dsv41.PreparedRoPEPositions(torch.tensor([4, 5], dtype=torch.int32))
+    history = torch.tensor([[-1, -1]], dtype=torch.int32)
+    selection = _WindowSelection(
+        torch.zeros_like(history, dtype=torch.int64),
+        torch.zeros_like(history, dtype=torch.int64),
+        torch.full((2, 4), -1, dtype=torch.int32),
+        prepared,
+    )
+    backend = _WindowAttention(
+        positions,
+        torch.zeros(1, 64, 64, dtype=torch.bfloat16),
+        history,
+        2,
+        selection,
+        torch.zeros(2, dtype=torch.int64),
+    )
+    q = torch.zeros(2, 64, 64, dtype=torch.bfloat16)
+    swa = torch.zeros(2, 64, dtype=torch.bfloat16)
+    sink = torch.zeros(64, dtype=torch.float32)
+    rope_cache = torch.zeros(16, 64, dtype=torch.float32)
+
+    backend.forward_v41(
+        q,
+        swa,
+        layer_id=0,
+        positions=positions,
+        request_indices=backend.meta.request_indices,
+        forward_mode=ForwardMode.DECODE,
+        index_q=None,
+        index_weights=None,
+        attn_sink=sink,
+        softmax_scale=64**-0.5,
+        index_process_group=None,
+        swa_rope_cache=rope_cache,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        fused_decode_groups=8,
+        key_rows=None,
+    )
+    assert seen[-1] is prepared
+
+    other_positions = positions.clone()
+    backend.forward_v41(
+        q,
+        swa,
+        layer_id=0,
+        positions=other_positions,
+        request_indices=backend.meta.request_indices,
+        forward_mode=ForwardMode.DECODE,
+        index_q=None,
+        index_weights=None,
+        attn_sink=sink,
+        softmax_scale=64**-0.5,
+        index_process_group=None,
+        swa_rope_cache=rope_cache,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        fused_decode_groups=8,
+        key_rows=None,
+    )
+    assert seen[-1] is other_positions
+
+
+def test_dspark_main_norm_fp8_fusion_guard(monkeypatch):
+    """Fused ``main_norm`` FP8 quant requires CUDA/NPU BF16 and FP8 weights."""
+    from tokenspeed.runtime.layers.linear import UnquantizedLinearMethod
+
+    config = _draft_config()
+    config.hidden_size = 128
+    config.moe_intermediate_size = 128
+    config.head_dim = 64
+    config.qk_rope_head_dim = 16
+    config.q_lora_rank = 32
+    config.num_attention_heads = config.o_groups = 2
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    mapping = _mapping(0, 1, 1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+
+    quantized = DeepseekV41DSparkModel(config, mapping, _quant(), "model")
+    cpu_proj = torch.randn(4, 128, dtype=torch.bfloat16)
+    assert not quantized._uses_fused_main_norm_fp8(cpu_proj)
+    assert isinstance(quantized.context_wkv.quant_method, v41._ReferenceFp8LinearMethod)
+
+    # Swapping to BF16/unquantized weights (as Hopper does) disables fusion.
+    quantized.context_wkv.quant_method = UnquantizedLinearMethod()
+    assert not quantized._uses_fused_main_norm_fp8(cpu_proj)

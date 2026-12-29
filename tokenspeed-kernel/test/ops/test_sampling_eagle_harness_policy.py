@@ -20,13 +20,15 @@
 
 """EAGLE-Harness device policy kernels: the cumulative ranked scores
 select_verify publishes against torch's, bit for bit, at every shape the
-policy ranks; its verify width mirrored to the host on AMD."""
+policy ranks; on AMD its verify width mirrored to the host and bounded by
+the state's verify cap word."""
 
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_policy_max_rows,
     eagle_harness_policy_select_verify,
+    eagle_harness_policy_verify_cap_supported,
 )
 from tokenspeed_kernel.platform import current_platform
 
@@ -42,8 +44,8 @@ _MAX_COLS = 64
 # The scores one ranking scans (128 threads x 16 items).
 _SCAN_TILE = 2048
 # Indices of the policy state scalars a ranking uses; all others zero make a first unsampled round.
-_RANKED_COUNT, _BATCH_SIZE, _VERIFY_COUNT, _FLAT, _NUM_STATE = 6, 7, 17, 18, 21
-_VERIFY_NUM = 19
+_RANKED_COUNT, _BATCH_SIZE, _VERIFY_COUNT, _FLAT, _NUM_STATE = 6, 7, 17, 18, 22
+_SAMPLED, _VERIFY_NUM, _VERIFY_CAP = 8, 19, 21
 
 
 def _one_context_tables(max_rows: int) -> tuple[torch.Tensor, ...]:
@@ -159,4 +161,66 @@ def test_verify_host_needs_its_round_count() -> None:
             1,
             0,
             verify_host=torch.zeros((1,), dtype=torch.int64, pin_memory=True),
+        )
+
+
+def test_only_the_triton_build_reads_the_verify_cap() -> None:
+    assert eagle_harness_policy_verify_cap_supported() is current_platform().is_amd
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd, reason="the verify cap is the Triton build's"
+)
+@pytest.mark.parametrize("cap", [None, 0, 4])
+def test_the_verify_cap_word_bounds_the_width(cap: int | None) -> None:
+    """A state's verify cap (0: none) bounds the width it stores and books in
+    the history. A state one word short (None), laid out before the cap,
+    verifies uncapped and never touches the word past it."""
+    max_rows = eagle_harness_policy_max_rows()
+    i32 = dict(dtype=torch.int32, device=_DEVICE)
+    f64 = dict(dtype=torch.float64, device=_DEVICE)
+    buffer = torch.zeros(_NUM_STATE, **i32)
+    buffer[_VERIFY_CAP] = 4 if cap is None else cap
+    state = buffer[:_VERIFY_CAP] if cap is None else buffer
+    # A sampled first round of 8 ranked nodes verifies the widest measured
+    # width it holds: 8 (widths 1 and 8).
+    state[_BATCH_SIZE] = 1
+    state[_VERIFY_COUNT] = 8
+    state[_SAMPLED] = 1
+    hist = torch.zeros((max_rows, 1), **i32)
+    eagle_harness_policy_select_verify(
+        state,
+        torch.zeros(1, **i32),
+        hist,
+        torch.zeros(_MAX_COLS, device=_DEVICE),
+        torch.full((1, 8), 0.5, device=_DEVICE),
+        torch.tensor([[[2, 0, 7]]], **i32),
+        torch.zeros((1, 1, 16), **f64),
+        torch.zeros((max_rows, 1), **i32),
+        torch.zeros((max_rows, 1, 2), **f64),
+        1,
+        0,
+    )
+    width = 4 if cap == 4 else 8
+    assert int(state[_VERIFY_NUM].item()) == width == int(hist[0, 0].item())
+    assert int(buffer[_VERIFY_CAP].item()) == (4 if cap is None else cap)
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd, reason="the Triton build checks the layout"
+)
+@pytest.mark.parametrize("words", [_NUM_STATE - 2, _NUM_STATE + 1])
+def test_a_state_of_another_layout_is_refused(words: int) -> None:
+    max_rows = eagle_harness_policy_max_rows()
+    i32 = dict(dtype=torch.int32, device=_DEVICE)
+    with pytest.raises(ValueError, match="policy state must hold"):
+        eagle_harness_policy_select_verify(
+            torch.zeros(words, **i32),
+            torch.zeros(1, **i32),
+            torch.zeros((max_rows, 1), **i32),
+            torch.zeros(_MAX_COLS, device=_DEVICE),
+            torch.zeros((1, 1), device=_DEVICE),
+            *_one_context_tables(max_rows),
+            1,
+            0,
         )

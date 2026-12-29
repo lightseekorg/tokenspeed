@@ -29,8 +29,9 @@ from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
     _mxfp4_cache_view,
     _sparse_candidate_logits,
     _sparse_geometry,
+    block_max_from_logits,
     clean_logits_and_block_max,
-    gather_index_pages,
+    gather_index_pages_with_invalid_flag,
 )
 from tokenspeed_kernel.ops.attention.dsv41._inputs import (
     IndexQueryInput,
@@ -490,8 +491,20 @@ def _paged_scores(
         logits_dtype=torch.bfloat16,
         indices=indices,
     )
+    input_alignment = deep_select_alignment()[0]
+    alignment = input_alignment // logits.element_size()
+    aligned_native = logits.stride(0) * logits.element_size() % input_alignment == 0
     if prepare_blocks:
-        input_alignment, _ = deep_select_alignment()
+        if aligned_native:
+            # Reuse DeepGEMM's aligned rows read-only for block maxima after
+            # flagging live holes in place, avoiding a full cleaned copy.
+            mask_invalid_table_pages(
+                logits, lengths, block_table, cache.shape[0], page_size, has_invalid
+            )
+            block_scores, block_ends = block_max_from_logits(
+                logits, lengths, capacity, input_alignment
+            )
+            return _padded_rows(logits, alignment), lengths, (block_scores, block_ends)
         cleaned, block_scores, block_ends = clean_logits_and_block_max(
             logits,
             lengths,
@@ -502,9 +515,7 @@ def _paged_scores(
             input_alignment,
         )
         return cleaned, lengths, (block_scores, block_ends)
-    input_alignment = deep_select_alignment()[0]
-    alignment = input_alignment // logits.element_size()
-    if logits.stride(0) * logits.element_size() % input_alignment == 0:
+    if aligned_native:
         # DeepSelect borrows rows whose stride meets its alignment and reads
         # [0, end); the block and candidate gathers mask at end too. Native
         # rows are unspecified past the context, as the cleaned copy is past
@@ -532,8 +543,9 @@ def _pack_index_keys(cache, page_table, history_rows, index_metadata=None):
     """Gather each request history once into one packed key buffer.
 
     history_rows gives the consecutive query rows sharing one history. Returns
-    (keys, scales) for all histories back to back, the flattened history page
-    list they came from, and each row's int32 start.
+    ``((keys, scales), pages, starts, has_invalid)`` for all histories back to
+    back, where ``has_invalid`` is a 0D int32 device flag set to 1 if any
+    gathered history page lies outside ``[0, cache.shape[0])``.
     Run boundaries reach the device through one pinned upload, or as host
     slices and fills under CUDA graph capture; neither waits for the stream,
     and geometry is cached within a shared IndexMetadata.
@@ -583,7 +595,10 @@ def _pack_index_keys(cache, page_table, history_rows, index_metadata=None):
             index_metadata.dense[columns] = IndexGeometry((pages, starts))
     else:
         pages, starts = entry.acquire()
-    return gather_index_pages(cache, pages, page_size), pages, starts
+    data, scales, has_invalid = gather_index_pages_with_invalid_flag(
+        cache, pages, page_size
+    )
+    return (data, scales), pages, starts, has_invalid
 
 
 def _dense_schedule(api, starts, ends, packed_rows, capacity, heads):
@@ -644,6 +659,7 @@ def _dense_scores(
     history_pages,
     index_metadata,
     tile_begin,
+    invalid_flag,
 ):
     api = _api(queries)
     visible, starts, packed_ends, schedule = _dense_geometry(
@@ -667,7 +683,9 @@ def _dense_scores(
         schedule_meta=schedule,
     )
     # DeepSelect reads only [0, end); mask holes there without copying logits.
-    masked = mask_invalid_pages(logits, visible, history_pages, offsets, pages, 64)
+    masked = mask_invalid_pages(
+        logits, visible, history_pages, offsets, pages, 64, invalid_flag
+    )
     return masked, visible
 
 
@@ -783,11 +801,12 @@ def index_topk(
     keys = None
     history_pages = None
     key_offsets = None
+    dense_has_invalid = None
     if dense:
         # Capture must record the producers even if warmup populated the cache.
         if torch.cuda.is_current_stream_capturing():
             index_metadata = None
-        keys, history_pages, key_offsets = _pack_index_keys(
+        keys, history_pages, key_offsets, dense_has_invalid = _pack_index_keys(
             cache, page_table, history_rows, index_metadata
         )
     for begin in range(0, n, tile):
@@ -833,6 +852,7 @@ def index_topk(
                 history_pages,
                 index_metadata,
                 begin,
+                dense_has_invalid,
             )
             prepared_blocks = None
         else:

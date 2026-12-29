@@ -30,13 +30,21 @@ reserve a complete prompt before it sends the individual items.
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
+import sys
+from os import fdopen
 from typing import TYPE_CHECKING
 
-from tokenspeed.runtime.engine.io_struct import BaseReq, MsgpackEncoder
+import msgspec
+
+from tokenspeed.runtime.engine.io_struct import BaseReq, MsgpackEncoder, _tensor_bytes
 from tokenspeed.runtime.multimodal.inputs import MultimodalDataItem
+from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 
 if TYPE_CHECKING:
     from tokenspeed_engine import EncodeSubmission, Frontend
+    from tokenspeed_engine._native import InputReservation, PreparedInputs
 
 
 class EncodeRequest(BaseReq, kw_only=True):
@@ -58,10 +66,87 @@ class EncodeRequest(BaseReq, kw_only=True):
     items: list[MultimodalDataItem]
 
 
-def _inline_frames(requests: list[EncodeRequest]) -> list[list[bytes]]:
+def _check_shm_capacity(requests: list[EncodeRequest]) -> None:
+    from tokenspeed_engine import EncoderInputTooLarge, EncoderOverloaded
+
+    if sys.platform != "linux":
+        raise RuntimeError("shared encoder inputs require Linux /dev/shm")
+    mount = os.statvfs("/dev/shm")
+    # Each file uses whole blocks and one inode. The root directory also
+    # uses an inode. Zero totals mean tmpfs has no corresponding limit.
+    block = mount.f_frsize
+    required = sum(
+        (request.items[0].feature.nbytes + block - 1) // block for request in requests
+    )
+    if (mount.f_blocks and required > mount.f_blocks) or (
+        mount.f_files and len(requests) >= mount.f_files
+    ):
+        raise EncoderInputTooLarge("prompt exceeds /dev/shm capacity")
+    if (mount.f_blocks and required > mount.f_bavail) or (
+        mount.f_files and len(requests) > mount.f_favail
+    ):
+        raise EncoderOverloaded("insufficient space in /dev/shm")
+
+
+def _share_pixels(
+    request: EncodeRequest, reservation: InputReservation
+) -> EncodeRequest:
+    item = request.items[0]
+    feature = item.feature
+    assert feature is not None
+    name, fd = reservation.create_shm(feature.nbytes)
+    try:
+        # A write reports ENOSPC even if another publisher fills the mount
+        # concurrently. Touching a sparse mmap could instead raise SIGBUS.
+        with fdopen(fd, "wb", closefd=False) as file:
+            file.write(_tensor_bytes(feature))
+    except OSError as error:
+        if error.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        from tokenspeed_engine import EncoderOverloaded
+
+        raise EncoderOverloaded("insufficient space in /dev/shm") from error
+    finally:
+        os.close(fd)
+    handle = ShmTensorHandle(
+        shm_name=name, shape=tuple(feature.shape), dtype=feature.dtype
+    )
+    shared = msgspec.structs.replace(item, feature=None, feature_shm=handle)
+    return msgspec.structs.replace(request, items=[shared])
+
+
+def _encode_frames(
+    requests: list[EncodeRequest], shm: InputReservation | None
+) -> list[list[bytes]] | PreparedInputs:
     encoder = MsgpackEncoder()
-    # The encoder borrows memoryviews. Own a snapshot for the async sends.
-    return [[bytes(frame) for frame in encoder.encode(request)] for request in requests]
+    frames = []
+    try:
+        if shm is not None:
+            _check_shm_capacity(requests)
+        for request in requests:
+            if shm is not None:
+                request = _share_pixels(request, shm)
+            # The encoder borrows memoryviews. Own a snapshot for the async sends.
+            frames.append([bytes(frame) for frame in encoder.encode(request)])
+        return shm.prepare(frames) if shm is not None else frames
+    finally:
+        if shm is not None:
+            # Release partially written files on this thread, too.
+            shm.close()
+
+
+async def _finish(pending):
+    """Wait for a worker even if the caller cancels again during cleanup."""
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    if not pending.cancelled() and pending.exception() is None:
+        return pending.result()
+    return None
 
 
 async def submit_encode_inputs(
@@ -73,6 +158,25 @@ async def submit_encode_inputs(
     until this coroutine returns. Await the submission's wait_sent() once
     alongside prefill. Call withdraw() if the prompt fails before delivery.
     """
+    return await _submit(frontend, requests, use_shm=False)
+
+
+async def submit_shm_encode_inputs(
+    frontend: Frontend, requests: list[EncodeRequest]
+) -> EncodeSubmission:
+    """Submit a prompt with pixels in Linux SHM and metadata on the wire.
+
+    The frontend and all encoder ranks must share /dev/shm. Pass the same
+    prepared CPU inputs as for submit_encode_inputs(). Keep these unchanged
+    until this coroutine returns. A prompt larger than the SHM mount raises
+    EncoderInputTooLarge. Temporary exhaustion raises EncoderOverloaded.
+    """
+    return await _submit(frontend, requests, use_shm=True)
+
+
+async def _submit(
+    frontend: Frontend, requests: list[EncodeRequest], *, use_shm: bool
+) -> EncodeSubmission:
     import torch
 
     sizes = []
@@ -81,7 +185,7 @@ async def submit_encode_inputs(
             raise ValueError("each encode request must carry one item")
         item = request.items[0]
         if item.feature is None or item.feature_shm is not None:
-            raise ValueError("expected inline encoder inputs")
+            raise ValueError("expected unpublished encoder inputs")
         if item.encoded is not None or item.encoded_deepstack is not None:
             raise ValueError("an encoder input cannot supply encoded outputs")
         tensors = [item.feature, *item.model_specific_data.values()]
@@ -90,25 +194,22 @@ async def submit_encode_inputs(
         sizes.append(sum(t.nbytes for t in tensors))
 
     reservation = frontend.try_reserve_inputs(sizes)
+    loop = asyncio.get_running_loop()
     try:
-        # Keep the executor queue bounded by the same reservation. On
-        # cancellation, let the reader finish before returning its tensors.
-        pending = asyncio.get_running_loop().run_in_executor(
-            None, _inline_frames, requests
+        pending = loop.run_in_executor(
+            None, _encode_frames, requests, reservation if use_shm else None
         )
         try:
-            frames = await asyncio.shield(pending)
+            result = await asyncio.shield(pending)
         except asyncio.CancelledError:
-            while not pending.done():
-                try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
-            if not pending.cancelled():
-                pending.exception()
+            # The worker may still be reading the caller's tensors. A fully
+            # prepared prompt can also own GiBs of SHM to release off-loop.
+            result = await _finish(pending)
+            if use_shm and result is not None:
+                await _finish(loop.run_in_executor(None, result.close))
             raise
-        return reservation.submit(frames)
+        if isinstance(result, list):
+            return reservation.submit(result)
+        return result.submit()
     finally:
         reservation.close()

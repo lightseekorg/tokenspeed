@@ -3894,6 +3894,7 @@ def _build_dspark_adaptive_budget_drafter(saver):
             block_size=steps,
             target_layer_ids=(0,),
             hidden_size=128,
+            aux_stream=None,
             markov_projection=SimpleNamespace(num_embeddings_per_partition=vocab),
             embed_tokens=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
         ),
@@ -3969,6 +3970,74 @@ def _assert_sleep_cycle_zero_ordinary_bytes(saver, snapshots):
     for tensor, pointer, reference in snapshots:
         assert tensor.data_ptr() == pointer
         torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def _check_sparse_index_workspace_on_cuda():
+    from functools import partial
+
+    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.workspace import register_workspace_region
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(partial(saver.named_region, "workspace"))
+    rows, pages, blocks = 4, 32, 128
+    torch.manual_seed(720)
+    with saver.named_region("executor_inputs"):
+        query = torch.randn(rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        weights = torch.randn(rows, 32, device="cuda", dtype=torch.bfloat16)
+        table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(rows, 1)
+        lengths = torch.full((rows,), pages * 64, device="cuda", dtype=torch.int32)
+        candidates = torch.arange(blocks, device="cuda", dtype=torch.int32).repeat(
+            rows, 1
+        )
+        # Native sparse scoring needs a 512-byte-aligned page stride.
+        data = torch.zeros(pages, 4608, device="cuda", dtype=torch.uint8)
+        data[:, :4096].random_(0, 256)
+        data[:, 4096:4352].random_(122, 126)
+        cache = data.as_strided((pages, 64, 68), (4608, 68, 1))
+    inputs = (query, weights, cache, table, lengths, candidates)
+
+    def select():
+        return dsv41.index_topk(
+            *inputs, 512, 0, 8, rows, 256, None, None, solution="deep_gemm"
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        select()
+        with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+            captured = select()
+    pointers = [t.data_ptr() for t in captured]
+    for cycle in range(2):
+        # First use another stream after resume to exercise lazy allocation.
+        eager = stream if cycle == 0 else torch.cuda.Stream()
+        eager.wait_stream(stream)
+        with torch.cuda.stream(eager):
+            query.normal_()
+            lengths[0] = 9 + cycle
+            expected = [t.cpu() for t in select()]
+        assert expected[1][0].item() == 9 + cycle
+        snapshots = [(t, t.data_ptr(), t.cpu()) for t in inputs]
+        _assert_sleep_cycle_zero_ordinary_bytes(saver, snapshots)
+        assert [t.data_ptr() for t in captured] == pointers
+        with torch.cuda.stream(stream):
+            graph.replay()
+            actual = [t.cpu() for t in captured]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_sparse_index_workspace_survives_release_and_lazy_allocation():
+    from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
+        is_native_indexer_available,
+    )
+    from tokenspeed_kernel.thirdparty.deep_select import is_deep_select_available
+
+    if not is_native_indexer_available() or not is_deep_select_available():
+        pytest.skip("requires Blackwell sparse MQA and DeepSelect")
+    _run_with_cuda_memory_saver(_check_sparse_index_workspace_on_cuda, timeout=300)
 
 
 def _check_dspark_adaptive_budget_buffers_on_cuda():

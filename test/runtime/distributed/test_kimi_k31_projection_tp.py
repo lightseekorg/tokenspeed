@@ -222,6 +222,8 @@ def _worker(rank, size, rendezvous):
             attention.kv_b_proj.weight, attention
         )
         bind_cache_groups(attention, pool)
+        # As startup reserves it, for every decode row a round can carry.
+        attention.reserve_decode_topk_workspace(16, torch.device("cuda"))
         prepare_dp_linear_communication(attention, 16, torch.bfloat16, AutoBackend())
         hidden = torch.randn(
             sum(counts[rank] for counts in steps),
