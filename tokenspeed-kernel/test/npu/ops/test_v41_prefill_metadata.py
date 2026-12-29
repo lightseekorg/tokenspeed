@@ -445,9 +445,7 @@ def test_first_stream_fp8_matches_initial_mix():
     mix = torch.zeros((19, 4), device="npu")
     mix[:, 0] = 1
     weight = torch.ones(5120, device="npu", dtype=torch.bfloat16)
-    ref = mhc_apply_pre_quantize_fp8(
-        residual, mix, weight, 1e-6, scale_layout="canonical"
-    )
+    ref = mhc_apply_pre_quantize_fp8(residual, mix, weight, 1e-6)
     got = rmsnorm_quantize_fp8_group32(
         residual[:, 0],
         weight,

@@ -213,6 +213,14 @@ def test_mhc_apply_pre_quantize_fp8_matches_reference_and_no_recompile(
         )
         if scale_layout == "canonical":
             torch.testing.assert_close(scales, ref_scales, rtol=0, atol=0)
+            def_out, def_codes, def_scales = mhc_apply_pre_quantize_fp8(
+                residual, pre, weight, eps
+            )
+            torch.testing.assert_close(def_out, out, rtol=0, atol=0)
+            torch.testing.assert_close(
+                def_codes.view(torch.uint8), codes.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(def_scales, scales, rtol=0, atol=0)
         else:
             aligned = (tokens + 3) // 4 * 4
             assert scales.dtype == torch.int32

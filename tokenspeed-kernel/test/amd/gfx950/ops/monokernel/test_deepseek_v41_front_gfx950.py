@@ -302,7 +302,7 @@ def test_entered_front_matches_regular_entry(rows):
         entry_ops=(res, pre_in, fn, scale, base, norm_w, *outs, f.x8, f.x8s),
     )
     want_x, want_c, want_s = mhc_apply_pre_quantize_fp8(
-        res, pre_in, norm_w, layer.RMS_EPS, scale_layout="canonical"
+        res, pre_in, norm_w, layer.RMS_EPS
     )
     want_mixes = mhc_mixes(res, fn, scale, base, layer.RMS_EPS, layer.HC_EPS, 20)
     for got, want in zip(outs[:3], want_mixes):

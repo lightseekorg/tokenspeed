@@ -397,3 +397,97 @@ def test_moe_topk_expert_dispatch_and_mega_gate_validation() -> None:
             routed_scaling_factor=1.0,
             token_mask=torch.ones(8, dtype=torch.bool)[::2],
         )
+
+
+def test_moe_topk_preserves_positional_random_routing_and_bias_space() -> None:
+    """Verify positional random_routing/bias_space and kw-only new args."""
+    logits = torch.tensor([[-2.0, 0.5, 3.0, 1.0], [2.0, -1.0, 0.0, 4.0]])
+    bias = torch.tensor([1.0, 0.0, -1.0, 0.0])
+    weights, ids = moe_topk(
+        logits,
+        2,
+        "sigmoid",
+        "topk",
+        True,
+        2.5,
+        bias,
+        None,
+        None,
+        None,
+        torch.int64,
+        torch.float64,
+        "torch_sigmoid_bias_topk",
+        "torch",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "score",
+    )
+    scores = logits.sigmoid()
+    expected_ids = (scores + bias).topk(2, dim=-1).indices
+    expected_weights = scores.gather(1, expected_ids)
+    expected_weights = (expected_weights / expected_weights.sum(-1, keepdim=True)) * 2.5
+    torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(weights, expected_weights.double(), rtol=1e-6, atol=1e-7)
+
+    hidden = torch.zeros((4, 16), dtype=torch.bfloat16)
+    weight = torch.zeros((8, 16), dtype=torch.bfloat16)
+    valid_rows = torch.ones((4,), dtype=torch.bool)
+    with pytest.raises(ValueError, match="Random routing requires"):
+        moe_topk(
+            None,
+            2,
+            "sqrt_softplus",
+            "topk",
+            True,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+            torch.int32,
+            torch.float32,
+            None,
+            None,
+            hidden,
+            weight,
+            None,
+            None,
+            None,
+            None,
+            None,
+            (valid_rows, -1),
+        )
+
+    with pytest.raises(TypeError):
+        moe_topk(
+            logits,
+            2,
+            "sigmoid",
+            "topk",
+            True,
+            1.0,
+            bias,
+            None,
+            None,
+            None,
+            torch.int32,
+            torch.float32,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "score",
+            valid_rows,  # type: ignore[misc]
+        )

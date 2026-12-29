@@ -210,6 +210,7 @@ def _check_mega_gate_release() -> None:
         out_ids.zero_()
         masked_weights.fill_(-2.0)
         masked_ids.fill_(-2)
+        stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             graph.replay()
         stream.synchronize()

@@ -73,6 +73,7 @@ from tokenspeed_kernel.ops.moe import (
     moe_topk,
 )
 from tokenspeed_kernel.ops.quantization import MXFP8Rows
+from tokenspeed_kernel.ops.residual import mhc_apply_pre_quantize_fp8
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.selection import NoKernelFoundError, kernel_override
 from torch import nn
@@ -7495,6 +7496,16 @@ def test_v41_engram_mhc_post_fusion_and_packed_pre_norm_selection(monkeypatch):
         hidden, hashes, mask, query_shard=None, mhc_post=(x_prev, post, comb)
     )
     torch.testing.assert_close(fused_cpu, expected, rtol=0, atol=0)
+    post_wide = torch.zeros(tokens, 8, dtype=torch.float32)
+    post_wide[:, ::2] = post
+    strided_cpu = engram_layer(
+        hidden,
+        hashes,
+        mask,
+        query_shard=None,
+        mhc_post=(x_prev, post_wide[:, ::2], comb),
+    )
+    torch.testing.assert_close(strided_cpu, expected, rtol=0, atol=0)
 
     with pytest.raises(ValueError, match="cannot be combined with out"):
         engram_layer(
@@ -7617,6 +7628,40 @@ def test_v41_engram_mhc_post_fusion_and_packed_pre_norm_selection(monkeypatch):
     # Non-128-aligned hidden widths cannot pack 4 group-32 exponents per word.
     odd_res = torch.randn(2, 4, 64, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
     assert v41._v41_hc_input_fp8_scale_layout(odd_res, method) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_v41_front_entry_without_pending_post_uses_canonical_fp8(monkeypatch):
+    """Verify _front_entry passes canonical scale_layout when pending is None."""
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    torch.manual_seed(23)
+    config = _ced_stage_carry_config(engram_layers=[])
+    model = DeepseekV41Model(config, _mapping(0, 1, 1), None, "model", host_table=False)
+    _initialize(model)
+    layer = model.layers[1].to("cuda")
+    layer.attn_norm.weight.data = layer.attn_norm.weight.data.to(torch.bfloat16)
+
+    tokens = 6
+    residual = torch.randn(
+        tokens, 4, config.hidden_size, dtype=torch.bfloat16, device="cuda"
+    )
+    pre_mix = torch.rand(tokens, 4, dtype=torch.float32, device="cuda")
+    out_res, x, codes, scales, mixes, captured = layer._front_entry(
+        residual, pre_mix, pending_post=None, capture_input=False
+    )
+    assert captured is None
+    assert out_res is residual
+    assert len(mixes) == 3
+    assert scales.dtype == torch.uint8
+    assert scales.shape == (tokens, config.hidden_size // 32)
+    ref_x, ref_codes, ref_scales = mhc_apply_pre_quantize_fp8(
+        residual, pre_mix, layer.attn_norm.weight, layer.attn_norm.variance_epsilon
+    )
+    torch.testing.assert_close(x, ref_x, rtol=0, atol=0)
+    torch.testing.assert_close(
+        codes.view(torch.uint8), ref_codes.view(torch.uint8), rtol=0, atol=0
+    )
+    torch.testing.assert_close(scales, ref_scales, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

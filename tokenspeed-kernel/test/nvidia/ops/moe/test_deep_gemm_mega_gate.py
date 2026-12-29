@@ -307,6 +307,7 @@ def test_bf16_mega_gate_token_mask_and_cuda_graph_replay() -> None:
         token_mask.copy_(next_mask)
         out_weights.fill_(-3.0)
         out_ids.fill_(-3)
+        stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             graph.replay()
         stream.synchronize()

@@ -1602,10 +1602,11 @@ def moe_topk(
     num_token_non_padded: torch.Tensor | None = None,
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
-    token_mask: torch.Tensor | None = None,
     random_routing: tuple[torch.Tensor, int] | None = None,
-    expert_dispatch: tuple[ExpertDispatch, int] | None = None,
     bias_space: Literal["logit", "score"] | None = None,
+    *,
+    token_mask: torch.Tensor | None = None,
+    expert_dispatch: tuple[ExpertDispatch, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
 

@@ -1418,7 +1418,7 @@ def mhc_apply_pre_quantize_fp8(
     norm_weight: _torch.Tensor,
     norm_eps: float,
     *,
-    scale_layout: str,
+    scale_layout: str = "canonical",
 ) -> tuple[_torch.Tensor, _torch.Tensor, _torch.Tensor]:
     """``mhc_apply_pre`` with RMSNorm that also quantizes its output.
 
@@ -1431,9 +1431,9 @@ def mhc_apply_pre_quantize_fp8(
         pre: Contiguous FP32 pre coefficients ``[..., hc_mult]``.
         norm_weight: RMSNorm weight ``[H]``.
         norm_eps: RMSNorm epsilon.
-        scale_layout: ``"canonical"`` for uint8 ``[tokens, H // 32]`` scales
-            or ``"packed"`` for MN-major int32 ``[tokens, H // 128]`` words
-            consumed by DeepGEMM ``fp8_projection``.
+        scale_layout: ``"canonical"`` (default) for uint8 ``[tokens, H // 32]``
+            scales or ``"packed"`` for MN-major int32 ``[tokens, H // 128]``
+            words consumed by DeepGEMM ``fp8_projection``.
 
     Returns:
         BF16 layer input ``[..., H]``, E4M3 codes ``[tokens, H]``, and UE8M0

@@ -5379,7 +5379,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.hc_sinkhorn_iters,
             )
         if x is None:
-            x, codes, scales = _v41_hc_input_fp8(residual, pre_mix, self.attn_norm)
+            x, codes, scales = _v41_hc_input_fp8(
+                residual, pre_mix, self.attn_norm, scale_layout="canonical"
+            )
         else:
             codes, scales = v41_quantize_fp8(x)
         return residual, x, codes, scales, mixes, captured

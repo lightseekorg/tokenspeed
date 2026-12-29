@@ -1763,7 +1763,12 @@ class DeepseekV41Engram(nn.Module):
             if hidden_states.device.type in ("cuda", "npu"):
                 from tokenspeed_kernel.ops.residual import mhc_post as mhc_post_op
 
-                hidden_states = mhc_post_op(x_prev, hidden_states, post_mix, comb_mix)
+                hidden_states = mhc_post_op(
+                    x_prev.contiguous(),
+                    hidden_states.contiguous(),
+                    post_mix.contiguous(),
+                    comb_mix.contiguous(),
+                )
                 out = hidden_states
             else:
                 hidden_states = (
