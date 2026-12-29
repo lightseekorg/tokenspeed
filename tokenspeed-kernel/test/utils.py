@@ -961,3 +961,21 @@ def arena_slots(first: int) -> torch.Tensor:
         first
         + torch.randperm(ARENA_SMALL_SLOTS, device="cuda", generator=g)[:ARENA_TOKENS]
     )
+
+
+def mix_kernels(capture) -> list[str]:
+    """Kernel names of the hyper-connection mix selections in a ShapeCapture.
+
+    The GEMMs inside a Triton mix record their own selections after the mix
+    does, so the last record is not necessarily the mix.
+    """
+    return [
+        record.kernel_name
+        for record in capture._records
+        if (record.family, record.mode) == ("residual", "hyperconnection_mix")
+    ]
+
+
+def last_mix_kernel(capture) -> str:
+    """The latest hyper-connection mix selection in a ShapeCapture."""
+    return mix_kernels(capture)[-1]

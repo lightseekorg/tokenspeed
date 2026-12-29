@@ -307,7 +307,14 @@ def triton_hyperconnection_mix(
     """
     # Model loading aligns BF16/FP16 GEMM output widths; discard only the
     # extra output columns, preserving the GEMM's aligned row stride.
-    projected = mm(normalized, projection_weight)[:, :projection_rows]
+    # The first projection may run before a PDL producer finishes writing the
+    # weights; keep it on torch_mm then, which loads nothing until the
+    # producer is done. The second projection follows the epilogue's PDL wait.
+    projected = mm(
+        normalized,
+        projection_weight,
+        override=None if weights_independent else "torch_mm",
+    )[:, :projection_rows]
     activated, inject = _launch_projection_epilogue(
         projected, lowrank, hc_count, projection_scale
     )
