@@ -31,9 +31,7 @@ import warnings
 from collections.abc import Callable
 from typing import Any
 
-import huggingface_hub
 import torch
-from huggingface_hub import snapshot_download
 from transformers import (
     AutoConfig,
     AutoTokenizer,
@@ -44,6 +42,7 @@ from transformers import (
 )
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from tokenspeed.runtime import model_hub
 from tokenspeed.runtime.configs import (
     DeepseekV41Config,
     DeepseekV41TextConfig,
@@ -71,6 +70,7 @@ from tokenspeed.runtime.configs import (
 from tokenspeed.runtime.configs.beam_config import BeamConfig
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
+from tokenspeed.runtime.configs.glm_loop_config import GlmLoopConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
 from tokenspeed.runtime.configs.qwen4_exp_config import (
     QWEN4_ARCHITECTURES,
@@ -79,6 +79,7 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (
     qwen4_moe_runtime_config,
 )
 from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
+from tokenspeed.runtime.model_hub import snapshot_download
 from tokenspeed.runtime.utils import lru_cache_frozenset
 from tokenspeed.runtime.utils.smg_tokenizer import _TURN_FINAL_STOP_TOKEN_TEXTS
 
@@ -110,6 +111,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     Inkling2MTPConfig.model_type: Inkling2MTPConfig,
     Inkling2VisionConfig.model_type: Inkling2VisionConfig,
     Glm53FlashConfig.model_type: Glm53FlashConfig,
+    GlmLoopConfig.model_type: GlmLoopConfig,
     NemotronHConfig.model_type: NemotronHConfig,
     MuseSparkConfig.model_type: MuseSparkConfig,
     "glm5_next": Glm53FlashConfig,
@@ -130,6 +132,8 @@ def _resolve_registered_config(
     first ``architectures`` entry.
     """
     model_type = raw_config.get("model_type")
+    if not isinstance(model_type, str):
+        model_type = ""
     if model_type in _CONFIG_REGISTRY:
         return _CONFIG_REGISTRY[model_type]
     architectures = raw_config.get("architectures") or ()
@@ -500,15 +504,15 @@ def get_config(
                 if _is_speculators_dspark_config(raw):
                     return _convert_speculators_dspark_config(raw), True
                 return raw, False
-        except FileNotFoundError:
+        except FileNotFoundError as error:
             raise RuntimeError(
                 f"Config file not found in {model}. Please check the path."
-            )
-        except json.JSONDecodeError:
+            ) from error
+        except json.JSONDecodeError as error:
             raise RuntimeError(
                 f"Failed to decode JSON from config file in {model}. "
                 "Please ensure the file is valid JSON."
-            )
+            ) from error
 
     config = None
     raw_config = None
@@ -529,7 +533,7 @@ def get_config(
                 model,
                 revision=revision,
                 ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                local_files_only=model_hub.is_offline(),
             )
 
         with get_lock(model):
@@ -583,6 +587,7 @@ def get_config(
                         "Remote-code sibling imports may fail in this layout.",
                     )
     else:
+        assert resolved_dir is not None
         model_path = resolved_dir
 
     if raw_config is None:
@@ -705,6 +710,8 @@ def get_config(
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
         "Glm53FlashConfig",
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGenerationNextN",
         "Qwen3_5MoeConfig",
@@ -767,7 +774,7 @@ def get_generation_config(
                     model,
                     revision=revision,
                     ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-                    local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                    local_files_only=model_hub.is_offline(),
                 )
 
             with get_lock(model):
@@ -874,7 +881,7 @@ def _wrap_deepseek_tokenizer(
     # changes Engram's compressed token map and therefore its n-gram hashes.
     tokenizer_vocab_size = len(tokenizer)
 
-    class _DeepseekTokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekTokenizer(tokenizer.__class__):  # type: ignore[name-defined]
         def apply_chat_template(
             self,
             messages: list[dict[str, Any]],
@@ -944,7 +951,7 @@ def _download_tokenizer_files(tokenizer_name: str, revision: str | None) -> str:
             tokenizer_name,
             revision=revision,
             ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=model_hub.is_offline(),
         ),
     )
 

@@ -31,8 +31,6 @@ update this table when the kernel or HW changes.
 
 from __future__ import annotations
 
-import functools
-
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
@@ -76,7 +74,6 @@ _FUSED_MAX_TOKENS: dict[tuple[int, int], int] = {
 }
 
 
-@functools.cache
 def _load_module():
     return load_prebuilt_library("lm_head_gemm")
 

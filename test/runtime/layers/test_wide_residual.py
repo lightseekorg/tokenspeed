@@ -234,47 +234,92 @@ def test_multi_block_wide_residual_flow_matches_reference(hidden_size, num_token
                     )
                 ).to(torch.bfloat16)
 
-    embeds = torch.randn(
-        (num_tokens, hidden_size), device=device, generator=g, dtype=torch.float32
-    ).to(torch.bfloat16)
-    mixer0_out = torch.randn_like(embeds)
-    dense0_out = torch.randn_like(embeds)
-    mixer1_out = torch.randn_like(embeds)
-    routed1_out = torch.randn_like(embeds)
-    shared1_out = torch.randn_like(embeds)
+    def _rand_bf16() -> torch.Tensor:
+        return torch.randn(
+            (num_tokens, hidden_size), device=device, generator=g, dtype=torch.float32
+        ).to(torch.bfloat16)
+
+    embeds = _rand_bf16()
+    mixer0_out = _rand_bf16()
+    dense0_out = _rand_bf16()
+    mixer1_out = _rand_bf16()
+    routed1_out = _rand_bf16()
+    shared1_out = _rand_bf16()
 
     b0 = trunk.layers[0]
     b1 = trunk.layers[1]
     assert isinstance(b0, _SampleBlock) and isinstance(b1, _SampleBlock)
     assert b1.shortcut_moe_reader is not None and b1.shortcut_moe_pre_norm is not None
 
-    # --- Runtime fused flow ---
+    atol, rtol = 1.6e-2, 1.6e-2
+
+    # Check each write and read against the live BF16 streams entering that
+    # step. Chaining a separate BF16 reference across all four writes lets a
+    # 1-to-3-ULP FP32 difference (from tl.sigmoid or FMA) flip a BF16 rounding
+    # tie on a large intermediate value and persist after later updates cancel
+    # the stream magnitude near zero.
+    def _checked_write_and_read(
+        cur_streams: torch.Tensor,
+        conn: WideResidualConnection,
+        update: torch.Tensor,
+        reads: tuple[WideResidualReadSpec, ...],
+        *,
+        extra_update: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        ref_streams = _ref_write(
+            cur_streams,
+            update,
+            conn.write_logit,
+            conn.retention_logit,
+            MAX_FORGET,
+            extra_update=extra_update,
+        )
+        next_streams, outputs = conn.write_and_read(
+            cur_streams, update, reads, extra_update=extra_update
+        )
+        torch.testing.assert_close(next_streams, ref_streams, atol=atol, rtol=rtol)
+        for out, spec in zip(outputs, reads, strict=True):
+            ref_out = _ref_read(next_streams, spec.reader.read_logit, spec.norm)
+            torch.testing.assert_close(out, ref_out, atol=atol, rtol=rtol)
+        return next_streams, outputs
+
     streams = init_wide_residual(embeds, NUM_STREAMS)
+    assert torch.equal(streams, embeds.repeat(1, NUM_STREAMS))
     (b0_mixer_in,) = read_wide_residual(
         streams, (WideResidualReadSpec(b0.attention_connection, b0.attention_norm),)
     )
-    streams, (b0_ffn_in,) = b0.attention_connection.write_and_read(
+    torch.testing.assert_close(
+        b0_mixer_in,
+        _ref_read(streams, b0.attention_connection.read_logit, b0.attention_norm),
+        atol=atol,
+        rtol=rtol,
+    )
+    streams, _ = _checked_write_and_read(
         streams,
+        b0.attention_connection,
         mixer0_out,
         (WideResidualReadSpec(b0.ffn_connection, b0.ffn_norm),),
     )
     # Cross-block boundary into shortcut-MoE block: 1 write + 2 reads in one launch.
-    streams, (b1_mixer_in, b1_routed_in) = b0.ffn_connection.write_and_read(
+    streams, _ = _checked_write_and_read(
         streams,
+        b0.ffn_connection,
         dense0_out,
         (
             WideResidualReadSpec(b1.attention_connection, b1.attention_norm),
             WideResidualReadSpec(b1.shortcut_moe_reader, b1.shortcut_moe_pre_norm),
         ),
     )
-    streams, (b1_shared_in,) = b1.attention_connection.write_and_read(
+    streams, _ = _checked_write_and_read(
         streams,
+        b1.attention_connection,
         mixer1_out,
         (WideResidualReadSpec(b1.ffn_connection, b1.ffn_norm),),
     )
     # Final block write (routed + shared via extra_update) fused with final readout.
-    streams_after, (final_fused,) = b1.ffn_connection.write_and_read(
+    streams_after, (final_fused,) = _checked_write_and_read(
         streams,
+        b1.ffn_connection,
         routed1_out,
         (WideResidualReadSpec(trunk.wide_residual_readout, trunk.norm),),
         extra_update=shared1_out,
@@ -282,56 +327,3 @@ def test_multi_block_wide_residual_flow_matches_reference(hidden_size, num_token
     # Standalone readout on streams_after must match fused readout bit-for-bit.
     final_standalone = trunk.wide_residual_readout(streams_after, trunk.norm)
     assert torch.equal(final_fused, final_standalone)
-
-    # --- Plain-PyTorch reference ---
-    ref_s = embeds.repeat(1, NUM_STREAMS)
-    ref_b0_mixer_in = _ref_read(
-        ref_s, b0.attention_connection.read_logit, b0.attention_norm
-    )
-    ref_s = _ref_write(
-        ref_s,
-        mixer0_out,
-        b0.attention_connection.write_logit,
-        b0.attention_connection.retention_logit,
-        MAX_FORGET,
-    )
-    ref_b0_ffn_in = _ref_read(ref_s, b0.ffn_connection.read_logit, b0.ffn_norm)
-    ref_s = _ref_write(
-        ref_s,
-        dense0_out,
-        b0.ffn_connection.write_logit,
-        b0.ffn_connection.retention_logit,
-        MAX_FORGET,
-    )
-    ref_b1_mixer_in = _ref_read(
-        ref_s, b1.attention_connection.read_logit, b1.attention_norm
-    )
-    ref_b1_routed_in = _ref_read(
-        ref_s, b1.shortcut_moe_reader.read_logit, b1.shortcut_moe_pre_norm
-    )
-    ref_s = _ref_write(
-        ref_s,
-        mixer1_out,
-        b1.attention_connection.write_logit,
-        b1.attention_connection.retention_logit,
-        MAX_FORGET,
-    )
-    ref_b1_shared_in = _ref_read(ref_s, b1.ffn_connection.read_logit, b1.ffn_norm)
-    ref_s = _ref_write(
-        ref_s,
-        routed1_out,
-        b1.ffn_connection.write_logit,
-        b1.ffn_connection.retention_logit,
-        MAX_FORGET,
-        extra_update=shared1_out,
-    )
-    ref_final = _ref_read(ref_s, trunk.wide_residual_readout.read_logit, trunk.norm)
-
-    atol, rtol = 1.6e-2, 1.6e-2
-    torch.testing.assert_close(b0_mixer_in, ref_b0_mixer_in, atol=atol, rtol=rtol)
-    torch.testing.assert_close(b0_ffn_in, ref_b0_ffn_in, atol=atol, rtol=rtol)
-    torch.testing.assert_close(b1_mixer_in, ref_b1_mixer_in, atol=atol, rtol=rtol)
-    torch.testing.assert_close(b1_routed_in, ref_b1_routed_in, atol=atol, rtol=rtol)
-    torch.testing.assert_close(b1_shared_in, ref_b1_shared_in, atol=atol, rtol=rtol)
-    torch.testing.assert_close(streams_after, ref_s, atol=atol, rtol=rtol)
-    torch.testing.assert_close(final_fused, ref_final, atol=atol, rtol=rtol)

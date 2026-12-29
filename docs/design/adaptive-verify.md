@@ -69,18 +69,13 @@ the CPU-backed runtime_states memory-saver region.
 
 Asynchronous N-2 feedback copies the GPU model's pre-update calibrated logits
 for rows with a request-wide valid proposal law (`has_q == True`, i.e.,
-`~greedy & valid.all(1)`) and writes `NaN` for rows without one (such as greedy
-rows or unavailable proposal rows). Host feedback
-publication skips non-finite rows, so any batch containing an active row whose
-completed N-2 round lacked a valid proposal law (including persistent greedy
-rows and steady mixed
-batches) retains native full-width verification rather than shrinking on an
-uncalibrated fixed prior. If a later conditional proposal loses validity on the
-current round while a packed graph replays, earlier valid positions keep their
-exact causal features and calibrated survival probabilities (only positions at
-or after the invalid step use the `1.0` fallback priority), while the row's
-`NaN` feedback excludes it from calibration and triggers native fallback once
-that round reaches the N-2 host window. Startup seeds legal nondegenerate
+`~greedy & valid.all(1)`) and writes `NaN` for rows without one. When a later
+conditional proposal loses validity, `observe_step()` still uses
+`position_has_q` so earlier valid positions update online calibration. The row's
+`NaN` `feedback_logits()` excludes it from N-2 host feedback and triggers native
+fallback.
+
+Startup seeds legal nondegenerate
 synthetic laws before every replay and times allocation, CSR publication, verify
 and sampling together; it never calls the observation hook and therefore leaves
 regression weights unchanged.
@@ -168,12 +163,11 @@ controller retains no device allocation callbacks. Device state receives the
 controller and profiling inputs only for the duration of a call. Pending copies
 retain copy storage but have no references back to the drafter.
 
-Dense residual sampling uses `max(p - exp(-5e-5) * q, 0)`, retaining the existing
-packed/DSpark dense verifier convention. FlashInfer native verification uses
-the exact `max(p-q, 0)` residual instead. The extra residual mass before
-normalization is bounded by `1 - exp(-5e-5)` (less than `5e-5`). Normalization
-can amplify that difference when the residual mass is small, so this is not
-an exact `max(p-q, 0)` law.
+The NVIDIA CuTe packed verifier uses the exact `max(p - q, 0)` residual and
+falls back to the target row's lowest-index argmax when its residual mass is
+zero. Native FlashInfer keeps its existing `d - 1` zero-residual boundary
+handling, while Ascend packed verification samples from the complete target
+distribution `p` in that case.
 
 Initial DFlash packed MHA admission is restricted to SM90 (Hopper) GPUs
 (`current_platform().is_hopper`); SM100 (Blackwell) and other GPU architectures

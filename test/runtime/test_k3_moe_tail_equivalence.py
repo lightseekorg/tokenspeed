@@ -304,10 +304,13 @@ def _build_layer(
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
         _latent_input_projections=lambda hs, shared_out=None: None,
         gate=_Gate(),
-        topk=lambda hs, logits, output_format=None, num_token_non_padded=None: torch.sigmoid(
-            logits[:, :1]
-        ).to(
-            hs.dtype
+        topk=mock.Mock(
+            side_effect=lambda hs, logits, output_format=None, num_token_non_padded=None: torch.sigmoid(
+                logits[:, :1]
+            ).to(
+                hs.dtype
+            ),
+            topk_config=SimpleNamespace(takes_logit_partials=False),
         ),
         shared_experts=lambda hs, down_out=None: torch.mm(
             hs[:, :K], shared_down.t(), out=down_out

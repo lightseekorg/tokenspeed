@@ -21,12 +21,13 @@
 """Fused preparation of convolution and recurrent inputs for state prefill."""
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import cached_launch, tl, triton
 from tokenspeed_kernel.ops.attention.gdn import GdnPrefillStatePages
 
 
 # Pool sizes and the output index row stride vary at runtime. The input
 # index vectors can be offset slices with different pointer alignment.
+@cached_launch
 @triton.jit(
     do_not_specialize=["conv_num_blocks", "ssm_num_blocks", "state_index_row_stride"],
     do_not_specialize_on_alignment=["state_in", "state_out"],

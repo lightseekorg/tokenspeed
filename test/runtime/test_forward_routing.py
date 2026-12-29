@@ -427,6 +427,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         skips_incomplete_prefill_outputs = False
 
     executor.attn_backend = _Backend()
+    executor.draft_attn_backend = None
     executor.model_runner = SimpleNamespace(
         mapping=SimpleNamespace(requires_forward_coordination=False)
     )

@@ -1718,15 +1718,20 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
 def test_batched_retained_prepare_does_not_specialize_dynamic_metadata(
     contiguous_records,
 ):
-    from tokenspeed_kernel.ops.attention.kda._triton.retained import (
-        retained_batched_prepare_kernel,
-    )
+    if current_platform().is_amd:
+        from tokenspeed_kernel_amd.ops._kda_records import (
+            gluon_kda_batched_retained_prepare as prepare_kernel,
+        )
+    else:
+        from tokenspeed_kernel.ops.attention.kda._triton.retained import (
+            retained_batched_prepare_kernel as prepare_kernel,
+        )
 
     args, _, _, keepalive = _prepare_case(4, contiguous_records=contiguous_records)
     prepare = _resolve_prepare()
     prepare(**args)
     with (
-        assert_no_triton_compile(retained_batched_prepare_kernel),
+        assert_no_triton_compile(prepare_kernel),
         _assert_no_cutedsl_compile(
             "_compile_batched_prepare",
             expect_hits=contiguous_records,

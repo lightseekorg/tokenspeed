@@ -453,6 +453,53 @@ if is_cdna4():
             # Every word the launch stored is zero again, and so is the rest.
             assert not words[z - 64 : z + 2 * 1536].any()
 
+    @gluon.jit
+    def _flags_kernel(scratch, step_ptr, out, PLAN: gl.constexpr):
+        # CTA 1 stores words and raises the flags of all rows but row 2 at
+        # once. CTA 0 polls those flags and copies the words.
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 3), PLAN, None)
+        lanes = gl.arange(0, 64 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
+        rows = lanes % 4
+        if gl.program_id(0) == 1:
+            mb.store_words("words", lanes, lanes * 7 + mb.tag)
+            flags = gl.arange(0, 8, mailbox.lane_layout(gl.num_warps()))
+            mb.raise_flags_at(
+                "ready", mb.row_offset(flags) + 1, (flags < 4) & (flags != 2)
+            )
+        else:
+            mb.poll_flags("ready", mb.row_offset(gl.where(rows == 2, 0, rows)) + 1)
+            gl.barrier()
+            gl.store(out + lanes, mb.load_words("words", lanes))
+
+    def test_raise_flags_at_publishes_the_masked_rows():
+        plan = Plan(
+            grid=2,
+            stages=(
+                Stage("produce", 1, 1, writes=("words", "ready")),
+                Stage("consume", 1, 0, reads=("words", "ready")),
+            ),
+            regions=(("words", 128), ("ready", 2)),
+            rows=4,
+            chain=1,
+        )
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        out = torch.zeros(256, dtype=torch.int32, device="cuda")
+        step = torch.zeros(1, dtype=torch.int32, device="cuda")
+        for value in (5, 6):
+            step.fill_(value)
+            _flags_kernel[(2,)](
+                scratch, step, out, plan.key, num_warps=4, **extern_compile_options()
+            )
+            torch.cuda.synchronize()
+            tag = launch_tag(value, 3)
+            assert out.tolist() == (torch.arange(256) * 7 + tag).tolist()
+            first = plan.offset("ready")
+            flags = [
+                scratch[first + row * plan.row_pairs :][:2].tolist() for row in range(4)
+            ]
+            raised, missing = [0, (tag << 32) | 1], [0, 0]
+            assert flags == [raised, raised, missing, raised]
+
     # A poll whose pair never arrives, with a short timeout (11 << 10 ticks
     # of the 100 MHz clock: about 0.1 ms, checked every 64 retries) so that
     # the test is quick. It runs in its own process: the trap ends the
@@ -1094,6 +1141,40 @@ if is_cdna4():
             want[plan.offset("f") + flag] = pairs(torch.ones(1, dtype=torch.int32))
         assert torch.equal(got[False], want)
         assert torch.equal(got[True], want)
+
+    @gluon.jit
+    def _flags_at_kernel(scratch, step_ptr, PLAN: gl.constexpr):
+        # Thread i raises flag i // 4 where i is 2 or 5 above a multiple of
+        # 64: threads of every wave, two of them in wave 0.
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None)
+        nw: gl.constexpr = gl.num_warps()
+        i = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+        mb.raise_flags_at("f", i // 4, (i == 2) | (i % 64 == 5))
+
+    def test_raise_flags_at_puts_a_flag_a_masked_thread():
+        """Mailbox.raise_flags_at puts the flag pair at each masked thread's
+        index, in every wave, and nothing else."""
+        plan = Plan(
+            grid=1,
+            stages=(Stage("s", 1, 0, writes=("f",)),),
+            regions=(("pad", 3), ("f", 64)),
+            rows=1,
+            chain=1,
+        )
+        step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
+        sentinel = 0x5A5A5A5A5A5A5A5A
+        scratch = torch.full(
+            (plan.scratch_pairs,), sentinel, dtype=torch.int64, device="cuda"
+        )
+        # The flags' helpers call _extern.release_wait_vmem.
+        _flags_at_kernel[(1,)](
+            scratch, step, plan.key, num_warps=4, **extern_compile_options()
+        )
+        torch.cuda.synchronize()
+        want = torch.full((plan.scratch_pairs,), sentinel, dtype=torch.int64)
+        for thread in (2, 5, 69, 133, 197):
+            want[plan.offset("f") + thread // 4] = (launch_tag(5, 0) << 32) | 1
+        assert torch.equal(scratch.cpu(), want)
 
     def _does_not_compile(match, kernel, *args):
         """``kernel`` of ``args``, the last of them a plan, fails to compile

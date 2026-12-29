@@ -1830,7 +1830,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384)
+DECODE_M_SUB_BUCKETS = (48, 96, 144, 160, 192, 288, 384)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -1938,12 +1938,16 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         128: (128, 64, 64, 4, 2, 4, 4, 8),
         160: (128, 64, 64, 2, 2, 5, 4, 1, 32),
     },
-    # qkvfab
+    # qkvfab. 33-48 rows (8 requests of six verify rows) take one 48-row tile
+    # (32 rows and a 16-row tail) and 65-96 rows one 96-row tile, so each
+    # streams the weight once.
     (6288, 7168): {
         4: (16, 32, 256, 2, 2, 3, 1, 1),
         8: (16, 32, 256, 2, 2, 3, 1, 1),
         32: (32, 128, 64, 2, 2, 4, 4, 1),
+        48: (32, 128, 64, 1, 4, 4, 4, 1, 16),
         64: (64, 128, 64, 4, 1, 4, 4, 1),
+        96: (64, 128, 64, 2, 2, 4, 4, 1, 32),
         128: (128, 128, 64, 2, 4, 4, 4, 8),
         144: (128, 128, 64, 1, 8, 4, 4, 1, 16),
     },
@@ -1959,12 +1963,13 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         192: (128, 32, 64, 2, 2, 4, 4, 8, 64),
         288: (128, 64, 64, 2, 2, 4, 4, 1, 32),
     },
-    # shared_dn
+    # shared_dn; also the released K3.1 DSpark drafter's o_proj at TP8.
     (7168, 768): {
         4: (16, 32, 256, 2, 2, 3, 1, 1),
         8: (16, 16, 256, 1, 4, 3, 1, 8),
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 64, 2, 2, 6, 1, 1),
+        48: (64, 32, 64, 2, 2, 6, 1, 1),
         64: (64, 32, 256, 4, 1, 3, 1, 1),
         128: (64, 64, 64, 2, 2, 4, 1, 8),
         256: (128, 64, 64, 4, 2, 4, 1, 8),
@@ -2022,12 +2027,15 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 256, 2, 2, 3, 1, 1),
     },
-    # lat_dn; the released DSpark drafter's MLP gate/up at 8 rows.
+    # lat_dn; also the released DSpark drafter's MLP gate/up, from its 7-row
+    # block at one request up to 96 rows.
     (3584, 7168): {
-        8: (16, 16, 512, 1, 4, 2, 2, 1),
+        8: (16, 64, 128, 1, 4, 6, 4, 1),
         16: (16, 32, 256, 1, 4, 3, 2, 1),
         32: (32, 32, 256, 2, 2, 3, 2, 1),
-        64: (32, 32, 256, 2, 2, 3, 1, 8),
+        48: (32, 64, 64, 1, 4, 6, 4, 1, 16),
+        64: (32, 64, 128, 2, 2, 4, 4, 1, 32),
+        96: (64, 64, 64, 2, 2, 4, 4, 1, 32),
     },
     # K3.1 TP8 speculative-verify projections. q_b with the indexer wq_b.
     (6400, 1536): {
@@ -2042,6 +2050,22 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         128: (64, 16, 64, 4, 1, 2, 1, 8),
         256: (32, 32, 64, 2, 2, 2, 1, 1),
     },
+    # K3.1 TP8 MLA input projection [q_a | kv_a | gate | wk | weights_proj],
+    # which hipBLASLt ran before. 129-160 rows take one 160-row tile (128 rows
+    # and a 32-row tail), which beats two 96-row tiles there; 161-192 rows
+    # take the two 96-row tiles, which copy the weight non-temporally
+    # (_DECODE_NT_ROW_TILE_BUCKETS).
+    (3808, 7168): {
+        8: (16, 64, 64, 1, 4, 8, 4, 1),
+        16: (16, 64, 128, 1, 4, 6, 4, 1),
+        32: (32, 64, 64, 1, 4, 8, 4, 1),
+        48: (32, 64, 64, 1, 4, 4, 4, 1, 16),
+        64: (64, 64, 64, 4, 2, 4, 4, 1),
+        96: (64, 64, 64, 2, 2, 4, 4, 1, 32),
+        128: (128, 64, 128, 4, 1, 3, 4, 1),
+        160: (128, 64, 64, 2, 2, 4, 4, 1, 32),
+        192: (64, 64, 64, 2, 2, 4, 2, 8, 32),
+    },
     # MLA q_a with kv_a.
     (2112, 7168): {
         8: (16, 32, 256, 1, 4, 3, 7, 1),
@@ -2052,31 +2076,46 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         256: (64, 128, 64, 4, 2, 4, 4, 8),
         288: (128, 128, 64, 1, 8, 4, 7, 1, 16),
     },
-    # The released K3.1 DSpark (GQA) drafter at TP8: the MLP down projection,
+    # The released K3.1 DSpark (GQA) drafter at TP8 (48-row blocks at 8
+    # requests, up to 288 rows at 48): the MLP down projection,
     (7168, 1792): {
         8: (16, 32, 256, 1, 4, 3, 1, 1),
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 256, 2, 2, 3, 1, 1),
+        48: (64, 32, 128, 4, 1, 4, 1, 8),
+        64: (64, 32, 128, 4, 1, 5, 1, 1),
+        96: (64, 32, 64, 2, 2, 4, 1, 1, 32),
     },
     # the context projection of five target taps,
     (896, 35840): {
         8: (16, 32, 512, 1, 4, 3, 7, 8),
         16: (16, 32, 512, 1, 4, 3, 7, 8),
         32: (32, 32, 256, 2, 2, 3, 7, 8),
+        48: (64, 64, 64, 4, 2, 5, 16, 8),
+        64: (64, 64, 64, 4, 2, 5, 16, 8),
+        96: (64, 64, 64, 2, 4, 4, 16, 8, 32),
+        288: (64, 128, 64, 2, 2, 4, 7, 8),
     },
     # one layer's q|k|v,
     (1024, 7168): {
         8: (16, 32, 256, 1, 4, 4, 7, 1),
         16: (16, 16, 256, 1, 4, 4, 7, 1),
         32: (32, 32, 256, 2, 2, 4, 7, 1),
+        48: (64, 32, 128, 4, 2, 6, 8, 1),
         64: (64, 16, 256, 4, 1, 3, 4, 1),
+        96: (64, 32, 128, 2, 2, 4, 8, 1, 32),
+        256: (64, 64, 64, 2, 4, 8, 4, 1),
+        288: (64, 64, 64, 4, 1, 4, 4, 8),
     },
     # and every layer's k|v rows stacked for the context write.
     (1280, 7168): {
         8: (16, 16, 256, 1, 4, 3, 7, 1),
         16: (16, 16, 256, 1, 4, 3, 7, 1),
         32: (32, 32, 256, 2, 2, 3, 4, 1),
+        48: (32, 64, 64, 1, 4, 6, 8, 1, 16),
         64: (64, 32, 256, 2, 2, 3, 4, 1),
+        96: (64, 64, 64, 2, 2, 5, 8, 1, 32),
+        288: (64, 64, 64, 2, 4, 8, 2, 1),
     },
     # The preview DSpark drafter's kv_a rows, stacked for its context write.
     (2880, 7168): {
@@ -2175,6 +2214,16 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         32: (32, 32, 64, 2, 2, 8, 5, 8),
         64: (32, 32, 64, 2, 2, 8, 5, 1),
     },
+    # GLM-5.3-Flash TP4 KDA fused q|k|v|beta|f_a|g_a projection at 17-64
+    # rows (speculative verify of 3-10 requests of six rows); fewer rows take
+    # the GEMV. Each bucket measured faster than hipBLASLt per call in
+    # HIP-graph replay with cold weights on MI350X. The 48-row bucket serves
+    # 33-48 rows with one 48-row tile: 32 rows and a 16-row tail.
+    (6416, 4096): {
+        32: (32, 32, 128, 2, 2, 4, 1, 8),
+        48: (32, 64, 128, 1, 4, 4, 2, 1, 16),
+        64: (64, 64, 128, 2, 2, 4, 2, 1),
+    },
 }
 DECODE_MIN_M = 2
 # int32 stride between a decode GEMM's split-K arrival counters: 64 bytes, one
@@ -2187,8 +2236,10 @@ _DECODE_FIRST_M: dict[tuple[int, int], int] = {(13312, 2560): 193}
 # non-temporally (see _decode_weight_nt), where that measured faster than
 # cached copies on MI350X. Kimi K3 shared down at 72 and 96 rows of 64-row
 # tiles: 11.2 against 12.3-12.7 us.
+# The K3.1 MLA input projection at 161-192 rows of two 96-row tiles.
 _DECODE_NT_ROW_TILE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (7168, 768): frozenset({128}),
+    (3808, 7168): frozenset({192}),
 }
 
 # (N, K) -> M buckets where the config _derived_decode_config computes from
@@ -2200,6 +2251,14 @@ _DERIVED_DECODE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     # MoE router gate: 14-31% faster at 17-256 rows, and 22-25% faster at
     # 17-64 rows than the measured (16, 16, 512) config of the QSA indexer.
     (256, 2048): frozenset({32, 64, 128, 256}),
+    # GLM-5.3-Flash at 17-64 rows, faster than hipBLASLt per call on MI350X:
+    # the MoE router gate (288 experts over the 4096 hidden size), the DSA
+    # indexer's fused [wk; weights_proj] (128 + 32 rows) and its KPool
+    # compression gate (128 rows). Measured configs were only marginally
+    # faster than the derived ones (most for the router at 17-24 rows).
+    (288, 4096): frozenset({32, 64}),
+    (160, 4096): frozenset({32, 64}),
+    (128, 4096): frozenset({32, 64}),
 }
 _DecodeConfig = tuple[int, ...]
 # Derived configs: K elements each split reads at least, the deepest K tile,
@@ -2687,6 +2746,15 @@ _GROUPED_DECODE_CONFIGS: dict[
         32: (16, 16, 256, 2, 2, 2, 1, 8),
         64: (32, 16, 256, 2, 2, 2, 1, 8),
     },
+    # GLM-5.3-Flash TP4 absorbed MLA query: q_nope [M, 16, 256] against
+    # K-major w_kc, at 17-64 rows (speculative verify of 3-10 requests of
+    # six), where it measured faster than torch.bmm (hipBLASLt) per call in
+    # HIP-graph replay with cold weights on MI350X. 33-64 rows run two 32-row
+    # tiles.
+    (16, 512, 256): {
+        32: (32, 32, 64, 2, 2, 4, 1, 8),
+        64: (32, 32, 64, 2, 2, 4, 1, 8),
+    },
 }
 
 
@@ -2714,6 +2782,154 @@ def gluon_grouped_mm_a16w16_decode_num_counters_gfx950(
     if config is None or config[6] == 1:
         return 0
     return G * triton.cdiv(M, config[0]) * triton.cdiv(N, config[1])
+
+
+def supports_gluon_grouped_mm_a16w16_decode_weight_gfx950(
+    G: int, N: int, K: int
+) -> bool:
+    """Whether the grouped decode GEMM has configs for a ``[G, N, K]`` weight."""
+    return (G, N, K) in _GROUPED_DECODE_CONFIGS
+
+
+def _grouped_decode_operands(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    quantize: bool,
+    out: torch.Tensor | None,
+    gate: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Validate a grouped decode GEMM's operands and return ``(out, scales)``,
+    allocating what the caller did not pass. The row count may lack a config."""
+    if x.ndim != 3 or weight.ndim != 3:
+        raise ValueError("grouped decode GEMM expects [M, G, K] and [G, N, K]")
+    M, G, K = x.shape
+    if weight.shape[0] != G or weight.shape[2] != K:
+        raise ValueError("grouped decode GEMM group/K mismatch")
+    N = weight.shape[1]
+    if x.dtype not in _SUPPORTED_DTYPES or weight.dtype != x.dtype:
+        raise TypeError("grouped decode GEMM expects matching fp16/bf16 operands")
+    if not x.is_cuda or weight.device != x.device:
+        raise ValueError("grouped decode GEMM requires colocated GPU tensors")
+    if (
+        x.stride(2) != 1
+        or x.stride(0) % 8
+        or x.stride(1) % 8
+        or x.data_ptr() % 16
+        or not weight.is_contiguous()
+    ):
+        raise ValueError("grouped decode GEMM needs 16-byte aligned rows")
+    scales = None
+    if quantize:
+        if out is not None:
+            raise ValueError("quantized grouped decode GEMM allocates its output")
+        out = torch.empty((M, G, N), dtype=torch.float8_e4m3fn, device=x.device)
+        scales = torch.empty((M, G * N // 32), dtype=torch.uint8, device=x.device)
+    elif out is None:
+        out = torch.empty((M, G, N), dtype=x.dtype, device=x.device)
+    elif out.shape != (M, G, N) or out.dtype != x.dtype or out.stride(2) != 1:
+        raise ValueError(
+            "grouped decode GEMM out must be [M, G, N] with unit inner stride"
+        )
+    if gate is not None and (
+        quantize
+        or gate.shape != (M, G, N)
+        or gate.dtype != x.dtype
+        or gate.device != x.device
+        or gate.stride(2) != 1
+    ):
+        raise ValueError(
+            "grouped decode GEMM gate must be an unquantized [M, G, N] in x's "
+            "dtype with unit inner stride"
+        )
+    return out, scales
+
+
+def _launch_grouped_decode_config(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    counters: torch.Tensor | None,
+    out: torch.Tensor,
+    scales: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    config: tuple[int, int, int, int, int, int, int, int],
+    warm: bool,
+) -> None:
+    """Launch one grouped decode GEMM config, or with ``warm`` only compile
+    its binary (``counters`` is then unused)."""
+    M, G, K = x.shape
+    N = weight.shape[1]
+    quantize = scales is not None
+    block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, num_xcds = config
+    if quantize and (N % block_n or block_n % 32):
+        raise ValueError("quantized grouped decode GEMM needs whole 32-column tiles")
+    num_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    if split_k == 1:
+        partial = counters = out
+    elif warm:
+        # Compiling reads only the pointer types and alignment.
+        partial = torch.empty(16, device=x.device, dtype=torch.float32)
+        counters = torch.empty(16, device=x.device, dtype=torch.int32)
+    else:
+        check_splitk_counters(
+            counters, G * num_tiles, x.device, "gfx950 grouped decode GEMM"
+        )
+        partial = _get_partial_scratch(
+            x.device, G * num_tiles, split_k, block_n, block_m
+        )
+    args = (
+        x,
+        weight,
+        out,
+        out,
+        out,
+        partial,
+        counters,
+        M,
+        N,
+        K,
+        x.stride(0),
+        x.stride(2),
+        weight.stride(2),
+        weight.stride(1),
+        out.stride(0),
+        out.stride(2),
+        0,
+        0,
+        0,
+        0,
+    )
+    kwargs = dict(
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        WARPS_M=warps_m,
+        WARPS_N=warps_n,
+        NUM_BUFFERS=num_buffers,
+        GROUP_SIZE_M=GROUP_SIZE_M,
+        ADD3=False,
+        SPLIT_K=split_k,
+        NUM_XCDS=num_xcds,
+        WEIGHT_NT=False,
+        GROUPS=G,
+        STRIDE_AG=x.stride(1),
+        STRIDE_BG=weight.stride(0),
+        STRIDE_CG=out.stride(1),
+        scale_ptr=scales,
+        STRIDE_SM=G * N // 32,
+        STRIDE_SG=N // 32,
+        QUANT_OUT=quantize,
+        gate_ptr=gate,
+        stride_gate_m=0 if gate is None else gate.stride(0),
+        STRIDE_GATE_G=0 if gate is None else gate.stride(1),
+        GATE=gate is not None,
+        num_warps=warps_m * warps_n,
+        **extern_compile_options(),
+        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
+    )
+    if warm:
+        compile_ahead(gluon_mm_a16w16_medium_gfx950, *args, **kwargs)
+    else:
+        gluon_mm_a16w16_medium_gfx950[(G * num_tiles * split_k,)](*args, **kwargs)
 
 
 def launch_gluon_grouped_mm_a16w16_decode_gfx950(
@@ -2746,114 +2962,47 @@ def launch_gluon_grouped_mm_a16w16_decode_gfx950(
     Returns:
         ``[M, G, N]`` in ``x``'s dtype, or (codes, scales) with ``quantize``.
     """
-    if x.ndim != 3 or weight.ndim != 3:
-        raise ValueError("grouped decode GEMM expects [M, G, K] and [G, N, K]")
     M, G, K = x.shape
-    if weight.shape[0] != G or weight.shape[2] != K:
-        raise ValueError("grouped decode GEMM group/K mismatch")
     N = weight.shape[1]
-    if x.dtype not in _SUPPORTED_DTYPES or weight.dtype != x.dtype:
-        raise TypeError("grouped decode GEMM expects matching fp16/bf16 operands")
-    if not x.is_cuda or weight.device != x.device:
-        raise ValueError("grouped decode GEMM requires colocated GPU tensors")
-    if (
-        x.stride(2) != 1
-        or x.stride(0) % 8
-        or x.stride(1) % 8
-        or x.data_ptr() % 16
-        or not weight.is_contiguous()
-    ):
-        raise ValueError("grouped decode GEMM needs 16-byte aligned rows")
+    out, scales = _grouped_decode_operands(x, weight, quantize, out, gate)
     config = _choose_grouped_decode_config(M, G, N, K)
     if config is None:
         raise ValueError(
             f"grouped decode GEMM has no config for M={M} G={G} N={N} K={K}"
         )
-    block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, num_xcds = config
-    scales = None
-    if quantize:
-        if out is not None or N % block_n or block_n % 32:
-            raise ValueError(
-                "quantized grouped decode GEMM needs whole 32-column tiles"
-            )
-        out = torch.empty((M, G, N), dtype=torch.float8_e4m3fn, device=x.device)
-        scales = torch.empty((M, G * N // 32), dtype=torch.uint8, device=x.device)
-    elif out is None:
-        out = torch.empty((M, G, N), dtype=x.dtype, device=x.device)
-    elif out.shape != (M, G, N) or out.dtype != x.dtype or out.stride(2) != 1:
-        raise ValueError(
-            "grouped decode GEMM out must be [M, G, N] with unit inner stride"
-        )
-    if gate is not None and (
-        quantize
-        or gate.shape != (M, G, N)
-        or gate.dtype != x.dtype
-        or gate.device != x.device
-        or gate.stride(2) != 1
-    ):
-        raise ValueError(
-            "grouped decode GEMM gate must be an unquantized [M, G, N] in x's "
-            "dtype with unit inner stride"
-        )
-    num_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
-    if split_k > 1:
-        check_splitk_counters(
-            counters, G * num_tiles, x.device, "gfx950 grouped decode GEMM"
-        )
-        partial = _get_partial_scratch(
-            x.device, G * num_tiles, split_k, block_n, block_m
-        )
-    else:
-        partial = counters = out
-    gluon_mm_a16w16_medium_gfx950[(G * num_tiles * split_k,)](
-        x,
-        weight,
-        out,
-        out,
-        out,
-        partial,
-        counters,
-        M,
-        N,
-        K,
-        x.stride(0),
-        x.stride(2),
-        weight.stride(2),
-        weight.stride(1),
-        out.stride(0),
-        out.stride(2),
-        0,
-        0,
-        0,
-        0,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
-        WARPS_M=warps_m,
-        WARPS_N=warps_n,
-        NUM_BUFFERS=num_buffers,
-        GROUP_SIZE_M=GROUP_SIZE_M,
-        ADD3=False,
-        SPLIT_K=split_k,
-        NUM_XCDS=num_xcds,
-        WEIGHT_NT=False,
-        GROUPS=G,
-        STRIDE_AG=x.stride(1),
-        STRIDE_BG=weight.stride(0),
-        STRIDE_CG=out.stride(1),
-        scale_ptr=scales,
-        STRIDE_SM=G * N // 32,
-        STRIDE_SG=N // 32,
-        QUANT_OUT=quantize,
-        gate_ptr=gate,
-        stride_gate_m=0 if gate is None else gate.stride(0),
-        STRIDE_GATE_G=0 if gate is None else gate.stride(1),
-        GATE=gate is not None,
-        num_warps=warps_m * warps_n,
-        **extern_compile_options(),
-        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
+    _launch_grouped_decode_config(
+        x, weight, counters, out, scales, gate, config, warm=False
     )
     return (out.view(M, G * N), scales) if quantize else out
+
+
+def compile_gluon_grouped_mm_a16w16_decode_gfx950(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    quantize: bool,
+    out: torch.Tensor | None = None,
+    gate: torch.Tensor | None = None,
+) -> None:
+    """Compile, without launching, every row bucket's grouped decode GEMM for
+    operands laid out as these.
+
+    The binaries do not depend on the row count (``M`` is not specialized),
+    so they serve every row count of the weight's buckets whose operands keep
+    these strides and the 16-byte alignment of these pointers, which slicing
+    rows of a 16-byte-strided buffer preserves. ``x`` may have any row count,
+    including one without a config (a startup forward's). Arguments are as
+    ``launch_gluon_grouped_mm_a16w16_decode_gfx950`` takes them.
+    """
+    M, G, K = x.shape
+    N = weight.shape[1]
+    configs = _GROUPED_DECODE_CONFIGS.get((G, N, K))
+    if not configs:
+        raise ValueError(f"grouped decode GEMM has no config for G={G} N={N} K={K}")
+    out, scales = _grouped_decode_operands(x, weight, quantize, out, gate)
+    for config in dict.fromkeys(configs.values()):
+        _launch_grouped_decode_config(
+            x, weight, None, out, scales, gate, config, warm=True
+        )
 
 
 def supports_gluon_mm_a16w16_decode_add3_gfx950(M: int, N: int, K: int) -> bool:

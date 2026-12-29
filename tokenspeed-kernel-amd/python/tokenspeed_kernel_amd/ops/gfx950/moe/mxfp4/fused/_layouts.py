@@ -61,9 +61,10 @@ def _load_layout(
     block_k: int,
     block_nonk: int,
     num_warps: int,
-    order: list[int] = [1, 0],
+    order: tuple[int, ...] = (1, 0),
     elem_bits: int = 8,
 ):
+    order = list(order)
     # CDNA4 direct-to-LDS coalesce: K_PER_THREAD * elem_bits <= 128.
     max_vec = max(1, 128 // elem_bits)
     K_PER_THREAD: gl.constexpr = min(max_vec, block_k)
