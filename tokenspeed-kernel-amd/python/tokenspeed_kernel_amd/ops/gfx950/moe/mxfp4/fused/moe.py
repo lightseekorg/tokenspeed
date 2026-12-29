@@ -1479,20 +1479,12 @@ def _launch_mxfp4_route_tiles(
             num_warps=4,
         )
     pair_scales = config.stage1.pair_scales and _can_load_scale_pairs(w13_scale)
-    single_job = (
-        config.pack_members
-        and block_m == 32
-        and pair_scales
-        and num_local_experts == 64
-        and 56 <= n_tokens <= 128
-        and w13_scale.stride(0) == 8192 * 128
-        and w13_scale.stride(2) == 4096
-    )
+    single_job = config.single_job and pair_scales
     programs = 2048
     if single_job:
         # Each expert wastes at most BLOCK_M - 1 slots in its last group.
-        groups = (n_tokens * top_k + num_local_experts * (block_m - 1)) // block_m
-        programs = groups * (2 * inter_dim // config.stage1.block_n)
+        max_groups = (n_tokens * top_k + num_local_experts * (block_m - 1)) // block_m
+        programs = max_groups * (2 * inter_dim // config.stage1.block_n)
     gluon_mxfp4_moe_stage1_route_tiles_gfx950[(programs,)](
         q_hidden,
         q_hidden_scale,
@@ -1761,7 +1753,7 @@ def _maybe_precomputed_mxfp4_direct_mfma_decode(
             expert_start=expert_start,
             top_k=top_k,
             config=route_tile_config,
-            # As many persistent programs as stage 1 launches.
+            # Stage 2 still strides over the device-side group count.
             stage2_programs=2048,
             stage2_single_round_jobs=_select_route_tile_stage2_single_round_jobs(
                 n_tokens,

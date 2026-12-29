@@ -4708,7 +4708,9 @@ slots into a hit count and a 16-bit mask.
 
 - TP8/EP1 with 256 local experts and route capacity 32, 64 or 128.
 - TP4/EP4 with 64 local experts and 32-route tiles. The capacity is 64 for
-  56–64 rows and 128 for 65–128 rows.
+  56–64 rows and 128 for 65–128 rows. With aligned scale words, one
+  workgroup handles one gate/up tile. A bound on each expert's unused
+  slots lets the host size the grid without reading device counts.
 
 A prefix scan over at most 64 counts locates the run for each tile member.
 For example, if the first run holds three matches, the fourth match is

@@ -210,6 +210,7 @@ def _stage1_mxfp4_direct_mfma_gluon(
             PREFETCH_TILES,
             False,
             PAIR_SCALES=False,
+            PAIR_N=False,
         )
 
         out_tile = _direct_swiglu_reduce(
@@ -480,7 +481,9 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     routes per group) and ``plan_descriptors`` (start, count, expert per
     group). With ``PREGROUPED``, ``gluon_mxfp4_moe_route_groups_gfx950``
     already wrote that grouping, route map and group count, and every program
-    reads its jobs' groups as stage 2 does.
+    reads its jobs' groups as stage 2 does. With ``SINGLE_JOB``, program IDs
+    index a host bound on tiles. Excess programs exit after the group count
+    is known. Other schedules stride over jobs by the grid size.
     """
     gl.static_assert(
         not PACK_MEMBERS or not PREGROUPED, "packed lookup requires ungrouped routes"
@@ -516,12 +519,13 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     bn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, lb))[None, :]
     asm = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, lsa))[:, None]
     ask = gl.arange(0, KS, layout=gl.SliceLayout(0, lsa))[None, :]
-    bsn = gl.arange(
-        0, BLOCK_N // 2 if SINGLE_JOB else BLOCK_N, layout=gl.SliceLayout(1, lsb)
-    )[:, None]
-    bsk = gl.arange(0, KS // 2 if SINGLE_JOB else KS, layout=gl.SliceLayout(0, lsb))[
-        None, :
-    ]
+    if SINGLE_JOB:
+        # Each scale word covers N and N+16 at two successive K steps.
+        word_n = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(1, lsb))[:, None]
+        word_k = gl.arange(0, KS // 2, layout=gl.SliceLayout(0, lsb))[None, :]
+    else:
+        bsn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, lsb))[:, None]
+        bsk = gl.arange(0, KS, layout=gl.SliceLayout(0, lsb))[None, :]
     if PREGROUPED:
         groups = gl.load(group_count)
     else:
@@ -574,14 +578,19 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         woff = expert.to(gl.int64) * WE
         wsoff = expert.to(gl.int64) * SE
         ncols = n * BLOCK_N + bn
-        nscols = n * bsn.shape[0] + bsn
+        if SINGLE_JOB:
+            scale_n = n * word_n.shape[0] + word_n
+            scale_k = word_k
+        else:
+            scale_n = n * BLOCK_N + bsn
+            scale_k = bsk
         acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
         acc = _direct_mxfp4_k_loop(
             acc,
             ak,
             bk,
             ask,
-            bsk,
+            scale_k,
             am,
             asm,
             x,
@@ -592,7 +601,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             woff,
             wsoff,
             ncols,
-            nscols,
+            scale_n,
             soff,
             1,
             XS0,
@@ -608,6 +617,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             PREFETCH_TILES,
             True,
             PAIR_SCALES,
+            PAIR_N=SINGLE_JOB,
         )
         if SINGLE_JOB:
             split_layout: gl.constexpr = gl.BlockedLayout(
