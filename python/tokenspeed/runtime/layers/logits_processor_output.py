@@ -114,11 +114,30 @@ class DeferredLogitsOutput(LogitsProcessorOutput):
     fused target-head projection or end-to-end verification.
 
     When ``verify_deferred`` returns ``(predict, accept_length)`` directly, it
-    must leave TP broadcast and accepted-prefix count updates to the sampling
-    backend so replicated ranks and token penalties stay synchronized.
+    leaves TP broadcast and accepted-prefix count updates to the sampling
+    backend by default. A fused kernel running without TP sync
+    (``backend._tp_pg is None``) may additionally zero rejected tail columns
+    and update ``backend._counts`` in-kernel (setting
+    ``_deferred_counts_applied = True``), and may opt into consuming
+    ``backend._pending_remote_anchor`` in-kernel by overriding
+    ``can_consume_remote_anchor_in_deferred_verify`` and setting
+    ``_deferred_remote_anchor_consumed = True``.
     """
 
+    _deferred_counts_applied: bool = False
+    _deferred_remote_anchor_consumed: bool = False
+
     def can_defer_nan_audit(self, ctx: Any) -> bool:
+        return False
+
+    def can_consume_remote_anchor_in_deferred_verify(
+        self,
+        backend: Any,
+        sampling_info: Any,
+        candidates: torch.Tensor,
+        *,
+        query_start_loc: torch.Tensor | None = None,
+    ) -> bool:
         return False
 
     def materialize(self) -> None:

@@ -87,7 +87,13 @@ def cpu_backend(monkeypatch: pytest.MonkeyPatch):
         ),
     )
 
-    def make(*, sampling_stream: str = "per-request", width: int = 3, tp_group=None):
+    def make(
+        *,
+        sampling_stream: str = "per-request",
+        width: int = 3,
+        tp_group=None,
+        disaggregation_mode: str = "null",
+    ):
         return mod.AscendFullSamplingBackend(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
@@ -102,6 +108,7 @@ def cpu_backend(monkeypatch: pytest.MonkeyPatch):
                 device="cpu",
                 enable_tp_sync=False,
                 tp_group=tp_group,
+                disaggregation_mode=disaggregation_mode,
             )
         )
 
@@ -366,7 +373,9 @@ class _MaterializeOnlyDeferred(DeferredLogitsOutput):
 def test_deferred_logits_protocol_nan_guard_sample_and_verify(
     cpu_backend, monkeypatch: pytest.MonkeyPatch
 ):
-    backend = cpu_backend(sampling_stream="batch", width=3)
+    backend = cpu_backend(
+        sampling_stream="batch", width=3, disaggregation_mode="decode"
+    )
     backend.prepare_step([1], [1], [SamplingParams(seed=3)], num_tokens_per_req=3)
     ctx = SimpleNamespace(
         bs=1,
@@ -644,3 +653,121 @@ def test_server_args_defaults_sampling_stream_per_request_on_npu():
         ).sampling_stream
         == "batch"
     )
+
+
+def test_deferred_verify_in_kernel_counts_and_remote_anchor_hooks(
+    cpu_backend, monkeypatch
+):
+    from tokenspeed.runtime.sampling.backends.ascend_full import DRAFT_SEED_DOMAIN
+
+    assert DRAFT_SEED_DOMAIN == 0x4452414654
+
+    backend = cpu_backend(
+        sampling_stream="batch", width=3, disaggregation_mode="decode"
+    )
+    backend.prepare_step([1], [1], [SamplingParams(seed=11)], 3)
+    backend._coins_buf.fill_(0.5)
+    backend._final_coins_buf.fill_(0.5)
+    draft_probs = torch.full((9, 3, 16), 3.0)
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.tensor([1]),
+        draft_probs=draft_probs,
+    )
+    cands = torch.tensor([[6, 2, 3]], dtype=torch.int32)
+
+    @dataclass(kw_only=True)
+    class _FusedStateDeferred(DeferredLogitsOutput):
+        hidden: torch.Tensor
+        promise_anchor: bool = True
+        set_anchor_done: bool = True
+        set_counts_done: bool = True
+        return_fused: bool = True
+
+        def can_consume_remote_anchor_in_deferred_verify(
+            self, b, sinfo, cand, *, query_start_loc=None
+        ) -> bool:
+            return self.promise_anchor
+
+        def materialize(self) -> None:
+            self.next_token_logits = self.hidden
+
+        def verify_deferred(self, b, sinfo, cand, *, query_start_loc=None):
+            if not self.return_fused:
+                self.materialize()
+                return None
+            if self.set_anchor_done:
+                b._pending_remote_anchor[1] = 0
+                b._counts[1, 6] += 1
+                self._deferred_remote_anchor_consumed = True
+            if self.set_counts_done:
+                b._counts[1, 9] += 1
+                self._deferred_counts_applied = True
+            return (
+                torch.tensor([9, 0, 0], dtype=torch.int32),
+                torch.tensor([1], dtype=torch.int32),
+            )
+
+    host_anchor_calls = [0]
+    host_accum_calls = [0]
+    orig_anchor = backend._consume_remote_anchor
+    orig_accum = backend._accumulate_accepted_prefix
+
+    def spy_anchor(*a, **kw):
+        host_anchor_calls[0] += 1
+        return orig_anchor(*a, **kw)
+
+    def spy_accum(*a, **kw):
+        host_accum_calls[0] += 1
+        return orig_accum(*a, **kw)
+
+    monkeypatch.setattr(backend, "_consume_remote_anchor", spy_anchor)
+    monkeypatch.setattr(backend, "_accumulate_accepted_prefix", spy_accum)
+
+    # 1. Both remote anchor and accepted counts handled in-kernel -> 0 host calls!
+    backend._counts.zero_()
+    backend._pending_remote_anchor[1] = 1
+    out = _FusedStateDeferred(next_token_logits=None, hidden=torch.zeros((3, 16)))
+    tok, length = backend.verify(out, info, cands, tree=None)
+    assert host_anchor_calls[0] == 0 and host_accum_calls[0] == 0
+    assert tok.tolist() == [9, 0, 0] and length.tolist() == [1]
+    assert backend._pending_remote_anchor[1].item() == 0
+    assert backend._counts[1, 6].item() == 1 and backend._counts[1, 9].item() == 1
+
+    # 2. Same works on packed path (query_start_loc != None).
+    backend._counts.zero_()
+    backend._pending_remote_anchor[1] = 1
+    out_p = _FusedStateDeferred(next_token_logits=None, hidden=torch.zeros((2, 16)))
+    tok_p, len_p = backend.verify(
+        out_p, info, cands, tree=None, query_start_loc=torch.tensor([0, 2], dtype=torch.int32)
+    )
+    assert host_anchor_calls[0] == 0 and host_accum_calls[0] == 0
+    assert tok_p.tolist() == [9, 0, 0] and len_p.tolist() == [1]
+
+    # 3. Fallback (verify_deferred returns None) still consumes remote anchor on host!
+    backend._counts.zero_()
+    backend._pending_remote_anchor[1] = 1
+    out_fb = _FusedStateDeferred(
+        next_token_logits=None,
+        hidden=torch.zeros((3, 16)),
+        return_fused=False,
+    )
+    out_fb.hidden[:, 4] = 10.0
+    backend.verify(out_fb, info, cands, tree=None)
+    assert host_anchor_calls[0] == 1 and host_accum_calls[0] == 1
+    assert backend._pending_remote_anchor[1].item() == 0
+    assert backend._counts[1, 6].item() == 1
+
+    # 4. Guardrails: missing _deferred_remote_anchor_consumed or active TP sync must raise.
+    backend._pending_remote_anchor[1] = 1
+    bad_anchor = _FusedStateDeferred(
+        next_token_logits=None, hidden=torch.zeros((3, 16)), set_anchor_done=False
+    )
+    with pytest.raises(RuntimeError, match="remote-anchor"):
+        backend.verify(bad_anchor, info, cands, tree=None)
+
+    backend._tp_pg = object()
+    bad_tp = _FusedStateDeferred(
+        next_token_logits=None, hidden=torch.zeros((3, 16)), promise_anchor=False
+    )
+    with pytest.raises(RuntimeError, match="TP sync"):
+        backend.verify(bad_tp, info, cands, tree=None)

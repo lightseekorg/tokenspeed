@@ -64,7 +64,8 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
 
 # Separate proposal draws from target verify draws when both share request seeds.
-_DRAFT_SEED_DOMAIN = 0x4452414654
+DRAFT_SEED_DOMAIN = 0x4452414654
+_DRAFT_SEED_DOMAIN = DRAFT_SEED_DOMAIN
 
 
 class AscendFullSamplingBackend(FullSamplingBackendBase):
@@ -579,13 +580,18 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         *,
         allow_fused: bool,
         query_start_loc: torch.Tensor | None = None,
+        deferred_remote_anchor: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         if (
             not isinstance(logits_output, DeferredLogitsOutput)
             or logits_output.next_token_logits is not None
         ):
+            if deferred_remote_anchor:
+                self._consume_remote_anchor(sampling_info, candidates)
             return None
         if allow_fused:
+            logits_output._deferred_counts_applied = False
+            logits_output._deferred_remote_anchor_consumed = False
             result = logits_output.verify_deferred(
                 self,
                 sampling_info,
@@ -598,20 +604,42 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
                         "verify_deferred returned fused outputs without consuming "
                         "deferred NaN audit"
                     )
+                if (
+                    deferred_remote_anchor
+                    and not logits_output._deferred_remote_anchor_consumed
+                ):
+                    raise RuntimeError(
+                        "verify_deferred promised remote-anchor consumption without "
+                        "setting _deferred_remote_anchor_consumed"
+                    )
+                if (
+                    logits_output._deferred_counts_applied
+                    and self._tp_pg is not None
+                ):
+                    raise RuntimeError(
+                        "verify_deferred cannot skip host count accumulation when "
+                        "TP sync broadcast is enabled"
+                    )
                 predict, accept_length = result
                 self.maybe_broadcast(predict, accept_length)
-                width = candidates.shape[1]
-                tokens = predict.view(-1, width)
-                valid = self._accepted_prefix_mask(accept_length, width)
-                # Zero rejected tail columns so OOV checks and count indexing never see stale IDs.
-                tokens.copy_(torch.where(valid, tokens, 0))
-                self._accumulate_accepted_prefix(
-                    sampling_info.req_pool_indices,
-                    predict,
-                    accept_length,
-                    width,
-                )
+                if not logits_output._deferred_counts_applied:
+                    width = candidates.shape[1]
+                    tokens = predict.view(-1, width)
+                    valid = self._accepted_prefix_mask(accept_length, width)
+                    # Zero rejected tail columns so OOV checks and count indexing never see stale IDs.
+                    tokens.copy_(torch.where(valid, tokens, 0))
+                    self._accumulate_accepted_prefix(
+                        sampling_info.req_pool_indices,
+                        predict,
+                        accept_length,
+                        width,
+                    )
                 return predict, accept_length
+        if (
+            deferred_remote_anchor
+            and not logits_output._deferred_remote_anchor_consumed
+        ):
+            self._consume_remote_anchor(sampling_info, candidates)
         if logits_output.next_token_logits is None:
             logits_output.materialize()
         return None
@@ -804,18 +832,30 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             ].view(local_bs, num_tokens_per_req)
             accept_length_local = self._accept_length_buf[:local_bs]
 
-        self._consume_remote_anchor(sampling_info, candidates)
+        allow_fused = (
+            num_tokens_per_req > 1
+            and not dp_sampling
+            and not self.config.enable_output_logprobs
+            and vocab_mask is None
+            and logits_output.input_token_logprobs is None
+        )
+        defer_remote_anchor = (
+            allow_fused
+            and self._pending_remote_anchor is not None
+            and isinstance(logits_output, DeferredLogitsOutput)
+            and logits_output.next_token_logits is None
+            and logits_output.can_consume_remote_anchor_in_deferred_verify(
+                self, sampling_info, candidates
+            )
+        )
+        if not defer_remote_anchor:
+            self._consume_remote_anchor(sampling_info, candidates)
         deferred = self._try_deferred_verify(
             logits_output,
             sampling_info,
             candidates,
-            allow_fused=(
-                num_tokens_per_req > 1
-                and not dp_sampling
-                and not self.config.enable_output_logprobs
-                and vocab_mask is None
-                and logits_output.input_token_logprobs is None
-            ),
+            allow_fused=allow_fused,
+            deferred_remote_anchor=defer_remote_anchor,
         )
         if deferred is not None:
             return deferred
@@ -1031,18 +1071,30 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             raise ValueError("Packed Ascend verify requires a dense chain verifier")
         recorded = self._validate_draft_probs(sampling_info.draft_probs, width)
         self._validate_chain_inputs(sampling_info, width)
-        self._consume_remote_anchor(sampling_info, candidates)
+        allow_fused = (
+            width > 1
+            and not self.config.enable_output_logprobs
+            and sampling_info.vocab_mask is None
+            and logits_output.input_token_logprobs is None
+        )
+        defer_remote_anchor = (
+            allow_fused
+            and self._pending_remote_anchor is not None
+            and isinstance(logits_output, DeferredLogitsOutput)
+            and logits_output.next_token_logits is None
+            and logits_output.can_consume_remote_anchor_in_deferred_verify(
+                self, sampling_info, candidates, query_start_loc=query_start_loc
+            )
+        )
+        if not defer_remote_anchor:
+            self._consume_remote_anchor(sampling_info, candidates)
         deferred = self._try_deferred_verify(
             logits_output,
             sampling_info,
             candidates,
-            allow_fused=(
-                width > 1
-                and not self.config.enable_output_logprobs
-                and sampling_info.vocab_mask is None
-                and logits_output.input_token_logprobs is None
-            ),
+            allow_fused=allow_fused,
             query_start_loc=query_start_loc,
+            deferred_remote_anchor=defer_remote_anchor,
         )
         if deferred is not None:
             return deferred
