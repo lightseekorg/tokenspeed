@@ -46,6 +46,13 @@ from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
     _merge_top_k_candidates,
     _top_k_top_p_candidates_stage1_kernel,
 )
+from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import (
+    dense_tensor_format,
+    format_signature,
+    format_signatures,
+)
 
 __all__ = [
     "chain_verify_draft_probs",
@@ -469,6 +476,38 @@ def _tree_verify_coins_kernel(
     tl.store(final_coins_ptr + b, final)
 
 
+@register_kernel(
+    "sampling",
+    "tree_verify_coins",
+    name="triton_tree_verify_coins",
+    solution="triton",
+    signatures=format_signatures("coins", "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def triton_tree_verify_coins(
+    req_pool_indices: torch.Tensor,
+    seed_pool: torch.Tensor,
+    offsets_pool: torch.Tensor,
+    depths: torch.Tensor,
+    coins: torch.Tensor,
+    final_coins: torch.Tensor,
+) -> None:
+    bs, n = depths.shape
+    _tree_verify_coins_kernel[(bs,)](
+        req_pool_indices,
+        seed_pool,
+        offsets_pool,
+        depths,
+        coins,
+        final_coins,
+        n,
+        depths.stride(0),
+        coins.stride(0),
+        COIN_SALT=COIN_OFFSET_SALT,
+        N_PAD=max(triton.next_power_of_2(n), 2),
+    )
+
+
 def tree_verify_coins(
     req_pool_indices: torch.Tensor,
     seed_pool: torch.Tensor,
@@ -498,16 +537,9 @@ def tree_verify_coins(
         raise ValueError("tree_verify_coins: coins must be fp32")
     if bs == 0:
         return
-    _tree_verify_coins_kernel[(bs,)](
-        req_pool_indices,
-        seed_pool,
-        offsets_pool,
-        depths,
-        coins,
-        final_coins,
-        n,
-        depths.stride(0),
-        coins.stride(0),
-        COIN_SALT=COIN_OFFSET_SALT,
-        N_PAD=max(triton.next_power_of_2(n), 2),
+    kernel = select_kernel(
+        "sampling",
+        "tree_verify_coins",
+        format_signature(coins=dense_tensor_format(coins.dtype)),
     )
+    kernel(req_pool_indices, seed_pool, offsets_pool, depths, coins, final_coins)

@@ -217,13 +217,15 @@ def test_prepare_sampling_scores_native_matches_torch_and_replays(dtype):
     assert torch.isneginf(captured[0, 3].cpu())
 
 
-def _ref_philox4x32_uniform(seed: int, c0: int, c1: int) -> float:
+def _ref_philox4x32_uniform(
+    seed: int, c0: int, c1: int, c2: int = 0, c3: int = 0
+) -> float:
     m0, m1 = 0xD2511F53, 0xCD9E8D57
     w0, w1 = 0x9E3779B9, 0xBB67AE85
     mask = 0xFFFFFFFF
     s = seed & 0xFFFFFFFFFFFFFFFF
     k0, k1 = s & mask, (s >> 32) & mask
-    x0, x1, x2, x3 = c0 & mask, c1 & mask, 0, 0
+    x0, x1, x2, x3 = c0 & mask, c1 & mask, c2 & mask, c3 & mask
     for _ in range(10):
         p0 = x0 * m0
         p1 = x2 * m1
@@ -370,3 +372,222 @@ def test_chain_verify_coins_ascend_read_slot_past_int32_offset():
     )
     assert torch.equal(actual_accept, expected_accept)
     assert torch.equal(actual_final, expected_final)
+
+
+def test_tree_verify_coins_ascend_matches_reference_and_replays():
+    from tokenspeed_kernel.ops.sampling.triton.ascend import _ascend_tree_verify_coins
+    from tokenspeed_kernel.ops.sampling.triton.draft_prob_verify import (
+        tree_verify_coins,
+    )
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    selected = select_kernel(
+        "sampling",
+        "tree_verify_coins",
+        format_signature(coins=dense_tensor_format(torch.float32)),
+    )
+    assert selected.name == "ascend_tree_verify_coins"
+
+    seeds = torch.tensor(
+        [17, 17, 99, 17, 17, -1, -(1 << 62), 17, 17, 17],
+        dtype=torch.int64,
+        device="npu",
+    )
+    offsets = torch.tensor(
+        [
+            10,
+            10,
+            10,
+            11,
+            9,
+            42,
+            1000,
+            (1 << 30) + 10,
+            (1 << 31) + 10,
+            (1 << 32) + 10,
+        ],
+        dtype=torch.int64,
+        device="npu",
+    )
+    slots = torch.arange(seeds.numel(), dtype=torch.int32, device="npu")
+    depths = torch.tensor(
+        [
+            [0, 1, 1, 2, 2, 3, 1, 4],
+            [0, 1, 1, 2, 2, 3, 1, 4],
+            [0, 1, 1, 2, 2, 3, 1, 4],
+            [0, 1, 1, 2, 2, 3, 1, 4],
+            [0, 1, 1, 2, 2, 3, 1, 4],
+            [0, 1, 2, 2, 3, 3, 4, 4],
+            [0, 0, 1, 2, 3, 4, 5, 6],
+            [0, 1, 1, 2, 2, 3, 1, 4],
+            [0, 1, 1, 2, 2, 3, 1, 4],
+            [0, 1, 1, 2, 2, 3, 1, 4],
+        ],
+        dtype=torch.int32,
+        device="npu",
+    )
+
+    def run(row_slots, row_depths, *, depths_stride=None, coins_stride=None):
+        bs, num_nodes = row_depths.shape
+        if depths_stride is not None:
+            padded = torch.empty(
+                (bs, depths_stride), dtype=row_depths.dtype, device="npu"
+            )
+            padded[:, :num_nodes].copy_(row_depths)
+            row_depths = padded[:, :num_nodes]
+        c_stride = num_nodes if coins_stride is None else coins_stride
+        coins = torch.empty((bs, c_stride), dtype=torch.float32, device="npu")[
+            :, :num_nodes
+        ]
+        final = torch.empty((bs,), dtype=torch.float32, device="npu")
+        tree_verify_coins(row_slots, seeds, offsets, row_depths, coins, final)
+        torch.npu.synchronize()
+        return coins, final
+
+    coins, final = run(slots, depths)
+    # Same seed and offset yield identical coins; distinct seed/offset (including
+    # offsets differing only in bit 30, bit 31, or bit 32) produce distinct draws.
+    assert torch.equal(coins[0], coins[1])
+    assert torch.equal(final[0], final[1])
+    assert not torch.equal(coins[0], coins[2])
+    assert not torch.equal(final[0], final[3])
+    assert not torch.equal(final[0], final[4])
+    for high_row in (7, 8, 9):
+        assert not torch.equal(coins[0], coins[high_row])
+        assert not torch.equal(final[0], final[high_row])
+    assert (coins > 0).all() and (coins < 1).all()
+    assert (final > 0).all() and (final < 1).all()
+
+    coins_cpu, final_cpu = coins.cpu(), final.cpu()
+    seeds_cpu, off_cpu = seeds.cpu(), offsets.cpu()
+    depths_cpu, slots_cpu = depths.cpu(), slots.cpu()
+    for row in range(slots.numel()):
+        slot = int(slots_cpu[row].item())
+        seed = int(seeds_cpu[slot].item())
+        offset = int(off_cpu[slot].item())
+        assert final_cpu[row].item() == _ref_philox4x32_uniform(
+            seed,
+            0,
+            offset & 0xFFFFFFFF,
+            (offset >> 32) & 0xFFFFFFFF,
+            0x40000000,
+        )
+        for node in range(depths.shape[1]):
+            depth = int(depths_cpu[row, node].item())
+            pos = offset + max(depth - 1, 0)
+            assert coins_cpu[row, node].item() == _ref_philox4x32_uniform(
+                seed,
+                node + 1,
+                pos & 0xFFFFFFFF,
+                (pos >> 32) & 0xFFFFFFFF,
+                0x40000000,
+            )
+
+    helper = _load_kernel_test_utils()
+    with helper.assert_no_triton_compile(_ascend_tree_verify_coins):
+        for bs, num_nodes, d_stride, c_stride in (
+            (3, 5, 8, 9),
+            (5, 6, 7, 10),
+            (7, 7, 12, 13),
+        ):
+            row_order = torch.arange(bs - 1, -1, -1, device="npu") % slots.numel()
+            actual_coins, actual_final = run(
+                slots[row_order],
+                depths[row_order, :num_nodes],
+                depths_stride=d_stride,
+                coins_stride=c_stride,
+            )
+            assert torch.equal(actual_coins, coins[row_order, :num_nodes])
+            assert torch.equal(actual_final, final[row_order])
+
+    # Verify NPU Graph capture and replay with updated offsets and depths.
+    g_slots = slots[:4].clone()
+    g_offsets = offsets.clone()
+    g_depths = depths[:4].clone()
+    g_coins = torch.empty((4, 8), dtype=torch.float32, device="npu")
+    g_final = torch.empty((4,), dtype=torch.float32, device="npu")
+    tree_verify_coins(g_slots, seeds, g_offsets, g_depths, g_coins, g_final)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        tree_verify_coins(g_slots, seeds, g_offsets, g_depths, g_coins, g_final)
+    for new_depths in (depths[2:6], depths[3:7]):
+        g_offsets.add_(100)
+        g_depths.copy_(new_depths)
+        g_coins.zero_()
+        g_final.zero_()
+        graph.replay()
+        expected_coins = torch.empty_like(g_coins)
+        expected_final = torch.empty_like(g_final)
+        tree_verify_coins(
+            g_slots, seeds, g_offsets, g_depths, expected_coins, expected_final
+        )
+        assert torch.equal(g_coins, expected_coins)
+        assert torch.equal(g_final, expected_final)
+    graph.reset()
+
+
+def test_tree_verify_coins_ascend_past_int32_offset():
+    from tokenspeed_kernel.ops.sampling.triton.draft_prob_verify import (
+        tree_verify_coins,
+    )
+
+    bs, num_nodes = 3, 4
+    stride = 2**30 + 1  # row 2 reaches element offset 2**31 + 2 (> int32 max)
+    needed_bytes = ((bs - 1) * stride + num_nodes) * 4
+    free_bytes, _ = torch.npu.mem_get_info()
+    if free_bytes < needed_bytes + 2**30:
+        pytest.skip("requires an 8 GiB strided buffer")
+
+    compact_slots = torch.tensor([1, 2, 3], dtype=torch.int32, device="npu")
+    compact_depths = torch.tensor(
+        [[0, 1, 1, 2], [0, 1, 2, 3], [0, 0, 1, 2]],
+        dtype=torch.int32,
+        device="npu",
+    )
+    seeds = torch.tensor([0, 100, 200, 300], dtype=torch.int64, device="npu")
+    offsets = torch.tensor([0, 1024, 2048, 4096], dtype=torch.int64, device="npu")
+
+    expected_coins = torch.empty((bs, num_nodes), dtype=torch.float32, device="npu")
+    expected_final = torch.empty((bs,), dtype=torch.float32, device="npu")
+    tree_verify_coins(
+        compact_slots, seeds, offsets, compact_depths, expected_coins, expected_final
+    )
+
+    # 1) slot_stride > int32 offset
+    big_slots = torch.empty_strided((bs,), (stride,), dtype=torch.int32, device="npu")
+    big_slots.copy_(compact_slots)
+    actual_coins = torch.empty_like(expected_coins)
+    actual_final = torch.empty_like(expected_final)
+    tree_verify_coins(
+        big_slots, seeds, offsets, compact_depths, actual_coins, actual_final
+    )
+    assert torch.equal(actual_coins, expected_coins)
+    assert torch.equal(actual_final, expected_final)
+    del big_slots
+
+    # 2) depths_row_stride > int32 offset
+    big_depths = torch.empty_strided(
+        (bs, num_nodes), (stride, 1), dtype=torch.int32, device="npu"
+    )
+    big_depths.copy_(compact_depths)
+    actual_coins = torch.empty_like(expected_coins)
+    actual_final = torch.empty_like(expected_final)
+    tree_verify_coins(
+        compact_slots, seeds, offsets, big_depths, actual_coins, actual_final
+    )
+    assert torch.equal(actual_coins, expected_coins)
+    assert torch.equal(actual_final, expected_final)
+    del big_depths
+
+    # 3) coins_row_stride > int32 offset
+    big_coins = torch.empty_strided(
+        (bs, num_nodes), (stride, 1), dtype=torch.float32, device="npu"
+    )
+    actual_final = torch.empty_like(expected_final)
+    tree_verify_coins(
+        compact_slots, seeds, offsets, compact_depths, big_coins, actual_final
+    )
+    assert torch.equal(big_coins, expected_coins)
+    assert torch.equal(actual_final, expected_final)
+    del big_coins
