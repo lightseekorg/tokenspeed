@@ -442,10 +442,13 @@ target and draft each store a single E4M3 index after normalization and RoPE.
 This experimental FlatKV option can change block selection and excludes
 bitwise numerics and monokernel decode.
 
-Ascend native DSA exposes BF16 KV cache storage in the runtime; model plugins
-may also supply packed DAV_2201 C8 INT8 latent rows (`int8` rows of 672 bytes:
-512 int8 latent channels, 64 BF16 RoPE channels, four FP32 per-128-channel
-scales and 16 alignment bytes).
+Ascend native DSA exposes BF16 KV cache storage in the runtime (`AttnConfig`
+continues to reject `kv_cache_dtype=torch.int8`). At the QCP prefill transport
+layer, `AscendQCPPrefillWorkspaceLayout` and `AscendQCPPrefillTransport` also
+accept 672-byte DAV_2201 C8 packed INT8 physical rows (`int8[..., 672]`: 512
+int8 latent channels, 64 BF16 RoPE channels, four FP32 per-128-channel scales
+and 16 alignment bytes) for model plugins whose cache recipe overrides the
+latent KV plane layout while keeping the base runtime config in BF16.
 
 ## MLA shapes
 

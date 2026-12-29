@@ -224,22 +224,31 @@ handoff or teardown. The process-group manager owns the communicator.
 
 #### History and current-row packing
 
-History includes only referenced pages, deduplicated by owner. One gather kernel
-copies cache rows into separate KV576 and optional Indexer-K128 send planes.
-HCCL receives each plane directly at its final attention address, so there's no
-whole-history packet to unpack. For degree one, the gather kernel writes the
-attention planes directly. Cold prefill skips history work.
+History includes only referenced pages, deduplicated by owner. The transport
+accepts two physical KV row widths declared by
+`AscendQCPPrefillWorkspaceLayout.kv_row_bytes`: 1,152-byte native BF16 rows
+(`bfloat16[..., 576]`, 576 16-bit words) and 672-byte DAV_2201 C8 packed INT8
+rows (`int8[..., 672]`, 336 16-bit words). One gather kernel copies cache rows
+into separate KV and optional Indexer-K128 send planes. HCCL receives each
+plane directly at its final attention address (reinterpreting packed INT8 rows
+as 336-word BF16 views for uneven all-gathers), so there's no whole-history
+packet to unpack. For degree one, the gather kernel writes the attention planes
+directly. Cold prefill skips history work.
 
 The kernel checks each 32-row tile for contiguous source slots and copies a
 matching run as one span. Arbitrary slot order keeps scalar row addresses; page
 order and tail lengths don't change the copied values.
 
-Current DSA projections pack Indexer-K128 and KV576 into 704 BF16 values per
-row; MLA carries only KV576. One uneven collective carries actual rows, then
-one kernel writes the padded current attention region, compact partial pages,
-and persistent owner caches. Complete current pages alias their attention
-region. Integer views preserve arbitrary BF16 bit patterns during byte copies.
-Cache inputs accept contiguous `[rows,width]` and `[rows,1,width]`.
+With an index plane, current rows pack Indexer-K128 and KV into 704 16-bit
+words per row for BF16 KV or 464 16-bit words per row for C8 INT8 KV. Without
+an index plane (split DSA or MLA), single-plane KV carries 576 words (BF16) or
+336 words (C8 INT8) directly without launching the packing copy. One uneven
+collective carries actual rows, then one kernel writes the padded current
+attention region, compact partial pages, and persistent owner caches. Complete
+current pages alias their attention region. Integer (`int16`) views preserve
+every bit of the physical row during copies—including BF16 NaN payloads as well
+as packed INT8 codes, scales, RoPE, and alignment padding. Cache inputs accept
+contiguous `[rows,width]` and `[rows,1,width]`.
 
 Packing and current writes also use 32-row tiles. Direct rows that share one
 contiguous ownership block reuse unpacked values for a bulk cache write.
