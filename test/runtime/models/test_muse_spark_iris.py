@@ -138,6 +138,7 @@ def _muse_boundary_norms(device):
 
 
 def test_cached_fp8_exchange_warmup(monkeypatch):
+    pytest.importorskip("iris")
     from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
 
     from tokenspeed.runtime.models import muse_spark

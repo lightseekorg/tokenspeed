@@ -312,6 +312,7 @@ class _AutotuneExecutor:
         *,
         config,
         forward,
+        token_to_kv_pool,
         input_buffers,
         prefill_graph,
         forward_step,
@@ -321,6 +322,7 @@ class _AutotuneExecutor:
     ):
         self.config = config
         self.model_runner = _ModelRunnerDouble(forward)
+        self.token_to_kv_pool = token_to_kv_pool
         self.input_buffers = input_buffers
         self.prefill_graph = prefill_graph
         self.forward_step = forward_step
@@ -445,6 +447,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
             prefill_only=prefill_only,
         ),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(32),
             positions_buf=torch.arange(32),
@@ -558,6 +561,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
             prefill_graph_max_tokens=prefill_graph_max_tokens,
         ),
         forward=forward,
+        token_to_kv_pool=torch.empty(0, dtype=torch.float8_e4m3fn),
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(32),
             positions_buf=torch.arange(32),
@@ -589,7 +593,6 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         lambda *args: events.append("save"),
     )
     executor.model_runner.model = ExtraExtends()
-    executor.token_to_kv_pool = torch.empty(0, dtype=torch.float8_e4m3fn)
     ModelExecutor.warm_kernels(executor)
     assert events == [
         "scrub",
@@ -635,6 +638,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
             query_shard_size=4,
         ),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.arange(32),
             positions_buf=torch.arange(32) * 10,
@@ -733,6 +737,7 @@ def test_decode_only_attention_tunes_on_a_decode_step(
             prefill_graph_max_tokens=64,
         ),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(32),
             positions_buf=torch.arange(32),
@@ -811,6 +816,7 @@ def test_pipeline_parallelism_does_not_run_unsupported_dummy_forward(
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(pp_size=2, disable_autotune=disabled),
         forward=unexpected_forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(32),
             positions_buf=torch.arange(32),
@@ -2384,6 +2390,7 @@ def test_startup_warmup_runs_on_the_serving_stream_only_on_npu(monkeypatch, is_n
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(chunked_prefill_size=16, prefill_only=True),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.arange(32),
             positions_buf=torch.arange(32),
@@ -2441,6 +2448,7 @@ def test_extend_warmup_scores_full_vocab_before_serving(
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(prefill_only=prefill_only, disable_autotune=True),
         forward=lambda **kwargs: LogitsProcessorOutput(next_token_logits=logits),
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(4, dtype=torch.int64),
             positions_buf=torch.arange(4),
