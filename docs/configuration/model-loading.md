@@ -34,9 +34,7 @@ checkpoint and `--dtype bfloat16` without selecting draft quantization.
 
 ### FutureTensor
 
-Install FutureTensor to load safetensors directly to the current CUDA device.
-The model can be a local
-directory or a Hugging Face repo ID.
+The model can be a local directory or a Hugging Face repo ID.
 
 ```bash
 ts serve ./model --load-format futuretensor
