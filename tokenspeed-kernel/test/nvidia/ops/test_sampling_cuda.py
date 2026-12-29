@@ -2687,3 +2687,82 @@ def test_chain_verify_deferred_rejects_invalid_contract() -> None:
             reject_draft_prob_threshold=1.0,
             deferred_target=small_deferred,
         )
+
+
+def test_chain_verify_deferred_zero_residual_falls_back_to_target_support() -> None:
+    """Deferred chain verify falls back to target support on zero residual."""
+    vocab, num_draft, bs = 65536, 2, 3
+    allowed = [512 * i for i in range(58)]
+    logits = torch.full((bs * num_draft, vocab), float("-inf"), device="cuda")
+    # Row 0: 58 equal allowed tokens, draft[0] = 1 - 57 * FP32(1/58) > x,
+    # coin = 1 - 2^-24 rejects proposal 0 with zero positive residual mass.
+    logits[0, allowed] = 0.0
+    logits[1, allowed] = 0.0
+    # Row 1: greedy winner 17 with draft prob 1.0 and coin 1.0 (zero residual).
+    logits[2, 17] = 4.0
+    logits[3, 17] = 4.0
+    # Row 2: all-NaN uncut target has zero target mass and emits vocab - 1.
+    logits[4].fill_(float("nan"))
+    logits[5].fill_(float("nan"))
+
+    temps = torch.ones((bs * num_draft,), dtype=torch.float32, device="cuda")
+    top_ks = torch.tensor(
+        [_TOP_K_DISABLED, _TOP_K_DISABLED, 1, 1, _TOP_K_DISABLED, _TOP_K_DISABLED],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    top_ps = torch.ones((bs * num_draft,), dtype=torch.float32, device="cuda")
+
+    tp_flat = torch.full(
+        (bs * num_draft, vocab), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    tp_flat, deferred = triton_large_vocab_softmax_deferred(
+        logits,
+        tp_flat,
+        temp_arr=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=False,
+    )
+    tp = fused_topk_topp_renorm(tp_flat, top_ks, top_ps, in_place_skip=True).view(
+        bs, num_draft, vocab
+    )
+
+    dp = torch.zeros((bs, num_draft, vocab), dtype=torch.float32, device="cuda")
+    x = float(torch.tensor(1.0 / 58.0, dtype=torch.float32).item())
+    p0 = float(torch.tensor(1.0 - 57.0 * x, dtype=torch.float32).item())
+    dp[0, 0, allowed] = x
+    dp[0, 0, 0] = p0
+    dp[1, 0, 17] = 1.0
+    dp[2, 0, 0] = 1.0
+
+    cands = torch.tensor([[0, 0], [0, 17], [0, 0]], dtype=torch.int32, device="cuda")
+    coins = torch.tensor(
+        [[1.0 - 2.0**-24, 0.5], [1.0, 0.5], [0.5, 0.5]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    final_coins = torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32, device="cuda")
+    predicts = torch.full((bs * num_draft,), -1, dtype=torch.int32, device="cuda")
+    accept_index = torch.full((bs, num_draft), -1, dtype=torch.int32, device="cuda")
+    accept_num = torch.zeros((bs,), dtype=torch.int32, device="cuda")
+
+    chain_speculative_sampling_target_only(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_num,
+        candidates=cands,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=final_coins,
+        target_probs=tp,
+        draft_probs=dp,
+        enable_pdl=False,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.0,
+        deferred_target=deferred,
+    )
+    assert accept_num.tolist() == [0, 0, 0]
+    drawn = predicts.view(bs, num_draft)[:, 0].tolist()
+    assert drawn[0] in allowed
+    assert drawn[1] == 17
+    assert drawn[2] == vocab - 1

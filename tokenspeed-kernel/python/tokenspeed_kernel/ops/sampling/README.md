@@ -310,8 +310,7 @@ For sampled verification, `sample_synthetic_targets` reads each request's
 target probabilities at `L - 1` directly. Position-keyed exponential-race
 sampling (`argmax_i p_i / E_i`, `E_i = -log(1 - u_i)`, equivalent to Gumbel-max
 without log-probabilities) skips all-zero tiles, reduces candidates per
-vocabulary block (2048-token tiles with 8 warps for vocabularies of at least
-2048 tokens, 1024-token tiles with 4 warps below that, with PDL handoffs when
+vocabulary block (1024-token tiles with 4 warps, with PDL handoffs when
 enabled), then selects the winner. Its two launches use temporary block-sized
 scratch rather than a full CDF; the ordinary verifier still runs before the
 synthetic output override. When `deferred_target` is supplied, uncut rows
@@ -381,9 +380,11 @@ outside bitwise envelopes (and without output logprobs),
 `triton_large_vocab_softmax_deferred`. Pass 1 is unchanged; pass 2 early-exits
 non-zero tiles of greedy and uncut rows, reduces tile 0 into per-row
 `row_state` and `row_stats` (`(gshift, inv_t, inv_sum)`), and materializes
-dense FP32 probabilities only for filtered rows. All per-row descriptors and
-partial buffers are allocated per call so no device memory is retained after
-release.
+dense FP32 probabilities only for filtered rows. When FP32 rounding leaves zero
+positive residual mass after a deferred chain rejection, the verifier falls
+back to the target distribution so it never emits a zero-probability or
+grammar-masked token. All per-row descriptors and partial buffers are allocated
+per call so no device memory is retained after release.
 
 ## Vocabulary-parallel top-k
 

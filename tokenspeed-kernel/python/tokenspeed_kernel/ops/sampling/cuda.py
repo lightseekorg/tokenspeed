@@ -221,6 +221,7 @@ if current_platform().is_nvidia:
                 "pool_idx_ptr",
                 "accept_num_ptr",
                 "tile_mass_ptr",
+                "target_mass_ptr",
                 "row_state_ptr",
                 "row_stats_ptr",
                 "tiles",
@@ -232,6 +233,7 @@ if current_platform().is_nvidia:
             pool_idx_ptr,
             accept_num_ptr,
             tile_mass_ptr,
+            target_mass_ptr,
             logits_ptr,
             row_state_ptr,
             row_stats_ptr,
@@ -269,6 +271,7 @@ if current_platform().is_nvidia:
                         & (state >= tile_start)
                         & (state < tile_start + block_v)
                     )
+                    target_sum = tl.where(in_tile, 1.0, 0.0).to(tl.float32)
                     if in_tile:
                         if acc < num_draft - 1:
                             if has_pool_idx:
@@ -286,10 +289,12 @@ if current_platform().is_nvidia:
                             p_w = tl.where(p_w > reject_thresh, 0.0, p_w)
                             tile_sum = tl.maximum(1.0 - p_w, 0.0).to(tl.float32)
                         else:
-                            tile_sum = tl.zeros((), dtype=tl.float32) + 1.0
+                            tile_sum = target_sum
                     else:
-                        tile_sum = tl.zeros((), dtype=tl.float32)
+                        tile_sum = target_sum
                     tl.store(tile_mass_ptr + row * tiles + tile, tile_sum)
+                    if acc < num_draft - 1:
+                        tl.store(target_mass_ptr + row * tiles + tile, target_sum)
                     if enable_pdl:
                         tl.extra.cuda.gdc_launch_dependents()
                     return
@@ -356,6 +361,8 @@ if current_platform().is_nvidia:
                 ).to(tl.float32)
                 p = tl.where(p > reject_thresh, 0.0, p)
                 diff = tl.maximum(q - p, 0.0)
+                if has_deferred:
+                    tl.store(target_mass_ptr + row * tiles + tile, tl.sum(q, axis=0))
             else:
                 diff = q
             tl.store(tile_mass_ptr + row * tiles + tile, tl.sum(diff, axis=0))
@@ -373,6 +380,7 @@ if current_platform().is_nvidia:
                 "accept_num_ptr",
                 "final_coins_ptr",
                 "tile_mass_ptr",
+                "target_mass_ptr",
                 "row_state_ptr",
                 "row_stats_ptr",
                 "tiles",
@@ -386,6 +394,7 @@ if current_platform().is_nvidia:
             accept_num_ptr,
             final_coins_ptr,
             tile_mass_ptr,
+            target_mass_ptr,
             logits_ptr,
             row_state_ptr,
             row_stats_ptr,
@@ -408,19 +417,33 @@ if current_platform().is_nvidia:
             if enable_pdl:
                 tl.extra.cuda.gdc_wait()
             row = tl.program_id(0).to(tl.int64)
+            acc = tl.load(accept_num_ptr + row).to(tl.int64)
             t_offs = tl.arange(0, pad_tiles)
             t_mask = t_offs < tiles
             masses = tl.load(
                 tile_mass_ptr + row * tiles + t_offs, mask=t_mask, other=0.0
             )
             total = tl.sum(masses, axis=0)
+            if has_deferred:
+                # FP32 rounding can leave zero positive residual mass after
+                # rejection even on valid support; fall back to the target law
+                # (as block verification does) instead of emitting vocab - 1.
+                use_target_fallback = (acc < num_draft - 1) & (total <= 0.0)
+                if use_target_fallback:
+                    masses = tl.load(
+                        target_mass_ptr + row * tiles + t_offs,
+                        mask=t_mask,
+                        other=0.0,
+                    )
+                    total = tl.sum(masses, axis=0)
+            else:
+                use_target_fallback = False
             cum = tl.cumsum(masses, axis=0)
             u = tl.load(final_coins_ptr + row).to(tl.float32) * total
             hit = t_mask & (masses > 0.0) & (cum > u)
             blk = tl.min(tl.where(hit, t_offs, tiles), axis=0)
             last_tile = tl.max(tl.where(t_mask & (masses > 0.0), t_offs, -1), axis=0)
             blk = tl.where(blk < tiles, blk, last_tile)
-            acc = tl.load(accept_num_ptr + row).to(tl.int64)
             sampled = (vocab_size - 1) + tl.zeros((), dtype=tl.int32)
             if (total > 0.0) & (blk >= 0):
                 if has_deferred:
@@ -486,7 +509,11 @@ if current_platform().is_nvidia:
                             mask=mask,
                             other=0.0,
                         ).to(tl.float32)
-                    if acc < num_draft - 1:
+                    if has_deferred:
+                        use_residual = (acc < num_draft - 1) & (~use_target_fallback)
+                    else:
+                        use_residual = acc < num_draft - 1
+                    if use_residual:
                         if has_pool_idx:
                             slot = tl.load(pool_idx_ptr + row).to(tl.int64)
                         else:
@@ -825,6 +852,15 @@ if current_platform().is_nvidia:
                     dtype=torch.float32,
                     device=target_probs.device,
                 )
+                target_mass = (
+                    torch.empty(
+                        (batch_size, tiles),
+                        dtype=torch.float32,
+                        device=target_probs.device,
+                    )
+                    if has_deferred
+                    else tile_mass
+                )
                 _triton_chain_verify_accept[(batch_size,)](
                     predicts,
                     accept_index,
@@ -857,6 +893,7 @@ if current_platform().is_nvidia:
                     pool_ptr,
                     accept_token_num,
                     tile_mass,
+                    target_mass,
                     logits_ptr,
                     row_state_ptr,
                     row_stats_ptr,
@@ -884,6 +921,7 @@ if current_platform().is_nvidia:
                     accept_token_num,
                     uniform_samples_for_final_sampling,
                     tile_mass,
+                    target_mass,
                     logits_ptr,
                     row_state_ptr,
                     row_stats_ptr,

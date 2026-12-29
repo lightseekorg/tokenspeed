@@ -653,14 +653,19 @@ capture and uses HCCL for the reduction. Full-vocabulary callers retain the
 ordinary gather, dtype, and sampling arithmetic described in the preceding
 paragraphs.
 
-Outside bitwise envelopes, dense FlashInfer block and synthetic verification
+Outside bitwise envelopes, FlashInfer block, synthetic, and eligible deferred
+standard chain verification (two to eight draft tokens without output logprobs)
 can reuse the FP32 softmax for unfiltered target rows when fused filtering is
 available and the vocabulary has at least 65,536 tokens. This skips a second
 FP32 sum and scale, so rounding can change a draw at a probability boundary
-even with a fixed seed. Greedy rows use the lowest ID with a maximal logit.
+even with a fixed seed, and `enable_output_logprobs` stays on the materialized
+renormalized path. Greedy rows use the lowest ID with a maximal logit.
 Filtered stochastic rows retain their usual Top-K and Top-P normalization.
-Standard chain verification keeps the second normalization for residual
-sampling, as do bitwise envelopes for every verification method.
+Deferred standard chain verification falls back to the target distribution if
+FP32 rounding leaves zero positive residual mass after rejection, matching
+block verification so a rejected row never emits a masked token. Materialized
+standard chain verification and bitwise envelopes keep the second normalization
+for every verification method.
 
 Sampled DSpark drafts can record greedy and unfiltered proposals directly
 when the fused filter skips those rows. With direct recording on the CUDA

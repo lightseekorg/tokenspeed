@@ -324,6 +324,7 @@ def test_flashinfer_block_verify_passes_pool_indexed_draft_probs_without_gather(
 
     monkeypatch.setattr(fi, "block_speculative_sampling", _capture_block)
     backend = fi.FlashInferSamplingBackend(_config())
+    backend._req_pool_indices_i32.fill_(-7)
 
     torch.manual_seed(0)
     recorded = _recorded_draft_probs()
@@ -339,6 +340,7 @@ def test_flashinfer_block_verify_passes_pool_indexed_draft_probs_without_gather(
     assert seen["draft_probs"].data_ptr() == recorded.data_ptr()
     assert seen["draft_pool_indices"].tolist() == [4, 1]
     assert seen["target_probs"].shape == (2, N, VOCAB)
+    assert (backend._req_pool_indices_i32 == -7).all()
 
 
 @pytest.mark.parametrize("method", ["standard", "synthetic"])

@@ -536,8 +536,9 @@ class FlashInferSamplingBackend(SamplingBackend):
         top_ps: torch.Tensor,
     ) -> torch.Tensor:
         """Build the target law for a fixed-width verify window."""
-        # Standard chain rejection draws from max(p - q, 0) without a
-        # target fallback. Preserve its original FP32 renormalization.
+        # Materialized standard chain rejection has no target fallback on empty
+        # residual mass; preserve out-of-place FP32 renormalization here. The
+        # deferred chain path below adds that target fallback on uncut rows.
         synthetic = self.config.synthetic_acceptance_length is not None
         if (
             (synthetic or self._block_verify)
@@ -1049,15 +1050,18 @@ class FlashInferSamplingBackend(SamplingBackend):
                     "block verification and synthetic acceptance on this backend "
                     "require recorded draft probabilities"
                 )
-            draft_pool_indices = (
-                self._req_pool_indices_for_kernels(pool_indices, bs)
-                if use_draft_prob
-                else None
-            )
-            can_defer = (
+            use_chain_draft_pool = (
                 use_draft_prob
                 and raw_draft_q is None
                 and not (self._block_verify and not synthetic)
+            )
+            draft_pool_indices = (
+                self._req_pool_indices_for_kernels(pool_indices, bs)
+                if use_chain_draft_pool
+                else None
+            )
+            can_defer = (
+                use_chain_draft_pool
                 and not self.config.enable_output_logprobs
                 and deferred_chain_verify_supports(
                     predicts=predict,
