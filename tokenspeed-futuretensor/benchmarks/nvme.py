@@ -50,17 +50,21 @@ def fio_baseline(paths, repeat):
     shards = sorted(paths, key=lambda path: path.stat().st_size, reverse=True)
     samples = {}
     for jobs, block_mib in [(1, 1), (2, 1), (4, 1), (4, 8)]:
+        readers = min(jobs, len(shards))
+        key = f"{readers}x{block_mib}MiB"
+        if key in samples:
+            continue
         command = [
             "fio", "--readonly", "--allow_file_create=0", "--invalidate=0", "--rw=read", "--direct=1",
             "--ioengine=io_uring", f"--bs={block_mib}M", "--iodepth=32", "--time_based", "--ramp_time=1", "--runtime=5",
             "--group_reporting", "--output-format=json"
         ]
-        for i, path in enumerate(shards[:jobs]):
+        for i, path in enumerate(shards[:readers]):
             command.extend([f"--name=reader{i}", f"--filename={path}"])
         result = json.loads(subprocess.check_output(command))["jobs"][0]
         if result["error"] or not result["read"]["bw_bytes"]:
             raise RuntimeError(f"Fail to measure read bandwidth with fio, error={result['error']}")
-        samples[f"{min(jobs, len(shards))}x{block_mib}MiB"] = result["read"]["bw_bytes"]
+        samples[key] = result["read"]["bw_bytes"]
     print(json.dumps({"repeat": repeat, "fio_Bps": samples}), flush=True)
     return max(samples.values())
 

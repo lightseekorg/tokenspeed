@@ -106,10 +106,13 @@ the runs and assign target ranks to each tensor or row partition first.
 
 ## Single-host NVMe reads
 
-Use an idle Linux host with four GPUs, NCCL 2.29 or later with host RMA,
-and fio with io_uring support. Install this checkout with `python -m pip install .`.
-Point each argument at an indexed checkpoint on the same local block device.
-Each GPU needs room for a full replica and the loader buffers.
+From `tokenspeed-futuretensor/`, run on an idle Linux host with four GPUs,
+NCCL 2.29 or later with host RMA, and fio with io_uring support. Install this
+checkout with `python -m pip install .`. Each of `--bf16`, `--fp8` and
+`--nvfp4` must be a checkpoint directory on the same local block device
+containing `model.safetensors.index.json` with `weight_map` and
+`metadata.total_size`, which is compared with the loaded bytes. Each GPU needs
+room for a full replica and the loader buffers.
 
 ```sh
 torchrun --standalone --nproc-per-node=4 benchmarks/nvme.py \
@@ -118,10 +121,12 @@ torchrun --standalone --nproc-per-node=4 benchmarks/nvme.py \
 
 Each repeat starts with a new read-only direct fio measurement on the largest
 BF16 shards. The first JSON line of the repeat reports the rates. Each reader
-uses a distinct shard at queue depth 32. The sweep uses
-1 MiB reads with one, two and four readers, then 8 MiB reads with four readers.
-Each sample runs for five seconds after one second of warmup. The fastest
-sample is a measured reference for this volume. Percentages can exceed 100%.
+uses a distinct shard at queue depth 32, so the reader count is capped by the
+number of BF16 shards and each distinct reader count and block size runs once.
+The sweep requests 1 MiB reads with one, two and four readers, then 8 MiB reads
+with four readers. Each sample runs for five seconds after one second of warmup.
+The fastest sample is a measured reference for this volume. Percentages can
+exceed 100%.
 
 The next lines cover the nine combinations serially. Each active rank keeps
 all tensors from `safe_open` on its GPU and checks names and total bytes against
