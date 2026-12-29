@@ -875,25 +875,37 @@ class DeepseekV41Monokernel:
             for i in sorted(self._fronted):
                 attn = self.model.layers[i].attn
                 kind = self._indexed.get(i)
-                tail = i in self._joining and not (
-                    i in self._engram_joining and r > self.layers[i].engram_max_rows
-                )
-                key = (
-                    kind,
-                    attn.compress_ratio if attn.compressor is not None else None,
-                    # Only the first layer starts without a boundary.
-                    i == 0 and self.enters(i, r),
-                    # The previous launch ended with this layer's boundary.
-                    i in self._front_mixes and i - 1 in self._joining,
-                    tail,
-                    (self.window, 0 if i in self._window_only else self.index_topk),
-                    tail and i in self._engram_joining,
-                    (i - 1 in self._folded, i in self._folded),
-                    self.token_mode(i, r),
-                    # The forward's last launch moves the step counter on.
-                    i == len(self.layers) - 1,
-                )
-                variants.setdefault(key, i)
+                last = i == len(self.layers) - 1
+                tails = [
+                    i in self._joining
+                    and not (
+                        i in self._engram_joining and r > self.layers[i].engram_max_rows
+                    )
+                ]
+                if last and self._capture:
+                    # A confidence-capturing draft's last launch ends
+                    # without its join.
+                    tails.append(False)
+                for tail in tails:
+                    key = (
+                        kind,
+                        attn.compress_ratio if attn.compressor is not None else None,
+                        # Only the first layer starts without a boundary.
+                        i == 0 and self.enters(i, r),
+                        # The previous launch ended with this layer's boundary.
+                        i in self._front_mixes and i - 1 in self._joining,
+                        tail,
+                        (
+                            self.window,
+                            0 if i in self._window_only else self.index_topk,
+                        ),
+                        tail and i in self._engram_joining,
+                        (i - 1 in self._folded, i in self._folded),
+                        self.token_mode(i, r),
+                        # The forward's last launch moves the step counter on.
+                        last,
+                    )
+                    variants.setdefault(key, i)
             for key, i in variants.items():
                 (
                     kind,
