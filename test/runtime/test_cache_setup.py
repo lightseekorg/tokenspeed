@@ -2294,6 +2294,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
         disable_cudagraph_memory_reserve=not probe,
         enforce_eager=False,
         enable_memory_saver=False,
+        kvstore_release_checkpoint_cache=False,
         gpu_memory_utilization=0.9,
         gpu_memory_reserve_gib=0.0,
         device="cuda",

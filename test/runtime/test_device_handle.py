@@ -279,6 +279,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         enforce_eager=False,
         enable_memory_saver=False,
         enable_kvstore=False,
+        kvstore_release_checkpoint_cache=False,
         # Read where the Host cache executor is built: no Host tier and no
         # shared L2 pool here.
         has_host_tier=False,
