@@ -1689,6 +1689,7 @@ def _stage2_wide_launch_metadata(grid, kernel, args):
     }
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=_stage2_wide_launch_metadata,
     do_not_specialize=["EM", "token_num"],
