@@ -365,6 +365,69 @@ def test_fused_small_k_verify_top_p_one_keeps_tiny_weight(top_k):
     assert pred[0].item() == 20
 
 
+@pytest.mark.parametrize(
+    "dtype,val0",
+    [
+        (torch.bfloat16, -0.0),
+        (torch.float32, -0.0),
+        (torch.float32, -1e-8),
+    ],
+)
+def test_fused_small_k_verify_fp32_prob_tie_break(dtype, val0):
+    """Verify verify() breaks -0.0/+0.0 and FP32-probability ties by ascending token ID."""
+    device = torch.device("cuda")
+    vocab = 32768
+    bs, n = 2, 4
+    logits = torch.full((bs * n, vocab), -float("inf"), dtype=dtype, device=device)
+    logits[:, 0] = val0
+    logits[:, 1] = 0.0
+    logits[:, 2] = 0.0
+    temps = torch.ones((bs * n,), dtype=torch.float32, device=device)
+    top_ks = torch.full((bs * n,), 2, dtype=torch.int32, device=device)
+    top_ps = torch.ones((bs * n,), dtype=torch.float32, device=device)
+    # Native FP32 softmax gives IDs 0, 1, 2 equal probability 1/3 -> Top-K=2 keeps IDs 0 and 1.
+    # Req 0 proposes ID 0 (must accept all 3 steps); Req 1 proposes ID 2 (must reject at step 0).
+    candidates = torch.tensor(
+        [
+            [0, 0, 0, 0],
+            [0, 2, 0, 0],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    draft_probs = torch.zeros((bs, n, vocab), dtype=torch.float32, device=device)
+    draft_probs[0, :, 0] = 0.5
+    draft_probs[1, 0, 2] = 0.5
+    coins = torch.full((bs, n), 1e-5, dtype=torch.float32, device=device)
+    final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device=device)
+    pred = torch.zeros(bs * n, dtype=torch.int32, device=device)
+    acc_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+    acc_len = torch.zeros(bs, dtype=torch.int32, device=device)
+
+    fused_small_k_chain_verify(
+        logits=logits,
+        temperatures=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        candidates=candidates,
+        coins=coins,
+        final_coins=final_coins,
+        draft_probs=draft_probs,
+        draft_pool_indices=None,
+        predicts=pred,
+        accept_index=acc_idx,
+        accept_token_num=acc_len,
+        max_k=FUSED_SMALL_K_MAX_K,
+        reject_draft_prob_threshold=1.01,
+        seed_unscored_argmax=False,
+        enable_pdl=False,
+    )
+    assert acc_len.tolist() == [3, 0]
+    assert pred[0:3].tolist() == [0, 0, 0]
+    assert pred[3].item() in (0, 1)
+    assert pred[4].item() in (0, 1)
+
+
 def test_fused_small_k_verify_fallback_seed_unscored_argmax():
     """Verify fallback verify seeds rejected suffix predicts when seed_unscored_argmax=True."""
     device = torch.device("cuda")
@@ -508,10 +571,28 @@ def test_fused_small_k_no_recompile_across_runtime_shapes():
             enable_pdl=False,
         )
 
+    from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
+        _small_k_bounds_kernel,
+        _small_k_fallback_sample_kernel,
+        _small_k_fallback_verify_kernel,
+        _small_k_merge_joint_sample_kernel,
+        _small_k_scan_kernel,
+        _small_k_sparse_chain_verify_kernel,
+        _small_k_verify_merge_renorm_kernel,
+    )
+
     # Warm up once.
     run_both(4, 20, 0.95)
     torch.cuda.synchronize()
-    with assert_no_triton_compile():
+    with assert_no_triton_compile(
+        _small_k_bounds_kernel,
+        _small_k_scan_kernel,
+        _small_k_merge_joint_sample_kernel,
+        _small_k_fallback_sample_kernel,
+        _small_k_verify_merge_renorm_kernel,
+        _small_k_sparse_chain_verify_kernel,
+        _small_k_fallback_verify_kernel,
+    ):
         for bs, k_val, p_val in [
             (1, 1, 1.0),
             (7, 5, 0.9),

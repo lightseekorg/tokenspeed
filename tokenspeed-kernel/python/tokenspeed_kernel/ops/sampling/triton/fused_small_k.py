@@ -67,16 +67,30 @@ def _combine_max_i32(a, b):
 
 
 @triton.jit
+def _canonical_ordered_key16(x):
+    # Canonicalize -0.0 to +0.0 so both zeros receive identical ordered keys.
+    return _ordered_key16(tl.where(x == 0.0, tl.zeros_like(x), x))
+
+
+@triton.jit
+def _canonical_ordered_key32(x):
+    # Canonicalize -0.0 to +0.0 so both zeros receive identical ordered keys.
+    return _ordered_key32(tl.where(x == 0.0, tl.zeros_like(x), x))
+
+
+@triton.jit
 def _decode_key_value(vkey, IS_16BIT: tl.constexpr, IS_BF16: tl.constexpr):
     if IS_16BIT:
         bits = tl.where(vkey >= 0x8000, vkey ^ 0x8000, vkey ^ 0xFFFF).to(tl.uint16)
         if IS_BF16:
             return bits.to(tl.bfloat16, bitcast=True).to(tl.float32)
         return bits.to(tl.float16, bitcast=True).to(tl.float32)
-    bits = tl.where(vkey >= 0x80000000, vkey ^ 0x80000000, vkey ^ 0xFFFFFFFF).to(
-        tl.uint32
-    )
-    return bits.to(tl.float32, bitcast=True)
+    else:
+        v64 = vkey.to(tl.int64)
+        bits = tl.where(v64 >= 0x80000000, v64 ^ 0x80000000, v64 ^ 0xFFFFFFFF).to(
+            tl.uint32
+        )
+        return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -127,9 +141,9 @@ def _small_k_bounds_kernel(
         valid = col < vocab_size
         x = tl.load(row_base + col.to(tl.int64), mask=valid, other=-float("inf"))
         if IS_16BIT:
-            vk = _ordered_key16(x).to(tl.int64)
+            vk = _canonical_ordered_key16(x).to(tl.int64)
         else:
-            vk = _ordered_key32(x.to(tl.float32))
+            vk = _canonical_ordered_key32(x.to(tl.float32))
         key = tl.where(
             valid, (vk << 24) | (_FUSED_SMALL_K_COL_MASK - col.to(tl.int64)), -1
         )
@@ -160,6 +174,7 @@ def _small_k_scan_kernel(
     COMPUTE_STATS: tl.constexpr,
     INCLUSIVE_TIES: tl.constexpr,
     IS_16BIT: tl.constexpr,
+    IS_BF16: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     """Single-pass vectorized scan collecting candidates >= safe_bound (+ global softmax stats)."""
@@ -184,11 +199,11 @@ def _small_k_scan_kernel(
         eviction_policy="evict_first",
     )
 
+    temp = tl.load(temp_ptr + row).to(tl.float32)
+    xf = x.to(tl.float32)
     if COMPUTE_STATS:
-        temp = tl.load(temp_ptr + row).to(tl.float32)
         inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
         zero_inv_t = inv_t == 0.0
-        xf = x.to(tl.float32)
         bmax = tl.max(xf, axis=0)
         shift = tl.where(zero_inv_t, 0.0, bmax)
         bexp = tl.where(
@@ -202,11 +217,20 @@ def _small_k_scan_kernel(
         tl.store(out_sum_ptr + off, bsum)
 
     if IS_16BIT:
-        vk = _ordered_key16(x)
+        vk = _canonical_ordered_key16(x)
+    else:
+        vk = _canonical_ordered_key32(xf)
+
+    if COMPUTE_STATS:
         hit = valid & (vk >= safe_vk)
     else:
-        vk = _ordered_key32(x.to(tl.float32))
-        hit = valid & (vk >= safe_vk)
+        # Preserve distinct logits within FP32 exp2 rounding tolerance of
+        # safe_val so verify merges and breaks FP32 probability ties by
+        # ascending token ID, matching native softmax + fused_topk_topp_renorm.
+        safe_val = _decode_key_value(safe_vk, IS_16BIT, IS_BF16)
+        margin = tl.maximum(temp, 0.0) * 1.0e-6
+        near_tie = (safe_val != -float("inf")) & (xf >= safe_val - margin)
+        hit = valid & ((vk >= safe_vk) | near_tie)
 
     n_hit = tl.sum(hit.to(tl.int32), axis=0)
     if n_hit == 1:
@@ -613,51 +637,98 @@ def _small_k_verify_merge_renorm_kernel(
             tl.extra.cuda.gdc_launch_dependents()
         return
 
-    offs = tl.arange(0, MERGE_BLOCK)
-    row_base = cand_keys_ptr + row * CAP
-    k0 = tl.load(row_base + offs.to(tl.int64), mask=offs < cnt, other=-1)
-    best = tl.topk(k0, K_PAD)
-    pos = MERGE_BLOCK
-    while pos < cnt:
-        idx = pos + offs
-        k_next = tl.load(row_base + idx.to(tl.int64), mask=idx < cnt, other=-1)
-        cand = tl.topk(k_next, K_PAD)
-        merged = tl.reshape(tl.join(best, cand), (2 * K_PAD,))
-        best = tl.topk(merged, K_PAD)
-        pos += MERGE_BLOCK
-
     k = tl.load(top_ks_ptr + row)
     top_p = tl.load(top_ps_ptr + row).to(tl.float32)
     temp = tl.load(temp_ptr + row).to(tl.float32)
-
-    gcol = (_FUSED_SMALL_K_COL_MASK - (best & _FUSED_SMALL_K_COL_MASK)).to(tl.int32)
-    vkey = best >> 24
-    vals = _decode_key_value(vkey, IS_16BIT, IS_BF16)
-    ranks = tl.arange(0, K_PAD)
-    valid = (best >= 0) & (gcol < vocab_size) & (ranks < k)
-
-    # Guard against NaN / all -inf / negative temperature.
-    vmax = tl.max(tl.where(valid, vals, -float("inf")), axis=0)
-    any_nan = tl.sum((valid & (vals != vals)).to(tl.int32), axis=0) > 0
-    if any_nan | (vmax == -float("inf")) | (temp < 0.0):
+    if temp < 0.0:
         tl.atomic_max(req_fallback_ptr + req, 1)
         if ENABLE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
         return
 
+    offs = tl.arange(0, MERGE_BLOCK)
+    row_base = cand_keys_ptr + row * CAP
+    m0 = offs < cnt
+    k0 = tl.load(row_base + offs.to(tl.int64), mask=m0, other=-1)
+    v0 = _decode_key_value(k0 >> 24, IS_16BIT, IS_BF16)
+    vmax = tl.max(tl.where(m0, v0, -float("inf")), axis=0)
+    any_nan = tl.sum((m0 & (v0 != v0)).to(tl.int32), axis=0) > 0
+    pos = MERGE_BLOCK
+    while pos < cnt:
+        idx = pos + offs
+        m_next = idx < cnt
+        k_next = tl.load(row_base + idx.to(tl.int64), mask=m_next, other=-1)
+        v_next = _decode_key_value(k_next >> 24, IS_16BIT, IS_BF16)
+        vmax = tl.maximum(vmax, tl.max(tl.where(m_next, v_next, -float("inf")), axis=0))
+        any_nan = any_nan | (
+            tl.sum((m_next & (v_next != v_next)).to(tl.int32), axis=0) > 0
+        )
+        pos += MERGE_BLOCK
+
+    if any_nan | (vmax == -float("inf")):
+        tl.atomic_max(req_fallback_ptr + req, 1)
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
+    zero_inv_t = inv_t == 0.0
+
+    # Rank candidates by FP32 unnormalized probability weight descending, then
+    # ascending token ID (matching native softmax -> fused_topk_topp_renorm).
+    if zero_inv_t:
+        p0 = k0
+    else:
+        w0 = tl.where(m0 & (v0 != -float("inf")), tl.exp2((v0 - vmax) * inv_t), 0.0)
+        p0 = tl.where(
+            m0,
+            (w0.to(tl.uint32, bitcast=True).to(tl.int64) << 24)
+            | (k0 & _FUSED_SMALL_K_COL_MASK),
+            -1,
+        )
+    best = tl.topk(p0, K_PAD)
+    pos = MERGE_BLOCK
+    while pos < cnt:
+        idx = pos + offs
+        m_next = idx < cnt
+        k_next = tl.load(row_base + idx.to(tl.int64), mask=m_next, other=-1)
+        if zero_inv_t:
+            p_next = k_next
+        else:
+            v_next = _decode_key_value(k_next >> 24, IS_16BIT, IS_BF16)
+            w_next = tl.where(
+                m_next & (v_next != -float("inf")),
+                tl.exp2((v_next - vmax) * inv_t),
+                0.0,
+            )
+            p_next = tl.where(
+                m_next,
+                (w_next.to(tl.uint32, bitcast=True).to(tl.int64) << 24)
+                | (k_next & _FUSED_SMALL_K_COL_MASK),
+                -1,
+            )
+        cand = tl.topk(p_next, K_PAD)
+        merged = tl.reshape(tl.join(best, cand), (2 * K_PAD,))
+        best = tl.topk(merged, K_PAD)
+        pos += MERGE_BLOCK
+
+    gcol = (_FUSED_SMALL_K_COL_MASK - (best & _FUSED_SMALL_K_COL_MASK)).to(tl.int32)
+    ranks = tl.arange(0, K_PAD)
+    valid = (best >= 0) & (gcol < vocab_size) & (ranks < k)
+
     if k == 1:
-        # Exact canonical one-hot at lowest-index argmax (best[0] already breaks ties by lowest ID).
+        # Exact canonical one-hot at lowest-index FP32-probability argmax.
         probs = tl.where(ranks == 0, 1.0, 0.0)
         ids = tl.where(ranks == 0, gcol, vocab_size)
     else:
-        inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
-        zero_inv_t = inv_t == 0.0
-        shift = tl.where(zero_inv_t, 0.0, vmax)
-        w = tl.where(
-            valid & ((vals != -float("inf")) | zero_inv_t),
-            tl.exp2((vals - shift) * inv_t),
-            0.0,
-        )
+        if zero_inv_t:
+            w = tl.where(valid, 1.0, 0.0)
+        else:
+            w = tl.where(
+                valid,
+                (best >> 24).to(tl.uint32).to(tl.float32, bitcast=True),
+                0.0,
+            )
         sum_k = tl.sum(w, axis=0)
         if (sum_k <= 0.0) | (sum_k != sum_k):
             tl.atomic_max(req_fallback_ptr + req, 1)
@@ -1474,6 +1545,7 @@ def triton_fused_small_k_sample(
             COMPUTE_STATS=True,
             INCLUSIVE_TIES=True,
             IS_16BIT=is_16,
+            IS_BF16=is_bf16,
             ENABLE_PDL=enable_pdl,
             num_warps=4,
             **pdl_kw,
@@ -1611,8 +1683,9 @@ def triton_fused_small_k_chain_verify(
             CAP=_FUSED_SMALL_K_CAP,
             BLOCK_V=_FUSED_SMALL_K_VERIFY_SCAN_BLOCK,
             COMPUTE_STATS=False,
-            INCLUSIVE_TIES=False,
+            INCLUSIVE_TIES=True,
             IS_16BIT=is_16,
+            IS_BF16=is_bf16,
             ENABLE_PDL=enable_pdl,
             num_warps=4,
             **pdl_kw,

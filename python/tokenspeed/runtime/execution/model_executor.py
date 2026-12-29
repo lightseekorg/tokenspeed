@@ -1645,9 +1645,14 @@ class ModelExecutor:
                 positions=positions,
                 **self._model_input_kwargs(num_tokens, ctx.bs, rows),
             )
-            # Extend warmup never samples, including on prefill-only workers.
+            # Extend warmup never samples live requests, including on
+            # prefill-only workers; compile eager prefill sampling kernels on a
+            # scratch row so the first live prefill incurs no JIT stall.
             if self.full_vocab_topk is not None:
                 self.full_vocab_topk.prepare(logits_output.next_token_logits)
+            self.sampling_backend.warmup_prefill_sampling(
+                logits_output.next_token_logits
+            )
             del logits_output
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)

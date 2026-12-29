@@ -516,6 +516,14 @@ class SamplingBackend(ABC):
                 )
             )
 
+    def warmup_prefill_sampling(self, logits: torch.Tensor | None) -> None:
+        """Compile eager prefill sampling kernels during startup warmup.
+
+        Implementations must address only scratch/padding state and must not
+        advance any request RNG state. Default is a no-op.
+        """
+        del logits
+
     def broadcast_verify_outputs(self) -> None:
         """Broadcast the packed verify triple from tp_group[0] in one collective.
 

@@ -48,7 +48,10 @@ from tokenspeed_kernel.ops.sampling.draft import (
 )
 from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
 from tokenspeed_kernel.ops.sampling.fused_small_k import (
+    FUSED_SMALL_K_MAX_DRAFT,
     FUSED_SMALL_K_MAX_K,
+    FUSED_SMALL_K_MAX_VOCAB,
+    FUSED_SMALL_K_MIN_VOCAB,
     fused_small_k_chain_verify,
     fused_small_k_sample,
     fused_small_k_supports,
@@ -81,7 +84,10 @@ __all__ = [
     "eagle4_shard_topk",
     "blockwise_logprobs",
     "chain_verify_coins",
+    "FUSED_SMALL_K_MAX_DRAFT",
     "FUSED_SMALL_K_MAX_K",
+    "FUSED_SMALL_K_MAX_VOCAB",
+    "FUSED_SMALL_K_MIN_VOCAB",
     "FullVocabTopK",
     "fused_small_k_chain_verify",
     "fused_small_k_sample",

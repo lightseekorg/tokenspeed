@@ -26,7 +26,10 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling import (
+    FUSED_SMALL_K_MAX_DRAFT,
     FUSED_SMALL_K_MAX_K,
+    FUSED_SMALL_K_MAX_VOCAB,
+    FUSED_SMALL_K_MIN_VOCAB,
 )
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import (
@@ -250,6 +253,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         # membership changes in prepare_step().
         self._all_small_k_batch: bool = False
         self._small_k_epoch: int = -1
+        self._fused_small_k_sample_warmed: bool = False
         # Reusable 4-slot contiguous CPU pinned ring buffers for legacy coin H2D
         # refills (eliminates 2x per-step cudaHostAlloc/cudaFreeHost on
         # ts-forward; resides strictly in host pinned RAM with 0 B GPU memory).
@@ -578,21 +582,54 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         return token_ids, self._top_k_pool.index_select(0, pool_indices)
 
-    def _can_use_fused_small_k_backend(self, num_tokens_per_req: int) -> bool:
-        """Whether this backend configuration can route small-K batches to the fused path."""
+    def _can_use_fused_small_k_sample(self) -> bool:
+        """Whether eager single-token sample() can route small-K batches to the fused path."""
+        return (
+            self._SUPPORTS_FUSED_SMALL_K
+            and not self._dspark_sampling
+            and self.config.sampling_stream != "per-request"
+            and not self.config.draft_tree
+            and self._dp_comm is None
+            and FUSED_SMALL_K_MIN_VOCAB
+            <= self.config.vocab_size
+            <= FUSED_SMALL_K_MAX_VOCAB
+        )
+
+    def _can_use_fused_small_k_verify(self, num_tokens_per_req: int) -> bool:
+        """Whether multi-token verify() (eager and decode CUDA graphs) can use the fused path."""
+        return (
+            self._can_use_fused_small_k_sample()
+            and 2 <= num_tokens_per_req <= FUSED_SMALL_K_MAX_DRAFT
+            and not self._block_verify
+            and self.config.synthetic_acceptance_length is None
+        )
+
+    def warmup_prefill_sampling(self, logits: torch.Tensor | None) -> None:
+        """Compile fused small-K prefill sampling kernels on a 1-row scratch call."""
         if (
-            not self._SUPPORTS_FUSED_SMALL_K
-            or self._dspark_sampling
-            or self.config.sampling_stream == "per-request"
-            or self.config.draft_tree
-            or self._dp_comm is not None
+            self._fused_small_k_sample_warmed
+            or logits is None
+            or logits.ndim != 2
+            or logits.shape[0] == 0
+            or not self._can_use_fused_small_k_sample()
         ):
-            return False
-        if num_tokens_per_req > 1 and (
-            self._block_verify or self.config.synthetic_acceptance_length is not None
-        ):
-            return False
-        return True
+            return
+        row_logits = logits[:1]
+        if not fused_small_k_supports(row_logits, num_draft=1):
+            return
+        device = row_logits.device
+        fused_small_k_sample(
+            row_logits,
+            torch.ones((1,), dtype=torch.float32, device=device),
+            torch.ones((1,), dtype=torch.int32, device=device),
+            torch.ones((1,), dtype=torch.float32, device=device),
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            torch.empty((1,), dtype=torch.int32, device=device),
+            max_k=FUSED_SMALL_K_MAX_K,
+            enable_pdl=None,
+        )
+        self._fused_small_k_sample_warmed = True
 
     def _set_small_k_mode(self, enabled: bool) -> None:
         if enabled == self._all_small_k_batch:
@@ -617,9 +654,13 @@ class FlashInferSamplingBackend(SamplingBackend):
             num_tokens_per_req=num_tokens_per_req,
         )
         if self._small_k_epoch != self._batch_composition_epoch:
-            all_small_k = bool(sampling_params_list) and all(
-                sp.temperature == 0.0 or (1 <= sp.top_k <= FUSED_SMALL_K_MAX_K)
-                for sp in sampling_params_list
+            all_small_k = (
+                self._can_use_fused_small_k_sample()
+                and bool(sampling_params_list)
+                and all(
+                    sp.temperature == 0.0 or (1 <= sp.top_k <= FUSED_SMALL_K_MAX_K)
+                    for sp in sampling_params_list
+                )
             )
             self._set_small_k_mode(all_small_k)
             self._small_k_epoch = self._batch_composition_epoch
@@ -630,7 +671,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         super().prepare_capture(bs=bs, num_tokens_per_req=num_tokens_per_req)
 
     def cuda_graph_capture_variants(self, num_tokens_per_req: int) -> tuple[str, ...]:
-        if self._can_use_fused_small_k_backend(num_tokens_per_req):
+        if self._can_use_fused_small_k_verify(num_tokens_per_req):
             return (
                 CUDA_GRAPH_VARIANT_DEFAULT,
                 CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
@@ -651,7 +692,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._small_k_epoch = -1
 
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
-        if self._all_small_k_batch and self._can_use_fused_small_k_backend(
+        if self._all_small_k_batch and self._can_use_fused_small_k_verify(
             num_tokens_per_req
         ):
             return CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K
@@ -818,7 +859,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             )
             if (
                 self._all_small_k_batch
-                and self._can_use_fused_small_k_backend(1)
+                and self._can_use_fused_small_k_sample()
                 and fused_small_k_supports(logits, num_draft=1)
             ):
                 bs = logits.shape[0]
@@ -1073,7 +1114,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                 )
             use_fused_small_k_verify = (
                 self._all_small_k_batch
-                and self._can_use_fused_small_k_backend(n)
+                and self._can_use_fused_small_k_verify(n)
                 and use_draft_prob
                 and not dp_sampling
                 and raw_draft_probs is not None

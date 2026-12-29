@@ -106,31 +106,48 @@ def _check_on_cuda():
             sample_snapshot = torch.empty((bs,), dtype=torch.int32, device="cuda")
             candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
             req_slots = torch.arange(1, bs + 1, dtype=torch.int32, device="cuda")
-            # GDN retained-round buffers (B1)
+            # GDN retained-round buffers (B1) seeded with known nonzero values.
             layers, H, HV, K, V, cap, taps = 2, 4, 8, 128, 128, 16, 3
             channels = 2 * H * K + HV * V
-            records = torch.zeros(
-                (layers, pool + 2, cap, H * K + HV * (V + 1)),
-                device="cuda",
-                dtype=torch.float32,
+            g_gdn = torch.Generator(device="cuda").manual_seed(777)
+            records = (
+                torch.randn(
+                    (layers, pool + 2, cap, H * K + HV * (V + 1)),
+                    generator=g_gdn,
+                    device="cuda",
+                    dtype=torch.float32,
+                )
+                * 0.1
             )
-            ring = torch.zeros(
-                (layers, pool + 2, taps + width, channels),
-                device="cuda",
-                dtype=torch.bfloat16,
+            records[..., H * K + HV * V :] = -0.1
+            ring = (
+                torch.randn(
+                    (layers, pool + 2, taps + width, channels),
+                    generator=g_gdn,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                * 0.1
             )
             slot_state = torch.zeros((pool + 2, 2), device="cuda", dtype=torch.int32)
             slot_state[1 : bs + 1, 0] = cap - width + 1
+            slot_state[1 : bs + 1, 1] = 2
             gdn_states = [
                 (
-                    torch.zeros(
+                    torch.randn(
                         (pool + 2, channels, taps),
+                        generator=g_gdn,
                         device="cuda",
                         dtype=torch.bfloat16,
-                    ),
-                    torch.zeros(
-                        (pool + 2, HV, V, K), device="cuda", dtype=torch.float32
-                    ),
+                    )
+                    * 0.1,
+                    torch.randn(
+                        (pool + 2, HV, V, K),
+                        generator=g_gdn,
+                        device="cuda",
+                        dtype=torch.float32,
+                    )
+                    * 0.1,
                 )
                 for _ in range(layers)
             ]
@@ -162,12 +179,32 @@ def _check_on_cuda():
             prep_len = torch.zeros(bs, device="cuda", dtype=torch.int32)
             prep_head = torch.zeros(bs, device="cuda", dtype=torch.int32)
 
+        assert backend.cuda_graph_capture_variants(1) == (CUDA_GRAPH_VARIANT_DEFAULT,)
         assert backend.cuda_graph_capture_variants(width) == (
             CUDA_GRAPH_VARIANT_DEFAULT,
             CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
         )
         assert backend._cpu_coins_ring is not None
         assert backend._cpu_final_coins_ring is not None
+
+        # Warm eager prefill small-K sampling kernels on a scratch row before
+        # serving or VMM release cycles, ensuring zero RNG or allocator leakage.
+        backend.warmup_prefill_sampling(sample_logits)
+        assert backend._fused_small_k_sample_warmed
+
+        init_gdn_states = [(c.cpu().clone(), s.cpu().clone()) for c, s in gdn_states]
+
+        def reset_gdn_inputs(n: int = bs) -> None:
+            for (conv_t, state_t), (init_c, init_s) in zip(
+                gdn_states, init_gdn_states, strict=True
+            ):
+                conv_t.copy_(init_c)
+                state_t.copy_(init_s)
+            slot_state.zero_()
+            slot_state[1 : n + 1, 0] = cap - width + 1
+            slot_state[1 : n + 1, 1] = 2
+            prep_len.fill_(99)
+            prep_head.fill_(99)
 
         params = [
             SamplingParams(temperature=0.7, top_k=20, top_p=0.95, seed=1000 + i)
@@ -232,7 +269,6 @@ def _check_on_cuda():
             return sample_snapshot, v_pred, v_len
 
         def run_interstep_work(n: int = bs):
-            slot_state[1 : n + 1, 0] = cap - width + 1
             gdn_retained_round(
                 records,
                 ring,
@@ -256,8 +292,23 @@ def _check_on_cuda():
                 taps=taps,
             )
 
+        reset_gdn_inputs(2)
         run_interstep_work(2)
+        reset_gdn_inputs(bs)
         run_interstep_work(bs)
+        torch.cuda.synchronize()
+        expected_gdn_states = [
+            (c.cpu().clone(), s.cpu().clone()) for c, s in gdn_states
+        ]
+        expected_prep_len = prep_len.cpu().clone()
+        expected_prep_head = prep_head.cpu().clone()
+        for layer_idx in range(layers):
+            assert not torch.equal(
+                expected_gdn_states[layer_idx][1], init_gdn_states[layer_idx][1]
+            ), f"layer {layer_idx}: GDN fold must write nonzero dense state delta"
+        assert expected_prep_len.tolist() == [0] * bs
+        assert expected_prep_head.tolist() == [2] * bs
+
         run_graph_work()
         graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
@@ -287,6 +338,9 @@ def _check_on_cuda():
             records,
             ring,
             slot_state,
+            prep_len,
+            prep_head,
+            *(t for pair in gdn_states for t in pair),
         ]
         snapshots = [
             (t, t.data_ptr(), t.detach().view(torch.uint8).cpu().clone())
@@ -294,7 +348,6 @@ def _check_on_cuda():
         ]
 
         for cycle in range(3):
-            run_interstep_work(bs)
             torch.cuda.synchronize()
             torch._C._cuda_clearCublasWorkspaces()
             gc.collect()
@@ -320,11 +373,18 @@ def _check_on_cuda():
             with torch.cuda.stream(stream):
                 graph.replay()
             stream.synchronize()
+            reset_gdn_inputs(bs)
             run_interstep_work(bs)
             torch.cuda.synchronize()
             assert torch.equal(g_s_out.cpu(), expected_s)
             assert torch.equal(g_v_pred.cpu(), expected_vp)
             assert torch.equal(g_v_len.cpu(), expected_vl)
+            assert torch.equal(prep_len.cpu(), expected_prep_len)
+            assert torch.equal(prep_head.cpu(), expected_prep_head)
+            for layer_idx, (conv_t, state_t) in enumerate(gdn_states):
+                exp_c, exp_s = expected_gdn_states[layer_idx]
+                assert torch.equal(conv_t.cpu(), exp_c)
+                assert torch.equal(state_t.cpu(), exp_s)
         graph.reset()
     finally:
         register_workspace_region(None)
@@ -370,13 +430,30 @@ def test_flashinfer_small_k_auto_routing():
         device="cuda",
     )
     backend = FlashInferSamplingBackend(base_cfg)
-    assert backend.cuda_graph_capture_variants(1) == (
-        CUDA_GRAPH_VARIANT_DEFAULT,
-        CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
-    )
+    # Only supported multi-token verify widths (2..8) advertise a second decode graph.
+    assert backend.cuda_graph_capture_variants(1) == (CUDA_GRAPH_VARIANT_DEFAULT,)
     assert backend.cuda_graph_capture_variants(width) == (
         CUDA_GRAPH_VARIANT_DEFAULT,
         CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
+    )
+    assert backend.cuda_graph_capture_variants(9) == (CUDA_GRAPH_VARIANT_DEFAULT,)
+
+    # Vocabularies outside [FUSED_SMALL_K_MIN_VOCAB, FUSED_SMALL_K_MAX_VOCAB] stay default-only.
+    small_vocab_backend = FlashInferSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order="blockwise",
+            enable_packed_verify=False,
+            max_bs=bs,
+            max_draft_tokens_per_req=width,
+            max_req_pool_size=pool,
+            vocab_size=1024,
+            device="cuda",
+        )
+    )
+    assert small_vocab_backend.cuda_graph_capture_variants(width) == (
+        CUDA_GRAPH_VARIANT_DEFAULT,
     )
 
     # Full backend and per-request stream stay on default-only capture.
@@ -416,6 +493,7 @@ def test_flashinfer_small_k_auto_routing():
         ]
     )
     backend.prepare_step([1, 2, 3, 4], [1, 2, 3, 4], small_k_params, width)
+    assert backend.cuda_graph_replay_variant(1) == CUDA_GRAPH_VARIANT_DEFAULT
     assert (
         backend.cuda_graph_replay_variant(width)
         == CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K
@@ -474,6 +552,64 @@ def test_flashinfer_small_k_auto_routing():
         backend.cuda_graph_replay_variant(width)
         == CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K
     )
+
+    # warmup_prefill_sampling compiles fused small-K sample() kernels without
+    # touching request RNG state, so the first live prefill sample does not JIT.
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
+        _small_k_bounds_kernel,
+        _small_k_fallback_sample_kernel,
+        _small_k_merge_joint_sample_kernel,
+        _small_k_scan_kernel,
+    )
+
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
+    prefill_logits = torch.randn((bs, vocab), dtype=torch.bfloat16, device="cuda")
+    valid_lens = torch.ones((pool + 1,), dtype=torch.int32, device="cuda")
+    backend.warmup_sampling_offsets(valid_lens)
+    gen_states_before = [
+        backend._cpu_generator_per_slot[s].get_state().clone() for s in range(1, bs + 1)
+    ]
+    assert not backend._fused_small_k_sample_warmed
+    backend.warmup_prefill_sampling(prefill_logits)
+    assert backend._fused_small_k_sample_warmed
+    for s, state_before in zip(range(1, bs + 1), gen_states_before, strict=True):
+        assert torch.equal(backend._cpu_generator_per_slot[s].get_state(), state_before)
+
+    req_slots = torch.arange(1, bs + 1, dtype=torch.int32, device="cuda")
+    sampling_info = SamplingBatchInfo(
+        req_pool_indices=req_slots,
+        valid_cache_lengths=valid_lens,
+        vocab_size=vocab,
+        device="cuda",
+    )
+    sample_kernels = (
+        _small_k_bounds_kernel,
+        _small_k_scan_kernel,
+        _small_k_merge_joint_sample_kernel,
+        _small_k_fallback_sample_kernel,
+    )
+    torch.cuda.synchronize()
+    with ExitStack() as stack:
+        compile_mocks = [
+            stack.enter_context(patch.object(k, "_do_compile", wraps=k._do_compile))
+            for k in sample_kernels
+        ]
+        sampled, lengths = backend.sample(
+            LogitsProcessorOutput(next_token_logits=prefill_logits),
+            sampling_info,
+        )
+        torch.cuda.synchronize()
+    for k, mock in zip(sample_kernels, compile_mocks, strict=True):
+        assert (
+            mock.call_count == 0
+        ), f"{k.fn.__name__} compiled {mock.call_count} time(s) on first live prefill"
+    assert sampled.shape == (bs,)
+    assert lengths.tolist() == [1] * bs
 
 
 def test_fused_small_k_and_interstep_memory_saver_three_cycles():
