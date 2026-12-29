@@ -4828,10 +4828,15 @@ def _muse_owned_mlp_boundary_allgather_worker(
     from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
         iris_fused_owned_mlp_boundary_allgather_rows,
     )
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
     from tokenspeed_kernel.ops.residual import post_norm_residual_pre_norm_bf16
     from utils import assert_no_triton_compile
 
+    # Triton keys a tensor on whether its storage fits a 2 GiB buffer. Other
+    # collectives can take the shared heap, and with it the producer, past that.
+    reserve_iris_heap("other_collectives", 2 << 30)
     state = _muse_state(rank, device, 1024, True)
+    assert state.all_reduce.producer.data.untyped_storage().nbytes() > 2**31 - 1
     width = 8192
     gen = torch.Generator(device="cpu").manual_seed(9001)
     post_w = (torch.randn(width, generator=gen) * 0.2).to(device, torch.bfloat16)
@@ -4899,8 +4904,12 @@ def _muse_owned_mlp_boundary_allgather_worker(
     with assert_no_triton_compile(iris_fused_owned_mlp_boundary_allgather_rows):
         for case in cases:
             fill(case, 0)
-            run_fused(case, exit_wait=True)
-            run_fused(case, exit_wait=False)
+            rows, local_rows, stream, branch = case
+            # The owned experts leave the branch in the producer.
+            served = state.acquire_owned_post_expert_output(rows, width)
+            served.copy_(branch)
+            run_fused((rows, local_rows, stream, served), exit_wait=True)
+            run_fused((rows, local_rows, stream, served), exit_wait=False)
             state.reduce_scatter_owned_rows(prod, payload="bf16", exit_wait=True)
 
     state.row_gather_flags.fill_(2**32 - 2)

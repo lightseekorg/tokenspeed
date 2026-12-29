@@ -2371,10 +2371,11 @@ class MuseIrisState:
                 compile_only=True,
             )
         if current_platform().is_cdna4:
-            mlp_branch = torch.empty(
-                (local_rows, _MUSE_BOUNDARY_WIDTH),
-                dtype=torch.bfloat16,
-                device=device,
+            # The served branch is the experts' output in the producer: Triton
+            # keys on whether a tensor's storage fits a 2 GiB buffer, and the
+            # Iris heap may not.
+            mlp_branch = self.acquire_owned_post_expert_output(
+                rows, _MUSE_BOUNDARY_WIDTH
             )
             mlp_stream = torch.empty(
                 (local_rows, _MUSE_BOUNDARY_WIDTH),
