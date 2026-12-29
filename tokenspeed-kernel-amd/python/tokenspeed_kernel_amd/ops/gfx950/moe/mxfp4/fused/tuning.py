@@ -184,6 +184,8 @@ _SORTED_MOE_CONFIGS = {
     # 2049, 2062, 3072, 4096, 4097, 6144 and 8192 rows. Start where the
     # density heuristic switches to 128-row sort blocks. Below that boundary
     # the gains varied by layer, including a regression at 1536 rows.
+    # The gain depends on routing. At 4096 rows one synthetic distribution
+    # cut padding by only 192 slots and took 10.6% longer including the sort.
     (4096, 512, 256, 8): (
         (
             2049,
