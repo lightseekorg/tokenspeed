@@ -350,10 +350,10 @@ def test_mxfp4_rounding():
         4.0,
         2.0**-32,
         2.0**-33,
-        2.0**-34,
+        1.5 * 2.0**-34,
         2.0**-64,
         2.0**-65,
-        2.0**-66,
+        1.75 * 2.0**-65,
         2.0**-97,
     ]
     x = torch.tensor(
@@ -370,12 +370,8 @@ def test_mxfp4_rounding():
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     # Check the mathematical oracle independently of the portable kernel.
-    # AMD's variable shift discards the upper bits at 32, 64 and 96. Preserve
-    # the portable result for these inputs across direct and fallback paths.
     oracle = fake_quantize_mxfp4_even(x).bfloat16()
-    wrapped = (x.abs() == 2.0**-33) | (x.abs() == 2.0**-65) | (x.abs() == 2.0**-97)
-    assert torch.equal(actual != oracle, wrapped)
-    torch.testing.assert_close(actual[wrapped], x[wrapped].sign() * 0.5, atol=0, rtol=0)
+    torch.testing.assert_close(actual, oracle, atol=0, rtol=0)
 
 
 @requires_gfx1151

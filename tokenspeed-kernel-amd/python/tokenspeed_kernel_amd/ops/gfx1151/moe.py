@@ -257,12 +257,13 @@ def gluon_mxfp4_moe_quantize_gfx1151(
     e = ((peak.to(gl.uint32, bitcast=True) + 0x200000) >> 23).to(gl.int32) - 2
     s = (gl.clamp(e, 0, 254) << 23).to(gl.float32, bitcast=True)
     z = xf * gl.where(s > 0, 1.0 / s, 0.0)[:, None]
-    # The reference converts subnormal mantissas with a 32-bit AMD
-    # shift. Make the shift width explicit even for tiny BF16 products.
     bits = z.to(gl.int32, bitcast=True)
     exp = (bits >> 23) & 255
     frac = bits & 0x7FFFFF
-    denorm = (0x400000 | (frac >> 1)) >> ((126 - exp) & 31)
+    # AMD masks variable shifts to five bits. Saturate the shift so tiny
+    # activations round to zero instead of wrapping back to a nonzero code.
+    shift = gl.clamp(126 - exp, 0, 31)
+    denorm = (0x400000 | (frac >> 1)) >> shift
     mant = gl.where(exp < 127, denorm, frac)
     raw = ((gl.maximum(exp, 126) - 126) << 2) | (mant >> 21)
     inc = (raw & 1) & (((raw >> 1) & 1) | ((mant & 0x1FFFFF) != 0))

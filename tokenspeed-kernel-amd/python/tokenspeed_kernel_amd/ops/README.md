@@ -4329,13 +4329,11 @@ write into uninitialized storage. Valid rows are accumulated in slot order.
 
 Dynamic MXFP4 decodes E2M1 weight pairs with an E8M0 scale per 32 values.
 The down projection consumes the quantized product of the BF16 SiLU result
-and the BF16 up projection. Activation quantization preserves the portable
-AMD kernel's 32-bit shift behavior for tiny normalized values. For example,
-at unit scale, `2^-33` becomes `0.5` on both paths while the mathematical
-E2M1 reference rounds it to zero. This keeps routing across the workspace
-limit from changing the quantizer. The expanded BF16 activations are shared
-across output column tiles. If only the loaded module specifies SiTU or
-expert parallelism, the same weights run on portable Triton.
+and the BF16 up projection. As in the portable kernel, the mantissa shift
+is capped at 31 bits so tiny activations round to zero even when the
+exponent gap exceeds the word size. The expanded BF16 activations are
+shared across output column tiles. If only the loaded module specifies
+SiTU or expert parallelism, the same weights run on portable Triton.
 For invalid experts, the activation pass skips the unwritten gate and up
 values and clears only those route outputs. Every valid route overwrites
 its own gate, up and output rows, including on graph replay.
