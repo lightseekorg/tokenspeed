@@ -1040,8 +1040,10 @@ also support `return_lse=True`. Both return natural-log LSE `[tokens, heads]`
 and normalize empty rows to zero output / negative-infinite LSE for the shared
 DCP reduction. `topk_lens` masks excluded columns before dispatch, and supplied
 output buffers retain their identity. Decode transposes the vendor's
-`[batch, heads, query]` LSE to token-major order. This does not reinterpret
-regular BF16 KV as packed FP8 or change its Triton decode selection.
+`[batch, heads, query]` LSE to token-major order. With `return_lse=False`, both
+paths still zero empty output rows but skip LSE layout conversion and masking.
+This does not reinterpret regular BF16 KV as packed FP8 or change its Triton
+decode selection.
 
 ## Runtime backend selection
 
