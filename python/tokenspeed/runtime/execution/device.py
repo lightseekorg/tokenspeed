@@ -231,6 +231,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
+    from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
     from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -545,6 +546,7 @@ class DeviceHandle:
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
+        self._decode_graph_metrics: DecodeGraphMetrics | None = None
         self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's folds and device copies.
@@ -581,6 +583,12 @@ class DeviceHandle:
         # landings may be read (``PeerOutbox.reads_ready``); None without.
         self._peer_outbox = peer_outbox
         self._fence_l2_transfers_before_forward = fence_l2_transfers_before_forward
+
+    def attach_decode_graph_metrics(self, metrics: DecodeGraphMetrics) -> None:
+        """Publish zero counts and open the counter file before serving."""
+        for key in self._executor.forward_step.graphs:
+            metrics.bind(key)
+        self._decode_graph_metrics = metrics
 
     def bind_device_thread(self) -> None:
         """Bind the calling thread to this rank's device. Called once per
@@ -975,7 +983,7 @@ class DeviceHandle:
                 f"tokenspeed.forward.v1:{json.dumps(metadata, separators=(',', ':'))}"
             )
         with phase_range:
-            return self._executor.execute_forward_op(
+            result = self._executor.execute_forward_op(
                 planned.forward_op,
                 planned.sampling_params_list,
                 dp_metadata=planned.dp_metadata,
@@ -989,6 +997,15 @@ class DeviceHandle:
                 stop_criteria=planned.stop_criteria,
                 admission_ids=planned.admission_ids,
             )
+        # A fully cached prefill skips the step and leaves its previous key intact.
+        if (
+            self._decode_graph_metrics is not None
+            and not planned.forward_op.num_extends()
+        ):
+            key = self._executor.forward_step.last_graph_key
+            if key is not None:
+                self._decode_graph_metrics.record(key)
+        return result
 
     def poll_cache_results(self) -> list:
         """Collect completed cache ops; never blocks.

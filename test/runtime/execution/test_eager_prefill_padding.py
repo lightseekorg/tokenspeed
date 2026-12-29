@@ -56,18 +56,24 @@ from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E
 from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
 )
-from tokenspeed.runtime.execution.prefill_graph import PrefillGraph  # noqa: E402
+from tokenspeed.runtime.execution.prefill_graph import (  # noqa: E402
+    PrefillGraph,
+    PrefillRowTiles,
+)
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
     TorchMemorySaverAdapter,
 )
 
 _TILE, _MAX_ROWS = 2048, 16384
+_ROW_TILES = PrefillRowTiles(
+    tile=_TILE, tile_from_rows=0, coarse_tile=_TILE, max_rows=_MAX_ROWS
+)
 
 
 class _TiledInner:
     """An inner model with one attention break, asking for ``row_tile``."""
 
-    def __init__(self, row_tile=(_TILE, _MAX_ROWS)):
+    def __init__(self, row_tile=_ROW_TILES):
         self.row_tile = row_tile
         self.calls = []
 
@@ -149,7 +155,7 @@ def _ctx(rows, *, bs=1, num_extends=1, **fields):
 class TestRowTileResolution:
     def test_a_row_tiled_inner_model_sets_the_tile(self):
         graph = _graph(_TiledInner())
-        assert graph._eager_row_tile == (_TILE, _MAX_ROWS)
+        assert graph._eager_row_tile == _ROW_TILES
         # Without prefill graphs to capture, the eager extends still pad.
         assert graph.disable
 
@@ -192,7 +198,7 @@ class TestRowTileResolution:
 
 class TestEagerPaddedRows:
     @staticmethod
-    def _rows(rows, row_tile=(_TILE, _MAX_ROWS), multimodal=None, kwargs=None, **ctx):
+    def _rows(rows, row_tile=_ROW_TILES, multimodal=None, kwargs=None, **ctx):
         graph = PrefillGraph.__new__(PrefillGraph)
         graph._eager_row_tile = row_tile
         return graph.eager_padded_rows(_ctx(rows, **ctx), multimodal, kwargs or {})
@@ -217,8 +223,28 @@ class TestEagerPaddedRows:
         assert self._rows(rows) == expected
 
     def test_the_cap_is_the_models(self):
-        assert self._rows(7500, row_tile=(_TILE, 4096)) is None
-        assert self._rows(250, row_tile=(8, 4096)) == 256
+        assert self._rows(7500, row_tile=_ROW_TILES._replace(max_rows=4096)) is None
+        small = PrefillRowTiles(tile=8, tile_from_rows=0, coarse_tile=8, max_rows=4096)
+        assert self._rows(250, row_tile=small) == 256
+
+    @pytest.mark.parametrize(
+        "rows,expected",
+        [
+            # Below 4096 rows, whole 2048-row tiles only.
+            (1800, 2048),
+            (3000, None),
+            (3900, 4096),
+            # From 4096 rows, whole 256-row tiles.
+            (5000, 5120),
+            (8000, 8192),
+            (4352, None),
+        ],
+    )
+    def test_a_finer_tile_from_some_rows(self, rows, expected):
+        row_tile = PrefillRowTiles(
+            tile=256, tile_from_rows=4096, coarse_tile=2048, max_rows=16384
+        )
+        assert self._rows(rows, row_tile=row_tile) == expected
 
     @pytest.mark.parametrize(
         "case",

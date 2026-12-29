@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
+from tokenspeed_kernel.ops.gemm.types import RouterLogitPartials
 from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -34,6 +35,7 @@ from tokenspeed_kernel.registry import KernelRegistry, Priority
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
+    override_candidates,
     resolve_kernel_override,
     select_kernel,
 )
@@ -76,6 +78,7 @@ __all__ = [
     "moe_process_weights",
     "moe_warmup",
     "moe_topk",
+    "sigmoid_bias_topk_takes_logit_partials",
     "softmax_bias_topk",
     "plan_softmax_bias_topk",
     "torch_softmax_bias_topk",
@@ -1206,8 +1209,29 @@ def _gluon_eligible(
     )
 
 
+def sigmoid_bias_topk_takes_logit_partials() -> bool:
+    """Whether biased sigmoid top-k may be handed ``RouterLogitPartials``.
+
+    A configured ``moe.sigmoid_bias_topk`` override, a kernel or a solution
+    name, pins what the selection resolves to; only kernels declaring
+    ``logit_partials`` read them, so callers otherwise project the logits whole.
+
+    Returns:
+        False when the override resolves to no kernel declaring ``logit_partials``.
+    """
+    name = resolve_kernel_override("moe", "sigmoid_bias_topk", None)
+    if name is None:
+        return True
+    return any(
+        "logit_partials" in spec.features
+        for spec in override_candidates(
+            KernelRegistry.get(), "moe", "sigmoid_bias_topk", name
+        )
+    )
+
+
 def _moe_sigmoid_bias_topk(
-    router_logits: torch.Tensor,
+    router_logits: torch.Tensor | RouterLogitPartials,
     correction_bias: torch.Tensor,
     topk: int,
     *,
@@ -1224,7 +1248,9 @@ def _moe_sigmoid_bias_topk(
     """Select experts using ``sigmoid(logits) + bias`` or ``logits + bias``.
 
     Args:
-        router_logits: Router logits with shape ``[tokens, experts]``.
+        router_logits: Router logits with shape ``[tokens, experts]``, or
+            ``RouterLogitPartials`` for a kernel declaring ``logit_partials``
+            to add in slice order; partials take no ``logical_to_physical_map``.
         correction_bias: Expert-selection bias with shape ``[experts]``.
         topk: Number of experts selected per token.
         routed_scaling_factor: Scale applied after optional normalization.
@@ -1257,6 +1283,12 @@ def _moe_sigmoid_bias_topk(
     """
     if bias_space not in ("logit", "score"):
         raise ValueError(f"bias_space must be 'logit' or 'score', got {bias_space!r}")
+    partials = router_logits if isinstance(router_logits, RouterLogitPartials) else None
+    if partials is not None:
+        if logical_to_physical_map is not None:
+            raise ValueError("router logit partials take no expert-id map")
+        # The first slice stands in for the logits' shape, device and layout.
+        router_logits = partials.partials[0]
     if router_logits.dim() != 2:
         raise ValueError("router_logits must have shape [tokens, experts]")
     tokens, experts = router_logits.shape
@@ -1331,6 +1363,8 @@ def _moe_sigmoid_bias_topk(
         feature_set.add("num_token_non_padded")
     if bias_space == "logit":
         feature_set.add("logit_bias_space")
+    if partials is not None:
+        feature_set.add("logit_partials")
     features = frozenset(feature_set) if feature_set else None
     if logical_to_physical_map is not None and (
         (override is not None and override.endswith("_mapped"))
@@ -1414,7 +1448,7 @@ def _moe_sigmoid_bias_topk(
     if num_token_non_padded is not None and logical_to_physical_map is not None:
         raise ValueError("bounded routes need a kernel that maps expert ids itself")
     kwargs = dict(
-        router_logits=router_logits,
+        router_logits=router_logits if partials is None else partials,
         correction_bias=correction_bias,
         topk=topk,
         routed_scaling_factor=routed_scaling_factor,
@@ -1547,7 +1581,7 @@ def _routing_kind(
 
 
 def moe_topk(
-    router_logits: torch.Tensor | None,
+    router_logits: torch.Tensor | RouterLogitPartials | None,
     top_k: int,
     score_function: Literal["softmax", "sigmoid", "sqrt_softplus"],
     selection_method: Literal["topk", "hash"],
@@ -1584,7 +1618,9 @@ def moe_topk(
 
     Args:
         router_logits: Router logits shaped [tokens, experts], or None when
-            `hidden_states` and `gate_weight` are given.
+            `hidden_states` and `gate_weight` are given. Biased sigmoid routing
+            also takes ``RouterLogitPartials``, added in slice order by a
+            kernel declaring ``logit_partials``.
         top_k: Number of experts selected for each token.
         score_function: Transformation from router logits to routing scores.
         selection_method: Select experts by score or token hash.
@@ -1676,6 +1712,8 @@ def moe_topk(
             raise ValueError(
                 "Random routing requires a fused router, a contiguous boolean per row and a nonnegative EP rank"
             )
+    if isinstance(router_logits, RouterLogitPartials) and score_function != "sigmoid":
+        raise ValueError("Only biased sigmoid routing takes router logit partials")
     if selection_method not in {"topk", "hash"}:
         raise ValueError(f"unsupported MoE selection method: {selection_method!r}")
     if selection_method == "hash":

@@ -78,18 +78,28 @@ the current per-row lengths on the device. It writes a BF16 maximum for
 each live block into aligned rows. DeepSelect consumes these rows up to
 their exclusive block counts on each graph replay. The full-width
 cleaner and generic score-preparation helpers retain their contracts.
-Paged Full without prepared blocks skips that copy, as dense Full does: it
-sets invalid table pages inside [0, end) to -inf in DeepGEMM's own rows
-(`mask_invalid_table_pages`) and selects from them at the cleaned copy's
-padded width. It keeps the cleaned copy when DeepGEMM's row stride misses
-DeepSelect's input alignment. The cleaner remains for prepared blocks.
+Paged Full skips the cleaned copy whenever DeepGEMM's row stride meets
+DeepSelect's input alignment, both with and without prepared blocks. It sets
+invalid table pages inside `[0, end)` to `-inf` in place
+(`mask_invalid_table_pages`) and returns DeepGEMM's rows at the cleaned copy's
+padded width. For candidate sources (`prepare_blocks`), it then computes
+aligned eight-row maxima and block ends read-only from those masked rows
+(`block_max_from_logits`) instead of allocating a full `[queries, capacity]`
+cleaned matrix. The full cleaner (`clean_logits_and_block_max` or
+`clean_logits_for_selection`) remains as the fallback when DeepGEMM's row
+stride misses DeepSelect's input alignment.
+
 Paged DeepGEMM scoring obtains a device-side invalid-page flag from
 `safe_metadata_with_invalid_flag` (which already scans the active table
 prefix across parallel column chunks) and passes it to
-`mask_invalid_table_pages`. When no live page in the batch is out of range, a
-single persistent wave exits immediately without rescanning the block table;
-when any live page is invalid, the wave strides over `(row, 1024-page chunk)`
-tasks in parallel across SMs so a long row's pages do not serialize on one CTA.
+`mask_invalid_table_pages`. Dense prefill scoring mirrors this pattern:
+`gather_index_pages_with_invalid_flag` records a 0D `int32` device flag in
+`_gather_index_pages_i32` (and its unaligned fallback) whenever any gathered
+history page is out of range, and `_dense_scores` passes that flag to
+`mask_invalid_pages`. When the flag is zero, a single persistent wave in
+either mask kernel exits immediately without rescanning page tables; when
+nonzero, the wave strides over `(row, 1024-page chunk)` tasks in parallel
+across SMs so a long row's pages do not serialize on one CTA.
 
 On Ascend, paged Full prepares a contiguous int32 page table, bounded row
 lengths and query IDs for DeepGEMM in one launch. Consecutive verified
@@ -326,20 +336,37 @@ the same live row spans. Full index layers gather selection pages and lengths on
 device. The Ascend host page-table upload transfers only the live segments when
 the device reconstructs the complete graph input.
 
-For 4-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
-(including LCM pools with strided page offsets), `cache_gather` uses tiled
-32-bit vectorized Triton kernels (`_gather_fp4_u32_kernel` and
-`_gather_swa_u32_kernel`) into contiguous BF16 outputs with exact bitwise E2M1
-decoding, falling back to the general byte-strided `_gather_kernel` for FP32,
-V4, unpack (`slots=None`), or unaligned views.
-On Blackwell, the global KV path handles four rows per CTA and converts
-E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
+For 16-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
+(including LCM pools with 16-byte-aligned strided page offsets),
+`cache_gather` uses tiled 32-bit vectorized Triton kernels
+(`_gather_fp4_u32_kernel` and `_gather_swa_u32_kernel`) into 16-byte-aligned
+contiguous BF16 outputs with exact bitwise E2M1 decoding, falling back to the
+general byte-strided `_gather_kernel` for FP32, V4, unpack (`slots=None`), or
+unaligned views. Both vectorized kernels specialize cache and output pointer
+alignment, pass the page stride in 16-byte units, tile eight rows per four-warp
+CTA, mark large output stores `evict_first`, and support programmatic
+dependent launch. On Blackwell, the global KV path converts E2M1 pairs to FP16
+in hardware before scaling and packing the BF16 output.
 
 `dspark_workspace` splits the history copy (`_dspark_workspace_kernel`) from
 current-block normalization, RoPE, and SWA encoding
 (`_dspark_workspace_current_kernel`). The history copy issues 128-bit `uint64`
 vector loads and stores at two warps when the window and output strides are
 16-byte aligned, falling back to BF16 row copies for unaligned views.
+
+`dspark_rows_multi` fuses per-stage DSpark context-window writes into one
+Triton launch (`_dspark_rows_multi_kernel`) across up to four stages per launch
+(chunking larger stage counts). Each token program loads its physical SWA slot,
+position, and RoPE cosine/sine pair once, computes all stage window addresses in
+64-bit integer arithmetic without multiplying `pages * page_rows` in 32-bit,
+and keeps tensor strides, pool page counts, and pointer alignments
+unspecialized so warmup covers serving pool sizes without recompiling.
+
+`dspark_block` accepts an optional contiguous `int32` `rope_positions`
+destination and populates `max(position, 0)` in the same launch that builds the
+draft block's `int64` positions. Draft layers wrap that buffer in
+`PreparedRoPEPositions` and pass it into `selected_attention_fp8`, avoiding
+per-stage `clamp_min(0).to(torch.int32)` launches across draft stages.
 
 ### Sixteen-head Blackwell decode
 
