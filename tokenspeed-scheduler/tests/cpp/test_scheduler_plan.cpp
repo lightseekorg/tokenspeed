@@ -2409,23 +2409,24 @@ TEST_F(FusedChunkYieldSuite, OnlyProbesTheFirstEightWaitingPrompts) {
     EXPECT_EQ(Round({"long"}), "P:shortlong");
 }
 
-TEST_F(FusedChunkYieldSuite, RejectsStateAndReplayableGroupsOnlyWhenEnabled) {
-    for (const bool state : {false, true}) {
-        auto cfg = MakeConfig();
-        if (state) {
-            auto checkpoint = cfg.cache_groups.front();
-            checkpoint.group_id = "state";
-            checkpoint.attn_kind = AttnKind::kState;
-            checkpoint.block_granularity = 0;
-            cfg.cache_groups.push_back(checkpoint);
-        } else {
-            cfg.cache_groups.back().sliding_window_tokens = 2;
-            cfg.cache_groups.back().replayable = true;
-        }
-        cfg = WithHostPackingFromDevice(cfg);
-        EXPECT_THROW(Scheduler{cfg}, std::invalid_argument);
-        cfg.prefill_chunk_yield_tokens = 0;
-        EXPECT_NO_THROW(Scheduler{cfg});
+TEST_F(FusedChunkYieldSuite, RejectsStateReplayableAndL1MappedHostGroupsOnlyWhenEnabled) {
+    auto state = MakeConfig();
+    auto checkpoint = state.cache_groups.front();
+    checkpoint.group_id = "state";
+    checkpoint.attn_kind = AttnKind::kState;
+    checkpoint.block_granularity = 0;
+    state.cache_groups.push_back(checkpoint);
+    auto replayable = MakeConfig();
+    replayable.cache_groups.back().sliding_window_tokens = 2;
+    replayable.cache_groups.back().replayable = true;
+    auto mapped = MakeConfig();
+    mapped.disable_l2_cache = true;
+    mapped.cache_groups.front().l1_mapped_host_pool = true;
+    for (const auto& cfg : {state, replayable, mapped}) {
+        auto config = WithHostPackingFromDevice(cfg);
+        EXPECT_THROW(Scheduler{config}, std::invalid_argument);
+        config.prefill_chunk_yield_tokens = 0;
+        EXPECT_NO_THROW(Scheduler{config});
     }
 }
 
