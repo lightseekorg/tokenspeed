@@ -42,8 +42,10 @@ On SM107 the fused CuTe mixer covers up to 448 token rows for
 (4, 2560, 320) and 576 for (4, 2048, 256). Both use split-K 16 at 17–64
 rows and stream larger batches when the token tiles fit one resident
 round. At width 2048, rows 65–96 keep the faster generic 16-row tile.
-Larger calls beyond each limit use GEMM/Triton. Selection uses actual
-token rows, independently of eager/graph execution or injection rows.
+For (4, 2560, 320) with injection, if exactly four 64-row tiles fit
+in one round, rows 257–320 use 96-row tiles to stay in that round.
+Beyond the automatic limits, eager and graph execution both use
+GEMM/Triton with or without injection.
 Diagnostic overrides support up to 1,024 rows.
 
 Warmup prepares eligible plans and workspaces on the execution stream
