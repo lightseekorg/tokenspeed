@@ -27,9 +27,9 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 import torch_npu
+from tokenspeed_kernel_npu.ops._qcp_prefill_geometry import kv_geometry
 from tokenspeed_kernel_npu.ops._qcp_prefill_transport import (
     gather_history,
-    kv_geometry,
     pack_current,
     store_current,
 )

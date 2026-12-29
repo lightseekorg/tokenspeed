@@ -24,30 +24,13 @@ import importlib
 import sys
 from types import ModuleType
 
-from typing import NamedTuple
-
 import pytest
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.attention.ascend_qcp_prefill_workspace import (
     AscendQCPPrefillWorkspaceLayout,
 )
-
-
-class _KVGeometry(NamedTuple):
-    dtype: torch.dtype
-    kv_width: int
-    kv_words: int
-    lane_block: int
-    run_block: int
-
-
-def kv_geometry(plane):
-    if plane.dtype == torch.bfloat16:
-        return _KVGeometry(torch.bfloat16, 576, 576, 1024, 32768)
-    if plane.dtype == torch.int8:
-        return _KVGeometry(torch.int8, 672, 336, 512, 16384)
-    raise ValueError(f"Prefill requires BF16 or C8 INT8 kv_cache, got {plane.dtype}")
+from tokenspeed_kernel_npu.ops._qcp_prefill_geometry import kv_geometry
 
 
 def pack_current(kv, index, packet):
@@ -76,7 +59,6 @@ def transport_class(monkeypatch):
     device.synchronize = lambda device: None
     monkeypatch.setattr(torch, "npu", device, raising=False)
     kernels = ModuleType("tokenspeed_kernel_npu.ops._qcp_prefill_transport")
-    kernels.kv_geometry = kv_geometry
     kernels.pack_current = pack_current
     kernels.gather_history = gather_history
     # Device store/owner mapping is exercised by test_mla_cp_transport on NPUs.

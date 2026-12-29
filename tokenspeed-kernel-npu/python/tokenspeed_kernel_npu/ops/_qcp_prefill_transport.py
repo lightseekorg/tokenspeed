@@ -20,26 +20,9 @@
 
 """Bit-preserving QCP Prefill packing and KVP owner-cache writes."""
 
-from typing import NamedTuple
-
 import torch
 from tokenspeed_kernel_npu._triton import tl, triton
-
-
-class KVGeometry(NamedTuple):
-    dtype: torch.dtype
-    kv_width: int
-    kv_words: int
-    lane_block: int
-    run_block: int
-
-
-def kv_geometry(plane: torch.Tensor) -> KVGeometry:
-    if plane.dtype == torch.bfloat16:
-        return KVGeometry(torch.bfloat16, 576, 576, 1024, 32768)
-    if plane.dtype == torch.int8:
-        return KVGeometry(torch.int8, 672, 336, 512, 16384)
-    raise ValueError(f"Prefill requires BF16 or C8 INT8 kv_cache, got {plane.dtype}")
+from tokenspeed_kernel_npu.ops._qcp_prefill_geometry import kv_geometry
 
 
 @triton.jit(do_not_specialize=("rows",))

@@ -219,14 +219,16 @@ def test_history_and_current_copies_preserve_every_byte(kv_dtype, has_index, row
         exact(index, index_host)
 
 
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.int8])
 @pytest.mark.parametrize("has_index", [False, True])
 @pytest.mark.parametrize("layout", ["pages64", "pages128", "random", "broken_run"])
 @torch.inference_mode()
-def test_history_gather_preserves_arbitrary_slot_order(has_index, layout):
+def test_history_gather_preserves_arbitrary_slot_order(kv_dtype, has_index, layout):
     from tokenspeed_kernel_npu.ops._qcp_prefill_transport import gather_history
 
     torch.npu.set_device(0)
     cache_rows = 1024
+    kv_width = 576 if kv_dtype == torch.bfloat16 else 672
     if layout == "random":
         slots = torch.randint(
             cache_rows, (257,), generator=torch.Generator().manual_seed(71)
@@ -240,9 +242,9 @@ def test_history_gather_preserves_arbitrary_slot_order(has_index, layout):
             slots[15] = (
                 3  # A tile's first and last slots alone cannot prove contiguity.
             )
-    kv_host = payload(cache_rows, 576, 73)
+    kv_host = payload(cache_rows, kv_width, 73, kv_dtype)
     index_host = payload(cache_rows, 128, 79) if has_index else None
-    send_kv = torch.empty((slots.numel(), 576), dtype=torch.bfloat16, device="npu")
+    send_kv = torch.empty((slots.numel(), kv_width), dtype=kv_dtype, device="npu")
     send_index = (
         torch.empty((slots.numel(), 128), dtype=torch.bfloat16, device="npu")
         if has_index
