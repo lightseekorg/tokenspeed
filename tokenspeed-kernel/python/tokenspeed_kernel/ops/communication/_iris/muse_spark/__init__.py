@@ -2914,6 +2914,7 @@ class MuseIrisState:
             and self.world_size in (4, 8)
             and self.all_reduce.dtype == torch.bfloat16
             and 0 < num_tokens
+            and routes.ndim == 2
             and (
                 num_tokens <= 16
                 or (
@@ -2930,7 +2931,6 @@ class MuseIrisState:
                 )
             )
             and topk > 0
-            and routes.ndim == 2
             and routes.dtype == torch.bfloat16
             and routes.device == self.all_reduce.device
             and routes.stride(1) == 1

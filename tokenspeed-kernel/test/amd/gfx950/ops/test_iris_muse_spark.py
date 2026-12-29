@@ -2478,6 +2478,17 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 bad_rows, 8, 4096, 1.0, bad_routes.stride(0)
             )
 
+        # Routes without a row dimension are refused, not read for their stride.
+        assert not state.can_all_reduce_routed_rmsnorm_sum(
+            torch.empty((), dtype=torch.bfloat16, device=device),
+            torch.zeros(48 * 8, dtype=torch.int32, device=device),
+            48,
+            8,
+            torch.ones((48, 8), dtype=torch.float32, device=device),
+            torch.ones(4096, dtype=torch.bfloat16, device=device),
+            1.0,
+        )
+
         # Startup warmup_reduce_outputs() compiles both REDUCE_SCATTER_ONLY variants.
         state.warmup_reduce_outputs()
 
