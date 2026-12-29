@@ -279,6 +279,7 @@ def cache_layout_deployment_id(
     Returns:
         The id; the weight version is not part of it.
     """
+    from tokenspeed.runtime.configs.model_config import is_qwen4_exp
     from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS
 
     eagle3_layers_to_capture: tuple[int, ...] = ()
@@ -330,6 +331,22 @@ def cache_layout_deployment_id(
     layout_only = (
         for_peer and server_args.enable_memory_saver and draft_model_config is None
     )
+    kv_producer = _kv_producer_options(
+        server_args,
+        plugin_runtime_config=(
+            model_config.runtime_config is not None
+            or draft_model_config is not None
+            and draft_model_config.runtime_config is not None
+        ),
+        draft_dtype=(
+            str(draft_model_config.dtype) if draft_model_config is not None else ""
+        ),
+    )
+    if (
+        is_qwen4_exp(model_config.hf_config)
+        and model_config.hf_text_config.enable_fp8_prefill
+    ):
+        kv_producer["qwen4_exp_fp8_prefill"] = True
     return storage_deployment_id(
         "" if layout_only else str(server_args.model),
         revision="" if layout_only else checkpoint_id,
@@ -347,17 +364,7 @@ def cache_layout_deployment_id(
         skip_softmax_threshold=float(server_args.skip_softmax_threshold),
         eagle3_layers_to_capture=eagle3_layers_to_capture,
         for_peer=for_peer,
-        kv_producer=_kv_producer_options(
-            server_args,
-            plugin_runtime_config=(
-                model_config.runtime_config is not None
-                or draft_model_config is not None
-                and draft_model_config.runtime_config is not None
-            ),
-            draft_dtype=(
-                str(draft_model_config.dtype) if draft_model_config is not None else ""
-            ),
-        ),
+        kv_producer=kv_producer,
     )
 
 
