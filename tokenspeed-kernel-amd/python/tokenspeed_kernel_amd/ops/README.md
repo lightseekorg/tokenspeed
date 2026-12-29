@@ -4091,6 +4091,15 @@ Expert tiles support 16, 32, 64 and 128 rows. Sparse route counts select smaller
 tiles to limit per-expert padding, while dense routes retain larger tiles to
 amortize weight loads. This does not change activation precision or routing.
 
+Both stages stream routed-expert weights with non-temporal loads (`.cg`)
+when `tokens * top_k <= global_experts * min(block_m, 32)`. EP ranks count
+routes before the sort drops nonlocal experts. Denser launches keep the
+default policy so later row tiles can reuse weights from L2. On MI355X,
+streaming reduced the DeepSeek-V4.1 Flash TP4 decode step at 24 requests
+from 12.89 to 12.65 ms. With Kimi K3 TP8 at 3,072 tokens, streaming on
+64-row tiles slowed the MoE by 9.86%. Capping the threshold at 32 routes
+per expert brought it back to 661.58 us versus 661.70 us at baseline.
+
 Over N16 weights a 64-row stage-1 tile runs four waves across 256 interleaved
 gate/up weight columns (128 outputs), two waves per SIMD; narrower tiles load
 weights two K tiles ahead. Stage 1's SiTU builds both `tanh` factors and the
