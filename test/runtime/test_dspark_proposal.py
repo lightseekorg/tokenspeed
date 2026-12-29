@@ -36,9 +36,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.execution.drafter.dspark import DSpark
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.models.dspark import VanillaMarkov
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 VOCAB = 32
 RANK = 4
@@ -53,6 +55,8 @@ def _drafter(spec_num_tokens: int = 8, vocab: int = VOCAB) -> DSpark:
     drafter.lm_head = None
     drafter.draft_sampler = None
     drafter._samples_vocab_shard = False
+    drafter._greedy_workspace = None
+    drafter._greedy_keys = drafter._greedy_gathered_keys = None
     torch.manual_seed(0)
     head = VanillaMarkov(vocab_size=vocab, markov_rank=RANK)
     drafter.markov_head = head
@@ -598,7 +602,10 @@ def test_greedy_markov_chain_records_the_full_vocab_winners(rows):
 
     width, vocab = 8, 4096
     torch.manual_seed(42)
-    drafter, states, slots = make_greedy_block("dspark", rows, width, vocab, "cuda")
+    drafter, states, slots = make_greedy_block(
+        "dspark", rows, width, vocab, "cuda", point_proposals=False, vocab_shards=1
+    )
+    assert drafter._greedy_workspace is None
     head = drafter.markov_head
     logits = torch.zeros(width - 1, rows, vocab, device="cuda", dtype=torch.bfloat16)
     # Flat rows depend entirely on the preceding draw. Include padding and
@@ -626,3 +633,172 @@ def test_greedy_markov_chain_records_the_full_vocab_winners(rows):
     drafter._sample_block(hidden, anchors[:, None], actual, block_logits=logits)
     assert (actual[:, 1:] == 300).all()
     assert not states.invalid_draft_rows(slots, actual[:, 1:]).any()
+
+
+def test_point_proposals_need_the_tiled_draw_over_a_gathered_head(monkeypatch) -> None:
+    """The greedy walk replaces the tiled sampler's greedy draw only."""
+    drafter = _drafter()
+    monkeypatch.setitem(global_server_args_dict, "numerics", "fast")
+    assert drafter.supports_point_proposals()
+    drafter._shares_dp_head = True
+    assert not drafter.supports_point_proposals()
+    drafter._shares_dp_head = False
+    monkeypatch.setitem(
+        global_server_args_dict, "numerics", next(iter(BITWISE_ENVELOPES))
+    )
+    assert not drafter.supports_point_proposals()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU draft sampling")
+@pytest.mark.parametrize("rows", [3, 33, 80])
+@torch.inference_mode()
+def test_point_proposals_draw_the_dense_samplers_tokens(rows):
+    """Point proposals keep no q and draw the dense sampler's greedy tokens at every width."""
+    from test.runtime.block_draft_test_utils import make_greedy_block
+
+    width, vocab = 8, 4096
+    torch.manual_seed(7)
+    dense, _, _ = make_greedy_block(
+        "dspark", rows, width, vocab, "cuda", point_proposals=False, vocab_shards=1
+    )
+    point, states, _ = make_greedy_block(
+        "dspark", rows, width, vocab, "cuda", point_proposals=True, vocab_shards=1
+    )
+    point.markov_head.load_state_dict(dense.markov_head.state_dict())
+    assert states.draft_probs is None and point._greedy_workspace is not None
+    # A softcapped vocab-parallel head fails the shard gate: the same walk runs.
+    gathered = _sharded_point_drafter(
+        device="cuda",
+        rows=rows,
+        width=width,
+        vocab=vocab,
+        markov_rows=vocab,
+        softcap=30.0,
+    )
+    assert gathered._greedy_keys is None
+    gathered.markov_head = point.markov_head
+    logits = torch.randn(width - 1, rows, vocab, device="cuda", dtype=torch.bfloat16)
+    # Equal winners in two tiles, and rows without a finite logit.
+    logits[:, 0] = -2.0
+    logits[:, 0, 300] = logits[:, 0, 3900] = 6.0
+    logits[2, 1] = torch.nan
+    logits[3, 2] = -torch.inf
+    anchors = torch.arange(rows, dtype=torch.int32, device="cuda")
+    anchors[0], anchors[1] = -1, vocab + 40
+    hidden = logits.new_empty(rows, width - 1, HIDDEN)
+    expected = anchors.new_empty(rows, width)
+    actual = anchors.new_empty(rows, width)
+    for count in (rows, 1, 2, rows):
+        expected.fill_(-1)
+        actual.fill_(-1)
+        dense._sample_block(
+            hidden[:count],
+            anchors[:count, None],
+            expected[:count],
+            block_logits=logits[:, :count],
+        )
+        for drafter in (point, gathered):
+            actual.fill_(-1)
+            drafter._sample_block(
+                hidden[:count],
+                anchors[:count, None],
+                actual[:count],
+                block_logits=logits[:, :count],
+            )
+            assert torch.equal(actual, expected)
+    assert not point._greedy_workspace.keys.view(torch.int64).any()
+    assert not point._greedy_workspace.arrivals.any()
+
+
+def _sharded_point_drafter(
+    *,
+    device: str = "cpu",
+    rows: int = 3,
+    width: int = 8,
+    tp_size: int = 2,
+    vocab: int = 64,
+    added: int = 0,
+    padding: int = 1,
+    markov_rows: int = 64,
+    head_dtype: torch.dtype = torch.bfloat16,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
+    processor: str = "base",
+) -> DSpark:
+    """Rank 0 of a vocab-parallel head, bound for greedy point proposals.
+
+    ``processor`` builds the base processor or a model's own: ``ergo`` projects
+    FP32 logits, ``beam`` and ``inkling2`` cap the gathered logits by ``softcap``.
+    """
+    from test.runtime.block_draft_test_utils import bind_greedy_block
+
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+    from tokenspeed.runtime.models.beam import BeamLogitsProcessor
+    from tokenspeed.runtime.models.ergo import ErgoLogitsProcessor
+    from tokenspeed.runtime.models.inkling2 import Inkling2LogitsProcessor
+
+    tp = {"tp_rank": 0, "tp_size": tp_size, "tp_group": tuple(range(tp_size))}
+    drafter = _drafter(vocab=markov_rows)
+    drafter.markov_head = drafter.markov_head.to(torch.bfloat16)
+    drafter.lm_head = ParallelLMHead(
+        vocab + added,
+        HIDDEN,
+        params_dtype=head_dtype,
+        org_num_embeddings=vocab,
+        padding_size=padding,
+        **tp,
+    )
+    config = PretrainedConfig(vocab_size=vocab, final_logit_softcapping=softcap)
+    mapping = Mapping(rank=0, world_size=tp_size, attn_tp_size=tp_size)
+    drafter.logits_processor = {
+        "base": lambda: LogitsProcessor(
+            config,
+            logit_scale=logit_scale,
+            dp_lm_head_tp=False,
+            attn_tp_size=tp_size,
+            **tp,
+        ),
+        "ergo": lambda: ErgoLogitsProcessor(
+            config, dp_lm_head_tp=False, attn_tp_size=tp_size, **tp
+        ),
+        "beam": lambda: BeamLogitsProcessor(config, mapping),
+        "inkling2": lambda: Inkling2LogitsProcessor(config, mapping),
+    }[processor]()
+    bind_greedy_block(drafter, rows, width, vocab, device, point_proposals=True)
+    return drafter
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"tp_size": 1},
+        {"logit_scale": 2.0},
+        {"softcap": 30.0},
+        {"padding": 48},
+        {"added": 4},
+        {"markov_rows": 60},
+        {"head_dtype": torch.float16},
+        {"processor": "beam", "softcap": 30.0},
+        {"processor": "inkling2", "softcap": 30.0},
+    ],
+)
+def test_point_walk_keeps_gathered_rows_unless_the_shards_tile_the_vocab(variant):
+    """Shards that tile the vocabulary keep the walk on this rank's shard, an
+    FP32 projection and uncapped model processors included. A single rank, a
+    scaled or capped head (the cap after the gather too), padded or added
+    rows, a Markov head short of the vocabulary and other weights keep the
+    gathered walk."""
+    for processor in ("ergo", "beam", "inkling2"):
+        assert _sharded_point_drafter(processor=processor)._greedy_keys is not None
+    sharded = _sharded_point_drafter()
+    assert sharded._greedy_workspace is not None
+    # Odd rows send a spare key: the one-hop exchange moves 16-byte units.
+    assert tuple(sharded._greedy_keys.shape) == (4,)
+    assert tuple(sharded._greedy_gathered_keys.shape) == (8,)
+    gathered = _sharded_point_drafter(**variant)
+    assert gathered._greedy_workspace is not None
+    assert gathered._greedy_keys is None and gathered._greedy_gathered_keys is None

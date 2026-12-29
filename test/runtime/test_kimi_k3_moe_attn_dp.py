@@ -32,6 +32,7 @@ from torch import nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.ops.moe.types import MoEInputQuantizer
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
@@ -103,6 +104,7 @@ def test_attn_dp_replicates_dense_weights_and_selects_transport(
             self.plan = {"a2a_backend": expected_a2a}
             self.topk_weights_dtype = weights_dtype
             self.sorted_route_rows = frozenset()
+            self.input_quantizer = None
 
     monkeypatch.setattr(
         kimi_k3,
@@ -382,8 +384,9 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             torch.testing.assert_close(local_hidden, latent[rank, :rows])
             received = latent.reshape(-1, width)
         torch.testing.assert_close(local_ids, ids[rank, :rows])
-        torch.testing.assert_close(local_weights, weights[rank, :rows])
-        return received, ids.reshape(-1, 2), weights.reshape(-1, 2)
+        # The weights travel in FP32, which the sentinel protocol takes.
+        assert torch.equal(local_weights, weights[rank, :rows].float())
+        return received, ids.reshape(-1, 2), weights.reshape(-1, 2).float()
 
     def combine(partial):
         events.append("combine")
@@ -431,15 +434,23 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         experts=SimpleNamespace(
             plan={"weight_dtype": "nvfp4" if nvfp4 else "unquant"},
             w13_input_scale_quant=quant_scale,
+            input_quantizer=None,
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
+        packed_route_projection_weight=None,
         shared_experts=mock.Mock(side_effect=shared),
         _routed_experts=experts,
         routed_expert_norm=norm if with_norm else None,
         routed_expert_up_proj=SimpleNamespace(forward_add3=up),
     )
     monkeypatch.setattr(kimi_k3, "all_gather", gather)
+    # Attention TP 1 builds no 2-part pack, so the front keeps the separate projections.
+    monkeypatch.setattr(
+        kimi_k3,
+        "try_latent_moe_route_projections",
+        mock.Mock(side_effect=AssertionError("the packed front needs the 2-part pack")),
+    )
     layer.shared_experts.shared_parallel = object() if shared_tp else None
     layer.shared_experts.shared_communication = SimpleNamespace(
         gather_inputs=shared_gather, reduce_outputs=shared_reduce
@@ -451,7 +462,9 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     ctx = SimpleNamespace(
         collective_global_num_tokens=list(counts), global_num_tokens=[99, 99]
     )
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
 
     expected_latent = latent[rank, :rows] * 3
     if with_norm:
@@ -498,8 +511,14 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         ]
     else:
         if rows:
-            before_bmm = expected_events.index("experts")
-            expected_events[before_bmm:before_bmm] = ["branch", "shared", "branch_done"]
+            # The shared branch opens after the routed front, before routed communication.
+            before_send = 1 if nvfp4 else 0
+            expected_events[before_send:before_send] = [
+                "branch_after_main",
+                "branch",
+                "shared",
+                "branch_done",
+            ]
         expected_events = ["fork", *expected_events, "join"]
     if rows:
         expected_events.append("up")
@@ -520,6 +539,149 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             layer.shared_experts.assert_not_called()
 
 
+@pytest.mark.parametrize("counts", [(1, 1), (0, 1), (1, 3)])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("use_alltoall", [False, True])
+def test_attn_dp_dispatches_the_experts_quantized_input(
+    monkeypatch, counts: tuple[int, int], rank: int, use_alltoall: bool
+) -> None:
+    """The all-to-all moves the experts' own quantized pair, which reaches
+    the experts as received; the all-gather fallback still moves BF16 rows."""
+    rows, capacity = counts[rank], max(counts)
+    width = 4
+    events = []
+
+    @contextmanager
+    def scope(*, enable, overlap):
+        yield fork
+
+    @contextmanager
+    def branch():
+        yield
+
+    fork = SimpleNamespace(scope=scope, branch=branch, branch_after_main=branch)
+    monkeypatch.setattr(kimi_k3, "get_is_cuda_graph_phase", lambda: False)
+    monkeypatch.setattr(kimi_k3, "get_is_capture_mode", lambda: False)
+    latent = torch.zeros(2, capacity, width, dtype=torch.bfloat16)
+    data = torch.zeros(2, capacity, width, dtype=torch.uint8)
+    scales = torch.zeros(2, capacity, 1, dtype=torch.uint8)
+    ids = torch.zeros(2, capacity, 2, dtype=torch.int32)
+    weights = torch.zeros(2, capacity, 2, dtype=torch.bfloat16)
+    # Subnormal, smallest-normal and one-ulp weights reach the experts bit for bit.
+    stored = torch.tensor([9.2e-41, 1.1755e-38, 0.50390625, 0.99609375]).bfloat16()
+    for owner, count in enumerate(counts):
+        latent[owner, :count] = owner + 1
+        data[owner, :count] = owner + 3
+        scales[owner, :count] = owner + 7
+        ids[owner, :count] = torch.tensor([1, 0], dtype=torch.int32)
+        weights[owner, :count] = stored[2 * owner : 2 * owner + 2]
+    hidden = torch.cat((latent[rank, :rows], latent[rank, :rows]), dim=-1)
+    prefix = hidden + 10
+    received_pair = (data.reshape(-1, width), scales.reshape(-1, 1))
+
+    def quantize_input(value, enable_pdl):
+        events.append("quantize")
+        torch.testing.assert_close(value, latent[rank, :rows])
+        return data[rank, :rows], scales[rank, :rows]
+
+    def dispatch(local_hidden, local_ids, local_weights, max_tokens):
+        events.append("dispatch")
+        assert max_tokens == capacity
+        torch.testing.assert_close(local_hidden[0], data[rank, :rows])
+        torch.testing.assert_close(local_hidden[1], scales[rank, :rows])
+        assert local_weights.dtype == torch.float32
+        return received_pair, ids.reshape(-1, 2), weights.reshape(-1, 2).float()
+
+    gathers = iter([latent, ids, weights])
+
+    def gather(tensor, group, *, dim):
+        events.append("AG")
+        expected = next(gathers)
+        torch.testing.assert_close(tensor, expected[rank])
+        return expected.reshape(2 * capacity, expected.shape[-1])
+
+    def experts(routed, routing, **_):
+        events.append("experts")
+        if use_alltoall:
+            assert routed is received_pair
+        else:
+            torch.testing.assert_close(routed, latent.reshape(-1, width))
+        assert routing.topk_weights.dtype == torch.bfloat16
+        assert torch.equal(
+            routing.topk_weights.view(torch.int16),
+            weights.reshape(-1, 2).view(torch.int16),
+        )
+        return latent.reshape(-1, width)
+
+    def scatter(partial, *, group):
+        events.append("RS")
+        return latent[rank] * 3
+
+    def combine(partial):
+        events.append("combine")
+        return latent[rank, :rows] * 3
+
+    def up(value, residual, shared, *, norm_weight, eps):
+        return residual + torch.cat((value, value), dim=-1) + shared
+
+    topk = mock.Mock(
+        return_value=StandardTopKOutput(weights[rank, :rows], ids[rank, :rows], None)
+    )
+    topk.topk_config = SimpleNamespace(
+        topk_weights_dtype=torch.bfloat16, topk_indices_dtype=torch.int32
+    )
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(
+            world_size=2,
+            attn=SimpleNamespace(
+                dp_rank=rank, dp_size=2, tp_rank=0, tp_size=1, tp_group=(rank,)
+            ),
+            moe=SimpleNamespace(ep_group=(0, 1)),
+        ),
+        execution_plan=SimpleNamespace(use_mega_moe=False, owns_ep_communication=False),
+        moe_alltoall=(
+            SimpleNamespace(dispatch=dispatch, combine=combine)
+            if use_alltoall
+            else None
+        ),
+        stream_fork=fork,
+        routed_hidden=width,
+        top_k=2,
+        topk=topk,
+        expert_dispatch_info=None,
+        experts=SimpleNamespace(
+            plan={"weight_dtype": "mxfp4"},
+            input_quantizer=MoEInputQuantizer("MXFP8", quantize_input),
+        ),
+        gate=mock.Mock(return_value=torch.empty(rows, 2)),
+        routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
+        packed_route_projection_weight=None,
+        shared_experts=mock.Mock(side_effect=lambda value, *, down_out: value * 3),
+        _routed_experts=experts,
+        routed_expert_norm=None,
+        routed_expert_up_proj=SimpleNamespace(forward_add3=up),
+    )
+    layer.shared_experts.shared_parallel = None
+    monkeypatch.setattr(kimi_k3, "all_gather", gather)
+    monkeypatch.setattr(kimi_k3, "reduce_scatter", scatter)
+    ctx = SimpleNamespace(
+        collective_global_num_tokens=list(counts), global_num_tokens=[99, 99]
+    )
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
+
+    expected_latent = latent[rank, :rows] * 3
+    torch.testing.assert_close(
+        result,
+        prefix + torch.cat((expected_latent, expected_latent), dim=-1) + hidden * 3,
+    )
+    if use_alltoall:
+        assert events == ["quantize", "dispatch", "experts", "combine"]
+    else:
+        assert events == ["AG", "AG", "AG", "experts", "RS"]
+
+
 def test_attn_dp_all_idle_skips_collectives(monkeypatch) -> None:
     forbidden = mock.Mock(side_effect=AssertionError("collective on all-idle batch"))
     monkeypatch.setattr(kimi_k3, "all_gather", forbidden)
@@ -532,7 +694,9 @@ def test_attn_dp_all_idle_skips_collectives(monkeypatch) -> None:
         )
     )
     ctx = SimpleNamespace(collective_global_num_tokens=None, global_num_tokens=[0, 0])
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, hidden, ctx, prefix_is_sharded=False, next_mix=None
+    )
     assert result is hidden
     forbidden.assert_not_called()
 
@@ -630,8 +794,21 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             return (value * tp_size)[own]
 
         replica_rows_out = torch.zeros_like(hidden)
+        # Whether each tail gather passed addends.
+        tail_addends: list[bool] = []
 
-        def gather_rows(value, group, scattered, dp_rank=dp_rank, out=replica_rows_out):
+        def gather_rows(
+            value,
+            group,
+            scattered,
+            addends,
+            dp_rank=dp_rank,
+            out=replica_rows_out,
+            calls=tail_addends,
+        ):
+            calls.append(addends is not None)
+            if addends is not None:
+                value = value + addends[0] + addends[1]
             gathered[dp_rank].append(value.clone())
             out[own].copy_(value)
             return out.clone()
@@ -643,7 +820,12 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             lambda like, group: replica_rows_out,
         )
         monkeypatch.setattr(backend, "token_reduce_scatter", reduce_scatter_rows)
-        monkeypatch.setattr(backend, "token_all_gather", gather_rows)
+        monkeypatch.setattr(backend, "token_add3_all_gather", gather_rows)
+        monkeypatch.setattr(
+            backend,
+            "token_all_gather",
+            mock.Mock(side_effect=AssertionError("the tail took a byte gather")),
+        )
         topk = mock.Mock(
             side_effect=lambda value, logits, **_: StandardTopKOutput(
                 torch.full((value.shape[0], 2), 0.5),
@@ -675,6 +857,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             expert_dispatch_info=None,
             experts=SimpleNamespace(
                 plan={"weight_dtype": "unquant"},
+                input_quantizer=None,
                 prepare_mega_moe_inputs=lambda *args: None,
                 input_buffers=lambda rows, max_rows: (
                     torch.empty(rows, 2),
@@ -685,6 +868,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             ),
             gate=gate,
             routed_expert_down_proj=lambda value: (value[:, :2], None),
+            packed_route_projection_weight=None,
             shared_experts=_SharedPartials(tp_size),
             _routed_experts=lambda routed, routing, **_: routed * 2,
             routed_expert_norm=None,
@@ -699,7 +883,14 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         )
 
         with kernel_warmup(enabled=mode in {"tune", "extend_tune"}):
-            result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden + 10, ctx)
+            result = KimiLinearMoE._forward_attn_dp(
+                layer,
+                hidden,
+                hidden + 10,
+                ctx,
+                prefix_is_sharded=False,
+                next_mix=None,
+            )
 
         # Only graphs whose branches overlap split the projection from add3;
         # warmup tunes it for them, and an extend needs one row to do so.
@@ -713,6 +904,9 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             "serial_capture": [],
         }[mode]
         assert standalone_rows == (expected_rows if own_rows else [])
+        # Every mode gathers through the activation entry; split graphs add there.
+        split = mode in {"warmup", "capture"}
+        assert tail_addends == ([split] if hidden.shape[0] else [])
 
         # AttnRes may update the returned residual in place before the next
         # shared-expert reduce-scatter reuses the collective's storage.
@@ -765,7 +959,9 @@ def test_attn_dp_forward_bypasses_tp_tail() -> None:
         prefix_is_sharded=False,
     )
     assert result is hidden
-    dp_forward.assert_called_once_with(hidden, hidden, ctx)
+    dp_forward.assert_called_once_with(
+        hidden, hidden, ctx, prefix_is_sharded=False, next_mix=None
+    )
 
 
 @pytest.mark.parametrize(
@@ -788,7 +984,12 @@ def test_attn_dp_rejects_invalid_token_metadata_before_collectives(
     ctx = SimpleNamespace(collective_global_num_tokens=counts, global_num_tokens=None)
     with pytest.raises(ValueError, match="matching collective token counts"):
         KimiLinearMoE._forward_attn_dp(
-            layer, torch.ones(1, 4), torch.ones(1, prefix_width), ctx
+            layer,
+            torch.ones(1, 4),
+            torch.ones(1, prefix_width),
+            ctx,
+            prefix_is_sharded=False,
+            next_mix=None,
         )
     forbidden.assert_not_called()
 
@@ -829,10 +1030,20 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     events = []
 
     @contextmanager
+    def branch():
+        events.append("branch")
+        yield
+
+    @contextmanager
+    def branch_after_main():
+        events.append("branch_after_main")
+        yield
+
+    @contextmanager
     def scope(**kwargs):
         yield SimpleNamespace(
-            branch=nullcontext,
-            branch_after_main=nullcontext,
+            branch=branch,
+            branch_after_main=branch_after_main,
             record_checkpoint=lambda: events.append("record_gather"),
             join_checkpoint=lambda: events.append("join_gather"),
             join=lambda: events.append("join"),
@@ -856,6 +1067,7 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         expert_dispatch_info=None,
         gate=mock.Mock(return_value=torch.zeros(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent, None)),
+        packed_route_projection_weight=None,
         experts=SimpleNamespace(
             plan={"weight_dtype": weight_dtype},
             input_buffers=lambda num_tokens, max_tokens: (None, None, ids, weights),
@@ -884,17 +1096,24 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     ctx = SimpleNamespace(
         collective_global_num_tokens=[rows, 3], global_num_tokens=None
     )
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
     if shared_tp:
         assert events == [
+            "branch",
             "gather",
             "record_gather",
             "join_gather",
             "join",
             "join",
             "experts",
+            "branch_after_main",
             "reduce",
         ]
+    elif rows:
+        # MegaMoE owns the dispatch: the shared branch still starts with the scope.
+        assert events == ["branch", "join", "experts"]
     else:
         assert events == ["join", "experts"]
     routed.assert_called_once()
@@ -912,3 +1131,78 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def _projection(rows: int, narrowed: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False),
+        narrowed=narrowed,
+    )
+
+
+@pytest.mark.parametrize(
+    "attn_tp_size, narrowed, packs",
+    [(4, False, True), (4, True, False), (1, False, False)],
+)
+def test_only_a_replicated_latent_under_attention_tp_packs_with_the_router(
+    attn_tp_size: int, narrowed: bool, packs: bool
+) -> None:
+    """The router and routed rows share a tensor where the shared experts read the replica's rows instead."""
+    from tokenspeed_kernel.ops.moe import packed_projection_weight_view
+
+    gate, routed = _projection(4), _projection(6, narrowed)
+    weights = [gate.weight.detach().clone(), routed.weight.detach().clone()]
+    layer = SimpleNamespace(gate=gate, routed_expert_down_proj=routed)
+    mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=attn_tp_size))
+
+    packed = KimiLinearMoE._route_projection_pack(layer, mapping)
+
+    assert (packed is not None) is packs
+    assert (
+        packed_projection_weight_view(gate.weight, routed.weight) is not None
+    ) is packs
+    assert torch.equal(gate.weight, weights[0]) and torch.equal(
+        routed.weight, weights[1]
+    )
+
+
+def test_repacking_after_a_live_update_keeps_the_route_pack_storage() -> None:
+    gate, routed = _projection(4), _projection(6)
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=4)),
+        gate=gate,
+        routed_expert_down_proj=routed,
+        shared_experts=SimpleNamespace(gate_up_proj=_projection(10)),
+        packed_input_projection_weight=None,
+        packed_route_projection_weight=None,
+    )
+    layer.packed_route_projection_weight = KimiLinearMoE._route_projection_pack(
+        layer, layer.mapping
+    )
+    packed = layer.packed_route_projection_weight
+    updated = torch.randn_like(gate.weight)
+    gate.weight.data = updated
+
+    KimiLinearMoE.pack_input_projection_weights(layer)
+
+    assert layer.packed_route_projection_weight is packed
+    assert torch.equal(packed[:4], updated)
+    assert gate.weight.data_ptr() == packed.data_ptr()
+    assert layer.packed_input_projection_weight is None
+
+
+def test_attention_tp1_keeps_the_three_way_pack() -> None:
+    gate, routed, shared = _projection(4), _projection(6), _projection(10)
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=1)),
+        gate=gate,
+        routed_expert_down_proj=routed,
+        shared_experts=SimpleNamespace(gate_up_proj=shared),
+        packed_input_projection_weight=None,
+        packed_route_projection_weight=None,
+    )
+
+    KimiLinearMoE.pack_input_projection_weights(layer)
+
+    assert layer.packed_route_projection_weight is None
+    assert layer.packed_input_projection_weight is not None

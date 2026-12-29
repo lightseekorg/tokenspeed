@@ -27,8 +27,6 @@ can be captured in a CUDA graph once and replayed for any round. Tables and
 state are contiguous CUDA tensors; ``frontier`` and the rows of
 ``top_scores`` may be strided."""
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
@@ -41,7 +39,6 @@ __all__ = [
 ]
 
 
-@functools.cache
 def _module():
     return load_prebuilt_library("eagle_harness_policy")
 
@@ -230,3 +227,8 @@ def _select_verify_max_rows() -> int:
 
 
 eagle_harness_policy_select_verify.max_rows = _select_verify_max_rows
+# The tree-round ops ignore the state's verify cap word
+# (eagle_harness_policy_verify_cap_supported).
+eagle_harness_policy_begin_round.verify_cap = False
+eagle_harness_policy_decide_tree.verify_cap = False
+eagle_harness_policy_select_verify.verify_cap = False

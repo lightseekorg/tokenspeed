@@ -23,6 +23,7 @@
 Both sum each element's K blocks in one order and scale it alike, so the route
 rows must match bit for bit at every token tile, through the weight
 preprocessor, the expert tiling and the gather back to route rows.
+Only the GEMM tests require SM103. The backing storage checks use CPU tensors.
 """
 
 from __future__ import annotations
@@ -37,10 +38,13 @@ from tokenspeed_kernel.ops.moe.block_scaled import (
     block_scaled_moe_routes_plan,
     block_scaled_moe_routes_process_tensor,
 )
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, is_nvidia
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+if not is_nvidia():
+    pytest.skip("TRT-LLM routes use FlashInfer on NVIDIA", allow_module_level=True)
+
+requires_sm103 = pytest.mark.skipif(
+    torch.cuda.get_device_capability() != (10, 3),
     reason="the TRT-LLM-gen block-scaled routes are registered for SM103",
 )
 
@@ -136,6 +140,7 @@ def _assert_equal_local_rows(layer, actual, expected, ids, zero_remote_routes):
         assert actual[~local].count_nonzero() == 0
 
 
+@requires_sm103
 @pytest.mark.parametrize(
     "formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8"), ("nvfp4", "mxfp8")]
 )
@@ -156,6 +161,7 @@ def test_routes_match_the_triton_scaled_dot_at_every_tile(formats, zero_remote_r
         _assert_equal_local_rows(SMALL, actual, expected, ids, zero_remote_routes)
 
 
+@requires_sm103
 @pytest.mark.parametrize("formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8")])
 @pytest.mark.parametrize("tokens", [40, 600])
 def test_skewed_and_remote_only_routes(formats, tokens):
@@ -175,6 +181,7 @@ def test_skewed_and_remote_only_routes(formats, tokens):
             _assert_equal_local_rows(SMALL, actual, expected, ids, zero_remote_routes)
 
 
+@requires_sm103
 @pytest.mark.parametrize("formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8")])
 def test_folded_routes_match_the_triton_fold_and_the_route_rows(formats):
     generator = torch.Generator(device="cuda").manual_seed(17)
@@ -195,6 +202,7 @@ def test_folded_routes_match_the_triton_fold_and_the_route_rows(formats):
         assert torch.equal(folded[:, 0], expected.bfloat16())
 
 
+@requires_sm103
 @pytest.mark.parametrize("formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8")])
 def test_wide_expert_shard_matches_the_triton_scaled_dot(formats):
     generator = torch.Generator(device="cuda").manual_seed(21)
@@ -208,6 +216,7 @@ def test_wide_expert_shard_matches_the_triton_scaled_dot(formats):
         _assert_equal_local_rows(WIDE, actual, expected, ids, True)
 
 
+@requires_sm103
 @pytest.mark.parametrize("formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8")])
 def test_graph_replay_and_new_tiles_reuse_the_compiled_kernels(formats):
     from tokenspeed_kernel.ops.moe._flashinfer import route_tiles
@@ -244,3 +253,46 @@ def test_graph_replay_and_new_tiles_reuse_the_compiled_kernels(formats):
     ):
         for tokens in (3, 40, 300):
             routes(*_inputs(SMALL, tokens, generator), True)
+
+
+@pytest.mark.parametrize("capacity,row_bytes", [(128, 768), (128, 1536), (512, 768)])
+def test_block_scaled_route_input_backing(capacity, row_bytes):
+    from tokenspeed_kernel.ops.moe._flashinfer.route_tiles import _tiled_input
+
+    scale_cols = row_bytes // 8
+    values, scales = _tiled_input(
+        capacity, row_bytes // 4, scale_cols, torch.device("cpu")
+    )
+    assert values.shape == (capacity, row_bytes // 4)
+    assert scales.shape == (capacity * scale_cols // 4,)
+    storage_rows = max(capacity, -(-128 * 1024 // row_bytes))
+    assert values.untyped_storage().nbytes() == storage_rows * row_bytes
+    # The scales are tiled in blocks of 128 rows.
+    scale_rows = -(-storage_rows // 128) * 128
+    assert scales.untyped_storage().nbytes() == scale_rows * scale_cols
+
+
+@pytest.mark.parametrize("nvfp4", [True, False])
+@pytest.mark.parametrize("capacity,width", [(128, 768), (128, 2048), (512, 768)])
+def test_block_scaled_second_input_backing(capacity, width, nvfp4):
+    from tokenspeed_kernel.ops.moe._flashinfer.block_scaled import _second_input
+
+    values, scales, amax = _second_input(capacity, width, nvfp4, torch.device("cpu"))
+    row_bytes, scale_cols = (width // 2, width // 16) if nvfp4 else (width, width // 32)
+    assert values.shape == (capacity, row_bytes)
+    assert scales.shape == (capacity, scale_cols)
+    assert (amax is not None) is nvfp4
+    value_bytes = values.untyped_storage().nbytes()
+    assert value_bytes >= max(128 * 1024, capacity * row_bytes)
+    scale_rows = -(-value_bytes // row_bytes // 128) * 128
+    assert scales.untyped_storage().nbytes() == scale_rows * scale_cols
+
+
+@pytest.mark.parametrize("capacity,hidden", [(128, 256), (128, 1536), (512, 256)])
+def test_block_scaled_second_output_backing(capacity, hidden):
+    from tokenspeed_kernel.ops.moe._flashinfer.block_scaled import _second_output
+
+    rows = _second_output(capacity, hidden, torch.device("cpu"))
+    assert rows.shape == (capacity, hidden)
+    assert rows.dtype == torch.bfloat16
+    assert rows.untyped_storage().nbytes() == max(128 * 1024, 2 * capacity * hidden)

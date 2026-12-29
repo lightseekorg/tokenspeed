@@ -43,6 +43,7 @@ def test_placement_is_requested_only_when_it_changes_routing():
     def args(**kw):
         base = dict(
             ep_num_redundant_experts=0,
+            draft_ep_num_redundant_experts=None,
             init_expert_location="trivial",
             expert_distribution_recorder_mode=None,
             enable_eplb=False,
@@ -52,6 +53,8 @@ def test_placement_is_requested_only_when_it_changes_routing():
 
     assert not expert_placement_requested(args())
     assert expert_placement_requested(args(ep_num_redundant_experts=8))
+    assert expert_placement_requested(args(draft_ep_num_redundant_experts=8))
+    assert not expert_placement_requested(args(draft_ep_num_redundant_experts=0))
     assert expert_placement_requested(args(init_expert_location="/tmp/load.pt"))
     assert expert_placement_requested(args(expert_distribution_recorder_mode="stat"))
     assert expert_placement_requested(args(enable_eplb=True))
@@ -231,3 +234,25 @@ class TestServerArgsPlacementValidation:
             **ep,
         )
         assert args.ep_num_redundant_experts == 8
+
+    def test_draft_redundant_experts_validation_and_cli(self):
+        """Verify CLI parsing and ServerArgs checks for draft EP redundancy."""
+        ep = dict(attn_tp_size=2, ep_size=2)
+        args = ServerArgs(model="x", draft_ep_num_redundant_experts=4, **ep)
+        assert args.ep_dispatch_algorithm == "static"
+        assert expert_placement_requested(args)
+
+        with pytest.raises(ValueError, match="non-negative"):
+            ServerArgs(model="x", draft_ep_num_redundant_experts=-1, **ep)
+        with pytest.raises(ValueError, match="ep_size=1"):
+            ServerArgs(
+                model="x",
+                draft_ep_num_redundant_experts=4,
+                ep_dispatch_algorithm="static",
+            )
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        opts = parser.parse_args(
+            ["--model", "x", "--draft-ep-num-redundant-experts", "64"]
+        )
+        assert opts.draft_ep_num_redundant_experts == 64

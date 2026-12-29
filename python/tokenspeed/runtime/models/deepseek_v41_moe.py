@@ -24,6 +24,7 @@ import functools
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.communication import DeferredExpertRows
@@ -39,7 +40,6 @@ from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -67,6 +67,10 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -337,7 +341,10 @@ class DeepseekV4MoE(nn.Module):
                     "V4.1 expert placement does not match the routed expert geometry"
                 )
             physical_experts = placement.num_physical_experts
-            if global_server_args_dict["enable_eplb"]:
+            if (
+                global_server_args_dict["enable_eplb"]
+                and placement.physical_load is not None
+            ):
                 row_mask = placement.load_rows
                 assert row_mask is not None and placement.physical_load is not None
                 dispatch = EplbDispatch(

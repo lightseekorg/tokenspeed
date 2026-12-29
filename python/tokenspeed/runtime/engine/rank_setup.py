@@ -22,8 +22,11 @@
 model config, the process groups, the request length limits and the C++
 scheduler's config. The native host runs these steps during rank startup."""
 
+import importlib.metadata
 import json
 from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_engine.scheduler import (
@@ -55,7 +58,43 @@ from tokenspeed.runtime.utils.server_args import (
 )
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
+if TYPE_CHECKING:
+    from tokenspeed_kernel.graph_archive import GraphArchive
+
 logger = get_colorful_logger(__name__)
+
+
+_SAMPLED_DSPARK_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "sonic"})
+_DSV41_DSPARK_ARCHITECTURE = "DeepseekV41ForCausalLMDSpark"
+
+
+def _draft_pos_hash_limit() -> int:
+    """Return the kernel position span for position-keyed draft/verify RNG."""
+    from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
+
+    return int(DRAFT_POS_HASH_MUL)
+
+
+def uses_draft_position_hash(
+    *,
+    speculative_algorithm: str | None,
+    sampling_backend: str | None,
+    enable_adaptive_verify: bool,
+    enable_dsv41_adaptive_dspark: bool,
+    draft_architecture: str | None = None,
+) -> bool:
+    """Whether startup can route through position-keyed draft or verify RNG."""
+    if (
+        sampling_backend == "flashinfer"
+        and enable_adaptive_verify
+        and speculative_algorithm == "DFLASH"
+    ):
+        return True
+    is_dsv41_dspark = enable_dsv41_adaptive_dspark or (
+        speculative_algorithm == "DSPARK"
+        and draft_architecture == _DSV41_DSPARK_ARCHITECTURE
+    )
+    return is_dsv41_dspark and sampling_backend in _SAMPLED_DSPARK_BACKENDS
 
 
 def rank_process_title(mapping) -> str:
@@ -191,6 +230,93 @@ def load_model_config(
     return config
 
 
+def configured_archive(*, rank: int | None = None) -> "GraphArchive | None":
+    save = envs.TOKENSPEED_PREFILL_GRAPH_SAVE.get()
+    load = envs.TOKENSPEED_PREFILL_GRAPH_LOAD.get()
+    if save is None and load is None:
+        return None
+    if (save is not None and load is not None) or not (save or load):
+        raise ValueError("Specify exactly one prefill graph save or load directory")
+    try:
+        from tokenspeed_kernel.graph_archive import GraphArchive
+    except ModuleNotFoundError as exc:
+        if exc.name != "tokenspeed_kernel.graph_archive":
+            raise
+        raise RuntimeError(
+            "Prefill graph archives require a matching tokenspeed-kernel[foundry] build"
+        ) from exc
+    return GraphArchive(
+        Path(save or load).resolve(), loading=load is not None, rank=rank
+    )
+
+
+def _package_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def initialize_archive(archive: "GraphArchive", args: ServerArgs) -> None:
+    if args.enable_memory_saver:
+        raise ValueError("Prefill graph archives do not support memory saver")
+    mapping = args.mapping
+    parallel = {}
+    if mapping.world_size > 1:
+        if (
+            args.emulate_rank_zero
+            or mapping.has_pp
+            or mapping.attn.tp_size != mapping.world_size
+            or mapping.attn.qcp_size != 1
+            or mapping.attn.kvp_size != 1
+            or mapping.moe.tp_size != mapping.world_size
+            or mapping.dense.tp_size != mapping.world_size
+            or archive.rank != mapping.rank
+        ):
+            raise ValueError(
+                "Prefill graph archives require a single tensor-parallel group"
+            )
+        parallel = {
+            "rank": mapping.rank,
+            "world_size": mapping.world_size,
+            "head_tp": mapping.attn.head_tp_size,
+            "linear_tp": mapping.linear_attn.tp_size,
+            "lm_head_tp": mapping.lm_head.tp_size,
+        }
+    if args.enforce_eager or args.disable_prefill_graph:
+        raise ValueError("Prefill graph archives require prefill graphs")
+    if not (
+        args.disable_cudagraph_memory_reserve
+        and args.disable_autotune
+        and args.max_total_tokens is not None
+        and args.max_total_tokens > 0
+    ):
+        raise ValueError(
+            "Prefill graph archives require --disable-cudagraph-memory-reserve, "
+            "--disable-autotune and an explicit --max-total-tokens"
+        )
+    archive.initialize(
+        {
+            "tokenspeed": _package_version("tokenspeed"),
+            "model": args.model,
+            "revision": args.revision,
+            "dtype": args.dtype,
+            "quantization": args.quantization,
+            "max_model_len": args.max_model_len,
+            "kv": args.kv_cache_dtype,
+            "backend": args.attention_backend,
+            "tokens": args.max_total_tokens,
+            "batch": args.max_num_seqs,
+            "chunk": args.chunked_prefill_size,
+            "draft": args.speculative_algorithm,
+            "steps": args.speculative_num_steps,
+            "draft_model": args.speculative_draft_model_path,
+            "draft_revision": args.speculative_draft_model_revision,
+            **parallel,
+        }
+    )
+
+
 @startup_phase("distributed.init")
 def init_distributed(
     server_args: ServerArgs,
@@ -199,6 +325,7 @@ def init_distributed(
     gpu_id: int,
     global_rank: int,
     hidden_size: int,
+    before_process_group: Callable[[], None] | None = None,
     before_memory_profile: Callable[[], None] | None = None,
 ) -> float:
     """Initialize this rank's process groups; return the free-memory floor
@@ -222,7 +349,9 @@ def init_distributed(
         max_num_tokens=max_num_input_tokens,
     )
     return DistributedInitializer.initialize(
-        distributed_config, before_memory_profile=before_memory_profile
+        distributed_config,
+        before_process_group=before_process_group,
+        before_memory_profile=before_memory_profile,
     )
 
 
@@ -283,6 +412,7 @@ def request_length_limits(
     decode_input_tokens: int,
     max_kv_page_num: int,
     prefix_granularity: int,
+    use_draft_position_hash: bool = False,
 ) -> tuple[int, int]:
     """The longest request and the longest prompt this rank admits.
 
@@ -304,6 +434,13 @@ def request_length_limits(
             maximum prompt length. The prompt limit is never reduced to fit it.
     """
     max_model_len = min(context_len, max_single_request_tokens)
+    if use_draft_position_hash:
+        limit = _draft_pos_hash_limit()
+        if max_model_len >= limit:
+            raise ValueError(
+                "max_model_len must be < DRAFT_POS_HASH_MUL "
+                f"({limit}) when position-keyed draft RNG is enabled"
+            )
     # Every role reserves the first decode/verify window behind the prompt:
     # a decoding role to verify into it, the prefill role to draft into it.
     input_reserve = max(decode_input_tokens, 1)

@@ -20,7 +20,102 @@
 
 from __future__ import annotations
 
+import threading
+from functools import cache, lru_cache
+
 import torch
+from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.workspace import persistent_workspace_region
+
+# DeepGEMM caches its per-(device, stream, num_m_blocks) ready buffer inside
+# process-global C++ state on first launch, so track initialized buckets here
+# to place that allocation under persistent_workspace_region().
+_v41f_wv_o_lock = threading.Lock()
+_v41f_wv_o_initialized: set[tuple[int, int, int]] = set()
+_V41F_WV_O_REQUIRED_SMEM_BYTES = 231424 + 1024
+
+
+@lru_cache(maxsize=1)
+def has_v41f_wv_o_proj() -> bool:
+    """Returns whether installed DeepGEMM exposes SM10x ``v41f_wv_o_proj``."""
+    try:
+        import deep_gemm
+
+        exp = getattr(getattr(deep_gemm, "_C", None), "experimental", None)
+        if not callable(getattr(exp, "v41f_wv_o_proj", None)):
+            return False
+    except (ImportError, OSError):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return (
+        props.major == 10
+        and props.multi_processor_count % 2 == 0
+        and props.shared_memory_per_block_optin >= _V41F_WV_O_REQUIRED_SMEM_BYTES
+    )
+
+
+def v41f_wv_o_proj(
+    x: torch.Tensor,
+    x_scales: torch.Tensor,
+    wv_weight: torch.Tensor,
+    wv_scales: torch.Tensor,
+    o_weight: torch.Tensor,
+    o_scales: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Run fused V4.1 grouped ``wo_a``, MXFP8 cast, and ``wo_b`` GEMM.
+
+    Allocates DeepGEMM's per-``(device, stream, num_m_blocks)`` ready buffer
+    under ``persistent_workspace_region`` on first launch so memory release
+    leaves 0 bytes in ordinary CUDA allocator segments.
+
+    Args:
+        x: Contiguous E4M3 ``[tokens, 8, 4096]`` attention output codes.
+        x_scales: MN-major packed int32 UE8M0 scales for ``x``.
+        wv_weight: E4M3 ``[8, 1024, 4096]`` grouped ``wo_a`` weights.
+        wv_scales: Packed int32 scales for ``wv_weight``.
+        o_weight: E4M3 ``[5120, 8192]`` ``wo_b`` weights.
+        o_scales: Packed int32 scales for ``o_weight``.
+        out: Contiguous BF16 ``[tokens, 5120]`` output buffer written in place.
+
+    Returns:
+        ``out`` populated with the fused BF16 projection result.
+
+    Raises:
+        RuntimeError: If invoked during CUDA graph capture before an uncaptured
+            launch has initialized the 256-token M bucket on this stream.
+    """
+    import deep_gemm
+
+    m = x.shape[0]
+    num_m_blocks = ((m + 255) // 256) * 2
+    device_index = (
+        x.device.index if x.device.index is not None else torch.cuda.current_device()
+    )
+    key = (
+        device_index,
+        int(torch.cuda.current_stream(x.device).cuda_stream),
+        num_m_blocks,
+    )
+    fn = deep_gemm._C.experimental.v41f_wv_o_proj
+    if key in _v41f_wv_o_initialized:
+        fn((x, x_scales), (wv_weight, wv_scales), (o_weight, o_scales), out)
+        return out
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "v41f_wv_o_proj needs an uncaptured launch for each 256-token M "
+            "bucket on this CUDA stream before graph capture"
+        )
+    with _v41f_wv_o_lock:
+        if key in _v41f_wv_o_initialized:
+            fn((x, x_scales), (wv_weight, wv_scales), (o_weight, o_scales), out)
+            return out
+        with persistent_workspace_region():
+            fn((x, x_scales), (wv_weight, wv_scales), (o_weight, o_scales), out)
+        _v41f_wv_o_initialized.add(key)
+    return out
 
 
 def prepare_block_fp8_weight(
@@ -160,5 +255,56 @@ def fp8_mm(
 
     deep_gemm.fp8_gemm_nt(
         (x, x_scales), (weight, weight_scales), out, recipe=(1, 1, 32)
+    )
+    return out
+
+
+@cache
+def has_cublaslt_gemm_nt() -> bool:
+    """Return whether DeepGEMM provides ``cublaslt_gemm_nt``."""
+    if not has_optional_package("deep_gemm"):
+        return False
+    try:
+        from deep_gemm import cublaslt_gemm_nt
+    except ImportError:
+        return False
+    return callable(cublaslt_gemm_nt)
+
+
+@cache
+def _cublaslt_stream_workspace():
+    """Return the per-stream workspace guard for ``cublaslt_gemm_nt``."""
+    from tokenspeed_kernel.thirdparty.cuda._deep_gemm_workspace import (
+        DeepGemmStreamWorkspace,
+    )
+
+    return DeepGemmStreamWorkspace("cublaslt_gemm_nt")
+
+
+def cublaslt_gemm_nt_add_inplace(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Accumulate ``a @ b.T`` into ``out`` in place via DeepGEMM cuBLASLt.
+
+    DeepGEMM lazily caches one persistent cuBLASLt workspace per CUDA stream.
+    The stream's first launch must run uncaptured so that workspace is
+    allocated inside ``persistent_workspace_region()`` rather than pinning an
+    ordinary or graph-private allocator segment.
+
+    Args:
+        a: ``[m, k]`` row-major BF16 left operand.
+        b: ``[n, k]`` row-major BF16 right operand.
+        out: ``[m, n]`` FP32 accumulator updated in place (``out += a @ b.T``).
+
+    Returns:
+        ``out``, updated in place.
+    """
+    import deep_gemm
+
+    _cublaslt_stream_workspace().launch(
+        out.device,
+        lambda: deep_gemm.cublaslt_gemm_nt(a, b, out, c=out),
     )
     return out

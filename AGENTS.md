@@ -203,6 +203,8 @@ change.
   kernel interface.
 * Third-party kernel libraries belong under `tokenspeed-kernel`; avoid direct
   runtime dependencies or imports that bypass it.
+* Model Hub access belongs behind `tokenspeed.runtime.model_hub`; avoid direct
+  `huggingface_hub` imports elsewhere under `python/tokenspeed/`.
 * Runtime code (`python/tokenspeed/`) should dispatch kernels across hardware
   platforms through the `tokenspeed-kernel` registry (`select_kernel`,
   `KernelPlan.select()`, or the family-level ops built on them) rather than
@@ -217,7 +219,7 @@ change.
 * NVIDIA GPU support is currently limited to `sm90`, `sm100`, `sm103`, and
   `sm107`.
 * AMD GPU support is currently limited to `gfx950`, `gfx1250`, and portable
-  kernels on `gfx1201`.
+  kernels on `gfx1100`, `gfx1151`, and `gfx1201`.
 * NPU support targets only one or two specific models. There are currently no
   plans to expand NPU model coverage.
 

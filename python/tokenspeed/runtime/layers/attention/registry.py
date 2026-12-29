@@ -29,6 +29,7 @@ import torch
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.configs.glm_loop_config import GlmLoopConfig
 from tokenspeed.runtime.configs.model_config import (
     AttentionArch,
     is_qwen4_exp,
@@ -47,6 +48,10 @@ from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import (
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_kvp_history_prefill,
+)
+from tokenspeed.runtime.layers.attention.configs.glm_loop import (
+    GlmLoopAttentionConfig,
+    GlmLoopDSAConfig,
 )
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (
     LinearAttnConfig,
@@ -559,6 +564,8 @@ def _resolve_cache_family(
     """The one dispatch from family facts (plus built config) to the recipe."""
     if profile.model_profile is not None and profile.model_profile.cache_family:
         return profile.model_profile.cache_family
+    if config.component(GlmLoopAttentionConfig) is not None:
+        return "glm_loop"
     if config.component(DeepseekV41Config) is not None:
         return "deepseek_v41"
     # PLE and QSA are cache consumers even in a view without GDN layers.
@@ -643,6 +650,12 @@ def create_paged_router(
     )
 
     spec = config.component(SoftmaxAttnConfig)
+    if isinstance(spec, GlmLoopAttentionConfig):
+        from tokenspeed.runtime.layers.attention.backends.glm_loop import (
+            create_glm_loop_router,
+        )
+
+        return create_glm_loop_router(config, spec, backend_name)
     name = backend_name if backend_name is not None else spec.backend_name
     if name == "hybrid_linear_attn":
         # The composite sentinel _apply_backend_overrides writes into
@@ -777,7 +790,9 @@ def _create_attn_config(
                 "composition to the runtime"
             )
     else:
-        if is_deepseek_v41_config(model_config.hf_config):
+        if isinstance(model_config.hf_config, GlmLoopConfig):
+            config_cls = GlmLoopDSAConfig if is_draft else GlmLoopAttentionConfig
+        elif is_deepseek_v41_config(model_config.hf_config):
             config_cls = DeepseekV41Config
         else:
             config_cls = _CONFIG_CLS[arch]
@@ -1204,8 +1219,10 @@ def _prepare_fixed_workspaces(
     draft_pool_options: object | None = None,
 ) -> None:
     """Allocate the fixed workspaces the recipe reserved from the cache budget
-    (``CacheRecipe.workspace_bytes``) and check the bytes agree. The verify
-    width is the target backend's resolved width, including one for ordinary decode.
+    for the attention backends (``CacheRecipe.workspace_bytes`` less
+    ``pool_workspace_bytes``, which the cache pool allocates) and check the
+    bytes agree. The verify width is the target backend's resolved width,
+    including one for ordinary decode.
 
     The verify workspaces of the paged-state families, Qwen4-Exp's QSA BF16
     prefill scratch (``qsa_bf16_scratch``, the target's) and the history
@@ -1713,7 +1730,8 @@ def create_attn_components(
             uses_paged_state_verify=cache_setup.uses_paged_state_verify,
             is_inkling=cache_family == "inkling",
             qsa_bf16_scratch=qsa_bf16_scratch,
-            expected_bytes=fixed_workspace_bytes,
+            # The pool allocated its own share when it was built.
+            expected_bytes=fixed_workspace_bytes - cache_setup.pool_workspace_bytes,
             pool_options=target_spec.pool_options,
             draft_pool_options=(
                 draft_view_spec.pool_options if draft_view_spec is not None else None

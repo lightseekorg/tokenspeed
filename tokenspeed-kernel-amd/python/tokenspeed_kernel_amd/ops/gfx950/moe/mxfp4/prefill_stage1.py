@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     _mxfp4_quantize_tile,
@@ -1064,6 +1065,7 @@ def gluon_mxfp4_moe_stage1_e4m3_async_kernel(
 # The token count follows the batch and only bounds the route masks; without
 # do_not_specialize, Triton compiles separate binaries for counts that are and
 # are not multiples of 16.
+@cached_launch
 @gluon.jit(do_not_specialize=["num_tokens"])
 def gluon_mxfp4_moe_stage1_kernel(
     a_ptr,

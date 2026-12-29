@@ -23,14 +23,11 @@
 Provides dsv3_router_gemm with cuBLAS fallback for num_tokens > 32.
 """
 
-import functools
-
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-@functools.cache
 def _load_dsv3_gemm_module():
     """Load the pre-compiled dsv3_gemm shared library via TVM FFI."""
     return load_prebuilt_library("dsv3_gemm")

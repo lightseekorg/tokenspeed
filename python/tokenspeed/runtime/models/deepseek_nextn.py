@@ -24,11 +24,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.layernorm import nextn_input_rmsnorm
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
@@ -54,6 +54,10 @@ from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3ForCausalLM,
     absorb_mla_kv_b_proj,
 )
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -363,6 +367,10 @@ class DeepseekNextNWeights:
                         weight_loader(param, fused_weight)
                         cached_a_proj.pop(q_a_proj_name)
                         cached_a_proj.pop(kv_a_proj_name)
+                    else:
+                        # The stream owns ``loaded_weight`` only until the next
+                        # tensor is requested: the half that waits is a copy.
+                        cached_a_proj[name] = loaded_weight.clone()
                 else:
                     # Experts this rank owns were consumed by ``moe_loader``
                     # above; under ep_size > 1 the remaining expert weights

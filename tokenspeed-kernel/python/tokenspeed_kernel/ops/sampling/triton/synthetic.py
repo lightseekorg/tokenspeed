@@ -63,7 +63,12 @@ def _synthetic_target_partials(
         col_offsets = columns.to(tl.int64)
     else:
         col_offsets = columns.to(tl.int64) * col_stride
-    p = tl.load(base + col_offsets, columns < vocab_size, other=0.0)
+    p = tl.load(
+        base + col_offsets,
+        columns < vocab_size,
+        other=0.0,
+        eviction_policy="evict_first",
+    )
     # Top-k / top-p masked distributions leave most tiles zero; skip RNG work.
     if tl.max(p, 0) <= 0.0:
         tl.store(partial_scores + row * tiles + tile, -float("inf"))

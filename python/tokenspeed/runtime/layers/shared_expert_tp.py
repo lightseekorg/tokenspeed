@@ -38,7 +38,10 @@ from tokenspeed.runtime.distributed.mapping import DenseLayerMapping
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
+from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.tensor import prepare_padded_rows
+
+logger = get_colorful_logger(__name__)
 
 
 def shared_expert_mapping(mapping, size: int):
@@ -124,12 +127,28 @@ class SharedExpertCommunication:
             and hidden % 128 == 0
             and peer_access
         ):
-            group = pg_manager.get_process_group("nccl", parallel.tp_group)
-            self.gather = TrtllmAllGatherState(group, fused_rows, hidden, device, True)
-            self.reduction = TrtllmReduceScatterState(group, fused_rows, hidden, device)
-            probe = self.reduction.input_buffer(1)
-            probe.zero_()
-            trtllm_reduce_scatter(self.reduction, probe, 1)
+            # Rows past the Lamport kernel's int32 slot bound stay on NCCL.
+            self.fused_rows = min(
+                fused_rows,
+                TrtllmReduceScatterState.max_rows_for(parallel.tp_size, hidden),
+            )
+            if self.fused_rows < fused_rows:
+                logger.info(
+                    f"Shared-expert TP{parallel.tp_size} native collectives serve "
+                    f"{self.fused_rows} of the requested {fused_rows} rows; "
+                    "larger batches use NCCL"
+                )
+            if self.fused_rows > 0:
+                group = pg_manager.get_process_group("nccl", parallel.tp_group)
+                self.gather = TrtllmAllGatherState(
+                    group, self.fused_rows, hidden, device, True
+                )
+                self.reduction = TrtllmReduceScatterState(
+                    group, self.fused_rows, hidden, device
+                )
+                probe = self.reduction.input_buffer(1)
+                probe.zero_()
+                trtllm_reduce_scatter(self.reduction, probe, 1)
 
     def gather_inputs(self, inputs, counts):
         """Return borrowed padded subgroup inputs before forking MLP compute.

@@ -179,6 +179,12 @@ struct PeerTick {
     std::int64_t now_us{0};
 };
 
+// A Host landing publication timestamps newly-created holds. It deliberately
+// does not settle reader deadlines or expire existing ready holds.
+struct PeerPublicationTime {
+    std::int64_t now_us{0};
+};
+
 // A holder probes the prompt and revalidates the offered checkpoint at PIN.
 struct PeerLookup {
     PeerLeaseId lease;

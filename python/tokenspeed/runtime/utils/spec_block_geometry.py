@@ -34,7 +34,7 @@ import os
 import re
 from typing import Any
 
-from huggingface_hub import hf_hub_download
+from tokenspeed.runtime.model_hub import hf_hub_download
 
 logger = logging.getLogger(__name__)
 

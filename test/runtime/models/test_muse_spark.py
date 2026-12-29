@@ -2903,13 +2903,13 @@ def test_owned_row_flags_are_validated_in_server_args() -> None:
     ],
 )
 def test_owned_rows_follow_the_prefill_chunk_size(
-    monkeypatch: pytest.MonkeyPatch, chunk, numerics: str, expected: int
+    chunk, numerics: str, expected: int
 ) -> None:
     """The owned-row layout serves the configured prefill chunk, at least
     8192 and at most 24576 rows; --numerics rl-bitwise keeps 8192."""
-    monkeypatch.setitem(module.global_server_args_dict, "chunked_prefill_size", chunk)
-    monkeypatch.setitem(module.global_server_args_dict, "numerics", numerics)
-    assert module._owned_rows_max_tokens() == expected
+    from tokenspeed.runtime.configs.muse_spark_config import muse_owned_rows_limit
+
+    assert muse_owned_rows_limit(chunk, numerics) == expected
 
 
 def test_prefill_collective_payload_choices_match_the_iris_state() -> None:
