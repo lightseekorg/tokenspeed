@@ -1053,6 +1053,7 @@ def test_post_load_weights_barriers_once_across_engram_layers(monkeypatch):
 
     holder_two = torch.nn.Module()
     holder_two._weight_update_active = False
+    holder_two.monokernel = None
     holder_two.model = _StubModel([eng1, eng2])
     DeepseekV41ForCausalLM.post_load_weights(holder_two)
     assert called_sync == [False, False]
@@ -1063,6 +1064,7 @@ def test_post_load_weights_barriers_once_across_engram_layers(monkeypatch):
     barriers.clear()
     holder_zero = torch.nn.Module()
     holder_zero._weight_update_active = False
+    holder_zero.monokernel = None
     holder_zero.model = _StubModel([])
     DeepseekV41ForCausalLM.post_load_weights(holder_zero)
     assert len(barriers) == 1

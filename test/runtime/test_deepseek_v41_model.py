@@ -3810,6 +3810,7 @@ class _TinyFp8Model(BaseCausalLM):
             quant_config=v41_mxfp8_config(_quant()),
             prefix="proj",
         )
+        self.monokernel = None
 
     def post_load_weights(self):
         DeepseekV41ForCausalLM.post_load_weights(self)
@@ -3885,6 +3886,7 @@ class _TinyFp8WoAModel(BaseCausalLM):
         self.model.config = config
         self.model.engram_host_layout = None
         self.model.layers = nn.ModuleList([layer])
+        self.monokernel = None
 
     def post_load_weights(self):
         DeepseekV41ForCausalLM.post_load_weights(self)
@@ -6467,6 +6469,7 @@ class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
             None,
         )
         _initialize(self)
+        self.monokernel = None
 
     def post_load_weights(self):
         DeepseekV41ForCausalLM.post_load_weights(self)
