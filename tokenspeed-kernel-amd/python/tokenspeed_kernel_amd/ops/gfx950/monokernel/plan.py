@@ -20,7 +20,7 @@
 
 """Static work plan of a persistent decode monokernel.
 
-A monokernel launch keeps ``grid`` CTAs resident (one per CU) and runs a
+A monokernel launch keeps ``grid`` CTAs resident and runs a
 fixed list of stages. Stage ``X`` has ``tasks`` independent tasks. Task ``t``
 runs on CTA ``(base + t) % grid``. Every CTA walks the stages in plan order
 and runs its tasks of each stage, if it has any. A stage with more tasks than
@@ -31,7 +31,9 @@ buffer (``mailbox.py``).
 Deadlock freedom rests on one rule, which :class:`Plan` checks: a stage reads
 only regions that an earlier stage writes. A CTA then never waits on a task
 that it, or a CTA still behind it, has not reached yet. The rule needs every
-CTA to be resident at once, so a launch must not exceed one CTA per CU.
+CTA to be resident at once. One CTA per CU always is. A launch with more needs
+a compiled kernel whose waves, LDS and registers let them share a CU, and a
+test of that for every plan it serves.
 
 A kernel takes its plan as the compile-time string :attr:`Plan.key` (the
 plan's canonical JSON), not as the object. Triton's compile hooks serialize
@@ -682,6 +684,12 @@ def launch_tag(step: int, layer: int) -> int:
     return (step * LAYER_SLOTS + layer + 1) & 0xFFFFFFFF
 
 
+def count_tag(count: int) -> int:
+    """Host copy of the device tag of a kernel's launch number ``count``, for a
+    kernel that counts its own launches (``mailbox.count_tag``)."""
+    return count % 0xFFFFFFFF + 1
+
+
 __all__ = [
     "DEFAULT_POLL_CHECK",
     "DEFAULT_POLL_TIMEOUT_SHIFT",
@@ -692,6 +700,7 @@ __all__ = [
     "PlanKey",
     "REGION_ALIGN_PAIRS",
     "Stage",
+    "count_tag",
     "launch_tag",
     "placement",
 ]

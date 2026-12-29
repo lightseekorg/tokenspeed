@@ -72,6 +72,16 @@ with rank-dependent weight-name filters prefetch independently. Use
 `--disable-weight-loader-prefetch-checkpoints` to disable prefetch or
 `--weight-loader-prefetch-num-threads` to set reader concurrency per rank.
 
+On Linux 5.14 and newer, the unfiltered safetensors loader also asks the
+kernel to populate the mapping's page tables before copying weights to the
+device. This avoids handling page faults during large transfers even when
+the file is already in the page cache. Only shards fully prefetched by this
+process and within the prefetch window qualify. Peer-owned and oversized
+shards, incomplete reads, and systems that reject `MADV_POPULATE_READ`
+continue to use demand paging. Unexpected population failures produce a
+warning. The pages stay reclaimable. Populating the mapping has an up-front
+cost and may slow loading if only a small part of a shard is used.
+
 When several engines on the same host load the same immutable checkpoint,
 set `TOKENSPEED_PREFETCH_RUN_DIR` to a fresh, private local directory shared
 by those engines. Create it before launching the processes. Leave it unset

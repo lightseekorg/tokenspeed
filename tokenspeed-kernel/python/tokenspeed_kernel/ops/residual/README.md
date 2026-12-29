@@ -38,11 +38,12 @@ Shared GPU tests compare the kernels with the CPU equations.
 
 ## Gated residual decode
 
-On SM107, the (4, 2560, 320) geometry selects the fused CuTe mixer
-through 448 token rows. Paired measurements regressed from 449 through
-512 rows with injection, so larger calls retain GEMM/Triton. Other
-geometries retain their limits. Selection uses actual token
-rows, independently of eager/graph execution or injection rows.
+On SM107 the fused CuTe mixer covers up to 448 token rows for
+(4, 2560, 320) and 576 for (4, 2048, 256). Both use split-K 16 at 17–64
+rows and stream larger batches when the token tiles fit one resident
+round. At width 2048, rows 65–96 keep the faster generic 16-row tile.
+Larger calls beyond each limit use GEMM/Triton. Selection uses actual
+token rows, independently of eager/graph execution or injection rows.
 Diagnostic overrides support up to 1,024 rows.
 
 Warmup prepares eligible plans and workspaces on the execution stream
@@ -75,12 +76,35 @@ rank 256 (Qwen4-35B-A3B), or 6.9 MiB at width 2,560 and rank 320.
 The fused reduction changes BF16 rounding and
 can change greedy tokens. Exact-numerics execution retains the standard mixer.
 
+## Portable mHC post and pre-norm (hc=4)
+
+`triton_mhc_post` (`_mhc_post_hc4_triton_kernel`) widens its hidden tile to
+`min(2048, max(256, next_power_of_2(hidden_size)))` with four warps, reducing
+CTA scheduling and repeated `post`/`comb` coefficient loads while preserving
+the exact FP32 FMA accumulation order. Both `_mhc_post_hc4_triton_kernel` and
+`_mhc_pre_layer_norm_hc4_kernel` compute row base offsets in `int64` so token
+batches spanning more than `2**31` elements never wrap.
+
 ## Engram gate
 
 `normalized_dot_gate` uses a shared Triton kernel on NVIDIA, AMD and Ascend.
-Each program computes one normalized query–key dot product in FP32, applies
-the signed square root and sigmoid, and adds the gated value to its BF16
-residual stream. A false token mask sets the gate to zero.
+Each program owns one token row (with `int64` row base offsets) and runs a
+two-pass tiled sweep over the hidden dimension (`block_d` up to 1,024 with
+eight warps for wide rows) to avoid register spills: pass one accumulates the
+normalized query–key dot product, signed square root, and sigmoid gate in FP32
+per stream while streaming keys with `evict_first`, and pass two loads the
+shared value once across all four streams (`hc=4`) and writes the gated update
+with `evict_first`.
+
+A false token mask exits early without loading keys, weights, or values. An
+optional `out` buffer must either alias `residual` at the exact same address
+for an in-place update (skipping the residual copy on masked rows as well) or
+be memory-disjoint from all inputs; `DeepseekV41Model._run_layer` uses the
+in-place path when finishing an unreduced `V41HCPost` produces an exclusively
+owned HC buffer. Tiling the FP32 variance and dot-product sums across
+`block_d` changes the FP32 reduction order relative to a single full-width
+reduction while preserving tight FP32/BF16 accuracy. Startup warmup
+precompiles both out-of-place and in-place specializations.
 
 On Ascend 950, a V4.1 layer with Engram materializes the four-stream BF16
 residual with TileKernels mHC post before the lookup and gate. After the gate,
@@ -145,3 +169,32 @@ only set the launch grid; `eps` and `max_forget` are runtime scalars
 (`do_not_specialize`), and row strides are specialized only on their
 16-alignment, which keeps row bases vectorizable. Varying batch sizes never
 trigger Triton recompilation.
+
+## Gated loop boundary
+
+`gated_blend_rmsnorm` closes one pass of a gated layer loop.
+It adds the residual, blends the sum with the rows that the pass started from, `entry + sigmoid(logits) * (sum - entry)`, and applies the next layer's input RMSNorm.
+Without `entry` it only adds and normalizes, for the first pass.
+Every step rounds to BF16 as the separate tensor ops do, so the results have the same bits.
+It returns the blend twice, because a layer may update its residual in place while the next pass still needs its entry.
+AMD GPUs run one Triton launch, whose row sum follows `layernorm`'s `rmsnorm`; other devices run the separate ops.
+
+## mHC stream mean
+
+`mhc_stream_mean` averages the parallel mHC residual streams `[rows, streams,
+hidden_size]` in FP32 and rounds back to the input dtype. For four-stream BF16
+residuals with contiguous hidden rows on NVIDIA and AMD GPUs,
+`triton_mhc_stream_mean` replaces PyTorch's generic reduction kernel with one
+unrolled four-load Triton pass (`(v0 + v1 + v2 + v3) * 0.25` in FP32, matching
+`residual.mean(dim=1)` bit-for-bit).
+
+Row and stream offsets are computed in `int64` before adding tile offsets. Row
+count stays a runtime argument while pointers and strides keep Triton's
+16-alignment specialization for vectorized loads and stores, compiling a single
+specialization across varying batch sizes and 16-aligned strided views. On
+GB300 at `hidden_size = 5120`, the Triton launch takes 10.1&nbsp;microseconds
+versus 22.8&nbsp;microseconds at 1,152 rows and 465.6&nbsp;microseconds versus
+1,329&nbsp;microseconds at 65,536 rows. Other dtypes, other stream counts, and
+views with a non-unit hidden stride select `torch_mhc_stream_mean` on GPUs and
+NPUs, while tensors on any other device are averaged with `residual.mean(dim=1)`
+without going through kernel selection.

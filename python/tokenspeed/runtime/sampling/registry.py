@@ -28,8 +28,7 @@ from tokenspeed_kernel.platform import current_platform
 DEFAULT_RANDOM_SEED = 48
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
-
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.utils.server_args import ServerArgs
 

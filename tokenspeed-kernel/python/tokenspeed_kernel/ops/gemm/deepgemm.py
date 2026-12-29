@@ -45,7 +45,9 @@ from tokenspeed_kernel.thirdparty.deepgemm import (
     fp8_weight_scales,
     grouped_fp8_mm,
     grouped_fp8_weight_scales,
+    has_v41f_wv_o_proj,
     prepare_block_fp8_weight,
+    v41f_wv_o_proj,
 )
 
 try:
@@ -526,3 +528,71 @@ if has_optional_package("deep_gemm"):
     ) -> torch.Tensor:
         """DeepGEMM E4M3 projection; see ``fp8_projection``."""
         return fp8_mm(x, x_scales, weight, weight_scales, out)
+
+    if has_v41f_wv_o_proj():
+
+        @register_kernel(
+            "gemm",
+            "grouped_fp8_output_projection",
+            name="deepgemm_grouped_fp8_output_projection",
+            solution="deepgemm",
+            capability=_SM100,
+            signatures=_FP8_OPERANDS,
+            traits={
+                "groups": frozenset({8}),
+                "rank": frozenset({1024}),
+                "width": frozenset({4096}),
+                "hidden": frozenset({5120}),
+            },
+            priority=Priority.SPECIALIZED,
+        )
+        def deepgemm_grouped_fp8_output_projection(
+            x: torch.Tensor,
+            x_scales: torch.Tensor,
+            grouped_weight: torch.Tensor,
+            grouped_weight_scales: torch.Tensor,
+            output_weight: torch.Tensor,
+            output_weight_scales: torch.Tensor,
+        ) -> torch.Tensor:
+            """Run DeepGEMM fused V4.1 ``wo_a``/``wo_b`` output projection.
+
+            Args:
+                x: Contiguous E4M3 ``[tokens, 8, 4096]`` activation codes.
+                x_scales: MN-major packed int32 UE8M0 scales for ``x``.
+                grouped_weight: E4M3 ``[8, 1024, 4096]`` ``wo_a`` weights.
+                grouped_weight_scales: Packed int32 scales for ``wo_a``.
+                output_weight: E4M3 ``[5120, 8192]`` ``wo_b`` weights.
+                output_weight_scales: Packed int32 scales for ``wo_b``.
+
+            Returns:
+                Contiguous BF16 ``[tokens, 5120]`` hidden states.
+            """
+            m = x.shape[0]
+            if not m:
+                if x.ndim != 3 or x.shape[1:] != (8, 4096):
+                    raise ValueError(
+                        "deepgemm_grouped_fp8_output_projection requires "
+                        "[tokens, 8, 4096] codes"
+                    )
+                return torch.empty((0, 5120), dtype=torch.bfloat16, device=x.device)
+            from tokenspeed_kernel.ops.gemm import (
+                grouped_fp8_output_projection_eligible,
+            )
+
+            if x.shape[1:] != (8, 4096) or not grouped_fp8_output_projection_eligible(
+                x, x_scales
+            ):
+                raise ValueError(
+                    "deepgemm_grouped_fp8_output_projection requires contiguous "
+                    "E4M3 [1..2048, 8, 4096] codes and MN-major int32 scales"
+                )
+            out = torch.empty((m, 5120), dtype=torch.bfloat16, device=x.device)
+            return v41f_wv_o_proj(
+                x,
+                x_scales,
+                grouped_weight,
+                grouped_weight_scales,
+                output_weight,
+                output_weight_scales,
+                out,
+            )

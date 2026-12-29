@@ -18,13 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The fused q/kv RMSNorm's per-128-group FP8 output of its first row set."""
+"""The fused q/kv RMSNorm's grouped FP8 output of its first row set."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 from tokenspeed_kernel.ops.layernorm.triton import rmsnorm_fused_parallel
+from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.ops.quantization.triton import _fp8_token_group_quantize_kernel
 from utils import assert_no_triton_compile
 
@@ -83,6 +84,27 @@ def test_fp8_rows_match_the_quantizer_and_bf16_rows_are_unchanged(rows):
     )
     assert torch.equal(out_q, plain_q) and torch.equal(out_kv, plain_kv)
     want_codes, want_scales = quantize_reciprocal(out_q)
+    assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
+    assert torch.equal(scales, want_scales)
+
+
+@pytest.mark.parametrize("rows", [1, 4, 5, 64, 128])
+def test_group32_rows_match_the_quantizer_and_bf16_rows_are_unchanged(rows):
+    q_a, kv_a, w1, w2 = operands(rows)
+    q_a[0, :64] = 0  # Groups of zeros and below the 1e-4 amax floor.
+    q_a[-1, 64:96] *= 1e-7
+    plain_q, plain_kv = torch.empty_like(q_a), kv_a.clone()
+    rmsnorm_fused_parallel(q_a, w1, plain_q, kv_a, w2, plain_kv, 1e-6)
+    out_q, out_kv = torch.empty_like(q_a), kv_a.clone()
+    codes = torch.empty(q_a.shape, device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows, 64), device="cuda", dtype=torch.uint8)
+    rmsnorm_fused_parallel(
+        q_a, w1, out_q, kv_a, w2, out_kv, 1e-6, group_fp8_out1=(codes, scales)
+    )
+    assert torch.equal(out_q, plain_q) and torch.equal(out_kv, plain_kv)
+    want_codes, want_scales = quantize_fp8(
+        out_q, granularity="token_group", group_size=32, scale_encoding="ue8m0"
+    )
     assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
     assert torch.equal(scales, want_scales)
 

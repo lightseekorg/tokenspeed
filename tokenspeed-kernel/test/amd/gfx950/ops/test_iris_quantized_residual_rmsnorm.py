@@ -126,7 +126,7 @@ def _assert_fp8_matches_quantizer(norm_out, codes, scales):
     want_scales = torch.empty_like(scales)
     fp8_group_quantize_into(norm_out, want_codes, want_scales)
     assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
-    assert torch.equal(scales.view(torch.int32), want_scales.view(torch.int32))
+    assert torch.equal(scales.view(torch.uint8), want_scales.view(torch.uint8))
 
 
 # Formats and groups on real ranks; widths whose chunk is 2048 (GLM-5) and
@@ -235,12 +235,15 @@ def _check_across_gpus(rank, world_size, device, fmt, group, width):
     partials = _partials(world_size, rows, width, 7, device)
     residual = residuals[0][:rows].contiguous()
     codes = torch.empty(rows, width, device=device, dtype=torch.float8_e4m3fn)
-    scales = torch.empty(rows, width // 128, device=device)
-    out = state.run(
-        partials[rank], residual, weight, EPS, fp8_out=codes, fp8_scales_out=scales
-    )
-    _assert_matches(out, partials, residual, weight, fmt, group)
-    _assert_fp8_matches_quantizer(out[0], codes, scales)
+    for scales in (
+        torch.empty(rows, width // 128, device=device),
+        torch.empty(rows, width // 32, device=device, dtype=torch.uint8),
+    ):
+        out = state.run(
+            partials[rank], residual, weight, EPS, fp8_out=codes, fp8_scales_out=scales
+        )
+        _assert_matches(out, partials, residual, weight, fmt, group)
+        _assert_fp8_matches_quantizer(out[0], codes, scales)
 
     # The MoE finalize folded into the read of the partial: bitwise the
     # separate finalize followed by run, with and without a shared expert and

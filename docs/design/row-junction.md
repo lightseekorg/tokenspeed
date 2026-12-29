@@ -11,30 +11,41 @@ multicasts the mixed rows to every rank. Rank `r` owns rows
 
 Through the decode rows it is prepared for, the AttnRes junction can be the
 mailbox one (`AttnResJunction`): each rank pushes its partial rows to their
-owners, which sum them in rank order as the BT all-reduce does. From
-`_OWNED_JUNCTION_MIN_TOKENS` rows its owned-row launch (`mix_owned`, used
-through `K3AttnComm.mix_owned_rows`) serves instead of the row junction and
-keeps the residual row-owned with the same shares: the owner of a share sums
-its rows, mixes only them, keeps their residual and multicasts the mixed rows,
-which every rank collects into the junction's `mixed` rows, as the row
+owners, which sum them in rank order as the BT all-reduce does, over four or
+eight ranks. From 64 rows a rank (`_OWNED_JUNCTION_MIN_TOKENS` over eight
+ranks: 512 rows on eight, 256 on four; `K3AttnComm.owns_rows`) its owned-row
+launch (`mix_owned`, used through `K3AttnComm.mix_owned_rows`) serves instead
+of the row junction and keeps the residual row-owned. Its shares are the
+runtime's `scatter_count` split (`owned_row_share`): consecutive rows, the first
+`rows % ranks` ranks owning one row more. The owner of a share sums its rows,
+mixes only them, keeps their residual and multicasts the mixed rows, which
+every rank collects into the junction's `mixed` rows, as the row
 junction's into its `hidden` ones; a residual that starts from the sum lands in
 its `residual` rows. The sums and the mix keep the mailbox junction's bits, but
 for the sign of zero: the Lamport rows carry -0.0 as +0.0. It takes the
 complete partial, never windows, so decode graphs capture it.
 
-- **The MoE's residual.** The MoE sums the residual into its output by adding
+- **The MoE's residual.** A TP MoE on the eight attention ranks
+  (`moe_takes_owned_rows`) sums the residual into its output by adding
   column block `r` of every row on rank `r` before its reduce. The attention's
   owned-row launch therefore also stores each residual row's column blocks into
   Lamport rows of the ranks that inject them, which each rank collects before
   the launch ends (`residual_columns`).
+- **Attention DP.** An expert-parallel MoE under attention DP
+  (`attention_dp_moe_takes_owned_rows`) routes each rank's own share and sums
+  it there, so its tail takes `mix_owned_sum` (through
+  `K3AttnComm.mix_summed_rows`), which has no reduce stage: the owner adds the
+  prefix, routed and shared rows in `add3`'s order, mixes them and multicasts
+  the mixed rows. Every rank thus gathers the next layer's input, not the
+  residual.
 - **Taps.** A layer whose output a DSpark tap reads gathers the residual rows
   with `gather_owned`, on two parities of their own that consecutive gathers
   alternate.
-- **Threshold.** The owner mixes an eighth of the rows, which saves bandwidth
+- **Threshold.** The owner mixes its share of the rows, which saves bandwidth
   growing with rows times sources, but its mix sits between the sum and the
-  multicast, a fixed extra hop. Below `_OWNED_JUNCTION_MIN_TOKENS` every rank
-  mixes every row: there a step of K3.1 (sources 2 to 9) saves less than the
-  hop and its taps cost.
+  multicast, a fixed extra hop. Below 64 rows a rank, every rank mixes every
+  row: there a step of K3.1 (sources 2 to 9) saves less than the hop and its
+  taps cost.
 
 ## Windows
 
@@ -130,5 +141,8 @@ saver's `runtime_states` region, so a release leaves no ordinary allocator
 segment. The AttnRes junction does the same with its peer tables and its
 `reduced`, `columns`, `mixed` and `residual` rows: on resume they come back
 with their contents and addresses, so the -0.0 Lamport markers `mix_owned`
-waits on and the addresses decode graphs captured stay valid. Its mailboxes and
-gather buffers are symmetric and keep the communication lifecycle.
+waits on and the addresses decode graphs captured stay valid. Those rows and
+`gather_owned`'s parities exist only where the residual stays row-owned
+(`residual_rows_stay_owned`, the junction's `keeps_rows`), and the column
+blocks only on eight ranks. Its mailboxes and gather buffers are symmetric and
+keep the communication lifecycle.

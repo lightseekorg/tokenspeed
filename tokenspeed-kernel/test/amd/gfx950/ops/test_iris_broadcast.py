@@ -132,3 +132,21 @@ def test_iris_broadcast_mailbox_replay_and_tails(check):
         (8, get_open_port(), check, "gloo"),
         8,
     )
+
+
+def test_iris_broadcast_serves_one_round_calls_only():
+    """TP4/TP8 calls that fit one round of mailbox tiles take the Lamport
+    broadcast; larger calls and other group sizes keep RCCL."""
+    from tokenspeed_kernel.ops.communication.iris import (
+        IRIS_BROADCAST_MAX_BYTES,
+        iris_broadcast_supported,
+    )
+
+    for world_size in (4, 8):
+        assert iris_broadcast_supported(world_size, 4)
+        # K3.1's packed verify outputs at 48 requests of 6 rows.
+        assert iris_broadcast_supported(world_size, 2496)
+        assert iris_broadcast_supported(world_size, IRIS_BROADCAST_MAX_BYTES)
+        assert not iris_broadcast_supported(world_size, IRIS_BROADCAST_MAX_BYTES + 4)
+        assert not iris_broadcast_supported(world_size, 0)
+    assert not iris_broadcast_supported(2, 4)

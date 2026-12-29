@@ -8,6 +8,14 @@ Portable Triton implements QK normalization together with RoPE for complete
 cross-vendor coverage. More specialized solutions may replace that kernel when
 their shape and backend traits match.
 
+## Vocabulary-shard gather (`vocab_shard_embedding`)
+
+One gather resolves a vocabulary shard's mask, local index and the zero rows
+of other shards' ids; the caller owns the collective that sums the shards.
+With `out` (a contiguous `[*ids.shape, D]` tensor of the weight's dtype) the
+rows land in caller memory, such as an all-reduce's producer-direct buffer
+(`VocabParallelEmbedding`), so the reduction reads them in place.
+
 ## Host-table row gathers (`host_gather.py`)
 
 `uint8_row_gather` and `mxfp8_row_gather` read rows of a table kept in pinned,
@@ -28,14 +36,16 @@ materializing BF16. When a host table is consumed exclusively through MXFP8
 gathers, `canonicalize_mxfp8_table` rewrites its rows in place once after load
 (zero extra persistent host memory) so `canonical_mxfp8_row_gather` can copy
 the pre-canonicalized bytes and scales directly on every forward without
-repeating the FP8->FP32->amax->FP8 round trip. When `D` is a power of two
-divisible by 128 and the table base pointer, row stride (`table.stride(0)`),
-and output buffers are 8-byte aligned (4-byte aligned for canonical scales),
-`canonical_mxfp8_row_gather` transfers codes as 64-bit words and four-group
-exponents as 32-bit words with streaming `evict_first` loads, packing
-`_ROWS_PER_PROGRAM` rows per program on both the unsorted and sorted paths
-(contiguous `D = 128` tables have a 132-byte row stride and need row padding
-to use the 64-bit path).
+repeating the FP8->FP32->amax->FP8 round trip. When `D` is a power of two divisible by 128 and the table base pointer, row
+stride (`table.stride(0)`), and output buffers are 8-byte aligned (4-byte
+aligned for canonical scales), `canonical_mxfp8_row_gather` and
+`group_mxfp8_row_gather` transfer codes as 64-bit words and four-group
+exponents as 32-bit words, packing `_ROWS_PER_PROGRAM` rows per program with
+streaming `evict_first` loads for host reads. When the same inputs are 4-byte
+aligned rather than 8-byte aligned—such as contiguous `D = 128` tables whose
+packed row width is 132 bytes—both gathers transfer codes as 32-bit words with
+the same 32-bit exponent loads and `_ROWS_PER_PROGRAM` packing instead of
+falling back to bytewise loads.
 
 Both gathers write the scales in the layout their GEMM reads, which the caller
 names explicitly (`scale_layout`): `"canonical"` is contiguous uint8
@@ -53,6 +63,22 @@ copy fills the rest of the run. Sorting stays on the device, so the launch
 grids do not depend on the ids. Each program of the sorted path reads several
 rows at once to keep more host reads in flight. Smaller lookups keep one
 unsorted row per program, where sorting would cost more than it saves.
+
+### CUDA Engram groups
+
+`group_mxfp8_row_gather` reads canonical rows from a group of CUDA FABRIC
+shards. Sorting by row would concentrate simultaneous reads on the same
+owner. Aligned vector lookups keep token order and issue the code and scale
+loads together. Narrow or unaligned rows use the ordinary canonical gather.
+
+Small lookups read every entry directly. Larger lookups share repeated reads
+using a temporary hash table. The threshold counts tokens times hash columns.
+It is lower for host NUMA shards than for HBM because each remote host read
+costs more. Each bucket holds the first input position that claimed it.
+Only entries whose full row ID matches that position reuse its output.
+Collisions therefore cost extra reads without changing the result.
+The bucket array is capped at 8 MiB, with one additional int32 position per
+lookup entry. Both buffers are local to the call.
 
 ## Ascend peer Engram tables
 

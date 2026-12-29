@@ -761,8 +761,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def(nb::init<>())
         .def_rw("op_id", &tokenspeed::cache::RestoreDone::op_id);
 
-    // The runtime committed the deferred decode state a plan's retractions
-    // published (ExecutionPlan.state_commit_fence).
+    // The runtime completed the on-device folds and compaction copies covering
+    // a plan's peer-withheld pages (ExecutionPlan.state_commit_fence).
     nb::class_<tokenspeed::cache::StateCommitDone>(cache, "StateCommitDoneEvent")
         .def(nb::init<>())
         .def_rw("op_id", &tokenspeed::cache::StateCommitDone::op_id);

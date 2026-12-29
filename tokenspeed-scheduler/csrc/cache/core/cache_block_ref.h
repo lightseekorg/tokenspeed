@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -92,7 +91,7 @@ private:
 
     void retain() noexcept;
     void release() noexcept;
-    std::uint32_t useCount() const noexcept { return strong_count_.load(std::memory_order_acquire); }
+    std::uint32_t useCount() const noexcept { return strong_count_; }
     bool hasPinnedCounters() const noexcept {
         return pinned_counter_ != nullptr || secondary_pinned_counter_ != nullptr ||
                tertiary_pinned_counter_ != nullptr;
@@ -105,7 +104,7 @@ private:
     bool isOwnedBy(const BlockPool& pool) const noexcept;
 
     CacheBlock object_;
-    std::atomic<std::uint32_t> strong_count_{1};
+    std::uint32_t strong_count_{1};
     CacheBlockUniqueObserver* unique_observers_{nullptr};
     // Optional scheduler-thread counters incremented on 1 -> 2 and decremented
     // on 2 -> 1. A CacheBlock belongs to at most one PrefixCacheIndex entry at a time.
@@ -117,6 +116,8 @@ private:
 }  // namespace internal_cache_block_ref
 
 // Pool-scoped shared owner. Its BlockPool must outlive every non-empty copy.
+// All handles to the same block require exclusive cache access, including
+// count reads and destruction. A synchronized handoff may change threads.
 class CacheBlockRef {
 public:
     CacheBlockRef() noexcept = default;

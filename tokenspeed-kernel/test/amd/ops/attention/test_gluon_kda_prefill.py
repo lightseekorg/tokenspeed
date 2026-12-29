@@ -27,8 +27,10 @@ import torch
 from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule, kda_gate
 from tokenspeed_kernel.ops.attention.kda import (
     KdaPrefillConv,
+    KdaPrefillGateProjection,
     kda_paged_prefill,
     kda_paged_prefill_fuses_conv,
+    kda_paged_prefill_projects_gate,
 )
 from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4, is_cdna5
 
@@ -285,6 +287,148 @@ def test_kda_prefill_applies_conv(lengths: list[int], dtype: torch.dtype) -> Non
         actual.final_state, expected.final_state, atol=4e-3, rtol=2e-2
     )
     torch.testing.assert_close(states, expected_states, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 projects the prefill gate")
+@pytest.mark.parametrize(
+    ("lengths", "rank", "extra_columns"),
+    [
+        ([0, 1, 15, 17, 64, 65, 130], 128, 48),
+        ([1700, 1600], 128, 48),
+        ([5, 70, 200], 64, 32),
+        ([5, 70, 200], 128, 40),
+    ],
+    ids=["chunk_edges", "time_split", "rank64", "unaligned_rows"],
+)
+def test_kda_prefill_projects_the_gate(
+    lengths: list[int], rank: int, extra_columns: int
+) -> None:
+    """The scan forms the raw gate from the low-rank rows as the separate
+    projection does: the outputs match the materialized gate's, and the
+    gate-dependent reference. Rows whose stride is a multiple of 16 elements
+    copy into LDS; others load directly."""
+    torch.manual_seed(53)
+    heads, dim = 2, 128
+    total_tokens = sum(lengths)
+    q = torch.randn(1, total_tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    # f_a is a column view of a wider projection output, as the model passes it.
+    f_a = torch.randn(
+        total_tokens, rank + extra_columns, device="cuda", dtype=torch.bfloat16
+    )[:, 16 : 16 + rank]
+    f_b = torch.randn(heads * dim, rank, device="cuda", dtype=torch.bfloat16) * (
+        rank**-0.5
+    )
+    raw_g = torch.nn.functional.linear(f_a, f_b).view(1, total_tokens, heads, dim)
+    beta = torch.randn(1, total_tokens, heads, device="cuda", dtype=torch.bfloat16)
+    a_log = torch.randn(heads, device="cuda", dtype=torch.float32) * 0.1 - 2.0
+    dt_bias = torch.randn(heads, dim, device="cuda", dtype=torch.float32)
+    initial_state = torch.randn(
+        len(lengths), heads, dim, dim, device="cuda", dtype=torch.float32
+    )
+    cu_seqlens_cpu = torch.tensor([0, *accumulate(lengths)], dtype=torch.int64)
+    cu_seqlens = cu_seqlens_cpu.cuda()
+
+    def prefill(gate, projection):
+        return kda_paged_prefill(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            a_log,
+            dt_bias,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            capacity=None,
+            plan=None,
+            plan_layer=0,
+            gate_projection=projection,
+        )
+
+    assert kda_paged_prefill_projects_gate(torch.bfloat16, solution=None)
+    expected = prefill(raw_g, None)
+    actual = prefill(None, KdaPrefillGateProjection(f_a, f_b))
+    # Only the projection's FP32 summation order differs, which may move a
+    # raw gate by one BF16 ulp.
+    torch.testing.assert_close(
+        actual.out.float(), expected.out.float(), atol=2e-3, rtol=1e-2
+    )
+    torch.testing.assert_close(
+        actual.final_state, expected.final_state, atol=1e-3, rtol=1e-2
+    )
+    bounds = cu_seqlens_cpu.tolist()
+    for sequence, (begin, end) in enumerate(zip(bounds, bounds[1:])):
+        output, state = _reference_sequence(
+            q[0, begin:end],
+            k[0, begin:end],
+            v[0, begin:end],
+            raw_g[0, begin:end],
+            beta[0, begin:end],
+            initial_state[sequence],
+            a_log,
+            dt_bias,
+            -5.0,
+        )
+        torch.testing.assert_close(
+            actual.out[0, begin:end].float(), output, atol=2e-3, rtol=2e-2
+        )
+        torch.testing.assert_close(
+            actual.final_state[sequence], state, atol=1.5e-2, rtol=2e-2
+        )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 projects the prefill gate")
+def test_kda_prefill_projects_the_gate_from_rows_past_32_bit_offsets() -> None:
+    """f_a rows 17.8M elements apart put a chunk's last row past 2**31 bytes
+    from its first; the scan reads them as it reads contiguous rows."""
+    torch.manual_seed(59)
+    heads, dim, rank, tokens = 2, 128, 64, 64
+    stride = 2**24 + 2**20
+    assert (tokens - 1) * stride * 2 >= 2**31
+    q = torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    near = torch.randn(tokens, rank, device="cuda", dtype=torch.bfloat16)
+    storage = torch.empty(
+        (tokens - 1) * stride + rank, device="cuda", dtype=torch.bfloat16
+    )
+    far = storage.as_strided((tokens, rank), (stride, 1))
+    far.copy_(near)
+    f_b = torch.randn(heads * dim, rank, device="cuda", dtype=torch.bfloat16) * (
+        rank**-0.5
+    )
+    beta = torch.randn(1, tokens, heads, device="cuda", dtype=torch.bfloat16)
+    a_log = torch.randn(heads, device="cuda", dtype=torch.float32) * 0.1 - 2.0
+    dt_bias = torch.randn(heads, dim, device="cuda", dtype=torch.float32)
+    initial_state = torch.randn(1, heads, dim, dim, device="cuda")
+    cu_seqlens_cpu = torch.tensor([0, tokens], dtype=torch.int64)
+
+    def prefill(f_a):
+        return kda_paged_prefill(
+            q,
+            k,
+            v,
+            None,
+            beta,
+            a_log,
+            dt_bias,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens_cpu.cuda(),
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            capacity=None,
+            plan=None,
+            plan_layer=0,
+            gate_projection=KdaPrefillGateProjection(f_a, f_b),
+        )
+
+    expected = prefill(near)
+    actual = prefill(far)
+    assert torch.equal(actual.out, expected.out)
+    assert torch.equal(actual.final_state, expected.final_state)
+    del storage
 
 
 _KERNELS = [

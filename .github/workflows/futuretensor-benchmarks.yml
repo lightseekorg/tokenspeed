@@ -1,0 +1,55 @@
+name: FutureTensor CPU benchmarks
+
+on:
+  pull_request:
+    paths:
+      - "tokenspeed-futuretensor/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: futuretensor-benchmarks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          sparse-checkout: tokenspeed-futuretensor
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          sparse-checkout: tokenspeed-futuretensor
+          persist-credentials: false
+
+      - name: Build both revisions in Release mode
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          for rev in base head; do
+            cmake -S "$rev/tokenspeed-futuretensor" -B "build-$rev" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DFUTURETENSOR_BUILD_BENCHMARKS=ON
+            cmake --build "build-$rev" --parallel 2 --target futuretensor_benchmarks futuretensor_read_plan_simulation
+          done
+
+      - name: Compare PR base and head on the same runner
+        run: |
+          {
+            echo "Base $(git -C base rev-parse HEAD) vs head $(git -C head rev-parse HEAD)"
+            echo
+            if ! diff -qr {base,head}/tokenspeed-futuretensor/benchmarks/cpp >/dev/null ||
+               ! cmp -s {base,head}/tokenspeed-futuretensor/tests/cpp/loader/load_plan_test_helpers.h; then
+              echo "Benchmark sources changed. Check that the workloads are comparable."
+              echo
+            fi
+            python3 head/tokenspeed-futuretensor/benchmarks/compare.py build-base build-head
+          } >> "$GITHUB_STEP_SUMMARY"

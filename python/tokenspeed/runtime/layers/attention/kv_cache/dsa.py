@@ -122,7 +122,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
     }
 
     def get_kv_size_bytes(self):
-        return super().get_kv_size_bytes() + _get_tensor_size_bytes(self.index_k_buffer)
+        return super().get_kv_size_bytes() + sum(
+            _get_tensor_size_bytes(buffer)
+            for buffer in self.index_k_buffer
+            if buffer is not None
+        )
 
     @property
     def index_k_page_size(self) -> int:
@@ -139,7 +143,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
         if self.layerwise_load_tracker is not None:
             self.layerwise_load_tracker.wait_for_layer(layer_id)
-        return self.index_k_buffer[layer_id]
+        buffer = self.index_k_buffer[layer_id]
+        if buffer is None:
+            raise ValueError(f"layer {layer_id} has no DSA index-K plane")
+        return buffer
 
     def gather_index_k_rows(
         self, layer_id: int, slots: torch.Tensor, *, index_k_format: str

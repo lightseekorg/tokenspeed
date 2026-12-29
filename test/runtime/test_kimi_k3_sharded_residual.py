@@ -34,8 +34,12 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed_kernel.thirdparty.cuda.attn_res import owned_row_share  # noqa: E402
+
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.prefill_graph import PrefillRowTiles  # noqa: E402
+from tokenspeed.runtime.execution.query_shard import scatter_count  # noqa: E402
 from tokenspeed.runtime.models import kimi_k3, kimi_k3_comm  # noqa: E402
 
 _ROWS = 16
@@ -442,15 +446,15 @@ def test_prefix_taps_gather_the_residual_and_keep_the_stream():
 
 def test_uneven_rows_split_by_ceiling_and_gather_through_the_row_junction():
     rows = 2047
-    spans = [kimi_k3._ShardedResidualStream.owned_span(rows, r, 8) for r in range(8)]
+    spans = [kimi_k3_comm.K3AttnComm.owned_span(rows, r) for r in range(8)]
     assert spans[0] == (0, 256) and spans[7] == (1792, 255)
     assert [first for first, _ in spans] == [256 * r for r in range(8)]
-    assert kimi_k3._ShardedResidualStream.owned_span(9, 6, 8) == (9, 0)
+    assert kimi_k3_comm.K3AttnComm.owned_span(9, 6) == (9, 0)
     # The row junction's kernel splits the same way.
     for total in (9, rows, 8113):
-        assert [
-            kimi_k3._ShardedResidualStream.owned_span(total, r, 8) for r in range(8)
-        ] == [kimi_k3_comm.AttnResRowJunction.owned_rows(total, r) for r in range(8)]
+        assert [kimi_k3_comm.K3AttnComm.owned_span(total, r) for r in range(8)] == [
+            kimi_k3_comm.AttnResRowJunction.owned_rows(total, r) for r in range(8)
+        ]
     stream = kimi_k3._ShardedResidualStream("group", 7, 8, rows)
     assert (stream.first_row, stream.owned_rows) == (1792, 255)
 
@@ -477,6 +481,27 @@ def test_uneven_rows_split_by_ceiling_and_gather_through_the_row_junction():
     torch.testing.assert_close(gathered[1][0], full[1792:])
 
 
+@pytest.mark.parametrize("ranks", (4, 8))
+def test_owned_junction_widths_split_as_the_owned_row_junction(monkeypatch, ranks):
+    """At its widths the stream keeps the owned-row junction's split, the first ranks one row up."""
+    rows = 1023 if ranks == 8 else 1021
+    monkeypatch.setattr(
+        kimi_k3_comm.K3AttnComm,
+        "attnres_junction",
+        SimpleNamespace(
+            ranks=ranks,
+            max_rows=1024,
+            owned_rows=lambda total, rank: owned_row_share(total, ranks, rank),
+        ),
+    )
+    spans = [
+        kimi_k3._ShardedResidualStream("group", r, ranks, rows) for r in range(ranks)
+    ]
+    counts = scatter_count(rows, ranks)
+    assert [s.owned_rows for s in spans] == counts
+    assert [s.first_row for s in spans] == [sum(counts[:r]) for r in range(ranks)]
+
+
 @pytest.mark.parametrize("capturing", (False, True))
 def test_stream_keeps_owned_junction_widths_in_captured_decode(capturing):
     attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=4, tp_group=("tp",))
@@ -501,7 +526,11 @@ def test_stream_keeps_owned_junction_widths_in_captured_decode(capturing):
             mock.patch.object(
                 kimi_k3_comm.K3AttnComm,
                 "attnres_junction",
-                SimpleNamespace(max_rows=1024),
+                SimpleNamespace(
+                    ranks=8,
+                    max_rows=1024,
+                    owned_rows=lambda rows, rank: owned_row_share(rows, 8, rank),
+                ),
             ),
             mock.patch.object(kimi_k3, "get_is_capture_mode", return_value=capturing),
         ):
@@ -576,15 +605,27 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     assert all(rejected_stream is None for rejected_stream in rejected)
 
 
+def _iris_sharded_state():
+    # The Iris package imports tokenspeed-iris, which only ROCm installs.
+    module = pytest.importorskip(
+        "tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded"
+    )
+    return module.IrisAllReduceShardedState
+
+
 def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
-    """The prefill row tile is the Iris MoE tail's KDA projection tile, capped
-    at the rows that tail was prepared for; without it any row count serves."""
+    """Prefill pads to the rows the Iris MoE tail projects the next KDA input
+    for beside its gather, up to the rows that tail was prepared for; without
+    it any row count serves."""
     group = ("tp",)
     attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=2, tp_group=group)
     moe = SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group)
+    state = _iris_sharded_state()
     tail = SimpleNamespace(
         sharded=SimpleNamespace(
-            NEXT_PROJECTION_ROW_TILE=4096,
+            NEXT_PROJECTION_ROW_TILE=state.NEXT_PROJECTION_ROW_TILE,
+            NEXT_PROJECTION_WHOLE_TILE=state.NEXT_PROJECTION_WHOLE_TILE,
+            NEXT_PROJECTION_PARTIAL_MIN_ROWS=state.NEXT_PROJECTION_PARTIAL_MIN_ROWS,
             output=torch.empty((16384, 7168), device="meta"),
         )
     )
@@ -599,13 +640,63 @@ def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
             SimpleNamespace(mapping=mapping, iris_states=states)
         )
 
-    assert row_tile({group: tail}) == (4096, 16384)
+    tiles = row_tile({group: tail})
+    assert tiles == PrefillRowTiles(
+        tile=256, tile_from_rows=4096, coarse_tile=2048, max_rows=16384
+    )
+    # Every padded row count is one the tail projects beside its gather, and
+    # the 256-row tiles start where the row-sharded MoE inputs do.
+    assert tiles.tile_from_rows == kimi_k3._IRIS_MOE_ROW_INPUT_MIN_TOKENS
+    for rows in range(1, 16385, 7):
+        assert state.projects_next_rows(tiles.padded_rows(rows))
     # No Iris state (off gfx950), or one without the row-sharded MoE tail.
     assert row_tile({}) is None
     assert row_tile({group: SimpleNamespace(sharded=None)}) is None
     # A MoE that refuses owned rows never takes the row-sharded tail.
     assert row_tile({group: tail}, attn={"dp_size": 2}) is None
     assert row_tile({group: tail}, moe={"ep_size": 8}) is None
+
+
+def test_kda_layer_hands_its_projection_to_the_tail_for_the_rows_it_takes():
+    """The MoE tail projects the next KDA layer's input beside its gather for
+    whole 2048-row tiles, and from 4096 rows for whole 256-row tiles unless a
+    graph is captured; other rows leave it to the layer."""
+    weight = torch.empty((6288, 7168), device="meta")
+    attention = mock.Mock(spec=kimi_k3.KimiLinearKDA)
+    attention.precomputable_projection_weight.return_value = weight
+    norm = SimpleNamespace(weight=torch.ones(_HIDDEN), variance_epsilon=1e-6)
+    layer = SimpleNamespace(
+        self_attn=attention,
+        k3_comm=SimpleNamespace(
+            iris_state=SimpleNamespace(sharded=_iris_sharded_state())
+        ),
+        self_attention_res_proj=SimpleNamespace(weight=torch.ones(1, _HIDDEN)),
+        self_attention_res_norm=norm,
+        input_layernorm=norm,
+        prev_valid_blocks=2,
+        is_block_write_layer=False,
+        block_write_idx=1,
+    )
+
+    def next_weight(rows):
+        spec = kimi_k3.KimiLinearDecoderLayer.pre_attention_mix(
+            layer, torch.zeros((4, rows, _HIDDEN)), rows
+        )
+        assert not spec.gather_next_projection
+        return spec.next_weight
+
+    for rows in (2048, 4096, 4352, 6144, 8192):
+        assert next_weight(rows) is weight
+    # Partial 2048-row tiles below 4096 rows, or not whole 256-row tiles.
+    for rows in (1792, 2304, 3072, 4104, 8200):
+        assert next_weight(rows) is None
+    # A captured gather runs on the calling stream, with nothing beside it to
+    # pay for partial tiles.
+    with mock.patch("torch.cuda.is_current_stream_capturing", return_value=True):
+        for rows in (2048, 4096, 8192):
+            assert next_weight(rows) is weight
+        for rows in (4352, 5120, 7680):
+            assert next_weight(rows) is None
 
 
 @pytest.mark.parametrize("moe_ep_size", (1, 2))
@@ -745,6 +836,7 @@ def test_mla_forward_takes_precomputed_qkv_a_and_projects_only_the_gate():
         qk_rope_head_dim=2,
         _qkv_a_width=14,
         fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=weight),
+        qkv_gate_indexer_weight=None,
         fused_qk_layernorm=mock.Mock(),
         absorbed_weights_k_major=True,
         o_proj=SimpleNamespace(supports_fp8_group128_input=False),
@@ -792,6 +884,57 @@ def test_mla_forward_takes_precomputed_qkv_a_and_projects_only_the_gate():
             projection_out=None,
             precomputed_qkv_a=precomputed,
         )
+
+
+def test_mla_forward_projects_the_gate_and_index_keys_in_one_gemm():
+    from tokenspeed.runtime.models import kimi_k31
+
+    tokens, hidden_size = 4, 16
+    hidden = torch.randn(tokens, hidden_size)
+    # [q_a | kv_a+rope | gate | indexer wk | weights_proj] rows.
+    packed = torch.randn(14 + 6 + 3, hidden_size)
+    precomputed = torch.randn(tokens, 14)
+    attention = SimpleNamespace(
+        q_lora_rank=8,
+        kv_lora_rank=4,
+        qk_rope_head_dim=2,
+        _qkv_a_width=14,
+        _gate_width=6,
+        _indexer_output_size=3,
+        fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=packed[:20]),
+        qkv_gate_indexer_weight=packed,
+        fused_qk_layernorm=mock.Mock(),
+        absorbed_weights_k_major=True,
+        o_proj=SimpleNamespace(supports_fp8_group128_input=False),
+        q_b_wq_b_weight=None,
+        _takes_decode_front=mock.Mock(return_value=False),
+        _sparse_attention=mock.Mock(return_value=torch.randn(tokens, 6)),
+        _gate_project_output=mock.Mock(return_value=torch.randn(tokens, hidden_size)),
+        _project_qkv_gate_a=mock.Mock(side_effect=AssertionError("projected twice")),
+    )
+    attention._attend = functools.partial(
+        kimi_k31.KimiK31SparseMLAAttention._attend, attention
+    )
+    comm = SimpleNamespace(pre_attn_comm=lambda value, ctx: value)
+    projected = hidden @ packed[14:].T
+    with mock.patch.object(
+        kimi_k31, "kimi3_mla_gate_projection", return_value=projected
+    ) as project:
+        kimi_k31.KimiK31SparseMLAAttention.forward(
+            attention,
+            torch.empty(0),
+            hidden,
+            SimpleNamespace(num_extends=1),
+            comm,
+            projection_out=None,
+            precomputed_qkv_a=precomputed,
+        )
+    assert project.call_args.args == (hidden, packed, 14)
+    args = attention._sparse_attention.call_args.args
+    # The value projection gates with the first columns; the indexer reads the rest.
+    torch.testing.assert_close(args[6], projected[:, :6])
+    torch.testing.assert_close(args[9], projected[:, 6:])
+    assert args[9].data_ptr() == projected[:, 6:].data_ptr()
 
 
 def test_kda_layer_takes_the_precomputed_projection():

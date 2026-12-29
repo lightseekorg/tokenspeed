@@ -23,7 +23,7 @@ set -euo pipefail
 
 # Run from a full checkout inside the matching manylinux_2_28 image.
 dnf install -y openssl-devel zstd
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+bash test/ci_system/install_rustup.sh
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
 python_tag="${PYTHON_VERSION//./}"

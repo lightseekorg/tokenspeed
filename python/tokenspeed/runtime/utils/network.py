@@ -117,7 +117,9 @@ def resolve_host(host: str) -> str:
     except ValueError:
         pass
     infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-    return infos[0][4][0]
+    address = infos[0][4][0]
+    assert isinstance(address, str)
+    return address
 
 
 def get_local_ip_by_remote() -> str | None:
@@ -140,8 +142,8 @@ def get_local_ip_by_remote() -> str | None:
         s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         s.connect(("2001:4860:4860::8888", 80))
         return s.getsockname()[0]
-    except Exception:
-        raise ValueError("Can not get local ip")
+    except Exception as error:
+        raise ValueError("Can not get local ip") from error
 
 
 def get_ip() -> str:

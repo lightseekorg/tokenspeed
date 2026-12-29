@@ -758,6 +758,20 @@ def test_dsv41_cache_gather_row_count(fmt):
     # Offset by one BF16 element to force the byte-strided reference path.
     unaligned = torch.empty(out_buf.numel() + 1, dtype=out_buf.dtype, device=DEVICE)
     unaligned = unaligned[1:].view_as(out_buf)
+    # Cross 16B-not-64B pointer alignment and non-multiple-of-16 vector page
+    # stride (cp_vec) without triggering a second compiled binary.
+    page_stride_16b = 64 * row_bytes + 48
+    raw_16b = torch.randint(
+        0, 256, (pages * page_stride_16b + 16,), device=DEVICE, dtype=torch.uint8
+    )
+    cache_16b = raw_16b[16:].as_strided(
+        (pages, 64, row_bytes), (page_stride_16b, row_bytes, 1)
+    )
+    assert cache_16b.data_ptr() % 16 == 0 and cache_16b.data_ptr() % 64 != 0
+    out_raw_16b = torch.empty(out_buf.numel() + 8, dtype=out_buf.dtype, device=DEVICE)
+    out_16b = out_raw_16b[8:].view_as(out_buf)
+    assert out_16b.data_ptr() % 16 == 0 and out_16b.data_ptr() % 64 != 0
+
     dsv41.cache_gather(cache, slots[:1], fmt, out_buf[:1])
     dsv41.cache_gather(cache, slots[:17], fmt, unaligned[:17])
 
@@ -769,6 +783,9 @@ def test_dsv41_cache_gather_row_count(fmt):
             got = dsv41.cache_gather(cache, slots[:rows], fmt, out_buf[:rows])
             ref = dsv41.cache_gather(cache, slots[:rows], fmt, unaligned[:rows])
             assert torch.equal(got.view(torch.uint16), ref.view(torch.uint16))
+        got_16b = dsv41.cache_gather(cache_16b, slots[:37], fmt, out_16b[:37])
+        ref_16b = dsv41.cache_gather(cache_16b, slots[:37], fmt, unaligned[:37])
+        assert torch.equal(got_16b.view(torch.uint16), ref_16b.view(torch.uint16))
 
 
 def _capacity_sweep(max_sequences):
