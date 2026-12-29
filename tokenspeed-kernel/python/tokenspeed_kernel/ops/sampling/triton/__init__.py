@@ -73,6 +73,7 @@ from tokenspeed_kernel.ops.sampling.triton.gumbel import (
 )
 from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     triton_large_vocab_softmax,
+    triton_sparse_large_vocab_softmax,
 )
 from tokenspeed_kernel.ops.sampling.triton.logprob_topk import logprob_topk
 from tokenspeed_kernel.ops.sampling.triton.logprobs import selected_token_logprobs
@@ -92,7 +93,10 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     verify_rows_no_filter_scratch_shape,
 )
 from tokenspeed_kernel.ops.sampling.triton.spec_path import (
+    CanonicalSparseWalkWorkspace,
+    canonical_sparse_walk_workspace,
     dflash2_sample_path,
+    dflash2_sample_path_canonical,
     dflash2_sample_step,
 )
 from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
@@ -129,9 +133,12 @@ __all__ = [
     "gumbel_sample_top_k_top_p_from_pools",
     "gumbel_sample_top_k_top_p_qrita_from_pools",
     "TOP_K_DISABLED",
+    "CanonicalSparseWalkWorkspace",
     "DRAFT_SAMPLE_OFFSET_SALT",
     "block_verify_coins_from_pools",
+    "canonical_sparse_walk_workspace",
     "dflash2_sample_path",
+    "dflash2_sample_path_canonical",
     "dflash2_sample_step",
     "domino_context_attention",
     "domino_correction",
@@ -155,6 +162,7 @@ __all__ = [
     "triton_dspark_markov_softmax",
     "triton_dspark_probs_scatter_and_sample",
     "triton_large_vocab_softmax",
+    "triton_sparse_large_vocab_softmax",
     "min_p_renorm_prob",
     "apply_penalties_logit_bias_inplace",
     "accumulate_counts_inplace",

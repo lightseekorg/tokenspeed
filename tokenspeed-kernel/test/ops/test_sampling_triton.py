@@ -161,8 +161,19 @@ def test_draft_sample_records_biased_rows_without_recompiling(
     torch.testing.assert_close(q[write_slots, 1], expected, rtol=2e-6, atol=2e-7)
     offsets = positions.long() * width + DRAFT_SAMPLE_OFFSET_SALT + 1
     ids, scores, reference = _gumbel_scratch(rows, vocab, device)
+    combined_c = combined.contiguous()
+    row_max = None
+    if probability_order == "canonical":
+        from tokenspeed_kernel.ops.sampling import argmax
+
+        row_max = (
+            combined_c.gather(1, argmax(combined_c).long().clamp_min(0)[:, None])
+            .squeeze(1)
+            .to(torch.float32)
+            .contiguous()
+        )
     gumbel_sample_from_pools(
-        combined.contiguous(),
+        combined_c,
         slots.int(),
         temperatures,
         seeds,
@@ -170,6 +181,7 @@ def test_draft_sample_records_biased_rows_without_recompiling(
         ids,
         scores,
         reference,
+        row_max=row_max,
     )
     assert torch.equal(tokens[[0, 4], 2], reference[[0, 4]])
     assert tokens[1, 2] == 31

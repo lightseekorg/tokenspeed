@@ -3173,9 +3173,12 @@ def _check_sampled_drafting_on_cuda(layout: str):
         layout: ``dense-q`` binds base DFLASH; ``dflash2-sparse-q`` and
             ``dflash2-point-ids`` bind DFlash2.
     """
+    from functools import partial
     from test.runtime.test_mha_query_dtype import _backend as make_target_backend
 
     from tokenspeed_kernel.ops.sampling import sample_synthetic_targets
+    from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import _get_workspace
+    from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
@@ -3187,15 +3190,21 @@ def _check_sampled_drafting_on_cuda(layout: str):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 
-    sparse = layout == "dflash2-sparse-q"
+    canonical = layout == "dflash2-canonical-sparse-q"
+    sparse = layout in ("dflash2-sparse-q", "dflash2-canonical-sparse-q")
     point = layout == "dflash2-point-ids"
 
     class TestVerifier(GreedySamplingBackend):
         def reads_sparse_draft_q(self) -> bool:
             return sparse
 
+        def uses_canonical_sparse_draft_q(self) -> bool:
+            return canonical
+
     vocab, pool, width, max_bs, top_k = 64, 6, 4, 4, 3
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    if canonical:
+        register_workspace_region(partial(saver.named_region, "workspace"))
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.memory_saver_adapter = saver
     # The target backend is bound before sampled drafting during real init.
@@ -3218,7 +3227,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
         executor.sampling_backend = TestVerifier(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                sampling_stream="batch",
+                sampling_stream="per-request" if canonical else "batch",
                 logprob_order="torch",
                 enable_packed_verify=False,
                 max_bs=max_bs,
@@ -3249,7 +3258,6 @@ def _check_sampled_drafting_on_cuda(layout: str):
     )
     if sparse or point:
         drafter.selector_top_k = top_k
-    if point:
         drafter.device, drafter.draft_vocab_size = torch.device("cuda"), vocab
     executor.drafter = drafter
     executor._samples_from_vocab_shard = False
@@ -3273,11 +3281,52 @@ def _check_sampled_drafting_on_cuda(layout: str):
         draft_q = states.future_draft_q
         assert draft_q is executor.drafter._draft_q
         retained = [draft_q.q, draft_q.q_ids, draft_q.slot, draft_q.pos]
-        draft_q.q[3, 1, :] = torch.tensor([0.5, 0.25, 0.25], device="cuda")
-        draft_q.q_ids[3, 1, :] = torch.tensor(
-            [7, 8, 9], dtype=torch.int32, device="cuda"
-        )
-        draft_q.slot[3, :] = 1
+        if canonical:
+            ws = drafter._canonical_workspace
+            assert ws is not None and drafter._round_offsets is not None
+            with saver.named_region("runtime_states"):
+                slots = torch.tensor([2, 1], dtype=torch.int64, device="cuda")
+                buffers.req_pool_indices_buf[:2].copy_(slots)
+                buffers.state_write_req_pool_indices_buf[:2].copy_(slots)
+                buffers.seq_lens_buf[:2].copy_(
+                    torch.tensor([16, 20], dtype=torch.int32, device="cuda")
+                )
+                states.valid_cache_lengths[slots] = torch.tensor(
+                    [10, 14], dtype=torch.int32, device="cuda"
+                )
+                accept_lengths = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+                candidate_ids = torch.rand((2, width - 1, vocab), device="cuda")
+                candidate_ids = candidate_ids.argsort(dim=-1)[..., :top_k].contiguous()
+                scores = torch.randn((2, width - 1, top_k, top_k), device="cuda")
+                anchors = torch.tensor([5, 9], dtype=torch.int64, device="cuda")
+                window = torch.full((2, width), -1, dtype=torch.int32, device="cuda")
+            drafter._prepare_proposal_sampling(accept_lengths, num_extends=0)
+            drafter._walk(candidate_ids, scores, anchors, window, step=None)
+            proposed = window.cpu()
+            retained.extend(
+                [
+                    drafter._round_offsets,
+                    ws.scores,
+                    ws.probs,
+                    ws.ids,
+                    ws.temps,
+                    ws.valid,
+                    ws.greedy,
+                    ws.lane,
+                    _get_workspace(torch.device("cuda", torch.cuda.current_device())),
+                    states.draft_sample_ids,
+                    candidate_ids,
+                    scores,
+                    anchors,
+                    window,
+                ]
+            )
+        else:
+            draft_q.q[3, 1, :] = torch.tensor([0.5, 0.25, 0.25], device="cuda")
+            draft_q.q_ids[3, 1, :] = torch.tensor(
+                [7, 8, 9], dtype=torch.int32, device="cuda"
+            )
+            draft_q.slot[3, :] = 1
     elif point:
         # The point walk reads its row indices and pools on every round.
         assert states.point_proposals and states.draft_probs is None
@@ -3352,7 +3401,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
         for tensor, pointer, reference in snapshots:
             assert tensor.data_ptr() == pointer
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
-        if point:
+        if point or canonical:
             window.fill_(-1)
             drafter._walk(candidate_ids, scores, anchors, window, step=None)
             assert torch.equal(window.cpu(), proposed)
@@ -3377,7 +3426,10 @@ def _check_sampled_drafting_on_cuda(layout: str):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-@pytest.mark.parametrize("layout", ["dense-q", "dflash2-sparse-q", "dflash2-point-ids"])
+@pytest.mark.parametrize(
+    "layout",
+    ["dense-q", "dflash2-sparse-q", "dflash2-canonical-sparse-q", "dflash2-point-ids"],
+)
 def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(layout):
     memory_saver = pytest.importorskip("torch_memory_saver")
     # Preload hooks must be installed before CUDA initializes in the child.

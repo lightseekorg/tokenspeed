@@ -518,6 +518,13 @@ tile's programs can run on different XCDs, so partials are stored and loaded
 at system scope, which bypasses the per-XCD L2. Weight loads are
 non-temporal.
 
+For the 8192-wide router over 256 experts, the split-K plan with a
+256-element K chunk loads in groups of 16 lanes. Each lane reads four
+adjacent FP32 values. A wave reads four rows of each operand per load.
+This layout also applies when the router shares a launch with the BF16
+projection. It leaves the K splits and the order of the MFMA operations
+unchanged.
+
 ### gfx950 FP32 router with a decode GEMM
 
 `gluon_fp32_router_gemv_mm_a16w16_gfx950` (`gemm/fp32/router_gemv.py`) runs
@@ -3456,6 +3463,17 @@ the partials by LSE.
   cache pointers are not specialized, so one binary serves startup's small
   probe arena and the full arena sized after it, whichever side of 2 GB
   each falls on; the kernels state the alignment instead.
+- With an optional `owner_heads` destination, a TP4 sender can store
+  BF16 heads directly into its columns on each token owner. This requires
+  causal, unsplit FP8 E4M3 queries and KV with 32 query heads, 4 KV heads,
+  head dim 64, equal row shards, no sinks and no LSE. Each shard must
+  hold at least one query block so a store crosses at most one boundary.
+  This applies to the eight-wave full-attention tile and the single-buffered
+  four-wave 2,048-key sliding window. Other schedules return local heads
+  for the ordinary exchange. The sliding grid interleaves complete pairs
+  of query blocks across row shards and leaves the tail in place.
+  Both grids split a store crossing a shard boundary and drain write-through
+  stores before the caller joins the senders.
 
 #### Algorithm
 
@@ -4548,6 +4566,15 @@ Expert tiles support 16, 32, 64 and 128 rows. Sparse route counts select smaller
 tiles to limit per-expert padding, while dense routes retain larger tiles to
 amortize weight loads. This does not change activation precision or routing.
 
+Both stages stream routed-expert weights with non-temporal loads (`.cg`)
+when `tokens * top_k <= global_experts * min(block_m, 32)`. EP ranks count
+routes before the sort drops nonlocal experts. Denser launches keep the
+default policy so later row tiles can reuse weights from L2. On MI355X,
+streaming reduced the DeepSeek-V4.1 Flash TP4 decode step at 24 requests
+from 12.89 to 12.65 ms. With Kimi K3 TP8 at 3,072 tokens, streaming on
+64-row tiles slowed the MoE by 9.86%. Capping the threshold at 32 routes
+per expert brought it back to 661.58 us versus 661.70 us at baseline.
+
 Over N16 weights a 64-row stage-1 tile runs four waves across 256 interleaved
 gate/up weight columns (128 outputs), two waves per SIMD; narrower tiles load
 weights two K tiles ahead. Stage 1's SiTU builds both `tanh` factors and the
@@ -5618,6 +5645,39 @@ cross-lane traffic. Three four-wave programs share a CU, so one program's
 epilogue overlaps the others' loads; each XCD owns a contiguous range of
 hidden tiles and reads its weight slice once. Row offsets step the base
 pointers in 64-bit once per tile.
+
+### RDNA4 Qwen4 hyper-connection mix
+
+`triton_hyperconnection_mix_gfx120x` serves `gated_residual_mix` for
+Qwen4-35B-A3B (HC4, H2048, R256) on gfx1201 at every row count.
+
+#### Contract
+
+- Contiguous BF16 `normalized [rows, 4 * H]`, fused down/inject weight
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; padding rows of the fused
+  weight are never read. Returns the BF16 mixed `[rows, H]` and the inject
+  logits `[rows, 4]` (or `None`).
+- Both projections accumulate in FP32 and round to BF16 where the
+  GEMM-plus-epilogue path does, so only the summation order differs. The split
+  sums are added in order: results are deterministic, and a row does not depend
+  on the rest of the batch.
+- The row count is a runtime argument: no row count recompiles a kernel. No
+  workspace outlives the call.
+
+#### Algorithm
+
+Up to about 64 rows the cost is reading the two 4 MB weights, which are cold
+at every call. The down projection has only 260 columns, too few tiles to read
+its weight at full rate, so each tile is split into four K slices whose FP32
+sums a second launch adds before the BF16 rounding, the scale, the SiLU and
+the inject logits. The up projection computes 32 hidden columns of every
+branch per program and stores the mean of the gated branches, so the
+`[rows, 4 * H]` gate never reaches memory.
+
+All launches use 32-row tiles at every row count. Against the
+GEMM-plus-epilogue path on cold weights a call takes about 24 us instead of 65
+to 70 us up to 64 rows, 46 instead of 88 us at 256 and 260 instead of 333 us
+at 2048.
 
 ### gfx1250 mHC mixes projection
 
