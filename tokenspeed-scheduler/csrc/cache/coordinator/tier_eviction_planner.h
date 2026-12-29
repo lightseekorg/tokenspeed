@@ -290,4 +290,45 @@ inline std::vector<BlockPlacementDemand> EmptyBlockDemands(const CacheStore& sto
     return demands;
 }
 
+// Fits `host_demands` on `host_pool` into `host_planner`. When the retraction
+// parent reserve is depleted (`NumEmptyLcmBlocks() < RetractionParentReserve()`),
+// emptying a bound parent of a demanded packed group destroys its holes while
+// the reserve absorbs the freed empty parent. If the ordinary pass fails under
+// a depleted reserve, retries once while deferring the last eviction from
+// parents bound to demanded packed groups so their free slots can satisfy the
+// demand without opening an empty parent.
+inline bool PlanHostTierEviction(const CacheStore& store, CheckpointAging host_aging, const BlockPool& host_pool,
+                                 std::span<const BlockPlacementDemand> host_demands,
+                                 const CacheEvictionCandidates::LocationSet* protected_locations,
+                                 std::optional<TierEvictionPlanner>& host_planner) {
+    host_planner.emplace(store, host_aging, host_pool, CacheTier::kHost, protected_locations);
+    if (host_planner->FitWhole(host_demands)) {
+        return true;
+    }
+    if (host_pool.RetractionParentReserve() <= 0 ||
+        host_pool.NumEmptyLcmBlocks() >= host_pool.RetractionParentReserve()) {
+        return false;
+    }
+    const auto& groups = store.Groups();
+    std::vector<bool> defer_emptying(groups.size(), false);
+    bool any_deferred_group = false;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto group_id = static_cast<std::uint32_t>(i);
+        if (host_pool.Packing(group_id) > 1 && host_demands[i].TotalBlocks() > 0) {
+            defer_emptying[i] = true;
+            any_deferred_group = true;
+        }
+    }
+    if (!any_deferred_group) {
+        return false;
+    }
+    host_planner.emplace(store, host_aging, host_pool, CacheTier::kHost, protected_locations);
+    const TierEvictionPlanner* planner_ptr = &*host_planner;
+    return host_planner->Fit(host_demands,
+                             [planner_ptr, &defer_emptying](std::uint32_t group_id, CacheBlockLocation location) {
+                                 return defer_emptying[group_id] && planner_ptr->ReserveDepleted() &&
+                                        planner_ptr->RemainingOccupied(location.lcm_block_id) <= 1;
+                             });
+}
+
 }  // namespace tokenspeed

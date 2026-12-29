@@ -242,44 +242,10 @@ protected:
         return true;
     }
 
-    // Fits `host_demands` on `*host_pool_` into `host_planner`. When the
-    // retraction parent reserve is depleted (`NumEmptyLcmBlocks() <
-    // RetractionParentReserve()`), emptying a bound parent of a demanded packed
-    // group destroys its holes while the reserve absorbs the freed empty
-    // parent. If the ordinary pass fails under a depleted reserve, retry once
-    // while deferring the last eviction from parents bound to demanded packed
-    // groups so their free slots can satisfy the demand without opening an
-    // empty parent.
     bool planHostEviction(std::span<const BlockPlacementDemand> host_demands,
                           const CacheEvictionCandidates::LocationSet& protected_locations,
                           std::optional<TierEvictionPlanner>& host_planner) const {
-        host_planner.emplace(store_, host_aging_, *host_pool_, CacheTier::kHost, &protected_locations);
-        if (host_planner->FitWhole(host_demands)) {
-            return true;
-        }
-        if (host_pool_->RetractionParentReserve() <= 0 ||
-            host_pool_->NumEmptyLcmBlocks() >= host_pool_->RetractionParentReserve()) {
-            return false;
-        }
-        std::vector<bool> defer_emptying(groups_.size(), false);
-        bool any_deferred_group = false;
-        for (std::size_t i = 0; i < groups_.size(); ++i) {
-            const auto group_id = static_cast<std::uint32_t>(i);
-            if (host_pool_->Packing(group_id) > 1 && host_demands[i].TotalBlocks() > 0) {
-                defer_emptying[i] = true;
-                any_deferred_group = true;
-            }
-        }
-        if (!any_deferred_group) {
-            return false;
-        }
-        host_planner.emplace(store_, host_aging_, *host_pool_, CacheTier::kHost, &protected_locations);
-        const TierEvictionPlanner* planner_ptr = &*host_planner;
-        return host_planner->Fit(host_demands,
-                                 [planner_ptr, &defer_emptying](std::uint32_t group_id, CacheBlockLocation location) {
-                                     return defer_emptying[group_id] && planner_ptr->ReserveDepleted() &&
-                                            planner_ptr->RemainingOccupied(location.lcm_block_id) <= 1;
-                                 });
+        return PlanHostTierEviction(store_, host_aging_, *host_pool_, host_demands, &protected_locations, host_planner);
     }
 
     template <typename GetConstraints>

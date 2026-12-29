@@ -251,6 +251,19 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
     const std::int64_t signed_empty = static_cast<std::int64_t>(host_pool->NumEmptyLcmBlocks()) -
                                       static_cast<std::int64_t>(host_pool->RetractionParentReserve());
     const bool reserve_depleted = signed_empty < 0;
+    std::vector<std::int64_t> max_bound_holes(groups.size(), 0);
+    if (reserve_depleted) {
+        for (std::size_t id = 0; id < groups.size(); ++id) {
+            if (!store_.IsHostPrimary(id)) continue;
+            const auto group_id = static_cast<std::uint32_t>(id);
+            if (host_pool->Packing(group_id) <= 1) continue;
+            // Every parent whose occupied slots are all unpinned entries yields
+            // at most (occupied - 1) bound holes before emptying into the reserve.
+            const std::int64_t fully_evictable = groups[id].Index().CountFullyEvictableParents(*host_pool);
+            max_bound_holes[id] =
+                static_cast<std::int64_t>(host_pool->NumFreeSlots(group_id)) + unpinned[id] - fully_evictable;
+        }
+    }
     const auto reclaimable_signed = [&] {
         std::int64_t parents_needed = 0;
         for (std::size_t id = 0; id < groups.size(); ++id) {
@@ -265,18 +278,12 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
         }
         return parents_needed <= signed_empty;
     };
-    // Under a depleted reserve, a packed group (packing > 1) can still reclaim
-    // holes inside already-bound parents without opening an empty parent; a
-    // single-slot parent (packing == 1) always empties on eviction and must
-    // pass the signed reserve check.
     const auto could_fit_in_bound_holes = [&] {
         for (std::size_t id = 0; id < groups.size(); ++id) {
             if (!store_.IsHostPrimary(id)) continue;
             const std::int64_t need = demand[id].TotalBlocks();
             if (need == 0) continue;
-            const auto group_id = static_cast<std::uint32_t>(id);
-            if (host_pool->Packing(group_id) <= 1) return false;
-            if (need > static_cast<std::int64_t>(host_pool->NumFreeSlots(group_id)) + unpinned[id]) return false;
+            if (need > max_bound_holes[id]) return false;
         }
         return true;
     };
@@ -287,18 +294,16 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
         set_host_shared(goal);
     }
 
+    const CheckpointAging host_aging = history_.CheckpointAgingFor(CacheTier::kHost);
     std::optional<TierEvictionPlanner> host_planner;
-    host_planner.emplace(store_, history_, *host_pool, CacheTier::kHost);
-    bool planned_fits = host_planner->FitWhole(demand);
+    bool planned_fits =
+        PlanHostTierEviction(store_, host_aging, *host_pool, demand, /*protected_locations=*/nullptr, host_planner);
     if (!planned_fits && reserve_depleted && !reclaimable_signed()) {
-        // The bound-hole shortcut can overestimate when cold entries sit in
-        // all-cold packed parents whose eviction empties into the reserve.
-        // Fall back to the signed-reserve target before entering backoff.
         const auto signed_goal = largest_fit(free, goal, reclaimable_signed);
         if (signed_goal > free) {
             set_host_shared(signed_goal);
-            host_planner.emplace(store_, history_, *host_pool, CacheTier::kHost);
-            planned_fits = host_planner->FitWhole(demand);
+            planned_fits = PlanHostTierEviction(store_, host_aging, *host_pool, demand,
+                                                /*protected_locations=*/nullptr, host_planner);
         }
     }
     if (!planned_fits) {
