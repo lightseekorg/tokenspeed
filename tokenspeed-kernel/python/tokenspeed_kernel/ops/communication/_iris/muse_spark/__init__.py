@@ -1716,12 +1716,8 @@ class MuseIrisState:
         return self.all_gather_owned_rows(staging, rows, False, exit_wait=True)
 
     def can_pack_owned_mxfp4(self, rows: int) -> bool:
-        """Use the direct producer in the measured four-rank decode and verify window."""
-        return (
-            self.world_size == 4
-            and _MUSE_OWNED_MIN_ROWS <= rows <= 288
-            and current_platform().is_cdna4
-        )
+        """The CDNA4 producer writes one packet per local row."""
+        return current_platform().is_cdna4 and self.can_skip_owned_exit_waits(rows)
 
     @staticmethod
     def _pack_owned_mxfp4(
@@ -1964,8 +1960,10 @@ class MuseIrisState:
         packet = self.acquire_owned_post_expert_output(rows, 8192).view(torch.uint8)
         routes = torch.empty((2, rows, 8), dtype=torch.int32, device=device)
         if packet_norm is not None and self.can_pack_owned_mxfp4(rows):
+            # The projection allocates its output separately. A large Iris heap
+            # would give a scratch view a different pointer-range specialization.
             self._pack_owned_mxfp4(
-                scratch[: local_rows * 4096].view(local_rows, 4096),
+                torch.empty((local_rows, 4096), dtype=torch.bfloat16, device=device),
                 packet_norm,
                 routes[0],
                 routes[1].view(torch.float32),

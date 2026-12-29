@@ -2532,6 +2532,20 @@ class MuseSparkMoE(nn.Module):
             bias_space="score",
         )
 
+    def _owned_packet_norm(
+        self, state: MuseIrisState, rows: int, *, exit_wait: bool
+    ) -> tuple[torch.Tensor, float, float] | None:
+        """Select the same direct packet producer for startup and owned decode."""
+        if (
+            not exit_wait
+            and self.expert_quant_kind == "mxfp4"
+            and self.experts.supports_prequantized_input
+            and state.can_pack_owned_mxfp4(rows)
+        ):
+            norm = self.pre_expert_norm
+            return norm.weight, norm.eps, norm.weight_offset
+        return None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2588,28 +2602,23 @@ class MuseSparkMoE(nn.Module):
                     compressed = self.pre_expert_proj.forward_owned_rows(
                         hidden_states, output
                     )
-                    if (
+                    packet_norm = self._owned_packet_norm(
+                        self.iris_state, owned_global_rows, exit_wait=exit_wait
+                    )
+                    if packet_norm is not None:
+                        # Quantize after routing so the producer can include IDs
+                        # and scores in the same packet.
+                        compressed_quantized = None
+                    elif (
                         self.expert_quant_kind == "mxfp4"
                         and self.experts.supports_prequantized_input
                     ):
-                        norm = (
+                        compressed_quantized = rmsnorm_mxfp4_quant(
+                            compressed,
                             norm_weight,
                             self.pre_expert_norm.eps,
                             self.pre_expert_norm.weight_offset,
                         )
-                        if (
-                            not exit_wait
-                            and self.ep_size == 4
-                            and self.iris_state.can_pack_owned_mxfp4(owned_global_rows)
-                        ):
-                            # Wait for the router so quantization can write the
-                            # complete packet, including IDs and scores.
-                            packet_norm = norm
-                            compressed_quantized = None
-                        else:
-                            compressed_quantized = rmsnorm_mxfp4_quant(
-                                compressed, *norm
-                            )
                     else:
                         compressed = self.pre_expert_norm(compressed, compressed.dtype)
                         compressed_quantized = None
@@ -4183,14 +4192,10 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 or projection.workspace is None
             ):
                 continue
-            if (
-                packet_norm is None
-                and mlp.ep_size == 4
-                and mlp.expert_quant_kind == "mxfp4"
-                and mlp.experts.supports_prequantized_input
-            ):
-                norm = mlp.pre_expert_norm
-                packet_norm = (norm.weight, norm.eps, norm.weight_offset)
+            if packet_norm is None:
+                packet_norm = mlp._owned_packet_norm(
+                    state, MUSE_OWNED_ROWS_MIN_TOKENS, exit_wait=False
+                )
             weight = projection._local_weight()
             shape = (tuple(mlp.gate.weight.shape), tuple(weight.shape))
             if shape not in router_mm_shapes:

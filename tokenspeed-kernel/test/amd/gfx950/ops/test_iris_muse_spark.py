@@ -1044,7 +1044,7 @@ def _muse_owned_packet_worker(rank, world_size, device):
             packet_norm=None,
         )
         packets = [packed_result]
-        if world_size == 4 and rows <= 288:
+        if state.can_skip_owned_exit_waits(rows):
             packets.append(
                 state.gather_owned_moe_inputs(
                     local,
@@ -1123,7 +1123,7 @@ def _muse_owned_packet_worker(rank, world_size, device):
         iris_pull_allgather_moe_inputs,
         gluon_rmsnorm_mxfp4_packet_gfx950,
     ):
-        for rows in (288, 2049):
+        for rows in (2048, 2049):
             item = make_inputs(rows)
             update(item, 7)
             one(item)

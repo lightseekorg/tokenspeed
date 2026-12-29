@@ -63,7 +63,8 @@ def _kernel_test_utils():
     return utils
 
 
-assert_no_triton_compile = _kernel_test_utils().assert_no_triton_compile
+_utils = _kernel_test_utils()
+assert_no_triton_compile = _utils.assert_no_triton_compile
 
 
 def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
@@ -816,7 +817,13 @@ def _muse_tp_routes_worker(rank, world_size, device):
 
 
 def _muse_tp_owned_forward_worker(
-    rank, world_size, device, *, quantized: bool, down_columns: bool
+    rank,
+    world_size,
+    device,
+    *,
+    quantized: bool,
+    down_columns: bool,
+    expert_ep_size: int,
 ):
     """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
 
@@ -842,8 +849,8 @@ def _muse_tp_owned_forward_worker(
         world_size=world_size,
         attn_tp_size=world_size,
         dense_tp_size=world_size,
-        moe_tp_size=world_size,
-        moe_ep_size=1,
+        moe_tp_size=world_size // expert_ep_size,
+        moe_ep_size=expert_ep_size,
         vision_tp_size=world_size,
         linear_attn_tp_size=world_size,
         nprocs_per_node=world_size,
@@ -898,7 +905,7 @@ def _muse_tp_owned_forward_worker(
     )
     with torch.device(device):
         moe = MuseSparkMoE(config, mapping, quant_config, 0, "model.layers.0.mlp", None)
-    assert (moe.down_columns is not None) == quantized
+    assert (moe.down_columns is not None) == (quantized and expert_ep_size == 1)
     if not down_columns:
         moe.down_columns = None
     torch.manual_seed(117)
@@ -936,8 +943,18 @@ def _muse_tp_owned_forward_worker(
     capacity = 24576 if down_columns else 8192
     global_server_args_dict["chunked_prefill_size"] = capacity
     _, state = _prepare_muse_backend(
-        world_size, None, moe, expert_tp_size=world_size, max_num_tokens=capacity
+        world_size,
+        None,
+        moe,
+        expert_tp_size=world_size // expert_ep_size,
+        max_num_tokens=capacity,
     )
+    if quantized:
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
+            gluon_rmsnorm_mxfp4_packet_gfx950,
+        )
+
+        packet = gluon_rmsnorm_mxfp4_packet_gfx950
     sizes = (192, 193, 1029)
     if down_columns:
         # Exercise the wider sort and a partial last shard beyond 8192 rows.
@@ -1008,13 +1025,24 @@ def _muse_tp_owned_forward_worker(
             # and the route reduce-scatter's (or, with down_columns, the MoE
             # input gather's ahead of the waiting column-split exchange).
             assert state.can_skip_owned_exit_waits(rows)
-            exit_free = run_owned(exit_wait=False).clone()
+            if quantized:
+                # Startup must warm the producer even if graph capture never
+                # reaches the owned-row window.
+                with assert_no_triton_compile(
+                    packet
+                ), _utils.recorded_triton_launches() as launches:
+                    exit_free = run_owned(exit_wait=False).clone()
+                assert launches.count(packet.fn.__name__) == 1
+            else:
+                exit_free = run_owned(exit_wait=False).clone()
             # The waiting run's first collective also closes whatever source
             # the exit-free run left open.
             actual = run_owned(exit_wait=True).clone()
             repeat = run_owned(exit_wait=True)
-            if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
-                # Only waits differ, so a run that repeats its bits keeps them.
+            if expert_ep_size > 1 or torch.equal(
+                repeat.view(torch.int16), actual.view(torch.int16)
+            ):
+                # Changing the packet producer must preserve every bit.
                 assert torch.equal(
                     exit_free.view(torch.int16), actual.view(torch.int16)
                 )
@@ -2019,7 +2047,12 @@ def test_muse_tp8_column_routes_release():
         ),
         pytest.param(_muse_tp_routes_worker, "nccl", id="tp_routes"),
         pytest.param(
-            partial(_muse_tp_owned_forward_worker, quantized=False, down_columns=False),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=False,
+                down_columns=False,
+                expert_ep_size=1,
+            ),
             "nccl",
             id="tp_owned_forward",
         ),
@@ -2047,8 +2080,29 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
                 _muse_tp_owned_forward_worker,
                 quantized=True,
                 down_columns=down_columns,
+                expert_ep_size=1,
             ),
             "nccl",
         ),
         8,
+    )
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_muse_owned_packet_forward(world_size):
+    _skip_if_unsupported(world_size, "Muse A4W4 owned packet forward")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            world_size,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=world_size,
+            ),
+            "nccl",
+        ),
+        world_size,
     )
