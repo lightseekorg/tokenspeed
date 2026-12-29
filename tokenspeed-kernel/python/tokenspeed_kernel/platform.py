@@ -216,9 +216,15 @@ class PlatformInfo:
 
     @property
     def is_rdna(self) -> bool:
-        """RDNA3 (gfx1100) or RDNA4 (gfx1201)."""
+        """RDNA3 (gfx1100), RDNA3.5 (gfx1151) or RDNA4 (gfx1201).
+
+        These are the AMD versions inside the gfx120x kernels' ArchVersion(11, 0)
+        to ArchVersion(12, 0) capability range, so the RDNA tile and GEMM choices
+        follow the same set of GPUs as those kernels.
+        """
         return self.is_amd and self.arch_version in (
             ArchVersion(11, 0),
+            ArchVersion(11, 5),
             ArchVersion(12, 0),
         )
 
