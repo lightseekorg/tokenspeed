@@ -556,7 +556,13 @@ def prepare_dsv41_index_topk(
 
         # Shared tables are one prefill request (dense); others score paged.
         metadata = (
-            new_index_metadata(page_table, visible, None, history_rows=(tokens,))
+            new_index_metadata(
+                page_table,
+                visible,
+                None,
+                history_rows=(tokens,),
+                sharded_kv=False,
+            )
             if parameters.get("shared_table", False)
             else None
         )

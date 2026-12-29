@@ -3288,10 +3288,16 @@ def test_prepared_paged_geometry_is_the_scoring_geometry(monkeypatch):
         )
         return seen[0]
 
-    plain = score(dsv41.new_index_metadata(table, lengths, requests, history_rows=None))
+    plain = score(
+        dsv41.new_index_metadata(
+            table, lengths, requests, history_rows=None, sharded_kv=False
+        )
+    )
     assert built == ["table", "schedule"]
     built.clear()
-    metadata = dsv41.new_index_metadata(table, lengths, requests, history_rows=None)
+    metadata = dsv41.new_index_metadata(
+        table, lengths, requests, history_rows=None, sharded_kv=False
+    )
     native.prepare_index_topk(
         index_cache, table, lengths, None, 4, 0, 32, rows, metadata
     )
@@ -3307,10 +3313,14 @@ def test_prepared_paged_geometry_is_the_scoring_geometry(monkeypatch):
     for name in ("block_table", "context_lens", "schedule_meta", "indices"):
         assert torch.equal(prepared[name], plain[name])
     # Dense (history_rows) scoring and empty tables keep no prepared geometry.
-    dense = dsv41.new_index_metadata(table, lengths, None, history_rows=(rows,))
+    dense = dsv41.new_index_metadata(
+        table, lengths, None, history_rows=(rows,), sharded_kv=False
+    )
     native.prepare_index_topk(index_cache, table, lengths, None, 4, 0, 32, rows, dense)
     empty = table[:, :0]
-    blank = dsv41.new_index_metadata(empty, lengths, None, history_rows=None)
+    blank = dsv41.new_index_metadata(
+        empty, lengths, None, history_rows=None, sharded_kv=False
+    )
     native.prepare_index_topk(index_cache, empty, lengths, None, 4, 0, 32, rows, blank)
     assert not dense.paged and not blank.paged and built == ["table", "schedule"]
 
@@ -3392,10 +3402,16 @@ def test_prepared_sparse_geometry_is_the_scoring_geometry(monkeypatch):
             index_metadata=metadata,
         )
 
-    plain = score(dsv41.new_index_metadata(table, visible, None, history_rows=None))
+    plain = score(
+        dsv41.new_index_metadata(
+            table, visible, None, history_rows=None, sharded_kv=False
+        )
+    )
     assert built == ["normalize", "schedule"]
     built.clear()
-    metadata = dsv41.new_index_metadata(table, visible, None, history_rows=None)
+    metadata = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, sharded_kv=False
+    )
     native.prepare_index_topk(
         index_cache, table, visible, candidates, 4, 0, 32, rows, metadata
     )
@@ -3433,7 +3449,9 @@ def test_prepare_index_topk_follows_the_selected_scorer(monkeypatch):
     monkeypatch.setattr(dsv41, "select_kernel", select)
     table = torch.ones(3, 4, dtype=torch.int32)
     lengths = torch.tensor([10, 20, 30], dtype=torch.int32)
-    metadata = dsv41.new_index_metadata(table, lengths, None, history_rows=None)
+    metadata = dsv41.new_index_metadata(
+        table, lengths, None, history_rows=None, sharded_kv=False
+    )
     cache = torch.zeros(9, 64, 68, dtype=torch.uint8)
     args = (cache, table, lengths, None, 4, 0, 32, torch.bfloat16, 3, metadata)
     assert dsv41.prepare_index_topk(*args)
@@ -3451,7 +3469,9 @@ def test_prepare_index_topk_follows_the_selected_scorer(monkeypatch):
     ]
     with pytest.raises(TypeError, match="new_index_metadata"):
         dsv41.prepare_index_topk(*args[:-1], object())
-    other = dsv41.new_index_metadata(table.clone(), lengths, None, history_rows=None)
+    other = dsv41.new_index_metadata(
+        table.clone(), lengths, None, history_rows=None, sharded_kv=False
+    )
     with pytest.raises(ValueError, match="different table"):
         dsv41.prepare_index_topk(*args[:-1], other)
 

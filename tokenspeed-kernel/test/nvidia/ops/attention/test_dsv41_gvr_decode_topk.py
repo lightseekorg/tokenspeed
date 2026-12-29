@@ -610,3 +610,101 @@ def test_finish_write_candidates_no_recompile_and_int64_offsets() -> None:
         assert int(lengths_big[-1].item()) == stride
     finally:
         pdl_enabled(previous_pdl)
+
+
+def test_dsv41_sharded_kv_decode_uses_consistent_deepselect_tie_break() -> None:
+    """Verify sharded_kv=True keeps consistent DeepSelect tie breaking."""
+    tokens, pages_per_row = 2, 16
+    (
+        q,
+        weights,
+        cache,
+        table,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ) = _make_decode_inputs(
+        tokens, pages_per_row=pages_per_row, seed=317, with_candidates=False
+    )
+    # Zero weights force 1,024 equal zero scores across every valid column so
+    # all k=512 winners sit on a single cutoff tie.
+    weights.zero_()
+    valid_pages = torch.arange(pages_per_row, dtype=torch.int32, device="cuda") % 31 + 1
+    table = valid_pages.unsqueeze(0).repeat(tokens, 1).contiguous()
+    visible = torch.full(
+        (tokens,), pages_per_row * 64, dtype=torch.int32, device="cuda"
+    )
+    meta_a = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, sharded_kv=True
+    )
+    meta_b = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, sharded_kv=True
+    )
+    rows_a, lens_a, _, _ = dsv41.index_topk(
+        q,
+        weights,
+        cache,
+        table,
+        visible,
+        None,
+        512,
+        0,
+        8,
+        tokens,
+        256,
+        None,
+        None,
+        solution="deep_gemm",
+        index_metadata=meta_a,
+    )
+    rows_b, lens_b, _, _ = dsv41.index_topk(
+        q,
+        weights,
+        cache,
+        table,
+        visible,
+        None,
+        512,
+        0,
+        8,
+        tokens,
+        256,
+        None,
+        None,
+        solution="deep_gemm",
+        index_metadata=meta_b,
+    )
+    # Compare against DeepSelect directly (decode=False) to confirm sharded
+    # decode bypassed atomic-order GVR radix selection.
+    flat_cache = cache.as_strided((cache.shape[0], 64 * 68), (cache.stride(0), 1))
+    raw_scores, ref_ends, _ = native._paged_scores(
+        pack_index_queries(q),
+        flat_cache,
+        weights.to(native.mqa_weights_dtype(sparse=False)).contiguous(),
+        table,
+        visible,
+        pages_per_row * 64,
+        64,
+        None,
+        0,
+        tokens,
+        False,
+    )
+    ref_indices = native._select_decode_indices(
+        raw_scores, ref_ends, 512, max_seq_len=pages_per_row * 64, decode=False
+    )
+    ref_rows = torch.empty_like(rows_a)
+    ref_lens = torch.empty_like(lens_a)
+    native.finish_write_selection(
+        (ref_indices, raw_scores, ref_ends, None, pages_per_row * 64, 1),
+        None,
+        (ref_rows, ref_lens, ref_rows[:, :0], ref_lens),
+        None,
+        False,
+    )
+    torch.testing.assert_close(rows_a, rows_b, rtol=0, atol=0)
+    torch.testing.assert_close(lens_a, lens_b, rtol=0, atol=0)
+    torch.testing.assert_close(rows_a, ref_rows, rtol=0, atol=0)
+    torch.testing.assert_close(lens_a, ref_lens, rtol=0, atol=0)

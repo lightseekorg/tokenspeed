@@ -773,9 +773,13 @@ def index_topk(
     # Prefill callers declare which rows share a history (new_index_metadata
     # history_rows); those gather each history once and score densely.
     # Without that declaration (decode/verify) every row scores paged.
+    # Sharded KV decode requires consistent cross-rank tie breaking before
+    # local page-ownership filtering, so GVR BF16 stays on replicated KV.
     history_rows = None if index_metadata is None else index_metadata.history_rows
+    sharded_kv = False if index_metadata is None else index_metadata.sharded_kv
     is_decode = history_rows is None
     dense = not sparse and not is_decode
+    use_gvr_decode = is_decode and not sharded_kv
     # Dense selects block candidates from the MQA logits in place, keeping one
     # score matrix inside the index_logit_rows budget; paged prepares a copy.
     prepare_blocks = candidate_topk > 0 and capacity <= 65536 and not dense
@@ -849,7 +853,7 @@ def index_topk(
                 ends,
                 topk,
                 max_seq_len=logits.shape[1],
-                decode=is_decode,
+                decode=use_gvr_decode,
             )
             finish_write_selection(
                 (indices, logits, ends, normalized, capacity, 8),
@@ -902,7 +906,7 @@ def index_topk(
             tuple(tensor[begin:end] for tensor in out),
             tile_slots,
             capacity=capacity,
-            decode=is_decode,
+            decode=use_gvr_decode,
             defer_candidates=deferred if defer_tile else None,
             use_block_max=prepare_blocks,
         )

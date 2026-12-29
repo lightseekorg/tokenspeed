@@ -17,16 +17,19 @@ one compiled kernel.
 
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
 through masking, alignment, candidate gathering, and Top-K selection. For
-decode and verification (where `history_rows` is `None`), eligible BF16
-selections with `k` in `{512, 1024, 2048}` and sequence bound `<= 16384` (such
-as sparse Reindex `2048 x 8 = 16384` rows and short-context Full/candidate
-pools) dispatch to the vendored Blackwell CuTe DSL GVR selector
-(`gvr_row_decode_topk`), which allocates its shared workspace inside the
-runtime's zeroed state region and warms the shared prefill fallback plans
-before serving so uncaptured serving batches never trigger CuTe DSL
-compilation. Wider decode rows (`> 16384`), prefill, and other `k` values or
-layouts keep DeepSelect because GVR's `R=1` self-sampling path regresses on
-sparse or tied ReLU MQA logits above 16,384 columns. Full dense and
+replicated-KV decode and verification (where `history_rows` is `None` and
+`sharded_kv` is `False`), eligible BF16 selections with `k` in
+`{512, 1024, 2048}` and sequence bound `<= 16384` (such as sparse Reindex
+`2048 x 8 = 16384` rows and short-context Full/candidate pools) dispatch to
+the vendored Blackwell CuTe DSL GVR selector (`gvr_row_decode_topk`), which
+allocates its shared workspace inside the runtime's zeroed state region and
+warms the shared prefill fallback plans before serving so uncaptured serving
+batches never trigger CuTe DSL compilation. Sharded-KV decode (`sharded_kv=True`)
+stays on DeepSelect so every KV-parallel rank breaks cutoff ties consistently
+before filtering by local page ownership. Wider decode rows (`> 16384`),
+prefill, and other `k` values or layouts also keep DeepSelect because GVR's
+`R=1` self-sampling path regresses on sparse or tied ReLU MQA logits above
+16,384 columns. Full dense and
 paged scoring reduce heads in FP32 by default. Set
 `TOKENSPEED_DSV41_MQA_REDUCE_DTYPE=bfloat16` before worker startup to use BF16
 head weights and BF16 reduction. Native sparse candidate scoring uses BF16.

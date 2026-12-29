@@ -3636,6 +3636,7 @@ class DeepseekV41Attention(nn.Module):
                                 overlap
                                 and mode.is_decode()
                                 and self.layer_id == self.ced_decoder_start
+                                and self.mapping.attn.kvp_size == 1
                                 and self._deferred_candidate_events is not None
                                 and torch.cuda.current_stream() != consumer
                             )

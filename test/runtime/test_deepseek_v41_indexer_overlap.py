@@ -217,7 +217,10 @@ def test_v41_sparse_reindex_early_weights_proj_matches_serial_in_graph() -> None
     cfg = _supported_config()
     cfg.index_head_dim = 128
     cfg.index_n_heads = 32
-    cfg.index_topk = 512
+    # Keep index_topk=4 below the 16-row candidate pool (candidate_topk=2 x 8)
+    # so Reindex actively scores candidates with weights_proj rather than
+    # skipping scoring when the pool fits topk.
+    cfg.index_topk = 4
     mapping = _engram_mapping(0, 1, 1)
     quant = v41_mxfp8_config(_quant())
 
@@ -287,27 +290,41 @@ def test_v41_sparse_reindex_early_weights_proj_matches_serial_in_graph() -> None
     finally:
         backend.end_indexer_forward()
 
-    def _run_l24() -> torch.Tensor:
+    def _run_l24() -> tuple[torch.Tensor, torch.Tensor]:
         backend.begin_indexer_forward()
         try:
-            return attn(meta.positions, hidden, ctx, reduce_output=False)
+            out = attn(meta.positions, hidden, ctx, reduce_output=False)
+            record = backend.sparse_topk.decode
+            assert record is not None
+            return out, record.logical_rows.clone()
         finally:
             backend.end_indexer_forward()
 
-    expected = _run_l24()
+    expected, expected_rows = _run_l24()
 
     attn.stream_fork = StreamFork(torch.cuda.Stream())
-    actual = _run_l24()
+    actual, actual_rows = _run_l24()
     _assert_bitwise(actual, expected)
+    torch.testing.assert_close(actual_rows, expected_rows, rtol=0, atol=0)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = _run_l24()
+        captured, captured_rows = _run_l24()
     hidden.normal_()
     attn.stream_fork = StreamFork(None)
-    expected_replay = _run_l24()
+    expected_replay, expected_replay_rows = _run_l24()
     graph.replay()
     _assert_bitwise(captured, expected_replay)
+    torch.testing.assert_close(captured_rows, expected_replay_rows, rtol=0, atol=0)
+
+    # Confirm the selection actually depends on weights_proj by flipping weight
+    # signs and verifying the top-4 picks out of the 16-row pool change.
+    attn.indexer.weights_proj.weight.neg_()
+    try:
+        _, flipped_rows = _run_l24()
+    finally:
+        attn.indexer.weights_proj.weight.neg_()
+    assert not torch.equal(flipped_rows, expected_replay_rows)
 
 
 @requires_blackwell

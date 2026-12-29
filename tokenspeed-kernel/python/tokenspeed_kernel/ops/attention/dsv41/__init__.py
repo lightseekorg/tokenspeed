@@ -3163,6 +3163,7 @@ def new_index_metadata(
     request_indices: torch.Tensor | None,
     *,
     history_rows: tuple[int, ...] | None,
+    sharded_kv: bool,
     immutable_index_k: torch.Tensor | None = None,
     visible_total: int | None = None,
 ) -> object:
@@ -3194,6 +3195,11 @@ def new_index_metadata(
     paged page table (decode and verify). request_indices only groups paged
     scoring; dense scoring ignores it.
 
+    sharded_kv states whether KV pages are sharded across KV-parallel ranks.
+    When True, decode selection keeps a selector with consistent cross-rank tie
+    breaking (DeepSelect) instead of atomic-order GVR radix selection so every
+    rank selects identical global keys before local page-ownership filtering.
+
     visible_total is None or a host bound, valid for every replay of a captured
     graph, on the rows' summed visible lengths, each clamped to the table's
     capacity and rounded up to 64. AMD Gluon on CDNA4 packs Full logits into
@@ -3217,6 +3223,7 @@ def new_index_metadata(
         history_rows,
         immutable_index_k,
         visible_total,
+        sharded_kv=sharded_kv,
     )
 
 

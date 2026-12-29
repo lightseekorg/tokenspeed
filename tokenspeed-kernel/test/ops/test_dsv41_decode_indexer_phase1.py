@@ -506,3 +506,17 @@ def test_deferred_index_topk_matches_synchronous_on_cpu_interpreter(
     assert torch.equal(deferred_out[2], sync_out[2])
     assert torch.equal(deferred_out[3], sync_out[3])
     assert dsv41.DeferredCandidateExtraction is DeferredCandidateExtraction
+
+
+def test_new_index_metadata_records_sharded_kv_flag() -> None:
+    """Verify new_index_metadata stores sharded_kv explicitly for GVR gating."""
+    table = torch.zeros((2, 4), dtype=torch.int32)
+    visible = torch.tensor([64, 128], dtype=torch.int32)
+    replicated = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, sharded_kv=False
+    )
+    sharded = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, sharded_kv=True
+    )
+    assert replicated.sharded_kv is False
+    assert sharded.sharded_kv is True

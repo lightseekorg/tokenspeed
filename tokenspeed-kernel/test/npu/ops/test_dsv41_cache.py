@@ -282,7 +282,9 @@ def test_decode_ordered_request_ids_are_narrowed_in_paged_schedule(id_dtype):
     table = torch.tensor([[2], [2], [-1], [4], [0]], dtype=torch.int32, device="npu")
     lens = torch.tensor([17, 18, 0, 1, 0], dtype=torch.int32, device="npu")
     ids = torch.tensor([3, 3, -1, 11, -1], dtype=id_dtype, device="npu")
-    meta = dsv41.new_index_metadata(table, lens, ids, history_rows=None)
+    meta = dsv41.new_index_metadata(
+        table, lens, ids, history_rows=None, sharded_kv=False
+    )
     safe, ends, scheduled = _paged_mqa_inputs(table, lens, 5, meta.source.acquire()[2])
     torch.testing.assert_close(safe.cpu(), table.cpu().clamp_min(0), rtol=0, atol=0)
     torch.testing.assert_close(ends.cpu(), lens.cpu(), rtol=0, atol=0)
@@ -411,7 +413,9 @@ def test_native_index_selects_scored_rows_and_candidate_blocks(
             None,
             None,
             "deep_gemm",
-            dsv41.new_index_metadata(table, visible, None, history_rows=history_rows),
+            dsv41.new_index_metadata(
+                table, visible, None, history_rows=history_rows, sharded_kv=False
+            ),
         )
 
     rows, counts, blocks, block_counts = select(None, 2)
@@ -455,7 +459,9 @@ def test_index_rejects_capacities_outside_shared_contract(topk, candidate_topk):
             None,
             None,
             "deep_gemm",
-            dsv41.new_index_metadata(table, visible, None, history_rows=(1,)),
+            dsv41.new_index_metadata(
+                table, visible, None, history_rows=(1,), sharded_kv=False
+            ),
         )
 
 
@@ -836,7 +842,9 @@ def test_batched_dense_request_ranges_and_candidate_ids(chunk, topk, block_topk)
         None,
         None,
         "deep_gemm",
-        dsv41.new_index_metadata(table, visible, None, history_rows=(3, 4)),
+        dsv41.new_index_metadata(
+            table, visible, None, history_rows=(3, 4), sharded_kv=False
+        ),
     )
     expected = [[], [], [], []]
     for pages, length in zip(tables, lengths, strict=True):
@@ -907,7 +915,9 @@ def test_reindex_long_history_reads_current_candidate_pages(heads, prefill):
             None,
             "deep_gemm",
             (
-                dsv41.new_index_metadata(table, ends, None, history_rows=(1, 1, 1, 1))
+                dsv41.new_index_metadata(
+                    table, ends, None, history_rows=(1, 1, 1, 1), sharded_kv=False
+                )
                 if prefill
                 else None
             ),
@@ -989,7 +999,11 @@ def test_paged_reindex_2048_blocks_to_top512(prefill):
         None,
         "deep_gemm",
         dsv41.new_index_metadata(
-            table, visible, None, history_rows=(1, 1) if prefill else None
+            table,
+            visible,
+            None,
+            history_rows=(1, 1) if prefill else None,
+            sharded_kv=False,
         ),
     )
     expected = torch.arange(248 * 64, 264 * 64, dtype=torch.int32).reshape(n, 512)
@@ -1014,7 +1028,9 @@ def test_prefill_full_indexer_query_tile_boundary(monkeypatch, candidate_topk):
 
     def select(budget):
         monkeypatch.setattr(ascend, "INDEX_LOGIT_BYTES", budget)
-        metadata = dsv41.new_index_metadata(table, visible, None, history_rows=(n,))
+        metadata = dsv41.new_index_metadata(
+            table, visible, None, history_rows=(n,), sharded_kv=False
+        )
         return dsv41.index_topk(
             q,
             weights,
@@ -1290,7 +1306,9 @@ def test_paged_full_mqa_shared_queries_match_singletons_on_replay():
             None,
             None,
             "deep_gemm",
-            dsv41.new_index_metadata(table, ends, group, history_rows=None),
+            dsv41.new_index_metadata(
+                table, ends, group, history_rows=None, sharded_kv=False
+            ),
         )[:2]
 
     select(ids)
@@ -1602,7 +1620,9 @@ def test_dense_mqa_compacts_holes_and_restores_logical_indices(runs):
         None,
         None,
         "deep_gemm",
-        dsv41.new_index_metadata(table, visible, None, history_rows=runs),
+        dsv41.new_index_metadata(
+            table, visible, None, history_rows=runs, sharded_kv=False
+        ),
         slots=slots,
     )
     expected_slots = dsv41.global_slots(
@@ -1831,7 +1851,12 @@ def test_reindex_shared_keys_follow_graph_replay():
 
     def select(bound):
         meta = dsv41.new_index_metadata(
-            table, lengths, None, history_rows=None, immutable_index_k=bound
+            table,
+            lengths,
+            None,
+            history_rows=None,
+            sharded_kv=False,
+            immutable_index_k=bound,
         )
         if bound is not None:
             meta.bind_immutable_index_k(second_cache)
