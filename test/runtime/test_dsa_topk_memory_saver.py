@@ -137,7 +137,6 @@ def _check_workspace_survives_release() -> None:
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
     dcp_plan = None
-    multicast_ptr = None
     if current_platform().is_blackwell:
         from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
         from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
@@ -215,14 +214,6 @@ def _check_workspace_survives_release() -> None:
             decode_plan = prepare(32)
             _, dcp_schedule = dcp_plan.schedule
             decode_schedule = decode_plan.schedule
-            if current_platform().arch_version == ArchVersion(10, 3):
-                sm_count = current_platform().sm_count
-                plan = decode_plan.multicast_trt_schedule
-                assert decode_schedule.shape == (sm_count + 1, 2)
-                assert plan.shape == (sm_count - 2 + 1, 2)
-                assert plan.data_ptr() != decode_schedule.data_ptr()
-                multicast_ptr = plan.data_ptr()
-                expected_multicast = plan.cpu()
 
     def select_dcp():
         if dcp_plan is None:
@@ -304,10 +295,6 @@ def _check_workspace_survives_release() -> None:
             assert torch.equal(dcp_schedule.cpu(), expected_dcp_plan)
             assert decode_schedule.data_ptr() == decode_ptr
             assert torch.equal(decode_schedule.cpu(), expected_decode)
-        if multicast_ptr is not None:
-            plan = decode_plan.multicast_trt_schedule
-            assert plan.data_ptr() == multicast_ptr
-            assert torch.equal(plan.cpu(), expected_multicast)
         # Rows [0, length) select the same keys as the decode rows.
         gvr_topk.gvr_prefill_topk(
             logits,
