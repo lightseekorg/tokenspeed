@@ -205,6 +205,39 @@ def test_futuretensor_release_workflows_expose_expected_stages():
     }
 
 
+def test_futuretensor_build_ci_matches_release_build_config():
+    release = yaml.safe_load(
+        (ROOT / ".github/workflows/release-tokenspeed-futuretensor.yml").read_text()
+    )
+    build = yaml.safe_load(
+        (ROOT / ".github/workflows/futuretensor-build.yml").read_text()
+    )
+    events = build.get("on", build.get(True))
+    assert {"pull_request", "push", "workflow_dispatch"} <= set(events)
+    for name in ("build-wheel", "build-sdist"):
+        expected = []
+        for step in release["jobs"][name]["steps"]:
+            if step.get("uses", "").startswith("actions/upload-artifact@"):
+                continue
+            expected.append(step)
+        actual = []
+        for step in build["jobs"][name]["steps"]:
+            if step.get("uses", "").startswith("actions/checkout@"):
+                step = {
+                    **step,
+                    "with": {
+                        key: value
+                        for key, value in step.get("with", {}).items()
+                        if key != "ref"
+                    },
+                }
+            actual.append(step)
+        assert actual == expected
+        assert build["jobs"][name].get("strategy") == release["jobs"][name].get(
+            "strategy"
+        )
+
+
 @pytest.fixture
 def release_module():
     spec = importlib.util.spec_from_file_location(
