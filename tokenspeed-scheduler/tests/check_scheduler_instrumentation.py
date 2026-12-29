@@ -28,6 +28,7 @@ from pathlib import Path
 _COUNTERS = (
     "CacheCoordinator::refreshBoundaryRoutesImpl<true>",
     "KvEventPrefixView::applyMutationsImpl<true>",
+    "StorageQueries::missingStorageKeysImpl<true>",
 )
 
 

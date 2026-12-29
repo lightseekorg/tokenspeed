@@ -126,6 +126,15 @@ public:
     PrefixProber::PrefixListing ListWithDisk(const PromptPrefix& prompt, std::span<const CacheKey> disk_hits) const;
 
 private:
+    friend struct CacheCoordinatorTestAccess;
+    struct QueryStats {
+        std::uint64_t candidates{0};
+        std::uint64_t key_visits{0};
+        std::uint64_t full_visits{0};
+    };
+    template <bool TrackStats>
+    StorageQuery missingStorageKeysImpl(const PromptPrefix& prompt, std::size_t max_keys, QueryStats* stats) const;
+
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                             std::size_t max_blocks, HostLandingBudget* budget,
                                             const BlockPool* source_pool);
