@@ -30,6 +30,10 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.attention.prologue import (
+    fp8_projection_prologue,
+    fp8_projection_prologue_folds,
+)
 from tokenspeed_kernel.ops.gemm import (
     fp32_router_gemv_counters,
     fp32_router_gemv_execute,
@@ -1357,6 +1361,27 @@ class MuseSparkAttention(nn.Module):
             elif normalized.shape[0] == 0:
                 return normalized.new_empty((0, self.hidden_size)), None, 1
             else:
+                fused = self._fp8_projection_prologue(
+                    normalized, normalized_fp8, positions, ctx
+                )
+                if fused is not None:
+                    query, output_gate = fused
+                    # K/V are in the cache and the query is prepared.
+                    output = self.attn(
+                        query,
+                        None,
+                        None,
+                        positions,
+                        ctx,
+                        rmsnorm_output_gate=RMSNormOutputGate(
+                            output_gate, self.rms_norm_eps
+                        ),
+                    )
+                    if heads_to_owners:
+                        return self._project_owned_heads(
+                            output, None, heads_to_owners_rows
+                        )
+                    return self._project(output)
                 qkv_gate = (
                     self.qkv_proj.forward_rows(normalized, normalized_fp8)
                     if _fp8_projections(ctx.forward_mode)
@@ -1425,6 +1450,44 @@ class MuseSparkAttention(nn.Module):
             # No QKVG exchange ran (all rows projected here): gated already.
             return self._project_owned_heads(output, None, heads_to_owners_rows)
         return self._project(output)
+
+    def _fp8_projection_prologue(
+        self,
+        normalized: torch.Tensor,
+        normalized_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Decode rows' FP8 projection and prologue in two launches: the prepared
+        query and the output gate, with K/V written. None where the regular
+        projection and prologue run."""
+        rows = normalized.shape[0]
+        projection = self.qkv_proj.dense_fp8
+        if (
+            not ctx.forward_mode.is_decode()
+            or not _fp8_projections(ctx.forward_mode)
+            or not projection.applies(rows)
+        ):
+            return None
+        request = self.attn.prologue_request(normalized, positions, ctx)
+        if not fp8_projection_prologue_folds(
+            rows, projection.weight, **request, solution=None, override=None
+        ):
+            return None
+        codes, scales = (
+            normalized_fp8
+            if normalized_fp8 is not None
+            else _quantize_rows_fp8(normalized)
+        )
+        return fp8_projection_prologue(
+            codes,
+            scales,
+            projection.weight,
+            projection.scale,
+            **request,
+            solution=None,
+            override=None,
+        )
 
     def _project_owned_heads(
         self, heads: torch.Tensor, gate: torch.Tensor | None, rows: int
@@ -2418,7 +2481,7 @@ class MuseSparkMoE(nn.Module):
         )
 
     def _route_and_quantize_inputs(
-        self, hidden_states: torch.Tensor, router_input: torch.Tensor
+        self, hidden_states: torch.Tensor, router_input: torch.Tensor, decode: bool
     ) -> (
         tuple[
             torch.Tensor,
@@ -2458,6 +2521,36 @@ class MuseSparkMoE(nn.Module):
             local, norm.weight, bias, self.topk
         ):
             return None
+        # Prompt chunks are rarely this small and keep the regular launches.
+        if decode and iris.can_route_and_quantize(
+            hidden_states,
+            weight,
+            router_input,
+            self.gate.prepared_weight,
+            norm.weight,
+            bias,
+            self.topk,
+        ):
+            quantized, router_logits, topk_weights, topk_ids = iris.route_and_quantize(
+                hidden_states,
+                weight,
+                router_input,
+                self.gate.prepared_weight,
+                self.gate.multiplier,
+                norm.weight,
+                norm.eps,
+                norm.weight_offset,
+                bias,
+                self.topk,
+                self.route_scale,
+            )
+            return (
+                projection.workspace[: hidden_states.shape[0]],
+                quantized,
+                router_logits,
+                topk_weights,
+                topk_ids,
+            )
         if self.gate.supports_with_mm(router_input, hidden_states, weight):
             router_logits = self.gate.forward_with_mm(
                 router_input, hidden_states, weight, local
@@ -2581,6 +2674,7 @@ class MuseSparkMoE(nn.Module):
         *,
         payload: str,
         exit_wait: bool,
+        decode: bool,
     ) -> tuple[torch.Tensor, int | None]:
         """Route BF16 ``hidden_states`` (router reads the FP32 ``router_input``) through the experts.
 
@@ -2589,7 +2683,8 @@ class MuseSparkMoE(nn.Module):
         for a boundary that applies ``post_expert_proj`` itself. ``payload``
         is the owned-row reduce-scatters' encoding (``_collective_payload``)
         and ``exit_wait`` whether the owned-row collectives wait at exit
-        (``_owned_exit_wait``).
+        (``_owned_exit_wait``). ``decode`` rows may take the launch that shares
+        the router's sum (``_route_and_quantize_inputs``); prompt rows never do.
         """
         if owned_global_rows is not None and self.iris_state is None:
             assert project
@@ -2601,7 +2696,7 @@ class MuseSparkMoE(nn.Module):
                 owned_global_rows,
             )
         routed = (
-            self._route_and_quantize_inputs(hidden_states, router_input)
+            self._route_and_quantize_inputs(hidden_states, router_input, decode)
             if owned_global_rows is None
             else None
         )
@@ -3291,6 +3386,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 project=not project_in_boundary,
                 payload=_collective_payload(ctx.forward_mode),
                 exit_wait=exit_wait,
+                decode=ctx.forward_mode.is_decode(),
             )
         if project_in_boundary:
             hidden_states, next_attention_input = (
@@ -4209,10 +4305,27 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             ):
                 continue
             weight = projection._local_weight()
-            shape = (tuple(mlp.gate.weight.shape), tuple(weight.shape))
+            shape = (
+                tuple(mlp.gate.weight.shape),
+                tuple(weight.shape),
+                mlp.expert_quant_kind,
+            )
             if shape not in router_mm_shapes:
                 router_mm_shapes.add(shape)
                 mlp.gate.warm_with_mm(weight, projection.workspace.shape[0])
+                if mlp.expert_quant_kind == "mxfp4":
+                    norm = mlp.pre_expert_norm
+                    state.warmup_route_and_quantize(
+                        weight,
+                        mlp.gate.prepared_weight,
+                        mlp.gate.multiplier,
+                        norm.weight,
+                        norm.eps,
+                        norm.weight_offset,
+                        mlp.gate.e_score_correction_bias,
+                        mlp.topk,
+                        mlp.route_scale,
+                    )
         for layer in self.model.layers:
             layer.iris_state = state
             layer.self_attn.iris_state = state

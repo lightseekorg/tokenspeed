@@ -857,6 +857,7 @@ def test_muse_spark_moe_matches_torch_reference(bf16_default_dtype) -> None:
         project=True,
         payload="bf16",
         exit_wait=True,
+        decode=True,
     )
     assert sentinel is None
 
@@ -1680,6 +1681,11 @@ def test_attention_takes_the_fp8_qkv_in_decode_forwards_only(
     projection's q/k/v and an extend forward of the same rows the BF16
     projection's (the two differ at these rows), so prompt K / V stays BF16."""
     monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_small_m", "qkv")
+    # The merged launch writes K / V itself and hands over a prepared query; this
+    # test reads the separate launches' q/k/v.
+    monkeypatch.setattr(
+        module, "fp8_projection_prologue_folds", lambda *args, **kwargs: False
+    )
     heads, kv_heads, head_dim, rows = 32, 4, 64, 48
     attention = _stub(MuseSparkAttention)
     attention.hidden_size, attention.head_dim = 8192, head_dim
@@ -1708,6 +1714,7 @@ def test_attention_takes_the_fp8_qkv_in_decode_forwards_only(
     attention.attn = Mock(
         return_value=torch.zeros(rows, attention.q_size, device="cuda")
     )
+    attention.attn.prologue_request.return_value = {}
     monkeypatch.setattr(
         module, "weightless_rmsnorm_gated_sigmoid", lambda out, *args: out
     )

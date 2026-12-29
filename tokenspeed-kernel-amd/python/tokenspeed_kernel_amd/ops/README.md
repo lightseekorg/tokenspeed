@@ -322,6 +322,9 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
   (`N / 64 * SPLIT_K` programs), so the weight traffic does not grow with M.
   Past 128 rows each 128-row tile has its own `N / 64 * SPLIT_K` programs,
   which read the weight again: ceil(M / 128) weight passes in all.
+- The XCD remap gives each XCD whole K slices: with 16 slices over 8 XCDs, two
+  slices for every column tile. A slice of A then enters one XCD's L2 and
+  serves all of its column tiles there, instead of each XCD fetching all of A.
 - A and B tiles go straight to LDS two K tiles ahead of the MFMA
   (`32x32x16`) that reads them, through a ring of three LDS buffers. The K
   loop is a real loop: unrolling it keeps every tile's offsets live, and the

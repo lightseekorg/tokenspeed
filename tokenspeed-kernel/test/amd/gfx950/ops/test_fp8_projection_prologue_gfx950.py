@@ -1,0 +1,210 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The FP8 projection that shares its split-K sum with the GQA prologue."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from tokenspeed_kernel.platform import current_platform
+
+if not torch.cuda.is_available() or not current_platform().is_cdna4:
+    pytest.skip("the merged FP8 prologue is gfx950-only", allow_module_level=True)
+
+from tokenspeed_kernel.ops.attention.prologue import (
+    fp8_projection_prologue,
+    fp8_projection_prologue_folds,
+    gqa_prologue,
+)
+from tokenspeed_kernel.ops.attention.prologue.gluon import fp8_parts_prologue
+from tokenspeed_kernel.ops.attention.prologue.types import (
+    HeadKVCache,
+    HeadNorm,
+    RopeStyle,
+    Rotary,
+)
+from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (
+    gluon_mm_fp8_skinny_gfx950,
+)
+from utils import assert_no_triton_compile
+
+FP8 = torch.float8_e4m3fn
+Q, KV, K = 2048, 256, 8192
+
+
+def _rotary(rows: int, dtype: torch.dtype) -> Rotary:
+    steps = torch.arange(0, 64, 2, device="cuda", dtype=torch.float32) / 64
+    angles = torch.arange(9000, device="cuda", dtype=torch.float32)[:, None]
+    angles = angles / 10000.0**steps
+    table = torch.cat((angles.cos(), angles.sin()), 1).contiguous()
+    positions = torch.randint(0, 9000, (rows,), device="cuda", dtype=dtype)
+    return Rotary(table, positions, RopeStyle.GPTJ, None)
+
+
+def _request(norm: HeadNorm, rotary: Rotary | None, cache: HeadKVCache) -> dict:
+    return dict(
+        norm=norm,
+        rotary=rotary,
+        cache=cache,
+        query_dtype=FP8,
+        solution=None,
+        override=None,
+    )
+
+
+def _fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    scale = (x.abs().amax(1) / 448.0).clamp_min(1e-12)
+    return (x / scale[:, None]).to(FP8), scale
+
+
+@pytest.mark.parametrize("positions", [None, torch.int32, torch.int64])
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize(
+    "rows, live", [(17, 17), (56, 56), (64, 60), (71, 71), (128, 120)]
+)
+def test_matches_projection_then_prologue(
+    rows: int, live: int, paged: bool, positions: torch.dtype | None
+) -> None:
+    torch.manual_seed(rows)
+    codes, scales = _fp8(torch.randn(rows, K, device="cuda"))
+    spread = torch.exp(torch.randn(2 * Q + 2 * KV, 1, device="cuda") * 0.5)
+    weight, weight_scales = _fp8(
+        torch.randn(2 * Q + 2 * KV, K, device="cuda") * spread * 0.01
+    )
+    norm = HeadNorm(
+        torch.full((64,), 1.3174, device="cuda"),
+        torch.ones(64, device="cuda"),
+        weight_offset=0.0,
+        eps=1e-5,
+        round_before_rope=False,
+        batch_invariant=False,
+    )
+    rotary = None if positions is None else _rotary(rows, positions)
+    slots = torch.randperm(50 * 64, device="cuda")[:live].to(torch.int32)
+
+    def cache() -> HeadKVCache:
+        shape = (50, 64, 4, 64) if paged else (3200, 4, 64)
+        k, v = (torch.zeros(shape, dtype=FP8, device="cuda") for _ in range(2))
+        return HeadKVCache(k, v, None, slots)
+
+    want_cache, got_cache = cache(), cache()
+    projected = mm(
+        codes,
+        weight.t(),
+        A_scales=scales,
+        B_scales=weight_scales,
+        out=None,
+        out_dtype=torch.bfloat16,
+        quant="fp8",
+    )
+    q, k, v, want_gate = projected.split((Q, KV, KV, Q), -1)
+    want = gqa_prologue(
+        q,
+        k,
+        v,
+        norm=norm,
+        rotary=rotary,
+        cache=want_cache,
+        query_dtype=FP8,
+        return_kv=False,
+        solution=None,
+        override=None,
+    )
+    request = _request(norm, rotary, got_cache)
+    assert fp8_projection_prologue_folds(rows, weight, **request)
+    query, gate = fp8_projection_prologue(
+        codes, scales, weight, weight_scales, **request
+    )
+    assert bool((query.view(torch.uint8) != 0).any(1).all())
+    for got, expected in (
+        (query, want.q),
+        (got_cache.k_cache, want_cache.k_cache),
+        (got_cache.v_cache, want_cache.v_cache),
+    ):
+        assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(gate, want_gate)
+    written = (got_cache.v_cache.view(torch.uint8) != 0).view(3200, -1).any(-1).sum()
+    assert int(written) == live
+
+
+def test_every_row_count_takes_the_warmed_binaries_and_dense_rows_only() -> None:
+    def run(rows: int, positions: torch.Tensor | None, slots: torch.Tensor):
+        codes, scales = _fp8(torch.ones(rows, K, device="cuda"))
+        norm = HeadNorm(
+            torch.ones(64, device="cuda"),
+            torch.ones(64, device="cuda"),
+            weight_offset=0.0,
+            eps=1e-5,
+            round_before_rope=False,
+            batch_invariant=False,
+        )
+        planes = torch.zeros(2, 3200, 4, 64, dtype=FP8, device="cuda")
+        cache = HeadKVCache(planes[0], planes[1], None, slots)
+        rotary = positions
+        if positions is not None:
+            table = _rotary(1, torch.int64).cos_sin_cache
+            rotary = Rotary(table, positions, RopeStyle.GPTJ, None)
+        request = _request(norm, rotary, cache)
+        assert fp8_projection_prologue_folds(rows, weight, **request)
+        fp8_projection_prologue(codes, scales, weight, weight_scales, **request)
+
+    weight, weight_scales = _fp8(torch.ones(2 * Q + 2 * KV, K, device="cuda"))
+    # Slices that start at odd elements: the rows of one long vector.
+    positions = torch.arange(300, device="cuda")
+    slots = torch.arange(300, device="cuda", dtype=torch.int32)
+    for rows in (64, 128):
+        run(rows, positions[:rows], slots[:rows])
+        run(rows, None, slots[:rows])
+    with assert_no_triton_compile(fp8_parts_prologue, gluon_mm_fp8_skinny_gfx950):
+        for rows in range(33, 129):
+            run(rows, positions[rows % 5 :][:rows], slots[rows % 3 :][: rows - 1])
+            run(rows, None, slots[rows % 3 :][: rows - 1])
+    for bad in (
+        (40, positions[:39], slots[:40]),
+        (40, positions[:80:2], slots[:40]),
+        (40, positions[:40].float(), slots[:40]),
+        (40, positions[:40], slots[:80:2]),
+        (40, positions[:40], slots[:41]),
+    ):
+        with pytest.raises(ValueError):
+            run(*bad)
+
+
+def test_refuses_other_problems() -> None:
+    weight = torch.empty(2 * Q + 2 * KV, K, dtype=FP8, device="meta")
+    ones = torch.ones(64, device="cuda")
+    slots = torch.zeros(56, dtype=torch.int32, device="cuda")
+
+    def folds(rows=56, offset=0.0, dtype=FP8, query=FP8) -> bool:
+        norm = HeadNorm(ones, ones, offset, 1e-5, False, False)
+        planes = torch.empty(2, 64, 4, 64, dtype=dtype, device="cuda")
+        request = _request(norm, None, HeadKVCache(planes, planes, None, slots))
+        return fp8_projection_prologue_folds(
+            rows, weight, **{**request, "query_dtype": query}
+        )
+
+    assert folds()
+    assert not folds(rows=16)
+    assert not folds(rows=129)
+    assert not folds(offset=1.0)
+    assert not folds(dtype=torch.bfloat16)
+    assert not folds(query=torch.bfloat16)

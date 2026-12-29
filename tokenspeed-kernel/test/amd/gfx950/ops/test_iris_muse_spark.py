@@ -2237,6 +2237,132 @@ def _muse_lamport_gather_mxfp4_topk_worker(rank, world_size, device):
     assert bool((region == -(2**31)).all())
 
 
+def _muse_route_and_quantize_worker(rank, world_size, device):
+    """The two-launch router + pre-expert path against the separate kernels."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.pre_expert import (
+        iris_lamport_allgather_parts_rmsnorm_mxfp4_topk,
+        iris_router_and_projection_parts,
+    )
+    from tokenspeed_kernel.ops.gemm import (
+        fp32_router_gemv_counters,
+        fp32_router_gemv_execute,
+        fp32_router_gemv_plan,
+        fp32_router_gemv_process_weight,
+        mm,
+    )
+    from utils import assert_no_triton_compile
+
+    state = _muse_state(rank, device, 8192, True)
+    hidden, width, experts, topk = 8192, 4096, 256, 8
+    scale, multiplier, local_width = 2.5, 0.0883, width // world_size
+    norm = (torch.randn(width, device=device) * 0.1).bfloat16()
+    bias = torch.randn(experts, device=device) * 0.01
+    # Every rank holds the whole router and its own columns of the projection.
+    router = torch.randn(hidden, experts, device=device) * 0.01
+    projection = (torch.randn(width, hidden, device=device) * 0.01).bfloat16()
+    projection = projection[rank * local_width : (rank + 1) * local_width].contiguous()
+    plan = fp32_router_gemv_plan(
+        hidden_size=hidden,
+        output_size=experts,
+        dtype=torch.float32,
+        solution=None,
+        batch_invariant=False,
+    )
+    router = fp32_router_gemv_process_weight(plan, router)
+    counters = fp32_router_gemv_counters(experts, device)
+
+    def inputs(rows):
+        return (
+            torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device),
+            torch.zeros((rows, hidden), dtype=torch.float32, device=device),
+        )
+
+    def fused(rows, activations, router_input):
+        args = (activations, projection, router_input, router)
+        if not state.can_route_and_quantize(*args, norm, bias, topk):
+            return None
+        return state.route_and_quantize(
+            *args, multiplier, norm, 1e-6, 1.0, bias, topk, scale
+        )
+
+    for rows in (16, 32, 97, 104, 128):
+        assert fused(rows, *inputs(rows)) is None, rows
+    if world_size != 4:
+        # No skinny pre-expert GEMM for an eighth of the latent.
+        assert fused(64, *inputs(64)) is None
+        return
+    state.warmup_route_and_quantize(
+        projection, router, multiplier, norm, 1e-6, 1.0, bias, topk, scale
+    )
+    with assert_no_triton_compile(
+        iris_router_and_projection_parts,
+        iris_lamport_allgather_parts_rmsnorm_mxfp4_topk,
+    ):
+        for rows in range(33, 97):
+            assert fused(rows, *inputs(rows)) is not None
+    # The split-K router's config changes past 64 rows; 33, 71 and 95 leave their
+    # last row tiles partly empty.
+    for rows in (33, 56, 64, 71, 95, 96):
+        activations, router_input = inputs(rows)
+        generator = torch.Generator(device=device)
+
+        def update(phase):
+            generator.manual_seed(1000 * rows + phase)
+            full = torch.randn((rows, hidden), generator=generator, device=device)
+            activations.copy_(full)
+            router_input.copy_(full * (1 + 2.0**-10))
+
+        update(0)
+        assert fused(rows, activations, router_input) is not None
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            (packed, scales), logits, weights, ids = fused(
+                rows, activations, router_input
+            )
+        for phase in range(1, 4):
+            update(phase)
+            for out in (packed, scales, logits, weights, ids):
+                out.zero_()
+            if rank == phase % world_size:
+                torch.cuda._sleep(20000)
+            graph.replay()
+            local = mm(activations, projection, out=None)
+            reference = fp32_router_gemv_execute(
+                plan, router_input, router, multiplier, counters, False
+            )
+            assert torch.equal(logits, reference)
+            (want, want_scales), want_weights, want_ids = (
+                state.all_gather_rmsnorm_mxfp4_quant_topk(
+                    local, norm, 1e-6, 1.0, logits, bias, topk, scale
+                )
+            )
+            assert torch.equal(packed, want)
+            assert torch.equal(
+                _logical_cdna4_scales(scales, rows, width // 32),
+                _logical_cdna4_scales(want_scales, rows, width // 32),
+            )
+            assert torch.equal(ids, want_ids)
+            assert torch.equal(weights, want_weights)
+            # The regular router's own experts, from its own logits.
+            _, regular_weights, regular_ids = state.all_gather_rmsnorm_mxfp4_quant_topk(
+                local, norm, 1e-6, 1.0, reference, bias, topk, scale
+            )
+            order, regular_order = ids.sort(-1), regular_ids.sort(-1)
+            assert torch.equal(order.values, regular_order.values)
+            torch.testing.assert_close(
+                weights.gather(1, order.indices),
+                regular_weights.gather(1, regular_order.indices),
+                rtol=2e-5,
+                atol=0,
+            )
+    torch.cuda.synchronize()
+    dist.barrier()
+    region = state.reduction.lamport_region.view(torch.int32)
+    assert bool((region == -(2**31)).all())
+
+
 def _muse_routed_lamport_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
@@ -4554,6 +4680,7 @@ _MUSE_REPLAY_CHECKS = (
         "nccl",
         id="lamport_gather_mxfp4_topk",
     ),
+    pytest.param(_muse_route_and_quantize_worker, "nccl", id="route_and_quantize"),
     pytest.param(_muse_decode_step_lamport_worker, "nccl", id="decode_step_lamport"),
     pytest.param(_muse_moetail_worker, "nccl", id="moetail"),
     pytest.param(

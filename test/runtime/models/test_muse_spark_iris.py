@@ -988,6 +988,7 @@ def _muse_tp_owned_forward_worker(
                 project=True,
                 payload="bf16",
                 exit_wait=True,
+                decode=True,
             )
             expected_rows = expected_rows.clone()
             expected = expected_rows[first : first + valid]
@@ -1002,6 +1003,7 @@ def _muse_tp_owned_forward_worker(
                     project=True,
                     payload="bf16",
                     exit_wait=exit_wait,
+                    decode=True,
                 )
                 return result
 
@@ -1058,7 +1060,8 @@ def _muse_tp_owned_forward_worker(
                     rows_in = full[:small].contiguous()
                     router_in = rows_in.float()
                     assert (
-                        moe._route_and_quantize_inputs(rows_in, router_in) is not None
+                        moe._route_and_quantize_inputs(rows_in, router_in, True)
+                        is not None
                     )
                     decode, _ = moe(
                         rows_in,
@@ -1069,6 +1072,7 @@ def _muse_tp_owned_forward_worker(
                         True,
                         payload="bf16",
                         exit_wait=True,
+                        decode=True,
                     )
                     torch.testing.assert_close(
                         decode, expected_rows[:small], atol=2**-7, rtol=2**-7
