@@ -3013,9 +3013,9 @@ TEST(UnifiedHostPoolTest, HostWatermarkClearCacheResetsBackoffAndRestoreHostOnly
         EXPECT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 1);
     }
 
-    // Part 1e: When the bound-hole shortcut overestimates packed parents under a
-    // depleted reserve (all cold entries sit in all-cold parents) and FitWhole
-    // fails, retry the smaller target from the signed reserve check before backoff.
+    // Part 1e: With two all-cold packed parents under a depleted reserve of 1,
+    // subtracting fully evictable parents reduces target 3 to 2 before planning,
+    // reclaiming 2 slots cleanly without backoff.
     {
         BlockPool device_pool{8, {1, 1}};
         BlockPool host_pool{5, {2, 1}};

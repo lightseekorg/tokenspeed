@@ -251,19 +251,6 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
     const std::int64_t signed_empty = static_cast<std::int64_t>(host_pool->NumEmptyLcmBlocks()) -
                                       static_cast<std::int64_t>(host_pool->RetractionParentReserve());
     const bool reserve_depleted = signed_empty < 0;
-    std::vector<std::int64_t> max_bound_holes(groups.size(), 0);
-    if (reserve_depleted) {
-        for (std::size_t id = 0; id < groups.size(); ++id) {
-            if (!store_.IsHostPrimary(id)) continue;
-            const auto group_id = static_cast<std::uint32_t>(id);
-            if (host_pool->Packing(group_id) <= 1) continue;
-            // Every parent whose occupied slots are all unpinned entries yields
-            // at most (occupied - 1) bound holes before emptying into the reserve.
-            const std::int64_t fully_evictable = groups[id].Index().CountFullyEvictableParents(*host_pool);
-            max_bound_holes[id] =
-                static_cast<std::int64_t>(host_pool->NumFreeSlots(group_id)) + unpinned[id] - fully_evictable;
-        }
-    }
     const auto reclaimable_signed = [&] {
         std::int64_t parents_needed = 0;
         for (std::size_t id = 0; id < groups.size(); ++id) {
@@ -278,11 +265,30 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
         }
         return parents_needed <= signed_empty;
     };
+    // Lazily cached per group on first bound-hole probe (only after
+    // reclaimable_signed() fails), reused across binary search probes.
+    std::vector<std::int64_t> max_bound_holes(groups.size(), -1);
     const auto could_fit_in_bound_holes = [&] {
         for (std::size_t id = 0; id < groups.size(); ++id) {
             if (!store_.IsHostPrimary(id)) continue;
             const std::int64_t need = demand[id].TotalBlocks();
             if (need == 0) continue;
+            if (max_bound_holes[id] < 0) {
+                const auto group_id = static_cast<std::uint32_t>(id);
+                if (host_pool->Packing(group_id) <= 1) {
+                    max_bound_holes[id] = 0;
+                } else if (unpinned[id] == 0) {
+                    max_bound_holes[id] = host_pool->NumFreeSlots(group_id);
+                } else {
+                    const std::int64_t upper =
+                        static_cast<std::int64_t>(host_pool->NumFreeSlots(group_id)) + unpinned[id];
+                    if (need > upper) return false;
+                    // Every parent whose occupied slots are all unpinned entries yields
+                    // at most (occupied - 1) bound holes before emptying into the reserve.
+                    const std::int64_t fully_evictable = groups[id].Index().CountFullyEvictableParents(*host_pool);
+                    max_bound_holes[id] = upper - fully_evictable;
+                }
+            }
             if (need > max_bound_holes[id]) return false;
         }
         return true;
@@ -296,17 +302,7 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
 
     const CheckpointAging host_aging = history_.CheckpointAgingFor(CacheTier::kHost);
     std::optional<TierEvictionPlanner> host_planner;
-    bool planned_fits =
-        PlanHostTierEviction(store_, host_aging, *host_pool, demand, /*protected_locations=*/nullptr, host_planner);
-    if (!planned_fits && reserve_depleted && !reclaimable_signed()) {
-        const auto signed_goal = largest_fit(free, goal, reclaimable_signed);
-        if (signed_goal > free) {
-            set_host_shared(signed_goal);
-            planned_fits = PlanHostTierEviction(store_, host_aging, *host_pool, demand,
-                                                /*protected_locations=*/nullptr, host_planner);
-        }
-    }
-    if (!planned_fits) {
+    if (!PlanHostTierEviction(store_, host_aging, *host_pool, demand, /*protected_locations=*/nullptr, host_planner)) {
         backoff.failures = std::min(backoff.failures + 1, 6U);
         backoff.skip_rounds = (1U << backoff.failures) - 1;
         return;
