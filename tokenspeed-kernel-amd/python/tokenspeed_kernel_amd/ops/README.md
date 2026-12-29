@@ -2416,6 +2416,22 @@ kept candidate in candidate order.
 - Registers: 118 VGPRs for 32 candidates per lane, two 8-warp programs per
   CU. 64 per lane on 8 warps took 217 VGPRs and ran up to 14% slower.
 
+### gfx950 KVP decode owned-page candidates
+
+`gluon_dsa_row_bounded_candidates_gfx950` in `dsa/sparse_mla.py` selects
+each row's top-k over the scores of the pages its KVP rank owns, compacted
+from column 0, and returns them as `gather_index_candidates` would from the
+selection's offsets: logical positions (the page's logical index times the
+page size, plus the column within the page) and their scores, `-1` and
+`-inf` where empty. `_select_compact_candidates` takes it when it is asked
+for the scores of an exact top-k of a power-of-two width below the row
+width, in selection order. The one-workgroup radix selection
+(`_dsa_oneblock_manual_radix_topk_kernel` with `CANDIDATE_PAGE`) writes its
+offsets as usual, then, at each of its exits, rereads them and rewrites
+them in place as positions beside their scores, which saves the separate
+gather launch. The order within a row and the choice among scores tied at
+the cutoff are the radix selection's.
+
 ### gfx950 KVP decode top-k gather-merge
 
 `gluon_dsa_topk_gather_merge_gfx950` in `dsa/topk_gather_merge.py` gives
@@ -2425,7 +2441,10 @@ rank's score plane and selecting from it with
 `gluon_dsa_select_owned_from_gathered_gfx950`. Ranks exchange only the
 scores near the cut through mailboxes in the Iris symmetric heap, which
 `IrisTopkGatherMerge` in `tokenspeed-kernel` owns. K3.1's KVP decode takes it
-from 48 rows.
+at every row count where the ranks' packets together hold 2048 keys
+(`packets_cover_topk`: eight ranks). Fewer ranks' packets send every long
+row to the whole-row round below, which costs more than the gather, so
+they keep the gathered selection.
 
 #### Contract
 
@@ -2450,11 +2469,22 @@ from 48 rows.
 
 #### Algorithm
 
-One 8-warp program per row. A rank's cut is the smallest key it does not
-push, chosen by one histogram pass over log-spaced distances past its best
-key so that at most a block of keys (24 lines of 16 words, less a 4-word
-header) lies ahead of it. It pushes one packet of one word per lane to every
-rank: the header (cut, live count plus one, best key and an arrival word),
+One 8-warp program per row. Both searches below bucket scores linearly
+over their range, 2048 buckets from the largest live score to the smallest
+finite one (+inf joins the first bucket). Key digits would crowd every score
+near zero into a few buckets; a linear spread splits the scores near any
+one key finely whatever their sign.
+
+A rank's cut is the smallest key it does not push, so that at most a block
+of keys (24 lines of 16 words, less a 4-word header) lies ahead of it: one
+histogram pass over its spread scores finds the bucket of the
+block-plus-first key, and every key in the buckets ahead of it goes. A few
+outlying scores stretch the range and crowd the rest into few buckets, so
+when that bucket leaves the block more than 32 keys short, a second pass
+splits it by the spread's fraction into 2048 parts and the parts ahead of
+that key's go too; packets then rarely miss the k-th key and take the
+whole-row round below. A rank pushes one packet of one word per lane to
+every rank: the header (cut, live count plus one and two arrival words),
 then its keys ahead of the cut in candidate order. A mailbox word carries
 data as its own ready signal (no key is zero), so receivers poll the data
 itself.
@@ -2463,10 +2493,16 @@ Below the lowest cut every rank's keys have arrived. When at least 2048 keys
 lie there, every rank finds the k-th key, the count above it and the ties
 before its own from the packets alone; otherwise every rank pushes and reads
 whole rows. All ranks decide from the same pushed words, so they take the
-same path. The k-th key comes from its log-spaced bucket, then its offset
-inside that bucket in up to two passes (a full radix select when the bucket
-spans more than 22 bits), each pass counting into its own zeroed LDS
-histogram.
+same path. A histogram pass over the spread scores finds the k-th key's
+bucket, which usually holds a few keys: they are listed in LDS with their
+tie counts (one, and whether their rank lies before or through this one)
+packed in one word, and each listed key counts the listed keys below and
+equal to it, 32 at a time; the one whose counts straddle the remaining
+rank is the k-th. A bucket longer than 512 keys takes radix passes over
+the keys' distances past its smallest instead. Each pass counts into its
+own zeroed LDS histogram. A rank's candidates then keep every live one
+below the k-th key and, only when this rank's ties straddle the quota, a
+scan picks its first ties in candidate order.
 
 A rider has no empty value, so a rank pushes it first and its packet after
 every subgroup's stores complete; a receiver that sees the packet reads the
