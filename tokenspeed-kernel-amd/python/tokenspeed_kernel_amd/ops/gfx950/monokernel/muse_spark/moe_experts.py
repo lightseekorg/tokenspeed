@@ -1860,10 +1860,13 @@ def cta_slots(PLAN: gl.constexpr, union):
 
 @gluon.jit
 def _ex2_poll_indices_8(r, picks):
-    """Ex1 (exr with a K split) publishes all picks locally in h1. Poll
-    row 0, pick 0 when the row did not pick this expert. MFMA
-    rows are independent, and the store still uses the original pick of
-    -1 and discards the result. A slot past the last skips its product."""
+    """``(row, pick)`` that ex2 polls in ``h1`` for each row ``r`` of a slot:
+    the row's own pick, or row 0's first pick when the row did not pick the
+    slot's expert (``picks`` is -1). Ex1 (exr with a K split) publishes both.
+    The cost: the task also waits for the ex1 tasks of row 0's first pick.
+
+    Nothing uses the product of such a row: the store takes its pick, still
+    -1, and drops it. A slot past the last skips its product."""
     return gl.where(picks >= 0, r, 0), gl.maximum(picks, 0)
 
 

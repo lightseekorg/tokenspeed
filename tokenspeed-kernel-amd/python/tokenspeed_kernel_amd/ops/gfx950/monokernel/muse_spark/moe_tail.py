@@ -610,6 +610,10 @@ def unpool_stages(
         # Past one row every wave of many CTAs polls several whole rows:
         # one wave spins on hints first (unthrottled, the flood of polls
         # starves the producers' stores across ranks and the grid livelocks).
+        # cmbz goes without hints: a CTA polls it four rows at a time, the
+        # next four once those are in, so at 16 rows it has no more loads in
+        # flight than at 8. That holds in the tests and in serving but proves
+        # nothing: a poll that starves would trap at the plan's bound.
         mb.row(R - 1).pre_poll_spread("cmb", POOLED // 2)
     # Every row's h' of the task's pairs, in the epilogue's [row, pair] layout.
     RPP: gl.constexpr = triton.next_power_of_2(R)

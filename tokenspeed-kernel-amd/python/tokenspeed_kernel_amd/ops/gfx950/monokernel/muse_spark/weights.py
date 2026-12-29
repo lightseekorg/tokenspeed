@@ -117,7 +117,6 @@ class LayerWeights:
             self.pre_gain,
         )
         w13s, s13 = self.w13s, self.w13s.stride()
-        w2s, s2 = self.w2s, self.w2s.stride()
         moe_ops = (
             self.router,
             self.router_bias,
@@ -127,9 +126,10 @@ class LayerWeights:
             self.w13.stride(0),
             *s13,
             self.w2,
-            w2s,
+            self.w2s,
             self.w2.stride(0),
-            *s2,
+            self.w2s.stride(0),
+            self.w2s.stride(2),
             self.pre_exp_gain,
             self.pen_gain,
             self.post,
