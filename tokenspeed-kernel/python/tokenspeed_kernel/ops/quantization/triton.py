@@ -334,7 +334,21 @@ def fp8_quantize_per_token(
         return codes, scales
     block = triton.next_power_of_2(k)
     enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
-    _fp8_token_quantize_kernel[(m,)](
+    warps = min(max(block // 512, 1), 8)
+    if (
+        k == 2048
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and current_platform().is_ppu
+        and x.data_ptr() % 16 == 0
+    ):
+        # Once enough rows are in flight, vector loads let one warp handle a
+        # whole row without a cross-warp reduction. Slices can be misaligned.
+        warps = 1 if m >= 4096 else 4
+        launch = kernel_launcher(_fp8_token_quantize_kernel, (m,))
+    else:
+        launch = _fp8_token_quantize_kernel[(m,)]
+    launch(
         x,
         codes,
         scales,
@@ -343,10 +357,13 @@ def fp8_quantize_per_token(
         codes.stride(0),
         BLOCK=block,
         ENABLE_PDL=enable_pdl,
-        num_warps=min(max(block // 512, 1), 8),
+        num_warps=warps,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
     return codes, scales
+
+
+register_triton_warmup(_fp8_token_quantize_kernel, variants=({"num_warps": (1, 4)},))
 
 
 @triton.jit(do_not_specialize=["groups"])
