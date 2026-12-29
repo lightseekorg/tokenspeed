@@ -305,18 +305,33 @@ class HybridLinearAttnBackend(AttentionBackend):
 
     @property
     def supports_packed_verify(self):
-        return (
+        return self.linear_attn_backend.fixed_verify_attention or (
             self.full_attn_backend.supports_packed_verify
             and self.linear_attn_backend.supports_packed_verify
         )
 
+    def seed_verify_profile(self, block_tables, prefix_length: int) -> None:
+        self.linear_attn_backend.seed_verify_profile(block_tables, prefix_length)
+        self.full_attn_backend.seed_verify_profile(block_tables, prefix_length)
+
+    def _attention_window(self, kwargs):
+        if self.linear_attn_backend.fixed_verify_attention:
+            layout = kwargs.pop("verify_layout", None)
+            if layout is not None:
+                kwargs.pop("decode_query_indptr", None)
+                kwargs["num_tokens"] = (
+                    layout.query_start_loc.numel() - 1
+                ) * layout.candidate_width
+
     def init_forward_metadata_capture_cuda_graph(self, *args, **kwargs):
+        self._attention_window(kwargs)
         self.full_attn_backend.init_forward_metadata_capture_cuda_graph(*args, **kwargs)
         self.linear_attn_backend.init_forward_metadata_capture_cuda_graph(
             *args, **kwargs
         )
 
     def refresh_decode_metadata(self, *args, **kwargs) -> None:
+        self._attention_window(kwargs)
         self.full_attn_backend.refresh_decode_metadata(*args, **kwargs)
         self.linear_attn_backend.refresh_decode_metadata(*args, **kwargs)
 

@@ -108,3 +108,37 @@ def selected_token_logprobs(
         num_stages=3,
     )
     return out[:rows]
+
+
+@triton.jit
+def _packed_peaks(logits, partial, TILE: tl.constexpr):
+    tile = tl.program_id(0)
+    i = tl.arange(0, TILE)
+    x = tl.load(logits + tile * TILE + i).to(tl.float32)
+    # Preserve the first maximum (including the sign of tied zeros) and
+    # propagate the first NaN, as torch.max(dim=-1) does.
+    maximum = tl.max(x, axis=0)
+    index = tl.min(tl.where(x != x, i - TILE, tl.where(x == maximum, i, TILE)), axis=0)
+    first = tl.load(logits + tile * TILE + (index & (TILE - 1)))
+    tl.store(partial + tile, first.to(tl.float32))
+
+
+@triton.jit
+def _packed_shift(logits, maxima, output, WIDTH: tl.constexpr, TILE: tl.constexpr):
+    tile = tl.program_id(0)
+    row = tile // (WIDTH // TILE)
+    ids = tile * TILE + tl.arange(0, TILE)
+    high = tl.load(maxima + row)
+    tl.store(output + ids, tl.load(logits + ids).to(tl.float32) - high)
+
+
+def packed_shift(logits):
+    """FP32 row shift for small packed batches with whole 4096-token tiles."""
+    rows, width = logits.shape
+    tile = 4096
+    partial = logits.new_empty((rows, width // tile), dtype=torch.float32)
+    output = logits.new_empty(logits.shape, dtype=torch.float32)
+    _packed_peaks[(partial.numel(),)](logits, partial, tile)
+    maxima = partial.max(dim=1).values
+    _packed_shift[(partial.numel(),)](logits, maxima, output, width, tile)
+    return output

@@ -1266,14 +1266,38 @@ class FlashInferSamplingBackend(SamplingBackend):
             query_start_loc = (
                 torch.arange(bs + 1, device=logits.device, dtype=torch.int64) * width
             )
-        coordinates = packed_row_coordinates(query_start_loc, logits.shape[0])
-        requests, _, _ = coordinates
-        row_slots = slots.index_select(0, requests)
         predict = self._predict_buf[: bs * width]
         indices = self._accept_index_buf[: bs * width].view(bs, width)
         lengths = self._accept_length_buf[:bs]
         if not dspark:
             self._validate_draft_probs(sampling_info.draft_probs, width)
+        compact = False
+        if not dspark and logits.is_cuda and torch.version.hip is None:
+            # This fused row map is internal to the CUDA FlashInfer path and
+            # consumes its dense proposal storage and request pool directly.
+            from tokenspeed_kernel.ops.sampling.triton import w8_rows
+
+            compact = w8_rows.supported(
+                sampling_info.draft_probs,
+                slots,
+                candidates,
+                query_start_loc,
+                logits.shape[0],
+                logits.shape[1],
+            )
+        if compact:
+            row_slots, _ = w8_rows.row_slots(
+                sampling_info.draft_probs,
+                slots,
+                candidates,
+                query_start_loc,
+                logits.shape[0],
+                DRAFT_REJECT_THRESHOLD,
+            )
+        else:
+            coordinates = packed_row_coordinates(query_start_loc, logits.shape[0])
+            row_slots = slots.index_select(0, coordinates[0])
+        if not dspark and not compact:
             from tokenspeed.runtime.sampling.packed_verify import (
                 packed_dense_proposal_status,
             )
@@ -1287,12 +1311,17 @@ class FlashInferSamplingBackend(SamplingBackend):
                 reject_threshold=DRAFT_REJECT_THRESHOLD,
                 coordinates=coordinates,
             )
+        short_w8 = compact and logits.shape[0] < bs * width
+        if short_w8:
+            target_probs, row_top_k = self._verify_row_probabilities(logits, row_slots)
+        else:
+            target_probs = self._dspark_probabilities(logits, row_slots)
         verify_packed_chain(
             predicts=predict,
             accept_index=indices,
             accept_length=lengths,
             candidates=candidates.to(torch.int32),
-            target_probs=self._dspark_probabilities(logits, row_slots),
+            target_probs=target_probs,
             draft_probs=sampling_info.draft_probs,
             draft_pool_indices=slots,
             reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
@@ -1305,23 +1334,38 @@ class FlashInferSamplingBackend(SamplingBackend):
         if not dspark and global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
             # Match the native bitwise exact-match overlay, including greedy
             # rows with an unavailable q and tied target logits.
-            greedy_predict = torch.empty_like(predict)
-            greedy_indices = torch.empty_like(indices)
-            greedy_lengths = torch.empty_like(lengths)
-            verify_packed_chain_greedy(
-                greedy_predict,
-                greedy_indices,
-                greedy_lengths,
-                candidates,
-                sampling_argmax(logits),
-                query_start_loc,
-            )
-            greedy = self._top_k_pool.index_select(0, slots) == 1
-            predict.copy_(
-                torch.where(greedy.repeat_interleave(width), greedy_predict, predict)
-            )
-            indices.copy_(torch.where(greedy[:, None], greedy_indices, indices))
-            lengths.copy_(torch.where(greedy, greedy_lengths, lengths))
+            if short_w8:
+                choices = sampling_argmax(logits, active_mask=row_top_k == 1)
+                w8_rows.greedy_overlay(
+                    choices,
+                    candidates,
+                    query_start_loc,
+                    slots,
+                    self._top_k_pool,
+                    predict,
+                    indices,
+                    lengths,
+                )
+            else:
+                greedy_predict = torch.empty_like(predict)
+                greedy_indices = torch.empty_like(indices)
+                greedy_lengths = torch.empty_like(lengths)
+                verify_packed_chain_greedy(
+                    greedy_predict,
+                    greedy_indices,
+                    greedy_lengths,
+                    candidates,
+                    sampling_argmax(logits),
+                    query_start_loc,
+                )
+                greedy = self._top_k_pool.index_select(0, slots) == 1
+                predict.copy_(
+                    torch.where(
+                        greedy.repeat_interleave(width), greedy_predict, predict
+                    )
+                )
+                indices.copy_(torch.where(greedy[:, None], greedy_indices, indices))
+                lengths.copy_(torch.where(greedy, greedy_lengths, lengths))
         self.broadcast_verify_outputs()
         if self.config.enable_output_logprobs:
             logits_output.next_token_logprobs = gather_packed_token_logprobs(

@@ -1343,3 +1343,55 @@ def triton_dsa_sharded_index_candidates(
         initial_tokens=initial_tokens,
         local_tokens=local_tokens,
     )
+
+
+@triton.jit(
+    do_not_specialize=["total"],
+)
+def _workspace_topk_to_global_slots_kernel(
+    out_ptr,
+    workspace_indices_ptr,
+    kv_workspace_slots_ptr,
+    total,
+    BLOCK: tl.constexpr,
+    U16_INDICES: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0)
+    offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < total
+    workspace_idx = tl.load(workspace_indices_ptr + offsets, mask=mask, other=-1)
+    if U16_INDICES:
+        # int16 storage of unsigned indices; 0xFFFF (-1) marks an empty slot.
+        workspace_idx = workspace_idx.to(tl.int32)
+        valid = mask & (workspace_idx != -1)
+        workspace_idx = workspace_idx & 0xFFFF
+    else:
+        valid = mask & (workspace_idx >= 0)
+    slots = tl.load(kv_workspace_slots_ptr + workspace_idx, mask=valid, other=-1)
+    tl.store(out_ptr + offsets, tl.where(valid, slots, -1), mask=mask)
+
+
+def workspace_topk_to_global_slots(*, workspace_indices, kv_workspace_slots):
+    """Map already absolute workspace indices from two-stage indexers."""
+    out = torch.empty_like(
+        workspace_indices, dtype=torch.int32, memory_format=torch.contiguous_format
+    )
+    total = workspace_indices.numel()
+    if total:
+        enable_pdl = pdl_enabled()
+        _workspace_topk_to_global_slots_kernel[(triton.cdiv(total, 256),)](
+            out,
+            workspace_indices.contiguous(),
+            kv_workspace_slots.contiguous(),
+            total,
+            BLOCK=256,
+            U16_INDICES=workspace_indices.dtype == torch.int16,
+            ENABLE_PDL=enable_pdl,
+            num_warps=4,
+            num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    return out

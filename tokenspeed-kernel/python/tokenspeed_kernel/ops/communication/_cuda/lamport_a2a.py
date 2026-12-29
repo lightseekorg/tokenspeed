@@ -163,7 +163,7 @@ class TokenSpeedA2ALamportState:
             device=self.output.device,
         )
 
-    def prepare_chunk_exchange(self, threshold_bytes):
+    def prepare_chunk_exchange(self, threshold_bytes, *, chunk_blocks=None):
         """Collectively enable vectorized chunk publication before capture.
 
         Inputs at least threshold_bytes use chunk flags; smaller inputs retain
@@ -174,17 +174,23 @@ class TokenSpeedA2ALamportState:
         """
         from tokenspeed_kernel.thirdparty.flashinfer.jit import build_cuda_module
 
+        # The grid is part of the flag ABI. Set it once per chunk ring,
+        # independently of the smaller packet exchanges.
+        blocks = self.blocks if chunk_blocks is None else chunk_blocks
+        contract = (threshold_bytes, blocks)
         thresholds = [None] * self.group.size()
-        dist.all_gather_object(thresholds, threshold_bytes, group=self.group)
-        if any(value != threshold_bytes for value in thresholds):
-            raise ValueError("All A2A peers must agree on the chunk threshold")
+        dist.all_gather_object(thresholds, contract, group=self.group)
+        if any(value != contract for value in thresholds):
+            raise ValueError("All A2A peers must agree on the chunk threshold and grid")
+        if not isinstance(blocks, int) or not 1 <= blocks <= self.blocks:
+            raise ValueError("Invalid chunk exchange grid")
         if threshold_bytes <= 0 or self.channels % (8 * self.tp_size):
             raise ValueError(
                 "Chunk exchange requires a positive threshold and eight-BF16-aligned shards"
             )
         if self.chunk_threshold_bytes is not None:
-            if self.chunk_threshold_bytes != threshold_bytes:
-                raise ValueError("A prepared chunk threshold cannot be changed")
+            if (self.chunk_threshold_bytes, self.chunk_blocks) != contract:
+                raise ValueError("A prepared chunk threshold or grid cannot be changed")
             return
         device = self.output.device
         with torch.inference_mode(False):
@@ -192,7 +198,7 @@ class TokenSpeedA2ALamportState:
                 (3 * self.chunk_capacity,), dtype=torch.int64, device=device
             )
             self.chunk_flags = empty_owned_symmetric(
-                (3 * self.tp_size * self.blocks,), dtype=torch.int64, device=device
+                (3 * self.tp_size * blocks,), dtype=torch.int64, device=device
             )
         self.chunk_flags.zero_()
         with persistent_workspace_region():
@@ -225,6 +231,7 @@ class TokenSpeedA2ALamportState:
         )
         torch.cuda.synchronize(device)
         dist.barrier(group=self.group)
+        self.chunk_blocks = blocks
         self.chunk_threshold_bytes = threshold_bytes
 
 
@@ -343,7 +350,7 @@ def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
             rows,
             state.channels,
             state.rank,
-            state.blocks,
+            state.chunk_blocks,
             inverse,
             pdl_enabled(),
         )
@@ -420,7 +427,7 @@ def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
             rows,
             state.channels,
             state.rank,
-            state.blocks,
+            state.chunk_blocks,
             pdl_enabled(),
         )
     else:

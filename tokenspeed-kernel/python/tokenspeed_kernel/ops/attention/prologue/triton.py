@@ -1188,6 +1188,23 @@ def triton_mla_prologue(
         if fp8
         else query
     )
+    q_dest = out if fp8 else query[..., rank:]
+    if (
+        rotary is None
+        and not fp8
+        and query.is_cuda
+        and query.dtype == torch.bfloat16
+        and not torch.compiler.is_compiling()
+        and query.shape[0] <= 96
+        and query.shape[1:] == (64, 576)
+        and rank == 512
+        and q_pe.is_set_to(q_dest)
+        and q_pe.is_neg() == q_dest.is_neg()
+    ):
+        # The projected RoPE suffix is in place. Keep the same masked
+        # latent-cache store and launch zero redundant query heads.
+        q_pe = q_pe[:, :0]
+        q_dest = q_dest[:, :0]
     apply_rope_mla_set_kv_buffer_triton(
         # NoPE never reads positions; the launch only takes their length and dtype.
         positions=cache.slots if rotary is None else rotary.positions,
@@ -1203,7 +1220,7 @@ def triton_mla_prologue(
             sanitize=cache.sanitize,
             write_mask=cache.write_mask,
         ),
-        q_rope_out=out if fp8 else query[..., rank:],
+        q_rope_out=q_dest,
         enable_pdl=enable_pdl,
     )
     return MLAPrologueOutput(query=out, key=None, value=None)

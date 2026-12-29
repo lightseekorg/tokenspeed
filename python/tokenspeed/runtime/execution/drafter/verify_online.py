@@ -47,10 +47,20 @@ def observed_labels(has_q, ended, accepted, qlens, width):
     return observed, (k < accepted[:, None] - 1).float()
 
 
-def prefix_lengths(pred_a, active, capacity):
+def prefix_lengths(
+    pred_a, active, capacity, force_full_width=None, *, protect_first_draft=False
+):
     """Exact top-M survival, stable ties by smaller position then request."""
     bs, width = pred_a.shape
     survival = pred_a.clamp(1e-5, 1 - 1e-4).cumprod(1)
+    if protect_first_draft:
+        # Priority 2..3 for first drafts, preserving the stable order within the tier.
+        survival[:, 0].add_(2.0)
+    if force_full_width is not None:
+        # select_partial checks anchors + forced * width on every rank.
+        # Rank reserved proposals above all survival probabilities, then
+        # reuse the native stable sort. Inactive padding is still excluded.
+        survival = survival.masked_fill(force_full_width[:, None], 4.0)
     values = survival.masked_fill(~active[:, None], -1).T.flatten()
     order = torch.argsort(values, descending=True, stable=True)
     ranks = torch.empty_like(order)
