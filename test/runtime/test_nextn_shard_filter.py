@@ -390,6 +390,7 @@ class TestFutureTensorLoader:
         world_sentinel = object()
         monkeypatch.setattr(ft, "safe_open", fake_safe_open)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda.nccl, "version", lambda: (2, 29, 0))
         monkeypatch.setattr(
             process_group_manager,
             "get_device_process_group",
