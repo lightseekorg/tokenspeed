@@ -1221,6 +1221,12 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         finally:
             torch.set_default_dtype(previous_dtype)
 
+    if ep_size == 4:
+        from tokenspeed_kernel.ops.moe import gluon
+
+        # Earlier tests can leave both route-count specializations cached.
+        gluon._warmed_a4w4_ep_families.clear()
+        _local_route_map_kernel.device_caches.clear()
     warmup(48)
     kernels = (
         gluon_mxfp4_moe_stage1_route_tiles_gfx950,
@@ -1264,11 +1270,15 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         row_counts = (*row_counts[:-2], 263, 1031, 2055, 4103, *row_counts[-2:])
     if ep_size == 4:
         # Cover partial and full scatter tiles and the return to multiple chunks.
-        row_counts = (*row_counts[:-2], 258, 287, 288, 289, 291, *row_counts[-2:])
+        row_counts = (*row_counts[:-2], 258, 287, 288, 289, 291, 296, *row_counts[-2:])
     for rows in row_counts:
         if rows == 53:
             warmup(128)
         elif rows == 191:
+            # 296 has an aligned route count but is below the next aligned
+            # row count (304) after the separate map resumes.
+            warmup(296 if ep_size == 4 else 8192)
+        elif ep_size == 4 and rows == 8191:
             warmup(8192)
         hidden = _exact_mxfp4_activation(rows, 4096, generator)
         packed, scales = _quantize_mxfp4_activation(hidden)
@@ -1348,7 +1358,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             with recorded_triton_launches() as launches:
                 allocated, _, allocated_map = run_actual(None)
                 supplied, _, supplied_map = run_actual(destination)
-            if ep_size == 4 and 257 <= rows <= 291:
+            if ep_size == 4 and 257 <= rows <= 296:
                 fused = rows <= 288
                 for kernel, expected in (
                     (gluon_mxfp4_moe_sort_histogram_prefix_gfx950, fused),
