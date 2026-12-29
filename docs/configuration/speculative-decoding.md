@@ -275,9 +275,11 @@ communication within a host or across hosts with NVLink fabric memory
 available on every rank in the group. The default replicated head can be
 faster at high concurrency because it avoids exchanging logits.
 
-Sharding a BF16 head across DP ranks changes draft base logits from FP32
-to BF16, which can affect acceptance length. Markov correction and recorded
-proposal probabilities remain FP32.
+On CUDA outside the bitwise envelopes, a BF16 draft head emits BF16 base
+logits for both replicated and sharded heads (FP32 under `rl-bitwise`, on
+CDNA5, on Ascend, and on CPU), which can affect acceptance length. On the
+in-place sampled path, Markov-corrected logits also stay in BF16 while
+recorded proposal probabilities remain FP32.
 
 ### Dense proposals across PD
 

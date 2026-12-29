@@ -911,9 +911,6 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         pending_post = None
         for stage, layer in enumerate(self.layers):
             window = cache_pool.dspark_kv(stage)
-            pending_history = self._start_workspace_history(
-                window, selection, block_size
-            )
             backend = _WindowAttention(
                 positions,
                 window,
@@ -921,7 +918,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 block_size,
                 selection,
                 request_indices,
-                pending_history=pending_history,
+                pending_history=self._start_workspace_history(
+                    window, selection, block_size
+                ),
             )
             try:
                 h, pre_mix, pending_post, _, _ = layer(
