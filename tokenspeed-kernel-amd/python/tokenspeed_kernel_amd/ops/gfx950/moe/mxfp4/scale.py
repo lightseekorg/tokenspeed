@@ -117,6 +117,16 @@ def _gather_package_cdna4_scale_kernel(
     )
 
 
+def can_gather_scale_words(scale: torch.Tensor) -> bool:
+    """Return whether the gather can read each activation scale panel as dwords."""
+    return (
+        scale.ndim == 2
+        and scale.stride(0) == 1
+        and scale.stride(1) % 4 == 0
+        and scale.data_ptr() % 4 == 0
+    )
+
+
 def gather_package_cdna4_scale(
     scale: torch.Tensor,
     sorted_ids: torch.Tensor,
@@ -160,7 +170,7 @@ def gather_package_cdna4_scale(
     out = torch.empty((rows_pad, k_scale), dtype=torch.uint8, device=scale.device)
     if sorted_rows == 0:
         return out
-    if scale.stride(0) != 1 or scale.stride(1) % 4 or scale.data_ptr() % 4:
+    if not can_gather_scale_words(scale):
         raise ValueError(
             "gather_package_cdna4_scale reads 4-byte words and needs stride(0) == 1, "
             f"stride(1) % 4 == 0 and a 4-byte aligned pointer; got strides "
