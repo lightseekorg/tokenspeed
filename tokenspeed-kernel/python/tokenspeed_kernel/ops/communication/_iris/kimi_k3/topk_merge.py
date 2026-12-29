@@ -41,6 +41,18 @@ class IrisTopkGatherMerge:
         return current_platform().is_cdna4 and world_size in (2, 4, 8)
 
     @staticmethod
+    def packets_cover_topk(world_size: int, topk: int) -> bool:
+        """Whether ``world_size`` ranks' packets together hold ``topk`` keys.
+        With fewer, long rows take the whole-row round, which costs more than
+        the gathered selection, so neither :meth:`serves` nor a state's
+        builder takes the merge."""
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.topk_gather_merge import (
+            packets_cover_topk,
+        )
+
+        return packets_cover_topk(ranks=world_size, topk=topk)
+
+    @staticmethod
     def max_rows_for(max_rows: int, topk: int) -> int:
         """The rows a state for calls of up to ``max_rows`` rows of top-``topk``
         candidates holds: the kernel's row cap at most, zero for another
@@ -93,7 +105,6 @@ class IrisTopkGatherMerge:
         candidates, each with ``rider_bytes`` of rider (a multiple of 4).
         Host values only, the same on every rank."""
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.topk_gather_merge import (
-            packets_cover_topk,
             topk_gather_merge_supported,
         )
 
@@ -105,7 +116,7 @@ class IrisTopkGatherMerge:
                 ranks=self.peers.world_size, rows=rows, topk=topk
             )
             # Else long rows take the whole-row round, costlier than the gather.
-            and packets_cover_topk(ranks=self.peers.world_size, topk=topk)
+            and self.packets_cover_topk(self.peers.world_size, topk)
         )
 
     def select(
