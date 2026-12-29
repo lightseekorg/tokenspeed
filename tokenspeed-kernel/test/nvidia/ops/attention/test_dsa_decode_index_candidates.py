@@ -523,12 +523,21 @@ def test_scaled_fp8_queries_score_with_their_scales_folded(group, logits_dtype):
     )
     codes = codes.view(q.shape)
     folded = combine_topk_weights(
-        weights, scales, SOFTMAX_SCALE, out=torch.empty_like(weights, dtype=logits_dtype)
+        weights,
+        scales,
+        SOFTMAX_SCALE,
+        out=torch.empty_like(weights, dtype=logits_dtype),
     )
 
     def select(query_weights, softmax_scale, q_scales):
         plan = plan_dsa_decode_index_candidates(
-            codes, query_weights, plane, pages, topk=TOPK, solution="trtllm_cutedsl", **common
+            codes,
+            query_weights,
+            plane,
+            pages,
+            topk=TOPK,
+            solution="trtllm_cutedsl",
+            **common,
         )
         return dsa_index_candidates(
             codes, query_weights, plane, table, requests, causal,

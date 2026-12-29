@@ -1892,8 +1892,8 @@ def dsa_index_candidates(
             if index_k_format == "mxfp4":
                 if q.dtype != torch.uint8:
                     raise ValueError("MXFP4 candidates require packed queries")
-            elif q_scales is not None:
-                raise ValueError("FP8 decode candidates require unquantized queries")
+            elif q_scales is not None and q.dtype != torch.float8_e4m3fn:
+                raise ValueError("FP8 decode candidates take scales with E4M3 queries")
             with kernel_scope(
                 "attention", binding.mode, q.dtype, kernel_name=kernel.name
             ):
