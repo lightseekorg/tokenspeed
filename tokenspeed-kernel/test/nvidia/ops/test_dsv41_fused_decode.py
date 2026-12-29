@@ -441,3 +441,105 @@ def test_fused_decode_rejects_unsupported_output_group_width(device):
             64,
             4,
         )
+
+
+@pytest.mark.parametrize("heads", [64, 128])
+def test_fused_decode_strided_query_matches_contiguous_and_graph(device, heads):
+    """Verify strided paged-decode queries match contiguous outputs."""
+    torch.manual_seed(319 + heads)
+    groups = heads // 8
+    tokens = 5
+    index_cols = 4096
+    joint = torch.randn(
+        tokens, heads * 512 + index_cols, device=device, dtype=torch.bfloat16
+    )
+    q_strided = joint[:, : heads * 512].unflatten(-1, (heads, 512))
+    assert q_strided.stride() == (heads * 512 + index_cols, 512, 1)
+
+    positions = torch.tensor([11, 17, 7, 2, -1], device=device, dtype=torch.int32)
+    angle = torch.arange(32, device=device)[:, None] * torch.linspace(
+        0.012, 0.5, 32, device=device
+    )
+    cos_sin = torch.cat((angle.cos(), angle.sin()), dim=-1)
+    sink = torch.linspace(-1.0, 0.7, heads, device=device, dtype=torch.float32)
+
+    rows = torch.randn(128, 512, device=device, dtype=torch.bfloat16) * 0.5
+    swa_cache = torch.empty((2, 64, 528), device=device, dtype=torch.uint8)
+    dsv41.cache_scatter(rows, swa_cache, torch.arange(128, device=device), "swa")
+    swa_slots = torch.full((tokens, 67), -1, device=device, dtype=torch.int32)
+    swa_slots[0, :5] = torch.tensor([66, 2, -1, 7, 100], device=device)
+    swa_slots[1, :3] = torch.tensor([95, 1, 3], device=device)
+    swa_lens = torch.tensor([5, 3, 2, 0, 0], device=device, dtype=torch.int32)
+
+    global_cache = torch.empty((2, 64, 288), device=device, dtype=torch.uint8)
+    dsv41.cache_scatter(
+        rows.flip(0) * 1.5, global_cache, torch.arange(128, device=device), "global"
+    )
+    global_slots = torch.full((tokens, 71), -1, device=device, dtype=torch.int32)
+    global_slots[0, :4] = torch.tensor([4, 93, -1, 17], device=device)
+    global_slots[2, :2] = torch.tensor([14, 97], device=device)
+    global_lens = torch.tensor([4, 0, 2, 0, 0], device=device, dtype=torch.int32)
+
+    def run(q_tensor):
+        return dsv41.selected_attention_fp8(
+            q_tensor,
+            swa_cache,
+            swa_slots,
+            swa_lens,
+            global_cache,
+            global_slots,
+            global_lens,
+            sink,
+            _SOFTMAX_SCALE,
+            positions,
+            cos_sin,
+            groups,
+            None,
+            None,
+            positions_nonnegative=False,
+        )
+
+    got_codes, got_scales = run(q_strided)
+    want_codes, want_scales = run(q_strided.contiguous())
+    torch.testing.assert_close(
+        got_codes.view(torch.uint8), want_codes.view(torch.uint8), atol=0, rtol=0
+    )
+    torch.testing.assert_close(got_scales, want_scales, atol=0, rtol=0)
+
+    # Unaligned token strides and broadcast views fall back safely.
+    unaligned_parent = torch.randn(
+        tokens, heads * 512 + 1, device=device, dtype=torch.bfloat16
+    )
+    unaligned_q = unaligned_parent[:, : heads * 512].unflatten(-1, (heads, 512))
+    u_codes, u_scales = run(unaligned_q)
+    u_ref_codes, u_ref_scales = run(unaligned_q.contiguous())
+    torch.testing.assert_close(
+        u_codes.view(torch.uint8), u_ref_codes.view(torch.uint8), atol=0, rtol=0
+    )
+    torch.testing.assert_close(u_scales, u_ref_scales, atol=0, rtol=0)
+
+    broadcast_q = q_strided[:1].expand(tokens, heads, 512)
+    b_codes, b_scales = run(broadcast_q)
+    b_ref_codes, b_ref_scales = run(broadcast_q.contiguous())
+    torch.testing.assert_close(
+        b_codes.view(torch.uint8), b_ref_codes.view(torch.uint8), atol=0, rtol=0
+    )
+    torch.testing.assert_close(b_scales, b_ref_scales, atol=0, rtol=0)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(q_strided)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            replayed_codes, replayed_scales = run(q_strided)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    joint[:, : heads * 512].normal_()
+    joint[:, heads * 512 :].fill_(float("nan"))
+    graph.replay()
+    ref_codes, ref_scales = run(q_strided.contiguous())
+    torch.testing.assert_close(
+        replayed_codes.view(torch.uint8), ref_codes.view(torch.uint8), atol=0, rtol=0
+    )
+    torch.testing.assert_close(replayed_scales, ref_scales, atol=0, rtol=0)

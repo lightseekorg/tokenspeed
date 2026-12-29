@@ -32,7 +32,7 @@ use std::{
 
 mod admission;
 use admission::Inputs;
-pub use admission::{EncodeSubmission, InputError, InputReservation};
+pub use admission::{EncodeSubmission, InputError, InputReservation, PreparedInputs};
 
 use bytes::Bytes;
 use tokio::{

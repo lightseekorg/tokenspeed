@@ -92,6 +92,13 @@ def test_packed_weight_view_requires_consecutive_rows() -> None:
     assert packed_projection_weight_view(*views).shape == fused.shape
     assert packed_projection_weight_view(views[1], views[0], views[2]) is None
     assert packed_projection_weight_view(views[0], views[1], views[2].clone()) is None
+    router, routed, shared = views
+    assert (
+        packed_projection_weight_view(
+            router_weight=router, routed_weight=routed, shared_gate_up_weight=shared
+        ).shape
+        == fused.shape
+    )
 
 
 @pytest.mark.parametrize("tokens", [1, 2, 7, 16, 33, 64, 129, 256, 512])

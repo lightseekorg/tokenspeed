@@ -273,6 +273,13 @@ unconditionally at wrapper construction, `enforce_eager` included. A decode
 above the ladder runs the same refresh with no graph; it is a first-class
 path, not a fallback.
 
+The DSA layers' decode top-k selections follow the same bound: startup
+reserves each layer's, before cache planning, for the scheduler's batch bound
+times a request's decode input tokens, and every round fills a prefix of
+them, captured or eager. A mixed round's extend rows take none: its selection
+starts at its first decode row (`GlmDsaDecodeTopK.row_start`), so a long
+prefill chunk beside the decodes neither grows nor reallocates it.
+
 State paging finalizes immutable metadata tapes for every supported decode
 batch size when the buffers are built. Finalization uploads CPU descriptions,
 so it belongs to startup, including sizes outside the capture ladder. Refresh
@@ -1014,8 +1021,8 @@ before capture begins. This applies to ordinary, encoder, and decoder captures.
 Graph-memory observation wraps only capture; eager warmups, decoder rearming
 and smoke-test replay stay outside the measured region.
 
-Only full captures of ordinary and inline target variants can use a
-[single warmup](../configuration/scheduler-memory.md#prefill-graph-warmup).
+Full in-memory captures default to a [single warmup](../configuration/scheduler-memory.md#prefill-graph-warmup)
+per ordinary or inline target variant.
 Each variant still checks the shared output layout and runs a smoke replay.
 The sampled memory probe, narrowing stages, drafter and decode keep their
 own warmup counts. Eager warmups can issue collectives, so prefill and
@@ -1025,8 +1032,9 @@ the count, with zero for a disabled prefill graph.
 
 With [prefill graph archives](../configuration/scheduler-memory.md#experimental-prefill-graph-archives),
 only the initial serving capture uses the startup archive. Reload and
-rollback recapture in memory. The worker reserves addresses before process
-group setup. Before the first warmup it verifies the selected archive
+rollback recapture in memory. When forward reload is enabled, ranks also
+compare the in-memory warmup count at boot. The worker reserves addresses
+before process group setup. Before the first warmup it verifies the selected archive
 against the model and input layouts, capture plan, allocation cursor and
 live ranges. Saved pointers must remain valid at their original addresses.
 

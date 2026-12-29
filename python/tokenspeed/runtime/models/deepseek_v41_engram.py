@@ -1643,6 +1643,7 @@ class DeepseekV41Engram(nn.Module):
         *,
         query_shard: QueryShardPlan | None,
         prefetched: tuple[torch.Tensor, torch.Tensor] | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Inject Engram into [..., 4, hidden_size] with the same shape/dtype.
 
@@ -1654,6 +1655,8 @@ class DeepseekV41Engram(nn.Module):
             query_shard: Optional attention-TP query shard plan.
             prefetched: Pre-gathered ``mxfp8_rows(hash_ids)`` when
                 ``serves_mxfp8_rows(hash_ids)`` holds, or None to gather here.
+            out: Optional contiguous output buffer matching ``hidden_states``;
+                may alias ``hidden_states`` when the caller owns it exclusively.
 
         Returns:
             Updated hidden states with the same shape and dtype as
@@ -1668,13 +1671,22 @@ class DeepseekV41Engram(nn.Module):
             raise ValueError("Engram hidden states, hashes and mask shapes disagree")
         if token_mask.dtype != torch.bool:
             raise TypeError("Engram token mask must be bool")
+        if out is not None and (
+            out.shape != hidden_states.shape
+            or out.dtype != hidden_states.dtype
+            or out.device != hidden_states.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "Engram out buffer must be contiguous and match hidden_states"
+            )
         if hidden_states.numel() == 0 and query_shard is None:
-            return hidden_states
+            return hidden_states if out is None else out
         if self.serves_mxfp8_rows(hash_ids):
             # The table rows are MXFP8 already: hand wkv its quantized input
             # without the BF16 round trip. No collective runs on this path.
             if hidden_states.numel() == 0:
-                return hidden_states
+                return hidden_states if out is None else out
             codes, scales = (
                 self.mxfp8_rows(hash_ids) if prefetched is None else prefetched
             )
@@ -1697,13 +1709,19 @@ class DeepseekV41Engram(nn.Module):
         else:
             embeddings = self.embed(hash_ids, query_shard=query_shard).flatten(-2)
             if hidden_states.numel() == 0:
-                return hidden_states
+                return hidden_states if out is None else out
             kv, _ = self.wkv(embeddings, block_scale=None, output_dtype=None)
         if hidden_states.device.type in ("cuda", "npu"):
             from tokenspeed_kernel.ops.residual import normalized_dot_gate
 
             return normalized_dot_gate(
-                hidden_states, kv, self.q_weight, self.k_weight, token_mask, self.eps
+                hidden_states,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                token_mask,
+                self.eps,
+                out=out,
             )
         key, value = kv.split([self.hc_mult * self.dim, self.dim], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.dim))
@@ -1715,9 +1733,17 @@ class DeepseekV41Engram(nn.Module):
         dot = (h * weight * key).sum(-1) * rstd * self.dim**-0.5
         gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
         gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
-        return (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(
+        updated = (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(
             hidden_states.dtype
         )
+        # Preserve masked rows bitwise even if value contains nonfinite entries.
+        result = torch.where(
+            token_mask.unsqueeze(-1).unsqueeze(-1), updated, hidden_states
+        )
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
 
 
 @dataclass(frozen=True)

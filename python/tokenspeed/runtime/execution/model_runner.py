@@ -331,7 +331,7 @@ class ModelRunner:
         """
         # Model preparation retains workspace before the executor is constructed.
         register_workspace_region(
-            partial(self.memory_saver_adapter.named_region, "workspace")
+            partial(self.memory_saver_adapter.named_region, "kernel_state")
         )
         placement = self.expert_placement
         if placement is not None and placement.load_rows is not None:
