@@ -84,6 +84,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
 from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.cuda_stream import graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -805,6 +806,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             or window.device != aux_stream.device
             or window.shape[-1] != 512
             or window.dtype != torch.bfloat16
+            or not graph_branches_overlap()
         ):
             return None
         workspace = torch.empty(

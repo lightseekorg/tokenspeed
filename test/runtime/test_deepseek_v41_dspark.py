@@ -4414,6 +4414,7 @@ def test_dspark_workspace_history_aux_stream_ordering_and_parity(monkeypatch):
     monkeypatch.setattr(dsv41, "dspark_block", fake_dspark_block)
     monkeypatch.setattr(dsv41, "dspark_workspace_history", fake_workspace_history)
     monkeypatch.setattr(dspark_model, "rope_inplace", lambda x, *_a: x)
+    monkeypatch.setattr(dspark_model, "graph_branches_overlap", lambda: True)
 
     observed_ov: list[torch.Tensor] = []
     observed_inline: list[torch.Tensor] = []
@@ -4479,6 +4480,22 @@ def test_dspark_workspace_history_aux_stream_ordering_and_parity(monkeypatch):
         torch.testing.assert_close(
             observed_ov[stage], observed_inline[stage], rtol=0, atol=0
         )
+
+    # When graph_branches_overlap() is False (HIP graph policy), history stays
+    # inline on the main stream instead of forking onto aux_stream.
+    log.clear()
+    model.aux_stream = device_module.aux
+    observed_hip: list[torch.Tensor] = []
+    for stage in range(3):
+        model.layers[stage].forward = make_stage_layer(stage, observed_hip)
+    monkeypatch.setattr(dspark_model, "graph_branches_overlap", lambda: False)
+    model.forward_backbone(bonus, start_pos, history_slots, pool, ctx)
+    assert ("workspace_history", "aux") not in log
+    for stage in range(3):
+        torch.testing.assert_close(
+            observed_hip[stage], observed_inline[stage], rtol=0, atol=0
+        )
+    monkeypatch.setattr(dspark_model, "graph_branches_overlap", lambda: True)
 
     # An exception inside a stage must still join aux_stream via finally.
     log.clear()
