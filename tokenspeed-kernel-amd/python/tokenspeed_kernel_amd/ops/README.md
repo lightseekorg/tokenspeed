@@ -2434,7 +2434,10 @@ rank's score plane and selecting from it with
 `gluon_dsa_select_owned_from_gathered_gfx950`. Ranks exchange only the
 scores near the cut through mailboxes in the Iris symmetric heap, which
 `IrisTopkGatherMerge` in `tokenspeed-kernel` owns. K3.1's KVP decode takes it
-at every row count.
+at every row count where the ranks' packets together hold 2048 keys
+(`packets_cover_topk`: eight ranks). Fewer ranks' packets send every long
+row to the whole-row round below, which costs more than the gather, so
+they keep the gathered selection.
 
 #### Contract
 

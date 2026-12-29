@@ -55,6 +55,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.topk_gather_merge import (  
     gluon_dsa_topk_gather_merge_gfx950,
     mailbox_words,
     packet_cut,
+    packets_cover_topk,
     rider_capacity,
     topk_gather_merge_row,
 )
@@ -428,6 +429,16 @@ def test_packets_hold_every_key_ahead_of_the_cut(band):
         # round.
         covered = (live & (scores > cut.amax(0, keepdim=True))).sum((0, 2))
         assert (covered[4:] >= TOPK).all(), covered
+
+
+def test_packets_cover_the_top_k_on_eight_ranks_only():
+    # Fewer ranks' packets hold too few keys for the top-2048, so their long
+    # rows would all take the whole-row round.
+    assert packets_cover_topk(ranks=8, topk=TOPK)
+    assert not packets_cover_topk(ranks=4, topk=TOPK)
+    assert not packets_cover_topk(ranks=2, topk=TOPK)
+    assert packets_cover_topk(ranks=4, topk=4 * PACKET_KEYS)
+    assert not packets_cover_topk(ranks=4, topk=4 * PACKET_KEYS + 1)
 
 
 # K3.1's decode rows: 1-8 requests of one row, then 6-row verify windows up

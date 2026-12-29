@@ -93,6 +93,7 @@ class IrisTopkGatherMerge:
         candidates, each with ``rider_bytes`` of rider (a multiple of 4).
         Host values only, the same on every rank."""
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.topk_gather_merge import (
+            packets_cover_topk,
             topk_gather_merge_supported,
         )
 
@@ -103,6 +104,8 @@ class IrisTopkGatherMerge:
             and topk_gather_merge_supported(
                 ranks=self.peers.world_size, rows=rows, topk=topk
             )
+            # Else long rows take the whole-row round, costlier than the gather.
+            and packets_cover_topk(ranks=self.peers.world_size, topk=topk)
         )
 
     def select(

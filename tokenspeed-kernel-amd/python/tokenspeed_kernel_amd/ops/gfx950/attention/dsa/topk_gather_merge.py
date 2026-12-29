@@ -86,6 +86,13 @@ def topk_gather_merge_supported(*, ranks: int, rows: int, topk: int) -> bool:
     )
 
 
+def packets_cover_topk(*, ranks: int, topk: int) -> bool:
+    """Whether ``ranks`` ranks' packets together hold ``topk`` keys. With
+    fewer, every row with more than a packet of live candidates on each rank
+    takes the whole-row round. Host values only."""
+    return ranks * PACKET_KEYS >= topk
+
+
 @gluon.jit
 def _any_lane(flags):
     # One v_cmp per subgroup; the memory clobber keeps polling loads in the loop.
