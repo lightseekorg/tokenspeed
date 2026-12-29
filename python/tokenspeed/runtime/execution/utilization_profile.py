@@ -22,11 +22,9 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import os
-import re
 import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
@@ -41,7 +39,6 @@ from tokenspeed_kernel.profile_utilization import (
     HardwareProfile,
     ProfileStep,
     ProfileWindow,
-    annotate_torch_trace,
 )
 from tokenspeed_kernel.timeline_backend import (
     EagerProfileObserver,
@@ -79,6 +76,7 @@ class UtilizationProfileConfig:
     ranks: list[int] | None = None
     async_export: bool = False
     allow_repeatable_windows: bool = True
+    capture_graph_integer_snapshots: bool = False
 
     def __post_init__(self):
         for name in (
@@ -93,11 +91,13 @@ class UtilizationProfileConfig:
         if (
             not isinstance(self.run_id, str)
             or not self.run_id
-            or not self.output_dir
             or self.hbm_policy not in {"logical_io_once", "unavailable"}
         ):
-            raise ValueError("Explicit run/output/HBM policy required")
-        if get_timeline_backend(self.backend) is None:
+            raise ValueError("Explicit run_id and HBM policy required")
+        if not isinstance(self.capture_graph_integer_snapshots, bool):
+            raise ValueError("capture_graph_integer_snapshots must be a boolean")
+        spec = get_timeline_backend(self.backend)
+        if spec is None or spec.factory is None:
             registered = ", ".join(repr(b) for b in list_timeline_backends())
             raise ValueError(
                 f"backend must be a registered timeline backend ({registered})"
@@ -110,18 +110,84 @@ class UtilizationProfileConfig:
             raise ValueError("ranks must contain distinct nonnegative integers")
 
 
+_AUTO_LAYER_PATHS = (
+    "model.layers",
+    "layers",
+    "transformer.h",
+    "language_model.model.layers",
+)
+
+
+def _resolve_layers_module(
+    model: torch.nn.Module, layers_path: str
+) -> tuple[str, torch.nn.ModuleList]:
+    if layers_path != "auto":
+        layers = model.get_submodule(layers_path)
+        if not isinstance(layers, torch.nn.ModuleList) or not len(layers):
+            raise ValueError("layers must name a nonempty ModuleList of decoder layers")
+        return layers_path, layers
+    for candidate in _AUTO_LAYER_PATHS:
+        try:
+            layers = model.get_submodule(candidate)
+        except AttributeError:
+            continue
+        if isinstance(layers, torch.nn.ModuleList) and len(layers):
+            return candidate, layers
+    raise ValueError(
+        "Could not auto-detect a nonempty decoder layers ModuleList on model "
+        f"(checked {', '.join(_AUTO_LAYER_PATHS)})"
+    )
+
+
+def _select_backend_for_device(dev_type: str) -> str:
+    if dev_type == "cuda":
+        return "cupti"
+    matches = [
+        name
+        for name in list_timeline_backends()
+        if (spec := get_timeline_backend(name)) is not None
+        and spec.factory is not None
+        and dev_type in spec.supported_devices
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise ValueError(f"No timeline backend is registered for device {dev_type!r}")
+    raise ValueError(
+        f"Multiple timeline backends support device {dev_type!r}: {matches}"
+    )
+
+
+def _write_json_atomic(path: Path, data: Any, *, exclusive: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if exclusive and path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing profile file: {path}")
+    fd, tmp_str = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, allow_nan=False)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 class RuntimeUtilizationProfile:
-    """One configured rank; preserves computation and exports Op/Layer/Model utilization."""
+    """One configured rank; observes eager and CUDA Graph execution without changing results."""
 
     def __init__(
         self,
-        config,
+        config: UtilizationProfileConfig,
         *,
         model,
         model_id: str,
         rank: int,
         graph_enabled: bool = False,
         mapping=None,
+        hardware_profile: HardwareProfile | None = None,
     ):
         self.config, self.model, self.model_id, self.rank = (
             config,
@@ -130,31 +196,36 @@ class RuntimeUtilizationProfile:
             rank,
         )
         self.graph_enabled = graph_enabled
-        self.hardware = HardwareProfile.from_file(config.hardware)
-        self.output = Path(config.output_dir) / f"rank-{rank}.metrics.json"
+        self.hardware = (
+            hardware_profile
+            if hardware_profile is not None
+            else HardwareProfile.from_file(config.hardware)
+        )
+        self._active_output_dir: Path | None = (
+            Path(config.output_dir) if config.output_dir else None
+        )
+        self._active_run_id: str = config.run_id
         self.costs = default_cost_registry(hbm_policy=config.hbm_policy)
-        layers = model.get_submodule(config.layers)
-        if not isinstance(layers, torch.nn.ModuleList) or not len(layers):
-            raise ValueError("layers must name a nonempty ModuleList of decoder layers")
+        layers_name, layers = _resolve_layers_module(model, config.layers)
+        self._layers_path = layers_name
         target_name = type(model).__name__
         self.modules = [
             (model, None, target_name),
-            *(
-                (layer, idx, f"{config.layers}.{idx}")
-                for idx, layer in enumerate(layers)
-            ),
+            *((layer, idx, f"{layers_name}.{idx}") for idx, layer in enumerate(layers)),
         ]
         self._module_model_names: dict[int, str] = {
             id(model): target_name,
             **{id(layer): target_name for layer in layers},
         }
         self._attached_draft_ids: set[int] = set()
-        self._validated_hardware: dict[int, HardwareProfile] = {}
+        self._validated_hardware: dict[tuple[str, int], HardwareProfile] = {}
         payload = asdict(config)
         contents = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
         self.profile_config_sha256 = hashlib.sha256(contents.encode()).hexdigest()
+        self._config_payload = payload
+        self._config_contents = contents
         self.static_metadata = {
             "profile_config_sha256": self.profile_config_sha256,
             "attention_tp_size": mapping.attn.tp_size if mapping is not None else None,
@@ -170,29 +241,25 @@ class RuntimeUtilizationProfile:
             )
         self._captures: dict[tuple, GraphCapture] = {}
         self._capture_sequence = 0
-        self._nodes: Any | None = None
-        self._cupti: Any | None = None
+        self._backend_spec = get_timeline_backend(config.backend)
+        assert self._backend_spec is not None and self._backend_spec.factory is not None
+        self._cupti: Any = self._backend_spec.factory(
+            run_id=config.run_id,
+            rank=rank,
+            hardware=self.hardware,
+            costs=self.costs,
+            max_metadata_bytes=config.max_metadata_bytes,
+            metadata_slots=config.metadata_slots,
+        )
+        if not graph_enabled and not isinstance(self._cupti, EagerTimelineBackend):
+            raise TypeError(
+                f"Timeline backend {config.backend!r} must implement "
+                "EagerTimelineBackend (make_eager_observer and register_pending_eager) "
+                "to observe eager execution"
+            )
+        self._nodes: Any | None = getattr(self._cupti, "nodes", None)
         self._cupti_summary: dict | None = None
         self._cupti_trace_path: Path | None = None
-        self._backend_spec = get_timeline_backend(config.backend)
-        if self._backend_spec is not None and self._backend_spec.factory is not None:
-            self._cupti = self._backend_spec.factory(
-                run_id=config.run_id,
-                rank=rank,
-                hardware=self.hardware,
-                costs=self.costs,
-                max_metadata_bytes=config.max_metadata_bytes,
-                metadata_slots=config.metadata_slots,
-            )
-            if (
-                not graph_enabled or self._backend_spec.requires_eager
-            ) and not isinstance(self._cupti, EagerTimelineBackend):
-                raise TypeError(
-                    f"Timeline backend {config.backend!r} must implement "
-                    "EagerTimelineBackend (make_eager_observer and register_pending_eager) "
-                    "to observe eager execution"
-                )
-            self._nodes = getattr(self._cupti, "nodes", None)
         self._replays: GraphReplayCollector | None = None
         self.current_step: ProfileStep | None = None
         self._window = ProfileWindow(
@@ -202,48 +269,36 @@ class RuntimeUtilizationProfile:
         )
         self._window_seq = 0
         self._active_window_suffix: str | None = None
-        self.session = self._session("eager")
-        self._eager_stack: ExitStack | None = None
-        self._eager_report_pending = False
-        self._torch_report: dict | None = None
-        self._deferred_finish_error: BaseException | None = None
-        self._finished = False
-        directory = Path(config.output_dir)
-        directory.mkdir(parents=True, exist_ok=True)
-        with (directory / f"rank-{rank}.config.json").open("x") as stream:
-            json.dump(
-                {
-                    "schema": "tokenspeed.profile_config/v1",
-                    "run_id": config.run_id,
-                    "rank": rank,
-                    "config": payload,
-                    "contents": contents,
-                    "sha256": self.profile_config_sha256,
-                    "hardware": asdict(self.hardware),
-                    "graph_enabled": graph_enabled,
-                    "static_metadata": self.static_metadata,
-                },
-                stream,
-                allow_nan=False,
+        if config.output_dir:
+            self._write_config_file(
+                Path(config.output_dir) / f"rank-{rank}.config.json",
+                run_id=config.run_id,
             )
 
-    def _session(self, suffix: str) -> ProfileSession:
-        has_factory_backend = (
-            self._backend_spec is not None and self._backend_spec.factory is not None
+    def _write_config_file(self, path: Path, *, run_id: str) -> None:
+        _write_json_atomic(
+            path,
+            {
+                "schema": "tokenspeed.profile_config/v1",
+                "run_id": run_id,
+                "rank": self.rank,
+                "config": self._config_payload,
+                "contents": self._config_contents,
+                "sha256": self.profile_config_sha256,
+                "hardware": asdict(self.hardware),
+                "graph_enabled": self.graph_enabled,
+                "static_metadata": self.static_metadata,
+            },
+            exclusive=True,
         )
+
+    def _session(self, suffix: str) -> ProfileSession:
+        run_id = self._active_run_id
         return ProfileSession(
-            run_id=(
-                self.config.run_id
-                if suffix == "eager"
-                else f"{self.config.run_id}:{suffix}"
-            ),
+            run_id=run_id if suffix == "eager" else f"{run_id}:{suffix}",
             model_id=self.model_id,
             rank=self.rank,
-            backend=(
-                "none"
-                if self.graph_enabled or has_factory_backend
-                else self.config.backend
-            ),
+            backend="none",
             max_metadata_bytes=self.config.max_metadata_bytes,
         )
 
@@ -251,12 +306,16 @@ class RuntimeUtilizationProfile:
         dev_obj = torch.device(device) if not isinstance(device, int) else None
         dev_type = dev_obj.type if dev_obj is not None else "cuda"
         if dev_type == "cuda":
-            dev_idx = dev_obj.index if dev_obj is not None else device
-            if dev_idx is None:
-                dev_idx = torch.cuda.current_device()
-            key: Any = ("cuda", dev_idx)
+            dev_idx = (
+                dev_obj.index
+                if dev_obj is not None and dev_obj.index is not None
+                else (
+                    device if isinstance(device, int) else torch.cuda.current_device()
+                )
+            )
+            key = ("cuda", dev_idx)
         else:
-            key = (dev_type, getattr(dev_obj, "index", 0))
+            key = (dev_type, dev_obj.index or 0 if dev_obj is not None else 0)
         cached = self._validated_hardware.get(key)
         if cached is None:
             cached = (
@@ -266,30 +325,24 @@ class RuntimeUtilizationProfile:
             )
             self._validated_hardware[key] = cached
             self.hardware = cached
-            if self._cupti is not None:
-                if hasattr(self._cupti, "set_hardware"):
-                    self._cupti.set_hardware(cached)
-                elif hasattr(self._cupti, "hardware"):
-                    self._cupti.hardware = cached
+            set_hw = getattr(self._cupti, "set_hardware", None)
+            if set_hw is not None:
+                set_hw(cached)
         return cached
 
     def on_capture_begin(self) -> None:
         """Arm capture-phase backend hooks (e.g. CUPTI GRAPHNODE_CLONED subscriber)."""
-        if self._cupti is not None and hasattr(self._cupti, "on_capture_begin"):
-            self._cupti.on_capture_begin()
+        self._cupti.on_capture_begin()
 
     def on_capture_complete(self) -> None:
         """Release capture-phase hooks (e.g. cuptiUnsubscribe) after graph capture."""
-        if self._cupti is not None and hasattr(self._cupti, "on_capture_complete"):
-            self._cupti.on_capture_complete()
+        self._cupti.on_capture_complete()
 
     def wait_export(self) -> dict | None:
         """Wait for any pending background async export to complete."""
-        if self._cupti is not None and hasattr(self._cupti, "wait_export"):
-            result = self._cupti.wait_export()
-            if result is not None:
-                self._cupti_summary = result
-            return result
+        result = self._cupti.wait_export()
+        if result is not None:
+            self._cupti_summary = result
         return self._cupti_summary
 
     def _collector(self) -> GraphReplayCollector:
@@ -332,53 +385,51 @@ class RuntimeUtilizationProfile:
             for mod, lid, name in self.modules
         ]
 
-    def _watch_modules(self, stack: ExitStack, session: ProfileSession) -> None:
-        stack.enter_context(
-            session.watch_module_hierarchy(self._modules_with_model_names())
-        )
-
-    @staticmethod
-    def _close_stack(stack: ExitStack, error: BaseException | None) -> None:
-        if error is None:
-            stack.close()
-        else:
-            stack.__exit__(type(error), error, error.__traceback__)
-
     @classmethod
-    def from_env(
+    def from_cli(
         cls,
         *,
         model,
-        model_id,
-        rank,
+        model_id: str,
+        rank: int,
         device,
-        enforce_eager,
-        disable_prefill_graph,
-        speculative,
+        enforce_eager: bool,
+        hardware: str | None = None,
+        ranks: list[int] | None = None,
+        capture_graph_integer_snapshots: bool = False,
         mapping=None,
     ):
-        del disable_prefill_graph, speculative
-        path = os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
-        if not path:
-            return None
+        """Construct a utilization profile from --enable-utilization-profiler CLI args.
+
+        Uses one unified TimelineBackend path (CUPTI on CUDA) for both CUDA Graph and
+        eager execution, with zero in-graph observer nodes by default.
+        """
         dev_type = torch.device(device).type
         if dev_type == "cuda" and torch.version.hip is not None:
             raise ValueError("Utilization timelines require NVIDIA CUDA")
-        if not Path(path).is_file():
-            if dev_type != "cuda":
-                raise ValueError("Utilization timelines require NVIDIA CUDA")
-        data = json.loads(Path(path).read_text())
-        try:
-            config = UtilizationProfileConfig(**data)
-        except TypeError as exc:
-            raise ValueError("Missing or unknown timeline config field") from exc
-        spec = get_timeline_backend(config.backend)
-        if spec is None or dev_type not in spec.supported_devices:
-            if spec is not None and spec.supported_devices == ("cuda",):
-                raise ValueError("Utilization timelines require NVIDIA CUDA")
-            raise ValueError(
-                f"Timeline backend {config.backend!r} does not support device {dev_type!r}"
-            )
+        backend = _select_backend_for_device(dev_type)
+        if hardware is not None:
+            hw_profile = HardwareProfile.from_file(hardware)
+            hw_path = str(Path(hardware).resolve())
+        else:
+            hw_profile, resolved_path = HardwareProfile.auto_discover(device=device)
+            hw_path = str(resolved_path)
+        selected_ranks = [0] if ranks is None else list(ranks)
+        config = UtilizationProfileConfig(
+            run_id="utilization",
+            output_dir="",
+            hardware=hw_path,
+            layers="auto",
+            start_step=1,
+            num_steps=1,
+            max_scopes=8192,
+            hbm_policy="logical_io_once",
+            backend=backend,
+            ranks=selected_ranks,
+            async_export=True,
+            allow_repeatable_windows=True,
+            capture_graph_integer_snapshots=capture_graph_integer_snapshots,
+        )
         if torch.distributed.is_initialized():
             from tokenspeed_kernel.profile_communication import (
                 bind_communication_profile,
@@ -400,13 +451,8 @@ class RuntimeUtilizationProfile:
                 device=device,
                 cpu_group=pg_manager.get_process_group("gloo", world_ranks),
             )
-        if config.ranks is not None and rank not in config.ranks:
+        if rank not in selected_ranks:
             return None
-        if spec.requires_eager and not enforce_eager:
-            raise ValueError(
-                "Torch utilization timelines require --enforce-eager "
-                "(Kineto does not expose per-node CUDA graph attribution)"
-            )
         return cls(
             config,
             model=model,
@@ -414,10 +460,27 @@ class RuntimeUtilizationProfile:
             rank=rank,
             graph_enabled=not enforce_eager,
             mapping=mapping,
+            hardware_profile=hw_profile,
         )
 
-    def start_window(self, *, window_id: str | None = None) -> None:
+    def start_window(
+        self,
+        *,
+        window_id: str | None = None,
+        output_dir: str | None = None,
+        run_id: str | None = None,
+        start_step: int | None = None,
+        num_steps: int | None = None,
+        unbounded: bool = False,
+    ) -> None:
         self.wait_export()
+        effective_out_dir = (
+            Path(output_dir)
+            if output_dir
+            else (Path(self.config.output_dir) if self.config.output_dir else None)
+        )
+        if effective_out_dir is None:
+            raise ValueError("Utilization window requires an output_dir")
         if (
             self.hardware.is_structured
             and torch.cuda.is_available()
@@ -425,12 +488,11 @@ class RuntimeUtilizationProfile:
         ):
             self._validated_hardware_for(torch.cuda.current_device())
         collector = self._collector()
-        self._window.start()
+        self._window.start(
+            start_step=start_step, num_steps=num_steps, unbounded=unbounded
+        )
         try:
             collector.reset_window()
-            self._deferred_finish_error = None
-            self._eager_report_pending = False
-            self._finished = False
             self._window_seq += 1
             if window_id is not None:
                 self._active_window_suffix = window_id
@@ -438,109 +500,101 @@ class RuntimeUtilizationProfile:
                 self._active_window_suffix = f"w{self._window_seq}"
             else:
                 self._active_window_suffix = None
-            if self._window_seq > 1 and self.config.backend == "torch":
-                suffix = self._active_window_suffix or f"w{self._window_seq}"
-                self.session = self._session(f"eager:{suffix}")
-                self._torch_report = None
-            if self._cupti is not None:
-                self._cupti.start()
+            self._active_output_dir = effective_out_dir
+            self._active_run_id = run_id or window_id or self.config.run_id
+            if hasattr(self._cupti, "run_id"):
+                self._cupti.run_id = self._active_run_id
+            if not self.config.output_dir or (
+                output_dir and Path(output_dir) != Path(self.config.output_dir)
+            ):
+                tag = (
+                    f"rank-{self.rank}.{self._active_window_suffix}"
+                    if self._active_window_suffix
+                    else f"rank-{self.rank}"
+                )
+                self._write_config_file(
+                    effective_out_dir / f"{tag}.config.json",
+                    run_id=self._active_run_id,
+                )
+            self._cupti.start()
             collector.emit(
                 {
                     "event": "window_started",
-                    "run_id": self.config.run_id,
+                    "run_id": self._active_run_id,
                     "rank": self.rank,
                     "window_index": self._window_seq,
                     "window_suffix": self._active_window_suffix,
-                    "start_step": self.config.start_step,
-                    "num_steps": self.config.num_steps,
+                    "start_step": self._window.effective_start_step,
+                    "num_steps": self._window.effective_num_steps,
                 }
             )
         except Exception:
             self._window.stop()
-            if self._cupti is not None:
-                self._cupti.abort()
+            self._cupti.abort()
             raise
 
     def abort_window(self) -> None:
         """Idempotently unwind a started profiling window without exporting reports."""
         self._window.stop()
-        self._eager_report_pending = False
-        if self._cupti is not None:
-            self._cupti.abort()
-        if self._eager_stack is not None:
-            try:
-                self._finish_eager(RuntimeError("profiling window aborted"))
-            except Exception:
-                pass
+        self._cupti.abort()
 
     def stop_window(self, *, suffix: str | None = None):
         self._window.stop()
         effective_suffix = suffix if suffix is not None else self._active_window_suffix
         self._active_window_suffix = effective_suffix
-        try:
-            self._finish_eager(None, suffix=effective_suffix)
-        finally:
-            if self._deferred_finish_error is not None:
-                err, self._deferred_finish_error = self._deferred_finish_error, None
-                if self._cupti is not None:
-                    self._cupti.abort()
-                raise err
         tag = (
             f"rank-{self.rank}.{effective_suffix}"
             if effective_suffix
             else f"rank-{self.rank}"
         )
-        if self._cupti is not None:
-            out_dir = Path(self.config.output_dir)
-            trace_path = out_dir / f"{tag}.cupti.trace.json.gz"
-            summary_path = out_dir / f"{tag}.cupti-utilization.json"
-            with allow_host_sync("flush CUPTI activity and export Perfetto trace"):
-                self._cupti_summary = self._cupti.stop_and_export(
-                    trace_path=trace_path,
-                    summary_path=summary_path,
-                    async_export=self.config.async_export,
-                )
-            self._cupti_trace_path = trace_path
+        out_dir = self._active_output_dir or Path(self.config.output_dir)
+        trace_path = out_dir / f"{tag}.cupti.trace.json.gz"
+        summary_path = out_dir / f"{tag}.cupti-utilization.json"
+        with allow_host_sync("flush CUPTI activity and export Perfetto trace"):
+            self._cupti_summary = self._cupti.stop_and_export(
+                trace_path=trace_path,
+                summary_path=summary_path,
+                async_export=self.config.async_export,
+            )
+        self._cupti_trace_path = trace_path
         collector = self._collector()
         step_records = json.loads(
             json.dumps(collector.drain_records(), allow_nan=False)
         )
         report = {
             "schema": "tokenspeed.profile_window/v1",
-            "run_id": self.config.run_id,
+            "run_id": self._active_run_id,
             "rank": self.rank,
-            "start_step": self.config.start_step,
-            "num_steps": self.config.num_steps,
+            "start_step": self._window.effective_start_step,
+            "num_steps": self._window.effective_num_steps,
             "observed_serving_steps": self._window.observed,
             **collector.flush_ready(),
             "records": step_records,
+            "cupti_trace_path": str(trace_path),
         }
         if effective_suffix is not None:
             report["window_suffix"] = effective_suffix
-        if self._cupti_trace_path is not None:
-            report["cupti_trace_path"] = str(self._cupti_trace_path)
-        with (Path(self.config.output_dir) / f"{tag}.window.json").open("x") as stream:
-            json.dump(report, stream, allow_nan=False)
+        _write_json_atomic(out_dir / f"{tag}.window.json", report, exclusive=True)
         return report
 
     def begin_step(self, *, step, request_ids, pool_indices):
         if not self._window.select():
             return None
-        cupti = self._cupti
+        finalize = getattr(self._cupti, "finalize_replay_metadata", None)
         on_ready = (
             (
                 lambda ready_step: (
-                    cupti.finalize_replay_metadata(ready_step.step_id)
+                    finalize(ready_step.step_id)
                     if ready_step.capture is not None
                     else None
                 )
             )
-            if cupti is not None and hasattr(cupti, "finalize_replay_metadata")
+            if finalize is not None
             else None
         )
         return ProfileStep(
             owner=self._collector(),
-            run_id=self.config.run_id,
+            run_id=self._active_run_id,
             rank=self.rank,
             serving_step=step,
             request_ids=tuple(request_ids),
@@ -576,6 +630,7 @@ class RuntimeUtilizationProfile:
                     "query_width": query_width,
                 },
                 modules=self._modules_with_model_names(),
+                capture_integer_snapshots=self.config.capture_graph_integer_snapshots,
             )
         with capture:
             yield
@@ -593,7 +648,7 @@ class RuntimeUtilizationProfile:
         packed_query_capacity: int | None = None,
         live_query_tokens: int | None = None,
     ):
-        if self.current_step is None or self._cupti is None:
+        if self.current_step is None:
             return nullcontext()
         geometry = {
             "batch_size": batch_size,
@@ -619,32 +674,83 @@ class RuntimeUtilizationProfile:
             seq_lens=seq_lens,
         )
 
+    @contextmanager
+    def eager(self, *, batch_size, input_tokens, decode_query_width, query_sharded):
+        step = self.current_step
+        if step is None:
+            yield
+            return
+        if not isinstance(self._cupti, EagerTimelineBackend):
+            step.unavailable(
+                f"timeline_backend_{self.config.backend}_lacks_eager_observer"
+            )
+            yield
+            return
+        metadata = {
+            **self.static_metadata,
+            "logical_batch": batch_size,
+            "logical_tokens": input_tokens,
+        }
+        if batch_size == 1:
+            metadata["query_width"] = input_tokens
+        elif (
+            not query_sharded
+            and decode_query_width is not None
+            and input_tokens == batch_size * decode_query_width
+        ):
+            metadata["query_width"] = decode_query_width
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            self._validated_hardware_for(torch.cuda.current_device())
+        session = self._session(f"eager:{step.serving_step}")
+        observer = self._cupti.make_eager_observer(
+            max_metadata_bytes=self.config.max_metadata_bytes
+        )
+        if not isinstance(observer, EagerProfileObserver):
+            raise TypeError(
+                f"Timeline backend {self.config.backend!r} returned an eager observer "
+                "that does not implement EagerProfileObserver"
+            )
+        with ExitStack() as stack:
+            selected_scope = getattr(self._cupti, "selected_step_scope", None)
+            if selected_scope is not None:
+                stack.enter_context(selected_scope())
+            stack.enter_context(
+                session.watch_module_hierarchy(self._modules_with_model_names())
+            )
+            stack.enter_context(session.observe(observer))
+            with session.iteration(iter_id=step.serving_step, metadata=metadata):
+                yield
+        if step.unavailable_reason is None:
+            self._cupti.register_pending_eager(session, observer)
+            step.bind_shared_eager(self.config.backend)
+        else:
+            observer.discard()
+
+    @contextmanager
+    def iteration(self, *, step: int, identity: ProfileStep | None = None):
+        del step
+        previous, self.current_step = self.current_step, identity
+        try:
+            selected_scope = (
+                getattr(self._cupti, "selected_step_scope", None)
+                if identity is not None
+                else None
+            )
+            with selected_scope() if selected_scope is not None else nullcontext():
+                yield
+        finally:
+            self.current_step = previous
+
     def release_graphs(self):
         self._captures.clear()
 
     def close(self) -> None:
-        """Drain pending profile work and release collector and capture resources."""
+        """Drain pending export work and release collector and capture resources."""
         errors: list[Exception] = []
         self._window.stop()
-        if self._eager_stack is not None:
+        for fn in (self.wait_export, self._cupti.abort):
             try:
-                self._finish_eager(
-                    RuntimeError("utilization window closed before completion")
-                )
-            except Exception as exc:
-                errors.append(exc)
-        elif self._eager_report_pending:
-            try:
-                self._finish_eager(None, suffix=self._active_window_suffix)
-            except Exception as exc:
-                errors.append(exc)
-        if self._cupti is not None:
-            try:
-                self.wait_export()
-            except Exception as exc:
-                errors.append(exc)
-            try:
-                self._cupti.abort()
+                fn()
             except Exception as exc:
                 errors.append(exc)
         self.release_graphs()
@@ -658,194 +764,3 @@ class RuntimeUtilizationProfile:
             if len(errors) == 1:
                 raise errors[0]
             raise ExceptionGroup("utilization profile close failed", errors)
-
-    @contextmanager
-    def eager(self, *, batch_size, input_tokens, decode_query_width, query_sharded):
-        step = self.current_step
-        if step is None or self._finished:
-            yield
-            return
-        metadata = {**self.static_metadata, "logical_batch": batch_size}
-        metadata["logical_tokens"] = input_tokens
-        if not query_sharded:
-            if batch_size == 1:
-                metadata["query_width"] = input_tokens
-            elif (
-                decode_query_width is not None
-                and input_tokens == batch_size * decode_query_width
-            ):
-                metadata["query_width"] = decode_query_width
-        elif batch_size == 1:
-            metadata["query_width"] = input_tokens
-        if self._cupti is not None:
-            if not isinstance(self._cupti, EagerTimelineBackend):
-                step.unavailable(
-                    f"timeline_backend_{self.config.backend}_lacks_eager_observer"
-                )
-                yield
-                return
-            if torch.cuda.is_available() and torch.cuda.is_initialized():
-                self._validated_hardware_for(torch.cuda.current_device())
-            session = self._session(f"eager:{step.serving_step}")
-            observer = self._cupti.make_eager_observer(
-                max_metadata_bytes=self.config.max_metadata_bytes
-            )
-            if not isinstance(observer, EagerProfileObserver):
-                raise TypeError(
-                    f"Timeline backend {self.config.backend!r} returned an eager observer "
-                    "that does not implement EagerProfileObserver"
-                )
-            with ExitStack() as stack:
-                if hasattr(self._cupti, "selected_step_scope"):
-                    stack.enter_context(self._cupti.selected_step_scope())
-                self._watch_modules(stack, session)
-                stack.enter_context(session.observe(observer))
-                with session.iteration(iter_id=step.serving_step, metadata=metadata):
-                    yield
-            if step.unavailable_reason is None:
-                self._cupti.register_pending_eager(session, observer)
-                step.bind_shared_eager(self.config.backend)
-            else:
-                observer.discard()
-            return
-        if not self.graph_enabled:
-            with self.session.batch_metadata(metadata):
-                yield
-            return
-        yield
-
-    def _start_eager(self):
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
-            self._validated_hardware_for(torch.cuda.current_device())
-        with ExitStack() as stack:
-            self._watch_modules(stack, self.session)
-            self._eager_stack = stack.pop_all()
-        self._eager_report_pending = True
-
-    def _detach_eager_hooks(self, error: BaseException | None) -> bool:
-        stack, self._eager_stack = self._eager_stack, None
-        if stack is None:
-            return False
-        self._finished = True
-        self._close_stack(stack, error)
-        return True
-
-    def _finish_eager(self, error: BaseException | None, *, suffix: str | None = None):
-        detached = self._detach_eager_hooks(error)
-        pending = self._eager_report_pending
-        self._eager_report_pending = False
-        if not detached and not pending:
-            return
-        if error is None and (self.session.ops or self.session.layers):
-            with allow_host_sync(
-                "resolve deferred torch utilization metadata after profiling"
-            ):
-                self._torch_report = self.session.report(costs=self.costs)
-            metrics_path = (
-                Path(self.config.output_dir) / f"rank-{self.rank}.{suffix}.metrics.json"
-                if suffix
-                else self.output
-            )
-            with metrics_path.open("x") as stream_out:
-                json.dump(self._torch_report, stream_out, allow_nan=False)
-
-    def annotate_torch_trace_file(
-        self, trace_path: str | Path, *, suffix: str | None = None
-    ) -> Path | None:
-        """Overlay Op/Layer/Model MFU & MBU tracks onto an exported torch Chrome trace."""
-        if self.config.backend != "torch" or self._torch_report is None:
-            return None
-        path = Path(trace_path)
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rt", encoding="utf-8") as source:
-            raw_text = source.read()
-        try:
-            trace_payload = json.loads(raw_text)
-        except json.JSONDecodeError:
-            # PyTorch Kineto does not escape '"' inside record_function names
-            # such as tokenspeed.forward.v1:{"mode":"EXTEND",...}.
-            repaired = re.sub(
-                r'"name": "(tokenspeed\.forward\.v1:\{.*?\})", "pid":',
-                lambda m: '"name": ' + json.dumps(m.group(1)) + ', "pid":',
-                raw_text,
-            )
-            trace_payload = json.loads(repaired)
-        annotated = annotate_torch_trace(
-            self._torch_report, trace_payload, self.hardware
-        )
-        effective_suffix = suffix if suffix is not None else self._active_window_suffix
-        tag = (
-            f"rank-{self.rank}.{effective_suffix}"
-            if effective_suffix
-            else f"rank-{self.rank}"
-        )
-        summary_path = Path(self.config.output_dir) / f"{tag}.torch-utilization.json"
-        fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=path.suffix)
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        summary_written = False
-        try:
-            with opener(tmp_path, "wt", encoding="utf-8") as sink:
-                json.dump(annotated, sink, allow_nan=False)
-            with summary_path.open("x", encoding="utf-8") as sink:
-                json.dump(
-                    {
-                        "schema": "tokenspeed.torch_utilization/v1",
-                        "run_id": self.config.run_id,
-                        "rank": self.rank,
-                        "trace_path": str(path.resolve()),
-                        "hardware": asdict(self.hardware),
-                        "scopes": annotated["tokenspeed"]["scopes"],
-                    },
-                    sink,
-                    allow_nan=False,
-                )
-                summary_written = True
-            os.replace(tmp_path, path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            if summary_written:
-                summary_path.unlink(missing_ok=True)
-            raise
-        return summary_path
-
-    @contextmanager
-    def iteration(self, *, step: int, identity: ProfileStep | None = None):
-        previous, self.current_step = self.current_step, identity
-        try:
-            if (
-                identity is None
-                or self.graph_enabled
-                or self._cupti is not None
-                or self._finished
-            ):
-                if (
-                    identity is not None
-                    and self._cupti is not None
-                    and not self._finished
-                    and hasattr(self._cupti, "selected_step_scope")
-                ):
-                    with self._cupti.selected_step_scope():
-                        yield
-                    return
-                yield
-                return
-            if self._eager_stack is None:
-                self._start_eager()
-            with self.session.iteration(iter_id=step, metadata=self.static_metadata):
-                yield
-            if identity.unavailable_reason is None:
-                identity.bind_shared_eager(self.config.backend)
-            if self._window.selected >= self.config.num_steps:
-                # Detach module hooks at the selection boundary and defer
-                # metadata synchronization/report export to stop_window().
-                self._detach_eager_hooks(None)
-        except BaseException as error:
-            if self._eager_stack is not None:
-                try:
-                    self._finish_eager(error)
-                except OSError as exc:
-                    self._deferred_finish_error = exc
-            raise
-        finally:
-            self.current_step = previous

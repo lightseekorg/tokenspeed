@@ -45,17 +45,6 @@ _NVFP4_DTYPES = frozenset(("torch.uint8", "torch.float4_e2m1fn_x2"))
 _FP8_SCALE_DTYPES = frozenset(
     ("torch.float32", "torch.uint8", "torch.int32", "torch.float8_e8m0fnu")
 )
-_LAUNCH_KEYS = tuple(
-    [
-        "name",
-        "grid",
-        "block",
-        "registers_per_thread",
-        "static_shared_memory",
-        "dynamic_shared_memory",
-        "cluster",
-    ]
-)
 _HBM_ONCE_DENSE = (
     "HBM estimate assumes one operand read and one final output write; cache reuse, reloads, intermediate buffers and workspace excluded",
 )
@@ -85,14 +74,14 @@ _AR_NORM_BASE = (
     "logical IO counts boundary tensors once; protocol buffers, cache reuse and reloads excluded",
     "FP32 RMSNorm arithmetic uses the FP32 SIMT reference peak; residual rounding may differ",
 )
-_POS_EXPERT_KEYS = [
-    "hidden_dim",
-    "num_experts",
-    "local_experts",
-    "tp_size",
-    "ep_size",
+_POS_EXPERT_KEYS = (
+    "self.hidden_size",
+    "self.num_experts",
+    "self.num_local_experts",
+    "self.tp_size",
+    "self.ep_size",
     "dcp_size",
-]
+)
 
 _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
     "dense_mm": (
@@ -267,12 +256,12 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "Triton multimem RSAG collective normalized bus bytes",
         "logical boundary input read once and output written once; staging buffer copies excluded",
     ),
-    "diagnostic_mla_project_value": (
+    "mla_project_value": (
         "headwise useful value projection matmul; gate nonlinearities excluded",
         "boundary input/weight/gate read and returned output write once",
         "torch.bmm or unproven selected leaf has unknown engine; storage dtype is not instruction evidence",
     ),
-    "diagnostic_mla_decode": (
+    "mla_decode": (
         "full causal DCP1; rank-local heads; useful QK and latent AV products; softmax/exp excluded",
         "logical_request_once: cache union per original request across heads and query rows; metadata per actual interface row",
         "KV prologue writes and absorbed query/value projections outside this boundary are not counted twice",
@@ -280,7 +269,7 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "actual selected leaf contract only; storage dtype does not identify execution engine",
         "logical IO estimate, not physical HBM traffic",
     ),
-    "diagnostic_grouped_experts": (
+    "grouped_experts": (
         "gate/up/down useful matmul FLOPs count local route instances; selected weights/scales count unique local experts",
         "useful intermediate is saved from constructor before padding; allocated intermediate comes from actual weight geometry",
         "global-ID contiguous EP ownership, Z0, expert TP1, no all-to-all, group-major live rows, finalized output",
@@ -312,32 +301,6 @@ def _fail(msg: str) -> NoReturn:
 def _check(ok: bool, msg: str) -> None:
     if not ok:
         raise ValueError(msg)
-
-
-def launch_signature(kernel):
-    if not isinstance(kernel, dict):
-        return None
-    selected = {k: kernel.get(k) for k in _LAUNCH_KEYS}
-    bad = any(
-        v is None or (isinstance(v, list) and any(x is None for x in v))
-        for v in selected.values()
-    )
-    return None if bad else selected
-
-
-def _eager_host_control_input(op_name, implementation, name, tensor):
-    """Identify the reviewed prefill descriptor that never reaches CUDA."""
-    return (
-        op_name == "conv.causal_conv1d_prefill"
-        and implementation == "triton_causal_conv1d_prefill"
-        and name == "prefill_metadata.cu_seqlens_cpu"
-        and tensor["device"] == "cpu"
-        and tensor["dtype"] == "torch.int64"
-        and tuple(tensor["shape"]) == (2,)
-        and tuple(tensor["stride"]) == (1,)
-        and tensor.get("storage_offset") == 0
-        and tensor["logical_bytes"] == 16
-    )
 
 
 def _tensors(op: OpRecord, role: str, *inputs: str, outputs=("return",)):
@@ -2134,7 +2097,7 @@ def _projection(op, weight, out, tokens, heads, latent):
     )
 
 
-def diagnostic_mla_project_value_cost(op):
+def mla_projection_cost(op, *, hbm_policy="logical_io_once"):
     attn, weight = _require_contract(op, (), ("attention", "weight"))
     if (len(attn.shape), len(weight.shape)) != (3, 3):
         _fail("MLA value projection requires actual headwise geometry")
@@ -2146,67 +2109,42 @@ def diagnostic_mla_project_value_cost(op):
         out.logical_bytes,
         _matmul_compute_type(op, attn, weight),
     )
-    return _cost("logical_io_once", f, r, w, "diagnostic_mla_project_value", ct=ct)
+    return _cost(hbm_policy, f, r, w, "mla_project_value", ct=ct)
 
 
-def _mla_lengths(a, lengths, shape, batch, width, explicit_mapping):
-    layout = a["mla_layout"] if explicit_mapping else None
-    if shape == (batch, width) and (not explicit_mapping or layout == "query_axis"):
-        final_lengths, per_req = lengths, 1
-    elif shape == (batch * width, 1) and (
-        not explicit_mapping or layout == "flattened"
-    ):
-        final_lengths, per_req = lengths[width - 1 :: width], width
+def _mla_lengths(lengths, shape, batch, width):
+    if shape == (batch, width):
+        final_lengths = lengths
+    elif shape == (batch * width, 1):
+        final_lengths = lengths[width - 1 :: width]
         if tuple(lengths) != tuple(
             n - j for n in final_lengths for j in reversed(range(width))
         ):
             _fail("Flattened MLA lengths must follow causal query order")
     else:
         _fail("MLA query geometry disagrees with request mapping")
-    if explicit_mapping and (
-        tuple(i // per_req for i in range(shape[0])) != tuple(a["mla_row_request_ids"])
-        or tuple(i % per_req for i in range(shape[0]))
-        != tuple(a["mla_row_query_positions"])
-    ):
-        _fail("MLA logical request/query mapping mismatch")
     if any(length < width for length in final_lengths):
         _fail("MLA lengths must include the complete current query block")
     kv_rows = sum(final_lengths)
     return kv_rows, width * kv_rows - batch * width * (width - 1) // 2
 
 
-def diagnostic_mla_decode_cost(op):
-    return _mla_decode_cost(op, explicit_mapping=True)
-
-
-def _mla_decode_cost(op, *, explicit_mapping):
+def mla_decode_cost(op, *, hbm_policy="logical_io_once"):
     a = op.scalar_args
-    geom = ["logical_batch", "query_width", "attention_tp_size", "dcp_size"]
-    mapping: list[str] = []
-    if explicit_mapping:
-        geom = [f"mla_{k}" for k in geom]
-        mapping = [
-            "mla_cache_policy",
-            "mla_layout",
-            "mla_row_request_ids",
-            "mla_row_query_positions",
-        ]
+    geom = ("logical_batch", "query_width", "attention_tp_size", "dcp_size")
     meta = (
         *geom,
-        *mapping,
-        *[
-            "kv_lora_rank",
-            "qk_rope_head_dim",
-            "window_left",
-            "noncausal_block_size",
-            "return_lse",
-        ],
+        "kv_lora_rank",
+        "qk_rope_head_dim",
+        "window_left",
+        "noncausal_block_size",
+        "return_lse",
     )
     q, cache, table, seq = _require_contract(
-        op, meta, ["q", "kv_cache", "page_table", "cache_seqlens"]
+        op, meta, ("q", "kv_cache", "page_table", "cache_seqlens")
     )
     batch, width, tp, dcp = (a[k] for k in geom)
-    if not explicit_mapping and not _positive_ints(batch, width, tp, dcp):
+    if not _positive_ints(batch, width, tp, dcp):
         _fail("Positive actual logical and parallel geometry required")
     lengths = op.tensor_values.get("cache_seqlens")
     _check(lengths is not None, "Actual per-call MLA visible lengths unavailable")
@@ -2218,8 +2156,6 @@ def _mla_decode_cost(op, *, explicit_mapping):
         _fail("MLA positive static geometry required")
     if dcp != 1 or tp < 1 or a["window_left"] != -1 or a["noncausal_block_size"] != 1:
         _fail("Only rank-local full causal DCP1 MLA is modeled")
-    if explicit_mapping and a["mla_cache_policy"] != "logical_request_once":
-        _fail("Explicit logical_request_once cache policy required")
     if (
         not _nonneg_int(rope_dim)
         or cache.shape[2:] != (1, dim)
@@ -2233,9 +2169,7 @@ def _mla_decode_cost(op, *, explicit_mapping):
         type(n) is not int or not axis <= n <= table.shape[1] * page for n in lengths
     ):
         _fail("MLA visible lengths exceed the actual row/page geometry")
-    kv_rows, attended = _mla_lengths(
-        a, lengths, (rows, axis), batch, width, explicit_mapping
-    )
+    kv_rows, attended = _mla_lengths(lengths, (rows, axis), batch, width)
     tokens, f = batch * width, 2 * heads * (dim + latent) * attended
     r = (
         _bytes(q, seq)
@@ -2261,44 +2195,39 @@ def _mla_decode_cost(op, *, explicit_mapping):
             _fail("MLA LSE output boundary unavailable")
         w += lse.logical_bytes
     ct = _portable_mla_compute_type(op) if proj is None else None
-    return _cost("logical_io_once", f, r, w, "diagnostic_mla_decode", ct=ct)
+    return _cost(hbm_policy, f, r, w, "mla_decode", ct=ct)
 
 
-_EXPERT_FIELDS = {
-    "hidden_dim": "self.hidden_size",
-    "useful_intermediate": "self.profile_useful_intermediate_size",
-    "num_experts": "self.num_experts",
-    "local_experts": "self.num_local_experts",
-    "ep_rank": "self.ep_rank",
-    "ep_size": "self.ep_size",
-    "tp_size": "self.tp_size",
-    "zero_experts": "self.zero_expert_num",
-    "redundant_experts": "self.ep_num_redundant_experts",
-    "weight_format": "self._quant_kind",
-    "scale_block_shape": "self.profile_scale_block_shape",
-    "all_to_all": "self.plan.supports_all_to_all_ep",
-    "group_count": "moe_group_count",
-    "route_policy": "moe_route_policy",
-    "expert_placement": "moe_expert_placement",
-    "enable_eplb": "moe_enable_eplb",
-}
-_EXPERT_INPUTS = {
-    "w13": "self.w13_weight",
-    "w2": "self.w2_weight",
-    "routes": "topk_output.topk_ids",
-    "weights": "topk_output.topk_weights",
-    "scale13": "self.w13_weight_scale_inv",
-    "scale2": "self.w2_weight_scale_inv",
-}
+_EXPERT_SCALAR_FIELDS = (
+    "self.hidden_size",
+    "self.profile_useful_intermediate_size",
+    "self.num_experts",
+    "self.num_local_experts",
+    "self.ep_rank",
+    "self.ep_size",
+    "self.tp_size",
+    "self.zero_expert_num",
+    "self.ep_num_redundant_experts",
+    "self._quant_kind",
+    "self.profile_scale_block_shape",
+    "self.plan.supports_all_to_all_ep",
+    "moe_group_count",
+    "moe_route_policy",
+    "moe_expert_placement",
+    "moe_enable_eplb",
+    "logical_batch",
+    "dcp_size",
+    "do_finalize",
+)
 
 
 def _scale_bytes(op, experts, hidden, allocated, unique):
     a = op.scalar_args
-    if a["weight_format"] == "unquant":
+    if a["self._quant_kind"] == "unquant":
         return 0, True
-    if a["weight_format"] != "fp8":
+    if a["self._quant_kind"] != "fp8":
         _fail("Expected unquantized or block-scaled FP8 weights")
-    block = a["scale_block_shape"]
+    block = a["self.profile_scale_block_shape"]
     if (
         not isinstance(block, (tuple, list))
         or len(block) != 2
@@ -2307,8 +2236,14 @@ def _scale_bytes(op, experts, hidden, allocated, unique):
         return 0, False
     n, k = block
     shapes = (
-        ("scale13", (experts, 2 * ((allocated + n - 1) // n), (hidden + k - 1) // k)),
-        ("scale2", (experts, (hidden + n - 1) // n, (allocated + k - 1) // k)),
+        (
+            "self.w13_weight_scale_inv",
+            (experts, 2 * ((allocated + n - 1) // n), (hidden + k - 1) // k),
+        ),
+        (
+            "self.w2_weight_scale_inv",
+            (experts, (hidden + n - 1) // n, (allocated + k - 1) // k),
+        ),
     )
     size, complete = 0, True
     for name, shape in shapes:
@@ -2322,64 +2257,95 @@ def _scale_bytes(op, experts, hidden, allocated, unique):
     return size, complete
 
 
-def diagnostic_grouped_experts_cost(op):
-    fields = (
-        *_EXPERT_FIELDS,
-        *[
-            "dcp_size",
-            "do_finalize",
-            "shared_projection",
-            "allocated_intermediate",
-            "logical_tokens",
-        ],
-    )
+def grouped_expert_cost(op, *, hbm_policy="logical_io_once"):
     a = op.scalar_args
-    kernel_routing = a.get("route_policy") == "kernel_routing" and (
-        "routes" not in op.inputs or "weights" not in op.inputs
+    kernel_routing = a.get("moe_route_policy") == "kernel_routing" and (
+        "topk_output.topk_ids" not in op.inputs
+        or "topk_output.topk_weights" not in op.inputs
     )
     if kernel_routing:
-        x, w13, w2 = _require_contract(op, fields, ["hidden_states", "w13", "w2"])
-        ids = op.inputs.get("routes")
-        weights = op.inputs.get("weights")
-    else:
-        x, ids, weights, w13, w2 = _require_contract(
-            op, fields, ["hidden_states", "routes", "weights", "w13", "w2"]
+        x, w13, w2 = _require_contract(
+            op,
+            _EXPERT_SCALAR_FIELDS,
+            ("hidden_states", "self.w13_weight", "self.w2_weight"),
         )
-    routes = op.tensor_values.get("routes")
+        ids = op.inputs.get("topk_output.topk_ids")
+        weights = op.inputs.get("topk_output.topk_weights")
+    else:
+        x, w13, w2, ids, weights = _require_contract(
+            op,
+            _EXPERT_SCALAR_FIELDS,
+            (
+                "hidden_states",
+                "self.w13_weight",
+                "self.w2_weight",
+                "topk_output.topk_ids",
+                "topk_output.topk_weights",
+            ),
+        )
+    batch, width, tokens = (
+        a["logical_batch"],
+        a.get("query_width"),
+        a.get("logical_tokens"),
+    )
+    if tokens is None or width is not None:
+        if not _positive_ints(batch, width):
+            _fail("Actual logical batch/query width unavailable")
+        if tokens is not None and tokens != batch * width:
+            _fail("Token count differs from logical batch/query width")
+        tokens = batch * width
+    groups, num_global = (
+        a.get("moe_group_count"),
+        a.get("profile_argument_num_global_tokens"),
+    )
+    if (
+        _positive_ints(groups, num_global)
+        and num_global == x.shape[0]
+        and num_global % groups == 0
+        and (num_global // groups) % tokens == 0
+    ):
+        tokens = num_global // groups
+    if type(a["self.ep_rank"]) is not int or not _positive_ints(
+        batch, tokens, *(a[k] for k in _POS_EXPERT_KEYS)
+    ):
+        _fail("Invalid logical/expert parallel geometry")
+    _check(len(w2.shape) == 3, "Actual expert weight geometry unavailable")
+    routes = op.tensor_values.get("topk_output.topk_ids")
     route_summary = op.tensor_values.get("local_route_summary")
     if not kernel_routing and routes is None and route_summary is None:
         _fail("Actual per-call routing IDs unavailable")
     if (
-        a["route_policy"] not in ("global_expert_id", "kernel_routing")
-        or a["expert_placement"] != "trivial"
+        a["moe_route_policy"] not in ("global_expert_id", "kernel_routing")
+        or a["moe_expert_placement"] != "trivial"
     ):
         _fail("Require trivial placement with global or kernel expert routing")
-    if a["enable_eplb"] or a["redundant_experts"] != 0:
+    if a["moe_enable_eplb"] or a["self.ep_num_redundant_experts"] != 0:
         _fail("Expert redundancy and EPLB are unsupported")
-    if (a["zero_experts"], a["tp_size"]) != (0, 1) or a["dcp_size"] < 1:
+    if (a["self.zero_expert_num"], a["self.tp_size"]) != (0, 1) or a["dcp_size"] < 1:
         _fail("Expected Z0 TP1 expert geometry")
-    if a["all_to_all"] or a["shared_projection"] or not a["do_finalize"]:
+    if (
+        a["self.plan.supports_all_to_all_ep"]
+        or "shared_input" in op.inputs
+        or not a["do_finalize"]
+    ):
         _fail("Require local finalized experts without shared fusion")
-    hidden, useful, allocated = (
-        a["hidden_dim"],
-        a["useful_intermediate"],
-        a["allocated_intermediate"],
-    )
+    hidden = a["self.hidden_size"]
+    useful = a["self.profile_useful_intermediate_size"]
+    allocated = w2.shape[-1]
     if type(useful) is not int or not 0 < useful <= allocated:
         _fail("Invalid pre-padding intermediate size")
-    experts, total = a["local_experts"], a["num_experts"]
+    experts, total = a["self.num_local_experts"], a["self.num_experts"]
+    ep_size, ep_rank = a["self.ep_size"], a["self.ep_rank"]
     if (
-        not _positive_ints(experts, a["ep_size"], total)
-        or type(a["ep_rank"]) is not int
-        or experts * a["ep_size"] != total
-        or not 0 <= a["ep_rank"] < a["ep_size"]
+        not _positive_ints(experts, ep_size, total)
+        or experts * ep_size != total
+        or not 0 <= ep_rank < ep_size
     ):
         _fail("Invalid contiguous EP ownership")
     if w13.shape != (experts, 2 * allocated, hidden):
         _fail("Expert gate/up weight geometry mismatch")
     if w2.shape != (experts, hidden, allocated):
         _fail("Expert down weight geometry mismatch")
-    groups, tokens = a["group_count"], a["logical_tokens"]
     if kernel_routing:
         if len(x.shape) != 2 or x.shape[1] != hidden:
             _fail("Expected 2D hidden_states matching hidden_dim")
@@ -2387,20 +2353,16 @@ def diagnostic_grouped_experts_cost(op):
         if not _positive_ints(groups, topk):
             _fail("kernel_routing requires positive group_count and top_k")
         x_rows = x.shape[0]
-        if groups == a["ep_size"] and x_rows >= 1:
-            # Group-major layout: x contains groups * local_rows across all groups,
-            # so each EP rank owning one group processes x_rows // groups local rows.
+        if groups == ep_size and x_rows >= 1:
             _check(
                 x_rows % groups == 0,
                 "kernel_routing group-major rows must be divisible by group_count",
             )
             local_rows = x_rows // groups
-            local_count = local_rows * topk
-            eff_tokens = local_rows
+            local_count, eff_tokens = local_rows * topk, local_rows
         else:
-            local_count = round(x_rows * topk / a["ep_size"])
-            eff_tokens = max(1, round(x_rows / a["ep_size"]))
-        # Analytical expected unique local experts under uniform routing occupancy
+            local_count = round(x_rows * topk / ep_size)
+            eff_tokens = max(1, round(x_rows / ep_size))
         p_miss = max(0.0, 1.0 - float(topk) / float(experts)) ** eff_tokens
         unique = min(experts, max(1, round(experts * (1.0 - p_miss))))
         router_bytes = int(a.get("moe_router_logits_bytes") or (x_rows * experts * 4))
@@ -2419,19 +2381,25 @@ def diagnostic_grouped_experts_cost(op):
             if complete_io
             else "kernel_routing; scale descriptions unavailable"
         )
-        hbm, f = (
-            ("logical_io_once" if complete_io else "unavailable"),
-            6 * local_count * hidden * useful,
+        eff_policy = (
+            hbm_policy
+            if (complete_io and hbm_policy == "logical_io_once")
+            else "unavailable"
         )
-        ct = _matmul_compute_type(op, w13, w2)
-        w = out.logical_bytes
-        return _cost(hbm, f, r, w, "diagnostic_grouped_experts", ct=ct, extra=(note,))
+        f, w, ct = (
+            6 * local_count * hidden * useful,
+            out.logical_bytes,
+            _matmul_compute_type(op, w13, w2),
+        )
+        return _cost(eff_policy, f, r, w, "grouped_experts", ct=ct, extra=(note,))
+    if len(ids.shape) != 2 or ids.stride != (ids.shape[1], 1):
+        _fail("Expected a contiguous matrix of live routes")
     if (len(x.shape), len(weights.shape)) != (2, 2) or x.shape[1] != hidden:
         _fail("Expected grouped rows and rectangular top-k weights")
     rows, topk = weights.shape
     if not _positive_ints(groups) or rows != groups * tokens or x.shape[0] != rows:
         _fail("Invalid group-major row geometry")
-    _check(ids.shape == (rows * topk,), "Route count disagrees with live row geometry")
+    _check(ids.shape == (rows, topk), "Route count disagrees with live row geometry")
     if routes is not None:
         if len(routes) != rows * topk:
             _fail("Route count disagrees with live row geometry")
@@ -2442,7 +2410,7 @@ def diagnostic_grouped_experts_cost(op):
             e // per_group != i // (topk * tokens) for i, e in enumerate(routes)
         ):
             _fail("Expert IDs violate group-major row mapping")
-        first = a["ep_rank"] * experts
+        first = ep_rank * experts
         local = [e for e in routes if first <= e < first + experts]
         local_count, unique = len(local), len(set(local))
     else:
@@ -2463,95 +2431,14 @@ def diagnostic_grouped_experts_cost(op):
         if complete_io
         else "scale descriptions unavailable; logical byte subtotal incomplete and Estimated MBU unavailable"
     )
-    hbm, f = (
-        ("logical_io_once" if complete_io else "unavailable"),
+    eff_policy = (
+        hbm_policy
+        if (complete_io and hbm_policy == "logical_io_once")
+        else "unavailable"
+    )
+    f, w, ct = (
         6 * local_count * hidden * useful,
+        out.logical_bytes,
+        _matmul_compute_type(op, w13, w2),
     )
-    w, ct = out.logical_bytes, _matmul_compute_type(op, w13, w2)
-    return _cost(hbm, f, r, w, "diagnostic_grouped_experts", ct=ct, extra=(note,))
-
-
-def _with_hbm(cost, rule, hbm_policy):
-    hbm = cost.estimated_hbm_bytes if hbm_policy == "logical_io_once" else None
-    return replace(cost, rule=rule, estimated_hbm_bytes=hbm)
-
-
-def mla_decode_cost(op, *, hbm_policy):
-    return _with_hbm(
-        _mla_decode_cost(op, explicit_mapping=False), "mla_decode", hbm_policy
-    )
-
-
-def mla_projection_cost(op, *, hbm_policy):
-    return _with_hbm(
-        diagnostic_mla_project_value_cost(op), "mla_project_value", hbm_policy
-    )
-
-
-def _aliased(values, aliases):
-    return values | {k: values[v] for k, v in aliases.items() if v in values}
-
-
-def grouped_expert_cost(op, *, hbm_policy):
-    fields = (*_EXPERT_FIELDS.values(), "logical_batch", "dcp_size", "do_finalize")
-    kernel_routing = op.scalar_args.get("moe_route_policy") == "kernel_routing" and (
-        _EXPERT_INPUTS["routes"] not in op.inputs
-        or _EXPERT_INPUTS["weights"] not in op.inputs
-    )
-    tensors = (
-        ("hidden_states", *(_EXPERT_INPUTS[n] for n in ("w13", "w2")))
-        if kernel_routing
-        else (
-            "hidden_states",
-            *(_EXPERT_INPUTS[n] for n in ("w13", "w2", "routes", "weights")),
-        )
-    )
-    _require_contract(op, fields, tensors)
-    a = _aliased(op.scalar_args, _EXPERT_FIELDS)
-    batch, width, tokens = (
-        a["logical_batch"],
-        a.get("query_width"),
-        a.get("logical_tokens"),
-    )
-    if tokens is None or width is not None:
-        if not _positive_ints(batch, width):
-            _fail("Actual logical batch/query width unavailable")
-        if tokens is not None and tokens != batch * width:
-            _fail("Token count differs from logical batch/query width")
-        tokens = batch * width
-    groups, num_global = (
-        a.get("group_count"),
-        a.get("profile_argument_num_global_tokens"),
-    )
-    if (
-        _positive_ints(groups, num_global)
-        and num_global == op.inputs["hidden_states"].shape[0]
-        and num_global % groups == 0
-        and (num_global // groups) % tokens == 0
-    ):
-        tokens = num_global // groups
-    if type(a["ep_rank"]) is not int or not _positive_ints(
-        batch, tokens, *(a[k] for k in _POS_EXPERT_KEYS)
-    ):
-        _fail("Invalid logical/expert parallel geometry")
-    inputs = _aliased(op.inputs, _EXPERT_INPUTS)
-    w2 = inputs["w2"]
-    _check(len(w2.shape) == 3, "Actual expert weight geometry unavailable")
-    if not kernel_routing:
-        ids = inputs["routes"]
-        if len(ids.shape) != 2 or ids.stride != (ids.shape[1], 1):
-            _fail("Expected a contiguous matrix of live routes")
-        inputs["routes"] = replace(ids, shape=(prod(ids.shape),), stride=(1,))
-    a.update(
-        allocated_intermediate=w2.shape[-1],
-        logical_tokens=tokens,
-        shared_projection="shared_input" in op.inputs,
-    )
-    vals = {
-        "routes": op.tensor_values.get(_EXPERT_INPUTS["routes"]),
-        "local_route_summary": op.tensor_values.get("local_route_summary"),
-    }
-    record = replace(op, inputs=inputs, scalar_args=a, tensor_values=vals)
-    return _with_hbm(
-        diagnostic_grouped_experts_cost(record), "grouped_experts", hbm_policy
-    )
+    return _cost(eff_policy, f, r, w, "grouped_experts", ct=ct, extra=(note,))

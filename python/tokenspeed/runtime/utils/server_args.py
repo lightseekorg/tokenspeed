@@ -721,6 +721,12 @@ class ServerArgs:
     eplb_window_size: int | None = None
     eplb_balance_draft: bool | None = None
 
+    # Utilization profiler (Op / Layer / Model MFU / MBU / CommBW)
+    enable_utilization_profiler: bool = False
+    utilization_hardware_profile: str | None = None
+    utilization_profiler_ranks: list[int] | None = None
+    utilization_capture_graph_snapshots: bool = False
+
     # Dense GEMM selection is independent of routed-expert kernels.
     dense_gemm_backend: str = "auto"
     # Online W8A8 for Qwen3.5/Qwen4-Exp attention projections only.
@@ -4447,11 +4453,43 @@ class ServerArgs:
 
         self.validate_expert_placement_options()
 
+        self.validate_utilization_profiler()
+
         if not self.disable_pdl:
             os.environ.setdefault("TORCHINDUCTOR_ENABLE_PDL", "1")
             # Enable PDL for fused attention kernels.
             os.environ.setdefault("TRTLLM_ENABLE_PDL", "1")
         os.environ.setdefault("TLLM_LOG_LEVEL", "INFO")
+
+    def validate_utilization_profiler(self) -> None:
+        if not self.enable_utilization_profiler:
+            if (
+                self.utilization_hardware_profile is not None
+                or self.utilization_profiler_ranks is not None
+                or self.utilization_capture_graph_snapshots
+            ):
+                raise ValueError(
+                    "Utilization profiler options (--utilization-hardware-profile, "
+                    "--utilization-profiler-ranks, "
+                    "--utilization-capture-graph-snapshots) have no effect without "
+                    "--enable-utilization-profiler."
+                )
+            return
+        if self.utilization_profiler_ranks is not None:
+            ranks = self.utilization_profiler_ranks
+            if (
+                not ranks
+                or any(type(r) is not int or r < 0 for r in ranks)
+                or len(set(ranks)) != len(ranks)
+            ):
+                raise ValueError(
+                    "--utilization-profiler-ranks must contain distinct nonnegative integers"
+                )
+            if any(r >= self.mapping.world_size for r in ranks):
+                raise ValueError(
+                    "--utilization-profiler-ranks contains rank outside world_size "
+                    f"({self.mapping.world_size}): {ranks}"
+                )
 
     def validate_decode_extra_slots(self) -> None:
         extra = self.disaggregation_decode_extra_slots
@@ -5654,6 +5692,38 @@ class ServerArgs:
             help="'stat' counts the routes to every physical expert so the "
             "EXPERT_LOAD profile activity can dump a load record and "
             "--enable-eplb can rebalance from it.",
+        )
+        parser.add_argument(
+            "--enable-utilization-profiler",
+            action="store_true",
+            help="Arm low-overhead Op/Layer/Model utilization profiling at startup "
+            "(records static CUDA Graph node ownership with zero in-graph observer "
+            "nodes by default, then unsubscribes CUPTI until /start_profile with "
+            'activities=["UTILIZATION"]).',
+        )
+        parser.add_argument(
+            "--utilization-hardware-profile",
+            type=str,
+            default=ServerArgs.utilization_hardware_profile,
+            help="Optional hardware profile YAML/JSON path for "
+            "--enable-utilization-profiler; omitting it auto-matches the active "
+            "device against docs/hardware-profiles/.",
+        )
+        parser.add_argument(
+            "--utilization-profiler-ranks",
+            type=int,
+            nargs="+",
+            default=ServerArgs.utilization_profiler_ranks,
+            help="Global ranks enabled for --enable-utilization-profiler "
+            "(defaults to [0] for single-rank canary collection).",
+        )
+        parser.add_argument(
+            "--utilization-capture-graph-snapshots",
+            action="store_true",
+            help="Allow in-graph integer snapshot observer nodes during CUDA Graph "
+            "capture under --enable-utilization-profiler. Disabled by default so "
+            "idle serving executes zero extra GPU nodes and allocates zero capture "
+            "snapshot VRAM.",
         )
         parser.add_argument(
             "--enable-eplb",

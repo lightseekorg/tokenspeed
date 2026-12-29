@@ -30,8 +30,8 @@ import re
 import subprocess
 import threading
 import uuid
-from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -93,18 +93,14 @@ def communication_rates(row: dict, *, directional: bool):
         yield f"{title}={'N/A' if value is None else f'{value / 1e9:.3g}GB/s'}"
 
 
-def communication_diagnostics(row, *, native):
+def communication_diagnostics(row: dict[str, Any]):
     if row.get("busbw_missing_reason"):
         yield f"comm N/A: {row['busbw_missing_reason']}"
     reason = row.get("estimated_comm_utilization_missing_reason")
-    if reason or (native and row.get("estimated_comm_utilization") is None):
-        yield "comm util N/A: " + (
-            reason or "communication normalization metadata unavailable"
-        )
+    if reason:
+        yield f"comm util N/A: {reason}"
     if row.get("estimated_comm_utilization_warning"):
         yield row["estimated_comm_utilization_warning"]
-    if native and row.get("estimated_comm_reference_efficiency_warning"):
-        yield row["estimated_comm_reference_efficiency_warning"]
 
 
 _ROUTE = ("transport", "topology", "backend", "algorithm", "protocol")
@@ -563,27 +559,127 @@ class HardwareProfile:
         )
 
     @classmethod
-    def from_json(cls, path: str | Path) -> HardwareProfile:
-        return cls.from_file(path)
+    def default_profile_dirs(cls) -> tuple[Path, ...]:
+        """Return candidate directories containing built-in hardware profile YAMLs."""
+        candidates: list[Path] = []
+        for parent in Path(__file__).resolve().parents:
+            cand = parent / "docs" / "hardware-profiles"
+            if cand.is_dir():
+                candidates.append(cand)
+                break
+        cwd_cand = Path.cwd() / "docs" / "hardware-profiles"
+        if cwd_cand.is_dir() and cwd_cand.resolve() not in {
+            c.resolve() for c in candidates
+        }:
+            candidates.append(cwd_cand)
+        return tuple(candidates)
 
     @classmethod
-    def from_selection(cls, path: str | Path | None) -> HardwareProfile:
-        env_path = os.environ.get("TOKENSPEED_PROFILE_HARDWARE")
-        selected = env_path if path is None else path
-        if not selected:
-            raise ValueError("Supply --hardware or TOKENSPEED_PROFILE_HARDWARE")
-        profile = cls.from_file(selected)
-        expected = os.environ.get("TOKENSPEED_PROFILE_HARDWARE_SHA256")
-        if (
-            expected is not None
-            and env_path is not None
-            and Path(env_path).resolve() == Path(selected).resolve()
-            and profile.input_snapshot["sha256"] != expected
-        ):
-            raise ValueError(
-                "Worker hardware profile SHA256 differs from launcher selection"
+    def auto_discover(
+        cls,
+        device: Any = None,
+        *,
+        search_dirs: Sequence[str | Path] | None = None,
+    ) -> tuple[HardwareProfile, Path]:
+        """Match the active accelerator to a unique built-in structured hardware profile."""
+        import torch
+
+        hint = "supply --utilization-hardware-profile <path>"
+        dev_obj = (
+            torch.device(device)
+            if device is not None and not isinstance(device, int)
+            else None
+        )
+        dev_type = dev_obj.type if dev_obj is not None else "cuda"
+        dirs = (
+            tuple(Path(d) for d in search_dirs)
+            if search_dirs is not None
+            else cls.default_profile_dirs()
+        )
+        candidates = sorted(
+            {
+                p.resolve()
+                for root in dirs
+                if root.is_dir()
+                for p in root.iterdir()
+                if p.is_file() and p.suffix.lower() in {".yaml", ".yml", ".json"}
+            }
+        )
+        if not candidates:
+            raise ValueError(f"No built-in hardware profiles found; {hint}")
+
+        if dev_type == "cuda":
+            if not torch.cuda.is_available():
+                raise ValueError(f"CUDA is unavailable for auto-discovery; {hint}")
+            dev_idx = (
+                dev_obj.index
+                if dev_obj is not None and dev_obj.index is not None
+                else (
+                    device if isinstance(device, int) else torch.cuda.current_device()
+                )
             )
-        return profile
+            props = torch.cuda.get_device_properties(dev_idx)
+            obs_name, mem_gb = str(props.name), props.total_memory / 1e9
+            vendors, mem_tol, require_full = {"NVIDIA"}, 0.10, True
+        elif dev_type == "npu":
+            npu_mod = getattr(torch, "npu", None)
+            if npu_mod is None or not npu_mod.is_available():
+                raise ValueError(f"torch.npu is unavailable for auto-discovery; {hint}")
+            props = npu_mod.get_device_properties(device)
+            obs_name = str(
+                getattr(props, "name", None) or npu_mod.get_device_name(device)
+            )
+            total_mem = getattr(props, "total_memory", None)
+            mem_gb = None if total_mem is None else total_mem / 1e9
+            vendors, mem_tol, require_full = {"Huawei", "Ascend"}, 0.15, False
+        else:
+            raise ValueError(
+                f"Hardware profile auto-discovery is unsupported for {dev_type!r}; {hint}"
+            )
+
+        matches: list[tuple[HardwareProfile, Path]] = []
+        for path in candidates:
+            try:
+                profile = cls.from_file(path)
+            except ValueError:
+                continue
+            dev = profile.device
+            if (
+                not profile.is_structured
+                or dev is None
+                or dev.get("vendor") not in vendors
+            ):
+                continue
+            check_name = (
+                obs_name.removesuffix("-3e")
+                if dev.get("sku") == "H20" and dev.get("memory_gb") == 141
+                else obs_name
+            )
+            if check_name not in dev.get("match_names", ()):
+                continue
+            if mem_gb is not None:
+                expected_gb = dev["memory_gb"]
+                if not (
+                    expected_gb * (1 - mem_tol) <= mem_gb <= expected_gb * (1 + mem_tol)
+                ):
+                    continue
+            if require_full and dev.get("partition") != "full_device":
+                continue
+            matches.append((profile, path))
+
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            mem_desc = f" ({mem_gb:.1f} GB)" if mem_gb is not None else ""
+            raise ValueError(
+                f"No built-in hardware profile matched {dev_type.upper()} device "
+                f"{obs_name!r}{mem_desc}; {hint}"
+            )
+        names = ", ".join(p.name for _, p in matches)
+        raise ValueError(
+            f"Multiple built-in hardware profiles matched {dev_type.upper()} device "
+            f"{obs_name!r}: {names}; {hint}"
+        )
 
     def validate_device(self, observed: dict[str, Any]) -> HardwareProfile:
         board_fields = ("sku", "form_factor", "memory_gb", "power_watts")
@@ -629,37 +725,6 @@ class HardwareProfile:
                 "verified_fields": verified,
                 "unverified_fields": [k for k in board_fields if k not in verified],
             },
-        )
-
-    def matches_validated_cuda_device(self, device: Any) -> bool:
-        """Return True if this structured profile already proved identity for device."""
-        if not self.is_structured or not isinstance(self.selection, dict):
-            return False
-        if self.selection.get("status") != "explicit_selection_checked":
-            return False
-        observed = self.selection.get("observed")
-        if not isinstance(observed, dict):
-            return False
-        evidence = observed.get("partition_evidence")
-        if (
-            not isinstance(evidence, dict)
-            or evidence.get("method") != "CUDA UUID matched to nvidia-smi -L"
-        ):
-            return False
-        import torch
-
-        props = torch.cuda.get_device_properties(device)
-        raw_uuid = getattr(props, "uuid", None)
-        cuda_uuid = (
-            str(uuid.UUID(bytes=raw_uuid))
-            if isinstance(raw_uuid, bytes) and len(raw_uuid) == 16
-            else (str(raw_uuid) if raw_uuid is not None else None)
-        )
-        return (
-            cuda_uuid is not None
-            and observed.get("uuid") == cuda_uuid
-            and observed.get("name") == props.name
-            and observed.get("total_memory_bytes") == props.total_memory
         )
 
     def validate_cuda_device(self, device: Any) -> HardwareProfile:
@@ -742,26 +807,6 @@ class HardwareProfile:
             f"Runtime hardware validation is unsupported for device type {dev_type!r}; "
             "supply an independently verified observation to validate_device()"
         )
-
-
-def hardware_for_analysis(
-    recorded: dict[str, Any], path: str | Path | None
-) -> HardwareProfile:
-    profile = HardwareProfile(**recorded)
-    if not profile.is_structured and profile.selection is None:
-        profile = profile.validate_device({})
-    if path is not None:
-        selected = HardwareProfile.from_file(path)
-        if profile != selected:
-            raise ValueError("Offline hardware selection differs from the capture")
-        if (
-            profile.input_snapshot is not None
-            and profile.input_snapshot["sha256"] != selected.input_snapshot["sha256"]
-        ):
-            raise ValueError("Offline hardware input SHA256 differs from the capture")
-        if profile.input_snapshot is None:
-            profile = replace(selected, selection=profile.selection)
-    return profile
 
 
 @dataclass(frozen=True)
@@ -1742,16 +1787,8 @@ def _communication_details(metrics: dict[str, Any]) -> str:
         parts.append(
             f"modeled payload direction={metrics['communication_bottleneck_direction']}"
         )
-    parts.extend(communication_diagnostics(metrics, native=False))
+    parts.extend(communication_diagnostics(metrics))
     return " | ".join(parts)
-
-
-def communication_label(metrics: dict[str, Any]) -> str:
-    label, details = (
-        communication_utilization_label(metrics),
-        _communication_details(metrics),
-    )
-    return f"{label} | {details}" if details else label
 
 
 def invalidate_metrics(metrics: dict, reason: str, *, partial: bool) -> None:
@@ -2180,153 +2217,6 @@ def _torch_trace_args(row: dict[str, Any]) -> dict[str, Any]:
     return args
 
 
-def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -> dict:
-    """Add rank-local projected GPU ranges to a Kineto Chrome trace."""
-    from tokenspeed_kernel.op_profile import PROFILE_METADATA_COPY_LABEL
-
-    labels = {r["trace_label"] for r in report["ops"] + report["layers"]}
-    scopes, launches, copies, activity = {}, [], [], defaultdict(list)
-    for event in trace["traceEvents"]:
-        if event["ph"] != "X":
-            continue
-        cat, ident = event.get("cat"), event.get("args", {}).get("correlation")
-        if cat == "user_annotation" and event["name"] in labels:
-            if event["name"] in scopes:
-                raise ValueError("Duplicate TokenSpeed scope in Torch trace")
-            scopes[event["name"]] = event
-        elif cat == "user_annotation" and event["name"] == PROFILE_METADATA_COPY_LABEL:
-            copies.append(event)
-        elif ident is not None:
-            if cat in ("cuda_runtime", "cuda_driver"):
-                launches.append(event)
-            elif cat in ("kernel", "gpu_memcpy", "gpu_memset"):
-                activity[ident].append(event)
-    if not labels or scopes.keys() != labels:
-        raise ValueError("Torch trace does not match the recorded scopes")
-    threads = {(e["pid"], e["tid"]) for e in scopes.values()}
-    if len(threads) != 1:
-        raise ValueError("Expected a single eager recording thread")
-    launches = sorted(
-        (e["ts"], e["args"]["correlation"])
-        for e in launches
-        if (e["pid"], e["tid"]) in threads
-    )
-    times = [ts for ts, _ in launches]
-    excluded = {
-        key
-        for copy in copies
-        if (copy["pid"], copy["tid"]) in threads
-        for _, key in launches[
-            bisect_left(times, copy["ts"]) : bisect_left(
-                times, copy["ts"] + copy["dur"]
-            )
-        ]
-    }
-    norm_by_corr: dict[Any, list[dict[str, Any]]] = defaultdict(list)
-    all_non_observer_evs: list[dict[str, Any]] = []
-    observer_ivs_ns: list[tuple[float, float]] = []
-    for _, key in launches:
-        for e in activity[key]:
-            if e["dur"] <= 0:
-                continue
-            s_ns = e["ts"] * 1000.0
-            e_ns = (e["ts"] + e["dur"]) * 1000.0
-            if key in excluded:
-                observer_ivs_ns.append((s_ns, e_ns))
-            else:
-                rec = {
-                    "name": e["name"],
-                    "device": e["pid"],
-                    "stream": e["tid"],
-                    "start_ns": s_ns,
-                    "end_ns": e_ns,
-                }
-                norm_by_corr[key].append(rec)
-                all_non_observer_evs.append(rec)
-    pdl_by_event = compute_pdl_event_attribution(all_non_observer_evs)
-
-    timings, spans, devices = [], {}, set()
-    for label, event in scopes.items():
-        start, end = event["ts"], event["ts"] + event["dur"]
-        gpu = [
-            e
-            for _, key in launches[bisect_left(times, start) : bisect_left(times, end)]
-            if key not in excluded
-            for e in activity[key]
-            if e["dur"] > 0
-        ]
-        norm_gpu = [
-            rec
-            for _, key in launches[bisect_left(times, start) : bisect_left(times, end)]
-            if key not in excluded
-            for rec in norm_by_corr[key]
-        ]
-        duration_ns = 0.0
-        pdl_wait_ns = 0.0
-        excl_ns: float | None = None
-        concurrent_ns = 0.0
-        obs_overhead_ns = 0.0
-        if gpu:
-            devices.update(e["pid"] for e in gpu)
-            first = min(e["ts"] for e in gpu)
-            raw_dur = max(e["ts"] + e["dur"] for e in gpu) - first
-            spans[label] = (first, raw_dur)
-            raw_dur_ns = raw_dur * 1000.0
-            obs_overhead_ns = subtract_observer_overhead_ns(
-                [(rec["start_ns"], rec["end_ns"]) for rec in norm_gpu],
-                observer_ivs_ns,
-                first * 1000.0,
-                (first + raw_dur) * 1000.0,
-            )
-            duration_ns = (
-                max(1.0, raw_dur_ns - obs_overhead_ns) if raw_dur_ns > 0 else 0.0
-            )
-            pdl_wait_ns = sum(pdl_by_event[id(rec)][0] for rec in norm_gpu)
-            if pdl_wait_ns > 0:
-                excl_ns = sum(pdl_by_event[id(rec)][1] for rec in norm_gpu)
-            concurrent_ns = compute_concurrent_overlap_ns(norm_gpu)
-        timings.append(
-            ScopeTiming(
-                label,
-                round(start * 1000),
-                round(end * 1000),
-                duration_ns,
-                None if gpu else "no correlated CUDA activity",
-                pdl_wait_ns=pdl_wait_ns,
-                exclusive_gpu_duration_ns=excl_ns,
-                concurrent_overlap_ns=concurrent_ns,
-                observer_overhead_ns=obs_overhead_ns,
-                gpu_events=tuple(norm_gpu),
-            )
-        )
-    if len(devices) > 1:
-        raise ValueError("A rank-local trace requires one CUDA device")
-    rows = analyze_utilization(report, timings, hardware)
-    events = [
-        {
-            "name": row["nvtx_label"],
-            "cat": "tokenspeed",
-            "ph": "X",
-            "pid": f"TokenSpeed rank {report['rank']}",
-            "tid": (
-                "Op"
-                if row["kind"] == "op"
-                else ("Model" if row["layer_id"] is None else "Layer")
-            ),
-            "ts": spans[row["trace_label"]][0],
-            "dur": spans[row["trace_label"]][1],
-            "args": _torch_trace_args(row),
-        }
-        for row in rows
-        if row["trace_label"] in spans
-    ]
-    return {
-        **trace,
-        "traceEvents": [*trace["traceEvents"], *events],
-        "tokenspeed": {"scopes": rows},
-    }
-
-
 class ProfileWindow:
     """Bounded serving-step selection window (supports repeatable start/stop cycles)."""
 
@@ -2336,14 +2226,38 @@ class ProfileWindow:
         self.active = self._started = False
         self.observed = self.selected = 0
         self.window_count = 0
+        self._active_start_step: int = start_step
+        self._active_num_steps: int | None = num_steps
 
-    def start(self) -> None:
+    @property
+    def effective_start_step(self) -> int:
+        return self._active_start_step
+
+    @property
+    def effective_num_steps(self) -> int | None:
+        return self._active_num_steps
+
+    def start(
+        self,
+        *,
+        start_step: int | None = None,
+        num_steps: int | None = None,
+        unbounded: bool = False,
+    ) -> None:
         if self.active:
             raise ValueError("A utilization window is already active")
         if self._started and not self.repeatable:
             raise ValueError(
                 "A utilization run has one window; choose a new run/output to profile again"
             )
+        if start_step is not None and (type(start_step) is not int or start_step < 1):
+            raise ValueError("start_step must be a positive integer")
+        if num_steps is not None and (type(num_steps) is not int or num_steps < 1):
+            raise ValueError("num_steps must be a positive integer")
+        self._active_start_step = self.start_step if start_step is None else start_step
+        self._active_num_steps = (
+            None if unbounded else (self.num_steps if num_steps is None else num_steps)
+        )
         self.observed = 0
         self.selected = 0
         self._started = self.active = True
@@ -2353,10 +2267,15 @@ class ProfileWindow:
         if not self.active:
             return False
         self.observed += 1
-        if self.start_step <= self.observed < self.start_step + self.num_steps:
-            self.selected += 1
-            return True
-        return False
+        if self.observed < self._active_start_step:
+            return False
+        if (
+            self._active_num_steps is not None
+            and self.observed >= self._active_start_step + self._active_num_steps
+        ):
+            return False
+        self.selected += 1
+        return True
 
     def stop(self) -> None:
         self.active = False

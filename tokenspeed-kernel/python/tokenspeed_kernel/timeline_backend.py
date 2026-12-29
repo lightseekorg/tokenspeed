@@ -143,7 +143,7 @@ def register_timeline_backend(
     """Register a utilization timeline backend by name.
 
     External plugins (e.g., Ascend NPU MSTX/ACLGraph or TPU XProf adapters) call
-    this at plugin load time to expose their backend to ``TOKENSPEED_TIMELINE_CONFIG``.
+    this at plugin load time to expose their backend to ``--enable-utilization-profiler``.
     """
     if name in _BACKENDS and not replace:
         raise ValueError(f"Timeline backend {name!r} is already registered")
@@ -180,14 +180,6 @@ def _create_cupti_backend(**kwargs: Any):
     return CuptiTimelineSession(**kwargs)
 
 
-register_timeline_backend(
-    "torch",
-    supported_devices=("cuda",),
-    attribution_granularity="op_and_layer",
-    supports_graph=False,
-    requires_eager=True,
-    factory=None,
-)
 register_timeline_backend(
     "cupti",
     supported_devices=("cuda",),

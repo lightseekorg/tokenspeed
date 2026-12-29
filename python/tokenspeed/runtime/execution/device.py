@@ -1476,37 +1476,43 @@ class DeviceHandle:
             executor.mark_remote_cache_ready(remote_cache_slot)
 
     def utilization_backend(self) -> str | None:
-        """Return the configured utilization profiling backend ('torch' or 'cupti'), if any."""
-        profile = getattr(self._executor, "utilization_profile", None)
-        if profile is not None:
-            return profile.config.backend
-        return None
+        """Return the configured utilization profiling backend name, if active on this rank."""
+        profile = self._executor.utilization_profile
+        return None if profile is None else profile.config.backend
 
-    def start_utilization_window(self, *, window_id: str | None = None) -> None:
+    def start_utilization_window(
+        self,
+        *,
+        window_id: str | None = None,
+        output_dir: str | None = None,
+        run_id: str | None = None,
+        start_step: int | None = None,
+        num_steps: int | None = None,
+        unbounded: bool = False,
+    ) -> None:
         """Start a configured utilization profiling window."""
-        profile = getattr(self._executor, "utilization_profile", None)
+        profile = self._executor.utilization_profile
         if profile is not None:
-            profile.start_window(window_id=window_id)
+            profile.start_window(
+                window_id=window_id,
+                output_dir=output_dir,
+                run_id=run_id,
+                start_step=start_step,
+                num_steps=num_steps,
+                unbounded=unbounded,
+            )
 
     def stop_utilization_window(self, *, suffix: str | None = None) -> None:
         """Flush CPU-ready profile records and export the active window."""
-        profile = getattr(self._executor, "utilization_profile", None)
+        profile = self._executor.utilization_profile
         if profile is not None:
             profile.stop_window(suffix=suffix)
 
     def abort_utilization_window(self) -> None:
         """Idempotently unwind a started utilization window after a peer startup failure."""
-        profile = getattr(self._executor, "utilization_profile", None)
+        profile = self._executor.utilization_profile
         if profile is not None:
             profile.abort_window()
-
-    def annotate_utilization_torch_trace(self, trace_path: str) -> str | None:
-        """Annotate an exported torch.profiler Chrome trace with Op/Layer MFU and MBU."""
-        profile = getattr(self._executor, "utilization_profile", None)
-        if profile is not None:
-            summary = profile.annotate_torch_trace_file(trace_path)
-            return str(summary) if summary is not None else None
-        return None
 
     def reset_expert_load(self) -> None:
         """Zero the router's expert load counters, ordered against forwards.

@@ -242,10 +242,7 @@ class Profiler:
         # Rendezvous buffer for _profile_sync, allocated once -- see
         # _profile_sync.
         self._profile_sync_buf = torch.zeros(1, dtype=torch.int32, device="cpu")
-        # Tracks active utilization window state and completed window count.
-        self._timeline_window_started = False
-        self._timeline_window_count = 0
-        self._startup_utilization_backend = self._read_configured_utilization_backend()
+        self._utilization_window_count = 0
         self.init_profiler()
 
     def note_forward(self, forward_mode: ForwardMode) -> None:
@@ -268,51 +265,8 @@ class Profiler:
         self.profile_by_stage: bool = False
         self.profile_in_progress: bool = False
         self.viztracer = None
-        self._active_utilization_backend: str | None = None
-        self._active_utilization_window: bool = False
-        self._window_state_bound: bool = False
-
-    def _read_configured_utilization_backend(self) -> str | None:
-        cfg_path = os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
-        if not cfg_path:
-            return None
-        if self._device is not None:
-            backend = self._device.utilization_backend()
-            if backend is not None:
-                return backend
-        try:
-            data = json.loads(Path(cfg_path).read_text())
-        except (OSError, ValueError):
-            return None
-        if isinstance(data, dict):
-            backend = data.get("backend")
-            if isinstance(backend, str):
-                from tokenspeed_kernel.timeline_backend import get_timeline_backend
-
-                if get_timeline_backend(backend) is not None:
-                    return backend
-        return None
-
-    def _configured_utilization_backend(self) -> str | None:
-        startup = getattr(self, "_startup_utilization_backend", None)
-        if startup is not None:
-            return startup
-        return self._read_configured_utilization_backend()
-
-    def _timeline_start_error(self, *, profile_by_stage: bool) -> str | None:
-        if not os.environ.get("TOKENSPEED_TIMELINE_CONFIG"):
-            return None
-        if profile_by_stage:
-            return (
-                "Utilization timelines do not support profile_by_stage; "
-                "use explicit start_step/num_steps or /stop_profile windows."
-            )
-        if self._timeline_window_started:
-            return (
-                "A utilization timeline window is already active; "
-                "call /stop_profile before starting another window."
-            )
-        return None
+        self._active_utilization_suffix: str | None = None
+        self._requested_num_steps: int | None = None
 
     def _validate_init_profile(
         self,
@@ -320,24 +274,35 @@ class Profiler:
         activities: list[str],
         profile_by_stage: bool,
     ) -> str | None:
-        timeline_error = self._timeline_start_error(profile_by_stage=profile_by_stage)
-        if timeline_error is not None:
-            return timeline_error
         if self.profile_in_progress:
             return "Profiling is already in progress. Call /stop_profile first."
 
         # All validation must precede any state mutation: the event loop runs
         # _profile_batch_predicate on every batch, so a rejected request that
         # left partial profiler state behind would crash the scheduler.
-        if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and not activities:
-            return "Utilization timelines require at least one profiling activity."
-        if self._configured_utilization_backend() == "torch" and not (
-            "CPU" in activities and "GPU" in activities
-        ):
-            return (
-                "Torch utilization timelines require both CPU and GPU "
-                "torch.profiler activities."
+        if "UTILIZATION" in activities:
+            if profile_by_stage:
+                return (
+                    "UTILIZATION profiling does not support profile_by_stage; "
+                    "use explicit start_step/num_steps or /stop_profile windows."
+                )
+            if not bool(
+                getattr(self.server_args, "enable_utilization_profiler", False)
+            ):
+                return (
+                    "UTILIZATION profiling requires starting the server with "
+                    "--enable-utilization-profiler."
+                )
+            conflicting = sorted(
+                {"CPU", "GPU", "PROTON", "CUDA_PROFILER"} & set(activities)
             )
+            if conflicting:
+                return (
+                    f"UTILIZATION cannot be combined with {', '.join(conflicting)} "
+                    "in the same window: CUPTI supports only one GPU profiling "
+                    "client per process. Run them in separate /start_profile "
+                    "windows instead."
+                )
         gpu_activities = sorted({"GPU", "PROTON"} & set(activities))
         if (
             gpu_activities
@@ -455,6 +420,7 @@ class Profiler:
         self.torch_profiler_record_shapes = record_shapes
         self.profiler_activities = activities
         self.profile_id = profile_id
+        self._requested_num_steps = num_steps
 
         if start_step:
             self.profiler_start_forward_ct = max(start_step, self.forward_ct + 1)
@@ -480,27 +446,7 @@ class Profiler:
     def start_profile(
         self, stage: ForwardMode | None = None
     ) -> ProfileReqOutput | None:
-        timeline_error = self._timeline_start_error(
-            profile_by_stage=self.profile_by_stage or stage is not None
-        )
-        if timeline_error is not None:
-            return ProfileReqOutput(success=False, message=timeline_error)
-
         activities = self.profiler_activities
-        utilization_backend = self._configured_utilization_backend()
-        timeline_window_active = bool(os.environ.get("TOKENSPEED_TIMELINE_CONFIG"))
-        if utilization_backend == "torch" and (
-            activities is None or not ("CPU" in activities and "GPU" in activities)
-        ):
-            self.init_profiler()
-            return ProfileReqOutput(
-                success=False,
-                message=(
-                    "Torch utilization timelines require both CPU and GPU "
-                    "torch.profiler activities."
-                ),
-            )
-
         stage_str = f" for {stage.name}" if stage else ""
         stage_suffix = f"-{stage.name}" if stage else ""
 
@@ -511,12 +457,9 @@ class Profiler:
             "CPU": torch.profiler.ProfilerActivity.CPU,
             "GPU": torch.profiler.ProfilerActivity.CUDA,
         }
-        if utilization_backend is not None and utilization_backend != "torch":
-            torchprof_activities = []
-        else:
-            torchprof_activities = [
-                activity_map[a] for a in activities if a in activity_map
-            ]
+        torchprof_activities = [
+            activity_map[a] for a in activities if a in activity_map
+        ]
 
         host_spans_started = False
         if torchprof_activities:
@@ -538,18 +481,21 @@ class Profiler:
                 self._host_spans.start()
                 host_spans_started = True
 
-        if timeline_window_active:
-            # Start the window after torch.profiler is armed (so every torch
-            # scope falls inside the trace) and before cudaProfilerStart().
+        window_suffix: str | None = None
+        if "UTILIZATION" in activities:
             local_util_error: Exception | None = None
+            next_window_count = self._utilization_window_count + 1
+            window_suffix = self.profile_id or f"w{next_window_count}"
             if self._device is not None:
                 try:
-                    next_window_count = self._timeline_window_count + 1
-                    if next_window_count > 1:
-                        win_suffix = self.profile_id or f"w{next_window_count}"
-                        self._device.start_utilization_window(window_id=win_suffix)
-                    else:
-                        self._device.start_utilization_window()
+                    self._device.start_utilization_window(
+                        window_id=window_suffix,
+                        output_dir=self.profiler_output_dir,
+                        run_id=self.profile_id,
+                        start_step=1,
+                        num_steps=self._requested_num_steps,
+                        unbounded=self._requested_num_steps is None,
+                    )
                 except Exception as exc:
                     logger.exception("Failed to start utilization window")
                     local_util_error = exc
@@ -562,18 +508,6 @@ class Profiler:
                         self._device.abort_utilization_window()
                     except Exception:
                         logger.exception("Failed to unwind utilization window")
-                if self.torch_profiler is not None:
-                    try:
-                        self.torch_profiler.stop()
-                    except Exception:
-                        logger.exception("Failed to stop torch profiler on unwind")
-                    finally:
-                        self.torch_profiler = None
-                if host_spans_started and self._host_spans is not None:
-                    try:
-                        self._host_spans.stop()
-                    except Exception:
-                        logger.exception("Failed to stop host spans on unwind")
                 self.init_profiler()
                 detail = (
                     f"{local_util_error}"
@@ -582,11 +516,9 @@ class Profiler:
                 )
                 return ProfileReqOutput(
                     success=False,
-                    message=f"Failed to start utilization window: {detail}. "
-                    "Start a fresh engine/run to retry.",
+                    message=f"Failed to start utilization window: {detail}",
                 )
-            self._timeline_window_started = True
-            self._timeline_window_count += 1
+            self._utilization_window_count += 1
 
         if "MEM" in activities:
             torch.cuda.memory._record_memory_history(max_entries=100000)
@@ -620,14 +552,6 @@ class Profiler:
                         stop_profiling()
                     except Exception:
                         logger.exception("Failed to stop Proton profiling on unwind")
-                if timeline_window_active and self._device is not None:
-                    try:
-                        self._device.abort_utilization_window()
-                    except Exception:
-                        logger.exception(
-                            "Failed to unwind utilization window after Proton failure"
-                        )
-                    self._timeline_window_started = False
                 if self.torch_profiler is not None:
                     try:
                         self.torch_profiler.stop()
@@ -681,9 +605,7 @@ class Profiler:
                     f"{self.profiler_output_dir!s} (with profile id: "
                     f"{self.profile_id!s})",
                 )
-            self._active_utilization_backend = utilization_backend
-            self._active_utilization_window = timeline_window_active
-            self._window_state_bound = True
+            self._active_utilization_suffix = window_suffix
             self.profile_in_progress = True
 
         return ProfileReqOutput(success=True, message="Succeeded")
@@ -721,46 +643,12 @@ class Profiler:
             stage_suffix = f"-{stage.name}" if stage else ""
             logger.info(f"Stop profiling{stage_suffix!s}...")
 
-            if getattr(self, "_window_state_bound", False):
-                utilization_backend = self._active_utilization_backend
-                utilization_window_active = self._active_utilization_window
-            else:
-                utilization_backend = (
-                    self._active_utilization_backend
-                    if self._active_utilization_backend is not None
-                    else self._configured_utilization_backend()
-                )
-                utilization_window_active = self._active_utilization_window or bool(
-                    os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
-                )
-            utilization_stopped = False
-            torch_util_error: Exception | None = None
-            peer_torch_util_error = False
             util_error: Exception | None = None
             peer_util_error = False
 
             if self.torch_profiler is not None:
                 try:
                     self.torch_profiler.stop()
-                    if utilization_backend == "torch":
-                        utilization_stopped = True
-                        if self._device is not None:
-                            try:
-                                if self._timeline_window_count > 1:
-                                    win_suffix = (
-                                        self.profile_id
-                                        or f"w{self._timeline_window_count}"
-                                    )
-                                    self._device.stop_utilization_window(
-                                        suffix=win_suffix
-                                    )
-                                else:
-                                    self._device.stop_utilization_window()
-                            except Exception as exc:
-                                logger.exception(
-                                    "Failed to stop Torch utilization window"
-                                )
-                                torch_util_error = exc
                     trace_path = os.path.join(
                         self.profiler_output_dir,
                         f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
@@ -776,31 +664,8 @@ class Profiler:
                             threads,
                             os.getpid(),
                         )
-                    if (
-                        utilization_backend == "torch"
-                        and self._device is not None
-                        and torch_util_error is None
-                    ):
-                        try:
-                            summary_path = (
-                                self._device.annotate_utilization_torch_trace(
-                                    trace_path
-                                )
-                            )
-                            if summary_path is not None:
-                                logger.info(
-                                    f"Annotated torch trace {trace_path} with Op/Layer MFU & MBU; "
-                                    f"summary written to {summary_path}"
-                                )
-                        except Exception as exc:
-                            logger.exception(
-                                "Failed to annotate torch trace with utilization metrics"
-                            )
-                            torch_util_error = exc
                 finally:
-                    peer_torch_util_error = self._profile_sync(
-                        local_error=torch_util_error is not None
-                    )
+                    self._profile_sync()
 
             if (
                 self.profiler_activities is not None
@@ -813,16 +678,12 @@ class Profiler:
                 torch.cuda.memory._dump_snapshot(memory_profile_path)
                 torch.cuda.memory._record_memory_history(enabled=None)
 
-            if not utilization_stopped and utilization_window_active:
+            if self._active_utilization_suffix is not None:
                 try:
                     if self._device is not None:
-                        if self._timeline_window_count > 1:
-                            win_suffix = (
-                                self.profile_id or f"w{self._timeline_window_count}"
-                            )
-                            self._device.stop_utilization_window(suffix=win_suffix)
-                        else:
-                            self._device.stop_utilization_window()
+                        self._device.stop_utilization_window(
+                            suffix=self._active_utilization_suffix
+                        )
                 except Exception as exc:
                     logger.exception("Failed to stop utilization window")
                     util_error = exc
@@ -874,16 +735,6 @@ class Profiler:
                     f"Profiling done. Traces are saved to: {self.profiler_output_dir!s}",
                 )
 
-            if torch_util_error is not None:
-                return ProfileReqOutput(
-                    success=False,
-                    message=f"Failed to finalize Torch utilization profiling: {torch_util_error}",
-                )
-            if peer_torch_util_error:
-                return ProfileReqOutput(
-                    success=False,
-                    message="Failed to finalize Torch utilization profiling on a peer rank.",
-                )
             if util_error is not None:
                 return ProfileReqOutput(
                     success=False,
@@ -904,10 +755,8 @@ class Profiler:
             self.torch_profiler = None
             self.profile_in_progress = False
             self.profiler_start_forward_ct = None
-            self._active_utilization_backend = None
-            self._active_utilization_window = False
-            self._timeline_window_started = False
-            self._window_state_bound = False
+            self._active_utilization_suffix = None
+            self._requested_num_steps = None
 
     def _profile_batch_predicate(self, forward_mode=None):
         """Check and toggle profiling based on forward step count.

@@ -34,10 +34,12 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 from collections import defaultdict
 from collections.abc import Iterator
@@ -59,6 +61,8 @@ from tokenspeed_kernel.profile_utilization import (
     compute_pdl_event_attribution,
     subtract_observer_overhead_ns,
 )
+
+logger = logging.getLogger(__name__)
 
 _CPP_SOURCE = r"""
 #define PY_SSIZE_T_CLEAN
@@ -980,13 +984,21 @@ class GraphCapture:
         max_scopes: int,
         metadata: dict,
         modules: list,
+        capture_integer_snapshots: bool = True,
     ):
         self.session, self.costs, self.hardware = session, costs, hardware
         self.capture_id, self.graph_key, self.nodes = capture_id, graph_key, nodes
         self.max_metadata_bytes, self.max_scopes = max_metadata_bytes, max_scopes
         self.metadata, self.modules = metadata, modules
-        self.storage = torch.zeros(
-            max_metadata_bytes, dtype=torch.uint8, device=torch.cuda.current_device()
+        self.capture_integer_snapshots = bool(capture_integer_snapshots)
+        self.storage = (
+            torch.zeros(
+                max_metadata_bytes,
+                dtype=torch.uint8,
+                device=torch.cuda.current_device(),
+            )
+            if self.capture_integer_snapshots and max_metadata_bytes > 0
+            else None
         )
         self.used = 0
         self.snapshots: list[IntegerSnapshot] = []
@@ -1076,6 +1088,7 @@ class GraphCapture:
             "graph_node_types": [self.nodes.node_types[n] for n in sorted(all_nodes)],
             "graph_node_type_api": "cudaGraphNodeGetType",
             "observer_graph_node_ids": sorted(self.observer_nodes),
+            "capture_integer_snapshots": self.capture_integer_snapshots,
             "integer_snapshots": [asdict(i) for i in self.snapshots],
             "integer_metadata_bytes": self.used,
             "unavailable_integer_metadata": self.unavailable,
@@ -1083,6 +1096,16 @@ class GraphCapture:
         }
 
     def snapshot_integer_selection(self, producer, target, inputs, name) -> None:
+        if not self.capture_integer_snapshots:
+            target[name] = None
+            self.unavailable.append(
+                {
+                    "trace_label": str(id(target)),
+                    "name": name,
+                    "reason": "graph_integer_snapshots_disabled_for_zero_idle_overhead",
+                }
+            )
+            return
         from tokenspeed_kernel.op_profile import _snapshot_selection
 
         with self.observer_scope():
@@ -1092,13 +1115,22 @@ class GraphCapture:
         self, source: torch.Tensor, target: dict, name: str
     ) -> None:
         target[name] = None
+        if not self.capture_integer_snapshots:
+            self.unavailable.append(
+                {
+                    "trace_label": str(id(target)),
+                    "name": name,
+                    "reason": "graph_integer_snapshots_disabled_for_zero_idle_overhead",
+                }
+            )
+            return
         start = (self.used + 7) // 8 * 8
         end = start + source.numel() * source.element_size()
         if source.device.type != "cuda":
             reason = "cpu_integer_argument_not_dynamic_capture_bound"
         elif source.device.index != torch.cuda.current_device():
             reason = "integer_argument_on_other_device"
-        elif end > self.max_metadata_bytes:
+        elif self.storage is None or end > self.max_metadata_bytes:
             reason = "capture_metadata_byte_capacity"
         else:
             reason = None
@@ -1276,10 +1308,6 @@ class CuptiTimelineSession:
     def on_capture_complete(self) -> None:
         """Release the CUPTI subscriber slot after graph capture; clone map stays valid."""
         self._ext.unsubscribe_tracker()
-
-    def is_capture_subscribed(self) -> bool:
-        """Return True if the CUPTI resource subscriber is currently attached."""
-        return bool(self._ext.is_subscribed())
 
     def wait_export(self) -> dict[str, Any] | None:
         """Block until any background async trace export finishes and surface errors."""
@@ -1748,9 +1776,6 @@ class CuptiTimelineSession:
                 }
             )
 
-    def register_eager_report(self, report: dict[str, Any]) -> None:
-        self._eager_sessions.append(report)
-
     def stop_and_export(
         self,
         *,
@@ -1770,8 +1795,15 @@ class CuptiTimelineSession:
                     self._export_result = self._build_and_write_export(
                         snapshot, trace_path=trace_path, summary_path=summary_path
                     )
+                    logger.info(
+                        f"Async CUPTI utilization export completed: "
+                        f"trace={trace_path} summary={summary_path}"
+                    )
                 except BaseException as exc:
                     self._export_error = exc
+                    logger.exception(
+                        f"Async CUPTI utilization export failed: trace={trace_path}"
+                    )
 
             thread = threading.Thread(
                 target=_worker,
@@ -2408,6 +2440,13 @@ class CuptiTimelineSession:
         }
         out_trace = Path(trace_path)
         out_trace.parent.mkdir(parents=True, exist_ok=True)
+        out_sum = Path(summary_path) if summary_path is not None else None
+        if out_sum is not None:
+            out_sum.parent.mkdir(parents=True, exist_ok=True)
+        if out_trace.exists():
+            raise FileExistsError(f"CUPTI trace file already exists: {out_trace}")
+        if out_sum is not None and out_sum.exists():
+            raise FileExistsError(f"CUPTI summary file already exists: {out_sum}")
         payload = json.dumps(trace_obj, separators=(",", ":"), allow_nan=False).encode(
             "utf-8"
         )
@@ -2434,23 +2473,40 @@ class CuptiTimelineSession:
             "uncovered_kernels": uncovered_kernels,
             "scopes": all_rows,
         }
-        created: list[Path] = []
+        tmp_files: list[Path] = []
+        published: list[Path] = []
         try:
-            with out_trace.open("xb") as raw_fp:
-                created.append(out_trace)
+            fd, tmp_trace_str = tempfile.mkstemp(
+                dir=out_trace.parent, prefix=f".{out_trace.name}.", suffix=".tmp"
+            )
+            tmp_trace = Path(tmp_trace_str)
+            tmp_files.append(tmp_trace)
+            with os.fdopen(fd, "wb") as raw_fp:
                 if out_trace.suffix == ".gz":
                     with gzip.GzipFile(fileobj=raw_fp, mode="wb") as gz:
                         gz.write(payload)
                 else:
                     raw_fp.write(payload)
-            if summary_path is not None:
-                out_sum = Path(summary_path)
-                out_sum.parent.mkdir(parents=True, exist_ok=True)
-                with out_sum.open("x", encoding="utf-8") as sum_fp:
-                    created.append(out_sum)
+            tmp_sum: Path | None = None
+            if out_sum is not None:
+                sfd, tmp_sum_str = tempfile.mkstemp(
+                    dir=out_sum.parent, prefix=f".{out_sum.name}.", suffix=".tmp"
+                )
+                tmp_sum = Path(tmp_sum_str)
+                tmp_files.append(tmp_sum)
+                with os.fdopen(sfd, "w", encoding="utf-8") as sum_fp:
                     sum_fp.write(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+            os.replace(tmp_trace, out_trace)
+            tmp_files.remove(tmp_trace)
+            published.append(out_trace)
+            if out_sum is not None and tmp_sum is not None:
+                os.replace(tmp_sum, out_sum)
+                tmp_files.remove(tmp_sum)
+                published.append(out_sum)
         except BaseException:
-            for p in created:
+            for p in tmp_files:
+                p.unlink(missing_ok=True)
+            for p in published:
                 p.unlink(missing_ok=True)
             raise
         return summary

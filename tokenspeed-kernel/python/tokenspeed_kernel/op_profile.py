@@ -43,23 +43,12 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.profile_costs import CollectiveTraffic
     from tokenspeed_kernel.registry import KernelSpec
 
-PROFILE_METADATA_COPY_LABEL = "Profiler integer metadata D2H"
 _SCALAR_TYPES = (type(None), bool, int, float, str)
 
 
 def is_profile_observer_hook(fn: Any) -> bool:
     """Return True if ``fn`` is a read-only forward hook installed by ``watch_module``."""
     return getattr(fn, "_tokenspeed_profile_observer", False) is True
-
-
-@dataclass
-class _IntegerSnapshot:
-    target: dict[str, tuple[int, ...] | None]
-    name: str
-    host: torch.Tensor
-
-    def resolve(self) -> None:
-        self.target[self.name] = tuple(self.host.tolist())
 
 
 class ProfileObserver(Protocol):
@@ -343,10 +332,10 @@ class ProfileSession:
         run_id: str,
         model_id: str,
         rank: int,
-        backend: str,
+        backend: str = "none",
         max_metadata_bytes: int | None = None,
     ) -> None:
-        if backend not in {"none", "torch"}:
+        if backend != "none":
             raise ValueError(f"Unsupported recording backend: {backend}")
         if max_metadata_bytes is not None and (
             type(max_metadata_bytes) is not int or max_metadata_bytes < 1
@@ -367,10 +356,6 @@ class ProfileSession:
         self._counts: dict[tuple[int, int | None], int] = {}
         self._occurrences: dict[tuple[int, int | None], int] = {}
         self._timeline: ProfileObserver | None = None
-        self._pending: list[_IntegerSnapshot] = []
-        self._pending_metadata_bytes = 0
-        self._unavailable_snapshots: list[tuple[int, str, str]] = []
-        self._copy_streams: set[torch.cuda.Stream] = set()
 
     @staticmethod
     def current() -> ProfileSession | None:
@@ -382,18 +367,17 @@ class ProfileSession:
             return self._timeline.record_func(
                 label, display_name=label if display_name is None else display_name
             )
-        if self.backend == "torch":
-            return torch.profiler.record_function(label)
         return nullcontext()
 
     @contextmanager
     def observer_scope(self) -> Iterator[None]:
-        if self._timeline is not None and hasattr(self._timeline, "observer_scope"):
-            with self._timeline.observer_scope():
-                yield
-            return
-        if self.backend == "torch":
-            with torch.profiler.record_function(PROFILE_METADATA_COPY_LABEL):
+        scope_fn = (
+            getattr(self._timeline, "observer_scope", None)
+            if self._timeline is not None
+            else None
+        )
+        if scope_fn is not None:
+            with scope_fn():
                 yield
             return
         yield
@@ -452,9 +436,6 @@ class ProfileSession:
                 raise RuntimeError("Exit iteration before detaching its observer")
             self._timeline = None
 
-    def observed_by(self, observer: ProfileObserver) -> bool:
-        return self._timeline is observer
-
     def snapshot_integer_values(
         self, source: torch.Tensor, target: dict, name: str
     ) -> None:
@@ -462,36 +443,6 @@ class ProfileSession:
             self._timeline.snapshot_integer_values(source, target, name)
         elif source.device.type == "cpu":
             target[name] = tuple(source.tolist())
-        elif self.backend == "torch" and source.is_cuda:
-            nbytes = source.numel() * source.element_size()
-            if (
-                self.max_metadata_bytes is not None
-                and self._pending_metadata_bytes + nbytes > self.max_metadata_bytes
-            ):
-                target[name] = None
-                self._unavailable_snapshots.append(
-                    (id(target), name, "torch_metadata_byte_capacity")
-                )
-                return
-            stream = torch.cuda.current_stream(source.device)
-            with torch.profiler.record_function(PROFILE_METADATA_COPY_LABEL):
-                host = torch.empty_like(source, device="cpu", pin_memory=True)
-                host.copy_(source, non_blocking=True)
-                source.record_stream(stream)
-            self._pending_metadata_bytes += nbytes
-            self._pending.append(_IntegerSnapshot(target, name, host))
-            self._copy_streams.add(stream)
-
-    @contextmanager
-    def batch_metadata(self, metadata: dict[str, Any]) -> Iterator[None]:
-        ctx = _current.get()
-        if ctx is None or ctx.session is not self:
-            raise RuntimeError("Batch metadata requires an active iteration")
-        token = _current.set(replace(ctx, metadata=metadata))
-        try:
-            yield
-        finally:
-            _current.reset(token)
 
     @contextmanager
     def layer(
@@ -574,9 +525,6 @@ class ProfileSession:
         model_name: str | None = None,
     ) -> Iterator[None]:
         self.bind_layer(module, layer_id=layer_id, model_name=model_name)
-        if getattr(module.forward, "_tokenspeed_profiled_layer", False):
-            yield
-            return
         stack: list = []
 
         def before(instance, args):
@@ -719,14 +667,7 @@ class ProfileSession:
             self._active = False
 
     def report(self, *, costs: CostRegistry) -> dict[str, Any]:
-        for stream in self._copy_streams:
-            stream.synchronize()
-        for snap in self._pending:
-            snap.resolve()
-        self._pending.clear()
-        self._pending_metadata_bytes = 0
-        self._copy_streams.clear()
-        result: dict[str, Any] = {
+        return {
             "schema_version": 1,
             "run_id": self.run_id,
             "model_id": self.model_id,
@@ -738,47 +679,6 @@ class ProfileSession:
             "layers": [asdict(r) for r in self.layers],
             "analysis": costs.analyze(self),
         }
-        if self._unavailable_snapshots:
-            targets = {id(op.tensor_values): op.trace_label for op in self.ops}
-            result["unavailable_integer_metadata"] = [
-                {"trace_label": targets[key], "name": name, "reason": reason}
-                for key, name, reason in self._unavailable_snapshots
-                if key in targets
-            ]
-        return result
-
-    def export(self, path: str | Path, *, costs: CostRegistry) -> None:
-        output = Path(path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(self.report(costs=costs), indent=2) + "\n")
-
-
-def profiled(*, level: str) -> Callable:
-    if level != "layer":
-        raise ValueError("Only layer profiling is implemented")
-
-    def decorate(fn: Callable) -> Callable:
-        if inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn):
-            raise TypeError("Profiling requires a synchronous function")
-
-        @wraps(fn)
-        def wrapped(*args: Any, **kwargs: Any) -> Any:
-            ctx = _current.get()
-            if ctx is None:
-                return fn(*args, **kwargs)
-            session = ctx.session
-            instance = args[0] if args else kwargs.get("self")
-            with session.layer(
-                instance,
-                name=f"{type(instance).__name__}.{fn.__name__}",
-                display_name=f"L{session._identities.get(id(instance), (None, None, None))[1]}",
-            ):
-                return fn(*args, **kwargs)
-
-        wrapped._tokenspeed_profiled_layer = True
-        return wrapped
-
-    return decorate
 
 
 def _profile_argument(arguments: dict[str, Any], path: str) -> Any:
@@ -1002,8 +902,6 @@ def record_integer_selection(name: str, producer: Callable[[], torch.Tensor]) ->
     values[name] = None
     if ctx.session._timeline is not None:
         ctx.session._timeline.snapshot_integer_selection(producer, values, inputs, name)
-    elif ctx.session.backend == "torch":
-        _snapshot_selection(ctx.session, producer, values, inputs, name)
 
 
 def profile_function(
@@ -1621,9 +1519,6 @@ class CostRegistry:
 
     def __init__(self) -> None:
         self._rules: dict[str, Callable[[OpRecord], OpCost]] = {}
-        self._engine_resolver: (
-            Callable[[OpRecord, OpCost, dict], dict | None] | None
-        ) = None
 
     def get(self, name: str) -> Callable[[OpRecord], OpCost] | None:
         return self._rules.get(name)
@@ -1639,16 +1534,7 @@ class CostRegistry:
             raise ValueError(f"Duplicate cost rule: {name}")
         self._rules[name] = rule
 
-    def register_engine_resolver(
-        self, resolver: Callable[[OpRecord, OpCost, dict], dict | None]
-    ) -> None:
-        if self._engine_resolver is not None:
-            raise ValueError("Selected-engine resolver already registered")
-        self._engine_resolver = resolver
-
-    def analyze_recorded(
-        self, report: dict, *, engine_context: dict[str, dict] | None = None
-    ) -> dict:
+    def analyze_recorded(self, report: dict) -> dict:
         session = ProfileSession(
             run_id=report["run_id"],
             model_id=report["model_id"],
@@ -1675,84 +1561,9 @@ class CostRegistry:
                 }
             session.ops.append(OpRecord(**op))
         session.layers = [LayerRecord(**item) for item in report["layers"]]
-        return self.analyze(session, engine_context=engine_context)
+        return self.analyze(session)
 
-    def _resolve_engine_proof(
-        self, op: OpRecord, cost: OpCost, context: dict | None
-    ) -> dict | None:
-        eager = (
-            context is not None
-            and context.get("attribution_mode") == "eager_nvtx_gpu_projection"
-        )
-        proof = (
-            self._engine_resolver(op, cost, context)
-            if self._engine_resolver and context is not None
-            else None
-        )
-        if (
-            eager
-            and cost.useful_flops
-            and (
-                proof is None
-                or (
-                    "unavailable_reason" not in proof
-                    and (
-                        not context.get("complete_join")
-                        or proof.get("status") != "bound"
-                    )
-                )
-            )
-        ):
-            return {
-                "status": "unavailable",
-                "attribution_mode": context["attribution_mode"],
-                "scope_identity": context["scope_identity"],
-                "unavailable_reason": context.get("incomplete_join_reason")
-                or "eager native compute engine proof unavailable",
-            }
-        return proof
-
-    def _apply_engine_proof(self, cost: OpCost, proof: dict, *, eager: bool) -> OpCost:
-        if "unavailable_reason" in proof:
-            return replace(
-                cost,
-                compute_type=None,
-                compute_components=(
-                    ComputeComponent(
-                        cost.useful_flops,
-                        None,
-                        missing_reason=proof["unavailable_reason"],
-                    ),
-                ),
-            )
-        components = tuple(ComputeComponent(**item) for item in proof["components"])
-        if eager and any(
-            i.useful_flops and i.compute_type is not None and not i.contract_id
-            for i in components
-        ):
-            raise ValueError(
-                "Eager engine proof needs a reviewed component contract ID"
-            )
-        known: dict[str, int] = {}
-        for i in cost.compute_components or ():
-            if i.compute_type is not None:
-                known[i.compute_type] = known.get(i.compute_type, 0) + i.useful_flops
-        if cost.compute_components is None and cost.compute_type is not None:
-            known[cost.compute_type] = (
-                known.get(cost.compute_type, 0) + cost.useful_flops
-            )
-        proposed: dict[str | None, int] = {}
-        for i in components:
-            proposed[i.compute_type] = proposed.get(i.compute_type, 0) + i.useful_flops
-        if any(proposed.get(k, 0) < amt for k, amt in known.items()):
-            raise ValueError(
-                "Selected-engine evidence conflicts with the existing source contract"
-            )
-        return replace(cost, compute_type=None, compute_components=components)
-
-    def analyze(
-        self, session: ProfileSession, *, engine_context: dict[str, dict] | None = None
-    ) -> dict[str, Any]:
+    def analyze(self, session: ProfileSession) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
         groups: dict[tuple[int, int | None, int | None], list[dict[str, Any]]] = {}
         layer_models = {
@@ -1761,7 +1572,7 @@ class CostRegistry:
         }
         for op in session.ops:
             rule = self._rules.get(op.cost_rule) if op.cost_rule is not None else None
-            cost = reason = engine_proof = None
+            cost = reason = None
             if op.error is not None:
                 reason = f"op failed: {op.error}"
             elif rule is None:
@@ -1769,35 +1580,8 @@ class CostRegistry:
             else:
                 try:
                     cost = rule(op)
-                    ctx = (engine_context or {}).get(op.trace_label)
-                    engine_proof = self._resolve_engine_proof(op, cost, ctx)
-                    if engine_proof is not None:
-                        eager = (
-                            ctx is not None
-                            and ctx.get("attribution_mode")
-                            == "eager_nvtx_gpu_projection"
-                        )
-                        cost = self._apply_engine_proof(cost, engine_proof, eager=eager)
                 except ValueError as exc:
                     reason = str(exc)
-                    if engine_proof is not None:
-                        engine_proof = {
-                            "status": "rejected",
-                            "unavailable_reason": reason,
-                            "rejected_candidate": engine_proof,
-                        }
-                    if cost is not None:
-                        cost = replace(
-                            cost,
-                            compute_type=None,
-                            compute_components=(
-                                ComputeComponent(
-                                    cost.useful_flops,
-                                    None,
-                                    missing_reason=f"rejected engine proof: {exc}",
-                                ),
-                            ),
-                        )
             row = {
                 "iter_id": op.iter_id,
                 "layer_id": op.layer_id,
@@ -1805,7 +1589,6 @@ class CostRegistry:
                 "inner_id": op.inner_id,
                 "cost": asdict(cost) if cost is not None else None,
                 "missing_reason": reason,
-                "engine_proof": engine_proof,
             }
             rows.append(row)
             groups.setdefault((op.iter_id, op.layer_id, op.occurrence), []).append(row)

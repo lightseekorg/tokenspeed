@@ -593,6 +593,12 @@ class ModelExecutorConfig:
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
 
+    # ====== UTILIZATION PROFILER =========
+    enable_utilization_profiler: bool = False
+    utilization_hardware_profile: str | None = None
+    utilization_profiler_ranks: list[int] | None = None
+    utilization_capture_graph_snapshots: bool = False
+
     @property
     def spec_draft_tree(self) -> bool:
         """Drafts go through the draft-tree path: topk > 1, or EAGLE-Harness chains."""
@@ -702,6 +708,12 @@ class ModelExecutorConfig:
             enable_nan_detection=server_args.enable_nan_detection,
             grammar_backend=server_args.grammar_backend,
             disable_capturable_grammar=server_args.disable_capturable_grammar,
+            enable_utilization_profiler=server_args.enable_utilization_profiler,
+            utilization_hardware_profile=server_args.utilization_hardware_profile,
+            utilization_profiler_ranks=server_args.utilization_profiler_ranks,
+            utilization_capture_graph_snapshots=(
+                server_args.utilization_capture_graph_snapshots
+            ),
         )
 
 
@@ -757,16 +769,21 @@ class ModelExecutor:
         )
         self.model_runner = model_runner
         self.utilization_profile: RuntimeUtilizationProfile | None = (
-            RuntimeUtilizationProfile.from_env(
+            RuntimeUtilizationProfile.from_cli(
                 model=model_runner.model,
                 model_id=model_runner.model_config.model_path,
                 rank=config.global_rank,
                 device=config.device,
                 enforce_eager=config.enforce_eager,
-                disable_prefill_graph=config.disable_prefill_graph,
-                speculative=config.spec_algo is not None,
+                hardware=config.utilization_hardware_profile,
+                ranks=config.utilization_profiler_ranks,
+                capture_graph_integer_snapshots=(
+                    config.utilization_capture_graph_snapshots
+                ),
                 mapping=model_runner.mapping,
             )
+            if config.enable_utilization_profiler
+            else None
         )
         self.sampling_backend = sampling_backend
         from tokenspeed_kernel.ops.sampling import FullVocabTopK
