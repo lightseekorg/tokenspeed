@@ -368,6 +368,15 @@ def select_dspark_context_producer(
 
 
 @runtime_checkable
+class ExtendWarmupModel(Protocol):
+    """Additional extend shapes whose kernels the full budget can miss."""
+
+    def extra_extend_warmup_rows(
+        self, max_rows: int, kv_dtype: torch.dtype
+    ) -> tuple[int, ...]: ...
+
+
+@runtime_checkable
 class MoESourceRowsModel(Protocol):
     @property
     def moe_source_rows(self) -> MoESourceRows | None: ...
@@ -1480,6 +1489,12 @@ class ModelExecutor:
                     )
                 else:
                     self._warm_extend(num_tokens)
+                    model = self.model_runner.model
+                    if isinstance(model, ExtendWarmupModel):
+                        for rows in model.extra_extend_warmup_rows(
+                            num_tokens, self.token_to_kv_pool.dtype
+                        ):
+                            self._warm_extend(rows)
                     if self.drafter is not None:
                         self._autotune_draft_experts(num_tokens)
                     # Elsewhere a missing prefill graph mostly means DeepEP,

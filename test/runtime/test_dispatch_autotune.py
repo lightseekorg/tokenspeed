@@ -262,6 +262,7 @@ def _eager_extend_events(span, speculative):
 
 class _ModelRunnerDouble:
     def __init__(self, forward):
+        self.model = None
         self.forward = forward
 
 
