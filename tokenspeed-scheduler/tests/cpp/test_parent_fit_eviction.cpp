@@ -1476,19 +1476,41 @@ TEST(ParentFitEvictionPackedTest, TracksParentsOnlyWhereParentFitCanPlan) {
     constexpr std::int32_t kParents = 4;
     constexpr std::int32_t kPacking = 2;
     struct Case {
-        const char* name;
-        bool write_back;
-        bool gds;
+        const char* name{nullptr};
+        bool write_back{false};
+        bool gds{false};
+        bool back_to_lru{false};
         std::optional<HostTailConfig> host_tails;
-        ParentFitStatus device_status;
-        ParentFitStatus host_status;
+        ParentFitStatus device_status{};
+        ParentFitStatus host_status{};
     };
     const HostTailConfig tails{.group = 0, .parts = 2, .tail_slots_per_parent = 2};
     const std::array cases{
-        Case{"write_through", false, false, std::nullopt, ParentFitStatus::kFit, ParentFitStatus::kFit},
-        Case{"write_back", true, false, std::nullopt, ParentFitStatus::kIneligible, ParentFitStatus::kFit},
-        Case{"host_tails", true, false, tails, ParentFitStatus::kIneligible, ParentFitStatus::kIneligible},
-        Case{"gds", false, true, std::nullopt, ParentFitStatus::kIneligible, ParentFitStatus::kIneligible},
+        Case{.name = "write_through", .device_status = ParentFitStatus::kFit, .host_status = ParentFitStatus::kFit},
+        Case{.name = "write_back",
+             .write_back = true,
+             .device_status = ParentFitStatus::kIneligible,
+             .host_status = ParentFitStatus::kFit},
+        Case{.name = "host_tails",
+             .write_back = true,
+             .host_tails = tails,
+             .device_status = ParentFitStatus::kIneligible,
+             .host_status = ParentFitStatus::kIneligible},
+        Case{.name = "gds",
+             .gds = true,
+             .device_status = ParentFitStatus::kIneligible,
+             .host_status = ParentFitStatus::kIneligible},
+        Case{.name = "gds_then_lru",
+             .gds = true,
+             .back_to_lru = true,
+             .device_status = ParentFitStatus::kFit,
+             .host_status = ParentFitStatus::kFit},
+        Case{.name = "write_back_gds_then_lru",
+             .write_back = true,
+             .gds = true,
+             .back_to_lru = true,
+             .device_status = ParentFitStatus::kIneligible,
+             .host_status = ParentFitStatus::kFit},
     };
     for (const Case& c : cases) {
         SCOPED_TRACE(c.name);
@@ -1512,6 +1534,13 @@ TEST(ParentFitEvictionPackedTest, TracksParentsOnlyWhereParentFitCanPlan) {
         if (c.gds) coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds(PrefillCost{1.0, 0.0}));
         const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
         PrefixCacheIndex& index = coordinator.GroupPrefixIndex(0);
+        if (c.gds) {
+            // The counts of a large Host pool take hundreds of MiB: GDS must
+            // give their storage back, not only empty them.
+            EXPECT_EQ(index.EntriesByParent(pool).data(), nullptr);
+            EXPECT_EQ(index.EntriesByParent(host_pool).data(), nullptr);
+        }
+        if (c.back_to_lru) coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Lru());
 
         const auto plan = [&](BlockPool& tier) {
             for (std::int32_t p = 0; p < kParents; ++p) {

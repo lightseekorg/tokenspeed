@@ -393,6 +393,14 @@ private:
     // its page's chain hash below the full pages, the tail hash from there on.
     CacheKey historyBlockKey(std::size_t group_index, const CompletedPages& completed, std::int32_t block) const;
 
+    // Keeps per-parent entry counts only on the tiers whose evictions read
+    // them: parent-fit eviction, for the non-State cached groups on Device and
+    // Host. State groups stay on the checkpoint-aging traversal, replayable
+    // groups publish nothing, write-back Device evictions leave by segment, a
+    // Host pool with spill tails is never eligible, and GDS plans both tiers
+    // itself. A tier changes only while nothing is registered there.
+    void trackParentsForParentFit();
+
     friend class CacheCoordinator;
     friend class CacheEvictor;
     // Coordinator-only entry so store, evictor, and disk stay configured together.
@@ -410,13 +418,7 @@ private:
         _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
                 "GDS requires at least one State cache group");
         eviction_config_ = std::move(config);
-        if (UsesGds()) {
-            // GDS plans Device and Host evictions itself, never by parent fit.
-            for (CacheGroup& group : groups_) {
-                group.Index().UntrackParentEntries(pool_);
-                if (host_pool_ != nullptr) group.Index().UntrackParentEntries(*host_pool_);
-            }
-        }
+        trackParentsForParentFit();
         checkpoints_.SetGdsEnabled(UsesGds());
         boundary_tree_.SetGdsEnabled(UsesGds());
     }

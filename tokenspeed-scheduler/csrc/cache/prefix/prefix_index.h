@@ -501,7 +501,8 @@ public:
         }
         _assert(cache_index->entries.empty(), "an index tier stops tracking its parents before anything is registered");
         cache_index->parent_eviction_order.Disable();
-        cache_index->parent_entries = {};
+        // Assigning {} would keep the storage.
+        std::vector<ParentEntries>{}.swap(cache_index->parent_entries);
     }
 
     // ParentEntries indexed by LCM block id; empty for a tier that does not
@@ -1773,17 +1774,20 @@ private:
         }
 
         [[gnu::cold, gnu::noinline]] void Erase(std::int32_t parent_id) noexcept {
-            const Registration* reg = Enabled() ? find(parent_id) : nullptr;
-            if (reg == nullptr) {
+            const Registration* live = Enabled() ? find(parent_id) : nullptr;
+            if (live == nullptr) {
                 return;
             }
-            if (SuspendedParent* suspended = reg->suspended) {
-                suspended->pin_observer.Reset();
-                suspended_.erase(suspended->self);
-            } else {
-                order_.Erase(reg->position);
-            }
+            // by_parent_ compares the stored iterator, and may free its
+            // storage: drop the registration while its position is valid.
+            const Registration reg = *live;
             by_parent_->Erase(slotOf(parent_id));
+            if (reg.suspended != nullptr) {
+                reg.suspended->pin_observer.Reset();
+                suspended_.erase(reg.suspended->self);
+            } else {
+                order_.Erase(reg.position);
+            }
         }
 
         void ResumeIfFullyCached(std::int32_t parent_id, const BlockPool& pool, std::int32_t cached_count) noexcept {
