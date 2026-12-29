@@ -322,6 +322,8 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
         ),
     ),
     # More routes per expert favor the longer down-projection K tile.
+    # Keep streaming gate/up weights on EP8 with 16-route tiles. The
+    # reuse measurement below covers only EP4 with 32-route tiles.
     (
         129,
         256,
@@ -334,7 +336,7 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
         ),
     ),
 )
-# At 17-256 rows EP4 streams twice as many gate/up columns per program as
+# At 17-256 rows EP4 reads twice as many gate/up columns per program as
 # EP8. At 56-128 rows, popular experts in captured verification traffic
 # often fill several 16-route tiles. A full 32-route tile reads the weights
 # once for twice as many routes. The down projection takes 64 columns per
