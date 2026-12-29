@@ -328,6 +328,13 @@ retains its own visible length, including when the group crosses a page boundary
 Decode layers share one DeepGEMM schedule per tile, including the final
 partial tile. Prefill builds its schedule when scoring each tile.
 
+The opt-in SM103 DCP4 multicast path (`TOKENSPEED_DSA_MULTICAST=1`) uses
+DeepGEMM for single-tile 96-row MXFP4 verification alongside a 64-CTA query
+gather. It caches a separate schedule on the tile without replacing the
+ordinary scorer's schedule. A 152-SM budget is reduced to 144 CTAs for MQA
+and restored immediately after launch. Other budgets are unchanged. Split
+tiles and explicit kernel overrides keep the ordinary path.
+
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first
 `columns` owned pages with a bounded kernel that walks the table 1024 columns

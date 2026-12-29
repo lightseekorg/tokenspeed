@@ -137,6 +137,7 @@ def _check_workspace_survives_release() -> None:
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
     dcp_plan = None
+    multicast_ptr = None
     if current_platform().is_blackwell:
         from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
         from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
@@ -214,6 +215,22 @@ def _check_workspace_survives_release() -> None:
             decode_plan = prepare(32)
             _, dcp_schedule = dcp_plan.schedule
             decode_schedule = decode_plan.schedule
+            if current_platform().arch_version == ArchVersion(10, 3):
+                from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast import (
+                    _multicast_mqa_plan,
+                )
+
+                dg = dsa_deep_gemm.deep_gemm
+                budget = dg.get_num_sms()
+                with _multicast_mqa_plan(decode_plan) as (rows, plan):
+                    expected_sms = 144 if budget == 152 else budget
+                    assert dg.get_num_sms() == expected_sms
+                    assert rows is candidates.scoring_lengths
+                    assert plan.shape == (expected_sms + 1, 2)
+                    multicast_ptr = plan.data_ptr()
+                    expected_multicast = plan.cpu()
+                assert dg.get_num_sms() == budget
+                assert dcp_schedule.shape == (budget + 1, 2)
 
     def select_dcp():
         if dcp_plan is None:
@@ -295,6 +312,11 @@ def _check_workspace_survives_release() -> None:
             assert torch.equal(dcp_schedule.cpu(), expected_dcp_plan)
             assert decode_schedule.data_ptr() == decode_ptr
             assert torch.equal(decode_schedule.cpu(), expected_decode)
+        if multicast_ptr is not None:
+            with _multicast_mqa_plan(decode_plan) as (_, plan):
+                assert plan.data_ptr() == multicast_ptr
+                assert torch.equal(plan.cpu(), expected_multicast)
+            assert dg.get_num_sms() == budget
         # Rows [0, length) select the same keys as the decode rows.
         gvr_topk.gvr_prefill_topk(
             logits,

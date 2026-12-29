@@ -20,6 +20,8 @@
 
 """GVR multicast and fused receive/owned selection for DCP4 decode."""
 
+from contextlib import contextmanager
+
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -369,6 +371,26 @@ def compile_kernels(device):
     return send, receive
 
 
+@contextmanager
+def _multicast_mqa_plan(plan):
+    from tokenspeed_kernel.ops.attention.dsa.deep_gemm import deep_gemm
+
+    # On the 152-SM configuration, leave room for the concurrent query gather.
+    # DeepGEMM reads the process-wide budget both when planning and at launch.
+    previous = deep_gemm.get_num_sms()
+    budget = 144 if previous == 152 else previous
+    try:
+        if budget != previous:
+            deep_gemm.set_num_sms(budget)
+        lengths, schedule = plan.multicast_schedule
+        if schedule.shape != (budget + 1, 2):
+            raise RuntimeError("Multicast MQA grid changed within a decode tile")
+        yield lengths, schedule
+    finally:
+        if budget != previous:
+            deep_gemm.set_num_sms(previous)
+
+
 class MulticastSelection:
     """A score mailbox separate from the query stream's LL slots and clock."""
 
@@ -434,17 +456,18 @@ class MulticastSelection:
         )
 
         pages = plan.pages
-        scoring_lengths, schedule = plan.multicast_schedule
-        scores = _dcp_index_logits(
-            *_mxfp4_candidate_inputs(
-                q, scales, weights, index_k_cache, softmax_scale, torch.bfloat16, PAGE
-            ),
-            scoring_lengths,
-            pages.pages,
-            schedule,
-            PAGE,
-            pages.query_group_size,
+        inputs = _mxfp4_candidate_inputs(
+            q, scales, weights, index_k_cache, softmax_scale, torch.bfloat16, PAGE
         )
+        with _multicast_mqa_plan(plan) as (scoring_lengths, schedule):
+            scores = _dcp_index_logits(
+                *inputs,
+                scoring_lengths,
+                pages.pages,
+                schedule,
+                PAGE,
+                pages.query_group_size,
+            )
         logits = _dcp_gvr_rows(scores)
         if logits is None:
             raise RuntimeError("DeepGEMM must return vector-aligned BF16 rows")
