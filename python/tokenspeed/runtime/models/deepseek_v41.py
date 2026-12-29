@@ -262,15 +262,22 @@ logger = logging.getLogger(__name__)
 _ROPE_TABLES = WeakValueDictionary()
 
 
-def v41_fp8_rows(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def v41_fp8_rows(
+    weight: torch.Tensor, out: tuple[torch.Tensor, torch.Tensor] | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """An E4M3 copy of a 16-bit ``[N, K]`` weight and one FP32 scale a row (its
     absolute maximum over 448), for the weight-only FP8 GEMV
-    (``mv_fp8_weight``); built in row chunks to bound the FP32 temporary."""
+    (``mv_fp8_weight``); built in row chunks to bound the FP32 temporary,
+    into ``out`` (the codes and scales) when given."""
     rows = weight.shape[0]
-    codes = torch.empty(
-        rows, weight.shape[1], dtype=torch.float8_e4m3fn, device=weight.device
-    )
-    scale = torch.empty(rows, dtype=torch.float32, device=weight.device)
+    if out is None:
+        out = (
+            torch.empty(
+                rows, weight.shape[1], dtype=torch.float8_e4m3fn, device=weight.device
+            ),
+            torch.empty(rows, dtype=torch.float32, device=weight.device),
+        )
+    codes, scale = out
     for start in range(0, rows, 4096):
         part = weight[start : start + 4096].float()
         amax = part.abs().amax(dim=1).clamp(min=1e-12)
@@ -7073,7 +7080,8 @@ def _v41_greedy_exchange_sizes(local_vocab: int) -> tuple[int, int]:
 class DeepseekV41ForCausalLM(BaseCausalLM):
     """V4.1 language and vision model with strict checkpoint coverage."""
 
-    # On AMD the logits read an E4M3 copy of the head shard (post_load_weights).
+    # Under the decode monokernel on AMD the logits read an E4M3 copy of the
+    # head shard (post_load_weights).
     fp8_head = True
     supports_expert_placement = True
     # MegaMoE dispatches rank-local attention rows itself.
@@ -7737,12 +7745,19 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         if (
             isinstance(head, ParallelLMHead)
             and self.fp8_head
+            and self.model is not None
+            and self.model.config.decode_monokernel
             and current_platform().is_amd
             and head.weight.dtype == torch.bfloat16
         ):
             # The logits stream the head shard every step: an E4M3 copy with a
             # scale a row halves its bytes (LogitsProcessor._project_logits).
-            head.fp8_weight, head.fp8_scale = v41_fp8_rows(head.weight)
+            # A weight update refreshes it in place: captured graphs and a
+            # DSpark draft sharing the head read these buffers.
+            if getattr(head, "fp8_weight", None) is None:
+                head.fp8_weight, head.fp8_scale = v41_fp8_rows(head.weight)
+            else:
+                v41_fp8_rows(head.weight, (head.fp8_weight, head.fp8_scale))
         for module in self.modules():
             if isinstance(module, MoELayer):
                 module.process_weights_after_loading(module)

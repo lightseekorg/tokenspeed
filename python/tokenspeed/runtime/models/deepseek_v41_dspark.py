@@ -76,7 +76,6 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     _replicated,
     _use_ascend_fp32_vocab_projection,
     _v41_hc_input,
-    v41_fp8_rows,
     v41_hc_pre,
     v41_mxfp8_config,
     v41_quantize_fp8,
@@ -941,7 +940,7 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     # Match the target-only blacklist: proposals stay unmasked; target verify
     # still rejects them through the target's masked distribution.
     logits_processor_cls = LogitsProcessor
-    # Its head's E4M3 copy comes with the target's head (set_embed_and_head).
+    # It shares the target head's E4M3 copy (set_embed_and_head_module).
     fp8_head = False
 
     supports_draft_eplb = True
@@ -993,10 +992,15 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     def set_embed_and_head(self, embed, head) -> None:
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        if current_platform().is_amd:
-            # The block logits stream the head shard every step: an E4M3 copy
-            # with a scale a row halves the bytes (local_base_logits).
-            self.lm_head.fp8_weight, self.lm_head.fp8_scale = v41_fp8_rows(head)
+
+    def set_embed_and_head_module(self, embed, lm_head) -> None:
+        if lm_head.weight is None:
+            raise ValueError("Draft model requires the target's lm_head weight.")
+        self.set_embed_and_head(embed, lm_head.weight)
+        # The block logits read the target head's E4M3 copy when it keeps one
+        # (local_base_logits); the target refreshes it in place.
+        self.lm_head.fp8_weight = getattr(lm_head, "fp8_weight", None)
+        self.lm_head.fp8_scale = getattr(lm_head, "fp8_scale", None)
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         return name.removeprefix("model.").startswith("mtp.")
