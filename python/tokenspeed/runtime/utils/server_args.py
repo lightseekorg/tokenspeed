@@ -276,7 +276,7 @@ def draft_takes_decode_monokernel(
     """Whether a draft under ``--decode-monokernel`` (``switch``) builds its
     layers from its monokernel class: only a draft in DRAFT_MONOKERNEL_TARGETS
     of one of the targets it lists."""
-    return switch and any(
+    return bool(switch) and any(
         target in DRAFT_MONOKERNEL_TARGETS.get(draft, ())
         for draft in draft_architectures
         for target in target_architectures
@@ -880,8 +880,10 @@ class ServerArgs:
     engram_host_table_alloc: str = "auto"
     engram_host_table_numa: str = "interleave"
     # Run each decoder layer's small decode steps as one persistent
-    # monokernel launch (DECODE_MONOKERNEL_ARCHITECTURES). Off by default.
-    decode_monokernel: bool = False
+    # monokernel launch (DECODE_MONOKERNEL_ARCHITECTURES). None: on for a
+    # DeepSeek V4.1 target whose layout its monokernel serves
+    # (resolve_decode_monokernel), off otherwise.
+    decode_monokernel: bool | None = None
     # A directory for each rank's decode monokernel stuck-poll record file
     # (None: the records stay in pinned memory).
     monokernel_stuck_record_dir: str | None = None
@@ -1277,6 +1279,7 @@ class ServerArgs:
         self.resolve_model_defaults()
         self.resolve_launcher_topology()
         self.resolve_parallelism()
+        self.resolve_decode_monokernel()
         self.resolve_memory_and_scheduling()
         self.resolve_kernel_backends()
         self.resolve_cache()
@@ -1636,6 +1639,9 @@ class ServerArgs:
         self._beam_checkpoint = (
             None if architectures is None else "BeamForCausalLM" in architectures
         )
+        self._dsv41_checkpoint = (
+            architectures is not None and "DeepseekV41ForCausalLM" in architectures
+        )
         if self._beam_checkpoint and not self.disable_tf32:
             self.disable_tf32 = True
             logger.info(
@@ -1924,6 +1930,26 @@ class ServerArgs:
                 f"node {self.node_rank}/{self.nnodes} on {socket.gethostname()}: "
                 f"derived from {topology.source}: {' '.join(derived)}"
             )
+
+    def resolve_decode_monokernel(self):
+        """--decode-monokernel when it is not given: on for a DeepSeek V4.1
+        target on gfx950 whose layout its monokernel serves (attention and MoE
+        TP of one size past 1, MoE EP 1, no attention DP, one pipeline stage,
+        no quantized draft MoE), which serves 1 to 8 requests faster than the
+        regular decode path (that path still takes wider steps); off
+        otherwise."""
+        if self.decode_monokernel is not None:
+            return
+        mapping = self.mapping
+        self.decode_monokernel = bool(
+            getattr(self, "_dsv41_checkpoint", False)
+            and current_platform().is_cdna4
+            and mapping.attn.tp_size == mapping.moe.tp_size > 1
+            and mapping.moe.ep_size == 1
+            and not mapping.attn.has_dp
+            and mapping.pp_size == 1
+            and self.speculative_draft_moe_quantization == "none"
+        )
 
     def resolve_parallelism(self):
         world_size = self.world_size
@@ -6126,7 +6152,9 @@ class ServerArgs:
                     for draft, targets in DRAFT_MONOKERNEL_TARGETS.items()
                 )
                 + "); every other draft keeps the regular path. Other steps "
-                "keep the regular path."
+                "keep the regular path. Without either flag it is on for a "
+                "DeepSeek V4.1 target on gfx950 whose parallel layout its "
+                "monokernel serves."
             ),
         )
         parser.add_argument(
