@@ -1555,6 +1555,7 @@ def create_attn_components(
     # Reserved from the budget by the recipe, allocated below; a family
     # without QSA layers refuses --enable-qsa-prefill-bf16-scratch here.
     qsa_bf16_scratch = recipe.qsa_bf16_scratch_plan
+    # L3 and peer identities read the resolved producer policy from server_args.
     server_args.enable_qsa_prefill_bf16_scratch = _resolve_qsa_prefill_policy(
         server_args.enable_qsa_prefill_bf16_scratch, qsa_bf16_scratch
     )
