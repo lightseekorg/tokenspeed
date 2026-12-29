@@ -1,6 +1,6 @@
 # FutureTensor
 
-FutureTensor is a distributed safetensors loader for SSD, memory, and RDMA.
+FutureTensor is a fast distributed safetensors loader for SSD, memory, and RDMA.
 
 ## Requirements and support
 
@@ -21,74 +21,33 @@ FutureTensor's design draws in part on:
 
 ## Preload weights into Mooncake Store
 
-Install FutureTensor and the `tokenspeed-mooncake` wheel used by TokenSpeed.
-Keep the master and one provider per host alive for the lifetime of the
-allocation. Start them separately from the inference processes. Use a dedicated
-Store with enough aggregate DRAM for the checkpoint plus allocator overhead.
-Chunks stay pinned until the Store is torn down.
-
-Start one master on a reachable host. Choose free ports for the allocation.
+Install FutureTensor and the `tokenspeed-mooncake` wheel used by TokenSpeed, or
+`mooncake-transfer-engine`. Keep one master and one provider per host alive for
+the allocation; chunks stay pinned until the Store is torn down.
 
 ```sh
 python -m futuretensor.mooncake_store master --rpc-port 50051 --metrics-port 9090
-```
-
-On each provider host, start one provider. The script uses the local address
-routed to the master and selects active InfiniBand devices by default. Pass
-`--host` or `--device-name` to override them, `--protocol tcp` for TCP, and
-`--port` for the provider REST API (default 8080). This example contributes
-64 GiB per provider with a 64 MiB local buffer.
-
-```sh
-python -m futuretensor.mooncake_store provider \
-  --master MASTER_IP:50051 --segment-gb 64 --buffer-mb 64
-```
-
-Mount the same immutable checkpoint directory at the same path on each host.
-Preload once after the providers are ready. The model directory can be
-read-only.
-
-```sh
+python -m futuretensor.mooncake_store provider --master MASTER_IP:50051 --segment-gb 64 --buffer-mb 64
 python -m futuretensor.mooncake ./model --master MASTER_IP:50051
 ```
 
-The preloader takes a local directory. For a Hugging Face model, preload
-the downloaded snapshot directory and use that same directory when reading.
+The provider uses the local address routed to the master and active InfiniBand
+devices; pass `--help` for overrides. Mount the same immutable checkpoint at the
+same path on every host. For Hugging Face models, pass the local snapshot
+directory.
 
-For a sharded checkpoint, use `torchrun` to hash and upload different shards
-in parallel. Run the same command on each host with a distinct zero-based
-`NODE_RANK` and a shared rendezvous address. Set `WORKERS` to the number
-of preload processes per host.
-
-```sh
-torchrun --nnodes="$NNODES" --node-rank="$NODE_RANK" --nproc-per-node="$WORKERS" \
-  --master-addr="$FIRST_HOST" --master-port=29500 \
-  -m -- futuretensor.mooncake ./model --master MASTER_IP:50051
-```
-
-Each worker registers one shard at a time. Choose the worker count so the
-largest concurrent shards fit in host memory alongside the Store. Rank 0
-publishes the shared manifest only after all workers succeed. The Gloo
-process group exchanges shard metadata. Mooncake transfers the weights.
-
-The preloader publishes a manifest in the user's shared cache
-(`$XDG_CACHE_HOME/futuretensor/mooncake`, defaulting to
-`~/.cache/futuretensor/mooncake`) after all top-level safetensors shards
-have been stored. Readers use the resolved checkpoint directory to find it.
-The latest successful preload for a directory replaces its previous manifest.
-If the cache is node-local, pass `--manifest` to the preloader and set
-`FUTURETENSOR_MOONCAKE_MANIFEST` to the same shared file for readers.
-
-Clients use the local address routed to the master and prefer active InfiniBand
-devices. RDMA readers prefer the active ports on the GPU's NUMA node when
-opening a connection. With no local match, or during CPU-only preload, all
-active InfiniBand devices remain eligible. Override these defaults with `FUTURETENSOR_MOONCAKE_HOST` and
-`FUTURETENSOR_MOONCAKE_DEVICES` when needed. Readers check the original files against the manifest. Missing
-chunks or mismatched files fail the load. After losing a provider, recreate
-the Store and preload again.
+For a sharded checkpoint, set `--workers W` for parallel workers on one host,
+and `--nodes N --node-rank R --rendezvous-addr FIRST_HOST` on each host for a
+multi-host preload. Rank 0 publishes the shared manifest after all workers
+succeed. The manifest defaults to `$XDG_CACHE_HOME/futuretensor/mooncake`
+(`~/.cache/futuretensor/mooncake`); use `--manifest` and
+`FUTURETENSOR_MOONCAKE_MANIFEST` for a shared path. Readers check the original
+files against the manifest and fail on missing or mismatched chunks.
+`FUTURETENSOR_MOONCAKE_HOST` and `FUTURETENSOR_MOONCAKE_DEVICES` override the
+default host and active InfiniBand device selection.
 
 After preload, FutureTensor reads the checkpoint from the Store as one
 distributed load. Each rank fetches only its assigned page-aligned ranges in up
-to two concurrent batches sharing one registered host staging buffer, and the
+to two concurrent batches sharing one registered host staging buffer; the
 existing NCCL ring forwards tensors to other ranks that selected them. Local
 loads use the same pipeline over `URING` or `MMAP` without Mooncake.
