@@ -30,7 +30,9 @@ with ``p`` for a higher acceptance rate (top-k / top-p / penalties are the
 verifier's business and stay out of ``q``).
 
 Greedy requests (``top_k == 1``) keep the canonical lowest-index argmax and
-record a one-hot ``q``, so their verify stays exactly greedy. Everything here
+record a one-hot ``q``, so their verify stays exactly greedy.
+``--speculative-greedy-drafts`` drafts every request this way; the verifier
+keeps the request's own top-k, so a sampled target stays sampled. Everything here
 is tensor-only (``torch.where`` over rows, pool-indexed gathers), so the
 captured decode graph records one path for every request mix.
 
@@ -115,6 +117,12 @@ class DraftProposalSampler:
         self._runtime_states = runtime_states
         self._vocab_map: torch.Tensor | None = None
         self._pools = pools
+        # A top-k of 1 gives every row the greedy proposal: the argmax with a one-hot q.
+        self._draft_top_k = (
+            torch.ones_like(pools.top_k)
+            if global_server_args_dict["speculative_greedy_drafts"]
+            else pools.top_k
+        )
         self._draft_probs = runtime_states.draft_probs
         self._sentinel = runtime_states.draft_probs_sentinel
         self._valid_cache_lengths = runtime_states.valid_cache_lengths
@@ -293,7 +301,7 @@ class DraftProposalSampler:
             self._req_pool_indices_buf[:bs],
             self._state_write_req_pool_indices_buf[:bs],
             self._pools.temperature,
-            self._pools.top_k,
+            self._draft_top_k,
             self._pools.seed,
             self._valid_cache_lengths,
             self._round_offsets,
@@ -372,7 +380,7 @@ class DraftProposalSampler:
             slots,
             self._state_write_req_pool_indices_buf[:bs],
             self._pools.temperature,
-            self._pools.top_k,
+            self._draft_top_k,
             self._draft_probs[:, step],
             tokens,
             logit_scale=shard.logit_scale,

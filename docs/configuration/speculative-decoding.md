@@ -18,6 +18,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | `--speculative-eagle-topk` | Children each draft node expands to per step. Defaults to `1` (a chain); above 1 the draft is a tree. |
 | `--numerics` | With `DFLASH`, `rl-bitwise` automatically selects [batch-invariant draft attention and KV projection](../design/numerics.md#draft-forward-batch-invariance). The default `auto` keeps adaptive attention. Both modes use recorded proposals. |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)), or `synthetic` (set by `--synthetic-acceptance-length`). |
+| `--speculative-greedy-drafts` | MTP chains: propose each draft step's most likely token instead of a sample from the draft distribution. The target still samples, so the output distribution is unchanged. Sampled requests usually accept fewer drafts, so it is off by default. |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3 or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
 | `--speculative-exec-mode` | `EAGLE4` drafting (see [EAGLE-4](#eagle-4)): `-1` (default) static trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
 | `--speculative-data-path` | EAGLE-Harness run directory: the cost data exec modes 0 and 1 read, which exec mode 2 writes. |
@@ -231,7 +232,7 @@ anchor, so the executor checks those chains on every round.
 | --- | --- |
 | `--enable-speculative-sampling` or `enable_speculative_sampling` | Remove it on every role. Select the algorithm, checkpoint and width as before. |
 | `--enable-draft-forward-batch-invariant` or `enable_draft_forward_batch_invariant` | Remove it from CLI, YAML and Python settings. Use `--numerics rl-bitwise` on every DFLASH worker for batch-invariant drafting. |
-| `draft_sample_method` in `--speculative-config` | Remove both `greedy` and `probabilistic` settings. Use request-level `temperature=0` or `top_k=1` for deterministic output. |
+| `draft_sample_method` in `--speculative-config` | Remove both `greedy` and `probabilistic` settings. For greedy drafts on MTP, use `--speculative-greedy-drafts`. Use request-level `temperature=0` or `top_k=1` for deterministic output. |
 | `--spec-reject-draft-prob-threshold` or `spec_reject_draft_prob_threshold` | Remove it. The runtime owns the unwritten-row sentinel. |
 | `rejection_sample_method` | Keep `standard` for token-wise verification. The experimental `block` rule and benchmark-only `synthetic` mode have separate requirements. |
 

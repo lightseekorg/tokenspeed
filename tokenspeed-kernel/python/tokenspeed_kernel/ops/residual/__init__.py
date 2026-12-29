@@ -1806,21 +1806,41 @@ __all__ = [
 ]
 
 
-def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps):
+def _tensors_overlap(a: _torch.Tensor, b: _torch.Tensor) -> bool:
+    """Returns whether two contiguous same-device tensors share bytes."""
+    a_bytes = a.nbytes
+    b_bytes = b.nbytes
+    if a_bytes == 0 or b_bytes == 0:
+        return False
+    a_start = a.data_ptr()
+    b_start = b.data_ptr()
+    return a_start < b_start + b_bytes and b_start < a_start + a_bytes
+
+
+def normalized_dot_gate(
+    residual, key_value, query_weight, key_weight, mask, eps, *, out=None
+):
     """Add a shared value to residual streams using a normalized dot gate.
 
     Args:
-        residual: Contiguous BF16 residual streams [...,C,H].
-        key_value: BF16 [...,(C+1)*H], holding C keys followed by a shared value.
-        query_weight: BF16 query normalization weights [C,H].
-        key_weight: BF16 key normalization weights [C,H].
-        mask: Boolean [...] participation mask; false rows pass through unchanged.
+        residual: Contiguous BF16 residual streams ``[..., C, H]``.
+        key_value: BF16 ``[..., (C + 1) * H]``, holding C keys followed by a
+            shared value.
+        query_weight: BF16 query normalization weights ``[C, H]``.
+        key_weight: BF16 key normalization weights ``[C, H]``.
+        mask: Boolean ``[...]`` participation mask; false rows pass through
+            unchanged.
         eps: Positive epsilon for both RMS normalizations.
+        out: Optional contiguous BF16 destination matching ``residual`` shape
+            and device. Must either alias ``residual`` at the exact same
+            address for an in-place update or be memory-disjoint from all
+            inputs.
 
     Returns:
-        BF16 [...,C,H]. Each stream uses sigmoid(signed_sqrt(dot)) as its
-        value gate; dot is the weighted normalized dot divided by sqrt(H).
-        The square-root magnitude is floored at sqrt(1e-6), matching Engram.
+        BF16 ``[..., C, H]`` (``out`` when supplied). Each stream uses
+        ``sigmoid(signed_sqrt(dot))`` as its value gate; ``dot`` is the
+        weighted normalized dot divided by ``sqrt(H)`` with square-root
+        magnitude floored at ``sqrt(1e-6)``, matching Engram.
     """
     if residual.ndim < 3 or min(residual.shape[-2:]) < 1:
         raise ValueError("normalized_dot_gate requires residual [...,C,H]")
@@ -1847,6 +1867,26 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         raise ValueError(
             "normalized_dot_gate requires contiguous colocated BF16 accelerator operands"
         )
+    if out is not None:
+        if (
+            out.shape != residual.shape
+            or out.dtype != residual.dtype
+            or out.device != residual.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "normalized_dot_gate out must be contiguous BF16 matching residual"
+            )
+        if (
+            out.data_ptr() != residual.data_ptr() and _tensors_overlap(out, residual)
+        ) or any(
+            _tensors_overlap(out, src)
+            for src in (key_value, query_weight, key_weight, mask)
+        ):
+            raise ValueError(
+                "normalized_dot_gate out must alias residual exactly or be "
+                "disjoint from all inputs"
+            )
     kernel = select_kernel(
         "residual",
         "normalized_dot_gate",
@@ -1855,4 +1895,4 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         override=None,
         solution=None,
     )
-    return kernel(residual, key_value, query_weight, key_weight, mask, eps)
+    return kernel(residual, key_value, query_weight, key_weight, mask, eps, out=out)

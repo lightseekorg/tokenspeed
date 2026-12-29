@@ -212,6 +212,57 @@ def test_capacity_scrub_writes_only_the_padding_rows_of_strided_inputs():
     assert transposed[:5].eq(1).all() and transposed[5:].eq(0).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capacity_scrub_of_a_full_bucket_launches_nothing():
+    """An eager forward that fills its bucket has no padding rows, so its
+    scrub launches no kernel."""
+    metadata = prepare_capacity_prefill_metadata(
+        _live_metadata([5, 3], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    rows = torch.ones(8, 96, device="cuda", dtype=torch.bfloat16)
+    with _kernel_test_utils().recorded_triton_launches() as launched:
+        metadata.scrub_padding(rows, None)
+    assert launched == []
+    assert rows.eq(1).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capacity_scrub_captured_with_a_full_bucket_zeroes_later_padding():
+    """A capture that happens to fill its bucket still records the scrub, so
+    a replay refreshed to fewer live tokens zeroes their padding rows."""
+    retained = prepare_capacity_prefill_metadata(
+        _live_metadata([4, 4], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    rows = torch.ones(8, 96, device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        retained.scrub_padding(rows)  # compile and load outside the capture
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        retained.scrub_padding(rows)
+    prepare_capacity_prefill_metadata(
+        _live_metadata([3, 2], "cuda"),
+        8,
+        retained,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    rows.fill_(1)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert rows[:5].eq(1).all() and rows[5:].eq(0).all()
+
+
 def _kernel_test_utils():
     """tokenspeed-kernel's test helpers, for ``assert_no_triton_compile``."""
     import importlib.util

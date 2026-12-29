@@ -1030,6 +1030,11 @@ mod ffi {
             disk_quarantined: &[u64],
             cache_events: &[CacheEvent],
         ) -> Result<()>;
+        fn publish_peer_landings(
+            scheduler: Pin<&mut Scheduler>,
+            now_us: i64,
+            events: &[PeerEventView],
+        ) -> Result<()>;
         fn advance_peer(
             scheduler: Pin<&mut Scheduler>,
             now_us: i64,
@@ -1457,6 +1462,15 @@ impl Scheduler {
     ) -> Result<(), cxx::Exception> {
         let _span = profile::span("Scheduler::advance_peer");
         ffi::advance_peer(self.pinned(), now_us, events)
+    }
+
+    /// Stamp successful ACKs at publication without expiring unrelated leases.
+    pub fn publish_peer_landings(
+        &mut self,
+        now_us: i64,
+        events: &[PeerEventView],
+    ) -> Result<(), cxx::Exception> {
+        ffi::publish_peer_landings(self.pinned(), now_us, events)
     }
 
     /// Enable independent reservations into the Host landing tier.

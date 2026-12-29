@@ -72,6 +72,7 @@ def _shape(token_capacity, num_sequences, layout):
         scan_state_checkpoints=scan,
         scan_checkpoint_rows=rows,
         capacity=capacity,
+        live_tokens=num_sequences,
     )
 
 

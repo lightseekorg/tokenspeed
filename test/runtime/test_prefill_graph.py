@@ -1896,6 +1896,7 @@ class TestPrefillRoleGraphsTest:
         role: str = "prefill",
         padded_replay: bool = False,
         prefill_archive=None,
+        allow_reload_forward: bool = False,
         max_logits_mb: int = 512,
     ):
         """Run the boot check with emulated peers holding ``peer(local)``
@@ -1928,6 +1929,7 @@ class TestPrefillRoleGraphsTest:
         monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
         server_args = SimpleNamespace(
             disaggregation_mode=role,
+            allow_reload_forward=allow_reload_forward,
             mapping=SimpleNamespace(
                 world_size=world_size, world_group=tuple(range(world_size))
             ),
@@ -2040,6 +2042,42 @@ class TestPrefillRoleGraphsTest:
                 world_size=2,
                 role="null",
                 peer=lambda _: peer,
+            )
+
+    @pytest.mark.parametrize("loading", [False, True])
+    def test_archive_preserves_existing_warmup_count(
+        self, monkeypatch, tmp_path, loading
+    ):
+        from tokenspeed_kernel.graph_archive import GraphArchive
+
+        owner = self._planning_owner(enforce_eager=False)
+        archive = GraphArchive(tmp_path, loading=loading)
+        key = "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP"
+        monkeypatch.delenv(key, raising=False)
+        assert owner.capture_warmups(entries=None, prefill_archive=archive) == 3
+        monkeypatch.setenv(key, "")
+        with pytest.warns(UserWarning, match=f"Invalid value for {key}"):
+            assert owner.capture_warmups(entries=None, prefill_archive=archive) == 3
+        monkeypatch.setenv(key, "1")
+        assert owner.capture_warmups(entries=None, prefill_archive=archive) == 1
+
+    def test_archive_ranks_must_agree_on_reload_warmups(self, monkeypatch, tmp_path):
+        from tokenspeed_kernel.graph_archive import GraphArchive
+
+        owner = self._planning_owner(enforce_eager=False)
+        launch = dict(
+            role="null",
+            prefill_archive=GraphArchive(tmp_path, loading=True),
+            allow_reload_forward=True,
+        )
+        # Both ranks load with three warmups, but only one would reload with one.
+        key = "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP"
+        monkeypatch.delenv(key, raising=False)
+        peer = self._agreed_tuple(monkeypatch, owner, **launch)
+        monkeypatch.setenv(key, "0")
+        with pytest.raises(RuntimeError, match="differs across ranks.*warmups"):
+            self._check_plan(
+                monkeypatch, owner, world_size=2, peer=lambda _: peer, **launch
             )
 
     @pytest.mark.parametrize("role", ["null", "prefill"])

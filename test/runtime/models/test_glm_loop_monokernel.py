@@ -379,7 +379,7 @@ def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
         assert result.query is fronts[-1].index_query
         assert result.weights is fronts[-1].index_head_weights
         assert result.key is None
-        return GlmDsaDecodeTopK(torch.full((rows, 1), i), torch.ones(rows))
+        return GlmDsaDecodeTopK(torch.full((rows, 1), i), torch.ones(rows), row_start=0)
 
     def core(attn, query, ctx, output, *, topk_indices, topk_lens):
         i = attn.attn_mqa.layer_id
@@ -473,6 +473,9 @@ def test_repeat_front_matches_regular_caches(target, monkeypatch, rows):
     )
     attn.w_vc = w_vc.transpose(1, 2)
     regular_attn.load_state_dict(attn.state_dict())
+    # As startup reserves it, for every decode row a round can carry.
+    for module in (attn, regular_attn):
+        module.reserve_decode_topk_workspace(256, device)
     regular_attn.w_kc, regular_attn.w_vc = attn.w_kc, attn.w_vc
     for module in (attn, regular_attn):
         tensors = dict([*module.named_parameters(), *module.named_buffers()])
@@ -587,7 +590,7 @@ def test_repeat_front_matches_regular_caches(target, monkeypatch, rows):
                     layer.comm_manager,
                     repeat,
                     None,
-                    GlmDsaDecodeTopK(first, lens),
+                    GlmDsaDecodeTopK(first, lens, row_start=0),
                     own,
                 )
                 outputs.append(out.clone())

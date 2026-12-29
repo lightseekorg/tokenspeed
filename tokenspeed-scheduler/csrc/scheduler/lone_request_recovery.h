@@ -103,35 +103,35 @@ public:
 
     // A first chunk whose last Admit just failed with `prefix` and `demands`:
     // LoneRequestAdmission::Admit, then the compaction and its retry.
-    std::optional<AdmissionResult> AdmitFirstChunk(ExecutionPlan& plan, const Request& request, PrefixProbe prefix,
-                                                   std::span<const GroupDemand> demands,
-                                                   std::optional<CopyInPoint> copy_in_point);
+    std::optional<AdmissionOutcome> AdmitFirstChunk(ExecutionPlan& plan, const Request& request, PrefixProbe prefix,
+                                                    std::span<const GroupDemand> demands,
+                                                    std::optional<CopyInPoint> copy_in_point);
     // A later chunk or a decode whose ordinary admission just failed:
     // LoneRequestAdmission::Admit, then the compaction and its retry, and when nothing
     // admits, the completed pages published first (committing `staged`).
-    std::optional<AdmissionResult> AdmitStep(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,
-                                             std::span<const GroupDemand> demands, const RequestProgress& progress,
-                                             std::optional<CopyInPoint> copy_in_point);
+    std::optional<AdmissionOutcome> AdmitStep(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,
+                                              std::span<const GroupDemand> demands, const RequestProgress& progress,
+                                              std::optional<CopyInPoint> copy_in_point);
     // A restore whose CacheCoordinator::Restore just failed:
     // LoneRequestAdmission::Restore.
-    std::optional<AdmissionResult> Restore(const Request& request, const RetractionImage& image,
-                                           std::span<const GroupDemand> demands,
-                                           std::optional<CopyInPoint> copy_in_point,
-                                           std::uint64_t request_access_epoch);
+    std::optional<AdmissionOutcome> Restore(const Request& request, const RetractionImage& image,
+                                            std::span<const GroupDemand> demands,
+                                            std::optional<CopyInPoint> copy_in_point,
+                                            std::uint64_t request_access_epoch);
 
 private:
     bool alone(const Request& request) const;
     bool hasPendingSharedL2Stores() const;
-    // Records an admission's pages on the plan; returns it.
-    std::optional<AdmissionResult> record(ExecutionPlan& plan, std::optional<AdmissionResult> admission);
+    // Records an admission's pages on the plan when it succeeded; returns the outcome.
+    AdmissionOutcome record(ExecutionPlan& plan, AdmissionOutcome outcome);
     // The compaction for the admission `retry` repeats: gathers the request's
     // blocks, records the moves on the plan, marks the plan and retries once.
     template <typename Retry>
-    std::optional<AdmissionResult> compactAndRetry(ExecutionPlan& plan, const Request& request, PrefixProbe&& prefix,
-                                                   std::span<const GroupDemand> demands,
-                                                   const RequestProgress& progress,
-                                                   std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                                   std::optional<CopyInPoint> copy_in_point, const Retry& retry);
+    std::optional<AdmissionOutcome> compactAndRetry(ExecutionPlan& plan, const Request& request, PrefixProbe&& prefix,
+                                                    std::span<const GroupDemand> demands,
+                                                    const RequestProgress& progress,
+                                                    std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                                    std::optional<CopyInPoint> copy_in_point, const Retry& retry);
     // Publishes the request's completed pages ahead of a step that does not
     // fit, so the next plan's compaction can move them, and commits `staged`.
     void publishCompletedPagesFirst(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,

@@ -446,3 +446,29 @@ def test_removed_cli_options_are_refused(options):
         parser.parse_args(["--model", "x"]).speculative_rejection_sample_method
         == "standard"
     )
+
+
+@pytest.mark.parametrize("backend", ["triton", "flashinfer", "greedy"])
+def test_greedy_drafts_resolve_on_mtp_chains(backend):
+    args = _args(speculative_algorithm="MTP", sampling_backend=backend)
+    assert args.speculative_greedy_drafts is False
+    args = _args(
+        speculative_algorithm="MTP",
+        sampling_backend=backend,
+        speculative_greedy_drafts=True,
+    )
+    assert args.sampling_backend == backend
+    assert args.speculative_rejection_sample_method == "standard"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(speculative_algorithm=None),
+        dict(speculative_algorithm="DSPARK"),
+        dict(speculative_algorithm="MTP", sampling_backend="ascend_full"),
+    ],
+)
+def test_greedy_drafts_refuse_everything_but_an_mtp_chain(overrides):
+    with pytest.raises(ValueError, match="--speculative-greedy-drafts requires"):
+        _args(speculative_greedy_drafts=True, **overrides)

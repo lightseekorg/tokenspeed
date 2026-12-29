@@ -141,6 +141,9 @@ pub trait Intake {
     /// for the first.
     fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>>;
 
+    /// Stop receiving and discard inputs still waiting for handoff.
+    fn shutdown(&mut self, _discard: &mut dyn FnMut(Vec<Bytes>)) {}
+
     /// Acknowledge tracked inputs after every rank has released the pixels.
     fn inputs_released(&mut self, _tickets: Vec<u64>) -> Result<(), DataPlaneError> {
         Err(DataPlaneError(
@@ -326,6 +329,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             };
             let round = self.exchange(stop.load(Ordering::Relaxed), received)?;
             if round.stop {
+                self.discard_unadmitted(round.messages);
                 return Ok(());
             }
             let mut moved = !round.messages.is_empty();
@@ -342,6 +346,26 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             } else {
                 BUSY_WAIT
             };
+        }
+    }
+
+    fn discard_unadmitted(&mut self, messages: Vec<Message>) {
+        let Some(intake) = &mut self.intake else {
+            return;
+        };
+        // Drain the socket before unlinking. Reclaiming GiBs of tmpfs
+        // pages can take longer than the transport's shutdown grace period.
+        let mut segments = Vec::new();
+        let mut collect = |message| {
+            if let Message::Input(input) = message {
+                segments.extend(input.segments);
+            }
+        };
+        intake.shutdown(&mut |frames| collect(self.inputs.receive(frames)));
+        messages.into_iter().for_each(collect);
+        for segment in segments {
+            // A retry can still refer to pixels held by the forward thread.
+            self.inputs.discard(segment);
         }
     }
 
@@ -1319,6 +1343,10 @@ mod tests {
             Ok(())
         }
 
+        fn shutdown(&mut self, discard: &mut dyn FnMut(Vec<Bytes>)) {
+            self.0.lock().unwrap().drain(..).flatten().for_each(discard);
+        }
+
         fn receive(&mut self, _wait: Duration) -> Vec<Vec<Bytes>> {
             self.0.lock().unwrap().pop_front().unwrap_or_default()
         }
@@ -2239,6 +2267,37 @@ mod tests {
             dtype: "half".into(),
         });
         (file, req)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_discards_the_final_round_and_backlog_but_preserves_leased_pixels() {
+        let (held, request) = shm_input("tsenc_");
+        let (last, second) = shm_input("tsenc_");
+        let (queued, third) = shm_input("tsenc_");
+        let original = ts_wire::encode_frames(&request);
+        let mut ranks = ranks(
+            1,
+            &[0, 0],
+            vec![
+                vec![original.clone()],
+                vec![ts_wire::encode_frames(&second)],
+                vec![original, ts_wire::encode_frames(&third)],
+            ],
+        );
+        ranks[0].sends.lock().unwrap().unready.insert(1);
+        assert!(run_round(&mut ranks, false));
+        std::thread::scope(|scope| {
+            for rank in &mut ranks {
+                scope.spawn(move || rank.encode.run(&AtomicBool::new(true)).unwrap());
+            }
+        });
+        assert!(held.path().exists());
+        assert!(!last.path().exists());
+        assert!(!queued.path().exists());
+        for rank in ranks {
+            assert_eq!(rank.log.lock().unwrap().admitted, [1]);
+        }
     }
 
     #[cfg(target_os = "linux")]
