@@ -296,42 +296,37 @@ def test_merge_sorts_every_rank_candidates_lowest_slot_first(
         torch.testing.assert_close(values_out, expected_values, rtol=1e-5, atol=1e-5)
 
 
-def test_row_counts_and_shard_offsets_never_recompile(device: str) -> None:
-    k = 16
+@pytest.mark.parametrize("k", [16, 1])
+def test_row_counts_and_shard_offsets_never_recompile(k, device: str) -> None:
     logits = _logits(24, 1, device, None, _SHARD)
     out = torch.empty(24, 2 * k, device=device)
-    pairs = torch.randn(8, 24, 2 * k, device=device)
+    landing = torch.randn(8 * 24, 2 * k, device=device)
     ids_out = torch.empty(24, k, dtype=torch.int64, device=device)
     values_out = torch.empty(24, k, device=device)
-    # Warm both integer classes of every runtime scalar.
-    for rows, start in ((16, 0), (7, 3 * _SHARD)):
+
+    def run(rows: int, start: int, scale: float, softcap: float) -> None:
         vocab_shard_topk(
             logits[:rows],
             k,
-            0.5,
+            scale,
             start,
             out[:rows],
-            softcap=20.0,
+            softcap=softcap,
             softcap_form="sigmoid",
             vocab_mask=None,
             values_out=None,
             halo_out=None,
         )
-        vocab_topk_merge(pairs[:, :rows], k, 20.0, ids_out[:rows], values_out[:rows])
+        # Rank blocks of ``rows`` rows, as a torch all-gather lands them, and
+        # rows of 8 ranks' pairs, as a prepared one does.
+        for pairs in (
+            landing[: 8 * rows].view(8, rows, 2 * k),
+            landing[: 8 * rows].view(rows, 8, 2 * k).transpose(0, 1),
+        ):
+            vocab_topk_merge(pairs, k, softcap, ids_out[:rows], values_out[:rows])
+
+    # At k = 1 the strides of 1 and 8 rows differ in divisibility by 16.
+    run(1, 7 * _SHARD, 0.5, 20.0)
     with assert_no_triton_compile(_vocab_shard_topk_kernel, _vocab_topk_merge_kernel):
-        for rows, start in ((1, 7 * _SHARD), (14, _SHARD), (24, 0)):
-            vocab_shard_topk(
-                logits[:rows],
-                k,
-                0.1767766952966369,
-                start,
-                out[:rows],
-                softcap=30.0,
-                softcap_form="sigmoid",
-                vocab_mask=None,
-                values_out=None,
-                halo_out=None,
-            )
-            vocab_topk_merge(
-                pairs[:, :rows], k, 30.0, ids_out[:rows], values_out[:rows]
-            )
+        for rows, start in ((8, 0), (14, _SHARD), (24, 3 * _SHARD)):
+            run(rows, start, 0.1767766952966369, 30.0)

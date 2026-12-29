@@ -33,6 +33,8 @@ the leading columns the previous shard's logprob blocks read
 
 from __future__ import annotations
 
+import math
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.activation.triton import (
@@ -346,7 +348,10 @@ def triton_vocab_shard_topk(
         )
 
 
-@triton.jit(do_not_specialize=["softcap"])
+# At k = 1 the divisibility of a stride follows the row count and would pick the
+# binary. So the strides are runtime values in units of STRIDE_UNIT, their
+# greatest common divisor, which keeps the pair loads wide at larger k.
+@triton.jit(do_not_specialize=["stride_rank", "stride_row", "softcap"])
 def _vocab_topk_merge_kernel(
     pairs_ptr,
     ids_ptr,
@@ -362,7 +367,10 @@ def _vocab_topk_merge_kernel(
     BLOCK: tl.constexpr,
     SOFTCAP: tl.constexpr,
     SKIP_NAN: tl.constexpr,
+    STRIDE_UNIT: tl.constexpr,
 ):
+    stride_rank = stride_rank * STRIDE_UNIT
+    stride_row = stride_row * STRIDE_UNIT
     row = tl.program_id(0).to(tl.int64)
     slot = tl.arange(0, BLOCK)
     valid = slot < RANKS * K
@@ -464,13 +472,14 @@ def _launch_merge(
     """One program per row over ``[B, M, 2 * k]`` pair blocks; ids are stored
     in ``ids_out``'s dtype (int64, or fp32 to pack them again)."""
     blocks, rows = pairs.shape[:2]
-    # B and k are fixed per server, so the merge compiles once.
+    stride_unit = math.gcd(pairs.stride(0), pairs.stride(1))
+    # B, k and the row width are fixed per server, so the merge compiles once.
     _vocab_topk_merge_kernel[(rows,)](
         pairs,
         ids_out,
         values_out,
-        pairs.stride(0),
-        pairs.stride(1),
+        pairs.stride(0) // stride_unit,
+        pairs.stride(1) // stride_unit,
         ids_out.stride(0),
         values_out.stride(0),
         1.0 if softcap is None else float(softcap),
@@ -480,5 +489,6 @@ def _launch_merge(
         BLOCK=max(triton.next_power_of_2(blocks * k), triton.next_power_of_2(k)),
         SOFTCAP=softcap is not None,
         SKIP_NAN=skip_nan,
+        STRIDE_UNIT=stride_unit,
         num_warps=1 if blocks * k <= 256 else 4,
     )
