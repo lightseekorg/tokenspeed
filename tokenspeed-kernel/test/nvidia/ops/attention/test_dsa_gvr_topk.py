@@ -350,6 +350,38 @@ def test_prefill_rows_of_at_most_k_keys_take_the_identity(deterministic) -> None
             assert torch.equal(out[row], out[row].sort().values), row
 
 
+@pytest.mark.parametrize(
+    "dtype,deterministic",
+    [(torch.float32, False), (torch.float32, True), (torch.bfloat16, False)],
+)
+@pytest.mark.parametrize("rows", [8, 64])
+def test_prefill_rows_near_the_sample_capacity_select_exactly(
+    dtype, deterministic, rows
+) -> None:
+    # A tier-0 plan (a block-table-wide envelope) on both sides of the small-dense
+    # sample's bounds: 2K and 4K keys, and the 16K sample capacity.
+    topk = 2048
+    lengths = [2 * topk + 1, 4 * topk - 1, 4 * topk, 4 * topk + 1, 16384, 16385]
+    lengths = (lengths + [topk, 3 * topk])[: min(rows, 8)] * (rows // 8)
+    starts = [(31 * row) % 97 for row in range(rows)]
+    logits, row_starts, row_ends = _prefill_case(starts, lengths, dtype, seed=rows)
+    previous = pdl_enabled()
+    pdl_enabled(previous and not deterministic)
+    try:
+        out = torch.full((rows, topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
+        gvr_topk.gvr_prefill_topk(
+            logits,
+            row_starts,
+            row_ends,
+            max_row_keys=WIDTH,
+            out=out,
+            deterministic=deterministic,
+        )
+    finally:
+        pdl_enabled(previous)
+    _prefill_check(logits, row_starts, row_ends, out)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_prefill_warmup_compiles_every_plan(dtype, pdl_mode) -> None:
     logits, row_starts, row_ends = _prefill_case([0, 0], [2100, 3000], dtype, seed=3)

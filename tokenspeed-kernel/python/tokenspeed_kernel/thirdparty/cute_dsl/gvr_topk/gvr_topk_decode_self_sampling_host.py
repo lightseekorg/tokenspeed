@@ -2397,7 +2397,8 @@ def _prefill_launcher(
         )
         amin = (7 * k) // 2
     sfac = 64 if k >= 1024 else 32
-    sd_en = 1 if (k > 1024 and not big) else 0
+    # Small-dense sample past k << sd_en keys; tier-0 FP32 measured slower below 4k.
+    sd_en = (2 if big and not low else 1) if k > 1024 else 0
     tail = (aim_base, sfac, amin, sd_en, 0)  # tsh_en=0 (split=False)
     lc = ("main", fn, (rt["SCAP_"], rt["CMP_"]), tail)
     _PREFILL_CACHE[key] = lc
