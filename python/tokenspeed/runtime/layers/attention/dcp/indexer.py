@@ -869,7 +869,6 @@ def select_owned_dsa_topk(
     q_scales: torch.Tensor | None,
     out: torch.Tensor,
     lens_out: torch.Tensor,
-    full_decode_window: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """This rank's share of :func:`select_dsa_topk`'s selection over
     ``metadata``'s rows, as local cache slots, for rows that
@@ -906,8 +905,6 @@ def select_owned_dsa_topk(
             UE8M0 scale words of mxfp4 ones, or None.
         out: Preallocated int32 ``[rows, topk]`` local slots.
         lens_out: Preallocated int32 ``[rows]`` counts.
-        full_decode_window: Whether the decode rows span the entire input,
-            as required for multicast.
 
     Returns:
         ``out``: int32 ``[rows, topk]`` local slots, this rank's selected
@@ -969,8 +966,7 @@ def select_owned_dsa_topk(
         )
     score_dtype = metadata.logits_dtype
     if (
-        full_decode_window
-        and rider_fork is not None
+        rider_fork is not None
         and rider is not None
         and len(metadata.candidate_plans) == 1
         and not (initial_tokens or local_tokens)
