@@ -7083,6 +7083,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     # Under the decode monokernel on AMD the logits read an E4M3 copy of the
     # head shard (post_load_weights).
     fp8_head = True
+    # The packed decode launches (post_quant_warmup), else None.
+    monokernel: DeepseekV41Monokernel | None = None
     supports_expert_placement = True
     # MegaMoE dispatches rank-local attention rows itself.
     expert_placement_local_rows = True
@@ -7745,10 +7747,10 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         if (
             isinstance(head, ParallelLMHead)
             and self.fp8_head
-            and self.model is not None
-            and self.model.config.decode_monokernel
             and current_platform().is_amd
             and head.weight.dtype == torch.bfloat16
+            and self.model is not None
+            and self.model.config.decode_monokernel
         ):
             # The logits stream the head shard every step: an E4M3 copy with a
             # scale a row halves its bytes (LogitsProcessor._project_logits).
