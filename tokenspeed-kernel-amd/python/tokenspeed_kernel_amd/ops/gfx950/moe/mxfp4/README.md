@@ -63,6 +63,14 @@ uses one histogram and prefix scan before scattering the routes. The
 scatter also writes each local route's original slot and −1 for nonlocal
 routes. The two wide GEMMs keep their existing tiles and reduction order.
 
+At 16,384 rows, the deferred EP4 path can return each owner's first
+2,048 rows while the second down projection pass runs. The sort visits
+those chunks first for every expert and keeps the original token and
+slot IDs. The first pass completes any 64-row tile that crosses the
+boundary. Both passes share one route buffer and one local route map.
+A second stream writes late tiles while the caller reduces the early
+rows. The caller joins it before consuming late rows or reusing storage.
+
 For the staged package's second GEMM, TP uses direct BF16 atomic accumulation
 through 2048 tokens with E2M1 activations (64 with E4M3), and scratch-plus-FP32
 reduction at larger sizes. E2M1 atomics use adjacent column pairs per lane and

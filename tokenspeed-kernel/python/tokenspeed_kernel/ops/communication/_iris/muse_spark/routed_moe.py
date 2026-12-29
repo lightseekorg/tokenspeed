@@ -279,6 +279,7 @@ def iris_routed_rmsnorm_weighted_sum_write_through(
     WEIGHT_OFFSET: gl.constexpr,
     INT8_BLOCK16: gl.constexpr,
     WAIT_STORES: gl.constexpr,
+    OWNER_HALF: gl.constexpr,
 ):
     """Normalize and sum weighted expert routes using write-through output stores.
 
@@ -296,13 +297,18 @@ def iris_routed_rmsnorm_weighted_sum_write_through(
     """
     gl.static_assert(gl.num_warps() == 8)
     token = gl.program_id(0)
+    source = token
+    if OWNER_HALF >= 0:
+        gl.static_assert(not INT8_BLOCK16)
+        # Pack 2048 rows per owner so the same pull reads a contiguous prefix.
+        source = (token // 2048) * 4096 + OWNER_HALF * 2048 + token % 2048
     layout: gl.constexpr = gl.BlockedLayout([8], [64], [8], [0])
     columns = gl.arange(0, 4096, layout=layout)
     weight = gl.load(norm_weight + columns).to(gl.float32)
     weight = (weight + WEIGHT_OFFSET).to(gl.bfloat16).to(gl.float32)
     combined = gl.zeros((4096,), gl.float32, layout=layout)
     for slot in gl.static_range(8):
-        route = token * 8 + slot
+        route = source * 8 + slot
         source_row = gl.load(route_map + route)
         if source_row >= 0:
             offset = source_row.to(gl.int64) * gl.multiple_of(row_stride, 8)

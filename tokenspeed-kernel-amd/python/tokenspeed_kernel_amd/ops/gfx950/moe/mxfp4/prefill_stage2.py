@@ -1728,6 +1728,7 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
     SORT_BLOCK_M: gl.constexpr,
     APPLY_ROUTED_WEIGHT: gl.constexpr,
     NUM_XCDS: gl.constexpr,
+    OWNER_HALF: gl.constexpr,
     WEIGHT_NT: gl.constexpr = False,
 ):
     """Reduce-mode E2M1 stage 2 on 64-row x 256-column tiles, 4 waves.
@@ -1779,6 +1780,15 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
     # Blocks of experts outside this rank's range carry -1 and write nothing.
     if off_experts == -1:
         return
+
+    if OWNER_HALF >= 0:
+        # The sort puts each owner's first 2048 rows before any later
+        # rows of the same expert. Finish a straddling tile in pass zero.
+        first = gl.load(sorted_token_ids_ptr + pid_m * BLOCK_M) & 0xFFFFFF
+        if first >= token_num:
+            return
+        if (first % 4096) // 2048 != OWNER_HALF:
+            return
 
     acc_group0, acc_group1 = _wide_tile_gemm(
         a_ptr,
@@ -1962,6 +1972,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     wide_tile: bool,
     out_initialized: bool,
     weight_nt: bool | None = None,
+    owner_half: int | None = None,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
 
@@ -2013,6 +2024,8 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
         w2_scale     : (E, D, K_physical // 32) uint8 e8m0; both scale
                        tensors retain physical CDNA4 panel pitches
         out          : (token_num, D) bf16 -- final per-token output
+        owner_half : optional index into the two halves of each owner.
+            Both passes share the canonical deferred destination.
         deferred_out : optional (token_num * topk, D) bf16 route destination
                        for do_finalize=False
         sorted_*     : generated with ``sort_block_m`` when it differs
@@ -2230,6 +2243,18 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
         c_stride_m = out.stride(0)
         c_stride_n = out.stride(1)
 
+    if owner_half is not None and not (
+        owner_half in (0, 1)
+        and wide_tile
+        and not do_finalize
+        and not initialize_unowned_routes
+        and SORT_BLOCK_M == 64
+        and (token_num, topk, N, K) == (16384, 8, 4096, 4096)
+        and (owner_half == 0 or deferred_out is not None)
+    ):
+        raise ValueError(
+            "split owners require deferred wide tiles and a shared route destination"
+        )
     if wide_tile:
         if not (
             _use_reduce
@@ -2281,6 +2306,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             APPLY_ROUTED_WEIGHT=do_finalize,
             NUM_XCDS=_NUM_XCDS,
             WEIGHT_NT=weight_nt,
+            OWNER_HALF=-1 if owner_half is None else owner_half,
             num_warps=4,
         )
     else:

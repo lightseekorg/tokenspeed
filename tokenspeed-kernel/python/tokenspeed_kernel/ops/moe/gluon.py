@@ -1895,6 +1895,10 @@ if platform.is_amd:
         sorted_route_capacity,
         warm_gluon_mxfp4_situ_prefill_rows,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
+        SplitRoutePlan,
+        _apply_precomputed_mxfp4,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
         A4W4PreparedRouting,
         launch_gluon_mxfp4_a4w4_moe_apply_gfx950,
@@ -2244,6 +2248,7 @@ if platform.is_amd:
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         deferred_out: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        routing_prepared: SplitRoutePlan | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
         """Run gfx950 dynamic-A4W4 experts with optional finalization.
 
@@ -2260,6 +2265,7 @@ if platform.is_amd:
             do_finalize: Whether to combine weighted routes into hidden states.
             enable_pdl: Unused launch hint.
             x_quantized: Optional packed E2M1 input and CDNA4 E8M0 scales.
+            routing_prepared: Optional per-call split of deferred routes by owner.
             deferred_out: Optional contiguous BF16 ``[tokens * top_k, hidden]``
                 destination for unweighted routes with ``do_finalize=False``.
                 It must not overlap inputs; the route map marks defined rows.
@@ -2281,7 +2287,12 @@ if platform.is_amd:
         swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
         w13_precision_config = w.w13_precision_config
         w2_precision_config = w.w2_precision_config
-        return gluon_mxfp_precomputed_mxfp4_fused_moe(
+        if routing_prepared is not None and (
+            not isinstance(routing_prepared, SplitRoutePlan)
+            or routing_prepared.output is not None
+        ):
+            raise ValueError("expected an unused split route plan")
+        return _apply_precomputed_mxfp4(
             x,
             topk_weights,
             topk_ids,
@@ -2301,6 +2312,33 @@ if platform.is_amd:
             swiglu_beta=swiglu_beta,
             out=out,
             deferred_out=deferred_out,
+            out_addend=None,
+            split=routing_prepared,
+        )
+
+    def supports_split_routes(plan: dict, w: torch.nn.Module, rank: int) -> bool:
+        """Check the loaded expert layout before ranks agree on the split."""
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
+            _has_ep4_gdot128_aliases,
+        )
+
+        return (
+            plan["apply_kernel_name"]
+            == "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
+            and plan.get("prepare_routing") is None
+            and w.ep_rank == rank
+            and w.num_experts == 256
+            and w.num_local_experts == 64
+            and w.top_k == 8
+            and w.hidden_size == w.intermediate_size == 4096
+            and _swiglu_args(w) == (1.0, 0.0, 0.0)
+            and w.w2_precision_config.out_dtype in (None, torch.bfloat16)
+            and _has_ep4_gdot128_aliases(
+                w.w13_weight_triton_tensor,
+                w.w13_precision_config.b_mx_scale,
+                w.w2_weight_triton_tensor,
+                w.w2_precision_config.b_mx_scale,
+            )
         )
 
     def _warmup_a4w4_ep_deferred(plan: dict, w: torch.nn.Module) -> None:

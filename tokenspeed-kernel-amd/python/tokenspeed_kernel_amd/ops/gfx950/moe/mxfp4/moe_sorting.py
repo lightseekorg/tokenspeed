@@ -99,6 +99,15 @@ def _max_padded_route_capacity(
     return upper_bound // block_size * block_size
 
 
+@gluon.jit
+def _route_chunk(pid, SPLIT_OWNERS: gl.constexpr):
+    # Each owner has 32 chunks. Visit all four owners' first 16 chunks
+    # before their last 16 so every expert starts with its early routes.
+    if SPLIT_OWNERS:
+        return ((pid % 64) // 16) * 32 + (pid // 64) * 16 + pid % 16
+    return pid
+
+
 @cached_launch
 @gluon.jit(do_not_specialize=("numel", "tokens_per_program"))
 def _moe_sorting_stage1_kernel(
@@ -112,21 +121,22 @@ def _moe_sorting_stage1_kernel(
     ROUTE_TILE: gl.constexpr,
     EXPERT_PAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    SPLIT_OWNERS: gl.constexpr,
 ):
     """Vectorized per-program expert histogram.
 
-    Program ``pid`` counts the experts appearing in flat token slice
-    ``[pid * tokens_per_program, (pid + 1) * tokens_per_program)`` and writes them
-    to row ``pid + 1`` of ``tokens_cnts`` (row 0 is reserved as the zero base
-    for the stage-2 column scan).
+    Program ``pid`` counts its input chunk and writes row ``pid + 1`` of
+    ``tokens_cnts``. The column scan starts at the zero row and follows
+    program order even when the programs visit chunks out of order.
     """
     pid = gl.program_id(0)
+    input_chunk = _route_chunk(pid, SPLIT_OWNERS)
     route_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     expert_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     route = gl.arange(0, ROUTE_TILE, layout=route_layout)
     histogram = gl.zeros([EXPERT_PAD], gl.int32, layout=expert_layout)
     for start in range(0, tokens_per_program, ROUTE_TILE):
-        idx = pid * tokens_per_program + start + route
+        idx = input_chunk * tokens_per_program + start + route
         valid = (start + route < tokens_per_program) & (idx < numel)
         expert_id = gl.load(
             topk_ids_ptr + idx,
@@ -341,6 +351,7 @@ def _moe_sorting_stage4_kernel(
     SINGLE_CHUNK: gl.constexpr,
     WRITE_RANKS: gl.constexpr,
     WRITE_LOCAL_MAP: gl.constexpr,
+    SPLIT_OWNERS: gl.constexpr,
 ):
     """Fill ``expert_ids`` block map and scatter routed rows + weights.
 
@@ -380,11 +391,12 @@ def _moe_sorting_stage4_kernel(
             )
 
     if pid < num_programs:
+        input_chunk = _route_chunk(pid, SPLIT_OWNERS)
         route_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
         route = gl.arange(0, ROUTE_TILE, layout=route_layout)
         one = gl.full([ROUTE_TILE], 1, gl.int32, layout=route_layout)
         for start in range(0, tokens_per_program, ROUTE_TILE):
-            idx = pid * tokens_per_program + start + route
+            idx = input_chunk * tokens_per_program + start + route
             valid = (start + route < tokens_per_program) & (idx < numel)
             expert_id = gl.load(topk_ids_ptr + idx, mask=valid, other=EXPERT_START)
             expert_id -= EXPERT_START
@@ -395,12 +407,12 @@ def _moe_sorting_stage4_kernel(
                 chunk = 0
                 chunk_start = 0
                 chunk_routes = numel
-                first_route = pid * tokens_per_program + start
+                first_route = input_chunk * tokens_per_program + start
             else:
                 chunk = pid
-                chunk_start = pid * tokens_per_program
+                chunk_start = input_chunk * tokens_per_program
                 chunk_routes = gl.minimum(
-                    tokens_per_program, numel - pid * tokens_per_program
+                    tokens_per_program, numel - input_chunk * tokens_per_program
                 )
                 first_route = start
             if DETERMINISTIC:
@@ -488,6 +500,7 @@ def gluon_moe_sorting(
     runtime_rows: bool,
     deterministic_order: bool,
     single_chunk: bool,
+    owner_rows: int | None = None,
     expert_start: int = 0,
     out: torch.Tensor | None = None,
     route_rank: torch.Tensor | None = None,
@@ -517,6 +530,8 @@ def gluon_moe_sorting(
             rank and call. Otherwise routes within a chunk keep arrival order.
             Each route is compared with every earlier route of its chunk, so
             the cost grows with the chunk length.
+        owner_rows: optional rows per owner. Group the first half of every
+            owner before any second half, keeping physical token IDs.
         expert_start: global ID of local expert zero.
         out: optional preallocated ``(M, model_dim)`` output buffer.
         single_chunk: sort every route as one chunk in two launches: the
@@ -615,6 +630,18 @@ def gluon_moe_sorting(
             use_minimum_route_chunks=use_minimum_route_chunks,
             runtime_rows=runtime_rows,
         )
+    if owner_rows is not None and (
+        owner_rows != 4096
+        or deterministic_order
+        or (M, topk, E, block_size, num_programs, tokens_per_program)
+        != (16384, 8, 64, 64, 128, 1024)
+        or single_chunk
+        or route_rank is not None
+        or local_route_map is not None
+    ):
+        raise ValueError(
+            "split owners require 128 chunks of 1024 routes and a separate route map"
+        )
     expert_pad = triton.next_power_of_2(E + 1)
     program_pad = triton.next_power_of_2(num_programs)
 
@@ -647,6 +674,7 @@ def gluon_moe_sorting(
             E,
             numel,
             tokens_per_program,
+            SPLIT_OWNERS=owner_rows is not None,
             EXPERT_START=int(expert_start),
             ROUTE_TILE=route_tile,
             EXPERT_PAD=expert_pad,
@@ -687,6 +715,7 @@ def gluon_moe_sorting(
         numel,
         tokens_per_program,
         int(topk),
+        SPLIT_OWNERS=owner_rows is not None,
         EXPERT_START=int(expert_start),
         ROUTE_TILE=route_tile,
         NUM_WARPS=_SCAN_NUM_WARPS,

@@ -104,6 +104,7 @@ if current_platform().is_cdna4:
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
         sorted_route_capacity,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import SplitRoutePlan
 
 _MUSE_BOUNDARY_MAX_ROWS = 26
 # The extra three-stage mailbox costs 96 KiB per row on every rank.
@@ -1344,6 +1345,103 @@ class MuseIrisState:
         else:
             kernel[(_MUSE_ROW_SCATTER_PROGRAMS,)](*args, **options)
 
+    def split_routed_sum(
+        self,
+        route_weights: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        weight_offset: float,
+        stream: torch.cuda.Stream,
+        *,
+        compile_only: bool,
+    ) -> "SplitRoutePlan | None":
+        """Prepare two waiting BF16 pulls into adjacent halves of pull scratch.
+
+        All ranks must agree on the expert layout before requesting a split.
+        Each pass writes the same producer prefix. The consumer stream orders
+        the first pull's exit wait before the second pass overwrites it.
+        """
+        if not (
+            self.world_size == 4
+            and self.can_use_owned_rows(16384)
+            and self.can_use_owned_rows(8192)
+            and route_weights.shape == (16384, 8)
+            and route_weights.dtype == torch.float32
+            and route_weights.is_contiguous()
+            and norm_weight.shape == (4096,)
+            and norm_weight.dtype == torch.bfloat16
+            and norm_weight.is_contiguous()
+            and norm_weight.device
+            == route_weights.device
+            == stream.device
+            == self.all_reduce.device
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+
+        producer = self.all_reduce.producer.data
+        source = producer[: 8192 * 4096]
+        output = self.all_reduce.producer_pull.scratch[: 4096 * 4096].view(4096, 4096)
+        self._check_local_write(source)
+        self._check_local_write(output)
+
+        def consume(
+            routes: torch.Tensor, route_map: torch.Tensor, half: int
+        ) -> torch.Tensor:
+            if half == 0:
+                assert (
+                    routes.shape == (16384 * 8, 4096) and routes.dtype == torch.bfloat16
+                )
+                assert (
+                    route_map.shape == (16384 * 8,) and route_map.dtype == torch.int32
+                )
+                for value in (routes, route_map, route_weights, norm_weight):
+                    assert (
+                        value.device == self.all_reduce.device and value.is_contiguous()
+                    )
+                    begin, end = self._byte_span(value)
+                    for buffer in (source, output):
+                        lo, hi = self._byte_span(buffer)
+                        assert (
+                            end <= lo or hi <= begin
+                        ), "split route input overlaps collective storage"
+            kernel = iris_routed_rmsnorm_weighted_sum_write_through
+            args = (
+                routes,
+                route_map,
+                route_weights,
+                norm_weight,
+                producer,
+                None,
+                None,
+                routes.stride(0),
+            )
+            options = dict(
+                EPS=eps,
+                WEIGHT_OFFSET=weight_offset,
+                INT8_BLOCK16=False,
+                WAIT_STORES=self._arch.wait_stores,
+                OWNER_HALF=half,
+                num_warps=8,
+            )
+            if compile_only:
+                kernel.warmup(*args, grid=(8192,), **options)
+            else:
+                kernel[(8192,)](*args, **options)
+                self._record_peer_reads(source, exit_wait=True)
+            self._launch_pull_reduce_scatter(
+                output[half * 2048 : (half + 1) * 2048],
+                8192,
+                4096,
+                int8_block16=False,
+                writes_through=True,
+                exit_wait=True,
+                compile_only=compile_only,
+            )
+            return output
+
+        return SplitRoutePlan(self.all_reduce.rank_in_group, stream, consume)
+
     def reduce_scatter_owned_routed_rmsnorm_sum(
         self,
         routes: torch.Tensor,
@@ -1416,6 +1514,7 @@ class MuseIrisState:
             INT8_BLOCK16=int8_block16,
             num_warps=8,
             WAIT_STORES=self._arch.wait_stores,
+            OWNER_HALF=-1,
         )
         # Otherwise the local producer uses write-through stores; peer reads
         # need no cache writeback.
