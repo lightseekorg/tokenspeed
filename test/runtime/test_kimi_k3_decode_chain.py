@@ -1015,6 +1015,54 @@ def test_layer_chain_captures_each_output_once_the_next_entry_formed_it():
     assert aux is None
 
 
+class _Sink:
+    """A capture sink that copies each tap at the hand-off, as the DFLASH
+    drafter's does."""
+
+    def __init__(self):
+        self.handed, self.copies = [], {}
+
+    def on_target_capture(self, capture_idx, hidden):
+        self.handed.append(hidden)
+        self.copies[capture_idx] = hidden.clone()
+
+
+def test_layer_chain_lends_a_sink_the_prefix_stream_itself():
+    """A sink copies each tap at the hand-off, so the chain lends it the
+    prefix stream it goes on to rewrite instead of a copy of its own, and
+    keeps no capture for the logits processor, which reads none."""
+    log = []
+    model = _capturing_model(log, "prefix")
+    ctx = _decode_ctx(3)
+    ctx.target_capture_sink = _Sink()
+    _, aux = KimiLinearModel._forward_decode_chain(
+        model, "positions", torch.zeros(3, HIDDEN), ctx
+    )
+    sink = ctx.target_capture_sink
+    assert {i: c.unique().tolist() for i, c in sink.copies.items()} == {
+        0: [1.0],
+        1: [99.0],
+    }
+    # Both hand-offs lend the one prefix stream, which the closing rewrote.
+    first, last = sink.handed
+    assert first.data_ptr() == last.data_ptr()
+    assert first.unique().tolist() == [99.0]
+    assert aux == []
+
+
+def test_layer_chain_returns_captures_the_later_prefix_updates_keep():
+    """Without a sink or a context producer the forward returns its captures,
+    which outlive the prefix stream's later in-place updates."""
+    log = []
+    model = _capturing_model(log, "prefix")
+    ctx = _decode_ctx(3)
+    ctx.target_capture_sink = None
+    _, aux = KimiLinearModel._forward_decode_chain(
+        model, "positions", torch.zeros(3, HIDDEN), ctx
+    )
+    assert [a.unique().tolist() for a in aux] == [[1.0], [99.0]]
+
+
 def test_layer_chain_hands_attnres_captures_block_major_snapshots(monkeypatch):
     log, seen = [], []
     model = _capturing_model(log, "attn_res")

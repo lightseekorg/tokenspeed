@@ -62,6 +62,7 @@ Status BufferAllocator::Release(std::size_t offset) {
 }
 
 DeviceBufferAllocator::DeviceBufferAllocator(std::size_t capacity, std::size_t escape_size, std::size_t alignment)
+    // NOLINTNEXTLINE(whitespace/indent_namespace)
     : escape_begin_{capacity - escape_size}, common_{escape_begin_, alignment}, escape_{escape_size, alignment} {}
 
 std::optional<std::size_t> DeviceBufferAllocator::Allocate(std::size_t size, int ring_phase) {

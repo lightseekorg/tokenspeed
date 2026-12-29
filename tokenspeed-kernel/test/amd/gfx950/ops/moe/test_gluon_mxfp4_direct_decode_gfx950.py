@@ -1223,6 +1223,11 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
 
     generic = plan
     if ep_size == 4:
+        from tokenspeed_kernel.ops.moe import gluon
+
+        # Earlier tests can leave both route-count specializations cached.
+        gluon._warmed_a4w4_ep_families.clear()
+        _local_route_map_kernel.device_caches.clear()
         plan = dict(plan, routing_profile="muse_spark")
         packed_w2 = w2.gluon_package_prefill_weight
     warmup(plan, 48)
@@ -1278,6 +1283,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             288,
             289,
             291,
+            296,
             *row_counts[-2:],
         )
     for rows in row_counts:
@@ -1291,6 +1297,10 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 warmup(plan, 256)
                 w2.gluon_package_prefill_weight = packed_w2
                 warmup(generic, 256)
+            # 296 has an aligned route count but is below the next aligned
+            # row count (304) after the separate map resumes.
+            warmup(plan, 296 if ep_size == 4 else 8192)
+        elif ep_size == 4 and rows == 8191:
             warmup(plan, 8192)
         # A replacement scale invalidates the package alias. Compare against
         # the supplied scale in the direct reference too.
@@ -1401,7 +1411,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                     )
                     == 2
                 )
-            elif ep_size == 4 and 192 <= rows <= 291:
+            elif ep_size == 4 and 192 <= rows <= 296:
                 fused = rows <= 288
                 for kernel, expected in (
                     (gluon_mxfp4_moe_sort_histogram_prefix_gfx950, fused),
