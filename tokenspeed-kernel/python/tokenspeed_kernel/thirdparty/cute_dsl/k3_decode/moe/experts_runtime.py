@@ -105,17 +105,28 @@ def dynamic(batch):
 DYNAMIC = "4-8:1"
 
 
+def split(batch):
+    """Stealing TP8 batches run FC2 on two MMA warps (``ExpertsKernel.split``): one
+    warp's per-stage FC2 work sets the stream's pace there (-0.4 to -4.5 us per call
+    at 16-64 rows)."""
+    return stealing(batch) and bool(batch_table(SPLIT).get(batch, 0))
+
+
+SPLIT = "9-64:1"
+
+
 @functools.cache
 def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
     """Only code and geometry are cached; no owner tensors or descriptors. ``knobs``:
-    (B<=8 stream, pregrouped, steal, listed, ahead, static, dynamic)."""
+    (B<=8 stream, pregrouped, steal, listed, ahead, static, dynamic, split)."""
     defaults = (streamed(batch), False, False, False, False, static(batch))
-    defaults += (dynamic(batch),)
-    stream, grouped, steal, listed, ahead, walk, claims = knobs + defaults[len(knobs) :]
+    defaults += (dynamic(batch), split(batch))
+    values = knobs + defaults[len(knobs) :]
+    stream, grouped, steal, listed, ahead, walk, claims, two = values
     capacity = 1 << (batch - 1).bit_length()
     moe = ExpertsKernel(
         tp, capacity, experts, grid, sm_count(device), publish, stream, grouped, steal,
-        listed, ahead, walk, claims,
+        listed, ahead, walk, claims, two,
     )  # fmt: skip
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -227,7 +238,7 @@ class PersistentExperts:
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
         ahead = ahead and (batch > 8 or streamed(batch))  # the stream() producer
         args += (streamed(batch), grouped, stealing(batch), listed, ahead)
-        args += (static(batch), dynamic(batch))
+        args += (static(batch), dynamic(batch), split(batch))
         code = compile_experts(self.tp, self.experts, *args)
         # CTAs wait on other clusters' partials: the whole grid must be resident.
         check_residency(code, self.device.index, args[1], 384, "Kimi K3 MoE experts")
