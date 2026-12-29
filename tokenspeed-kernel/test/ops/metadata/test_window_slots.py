@@ -167,6 +167,8 @@ def test_batch_shapes_reuse_one_compiled_kernel(explicit_rows):
 
     launch(2, 4)
     with assert_no_triton_compile(_causal_window_slots_kernel):
+        # Cross the 16-element alignment boundary (stride 1032 -> 1040).
+        launch(2, 4, start=8)
         for requests, k, start in ((1, 1, 0), (1, 4, 1), (16, 4, 0), (16, 1, 3)):
             launch(requests, k, start)
 
