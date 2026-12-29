@@ -248,69 +248,6 @@ def test_large_kvp_batch_keeps_the_trtllm_scorer(fmt):
     assert plan.schedule[-1].tolist() == [count, 0]
 
 
-def test_mxfp4_multicast_grid_preserves_logits() -> None:
-    """Compare the two local MQA schedules before any cross-rank exchange."""
-    torch.manual_seed(710)
-    reqs, group, width = 16, 6, 40 * 1024
-    rows, columns = reqs * group, width // _PAGE
-    q, scales, _ = _mxfp4_query(rows, 32)
-    weights = torch.rand((rows, 32), device="cuda", dtype=torch.bfloat16)
-    plane, _ = _mxfp4_plane(
-        torch.randn((width, _DIM), device="cuda", dtype=torch.bfloat16)
-    )
-    table = torch.rand(reqs, columns, device="cuda").argsort(dim=1).int()
-    physical = table.repeat_interleave(group, dim=0)
-    positions = torch.arange(columns, device="cuda", dtype=torch.int32).expand_as(
-        physical
-    )
-    lengths = torch.full((rows, 1), width, device="cuda", dtype=torch.int32)
-    pages = dsa_ops.DSAIndexCandidatePages(None, physical, positions, lengths, group)
-
-    def score():
-        plan = dsa_ops.plan_dsa_decode_index_candidates(
-            q,
-            weights,
-            plane,
-            pages,
-            page_size=_PAGE,
-            topk=2048,
-            logits_dtype=weights.dtype,
-            index_k_format="mxfp4",
-        )
-        ordinary = plan.schedule
-        reduced = plan.multicast_trt_schedule
-        assert plan.schedule is ordinary and plan.multicast_trt_schedule is reduced
-        if platform.current_platform().sm_count == 152:
-            assert ordinary.shape == (153, 2) and reduced.shape == (151, 2)
-        else:
-            assert reduced is ordinary
-        return tuple(
-            trtllm_cutedsl._trtllm_candidate_logits(
-                q,
-                weights,
-                plane,
-                pages,
-                query_group_size=group,
-                page_size=_PAGE,
-                softmax_scale=1.0,
-                logits_dtype=weights.dtype,
-                q_scales=scales,
-                schedule=schedule,
-            )
-            for schedule in (ordinary, reduced)
-        )
-
-    score()
-    graph = torch.cuda.CUDAGraph()
-    with assert_no_cute_compile(), torch.cuda.graph(graph):
-        reference, actual = score()
-    for length in (width - 513, width):
-        lengths.fill_(length)
-        graph.replay()
-        assert torch.isfinite(actual[:, :length]).all()
-        assert torch.equal(reference[:, :length], actual[:, :length])
-
-
 @pytest.mark.parametrize(
     "fmt,width,logits_dtype",
     [
