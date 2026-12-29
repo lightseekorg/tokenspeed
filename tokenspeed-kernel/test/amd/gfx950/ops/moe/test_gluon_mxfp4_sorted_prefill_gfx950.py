@@ -1250,22 +1250,25 @@ def test_wide_stage2_tile_reads_sorted_rows_past_2_31_bytes() -> None:
 def test_wide_tiles_serve_only_gdot128_banks_from_token_order(
     b_layout: int, input_sorted: bool
 ) -> None:
-    """A configuration asking for the wide tiles gets them only for calls the
-    wide kernels serve: GDOT128 banks, and token-order rows in stage 1. An
-    N16 bank or sorted stage-1 rows keep the general kernels instead of
-    reaching a launcher that rejects them."""
+    """Ordinary requests can fall back. Streaming must reach a wide kernel."""
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import tuning
 
+    def check(selector, eligible, **options):
+        args = (True, 64, 4096, 4096, "e2m1", b_layout)
+        assert selector(*args, **options, stream_weights=False) is eligible
+        if eligible:
+            assert selector(*args, **options, stream_weights=True) == "streaming"
+        else:
+            with pytest.raises(ValueError, match="wide tile"):
+                selector(*args, **options, stream_weights=True)
+
     gdot128 = b_layout == prefill_stage1.B_LAYOUT_GDOT128.value
-    assert tuning._stage1_wide_tile(
-        True, 64, 4096, 4096, "e2m1", b_layout, input_sorted, stream_weights=False
-    ) == (gdot128 and not input_sorted)
-    assert (
-        tuning._stage2_wide_tile(
-            True, 64, 4096, 4096, "e2m1", b_layout, reduces=True, stream_weights=False
-        )
-        == gdot128
+    check(
+        tuning._stage1_wide_tile,
+        gdot128 and not input_sorted,
+        input_sorted=input_sorted,
     )
+    check(tuning._stage2_wide_tile, gdot128, reduces=True)
 
 
 def test_token_counts_reuse_one_compilation_without_warmup() -> None:

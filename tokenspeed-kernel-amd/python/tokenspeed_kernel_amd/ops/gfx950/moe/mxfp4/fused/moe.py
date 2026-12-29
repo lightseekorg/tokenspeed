@@ -85,8 +85,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
     _LOCAL_ROUTE_MAP_ROWS,
-    _MUSE_EP4_WIDE_ROWS,
     _ROUTE_TILE_MAX_M,
+    _STREAMING_WIDE_ROWS,
     _RouteTileConfig,
     _select_direct_stage1_prefetch_tiles,
     _select_direct_stage2_deferred_block_n,
@@ -3332,7 +3332,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         topk_ids,
         w13_weight,
         w2_weight,
-        muse_routes=False,
+        assume_concentrated_routes=False,
         w13_mx_scale=w13_mx_scale,
         w2_mx_scale=w2_mx_scale,
         expert_start=expert_start,
@@ -3387,7 +3387,7 @@ def _matches_ep4_package(weight: torch.Tensor, scale: torch.Tensor, n: int) -> b
     )
 
 
-def _has_muse_ep4_aliases(
+def _has_ep4_gdot128_aliases(
     w13_weight: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_weight: torch.Tensor,
@@ -3406,7 +3406,7 @@ def _apply_precomputed_mxfp4(
     w13_weight: torch.Tensor,
     w2_weight: torch.Tensor,
     *,
-    muse_routes: bool,
+    assume_concentrated_routes: bool,
     w13_mx_scale: torch.Tensor,
     w2_mx_scale: torch.Tensor,
     expert_start: int,
@@ -3499,7 +3499,7 @@ def _apply_precomputed_mxfp4(
     shape = (hidden_dim, w13_raw.shape[2] // 2, num_experts, global_num_experts, top_k)
     packed_input = hidden_states if isinstance(hidden_states, tuple) else x_quantized
     stream_weights = (
-        muse_routes
+        assume_concentrated_routes
         and not do_finalize
         and packed_input is not None
         and topk_ids.is_contiguous()
@@ -3507,9 +3507,9 @@ def _apply_precomputed_mxfp4(
         and w13_bias is None
         and w2_bias is None
         and (swiglu_alpha, swiglu_limit, swiglu_beta) == (1.0, 0.0, 0.0)
-        and n_tokens in _MUSE_EP4_WIDE_ROWS.get(shape, ())
+        and n_tokens in _STREAMING_WIDE_ROWS.get(shape, ())
         and can_gather_scale_words(packed_input[1])
-        and _has_muse_ep4_aliases(w13_weight, w13_mx_scale, w2_weight, w2_mx_scale)
+        and _has_ep4_gdot128_aliases(w13_weight, w13_mx_scale, w2_weight, w2_mx_scale)
     )
     direct_max_m = _DECODE_MAX_M if do_finalize else _DEFERRED_DIRECT_DECODE_MAX_M
     direct_out = _maybe_precomputed_mxfp4_direct_mfma_decode(

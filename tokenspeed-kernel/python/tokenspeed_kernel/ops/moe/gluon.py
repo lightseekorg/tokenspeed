@@ -2303,7 +2303,7 @@ if platform.is_amd:
             out=out,
             deferred_out=deferred_out,
             out_addend=None,
-            muse_routes=plan.get("routing_profile") == "muse_spark",
+            assume_concentrated_routes=plan.get("routing_profile") == "muse_spark",
         )
 
     def _warmup_a4w4_ep_deferred(plan: dict, w: torch.nn.Module) -> None:
@@ -2311,7 +2311,7 @@ if platform.is_amd:
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
             _extract_gluon_raw_s,
             _extract_gluon_raw_w,
-            _has_muse_ep4_aliases,
+            _has_ep4_gdot128_aliases,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
             _LOCAL_ROUTE_MAP_ROWS,
@@ -2365,7 +2365,7 @@ if platform.is_amd:
             w.num_experts,
             w.top_k,
             plan.get("routing_profile") == "muse_spark"
-            and _has_muse_ep4_aliases(
+            and _has_ep4_gdot128_aliases(
                 w.w13_weight_triton_tensor,
                 w.w13_precision_config.b_mx_scale,
                 w.w2_weight_triton_tensor,
