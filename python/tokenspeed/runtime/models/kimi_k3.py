@@ -3109,6 +3109,9 @@ class KimiLinearMoE(nn.Module):
                         "Kimi-K3 --all2all-backend flashinfer requires NVIDIA ranks "
                         "sharing a CUDA fabric; use --all2all-backend agrs."
                     )
+                if self.moe_alltoall is not None:
+                    # The all-to-all sends FP32 weights: the top-k writes them, so no cast precedes dispatch.
+                    self.topk.topk_config.topk_weights_dtype = torch.float32
             if self.moe_alltoall is None and layer_index == 0:
                 logger.info("K3 MoE communication: all-gather/reduce-scatter")
             return
@@ -4155,7 +4158,7 @@ class KimiLinearMoE(nn.Module):
                 routed_input, topk_ids, received_weights = self.moe_alltoall.dispatch(
                     routed_input, topk_ids, topk_weights.float(), max_tokens
                 )
-                topk_weights = received_weights.to(topk_weights.dtype)
+                topk_weights = received_weights.to(self.experts.topk_weights_dtype)
             else:
                 prequantized = isinstance(routed_input, tuple)
                 payloads = (

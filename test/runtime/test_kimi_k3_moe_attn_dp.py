@@ -200,7 +200,10 @@ def test_attn_dp_replicates_dense_weights_and_selects_transport(
     assert layer.shared_experts.down_proj.tp_size == attn_tp
     assert layer.shared_experts.down_proj.tp_group == mapping.attn.tp_group
     assert layer.experts.kwargs["routing_mode"] == "precomputed_topk"
-    assert layer.topk.topk_config.topk_weights_dtype == weights_dtype
+    # The all-to-all sends FP32 weights, so its router writes FP32; other transports keep the experts' dtype.
+    assert layer.topk.topk_config.topk_weights_dtype == (
+        torch.float32 if layer.moe_alltoall is not None else weights_dtype
+    )
     assert layer.comm is None
     assert layer.native_latent_moe is None
 
@@ -440,6 +443,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             plan={"weight_dtype": "nvfp4" if nvfp4 else "unquant"},
             w13_input_scale_quant=quant_scale,
             input_quantizer=None,
+            topk_weights_dtype=weights_dtype,
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
@@ -603,7 +607,10 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         assert max_tokens == capacity
         torch.testing.assert_close(local_hidden[0], data[rank, :rows])
         torch.testing.assert_close(local_hidden[1], scales[rank, :rows])
+        # The router's FP32 weights reach the transport without a cast.
         assert local_weights.dtype == torch.float32
+        if rows:
+            assert local_weights is route_weights
         return received_pair, ids.reshape(-1, 2), weights.reshape(-1, 2).float()
 
     gathers = iter([latent, ids, weights])
@@ -638,11 +645,14 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
     def up(value, residual, shared, *, norm_weight, eps):
         return residual + torch.cat((value, value), dim=-1) + shared
 
+    # Under the all-to-all the router writes FP32 weights.
+    route_dtype = torch.float32 if use_alltoall else torch.bfloat16
+    route_weights = weights[rank, :rows].to(route_dtype)
     topk = mock.Mock(
-        return_value=StandardTopKOutput(weights[rank, :rows], ids[rank, :rows], None)
+        return_value=StandardTopKOutput(route_weights, ids[rank, :rows], None)
     )
     topk.topk_config = SimpleNamespace(
-        topk_weights_dtype=torch.bfloat16, topk_indices_dtype=torch.int32
+        topk_weights_dtype=route_dtype, topk_indices_dtype=torch.int32
     )
     layer = SimpleNamespace(
         mapping=SimpleNamespace(
@@ -666,6 +676,7 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         experts=SimpleNamespace(
             plan={"weight_dtype": "mxfp4"},
             input_quantizer=MoEInputQuantizer("MXFP8", quantize_input),
+            topk_weights_dtype=torch.bfloat16,
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
@@ -873,6 +884,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             experts=SimpleNamespace(
                 plan={"weight_dtype": "unquant"},
                 input_quantizer=None,
+                topk_weights_dtype=torch.float32,
                 prepare_mega_moe_inputs=lambda *args: None,
                 input_buffers=lambda rows, max_rows: (
                     torch.empty(rows, 2),
