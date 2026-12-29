@@ -558,6 +558,10 @@ class DeepseekV41DSpark(BaseDrafter):
         self._invalidate_device_budget()
         if self.confidence_scores is not None:
             self.confidence_scores.fill_(float("inf"))
+        monokernel = self.draft_model.monokernel
+        if monokernel is not None:
+            # The draft launches' heap copy of the shared embedding shard.
+            monokernel.refresh_embedding()
 
     def verify_candidates(self) -> torch.Tensor:
         if self._verify_candidates is None:
