@@ -1413,8 +1413,8 @@ def gluon_mha_extend_gfx950(
     IS_FP8: gl.constexpr,
     RAGGED: gl.constexpr,
     NUM_STAGES: gl.constexpr,
-    owner_addresses=None,
-    rows_per_owner=0,
+    owner_addresses,
+    rows_per_owner,
 ):
     cfg = ExtendConfig(
         N_HEADS,
@@ -2187,6 +2187,7 @@ def _extend(
             v_cache,
             page_table,
             None if to_owners else output,
+            # Owner output skips LSE and sinks. ExtendProgram requires tensor pointers.
             query if to_owners else lse_arg,
             query if to_owners else sink_arg,
             cu_q_i32,
