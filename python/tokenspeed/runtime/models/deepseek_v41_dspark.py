@@ -689,24 +689,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         """
         if captured_hidden_states.numel() == 0:
             return
-        monokernel = getattr(self, "monokernel", None)
-        if self.config.decode_monokernel and monokernel is not None:
-            # One launch writes every stage's records (the chain below).
-            windows = tuple(
-                _fp8_window(cache_pool.dspark_kv(stage))
-                for stage in range(len(self.layers))
-            )
-            if monokernel.draft_context(
-                captured_hidden_states.reshape(-1, captured_hidden_states.shape[-1]),
-                positions.reshape(-1),
-                slots.reshape(-1),
-                windows,
-            ):
-                return
-        kv = self._context_kv(captured_hidden_states)
         positions = positions.reshape(-1)
         slots = slots.reshape(-1)
-        head_dim = self.attention_params["head_dim"]
         stage_windows = (
             tuple(cache_pool.dspark_kv(stage) for stage in range(len(self.layers)))
             if windows is None
@@ -714,6 +698,41 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         )
         if len(stage_windows) != len(self.layers):
             raise ValueError("DSpark window count must match draft stage count")
+        if self.config.decode_monokernel:
+            # Each stage's window holds the target's FP8 SWA records: one
+            # launch writes them all when the context launch serves the rows,
+            # else each stage runs its own row chain.
+            records = tuple(_fp8_window(window) for window in stage_windows)
+            monokernel = getattr(self, "monokernel", None)
+            if monokernel is not None and monokernel.draft_context(
+                captured_hidden_states.reshape(-1, captured_hidden_states.shape[-1]),
+                positions,
+                slots,
+                records,
+            ):
+                return
+            kv = self._context_kv(captured_hidden_states)
+            head_dim = self.attention_params["head_dim"]
+            for stage, (layer, record) in enumerate(
+                zip(self.layers, records, strict=True)
+            ):
+                stage_kv = kv[:, stage * head_dim : (stage + 1) * head_dim]
+                rotary = layer.attn.rotary_emb
+                rotary._prepare_cache(kv.device)
+                dsv41.swa_rope_scatter(
+                    stage_kv,
+                    positions,
+                    rotary.cos_sin_cache,
+                    record,
+                    slots,
+                    "swa",
+                    None,
+                    layer.attn.kv_norm.weight,
+                    layer.attn.kv_norm.variance_epsilon,
+                )
+            return
+        kv = self._context_kv(captured_hidden_states)
+        head_dim = self.attention_params["head_dim"]
         if kv.device.type in ("cuda", "npu") and head_dim == 512:
             tables = (
                 self.prepare_context_rope_tables(kv.device)
@@ -752,25 +771,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             zip(self.layers, stage_windows, strict=True)
         ):
             stage_kv = kv[:, stage * head_dim : (stage + 1) * head_dim]
-            if self.config.decode_monokernel:
-                # The target's SWA records (its own row chain).
-                rotary = layer.attn.rotary_emb
-                rotary._prepare_cache(kv.device)
-                dsv41.swa_rope_scatter(
-                    stage_kv,
-                    positions,
-                    rotary.cos_sin_cache,
-                    _fp8_window(window),
-                    slots,
-                    "swa",
-                    None,
-                    layer.attn.kv_norm.weight,
-                    layer.attn.kv_norm.variance_epsilon,
-                )
-            else:
-                _write_window_rows(
-                    window, slots, self._main_kv(layer.attn, stage_kv, positions)
-                )
+            _write_window_rows(
+                window, slots, self._main_kv(layer.attn, stage_kv, positions)
+            )
 
     def forward_backbone(
         self,
