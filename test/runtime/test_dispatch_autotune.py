@@ -82,6 +82,9 @@ from tokenspeed.runtime.layers.dense import unquant as unquant_module  # noqa: E
 from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
     UnquantizedLinearMethod,
 )
+from tokenspeed.runtime.layers.logits_processor_output import (  # noqa: E402
+    LogitsProcessorOutput,
+)
 from tokenspeed.runtime.utils import env as env_module  # noqa: E402
 from tokenspeed.runtime.utils import server_args as server_args_module  # noqa: E402
 from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
@@ -308,6 +311,13 @@ class _ForwardStepDouble:
         return ()
 
 
+class _SamplingBackendDouble:
+    """Default no-op prefill sampling warmup for CPU autotune doubles."""
+
+    def warmup_prefill_sampling(self, logits):
+        del logits
+
+
 class _AutotuneExecutor:
     """The ModelExecutor state autotune() reads, without the GPU boot."""
 
@@ -339,6 +349,7 @@ class _AutotuneExecutor:
         # vocab-shard warmup.
         self._samples_from_vocab_shard = False
         self.full_vocab_topk = None
+        self.sampling_backend = _SamplingBackendDouble()
 
     # autotune() and warm_kernels() both run the real traversal.
     _warm_kernels = ModelExecutor._warm_kernels
@@ -424,6 +435,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
         metadata.append(torch.zeros(1))
         if failure:
             raise RuntimeError("profiling failed")
+        return LogitsProcessorOutput(next_token_logits=None)
 
     def decode(*, batch_sizes, graph_phase):
         expected_bs = (
@@ -543,6 +555,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         assert tuning_module.is_warming_up()
         assert not tuning_module.is_autotuning()
         events.append(("target", kwargs["input_ids"].numel()))
+        return LogitsProcessorOutput(next_token_logits=None)
 
     def draft(*, batch_sizes, graph_phase):
         assert tuning_module.is_warming_up()
@@ -619,6 +632,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
 
     def forward(**kwargs):
         seen.update(kwargs)
+        return LogitsProcessorOutput(next_token_logits=None)
 
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(
@@ -2375,6 +2389,7 @@ def test_startup_warmup_runs_on_the_serving_stream_only_on_npu(monkeypatch, is_n
 
     def forward(**kwargs):
         log.append(("forward", device_module.current.name))
+        return LogitsProcessorOutput(next_token_logits=None)
 
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(chunked_prefill_size=16, prefill_only=True),
@@ -2540,6 +2555,7 @@ def test_startup_compiles_every_row_class_of_the_experts(disable_prefill_graph):
     def forward(**kwargs):
         forwards.append(kwargs["input_ids"].numel())
         run(forwards[-1])
+        return LogitsProcessorOutput(next_token_logits=None)
 
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(

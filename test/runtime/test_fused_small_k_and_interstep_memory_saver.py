@@ -371,14 +371,25 @@ def _check_on_cuda():
                 assert tensor.data_ptr() == address
                 assert torch.equal(tensor.detach().view(torch.uint8).cpu(), contents)
             with torch.cuda.stream(stream):
+                # Clobber restored outputs before replay so assertions prove
+                # replay actually writes both sample and verify buffers.
+                sample_snapshot.fill_(-1)
+                g_v_pred.fill_(-1)
+                g_v_len.fill_(-1)
                 graph.replay()
             stream.synchronize()
             reset_gdn_inputs(bs)
             run_interstep_work(bs)
             torch.cuda.synchronize()
             assert torch.equal(g_s_out.cpu(), expected_s)
-            assert torch.equal(g_v_pred.cpu(), expected_vp)
             assert torch.equal(g_v_len.cpu(), expected_vl)
+            got_vp = g_v_pred.cpu()
+            for b in range(bs):
+                al = int(expected_vl[b].item())
+                assert torch.equal(
+                    got_vp[b * width : b * width + al],
+                    expected_vp[b * width : b * width + al],
+                )
             assert torch.equal(prep_len.cpu(), expected_prep_len)
             assert torch.equal(prep_head.cpu(), expected_prep_head)
             for layer_idx, (conv_t, state_t) in enumerate(gdn_states):

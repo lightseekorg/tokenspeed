@@ -221,16 +221,19 @@ def _small_k_scan_kernel(
     else:
         vk = _canonical_ordered_key32(xf)
 
+    finite_or_nan = xf != -float("inf")
     if COMPUTE_STATS:
-        hit = valid & (vk >= safe_vk)
+        hit = valid & finite_or_nan & (vk >= safe_vk)
     else:
-        # Preserve distinct logits within FP32 exp2 rounding tolerance of
+        # Preserve distinct finite logits within FP32 exp2 rounding tolerance of
         # safe_val so verify merges and breaks FP32 probability ties by
         # ascending token ID, matching native softmax + fused_topk_topp_renorm.
+        # Exclude -inf masked tokens (zero weight) so sparse grammar rows never
+        # overflow the candidate buffer when the Kth sampled bound is -inf.
         safe_val = _decode_key_value(safe_vk, IS_16BIT, IS_BF16)
         margin = tl.maximum(temp, 0.0) * 1.0e-6
         near_tie = (safe_val != -float("inf")) & (xf >= safe_val - margin)
-        hit = valid & ((vk >= safe_vk) | near_tie)
+        hit = valid & finite_or_nan & ((vk >= safe_vk) | near_tie)
 
     n_hit = tl.sum(hit.to(tl.int32), axis=0)
     if n_hit == 1:
@@ -613,7 +616,8 @@ def _small_k_verify_merge_renorm_kernel(
     cand_probs_ptr,
     vocab_size: tl.constexpr,
     CAP: tl.constexpr,
-    K_PAD: tl.constexpr,
+    MERGE_K_PAD: tl.constexpr,
+    OUT_K_PAD: tl.constexpr,
     MERGE_BLOCK: tl.constexpr,
     NUM_DRAFT: tl.constexpr,
     IS_16BIT: tl.constexpr,
@@ -678,15 +682,18 @@ def _small_k_verify_merge_renorm_kernel(
     # ascending token ID (matching native softmax -> fused_topk_topp_renorm).
     if zero_inv_t:
         p0 = k0
+        u0 = tl.zeros((MERGE_BLOCK,), dtype=tl.uint32)
     else:
         w0 = tl.where(m0 & (v0 != -float("inf")), tl.exp2((v0 - vmax) * inv_t), 0.0)
+        u0 = tl.where(
+            m0, w0.to(tl.uint32, bitcast=True), tl.full((MERGE_BLOCK,), 0, tl.uint32)
+        )
         p0 = tl.where(
             m0,
-            (w0.to(tl.uint32, bitcast=True).to(tl.int64) << 24)
-            | (k0 & _FUSED_SMALL_K_COL_MASK),
+            (u0.to(tl.int64) << 24) | (k0 & _FUSED_SMALL_K_COL_MASK),
             -1,
         )
-    best = tl.topk(p0, K_PAD)
+    best = tl.topk(p0, MERGE_K_PAD)
     pos = MERGE_BLOCK
     while pos < cnt:
         idx = pos + offs
@@ -707,14 +714,80 @@ def _small_k_verify_merge_renorm_kernel(
                 | (k_next & _FUSED_SMALL_K_COL_MASK),
                 -1,
             )
-        cand = tl.topk(p_next, K_PAD)
-        merged = tl.reshape(tl.join(best, cand), (2 * K_PAD,))
-        best = tl.topk(merged, K_PAD)
+        cand = tl.topk(p_next, MERGE_K_PAD)
+        merged = tl.reshape(tl.join(best, cand), (2 * MERGE_K_PAD,))
+        best = tl.topk(merged, MERGE_K_PAD)
         pos += MERGE_BLOCK
 
     gcol = (_FUSED_SMALL_K_COL_MASK - (best & _FUSED_SMALL_K_COL_MASK)).to(tl.int32)
-    ranks = tl.arange(0, K_PAD)
-    valid = (best >= 0) & (gcol < vocab_size) & (ranks < k)
+    ranks = tl.arange(0, MERGE_K_PAD)
+    present = (best >= 0) & (gcol < vocab_size)
+    valid = present & (ranks < k)
+
+    # Full-row normalization (w * inv_z) can merge distinct unnormalized weights
+    # within <= 2 FP32 ULPs into an exact probability tie, changing ascending-ID
+    # tie winners at the Top-K (or Top-P) boundary. Route rows with any near-ULP
+    # neighbor (<= 16 ULPs) to _small_k_fallback_verify_kernel so they are ranked
+    # using the exact full-row normalized FP32 probabilities.
+    if not zero_inv_t:
+        u_top = tl.where(
+            present,
+            (best >> 24).to(tl.uint32),
+            tl.full((MERGE_K_PAD,), 0, tl.uint32),
+        )
+        u_k = tl.sum(
+            tl.where(ranks == (k - 1), u_top, tl.full((MERGE_K_PAD,), 0, tl.uint32)),
+            axis=0,
+        )
+        ambiguous = tl.full((), False, tl.int1)
+        if u_k > 0:
+            near0 = (
+                m0
+                & (u0 > 0)
+                & (((u_k > u0) & (u_k - u0 <= 16)) | ((u0 > u_k) & (u0 - u_k <= 16)))
+            )
+            ambiguous = tl.sum(near0.to(tl.int32), axis=0) > 0
+            pos2 = MERGE_BLOCK
+            while (pos2 < cnt) & (~ambiguous):
+                idx = pos2 + offs
+                m_next = idx < cnt
+                k_next = tl.load(row_base + idx.to(tl.int64), mask=m_next, other=-1)
+                v_next = _decode_key_value(k_next >> 24, IS_16BIT, IS_BF16)
+                w_next = tl.where(
+                    m_next & (v_next != -float("inf")),
+                    tl.exp2((v_next - vmax) * inv_t),
+                    0.0,
+                )
+                u_next = tl.where(
+                    m_next,
+                    w_next.to(tl.uint32, bitcast=True),
+                    tl.full((MERGE_BLOCK,), 0, tl.uint32),
+                )
+                near_n = (
+                    m_next
+                    & (u_next > 0)
+                    & (
+                        ((u_k > u_next) & (u_k - u_next <= 16))
+                        | ((u_next > u_k) & (u_next - u_k <= 16))
+                    )
+                )
+                ambiguous = ambiguous | (tl.sum(near_n.to(tl.int32), axis=0) > 0)
+                pos2 += MERGE_BLOCK
+        if (top_p < 1.0) & (~ambiguous):
+            u_succ = tl.gather(u_top, tl.minimum(ranks + 1, MERGE_K_PAD - 1), axis=0)
+            near_adj = (
+                valid
+                & (ranks + 1 < k)
+                & (u_succ > 0)
+                & (u_top > u_succ)
+                & (u_top - u_succ <= 16)
+            )
+            ambiguous = ambiguous | (tl.sum(near_adj.to(tl.int32), axis=0) > 0)
+        if ambiguous:
+            tl.atomic_max(req_fallback_ptr + req, 1)
+            if ENABLE_PDL:
+                tl.extra.cuda.gdc_launch_dependents()
+            return
 
     if k == 1:
         # Exact canonical one-hot at lowest-index FP32-probability argmax.
@@ -751,9 +824,10 @@ def _small_k_verify_merge_renorm_kernel(
         probs = w_kept * inv_kept
         ids = tl.where(keep, gcol, vocab_size)
 
-    out_base = row * K_PAD + ranks
-    tl.store(cand_ids_ptr + out_base, ids.to(tl.int32))
-    tl.store(cand_probs_ptr + out_base, probs.to(tl.float32))
+    out_mask = ranks < OUT_K_PAD
+    out_base = row * OUT_K_PAD + ranks
+    tl.store(cand_ids_ptr + out_base, ids.to(tl.int32), mask=out_mask)
+    tl.store(cand_probs_ptr + out_base, probs.to(tl.float32), mask=out_mask)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -936,8 +1010,8 @@ def _fallback_verify_row_filter(
     zero_inv_t = inv_t == 0.0
     eff_k = tl.where((k <= 0) | (k > vocab_size), vocab_size, k)
 
-    # Exact canonical one-hot for K == 1 (lowest-index argmax, independent of ties).
-    if eff_k == 1:
+    # Exact canonical one-hot for K == 1 with temp == 0 (raw-logit argmax).
+    if (eff_k == 1) & zero_inv_t:
         argmax_col = _fallback_row_argmax(row_base, vocab_size, tiles, BLOCK_V)
         return (
             tl.full((), 0.0, tl.float32),
@@ -981,6 +1055,42 @@ def _fallback_verify_row_filter(
 
     inv_z = tl.where((gmax != -float("inf")) & (gsum > 0.0), 1.0 / gsum, 0.0)
     gshift = tl.where(zero_inv_t, 0.0, gmax)
+
+    # For K == 1 with temp > 0, use the exact same FP32 normalized probability
+    # ordering and lowest-ID tie-break as native softmax -> fused_topk_topp_renorm
+    # and _small_k_verify_merge_renorm_kernel (preventing a later overflowing row
+    # from changing an earlier row's K == 1 winner).
+    if eff_k == 1:
+        best_p = tl.full((), -1.0, tl.float32)
+        best_col = tl.full((), 0, tl.int32)
+        for t in tl.range(0, tiles):
+            cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+            valid = cols < vocab_size
+            x = tl.load(
+                row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+            ).to(tl.float32)
+            p = tl.where(
+                valid & (x != -float("inf")),
+                tl.exp2((x - gshift) * inv_t) * inv_z,
+                0.0,
+            )
+            t_max = tl.max(tl.where(valid, p, -1.0), axis=0)
+            t_col = tl.min(tl.where(valid & (p == t_max), cols, vocab_size), axis=0)
+            better = (t_max > best_p) & (t_col < vocab_size)
+            best_p = tl.where(better, t_max, best_p)
+            best_col = tl.where(better, t_col, best_col)
+        return (
+            gshift,
+            inv_t,
+            zero_inv_t,
+            inv_z,
+            tl.full((), 0.0, tl.float32),
+            tl.full((), vocab_size, tl.int32),
+            tl.full((), 0.0, tl.float32),
+            tl.full((), vocab_size, tl.int32),
+            tl.full((), 1.0, tl.float32),
+            best_col,
+        )
     u_inv_z = tl.minimum(
         tl.maximum(inv_z, 0.0).to(tl.uint32, bitcast=True),
         tl.full((), 0x40000000, tl.uint32),
@@ -1630,6 +1740,8 @@ def triton_fused_small_k_chain_verify(
         return
     rows, vocab_size = logits.shape
     k_pad = triton.next_power_of_2(max_k)
+    verify_merge_k_pad = triton.next_power_of_2(max_k + 1)
+    verify_merge_block = max(_FUSED_SMALL_K_MERGE_BLOCK, verify_merge_k_pad)
     tiles = triton.cdiv(vocab_size, _FUSED_SMALL_K_VERIFY_SCAN_BLOCK)
     is_16 = logits.dtype in (torch.bfloat16, torch.float16)
     is_bf16 = logits.dtype == torch.bfloat16
@@ -1702,8 +1814,9 @@ def triton_fused_small_k_chain_verify(
             cand_probs,
             vocab_size=vocab_size,
             CAP=_FUSED_SMALL_K_CAP,
-            K_PAD=k_pad,
-            MERGE_BLOCK=_FUSED_SMALL_K_MERGE_BLOCK,
+            MERGE_K_PAD=verify_merge_k_pad,
+            OUT_K_PAD=k_pad,
+            MERGE_BLOCK=verify_merge_block,
             NUM_DRAFT=num_draft,
             IS_16BIT=is_16,
             IS_BF16=is_bf16,
