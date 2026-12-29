@@ -138,12 +138,14 @@ MUSE_PAYLOADS = ("bf16", "int8-block16")
 _MUSE_ROW_GATHER_PROGRAMS = 128
 _MUSE_TOPK = _MUSE_ROUTED_TOPK
 _MUSE_ROUTE_WIDTH = 4096
-# Dedicated TP4 routed two-shot mailbox bounds: 48 is the smallest 16-row-aligned
-# capacity above the one-shot Lamport cutoff (43 rows on the tested heap); 256
-# caps the 3-stage TP4 mailbox at 12 MiB and covers TP4 decode buckets through
-# 256 rows.
+# Dedicated routed two-shot mailbox bounds:
+# - TP4: 48 is the smallest 16-row-aligned capacity above the one-shot Lamport
+#   cutoff (43 rows on the tested heap); 256 caps the 3-stage mailbox at 12 MiB.
+# - TP8 EP8: 24-64 rows in multiples of 8 (caps the 3-stage mailbox at 3 MiB).
 _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS = 48
 _MUSE_ROUTED_TWOSHOT_MAX_ROWS = 256
+_MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS_TP8 = 24
+_MUSE_ROUTED_TWOSHOT_MAX_ROWS_TP8 = 64
 # TP8 column-owned completion beat token-owner scatter and gather through
 # 64 rows in MI355X graph replay. Each extra row costs 366 KiB per rank.
 _MUSE_COLUMN_ROUTES_MAX_ROWS = 64
@@ -327,17 +329,26 @@ class MuseIrisState:
     def _routed_twoshot_max_rows(
         max_numel: int, *, world_size: int, enable_lamport: bool
     ) -> int:
-        """Most rows the fused TP4 routed Lamport two-shot serves, or 0."""
-        if not (current_platform().is_cdna4 and world_size == 4 and enable_lamport):
+        """Most rows the fused TP4/TP8 routed Lamport two-shot serves, or 0."""
+        if not (
+            current_platform().is_cdna4 and world_size in (4, 8) and enable_lamport
+        ):
             return 0
         two_shot = ProducerAllReduce.lamport_two_shot_capacity(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         )
-        rows = min(
-            _MUSE_ROUTED_TWOSHOT_MAX_ROWS,
-            two_shot // _MUSE_ROUTE_WIDTH // world_size * world_size,
+        cap = (
+            _MUSE_ROUTED_TWOSHOT_MAX_ROWS
+            if world_size == 4
+            else _MUSE_ROUTED_TWOSHOT_MAX_ROWS_TP8
         )
-        return rows if rows >= _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS else 0
+        min_rows = (
+            _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS
+            if world_size == 4
+            else _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS_TP8
+        )
+        rows = min(cap, two_shot // _MUSE_ROUTE_WIDTH // world_size * world_size)
+        return rows if rows >= min_rows else 0
 
     def _routed_twoshot_serves(
         self,
@@ -347,14 +358,14 @@ class MuseIrisState:
         weight_offset: float,
         row_stride: int,
     ) -> bool:
-        """Whether the fused TP4 Lamport two-shot serves this routed-sum launch.
+        """Whether the fused TP4/TP8 Lamport two-shot serves this routed-sum launch.
 
         Requires ``weight_offset == 1.0`` (matching the one-shot Lamport kernel
         so unused weight offsets do not add JIT specializations) and
         ``row_stride % 8 == 0`` (the kernel's 16-byte BF16 vector alignment).
         """
         return (
-            self.world_size == 4
+            self.world_size in (4, 8)
             and self.routed_twoshot_region is not None
             and self.routed_twoshot_epochs is not None
             and self.routed_twoshot_peers is not None
@@ -1545,8 +1556,12 @@ class MuseIrisState:
             for value in (routes, route_map, route_weights, norm_weight)
         ), "expert inputs must not alias the owned routed-sum prefix"
         int8_block16 = self._int8_block16(payload)
-        if not int8_block16 and self._routed_twoshot_serves(
-            num_tokens, topk, norm_weight.shape[0], weight_offset, routes.stride(0)
+        if (
+            not int8_block16
+            and self.world_size == 4
+            and self._routed_twoshot_serves(
+                num_tokens, topk, norm_weight.shape[0], weight_offset, routes.stride(0)
+            )
         ):
             local_rows = num_tokens // self.world_size
             output = self.all_reduce.producer_pull.scratch[
@@ -3070,7 +3085,13 @@ class MuseIrisState:
             weight_offset,
         ):
             raise RuntimeError("unsupported Iris routed-normalization collective")
-        if num_tokens > self.routed_lamport_max_rows and self._routed_twoshot_serves(
+        if (
+            (self.world_size == 4 and num_tokens > self.routed_lamport_max_rows)
+            or (
+                self.world_size == 8
+                and num_tokens >= _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS_TP8
+            )
+        ) and self._routed_twoshot_serves(
             num_tokens, topk, norm_weight.shape[0], weight_offset, routes.stride(0)
         ):
             assert self.gather.output is not None
@@ -3298,15 +3319,18 @@ class MuseIrisState:
             (_MUSE_ROUTE_WIDTH,), dtype=torch.bfloat16, device=device
         )
         # Use the outputs of the served launches: Triton keys on whether a
-        # tensor's storage fits a 2 GiB buffer, and the Iris heap may not.
-        for reduce_scatter_only, out_rows, buffer in (
-            (False, routed_rows, self.gather.output),
-            (
-                True,
-                routed_rows // self.world_size,
-                self.all_reduce.producer_pull.scratch,
-            ),
-        ):
+        # tensor's storage fits a 2 GiB buffer, and the Iris heap may not. TP8
+        # serves only the all-reduce form.
+        forms = [(False, routed_rows, self.gather.output)]
+        if self.world_size == 4:
+            forms.append(
+                (
+                    True,
+                    routed_rows // self.world_size,
+                    self.all_reduce.producer_pull.scratch,
+                )
+            )
+        for reduce_scatter_only, out_rows, buffer in forms:
             assert buffer is not None
             self._launch_routed_twoshot(
                 dummy_routes,

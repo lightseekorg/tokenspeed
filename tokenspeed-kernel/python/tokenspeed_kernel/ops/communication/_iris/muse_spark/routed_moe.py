@@ -294,26 +294,28 @@ def iris_fused_lamport_twoshot_routed_rmsnorm_sum(
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
-    """Normalize local routes and reduce across TP4 in one fused Lamport launch.
+    """Normalize local routes and reduce across TP4 or TP8 in one Lamport launch.
 
     Launch one eight-subgroup program per token (``WIDTH == 4096`` covered as
     8 subgroups x 64 lanes x 8 BF16; ``num_tokens`` divisible by
-    ``WORLD_SIZE == 4``, ``topk == _MUSE_ROUTED_TOPK``). Each program
+    ``WORLD_SIZE`` (4 or 8), ``topk == _MUSE_ROUTED_TOPK``). Each program
     normalizes and sums its local routes in the same FP32 order as
     ``iris_routed_rmsnorm_weighted_sum_write_through``, then runs a Lamport
-    two-shot over ``region`` (``[3, 2, 4, MAX_SHARD_ROWS * WIDTH]`` BF16,
-    empty word ``_LAMPORT_EMPTY_WORD``). Epochs are keyed by
+    two-shot over ``region`` (``[3, 2, WORLD_SIZE, MAX_SHARD_ROWS * WIDTH]``
+    BF16, empty word ``_LAMPORT_EMPTY_WORD``). Epochs are keyed by
     ``(owner, local_row)`` so changing ``num_tokens`` between launches keeps
-    every rank's stage in lockstep. With ``REDUCE_SCATTER_ONLY=True``, only
-    each rank's owned rows are written to ``output`` (``[num_tokens // 4,
-    WIDTH]``) and phase 2 is skipped. The FP32 sum follows the collective that
-    this launch replaces, bit for bit: ``(r0 + r1) + (r2 + r3)`` as in the TP4
-    two-shot all-reduce, or ``((r0 + r1) + r2) + r3`` as in the pull
-    reduce-scatter with ``REDUCE_SCATTER_ONLY=True``, except that a negative
-    zero from the pull becomes zero here.
+    every rank's stage in lockstep. With ``REDUCE_SCATTER_ONLY=True`` (TP4
+    only), only each rank's owned rows are written to ``output``
+    (``[num_tokens // 4, WIDTH]``) and phase 2 is skipped. The FP32 sum follows
+    the collective that this launch replaces, bit for bit: ``(r0 + r1) + (r2 +
+    r3)`` as in the TP4 two-shot all-reduce, rank order ``0..7`` as in the TP8
+    all-reduce, or ``((r0 + r1) + r2) + r3`` as in the TP4 pull reduce-scatter
+    with ``REDUCE_SCATTER_ONLY=True``, except that a negative zero from the
+    pull becomes zero here.
     """
     gl.static_assert(WIDTH == 4096)
-    gl.static_assert(WORLD_SIZE == 4)
+    gl.static_assert((WORLD_SIZE == 4) or (WORLD_SIZE == 8))
+    gl.static_assert((WORLD_SIZE == 4) or (not REDUCE_SCATTER_ONLY))
     gl.static_assert(gl.num_warps() == 8)
 
     PACK_WIDTH: gl.constexpr = 8

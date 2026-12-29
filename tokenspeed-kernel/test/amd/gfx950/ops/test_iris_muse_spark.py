@@ -2278,8 +2278,10 @@ def _muse_lamport_gather_mxfp4_topk_worker(rank, world_size, device):
 
 
 def _set_routed_order_case(routes, mapping, weights, norm, rank):
-    """Rank r adds 1, 2^-8, 2^-24, 2^-24. In rank order each 2^-24 is lost and
-    the sum rounds to 1.0; added in pairs, they push it up to 1.0078125."""
+    """Rank 0 adds 1, rank 1 adds 2^-8, and ranks 2..world_size-1 each add
+    2^-24. In rank order each 2^-24 is lost to round-to-nearest-even and the
+    final BF16 sum rounds to 1.0; added in pairs or reversed, they push it up
+    to 1.0078125."""
     routes.fill_(1.0)
     norm.zero_()
     mapping.fill_(-1)
@@ -2287,7 +2289,7 @@ def _set_routed_order_case(routes, mapping, weights, norm, rank):
     weights.zero_()
     weights[:, 0].fill_(1.0)
     weights[:, 1].fill_(2.0**-8)
-    weights[:, 2:4].fill_(2.0**-24)
+    weights[:, 2:].fill_(2.0**-24)
 
 
 def _muse_routed_lamport_worker(rank, world_size, device):
@@ -2329,11 +2331,12 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             num_warps=1,
         )
 
-    # The fused one-shot path ends at the one-shot mailbox capacity; on TP4
-    # the fused Lamport two-shot extends coverage for multiples of 4 up to 256.
+    # The fused one-shot path ends at the one-shot mailbox capacity; the fused
+    # Lamport two-shot extends coverage for multiples of world_size up to 256
+    # (TP4) or 64 (TP8).
     max_rows = state.routed_lamport_max_rows
     assert max_rows == (32 if world_size == 8 else 43)
-    probe_max = 260 if world_size == 4 else max_rows + 1
+    probe_max = 260 if world_size == 4 else 72
     probe = torch.zeros(probe_max * 8, 4096, dtype=torch.bfloat16, device=device)
     probe_map = torch.zeros(probe_max * 8, dtype=torch.int32, device=device)
     probe_weights = torch.zeros(probe_max, 8, device=device)
@@ -2350,7 +2353,15 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             (260, False),
         )
     else:
-        eligibility = ((max_rows, True), (max_rows + 1, False))
+        eligibility = (
+            (max_rows, True),
+            (max_rows + 1, False),
+            (40, True),
+            (41, False),
+            (64, True),
+            (65, False),
+            (72, False),
+        )
     for count, eligible in eligibility:
         assert (
             state.can_all_reduce_routed_rmsnorm_sum(
@@ -2367,7 +2378,10 @@ def _muse_routed_lamport_worker(rank, world_size, device):
 
     state.all_reduce.producer_pull.ready_flags.fill_(-4)
     state.all_reduce.peers.ctx.device_barrier()
-    for rows in (16, max_rows, 1, 17):
+    # On TP8, multiples of 8 >= 24 take the routed two-shot; use 23 (> 16,
+    # non-multiple of 8) to compile the PORTABLE_MATH one-shot binary first.
+    oneshot_portable = max_rows if world_size == 4 else 23
+    for rows in (16, oneshot_portable, 1, 17):
         torch.manual_seed(1300 + rows)
         values = torch.randn(rows * 8, 4096, device=device).bfloat16()
         routes = torch.empty_like(values)
@@ -2443,7 +2457,7 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             return actual, expected
 
         update(0)
-        if rows in (16, max_rows):
+        if rows in (16, oneshot_portable):
             run()
         else:
             with assert_no_triton_compile(
@@ -2651,6 +2665,130 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 torch.cuda.synchronize()
                 if phase == 4:
                     assert bool((actual == (1.0 if owned_rs else 1.0078125)).all())
+                assert bool(torch.isfinite(actual).all())
+                torch.testing.assert_close(
+                    actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+                )
+            dist.barrier()
+
+    if world_size == 8:
+        # TP8 EP8 routed two-shot (24..64 rows, exact rank 0..7 FP32 sum) with
+        # boundary fallbacks (72 rows > 64 cap, unaligned stride), warmup
+        # no-recompile guard, sleep skew, directed cancellation check, and
+        # CUDA-graph replay.
+        assert state.routed_twoshot_max_rows == 64
+        for bad_rows, stride in ((72, 4096), (40, 4097)):
+            bad_routes = torch.empty(
+                (bad_rows * 8, stride), dtype=torch.bfloat16, device=device
+            )[:, :4096]
+            bad_map = torch.zeros(bad_rows * 8, dtype=torch.int32, device=device)
+            bad_w = torch.ones((bad_rows, 8), dtype=torch.float32, device=device)
+            bad_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
+            assert not state._routed_twoshot_serves(
+                bad_rows, 8, 4096, 1.0, bad_routes.stride(0)
+            )
+            assert not state.can_all_reduce_routed_rmsnorm_sum(
+                bad_routes, bad_map, bad_rows, 8, bad_w, bad_norm, 1.0
+            )
+
+        from tokenspeed_kernel.ops.moe import (
+            routed_input_scale_rmsnorm_sum_gathered,
+        )
+
+        state.warmup_reduce_outputs()
+        max_shard_rows = state.routed_twoshot_max_rows // world_size
+        for idx, rows in enumerate((24, 32, 40, 48, 56, 64)):
+            torch.manual_seed(3300 + idx * 300 + rows)
+            values = torch.randn(rows * 8, 4096, device=device).bfloat16()
+            routes = torch.empty_like(values)
+            mapping = torch.empty(rows * 8, dtype=torch.int32, device=device)
+            weights = torch.rand(rows, 8, device=device)
+            weights /= weights.sum(-1, keepdim=True)
+            norm = torch.randn(4096, device=device).bfloat16() * 0.1
+            indices = torch.arange(rows * 8, dtype=torch.int32, device=device)
+            epoch_step = torch.zeros(
+                (world_size, max_shard_rows), dtype=torch.int32, device=device
+            )
+            epoch_step[:, : rows // world_size] = 1
+            epoch_step = epoch_step.reshape(-1)
+
+            def update_tp8(phase):
+                owner = (indices + phase) % (
+                    world_size - 1 if phase == 3 else world_size
+                )
+                mapping.copy_(torch.where(owner == rank, indices, -1))
+                routes.copy_(
+                    torch.where(
+                        (owner == rank)[:, None], values * (phase + 1), torch.nan
+                    )
+                )
+
+            def run_tp8():
+                if rank == 0:
+                    torch.cuda._sleep(20000)
+                actual = state.all_reduce_routed_rmsnorm_sum(
+                    routes, mapping, rows, 8, weights, norm, 1e-5, 1.0
+                ).clone()
+                local = state.all_reduce.producer.data[: rows * 4096].view(rows, 4096)
+                # The path this launch replaces in models/muse_spark.py.
+                routed_input_scale_rmsnorm_sum_gathered(
+                    routes,
+                    mapping,
+                    rows,
+                    8,
+                    weights,
+                    norm,
+                    1e-5,
+                    1.0,
+                    False,
+                    local,
+                    None,
+                )
+                expected = state.reduction.run(
+                    local,
+                    state.gather.output[: rows * 4096].view(rows, 4096),
+                    rows * 4096,
+                ).clone()
+                return actual, expected
+
+            # Verify on the eager call that every width (including 24 and 32
+            # rows) advances routed_twoshot_epochs on active slots only and
+            # leaves the one-shot mailbox epochs untouched.
+            update_tp8(0)
+            before_ts = state.routed_twoshot_epochs.clone()
+            before_os = state.reduction.lamport_epochs.clone()
+            with assert_no_triton_compile(
+                iris_fused_lamport_twoshot_routed_rmsnorm_sum
+            ):
+                state.all_reduce_routed_rmsnorm_sum(
+                    routes, mapping, rows, 8, weights, norm, 1e-5, 1.0
+                )
+            torch.cuda.synchronize()
+            assert torch.equal(
+                state.routed_twoshot_epochs, (before_ts + epoch_step) % 3
+            )
+            assert torch.equal(state.reduction.lamport_epochs, before_os)
+            run_tp8()
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual, expected = run_tp8()
+            for phase in range(5):
+                if phase == 4:
+                    _set_routed_order_case(routes, mapping, weights, norm, rank)
+                else:
+                    update_tp8(phase)
+                if rank == phase % world_size:
+                    torch.cuda._sleep(20000)
+                before_ts = state.routed_twoshot_epochs.clone()
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(
+                    state.routed_twoshot_epochs, (before_ts + epoch_step) % 3
+                )
+                if phase == 4:
+                    assert bool((actual == 1.0).all())
                 assert bool(torch.isfinite(actual).all())
                 torch.testing.assert_close(
                     actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
