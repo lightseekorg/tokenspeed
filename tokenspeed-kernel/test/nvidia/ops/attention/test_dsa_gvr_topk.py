@@ -320,30 +320,22 @@ def test_prefill_selects_the_top_of_each_range(dtype, topk) -> None:
 
 @pytest.mark.parametrize("deterministic", [False, True], ids=["ordinary", "det"])
 def test_prefill_rows_of_at_most_k_keys_take_the_identity(deterministic) -> None:
-    # Short rows of either mode return their window at once, from any start,
-    # while the longer rows of the same launch select (sorted when deterministic).
+    # Short rows return their window beside longer rows of the same launch.
     topk = 2048
     starts = [0, 3, 17, 1001, 0, 5]
     lengths = [0, 1, topk - 1, topk, topk + 1, 40_000]
     logits, row_starts, row_ends = _prefill_case(
         starts, lengths, torch.float32, seed=29
     )
-    previous = pdl_enabled()
-    pdl_enabled(previous and not deterministic)
-    try:
-        out = torch.full(
-            (len(starts), topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda"
-        )
-        gvr_topk.gvr_prefill_topk(
-            logits,
-            row_starts,
-            row_ends,
-            max_row_keys=WIDTH,
-            out=out,
-            deterministic=deterministic,
-        )
-    finally:
-        pdl_enabled(previous)
+    out = torch.full((len(starts), topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
+    gvr_topk.gvr_prefill_topk(
+        logits,
+        row_starts,
+        row_ends,
+        max_row_keys=WIDTH,
+        out=out,
+        deterministic=deterministic,
+    )
     _prefill_check(logits, row_starts, row_ends, out)
     if deterministic:
         for row in (4, 5):
@@ -358,27 +350,21 @@ def test_prefill_rows_of_at_most_k_keys_take_the_identity(deterministic) -> None
 def test_prefill_rows_near_the_sample_capacity_select_exactly(
     dtype, deterministic, rows
 ) -> None:
-    # A tier-0 plan (a block-table-wide envelope) on both sides of the small-dense
-    # sample's bounds: 2K and 4K keys, and the 16K sample capacity.
+    # A tier-0 plan around the small-dense bounds (2K, 4K keys) and the 16K capacity.
     topk = 2048
     lengths = [2 * topk + 1, 4 * topk - 1, 4 * topk, 4 * topk + 1, 16384, 16385]
-    lengths = (lengths + [topk, 3 * topk])[: min(rows, 8)] * (rows // 8)
+    lengths = (lengths + [topk, 3 * topk]) * (rows // 8)
     starts = [(31 * row) % 97 for row in range(rows)]
     logits, row_starts, row_ends = _prefill_case(starts, lengths, dtype, seed=rows)
-    previous = pdl_enabled()
-    pdl_enabled(previous and not deterministic)
-    try:
-        out = torch.full((rows, topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
-        gvr_topk.gvr_prefill_topk(
-            logits,
-            row_starts,
-            row_ends,
-            max_row_keys=WIDTH,
-            out=out,
-            deterministic=deterministic,
-        )
-    finally:
-        pdl_enabled(previous)
+    out = torch.full((rows, topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
+    gvr_topk.gvr_prefill_topk(
+        logits,
+        row_starts,
+        row_ends,
+        max_row_keys=WIDTH,
+        out=out,
+        deterministic=deterministic,
+    )
     _prefill_check(logits, row_starts, row_ends, out)
 
 
