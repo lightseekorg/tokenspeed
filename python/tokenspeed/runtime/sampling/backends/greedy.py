@@ -382,7 +382,11 @@ class GreedySamplingBackend(SamplingBackend):
     ) -> None:
         # The selection reads no draft distribution.
         del draft_q, draft_probs
-        rows = candidates.shape[1]
+        assert self._vocab_shard_ids is not None
+        # A prefill server verifies nothing: its buffers hold ``max_bs`` rows,
+        # which may be fewer than the verify window.
+        rows = min(candidates.shape[1], self._vocab_shard_ids.shape[0])
+        shard = shard.rows(slice(0, rows))
         masks: list[torch.Tensor | None] = [None]
         if with_vocab_mask:
             # Every token allowed, in the int32 bitmask layout of the grammar.
@@ -392,7 +396,6 @@ class GreedySamplingBackend(SamplingBackend):
                     (rows, words), -1, dtype=torch.int32, device=shard.logits.device
                 )
             )
-        assert self._vocab_shard_ids is not None
         sampled = shard.rows(slice(0, min(rows, self.config.max_bs)))
         for mask in masks:
             # ``verify`` writes int64 ids and ``sample`` int32 ones.

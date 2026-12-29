@@ -507,7 +507,19 @@ def test_tree_verify_on_shards_accepts_the_lowest_best_tokens(
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("with_vocab_mask", [False, True])
-def test_warmup_runs_the_served_selection(monkeypatch, device, with_vocab_mask) -> None:
+@pytest.mark.parametrize("prefill_only", [False, True])
+def test_warmup_runs_the_served_selection(
+    monkeypatch, device, with_vocab_mask, prefill_only
+) -> None:
+    """A prefill server's buffers hold ``max_bs`` rows, fewer than the verify
+    window that the executor warms."""
+    # The prefill config that ``SamplingBackendConfig.from_server_args`` builds.
+    overrides = (
+        dict(max_draft_tokens_per_req=1, disaggregation_mode="prefill")
+        if prefill_only
+        else {}
+    )
+    rows = BS if prefill_only else N
     group = _group(monkeypatch, device, "distinct", "all_allowed", N)
     masks = []
     select = shard_module.vocab_shard_topk
@@ -530,7 +542,7 @@ def test_warmup_runs_the_served_selection(monkeypatch, device, with_vocab_mask) 
         "all_gather_single",
         lambda landing, staged, group: landing.zero_(),
     )
-    _backend(device).warmup_vocab_shard_sampling(
+    _backend(device, **overrides).warmup_vocab_shard_sampling(
         group.shard(0).vocab_shard,
         torch.zeros((1, N), dtype=torch.int32, device=device),
         draft_q=None,
@@ -541,7 +553,7 @@ def test_warmup_runs_the_served_selection(monkeypatch, device, with_vocab_mask) 
     assert dtypes == [torch.int64, torch.int32] * (1 + with_vocab_mask)
     assert masks[:2] == [None, None] and len(masks) == len(dtypes)
     if with_vocab_mask:
-        assert torch.equal(masks[2], group.mask)
+        assert torch.equal(masks[2], group.mask[:rows])
         assert torch.equal(masks[3], group.mask[:BS])
 
 
