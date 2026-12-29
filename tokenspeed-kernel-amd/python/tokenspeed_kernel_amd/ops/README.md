@@ -160,6 +160,16 @@ Qwen3.8-Flash-Next decode batches.
   tile the prologue and the store add 16% to the loop, and partial rounds
   of workgroups the rest. hipBLASLt sits at the same place (0.97-1.03x at
   4096-16384 rows of in_proj, QKV, PLE KV and MTP fc).
+- `launch_gluon_mm_a16w16_prefill_wait_rows_gfx950` runs the prefill tile
+  over activation rows that land while it runs (a gather's rows, for
+  instance). The rows split into equal source ranges, each tiled by 256 rows
+  from its first row; a tile is read only once its int32 ready counter
+  reaches the call's target (wrapping counts). Persistent programs, a
+  multiple of eight that the caller sizes to leave the producer CUs (each
+  program holds a whole CU), take tile `c` of every source before tile
+  `c + 1`, `GROUP_SIZE_M` row tiles at a time over all column tiles, each
+  round's consecutive work on one XCD. Every tile reduces K as the full
+  GEMM's does, so the bits match it.
 - The decode kernel takes contiguous inputs with `2 <= M <= 512` and writes BF16
   or FP32 (the MoE router). It runs only `(N, K)` and M buckets
   (`4, 8, 16, 32, 64, 128, 256, 512`) with a config: a measured one in
@@ -4538,6 +4548,15 @@ Expert tiles support 16, 32, 64 and 128 rows. Sparse route counts select smaller
 tiles to limit per-expert padding, while dense routes retain larger tiles to
 amortize weight loads. This does not change activation precision or routing.
 
+Both stages stream routed-expert weights with non-temporal loads (`.cg`)
+when `tokens * top_k <= global_experts * min(block_m, 32)`. EP ranks count
+routes before the sort drops nonlocal experts. Denser launches keep the
+default policy so later row tiles can reuse weights from L2. On MI355X,
+streaming reduced the DeepSeek-V4.1 Flash TP4 decode step at 24 requests
+from 12.89 to 12.65 ms. With Kimi K3 TP8 at 3,072 tokens, streaming on
+64-row tiles slowed the MoE by 9.86%. Capping the threshold at 32 routes
+per expert brought it back to 661.58 us versus 661.70 us at baseline.
+
 Over N16 weights a 64-row stage-1 tile runs four waves across 256 interleaved
 gate/up weight columns (128 outputs), two waves per SIMD; narrower tiles load
 weights two K tiles ahead. Stage 1's SiTU builds both `tanh` factors and the
@@ -4836,6 +4855,57 @@ launch for both decode stages, combining inside the down GEMM, folding the
 prep into the GEMM stages, and staging weights through LDS. The block stages
 remain limited by L2 traffic from weight re-reads and by dependency waits,
 not by MFMA throughput.
+
+### RDNA4 dynamic-MXFP4 (A4W4) experts
+
+`gluon_mxfp4_moe_gfx120x` runs the routed experts of dynamic-MXFP4 checkpoints
+(`internal_activation_dtype="mxfp4"`, for example Quark MXFP4) on gfx1201, from
+one token to long prefills.
+
+#### Contract
+
+- BF16 `x [M, H]`, `H` a multiple of 512 up to 8192, precomputed top-k ids
+  (int32 or int64) and weights, and packed E2M1 banks in checkpoint order with
+  one UE8M0 scale per 32 values: `w13 [E, 2I, H/2]` (gate rows first) and
+  `w2 [E, H, I/2]`, `I` 128, 256 or 512. SiLU or standard SwiGLU; no clamp, bias
+  or EP.
+- For finite inputs, numerics follow the portable experts bit for bit up to
+  FP32 accumulation order: activations are quantized as `mxfp4_quantize` does,
+  and gate, up, SiLU and their product are rounded to BF16 before the
+  intermediate is requantized. The portable combine sums the BF16 route rows.
+- Expert ids outside `[0, E)` contribute zero. Plans that need a deferred
+  finalize select the portable experts.
+- Row and route counts are runtime arguments of the kernel.
+
+#### Algorithm
+
+The portable routing lists every expert's routes, and the dense decode GEMM's
+quantizer writes the activations as int8 at twice their value. Then one launch
+computes all route rows. A program takes a block of up to 32 routes of one
+expert, which it finds from the experts' route counts, and runs the whole
+expert, so it reads the weights once and keeps the intermediate in shared
+memory. A wave computes 32 gate and 32 up columns and later 32 output columns
+at a time.
+
+Weights are expanded to int8 as well, with two `v_perm_b32` lookups for four
+values, and multiplied with `v_wmma_i32_16x16x16_iu8`. A 32-value group is exact
+in int32; it is scaled and added in FP32. The portable experts use the BF16
+WMMA, which is slower and needs twice the registers for its operands.
+
+Three things keep the program from waiting for memory:
+
+- Each wave loads eight groups of a weight row, one 128-byte cache line, at a
+  time. Loading group by group rereads most lines from memory, because the other
+  programs evict them in between.
+- Blocks of up to 16 routes, the usual size in decode, load the next line while
+  they multiply the current one. Their run time is mostly the time to read the
+  weights. Larger blocks spend the registers on 32 rows instead.
+- The activations of a block are copied to shared memory, up to 32 KiB at a
+  time, so that no wave reads them again or holds their addresses.
+
+The program takes at most 192 registers per wave, which lets two programs of 16
+waves (`I` 512) run on each workgroup processor. At `I` 128 and 256 shared
+memory sets the limit, 24 waves.
 
 ### gfx950 slot-sum MoE finalize
 
@@ -5560,6 +5630,39 @@ cross-lane traffic. Three four-wave programs share a CU, so one program's
 epilogue overlaps the others' loads; each XCD owns a contiguous range of
 hidden tiles and reads its weight slice once. Row offsets step the base
 pointers in 64-bit once per tile.
+
+### RDNA4 Qwen4 hyper-connection mix
+
+`triton_hyperconnection_mix_gfx120x` serves `gated_residual_mix` for
+Qwen4-35B-A3B (HC4, H2048, R256) on gfx1201 at every row count.
+
+#### Contract
+
+- Contiguous BF16 `normalized [rows, 4 * H]`, fused down/inject weight
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; padding rows of the fused
+  weight are never read. Returns the BF16 mixed `[rows, H]` and the inject
+  logits `[rows, 4]` (or `None`).
+- Both projections accumulate in FP32 and round to BF16 where the
+  GEMM-plus-epilogue path does, so only the summation order differs. The split
+  sums are added in order: results are deterministic, and a row does not depend
+  on the rest of the batch.
+- The row count is a runtime argument: no row count recompiles a kernel. No
+  workspace outlives the call.
+
+#### Algorithm
+
+Up to about 64 rows the cost is reading the two 4 MB weights, which are cold
+at every call. The down projection has only 260 columns, too few tiles to read
+its weight at full rate, so each tile is split into four K slices whose FP32
+sums a second launch adds before the BF16 rounding, the scale, the SiLU and
+the inject logits. The up projection computes 32 hidden columns of every
+branch per program and stores the mean of the gated branches, so the
+`[rows, 4 * H]` gate never reaches memory.
+
+All launches use 32-row tiles at every row count. Against the
+GEMM-plus-epilogue path on cold weights a call takes about 24 us instead of 65
+to 70 us up to 64 rows, 46 instead of 88 us at 256 and 260 instead of 333 us
+at 2048.
 
 ### gfx1250 mHC mixes projection
 

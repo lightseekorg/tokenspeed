@@ -1671,3 +1671,18 @@ bias space for Nano).
 `logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
 selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
 feature so kernels that implement only `"score"` are excluded automatically.
+
+## Router logit partials
+
+`moe_topk(..., score_function="sigmoid")`, `select_experts` and `TopK` also
+take `RouterLogitPartials` (from `tokenspeed_kernel.ops.gemm`): contiguous FP32
+`[slices, tokens, experts]` partial sums of the router logits over K slices.
+Kernels declaring the `logit_partials` feature, the Triton minimax and packed
+K3 top-k, add a row's partials in slice order as they load it: the same FP32
+additions as `partials[0] + partials[1] + ...`, so ids and weights equal those
+of the summed logits bit for bit. The slice count is a runtime argument, so
+no row count compiles a new variant. Routes that read whole logits (softmax,
+grouped or sink routing, expert-id maps, in-kernel routing) refuse partials,
+and `select_experts` returns no `router_logits` for them. Callers check
+`sigmoid_bias_topk_takes_logit_partials()` before projecting partials: an
+override that pins a kernel without the feature keeps the whole logits.
