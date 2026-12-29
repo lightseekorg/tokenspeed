@@ -497,6 +497,47 @@ def test_folded_fp8_queries_select_the_bf16_queries_candidates(group, logits_dty
         select(q_fp8, folded, SOFTMAX_SCALE)
 
 
+def test_folded_fp8_queries_need_a_kernel_that_takes_them():
+    """Only a kernel declaring ``folded_query_weights`` scores folded E4M3
+    queries: a general scorer would quantize them again, so an unplanned call
+    and a plan that fell back to one refuse them."""
+    lengths = [3, TOPK + 1, 40001]
+    plane, table, requests, causal, q, weights = _inputs(
+        len(lengths), 8, lengths, 8, 0, seed=47
+    )
+    common = {
+        "index_k_format": "fp8_scaled",
+        "page_size": PAGE,
+        "logits_dtype": torch.float32,
+    }
+    q_fp8, folded = quantize_index_query_weights(
+        q,
+        weights,
+        SOFTMAX_SCALE,
+        weights_out=torch.empty_like(weights, dtype=torch.float32),
+    )
+    inputs = (q_fp8, folded, plane, table, requests, causal)
+    with pytest.raises(ValueError, match="folded"):
+        dsa_index_candidates(
+            *inputs, topk=TOPK, softmax_scale=1.0, initial_tokens=0,
+            local_tokens=0, solution="triton", **common,
+        )  # fmt: skip
+    pages = plan_dsa_index_candidates(
+        q, weights, plane, table, requests, causal,
+        solution="deep_gemm", query_group_size=8, **common,
+    )  # fmt: skip
+    # No decode leaf selects 4096 candidates from E4M3 queries.
+    plan = plan_dsa_decode_index_candidates(
+        q_fp8, folded, plane, pages, topk=2 * TOPK, solution=None, **common
+    )
+    assert plan.kernel_plan.mode == "dsa_index_candidates"
+    with pytest.raises(ValueError, match="folded"):
+        dsa_index_candidates(
+            *inputs, plan=plan, topk=2 * TOPK, softmax_scale=1.0, initial_tokens=0,
+            local_tokens=0, solution=None, **common,
+        )  # fmt: skip
+
+
 @pytest.mark.parametrize("group", [1, 8])
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 def test_scaled_fp8_queries_score_with_their_scales_folded(group, logits_dtype):

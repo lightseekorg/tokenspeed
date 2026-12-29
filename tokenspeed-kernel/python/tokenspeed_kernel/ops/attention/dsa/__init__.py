@@ -1685,6 +1685,24 @@ def plan_dsa_index_candidates(
     )
 
 
+def _check_folded_query_kernel(
+    q: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    kernel: SelectedKernel,
+    spec: KernelSpec,
+) -> None:
+    # Any other kernel would requantize the already quantized queries.
+    if (
+        q.dtype == torch.float8_e4m3fn
+        and q_scales is None
+        and "folded_query_weights" not in spec.features
+    ):
+        raise ValueError(
+            f"{kernel.name} does not take FP8 queries with scales folded into "
+            "the weights; pass their per-head scales"
+        )
+
+
 def _check_index_candidate_pages(
     pages: DSAIndexCandidatePages, *, rows: int, columns: int
 ) -> None:
@@ -1874,8 +1892,10 @@ def dsa_index_candidates(
             solution=solution,
             index_k_format=index_k_format,
         )
+        _check_folded_query_kernel(q, q_scales, kernel, spec)
     else:
         kernel, spec = binding.kernel, binding.spec
+        _check_folded_query_kernel(q, q_scales, kernel, spec)
         if decode:
             if initial_tokens or local_tokens:
                 raise ValueError(
