@@ -837,13 +837,17 @@ class ServerArgs:
     enable_qsa_prefill_bf16_scratch: bool = False
     enable_ple_hot_cache: bool = False
     sampling_backend: str | None = None
-    # Random stream of the non-greedy rows of the FlashInfer sampling backends:
+    # Random stream of the non-greedy rows of sampling backends:
+    # None resolves to "per-request" when device == "npu", else "batch".
     # "batch" keys flashinfer's Philox stream by the batch row, so a request's
-    # draw depends on its co-batch; "per-request" keys it by (request seed,
-    # position) through the Gumbel-max pool kernels and keys chain verify
-    # coins by the request seed and verify round's first position. See
-    # docs/design/numerics.md, sampling.deterministic.
-    sampling_stream: str = "batch"
+    # draw depends on its co-batch (and uses per-slot CPU generators on Ascend);
+    # "per-request" keys FlashInfer draws by (request seed, position) through
+    # the Gumbel-max pool kernels and keys chain verify coins by request seed
+    # and the round's first position. On Ascend, "per-request" keys multi-token
+    # chain verify and draft proposal draws on device via chain_verify_coins,
+    # while prefill first-token and single-token decode steps still draw from
+    # the per-slot CPU generator. See docs/design/numerics.md, sampling.deterministic.
+    sampling_stream: str | None = None
     dp_sampling: bool = False
     dp_sampling_min_bs: int | None = None
     attention_use_fp4_indexer_cache: bool | None = None
@@ -1852,6 +1856,8 @@ class ServerArgs:
             self.dense_gemm_backend,
             ("auto", "trtllm_cutedsl", "deepgemm"),
         )
+        if self.sampling_stream is None:
+            self.sampling_stream = "per-request" if self.device == "npu" else "batch"
         # The numerics switches (docs/design/numerics.md) are closed sets.
         for flag, value, choices in (
             ("--sampling-stream", self.sampling_stream, SAMPLING_STREAMS),
@@ -5959,14 +5965,17 @@ class ServerArgs:
             type=str,
             choices=list(SAMPLING_STREAMS),
             default=ServerArgs.sampling_stream,
-            help="Random stream of the non-greedy rows of the flashinfer and "
-            "flashinfer_full sampling backends. 'batch': flashinfer's "
-            "top_k_top_p / min_p sampling kernels, whose Philox stream is keyed "
-            "by the batch row, so a request's draw depends on its co-batch. "
-            "'per-request': the Gumbel-max pool kernels keyed by the request's "
-            "seed and position (finite top_k is capped at 128). Chain verify "
-            "coins are keyed by the request's seed and the round's first "
-            "target position. Folded to per-request by --numerics rl-bitwise.",
+            help="Random stream of the non-greedy rows of sampling backends. "
+            "Defaults to 'per-request' on NPU (--device npu) and 'batch' "
+            "otherwise. 'batch': flashinfer's top_k_top_p / min_p sampling "
+            "kernels keyed by batch row (or per-slot CPU generators for all "
+            "steps on Ascend). 'per-request': on FlashInfer, Gumbel-max pool "
+            "kernels keyed by request seed and position (finite top_k capped "
+            "at 128) plus position-keyed chain verify coins; on Ascend, "
+            "device-side position-keyed Philox coins for multi-token chain "
+            "verify and draft proposals, while prefill first-token and "
+            "single-token decode steps still use the per-slot CPU generator. "
+            "Folded to per-request by --numerics rl-bitwise on non-NPU devices.",
         )
         parser.add_argument(
             "--dp-sampling",

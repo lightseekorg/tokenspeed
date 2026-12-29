@@ -102,3 +102,34 @@ class LogitsProcessorOutput:
             return self.vocab_shard.logits.shape[0]
         assert self.next_token_ids is not None
         return self.next_token_ids.shape[0]
+
+
+@dataclasses.dataclass
+class DeferredLogitsOutput(LogitsProcessorOutput):
+    """Logits output whose LM-head projection is deferred until sampling/verify.
+
+    Subclasses implement ``materialize()`` to populate ``next_token_logits`` on
+    demand. They may additionally override ``can_defer_nan_audit(ctx)`` to opt
+    in to deferred ``NanGuard`` auditing and ``verify_deferred(...)`` to run a
+    fused target-head projection or end-to-end verification.
+
+    When ``verify_deferred`` returns ``(predict, accept_length)`` directly, it
+    must leave TP broadcast and accepted-prefix count updates to the sampling
+    backend so replicated ranks and token penalties stay synchronized.
+    """
+
+    def can_defer_nan_audit(self, ctx: Any) -> bool:
+        return False
+
+    def materialize(self) -> None:
+        raise NotImplementedError
+
+    def verify_deferred(
+        self,
+        backend: Any,
+        sampling_info: Any,
+        candidates: torch.Tensor,
+        *,
+        query_start_loc: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        return None
