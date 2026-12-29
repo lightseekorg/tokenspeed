@@ -670,7 +670,7 @@ def _muse_tp_routes_worker(rank, world_size, device):
     cases = [
         (n, c, False) for n, c in ((1, False), (3, False), (16, False), (2049, False))
     ]
-    cases += [(n, True, False) for n in (3, 6, 33, 44, 49, 128)]
+    cases += [(n, True, False) for n in (3, 6, 33, 43, 44, 49, 64, 65, 128)]
     cases += [(64, False, False)]
     cases += [
         (192, True, True),
@@ -687,18 +687,18 @@ def _muse_tp_routes_worker(rank, world_size, device):
         weights = (
             torch.linspace(0.01, 1, topk, device=device).expand(tokens, -1).contiguous()
         )
-        # Decode rows completed on token owners have the expert write the
-        # route staging buffer directly.
-        scattered = not owned and canonical
-        scattered = (
-            scattered and state.can_reduce_scatter_routed_rmsnorm_sum_all_gather(tokens)
+        # Both column and token owners read the expert's staged routes.
+        staged = (
+            not owned
+            and canonical
+            and state.can_reduce_scatter_routed_rmsnorm_sum_all_gather(tokens)
         )
         routes = (
             state.acquire_owned_route_input(tokens)
             if owned and canonical
             else (
                 moe._acquire_route_destination(tokens, False)
-                if scattered
+                if staged
                 else torch.empty(
                     (indices.numel(), width if canonical else width + 16),
                     device=device,
@@ -752,7 +752,7 @@ def _muse_tp_routes_worker(rank, world_size, device):
                 exit_wait=True,
             )
 
-        if scattered:
+        if staged:
             assert routes.data_ptr() == state.owned_route_input.data_ptr()
         # Expert TP8 completes smaller canonical decode batches column-owned.
         columned = (
@@ -771,7 +771,8 @@ def _muse_tp_routes_worker(rank, world_size, device):
         assert columned == (
             stages is not None and not torch.equal(stages, state.column_routes_epochs)
         )
-        # Only owned rows and the decode window use the route reduce-scatter.
+        # Column completion takes precedence where both paths are available.
+        scattered = staged and not columned
         assert scattered or owned or torch.equal(flags, state.owned_route_scatter_flags)
         assert not scattered or not torch.equal(flags, state.owned_route_scatter_flags)
         torch.testing.assert_close(actual, reference(0), rtol=0, atol=2**-8)
@@ -1886,6 +1887,87 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
             )
     torch.cuda.synchronize()
     dist.barrier()
+
+
+def _column_routes_release_worker(rank, world_size, device):
+    """Keep only Iris communication allocations across weights release."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import (
+        prepare_muse_communication,
+    )
+
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    def ordinary_bytes():
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        return sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == device.index
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
+    state = prepare_muse_communication(
+        group=dist.group.WORLD,
+        rank_in_group=rank,
+        staged_max_numel=0,
+        producer_direct_max_numel=256 * 8192,
+        enable_lamport=True,
+        owned_route_max_rows=256,
+        intermediate_gather_max_rows=0,
+        int8_payloads=False,
+        all_reduce=None,
+        device=device,
+    )
+    # As in test_iris_all_reduce_window, communication outlives a weights pause.
+    communication_bytes = ordinary_bytes()
+    rows = 64
+    routes = state.acquire_owned_route_input(rows)
+    with saver.named_region("runtime_states"):
+        weights = torch.full((rows, 8), 0.125, device=device)
+        gain = torch.zeros(4096, dtype=torch.bfloat16, device=device)
+
+    def run():
+        return state.reduce_column_routed_rmsnorm_sum(routes, weights, gain, 1e-6, 1.0)
+
+    routes.fill_(rank + 1)
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = run()
+    retained = (
+        routes,
+        weights,
+        gain,
+        state.column_routes_region,
+        state.column_routes_epochs,
+    )
+    addresses = [v.data_ptr() for v in retained]
+    for step in range(3):
+        dist.barrier()
+        torch.cuda.synchronize(device)
+        saver.pause(tag="weights")
+        assert ordinary_bytes() == communication_bytes
+        saver.resume(tag="weights")
+        assert [v.data_ptr() for v in retained] == addresses
+        sign = -1 if step % 2 else 1
+        routes.fill_(sign * (rank + 1))
+        graph.replay()
+        assert bool((output == sign).all())
+
+
+def test_muse_tp8_column_routes_release():
+    _skip_if_unsupported(8, "column-owned route completion")
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        _spawn_and_collect(
+            _communication_worker,
+            (8, file_rendezvous(), _column_routes_release_worker, "nccl"),
+            8,
+        )
 
 
 @pytest.mark.parametrize(
