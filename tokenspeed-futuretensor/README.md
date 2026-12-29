@@ -1,6 +1,9 @@
 # FutureTensor
 
 FutureTensor is a fast distributed safetensors loader for SSD, memory, and RDMA.
+It is published under the `futuretensor` distribution name and its
+`tokenspeed-futuretensor` compatibility name; either installs the `futuretensor`
+Python module.
 
 ## Requirements and support
 
