@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import torch
@@ -57,6 +57,7 @@ from tokenspeed.runtime.layers.moe import (
 from tokenspeed.runtime.layers.ple_lookup import PLELookup
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    Mxfp4Config,
     preprocess_mxfp4_checkpoint_weights,
 )
 from tokenspeed.runtime.layers.qwen4_exp_ple import (
@@ -980,6 +981,70 @@ class _Qwen4ExpAuxCaptureMixin:
         return super()._capture_indices(draft, layer_ids)
 
 
+_DENSE_PROJECTIONS = (
+    ".linear_attn.in_proj_qkv",
+    ".linear_attn.in_proj_z",
+    ".linear_attn.out_proj",
+    ".self_attn.q_proj",
+    ".self_attn.k_proj",
+    ".self_attn.v_proj",
+    ".self_attn.o_proj",
+    ".mlp.shared_expert.gate_proj",
+    ".mlp.shared_expert.up_proj",
+    ".mlp.shared_expert.down_proj",
+)
+
+
+def _target_quant_config(
+    config: Qwen4ExpTextConfig, quant_config: QuantizationConfig | None
+) -> tuple[QuantizationConfig | None, frozenset[str]]:
+    if not config.quantize_dense_fp8:
+        return quant_config, frozenset()
+    if (
+        not isinstance(quant_config, Mxfp4Config)
+        or quant_config.quant_method != "mxfp4"
+    ):
+        raise ValueError("quantize_dense_fp8 requires an MXFP4 checkpoint")
+    dense = frozenset(
+        name
+        for name in quant_config.ignored_layers
+        if name.startswith(("model.layers.", "model.language_model.layers."))
+        and name.endswith(_DENSE_PROJECTIONS)
+    )
+    if not dense or quant_config.fp8_layer_patterns:
+        raise ValueError("quantize_dense_fp8 requires unquantized dense projections")
+    mixed = Mxfp4Config(
+        quant_method=quant_config.quant_method,
+        is_checkpoint_mxfp4_serialized=quant_config.is_checkpoint_mxfp4_serialized,
+        use_dynamic_mxfp4_activations=quant_config.use_dynamic_mxfp4_activations,
+        activation_scale_calculation_mode=quant_config.activation_scale_calculation_mode,
+        ignored_layers=[
+            name for name in quant_config.ignored_layers if name not in dense
+        ],
+        fp8_layer_patterns=sorted(dense),
+    )
+    return mixed, frozenset(f"{name}.weight" for name in dense)
+
+
+def qwen4_dense_weights(
+    weights: Iterable[tuple[str, torch.Tensor]], online_fp8: frozenset[str]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Quantize full output rows before TP sharding."""
+    if not online_fp8:
+        yield from weights
+        return
+    for name, weight in weights:
+        if name not in online_fp8:
+            yield name, weight
+            continue
+        rows = weight.float()
+        # Match the exporter's FP32 rounding at E4M3 half-way points.
+        scale = rows.abs().amax(dim=1, keepdim=True) * (1.0 / 448.0)
+        scale.masked_fill_(scale == 0, 1.0)
+        yield name, (rows / scale).to(torch.float8_e4m3fn)
+        yield f"{name}_scale", scale
+
+
 class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
 
@@ -996,6 +1061,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
         prefix: str = "",
     ) -> None:
         text_config = getattr(config, "text_config", config)
+        quant_config, self.online_fp8 = _target_quant_config(text_config, quant_config)
         super().__init__(text_config, mapping, quant_config, prefix)
         self._checkpoint_dir: str | None = None
 
@@ -1004,7 +1070,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
             self,
             self.config,
             self.mapping,
-            weights,
+            qwen4_dense_weights(weights, self.online_fp8),
             quant_config=self.quant_config,
             include_visual=False,
         )
@@ -1043,6 +1109,9 @@ class Qwen4ExpForConditionalGeneration(
         is_multimodal_active: bool = True,
         mm_attention_backend: str | None = None,
     ) -> None:
+        quant_config, self.online_fp8 = _target_quant_config(
+            config.text_config, quant_config
+        )
         super().__init__(
             config,
             mapping,
@@ -1058,7 +1127,7 @@ class Qwen4ExpForConditionalGeneration(
             self,
             self.config,
             self.mapping,
-            weights,
+            qwen4_dense_weights(weights, self.online_fp8),
             quant_config=self.quant_config,
             include_visual=self.is_multimodal_active,
         )

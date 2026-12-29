@@ -177,6 +177,39 @@ def test_qwen4_exp_modelopt_exclusions_match_shared_expert_fusion() -> None:
     )
 
 
+def test_online_dense_fp8_preserves_draft_and_rounds_full_rows() -> None:
+    from tokenspeed.runtime.models.qwen4_exp import (
+        _target_quant_config,
+        qwen4_dense_weights,
+    )
+
+    proj = "model.language_model.layers.0.linear_attn.out_proj"
+    draft = "mtp.layers.0.self_attn.o_proj"
+    original = Mxfp4Config.from_config(
+        {"quant_method": "mxfp4", "ignore": [proj, draft]}
+    )
+    assert _target_quant_config(Qwen4ExpTextConfig(), original) == (
+        original,
+        frozenset(),
+    )
+    config = Qwen4ExpTextConfig(quantize_dense_fp8=True)
+    mixed, online = _target_quant_config(config, original)
+    with pytest.raises(ValueError, match="unquantized"):
+        _target_quant_config(config, mixed)
+    assert mixed.fp8_override_route("model.layers.0.linear_attn.out_proj") == "w8a8"
+    # 57 / (84 / 448) is exactly between 288 and 320 in E4M3.
+    weight = torch.tensor([[57, 84], [0, 0]], dtype=torch.bfloat16)
+    tensors = [(f"{proj}.weight", weight), (f"{draft}.weight", weight)]
+    out = dict(qwen4_dense_weights(tensors, online))
+    assert out[f"{draft}.weight"] is weight
+    codes = out[f"{proj}.weight"]
+    assert codes.dtype == torch.float8_e4m3fn
+    assert torch.equal(codes.float(), torch.tensor([[288, 448], [0, 0]]))
+    assert torch.equal(
+        out[f"{proj}.weight_scale"], torch.tensor([[84.0], [448.0]]) * (1 / 448)
+    )
+
+
 def test_qwen4_exp_nextn_preserves_quantized_mtp_config() -> None:
     quant_config = ModelOptMixedConfig(
         quantized_layers={
@@ -3677,6 +3710,10 @@ def test_ple_online_fp8_checkpoint_prescan(tmp_path, draft, offload):
     model.config = SimpleNamespace(num_experts=None, split_ngram_parts=2)
     model.mapping = Mapping(rank=0, world_size=1)
     model.quant_config = None
+    if draft:
+        model.moe_quantization = "none"
+    else:
+        model.online_fp8 = frozenset()
     model.model = torch.nn.Module()
     model.model.ple = ple
 

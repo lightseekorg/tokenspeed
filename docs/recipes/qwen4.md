@@ -46,7 +46,9 @@ verification.
 Set `MODEL_PATH` to the local directory of the
 [T-HEAD MXFP4 checkpoint](https://modelscope.cn/models/T-HEAD/Qwen4-35B-A3B-MoE-Quant-W-MXFP4-A-MXFP4).
 Routed experts use dynamic MXFP4 activations with round-up scales.
-By default, dense projections and shared experts retain their checkpoint precision.
+Dense projections and shared experts retain their checkpoint precision by default.
+To quantize BF16 dense projections to per-channel FP8 at load time, add
+`--hf-overrides '{"quantize_dense_fp8":true}'`. This leaves MTP weights unchanged.
 
 The target uses MegaMoE and the draft runs BF16 experts locally. The QSA
 index defaults to BF16. To store compressed keys and score queries in FP8,
