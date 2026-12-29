@@ -5100,8 +5100,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         # Packed CuTe decode or MegaMHC writes MegaMoE's FP8 activations and
         # scales directly; under CUDA-graph capture, forward_mega_moe stages
         # routing directly when live_token_mask is supplied and otherwise keeps
-        # routing_out=None so stage_mega_moe_routing_inputs masks filler rows via
-        # mega_moe_live_requests.
+        # routing_out=None so stage_mega_moe_routing_inputs masks filler rows
+        # via mega_moe_live_requests.
         ffn_staging = (
             self.ffn.mega_moe_staging_buffers(residual.shape[0])
             if (ffn_packed_weight is not None or not prefer_ffn_overlap)
