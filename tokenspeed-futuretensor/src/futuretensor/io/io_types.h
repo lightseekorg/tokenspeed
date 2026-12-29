@@ -21,6 +21,7 @@ inline constexpr std::size_t kMaxChunkSize = std::size_t{1} << 30U;
 enum class Backend : std::uint8_t {
   kUring = 1,
   kMmap = 2,
+  kMooncake = 3,
 };
 
 struct ReadRequest {

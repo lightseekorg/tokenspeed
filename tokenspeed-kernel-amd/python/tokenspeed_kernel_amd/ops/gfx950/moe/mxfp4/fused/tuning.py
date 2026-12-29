@@ -36,7 +36,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     B_LAYOUT_GDOT128,
-    WideTile,
+    weights_read_once,
 )
 
 
@@ -56,6 +56,9 @@ class _GroupedMoEConfig(NamedTuple):
     use_minimum_route_chunks: bool
     runtime_rows: bool
     wide_tiles: bool
+    # Both warmup enumerators key on this configuration, including the
+    # cache policy even when the tile stays the same across its boundary.
+    weight_nt: bool = False
 
 
 # Finalized package prefill (precomputed routes, E2M1 activations), same key
@@ -84,14 +87,6 @@ _GROUPED_FINALIZE_MOE_CONFIGS = {
 }
 
 
-def _wide_tile_mode(wide_tile: bool, stream_weights: bool) -> WideTile:
-    if not stream_weights:
-        return wide_tile
-    if not wide_tile:
-        raise ValueError("Streaming weight loads require a wide tile")
-    return "streaming"
-
-
 def _stage1_wide_tile(
     wide_tiles: bool,
     block_m: int,
@@ -100,15 +95,11 @@ def _stage1_wide_tile(
     activation_format: str,
     b_layout: int,
     input_sorted: bool,
-    *,
-    stream_weights: bool,
-) -> WideTile:
-    """Select the gate/up tile for token-order E2M1 rows and GDOT128 weights.
-
-    Streaming loads require the wide tile. Otherwise calls outside its
-    supported shapes use the general kernel.
-    """
-    enabled = (
+) -> bool:
+    """Whether stage 1 takes its wide tile: the configuration asks for it and
+    the call fits the tile (E2M1 rows from token order, GDOT128 weights, the
+    sort block and shape). Other calls keep the general kernel."""
+    return (
         wide_tiles
         and activation_format == "e2m1"
         and b_layout == B_LAYOUT_GDOT128.value
@@ -118,7 +109,6 @@ def _stage1_wide_tile(
         and hidden_dim >= 512
         and inter_dim % 128 == 0
     )
-    return _wide_tile_mode(enabled, stream_weights)
 
 
 def _stage2_wide_tile(
@@ -129,15 +119,11 @@ def _stage2_wide_tile(
     activation_format: str,
     b_layout: int,
     reduces: bool,
-    *,
-    stream_weights: bool,
-) -> WideTile:
-    """Select the down tile for E2M1 rows and GDOT128 weights.
-
-    Streaming loads require the wide tile, which runs in reduce mode on
-    64-row sort blocks.
-    """
-    enabled = (
+) -> bool:
+    """Whether stage 2 (``out_dim`` columns, ``k``-wide rows) takes its wide
+    tile: the configuration asks for it, in reduce mode on 64-row sort
+    blocks over GDOT128 weights. Other calls keep the general kernel."""
+    return (
         wide_tiles
         and reduces
         and block_m == 64
@@ -147,7 +133,6 @@ def _stage2_wide_tile(
         and k % 256 == 0
         and k >= 512
     )
-    return _wide_tile_mode(enabled, stream_weights)
 
 
 # Key: hidden width, intermediate width, padded W2 K, local/global experts, top-k.
@@ -208,7 +193,7 @@ _LOCAL_ROUTE_MAP_ROWS = {(4096, 4096, 64, 256, 8): range(257, 289)}
 # Muse Spark's concentrated routing reuses one expert across several 32-row
 # groups. From 192 rows the wide GEMMs can share each weight tile across 64
 # rows. Keep route tiles for generic plans where uniform traffic favors them.
-_STREAMING_WIDE_ROWS = {(4096, 4096, 64, 256, 8): range(192, 257)}
+_CONCENTRATED_WIDE_ROWS = {(4096, 4096, 64, 256, 8): range(192, 257)}
 
 # SiTU package prefill, same key and entries; rows outside every range keep the
 # density-based fallback.
@@ -598,22 +583,25 @@ def _select_grouped_moe_config(
             table = _GROUPED_FINALIZE_MOE_CONFIGS
     for min_rows, max_rows, config in table.get(shape, ()):
         if min_rows <= num_tokens <= max_rows:
-            return config
-    if activation_format == "e4m3":
-        return _GroupedMoEConfig(
-            32 if num_tokens <= 2048 else 64,
-            8,
+            break
+    else:
+        if activation_format == "e4m3":
+            block_m = 32 if num_tokens <= 2048 else 64
+            warps = 8
+        else:
+            block_m = _select_grouped_moe_block_m(num_tokens, top_k, num_experts)
+            warps = max(1, block_m // 32)
+        config = _GroupedMoEConfig(
+            block_m,
+            warps,
             use_minimum_route_chunks=False,
             runtime_rows=False,
             wide_tiles=False,
         )
-    block_m = _select_grouped_moe_block_m(num_tokens, top_k, num_experts)
-    return _GroupedMoEConfig(
-        block_m,
-        max(1, block_m // 32),
-        use_minimum_route_chunks=False,
-        runtime_rows=False,
-        wide_tiles=False,
+    # The sort drops nonlocal routes on EP ranks. Estimate density before
+    # filtering, using global routes and global experts for both stages.
+    return config._replace(
+        weight_nt=weights_read_once(num_tokens, top_k, num_experts, config.block_m)
     )
 
 
@@ -632,8 +620,8 @@ def package_prefill_row_families(
     Covers all-local experts with precomputed routes and E2M1 activations, as
     the sorted gate/up and down halves run them. Compile-time values follow
     the grouped configuration, the sort's route tile width, and the divisibility
-    by 16 that Triton keys on for the runtime route count. The token count
-    is not specialized on, so it does not split the families.
+    by 16 that Triton keys on for the runtime route count. The configuration
+    includes the row-dependent weight cache policy for both GEMMs.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import route_chunks
 

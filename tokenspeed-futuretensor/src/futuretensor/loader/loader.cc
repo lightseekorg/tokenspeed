@@ -43,6 +43,7 @@ Result<> Loader::Open() {
   io_context_.read_requests.resize(config_.io_depth);
   std::ranges::transform(config_.filenames, std::back_inserter(io_context_.files),
                          [](const std::string& name) { return SourceFile{.filename = name}; });
+  io_context_.mooncake_reader = std::move(config_.mooncake_reader);
   io_backend_ = MakeIoBackend(config_.backend, io_context_);
   const std::int64_t files_opening = MonotonicNanoseconds();
   co_await OpenFiles();
@@ -132,6 +133,17 @@ Result<> Loader::CancelOpen() {
   return Close();
 }
 
+std::optional<ReadyEntry> Loader::TryNextReady() {
+  if (outcome_.PipelineFailed() || user_close_requested_) {
+    return std::nullopt;
+  }
+  auto entry = ready_entries_.TryPop();
+  if (entry) {
+    CountTakenEntry();
+  }
+  return entry;
+}
+
 Result<std::optional<ReadyEntry>> Loader::Next() {
   std::int64_t now_ns = 0;
   if (next_called_ns_ == 0) {
@@ -146,7 +158,7 @@ Result<std::optional<ReadyEntry>> Loader::Next() {
       return outcome_.CheckError();
     }
     if (std::optional<ReadyEntry> entry = ready_entries_.TryPop()) {
-      taken_tensor_count_.store(taken_tensor_count_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      CountTakenEntry();
       if (empty_polls > 1 || now_ns == 0) {
         now_ns = MonotonicNanoseconds();
       }

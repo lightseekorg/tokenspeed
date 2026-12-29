@@ -668,24 +668,15 @@ def test_wide_stage1_tile_compiles_once_per_sort_block() -> None:
 
 
 @pytest.mark.parametrize(
-    "block_m, num_warps, gdot128, wide_tile, a_format",
-    [
-        (32, 1, True, True, "e2m1"),
-        (64, 4, True, True, "e2m1"),
-        (64, 2, False, True, "e2m1"),
-        (64, 2, True, "streaming", "e4m3"),
-    ],
+    "block_m, num_warps, gdot128",
+    [(32, 1, True), (64, 4, True), (64, 2, False)],
 )
 def test_wide_stage1_tile_rejects_what_it_does_not_serve(
-    block_m: int,
-    num_warps: int,
-    gdot128: bool,
-    wide_tile: prefill_stage1.WideTile,
-    a_format: str,
+    block_m: int, num_warps: int, gdot128: bool
 ) -> None:
     g = torch.Generator(device="cuda").manual_seed(5)
     rows = 256
-    with pytest.raises(ValueError, match="wide stage-1 tile|streaming"):
+    with pytest.raises(ValueError, match="wide stage-1 tile"):
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             _codes(g, rows, HIDDEN // 2),
             _codes(g, 1, 2 * INTER, HIDDEN // 2),
@@ -711,8 +702,7 @@ def test_wide_stage1_tile_rejects_what_it_does_not_serve(
                 (rows, INTER // 32), device="cuda", dtype=torch.uint8
             ),
             num_warps=num_warps,
-            wide_tile=wide_tile,
-            a_format=a_format,
+            wide_tile=True,
         )
 
 
@@ -1015,19 +1005,14 @@ def test_wide_stage2_tile_compiles_once_per_sort_block() -> None:
 
 
 @pytest.mark.parametrize(
-    "block_m, do_finalize, force_reduce, wide_tile, a_format",
+    "block_m, do_finalize, force_reduce",
     [
-        (128, False, True, True, "e2m1"),  # the wide tile is 64 rows
-        (64, True, False, True, "e2m1"),  # atomic combine, not reduce mode
-        (64, False, True, "streaming", "e4m3"),
+        (128, False, True),  # the wide tile is 64 rows
+        (64, True, False),  # atomic combine, not reduce mode
     ],
 )
 def test_wide_stage2_tile_rejects_what_it_does_not_serve(
-    block_m: int,
-    do_finalize: bool,
-    force_reduce: bool,
-    wide_tile: prefill_stage1.WideTile,
-    a_format: str,
+    block_m: int, do_finalize: bool, force_reduce: bool
 ) -> None:
     g = torch.Generator(device="cuda").manual_seed(75)
     w2, w2_scale = _down_bank(g, INTER)
@@ -1035,7 +1020,7 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
     inter, inter_scale, sorted_ids, sorted_weights, expert_ids, valid = (
         _sorted_stage2_inputs(rows, INTER, 128, "uniform")
     )
-    with pytest.raises(ValueError, match="wide stage-2 tile|streaming"):
+    with pytest.raises(ValueError, match="wide stage-2 tile"):
         prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
             inter,
             w2,
@@ -1055,8 +1040,8 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
             sort_block_m=128,
             force_reduce=force_reduce,
             input_sorted=True,
-            a_format=a_format,
-            wide_tile=wide_tile,
+            a_format="e2m1",
+            wide_tile=True,
             out_initialized=False,
         )
 
@@ -1115,6 +1100,32 @@ def test_column_split_down_matches_the_full_projection_columns() -> None:
     )
 
 
+def test_ep_weight_cache_uses_global_route_density() -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import tuning
+
+    # Muse Spark EP4 keeps the same wide tile on both sides of 32 routes
+    # per expert. Only the cache policy should split the warmup families.
+    def config(rows):
+        return tuning._select_grouped_moe_config(
+            rows,
+            hidden_dim=4096,
+            inter_dim=4096,
+            stage2_k=4096,
+            num_local_experts=64,
+            num_experts=256,
+            top_k=8,
+            activation_format="e2m1",
+            do_finalize=False,
+            precomputed_routes=True,
+            swiglu_args=(1.0, 0.0, 0.0),
+            situ_linear_beta=None,
+        )
+
+    assert config(1024).weight_nt
+    assert not config(1025).weight_nt
+    assert config(1024).block_m == config(1025).block_m == 64
+
+
 def test_warmup_covers_every_row_count_in_its_range() -> None:
     g = torch.Generator(device="cuda").manual_seed(9)
     w = _experts(
@@ -1125,7 +1136,7 @@ def test_warmup_covers_every_row_count_in_its_range() -> None:
         _codes(g, EXPERTS, HIDDEN // SLICES, INTER // 2),
         _scales(g, EXPERTS, HIDDEN // SLICES, INTER // 32),
     )
-    warmup_moe_sorted_prefill(w, weight, 192, 1100)
+    warmup_moe_sorted_prefill(w, weight, 33, 1100)
     kernels = (
         moe_sorting._moe_sorting_stage1_kernel,
         moe_sorting._moe_sorting_stage2_kernel,
@@ -1136,7 +1147,25 @@ def test_warmup_covers_every_row_count_in_its_range() -> None:
         prefill_stage2.gluon_mxfp4_moe_stage2_1x2_kernel,
     )
     with assert_no_triton_compile(*kernels):
-        for rows in (192, 199, 256, 257, 300, 511, 512, 640, 1023, 1024, 1025, 1100):
+        # Cross the cache boundary at 32 experts * 32 rows / top-8.
+        for rows in (
+            33,
+            100,
+            128,
+            129,
+            192,
+            199,
+            256,
+            257,
+            300,
+            511,
+            512,
+            640,
+            1023,
+            1024,
+            1025,
+            1100,
+        ):
             routes, data, scales = _gate_up(w, rows, seed=rows)
             moe_sorted_down(
                 data,
@@ -1250,25 +1279,20 @@ def test_wide_stage2_tile_reads_sorted_rows_past_2_31_bytes() -> None:
 def test_wide_tiles_serve_only_gdot128_banks_from_token_order(
     b_layout: int, input_sorted: bool
 ) -> None:
-    """Ordinary requests can fall back. Streaming must reach a wide kernel."""
+    """A configuration asking for the wide tiles gets them only for calls the
+    wide kernels serve: GDOT128 banks, and token-order rows in stage 1. An
+    N16 bank or sorted stage-1 rows keep the general kernels instead of
+    reaching a launcher that rejects them."""
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import tuning
 
-    def check(selector, eligible, **options):
-        args = (True, 64, 4096, 4096, "e2m1", b_layout)
-        assert selector(*args, **options, stream_weights=False) is eligible
-        if eligible:
-            assert selector(*args, **options, stream_weights=True) == "streaming"
-        else:
-            with pytest.raises(ValueError, match="wide tile"):
-                selector(*args, **options, stream_weights=True)
-
     gdot128 = b_layout == prefill_stage1.B_LAYOUT_GDOT128.value
-    check(
-        tuning._stage1_wide_tile,
-        gdot128 and not input_sorted,
-        input_sorted=input_sorted,
+    assert tuning._stage1_wide_tile(
+        True, 64, 4096, 4096, "e2m1", b_layout, input_sorted
+    ) == (gdot128 and not input_sorted)
+    assert (
+        tuning._stage2_wide_tile(True, 64, 4096, 4096, "e2m1", b_layout, reduces=True)
+        == gdot128
     )
-    check(tuning._stage2_wide_tile, gdot128, reduces=True)
 
 
 def test_token_counts_reuse_one_compilation_without_warmup() -> None:

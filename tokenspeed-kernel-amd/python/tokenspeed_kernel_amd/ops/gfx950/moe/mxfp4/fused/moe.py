@@ -84,9 +84,9 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
     gluon_route_supported,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+    _CONCENTRATED_WIDE_ROWS,
     _LOCAL_ROUTE_MAP_ROWS,
     _ROUTE_TILE_MAX_M,
-    _STREAMING_WIDE_ROWS,
     _RouteTileConfig,
     _select_direct_stage1_prefetch_tiles,
     _select_direct_stage2_deferred_block_n,
@@ -432,7 +432,7 @@ def _situ_package_prefill(
         data.new_empty((rows, 0), dtype=torch.bfloat16),
         w13_weight,
         w2_weight,
-        stream_weights=False,
+        prefer_wide=False,
         w13_mx_scale=w13_mx_scale,
         w2_mx_scale=w2_mx_scale,
         top_k=int(topk_ids.shape[1]),
@@ -2192,7 +2192,7 @@ def _package_prefill_row_representatives(
 ) -> tuple[int, ...]:
     """One row count per distinct package prefill compile variant.
 
-    Tiles, sorting mode, the BF16 sorted-scale quantize with its one-chunk
+    Tiles, weight cache policy, sorting mode, BF16 quantization with its one-chunk
     sort and histogram tile, and the stage-2 reduction follow the row count,
     and Triton keys runtime integers on divisibility by 16; any row count in
     ``[min_rows, max_rows]`` reuses one of the returned rows' binaries.
@@ -2332,7 +2332,7 @@ def _maybe_gluon_package_mxfp4_prefill(
     swiglu_beta: float,
     do_finalize: bool,
     x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
-    stream_weights: bool,
+    prefer_wide: bool,
     situ_linear_beta: float | None = None,
     expert_start: int = 0,
     global_num_experts: int | None = None,
@@ -2513,7 +2513,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         and config.wide_tiles
         and b_layout == B_LAYOUT_GDOT128.value
         and prequantized
-        and (stream_weights or n_tokens in _LOCAL_ROUTE_MAP_ROWS.get(shape, ()))
+        and (prefer_wide or n_tokens in _LOCAL_ROUTE_MAP_ROWS.get(shape, ()))
     ):
         local_route_map = torch.empty(
             n_tokens * top_k, device=device, dtype=torch.int32
@@ -2542,7 +2542,6 @@ def _maybe_gluon_package_mxfp4_prefill(
         out=out,
         fuse_scale=fuse_scale,
         zero_out=zero_out,
-        stream_weights=stream_weights,
     )
     if _BETWEEN_PACKAGE_PREFILL_STAGES:
         _BETWEEN_PACKAGE_PREFILL_STAGES.pop()()
@@ -2565,7 +2564,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         activation_format=activation_format,
         logical_k=inter_dim,
         out_initialized=zero_out or accumulate,
-        stream_weights=stream_weights,
+        weight_nt=config.weight_nt,
     )
     if out_addend is not None and not accumulate:
         out.add_(out_addend(None))
@@ -2634,7 +2633,6 @@ def _package_prefill_gate_up(
     out: torch.Tensor | None,
     fuse_scale: bool,
     zero_out: bool,
-    stream_weights: bool,
 ) -> tuple[MXFP4SortedRoutes, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sort routes and run the gate/up GEMM into sorted block-scaled rows.
 
@@ -2764,6 +2762,7 @@ def _package_prefill_gate_up(
         a1_scale=stage1_scale,
         block_m=sort_block_m,
         num_warps=config.stage1_num_warps,
+        weight_nt=config.weight_nt,
         wide_tile=_stage1_wide_tile(
             config.wide_tiles,
             sort_block_m,
@@ -2772,7 +2771,6 @@ def _package_prefill_gate_up(
             activation_format,
             b_layout,
             input_sorted,
-            stream_weights=stream_weights,
         ),
         b_preshuffled=True,
         b_layout=b_layout,
@@ -2818,7 +2816,7 @@ def _package_prefill_down(
     activation_format: str,
     logical_k: int,
     out_initialized: bool,
-    stream_weights: bool,
+    weight_nt: bool | None = None,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
 
@@ -2858,6 +2856,7 @@ def _package_prefill_down(
         input_sorted=True,
         a_format=activation_format,
         out_initialized=out_initialized,
+        weight_nt=weight_nt,
         wide_tile=_stage2_wide_tile(
             routes.wide_tiles,
             routes.block_m,
@@ -2866,7 +2865,6 @@ def _package_prefill_down(
             activation_format,
             b_layout,
             reduces=not do_finalize or force_reduce,
-            stream_weights=stream_weights,
         ),
     )
 
@@ -3027,7 +3025,6 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
         out=None,
         fuse_scale=False,
         zero_out=False,
-        stream_weights=False,
     )
     return routes
 
@@ -3094,7 +3091,6 @@ def gluon_mxfp4_sorted_down_gfx950(
         activation_format="e2m1",
         logical_k=k,
         out_initialized=False,
-        stream_weights=False,
     )
 
 
@@ -3144,7 +3140,7 @@ def gluon_mxfp_dynamic_mxfp4_fused_moe(
         router_logits,
         w13_weight,
         w2_weight,
-        stream_weights=False,
+        prefer_wide=False,
         w13_mx_scale=w13_mx_scale,
         w2_mx_scale=w2_mx_scale,
         top_k=top_k,
@@ -3498,7 +3494,7 @@ def _apply_precomputed_mxfp4(
 
     shape = (hidden_dim, w13_raw.shape[2] // 2, num_experts, global_num_experts, top_k)
     packed_input = hidden_states if isinstance(hidden_states, tuple) else x_quantized
-    stream_weights = (
+    prefer_wide = (
         assume_concentrated_routes
         and not do_finalize
         and packed_input is not None
@@ -3507,7 +3503,7 @@ def _apply_precomputed_mxfp4(
         and w13_bias is None
         and w2_bias is None
         and (swiglu_alpha, swiglu_limit, swiglu_beta) == (1.0, 0.0, 0.0)
-        and n_tokens in _STREAMING_WIDE_ROWS.get(shape, ())
+        and n_tokens in _CONCENTRATED_WIDE_ROWS.get(shape, ())
         and can_gather_scale_words(packed_input[1])
         and _has_ep4_gdot128_aliases(w13_weight, w13_mx_scale, w2_weight, w2_mx_scale)
     )
@@ -3523,7 +3519,7 @@ def _apply_precomputed_mxfp4(
         w2_bias=w2_bias,
         out_dtype=out_dtype,
         max_m=direct_max_m,
-        route_tile_max_m=0 if do_finalize or stream_weights else _ROUTE_TILE_MAX_M,
+        route_tile_max_m=0 if do_finalize or prefer_wide else _ROUTE_TILE_MAX_M,
         precomputed_topk_weights=topk_weights,
         precomputed_topk_ids=topk_ids,
         swiglu_alpha=swiglu_alpha,
@@ -3545,7 +3541,7 @@ def _apply_precomputed_mxfp4(
         topk_weights,
         w13_weight,
         w2_weight,
-        stream_weights=stream_weights,
+        prefer_wide=prefer_wide,
         w13_mx_scale=w13_mx_scale,
         w2_mx_scale=w2_mx_scale,
         top_k=int(top_k),
