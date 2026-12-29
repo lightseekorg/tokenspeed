@@ -4,6 +4,7 @@
 #include "futuretensor/base/assert.h"
 
 #include <fmt/base.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,7 +24,7 @@ void LogFatal(const char* prefix, const char* message, int error, std::source_lo
   const char* file = location.file_name();
   const char* slash = std::strrchr(file, '/');
   fmt::println(stderr, "F{:02}{:02} {:02}:{:02}:{:02}.{:06} {} {}:{}] [FutureTensor] {}{}{}{}", local.tm_mon + 1,
-               local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec, now.tv_usec, ::gettid(),
+               local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec, now.tv_usec, ::syscall(SYS_gettid),
                slash ? slash + 1 : file, location.line(), prefix, message, error ? ": " : "",
                error ? std::strerror(error) : "");
   std::fflush(stderr);

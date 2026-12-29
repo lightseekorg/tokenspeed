@@ -28,6 +28,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends import base
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
@@ -118,7 +119,7 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     candidates = torch.tensor([[7, 10, 11], [8, 13, 9]], device="cuda")
     slots = torch.arange(bs, device="cuda")
     predict, lengths = backend.verify(
-        SimpleNamespace(next_token_logits=logits, next_token_ids=None),
+        LogitsProcessorOutput(next_token_logits=logits),
         SamplingBatchInfo(
             vocab_mask=None,
             req_pool_indices=slots,

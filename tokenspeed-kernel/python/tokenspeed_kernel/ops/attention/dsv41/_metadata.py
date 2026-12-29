@@ -20,7 +20,12 @@
 
 """Invocation-owned index geometry, never persistent request or KV state."""
 
+from __future__ import annotations
+
 import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 from tokenspeed_kernel.platform import current_platform
@@ -100,6 +105,8 @@ class IndexMetadata:
         history_rows,
         immutable_index_k,
         visible_total=None,
+        *,
+        replicated_kv: bool,
     ):
         if request_indices is not None and (
             request_indices.shape != lengths.shape
@@ -127,6 +134,9 @@ class IndexMetadata:
         # Query rows per run that shares one request history, in table order.
         # None means every row may address its own history (decode/verify).
         self.history_rows = history_rows
+        # Whether KV pages are replicated on this rank (False for sharded KVP
+        # or unspecified callers, which keep consistent DeepSelect tie breaks).
+        self.replicated_kv = bool(replicated_kv)
         # A host bound on the rows' summed visible counts (see new_index_metadata).
         self.visible_total = visible_total
         self.paged = {}
@@ -142,3 +152,78 @@ class IndexMetadata:
         if self.source.tensors[0] is not table or self.source.tensors[1] is not lengths:
             raise ValueError("index metadata belongs to different table/length tensors")
         self.source.acquire()
+
+
+class DeferredCandidateExtraction:
+    """Collector for candidate-block extraction deferred off the row path.
+
+    A candidate-source decode layer needs only its own row selections before
+    core attention runs; candidate blocks are consumed by later Reindex layers.
+    Collecting candidate extraction tasks here lets the caller release the main
+    stream once row picks and slots are ready and run block extraction on the
+    auxiliary stream immediately afterward.
+    """
+
+    def __init__(self) -> None:
+        self._tasks: list[Callable[[], None]] = []
+
+    @property
+    def has_tasks(self) -> bool:
+        """Whether at least one candidate-extraction task is queued."""
+        return bool(self._tasks)
+
+    def defer(self, task: Callable[[], None]) -> None:
+        """Queue a candidate-extraction task for deferred execution.
+
+        Args:
+            task: Zero-argument callable running candidate block reduction,
+                top-k selection, and candidate output writing.
+        """
+        self._tasks.append(task)
+
+    def run(self) -> None:
+        """Execute every queued candidate-extraction task and release closures.
+
+        Clears the task list even if a task raises so held logits buffers
+        never outlive the step.
+        """
+        tasks = self._tasks
+        self._tasks = []
+        try:
+            for task in tasks:
+                task()
+        finally:
+            tasks.clear()
+
+
+# Context-local collector active only inside defer_candidate_extraction() so
+# candidate-source index_topk can defer block extraction without threading
+# optional state through intermediate attention backends.
+_deferred_candidate_extraction: ContextVar[DeferredCandidateExtraction | None] = (
+    ContextVar("dsv41_deferred_candidate_extraction", default=None)
+)
+
+
+@contextmanager
+def defer_candidate_extraction(
+    collector: DeferredCandidateExtraction,
+) -> Iterator[DeferredCandidateExtraction]:
+    """Scope deferred candidate-block extraction to a single selection call.
+
+    Args:
+        collector: Caller-owned ``DeferredCandidateExtraction`` receiving
+            candidate-block extraction tasks queued inside the scope.
+
+    Yields:
+        ``collector`` while active on the current execution context.
+    """
+    token = _deferred_candidate_extraction.set(collector)
+    try:
+        yield collector
+    finally:
+        _deferred_candidate_extraction.reset(token)
+
+
+def current_deferred_candidate_extraction() -> DeferredCandidateExtraction | None:
+    """Return the active deferred candidate-extraction collector, if any."""
+    return _deferred_candidate_extraction.get()
