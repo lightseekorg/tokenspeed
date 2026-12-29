@@ -781,6 +781,7 @@ def _assert_outer_inner_transition_matches_eager(
 
     fx.draft_probs.fill_(-5.0)
     eager_tokens = torch.empty_like(captured_tokens)
+    stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         run_step(eager_tokens)
     stream.synchronize()
@@ -806,6 +807,7 @@ def test_outer_fused_topk_topp_and_inner_dspark_if_node_in_same_cuda_graph(
     inside a conditional IF node. Both ``any_filtered=False`` and
     ``any_filtered=True`` replays must match eager execution exactly.
     """
+    from tokenspeed_kernel.ops.sampling import capturing_cuda_graph_for_if_node
     from tokenspeed_kernel.ops.sampling.cuda import (
         fused_topk_topp_available,
         fused_topk_topp_renorm,
@@ -819,6 +821,12 @@ def test_outer_fused_topk_topp_and_inner_dspark_if_node_in_same_cuda_graph(
 
     if not current_platform().is_nvidia or not fused_topk_topp_available:
         pytest.skip("requires NVIDIA CUDA with fused_topk_topp extension")
+    try:
+        _ = torch.cuda.CUDAGraph.get_currently_capturing_graph
+        _ = torch.cuda.CUDAGraph.begin_capture_to_if_node
+        _ = torch.cuda.CUDAGraph.end_capture_to_conditional_node
+    except AttributeError:
+        pytest.skip("requires PyTorch CUDA graph conditional IF-node API")
 
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
@@ -862,6 +870,7 @@ def test_outer_fused_topk_topp_and_inner_dspark_if_node_in_same_cuda_graph(
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph, stream=stream):
+            assert capturing_cuda_graph_for_if_node(fx.work_logits.device) is not None
             captured = run_step(fx.output)
 
         transitions = [

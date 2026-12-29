@@ -42,7 +42,10 @@ from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
 )
-from tokenspeed_kernel.ops.sampling.cuda import single_stream_fused_topk_topp
+from tokenspeed_kernel.ops.sampling.cuda import (
+    capturing_cuda_graph_for_if_node,
+    single_stream_fused_topk_topp,
+)
 from tokenspeed_kernel.ops.sampling.draft import (
     DraftSampleWorkspace,
     draft_sample_and_record,
@@ -79,6 +82,7 @@ __all__ = [
     "eagle4_candidate_tail",
     "eagle4_shard_topk",
     "blockwise_logprobs",
+    "capturing_cuda_graph_for_if_node",
     "chain_verify_coins",
     "FullVocabTopK",
     "prepare_sampling_offsets",

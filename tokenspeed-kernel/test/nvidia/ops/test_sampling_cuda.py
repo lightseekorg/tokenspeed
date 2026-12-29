@@ -2836,8 +2836,11 @@ def test_single_stream_fused_topk_topp_inside_if_node_graph() -> None:
             raise RuntimeError("unwind")
     assert _get_side_stream_handle(device) == side_before
 
-    if not hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node"):
-        return
+    try:
+        _ = torch.cuda.CUDAGraph.begin_capture_to_if_node
+        _ = torch.cuda.CUDAGraph.end_capture_to_conditional_node
+    except AttributeError:
+        pytest.skip("requires PyTorch CUDA graph conditional IF-node API")
 
     rows, vocab = 4, 8256
     gen = torch.Generator(device=device).manual_seed(41)

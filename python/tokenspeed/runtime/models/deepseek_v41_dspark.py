@@ -84,7 +84,6 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
 from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
 from tokenspeed.runtime.utils import add_prefix
-from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -161,7 +160,7 @@ class _PendingWorkspaceHistory:
 
 
 class _WindowAttention:
-    """Borrow one stage's LCM window pages for one forward; no state survives."""
+    """Borrow one stage's LCM window pages for a forward; no state survives."""
 
     def __init__(
         self,
@@ -806,8 +805,6 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             or window.device != aux_stream.device
             or window.shape[-1] != 512
             or window.dtype != torch.bfloat16
-            or window.device.type == "npu"
-            or torch.version.hip is not None
         ):
             return None
         workspace = torch.empty(
@@ -817,15 +814,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         )
         main_stream = device_module.current_stream()
         fork_event.record(main_stream)
-        # During CUDA graph capture, the captured event edges own cross-stream
-        # ordering and graph-pool blocks stay live; calling record_stream on
-        # captured allocations can corrupt PyTorch's deferred event cleanup.
-        if window.device.type != "cpu" and not is_current_stream_capturing(
-            window.device
-        ):
-            workspace.record_stream(aux_stream)
-            selection.page.record_stream(aux_stream)
-            selection.row.record_stream(aux_stream)
+        # Keep_alive holds every main-stream operand until forward_backbone
+        # joins join_event (including on error), so neither eager nor captured
+        # runs need record_stream (matching _share_hc_residual's eager policy).
         with device_module.stream(aux_stream):
             aux_stream.wait_event(fork_event)
             dsv41.dspark_workspace_history(
@@ -852,7 +843,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         *,
         confidence_hidden_out: torch.Tensor | None = None,
     ):
-        """Return normalized [batch, proposals, hidden] for a fixed DSpark block.
+        """Return normalized [batch, proposals, hidden] for a DSpark block.
 
         ``history_slots`` addresses positions ``start_pos-127..start_pos`` in
         every stage's window; the anchor row at ``start_pos`` was written as a

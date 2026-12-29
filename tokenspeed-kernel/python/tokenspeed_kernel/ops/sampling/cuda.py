@@ -55,6 +55,15 @@ def _noop_single_stream_fused_topk_topp() -> Iterator[None]:
     yield
 
 
+def _noop_capturing_cuda_graph_for_if_node(
+    device: torch.device,
+) -> torch.cuda.CUDAGraph | None:
+    """Return ``None`` when the CUDA ``fused_topk_topp`` extension is absent."""
+    del device
+    return None
+
+
+capturing_cuda_graph_for_if_node = _noop_capturing_cuda_graph_for_if_node
 single_stream_fused_topk_topp = _noop_single_stream_fused_topk_topp
 verify_chain_greedy = error_fn
 
@@ -1079,6 +1088,7 @@ if current_platform().is_nvidia:
 
     try:
         from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (
+            capturing_cuda_graph_for_if_node,
             fused_topk_topp_renorm,
             fused_topk_topp_workspace_size,
         )
@@ -1153,6 +1163,7 @@ if current_platform().is_nvidia:
 
 __all__ = [
     "block_speculative_sampling_sparse_q",
+    "capturing_cuda_graph_for_if_node",
     "chain_speculative_sampling_sparse_q",
     "chain_speculative_sampling_target_only",
     "deferred_chain_verify_supports",

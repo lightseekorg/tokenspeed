@@ -24,6 +24,7 @@ Matches the result of flashinfer's ``top_k_renorm_prob`` followed by
 ``top_p_renorm_prob(..., is_deterministic=True)`` in one launch sequence.
 """
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -31,6 +32,12 @@ from contextvars import ContextVar
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
+
+_logger = logging.getLogger(__name__)
+
+# Process-wide one-shot flag so conditional CUDA-graph IF-node availability is
+# logged once per worker instead of once per captured graph.
+_if_node_capability_logged: bool = False
 
 # Persistent per-device side streams used to overlap the top-p radix with the
 # top-k radix on the main stream. Streams must be pre-created OUTSIDE CUDA
@@ -68,6 +75,58 @@ def single_stream_fused_topk_topp() -> Iterator[None]:
         yield
     finally:
         _single_stream_override.reset(token)
+
+
+def capturing_cuda_graph_for_if_node(
+    device: torch.device,
+) -> torch.cuda.CUDAGraph | None:
+    """Return the capturing CUDA graph if native IF nodes are available.
+
+    Queries capture state on ``device`` and logs once per process whether
+    native NVIDIA CUDA 12.4+ conditional IF-node capture is active.
+
+    Args:
+        device: Accelerator device executing the conditional region.
+
+    Returns:
+        Active ``torch.cuda.CUDAGraph`` when capturing on NVIDIA CUDA 12.4+
+        with PyTorch conditional-node support, or ``None`` otherwise.
+    """
+    global _if_node_capability_logged
+    if device.type != "cuda" or torch.version.hip is not None:
+        return None
+    cuda_ver = torch.version.cuda
+    if cuda_ver is None:
+        return None
+    parts = cuda_ver.split(".")
+    if len(parts) < 2 or (int(parts[0]), int(parts[1])) < (12, 4):
+        return None
+    try:
+        get_graph = torch.cuda.CUDAGraph.get_currently_capturing_graph
+        _ = torch.cuda.CUDAGraph.begin_capture_to_if_node
+        _ = torch.cuda.CUDAGraph.end_capture_to_conditional_node
+    except AttributeError:
+        if not _if_node_capability_logged:
+            _if_node_capability_logged = True
+            _logger.info(
+                "PyTorch CUDA graph conditional IF-node API unavailable; "
+                "capturing unconditional filter path."
+            )
+        return None
+    if device.index is not None:
+        with torch.cuda.device(device):
+            capturing = torch.cuda.is_current_stream_capturing()
+            graph = get_graph() if capturing else None
+    else:
+        capturing = torch.cuda.is_current_stream_capturing()
+        graph = get_graph() if capturing else None
+    if graph is not None and not _if_node_capability_logged:
+        _if_node_capability_logged = True
+        _logger.info(
+            "Enabled native CUDA graph conditional IF-node capture for "
+            f"CUDA {cuda_ver}."
+        )
+    return graph
 
 
 def prepare_for_device(device: torch.device | str | int) -> None:

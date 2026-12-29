@@ -4596,12 +4596,14 @@ class _FakeCapturingGraph:
 
 def test_dspark_markov_workspace_and_conditional_if_guards(monkeypatch):
     """Verify BLOCK_V=2048 workspace sizing, IF-node guards, and badd checks."""
-    from tokenspeed_kernel.ops.sampling import dspark_markov_sample_workspace
+    from tokenspeed_kernel.ops.sampling import (
+        capturing_cuda_graph_for_if_node,
+        dspark_markov_sample_workspace,
+    )
     from tokenspeed_kernel.thirdparty.deepgemm import cublaslt_gemm_nt_add_inplace
 
     from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
         _capture_if_node,
-        _capturing_cuda_graph_for_if_node,
     )
 
     ws_direct = dspark_markov_sample_workspace(
@@ -4631,13 +4633,13 @@ def test_dspark_markov_workspace_and_conditional_if_guards(monkeypatch):
     assert ws_plain.any_filtered is None
 
     # CPU and non-capturing calls must never enable conditional IF capture.
-    assert _capturing_cuda_graph_for_if_node(torch.device("cpu")) is None
+    assert capturing_cuda_graph_for_if_node(torch.device("cpu")) is None
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     monkeypatch.setattr(torch.version, "hip", "6.2")
-    assert _capturing_cuda_graph_for_if_node(torch.device("cuda")) is None
+    assert capturing_cuda_graph_for_if_node(torch.device("cuda")) is None
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.version, "cuda", "12.3")
-    assert _capturing_cuda_graph_for_if_node(torch.device("cuda")) is None
+    assert capturing_cuda_graph_for_if_node(torch.device("cuda")) is None
 
     # _capture_if_node opens/closes cleanly and unwinds on exceptions.
     graph = _FakeCapturingGraph()

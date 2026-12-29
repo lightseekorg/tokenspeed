@@ -279,8 +279,21 @@ def test_workspace_preserves_deferred_norm(with_rope):
 
 def test_workspace_split_aux_stream_overlap_graph_and_no_compile():
     """Verify split history/current ops match fused under aux_stream graphs."""
-    warm = _inputs(1, 1, 64, False)
-    _workspace(warm, 1, True)
+    warm_values, warm_pos, warm_table, warm_window, warm_page, warm_row, _ = _inputs(
+        1, 1, 64, False
+    )
+    warm_weight = torch.rand(512, device="cuda", dtype=torch.bfloat16) + 0.5
+    dsv41.dspark_workspace(
+        warm_values,
+        warm_weight,
+        1e-6,
+        warm_pos,
+        warm_table,
+        warm_window,
+        warm_page,
+        warm_row,
+        1,
+    )
     aux_stream = torch.cuda.Stream()
     fork_event = torch.cuda.Event()
     join_event = torch.cuda.Event()
