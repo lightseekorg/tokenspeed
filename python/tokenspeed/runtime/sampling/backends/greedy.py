@@ -568,9 +568,13 @@ class GreedySamplingBackend(SamplingBackend):
             if self.config.synthetic_acceptance_length is not None:
                 row_offset = sampling_info.batch_row_offset
                 synthetic = self._synthetic_lengths[row_offset : row_offset + bs]
-            if candidates.is_cuda and _verify_chain_greedy_cuda is error_fn:
-                # The verify, the forced acceptance and the bonus in one launch
-                # (the same work as the real verify).
+            if (
+                candidates.is_cuda
+                and _verify_chain_greedy_cuda is error_fn
+                and synthetic is None
+            ):
+                # The verify, the forced single-token rows and the bonus in one
+                # launch. Synthetic acceptance keeps the full verify below.
                 force = sampling_info.force_single_token
                 if force is not None:
                     row_offset = sampling_info.batch_row_offset
@@ -581,7 +585,6 @@ class GreedySamplingBackend(SamplingBackend):
                     accept_length,
                     candidates.to(torch.int32),
                     target_predict,
-                    synthetic,
                     force,
                 )
                 self.force_applied = force is not None

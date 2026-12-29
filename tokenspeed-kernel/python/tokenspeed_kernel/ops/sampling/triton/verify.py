@@ -282,38 +282,25 @@ def _verify_chain_greedy_finish_kernel(
     accept_length_ptr,
     candidates_ptr,
     targets_ptr,
-    lengths_ptr,
     force_ptr,
     candidates_stride,
     targets_stride,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
-    SYNTHETIC: tl.constexpr,
     FORCE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     live = col < WIDTH
     base = row * WIDTH
-    if SYNTHETIC:
-        # write_synthetic_outputs over the verify's outputs: the forced
-        # prefix of drafts, then the target at the cutoff.
-        length = tl.minimum(tl.load(lengths_ptr + row).to(tl.int32), WIDTH)
-        target = tl.load(targets_ptr + row * targets_stride + length - 1)
-        prefix = col < length - 1
-        draft = tl.load(candidates_ptr + row * candidates_stride + col + 1, prefix, 0)
-        token = tl.where(prefix, draft, tl.where(col == length - 1, target, 0))
-        index = tl.where(col < length, base + col, -1)
-        accepted = length
-    else:
-        # verify_chain_target_sampled (rejected targets written): every
-        # target in place, the longest matching draft prefix accepted.
-        token = tl.load(targets_ptr + row * targets_stride + col, live, 0).to(tl.int32)
-        chained = col < WIDTH - 1
-        draft = tl.load(candidates_ptr + row * candidates_stride + col + 1, chained, 0)
-        miss = chained & (draft != token)
-        accepted = tl.min(tl.where(miss, col, WIDTH - 1), axis=0) + 1
-        index = tl.where(col < accepted, base + col, -1)
+    # verify_chain_target_sampled (rejected targets written): every target in
+    # place, the longest matching draft prefix accepted.
+    token = tl.load(targets_ptr + row * targets_stride + col, live, 0).to(tl.int32)
+    chained = col < WIDTH - 1
+    draft = tl.load(candidates_ptr + row * candidates_stride + col + 1, chained, 0)
+    miss = chained & (draft != token)
+    accepted = tl.min(tl.where(miss, col, WIDTH - 1), axis=0) + 1
+    index = tl.where(col < accepted, base + col, -1)
     tl.store(predicts_ptr + base + col, token.to(predicts_ptr.dtype.element_ty), live)
     tl.store(
         accept_index_ptr + base + col,
@@ -331,15 +318,12 @@ def verify_chain_greedy_finish(
     accept_length: torch.Tensor,
     candidates: torch.Tensor,
     target_predict: torch.Tensor,
-    synthetic_lengths: torch.Tensor | None = None,
     force_single: torch.Tensor | None = None,
 ) -> None:
     """A greedy chain's verify outputs with the bonus counted, in one launch.
 
-    Without ``synthetic_lengths``: what :func:`verify_chain_target_sampled`
-    (rejected targets written) and then ``accept_length += 1`` write. With
-    them: what the forced-acceptance ``write_synthetic_outputs`` writes over
-    the verify's outputs, then ``accept_length += 1``.
+    What :func:`verify_chain_target_sampled` (rejected targets written) and
+    then ``accept_length += 1`` write.
 
     Args:
         predicts: int32 ``[>= bs x N]`` flat outputs.
@@ -348,8 +332,6 @@ def verify_chain_greedy_finish(
         candidates: int32 ``[bs, N]``, unit column stride: the anchor, then
             the drafts.
         target_predict: int32 or int64 ``[bs, N]``, unit column stride.
-        synthetic_lengths: Optional ``[bs]`` forced lengths (past ``N`` count
-            as ``N``).
         force_single: Optional bool ``[bs]``: rows whose accept length is 1.
     """
     _check_chain_inputs(
@@ -373,13 +355,11 @@ def verify_chain_greedy_finish(
         accept_length,
         candidates,
         targets,
-        synthetic_lengths,
         force_single,
         candidates.stride(0),
         targets.stride(0),
         WIDTH=width,
         BLOCK=triton.next_power_of_2(width),
-        SYNTHETIC=synthetic_lengths is not None,
         FORCE=force_single is not None,
         num_warps=1,
     )

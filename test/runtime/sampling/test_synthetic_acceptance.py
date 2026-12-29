@@ -296,9 +296,9 @@ def test_greedy_verify_and_cuda_graph_replay(al, natural_length):
             ) + [-1] * (4 - length)
 
     prepare()
-    if _verify_chain_greedy_cuda is error_fn:
-        # Without the CUDA verify kernel one launch runs the full-width verify
-        # and writes the forced acceptance.
+    if _verify_chain_greedy_cuda is error_fn and al is None:
+        # Without the CUDA verify kernel and without forced acceptance, one
+        # launch runs the full-width verify and counts the bonus.
         with patch(
             "tokenspeed.runtime.sampling.backends.greedy.verify_chain_greedy_finish",
             wraps=verify_chain_greedy_finish,
