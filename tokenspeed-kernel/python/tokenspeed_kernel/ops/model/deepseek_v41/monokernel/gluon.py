@@ -1466,8 +1466,13 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     def gluon_deepseek_v41_draft_walk_prepare_gfx950(
         max_requests: int, local_vocab: int, block: int, world: int
     ) -> int:
-        """The int64 mailbox pairs of the widest walk."""
-        return _dsv41_walk.walk_pairs(max_requests, local_vocab, block, world)
+        """The int64 mailbox pairs of any walk of up to max_requests
+        requests (a direct walk of few requests can need more than a wider
+        one)."""
+        return max(
+            _dsv41_walk.walk_pairs(requests, local_vocab, block, world)
+            for requests in range(1, max_requests + 1)
+        )
 
     @register_kernel(
         "monokernel",
