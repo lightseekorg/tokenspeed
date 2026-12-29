@@ -7632,7 +7632,7 @@ def test_v41_engram_mhc_post_fusion_and_packed_pre_norm_selection(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_v41_front_entry_without_pending_post_uses_canonical_fp8(monkeypatch):
-    """Verify _front_entry passes canonical scale_layout with no pending post."""
+    """Verify _front_entry passes canonical scale_layout with no post."""
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     torch.manual_seed(23)
     config = _ced_stage_carry_config(engram_layers=[])
