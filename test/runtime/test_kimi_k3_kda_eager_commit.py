@@ -50,6 +50,11 @@ from test.runtime.kda_torch_reference import kda_logical_conv
 from types import SimpleNamespace  # noqa: E402
 
 from tokenspeed_kernel.ops.kvcache.triton import store_state_rows
+from tokenspeed_kernel.ops.model.kimi_k3 import (
+    KimiK3KdaInputProjection,
+    kimi_k3_kda_project,
+    prepare_kimi_k3_kda_front,
+)
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
@@ -2835,3 +2840,163 @@ def test_fold_deferred_state_handles_subset_groups_and_varied_victim_counts():
                 dense[others], before[layer][others], atol=0, rtol=0
             )
     assert harness.backend._retained_slot_state[[2, 3]].tolist() == [[0, 0], [0, 0]]
+
+
+# Kimi-K3's hidden size and merged projection rows: q|k|v, the output gate,
+# f_a, beta and padding.
+_HIDDEN = 7168
+_PROJECTION_ROWS = 4 * KEY_DIM + D_FA + H + 4
+
+
+def _input_projections(front, rows, layers, seed):
+    """One unlaunched input projection a layer, over one shared input."""
+    generator = torch.Generator(device=DEV).manual_seed(seed)
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(*shape, device=DEV, generator=generator) * scale).to(
+            torch.bfloat16
+        )
+
+    def scratch():
+        return (
+            torch.zeros(rows, device=DEV),
+            torch.zeros(rows, device=DEV),
+            torch.zeros(rows, _HIDDEN, device=DEV),
+        )
+
+    hidden_states = randn(rows, _HIDDEN)
+    weight = randn(_PROJECTION_ROWS, _HIDDEN, scale=0.006)
+    blocks = randn(4, rows, _HIDDEN)
+    score_weight_a = randn(_HIDDEN, scale=0.05)
+    score_weight_b = randn(_HIDDEN, scale=0.05)
+    return [
+        KimiK3KdaInputProjection(
+            front=front,
+            hidden_states=hidden_states,
+            weight=weight,
+            blocks=blocks,
+            score_weight_a=score_weight_a,
+            score_weight_b=score_weight_b,
+            scratch_a=scratch(),
+            scratch_b=scratch(),
+            eps=1e-6,
+            out=torch.empty(rows, _PROJECTION_ROWS, device=DEV, dtype=torch.bfloat16),
+        )
+        for _ in range(layers)
+    ]
+
+
+def _projected_forward(harness, projections, bs, *, deferred):
+    """Each layer's verify over its projection's columns: handed the projection
+    unlaunched with ``deferred``, else after it ran."""
+    outputs = []
+    for layer_id, projection in zip(harness.layer_ids, projections, strict=True):
+        if not deferred:
+            kimi_k3_kda_project(projection)
+        out = projection.out
+        params = harness.params[layer_id]
+        outputs.append(
+            harness.backend.forward_decode(
+                None,
+                None,
+                None,
+                layer=None,
+                out_cache_loc=None,
+                token_to_kv_pool=harness.pool,
+                bs=bs,
+                mixed_qkv=out[:, :CONV_DIM],
+                f_a_out=out[:, 4 * KEY_DIM : 4 * KEY_DIM + D_FA],
+                beta_raw=out[:, 4 * KEY_DIM + D_FA : 4 * KEY_DIM + D_FA + H],
+                conv_weights=params["conv_weights"],
+                bias=None,
+                activation="silu",
+                key_dim=KEY_DIM,
+                value_dim=KEY_DIM,
+                attention_tp_size=1,
+                head_k_dim=D,
+                head_v_dim=D,
+                A_log=params["A_log"],
+                dt_bias=params["dt_bias"],
+                f_b_weight=params["f_b_weight"],
+                lower_bound=params["lower_bound"],
+                layer_id=layer_id,
+                seq_len=bs * harness.width,
+                a=None,
+                b=None,
+                **({"input_projection": projection} if deferred else {}),
+            )
+        )
+    return outputs
+
+
+@pytest.mark.parametrize(
+    "width,batch,one_launch",
+    [(8, 1, True), (4, 2, True), (4, 1, False), (8, 3, False)],
+    ids=["8-rows", "two-requests", "4-rows", "24-rows"],
+)
+def test_verify_runs_an_unlaunched_input_projection(
+    width, batch, one_launch, monkeypatch
+):
+    """A verify handed its layer's input projection unlaunched equals the
+    projection followed by the verify, bit for bit. One launch runs both for
+    rows it takes (one request of eight tokens, two of four); four rows (below
+    the GEMV's MFMA tile) and 24 rows (past it) run the projection first, then
+    today's verify."""
+    import tokenspeed.runtime.layers.attention.backends.state.kda as kda_backend
+
+    front = prepare_kimi_k3_kda_front(
+        hidden_size=_HIDDEN, head_dim=D, device=torch.device(DEV)
+    )
+    if front is None:
+        pytest.skip("no KDA front serves this platform")
+    launches = []
+    launch = kda_backend.kimi_k3_kda_front
+
+    def counted_launch(*args, **kwargs):
+        launches.append(kwargs["draft_token_num"])
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(kda_backend, "kimi_k3_kda_front", counted_launch)
+    deferred = _Harness(draft_tokens=width, seed=97)
+    regular = _Harness(draft_tokens=width, seed=97)
+    rpis = list(range(1, batch + 1))
+    pages = {
+        group_id: [2 + group * batch + row for row in range(batch)]
+        for group, group_id in enumerate(_STATE_GROUPS)
+    }
+    seq_lens = [8 + width] * batch
+    accepted = torch.tensor([3, width, 0][:batch], dtype=torch.int32, device=DEV)
+    results = []
+    for harness, defers in ((deferred, True), (regular, False)):
+        projections = _input_projections(
+            front, batch * width, len(harness.layer_ids), seed=98
+        )
+        harness.prepare_metadata(rpis, pages, seq_lens)
+        outputs = _projected_forward(harness, projections, batch, deferred=defers)
+        verified = (
+            [t.clone() for t in outputs],
+            [p.out.clone() for p in projections],
+            [t.clone() for p in projections for t in (*p.scratch_a, *p.scratch_b)],
+            harness.backend._retained_records.clone(),
+            harness.backend._qkv_ring.clone(),
+        )
+        harness.backend.commit_verified_state(accepted, accepted_path=None)
+        torch.cuda.synchronize()
+        results.append(verified)
+    # Every layer's verify ran in the one launch, or none did.
+    assert launches == ([width] * len(deferred.layer_ids) if one_launch else [])
+    for got, want in zip(*results, strict=True):
+        if isinstance(got, list):
+            assert all(torch.equal(g, w) for g, w in zip(got, want, strict=True))
+        else:
+            assert torch.equal(got, want)
+    for layer in deferred.layer_ids:
+        ids = pages[deferred.pool.state_group_by_layer[layer]]
+        assert torch.equal(
+            _logical_state(deferred, layer, ids, rpis),
+            _logical_state(regular, layer, ids, rpis),
+        )
+        assert torch.equal(
+            _logical_conv(deferred, layer, ids, rpis),
+            _logical_conv(regular, layer, ids, rpis),
+        )
