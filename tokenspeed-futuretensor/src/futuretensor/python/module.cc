@@ -15,11 +15,15 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "futuretensor/io/io_backend.h"
+#include "futuretensor/io/io_types.h"
+#include "futuretensor/io/mooncake_backend.h"
 #include "futuretensor/io/page_cache.h"
 #include "futuretensor/loader/loader.h"
 #include "futuretensor/python/bindings.h"
@@ -30,11 +34,40 @@ namespace futuretensor {
 
 namespace {
 
+using Range = std::tuple<std::size_t, std::size_t, std::size_t, std::size_t>;
+using StoreRead = std::function<void(std::uintptr_t, std::size_t, const std::vector<Range>&)>;
+
+MooncakeReader MakeMooncakeReader(StoreRead read, std::size_t size) {
+  if (!read) {
+    return {};
+  }
+  return [read = std::move(read), size](char* staging, std::span<const ReadRequest> requests) -> Status {
+    try {
+      std::vector<Range> ranges;
+      ranges.reserve(requests.size());
+      for (const ReadRequest& request : requests) {
+        ranges.emplace_back(request.file_index, request.file_offset, request.readable_size, request.staging_offset);
+      }
+      read(reinterpret_cast<std::uintptr_t>(staging), size, ranges);
+      return OkStatus();
+    } catch (nb::python_error& error) {
+      const nb::gil_scoped_acquire gil;
+      Status failed = Unavailable("Fail to read Mooncake Store: {}", error.what());
+      error.restore();
+      PyErr_Clear();
+      return failed;
+    } catch (const std::exception& error) {
+      return Unavailable("Fail to read Mooncake Store: {}", error.what());
+    }
+  };
+}
+
 std::unique_ptr<Loader> MakeLoader(const IndexedLoadPlan& plan, int device, int rank, int world_size,
                                    std::size_t communicator_address, std::size_t staging_buffer_size,
                                    std::size_t device_buffer_size, std::size_t aligned_maximum_tensor_size,
                                    std::size_t chunk_size, std::size_t io_depth, int backend,
-                                   futuretensor::TransferWindow* adopted_window, bool keep_window) {
+                                   futuretensor::TransferWindow* adopted_window, bool keep_window,
+                                   StoreRead mooncake_reader) {
   std::vector<std::string> filenames = plan.index->paths;
   std::vector<LoadEntry> entries = plan.plan.entries;
   nb::gil_scoped_release release;
@@ -52,6 +85,7 @@ std::unique_ptr<Loader> MakeLoader(const IndexedLoadPlan& plan, int device, int 
       .backend = static_cast<Backend>(backend),
       .entries = std::move(entries),
       .keep_window = keep_window,
+      .mooncake_reader = MakeMooncakeReader(std::move(mooncake_reader), staging_buffer_size),
   };
   if (adopted_window != nullptr) {
     config.adopted_window = std::exchange(*adopted_window, futuretensor::TransferWindow{});
@@ -160,7 +194,7 @@ NB_MODULE(_C, module) {
            nb::arg("world_size"), nb::arg("communicator"), nb::arg("staging_buffer_size"),
            nb::arg("device_buffer_size"), nb::arg("aligned_maximum_tensor_size"), nb::arg("chunk_size"),
            nb::arg("io_depth"), nb::arg("backend"), nb::arg("adopted_window").none() = nb::none(),
-           nb::arg("keep_window") = false)
+           nb::arg("keep_window") = false, nb::arg("mooncake_reader").none() = nb::none())
       .def("next", &futuretensor::NextEntry, nb::arg("plan"),
            "The next entry of the plan the loader was made with that is ready: its index, its bytes as a DLPack "
            "capsule, and its parts as (tensor index, first row, begin, end, shape, strides)")

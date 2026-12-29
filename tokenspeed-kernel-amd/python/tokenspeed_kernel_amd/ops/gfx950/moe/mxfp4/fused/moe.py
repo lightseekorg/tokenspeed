@@ -2186,7 +2186,7 @@ def _package_prefill_row_representatives(
 ) -> tuple[int, ...]:
     """One row count per distinct package prefill compile variant.
 
-    Tiles, sorting mode, the BF16 sorted-scale quantize with its one-chunk
+    Tiles, weight cache policy, sorting mode, BF16 quantization with its one-chunk
     sort and histogram tile, and the stage-2 reduction follow the row count,
     and Triton keys runtime integers on divisibility by 16; any row count in
     ``[min_rows, max_rows]`` reuses one of the returned rows' binaries.
@@ -2544,6 +2544,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         activation_format=activation_format,
         logical_k=inter_dim,
         out_initialized=zero_out or accumulate,
+        weight_nt=config.weight_nt,
     )
     if out_addend is not None and not accumulate:
         out.add_(out_addend(None))
@@ -2736,6 +2737,7 @@ def _package_prefill_gate_up(
         a1_scale=stage1_scale,
         block_m=sort_block_m,
         num_warps=config.stage1_num_warps,
+        weight_nt=config.weight_nt,
         wide_tile=_stage1_wide_tile(
             config.wide_tiles,
             sort_block_m,
@@ -2789,6 +2791,7 @@ def _package_prefill_down(
     activation_format: str,
     logical_k: int,
     out_initialized: bool,
+    weight_nt: bool | None = None,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
 
@@ -2828,6 +2831,7 @@ def _package_prefill_down(
         input_sorted=True,
         a_format=activation_format,
         out_initialized=out_initialized,
+        weight_nt=weight_nt,
         wide_tile=_stage2_wide_tile(
             routes.wide_tiles,
             routes.block_m,

@@ -23,6 +23,7 @@ from futuretensor._runtime import buffer_sizing
 from futuretensor._runtime.budget_plan import collect_records
 from futuretensor._runtime.budget_plan import settle_resources
 from futuretensor._runtime.control_link import ControlChannel
+from futuretensor._runtime.mooncake import MooncakeBackend
 
 DeviceLike = Union[int, str, torch.device]
 TensorSpec = tuple[torch.dtype, torch.Size]
@@ -235,7 +236,7 @@ class safe_open:  # pylint: disable=invalid-name
             says of it. The names are the same on every rank, the rows may differ and may be none. ``parts()``
             yields parts of up to 256 MiB unless a single row is larger. Rows are never split.
         backend: Defaults to URING, or to MMAP for files in memory or mostly in the page cache on every rank and,
-            with a warning, where io_uring is unavailable.
+            with a warning, where io_uring is unavailable. Pass an open MooncakeBackend for Store reads.
         keep_transfer_window: After a load that did not fail, leaves the device buffer and its registered window
             allocated for the next safe_open on the same process group and device, which adopts them if its
             tensors fit and so skips the collective registration. The same on every rank. A load without it
@@ -255,7 +256,7 @@ class safe_open:  # pylint: disable=invalid-name
                  *,
                  tensor_filter: Optional[list[str]] = None,
                  row_ranges: Optional[dict[str, tuple[int, int]]] = None,
-                 backend: Optional[Backend] = None,
+                 backend: Optional[Union[Backend, MooncakeBackend]] = None,
                  load_now: bool = True,
                  copy: bool = True,
                  io_depth: Optional[int] = None,
@@ -273,6 +274,7 @@ class safe_open:  # pylint: disable=invalid-name
         self._kept_window_size = 0
         self._load_stats = None
         self._copy = copy
+        self._mooncake_records = None
         self._world_size = 1 if process_group is None else dist.get_world_size(process_group)
         self._process_group = None if self._world_size == 1 else process_group
         self._rank = 0 if self._process_group is None else dist.get_rank(self._process_group)
@@ -374,7 +376,9 @@ class safe_open:  # pylint: disable=invalid-name
         try:
             if local_error is not None:
                 raise local_error
-            if backend is not None and not isinstance(backend, Backend):
+            if isinstance(backend, MooncakeBackend):
+                self._mooncake_records = backend.records(self._paths, self._device)
+            elif backend is not None and not isinstance(backend, Backend):
                 raise TypeError(f"backend must be a Backend, got {type(backend).__name__}")
             if chunk_size is not None:
                 _check_positive_int("chunk_size", chunk_size)
@@ -387,13 +391,14 @@ class safe_open:  # pylint: disable=invalid-name
                 _check_positive_int("io_depth", io_depth)
                 if io_depth > MAX_IO_DEPTH:
                     raise ValueError(f"Invalid io_depth={io_depth}, must be at most {MAX_IO_DEPTH}")
-            in_memory = _all_in_memory(self._paths)
+            in_memory = self._mooncake_records is None and _all_in_memory(self._paths)
             ask_page_cache = backend is None and not in_memory
             in_page_cache = ask_page_cache and _mostly_in_page_cache(self._paths)
             if free_memory_fraction is None:
                 free_memory_fraction = DEFAULT_FREE_MEMORY_FRACTION
             free_memory_fraction = float(free_memory_fraction)
-            uring_unavailable = _C.uring_unavailable_reason()
+            if self._mooncake_records is None:
+                uring_unavailable = _C.uring_unavailable_reason()
         except Exception as error:  # pylint: disable=broad-exception-caught
             if self._process_group is None:
                 raise
@@ -409,7 +414,10 @@ class safe_open:  # pylint: disable=invalid-name
         if ask_page_cache:
             in_memory = budget.in_memory_files
 
-        self.backend = select_io_backend(backend, in_memory, uring_unavailable, budget)
+        if self._mooncake_records is not None:
+            self.backend = backend
+        else:
+            self.backend = select_io_backend(backend, in_memory, uring_unavailable, budget)
         uses_mmap = self.backend is Backend.MMAP
         if chunk_size is None:
             chunk_size = 2 * MIB if uses_mmap else 8 * MIB
@@ -444,12 +452,17 @@ class safe_open:  # pylint: disable=invalid-name
         """Raise unless the ranks have the same settings and tensors; return whether they select the same."""
         if self._world_size == 1:
             return True
+        backend_id = self.backend.value
+        if isinstance(self.backend, MooncakeBackend):
+            # Include the ordered Store keys in the existing backend agreement word.
+            digests = "".join(digest for _, digest in self._mooncake_records)
+            backend_id = int.from_bytes(hashlib.sha256(digests.encode()).digest()[:8], "big", signed=True)
         params = [
             ("page_size", _page_bytes()),
             ("device_buffer_size", self.device_buffer_size),
             ("chunk_size", self.chunk_size),
             ("io_depth", self.io_depth),
-            ("backend", self.backend.value),
+            ("backend", backend_id),
             *(("tensors", word) for word in self._index.fingerprint),
             ("max_entry_size", buffer_sizing.MAX_ENTRY_SIZE),
             ("staging_buffer_size", self.staging_buffer_size),
@@ -500,8 +513,12 @@ class safe_open:  # pylint: disable=invalid-name
         communicator = 0
         if self._world_size > 1:
             self._transport = ControlChannel(self._process_group, self._device)
-            _open_distributed_loaders.add(self)
             communicator = self._transport.communicator
+        reader = None
+        if isinstance(self.backend, MooncakeBackend):
+            reader = self.backend.reader(self._paths, self._mooncake_records)
+        if self._transport is not None or reader is not None:
+            _open_distributed_loaders.add(self)
         self._native_loader = _C.Loader(self._plan,
                                         self._device.index,
                                         self._rank,
@@ -514,7 +531,8 @@ class safe_open:  # pylint: disable=invalid-name
                                         self.io_depth,
                                         self.backend.value,
                                         adopted_window=self._adopted_window,
-                                        keep_window=self._keep_transfer_window and self._world_size > 1)
+                                        keep_window=self._keep_transfer_window and self._world_size > 1,
+                                        mooncake_reader=reader)
         self._adopted_window = None
 
     def __enter__(self) -> "safe_open":
@@ -666,6 +684,17 @@ class safe_open:  # pylint: disable=invalid-name
     def keys(self) -> list[str]:
         """All tensor names in file-offset order, independent of ``tensor_filter``."""
         return list(self._names)
+
+    def checkpoint_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the logical shapes in the file headers before filtering, row selection or F4 packing."""
+        packed = SAFETENSORS_TO_TORCH_DTYPE.get("F4")
+        shapes = {}
+        for index, name in enumerate(self._names):
+            shape = self._index.shape(index)
+            if self._dtypes[index] is packed:
+                shape[-1] *= 2
+            shapes[name] = tuple(shape)
+        return shapes
 
     def get_tensor_metadata(self, tensor_name: str) -> TensorSpec:
         """Return the dtype and shape of one tensor."""
