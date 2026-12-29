@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GVR multicast and fused receive/owned selection for DCP4 decode."""
+"""GVR multicast and fused receive/owned selection for DCP decode."""
 
 import cutlass
 import cutlass.cute as cute
@@ -28,7 +28,9 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from tokenspeed_kernel.ops.attention.dsa.gvr_topk import _gvr_host as host
 from tokenspeed_kernel.ops.attention.dsa.gvr_topk import _zero_row_starts, gvr_workspace
+from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _TRTLLM_DECODE_GEOMETRY
 from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
+    UNIT,
     _finish,
     _globaltimer,
     _load_count,
@@ -47,11 +49,11 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.indexer import (
     topdown,
 )
 
-RANKS, ROWS, PAGE = 4, 96, 64
+PAGE = 64
 _TRT_SCORER = "trtllm_cutedsl_dsa_decode_index_candidates_mxfp4"
+_GVR_BUCKET = 32768
 TOPK = 2 * SELECT_THREADS
 ROW_BYTES = TOPK * 2
-RANK_BYTES = ROWS * ROW_BYTES
 
 
 @dsl_user_op
@@ -102,15 +104,13 @@ def _receive_pair(addr, deadline, *, loc=None, ip=None):
 
 
 @cute.jit
-def _row_address(base, call, row, tid):
+def _row_address(base, call, row, tid, parity_bytes: cutlass.Constexpr):
     parity = Int64(call & Uint64(1))
-    return (
-        base + parity * (RANKS * RANK_BYTES) + Int64(row) * ROW_BYTES + Int64(tid) * 4
-    )
+    return base + parity * parity_bytes + Int64(row) * ROW_BYTES + Int64(tid) * 4
 
 
 class MulticastGVR(GvrMainKernel):
-    def __init__(self, tpl, bounds, tail):
+    def __init__(self, tpl, bounds, tail, parity_bytes):
         super().__init__(
             *tpl[:6],
             varlen=True,
@@ -121,6 +121,7 @@ class MulticastGVR(GvrMainKernel):
             staged_k=TOPK,
         )
         self.bounds, self.tail = bounds, tail
+        self.parity_bytes = parity_bytes
 
     @cute.jit
     def __call__(
@@ -159,7 +160,7 @@ class MulticastGVR(GvrMainKernel):
             Int32(self.tail[3]),
             Int32(self.tail[4]),
         ).launch(
-            grid=(1, ROWS, 1),
+            grid=(1, logits.shape[0], 1),
             block=(self.blk, 1, 1),
             stream=stream,
             min_blocks_per_mp=self.minb,
@@ -184,7 +185,8 @@ class MulticastGVR(GvrMainKernel):
             candidates[row, col] = slot
             pair.append(score)
         # Short rows must send padding too: peers wait for every word.
-        _send_pair(_row_address(dst, call, row, tidx), pair[0], pair[1])
+        addr = _row_address(dst, call, row, tidx, self.parity_bytes)
+        _send_pair(addr, pair[0], pair[1])
 
 
 @cute.jit
@@ -197,6 +199,10 @@ def _key(word, half):
 
 
 class ReceiveOwned:
+    def __init__(self, ranks, rank_bytes):
+        self.ranks = ranks
+        self.rank_bytes = rank_bytes
+
     @cute.jit
     def __call__(
         self,
@@ -210,7 +216,10 @@ class ReceiveOwned:
         stream,
     ):
         self.kernel(base, ctrl, timeout, rank, candidates, out, counts).launch(
-            grid=(ROWS, 1, 1), block=(SELECT_THREADS, 1, 1), stream=stream, use_pdl=True
+            grid=(candidates.shape[0], 1, 1),
+            block=(SELECT_THREADS, 1, 1),
+            stream=stream,
+            use_pdl=True,
         )
 
     @cute.kernel
@@ -230,12 +239,12 @@ class ReceiveOwned:
         # PDL orders local slots and control state, not remote payloads.
         cute.arch.griddepcontrol_wait()
         call = _load_count(ctrl) + Uint64(1)
-        addr = _row_address(base, call, row, tid)
+        addr = _row_address(base, call, row, tid, self.ranks * self.rank_bytes)
         deadline = _globaltimer() + timeout
         keys = []
         own_word = Uint32(0)
-        for sender in cutlass.range_constexpr(RANKS):
-            word = _receive_pair(addr + Int64(sender) * RANK_BYTES, deadline)
+        for sender in cutlass.range_constexpr(self.ranks):
+            word = _receive_pair(addr + Int64(sender) * self.rank_bytes, deadline)
             if rank == Int32(sender):
                 own_word = word
             for half in cutlass.range_constexpr(2):
@@ -256,7 +265,7 @@ class ReceiveOwned:
         if tid == 0:
             info[2], info[3] = Int32(0), Int32(0)
         cute.arch.sync_threads()
-        for i in cutlass.range_constexpr(2 * RANKS):
+        for i in cutlass.range_constexpr(2 * self.ranks):
             if keys[i] != Uint32(0) and keys[i] >> Uint32(7) == high:
                 shared_add(hist.iterator + (keys[i] & Uint32(127)), 1)
         cute.arch.sync_threads()
@@ -266,7 +275,7 @@ class ReceiveOwned:
 
         # High half counts ties on earlier ranks, low half local ties.
         ties = Uint32(0)
-        for i in cutlass.range_constexpr(2 * RANKS):
+        for i in cutlass.range_constexpr(2 * self.ranks):
             if keys[i] == threshold and threshold != Uint32(0):
                 if Int32(i // 2) < rank:
                     ties += Uint32(1 << 16)
@@ -300,19 +309,17 @@ class ReceiveOwned:
         cute.arch.sync_threads()
         if tid == 0:
             counts[row] = Int32(count)
-            _finish(ctrl, Uint32(ROWS), call)
+            _finish(ctrl, Uint32(candidates.shape[0]), call)
 
 
-def compile_kernels(device):
-    """Compile both launches once at group setup, never during capture."""
+def multicast_plan(device):
+    """Only GVR's first tier assigns one pair to every thread of a row."""
     sms, sm = host._unpack_device_profile(host._device_profile_key(device.index))
     wave = host._prefill_wave_sms(sms, sm)
-    bucket = 32768
-    tier = host._prefill_tier(ROWS, bucket, TOPK, wave)
     plan = host._route_streaming_16bit(
-        host._prefill_tier_rows(wave)[tier],
-        bucket,
-        bucket,
+        host._prefill_tier_rows(wave)[0],
+        _GVR_BUCKET,
+        _GVR_BUCKET,
         TOPK,
         True,
         torch.bfloat16,
@@ -324,14 +331,19 @@ def compile_kernels(device):
         plan["kernel"] != "main"
         or plan["rt"]["R"] != 1
         or plan["tpl"][0] != SELECT_THREADS
+        or plan["tpl"][5]
     ):
-        raise RuntimeError(
-            "Multicast requires one CTA per row and two scores per thread"
-        )
+        return None
+    return wave, plan["tpl"], sms, sm
+
+
+def compile_kernels(plan, ranks, rank_bytes):
+    """Specialize on group size and mailbox stride, not the live row count."""
+    _, tpl, sms, sm = plan
     _, _, bounds, tail = host._prefill_launcher(
-        tier, TOPK, bucket, torch.bfloat16, False, False, sms, sm, pdl=True
+        0, TOPK, _GVR_BUCKET, torch.bfloat16, False, False, sms, sm, pdl=True
     )
-    producer = MulticastGVR(plan["tpl"], bounds, tail)
+    producer = MulticastGVR(tpl, bounds, tail, ranks * rank_bytes)
 
     def tensor(dtype, *shape):
         return cute.runtime.make_fake_compact_tensor(
@@ -342,28 +354,29 @@ def compile_kernels(device):
         )
 
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    rows = cute.sym_int()
     send = cute.compile(
         producer,
-        tensor(cutlass.BFloat16, ROWS, cute.sym_int()),
-        tensor(Int32, ROWS),
-        tensor(Int32, ROWS, TOPK),
-        tensor(Int32, ROWS, cute.sym_int()),
+        tensor(cutlass.BFloat16, rows, cute.sym_int()),
+        tensor(Int32, rows),
+        tensor(Int32, rows, TOPK),
+        tensor(Int32, rows, cute.sym_int()),
         Int64(0),
         Int64(0),
         tensor(Int32, cute.sym_int()),
-        tensor(Int32, ROWS),
+        tensor(Int32, rows),
         stream,
         options="--enable-tvm-ffi",
     )
     receive = cute.compile(
-        ReceiveOwned(),
+        ReceiveOwned(ranks, rank_bytes),
         Int64(0),
         Int64(0),
         Int64(0),
         Int32(0),
-        tensor(Int32, ROWS, TOPK),
-        tensor(Int32, ROWS, TOPK),
-        tensor(Int32, ROWS),
+        tensor(Int32, rows, TOPK),
+        tensor(Int32, rows, TOPK),
+        tensor(Int32, rows),
         stream,
         options="--enable-tvm-ffi",
     )
@@ -373,42 +386,50 @@ def compile_kernels(device):
 class MulticastSelection:
     """A score mailbox separate from the query stream's LL slots and clock."""
 
-    def __init__(self, group, exchange):
+    def __init__(self, group, exchange, plan, max_rows):
         self.exchange = exchange
-        self.send, self.receive = compile_kernels(exchange.device)
+        self.max_rows = max_rows
+        rank_bytes = max_rows * ROW_BYTES
+        self.send, self.receive = compile_kernels(plan, exchange.ranks, rank_bytes)
         # Two parities of [sender, row, pair], then the call count and CTA
         # ticket. A fast rank cannot send n+2 before all ranks sent n+1,
         # which is after each of them cleared n. No per-step host reset.
         self.buffer, self.handle, _ = exchange._workspace(
-            group, RANK_BYTES, 0xFF, exchange.device, tail_bytes=16
+            group, rank_bytes, 0xFF, exchange.device, tail_bytes=16
         )
         self.ctrl = self.buffer[-16:].view(torch.int64).zero_()
-        self.dst = int(self.handle.multicast_ptr) + exchange.rank * RANK_BYTES
+        self.dst = int(self.handle.multicast_ptr or 0) + exchange.rank * rank_bytes
         torch.cuda.synchronize(exchange.device)
-        torch.distributed.barrier(group=group)
 
     def supports(
         self, q, scales, plan, query, *, page_size, topk, logits_dtype, index_k_format
     ):
-        """Only the measured verify geometry; decide before either stream sends."""
+        """Check shared host metadata before either stream sends."""
         pages = plan.pages
+        rows = q.shape[0]
         return (
             plan.kernel_plan.spec.name == _TRT_SCORER
             and resolve_kernel_override("attention", plan.kernel_plan.mode, None)
             is None
             and page_size == PAGE
-            and pages.query_group_size == 6
-            and pages.pages.shape[0] == ROWS
-            and pages.pages.shape[1] * PAGE >= 32768
+            and pages.query_group_size in _TRTLLM_DECODE_GEOMETRY["q_len"]
+            and rows % pages.query_group_size == 0
+            and 0 < rows <= self.max_rows
+            and pages.pages.shape[0] == rows
+            and host._prefill_bucket(pages.pages.shape[1] * PAGE, TOPK) == _GVR_BUCKET
             and topk == TOPK
             and index_k_format == "mxfp4"
             and logits_dtype == torch.bfloat16
-            and q.shape == (ROWS, 32, 64)
+            and q.shape == (rows, 32, 64)
             and q.dtype == torch.uint8
             and scales is not None
             and scales.dtype == torch.int32
             and scales.shape == q.shape[:2]
-            and query.shape == (ROWS, 24 * 576)
+            and query.ndim == 2
+            and query.shape[0] == rows
+            and query.dtype == torch.uint8
+            and query.is_contiguous()
+            and query.shape[1] % UNIT == 0
             and self.exchange.serves(query.nbytes, floats=True)
             and pdl_enabled()
         )
@@ -450,17 +471,17 @@ class MulticastSelection:
             logits,
             pages.lengths,
             pages.pages,
-            _zero_row_starts(ROWS, q.device),
+            _zero_row_starts(q.shape[0], q.device),
             out,
             counts,
         )
 
     def gather_query(self, query):
         """Run on the query producer's stream, before the attention join."""
-        heads = query.new_empty((ROWS, RANKS, query.shape[1]))
-        if query.data_ptr() % 16:
+        heads = query.new_empty((query.shape[0], self.exchange.ranks, query.shape[1]))
+        if query.data_ptr() % UNIT:
             query = query.clone()
-        # The M=96 query gather overlaps MQA scoring. Leave room for the
+        # The query gather can overlap MQA scoring. Leave room for the
         # scorer without changing the exchange grid for other collectives.
         self.exchange.launch(
             query[:0],
@@ -473,6 +494,8 @@ class MulticastSelection:
         return heads.transpose(0, 1)
 
     def select(self, logits, lengths, pages, starts, out, counts):
+        if not 0 < logits.shape[0] <= self.max_rows:
+            raise ValueError("row count exceeds the multicast mailbox capacity")
         candidates = torch.empty_like(out)
         self.send(
             logits,

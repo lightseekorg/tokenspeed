@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Four SM103 GPUs: torchrun --standalone --nproc-per-node=4 test_dsa_multicast.py."""
+"""Run with torchrun on a multicast-capable group of 2, 4 or 8 GPUs."""
 
 import os
 from unittest.mock import patch
@@ -39,23 +39,10 @@ def capture(forward, group):
 
 
 def check(group, device):
-    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast_owned_topk import (
-        PAGE,
-        RANKS,
-        ROWS,
-        TOPK,
-    )
-    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection import (
-        cute_dsl_select_owned_from_gathered,
-    )
     from tokenspeed_kernel.ops.attention.dsa.cute_dsl import create_multicast_selection
-    from tokenspeed_kernel.ops.communication.cute_dsl import (
-        create_ll_exchange_state,
-        cute_dsl_ll_all_gather_floats,
-    )
+    from tokenspeed_kernel.ops.communication.cute_dsl import create_ll_exchange_state
     from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 
-    WIDTH = 160 * 1024 // RANKS
     rank = group.rank()
     gather_fabric_map()
     state = create_ll_exchange_state(
@@ -75,22 +62,70 @@ def check(group, device):
     selection = create_multicast_selection(group, state)
     assert selection is not None
     torch.manual_seed(710 + rank)
-    logits = torch.randn(ROWS, WIDTH, device=device, dtype=torch.bfloat16)
-    starts = torch.zeros(ROWS, device=device, dtype=torch.int32)
-    lengths = torch.full_like(starts, WIDTH)
-    requests = torch.arange(ROWS, device=device, dtype=torch.int32) // 6
-    pages = torch.arange(WIDTH // PAGE, device=device, dtype=torch.int32)
-    table = starts.new_full((ROWS // 6, WIDTH // PAGE * RANKS), -1)
-    # Non-contiguous physical pages, with a distinct mapping per request.
-    table[:, rank::RANKS] = (
-        torch.rand(ROWS // 6, pages.numel(), device=device).argsort(dim=1).int() + 1
+    # Replay different grids against the same two mailbox parities and clock.
+    replays = [
+        _capture_case(group, device, selection, rows, q_len, heads)
+        for rows, q_len, heads in ((96, 6, 24), (13, 1, 12), (32, 8, 48))
+    ]
+    for case in ("random", "ties", "zeros", "short", "uneven"):
+        for replay in replays:
+            replay(case)
+
+
+def _capture_case(group, device, selection, rows, q_len, heads):
+    from tokenspeed_kernel.ops.attention.dsa import (
+        DSAIndexCandidatePages,
+        plan_dsa_decode_index_candidates,
     )
-    physical = table[requests.long(), rank::RANKS].contiguous()
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast_owned_topk import (
+        PAGE,
+        TOPK,
+    )
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection import (
+        cute_dsl_select_owned_from_gathered,
+    )
+    from tokenspeed_kernel.ops.communication.cute_dsl import (
+        cute_dsl_ll_all_gather_floats,
+    )
+
+    ranks, rank = group.size(), group.rank()
+    width = 160 * 1024 // ranks
+    logits = torch.randn(rows, width, device=device, dtype=torch.bfloat16)
+    starts = torch.zeros(rows, device=device, dtype=torch.int32)
+    lengths = torch.full_like(starts, width)
+    row_ids = torch.arange(rows, device=device, dtype=torch.int32)
+    requests = row_ids // q_len
+    pages = torch.arange(width // PAGE, device=device, dtype=torch.int32)
+    table = starts.new_full((rows // q_len, width // PAGE * ranks), -1)
+    # Non-contiguous physical pages, with a distinct mapping per request.
+    table[:, rank::ranks] = (
+        torch.rand(rows // q_len, pages.numel(), device=device).argsort(dim=1).int() + 1
+    )
+    physical = table[requests.long(), rank::ranks].contiguous()
     inverse = physical.argsort(dim=1)
-    gathered = logits.new_empty((RANKS, ROWS, TOPK))
+    gathered = logits.new_empty((ranks, rows, TOPK))
+    query = torch.randint(255, (rows, heads * 576), device=device, dtype=torch.uint8)
+    expected_query = query.new_empty((ranks, rows, query.shape[1]))
+    dist.all_gather_into_tensor(expected_query.flatten(0, 1), query)
+
+    config = dict(
+        page_size=PAGE, topk=TOPK, logits_dtype=logits.dtype, index_k_format="mxfp4"
+    )
+    q = query.new_empty((rows, 32, 64))
+    scales = starts.new_empty(q.shape[:2])
+    plan = plan_dsa_decode_index_candidates(
+        q,
+        logits.new_empty(q.shape[:2]),
+        query.new_empty((width + PAGE, 68)),
+        DSAIndexCandidatePages(None, physical, inverse.int(), lengths[:, None], q_len),
+        **config,
+    )
+    assert selection.supports(q, scales, plan, query, **config)
+    unaligned = query.new_empty((rows, query.shape[1] - 4))
+    assert not selection.supports(q, scales, plan, unaligned, **config)
 
     def select(scores, positions):
-        cute_dsl_ll_all_gather_floats(state, scores, gathered)
+        cute_dsl_ll_all_gather_floats(selection.exchange, scores, gathered)
         return cute_dsl_select_owned_from_gathered(
             gathered,
             positions,
@@ -104,41 +139,43 @@ def check(group, device):
         )
 
     def fused():
-        out, counts = starts.new_empty((ROWS, TOPK)), torch.empty_like(lengths)
+        out, counts = starts.new_empty((rows, TOPK)), torch.empty_like(lengths)
+        query_heads = selection.gather_query(query)
         candidates = selection.select(logits, lengths, physical, starts, out, counts)
-        return candidates, out, counts
+        return candidates, out, counts, query_heads
 
-    graph, (candidates, out, counts) = capture(fused, group)
+    graph, (candidates, out, counts, query_heads) = capture(fused, group)
     # GVR may reorder tied candidates between launches. Reconstruct the
     # scores for this exact emission before comparing the ordered slots.
-    columns = torch.arange(WIDTH, device=device)
-    for case in ("random", "ties", "zeros", "short", "uneven"):
+    columns = torch.arange(width, device=device)
+
+    # Keep the captured inputs alive while other graphs use the same mailbox.
+    def replay(case, _keep_alive=fused):
         logits.normal_()
+        query_heads.zero_()
         if case == "ties":
             logits.round_()
         elif case == "zeros":
             logits.zero_()
             logits[:, ::2] = -0.0
         elif case == "short":
-            lengths.copy_(
-                starts.new_tensor(
-                    [0, 1, 63, 64, 65, 511, 512, 513, 2047, 2048, 2049, WIDTH]
-                ).repeat(8)
-            )
+            pattern = [0, 1, 63, 64, 65, 511, 512, 513, 2047, 2048, 2049, width]
+            lengths.copy_(starts.new_tensor(pattern)[row_ids % len(pattern)])
             logits.masked_fill_(columns[None] >= lengths[:, None], torch.nan)
         elif case == "uneven":
             # Rotate the long shard across rows so no sender is always first.
-            lengths.copy_(starts.new_tensor([0, 1, 2048, WIDTH]).roll(rank).repeat(24))
+            lengths.copy_(torch.where(row_ids % ranks == rank, width, 1))
             logits.masked_fill_(columns[None] >= lengths[:, None], torch.nan)
         for _ in range(3):
             graph.replay()
+        assert torch.equal(query_heads, expected_query)
         valid = candidates >= 0
         assert (
-            (candidates == -1) | ((candidates >= PAGE) & (candidates < WIDTH + PAGE))
+            (candidates == -1) | ((candidates >= PAGE) & (candidates < width + PAGE))
         ).all()
         local = inverse.gather(1, (candidates // PAGE - 1).clamp_min(0).long())
         offsets = local * PAGE + candidates % PAGE
-        pos = ((local.int() * RANKS + rank) * PAGE + candidates % PAGE).masked_fill(
+        pos = ((local.int() * ranks + rank) * PAGE + candidates % PAGE).masked_fill(
             ~valid, -1
         )
         ordered = pos.sort().values
@@ -156,9 +193,11 @@ def check(group, device):
         assert (selection.buffer[:-16] == 255).all()
         dist.barrier(group=group)
 
+    return replay
+
 
 @pytest.mark.skipif(
-    os.getenv("WORLD_SIZE") != "4", reason="requires torchrun with four ranks"
+    os.getenv("WORLD_SIZE") not in ("2", "4", "8"), reason="requires 2, 4 or 8 ranks"
 )
 def test_dsa_multicast():
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))

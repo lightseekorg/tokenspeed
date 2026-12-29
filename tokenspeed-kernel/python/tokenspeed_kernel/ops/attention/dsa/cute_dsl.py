@@ -77,29 +77,40 @@ def _ts_supported_arch() -> bool:
 
 
 def create_multicast_selection(group, exchange):
-    """Collectively prepare the DCP4 score path before KV sizing."""
-    if exchange.ranks != 4 or not exchange.float_cap_bytes:
+    """Collectively prepare the DCP score path before KV sizing."""
+    # LLExchange already agreed on the group size, capacities and fabric.
+    if exchange.ranks <= 1 or not exchange.float_cap_bytes:
         return None
     from tokenspeed_kernel.ops.attention.dsa.gvr_topk import has_gvr_topk
     from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _paged_mqa
 
-    eligible = (
+    plan = None
+    if (
         exchange.float_multicast_ptr != 0
-        and torch.cuda.get_device_capability(exchange.device) == (10, 3)
         and _paged_mqa is not None
         and has_gvr_topk()
         and pdl_enabled()
-    )
-    # A capability mismatch must never split a collective.
-    vote = torch.tensor(int(eligible), dtype=torch.int32)
-    torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
-    if not vote.item():
-        return None
-    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast_owned_topk import (
-        MulticastSelection,
-    )
+    ):
+        from tokenspeed_kernel.ops.attention.dsa._cute_dsl.multicast_owned_topk import (
+            MulticastSelection,
+            multicast_plan,
+        )
 
-    return MulticastSelection(group, exchange)
+        plan = multicast_plan(exchange.device)
+    # Agree on a fixed mailbox stride even if the ranks have different wave
+    # sizes. A single unsupported plan disables the collective for everyone.
+    vote = torch.tensor(0 if plan is None else plan[0], dtype=torch.int32)
+    torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
+    max_rows = int(vote.item())
+    if not max_rows:
+        return None
+
+    selection = MulticastSelection(group, exchange, plan, max_rows)
+    # This mapping is independent of the query workspace. The vote also
+    # orders the initial sentinel fills before any peer starts sending.
+    vote.fill_(int(bool(selection.handle.multicast_ptr)))
+    torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
+    return selection if vote.item() else None
 
 
 # KVP candidates use the K3 indexer over each rank's compact local pages.

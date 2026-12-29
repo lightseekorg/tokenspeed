@@ -328,13 +328,20 @@ retains its own visible length, including when the group crosses a page boundary
 Decode layers share one DeepGEMM schedule per tile, including the final
 partial tile. Prefill builds its schedule when scoring each tile.
 
-On SM103 DCP4, the TRT-LLM CuTe DSL scorer automatically uses multicast
-when all ranks support it and the decode geometry matches. For single-tile
-96-row MXFP4 verification with six queries per request and top-k 2048, the
-query gather uses up to 64 CTAs. When the auxiliary stream can overlap that
-gather with scoring, the tile caches a separate `sm_count - 2` CTA schedule
-for MQA. Without overlap, scoring reuses the full schedule. DeepGEMM, split
-tiles and explicit kernel overrides use the ordinary score and query exchange.
+For DCP decode, all ranks must support LLExchange multicast, PDL, TRT-LLM
+CuTe DSL and the same GVR output layout. LLExchange currently admits groups
+of 2, 4 or 8 ranks. The fused path uses single-tile MXFP4 scoring with BF16
+scores, 64-token pages, top-k 2048 and complete query groups supported by
+the scorer. Its GVR plan uses one 1024-thread CTA per row in the 32768-key
+bucket. At setup the group reserves enough rows for the smallest GVR wave
+among its ranks. Each launch uses only the live rows, with a fixed mailbox
+stride across graph replays.
+
+The query gather takes 16-byte-aligned row widths within the exchange's
+capacity and uses up to 64 CTAs. When it can overlap scoring, the tile caches
+a separate `sm_count - 2` CTA schedule for MQA. Without overlap, scoring
+reuses the full schedule. Unsupported shapes, DeepGEMM, split tiles and
+explicit kernel overrides use the ordinary score and query exchange.
 
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first
