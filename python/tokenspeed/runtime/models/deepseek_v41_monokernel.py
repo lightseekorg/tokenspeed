@@ -669,24 +669,15 @@ class DeepseekV41Monokernel:
                 tuple(weight.shape), dtype=torch.bfloat16
             )
             self.embedding_table.copy_(weight.data)
-            self.entry_pre = torch.zeros(
-                max(self.rows),
-                self.model.config.hc_mult,
-                dtype=torch.float32,
-                device=device,
-            )
-            self.entry_pre[:, 0] = 1
         if self._split_selections():
             buf = context.zeros(self._selection_shape(), dtype=torch.int32)
             self.selections = self._selection_views(buf, max(self.rows))
         self.walk_scratch = self.state.scratch[layer_pairs:]
-        self.walk_counter = torch.zeros(1, dtype=torch.int32, device=device)
         if self.context is not None:
             # On the heap past the walk's: the ranks put main_proj's columns
             # to each other.
             walk = -(-(self.walk.scratch_pairs if self.walk else 0) // 32) * 32
             self.context_scratch = self.state.scratch[layer_pairs + walk :]
-            self.context_counter = torch.zeros(2, dtype=torch.int32, device=device)
         if any(self._small(rows) for rows in self.rows):
             # In uncached memory: a peer's stores and a poll skip the L2,
             # which shortens every hand-off of these latency-bound launches.
@@ -733,6 +724,14 @@ class DeepseekV41Monokernel:
 
         heads = self.model.layers[0].attn.n_local_heads
         with saver.named_region("runtime_states"):
+            self.walk_counter = torch.zeros(1, dtype=torch.int32, device=device)
+            if self.context is not None:
+                self.context_counter = torch.zeros(2, dtype=torch.int32, device=device)
+            if self.embedding is not None:
+                self.entry_pre = torch.zeros(
+                    rows, self.model.config.hc_mult, dtype=torch.float32, device=device
+                )
+                self.entry_pre[:, 0] = 1
             # A layer packed with the next boundary also holds that boundary's.
             if self._token_parallel():
                 # On the symmetric heap: a token-parallel launch's exit copies
