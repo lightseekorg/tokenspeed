@@ -1514,10 +1514,12 @@ input, and an output gate on MLA; `attention_supports()` in
    with the block snapshots (AttnRes), reading a MoE layer's output row
    straight from the tail's ring.
 2. Run the packed input projection as a split-K GEMM with per-batch tactics:
-   up to 16 rows a warp split-K (many small CTAs whose four compute warps
-   each sum a quarter of K, reduced in shared memory), above 16 rows a cluster
-   split-K (each CTA of a cluster sums a K slice, reduced over distributed
-   shared memory). A weight that is not contiguous and 32-byte aligned, or
+   a warp split-K (many small CTAs whose four compute warps
+   each sum a quarter of K, reduced in shared memory) while its activation
+   re-reads, one per output tile, stay within half its weight bytes (up to 8
+   rows for KDA's 16-row tiles, 16 for MLA's and DSA's 32-row tiles), else a
+   cluster split-K (each CTA of a cluster sums a K slice, reduced over
+   distributed shared memory). A weight that is not contiguous and 32-byte aligned, or
    strided or misaligned activations or outputs, take the cluster split-K at
    every row count. Both multiply BF16, accumulate in FP32, and round the
    output once to BF16; only the order in which they sum the K partials

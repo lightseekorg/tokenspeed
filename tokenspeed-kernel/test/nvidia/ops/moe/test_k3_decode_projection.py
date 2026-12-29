@@ -20,8 +20,10 @@
 
 """The Kimi-K3 decode chain's attention input projection (``DecodeProjection``).
 
-Up to 16 rows the projection runs the warp split-K and above 16 rows the cluster
-split-K, which also takes a weight, activations or outputs the warp split-K cannot.
+The projection runs the warp split-K while twice the rows fit its output tile (up to
+8 rows for KDA's 16-row tiles, 16 for MLA's and DSA's 32-row tiles) and the cluster
+split-K at the other rows, which also takes a weight, activations or outputs the
+warp split-K cannot.
 Both multiply BF16, accumulate in FP32, and round once to BF16; only the order in
 which the K partials are summed differs. One TP8 rank's KDA, MLA and Kimi-K3.1 DSA
 shards run on one GPU.
@@ -55,6 +57,8 @@ pytestmark = pytest.mark.skipif(not _is_blackwell(), reason="requires NVIDIA sm1
 WARP_ROWS = tuple(range(1, 17))
 # 17 rows take the cluster split-K's 32-row tactic; 32 and 64 are chain batches.
 BATCHES = (*WARP_ROWS, 17, 32, 64)
+# The most rows each shard's warp split-K serves: half its output tile.
+WARP_LAST = {KDA_ROWS: 8, MLA_ROWS: 16, DSA_ROWS: 16}
 
 
 def _randn(*shape, std, seed):
@@ -82,6 +86,10 @@ def _projection(weight, batches):
 
 def _run(projection, x):
     return projection.run(x, x.new_empty(x.shape[0], projection.weight.shape[0]))
+
+
+def _warp(projection, rows):
+    return rows <= WARP_LAST[projection.weight.shape[0]]
 
 
 def _strided(t, pad):
@@ -131,6 +139,8 @@ def projection(request):
 
 @pytest.mark.parametrize("rows", WARP_ROWS)
 def test_warp_split_k_sums_in_fp32_and_rounds_once(projection, rows):
+    if not _warp(projection, rows):
+        pytest.skip("the cluster split-K serves these rows")
     x = _randn(rows, HIDDEN, std=1.0, seed=100 + rows)
     out = x.new_empty(rows, projection.weight.shape[0])
     assert projection.engine(x, out) == "warp"
@@ -153,6 +163,8 @@ def test_warp_split_k_is_exact_on_small_integers(integer_projection, rows):
     rounded once to BF16: a K slice read twice or not at all, a dropped warp
     partial or a second rounding changes it.
     """
+    if not _warp(integer_projection, rows):
+        pytest.skip("the cluster split-K serves these rows")
     weight = integer_projection.weight
     x = _integers(rows, HIDDEN, seed=200 + rows)
     out = x.new_empty(rows, weight.shape[0])
@@ -179,19 +191,19 @@ def test_cluster_split_k_is_exact_on_small_integers(integer_projection, rows):
 def test_a_rows_output_does_not_depend_on_the_other_rows(projection):
     x = _randn(16, HIDDEN, std=1.0, seed=300)
     alone = [_run(projection, x[r : r + 1]) for r in range(16)]
-    for rows in WARP_ROWS:
+    for rows in WARP_ROWS[: WARP_LAST[projection.weight.shape[0]]]:
         out = _run(projection, x[:rows])
         for r in range(rows):
             assert torch.equal(out[r], alone[r][0]), f"row {r} of {rows}"
 
 
-def test_rows_above_16_run_the_cluster_split_k(projection):
+def test_rows_past_the_warp_split_k_run_the_cluster_split_k(projection):
     """The two engines sum in different orders, so their outputs tell them apart."""
     differing = 0
     for rows in BATCHES:
         x = _randn(rows, HIDDEN, std=1.0, seed=400 + rows)
         out = _run(projection, x)
-        warp = rows <= 16
+        warp = _warp(projection, rows)
         assert projection.engine(x, out) == ("warp" if warp else "split_k")
         engine = projection.warp if warp else projection.split
         assert torch.equal(out, engine.run(x, torch.empty_like(out))), rows
@@ -202,7 +214,8 @@ def test_rows_above_16_run_the_cluster_split_k(projection):
 
 
 def test_operands_the_warp_split_k_cannot_take_run_the_cluster_split_k(projection):
-    rows, n = 16, projection.weight.shape[0]
+    n = projection.weight.shape[0]
+    rows = WARP_LAST[n]
     x = _randn(rows, HIDDEN, std=1.0, seed=500)
     out = x.new_empty(rows, n)
     split = projection.split.run(x, torch.empty_like(out))
@@ -233,6 +246,15 @@ def test_a_weight_the_warp_split_k_cannot_take_runs_the_cluster_split_k(projecti
             assert fallback.engine(x, out) == "split_k", (case, rows)
             expected = projection.split.run(x, torch.empty_like(out))
             assert torch.equal(out, expected), (case, rows)
+
+
+def test_the_warp_split_k_serves_rows_up_to_half_its_output_tile(projection):
+    """Past that its activation re-reads, one per output tile, exceed half its weight
+    bytes and the cluster split-K is faster."""
+    last = WARP_LAST[projection.weight.shape[0]]
+    assert projection.warp.tactics[last].output_tile == 2 * last
+    kinds = [projection.kinds[rows] for rows in WARP_ROWS]
+    assert kinds == ["warp"] * last + ["split_k"] * (16 - last)
 
 
 def test_every_weight_the_warp_split_k_takes_gets_a_valid_tactic():

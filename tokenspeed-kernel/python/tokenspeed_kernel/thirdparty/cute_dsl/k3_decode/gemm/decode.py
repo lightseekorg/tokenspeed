@@ -2,17 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The attention input projection of a decode step, one engine per prepared row count.
 
-GB300, TP8 shard of the K3.1 KDA (6288 x 7168) and DSA (3808 x 7168) projections,
-back-to-back launches over weights larger than L2, us:
+212-SM GPU, TP8 shards of the K3.1 KDA (6288 x 7168), MLA (3648 x 7168) and DSA
+(3808 x 7168) projections behind a predecessor that releases them early (PDL), as in
+the decode chain, cold weights, us exposed after the predecessor:
 
-  rows   KDA  split-K / warp     DSA  split-K / warp     (SOL KDA / DSA)
-  1           14.54 / 13.41           10.93 /  8.60      11.02 / 6.68
-  5           14.86 / 13.82           11.13 /  8.51      11.04 / 6.69
-  10          15.30 / 14.64            9.82 /  8.91      11.05 / 6.70
-  32          15.46 / 17.61           10.11 / 10.14      11.13 / 6.76
+  rows   KDA  split-K / warp     MLA  split-K / warp     DSA  split-K / warp
+  8            7.40 /  6.79            4.99 / 4.79             5.09 / 4.86
+  16           8.81 / 12.66            6.05 / 5.74             6.36 / 5.82
 
-so up to 16 rows the warp split-K (many small co-resident CTAs keep the weight stream
-at HBM speed) and past it the cluster split-K. The cluster split-K is prepared for
+Back-to-back launches mislead here (the 16-row KDA warp split-K takes 21 us each), so
+the numbers are in situ. The warp split-K (many small co-resident CTAs keep the weight
+stream at HBM speed) re-reads the activations once per output tile, so it serves the
+rows whose re-reads stay within half its weight bytes (``warp_rows``: up to 8 rows of
+16-row tiles, 16 of 32-row tiles), and the cluster split-K, which reads them once per
+K split, the rest. The cluster split-K is prepared for
 every row count: it also takes the operands the warp split-K cannot (a weight that is
 not packed BF16 or not 32 B aligned, strided or misaligned activations or outputs).
 Both accumulate BF16 products in FP32 and round once to BF16; only the order in which
@@ -34,6 +37,12 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.warp_splitk import (
 )
 
 WARP_ROWS = 16  # warp split-K up to here; cluster split-K past it
+
+
+def warp_rows(rows, tactic):
+    """Whether the warp split-K ``tactic`` serves ``rows``: its activation re-reads,
+    ``rows / output_tile`` of its weight bytes, stay within half of them."""
+    return 2 * rows <= tactic.output_tile
 
 
 def warp_tactic(m, n, k, sms):
@@ -112,7 +121,8 @@ def warp_operands(x, out):
 
 class DecodeProjection:
     """``out[M, N] = x[M, K] @ weight[N, K]^T`` for each prepared M: the warp split-K
-    up to ``WARP_ROWS`` rows when it takes the weight, else the cluster split-K."""
+    at the rows ``warp_rows`` gives it when it takes the weight, else the cluster
+    split-K."""
 
     def __init__(self, weight, batches, policies):
         """Compile every engine the prepared row counts can take.
@@ -133,7 +143,8 @@ class DecodeProjection:
         warp = {}
         if warp_weight(weight):
             sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
-            warp = {b: warp_tactic(b, n, k, sms) for b in batches if b <= WARP_ROWS}
+            tactics = {b: warp_tactic(b, n, k, sms) for b in batches if b <= WARP_ROWS}
+            warp = {b: t for b, t in tactics.items() if warp_rows(b, t)}
         self.warp = PreparedWarpSplitK(weight, warp) if warp else None
         split = {b: policies[b] for b in batches}
         self.split = PreparedProjection(weight, split).prepare()
