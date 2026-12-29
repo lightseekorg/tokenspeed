@@ -378,7 +378,8 @@ if _paged_mqa is not None:
         elif q.dtype == torch.float8_e4m3fn:
             # Per-head E4M3 scales fold into the weights, as the decode front folds them.
             folded = torch.empty(weights.shape, dtype=logits_dtype, device=q.device)
-            weights = combine_topk_weights(weights, q_scales, softmax_scale, out=folded)
+            scales = q_scales.contiguous()
+            weights = combine_topk_weights(weights, scales, softmax_scale, out=folded)
             q_scales = None
         else:
             weights = mxfp4_scoring_weights(weights, softmax_scale, logits_dtype)

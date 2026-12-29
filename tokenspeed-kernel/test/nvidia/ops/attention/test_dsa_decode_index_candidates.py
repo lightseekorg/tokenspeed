@@ -59,7 +59,6 @@ from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     plan_dsa_index_candidates,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (  # noqa: E402
-    combine_topk_weights,
     quantize_index_query_weights,
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack  # noqa: E402
@@ -501,8 +500,9 @@ def test_folded_fp8_queries_select_the_bf16_queries_candidates(group, logits_dty
 @pytest.mark.parametrize("group", [1, 8])
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 def test_scaled_fp8_queries_score_with_their_scales_folded(group, logits_dtype):
-    """E4M3 queries with explicit per-head scales score what the same codes do
-    with those scales and the softmax scale folded into the weights, bit for bit."""
+    """E4M3 queries with explicit per-head scales, here a strided view, score what
+    the same codes do with those scales and the softmax scale folded into the
+    weights, bit for bit."""
     from tokenspeed_kernel.ops.quantization import quantize_fp8
 
     lengths = [0, 3, TOPK, TOPK + 1, 257 * PAGE + 3, 40001]
@@ -522,12 +522,11 @@ def test_scaled_fp8_queries_score_with_their_scales_folded(group, logits_dtype):
         q.view(q.shape[0], -1), granularity="token_group", group_size=DIM
     )
     codes = codes.view(q.shape)
-    folded = combine_topk_weights(
-        weights,
-        scales,
-        SOFTMAX_SCALE,
-        out=torch.empty_like(weights, dtype=logits_dtype),
-    )
+    # Every other column of a wider buffer, with junk between the scales.
+    spread = torch.full((scales.shape[0], 2 * scales.shape[1]), 1e4, device=q.device)
+    spread[:, ::2] = scales
+    strided = spread[:, ::2]
+    folded = (weights.float() * scales * SOFTMAX_SCALE).to(logits_dtype)
 
     def select(query_weights, softmax_scale, q_scales):
         plan = plan_dsa_decode_index_candidates(
@@ -546,4 +545,4 @@ def test_scaled_fp8_queries_score_with_their_scales_folded(group, logits_dtype):
         )  # fmt: skip
 
     want = select(folded, 1.0, None)
-    _check_rows(*select(weights, SOFTMAX_SCALE, scales), *want, causal.tolist())
+    _check_rows(*select(weights, SOFTMAX_SCALE, strided), *want, causal.tolist())
