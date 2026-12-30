@@ -1,4 +1,4 @@
-"""Native compact planner and source-push dispatch with fixed CTA roles."""
+"""Native compact planner and source-push dispatch with shared producer work."""
 
 from typing import NamedTuple
 
@@ -154,11 +154,16 @@ class DirectPushTokenShuffle(DeviceTemplate):
             self.AdmitLaunch(state, tid, epoch)
             self.PopulateSendCounters(state, tid, parity, expected)
             self.BuildDestinationPlan(state, tid, wid, wtid, parity, expected)
-        elif block <= self.kProducerBlocks:
+        else:
             self.WaitForOwnerAdmission(state, epoch, tid)
+        # A compute CTA can wait for a payload from any producer. Drain the
+        # producer queue before taking compute work, so progress never needs
+        # a particular producer CTA to become resident.
+        slot = self.NextProducer(state, tid)
+        while slot < self.kProducerBlocks:
             self.PushPayload(
                 state,
-                block - 1,
+                slot,
                 tid,
                 wid,
                 wtid,
@@ -166,7 +171,39 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 expected,
                 self.kProducerBlocks,
             )
+            slot = self.NextProducer(state, tid)
         return state, epoch
+
+    @device_method
+    def NextProducer(self, state, tid):
+        # The plan gate orders the reset before this load. The head only
+        # increases, so a stale low value costs at most one extra atomic.
+        head = self.Workspace.DirectPushWorkHeadOffset(0, 1)
+        observed = load_words(
+            state.workspace_.local_,
+            head,
+            0,
+            1,
+            BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+            tid == 0,
+        )
+        claim = observed < self.kProducerBlocks
+        slot = atomic_add(
+            state.workspace_.local_,
+            head,
+            0,
+            1,
+            BufferResource.kAtomicScopeAgent,
+            (tid == 0) & claim,
+        )
+        slot = l.where(claim, slot, self.kProducerBlocks)
+        lds_store_masked(
+            state.shm_.payload_plan + l.full(tid.shape, 0, l.uint32, tid.type.layout),
+            slot,
+            tid == 0,
+        )
+        l.barrier()
+        return lds_load(state.shm_.payload_plan)
 
     @device_method
     def LoadLocalNumTokens(self, state, lane):

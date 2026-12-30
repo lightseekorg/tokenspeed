@@ -12,6 +12,7 @@ import types
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from futuretensor import MooncakeBackend
 from futuretensor._runtime import mooncake
@@ -115,6 +116,28 @@ def test_read_checkpoint_without_disk_fallback(tmp_path, monkeypatch):
         path.write_bytes(b"replaced")
         with pytest.raises(ValueError, match="No matching Mooncake checkpoint"):
             backend.records([path])
+
+
+def test_batch_copies_survive_window_reuse(machine, save, monkeypatch):
+    weights = {"a": torch.tensor([1], dtype=torch.uint8), "b": torch.tensor([2], dtype=torch.uint8)}
+    loader = machine.prepare(save(weights), backend=Mock(spec=MooncakeBackend))
+    stream = Mock()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (1 << 30, 1 << 30))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: stream)
+    sources = [tensor.clone() for tensor in weights.values()]
+    native = loader._native_loader = Mock()
+    native.next_batch.return_value = [(i, source, [(i, 0, 0, 1, (1,), (1,))]) for i, source in enumerate(sources)]
+
+    def reuse(index):
+        stream.synchronize.assert_called_once_with()
+        sources[index].zero_()
+
+    native.release.side_effect = reuse
+    with loader:
+        tensors = loader.tensors()
+        first = next(tensors)
+        assert all(not source.item() for source in sources)
+        assert dict([first, *tensors]) == weights
 
 
 def test_preload_creates_manifest_parent_and_cleans_up_temp_file(tmp_path, monkeypatch):

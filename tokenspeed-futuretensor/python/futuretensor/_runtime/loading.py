@@ -42,6 +42,8 @@ MAX_CHUNK_SIZE = int(_C.MAX_CHUNK_SIZE)
 DEFAULT_FREE_MEMORY_FRACTION = 0.5
 MIB = 1 << 20
 ROW_RANGE_PART_SIZE = 256 * MIB
+# Copy half a typical buffer at a time, plus the entry that crosses the target.
+COPY_BATCH_BYTES = buffer_sizing.ENTRIES_PER_BUFFER * buffer_sizing.MAX_ENTRY_SIZE // 2
 
 
 def _page_bytes():
@@ -223,6 +225,8 @@ class safe_open:  # pylint: disable=invalid-name
             RMA) is borrowed until close; a failed load aborts it and so invalidates the group.
         staging_buffer_size: Bytes of pinned host staging, a multiple of the page size.
         device_buffer_size: Bytes of device buffer: a multiple of 16 that fits the largest tensor twice.
+            Distributed Mooncake loads with identical whole-tensor selections can grow the default up to
+            32 GiB within the shared budget unless keeping the window. An explicit size overrides this policy.
         chunk_size: Largest storage read in bytes, rounded up to a page, at most 1 GiB.
         io_depth: Maximum outstanding storage reads on this rank, at most 1024; the worker count for MMAP.
         free_memory_fraction: Fraction of the free host and device memory the buffers may use (default 0.5).
@@ -275,6 +279,7 @@ class safe_open:  # pylint: disable=invalid-name
         self._load_stats = None
         self._copy = copy
         self._mooncake_records = None
+        self._pending_copies = None
         self._world_size = 1 if process_group is None else dist.get_world_size(process_group)
         self._process_group = None if self._world_size == 1 else process_group
         self._rank = 0 if self._process_group is None else dist.get_rank(self._process_group)
@@ -308,7 +313,8 @@ class safe_open:  # pylint: disable=invalid-name
     @on_loader_device
     def _prepare(self, matches_tensor, local_error, chunk_size, io_depth, free_memory_fraction, backend,
                  requested_staging_buffer_size, requested_device_buffer_size):
-        budget = self._negotiate_io_settings(chunk_size, io_depth, free_memory_fraction, backend, local_error)
+        budget, memory_fraction = self._negotiate_io_settings(chunk_size, io_depth, free_memory_fraction, backend,
+                                                              local_error)
         kept = None
         if self._process_group is not None:
             # The negotiation collectives create the communicator.
@@ -326,13 +332,16 @@ class safe_open:  # pylint: disable=invalid-name
         # Selection records have equal lengths only after ranks agree on the tensor index.
         self.staging_buffer_size = -1 if requested_staging_buffer_size is None else requested_staging_buffer_size
         self.device_buffer_size = -1 if requested_device_buffer_size is None else requested_device_buffer_size
-        if self._check_open_params_match_across_ranks(selection):
+        same_selection = self._check_open_params_match_across_ranks(selection)
+        if same_selection:
             selections = selection * self._world_size
         else:
             selections = b"".join(collect_records(selection, self._process_group, self._device))
         self._plan = _C.LoadPlan(self._index, selections, self._world_size)
 
         page_bytes = _page_bytes()
+        mooncake = isinstance(self.backend, MooncakeBackend)
+        grow_window = mooncake and same_selection and not self._keep_transfer_window and not self._row_ranges
         resolve = functools.partial(buffer_sizing.resolve_buffer_sizes,
                                     self._plan.targeted_sizes(),
                                     self._plan.largest_span(page_bytes),
@@ -340,6 +349,8 @@ class safe_open:  # pylint: disable=invalid-name
                                     chunk_size=self.chunk_size,
                                     io_depth=self.io_depth,
                                     max_local_world_size=budget.local_ranks,
+                                    mooncake_ranks=self._world_size if grow_window else 0,
+                                    memory_fraction=memory_fraction,
                                     staging_budget=budget.allow_host,
                                     staging_buffer_size=requested_staging_buffer_size)
         sizes = None
@@ -364,6 +375,10 @@ class safe_open:  # pylint: disable=invalid-name
         self._aligned_maximum_tensor_size = max(
             self._aligned_maximum_tensor_size,
             buffer_sizing.align_up(self._plan.largest_targeted_size, _C.TENSOR_ALIGNMENT))
+
+        if (mooncake and self._copy and not self._row_ranges and
+                budget.allow_gpu - self.device_buffer_size >= COPY_BATCH_BYTES + self._aligned_maximum_tensor_size):
+            self._pending_copies = []
 
     def _negotiate_io_settings(self, chunk_size, io_depth, free_memory_fraction, backend, local_error):
         """Set the IO settings and return the resource budget all ranks use.
@@ -429,7 +444,7 @@ class safe_open:  # pylint: disable=invalid-name
             io_depth = max(512 // budget.local_ranks, 3)
         self.chunk_size = chunk_size
         self.io_depth = io_depth
-        return budget
+        return budget, free_memory_fraction
 
     def _index_tensors(self):
         self._index = _C.TensorIndex(self._paths, [(name, *rows) for name, rows in self._row_ranges.items()],
@@ -559,6 +574,7 @@ class safe_open:  # pylint: disable=invalid-name
         if self._closed:
             return
         self._closed = True
+        self._pending_copies = None
         _open_distributed_loaders.discard(self)
         try:
             # Reads of a borrowed view end before its memory is released.
@@ -625,6 +641,27 @@ class safe_open:  # pylint: disable=invalid-name
         for name, _, tensor in self.parts():
             yield name, tensor
 
+    def _next_copy(self):
+        stream = torch.cuda.current_stream(self._device)
+        if not self._pending_copies:
+            # A consumer can retain outputs after the initial memory negotiation.
+            free, _ = torch.cuda.mem_get_info(self._device)
+            fits = free >= COPY_BATCH_BYTES + self._aligned_maximum_tensor_size
+            limit = buffer_sizing.ENTRIES_PER_BUFFER if fits else 1
+            batch = self._native_loader.next_batch(self._plan, limit, COPY_BATCH_BYTES)
+            self._borrowed_stream = stream
+            copies = [(torch.from_dlpack(capsule).clone(), parts, stream) for _, capsule, parts in batch]
+            stream.synchronize()
+            for index, _, _ in batch:
+                self._native_loader.release(index)
+            self._borrowed_stream = None
+            copies.reverse()
+            self._pending_copies = copies
+        entry, parts, copy_stream = self._pending_copies.pop()
+        if stream != copy_stream:
+            entry.record_stream(stream)
+        return entry, parts
+
     def parts(self) -> Iterator[tuple[str, int, torch.Tensor]]:
         """Yield ``(name, first_row, tensor)`` like ``tensors()``, in its place.
 
@@ -638,22 +675,25 @@ class safe_open:  # pylint: disable=invalid-name
             raise RuntimeError("tensors() may be iterated only once")
         self._iteration_started = True
         while self._remaining_tensors:
-            entry_index, capsule, parts = self._native_loader.next(self._plan)
-            entry = torch.from_dlpack(capsule)
-            # A part can extend beyond this rank's row range.
             skipped = 0
-            if len(parts) == 1:
-                _, _, begin, end, _, _ = parts[0]
-                if end - begin != entry.shape[0]:
-                    entry, skipped = entry[begin:end], begin
-            delivery_stream = torch.cuda.current_stream(self._device)
-            if self._copy:
-                # Copy the whole entry once to amortize the cost across tensors.
-                entry = entry.clone()
-                delivery_stream.synchronize()
-                self._native_loader.release(entry_index)
+            if self._pending_copies is not None:
+                entry, parts = self._next_copy()
             else:
-                self._borrowed_stream = delivery_stream
+                entry_index, capsule, parts = self._native_loader.next(self._plan)
+                entry = torch.from_dlpack(capsule)
+                # A part can extend beyond this rank's row range.
+                if len(parts) == 1:
+                    _, _, begin, end, _, _ = parts[0]
+                    if end - begin != entry.shape[0]:
+                        entry, skipped = entry[begin:end], begin
+                delivery_stream = torch.cuda.current_stream(self._device)
+                if self._copy:
+                    # Copy the whole entry once to amortize the cost across tensors.
+                    entry = entry.clone()
+                    delivery_stream.synchronize()
+                    self._native_loader.release(entry_index)
+                else:
+                    self._borrowed_stream = delivery_stream
             typed = {}
             for tensor_index, first_row, begin, _, shape, strides in parts:
                 dtype = self._dtypes[tensor_index]

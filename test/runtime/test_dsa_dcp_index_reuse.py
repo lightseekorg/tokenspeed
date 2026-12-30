@@ -634,6 +634,86 @@ def test_decode_topk_reuses_the_written_query_without_projecting_again(
     assert record.topk_lens.tolist() == [1] * width
 
 
+def _written_fp8_output(rows):
+    """An indexer output whose index-K write left E4M3 queries, scales folded."""
+    return glm5.GlmDsaIndexerOutput(
+        query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16),
+        key=torch.empty(0),
+        weights=torch.zeros(rows, 4),
+        decode_topk_inputs=glm5.GlmDsaTopKInputs(
+            q=torch.zeros(rows, 4, 128, dtype=torch.float8_e4m3fn),
+            q_scales=None,
+            weights=torch.ones(rows, 4),
+            softmax_scale=1.0,
+        ),
+    )
+
+
+def _fp8_indexer_layer(monkeypatch, *, candidates_fold):
+    layer = _layer()
+    layer.indexer = SimpleNamespace(
+        weights_softmax_scale=0.25, index_n_heads=4, index_head_dim=128
+    )
+    monkeypatch.setattr(
+        glm5,
+        "dsa_decode_index_candidates_take_folded_fp8",
+        lambda index_k_cache, **kw: candidates_fold,
+    )
+    return layer
+
+
+@pytest.mark.parametrize("candidates_fold", [True, False])
+def test_kvp_decode_takes_the_written_fp8_query_only_where_candidates_fold_it(
+    monkeypatch, recorded, candidates_fold
+):
+    seq_lens, page_table, q_len = _batch()
+    ctx = _ctx(seq_lens, q_len)
+    layer = _fp8_indexer_layer(monkeypatch, candidates_fold=candidates_fold)
+    output = _written_fp8_output(seq_lens.numel() * q_len)
+    scored = []
+
+    def select(q, weights, index_k_cache, metadata, **kw):
+        scored.append((q, weights, kw["q_scales"], kw["softmax_scale"]))
+        return torch.zeros((q.shape[0], _TOPK), dtype=torch.int32), None
+
+    monkeypatch.setattr(glm5, "select_dsa_topk", select)
+    _decode_layer(layer, ctx, page_table, seq_lens, q_len, output=output)
+
+    [(q, weights, q_scales, softmax_scale)] = scored
+    written = output.decode_topk_inputs
+    if candidates_fold:
+        assert q is written.q and weights is written.weights
+        assert q_scales is None and softmax_scale == 1.0
+    else:
+        # The BF16 query and the raw head weights, as without a written query.
+        assert q.dtype == torch.bfloat16 and torch.equal(weights, output.weights)
+        assert q_scales is None and softmax_scale == 0.25
+
+
+def test_layers_with_and_without_a_written_query_build_their_own_dcp_index(
+    monkeypatch, recorded
+):
+    builds, _ = recorded
+    seq_lens, page_table, q_len = _batch()
+    ctx = _ctx(seq_lens, q_len)
+    layer = _fp8_indexer_layer(monkeypatch, candidates_fold=True)
+    rows = seq_lens.numel() * q_len
+    bf16 = _decode_layer(layer, ctx, page_table, seq_lens, q_len)
+    fp8 = _decode_layer(
+        layer, ctx, page_table, seq_lens, q_len, output=_written_fp8_output(rows)
+    )
+    again = _decode_layer(
+        layer, ctx, page_table, seq_lens, q_len, output=_written_fp8_output(rows)
+    )
+
+    # Candidate plans bind the query dtype: each dtype gets its own index.
+    assert len(builds) == 2
+    assert bf16.dcp_index is builds[0] and fp8.dcp_index is builds[1]
+    assert again.dcp_index is fp8.dcp_index
+    assert bf16.dcp_q_dtype == torch.bfloat16
+    assert fp8.dcp_q_dtype == torch.float8_e4m3fn
+
+
 # --- KVP decode: each rank's share as its local slots -------------------------
 
 

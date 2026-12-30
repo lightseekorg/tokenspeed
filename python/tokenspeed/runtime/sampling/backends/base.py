@@ -674,6 +674,11 @@ class SamplingBackend(ABC):
         rather than the dense ``RuntimeStates.draft_probs`` rows."""
         return False
 
+    def uses_canonical_sparse_draft_q(self) -> bool:
+        """Whether sparse DFlash2 proposals should match the dense FlashInfer
+        canonical softmax and Gumbel-max reduction order bit-for-bit."""
+        return False
+
     def reads_only_argmax(self) -> bool:
         """Whether ``sample`` and ``verify`` need nothing of the target logits
         but each row's argmax, which they then take from

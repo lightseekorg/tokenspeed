@@ -35,6 +35,15 @@ layers (:func:`kimi_k3_moe_tail_expert_layout`), prepares the per-rank buffers
 once before graph capture (:func:`prepare_kimi_k3_moe_tail`), packs each
 layer's weights (:func:`pack_kimi_k3_moe_tail_layer`), and then runs a layer
 per step (:func:`kimi_k3_moe_tail`).
+
+Between two tails, a KDA layer's front can run as one launch as well: the
+layer's merged input projection, which also writes the next layer's AttnRes
+block partials, and the speculative verify that reads it
+(:func:`kimi_k3_kda_front`). The runtime prepares its buffers once before graph
+capture (:func:`prepare_kimi_k3_kda_front`) and hands the layer's verify the
+projection unlaunched (:class:`KimiK3KdaInputProjection`); where the launch
+does not serve a step (:func:`kimi_k3_kda_front_serves`), the projection runs on
+its own first (:func:`kimi_k3_kda_project`).
 """
 
 from __future__ import annotations
@@ -43,21 +52,29 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from tokenspeed_kernel.ops.attention.kda import KdaRetainedRecords
+from tokenspeed_kernel.ops.gemm import linear_attnres_partials
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "KimiK3KdaFront",
+    "KimiK3KdaInputProjection",
     "KimiK3MoeTail",
     "KimiK3MoeTailLayer",
     "KimiK3MoeTailShape",
     "KimiK3NextMix",
+    "kimi_k3_kda_front",
+    "kimi_k3_kda_front_serves",
+    "kimi_k3_kda_project",
     "kimi_k3_moe_tail",
     "kimi_k3_moe_tail_applies_attn_norm",
     "kimi_k3_moe_tail_expert_layout",
     "kimi_k3_moe_tail_rows",
     "pack_kimi_k3_moe_tail_layer",
+    "prepare_kimi_k3_kda_front",
     "prepare_kimi_k3_moe_tail",
 ]
 
@@ -353,5 +370,194 @@ def kimi_k3_moe_tail_rows(layer: KimiK3MoeTailLayer) -> frozenset[int]:
     return layer.options.rows
 
 
-# Registers the tail kernels with the registry.
+@dataclass(frozen=True)
+class KimiK3KdaFront:
+    """The selected KDA front kernels and this rank's buffers that every KDA
+    layer's launch shares.
+
+    Attributes:
+        serves: The selected kernel that tells whether one launch serves a
+            step.
+        launch: The selected kernel that runs a layer's front.
+        workspace: This rank's buffers (opaque to the caller).
+    """
+
+    serves: Any
+    launch: Any
+    workspace: Any
+
+
+@dataclass(frozen=True)
+class KimiK3KdaInputProjection:
+    """A KDA layer's merged input projection that also writes the next
+    layer's AttnRes block partials (``linear_attnres_partials``), handed to the
+    layer's verify before it runs. The verify runs it in its own launch where
+    :func:`kimi_k3_kda_front_serves` holds, and otherwise runs it first
+    (:func:`kimi_k3_kda_project`).
+
+    Attributes:
+        front: The prepared front (:func:`prepare_kimi_k3_kda_front`).
+        hidden_states: The layer's attention input, ``[rows, hidden]`` BF16.
+        weight: The merged projection weight, ``[projection rows, hidden]``
+            BF16: the q|k|v, output gate, f_a and beta rows, then padding.
+        blocks: The AttnRes snapshots the partials read,
+            ``[blocks, rows, hidden]`` BF16.
+        score_weight_a: The first partial's score weight, ``[hidden]`` BF16.
+        score_weight_b: The second partial's score weight, ``[hidden]`` BF16.
+        scratch_a: The first partial's FP32 ``(max, sum, accumulator)``
+            outputs, ``([rows], [rows], [rows, hidden])``.
+        scratch_b: The second partial's outputs, as ``scratch_a``.
+        eps: The partials' RMSNorm epsilon.
+        out: The projection's output, contiguous ``[rows, projection rows]``
+            BF16. Its column views are the verify's inputs and the gated
+            norm's gate, written once the verify returns.
+    """
+
+    front: KimiK3KdaFront
+    hidden_states: torch.Tensor
+    weight: torch.Tensor
+    blocks: torch.Tensor
+    score_weight_a: torch.Tensor
+    score_weight_b: torch.Tensor
+    scratch_a: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    scratch_b: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    eps: float
+    out: torch.Tensor
+
+
+def prepare_kimi_k3_kda_front(
+    *, hidden_size: int, head_dim: int, device: torch.device
+) -> KimiK3KdaFront | None:
+    """Select the KDA front kernels and build this rank's buffers, once before
+    graph capture; None when no kernel serves these sizes on this platform.
+
+    The buffers persist across launches, in the persistent workspace region
+    (``tokenspeed_kernel.workspace.persistent_workspace_region``).
+
+    Args:
+        hidden_size: The model's hidden size.
+        head_dim: The KDA head dimension.
+        device: This rank's device.
+    """
+    signature = format_signature(hidden_states=dense_tensor_format(torch.bfloat16))
+    traits = {"hidden_size": hidden_size, "head_dim": head_dim}
+    try:
+        launch = select_kernel("kimi_k3", "kda_front", signature, traits=traits)
+    except NoKernelFoundError:
+        return None
+    prepare = select_kernel("kimi_k3", "kda_front_prepare", signature, traits=traits)
+    serves = select_kernel("kimi_k3", "kda_front_serves", signature, traits=traits)
+    return KimiK3KdaFront(
+        serves=serves, launch=launch, workspace=prepare(device=device)
+    )
+
+
+def kimi_k3_kda_front_serves(
+    projection: KimiK3KdaInputProjection,
+    *,
+    batch_size: int,
+    draft_token_num: int,
+    num_heads: int,
+    head_dim: int,
+    history_capacity: int,
+    lower_bound: float | None,
+    ring_dtype: torch.dtype,
+) -> bool:
+    """Whether one launch runs ``projection`` and the verify of this step.
+
+    Args:
+        projection: The layer's unlaunched input projection.
+        batch_size: The step's requests.
+        draft_token_num: The verify window of each request.
+        num_heads: This rank's KDA heads.
+        head_dim: The KDA head dimension.
+        history_capacity: The retained records' capacity per slot.
+        lower_bound: The decay gate's lower bound, or None.
+        ring_dtype: The pre-convolution ring's dtype.
+    """
+    front = projection.front
+    return front.serves(
+        front.workspace,
+        rows=projection.hidden_states.shape[0],
+        batch_size=batch_size,
+        draft_token_num=draft_token_num,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        projection_rows=projection.weight.shape[0],
+        history_capacity=history_capacity,
+        lower_bound=lower_bound,
+        ring_matches_projection=ring_dtype == projection.out.dtype,
+    )
+
+
+def kimi_k3_kda_project(projection: KimiK3KdaInputProjection) -> torch.Tensor:
+    """Run ``projection`` on its own (``linear_attnres_partials``).
+
+    Returns:
+        ``projection.out``.
+    """
+    return linear_attnres_partials(
+        projection.hidden_states,
+        projection.weight,
+        projection.blocks,
+        projection.score_weight_a,
+        projection.score_weight_b,
+        projection.scratch_a,
+        projection.scratch_b,
+        eps=projection.eps,
+        out=projection.out,
+    )
+
+
+def kimi_k3_kda_front(
+    projection: KimiK3KdaInputProjection,
+    *,
+    conv_weights: torch.Tensor,
+    f_b_weight: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_pool: torch.Tensor,
+    read_indices: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+    draft_token_num: int,
+    lower_bound: float | None,
+    retained_records: KdaRetainedRecords,
+) -> torch.Tensor:
+    """Run ``projection`` and the step's retained verify over its columns in
+    one launch, for a step :func:`kimi_k3_kda_front_serves` accepts.
+
+    The results equal :func:`kimi_k3_kda_project` followed by
+    ``kda_fused_paged_verify`` over the projection's q|k|v, f_a and beta
+    columns (gate projected inside the verify, no output norm), bit for bit.
+
+    Args:
+        projection: The layer's unlaunched input projection.
+        conv_weights, f_b_weight, A_log, dt_bias, state_pool, read_indices,
+        num_heads, head_dim, draft_token_num, lower_bound, retained_records:
+            The verify's operands, as ``kda_fused_paged_verify`` takes them;
+            ``retained_records`` carries the pre-convolution ring.
+
+    Returns:
+        The verify's output, ``[1, rows, num_heads, head_dim]``.
+    """
+    front = projection.front
+    return front.launch(
+        front.workspace,
+        projection,
+        conv_weights=conv_weights,
+        f_b_weight=f_b_weight,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        state_pool=state_pool,
+        read_indices=read_indices,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        draft_token_num=draft_token_num,
+        lower_bound=lower_bound,
+        retained_records=retained_records,
+    )
+
+
+# Registers the tail and KDA front kernels with the registry.
 import tokenspeed_kernel.ops.model.kimi_k3.gluon  # noqa: E402,F401
