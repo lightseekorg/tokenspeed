@@ -22,7 +22,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,10 +31,8 @@
 
 namespace tokenspeed {
 
-// Owns versioned peer target leases and their Host destination block holds from
-// landing start through completion or retirement (docs/design/cache-concepts.md).
-// Every tracked lease holds at least one non-null Host block and is either in
-// flight (indexed by its active request id) or frozen awaiting retirement.
+// Owns versioned peer target leases: active attempt mapping, Host block holds,
+// and frozen-target state until retirement (docs/design/scheduler.md).
 class PeerTargetLeases {
 public:
     enum class AttemptDisposition {
@@ -61,54 +58,33 @@ public:
     PeerTargetLeases(PeerTargetLeases&&) = delete;
     PeerTargetLeases& operator=(PeerTargetLeases&&) = delete;
 
-    // Registers an in-flight landing attempt and pins its destination Host
-    // blocks under `lease`. Preconditions: non-empty `request_id`, non-empty
-    // non-null `blocks`, and neither `request_id` nor `lease` is tracked.
     void TrackAttempt(std::string request_id, PeerLeaseId lease, std::vector<CacheBlockRef> blocks);
 
-    // Completes the active attempt matching `(request_id, lease)`. Returns
-    // kIgnored without mutating state when no active attempt matches both ids;
-    // otherwise removes the attempt and either retires `lease` (releasing its
-    // blocks) or freezes it in place while keeping its blocks pinned.
+    // Completes a matching in-flight attempt; returns kIgnored if none matches,
+    // or kRetired without freezing when Retire already cleared its blocks.
     FinishResult FinishAttempt(const std::string& request_id, const PeerLeaseId& lease, AttemptDisposition disposition);
 
-    // Releases `lease`, dropping its Host block holds, clearing frozen status
-    // if frozen, and removing any active attempt mapping. Idempotent for
-    // unknown or already-retired leases. Returns true if `lease` was present.
+    // Releases held Host blocks; retains an in-flight attempt until FinishAttempt.
     bool Retire(const PeerLeaseId& lease);
 
     bool HasFrozenTargets() const noexcept { return frozen_targets_ > 0; }
-    bool CanStartNewLanding() const noexcept { return !HasFrozenTargets(); }
-    std::size_t FrozenTargetCount() const noexcept { return frozen_targets_; }
-    std::size_t FrozenBlockCount() const noexcept { return frozen_blocks_; }
-    std::uint64_t FrozenLandings() const noexcept { return frozen_landings_; }
-    FrozenStats GetFrozenStats() const noexcept {
-        return FrozenStats{
-            .frozen_targets = frozen_targets_,
-            .frozen_blocks = frozen_blocks_,
-            .frozen_landings = frozen_landings_,
-        };
-    }
-
-    std::size_t ActiveAttemptCount() const noexcept { return attempt_by_request_.size(); }
-    std::size_t HeldLeaseCount() const noexcept { return leases_.size(); }
-    bool ContainsLease(const PeerLeaseId& lease) const noexcept { return leases_.contains(lease); }
-    bool IsFrozen(const PeerLeaseId& lease) const noexcept;
+    FrozenStats GetFrozenStats() const noexcept;
 
 private:
-    struct LeaseEntry {
-        std::vector<CacheBlockRef> blocks;
-        // Present while the landing attempt is in flight; empty once frozen
-        // awaiting explicit retirement.
-        std::optional<std::string> active_request_id;
+    enum class LeaseState {
+        kInFlight,
+        kFrozen,
+    };
 
-        bool IsFrozen() const noexcept { return !active_request_id.has_value(); }
+    struct LeaseEntry {
+        // Non-empty while frozen; may be cleared early while in flight by Retire.
+        std::vector<CacheBlockRef> blocks;
+        LeaseState state{LeaseState::kInFlight};
     };
 
     std::unordered_map<PeerLeaseId, LeaseEntry, PeerLeaseIdHash> leases_;
     std::unordered_map<std::string, PeerLeaseId> attempt_by_request_;
     std::size_t frozen_targets_{0};
-    std::size_t frozen_blocks_{0};
     std::uint64_t frozen_landings_{0};
 };
 

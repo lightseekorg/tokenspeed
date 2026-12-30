@@ -259,7 +259,7 @@ bool Scheduler::ClosePeerOffer(const PeerLeaseId& lease, std::int64_t /*now_us*/
 std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens,
                                                              bool& retry) {
     retry = false;
-    if (!async_host_peer_ || !forward_allowed_ || !peer_target_leases_.CanStartNewLanding()) return std::nullopt;
+    if (!async_host_peer_ || !forward_allowed_ || peer_target_leases_.HasFrozenTargets()) return std::nullopt;
     const auto it = peer_host_grants_.find(lease);
     if (it == peer_host_grants_.end()) return std::nullopt;
     auto grant = it->second.lock();
@@ -298,6 +298,7 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
     if (config_.peer_config->versioned_shards) {
         started->fetch.prefix_hashes.assign(hashes.begin(), hashes.end());
         started->fetch.tokens.assign(tokens.begin(), tokens.end());
+        // PeerHostLandings::Start enforces one landing per request and non-empty destinations.
         peer_target_leases_.TrackAttempt(started->fetch.request_id, lease,
                                          peer_host_landings_->Blocks(started->lease.OperationId()));
     }
@@ -347,6 +348,7 @@ void Scheduler::startPeerHostLanding(Request& request) {
                   started->fetch.begin_tokens, hit.num_tokens, request.PeerHolder(),
                   started->fetch.destinations.size());
     if (config_.peer_config->versioned_shards) {
+        // PeerHostLandings::Start enforces one landing per request and non-empty destinations.
         peer_target_leases_.TrackAttempt(request.Id(), hit.lease,
                                          peer_host_landings_->Blocks(started->lease.OperationId()));
         started->fetch.checkpoint = std::move(hit.checkpoint);

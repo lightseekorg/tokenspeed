@@ -52,9 +52,6 @@ struct SchedulerTestAccess {
         scheduler.next_peer_lease_ = std::numeric_limits<std::uint32_t>::max();
     }
     static void FreezePeerTarget(Scheduler& scheduler, const PeerLeaseId& lease) {
-        if (scheduler.peer_target_leases_.IsFrozen(lease)) {
-            return;
-        }
         CacheBlockRef block = scheduler.host_pool_.AcquireBlock(0);
         _assert(static_cast<bool>(block), "FreezePeerTarget requires a free Host block");
         std::vector<CacheBlockRef> blocks;
