@@ -725,7 +725,7 @@ def gluon_gemv_a16w8_gfx950(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
-    TILED_M: gl.constexpr,
+    TILED_M: gl.constexpr = False,
 ):
     """An MFMA tile of ``y = (x @ w.T) * s`` with E4M3 weights ``w`` ``[N, K]``
     and one FP32 scale per output column in ``s``. Program ``j`` computes

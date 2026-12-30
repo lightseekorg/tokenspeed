@@ -192,6 +192,36 @@ def test_gemv_rejects_unsupported_inputs():
         launch_gluon_gemv_a16w8_gfx950(x, q, scale[:32], x.new_empty(4, 64))
 
 
+def test_kernel_launched_without_the_row_tile_flag_matches_the_launcher():
+    # The kernel is exported: a caller that launches it on the one-dimensional
+    # grid does not pass TILED_M.
+    m, n, k = 8, 2560, 1024
+    torch.manual_seed(m)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    cus = torch.cuda.get_device_properties(x.device).multi_processor_count
+    rows, block_m, block_n, block_k, num_warps = gemv._a16w8_config(m, n, k, cus)
+    out = x.new_empty(m, n)
+    gluon_gemv_a16w8_gfx950[(-(-n // rows),)](
+        x,
+        q,
+        scale,
+        out,
+        m,
+        n,
+        rows,
+        x.stride(0),
+        out.stride(0),
+        K=k,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=num_warps,
+    )
+    expected = launch_gluon_gemv_a16w8_gfx950(x, q, scale, x.new_empty(m, n))
+    assert torch.equal(out, expected)
+
+
 def test_gemv_compiles_once_per_row_bucket():
     n, k = 8192, 3584
     q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
