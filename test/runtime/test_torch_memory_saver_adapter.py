@@ -4274,6 +4274,7 @@ def _check_dspark_adaptive_budget_buffers_on_cuda():
         drafter.confidence_scores,
         drafter._verify_rows,
         drafter._verify_indptr,
+        drafter._verify_live_rows,
         drafter.confidence_features,
         buffers.scores,
         buffers.counts,
