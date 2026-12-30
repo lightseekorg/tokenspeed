@@ -886,12 +886,13 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         return rank_tuple(c.victim_class, c.epoch_sort_key, c.aged_distance, c.aged_epoch, c.boundary_tokens,
                           c.first_entry_location.lcm_block_id, c.first_entry_location.slot_index);
     };
+    using RankKey = decltype(candidate_rank(std::declval<const Candidate&>()));
     const auto ranks_after = [&](const Candidate& lhs, const Candidate& rhs) {
         return candidate_rank(lhs) > candidate_rank(rhs);
     };
     std::priority_queue<Candidate, std::pmr::vector<Candidate>, decltype(ranks_after)> candidates{
         ranks_after, std::pmr::vector<Candidate>{&scratch}};
-    const auto add_candidate = [&](const BoundaryTree::Node& node) {
+    const auto add_candidate = [&](const BoundaryTree::Node& node) -> std::optional<RankKey> {
         // A Host-only checkpoint's rank and first location come from State.
         // Read its history only when its class needs it or it becomes a victim.
         std::size_t num_checkpoint_entries = 0;
@@ -917,7 +918,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             }
         }
         if (!first_entry_location) {
-            return;
+            return std::nullopt;
         }
         Candidate candidate{.candidate_node = &node,
                             .boundary_tokens = node.boundary_tokens,
@@ -992,7 +993,9 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                 candidate.victim_class = VictimClass::kHostTailCheckpoint;
             }
         }
+        const RankKey rank = candidate_rank(candidate);
         candidates.push(candidate);
+        return rank;
     };
 
     const auto find_pinned_host_state = [](const BoundaryTree::Node& node) -> const CacheBlockRef* {
@@ -1132,7 +1135,6 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         while (true) {
             std::size_t best_bucket = BoundaryTree::kNumHostStateBuckets;
             bool best_is_aged = false;
-            using RankKey = decltype(candidate_rank(candidates.top()));
             RankKey best_rank{};
             const auto consider = [&](std::size_t b, bool is_aged, const RankKey& rank) {
                 if (best_bucket == BoundaryTree::kNumHostStateBuckets || rank < best_rank) {
@@ -1174,7 +1176,9 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                 ++bucket_it[best_bucket];
             }
             if (queued_initial.insert(node)) {
-                add_candidate(*node);
+                const std::optional<RankKey> materialized = add_candidate(*node);
+                _assert(!materialized || !(*materialized < best_rank),
+                        "materialized Host State candidate must not rank below its bucket key");
             }
         }
     };

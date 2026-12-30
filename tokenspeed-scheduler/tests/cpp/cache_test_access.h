@@ -147,6 +147,11 @@ struct CacheCoordinatorTestAccess {
             std::array<std::int32_t, kNumCacheTiers> state{};
             std::array<std::int32_t, kNumCacheTiers> closed{};
             std::int32_t pairs{0};
+            std::uint64_t host_state_epoch{0};
+            bool host_state_all_demoted{true};
+            bool host_state_all_on_disk{true};
+            bool host_state_any_pinned{false};
+            std::optional<std::pair<std::uint32_t, CacheBlockLocation>> host_state_first;
         };
         std::unordered_map<ContentHash, Counts> expected;
         const std::array<const BlockPool*, kNumCacheTiers> pools{
@@ -160,7 +165,7 @@ struct CacheCoordinatorTestAccess {
                     continue;
                 }
                 index.ForEachEntry(
-                    *pools[tier], [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot&) {
+                    *pools[tier], [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot& snap) {
                         Counts& counts = expected[key.content_hash];
                         ++counts.entries[tier];
                         counts.state[tier] += state ? 1 : 0;
@@ -168,6 +173,18 @@ struct CacheCoordinatorTestAccess {
                         if (tier == BoundaryTree::kDevice && closed && pools[BoundaryTree::kHost] != nullptr &&
                             index.Contains(*pools[BoundaryTree::kHost], key)) {
                             ++counts.pairs;
+                        }
+                        if (tier == BoundaryTree::kHost && state) {
+                            counts.host_state_epoch =
+                                std::max(counts.host_state_epoch, snap.metadata.eviction.last_access_epoch);
+                            counts.host_state_all_demoted = counts.host_state_all_demoted && snap.metadata.demoted;
+                            const bool on_disk = pools[BoundaryTree::kDisk] != nullptr &&
+                                                 index.Contains(*pools[BoundaryTree::kDisk], key);
+                            counts.host_state_all_on_disk = counts.host_state_all_on_disk && on_disk;
+                            counts.host_state_any_pinned = counts.host_state_any_pinned || snap.pinned;
+                            if (!counts.host_state_first || key.group_id < counts.host_state_first->first) {
+                                counts.host_state_first = {key.group_id, snap.location};
+                            }
                         }
                     });
             }
@@ -244,6 +261,9 @@ struct CacheCoordinatorTestAccess {
             std::unordered_set<const BoundaryTree::Node*> exp_host_dev_ckpts;
             std::unordered_map<std::uint64_t, std::unordered_set<const BoundaryTree::Node*>> exp_host_tails_by_epoch;
             std::unordered_map<std::uint64_t, std::unordered_set<const BoundaryTree::Node*>> exp_dev_ckpts_by_epoch;
+            std::array<std::unordered_map<const BoundaryTree::Node*, BoundaryTree::HostStateKey>,
+                       BoundaryTree::kNumHostStateBuckets>
+                exp_regular_buckets;
             std::vector<const BoundaryTree::Node*> walk;
             for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
                 walk.push_back(root);
@@ -259,12 +279,14 @@ struct CacheCoordinatorTestAccess {
                     mismatches.push_back("stale checkpointless_host_leaf pointer on " + node->hash.ToString());
                 }
                 if (tree.RanksHostStateSegments()) {
+                    const auto exp_it = expected.find(node->hash);
                     const std::int32_t expected_host_states =
-                        expected.contains(node->hash) ? expected.at(node->hash).state[BoundaryTree::kHost] : 0;
+                        exp_it != expected.end() ? exp_it->second.state[BoundaryTree::kHost] : 0;
                     if (static_cast<std::int32_t>(node->HostStateMembers().size()) != expected_host_states) {
                         mismatches.push_back("HostStateMembers count mismatch on " + node->hash.ToString());
                     }
                     if (expected_host_states > 0) {
+                        const Counts& counts = exp_it->second;
                         if ((node->tail_tokens > 0 && !tree.Tails().Contains(node->hash)) ||
                             expected_host_states < coordinator.store_.NumStateGroups()) {
                             exp_dead_host_states.insert(node);
@@ -275,6 +297,34 @@ struct CacheCoordinatorTestAccess {
                         if (node->tail_tokens > 0 && node->LatestStateAccessEpoch() > 0) {
                             exp_host_tails_by_epoch[node->LatestStateAccessEpoch()].insert(node);
                         }
+                        if (node->IsHostStateSuspended()) {
+                            if (!counts.host_state_any_pinned) {
+                                mismatches.push_back("suspended Host State node has no pinned block on " +
+                                                     node->hash.ToString());
+                            }
+                        } else if (counts.host_state_first.has_value()) {
+                            const bool is_tail = node->tail_tokens > 0;
+                            BoundaryTree::HostStateBucket exp_bucket = BoundaryTree::HostStateBucket::kAligned;
+                            if (counts.host_state_all_demoted) {
+                                exp_bucket = counts.host_state_all_on_disk
+                                                 ? BoundaryTree::HostStateBucket::kDemotedClean
+                                                 : (is_tail ? BoundaryTree::HostStateBucket::kDemotedTail
+                                                            : BoundaryTree::HostStateBucket::kDemotedAligned);
+                            } else if (counts.host_state_all_on_disk) {
+                                exp_bucket = BoundaryTree::HostStateBucket::kClean;
+                            } else if (is_tail) {
+                                exp_bucket = BoundaryTree::HostStateBucket::kTail;
+                            }
+                            const CacheBlockLocation& first_loc = counts.host_state_first->second;
+                            exp_regular_buckets[static_cast<std::size_t>(exp_bucket)].emplace(
+                                node, BoundaryTree::HostStateKey{.state_epoch = counts.host_state_epoch,
+                                                                 .boundary_tokens = node->boundary_tokens,
+                                                                 .first_lcm_block_id = first_loc.lcm_block_id,
+                                                                 .first_slot_index = first_loc.slot_index});
+                        }
+                    } else if (node->IsHostStateSuspended()) {
+                        mismatches.push_back("Host State node without members is suspended on " +
+                                             node->hash.ToString());
                     }
                     if (node->StateEntries(BoundaryTree::kDevice) > 0 && node->LatestStateAccessEpoch() > 0) {
                         exp_dev_ckpts_by_epoch[node->LatestStateAccessEpoch()].insert(node);
@@ -357,28 +407,47 @@ struct CacheCoordinatorTestAccess {
                 }
                 for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
                     const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
+                    const auto& expected_regular = exp_regular_buckets[b];
+                    std::unordered_set<const BoundaryTree::Node*> seen_regular;
+                    for (const auto& [key, node] : tree.RankedHostStateBucket(bucket)) {
+                        const auto it = expected_regular.find(node);
+                        if (it == expected_regular.end() || key != it->second || !seen_regular.insert(node).second) {
+                            mismatches.push_back("regular Host State bucket mismatch on " + node->hash.ToString() +
+                                                 " in bucket " + std::to_string(b));
+                            break;
+                        }
+                    }
+                    if (seen_regular.size() != expected_regular.size()) {
+                        mismatches.push_back("regular Host State bucket entry count mismatch in bucket " +
+                                             std::to_string(b));
+                    }
                     if (!tree.TracksAgedHostState()) {
                         if (!tree.RankedAgedHostStateBucket(bucket).empty()) {
                             mismatches.push_back("aged_buckets populated while checkpoint retention is disabled");
                         }
                         continue;
                     }
-                    std::unordered_map<const BoundaryTree::Node*, std::int32_t> expected_aged;
-                    for (const auto& [key, node] : tree.RankedHostStateBucket(bucket)) {
+                    std::unordered_map<const BoundaryTree::Node*, std::pair<std::int32_t, BoundaryTree::HostStateKey>>
+                        expected_aged;
+                    for (const auto& [node, exp_key] : expected_regular) {
                         const std::int32_t dist =
                             coordinator.store_.Checkpoints().AgedDistance(node->hash, CacheTier::kHost);
                         if (dist > 0) {
-                            expected_aged.emplace(node, dist);
+                            expected_aged.emplace(node, std::pair{dist, exp_key});
                         }
                     }
                     std::unordered_set<const BoundaryTree::Node*> seen_aged;
                     for (const auto& [akey, node] : tree.RankedAgedHostStateBucket(bucket)) {
                         const auto it = expected_aged.find(node);
-                        if (it == expected_aged.end() || -akey.neg_aged_distance != it->second) {
+                        if (it == expected_aged.end() || -akey.neg_aged_distance != it->second.first ||
+                            akey.state_epoch != it->second.second.state_epoch ||
+                            akey.boundary_tokens != it->second.second.boundary_tokens ||
+                            akey.first_lcm_block_id != it->second.second.first_lcm_block_id ||
+                            akey.first_slot_index != it->second.second.first_slot_index ||
+                            !seen_aged.insert(node).second) {
                             mismatches.push_back("aged_buckets mismatch on " + node->hash.ToString());
                             break;
                         }
-                        seen_aged.insert(node);
                     }
                     if (seen_aged.size() != expected_aged.size()) {
                         mismatches.push_back("aged_buckets missing entries in bucket " + std::to_string(b));
