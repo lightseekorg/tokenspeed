@@ -591,6 +591,7 @@ class Plane:
         self.profile_steps_remaining = 0
         self.skipped_steps = 0
         self.committed_steps = 0
+        self.committed_modes = []
         self.wrap_launched = False
         self.launched_refs = []
 
@@ -686,6 +687,15 @@ class Plane:
 
     def note_committed(self, launched):
         self.note("note_committed")
+        self.committed_steps += 1
+        if self.profile_steps_remaining > 0:
+            self.profile_steps_remaining -= 1
+            if self.profile_steps_remaining == 0:
+                self.profiling = False
+
+    def note_committed_mode(self, num_extends, batch_size):
+        self.note("note_committed_mode")
+        self.committed_modes.append((num_extends, batch_size))
         self.committed_steps += 1
         if self.profile_steps_remaining > 0:
             self.profile_steps_remaining -= 1
@@ -2124,6 +2134,99 @@ fn explicit_stop_profile_disables_further_committed_wakeups() {
                 .extract::<usize>(py)
                 .unwrap(),
             1
+        );
+    });
+}
+
+#[test]
+fn in_flight_completed_before_profile_start_still_notifies_profiler_on_commit() {
+    let (plane, mut scheduler) = plane();
+    Python::attach(|py| {
+        plane.setattr(py, "wrap_launched", true).unwrap();
+        plane.setattr(py, "profile_steps_remaining", 1).unwrap();
+    });
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    let mut data_plane = start(&plane);
+
+    // Launch forward #1 while profiling is off and wait until ts-complete has
+    // already finished and dropped its Python handle (`launched == None`).
+    let first = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    assert!(data_plane
+        .wait_for_completion(&first, Duration::from_secs(2))
+        .unwrap());
+    Python::attach(|py| {
+        let refs = plane.bind(py).getattr("launched_refs").unwrap();
+        assert_eq!(refs.len().unwrap(), 1);
+        assert!(
+            refs.get_item(0).unwrap().call0().unwrap().is_none(),
+            "launched handle should already be dropped on ts-complete"
+        );
+    });
+
+    // Enable profiling for 1 step BEFORE committing forward #1 (as Effect::Profile
+    // can run while an earlier forward is already completed and uncommitted).
+    let start_req = ProfileReq {
+        rid: None,
+        http_worker_ipc: None,
+        kind: 1,
+        output_dir: None,
+        start_step: None,
+        num_steps: Some(1),
+        activities: None,
+        profile_by_stage: false,
+        with_stack: None,
+        record_shapes: None,
+        profile_id: None,
+    };
+    assert_eq!(
+        data_plane.profile(&start_req).unwrap(),
+        (true, "ok".to_owned())
+    );
+
+    // Committing forward #1 must still notify ts-forward via note_committed_mode,
+    // which counts the step and auto-stops profiling.
+    assert_eq!(data_plane.complete(first).unwrap().output_tokens, [100]);
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+
+    // Forward #2 runs after auto-stop and must not notify ts-forward.
+    let second = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(data_plane.complete(second).unwrap().output_tokens, [101]);
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+
+    Python::attach(|py| {
+        assert_eq!(
+            plane
+                .getattr(py, "committed_steps")
+                .unwrap()
+                .extract::<usize>(py)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            plane
+                .getattr(py, "committed_modes")
+                .unwrap()
+                .extract::<Vec<(usize, usize)>>(py)
+                .unwrap(),
+            vec![(0, 1)]
+        );
+        assert_eq!(
+            plane
+                .getattr(py, "skipped_steps")
+                .unwrap()
+                .extract::<u64>(py)
+                .unwrap(),
+            0
         );
     });
 }

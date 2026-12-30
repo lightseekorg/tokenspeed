@@ -1358,6 +1358,7 @@ class _CpuExecutor:
         self.idle_forwards: list = []
         self.logprob_plans: list = []
         self.history_seeds: list = []
+        self.grammar_inputs: list = []
 
     def execute_forward_op(self, forward_op, sampling_params_list, **kwargs):
         rows = len(forward_op.request_ids)
@@ -1375,6 +1376,7 @@ class _CpuExecutor:
             )
         )
         self.history_seeds.append(kwargs["request_history_seeds"])
+        self.grammar_inputs.append(kwargs["grammar_inputs"])
         plan = kwargs["input_logprob_plan"]
         sampled_top_k = kwargs["sampled_top_k"]
         self.logprob_plans.append((plan, sampled_top_k))
@@ -1964,6 +1966,10 @@ def test_profiler_active_tracks_step_counts_delayed_start_and_stages(
     assert plane._profiler.forward_ct == 7
     assert not plane.profiler_active()
 
+    # note_committed_mode preserves ForwardMode accounting when the handle was dropped early.
+    plane.note_committed_mode(0, 1)
+    assert plane._profiler.forward_ct == 8
+
     # Active immediate profile with num_steps=2 stays active until auto-stop.
     plane._profiler.init_profiler()
     plane._profiler.profiler_output_dir = str(tmp_path)
@@ -2043,7 +2049,7 @@ def test_execute_reads_forward_op_vectors_once_and_invalidates_batch_cache(execu
             return getattr(self._plan, name)
 
     raw_plan = _plan_with_one_request("r1")
-    for step in range(2):
+    for _ in range(2):
         op = _CountingForwardOp(raw_plan.forward[0])
         pending = plane.execute(
             _PlanWrapper(raw_plan, op), None, None, None, (None, 0), None
@@ -2057,8 +2063,58 @@ def test_execute_reads_forward_op_vectors_once_and_invalidates_batch_cache(execu
         assert op.pool_indices_reads == 1  # only executor's bind_stop_criteria
         plane.complete(pending)
 
+    # Attaching a grammar after a batch-cache hit must be picked up on the
+    # next execute() without clearing the cached admission metadata.
+    import ctypes
+
+    freed_handles: list[int] = []
+    free_cb = ctypes.PYFUNCTYPE(None, ctypes.c_uint64)(freed_handles.append)
+    noop_u64 = ctypes.PYFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)(lambda h: 0)
+    noop_u64_i32 = ctypes.PYFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_int32)(
+        lambda h, t: 0
+    )
+    noop_fill = ctypes.PYFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+    )(lambda *args: 0)
+    noop_tree = ctypes.PYFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+    )(lambda *args: 0)
+    plane.set_grammar_entries(
+        [
+            ("is_terminated", ctypes.cast(noop_u64, ctypes.c_void_p).value),
+            ("accept_token", ctypes.cast(noop_u64_i32, ctypes.c_void_p).value),
+            ("rollback", ctypes.cast(noop_u64_i32, ctypes.c_void_p).value),
+            ("fill_bitmask", ctypes.cast(noop_fill, ctypes.c_void_p).value),
+            ("traverse_draft_tree", ctypes.cast(noop_tree, ctypes.c_void_p).value),
+            ("free", ctypes.cast(free_cb, ctypes.c_void_p).value),
+        ]
+    )
+    plane.attach_grammars([("r1", 77, [9])])
+    op_grammar = _CountingForwardOp(raw_plan.forward[0])
+    pending = plane.execute(
+        _PlanWrapper(raw_plan, op_grammar), None, None, [True], (None, 0), None
+    )
+    assert pending is not None
+    plane.complete(pending)
+    assert executor.grammar_inputs[-1] is not None
+    assert executor.grammar_inputs[-1].grammars[0].handle == 77
+    assert executor.grammar_inputs[-1].advance_mask == [True]
+
     # Re-admitting the same rid with a new admission/params must invalidate the cache.
     plane.release(["r1"])
+    assert freed_handles == [77]
     params_v2 = _resolved("r1", temperature=0.5, max_new_tokens=4, stop_token_ids={7})
     plane.admit([("r1", 20, msgspec.msgpack.encode(params_v2), [7], 15, None)])
     op_v2 = _CountingForwardOp(raw_plan.forward[0])
@@ -2070,3 +2126,15 @@ def test_execute_reads_forward_op_vectors_once_and_invalidates_batch_cache(execu
     _, last_params, last_stops = executor.forwards[-1]
     assert last_params == [params_v2]
     assert last_stops == (StopCriteria(stop_token_ids=(7,), token_limit=15),)
+
+    # Re-entering extend under deferred recurrent state clears any stale replay_slot.
+    deferred_plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        defer_recurrent_state=True,
+    )
+    deferred_plane.admit([("r1", 30, msgspec.msgpack.encode(params_v2), [7], 15, None)])
+    deferred_plane._requests["r1"].replay_slot = 3
+    extend_pending = deferred_plane.execute(raw_plan, None, None, None, (None, 0), None)
+    assert extend_pending is not None
+    deferred_plane.complete(extend_pending)
+    assert deferred_plane._requests["r1"].replay_slot is None

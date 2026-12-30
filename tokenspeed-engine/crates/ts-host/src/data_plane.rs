@@ -114,6 +114,13 @@ enum Op {
     AttachGrammars(Vec<(String, u64, Vec<i32>)>),
     /// A committed forward, for the profiler's step count.
     Committed(Py<PyAny>),
+    /// A committed forward whose Python handle was dropped on `ts-complete`
+    /// before profiling became active; carries its batch geometry so
+    /// `ts-forward` still accounts for its `ForwardMode`.
+    CommittedMode {
+        num_extends: usize,
+        batch_size: usize,
+    },
     /// Answers once everything queued before it ran.
     Barrier {
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -195,7 +202,7 @@ impl Op {
             Op::Admit(_) => "Op::Admit",
             Op::Execute(_) => "Op::Execute",
             Op::AttachGrammars(_) => "Op::AttachGrammars",
-            Op::Committed(_) => "Op::Committed",
+            Op::Committed(_) | Op::CommittedMode { .. } => "Op::Committed",
             Op::Barrier { .. } => "Op::Barrier",
             Op::Release(..) => "Op::Release",
             Op::Land { .. } => "Op::Land",
@@ -424,6 +431,10 @@ pub struct PythonDataPlane {
     shared: Arc<Shared>,
     signal_poller: Arc<SignalPoller>,
     next_forward: ForwardId,
+    /// `(num_extends, batch_size)` of each launched forward awaiting commit on
+    /// the control thread; used only if profiling starts after `ts-complete`
+    /// already dropped `launched`.
+    forward_shapes: HashMap<ForwardId, (usize, usize)>,
     cache_events: Option<CacheEvents>,
     replay_retirement: bool,
     thread: Option<thread::JoinHandle<()>>,
@@ -502,6 +513,7 @@ impl PythonDataPlane {
             shared: shared.clone(),
             signal_poller: signal_poller.clone(),
             next_forward: 0,
+            forward_shapes: HashMap::new(),
             cache_events,
             replay_retirement,
             thread: None,
@@ -678,9 +690,12 @@ impl DataPlane for PythonDataPlane {
         // The forward thread launches a forward exactly when the plan has a
         // batch and the rank does not idle, by the same rule the loop chose
         // `forward` with.
-        let forward = dispatch.forward.map(|_| {
+        let forward = dispatch.forward.map(|batch| {
             self.next_forward += 1;
-            self.next_forward
+            let id = self.next_forward;
+            self.forward_shapes
+                .insert(id, (batch.num_extends, batch.request_ids.len()));
+            id
         });
         let idle_forward = dispatch.dp.is_some_and(|dp| dp.idle_forward);
         self.queue(Op::Execute(Box::new(Execution {
@@ -743,6 +758,7 @@ impl DataPlane for PythonDataPlane {
             self.wait_for_completion(&forward, self.signal_poller.health_probe_interval())?;
         };
         self.signal_poller.remove_forward(forward);
+        let shape = self.forward_shapes.remove(&forward);
         match launched {
             Some(launched) if self.shared.profiling_active() => {
                 // The profiler counts committed forwards, on the thread it traces.
@@ -753,6 +769,15 @@ impl DataPlane for PythonDataPlane {
                 // handle without waking `ts-forward`.
                 self.shared.note_skipped_commit();
                 Python::attach(|_| drop(launched));
+            }
+            None if self.shared.profiling_active() => {
+                // Profiling started after `ts-complete` already dropped
+                // `launched`; preserve exact profiler step and stage accounting.
+                let (num_extends, batch_size) = shape.expect("launched forward recorded its shape");
+                self.queue(Op::CommittedMode {
+                    num_extends,
+                    batch_size,
+                })?;
             }
             None => {
                 self.shared.note_skipped_commit();
@@ -1154,6 +1179,7 @@ fn forward_loop(
                 | Op::Admit(_)
                 | Op::Execute(_)
                 | Op::Committed(_)
+                | Op::CommittedMode { .. }
                 | Op::Release(..)
                 | Op::Land { .. }
                 | Op::EpdPublish(_)
@@ -1343,6 +1369,19 @@ fn run(
         Op::Committed(launched) => {
             plane
                 .call_method1("note_committed", (launched,))
+                .map_err(python)?;
+            let active: bool = plane
+                .call_method0("profiler_active")
+                .and_then(|value| value.extract())
+                .map_err(python)?;
+            shared.set_profiling_active(active);
+        }
+        Op::CommittedMode {
+            num_extends,
+            batch_size,
+        } => {
+            plane
+                .call_method1("note_committed_mode", (num_extends, batch_size))
                 .map_err(python)?;
             let active: bool = plane
                 .call_method0("profiler_active")

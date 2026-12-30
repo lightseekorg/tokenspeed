@@ -1260,16 +1260,15 @@ class HostDataPlane:
             if retirement_id is not None
             else ()
         )
-        if (
-            self._defer_recurrent_state
-            and planned is not None
-            and num_extends == 0
-            and any(request.replay_slot is None for request in requests)
-        ):
-            for request, slot in zip(
-                requests, forward_op.request_pool_indices, strict=True
-            ):
-                request.replay_slot = slot
+        if self._defer_recurrent_state and planned is not None:
+            if num_extends > 0:
+                for request in requests[:num_extends]:
+                    request.replay_slot = None
+            elif any(request.replay_slot is None for request in requests):
+                for request, slot in zip(
+                    requests, forward_op.request_pool_indices, strict=True
+                ):
+                    request.replay_slot = slot
         # The engine's own startup requests let the kernels they reach
         # prepare their compile variants, as model-only warmup does.
         if self._starting or is_warming_up():
@@ -1371,6 +1370,13 @@ class HostDataPlane:
         thread runs this, after the commit's ``complete``: the profiler
         starts and stops on the thread whose launches it traces."""
         self._profiler.note_forward(dispatched.forward_mode)
+
+    def note_committed_mode(self, num_extends: int, batch_size: int) -> None:
+        """Count a committed forward whose ``_Dispatched`` handle was dropped
+        on ``ts-complete`` before profiling became active."""
+        self._profiler.note_forward(
+            ForwardMode.from_num_extends(num_extends, batch_size)
+        )
 
     def poll_cache_events(self) -> list[tuple[str, int]]:
         """The cache ops acknowledged since the last poll, in the order they
