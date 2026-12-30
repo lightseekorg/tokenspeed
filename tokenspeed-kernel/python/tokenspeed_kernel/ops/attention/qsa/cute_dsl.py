@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from itertools import pairwise
 
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata
@@ -33,7 +34,12 @@ from tokenspeed_kernel.platform import (
     pdl_enabled,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    NVFP4_BLOCK_SCALE,
+    dense_tensor_format,
+    format_signature,
+    tensor_format,
+)
 
 _PLATFORM = current_platform()
 _IS_NVIDIA_BLACKWELL = _PLATFORM.is_nvidia and _PLATFORM.is_blackwell
@@ -741,6 +747,23 @@ def cute_dsl_blackwell_qsa_sparse_attention(
     )
 
 
+def can_use_cute_dsl_qsa_byte_union_geometry(
+    *, head_dim: int, page_size: int, block_size: int, block_topk: int
+) -> bool:
+    """Return whether the union builder supports this static query layout.
+
+    head_dim counts elements, page_size and block_size count tokens and
+    block_topk counts selected blocks per query.
+    """
+    return (
+        head_dim == _HEAD_DIM
+        and block_size == 4
+        and page_size > 0
+        and page_size % block_size == 0
+        and 0 <= block_topk <= 512
+    )
+
+
 def can_use_cute_dsl_qsa_byte_union(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -769,23 +792,44 @@ def can_use_cute_dsl_qsa_byte_union(
         ValueError: The layout is eligible but the page table has fewer than
             ``pages`` columns.
     """
+    return (
+        q.shape[1:] in ((16, _HEAD_DIM), (24, _HEAD_DIM))
+        and k.dtype == torch.float8_e4m3fn
+        and k.shape[1:] == (2, _HEAD_DIM)
+        and metadata.cu_query_lens is not None
+        and _can_use_byte_union(q, k, v, metadata, pages)
+    )
+
+
+def _can_use_byte_union(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    metadata: QSASparseMetadata,
+    pages: int,
+) -> bool:
+    """Check the shared Q packer, page geometry and per-CTA bitmap budget."""
     if (
         not _PLATFORM.is_nvidia
         or not q.is_cuda
         or torch.cuda.get_device_capability(q.device) != (10, 7)
         or q.dtype != torch.bfloat16
-        or q.shape[1:] not in ((16, _HEAD_DIM), (24, _HEAD_DIM))
-        or k.dtype != torch.float8_e4m3fn
-        or k.shape[1:] != (2, _HEAD_DIM)
         or v.shape != k.shape
         or v.dtype != k.dtype
-        or any(not t.is_contiguous() or t.data_ptr() % 16 != 0 for t in (q, k, v))
-        or metadata.cu_query_lens is None
-        or metadata.block_size != 4
-        or metadata.page_size % 4 != 0
-        or metadata.selected_blocks.shape[1] > 512
+        or not can_use_cute_dsl_qsa_byte_union_geometry(
+            head_dim=q.shape[2],
+            page_size=metadata.page_size,
+            block_size=metadata.block_size,
+            block_topk=metadata.selected_blocks.shape[1],
+        )
     ):
         return False
+    if any(
+        t.device != q.device or not t.is_contiguous() or t.data_ptr() % 16
+        for t in (q, k, v)
+    ):
+        return False
+
     from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.union_builder import (
         byte_union_shared_bytes,
     )
@@ -798,6 +842,160 @@ def can_use_cute_dsl_qsa_byte_union(
         and byte_union_shared_bytes(context_tokens, metadata.selected_blocks.shape[1])
         <= torch.cuda.get_device_properties(q.device).shared_memory_per_block_optin
     )
+
+
+def can_use_cute_dsl_nvfp4_prefill_layout(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    selected_slots: torch.Tensor,
+    metadata: QSASparseMetadata | None,
+) -> bool:
+    """Check inline NVFP4 prefill eligibility without reading device values.
+
+    Args:
+        q: BF16 queries with 16 heads of dimension 256.
+        k: Two physical KV heads with 128 packed bytes and 16 scale bytes each.
+        v: Value cache with the same layout as k.
+        selected_slots: Physical slot IDs equivalent to the logical selection.
+        metadata: Logical blocks, positions, page table and request offsets.
+
+    Returns:
+        Whether the inputs support the target-only reader, regardless of row count.
+    """
+    if (
+        metadata is None
+        or metadata.num_target_extends != len(metadata.query_start_loc) - 1
+    ):
+        return False
+    if metadata.cu_query_lens is None:
+        return False
+
+    # The builder reads logical indices, not the equivalent physical slot list.
+    indices = (metadata.selected_blocks, metadata.block_table, metadata.cu_query_lens)
+    positions = metadata.query_positions
+    return (
+        q.shape[1:] == (16, _HEAD_DIM)
+        and k.dtype == torch.uint8
+        and k.shape[1:] == (2, _HEAD_DIM // 2 + _HEAD_DIM // 16)
+        and selected_slots.dtype in (torch.int32, torch.int64)
+        and positions.dtype in (torch.int32, torch.int64)
+        and positions.device == q.device
+        and all(t.dtype == torch.int32 and t.device == q.device for t in indices)
+        and _can_use_byte_union(q, k, v, metadata, metadata.block_table.shape[1])
+    )
+
+
+def cute_dsl_nvfp4_qsa_sparse_prefill(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    selected_slots: torch.Tensor,
+    *,
+    scale: float,
+    max_seqlen_q: int | None,
+    metadata_capacity_rows: int | None,
+    k_scale: float | torch.Tensor | None,
+    v_scale: float | torch.Tensor | None,
+    sparse_metadata: QSASparseMetadata | None,
+) -> torch.Tensor:
+    """Attend to inline NVFP4 rows using the logical equivalent of selected_slots.
+
+    Args:
+        q: BF16 queries shaped [rows, 16, 256].
+        k_cache: Inline NVFP4 keys shaped [slots, 2, 144].
+        v_cache: Values with the same layout as keys.
+        selected_slots: Int32 or int64 physical slots matching sparse_metadata.
+        scale: Attention score multiplier.
+        max_seqlen_q: None for ragged prefill.
+        metadata_capacity_rows: Reserved for stateful plans. This kernel sizes
+            its temporary storage by live rows.
+        k_scale: None because the scales follow the packed keys.
+        v_scale: None because the scales follow the packed values.
+        sparse_metadata: Target prefill selections and request boundaries.
+
+    Returns:
+        BF16 attention output with the same shape as q.
+    """
+    if (
+        max_seqlen_q is not None
+        or k_scale is not None
+        or v_scale is not None
+        or sparse_metadata is None
+        or sparse_metadata.cu_query_lens is None
+        or not can_use_cute_dsl_nvfp4_prefill_layout(
+            q, k_cache, v_cache, selected_slots, sparse_metadata
+        )
+    ):
+        raise ValueError(
+            "CuTe NVFP4 QSA needs inline scales and target prefill metadata"
+        )
+    from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.union_builder import (
+        build_qsa_byte_union_and_pack_q,
+    )
+    from tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse import (
+        _byte_union_direct_output_kernel,
+    )
+
+    offsets = sparse_metadata.query_start_loc
+    with torch.cuda.device(q.device):
+        slots, words, meta, packed_q = build_qsa_byte_union_and_pack_q(
+            sparse_metadata.selected_blocks,
+            sparse_metadata.query_positions,
+            sparse_metadata.block_table,
+            sparse_metadata.cu_query_lens,
+            q,
+            extend_lens=tuple(end - start for start, end in pairwise(offsets)),
+            page_size=sparse_metadata.page_size,
+        )
+    return _byte_union_direct_output_kernel(
+        packed_q,
+        k_cache,
+        v_cache,
+        slots,
+        words,
+        meta,
+        scale,
+        torch.empty_like(q),
+        enable_pdl=pdl_enabled(),
+        inline_nvfp4=True,
+    )
+
+
+if _PLATFORM.is_nvidia and _PLATFORM.arch_version == ArchVersion(10, 7):
+    register_kernel(
+        "attention",
+        "qsa_sparse_attention",
+        name="cute_dsl_nvfp4_qsa_sparse_prefill",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"nvidia"}),
+            min_arch_version=ArchVersion(10, 7),
+            max_arch_version=ArchVersion(10, 7),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    k_cache=tensor_format(
+                        "nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE
+                    ),
+                    v_cache=tensor_format(
+                        "nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE
+                    ),
+                )
+            }
+        ),
+        traits={
+            # Ragged batch_size counts query rows. At a 32K prefix split KV
+            # still wins at 96 rows, while the six-query union wins at 128.
+            "batch_size_min": frozenset({128}),
+            "is_decode": frozenset({False}),
+            "supported_nvfp4_prefill_layout": frozenset({True}),
+        },
+        priority=Priority.SPECIALIZED + 1,
+        features=frozenset({"qsa_sparse_metadata"}),
+    )(cute_dsl_nvfp4_qsa_sparse_prefill)
 
 
 def cute_dsl_qsa_byte_union_prefill(
