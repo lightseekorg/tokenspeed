@@ -356,7 +356,6 @@ class safe_open:  # pylint: disable=invalid-name
         sizes = None
         if kept is not None:
             # Release is collective, so all ranks must make the same adoption decision.
-            del _kept_transfer_windows[self._communicator_address]
             if requested_device_buffer_size in (None, kept.size):
                 try:
                     # The retained window is already charged to this rank.
@@ -365,6 +364,7 @@ class safe_open:  # pylint: disable=invalid-name
                 except ValueError:
                     pass
             if self._adopted_window is None:
+                del _kept_transfer_windows[self._communicator_address]
                 kept.release()
         if sizes is None:
             sizes = resolve(device_budget=budget.allow_gpu, device_buffer_size=requested_device_buffer_size)
@@ -534,6 +534,12 @@ class safe_open:  # pylint: disable=invalid-name
             reader = self.backend.reader(self._paths, self._mooncake_records)
         if self._transport is not None or reader is not None:
             _open_distributed_loaders.add(self)
+        if self._adopted_window is not None:
+            # Claimed on opening, so a deferred loader dropped unopened leaves it cached; a load in between may take it.
+            if _kept_transfer_windows.get(self._communicator_address) is self._adopted_window:
+                del _kept_transfer_windows[self._communicator_address]
+            else:
+                self._adopted_window = None
         self._native_loader = _C.Loader(self._plan,
                                         self._device.index,
                                         self._rank,
