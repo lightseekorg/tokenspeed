@@ -28,6 +28,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include "cache/coordinator/cache_coordinator.h"
+
 namespace tokenspeed {
 namespace {
 
