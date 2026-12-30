@@ -73,6 +73,33 @@ _SPLIT_CHUNK = gl.constexpr(8)
 
 
 @gluon.jit
+def _order_by_cache_length(
+    pid_q, cu_seqlens_q, cache_seqlens, num_seqs, BLOCK_Q: gl.constexpr
+):
+    # The dispatch visits blocks in descending order. Give the requests with
+    # the longest contexts the highest ranges, breaking ties by request index.
+    # Use the same block boundaries as _find_seq_idx, including padding.
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [8], [0])
+    lane = gl.arange(0, 64, layout=layout)
+    active = lane < num_seqs
+    lengths = gl.load(cache_seqlens + lane, mask=active, other=0)
+    start = gl.load(cu_seqlens_q + lane, mask=active, other=0) // BLOCK_Q + lane
+    end = gl.load(cu_seqlens_q + lane + 1, mask=active, other=0) // BLOCK_Q + lane + 1
+    width = end - start
+    base = gl.zeros([64], gl.int32, layout=layout)
+    for i in range(num_seqs):
+        idx = lane * 0 + i
+        length = gl.gather(lengths, idx, axis=0)
+        n = gl.gather(width, idx, axis=0)
+        precedes = (length < lengths) | ((length == lengths) & (i < lane))
+        base += gl.where(precedes, n, 0)
+    selected = active & (pid_q >= base) & (pid_q < base + width)
+    mapped = gl.sum(gl.where(selected, start + (pid_q - base) + 1, 0), axis=0)
+    # A padded graph can have extra blocks after the last active request.
+    return gl.where(mapped == 0, pid_q, mapped - 1)
+
+
+@gluon.jit
 def _find_seq_idx(cu_seqlens_q_ptr, target_block, num_seqs, BLOCK_Q: gl.constexpr):
     # Map a ragged global q-block index to its request via binary search.
     left = 0
@@ -126,6 +153,9 @@ def _resolve_grid(
 _EXTEND_BLOCK_N = 64
 # gfx950 deals workgroup i of a launch (in dispatch order) to XCD i % 8.
 _NUM_XCDS = gl.constexpr(8)
+# Limit the ranking loop to 16 requests to bound its cost. It can handle
+# at most 64 requests because each lane holds one request.
+_MAX_ORDERED_REQUESTS = gl.constexpr(16)
 # The K / V caches' alignment in bytes: the direct-to-LDS page copy needs it.
 _CACHE_ALIGN_BYTES = gl.constexpr(16)
 # (BLOCK_M, NUM_WARPS) of the query tiles, smallest first. The 8-wave tile
@@ -1339,10 +1369,11 @@ def _remap_extend_program(
     launch, the last ``blocks * heads % _NUM_XCDS`` work-groups take each
     head's last blocks, so every (block, head) still runs exactly once; those
     few work-groups are not placed by head.
-    Blocks are then taken last to first: under causal full attention a
-    request's last blocks see the most keys, and the last request's go first,
-    so the shortest work ends the launch. Each work-group computes the same
-    (block, head) wherever it runs, so the output bits do not change.
+    Blocks run in reverse order so later queries within a request go first.
+    For eligible ragged batches, _order_by_cache_length also reorders the
+    request ranges by decreasing context length. Ties retain reverse request
+    order. Each query block keeps its KV head and visits the same pages in
+    the same order. Only its workgroup assignment changes.
     """
     per_head: gl.constexpr = _NUM_XCDS // N_KV_HEADS
     blocks_per_req = gl.num_programs(0)
@@ -1443,12 +1474,14 @@ def gluon_mha_extend_gfx950(
         kv_head = gl.program_id(2)
     pid_batch = 0 if RAGGED else gl.program_id(1)
     if _NUM_XCDS % N_KV_HEADS == 0:
-        # Each KV head on its own XCDs, longest query blocks first, for every
-        # launch shape (_remap_extend_program); the same (block, head) work and
-        # bits on another XCD.
         pid_q, pid_batch, kv_head = _remap_extend_program(
             pid_q, pid_batch, kv_head, RAGGED, N_KV_HEADS
         )
+        if RAGGED and NUM_WARPS == 8 and WINDOW_LEFT < 0:
+            if num_seqs <= _MAX_ORDERED_REQUESTS:
+                pid_q = _order_by_cache_length(
+                    pid_q, cu_seqlens_q_ptr, cache_seqlens_ptr, num_seqs, cfg.BLOCK_Q
+                )
     if owner_addresses is not None and WINDOW_LEFT == 2047:
         # Stripe pairs of sliding blocks across owners before the request
         # lookup. Leave padding in place, including surplus ragged blocks.
