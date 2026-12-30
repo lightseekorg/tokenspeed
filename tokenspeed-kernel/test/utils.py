@@ -163,10 +163,11 @@ def assert_no_triton_compile(*kernels: Any) -> Iterator[None]:
 
     with patch.object(JITFunction, "_do_compile", record):
         yield
-    assert not compiled, (
-        f"new specializations compiled: {dict(compiled)}; a per-batch value is "
-        "likely passed as tl.constexpr"
+    report = ", ".join(
+        f"{name} compiled {count} new specialization(s)"
+        for name, count in compiled.items()
     )
+    assert not compiled, f"{report}; a per-batch value is likely passed as tl.constexpr"
 
 
 @contextmanager
