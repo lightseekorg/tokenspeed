@@ -573,7 +573,9 @@ TEST_CASE("DeviceSegmentAdmissionTest.AProtectedHitIsLocalToOneProbe") {
     std::vector<BlockTable> tables(1);
     auto probe = cache.Prober().ProbePrefix(hashes);
     REQUIRE(probe.device.num_common_tokens == kPage);
-    CHECK_FALSE(AdmitForTest(cache, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kPage}}));
+    const bool admitted =
+        AdmitForTest(cache, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kPage}}).has_value();
+    CHECK_FALSE(admitted);
     REQUIRE(AdmitForTest(cache, tables, kPage));
     cache.Free(tables);
 }

@@ -208,7 +208,8 @@ TEST_CASE("PrefixCacheIndexInspectionTest.AnEvictionHandleRefusesAnEntryItCanNoL
     BlockPool spare(1, {1});
     PrefixCacheIndex fresh(kGroupId);
     PrefixCacheIndex::EvictableEntry once = fresh.FindEvictable(spare, Cache(fresh, spare, "once", 1));
-    CHECK(fresh.Evict(std::move(once)) == KeyOf("once"));
+    const auto evicted_key = fresh.Evict(std::move(once));
+    CHECK(evicted_key == KeyOf("once"));
     // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     CHECK_FALSE(once);
     CHECK_THROWS_AS(once.key(), std::runtime_error);
@@ -305,7 +306,8 @@ TEST_CASE("PrefixCacheIndexInspectionTest.EvictionShowsTheTreeNodeStillCountingT
     PrefixCacheIndex::EvictableEntry evictable = unbound.FindEvictable(unbound_pool, location);
     REQUIRE(evictable);
     CHECK(evictable.boundary_node() == nullptr);
-    CHECK(unbound.Evict(std::move(evictable)) == KeyOf("page"));
+    const auto evicted_key = unbound.Evict(std::move(evictable));
+    CHECK(evicted_key == KeyOf("page"));
 }
 
 TEST_CASE("PrefixCacheIndexInspectionTest.PackedLocationsAcrossSegmentsSurviveEvictionAndReuse") {

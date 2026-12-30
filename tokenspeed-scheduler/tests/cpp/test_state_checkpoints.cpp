@@ -6506,7 +6506,8 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ActiveInputCheckpointSuite>,
                 const std::int32_t expected = grain == 1 && prompt_tokens <= config_.max_scheduled_tokens
                                                   ? 0
                                                   : (prompt_tokens - 1) / boundary_grain * boundary_grain;
-                CHECK(Probe("next", std::move(next)).prefix_tokens == expected);
+                const auto prefix_tokens = Probe("next", std::move(next)).prefix_tokens;
+                CHECK(prefix_tokens == expected);
                 CHECK(scheduler_->GetHostCacheStats().host_evictions.lru.blocks == 0u);
                 CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
                 CHECK(scheduler_->HostPoolPinnedBlocks() == 0);

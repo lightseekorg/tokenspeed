@@ -648,7 +648,8 @@ TEST_CASE("FlatPointerIndex.MoveResetsMovedFromSizeAndAllowsReuse") {
     CHECK(b.size() == 100u);
     CHECK(b.Find(77) == &entries[77]);
     // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
-    CHECK(a.size() == 0u);
+    const auto size_after_move = a.size();
+    CHECK(size_after_move == 0u);
     CHECK(a.empty());
     CHECK(a.Find(77) == nullptr);
 
@@ -662,14 +663,16 @@ TEST_CASE("FlatPointerIndex.MoveResetsMovedFromSizeAndAllowsReuse") {
     CHECK(a.size() == 100u);
     CHECK(a.Find(42) == &entries[42]);
     // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
-    CHECK(b.size() == 0u);
+    const auto size_after_assignment = b.size();
+    CHECK(size_after_assignment == 0u);
     CHECK(b.empty());
     CHECK(b.Find(42) == nullptr);
 
     REQUIRE(b.FindOrInsert(9, [&]() { return &entries[9]; }).second);
     CHECK(b.size() == 1u);
     CHECK(b.ExtractObject(9, entries[9]) == &entries[9]);
-    CHECK(b.size() == 0u);
+    const auto size_after_extract = b.size();
+    CHECK(size_after_extract == 0u);
     CHECK(b.empty());
 }
 

@@ -1681,7 +1681,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
             SubmitPrompt("b" + std::to_string(i), MakeTokens(4, 6000 + 100 * i));
         }
         CHECK(Round().size() == static_cast<std::size_t>(passes));
-        CHECK(Round() == PrefillRows{});
+        CHECK(Round().empty());
         SubmitPrompt("holder", Extending(shared, MakeTokens(4, 8000)));
         for (int i = 1; i <= 3; ++i) {
             SubmitPrompt("f" + std::to_string(i), MakeTokens(9, 2000 + 100 * i));
@@ -1877,7 +1877,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
     CHECK(Round(/*ack=*/false) == (PrefillRows{{"big", 0, 24, 24}, {"holder", 0, 8, 100}}));
     CHECK(Round(/*ack=*/false) == (PrefillRows{{"holder", 8, 40, 100}}));
     CHECK(handed_off_ == std::vector<std::string>{"big"});
-    CHECK(Round(/*ack=*/false) == PrefillRows{});
+    CHECK(Round(/*ack=*/false).empty());
     SendPdSucceeded("big");
     CHECK(Round() == (PrefillRows{{"holder", 40, 72, 100}}));
 }
@@ -3468,7 +3468,7 @@ TEST_CASE("SchedulerConstructionTest.PrefillChunkYieldIsAPrefillRoleOptionOfAtMo
         CHECK(SchedulerConfig{}.prefill_chunk_yield_tokens == 0);
         {
             INFO("off by default");
-            CHECK(refusal(role, 64, 0) == "");
+            CHECK(refusal(role, 64, 0).empty());
         }
         CHECK((refusal(role, 64, -1).find("must be >= 0")) != std::string::npos);
     }
@@ -3476,10 +3476,10 @@ TEST_CASE("SchedulerConstructionTest.PrefillChunkYieldIsAPrefillRoleOptionOfAtMo
     CHECK(refusal(Role::kD, 64, 8).find("P role only") != std::string::npos);
     {
         INFO("half the budget");
-        CHECK(refusal(Role::kP, 64, 32) == "");
+        CHECK(refusal(Role::kP, 64, 32).empty());
     }
     CHECK(refusal(Role::kP, 64, 33).find("at most half") != std::string::npos);
-    CHECK(refusal(Role::kP, 65, 32) == "");
+    CHECK(refusal(Role::kP, 65, 32).empty());
     CHECK(refusal(Role::kP, 65, 33).find("at most half") != std::string::npos);
     // The Scheduler refuses it before building anything.
     CHECK_THROWS_AS(Scheduler{config(Role::kFused, 64, 8)}, std::invalid_argument);
@@ -3515,8 +3515,8 @@ TEST_CASE("SchedulerConstructionTest.PrefillChunkYieldMaxRoundsIsPositiveWhileTh
         return std::string{};
     };
     CHECK(SchedulerConfig{}.prefill_chunk_yield_max_rounds == std::numeric_limits<std::int32_t>::max());
-    CHECK(refusal(8, std::numeric_limits<std::int32_t>::max()) == "");
-    CHECK(refusal(8, 1) == "");
+    CHECK(refusal(8, std::numeric_limits<std::int32_t>::max()).empty());
+    CHECK(refusal(8, 1).empty());
     for (const std::int32_t max_rounds : {0, -1}) {
         {
             INFO(max_rounds);
@@ -3524,7 +3524,7 @@ TEST_CASE("SchedulerConstructionTest.PrefillChunkYieldMaxRoundsIsPositiveWhileTh
         }
         {
             INFO("inert without the yield");
-            CHECK(refusal(0, max_rounds) == "");
+            CHECK(refusal(0, max_rounds).empty());
         }
     }
 }

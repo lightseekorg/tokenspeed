@@ -969,10 +969,11 @@ TEST_CASE("CacheCoordinatorAdmissionTest.ProbeAndRejectedAdmissionDoNotAdvanceAc
     std::vector<GroupDemand> rejected_demands{
         GroupDemand{.table = &rejected_tables[0], .extent = DenseGrowth{4}},
     };
-    CHECK(std::holds_alternative<AdmissionShortfall>(
+    const bool shortfall = std::holds_alternative<AdmissionShortfall>(
         coordinator.Admit(std::move(probe), rejected_demands, RequestProgress{},
                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                          /*session_id=*/{}, /*cache_group_id=*/{})));
+                          /*session_id=*/{}, /*cache_group_id=*/{}));
+    CHECK(shortfall);
     metadata = coordinator.GroupPrefixIndex(0).MetadataFor(pool, location);
     REQUIRE(metadata);
     CHECK(metadata->eviction.last_access_epoch == owner->access_epoch);
@@ -1075,10 +1076,11 @@ TEST_CASE("CacheCoordinatorAdmissionTest.RejectedCachedHitDoesNotRefreshAccessEp
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
     for (int retry = 0; retry < 2; ++retry) {
         PrefixProbe prefix = coordinator.Prober().ProbePrefix(std::span<const std::string>{hashes}.first(1));
-        CHECK(std::holds_alternative<AdmissionShortfall>(
+        const bool shortfall = std::holds_alternative<AdmissionShortfall>(
             coordinator.Admit(std::move(prefix), demands, RequestProgress{},
                               /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                              /*session_id=*/{}, /*cache_group_id=*/{})));
+                              /*session_id=*/{}, /*cache_group_id=*/{}));
+        CHECK(shortfall);
         CHECK(tables[0].Blocks().empty());
         CHECK(coordinator.GroupPrefixIndex(0).Contains(pool, cached_location));
         const std::optional<PrefixCacheIndex::CachedBlockMetadata> metadata =
@@ -1828,7 +1830,9 @@ TEST_CASE("CacheCoordinatorAdmissionTest.AReleasedCheckpointCanLeaveWithItsCanon
                 REQUIRE(member.host_block);
             }
             const auto count = segment.members.size();
-            CHECK(coordinator.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/true).size() == count);
+            const auto settled_count =
+                coordinator.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/true).size();
+            CHECK(settled_count == count);
         }
         {
             INFO("two canonical KV blocks and the released State inputs");
@@ -2256,10 +2260,12 @@ TEST_CASE("CacheCoordinatorAdmissionTest.ProspectiveHitParentCannotBecomeVictim"
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
     PrefixProbe prefix = coordinator.Prober().ProbePrefix(std::span<const std::string>{hashes}.first(1));
 
-    CHECK(std::holds_alternative<AdmissionShortfall>(coordinator.Admit(std::move(prefix), demands, RequestProgress{},
-                                                                       /*copy_in_blocks=*/{},
-                                                                       /*copy_in_point=*/std::nullopt, std::nullopt,
-                                                                       /*session_id=*/{}, /*cache_group_id=*/{})));
+    const bool shortfall =
+        std::holds_alternative<AdmissionShortfall>(coordinator.Admit(std::move(prefix), demands, RequestProgress{},
+                                                                     /*copy_in_blocks=*/{},
+                                                                     /*copy_in_point=*/std::nullopt, std::nullopt,
+                                                                     /*session_id=*/{}, /*cache_group_id=*/{}));
+    CHECK(shortfall);
     CHECK(pool.BoundGroup(protected_parent) == std::optional<std::uint32_t>{0});
     CHECK(coordinator.GroupPrefixIndex(0).NumEntries(pool) == 2);
     CHECK(tables[0].Blocks().empty());
@@ -2387,8 +2393,8 @@ TEST_CASE("CoordinatorMatchTest.SwaMissForcesZeroCommon") {
 
     CoordinatorMatch m = MatchPrefixForTest(coord, ch).device;
     CHECK(m.num_common_tokens == 0);
-    CHECK(m.per_group[0].blocks.size() == 0u);
-    CHECK(m.per_group[1].blocks.size() == 0u);
+    CHECK(m.per_group[0].blocks.empty());
+    CHECK(m.per_group[1].blocks.empty());
 }
 
 TEST_CASE("CoordinatorAllocTest.ColdStartAllocatesAlignedPages") {
@@ -2409,7 +2415,9 @@ TEST_CASE("CoordinatorAllocTest.ColdStartAllocatesAlignedPages") {
     CHECK(prefix.device.num_common_tokens == 0);
 
     std::vector<BlockTable> tables(2);
-    REQUIRE(AdmitForTest(coord, tables, std::move(prefix), GroupDemand{.extent = DenseGrowth{8}}));
+    const bool admitted =
+        AdmitForTest(coord, tables, std::move(prefix), GroupDemand{.extent = DenseGrowth{8}}).has_value();
+    REQUIRE(admitted);
     // 8 tokens / page 4 = 2 pages in EACH group; tables aligned.
     CHECK(tables[0].NumBlocks() == 2);
     CHECK(tables[1].NumBlocks() == 2);
@@ -2438,7 +2446,9 @@ TEST_CASE("CoordinatorAllocTest.ClaimsCommonPrefixThenAllocatesRemainder") {
 
     std::vector<BlockTable> tables(2);
     // 8 tokens total, 1 page (4 tokens) common -> 4 uncached tokens -> +1 page each.
-    REQUIRE(AdmitForTest(coord, tables, std::move(prefix), GroupDemand{.extent = DenseGrowth{4}}));
+    const bool admitted =
+        AdmitForTest(coord, tables, std::move(prefix), GroupDemand{.extent = DenseGrowth{4}}).has_value();
+    REQUIRE(admitted);
     CHECK(tables[0].NumBlocks() == 2);  // 1 claimed + 1 allocated
     CHECK(tables[1].NumBlocks() == 2);
 }
@@ -2463,7 +2473,9 @@ TEST_CASE("CoordinatorAllocTest.CrossGroupShortfallAllocatesNothing") {
     std::vector<BlockTable> tables(2);
     std::int32_t free_before = pool.NumEmptyLcmBlocks();
     // 12 tokens -> 3 pages per group = 6 needed, only 5 free -> fail, nothing taken.
-    CHECK_FALSE(AdmitForTest(coord, tables, std::move(prefix), GroupDemand{.extent = DenseGrowth{12}}));
+    const bool admitted =
+        AdmitForTest(coord, tables, std::move(prefix), GroupDemand{.extent = DenseGrowth{12}}).has_value();
+    CHECK_FALSE(admitted);
     CHECK(tables[0].NumBlocks() == 0);
     CHECK(tables[1].NumBlocks() == 0);
     CHECK(pool.NumEmptyLcmBlocks() == free_before);  // untouched, not rolled back
@@ -2577,7 +2589,9 @@ TEST_CASE("CoordinatorStepTest.EndToEndTwoRequestsSharePrefix") {
         PrefixProbe prefix = coord.Prober().ProbePrefix(ch);
         CHECK(prefix.device.num_common_tokens == 0);
         std::vector<BlockTable> a(2);
-        REQUIRE(AdmitForTest(coord, a, std::move(prefix), GroupDemand{.extent = DenseGrowth{8}}));
+        const bool admitted =
+            AdmitForTest(coord, a, std::move(prefix), GroupDemand{.extent = DenseGrowth{8}}).has_value();
+        REQUIRE(admitted);
         CacheFullBlocksForTest(coord, a, ch);
         coord.Free(a);
     }
@@ -2586,7 +2600,8 @@ TEST_CASE("CoordinatorStepTest.EndToEndTwoRequestsSharePrefix") {
         PrefixProbe prefix = coord.Prober().ProbePrefix(ch);
         CHECK(prefix.device.num_common_tokens == 8);
         std::vector<BlockTable> b(2);
-        REQUIRE(AdmitForTest(coord, b, std::move(prefix), GroupDemand{}));
+        const bool admitted = AdmitForTest(coord, b, std::move(prefix), GroupDemand{}).has_value();
+        REQUIRE(admitted);
         CHECK(b[0].NumBlocks() == 2);
         CHECK(b[1].NumBlocks() == 2);
         coord.Free(b);
@@ -3182,7 +3197,9 @@ TEST_CASE("CoordinatorAllocTest.RejectedAdmissionLeavesCachedPrefixUnclaimed") {
 
     std::vector<BlockTable> tables(2);
     // Uncached 8 tokens -> 2 pages/group = 4 needed; 5 parents - 2 cached parents = 3 free -> fail.
-    CHECK_FALSE(AdmitForTest(coord, tables, std::move(prefix), GroupDemand{.extent = DenseGrowth{8}}));
+    const bool admitted =
+        AdmitForTest(coord, tables, std::move(prefix), GroupDemand{.extent = DenseGrowth{8}}).has_value();
+    CHECK_FALSE(admitted);
     CHECK(tables[0].NumBlocks() == 0);
     CHECK(tables[1].NumBlocks() == 0);
     CHECK(pool.NumEmptyLcmBlocks() == free_before);

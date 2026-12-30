@@ -298,7 +298,9 @@ protected:
         PrefixProbe probe = coordinator_.Prober().ProbePromptPrefix(
             {.prefix_hashes = std::span<const std::string>(hashes_).first(1), .tokens = tokens, .max_tokens = kP});
         CHECK(probe.device.num_common_tokens == kP);
-        CHECK(AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}));
+        const bool admitted =
+            AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}).has_value();
+        CHECK(admitted);
         // The chunk's Full block takes a spare parent, its three live slots
         // and three checkpoint blocks the other three and the three the
         // released checkpoint frees.

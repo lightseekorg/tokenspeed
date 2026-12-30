@@ -139,7 +139,9 @@ TEST_CASE("ForwardCacheOpsPrefill.FirstChunkClaimsHitThenAcquiresOnlyRemainder")
     const std::int32_t free_before = pool.NumEmptyLcmBlocks();
     std::vector<BlockTable> r2(coordinator.NumGroups());
     PrefixProbe prefix = coordinator.Prober().ProbePrefix(hashes8);
-    REQUIRE(AdmitForTest(coordinator, r2, std::move(prefix), GroupDemand{.extent = DenseGrowth{4}}));
+    const bool admitted =
+        AdmitForTest(coordinator, r2, std::move(prefix), GroupDemand{.extent = DenseGrowth{4}}).has_value();
+    REQUIRE(admitted);
 
     // Per-group table: 4 claimed prefix pages + ceil(4 new / 2) = 2 fresh = 6.
     REQUIRE(r2[0].NumBlocks() == 6);

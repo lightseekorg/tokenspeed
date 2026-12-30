@@ -2423,7 +2423,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<HostHitSuite>,
     // page [9001 77] r2 completed is published under r2's own chain.
     auto stream_wb = FindWriteBack(first_decode);
     REQUIRE(stream_wb.has_value());
-    CHECK(plan.pages_to_copy.at("full").size() == 0u);
+    CHECK(plan.pages_to_copy.at("full").empty());
     CHECK(first_decode.pages_to_copy.at("full").size() == 1u);
     SendWriteBackDone(stream_wb->op_ids.at(0));
     SendForwardDone("r2", {9004});
@@ -3452,7 +3452,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<BoundedReplayDecodeRoleSuite>,
                          "tail");
     {
         INFO("the peer prefills; nothing runs locally");
-        CHECK(FindForwardBatch(plan)->request_ids.size() == 0u);
+        CHECK(FindForwardBatch(plan)->request_ids.empty());
     }
 }
 

@@ -2917,7 +2917,9 @@ TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
     auto probe = coordinator_.Prober().ProbePrefix(prefix);
     REQUIRE(probe.device.num_common_tokens == 2 * kP);
     std::vector<BlockTable> next(4);
-    REQUIRE(AdmitForTest(coordinator_, next, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}));
+    const bool admitted =
+        AdmitForTest(coordinator_, next, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}).has_value();
+    REQUIRE(admitted);
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     // The rotation needs its old input's parents. The newer State at 12
     // cannot replace the checkpoint at 8 for a branch that diverges there.
@@ -3066,7 +3068,9 @@ TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
     REQUIRE(probe.device.num_common_tokens == 18);
     REQUIRE(probe.device.tail.has_value());
     std::vector<BlockTable> tables(4);
-    REQUIRE(AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{6}}));
+    const bool admitted =
+        AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{6}}).has_value();
+    REQUIRE(admitted);
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
                          GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{.num_computed_tokens = 24}));
@@ -3296,7 +3300,9 @@ TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
         coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = a_prompt, .tokens = a, .max_tokens = 2 * kP});
     REQUIRE(probe.device.num_common_tokens == 2 * kP);
     std::vector<BlockTable> a_tables(4);
-    REQUIRE(AdmitForTest(coordinator_, a_tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}));
+    const bool admitted =
+        AdmitForTest(coordinator_, a_tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}).has_value();
+    REQUIRE(admitted);
     REQUIRE(AdmitForTest(coordinator_, a_tables, coordinator_.Prober().ProbePrefix({}),
                          GroupDemand{.extent = DenseGrowth{kP}},
                          RequestProgress{.completed_pages = CompletedPages{.prefix_hashes = a_hashes,

@@ -951,11 +951,12 @@ TEST_CASE("ShadowOccupancy.OnlyRetainedTailsFundNewBlocksAndRestoringVictimsUndo
     CacheEvictionPlan plan{host, groups};
     CHECK_FALSE(plan.Fits(demand));
     std::size_t next = 0;
-    REQUIRE(plan.SelectUntilFits(demand, [&] {
+    const bool fits = plan.SelectUntilFits(demand, [&] {
         if (next == blocks.size()) return false;
         plan.Remove(0, blocks[next++]->Location());
         return true;
-    }));
+    });
+    REQUIRE(fits);
     CHECK(next == 3);
     plan.Restore(0, blocks[0]->Location());
     CHECK(plan.Fits(demand));
@@ -1025,11 +1026,12 @@ TEST_CASE("ShadowOccupancy.RemovingOneKvCanReleaseSeveralParentsAndUndoAllOfThem
 
     CacheEvictionPlan plan{host, groups};
     std::size_t next = 0;
-    REQUIRE(plan.SelectUntilFits(demand, [&] {
+    const bool fits = plan.SelectUntilFits(demand, [&] {
         if (next == live.size()) return false;
         plan.Remove(0, live[next++]->Location());
         return true;
-    }));
+    });
+    REQUIRE(fits);
     CHECK(next == 1);
     for (std::size_t i = next; i < live.size(); ++i) plan.Remove(0, live[i]->Location());
     demand[0].blocks_by_bucket[0] = 20;
@@ -1163,7 +1165,8 @@ TEST_CASE("BlockTableAccounting.SharedPrefixParentsCountOnceAcrossRequests") {
     PrefixProbe prefix = coordinator.Prober().ProbePrefix(ch);
     REQUIRE(prefix.device.num_common_tokens == 8);
     std::vector<BlockTable> b(1);
-    REQUIRE(AdmitForTest(coordinator, b, std::move(prefix), GroupDemand{}));  // prefix hit, no new blocks
+    const bool admitted = AdmitForTest(coordinator, b, std::move(prefix), GroupDemand{}).has_value();
+    REQUIRE(admitted);  // prefix hit, no new blocks
     REQUIRE(b[0].NumBlocks() == 2);
 
     // a and b share the same two cache blocks (hence the same two parents):
