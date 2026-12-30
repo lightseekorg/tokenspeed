@@ -21,6 +21,8 @@
 """DSpark samples directly into final proposal views with anchor columns."""
 
 import importlib.util
+import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,6 +38,11 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     dspark_greedy_workspace,
     sample_dspark_block_greedy,
 )
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=90, suite="runtime-1gpu", disabled_on_runners=["amd-*"])
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 
@@ -764,7 +771,7 @@ def _assert_outer_inner_transition_matches_eager(
         )
     )
     fx.source_logits.normal_(generator=gen)
-    fx.start_pos += 31
+    fx.start_pos.add_(31)
     fx.anchors.copy_((fx.anchors + 11) % fx.vocab)
     fx.draft_probs.fill_(-5.0)
     fx.ws.kernel_ws.probs.fill_(float("nan"))
