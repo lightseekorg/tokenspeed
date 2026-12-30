@@ -238,6 +238,7 @@ class MuseIrisState:
     owned-row collective.
     """
 
+    # This is the smallest tested size that sped up both full and sliding attention.
     FP8_QKV_MIN_ROWS = 8192
 
     @staticmethod
