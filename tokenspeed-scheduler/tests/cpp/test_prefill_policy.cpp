@@ -19,6 +19,8 @@
 // SOFTWARE.
 
 #include "parameterized_test.h"
+#include <random>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -135,6 +137,56 @@ PARAMETERIZED_TEST_CASE(PrefillPolicyTest, IncompletePrefillKeepsItsPlaceWhenASh
     Prompt("B", 1024, 100000);
     CHECK(Round() == (std::vector<PrefillSlice>{{"A", 8192, 16384}}));
     CHECK(Round() == (std::vector<PrefillSlice>{{"B", 0, 1024}}));
+}
+
+// Model a cold queue in submission order. Only the head can accumulate
+// bypasses. A partially admitted row owns the start of the next round.
+// Keep lengths page-aligned so there is no replay or rounding in the oracle.
+PARAMETERIZED_TEST_CASE(PrefillPolicyTest, AdmissionTraceMatchesModel, "LocalRoles") {
+    struct PromptState {
+        std::string id;
+        int length;
+        int done = 0;
+    };
+    constexpr unsigned seed = 0x51ec7;
+    std::mt19937 rng(seed);
+    std::vector<PromptState> queue;
+    int bypasses = 0;
+    int submitted = 0;
+    for (int round = 0; round < 40; ++round) {
+        CAPTURE(seed, round, bypasses);
+        // A long head and short arrivals exercise promotion within a batch.
+        const int arrivals = round == 0 ? 6 : (round < 9 ? 3 : 0);
+        for (int i = 0; i < arrivals; ++i) {
+            const int length = submitted == 0 ? 12288 : 1024 * (1 + static_cast<int>(rng() % 6));
+            auto& item = queue.emplace_back("q" + std::to_string(submitted), length);
+            Prompt(item.id, length, 1 + 16384 * submitted);
+            ++submitted;
+        }
+
+        std::vector<PrefillSlice> expected;
+        int remaining = config_.max_scheduled_tokens;
+        while (!queue.empty() && remaining > 0 && std::ssize(expected) < config_.max_batch_size) {
+            auto next = queue.begin();
+            if (config_.enable_short_prefill_first && next->done == 0 && bypasses < 8) {
+                next = std::ranges::min_element(queue, {}, &PromptState::length);
+            }
+            if (next->done == 0) bypasses = next == queue.begin() ? 0 : bypasses + 1;
+            const int take = std::min(remaining, next->length - next->done);
+            expected.push_back({next->id, next->done, next->done + take});
+            remaining -= take;
+            next->done += take;
+            if (next->done == next->length) {
+                queue.erase(next);
+            } else {
+                std::rotate(queue.begin(), next, next + 1);
+            }
+        }
+        const auto actual = Round();
+        REQUIRE(actual == expected);
+        if (round >= 9 && expected.empty()) return;
+    }
+    FAIL("the cold queue did not drain");
 }
 
 class ExplicitPrefillPolicyTest : public PrefillPolicyTest {

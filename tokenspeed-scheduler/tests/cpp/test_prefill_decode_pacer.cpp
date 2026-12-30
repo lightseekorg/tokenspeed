@@ -22,6 +22,9 @@
 
 #include "scheduler_test.h"
 
+#include <string_view>
+#include <string>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -66,6 +69,46 @@ constexpr PrefillDecodePacer::RoundOutcome IdleRound(bool decodes_waiting) {
         .pushed_decode = false,
         .decodes_waiting = decodes_waiting,
     };
+}
+
+// Model the decision as a property of the history. P holds a decode back,
+// F has none waiting, M is mixed, D decodes, and I idles with work waiting.
+// Five rounds suffice to hit the cap and pay the full three-decode interval.
+TEST_CASE("PrefillDecodePacerTest.DecodeDebtMatchesModel") {
+    constexpr std::string_view alphabet = "PFMDI";
+    constexpr std::array actions{PrefillOnly(true), PrefillOnly(false), MixedRound(true), DecodeOnly(),
+                                 IdleRound(true)};
+    constexpr int depth = 5;
+    constexpr int histories = [&] {
+        int count = 1;
+        for (int i = 0; i < depth; ++i) count *= actions.size();
+        return count;
+    }();
+    for (int history = 0; history < histories; ++history) {
+        PrefillDecodePacer pacer({.prefill_decode_interval = 3,
+                                  .prefill_decode_min_interval = 1,
+                                  .max_consecutive_prefill_rounds = 2,
+                                  .prefill_interval_min_decoding = 2});
+        std::string trace;
+        int code = history;
+        for (int step = 0; step < depth; ++step) {
+            const auto action = code % actions.size();
+            code /= actions.size();
+            trace += alphabet[action];
+            pacer.RecordRound(actions[action]);
+        }
+        CAPTURE(trace);
+        std::erase(trace, 'I');
+        // A capped run blocks overdue suspension until three consecutive
+        // decode-only rounds have paid it off, even if a new prefill ran.
+        const auto paid = trace.rfind("DDD");
+        const auto capped = trace.rfind("PP");
+        const bool held = capped != std::string::npos && (paid == std::string::npos || capped > paid);
+        const bool owes = trace.find_first_of("PFM") != std::string::npos && !trace.ends_with("DDD");
+        REQUIRE(pacer.OwesDecodeRound(State(1, true)) == trace.ends_with("PP"));
+        REQUIRE(pacer.OwesDecodeRound(State(2, false)) == owes);
+        REQUIRE(pacer.OwesDecodeRound(State(2, true)) == (held || (owes && !trace.ends_with("D"))));
+    }
 }
 
 TEST_CASE("PrefillDecodePacerTest.DisabledByDefaultNeverOwesDecodes") {

@@ -20,6 +20,8 @@
 
 #include "scheduler_test.h"
 
+#include <random>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <initializer_list>
@@ -94,6 +96,64 @@ void RecordFor(CheckpointTree& tree, const Checkpoint& point, CheckpointTree::Re
 void Record(CheckpointTree& tree, const Checkpoint& point, CheckpointTree::Residency residency) {
     static std::uint64_t last_epoch = 0;
     RecordFor(tree, point, residency, ++last_epoch);
+}
+
+// Rebuild the expected eviction ranks from the complete token prefixes on
+// one path after each edit. Adjacent checkpoints may share a request, and
+// an incomplete checkpoint must neither add a hop nor break that adjacency.
+TEST_CASE("CheckpointTree.EvictionIndexMatchesModel") {
+    constexpr unsigned seed = 0xcac4e;
+    std::mt19937 rng(seed);
+    CheckpointTree tree{kPage, /*leaf_distance=*/1};
+    const std::array points{Checkpoint{Sequence(4)},  Checkpoint{Sequence(5)},  Checkpoint{Sequence(8)},
+                            Checkpoint{Sequence(11)}, Checkpoint{Sequence(12)}, Checkpoint{Sequence(16)},
+                            Checkpoint{Sequence(19)}, Checkpoint{Sequence(20)}, Checkpoint{Sequence(24)}};
+    constexpr std::array states{kOnDevice, kOnHost, kOnBoth, kIncomplete, kGone};
+    std::array<CheckpointTree::Residency, points.size()> model{};
+    for (int step = 0; step < 300; ++step) {
+        const auto index = rng() % points.size();
+        const auto next = states[rng() % states.size()];
+        CAPTURE(seed, step, index);
+        if (!model[index].held && next.held) {
+            RecordFor(tree, points[index], next, 1 + index / 2);
+        } else if (model[index].held) {
+            tree.Update(points[index].Hash(), next);
+        }
+        model[index] = next;
+
+        using Ranks = std::array<std::vector<ContentHash>, CheckpointTree::kMaxDistance + 1>;
+        std::array<Ranks, 2> expected;
+        std::optional<std::size_t> last_request;
+        int distance = 0;
+        for (auto i = points.size(); i-- > 0;) {
+            CAPTURE(i);
+            const auto hash = points[i].Hash();
+            const auto& complete = model[i].complete;
+            if (complete[0] || complete[1]) {
+                const auto request = 1 + i / 2;
+                if (last_request && *last_request != request) ++distance;
+                last_request = request;
+                REQUIRE(tree.Distance(hash) == std::min(distance, CheckpointTree::kMaxDistance));
+            } else {
+                REQUIRE_FALSE(tree.Distance(hash));
+            }
+            if (distance > 1) {
+                for (std::size_t tier = 0; tier < expected.size(); ++tier) {
+                    if (complete[tier])
+                        expected[tier][std::min(distance, CheckpointTree::kMaxDistance)].push_back(hash);
+                }
+            }
+        }
+        // Check the actual eviction index, including buckets that became empty.
+        for (auto tier : {CacheTier::kDevice, CacheTier::kHost}) {
+            for (int rank = 2; rank <= CheckpointTree::kMaxDistance; ++rank) {
+                CAPTURE(tier, rank);
+                std::vector<ContentHash> actual;
+                tree.ForEachAged(tier, rank, [&](const ContentHash& hash) { actual.push_back(hash); });
+                REQUIRE(std::ranges::is_permutation(actual, expected[static_cast<std::size_t>(tier)][rank]));
+            }
+        }
+    }
 }
 
 TEST_CASE("CheckpointTree.DistanceCountsRequestsToTheNearestLeaf") {

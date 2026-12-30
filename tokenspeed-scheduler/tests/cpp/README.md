@@ -474,6 +474,22 @@ retain individual names so each seed range can be filtered and sharded.
 ./tokenspeed_scheduler_tests 'ClosedLoopRandomTest/*' --rng-seed 1234
 ```
 
+### Replay the scheduler model tests
+
+Run `./tokenspeed_scheduler_tests '*MatchesModel*'` to compare scheduler decisions
+against small reference models. Pass a full name from `--list-tests --verbosity quiet`
+to isolate one configuration. The traces have fixed inputs independent of
+Catch2's test order. Failures report the action history or the seed and step.
+
+- Cold prompts exercise FIFO and short-first selection, bypass protection,
+  resident precedence and per-row token budgets on the P and fused roles.
+- The pacer is checked against every five-round history of five actions,
+  including capped prefill runs and mixed rounds.
+- A linear sequence of related prompts supplies the expected device and host
+  eviction buckets after checkpoint publication, tier changes and removal.
+- A request-slot ownership ledger follows moves, releases, unbound reservations
+  and generation changes across repeated allocations.
+
 ### Reproduce ASan and UBSan locally
 
 To reproduce the `asan-ubsan` job, run:

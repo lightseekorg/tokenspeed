@@ -20,12 +20,93 @@
 
 #include "scheduler_test.h"
 
+#include <string>
+#include <random>
+#include <cstdint>
+#include <array>
 #include <utility>
 
 #include "resource/allocator/req_pool_allocator.h"
 #include "cache_event_test_sink.h"
 
 namespace tokenspeed::test {
+
+// Track logical admissions independently of handle and physical slot reuse.
+// A move onto a live handle retires its old owner without assigning the
+// source again. Dropping an unbound reservation advances only its generation.
+TEST_CASE("ReqPoolAllocatorTest.SlotReuseMatchesModel") {
+    constexpr unsigned seed = 0x5107;
+    std::mt19937 rng(seed);
+    constexpr int capacity = 4;
+    RecordingCacheEventSink sink;
+    ReqPoolAllocator pool(capacity);
+    pool.SetEventSink(&sink);
+    std::array<ReqPoolIndex, capacity> handles;
+    struct Slot {
+        std::uint64_t generation = 0;
+        std::uint64_t owner = 0;
+        bool live = false;
+    };
+    std::array<Slot, capacity + 1> slots{};
+    std::array<int, capacity> held{};
+    int free = capacity;
+    for (int step = 1; step <= 256; ++step) {
+        const auto dst = rng() % capacity;
+        const auto src = rng() % capacity;
+        const auto before = sink.slots.size();
+        CAPTURE(seed, step, src, dst);
+        if (held[dst] == 0) {
+            auto handle = pool.Allocate();
+            const auto row = handle.slot_;
+            REQUIRE(row >= 1);
+            REQUIRE(row <= capacity);
+            auto& slot = slots[row];
+            REQUIRE_FALSE(slot.live);
+            ++slot.generation;
+            REQUIRE(handle.generation() == slot.generation);
+            REQUIRE(handle.previous_admission_id() == slot.owner);
+            if (step % 5 == 0) {
+                handle = ReqPoolIndex{};
+                REQUIRE(sink.slots.size() == before);
+                REQUIRE(pool.AvailableSlots() == free);
+                continue;
+            }
+            handle.BindOwner("reused", step);
+            slot.owner = step;
+            slot.live = true;
+            held[dst] = row;
+            handles[dst] = std::move(handle);
+            --free;
+            REQUIRE(sink.slots.size() == before + 1);
+            REQUIRE(sink.slots.back().assigned);
+            REQUIRE(sink.slots.back().slot == row);
+            REQUIRE(sink.slots.back().generation == slot.generation);
+            REQUIRE(sink.slots.back().admission_id == slot.owner);
+        } else {
+            const auto row = held[dst];
+            auto& retired = slots[row];
+            if (src != dst && held[src] != 0) {
+                handles[dst] = std::move(handles[src]);
+                held[dst] = std::exchange(held[src], 0);
+            } else {
+                handles[dst] = ReqPoolIndex{};
+                held[dst] = 0;
+            }
+            retired.live = false;
+            ++free;
+            REQUIRE(sink.slots.size() == before + 1);
+            REQUIRE_FALSE(sink.slots.back().assigned);
+            REQUIRE(sink.slots.back().slot == row);
+            REQUIRE(sink.slots.back().generation == retired.generation);
+            REQUIRE(sink.slots.back().admission_id == retired.owner);
+        }
+        REQUIRE(pool.AvailableSlots() == free);
+        for (int i = 0; i < capacity; ++i) {
+            REQUIRE(handles[i].valid() == (held[i] != 0));
+            if (held[i] != 0) REQUIRE(handles[i].slot_ == held[i]);
+        }
+    }
+}
 
 TEST_CASE("ReqPoolAllocatorTest.RAIIReleasesSlotOnDestruction") {
     ReqPoolAllocator allocator(1);
