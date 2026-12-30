@@ -2881,6 +2881,7 @@ def test_weight_update_is_refused_while_output_projections_are_gathered() -> Non
     assert "--owned-attention-output all-to-all" in reason
 
 
+@requires_gpu
 def test_weight_update_is_refused_with_decode_monokernels(bf16_default_dtype) -> None:
     """The launches and their captured graphs read weights packed after
     loading: an update would leave them on the old weights. Admission must
