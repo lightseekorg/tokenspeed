@@ -5367,6 +5367,17 @@ Every registration of the `kimi_k3` MoE-tail API keeps this contract.
   attention-residual block partial, complete before the launch. The launch
   writes that layer's normalized attention input with the separate
   combine's reduction order and roundings.
+- With `attn_norm`, given only where `kimi_k3_moe_tail_applies_attn_norm`
+  holds for the layer, the attention output is a KDA layer's raw recurrence
+  output, and the launch applies the layer's gated output norm as it stages
+  those rows, bit for bit the separate norm launch
+  (`apply_kda_output_norm`). The gfx950 kernel takes it at every row count
+  it serves, with int32 gate offsets (the build rejects a gate stride that
+  overflows them). Its registration applies the norm for a request width
+  only where the KDA verify applies it inline
+  (`kda_retained_verify_fuses_output_norm_gfx950`) at none of the row counts
+  the tail takes: there the tail saves the norm's own launch, and elsewhere
+  the norm stays in the verify.
 
 #### Algorithm
 
@@ -5400,6 +5411,13 @@ projections add into the exchanged layer output. Each task issues its weight
 loads before it waits on its inputs, and a gate/up task past the union reads
 nothing. The kernel is modified from sgl-amd-mono (Apache License 2.0);
 see `THIRDPARTYNOTICES`.
+
+With the gated norm, each output-projection workgroup normalizes the
+attention rows as it stages them in LDS: 32 head rows of 128 values at a
+time, each head row reduced in its own lanes in the separate norm's order.
+Where the rows end inside a chunk, its remaining head rows load zeros and
+stage past the step's rows, in LDS that no other stage uses before the
+projection's GEMVs finish.
 
 ### gfx950 Kimi-K3 KDA front
 
