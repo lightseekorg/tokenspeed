@@ -3238,10 +3238,12 @@ def mv_fp8_weight_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Return whether a caller that also holds a 16-bit copy of the weight
     should project ``x``'s rows through :func:`mv_fp8_weight`.
 
-    Past ``MV_FP8_WEIGHT_MAX_M`` rows the 16-bit GEMM is faster (timings in
-    the README), and platforms without a dedicated kernel run the portable
-    Torch reference, which upcasts the weight in chunks. Under a kernel
-    override it never holds, as for :func:`mv_rmsnorm`.
+    It holds for up to ``MV_FP8_WEIGHT_MAX_M`` rows where a dedicated kernel
+    serves them. That cutoff is fixed, not measured per shape: one row past
+    it, the 16-bit GEMM was faster for an LM head on gfx950 (timings in the
+    README). Platforms without a dedicated kernel run the portable Torch
+    reference, which upcasts the weight in chunks. Under a kernel override it
+    never holds, as for :func:`mv_rmsnorm`.
 
     Args:
         x: ``[M, K]`` 16-bit activations.
