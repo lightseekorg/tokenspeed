@@ -38,6 +38,11 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat, LatentKVCache
+from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import (
+    mv_gate_rmsnorm_gated_sigmoid,
+    mv_gate_rmsnorm_gated_sigmoid_supported,
+)
 from tokenspeed_kernel.ops.model.glm53_flash.monokernel import (
     Glm53FlashDsaCaches,
     Glm53FlashDsaFront,
@@ -80,11 +85,13 @@ from tokenspeed.runtime.layers.attention.kv_cache.hybrid_glm53_flash import (
     HybridGlm53FlashTokenToKVPool,
 )
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
+from tokenspeed.runtime.layers.conv import Conv2dLayer, Conv3dLayer
 from tokenspeed.runtime.layers.dense.fp8 import (
     GroupFp8Rows,
     apply_on_rows,
     takes_group_fp8_rows,
 )
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, LayerNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -128,7 +135,6 @@ from tokenspeed.runtime.models.glm53_flash_monokernel import (
     Glm53FlashFfnMonokernelLayer,
     Glm53FlashMonokernel,
     monokernel_layer_ids,
-    tokens_per_request,
 )
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
@@ -157,7 +163,7 @@ class Glm53FlashVisionPatchEmbed(nn.Module):
             self.patch_size,
             self.patch_size,
         )
-        self.proj = nn.Conv3d(
+        self.proj = Conv3dLayer(
             config.in_channels,
             config.hidden_size,
             kernel_size=kernel_size,
@@ -314,11 +320,12 @@ class Glm53FlashVision(nn.Module):
             config.hidden_size,
             eps=config.rms_norm_eps,
         )
-        self.downsample = nn.Conv2d(
+        self.downsample = Conv2dLayer(
             config.hidden_size,
             config.out_hidden_size,
             kernel_size=config.spatial_merge_size,
             stride=config.spatial_merge_size,
+            disable_linear=False,
         )
         self.merger = Glm53FlashVisionPatchMerger(config)
 
@@ -394,6 +401,21 @@ class Glm53FlashVision(nn.Module):
         hidden_states = self.downsample(hidden_states).flatten(1)
         return self.merger(hidden_states)
 
+    def make_warmup_items(self) -> list[MultimodalDataItem]:
+        """Build one image on the tower's native grid."""
+        side = self.config.image_size // self.config.patch_size
+        return [
+            MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=torch.zeros(
+                    side * side,
+                    self.patch_embed.proj.weight[0].numel(),
+                    dtype=self.dtype,
+                ),
+                model_specific_data={"image_grid_thw": torch.tensor([[1, side, side]])},
+            )
+        ]
+
     def embed_media(self, items: list[MultimodalDataItem]) -> torch.Tensor:
         if not items:
             return torch.empty(
@@ -449,7 +471,10 @@ class Glm53FlashMoE(MoEBlock):
                 f"EP size {mapping.moe.ep_size} is greater than the number of "
                 f"experts {config.n_routed_experts}."
             )
-        gate = MoEGate(config=config, prefix=add_prefix("gate", prefix))
+        # BF16 logits, as in the fused router and the decode monokernel.
+        gate = MoEGate(
+            config=config, prefix=add_prefix("gate", prefix), float32_logits=False
+        )
         experts = MoELayer(
             top_k=config.num_experts_per_tok,
             num_experts=config.n_routed_experts,
@@ -508,6 +533,7 @@ class Glm53FlashMoE(MoEBlock):
                 MoEBlockFusion.FINALIZE_ADD_SHARED,
                 MoEBlockFusion.ROUTER_TOPK,
                 MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,
+                MoEBlockFusion.SHARED_ADD_IN_ALLREDUCE,
             ),
         )
 
@@ -714,7 +740,9 @@ class Glm53FlashKDA(nn.Module):
             self.fused_qkvbfg_a_split_sizes,
             dim=-1,
         )
-        output_gate = self.g_b_proj(g_a)[0]
+        # Decode rows project the output gate inside the gated norm's launch.
+        gate_in_norm = self._output_norm_projects_gate(g_a)
+        output_gate = None if gate_in_norm else self.g_b_proj(g_a)[0]
         # The KDA backend reads q, k and v as strided views of the projection
         # rows in every mode, so no packed copy is made.
         conv_versions = (
@@ -757,16 +785,40 @@ class Glm53FlashKDA(nn.Module):
         core_output = core_output.reshape(
             num_tokens, self.local_num_heads * self.head_dim
         )
-        core_output = rmsnorm_gated_sigmoid(
-            core_output.contiguous(),
-            output_gate.contiguous(),
-            self.o_norm.weight,
-            self.o_norm.variance_epsilon,
-            self.local_num_heads,
-            self.head_dim,
-            enable_pdl=pdl_enabled(),
-        )
+        if gate_in_norm:
+            # Bit for bit the g_b_proj GEMV and the gated norm below.
+            core_output = mv_gate_rmsnorm_gated_sigmoid(
+                core_output.contiguous(),
+                g_a,
+                self.g_b_proj.weight,
+                self.o_norm.weight,
+                self.o_norm.variance_epsilon,
+            )
+        else:
+            core_output = rmsnorm_gated_sigmoid(
+                core_output.contiguous(),
+                output_gate.contiguous(),
+                self.o_norm.weight,
+                self.o_norm.variance_epsilon,
+                self.local_num_heads,
+                self.head_dim,
+                enable_pdl=pdl_enabled(),
+            )
         return self.o_proj(core_output, out=out)[0]
+
+    def _output_norm_projects_gate(self, g_a: torch.Tensor) -> bool:
+        """Whether one launch can run ``g_b_proj`` on ``g_a`` and the gated
+        output norm: ``g_b_proj``'s own matmul must be the GEMV that launch
+        reproduces."""
+        method = self.g_b_proj.quant_method
+        return (
+            type(method) is UnquantizedLinearMethod
+            and not method.batch_invariant
+            and self.g_b_proj.bias is None
+            and mv_gate_rmsnorm_gated_sigmoid_supported(
+                g_a, self.g_b_proj.weight, self.o_norm.weight
+            )
+        )
 
 
 class Glm53FlashIndexer(GlmDsaIndexer):
@@ -880,7 +932,8 @@ class Glm53FlashIndexer(GlmDsaIndexer):
             query.contiguous(),
             scale=self.index_head_dim**-0.5,
         )
-        gate = F.linear(hidden_states, self.index_kpool_compress_gate)
+        # Through the gemm registry: the decode GEMV at decode rows.
+        gate = kernel_mm(hidden_states, self.index_kpool_compress_gate)
         return Glm53FlashIndexerOutput(
             query=query,
             key=key,
@@ -947,8 +1000,11 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         )
         self._decode_topk_indices_buffer: torch.Tensor | None = None
         self._decode_topk_lens_buffer: torch.Tensor | None = None
-        self._retired_decode_workspaces: list[torch.Tensor] = []
         self._absorbed_kv_b_version = -1
+
+    def decode_topk_columns(self) -> int:
+        """A KPool selection's ``index_topk`` entries plus its pool's spill."""
+        return self.index_topk + self.index_kpool - 1
 
     def warmup_prefill_index_topk(
         self,
@@ -1408,7 +1464,6 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         page_table: torch.Tensor,
         q_len_per_req: int,
         decode_start: int,
-        num_tokens: int,
         num_decode_tokens: int,
         topk: int,
         query_rider: torch.Tensor | None = None,
@@ -1417,18 +1472,8 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         del topk
         if query_rider is not None or rider_ready is not None:
             raise ValueError("GLM-5.3-Flash selects no owned decode top-k")
-        writes_full_workspace = decode_start == 0 and num_decode_tokens == num_tokens
-        topk_indices = self._get_decode_topk_workspace(
-            num_tokens,
-            self.index_topk + self.index_kpool - 1,
-            indexer_output.query.device,
-            fill_value=None if writes_full_workspace else -1,
-        )
-        topk_lens = self._get_decode_topk_lens_workspace(
-            num_tokens,
-            indexer_output.query.device,
-            fill=not writes_full_workspace,
-        )
+        # The decode rows' selections, which the KPool selection writes whole.
+        topk_indices, topk_lens = self._decode_topk_workspace(num_decode_tokens)
         ctx.attn_backend.require_kpool_runtime().select_decode(
             query=indexer_output.query,
             weights=indexer_output.weights,
@@ -1446,6 +1491,7 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         return GlmDsaDecodeTopK(
             topk_indices=topk_indices,
             topk_lens=topk_lens,
+            row_start=decode_start,
         )
 
     def _compute_prefill_topk_indices(
@@ -1476,8 +1522,10 @@ def _reduce_mhc_post(
     all-reduced over ``group``.
 
     A sublayer output in producer-direct memory (``_all_reduce_output``)
-    reduces and post-maps in one kernel where the backend has it; any other
-    output takes the all-reduce, then the post-mapping.
+    reduces and post-maps in one kernel where the backend has it, and so
+    does one in ordinary memory (the dense MLPs') within the group's Lamport
+    two-shot (``glm53_flash_lamport_two_shot_capacities``); any other output
+    takes the all-reduce, then the post-mapping.
     """
     fused = all_reduce_mhc_post(
         hidden_states,
@@ -1489,6 +1537,39 @@ def _reduce_mhc_post(
     if fused is not None:
         return fused
     return mhc_post(all_reduce(hidden_states, group), residual_streams, post, comb)
+
+
+def glm53_flash_lamport_two_shot_capacities(
+    mapping: Mapping, hidden_size: int, max_decode_tokens: int
+) -> dict[Group, int]:
+    """The groups whose decode all-reduces take the Lamport two-shot, with
+    the most elements one carries: every rank of a decode or verify forward,
+    ``max_decode_tokens`` rows of ``hidden_size``.
+
+    Every attention and MLP output reduces with the mHC post
+    (``_reduce_mhc_post``), on the attention TP, dense TP and MoE TP-EP
+    groups. Where the backend prepares the two-shot (gfx950 TP4), those
+    reduce and post-map in one launch whether the output is producer-direct
+    (attention, MoE) or ordinary (the dense MLPs, which then skip the staging
+    copy). At decode sizes it beats both the fused pull and the staged
+    reduce followed by a separate post; larger payloads (prefill chunks)
+    keep the pull.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Width of the reduced rows.
+        max_decode_tokens: Most token rows of a decode or verify forward.
+
+    Returns:
+        Each group of more than one rank, in the mapping's role order, with
+        its capacity in elements.
+    """
+    groups = (mapping.attn.tp_group, mapping.dense.tp_group, mapping.moe.tp_ep_group)
+    return {
+        group: max_decode_tokens * hidden_size
+        for group in dict.fromkeys(groups)
+        if len(group) > 1
+    }
 
 
 class Glm53FlashDecoderLayer(nn.Module):
@@ -1800,6 +1881,7 @@ class Glm53FlashDecoderLayer(nn.Module):
         hidden_states, residual = self.comm_manager.input_reduce_norm(
             hidden_states,
             residual,
+            ctx=None,
         )
         hidden_states = self._attention(positions, hidden_states, None, ctx, None)
         if ctx.draft_narrowing is not None:
@@ -1810,6 +1892,15 @@ class Glm53FlashDecoderLayer(nn.Module):
             ctx,
         )
         hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
+        if self.defers_moe_combine(hidden_states.shape[0], ctx):
+            # The fused all-reduce + norm that consumes the layer's output
+            # (the next input norm or the final norm) combines it.
+            return (
+                self.mlp.forward_deferred_combine(
+                    hidden_states, num_global_tokens, max_num_tokens_per_gpu
+                ),
+                residual,
+            )
         if self.is_moe_layer:
             hidden_states = self.mlp(
                 hidden_states,
@@ -1825,12 +1916,21 @@ class Glm53FlashDecoderLayer(nn.Module):
         )
         return hidden_states, residual
 
+    def defers_moe_combine(self, num_tokens: int, ctx: ForwardContext) -> bool:
+        """Whether this layer returns its MoE output uncombined, for the
+        fused all-reduce after it to combine (``MoEBlock.defers_combine``)."""
+        return (
+            self.is_moe_layer
+            and self.mlp.defers_combine(num_tokens)
+            and self.comm_manager.should_fuse(num_tokens, ctx=ctx)
+        )
+
 
 class Glm53FlashMonokernelDecoderLayer(
     Glm53FlashFfnMonokernelLayer, Glm53FlashDecoderLayer
 ):
-    """A MoE layer whose served decode steps run the FFN half as one
-    monokernel launch (``--decode-monokernel``)."""
+    """A layer whose served decode steps run the FFN half as one monokernel
+    launch (``--decode-monokernel``)."""
 
 
 class Glm53FlashModel(nn.Module):
@@ -1855,7 +1955,7 @@ class Glm53FlashModel(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
         self.alt_stream = torch.cuda.Stream() if torch.cuda.is_available() else None
-        # With --decode-monokernel the MoE layers take the monokernel class.
+        # With --decode-monokernel the layers take the monokernel class.
         launched = (
             set(monokernel_layer_ids(config)) if config.decode_monokernel else set()
         )
@@ -2257,7 +2357,7 @@ class Glm53FlashForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def post_quant_warmup(self) -> None:
-        """Pack the MoE layers' FFN launches (``--decode-monokernel``) once
+        """Pack the layers' FFN launches (``--decode-monokernel``) once
         the loaded state is final: the routed launch then holds the shared
         expert it runs."""
         model = None if self.language_model is None else self.language_model.model
@@ -2265,9 +2365,19 @@ class Glm53FlashForConditionalGeneration(nn.Module):
             return
         if self.monokernel is None:
             self.monokernel = Glm53FlashMonokernel(
-                model, self.mapping, tokens_per_request()
+                model, self.mapping, model.config.decode_tokens_per_request
             )
         self.monokernel.pack()
+
+    def lamport_two_shot_capacities(self, max_decode_tokens: int) -> dict[Group, int]:
+        """The groups whose decode all-reduces take the Lamport two-shot
+        (``glm53_flash_lamport_two_shot_capacities``); startup reserves and
+        prepares them. None in encoder-only mode."""
+        if self.language_model is None:
+            return {}
+        return glm53_flash_lamport_two_shot_capacities(
+            self.mapping, self.language_model.config.hidden_size, max_decode_tokens
+        )
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Allocate the launches' mailbox on the Iris heap (which must happen

@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
 from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
+    try_mhc_decode_boundary_quantize_fp8,
 )
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -886,6 +887,38 @@ def mhc_init(
     return kernel(hidden, hc_mult)
 
 
+def mhc_stream_mean(residual: _torch.Tensor) -> _torch.Tensor:
+    """Average mHC residual streams in FP32 and round to the input dtype.
+
+    Args:
+        residual: Floating point residual streams ``[rows, streams, hidden_size]``.
+
+    Returns:
+        Contiguous tensor ``[rows, hidden_size]`` with the same dtype and device
+        as ``residual``.
+    """
+    if residual.ndim != 3 or residual.shape[1] < 1:
+        raise ValueError("mhc_stream_mean requires [rows, streams >= 1, hidden_size]")
+    rows, streams, hidden_size = residual.shape
+    if rows == 0 or hidden_size == 0:
+        return residual.new_empty((rows, hidden_size))
+    if residual.device.type not in ("cuda", "npu"):
+        return residual.mean(dim=1)
+    kernel = select_kernel(
+        "residual",
+        "mhc_stream_mean",
+        format_signature(residual=dense_tensor_format(residual.dtype)),
+        traits={
+            "hc_mult": int(streams),
+            "hidden_dimension_contiguous": residual.stride(2) == 1,
+            "inputs_on_same_gpu": True,
+        },
+        override=None,
+        solution=None,
+    )
+    return kernel(residual)
+
+
 def mhc_mixes(
     residual: _torch.Tensor,
     weight: _torch.Tensor,
@@ -1019,6 +1052,7 @@ def try_mhc_shifted_post_pre_norm(
             "residual",
             "mhc_shifted_post_pre_norm",
             format_signature(residual=dense_tensor_format(residual.dtype)),
+            features=frozenset({"canonical_mhc_boundary"}),
             traits=None,
             override=None,
             solution=None,
@@ -1173,7 +1207,11 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
             "residual",
             "mhc_shifted_post_pre_norm_quantize_fp8",
             format_signature(residual=dense_tensor_format(residual.dtype)),
-            features={"routed_fp8_output"} if routed_out is not None else frozenset(),
+            features=(
+                frozenset({"canonical_mhc_boundary", "routed_fp8_output"})
+                if routed_out is not None
+                else frozenset({"canonical_mhc_boundary"})
+            ),
             traits=None,
             override=None,
             solution=None,
@@ -1347,6 +1385,7 @@ def _try_prepared_mhc_shifted_post_pre_norm(
                 residual=dense_tensor_format(residual.dtype),
                 weight=dense_tensor_format(weight.dtype),
             ),
+            features=frozenset({"canonical_mhc_boundary"}),
             traits={
                 "buffer_offsets_fit_int32": residual.numel() < 2**31,
                 "hc_mult": 4,
@@ -1715,6 +1754,9 @@ import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
 from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
     set_gated_residual_workspace_region,
 )
+from tokenspeed_kernel.ops.residual.gated_blend import (  # noqa: E402
+    gated_blend_rmsnorm,
+)
 from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402
     boundary_gathers_mailbox,
     post_norm_residual_pre_norm,
@@ -1737,6 +1779,7 @@ __all__ = [
     "attn_res_fwd",
     "attn_res_fwd_available",
     "boundary_gathers_mailbox",
+    "gated_blend_rmsnorm",
     "gated_residual_combine",
     "gated_residual_finalize_combine_norm",
     "gated_residual_mix",
@@ -1748,6 +1791,7 @@ __all__ = [
     "mhc_mixes",
     "mhc_post",
     "mhc_pre",
+    "mhc_stream_mean",
     "pad_gated_residual_projection_weight",
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",
@@ -1758,6 +1802,7 @@ __all__ = [
     "set_gated_residual_workspace_region",
     "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
+    "try_mhc_decode_boundary_quantize_fp8",
     "try_mhc_pre_quantize_fp8",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
@@ -1769,21 +1814,41 @@ __all__ = [
 ]
 
 
-def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps):
+def _tensors_overlap(a: _torch.Tensor, b: _torch.Tensor) -> bool:
+    """Returns whether two contiguous same-device tensors share bytes."""
+    a_bytes = a.nbytes
+    b_bytes = b.nbytes
+    if a_bytes == 0 or b_bytes == 0:
+        return False
+    a_start = a.data_ptr()
+    b_start = b.data_ptr()
+    return a_start < b_start + b_bytes and b_start < a_start + a_bytes
+
+
+def normalized_dot_gate(
+    residual, key_value, query_weight, key_weight, mask, eps, *, out=None
+):
     """Add a shared value to residual streams using a normalized dot gate.
 
     Args:
-        residual: Contiguous BF16 residual streams [...,C,H].
-        key_value: BF16 [...,(C+1)*H], holding C keys followed by a shared value.
-        query_weight: BF16 query normalization weights [C,H].
-        key_weight: BF16 key normalization weights [C,H].
-        mask: Boolean [...] participation mask; false rows pass through unchanged.
+        residual: Contiguous BF16 residual streams ``[..., C, H]``.
+        key_value: BF16 ``[..., (C + 1) * H]``, holding C keys followed by a
+            shared value.
+        query_weight: BF16 query normalization weights ``[C, H]``.
+        key_weight: BF16 key normalization weights ``[C, H]``.
+        mask: Boolean ``[...]`` participation mask; false rows pass through
+            unchanged.
         eps: Positive epsilon for both RMS normalizations.
+        out: Optional contiguous BF16 destination matching ``residual`` shape
+            and device. Must either alias ``residual`` at the exact same
+            address for an in-place update or be memory-disjoint from all
+            inputs.
 
     Returns:
-        BF16 [...,C,H]. Each stream uses sigmoid(signed_sqrt(dot)) as its
-        value gate; dot is the weighted normalized dot divided by sqrt(H).
-        The square-root magnitude is floored at sqrt(1e-6), matching Engram.
+        BF16 ``[..., C, H]`` (``out`` when supplied). Each stream uses
+        ``sigmoid(signed_sqrt(dot))`` as its value gate; ``dot`` is the
+        weighted normalized dot divided by ``sqrt(H)`` with square-root
+        magnitude floored at ``sqrt(1e-6)``, matching Engram.
     """
     if residual.ndim < 3 or min(residual.shape[-2:]) < 1:
         raise ValueError("normalized_dot_gate requires residual [...,C,H]")
@@ -1810,6 +1875,26 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         raise ValueError(
             "normalized_dot_gate requires contiguous colocated BF16 accelerator operands"
         )
+    if out is not None:
+        if (
+            out.shape != residual.shape
+            or out.dtype != residual.dtype
+            or out.device != residual.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "normalized_dot_gate out must be contiguous BF16 matching residual"
+            )
+        if (
+            out.data_ptr() != residual.data_ptr() and _tensors_overlap(out, residual)
+        ) or any(
+            _tensors_overlap(out, src)
+            for src in (key_value, query_weight, key_weight, mask)
+        ):
+            raise ValueError(
+                "normalized_dot_gate out must alias residual exactly or be "
+                "disjoint from all inputs"
+            )
     kernel = select_kernel(
         "residual",
         "normalized_dot_gate",
@@ -1818,4 +1903,4 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         override=None,
         solution=None,
     )
-    return kernel(residual, key_value, query_weight, key_weight, mask, eps)
+    return kernel(residual, key_value, query_weight, key_weight, mask, eps, out=out)

@@ -31,6 +31,7 @@ from unittest.mock import Mock
 # Executed as a script by run_ci_suite: the test dir must be importable.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest  # noqa: E402
+import torch  # noqa: E402
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
@@ -66,6 +67,9 @@ class _Holder:
         self.name, self.log, self.token_to_kv_pool = name, log, pool
         self.draft_model_runner = SimpleNamespace(model="draft model")
 
+    def init_cuda_graph_state(self, max_bs, **kwargs):
+        pass
+
     def set_cache_pool(self, pool):
         self.token_to_kv_pool = pool
         self.log.append((self.name, "set_cache_pool", pool))
@@ -78,9 +82,10 @@ class _Holder:
         )
 
 
-def _executor(monkeypatch, log, *, with_draft: bool):
+def _executor(monkeypatch, log, *, with_draft: bool, capture_stream=None):
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cuda"
+    executor._capture_stream = capture_stream
     executor.memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=False, device="cpu"
     )
@@ -178,6 +183,30 @@ def test_a_rebind_republishes_every_holder_onto_the_new_pools(monkeypatch, with_
                 assert held is target or held is draft, name
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_rebinding_reuses_the_capture_stream_for_stream_local_workspaces(monkeypatch):
+    from test.runtime.test_adaptive_verify_config import executor_config
+
+    from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+
+    capture_stream = torch.cuda.Stream()
+    executor = _executor(
+        monkeypatch, [], with_draft=False, capture_stream=capture_stream
+    )
+    monkeypatch.setattr(module, "ForwardStepRunner", ForwardStepRunner)
+    executor.config = executor_config(adaptive=False)
+    executor.config.device = "cuda"
+    streams = set()
+    for tag in ("probe", "serving", "reload", "rollback"):
+        pool = _pool(tag)
+        pool.arena.cache_group_specs = ()
+        executor.set_cache_pool(pool, None)
+        with torch.cuda.stream(executor.forward_step.stream):
+            streams.add(torch.cuda.current_stream().cuda_stream)
+        executor.forward_step.release_graphs()
+    assert streams == {capture_stream.cuda_stream}
+
+
 def test_a_rebind_to_an_unconsumable_pool_fails_where_it_happens(monkeypatch):
     executor = _executor(monkeypatch, [], with_draft=False)
     with pytest.raises(RuntimeError, match="missing"):
@@ -216,8 +245,8 @@ def test_capture_hands_both_owners_the_entries_and_the_drafter_its_window(
     executor.prefill_graph = SimpleNamespace(
         disable=False,
         capture_buckets=[16],
-        capture=lambda wrapper, *, entries, observer: seen.append(
-            ("prefill", entries, observer, wrapper)
+        capture=lambda wrapper, *, entries, observer, prefill_archive: seen.append(
+            ("prefill", entries, observer, wrapper, prefill_archive)
         ),
     )
     executor.drafter = SimpleNamespace(
@@ -236,7 +265,7 @@ def test_capture_hands_both_owners_the_entries_and_the_drafter_its_window(
 
     assert seen == [
         ("decode", 3, observer),
-        ("prefill", 3, observer, executor.forward_step),
+        ("prefill", 3, observer, executor.forward_step, None),
         ("drafter", "stream", "window:prefill:drafter"),
     ]
 

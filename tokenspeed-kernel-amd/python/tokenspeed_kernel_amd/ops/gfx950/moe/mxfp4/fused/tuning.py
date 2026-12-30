@@ -34,7 +34,10 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _SWIZZLE_K_S_INNER,
     _TCP_INFLIGHT_CAP_BYTES,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import B_LAYOUT_GDOT128
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
+    B_LAYOUT_GDOT128,
+    weights_read_once,
+)
 
 
 class _GroupedMoEConfig(NamedTuple):
@@ -53,6 +56,9 @@ class _GroupedMoEConfig(NamedTuple):
     use_minimum_route_chunks: bool
     runtime_rows: bool
     wide_tiles: bool
+    # Both warmup enumerators key on this configuration, including the
+    # cache policy even when the tile stays the same across its boundary.
+    weight_nt: bool = False
 
 
 # Finalized package prefill (precomputed routes, E2M1 activations), same key
@@ -157,8 +163,8 @@ _GROUPED_MOE_CONFIGS = {
         ),
         # 64-row blocks on the wide tiles. Measured faster than the general
         # tiles from 3k to 24k rows (one EP rank, served facade) and checked
-        # at 192-2k and 32k-64k rows (see the MoE README). Deferred calls of
-        # at most 256 rows take the route tiles before this table. The upper
+        # at 192-2k and 32k-64k rows (see the MoE README). Through 256 rows
+        # most deferred plans take route tiles before this table. The upper
         # bound is the stage-1 launcher's: token-order E2M1 rows of 2,048
         # bytes must span less than 2^31 bytes.
         (
@@ -175,6 +181,19 @@ _GROUPED_MOE_CONFIGS = {
     )
     for local_experts in (32, 64)
 }
+
+# On the deferred EP4 wide GDOT128 path, one histogram with nine 256-route
+# scatter programs saved 4.04 us per layer (2.19%) through the owner reduction
+# on MI355X. This covers up to 36 eight-token verify blocks. At 289 rows a
+# tenth scatter program competes for the same atomic counters. Keep that
+# unmeasured schedule and other GEMM layouts on their existing sort.
+# Key: hidden, intermediate, local/global experts, top-k.
+_LOCAL_ROUTE_MAP_ROWS = {(4096, 4096, 64, 256, 8): range(257, 289)}
+
+# Muse Spark's concentrated routing reuses one expert across several 32-row
+# groups. From 192 rows the wide GEMMs can share each weight tile across 64
+# rows. Keep route tiles for generic plans where uniform traffic favors them.
+_CONCENTRATED_WIDE_ROWS = {(4096, 4096, 64, 256, 8): range(192, 257)}
 
 # SiTU package prefill, same key and entries; rows outside every range keep the
 # density-based fallback.
@@ -564,22 +583,25 @@ def _select_grouped_moe_config(
             table = _GROUPED_FINALIZE_MOE_CONFIGS
     for min_rows, max_rows, config in table.get(shape, ()):
         if min_rows <= num_tokens <= max_rows:
-            return config
-    if activation_format == "e4m3":
-        return _GroupedMoEConfig(
-            32 if num_tokens <= 2048 else 64,
-            8,
+            break
+    else:
+        if activation_format == "e4m3":
+            block_m = 32 if num_tokens <= 2048 else 64
+            warps = 8
+        else:
+            block_m = _select_grouped_moe_block_m(num_tokens, top_k, num_experts)
+            warps = max(1, block_m // 32)
+        config = _GroupedMoEConfig(
+            block_m,
+            warps,
             use_minimum_route_chunks=False,
             runtime_rows=False,
             wide_tiles=False,
         )
-    block_m = _select_grouped_moe_block_m(num_tokens, top_k, num_experts)
-    return _GroupedMoEConfig(
-        block_m,
-        max(1, block_m // 32),
-        use_minimum_route_chunks=False,
-        runtime_rows=False,
-        wide_tiles=False,
+    # The sort drops nonlocal routes on EP ranks. Estimate density before
+    # filtering, using global routes and global experts for both stages.
+    return config._replace(
+        weight_nt=weights_read_once(num_tokens, top_k, num_experts, config.block_m)
     )
 
 
@@ -598,8 +620,8 @@ def package_prefill_row_families(
     Covers all-local experts with precomputed routes and E2M1 activations, as
     the sorted gate/up and down halves run them. Compile-time values follow
     the grouped configuration, the sort's route tile width, and the divisibility
-    by 16 that Triton keys on for the runtime route count. The token count
-    is not specialized on, so it does not split the families.
+    by 16 that Triton keys on for the runtime route count. The configuration
+    includes the row-dependent weight cache policy for both GEMMs.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import route_chunks
 

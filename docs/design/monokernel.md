@@ -68,17 +68,30 @@ the attention core and the output projections first. Its compressor and
 indexer, when it has them, run between the launches with the regular code,
 and the attention backend hands the core the regular path's window slots
 and top-k selection. Every layer follows the same
-all-or-none rule for its parts. GLM-5.3-Flash launches the FFN half of each
-MoE layer (3-44) the same way, and a launch before another MoE layer also
-computes that layer's attention mixes and input; before a DSA layer it also
-runs that layer's attention front (the projections, norms and indexer
-projections, the absorbed query, and the layer's MLA cache and KPool
-writes), and the DSA layer runs its top-k selection, sparse core and
-`o_proj` with the regular code between the launches, as DeepSeek V4.1's
-indexer runs between its. Its three dense layers keep the regular code, so
-the first launch starts from layer 2's output and the regular attention
-pre-mapping. Its launches serve steps of up to 12 rows: past them the
-regular kernels' expert scheduling streams the weights faster.
+all-or-none rule for its parts. GLM-5.3-Flash launches the FFN half of
+each layer the same way, its three dense layers (0-2) as well as its MoE
+layers (3-44): one plan whose dense MLP stages take the router's and the
+experts' place, with the same seams and mailbox layout; past two rows both
+hand the join their partials as zero-sentinel words (below). A launch before
+another layer also computes that layer's attention mixes and input; before
+a DSA layer it also runs that layer's attention front (the projections,
+norms and indexer projections, the absorbed query, and the layer's MLA
+cache and KPool writes), and the DSA layer runs its top-k selection, sparse
+core and `o_proj` with the regular code between the launches, as DeepSeek
+V4.1's indexer runs between its. Layer 0's attention starts from the
+regular attention pre-mapping. A step launches 45 times, an odd count, so
+its last launch and the next step's first take the same peer copy: the
+regular collectives between them (the embedding's and the logits') keep
+the ranks within one launch. The zero-sentinel words have one copy and
+need no parity. Its launches serve steps of up to 12 rows:
+past them the regular kernels' expert scheduling streams the weights
+faster. A step's rows are whole requests of one token in plain decode or of
+a verify's draft tokens under speculation (the text config's
+`decode_tokens_per_request`, which `ModelConfig` sets from the speculative
+algorithm: without one, `--speculative-num-draft-tokens` still holds a
+default count). A row count a packed launch refuses (`refusals`: a DSA front
+on one row) keeps the regular path, since a step launches every layer or
+none.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a
@@ -126,21 +139,26 @@ when a layer other than a boundary layer cannot be packed after loading. The
 switch never serves such a layer without its kernel. A draft model with
 monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
-Spark target, the MTP draft of a Qwen3.8 target) and follows the same rule:
-when a piece of it cannot be packed, startup fails and names each piece and
-why. Every other draft keeps the regular path. The model's layer loop is the
+Spark target, the MTP drafts of Qwen3.8 and GLM Loop targets) and follows the
+same rule: when a piece of it cannot be packed, startup fails and names each
+piece and why. Every other draft keeps the regular path. The model's layer loop is the
 same with and without the switch.
 
 **Deadlock freedom comes from the plan.** Each stage reads only regions that
 an earlier stage writes, and the plan checks this when it is constructed.
-Every CTA runs its tasks in plan order, and all CTAs are resident (at most one
-per compute unit). So a poll waits only on work that some CTA reaches without
+Every CTA runs its tasks in plan order, and all CTAs are resident at once. One
+CTA per compute unit always is. More than one is allowed only if the waves, LDS
+and registers of the compiled kernel let them share the unit, and a test checks
+this for every plan that is served. So a poll waits only on work that some CTA reaches without
 waiting on the poller. A task may issue loads for its own weights before it
 polls, but it never blocks on a later stage. Consecutive stages may instead
 hand out their tasks as tickets in plan order from a counter (a CTA draws the
 next ticket when it finishes a task): a task then waits only on tickets drawn
 before it, which CTAs run without waiting on it. The counter is 0 between
-launches; the CTA that draws the last ticket resets it.
+launches; the CTA that draws the last ticket resets it. A ticket's work must
+not depend on the CTA that draws it: every CTA derives it from the same
+published inputs with the same arithmetic (GLM-5.3-Flash's experts group the
+routes into units this way, each CTA building the same table).
 
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as
@@ -150,8 +168,16 @@ CUDA graph, after the forward's last fused layer. So a pair from an earlier
 layer or step does not satisfy a poll. This needs two things from the launches
 that share the buffer: they all use one region layout, and each region holds
 pairs in all of them or plain words in all of them, since two plain words can
-have the bits of a pair. All layers share the scratch buffer, and nothing
+have the bits of a pair. A plan can declare which regions hold plain words
+(`Plan.words`); a kernel that uses a region in the other format then does not
+compile. All layers share the scratch buffer, and nothing
 clears it but the stages that zero zero-sentinel words (below).
+
+The GLM-5.4 launches use a second scheme, which needs no host counter. Each
+scratch buffer has one step counter per CTA. A CTA reads its counter at the
+start of a launch and adds one to it in the same launch, and the tag always
+uses layer slot 0. Every launch on the buffer runs the full grid, so all
+counters agree, and each launch gets a new tag.
 
 **A tensor-parallel group runs one plan.** In a plan of several ranks, every
 rank runs the same stages, and a stage can put into another rank's copy of a
@@ -265,6 +291,15 @@ alone does (tests compare them bit for bit):
   row's view and operands. Tasks past the grid run in rounds. Vector work that
   reads little weight also runs one task per (row, task). Spread over more
   CTAs, it finishes sooner than when batched in one task.
+
+One launch shape is an exception. In a launch of requests of 8 rows, Muse
+Spark's full layer gives each attention task two of a request's key splits,
+one a key group, so its attention runs in one round of the grid. Each
+request's attention sums there differ in order from those of a launch of
+fewer rows. They do not depend on the other request: a request keeps its 128
+splits when two share the launch. Its tests check those rows against the
+regular path's math, and against the request's own launch (the model's gfx950
+README).
 
 **A speculative verify is a chain of rows, not a mode.** The plan's chain
 length is the number of consecutive rows that are one request's tokens (1 in

@@ -150,7 +150,7 @@ def _candidate_picks(logits, valid_lengths, topk_blocks, block_size):
     traits={"deepselect_eligible": frozenset({True})},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     priority=Priority.PERFORMANT,
@@ -209,7 +209,7 @@ def _topk_picks(logits, valid_lengths, candidate_blocks, topk, block_size):
     traits={"deepselect_eligible": frozenset({True})},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     priority=Priority.PERFORMANT,

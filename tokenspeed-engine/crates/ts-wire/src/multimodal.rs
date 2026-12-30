@@ -75,6 +75,30 @@ wire_struct! {
     }
 }
 
+impl ShmTensorHandle {
+    /// Count bytes using the torch dtype names carried by ShmTensorHandle.
+    /// Reject empty dimensions and products outside the signed tensor size range.
+    pub fn nbytes(&self) -> Option<u64> {
+        let width: i64 = match self.dtype.as_str() {
+            "bool" | "uint8" | "int8" | "float8_e4m3fn" | "float8_e4m3fnuz" | "float8_e5m2"
+            | "float8_e5m2fnuz" | "float8_e8m0fnu" => 1,
+            "int16" | "uint16" | "float16" | "bfloat16" | "short" | "half" => 2,
+            "int32" | "uint32" | "float32" | "complex32" | "int" | "float" | "chalf" => 4,
+            "int64" | "uint64" | "float64" | "complex64" | "long" | "double" | "cfloat" => 8,
+            "complex128" | "cdouble" => 16,
+            _ => return None,
+        };
+        let size = self.shape.iter().try_fold(width, |bytes, &dim| {
+            if dim <= 0 {
+                None
+            } else {
+                bytes.checked_mul(dim)
+            }
+        })?;
+        u64::try_from(size).ok()
+    }
+}
+
 wire_struct! {
     /// One image, video or audio item of a request.
     #[derive(Debug, Clone, PartialEq)]

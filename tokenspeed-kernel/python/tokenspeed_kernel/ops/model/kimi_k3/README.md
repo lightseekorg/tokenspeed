@@ -37,3 +37,28 @@ returns `None`.
 For the registration contract and the gfx950 kernel's sizes, numerics, and
 failure behavior, see the
 [AMD operations documentation](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
+
+## KDA front
+
+Between two MoE layer tails, a KDA layer's speculative verify reads its
+merged input projection, which also writes the next layer's AttnRes block
+partials. The KDA front runs both as one launch with the same results, bit for
+bit. The runtime uses it in these steps:
+
+1. Prepare this rank's buffers before graph capture
+   (`prepare_kimi_k3_kda_front`). If no registration serves the model's sizes
+   on this platform, the answer is `None` and the model keeps the regular
+   path. The buffers persist across launches in the persistent workspace
+   region, and every KDA layer's launch shares them.
+2. On the tail path, the model hands the layer's verify the projection
+   unlaunched (`KimiK3KdaInputProjection`) instead of running it: its output
+   buffer, whose column views are the verify's inputs and the tail's gate.
+3. The KDA backend asks whether one launch serves the step
+   (`kimi_k3_kda_front_serves`: the rows, the verify window, the heads and
+   the records' capacity). If so, it runs the front (`kimi_k3_kda_front`);
+   otherwise it runs the projection on its own (`kimi_k3_kda_project`) and then
+   its regular verify.
+
+The ops are `kda_front_prepare`, `kda_front_serves` and `kda_front`. To keep
+the regular path, set `TOKENSPEED_KERNEL_OVERRIDE_KIMI_K3_KDA_FRONT=none`:
+`prepare_kimi_k3_kda_front` then returns `None`.

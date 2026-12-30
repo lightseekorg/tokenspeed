@@ -11,6 +11,12 @@ algorithms as the scheduler. Only builds with
 these counters. The standalone wheel and embedded scheduler use the
 uninstrumented versions.
 
+CI runs `tokenspeed-scheduler/tests/check_scheduler_instrumentation.py` on the
+existing CMake build directories. It checks the compile definitions and the
+core archive before linking can discard unused counters. The GCC test build
+must contain both counter specializations so a rename cannot silently disable
+the production checks.
+
 ## Benchmark admission with a full prefix cache
 
 The `tokenspeed_scheduler_full_cache_benchmark` target measures a batch of
@@ -311,11 +317,11 @@ BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE WARMUPS REPEATS hit_reacqui
   paired Host recency refresh with zero evictions.
 - `all_pinned_reject` uses write-back and keeps every setup handle alive so
   100% of Device capacity is pinned. With one prefix-closed write-back group,
-  Device segment ranking with pin reuse is active, so steady-state rejected
-  admissions guard the O(groups) pinned-counter short-circuit
+  peer sharing is off and Device segment ranking is active. Steady-state
+  rejections guard the O(groups) pinned-counter short-circuit
   (`NumEntries - NumPinnedEntries == 0`) and protect against walking ranked
   segments.
-- `all_pinned_reject_write_through` uses write-through (pin reuse disabled) and
+- `all_pinned_reject_write_through` uses write-through and
   keeps every setup handle alive so 100% of Device capacity is pinned. Sample 1
   lazily suspends every pinned entry out of `available_order`, and steady-state
   rejected admissions guard O(groups) rejection via
@@ -344,8 +350,10 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   covers GDS eviction planning (`PlanGdsEviction` on single-chain recovery,
   `RunGdsIntervalsStep` / `PlanTieredDeviceEviction` on 12-group tiered
   write-back and write-through caches, and `RunHybridPolicyStep` /
-  `PlanGdsEviction` on hybrid caches with partial Host mirroring), compact
-  `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
+  `PlanGdsEviction` on hybrid caches with partial Host mirroring), write-back
+  LRU eviction of a fixed Hybrid suffix across deep prefix chains
+  (`RunHybridChainEvictionStep` and inclusive `CacheCoordinator::Admit`),
+  compact `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
   allocation and release (`RunBlockPoolAcquireStep` and
   `RunBlockPoolReleaseStep`), and sparse `GroupAllocator` steady-state appends
   (`RunGroupAllocatorStep`). Each case runs twice with different sample counts
@@ -369,7 +377,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   rescanning them. Single-chain GDS eviction planning must scale at most
   linearly with chain depth, while 12-group tiered GDS planning (write-back
   and write-through) and hybrid GDS admission planning with partial Host
-  mirroring must stay bounded across 4x more checkpoints. `ForwardBatch`
+  mirroring must stay bounded across 4x more checkpoints. Write-back LRU
+  eviction of a fixed Hybrid suffix must not scale per evicted page across a
+  10x deeper chain (15K to 150K tokens). `ForwardBatch`
   construction and steady-state sparse `GroupAllocator` appends must not scale
   with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
   must stay logarithmic across 4x more parents.
@@ -413,6 +423,21 @@ dependencies by source and target. Stale baseline entries fail the check so
 that removed dependencies stay removed. When you intentionally remove an
 exception, rerun the command with `--update-baseline` and verify that the diff
 only removes that exception.
+
+## Check C++ header self-containment
+
+Every header under `csrc/` must compile cleanly as the sole `#include` of a
+C++20 translation unit (and tolerate double inclusion via `#pragma once` or
+include guards). After configuring a build directory (which writes
+`compile_commands.json`), run:
+
+```bash
+python3 tokenspeed-scheduler/tests/check_header_self_containment.py \
+  --build-dir tokenspeed-scheduler/build
+```
+
+The checker runs in `.github/workflows/scheduler-cpp-test.yml` (on GCC and
+ASan/UBSan builds).
 
 ## Build with sanitizers
 
@@ -517,10 +542,10 @@ this test runs and passes rather than being skipped; confirm the same locally.
 ## Compiler warnings
 
 The scheduler's own targets build with `-Wall -Wextra
--Wno-missing-field-initializers`. These targets include the core library,
-tests, benchmarks, and Python extension, but exclude GoogleTest and nanobind.
-Designated initializers that leave members at their defaults are idiomatic in
-this project.
+-Wno-missing-field-initializers -Wnon-virtual-dtor -Woverloaded-virtual`.
+These targets include the core library, tests, benchmarks, and Python
+extension, but exclude GoogleTest and nanobind. Designated initializers that
+leave members at their defaults are idiomatic in this project.
 
 `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON` adds `-Werror`. GCC continues to
 report, without failing on, flow-sensitive warnings that misfire inside

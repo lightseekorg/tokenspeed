@@ -1,0 +1,213 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "glm54.monokernel.glm_loop_attn_front/c1-decode-index",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_attn_front",
+        "parameters": {
+          "kind": "Ib",
+          "rows": 4
+        },
+        "cold_cache": true,
+        "seed": 5401
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_attn_front/c1-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_attn_front",
+        "parameters": {
+          "kind": "S",
+          "rows": 4
+        },
+        "cold_cache": true,
+        "seed": 5402
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_moe_ffn/c1-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_moe_ffn",
+        "parameters": {
+          "rows": 4
+        },
+        "cold_cache": true,
+        "seed": 5403
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_repeat_attn/c1-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_repeat_attn",
+        "parameters": {
+          "batch": 1,
+          "q_len_per_req": 4,
+          "sequence_length": 332032
+        },
+        "cold_cache": true,
+        "seed": 5404
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_attn_front/c4-decode-index",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_attn_front",
+        "parameters": {
+          "kind": "Ib",
+          "rows": 8
+        },
+        "cold_cache": true,
+        "seed": 5405
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_attn_front/c4-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_attn_front",
+        "parameters": {
+          "kind": "S",
+          "rows": 8
+        },
+        "cold_cache": true,
+        "seed": 5406
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_moe_ffn/c4-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_moe_ffn",
+        "parameters": {
+          "rows": 8
+        },
+        "cold_cache": true,
+        "seed": 5407
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_repeat_attn/c4-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_repeat_attn",
+        "parameters": {
+          "batch": 2,
+          "q_len_per_req": 4,
+          "sequence_length": 206592
+        },
+        "cold_cache": true,
+        "seed": 5408
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_attn_front/c4-full-decode-index",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_attn_front",
+        "parameters": {
+          "kind": "Ib",
+          "rows": 16
+        },
+        "cold_cache": true,
+        "seed": 5409
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_attn_front/c4-full-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_attn_front",
+        "parameters": {
+          "kind": "S",
+          "rows": 16
+        },
+        "cold_cache": true,
+        "seed": 5410
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.monokernel.glm_loop_moe_ffn/c4-full-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "monokernel",
+        "mode": "glm_loop_moe_ffn",
+        "parameters": {
+          "rows": 16
+        },
+        "cold_cache": true,
+        "seed": 5411
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    }
+  ]
+}

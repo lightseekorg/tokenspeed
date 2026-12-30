@@ -227,6 +227,7 @@ class FusedMoESolutionId:
         )
 
     @staticmethod
+    @g.constexpr_function
     def FromRepr(repr):
         # Keep raw enum integers: C++ FromRepr also accepts unknown enum values.
         return FusedMoESolutionId(

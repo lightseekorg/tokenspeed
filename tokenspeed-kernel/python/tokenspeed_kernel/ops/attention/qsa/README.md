@@ -506,8 +506,13 @@ An FP8 grid of at least `3 * SM_count / 16` output tiles picks its query rows
 per CTA and KV splits from 1x1, 2x1, 1x2 and 1x4. With one resident CTA per
 SM, the choice minimizes the wave count times the per-CTA work: each of its
 query rows gathers the 2048-entry prefix slots within one KV split and adds a
-fixed per-row cost fitted on SM103. Smaller grids keep the split rule with one
-query per CTA. SM100, SM103 and SM107 share both rules.
+fixed per-row cost fitted on SM103. Smaller grids keep one query per CTA
+and the cluster-based split rule.
+
+On SM107, uniform BF16 queries with 16 Q / 2 KV or 8 Q / 1 KV heads
+(D256, 2,051 slots) use direct-slot CuTe for BF16 and FP8 caches.
+For these shapes FP8 uses the wave model at all grid sizes because wide
+clusters spend too much time on padding for short prefixes.
 
 Within its KV split, each FP8 query row ends the prefix loop after the last
 128-entry tile holding a positive id, and runs at least one tile. The CTA

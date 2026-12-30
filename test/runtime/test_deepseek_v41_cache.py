@@ -7876,3 +7876,280 @@ def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
         meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
     )
     assert after_end is not refreshed
+
+
+class _SlotForwardOp:
+    """Minimal forward-op stand-in for incremental slot-table tests."""
+
+    def __init__(self, slots, windows, spans) -> None:
+        self.request_pool_indices = slots
+        self._windows = windows
+        self._spans = spans
+
+    def block_table_windows(self):
+        return self._windows
+
+    def block_table_spans(self):
+        return self._spans
+
+
+def test_refresh_decode_metadata_incremental_slot_tables():
+    """Verify incremental slot-indexed global tables match dense copies.
+
+    Covers initial uploads, steady-state appends, CoW mutation of the last
+    page, slot reuse under a new admission, retraction restore with replaced
+    pages, batch shrink/idle/regrow transitions, and cache-pool rebinds.
+    """
+    from tokenspeed.runtime.engine.scheduler_utils import CompactWindowTable
+    from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+        BatchBlockTables,
+    )
+
+    backend = _backend("cpu", 4)
+    backend.init_incremental_slot_tables(12)
+    backend.warmup_decode_kernels()
+
+    def run_step(bs, slots, adms, r1_rows, r1_pages, r2_rows, r2_pages):
+        actual_bs = len(slots)
+        r1_arr = np.asarray(r1_rows, dtype=np.int32)
+        r2_arr = np.asarray(r2_rows, dtype=np.int32)
+        op = _SlotForwardOp(
+            slots=slots,
+            windows={
+                R1: (r1_arr, r1_arr.shape[1]),
+                R2: (r2_arr, r2_arr.shape[1]),
+            },
+            spans={
+                R1: np.stack(
+                    (
+                        np.zeros(actual_bs, dtype=np.int32),
+                        np.asarray(r1_pages, np.int32),
+                    ),
+                    axis=1,
+                ),
+                R2: np.stack(
+                    (
+                        np.zeros(actual_bs, dtype=np.int32),
+                        np.asarray(r2_pages, np.int32),
+                    ),
+                    axis=1,
+                ),
+            },
+        )
+        slot_tables = backend.prepare_incremental_decode_tables(op, adms)
+        compact = {
+            SWA: CompactWindowTable(
+                windows=torch.ones((actual_bs, 2), dtype=torch.int32),
+                first_cols=torch.zeros((actual_bs,), dtype=torch.int32),
+                columns=2,
+            ),
+            TAIL: CompactWindowTable(
+                windows=torch.ones((actual_bs, 2), dtype=torch.int32),
+                first_cols=torch.zeros((actual_bs,), dtype=torch.int32),
+                columns=2,
+            ),
+        }
+        spans = {
+            gid: np.zeros((actual_bs, 2), dtype=np.int32) for gid in (R1, R2, SWA, TAIL)
+        }
+        bt = BatchBlockTables({}, spans, compact, slot_tables)
+        req_slots = torch.tensor(
+            list(slots) + [0] * (bs - actual_bs), dtype=torch.int64
+        )
+        seq_lens = torch.full((bs,), 64, dtype=torch.int32)
+        backend.refresh_decode_metadata(
+            bs,
+            actual_bs,
+            req_slots,
+            seq_lens,
+            forward_mode=ForwardMode.DECODE,
+            block_tables=bt,
+            num_extends=0,
+            for_graph_replay=True,
+        )
+        meta = backend.query_metadata(ForwardMode.DECODE)
+        for gid, arr, pages in (
+            (R1, r1_arr, r1_pages),
+            (R2, r2_arr, r2_pages),
+        ):
+            dst = meta.block_tables[gid]
+            expected = torch.zeros_like(dst)
+            for r in range(actual_bs):
+                p = pages[r]
+                if p > 0:
+                    expected[r, :p] = torch.from_numpy(arr[r, :p])
+                if p < arr.shape[1]:
+                    expected[r, p : arr.shape[1]] = -1
+            torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+
+    # 1. Initial upload for 3 slots with ragged lengths.
+    run_step(
+        bs=4,
+        slots=[2, 7, 5],
+        adms=[10, 11, 12],
+        r1_rows=[[1, 2, 3, -1], [4, 5, 6, 7], [8, 9, -1, -1]],
+        r1_pages=[3, 4, 2],
+        r2_rows=[[21, 22, -1], [23, 24, 25], [26, -1, -1]],
+        r2_pages=[2, 3, 1],
+    )
+
+    # 2. Steady-state decode: slot 2 appends a page, slot 7 mutates its last
+    # page via CoW split, slot 5 is unchanged.
+    run_step(
+        bs=4,
+        slots=[2, 7, 5],
+        adms=[10, 11, 12],
+        r1_rows=[[1, 2, 3, 30], [4, 5, 6, 70], [8, 9, -1, -1]],
+        r1_pages=[4, 4, 2],
+        r2_rows=[[21, 22, 29], [23, 24, 250], [26, -1, -1]],
+        r2_pages=[3, 3, 1],
+    )
+
+    # 2b. Interior page relocation (e.g., compaction SwapInFreshBlock) with
+    # unchanged admission_id and unchanged first/last pages must re-upload
+    # from the first differing interior column without import_slot_state.
+    run_step(
+        bs=4,
+        slots=[2, 7, 5],
+        adms=[10, 11, 12],
+        r1_rows=[[1, 200, 3, 30], [4, 5, 600, 70], [8, 9, -1, -1]],
+        r1_pages=[4, 4, 2],
+        r2_rows=[[21, 222, 29], [23, 240, 250], [26, -1, -1]],
+        r2_pages=[3, 3, 1],
+    )
+
+    # 3. Reuse slot 5 under a new admission (full upload) and shrink bs=2.
+    run_step(
+        bs=2,
+        slots=[5, 2],
+        adms=[99, 10],
+        r1_rows=[[50, 51, 52, -1], [1, 200, 3, 30]],
+        r1_pages=[3, 4],
+        r2_rows=[[60, 61, -1], [21, 222, 29]],
+        r2_pages=[2, 3],
+    )
+
+    # 4. Retraction restore on slot 2 with the same admission_id but freshly
+    # allocated pages: import_slot_state forces a full re-upload.
+    backend.import_slot_state(
+        2, torch.empty((0,), dtype=torch.uint8), None, admission_id=10
+    )
+    run_step(
+        bs=4,
+        slots=[2],
+        adms=[10],
+        r1_rows=[[1, 200, 300, 30]],
+        r1_pages=[4],
+        r2_rows=[[21, 220, 29]],
+        r2_pages=[3],
+    )
+
+    # 5. Cache-pool rebind clears slot tables and host mirrors cleanly.
+    backend.set_cache_pool(_pool(_recipe("cpu"), "cpu"))
+    op_after_rebind = _SlotForwardOp(
+        slots=[2],
+        windows={
+            R1: (np.array([[1, 2]], dtype=np.int32), 2),
+            R2: (np.array([[3, 4]], dtype=np.int32), 2),
+        },
+        spans={
+            R1: np.array([[0, 2]], dtype=np.int32),
+            R2: np.array([[0, 2]], dtype=np.int32),
+        },
+    )
+    assert backend.prepare_incremental_decode_tables(op_after_rebind, [10]) == {}
+
+
+def test_executor_incremental_slot_table_wiring_and_draft_guard():
+    """Verify ModelExecutor slot-table wiring and distinct-drafter guard."""
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+    from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+        build_managed_cache_metadata,
+    )
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    backend = _backend("cpu", 4)
+    backend.init_incremental_slot_tables(12)
+
+    contract = backend.cache_pool.arena.runtime_contract
+    memory_saver = TorchMemorySaverAdapter.create(False, device="cpu")
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.attn_backend = backend
+    executor.draft_attn_backend = None
+    executor._cache_runtime_contract = contract
+
+    r1_arr = np.array([[1, 2, 3, -1], [4, 5, 6, 7]], dtype=np.int32)
+    r2_arr = np.array([[11, 12, -1], [13, 14, 15]], dtype=np.int32)
+    swa_arr = np.array([[21, 22], [23, 24]], dtype=np.int32)
+    tail_arr = np.array([[31, 32], [33, 34]], dtype=np.int32)
+    op = _SlotForwardOp(
+        slots=[2, 5],
+        windows={
+            R1: (r1_arr, 4),
+            R2: (r2_arr, 3),
+            SWA: (swa_arr, 2),
+            TAIL: (tail_arr, 2),
+        },
+        spans={
+            R1: np.array([[0, 3], [0, 4]], dtype=np.int32),
+            R2: np.array([[0, 2], [0, 3]], dtype=np.int32),
+            SWA: np.array([[0, 2], [0, 2]], dtype=np.int32),
+            TAIL: np.array([[0, 2], [0, 2]], dtype=np.int32),
+        },
+    )
+
+    # Distinct draft backend returns before touching host mirrors and falls
+    # back to dense tables for global groups.
+    executor.draft_attn_backend = CachePoolBinding()
+    assert executor._incremental_decode_slot_tables(op, (10, 11)) is None
+    for gid in (R1, R2):
+        assert backend._slot_table_adm[gid][2] == -1
+        assert backend._slot_table_adm[gid][5] == -1
+    dense_meta = build_managed_cache_metadata(
+        op,
+        memory_saver_adapter=memory_saver,
+        device="cpu",
+        contract=contract,
+        num_requests=2,
+        validate_page_ids=False,
+        host_tables=False,
+        compact_group_ids=executor._compact_decode_group_ids(),
+        slot_tables=None,
+    )
+    dense_bt = dense_meta.tables(active_forward_op=op)
+    assert set(dense_bt) == {R1, R2, SWA, TAIL}
+    assert not dense_bt.slot_tables
+
+    # Shared or absent draft backend routes global groups to slot tables
+    # and skips dense uploads for them while keeping SWA/tail compact.
+    executor.draft_attn_backend = backend
+    slot_tables = executor._incremental_decode_slot_tables(op, (10, 11))
+    assert slot_tables is not None
+    assert set(slot_tables) == {R1, R2}
+    slot_meta = build_managed_cache_metadata(
+        op,
+        memory_saver_adapter=memory_saver,
+        device="cpu",
+        contract=contract,
+        num_requests=2,
+        validate_page_ids=False,
+        host_tables=False,
+        compact_group_ids=executor._compact_decode_group_ids(),
+        slot_tables=slot_tables,
+    )
+    slot_bt = slot_meta.tables(active_forward_op=op)
+    assert set(slot_bt.slot_tables) == {R1, R2}
+    assert set(slot_bt.compact_windows) == {SWA, TAIL}
+    assert not set(slot_bt)
+    torch.testing.assert_close(
+        slot_bt.slot_tables[R1].slot_table[2, :3],
+        torch.tensor([1, 2, 3], dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        slot_bt.slot_tables[R2].slot_table[5, :3],
+        torch.tensor([13, 14, 15], dtype=torch.int32),
+    )

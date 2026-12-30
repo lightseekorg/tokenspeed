@@ -29,7 +29,7 @@ import site
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import cache, lru_cache, wraps
+from functools import cache, cached_property, lru_cache, wraps
 from inspect import signature
 from pathlib import Path
 
@@ -245,9 +245,9 @@ class PlatformInfo:
         """
         return self.is_amd
 
-    @property
+    @cached_property
     def arch(self) -> str:
-        """Short architecture string for cache keys."""
+        """Short architecture string for cache keys (each selection reads it)."""
         return str(self.arch_version)
 
     def register_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
@@ -327,6 +327,8 @@ class PlatformInfo:
         if self.is_amd:
             names = {
                 (9, 5): "CDNA4",  # MI350
+                (11, 0): "RDNA3",
+                (11, 5): "RDNA 3.5",
                 (12, 0): "RDNA4",
                 (12, 5): "CDNA5",
             }
@@ -685,6 +687,8 @@ def _detect_rocm_platform() -> PlatformInfo:
     # Map supported AMD architectures.
     arch_map = {
         "gfx950": ArchVersion(9, 5),  # MI350
+        "gfx1100": ArchVersion(11, 0),  # RDNA3
+        "gfx1151": ArchVersion(11, 5),  # Strix Halo
         "gfx1201": ArchVersion(12, 0),  # RDNA4
         "gfx1250": ArchVersion(12, 5),
     }
@@ -719,8 +723,8 @@ def _detect_rocm_platform() -> PlatformInfo:
 
 def _get_rocm_sm_features(arch: str) -> frozenset[str]:
     """Determine ROCm SM features from architecture."""
-    # gfx1201 uses portable kernels. Do not advertise CDNA matrix/async-copy
-    # capabilities until the corresponding implementations support RDNA4.
+    # RDNA uses portable kernels. Keep CDNA matrix and async-copy features
+    # restricted to architectures supported by those implementations.
     features: set[str] = set()
 
     if arch in ("gfx950", "gfx1250"):

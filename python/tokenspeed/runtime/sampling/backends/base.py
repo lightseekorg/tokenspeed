@@ -46,7 +46,7 @@ from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
@@ -649,6 +649,11 @@ class SamplingBackend(ABC):
     def reads_sparse_draft_q(self) -> bool:
         """Whether ``verify`` reads DFlash2's sparse ``RuntimeStates.future_draft_q``
         rather than the dense ``RuntimeStates.draft_probs`` rows."""
+        return False
+
+    def uses_canonical_sparse_draft_q(self) -> bool:
+        """Whether sparse DFlash2 proposals should match the dense FlashInfer
+        canonical softmax and Gumbel-max reduction order bit-for-bit."""
         return False
 
     def reads_only_argmax(self) -> bool:

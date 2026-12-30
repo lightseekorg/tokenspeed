@@ -23,10 +23,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    import tvm_ffi
+from tokenspeed_kernel.native_reload import (
+    load_prebuilt_library as load_prebuilt_library,
+)
 
 
 def prebuilt_library_path(name: str) -> Path:
@@ -34,7 +34,7 @@ def prebuilt_library_path(name: str) -> Path:
     return Path(__file__).resolve().parent / "objs" / name / f"{name}.so"
 
 
-def load_prebuilt_library(name: str) -> tvm_ffi.Module:
+def _load_installed_library(name: str):
     """Load the ``name`` kernel group's library through TVM FFI.
 
     Raises:

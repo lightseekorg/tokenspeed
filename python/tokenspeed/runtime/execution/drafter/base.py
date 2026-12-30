@@ -126,6 +126,9 @@ class BaseDrafter:
     # forwarding without it.
     supports_request_token_history = False
 
+    # Whether the draft model reads three-axis MRoPE positions.
+    draft_uses_mrope = False
+
     # A completed prompt normally produces a candidate window beside the anchor.
     proposes_on_prefill = True
     # Sampled proposals must record the distribution used for each draw.
@@ -779,6 +782,8 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+    # All ones: the draft top-k of ``--speculative-greedy-drafts``.
+    constant_slot_state = ("draft_sampler._draft_top_k",)
 
     def supports_point_proposals(self) -> bool:
         return True

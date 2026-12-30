@@ -21,15 +21,8 @@
 
 from __future__ import annotations
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
-
-
-@functools.cache
-def _load_mhc_module():
-    return load_prebuilt_library("mhc_big_fuse")
 
 
 def mhc_big_fuse(
@@ -64,7 +57,7 @@ def mhc_big_fuse(
         if norm_weight is not None
         else layer_input.reshape(-1)[:hidden_size]
     )
-    _load_mhc_module().mhc_big_fuse(
+    load_prebuilt_library("mhc_big_fuse").mhc_big_fuse(
         projection,
         square_sum,
         hc_scale,
