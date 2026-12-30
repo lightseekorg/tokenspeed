@@ -33,7 +33,9 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU requi
 def test_the_scope_leaves_half_the_sms_and_restores_the_target(previous):
     torch._C._set_sm_carveout_experimental(previous)
     with gemms_beside_communication():
-        assert torch._C._get_sm_carveout_experimental() == current_platform().sm_count // 2
+        assert (
+            torch._C._get_sm_carveout_experimental() == current_platform().sm_count // 2
+        )
     assert torch._C._get_sm_carveout_experimental() == previous
     torch._C._set_sm_carveout_experimental(None)
 
