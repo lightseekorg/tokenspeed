@@ -108,9 +108,6 @@ from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
     verify_rows_top_k_top_p_from_candidates,
     verify_rows_top_k_top_p_from_pools,
 )
-from tokenspeed_kernel.ops.sampling.triton.topp import (
-    gumbel_sample_top_p_parallel_from_pools,
-)
 from tokenspeed_kernel.ops.sampling.triton.topp_threshold import (
     top_p_threshold_scratch_shapes,
     top_p_thresholds_from_pools,
@@ -134,7 +131,6 @@ __all__ = [
     "gumbel_sample_min_p_from_pools",
     "gumbel_sample_min_p_from_pools_parallel",
     "gumbel_sample_from_pools_generic",
-    "gumbel_sample_top_p_parallel_from_pools",
     "top_p_threshold_scratch_shapes",
     "top_p_thresholds_from_pools",
     "gumbel_sample_top_k_top_p_from_candidates",
