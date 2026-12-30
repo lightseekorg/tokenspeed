@@ -345,8 +345,10 @@ def test_zeroing_waits_for_a_store_the_default_stream_only_fences():
     )
     executor._cache_kvp_rank = 0
     pages = {"full_attention": [2, 5]}
-    # Compile the zeroing kernel now, so that the launch below is quick.
+    # Compile the zeroing kernel now, so that the launch below is quick, and
+    # let it finish before the fill below writes the same pages.
     executor.zero_cache_pages(pages, stream=executor.execution_stream)
+    torch.cuda.synchronize()
 
     key = pool.get_key_buffer(0)
     key.fill_(7)
