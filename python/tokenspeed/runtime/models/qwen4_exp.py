@@ -31,6 +31,7 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_format_signature
 from torch import nn
@@ -163,14 +164,14 @@ class _FP8Prefill:
     def __call__(
         self, hidden_states: torch.Tensor, ctx: ForwardContext
     ) -> torch.Tensor | None:
-        # Graph buckets may replay mixed batches, so their warmup and capture
-        # must use the regular projection even above the eager threshold.
+        # Startup also uses a dummy batch. Warm the eager projection there,
+        # but keep graph preparation on the path that supports mixed batches.
         valid_rows = current_valid_rows()
         rows = hidden_states.shape[0] if valid_rows is None else valid_rows
         if (
             rows > 8192
             and ctx.forward_mode == ForwardMode.EXTEND
-            and not ctx.is_prefill_graph_dummy
+            and (not ctx.is_prefill_graph_dummy or is_warming_up())
             and BreakableCapture.current() is None
             and not is_current_stream_capturing(hidden_states.device)
         ):

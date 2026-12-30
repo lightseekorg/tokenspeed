@@ -1147,6 +1147,31 @@ def test_the_kvp_decode_topk_merge_holds_no_rows_off_gfx950() -> None:
     assert attention.kvp_decode_topk_merge_capacity(64) == (0, 0)
 
 
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="only gfx950 merges the KVP top-k"
+)
+@pytest.mark.parametrize("kvp_size, merges", [(2, False), (4, False), (8, True)])
+def test_the_kvp_decode_topk_merge_holds_rows_where_packets_cover_the_topk(
+    kvp_size: int, merges: bool
+) -> None:
+    """Two or four ranks' packets cannot hold the top-2048, so their groups
+    keep the gathered selection and allocate no mailbox; eight ranks' can."""
+    from tokenspeed.runtime.distributed import Mapping
+    from tokenspeed.runtime.models import kimi_k31
+
+    attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.owned_decode_topk = True
+    attention.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=8, attn_kvp_size=kvp_size
+    )
+    attention.index_topk = 2048
+    attention.kv_lora_rank, attention.qk_rope_head_dim = 512, 64
+    attention.num_local_heads = 12
+    want = (64, 12 * 576 * 2) if merges else (0, 0)
+    assert attention.kvp_decode_topk_merge_capacity(64) == want
+
+
 def test_k31_layers_take_the_attention_iris_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

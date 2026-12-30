@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from transformers import PretrainedConfig
 
@@ -32,6 +34,10 @@ from tokenspeed.runtime.configs.qwen3_5_config import (
 )
 from tokenspeed.runtime.configs.qwen3_vision_config import Qwen3VLVisionConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
 
 QWEN4_MULTIMODAL_ARCHITECTURES = frozenset(
     {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
@@ -130,6 +136,12 @@ class Qwen4ExpTextConfig(Qwen3_5TextConfig):
         # checkpoints do not hold it.
         self.draft_moe_quantization = str(draft_moe_quantization)
 
+    def kv_producer_options(
+        self, args: ServerArgs, *, quantization: str | None
+    ) -> dict[str, int | str]:
+        """Keep the existing cache identity unless FP8 changes the projections."""
+        return {"qwen4_exp_fp8_prefill": True} if self.enable_fp8_prefill else {}
+
     @property
     def layers_block_type(self) -> list[str]:
         if self._qwen4_exp_layer_types is None:
@@ -227,6 +239,13 @@ class Qwen4ExpConfig(Qwen3_5Config):
         )
         self.rope_parameters = rope_parameters or getattr(
             self.text_config, "rope_parameters", {}
+        )
+
+    def kv_producer_options(
+        self, args: ServerArgs, *, quantization: str | None
+    ) -> dict[str, int | str]:
+        return type(self.text_config).kv_producer_options(
+            self.text_config, args, quantization=quantization
         )
 
 

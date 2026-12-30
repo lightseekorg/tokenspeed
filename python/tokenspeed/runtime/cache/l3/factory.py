@@ -279,7 +279,7 @@ def cache_layout_deployment_id(
     Returns:
         The id; the weight version is not part of it.
     """
-    from tokenspeed.runtime.configs.model_config import is_qwen4_exp
+    from tokenspeed.runtime.configs.model_config import model_kv_producer_options
     from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS
 
     eagle3_layers_to_capture: tuple[int, ...] = ()
@@ -342,11 +342,12 @@ def cache_layout_deployment_id(
             str(draft_model_config.dtype) if draft_model_config is not None else ""
         ),
     )
-    if (
-        is_qwen4_exp(model_config.hf_config)
-        and model_config.hf_text_config.enable_fp8_prefill
-    ):
-        kv_producer["qwen4_exp_fp8_prefill"] = True
+    model_options = model_kv_producer_options(model_config, server_args)
+    if overlap := kv_producer.keys() & model_options.keys():
+        raise ValueError(
+            f"Model overrides shared KV producer options: {sorted(overlap)}"
+        )
+    kv_producer.update(model_options)
     return storage_deployment_id(
         "" if layout_only else str(server_args.model),
         revision="" if layout_only else checkpoint_id,

@@ -4,13 +4,17 @@ on:
   pull_request:
     paths:
       - "tokenspeed-futuretensor/**"
+  push:
+    branches: [main]
+    paths:
+      - "tokenspeed-futuretensor/**"
 
 permissions:
   contents: read
 
 concurrency:
-  group: futuretensor-sanitizers-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: futuretensor-sanitizers-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -31,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: tokenspeed-futuretensor
           persist-credentials: false
 

@@ -125,6 +125,7 @@ def test_only_decode_steps_of_the_tail_rows_run_it(mode, rows, serves):
         projection_weight=None,
         next_layer=None,
         rows=frozenset({8}),
+        kda_front=None,
     )
     ctx = SimpleNamespace(forward_mode=mode)
     assert binding.serves(rows, ctx) is serves
@@ -148,6 +149,7 @@ def test_a_tail_bound_for_two_requests_runs_their_decode_steps(mode, rows, serve
         projection_weight=None,
         next_layer=None,
         rows=frozenset({8, 16}),
+        kda_front=None,
     )
     ctx = SimpleNamespace(forward_mode=mode)
     assert binding.serves(rows, ctx) is serves

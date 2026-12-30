@@ -95,6 +95,7 @@ add_library(futuretensor_core STATIC
     src/futuretensor/io/host_staging_buffer.cc
     src/futuretensor/io/io_backend.cc
     src/futuretensor/io/mmap_backend.cc
+    src/futuretensor/io/mooncake_backend.cc
     src/futuretensor/io/uring_backend.cc
     src/futuretensor/io/uring_ring.cc
 
