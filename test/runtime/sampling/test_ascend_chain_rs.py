@@ -20,6 +20,8 @@
 
 """Independent fixed-coin oracles for Ascend chain sampling."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -353,8 +355,6 @@ def chain_inputs():
 
 @pytest.mark.parametrize("algorithm", ["MTP", "EAGLE3"])
 def test_stepwise_w8_replays_with_new_draws(algorithm):
-    from types import SimpleNamespace
-
     from transformers import PretrainedConfig
 
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
@@ -433,6 +433,7 @@ def bind_block_drafter(cls, backend, buffers, states):
     drafter.device = torch.device("npu")
     drafter._shares_dp_head = True
     drafter.draft_vocab_size = 512
+    drafter.model = SimpleNamespace(monokernel_state=None)
     drafter.bind_sampling_backend(backend)
     return drafter
 
