@@ -424,11 +424,11 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             cache_repeated=False,
         ),
     ),
-    # 129-256 rows: 32-route tiles. A popular expert holds more than 16 routes
-    # at these row counts, and every extra tile reads its weights again; one
-    # 32-route tile reads them once. With paired scale loads, caching gate/up
-    # weights for repeated groups saved 3.92% through reduction on 340 recorded
-    # Muse Spark cases at 136-256 rows on four MI355X GPUs.
+    # Use 32-route tiles to reduce repeated weight reads for popular experts.
+    # With paired scale loads, caching gate/up weights across groups saved 2.29%
+    # through reduction at 136 and 160 rows on recorded Muse Spark routes
+    # (four MI355X GPUs). Eligible Muse Spark calls at 192-256 rows use wide
+    # tiles instead.
     (
         129,
         256,
