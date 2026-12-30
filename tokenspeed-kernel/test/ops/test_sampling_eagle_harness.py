@@ -681,6 +681,45 @@ def _sample_root_children(logits, cand, tokens, *, temperature, vocab, seed):
 
 
 @_sampled_trees
+def test_nodes_past_the_tree_leave_their_rows_unread() -> None:
+    """A node past the tree (parent -1) is never reached, so its target row,
+    which the top-k routes leave unset, is neither read nor written, even
+    when a later node names it as its parent."""
+    bs, n, vocab = 256, 4, 32
+    generator = torch.Generator().manual_seed(7)
+    tokens = torch.randint(0, vocab, (bs, n), generator=generator, dtype=torch.int32)
+    rows = torch.softmax(torch.randn((bs, n, vocab), generator=generator) * 1.5, -1)
+    rows[:, 2:] = float("nan")
+    tokens[:, 1] = rows[:, 0].argmax(-1)
+    coins = torch.rand((bs, n), generator=generator).to(_DEVICE)
+    final_coins = torch.rand(bs, generator=generator).to(_DEVICE)
+    q_tables = (
+        torch.full((1, n), -1, dtype=torch.int32, device=_DEVICE),
+        torch.zeros((1, n), dtype=torch.int32, device=_DEVICE),
+        torch.zeros((1, 1, 1), device=_DEVICE),
+        torch.zeros((1, 1, 1), dtype=torch.int32, device=_DEVICE),
+    )
+
+    def run(parents):
+        probas = rows.view(bs * n, vocab).to(_DEVICE)
+        out = _verify(
+            probas, tokens.to(_DEVICE),
+            torch.tensor(parents, dtype=torch.int32, device=_DEVICE).repeat(bs, 1),
+            None, q_tables, coins, final_coins, _no_top_k(bs * n),
+            torch.full((bs * n,), -1, dtype=torch.int64, device=_DEVICE),
+        )  # fmt: skip
+        return [probas.view(torch.int32), *out]
+
+    # Node 3 hangs off node 2, which is past the tree.
+    got = run([-1, 0, -1, 2])
+    want = run([-1, 0, -1, -1])
+    assert got[0].view(torch.float32).view(bs, n, vocab)[:, 2:].isnan().all()
+    for g, w in zip(got, want):
+        assert torch.equal(g, w)
+    assert (got[3] <= 2).all() and (got[3] == 2).any()
+
+
+@_sampled_trees
 def test_exhausted_residual_accepts_the_target_argmax() -> None:
     """q one-hot on the target's one-hot token (a logit gap past fp32 exp): the
     drawn child is accepted for every coin, even one just below 1."""
