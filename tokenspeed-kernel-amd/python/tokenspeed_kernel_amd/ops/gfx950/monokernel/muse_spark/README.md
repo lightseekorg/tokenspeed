@@ -9,6 +9,11 @@ with request-major rows. The row count is a compile-time parameter.
 The kernels use the building blocks in [`../README.md`](../README.md). That
 document also describes the launch contract and the rules for writing a stage.
 
+The draft layer accepts contiguous int32 or int64 positions. It widens
+each rotary-table index before multiplying by the row stride. The MHA
+leaf supplies one clamped block end per request, shared by every layer
+of the block.
+
 ## Kernels
 
 | Kernel | Layer |

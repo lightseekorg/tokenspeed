@@ -268,16 +268,8 @@ def takes_monokernels(rows: int, ctx: ForwardContext) -> bool:
 
 
 def request_seq_lens(leaf, bs: int) -> torch.Tensor:
-    """Each request's length after its block, int32 ``[bs]``, from a block
-    decode leaf's cache-seqlens buffer. Under block decode the buffer holds
-    ``block_decode_expansion`` entries a request (every block position, all
-    the block-end length; ``fill_block_decode_seq_lens``), so request ``q``'s
-    length is entry ``q * expansion``, not entry ``q``. One request's is a
-    one-element view (no copy); more requests' are gathered into a
-    contiguous tensor, as the launch reads ``seq_len + q``."""
-    expansion = leaf.block_decode_expansion
-    lengths = leaf.decode_seq_lens_buffer[: bs * expansion].view(bs, expansion)
-    return lengths[:, 0].contiguous()
+    """Use the MHA leaf's contiguous block ends across all draft layers."""
+    return leaf.block_request_lengths(bs)
 
 
 def mailbox_scratches(
@@ -372,8 +364,6 @@ class DFlash2MonokernelState(MonokernelState):
         self.compiled: set[tuple[bool, int]] = set()
         self.block_pending = False
         self.context_compiled: set[int] = set()
-        # The current block's positions as int32 (start_step resets it).
-        self.positions: torch.Tensor | None = None
         self.packed_head: FusedDecodeLayer | None = None
         self.head_scale: float | None = None
         self.head_softcap: float | None = None
@@ -419,10 +409,6 @@ class DFlash2MonokernelState(MonokernelState):
             )
             self.device_group = group
             self.cpu_group = cpu_group
-
-    def start_step(self) -> None:
-        super().start_step()
-        self.positions = None
 
     def finish_step(self) -> torch.Tensor | None:
         """Give the next block's launches a new tag after a block that
@@ -644,9 +630,6 @@ class DFlash2MonokernelLayer(MonokernelLayer):
         k_cache, v_cache = ctx.token_to_kv_pool.get_kv_buffer(attn.layer_id)
         leaf = backend.leaves[attn.group_id]
         rows = hidden_states.shape[0]
-        if state.positions is None:
-            # One cast a block forward, not one a layer launch.
-            state.positions = positions.to(torch.int32)
         out = torch.empty_like(hidden_states)
         res_out = torch.empty_like(residual)
         last = self.last
@@ -658,7 +641,7 @@ class DFlash2MonokernelLayer(MonokernelLayer):
             final_gain=state.final_gain if last else None,
             normed=out if last else None,
             seq_len=request_seq_lens(leaf, ctx.bs),
-            positions=state.positions,
+            positions=positions,
             slots=backend.write_locations(attn, ctx.forward_mode)[:rows],
             page_table=view.page_table[: ctx.bs],
             k_cache=k_cache.view(-1, 1, k_cache.shape[-1]),

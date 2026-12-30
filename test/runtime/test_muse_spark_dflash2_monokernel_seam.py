@@ -492,3 +492,15 @@ def test_each_request_of_a_block_forward_reads_its_own_length() -> None:
     one = request_seq_lens(leaf, 1)
     assert one.tolist() == [100]
     assert one.data_ptr() == leaf.decode_seq_lens_buffer.data_ptr()
+    # A captured layer keeps the same views across forwards. Exercise
+    # clamping and the update from a smaller preceding batch.
+    pair = request_seq_lens(leaf, 2)
+    leaf.fill_block_decode_seq_lens(1, torch.tensor([44], dtype=torch.int32))
+    assert one.tolist() == [44]
+    assert pair.tolist() == [44, 3000]
+    leaf.fill_block_decode_seq_lens(2, torch.tensor([0, 9900], dtype=torch.int32))
+    assert pair.tolist() == [BLOCK_ROWS, 8192]
+    assert torch.equal(
+        pair.repeat_interleave(BLOCK_ROWS),
+        leaf.decode_seq_lens_buffer[: 2 * BLOCK_ROWS],
+    )

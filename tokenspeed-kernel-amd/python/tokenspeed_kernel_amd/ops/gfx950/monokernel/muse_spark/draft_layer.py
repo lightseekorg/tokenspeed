@@ -660,7 +660,7 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
             norm's output, the whole rows on every rank.
         seq_len: int32 ``[requests]``: each request's length after its
             block.
-        positions: int32 ``[rows]``: the block rows' positions.
+        positions: int32 or int64 ``[rows]`` giving each block row's position.
         slots: int32 or int64 ``[rows]``: the block rows' cache slots.
         page_table: int32 ``[>= requests, pages]``: row ``q`` is request
             ``q``'s page table (64 tokens a page).
@@ -726,11 +726,11 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
         if c.dtype != torch.bfloat16 or c.shape[-1] != head or not c.is_contiguous():
             raise ValueError(f"k_cache, v_cache: contiguous BF16 [slots, 1, {head}]")
     if (
-        positions.dtype != torch.int32
+        positions.dtype not in (torch.int32, torch.int64)
         or tuple(positions.shape) != (rows,)
         or not positions.is_contiguous()
     ):
-        raise ValueError(f"positions: contiguous int32 [{rows}]")
+        raise ValueError(f"positions: contiguous int32 or int64 [{rows}]")
     if (
         slots.dtype not in (torch.int32, torch.int64)
         or tuple(slots.shape) != (rows,)

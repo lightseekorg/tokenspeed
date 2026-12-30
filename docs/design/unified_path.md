@@ -946,6 +946,12 @@ something the idle refresh cannot express:
 * **HybridLinearAttnBackend / Qwen4ExpBackend / MSAHybrid**: pure fan-out to
   their children so the real captures described earlier are reached.
 
+For a noncausal MHA draft block, the same broadcast writes the clamped
+block end once per request and once per query position. Draft layers read
+the contiguous request vector directly. Both views belong to the current
+batch and refresh together, including inside graph replay. Neither is
+indexed by request slot.
+
 A new backend implements `refresh_decode_metadata` and inherits both
 `init_cuda_graph_state` (the page-table / cache-seqlens pair, sized by
 `block_decode_expansion`; extend it for extra persistent state) and
