@@ -1550,7 +1550,7 @@ class DeviceHandle:
                     placement = runner.expert_placement
                     if enabled:
                         placement.reset_load()
-                    placement.load_rows.recording_enabled.fill_(enabled)
+                    placement.load_rows.set_recording_enabled(enabled)
 
     def apply_expert_placement(
         self,
@@ -1890,7 +1890,7 @@ def start_expert_load_window(executor: ModelExecutor) -> None:
         for placement in placements:
             placement.reset_load()
             if placement.load_rows.recording_enabled is not None:
-                placement.load_rows.recording_enabled.fill_(True)
+                placement.load_rows.set_recording_enabled(True)
 
 
 def arm_data_plane_sync_debug(device: str) -> None:

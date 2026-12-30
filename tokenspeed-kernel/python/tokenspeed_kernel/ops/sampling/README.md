@@ -89,7 +89,7 @@ the proposal pool directly without a gather buffer.
 For draft-probability chain verification at large vocabularies
 (`vocab_size >= 32768` and `2 <= num_draft <= 8`),
 `tokenspeed_kernel.ops.sampling.cuda.chain_speculative_sampling_target_only`
-dispatches to a three-launch tiled Triton path (`BLOCK_V = 8192`) with PDL
+dispatches to a three-launch tiled Triton path (`BLOCK_V = 4096`) with PDL
 synchronization and `evict_first` streaming loads instead of FlashInfer's
 single-CTA-per-row loop. Launch 1 evaluates per-row prefix acceptance; launch 2
 parallelizes per-tile `max(q - p, 0)` (or bonus `q`) mass reductions across
@@ -100,6 +100,20 @@ falling back on FP32 scan misses to the last positive tile and token. Because
 every row reduces over fixed tiles independently of batch size, the path is
 batch-invariant across all row counts. Smaller vocabularies and target-only
 verification stay on the FlashInfer CUDA kernel.
+
+When a `DeferredTargetProbs` descriptor accompanies `target_probs` (via
+`try_verify_softmax_deferred` and `triton_large_vocab_softmax_deferred`),
+greedy rows (`top_k == 1`) and uncut stochastic rows (`top_k > 128` and
+`top_p >= 1.0`) skip writing dense FP32 target rows in softmax pass 2. Tile 0
+records a compact per-row descriptor (`row_state` and `row_stats`) on device
+while filtered rows materialize into `target_probs` for in-place Top-K/Top-P
+renormalization inside the same single CUDA graph. Downstream chain
+verification evaluates uncut rows on demand from BF16/FP16/FP32 `logits` (only
+the `k` candidate scalars in launch 1, one accepted row in launch 2, and one
+winning tile in launch 3), and resolves deferred greedy rows directly from the
+recorded winning token ID without reading full-vocabulary target or draft
+rows. Providing `deferred_target` enforces the tiled Triton contract and
+raises `ValueError` rather than falling back to FlashInfer CUDA.
 
 For finite top-k, Triton's `target_probs_from_pools` clears each tile of the
 dense target row while selecting that tile's candidates. The next launch
@@ -296,9 +310,13 @@ For sampled verification, `sample_synthetic_targets` reads each request's
 target probabilities at `L - 1` directly. Position-keyed exponential-race
 sampling (`argmax_i p_i / E_i`, `E_i = -log(1 - u_i)`, equivalent to Gumbel-max
 without log-probabilities) skips all-zero tiles, reduces candidates per
-vocabulary block, then selects the winner. Its two launches use temporary
-block-sized scratch rather than a full CDF; the ordinary verifier still runs
-before the synthetic output override.
+vocabulary block (1024-token tiles with 4 warps, with PDL handoffs when
+enabled), then selects the winner. Its two launches use temporary block-sized
+scratch rather than a full CDF; the ordinary verifier still runs before the
+synthetic output override. When `deferred_target` is supplied, uncut rows
+evaluate softmax on demand from `logits` and `row_stats`, greedy rows emit the
+recorded winning token directly without reading logits or running RNG, and
+filtered rows read `target_probs`.
 
 ## Large-vocabulary softmax (`triton_large_vocab_softmax`)
 
@@ -335,6 +353,39 @@ valid ID and remains zero. The alternative `skip_greedy_top_ks` mode still
 leaves greedy outputs untouched. Both read the current limits on device
 during graph replay.
 
+`tokenspeed_kernel.ops.sampling.flashinfer.sparse_softmax_batch_invariant`
+mirrors `softmax_batch_invariant` over sparse `[rows, K]` candidate scores
+without materializing `[rows, vocab_size]` buffers: vocabularies of at least
+24,576 tokens dispatch through `("sampling", "sparse_large_vocab_softmax")` to
+`triton_sparse_large_vocab_softmax` (matching `triton_large_vocab_softmax`
+0-ULP across 8,192-token tiles with zero persistent workspace), and smaller
+vocabularies use the vendored CUDA `SparseOnlineSoftmax` kernel (matching
+`OnlineSoftmaxFusedKernel` 0-ULP). At zero or underflowed inverse temperature,
+both tiers collapse finite logits to `0.0` (exact uniform mass regardless of
+magnitude) while keeping masked `-inf` lanes at `0.0` and propagating `+inf`/`NaN`.
+
+On NVIDIA CUDA, `chain_speculative_sampling_sparse_q` (two-stage tiled chain
+verify) and `block_speculative_sampling_sparse_q` (three-stage tiled Sun et al.
+block verify for `N <= 32`) in `tokenspeed_kernel.ops.sampling.cuda` read
+sparse `DraftTreeQ` tables directly with 64-bit pool addressing and `slot == -1`
+sentinel semantics. `dflash2_sample_path_canonical` in
+`tokenspeed_kernel.ops.sampling.triton` stages DFlash2 walks through a
+preallocated `CanonicalSparseWalkWorkspace` and normalizes them with
+`sparse_softmax_batch_invariant` (or centered `torch.softmax` off NVIDIA).
+
+For chain and synthetic verification on vocabularies of at least 65,536 tokens
+outside bitwise envelopes (and without output logprobs),
+`try_verify_softmax_deferred` dispatches through
+`("sampling", "large_vocab_softmax_deferred")` to
+`triton_large_vocab_softmax_deferred`. Pass 1 is unchanged; pass 2 early-exits
+non-zero tiles of greedy and uncut rows, reduces tile 0 into per-row
+`row_state` and `row_stats` (`(gshift, inv_t, inv_sum)`), and materializes
+dense FP32 probabilities only for filtered rows. When FP32 rounding leaves zero
+positive residual mass after a deferred chain rejection, the verifier falls
+back to the target distribution so it never emits a zero-probability or
+grammar-masked token. All per-row descriptors and partial buffers are allocated
+per call so no device memory is retained after release.
+
 ## Vocabulary-parallel top-k
 
 `VocabParallelTopK` and ordinary sampling share the `vocab_shard_topk` entry.
@@ -347,6 +398,12 @@ while `k <= 2048` matches the validated GVR envelope. Hopper (SM 9.0) and
 other architectures use the portable Triton implementation. GVR's underlying
 prefill engine also has SM90 plans, but its vocabulary adapter has not been
 validated on Hopper and is registered for SM 10.0, 10.3 and 10.7.
+
+By default a NaN ranks above every number, as in `torch.topk`. With
+`skip_nan`, `vocab_shard_topk` and `vocab_topk_merge` select as `argmax`
+documents: NaNs left after the mask are no candidates, -0.0 ties with +0.0,
+and a slot without a candidate gets value NaN and id -1. Only the Triton
+kernels have this mode.
 
 Candidate buffers and selection sizes derive from `k`. Each tile selects a
 power-of-two candidate count, at least four for GVR's output alignment and

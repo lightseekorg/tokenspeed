@@ -306,8 +306,8 @@ void DiskCache::CacheDiskBlock(CacheBlockRef& block_ref, const CacheKey& key,
     if (store_.GroupIsState(key.group_id)) {
         BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
-        node->latest_state_access_epoch =
-            std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
+        store_.Boundaries().RaiseLatestStateAccessEpoch(
+            *node, std::max(metadata.eviction.last_access_epoch, metadata.max_access_epoch));
         if (store_.UsesGds()) {
             _assert(gds_eviction_ != nullptr, "GDS Disk eviction requires an initialized Disk GDS eviction index");
             gds_eviction_->ObserveDiskCheckpoint(*node);

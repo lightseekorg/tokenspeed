@@ -235,6 +235,8 @@ struct FrontendState {
     inbox: StdMutex<VecDeque<EngineRequest>>,
     finished: StdMutex<HashMap<String, StreamedOutput>>,
     replies: StdMutex<Vec<ControlOutput>>,
+    /// How long an idle loop waits here for a request; as long as it asks, up to 2 ms, by default.
+    idle_wait: Option<Duration>,
 }
 impl FrontendState {
     fn push(&self, req: EngineRequest) {
@@ -276,7 +278,8 @@ impl Frontend for ChannelFrontend {
         let mut items: Vec<_> = self.state.inbox.lock().unwrap().drain(..).collect();
         if items.is_empty() {
             if let Some(w) = wait {
-                thread::sleep(w.min(Duration::from_millis(2)));
+                let short = w.min(Duration::from_millis(2));
+                thread::sleep(self.state.idle_wait.unwrap_or(short));
                 items.extend(self.state.inbox.lock().unwrap().drain(..));
             }
         }
@@ -794,6 +797,86 @@ fn test_layout(base: u64, session: &str) -> Arc<Replica> {
     )
     .unwrap();
     Arc::new(layout)
+}
+
+#[test]
+fn an_idle_holder_answers_a_reader_during_its_wait_for_requests() {
+    const WAIT: Duration = Duration::from_millis(500);
+    let stop = Arc::new(AtomicBool::new(false));
+    let arena = Arena::new(200_000);
+    let start = |incarnation, base, idle_wait| {
+        let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let name = format!("127.0.0.1:{}", pl.port());
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+            &name,
+            incarnation,
+            "Fused",
+        )));
+        let mut peer = Peer::start(
+            PeerSettings {
+                incarnation,
+                ..peer_settings(&name)
+            },
+            0,
+            test_layout(base, "local"),
+            Some(pl),
+            scheduler.clone(),
+            PeerTransfers {
+                reader: Arc::new(arena.clone()),
+                pusher: Arc::new(NoPushes),
+            },
+            300_000,
+        )
+        .unwrap();
+        peer.start_versioned_progress(None).unwrap();
+        let fe = Arc::new(FrontendState {
+            idle_wait,
+            ..FrontendState::default()
+        });
+        let mesh = Listener::bind("127.0.0.1").unwrap();
+        let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
+        let thread = spawn_rank(
+            0,
+            mesh,
+            vec![addr],
+            vec![0],
+            None,
+            scheduler.clone(),
+            Some(fe.clone()),
+            Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+                ..DeviceHooks::default()
+            }),
+            Some(peer),
+            None,
+            1,
+            stop.clone(),
+        );
+        (name, scheduler, fe, thread)
+    };
+    let (holder_name, _, holder_fe, holder_thread) = start(1, 4096, Some(WAIT));
+    let (_, reader, reader_fe, reader_thread) = start(2, 50_000, None);
+    let prompt: Vec<i32> = (1..=4 * PAGE).collect();
+    holder_fe.push(add_req("seed", prompt.clone(), 1));
+    holder_fe.wait_finished("seed");
+    // Into the middle of a wait, so that none ends by itself during the read.
+    thread::sleep(WAIT / 10);
+
+    let EngineRequest::Add(mut read) = add_req("read", [prompt, vec![91]].concat(), 1) else {
+        unreachable!()
+    };
+    read.peer_holder = Some(holder_name);
+    read.peer_expected_tokens = Some(4 * PAGE as u64);
+    let asked = Instant::now();
+    reader_fe.push(EngineRequest::Add(read));
+    reader_fe.wait_finished("read");
+    let took = asked.elapsed();
+    let landed = reader.lock().peer_stats().landed_tokens;
+    stop.store(true, Ordering::Relaxed);
+    reader_thread.join().unwrap().unwrap();
+    holder_thread.join().unwrap().unwrap();
+    assert_eq!(landed, 4 * PAGE as u64, "the prefix came from the holder");
+    assert!(took < WAIT / 2, "the read took {took:?}");
 }
 
 #[test]

@@ -28,7 +28,10 @@ from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import chain_verify_coins
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
+    block_speculative_sampling_sparse_q,
+    chain_speculative_sampling_sparse_q,
     chain_speculative_sampling_target_only,
+    deferred_chain_verify_supports,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_available as _FUSED_TOPK_TOPP_AVAILABLE,
@@ -37,13 +40,18 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_prepare,
     fused_topk_topp_renorm,
 )
+from tokenspeed_kernel.ops.sampling.cuda import (
+    sparse_speculative_sampling_available as _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE,
+)
 from tokenspeed_kernel.ops.sampling.flashinfer import (
+    DeferredTargetProbs,
     softmax,
     softmax_batch_invariant,
     top_k_renorm_prob,
     top_k_top_p_sampling_from_probs,
     top_p_renorm_prob,
     try_verify_softmax,
+    try_verify_softmax_deferred,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
     gather_and_expand_scalars,
@@ -100,7 +108,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
-    from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
 
 
 # Greedy requests normalize to top_k=1 and ride the pool route, whose
@@ -196,6 +204,8 @@ class FlashInferSamplingBackend(SamplingBackend):
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     # Only over sampled drafts (speculative sampling); checked in __init__.
     _SUPPORTS_SYNTHETIC_ACCEPTANCE = True
+    # Maximum chain width supported by ``block_speculative_sampling_sparse_q``.
+    _SPARSE_BLOCK_MAX_WIDTH = 32
 
     def __init__(self, config: SamplingBackendConfig) -> None:
         self._dspark_sampling = bool(
@@ -362,6 +372,58 @@ class FlashInferSamplingBackend(SamplingBackend):
         """Whether verify checks sampled draft chains by block verification."""
         return self._block_verify
 
+    def reads_sparse_draft_q(self) -> bool:
+        """CUDA FlashInfer chain and <=32-token block verify read sparse ``DraftTreeQ`` rows."""
+        if (
+            self._dspark_sampling
+            or global_server_args_dict["enable_adaptive_verify"]
+            or not _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE
+        ):
+            return False
+        if (
+            self._block_verify
+            and self.config.max_draft_tokens_per_req > self._SPARSE_BLOCK_MAX_WIDTH
+        ):
+            return False
+        return True
+
+    def uses_canonical_sparse_draft_q(self) -> bool:
+        """Match the dense FlashInfer canonical softmax/Gumbel reduction order."""
+        return self.reads_sparse_draft_q()
+
+    def _validate_draft_q(self, draft_q: DraftTreeQ, num_tokens_per_req: int) -> None:
+        """Validate sparse ``DraftTreeQ`` geometry before launching CUDA sparse verify."""
+        pool_rows = self.config.max_req_pool_size + 1
+        device = self._predict_buf.device
+        num_slots = num_tokens_per_req - 1
+        if (
+            draft_q.q.ndim != 3
+            or draft_q.q_ids.shape != draft_q.q.shape
+            or draft_q.slot.ndim != 2
+            or draft_q.pos.shape != draft_q.slot.shape
+            or draft_q.q.shape[0] < pool_rows
+            or draft_q.slot.shape[0] < pool_rows
+            or draft_q.q.shape[1] < num_slots
+            or draft_q.q.shape[2] < 1
+            or draft_q.slot.shape[1] < num_tokens_per_req
+            or draft_q.q.dtype != torch.float32
+            or draft_q.q_ids.dtype != torch.int32
+            or draft_q.slot.dtype != torch.int32
+            or draft_q.pos.dtype != torch.int32
+            or draft_q.q.device != device
+            or draft_q.q_ids.device != device
+            or draft_q.slot.device != device
+            or draft_q.pos.device != device
+            or not draft_q.q.is_contiguous()
+            or not draft_q.q_ids.is_contiguous()
+            or not draft_q.slot.is_contiguous()
+            or not draft_q.pos.is_contiguous()
+        ):
+            raise RuntimeError(
+                f"sparse draft_q geometry must cover {pool_rows} slots, "
+                f"{num_slots} proposal steps, and {num_tokens_per_req} nodes on {device}"
+            )
+
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
         self._top_k_pool[pool_idx].fill_(int(sp.top_k))
@@ -474,8 +536,9 @@ class FlashInferSamplingBackend(SamplingBackend):
         top_ps: torch.Tensor,
     ) -> torch.Tensor:
         """Build the target law for a fixed-width verify window."""
-        # Standard chain rejection draws from max(p - q, 0) without a
-        # target fallback. Preserve its original FP32 renormalization.
+        # Materialized standard chain rejection has no target fallback on empty
+        # residual mass; preserve out-of-place FP32 renormalization here. The
+        # deferred chain path below adds that target fallback on uncut rows.
         synthetic = self.config.synthetic_acceptance_length is not None
         if (
             (synthetic or self._block_verify)
@@ -489,6 +552,55 @@ class FlashInferSamplingBackend(SamplingBackend):
                 return fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
         probs = self._verify_softmax(logits, temperature=temperatures)
         return self._filter_target_probs(logits, probs, top_ks, top_ps)
+
+    def _native_verify_probabilities_for_chain(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        *,
+        can_defer: bool,
+    ) -> tuple[torch.Tensor, DeferredTargetProbs | None]:
+        """Build dense filtered target rows and optional deferred descriptors.
+
+        When ``can_defer`` is True on large vocabularies outside bitwise
+        envelopes with fused Top-K/Top-P enabled, greedy and uncut rows skip
+        materializing FP32 probability rows in softmax pass 2 and are
+        evaluated on demand by downstream tiled verification and synthetic
+        target kernels. Filtered rows are materialized and renormalized in
+        place inside the same single CUDA graph.
+
+        Args:
+            logits: ``[bs * n, vocab]`` verify target logits.
+            temperatures: ``[bs * n]`` FP32 per-row temperatures.
+            top_ks: ``[bs * n]`` int32 per-row top-k limits.
+            top_ps: ``[bs * n]`` FP32 per-row top-p thresholds.
+            can_defer: Whether all downstream consumers accept deferred
+                descriptors for uncut and greedy rows.
+
+        Returns:
+            ``(probs, deferred_target)`` where ``deferred_target`` is ``None``
+            when every row of ``probs`` is materialized.
+        """
+        if (
+            can_defer
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+            and self._uses_fused_filter(logits)
+        ):
+            deferred_result = try_verify_softmax_deferred(
+                logits, temperatures, top_ks, top_ps
+            )
+            if deferred_result is not None:
+                probs, deferred_target = deferred_result
+                probs = fused_topk_topp_renorm(
+                    probs, top_ks, top_ps, in_place_skip=True
+                )
+                return probs, deferred_target
+        return (
+            self._native_verify_probabilities(logits, temperatures, top_ks, top_ps),
+            None,
+        )
 
     def _sample_per_request(
         self,
@@ -768,9 +880,23 @@ class FlashInferSamplingBackend(SamplingBackend):
 
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
-        raw_draft_probs = self._validate_draft_probs(
-            sampling_info.draft_probs, num_tokens_per_req
-        )
+        raw_draft_probs: torch.Tensor | None = None
+        raw_draft_q: DraftTreeQ | None = None
+        if num_tokens_per_req > 1:
+            if (
+                sampling_info.draft_probs is not None
+                and sampling_info.draft_q is not None
+            ):
+                raise RuntimeError(
+                    "verify received both dense draft_probs and sparse draft_q"
+                )
+            if sampling_info.draft_q is not None:
+                raw_draft_q = sampling_info.draft_q
+                self._validate_draft_q(raw_draft_q, num_tokens_per_req)
+            else:
+                raw_draft_probs = self._validate_draft_probs(
+                    sampling_info.draft_probs, num_tokens_per_req
+                )
         vocab_mask = sampling_info.vocab_mask
         logits_layout_plan = logits_output.logits_layout_plan
         dp_sampling = logits_layout_plan is not None
@@ -916,13 +1042,6 @@ class FlashInferSamplingBackend(SamplingBackend):
                 n=n,
             )
 
-            target_probs = self._native_verify_probabilities(
-                logits, temperatures, top_ks, top_ps
-            ).reshape(bs, n, -1)
-
-            if self.config.enable_output_logprobs and n > 1:
-                # The verifier writes the prefix and bonus; seed the unscored tail.
-                predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
             # Both chain and block verification read the RuntimeStates proposal
             # pool directly via pool_indices.
             use_draft_prob = n > 1
@@ -931,13 +1050,87 @@ class FlashInferSamplingBackend(SamplingBackend):
                     "block verification and synthetic acceptance on this backend "
                     "require recorded draft probabilities"
                 )
+            use_chain_draft_pool = (
+                use_draft_prob
+                and raw_draft_q is None
+                and not (self._block_verify and not synthetic)
+            )
+            draft_pool_indices = (
+                self._req_pool_indices_for_kernels(pool_indices, bs)
+                if use_chain_draft_pool
+                else None
+            )
+            can_defer = (
+                use_chain_draft_pool
+                and not self.config.enable_output_logprobs
+                and deferred_chain_verify_supports(
+                    predicts=predict,
+                    accept_index=accept_index,
+                    accept_token_num=accept_length,
+                    candidates=candidates,
+                    uniform_samples=coins,
+                    uniform_samples_for_final_sampling=final_coins,
+                    logits=logits,
+                    draft_probs=raw_draft_probs,
+                    threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+                    threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+                    use_draft_prob=use_draft_prob,
+                    reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                    draft_pool_indices=draft_pool_indices,
+                )
+            )
+            target_probs, deferred_target = self._native_verify_probabilities_for_chain(
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                can_defer=can_defer,
+            )
+            target_probs = target_probs.reshape(bs, n, -1)
+
+            if self.config.enable_output_logprobs and n > 1:
+                # The verifier writes prefix and bonus; seed the unscored tail.
+                predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
             # Synthetic acceptance mirrors vLLM's rejection_sample_method
             # "synthetic": the standard draft-probability chain rule below runs
             # for its cost, then the forced lengths replace its outcome. The
             # block verifier is a different rejection method and is not run.
             if self._block_verify and not synthetic:
-                assert raw_draft_probs is not None
-                block_speculative_sampling(
+                if raw_draft_q is not None:
+                    block_speculative_sampling_sparse_q(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        target_probs=target_probs,
+                        draft_q=raw_draft_q.q,
+                        draft_q_ids=raw_draft_q.q_ids,
+                        draft_q_slot=raw_draft_q.slot,
+                        draft_q_pos=raw_draft_q.pos,
+                        strict_sums=False,
+                        deterministic=per_request_stream or not dp_sampling,
+                        draft_pool_indices=self._req_pool_indices_for_kernels(
+                            pool_indices, bs
+                        ),
+                    )
+                else:
+                    assert raw_draft_probs is not None
+                    block_speculative_sampling(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        target_probs=target_probs,
+                        draft_probs=raw_draft_probs,
+                        draft_pool_indices=pool_indices,
+                        reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                    )
+            elif raw_draft_q is not None:
+                chain_speculative_sampling_sparse_q(
                     predicts=predict,
                     accept_index=accept_index,
                     accept_token_num=accept_length,
@@ -945,9 +1138,14 @@ class FlashInferSamplingBackend(SamplingBackend):
                     uniform_samples=coins,
                     uniform_samples_for_final_sampling=final_coins,
                     target_probs=target_probs,
-                    draft_probs=raw_draft_probs,
-                    draft_pool_indices=pool_indices,
-                    reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                    draft_q=raw_draft_q.q,
+                    draft_q_ids=raw_draft_q.q_ids,
+                    draft_q_slot=raw_draft_q.slot,
+                    draft_q_pos=raw_draft_q.pos,
+                    deterministic=per_request_stream or not dp_sampling,
+                    draft_pool_indices=self._req_pool_indices_for_kernels(
+                        pool_indices, bs
+                    ),
                 )
             else:
                 chain_speculative_sampling_target_only(
@@ -963,12 +1161,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                     threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
                     deterministic=per_request_stream or not dp_sampling,
                     use_draft_prob=use_draft_prob,
-                    draft_pool_indices=(
-                        self._req_pool_indices_for_kernels(pool_indices, bs)
-                        if use_draft_prob
-                        else None
-                    ),
+                    draft_pool_indices=draft_pool_indices,
                     reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                    deferred_target=deferred_target,
                 )
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
                 canonical_greedy_verify(
@@ -988,6 +1183,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                         pool_indices,
                         self._seed_pool,
                         sampling_info.valid_cache_lengths,
+                        deferred_target=deferred_target,
                     ),
                     synthetic_lengths,
                     predict,

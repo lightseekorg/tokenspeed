@@ -154,6 +154,7 @@ from tokenspeed.runtime.layers.logits_processor import (
     LogitsProcessorOutput,
     prepare_logits_communication,
 )
+from tokenspeed.runtime.layers.logits_processor_output import DeferredLogitsOutput
 from tokenspeed.runtime.layers.paged_attention import (
     bind_cache_groups,
     check_block_drafter_storage,
@@ -227,6 +228,17 @@ def _sampling_info_for_requests(
         )
         info.vocab_mask = mask.contiguous() if prefill else mask
     return info
+
+
+def _materialize_deferred_logits(logits_output: LogitsProcessorOutput) -> None:
+    if (
+        isinstance(logits_output, DeferredLogitsOutput)
+        and logits_output.next_token_logits is None
+    ):
+        logits_output.materialize()
+        pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
+        if pending_audit is not None:
+            pending_audit[0]._audit_logits_eager(logits_output, pending_audit[1])
 
 
 def _set_sampled_top_logprobs(
@@ -1647,6 +1659,7 @@ class ModelExecutor:
             )
             # Extend warmup never samples, including on prefill-only workers.
             if self.full_vocab_topk is not None:
+                _materialize_deferred_logits(logits_output)
                 self.full_vocab_topk.prepare(logits_output.next_token_logits)
             del logits_output
         if self.drafter is not None:
@@ -2226,6 +2239,11 @@ class ModelExecutor:
         frontier, the drafter, the reported tokens)."""
         drafter = self.drafter
         full_scores = None
+        if (
+            self.full_vocab_topk is not None
+            or self.sampling_backend.config.enable_output_cumulative_probs
+        ):
+            _materialize_deferred_logits(logits_output)
         if self.full_vocab_topk is not None:
             if (
                 logits_output.vocab_shard is not None
@@ -2366,6 +2384,7 @@ class ModelExecutor:
             return output_tokens, accept_lengths
 
         # Parameters remain request-indexed; logits may omit open prefills.
+        _materialize_deferred_logits(logits_output)
         prefill = layout.prefill_slice
         decode_requests = layout.decode_request_slice
         decode_outputs = layout.decode_output_slice
@@ -2571,6 +2590,14 @@ class ModelExecutor:
                 ctx.input_logprob_rows.slots,
                 ctx.num_extends,
             )
+        if logits_output.input_token_ids_logprobs_val is not None:
+            rows = ctx.input_logprob_rows
+            self.nan_guard.audit_input_logprobs(
+                logits_output.input_token_ids_logprobs_val,
+                rows.slots,
+                ctx.num_extends,
+                rows.token_id_rows,
+            )
 
         candidates = self._decode_candidates(ctx)
         if candidates is not None and self.runtime_states.draft_sample_ids is not None:
@@ -2594,11 +2621,12 @@ class ModelExecutor:
         if ctx.decode_query_indptr is not None and sampling_info.vocab_mask is not None:
             if self.drafter is None:
                 raise ValueError("packed grammar masks require a drafter")
+            _materialize_deferred_logits(logits_output)
             sampling_info = replace(
                 sampling_info,
                 vocab_mask=self.drafter.pack_grammar_vocab_mask(
                     sampling_info.vocab_mask,
-                    num_tokens=logits_output.next_token_logits.shape[0],
+                    num_tokens=logits_output.num_rows,
                 ),
             )
 
@@ -3907,6 +3935,7 @@ class ModelExecutor:
             input_logprob_plan=input_logprob_plan,
             input_top_logprobs_val=forward_logprobs.input_top_logprobs_val,
             input_top_logprobs_idx=forward_logprobs.input_top_logprobs_idx,
+            input_token_ids_logprobs=forward_logprobs.input_token_ids_logprobs,
             output_top_logprobs_val=forward_logprobs.output_top_logprobs_val,
             output_top_logprobs_idx=forward_logprobs.output_top_logprobs_idx,
             full_vocab_topk=forward_logprobs.full_vocab_topk,
@@ -3941,6 +3970,12 @@ class ModelExecutor:
         per-rank counts of their gather and the index that puts the gathered
         rows back in plan order: host arithmetic over the shard's row tables
         (``QueryShardPlan.split_rows``).
+
+        With the plan's token ids (the requests' ``token_ids_logprob_rows``)
+        the same copy also lands, for every id, the result row it is scored
+        at and the id itself, in plan order on every rank; the per-row
+        offsets stay on the host. An id outside the vocabulary is handled
+        like such a target.
         """
         if plan is None:
             return None
@@ -3957,6 +3992,19 @@ class ModelExecutor:
         if query_shard is not None and query_shard.size > 1:
             split = query_shard.split_rows(rows_cpu)
             host += [split.local_ids, split.to_rows_order]
+        token_id_offsets: tuple[int, ...] = ()
+        # Staged only when some planned row names an id: a forward whose
+        # lists are all empty carries counts and no ids, and runs as one
+        # without lists.
+        if plan.token_ids:
+            id_counts = torch.tensor(plan.token_id_counts, dtype=torch.int64)
+            token_id_offsets = (0, *torch.cumsum(id_counts, dim=0).tolist())
+            host += [
+                torch.repeat_interleave(torch.arange(plan.num_rows), id_counts),
+                torch.from_numpy(
+                    np.frombuffer(plan.token_ids, dtype="<i4").astype(np.int64)
+                ),
+            ]
         staged = torch.cat(host)
         if is_pin_memory_available():
             staged = staged.pin_memory()
@@ -3967,6 +4015,18 @@ class ModelExecutor:
             targets, slots, num_extends, self.runtime_states.vocab_size
         )
         targets.clamp_(0, self.runtime_states.vocab_size - 1)
+        token_id_rows = token_ids = None
+        if plan.token_ids:
+            # Peeled off the end, so ``shard_rows`` keeps what the shard staged.
+            *shard_rows, token_id_rows, token_ids = shard_rows
+            self.nan_guard.audit_input_logprob_targets(
+                token_ids,
+                slots,
+                num_extends,
+                self.runtime_states.vocab_size,
+                token_id_rows,
+            )
+            token_ids.clamp_(0, self.runtime_states.vocab_size - 1)
         rows_per_rank = gathered_to_rows = None
         num_input_rows = total_tokens
         if split is not None:
@@ -3982,6 +4042,9 @@ class ModelExecutor:
             rows_per_rank=rows_per_rank,
             gathered_to_rows=gathered_to_rows,
             top_k=plan.top_k,
+            token_id_rows=token_id_rows,
+            token_ids=token_ids,
+            token_id_offsets=token_id_offsets,
         )
 
     def write_remote_spec_candidate_ids(

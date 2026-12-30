@@ -189,6 +189,8 @@ change.
 * Mark a draft ready (`gh pr ready`) only when no more changes are planned. If
   it then needs more than a small fix, convert it back to a draft
   (`gh pr ready --undo`) before pushing further iterations.
+* Never merge a pull request while basic CI checks such as build or lint are
+  failing. Fix the failures and wait for those checks to pass before merging.
 
 ## Dependency boundaries
 
