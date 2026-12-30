@@ -139,6 +139,7 @@ def test_the_trainers_operation_orders_are_refused(monkeypatch, flag, value) -> 
             None,
             {0: None},
             attention_layers=(0,),
+            front_layers=(),
             mapping=mapping,
             tokens_per_request=6,
         )
