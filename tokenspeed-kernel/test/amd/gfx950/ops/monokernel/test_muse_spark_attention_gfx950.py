@@ -74,23 +74,31 @@ def attention_kernel(
     SPLITS: gl.constexpr,
     WINDOW: gl.constexpr,
     ROPE: gl.constexpr,
+    OWN: gl.constexpr,
 ):
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
     task, active = schedule.stage_task(PLAN, "head")
     if active:
-        # The launch projects its own q | k | v (the qkvg region): proj is
-        # unused.
+        # With OWN the launch projects its own q | k | v (the qkvg region),
+        # and proj is unused.
         attention.head_stage(
-            mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE, True, "head"
+            mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE, OWN, "head"
         )
+    pair = attention.paired_lengths(PLAN, seq_len, SPLITS)
     if attention.has_paired_splits(PLAN, SPLITS):
         # Two splits an attn task: one task a CTA, in one round.
-        task, active = schedule.stage_task(PLAN, "attn")
+        task, half, active = attention.attn_task(
+            PLAN,
+            gl.load(seq_len),
+            attention.is_fp8(k_cache.dtype.element_ty),
+        )
         if active:
             attention.attn_stage(
                 mb,
                 task,
+                half,
                 seq_len,
+                pair,
                 table,
                 table_stride,
                 k_cache,
@@ -98,7 +106,7 @@ def attention_kernel(
                 cos_sin,
                 proj,
                 ROPE,
-                True,
+                OWN,
                 SPLITS,
                 WINDOW,
                 "attn",
@@ -110,7 +118,9 @@ def attention_kernel(
             attention.attn_stage(
                 mb,
                 attn_task + i * G,
+                0,
                 seq_len,
+                pair,
                 table,
                 table_stride,
                 k_cache,
@@ -118,7 +128,7 @@ def attention_kernel(
                 cos_sin,
                 proj,
                 ROPE,
-                True,
+                OWN,
                 SPLITS,
                 WINDOW,
                 "attn",
@@ -297,6 +307,20 @@ _PAIRED_CASES = [
     (33000, torch.bfloat16),
     (50000, torch.bfloat16),
     (230000, torch.float8_e4m3fn),
+    # LONG_KEYS cached keys in an FP8 cache: the key groups' FP8 products.
+    (int(attention.LONG_KEYS) + 1, torch.float8_e4m3fn),
+    # LONG_SPLIT_KEYS - 1 cached keys in an FP8 cache, LONG_SPLIT_KEYS, then one
+    # more. One request alone turns from the key groups to splits of whole
+    # 256-key chunks: 3 or 4 an even split and 1 or 2 an odd one, then a chunk
+    # of one key more.
+    (int(attention.LONG_SPLIT_KEYS), torch.float8_e4m3fn),
+    (int(attention.LONG_SPLIT_KEYS) + 1, torch.float8_e4m3fn),
+    (int(attention.LONG_SPLIT_KEYS) + 2, torch.float8_e4m3fn),
+    # WIDE_KEYS - 1 cached keys, then WIDE_KEYS: a split's keys turn from a key
+    # group's into its own run of keys.
+    (int(attention.WIDE_KEYS), torch.float8_e4m3fn),
+    (int(attention.WIDE_KEYS) + 1, torch.float8_e4m3fn),
+    (int(attention.WIDE_KEYS) + 1, torch.bfloat16),
 ]
 
 
@@ -336,26 +360,87 @@ def test_two_splits_an_attn_task_of_one_request_match_the_regular_path_math(
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-@pytest.mark.parametrize("length", [9000, 33000])
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        # Both request orders on the serial path, with zero, one and
+        # two requests above the wide threshold.
+        (62001, 109001),
+        (109001, 62001),
+        (128001, 195001),
+        (195001, 128001),
+        (210001, 187001),
+        (187001, 210001),
+        (9000, 9037),
+        (33000, 33037),
+        # The last length of the key groups with an FP8 cache, then the first of
+        # _long_split in the request's own launch.
+        (int(attention.LONG_SPLIT_KEYS), int(attention.LONG_SPLIT_KEYS) + 1),
+        (int(attention.WIDE_KEYS) - 10, int(attention.WIDE_KEYS) + 27),
+        (200000, 200037),
+        # _case includes the first new token. Cross the wide threshold
+        # with a short peer and the sharing margin with either peer first.
+        (8001, int(attention.WIDE_KEYS)),
+        (8001, int(attention.WIDE_KEYS) + 1),
+        (int(attention.WIDE_KEYS) + 1, 8001),
+        (120001, 280960),
+        (120001, 280961),
+        (280960, 120001),
+        (280961, 120001),
+        # Both requests wide. The shorter one's first round takes half.
+        (260001, 300960),
+        (260001, 300961),
+        (300961, 260001),
+        (8000, 400000),
+        (400000, 8000),
+        (200000, 400000),
+        (400000, 200000),
+    ],
+)
 def test_two_splits_an_attn_task_give_each_request_the_z_of_its_own_launch(
-    length, kv_dtype
+    lengths, kv_dtype
 ):
     """Two requests of 8 chained tokens in one launch with two splits an
     attn task publish, bit for bit, the z of each request's launch of its
     own (FULL_SPLITS splits, two a task): a request's tasks, keys and sums do
-    not depend on the other request."""
-    case = _case(length, 0, 8, 2, kv_dtype, 0, 0)
+    not depend on the other request. From LONG_SPLIT_KEYS cached keys of an
+    FP8 cache a launch of one request has other splits
+    (``attention.has_long_splits``). The request is then compared with a
+    launch of itself twice."""
+    case = _case(lengths[0], 0, 8, 2, kv_dtype, 0, 0, second_length=lengths[1])
     cs_dev = _placed_at(case.cs, 0)
     plan = _plan(FULL_SPLITS, 16, 8, 2, paired=True)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     both, _, _ = _launch(case, plan, scratch, cs_dev, FULL_SPLITS, 5)
-    plan = _plan(FULL_SPLITS, 8, 8, 1, paired=True)
     for b in range(2):
+        long = lengths[b] > int(attention.LONG_SPLIT_KEYS)
+        copies = 2 if long and kv_dtype == torch.float8_e4m3fn else 1
+        plan = _plan(FULL_SPLITS, 8 * copies, 8, copies, paired=True)
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
-        one = _one_request(case, b)
-        alone, _, _ = _launch(one, plan, scratch, cs_dev, FULL_SPLITS, 5)
+        own = _only_request(case, b, copies)
+        alone, _, _ = _launch(own, plan, scratch, cs_dev, FULL_SPLITS, 5)
         for t in range(8):
             assert torch.equal(both[8 * b + t], alone[t]), (b, t)
+
+
+@pytest.mark.parametrize(
+    "length",
+    [9000, int(attention.LONG_KEYS) + 1, int(attention.LONG_SPLIT_KEYS) + 1],
+)
+def test_a_projection_handed_on_by_the_launch_before_gives_the_same_z(length):
+    """One request of 8 chained tokens on an FP8 cache whose attn tasks load
+    q | k | v from the buffer that the launch before filled publishes, bit for
+    bit, the z of a launch that projects its own: below LONG_KEYS cached keys,
+    from there, and from LONG_SPLIT_KEYS."""
+    case = _case(length, 0, 8, 1, torch.float8_e4m3fn, 0, 0)
+    cs_dev = _placed_at(case.cs, 0)
+    plan = _plan(FULL_SPLITS, 8, 8, 1, paired=True)
+    z = {}
+    for own in (True, False):
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        z[own], _, _ = _launch(case, plan, scratch, cs_dev, FULL_SPLITS, 5, own=own)
+    for row in range(8):
+        assert torch.equal(z[False][row], z[True][row]), row
 
 
 # The first page whose first element lies past 2^31 elements of a cache.
@@ -394,6 +479,22 @@ def test_attention_reaches_pages_past_2_31_cache_elements(
     )
 
 
+def test_long_splits_reach_pages_past_2_31_cache_elements():
+    """The same for one request from LONG_SPLIT_KEYS cached keys of an FP8
+    cache, whose waves copy their own pages (kv_waves)."""
+    _check_attention(
+        int(attention.LONG_SPLIT_KEYS) + 1,
+        0,
+        FULL_SPLITS,
+        8,
+        1,
+        torch.float8_e4m3fn,
+        page_base=FAR_PAGE,
+        position_base=0,
+        paired=True,
+    )
+
+
 # The first position whose RoPE row lies past 2^31 elements of the table.
 FAR_POSITION = (1 << 31) // HEAD
 
@@ -417,14 +518,27 @@ def test_sliding_attention_reaches_rope_rows_past_2_31_elements(kv_dtype):
     )
 
 
-def _case(length, window, rows, requests, kv_dtype, page_base, position_base):
+def _case(
+    length,
+    window,
+    rows,
+    requests,
+    kv_dtype,
+    page_base,
+    position_base,
+    *,
+    second_length: int | None = None,
+):
     """The inputs of a launch of ``requests`` requests of ``rows`` tokens (see
     :func:`_check_attention`)."""
     assert position_base % PAGE == 0
     assert position_base == 0 or (window and length >= window)
     g = torch.Generator().manual_seed(length + window)
-    # The second request is longer and has pages of its own.
+    # Requests have disjoint pages.
     lengths = [position_base + length + 37 * b for b in range(requests)]
+    if second_length is not None:
+        assert requests == 2
+        lengths[1] = position_base + second_length
     ends = [n + rows - 1 for n in lengths]
     skip = position_base // PAGE
     used = [(e + PAGE - 1) // PAGE - skip for e in ends]
@@ -470,40 +584,47 @@ def _case(length, window, rows, requests, kv_dtype, page_base, position_base):
     )
 
 
-def _one_request(case, b):
-    """Request ``b`` of ``case`` (:func:`_case`) as a launch of its own: its
-    rows, its page table row and its slots, on the same cache and RoPE
-    rows."""
+def _only_request(case, b, copies):
+    """Request ``b`` of ``case`` (:func:`_case`) as a launch of its own, as
+    ``copies`` equal requests: its rows, its page table row and its slots, on
+    the same cache and RoPE rows."""
     at = slice(b * case.rows, (b + 1) * case.rows)
     return SimpleNamespace(
         **{
             **vars(case),
-            "requests": 1,
-            "lengths": case.lengths[b : b + 1],
-            "tables": case.tables[b : b + 1],
-            "table": case.table[b : b + 1],
-            "qkvg": case.qkvg[at],
-            "positions": case.positions[at],
-            "slots": case.slots[at],
+            "requests": copies,
+            "lengths": case.lengths[b : b + 1] * copies,
+            "tables": case.tables[b : b + 1] * copies,
+            "table": case.table[b : b + 1].repeat(copies, 1),
+            "qkvg": case.qkvg[at].repeat(copies, 1),
+            "positions": case.positions[at].repeat(copies),
+            "slots": case.slots[at].repeat(copies),
         }
     )
 
 
-def _launch(case, plan, scratch, cs_dev, splits, step):
+def _launch(case, plan, scratch, cs_dev, splits, step, *, own=True):
     """One launch of ``case`` under ``plan`` on ``scratch`` at ``step``, on a
     copy of the cache with stale values in the cache slots of the launch's
-    tokens. Returns z of every row and the cache copy."""
+    tokens. The launch projects its own q | k | v (``own``), or reads them
+    from the buffer of a launch before. Returns z of every row and the cache
+    copy."""
     tag = launch_tag(step, 0)
     kc, vc = (_placed_at(c, case.page_base) for c in (case.k_cache, case.v_cache))
     # The projection's two K halves: each half of the value (exact), so
     # their FP32 sum is the BF16 value.
+    proj = torch.zeros(plan.rows, 2 * GATE_ROW, dtype=torch.int32, device="cuda")
     for row in range(plan.rows):
         for region, part in (
             ("qkvg", case.qkvg[row, :GATE_ROW]),
             ("gate", case.qkvg[row, GATE_ROW:]),
         ):
             half = (part.float() / 2).view(torch.int32)
-            fill(scratch, plan, region, torch.cat([half, half]).cuda(), tag, row=row)
+            values = torch.cat([half, half]).cuda()
+            if region == "qkvg" and not own:
+                proj[row] = values
+            else:
+                fill(scratch, plan, region, values, tag, row=row)
     page_base = case.page_base
     attention_kernel[(plan.grid,)](
         scratch,
@@ -515,11 +636,12 @@ def _launch(case, plan, scratch, cs_dev, splits, step):
         kc,
         vc,
         cs_dev,
-        scratch.view(torch.int32),
+        proj,
         plan.key,
         splits,
         case.window,
         case.window != 0,
+        own,
         num_warps=8,
         **extern_compile_options(),
     )
@@ -584,6 +706,7 @@ def _check_attention(
             lengths[b],
             window,
             cs[lengths[b] - 1 - position_base :],
+            long_splits=paired and requests == 1,
         )
         for t in range(rows):
             row = b * rows + t
