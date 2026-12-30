@@ -410,7 +410,7 @@ python3 test/ci_system/scheduler_perf_guard.py timing \
 
 ## Check C++ include dependencies
 
-To check direct quoted includes under `csrc/`, run the following command from
+To check quoted includes under `csrc/`, run the following command from
 the repository root:
 
 ```bash

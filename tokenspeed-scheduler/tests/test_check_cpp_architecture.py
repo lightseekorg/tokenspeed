@@ -228,9 +228,36 @@ def test_matches_glob_segment_and_double_star_semantics() -> None:
     assert not checker.matches_glob("cache/prefix_extra/a.h", "cache/prefix/**")
 
 
+def _make_tier_rule(
+    allowlist: frozenset[tuple[str, str]] = frozenset(),
+) -> object:
+    return checker.ForbiddenIncludeRule(
+        name="tier-headers-no-coordinator",
+        source_globs=("cache/tier/**/*.h", "cache/tier/**/*.hpp"),
+        forbidden_target_globs=(
+            "cache/coordinator/cache_coordinator.h",
+            "cache/coordinator/storage_queries.h",
+        ),
+        allowlist=allowlist,
+        guidance=("Headers under cache/tier/ must not include coordinator headers."),
+    )
+
+
 def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targets(
     tmp_path: Path,
 ) -> None:
+    tier_rules = (
+        _make_tier_rule(
+            allowlist=frozenset(
+                {
+                    (
+                        "cache/tier/shared_l2_pool.h",
+                        "cache/coordinator/cache_coordinator.h",
+                    ),
+                }
+            )
+        ),
+    )
     _write(tmp_path, "cache/coordinator/storage_queries.h", "#pragma once\n")
     _write(
         tmp_path,
@@ -244,11 +271,13 @@ def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targ
     )
     _write(tmp_path, "cache/coordinator/warm_host_block.h", "#pragma once\n")
 
-    # Allowlisted pair: shared_l2_pool.h -> cache_coordinator.h (whose own
-    # transitive storage_queries.h include is not re-flagged for shared_l2_pool.h).
+    # Allowlisted pair: shared_l2_pool.h -> cache_coordinator.h. Neither its
+    # own transitive storage_queries.h include nor a second path reaching
+    # cache_coordinator.h via lone_request_admission.h should be re-flagged.
     _write(
         tmp_path,
         "cache/tier/shared_l2_pool.h",
+        '#include "cache/coordinator/lone_request_admission.h"\n'
         '#include "cache/coordinator/cache_coordinator.h"\n',
     )
 
@@ -301,7 +330,7 @@ def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targ
 
     findings = [
         f
-        for f in checker.scan_csrc(tmp_path)
+        for f in checker.scan_csrc(tmp_path, forbidden_rules=tier_rules)
         if f.rule.startswith(("forbidden-include:", "stale-allowlist:"))
     ]
     assert [(f.rule, f.rel_path, f.target, f.line) for f in findings] == [
@@ -358,7 +387,7 @@ def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targ
     )
     shared_pool_findings = [
         f
-        for f in checker.scan_csrc(tmp_path)
+        for f in checker.scan_csrc(tmp_path, forbidden_rules=tier_rules)
         if f.rel_path == "cache/tier/shared_l2_pool.h"
     ]
     assert [(f.rule, f.target, f.line) for f in shared_pool_findings] == [
@@ -373,12 +402,24 @@ def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targ
 def test_stale_allowlist_entry_fails_and_cannot_be_baselined(
     tmp_path: Path, capsys
 ) -> None:
+    tier_rules = (
+        _make_tier_rule(
+            allowlist=frozenset(
+                {
+                    (
+                        "cache/tier/shared_l2_pool.h",
+                        "cache/coordinator/cache_coordinator.h",
+                    ),
+                }
+            )
+        ),
+    )
     _write(tmp_path, "cache/coordinator/cache_coordinator.h", "#pragma once\n")
     _write(tmp_path, "cache/tier/shared_l2_pool.h", "#pragma once\n")
     baseline = tmp_path / "baseline.json"
     args = ["--csrc-root", str(tmp_path), "--baseline", str(baseline)]
 
-    assert checker.main([*args, "--update-baseline"]) == 1
+    assert checker.main([*args, "--update-baseline"], forbidden_rules=tier_rules) == 1
     assert not baseline.exists()
     err = capsys.readouterr().err
     assert "[stale-allowlist:tier-headers-no-coordinator]" in err
@@ -389,7 +430,7 @@ def test_stale_allowlist_entry_fails_and_cannot_be_baselined(
         'cache/tier/shared_l2_pool.h|cache/coordinator/cache_coordinator.h": 1}\n',
         encoding="utf-8",
     )
-    assert checker.main(args) == 1
+    assert checker.main(args, forbidden_rules=tier_rules) == 1
     assert "[stale-allowlist:tier-headers-no-coordinator]" in capsys.readouterr().err
 
 
@@ -433,8 +474,13 @@ def test_prefix_rule_blocks_direct_and_transitive_gds_headers(tmp_path: Path) ->
         '#include "cache/prefix/prefix_mutation.h"\n',
     )
 
-    prefix_rules = tuple(
-        r for r in checker.FORBIDDEN_INCLUDE_RULES if r.name == "prefix-no-gds"
+    prefix_rules = (
+        checker.ForbiddenIncludeRule(
+            name="prefix-no-gds",
+            source_globs=("cache/prefix/**",),
+            forbidden_target_globs=("**/gds_*",),
+            guidance="Files under cache/prefix/ must not include gds_* headers.",
+        ),
     )
     findings = checker.scan_csrc(tmp_path, forbidden_rules=prefix_rules)
     assert [(f.rule, f.rel_path, f.target, f.line) for f in findings] == [
@@ -480,12 +526,8 @@ def test_prefix_rule_blocks_direct_and_transitive_gds_headers(tmp_path: Path) ->
 def test_forbidden_include_cannot_be_baselined_and_reports_diagnostic(
     tmp_path: Path, capsys
 ) -> None:
+    tier_rules = (_make_tier_rule(),)
     _write(tmp_path, "cache/coordinator/cache_coordinator.h", "#pragma once\n")
-    _write(
-        tmp_path,
-        "cache/tier/shared_l2_pool.h",
-        '#include "cache/coordinator/cache_coordinator.h"\n',
-    )
     _write(
         tmp_path,
         "cache/tier/disk_manager.h",
@@ -494,7 +536,7 @@ def test_forbidden_include_cannot_be_baselined_and_reports_diagnostic(
     baseline = tmp_path / "baseline.json"
     args = ["--csrc-root", str(tmp_path), "--baseline", str(baseline)]
 
-    assert checker.main([*args, "--update-baseline"]) == 1
+    assert checker.main([*args, "--update-baseline"], forbidden_rules=tier_rules) == 1
     assert not baseline.exists()
     err = capsys.readouterr().err
     assert "[forbidden-include:tier-headers-no-coordinator]" in err
@@ -508,7 +550,7 @@ def test_forbidden_include_cannot_be_baselined_and_reports_diagnostic(
         'cache/tier/disk_manager.h|cache/coordinator/cache_coordinator.h": 1}\n',
         encoding="utf-8",
     )
-    assert checker.main(args) == 1
+    assert checker.main(args, forbidden_rules=tier_rules) == 1
     assert "[forbidden-include:tier-headers-no-coordinator]" in capsys.readouterr().err
 
 

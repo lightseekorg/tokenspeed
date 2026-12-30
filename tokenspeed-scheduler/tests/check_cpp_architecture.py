@@ -152,12 +152,14 @@ class ForbiddenIncludeRule:
     """Declarative file-level ban on direct or transitive quoted includes.
 
     Patterns use csrc-relative POSIX paths matched via :func:`matches_glob`.
+    Transitive walks follow quoted includes across scanned C++ files
+    (``.h``, ``.hpp``, ``.cc``, ``.cpp``).
     ``allowlist`` names exact ``(source_rel, direct_target_rel)`` include pairs
-    exempt from the rule (traversal stops at an allowlisted direct include so
-    its own transitive closure is not re-flagged for that source, while any
-    other source including either file is still checked). Every allowlist pair
-    must match a live direct include in the scanned tree; stale entries fail
-    the check.
+    exempt from the rule (traversal stops at an allowlisted direct include and
+    also skips that target if reached by another path from the same source,
+    while any other source including either file is still checked). Every
+    allowlist pair must match a live direct include in the scanned tree; stale
+    entries fail the check.
     """
 
     name: str
@@ -339,6 +341,8 @@ def _check_forbidden_rules(
                     include_rel
                 ):
                     used_allowlist.add((rel_path, include_rel))
+                    seen_targets.add(include_rel)
+                    visited.add(include_rel)
                     continue
                 if rule.matches_target(include_rel):
                     findings.append(
