@@ -7,8 +7,12 @@ from the request seed and absolute position. The high and low words of the
 random counter encode the attempt and token ID. Attempt zero preserves the
 unfiltered draw, and retries cannot consume the next position's draw.
 
-After the initial independent proposals, each rejected repair candidate
-excludes itself and all lower-ranked tokens from the next proposal. Top-p
+The first four proposals use the full vocabulary regardless of parallel
+width. Starting with the fourth rejection, each rejected candidate excludes
+itself and all lower-ranked tokens from the next proposal. A parallel
+winner outside that prefix is recomputed with the same noise on the
+remaining tokens. Close CDF comparisons use serial summation so rounding
+cannot make the acceptance decision depend on the parallel width. Top-p
 and min-p both retain prefixes in descending logit order with lower IDs
 first on ties. This strictly shrinks the search without removing any valid
 token or changing their relative weights. Top-p always uses the original

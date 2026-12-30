@@ -147,10 +147,12 @@ def _gumbel_sample_generic_pool_kernel(
             position_seed,
             row_max,
             row_argmax,
-            tl.full((), 0.0, tl.float32),
+            None,
+            tl.full((), 0, tl.int32),
+            tl.full((), float("-inf"), tl.float32),
+            tl.full((), 0, tl.int32),
             vocab_size,
             BLOCK_SIZE,
-            START_ATTEMPT=0,
         )
         tl.store(out_ptr + row, token)
         return

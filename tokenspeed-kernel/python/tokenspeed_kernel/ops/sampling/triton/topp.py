@@ -31,7 +31,13 @@ from tokenspeed_kernel._triton import tl, triton
 
 _TOP_P_PARALLEL_BLOCK_SIZE = 1024
 _TOP_P_PARALLEL_NUM_ATTEMPTS = 3
-_PARALLEL_PROPOSALS = tl.constexpr(_TOP_P_PARALLEL_NUM_ATTEMPTS)
+# The proposal sequence is part of the seeded draw, independent of launch width.
+_FIRST_PRUNED_ATTEMPT = tl.constexpr(4)
+
+
+@triton.jit
+def _ranks_before(logit, token, cutoff, cutoff_id):
+    return (logit > cutoff) | ((logit == cutoff) & (token < cutoff_id))
 
 
 @triton.jit
@@ -51,15 +57,14 @@ def _sample_top_p_row(
     position_seed,
     row_max,
     row_argmax,
-    total,
+    row_total,
+    attempt,
+    cutoff,
+    cutoff_id,
     vocab_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    START_ATTEMPT: tl.constexpr,
 ):
     token_offsets = tl.arange(0, BLOCK_SIZE)
-    attempt = tl.full((), START_ATTEMPT, tl.int32)
-    cutoff = tl.full((), float("-inf"), tl.float32)
-    cutoff_id = tl.full((), 0, tl.int32)
     token = row_argmax
     searching = (row_max > -float("inf")) & (row_max < float("inf"))
     while searching:
@@ -76,7 +81,7 @@ def _sample_top_p_row(
                 other=float("-inf"),
             ).to(tl.float32)
             vals = vals / temperature
-            eligible = (vals > cutoff) | ((vals == cutoff) & (cols < cutoff_id))
+            eligible = _ranks_before(vals, cols, cutoff, cutoff_id)
             uniform = _proposal_uniform(position_seed, attempt, cols)
             gumbel = -tl.log(-tl.log(uniform))
             scores = tl.where(mask & eligible, vals + gumbel, float("-inf"))
@@ -92,8 +97,10 @@ def _sample_top_p_row(
             best_id = tl.where(better, block_id, best_id)
             best_logit = tl.where(better, block_logit, best_logit)
 
-        if START_ATTEMPT == 0:
+        if row_total is None:
             total = tl.full((), 0.0, tl.float32)
+        else:
+            total = row_total
         before = tl.full((), 0.0, tl.float32)
         for start in tl.range(0, vocab_size, BLOCK_SIZE, num_stages=3):
             cols = start + token_offsets
@@ -106,11 +113,9 @@ def _sample_top_p_row(
             vals = vals / temperature
             weights = tl.exp(vals - row_max)
             weights = tl.where(mask, weights, 0.0)
-            if START_ATTEMPT == 0:
+            if row_total is None:
                 total += tl.sum(weights, axis=0)
-            before_mask = (vals > best_logit) | (
-                (vals == best_logit) & (cols < best_id)
-            )
+            before_mask = _ranks_before(vals, cols, best_logit, best_id)
             before += tl.sum(tl.where(mask & before_mask, weights, 0.0), axis=0)
 
         token = best_id
@@ -120,7 +125,7 @@ def _sample_top_p_row(
         # that, a rejected token and everything ranked below it are outside
         # both filters' intersection. Each retry strictly shrinks the proposal
         # set without changing the relative odds of any retained tokens.
-        if attempt >= _PARALLEL_PROPOSALS:
+        if attempt + 1 >= _FIRST_PRUNED_ATTEMPT:
             cutoff = best_logit
             cutoff_id = best_id
         attempt += 1
@@ -298,9 +303,7 @@ def _top_p_parallel_stage3_kernel(
         row_candidate_offset = row * NUM_ATTEMPTS + attempt
         candidate_logit = tl.load(row_candidate_logits_ptr + row_candidate_offset)
         candidate_id = tl.load(row_candidate_ids_ptr + row_candidate_offset)
-        before_mask = (vals > candidate_logit) | (
-            (vals == candidate_logit) & (cols < candidate_id)
-        )
+        before_mask = _ranks_before(vals, cols, candidate_logit, candidate_id)
         before = tl.sum(tl.where(mask & before_mask, weights, 0.0), axis=0)
         out_offset = (row * num_blocks + block) * NUM_ATTEMPTS + attempt
         tl.store(partial_before_ptr + out_offset, before)
@@ -311,7 +314,7 @@ def _top_p_parallel_stage4_kernel(
     top_p_pool_ptr,
     req_pool_indices_ptr,
     row_total_ptr,
-    row_argmax_ptr,
+    row_candidate_logits_ptr,
     row_candidate_ids_ptr,
     partial_before_ptr,
     accepted_ptr,
@@ -328,8 +331,12 @@ def _top_p_parallel_stage4_kernel(
     target_mass = top_p * tl.load(row_total_ptr + row)
     block_offsets = tl.arange(0, NUM_BLOCKS_PAD)
     block_mask = block_offsets < num_blocks
-    token = tl.load(row_argmax_ptr + row)
-    found = tl.full((), 0, tl.int32)
+    # Parallel tree reduction and serial addition can round opposite ways.
+    # Replay close calls in serial order. Allow one FP32 epsilon per block
+    # plus 32 levels of block reduction, for each of the two sums.
+    margin = target_mass * (2.0**-22 * (num_blocks + 32))
+    next_attempt = tl.full((), 0, tl.int32)
+    token = tl.full((), 0, tl.int32)
 
     for attempt in tl.static_range(0, NUM_ATTEMPTS):
         before_base = (row * num_blocks + block_offsets) * NUM_ATTEMPTS + attempt
@@ -337,14 +344,26 @@ def _top_p_parallel_stage4_kernel(
             tl.load(partial_before_ptr + before_base, mask=block_mask, other=0.0),
             axis=0,
         )
-        accepted = before < target_mass
-        candidate_id = tl.load(row_candidate_ids_ptr + row * NUM_ATTEMPTS + attempt)
-        take = (found == 0) & accepted
+        candidate = row * NUM_ATTEMPTS + attempt
+        candidate_id = tl.load(row_candidate_ids_ptr + candidate)
+        usable = (next_attempt == attempt) & (tl.abs(before - target_mass) > margin)
+        if attempt >= _FIRST_PRUNED_ATTEMPT:
+            # An unrestricted winner is also the restricted winner iff it
+            # survives the previous rejection. Otherwise replay this attempt.
+            usable &= _ranks_before(
+                tl.load(row_candidate_logits_ptr + candidate),
+                candidate_id,
+                tl.load(row_candidate_logits_ptr + candidate - 1),
+                tl.load(row_candidate_ids_ptr + candidate - 1),
+            )
+        take = usable & (before < target_mass)
         token = tl.where(take, candidate_id, token)
-        found = tl.where(take, 1, found)
+        next_attempt = tl.where(usable, tl.where(take, -1, attempt + 1), next_attempt)
 
-    tl.store(accepted_ptr + row, found)
-    tl.store(out_ptr + row, token)
+    # An unresolved row has no token yet. Pass its resume index in that slot.
+    found = next_attempt < 0
+    tl.store(accepted_ptr + row, found.to(tl.int32))
+    tl.store(out_ptr + row, tl.where(found, token, next_attempt))
 
 
 @triton.jit
@@ -358,17 +377,26 @@ def _top_p_parallel_repair_kernel(
     row_max_ptr,
     row_total_ptr,
     row_argmax_ptr,
+    row_candidate_logits_ptr,
+    row_candidate_ids_ptr,
     accepted_ptr,
     out_ptr,
     logits_row_stride: tl.constexpr,
     vocab_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    START_ATTEMPT: tl.constexpr,
+    NUM_ATTEMPTS: tl.constexpr,
     NUM_TOKENS_PER_REQ: tl.constexpr,
 ):
     row = tl.program_id(0)
     if tl.load(accepted_ptr + row) != 0:
         return
+    attempt = tl.load(out_ptr + row)
+    cutoff = tl.full((), float("-inf"), tl.float32)
+    cutoff_id = tl.full((), 0, tl.int32)
+    if attempt >= _FIRST_PRUNED_ATTEMPT:
+        previous = row * NUM_ATTEMPTS + attempt - 1
+        cutoff = tl.load(row_candidate_logits_ptr + previous)
+        cutoff_id = tl.load(row_candidate_ids_ptr + previous)
     req_row = row // NUM_TOKENS_PER_REQ
     spec_pos = row - req_row * NUM_TOKENS_PER_REQ
     pool_idx = tl.load(req_pool_indices_ptr + req_row)
@@ -389,10 +417,15 @@ def _top_p_parallel_repair_kernel(
         row_max,
         tl.load(row_argmax_ptr + row),
         total,
+        attempt,
+        cutoff,
+        cutoff_id,
         vocab_size,
         BLOCK_SIZE,
-        START_ATTEMPT,
     )
+    # Even an all-masked row must finish reading its resume state on every
+    # warp before the stores reuse those slots.
+    tl.debug_barrier()
     tl.store(out_ptr + row, token)
     tl.store(accepted_ptr + row, 1)
 
@@ -422,7 +455,7 @@ def gumbel_sample_top_p_parallel_from_pools(
     num_attempts: int = _TOP_P_PARALLEL_NUM_ATTEMPTS,
     num_tokens_per_req: int = 1,
 ) -> torch.Tensor:
-    """Block-parallel top-p-only Gumbel sampler."""
+    """Sample top-p rows. num_attempts controls parallel work only."""
     if logits.ndim != 2:
         raise ValueError("gumbel_sample_top_p_parallel_from_pools expects 2D logits")
     if logits.device.type != "cuda":
@@ -587,7 +620,7 @@ def gumbel_sample_top_p_parallel_from_pools(
         top_p_pool,
         req_pool_indices,
         row_total,
-        row_argmax,
+        row_candidate_logits,
         row_candidate_ids,
         local_scores,
         accepted,
@@ -609,12 +642,14 @@ def gumbel_sample_top_p_parallel_from_pools(
         row_max,
         row_total,
         row_argmax,
+        row_candidate_logits,
+        row_candidate_ids,
         accepted,
         out,
         logits_row_stride=logits.stride(0),
         vocab_size=vocab_size,
         BLOCK_SIZE=block_size,
-        START_ATTEMPT=num_attempts,
+        NUM_ATTEMPTS=num_attempts,
         NUM_TOKENS_PER_REQ=num_tokens_per_req,
         num_warps=4,
         num_stages=3,
