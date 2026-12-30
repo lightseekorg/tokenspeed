@@ -145,6 +145,7 @@ __all__ = [
     "fp32_router_gemv_execute",
     "fp32_router_gemv_execute_with_mm",
     "fp32_router_gemv_plan",
+    "fp32_router_gemv_split_k_parts_supported",
     "fp32_router_gemv_with_mm_supported",
     "fp32_router_gemv_process_weight",
     "has_flashinfer_cute_dsl_nvfp4_a16",
@@ -6107,6 +6108,28 @@ def fp32_router_gemv_with_mm_supported(
             _require_fp32_router_gemv_plan(plan), x, mm_a, mm_b
         )
         is not None
+    )
+
+
+def fp32_router_gemv_split_k_parts_supported(plan: object) -> bool:
+    """Return whether another launch may add up this plan's split-K parts.
+
+    ``MuseIrisState.route_and_quantize`` runs the split-K programs of the
+    gfx950 Gluon router GEMV on the plan's prepared weight and adds their
+    parts in that kernel's order, so it stands in for that kernel only. A
+    bitwise numerics plan keeps its own router: the split count changes with
+    the row count.
+
+    Args:
+        plan: Opaque router GEMV plan.
+
+    Returns:
+        ``True`` when the plan selected that split-K GEMV.
+    """
+    typed_plan = _require_fp32_router_gemv_plan(plan)
+    return (
+        not typed_plan.batch_invariant
+        and typed_plan.kernel.name == "gluon_fp32_router_gemv_gfx950"
     )
 
 

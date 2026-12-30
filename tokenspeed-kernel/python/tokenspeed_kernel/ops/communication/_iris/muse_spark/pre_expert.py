@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
 from tokenspeed_kernel.platform import current_platform
 
 if current_platform().is_cdna4:
+    from tokenspeed_kernel_amd._extern import release_wait_vmem
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import skinny
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import _get_partial_scratch
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (
@@ -58,7 +59,6 @@ if current_platform().is_cdna4:
         _STREAM,
         buffer,
         extern_compile_options,
-        wait_vmem,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _remap_xcd
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
@@ -550,7 +550,10 @@ def _route_row(
             partials, offsets, soffset=first + split * num_tiles * TILE, scope="sys"
         )
     gl.store(logits + row * N + column, total * MULTIPLIER)
-    wait_vmem()
+    # The top-k reads these logits back from other lanes: the fence keeps the
+    # stores above the wait and the barrier keeps the loads below it.
+    release_wait_vmem()
+    gl.barrier()
     sigmoid_bias_topk_row_gfx950(
         row,
         logits,

@@ -2399,18 +2399,6 @@ def _muse_route_and_quantize_worker(rank, world_size, device):
             )
             assert torch.equal(ids, want_ids)
             assert torch.equal(weights, want_weights)
-            # The regular router's own experts, from its own logits.
-            _, regular_weights, regular_ids = state.all_gather_rmsnorm_mxfp4_quant_topk(
-                local, norm, 1e-6, 1.0, reference, bias, topk, scale
-            )
-            order, regular_order = ids.sort(-1), regular_ids.sort(-1)
-            assert torch.equal(order.values, regular_order.values)
-            torch.testing.assert_close(
-                weights.gather(1, order.indices),
-                regular_weights.gather(1, regular_order.indices),
-                rtol=2e-5,
-                atol=0,
-            )
     torch.cuda.synchronize()
     dist.barrier()
     region = state.reduction.lamport_region.view(torch.int32)

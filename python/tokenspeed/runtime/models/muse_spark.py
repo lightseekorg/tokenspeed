@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.gemm import (
     fp32_router_gemv_execute_with_mm,
     fp32_router_gemv_plan,
     fp32_router_gemv_process_weight,
+    fp32_router_gemv_split_k_parts_supported,
     fp32_router_gemv_with_mm_supported,
     mm,
     mm_has_kernel_with_features,
@@ -1862,6 +1863,13 @@ class PreparedFP32RouterGEMV(nn.Module):
             self._plan, x, mm_a, mm_b
         )
 
+    def supports_split_k_parts(self) -> bool:
+        """Whether another launch may add up this router's split-K parts
+        (``MuseIrisState.route_and_quantize``) on its prepared weight."""
+        return self.prepared_weight is not None and (
+            fp32_router_gemv_split_k_parts_supported(self._plan)
+        )
+
     def forward_with_mm(
         self,
         x: torch.Tensor,
@@ -2524,6 +2532,19 @@ class MuseSparkMoE(nn.Module):
             columns, topk_weights, norm.weight, norm.eps, norm.weight_offset, rows
         )
 
+    def routes_in_parts(self) -> bool:
+        """Whether decode rows may take ``MuseIrisState.route_and_quantize``.
+
+        It replaces the router and the pre-expert GEMM, so a numerics policy,
+        a GEMM override or another router keeps the separate launches.
+        """
+        return (
+            self.expert_quant_kind == "mxfp4"
+            and self.pre_expert_norm.weight is not None
+            and not _gemm_dispatch_required()
+            and self.gate.supports_split_k_parts()
+        )
+
     def _route_and_quantize_inputs(
         self, hidden_states: torch.Tensor, router_input: torch.Tensor, decode: bool
     ) -> (
@@ -2566,14 +2587,18 @@ class MuseSparkMoE(nn.Module):
         ):
             return None
         # Prompt chunks are rarely this small and keep the regular launches.
-        if decode and iris.can_route_and_quantize(
-            hidden_states,
-            weight,
-            router_input,
-            self.gate.prepared_weight,
-            norm.weight,
-            bias,
-            self.topk,
+        if (
+            decode
+            and self.routes_in_parts()
+            and iris.can_route_and_quantize(
+                hidden_states,
+                weight,
+                router_input,
+                self.gate.prepared_weight,
+                norm.weight,
+                bias,
+                self.topk,
+            )
         ):
             quantized, router_logits, topk_weights, topk_ids = iris.route_and_quantize(
                 hidden_states,
@@ -4357,7 +4382,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             if shape not in router_mm_shapes:
                 router_mm_shapes.add(shape)
                 mlp.gate.warm_with_mm(weight, projection.workspace.shape[0])
-                if mlp.expert_quant_kind == "mxfp4":
+                if mlp.routes_in_parts():
                     norm = mlp.pre_expert_norm
                     state.warmup_route_and_quantize(
                         weight,
