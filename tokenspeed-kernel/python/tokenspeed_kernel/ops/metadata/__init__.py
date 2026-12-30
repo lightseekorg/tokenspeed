@@ -24,10 +24,10 @@ import functools
 from collections.abc import Sequence
 from typing import NamedTuple
 
-import tokenspeed_kernel.ops.metadata.admission  # noqa: F401
 import torch
 from tokenspeed_kernel.ops.metadata.accepted_frontier import advance_accepted_frontier
 from tokenspeed_kernel.ops.metadata.accepted_rows import gather_last_accepted_rows
+from tokenspeed_kernel.ops.metadata.admission import DraftHandoff, SparseDraftRows
 from tokenspeed_kernel.ops.metadata.block_lengths import broadcast_block_lengths
 from tokenspeed_kernel.ops.metadata.block_table_rows import (
     BLOCK_TABLE_ROW_FIELDS,
@@ -50,6 +50,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import (
     FormatSignature,
+    dense_format_signature,
     dense_tensor_format,
     format_signature,
 )
@@ -58,6 +59,9 @@ __all__ = [
     "BLOCK_TABLE_ROW_FIELDS",
     "reset_request_rows",
     "bind_stop_rows",
+    "DraftHandoff",
+    "SparseDraftRows",
+    "prepare_draft_handoff",
     "fuses_admission_rows",
     "prefill_input_rows",
     "stages_packed_prefill_inputs",
@@ -149,6 +153,41 @@ def bind_stop_rows(slots, criteria, token_ids, token_limits):
         format_signature(token_ids=dense_tensor_format(token_ids.dtype)),
     )
     return kernel(slots, criteria, token_ids, token_limits)
+
+
+def prepare_draft_handoff(
+    window: torch.Tensor,
+    samples: torch.Tensor,
+    proposals: torch.Tensor | SparseDraftRows | None,
+    ready: torch.Tensor,
+    stopped: torch.Tensor,
+    *,
+    vocab: int,
+    start: int,
+) -> DraftHandoff | None:
+    """Bind the device implementation for explicit chain handoffs at startup.
+
+    Args:
+        window: Integer [pool, width] anchors and candidates, updated in place.
+        samples: Recorded int32 [pool, width - 1] draws, consumed in place.
+        proposals: Dense probabilities indexed by slot, step and local token,
+            sparse chain rows, or None for deterministic point proposals.
+        ready: Per-slot readiness bits, cleared for explicit rows.
+        stopped: Per-slot stop bits suppressing errors for ended requests.
+        vocab: Global vocabulary size.
+        start: First token ID owned by the local probability shard.
+
+    Returns:
+        A callable taking distinct int32 or int64 slots and their host anchors,
+        or None if the device has no implementation. It returns one failure bit
+        per row. An anchor of -1 leaves the local slot alone and returns False.
+        The bound tensors may be updated in place throughout serving.
+    """
+    signature = dense_format_signature(("window",), (window.dtype,))
+    if not _offers(window.device.type, "prepare_draft_handoff", signature):
+        return None
+    prepare = select_kernel("metadata", "prepare_draft_handoff", signature)
+    return prepare(window, samples, proposals, ready, stopped, vocab, start)
 
 
 class PrefillAdmission(NamedTuple):

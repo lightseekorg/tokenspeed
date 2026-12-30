@@ -911,6 +911,11 @@ class InputBuffers:
                 raise RuntimeError(
                     f"decode_input_ids length mismatch: got {len(decode_input_ids)}, expected {count}"
                 )
+            handoff = runtime_states.draft_handoff
+            if handoff is not None:
+                if all(token == -1 for token in decode_input_ids):
+                    return None
+                return handoff(slots, decode_input_ids)
             # The host knows which rows came from PD or restore. Pack their
             # indices with the anchors to keep one H2D and avoid GPU nonzero.
             if (

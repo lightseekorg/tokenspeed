@@ -141,3 +141,10 @@ moves every request's draft position and draft sequence length one token on.
 CUDA and ROCm run one Triton kernel over the requests; the column, the batch
 and whether a step follows are runtime arguments. Other devices run the copy
 and the two adds it replaces.
+
+## Chain proposal handoff
+
+`prepare_draft_handoff` binds the proposal tables at startup.
+On CUDA and ROCm, one Triton launch validates and consumes explicit
+draft windows for dense, point and sparse chain proposals.
+Rows without an explicit anchor retain their recorded proposals.

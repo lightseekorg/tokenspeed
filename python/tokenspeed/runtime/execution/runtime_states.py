@@ -27,10 +27,13 @@ from collections.abc import Callable, Mapping, Sequence
 import numpy as np
 import torch
 from tokenspeed_kernel.ops.metadata import (
+    DraftHandoff,
     PrefillAdmission,
+    SparseDraftRows,
     apply_stop_conditions,
     bind_stop_rows,
     fuses_admission_rows,
+    prepare_draft_handoff,
     reset_request_rows,
 )
 
@@ -125,6 +128,7 @@ class RuntimeStates:
         self.draft_probs: torch.Tensor | None = None
         # Each q producer records its draw independently of window publication.
         self.draft_sample_ids: torch.Tensor | None = None
+        self._draft_handoff: DraftHandoff | None = None
         # Only a deterministic producer and a greedy verifier can share this representation.
         self.point_proposals = False
         self.context_only_prefill = False
@@ -199,14 +203,41 @@ class RuntimeStates:
 
     def init_point_proposals(self, spec_num_tokens: int) -> None:
         """Represent q by its unique nonzero token in each slot and step."""
-        self.init_draft_sample_ids(spec_num_tokens)
         self.point_proposals = True
+        self.init_draft_sample_ids(spec_num_tokens)
 
     def init_draft_sample_ids(self, spec_num_tokens: int) -> None:
         pool_size = self.valid_cache_lengths.shape[0]
         self.draft_sample_ids = torch.full(
             (pool_size, spec_num_tokens - 1), -1, dtype=torch.int32, device=self.device
         )
+        # Bind the proposal tables once. A point proposal needs only its draw.
+        proposals: torch.Tensor | SparseDraftRows | None = self.draft_probs
+        if self.point_proposals:
+            proposals = None
+        elif proposals is None:
+            q = self.future_draft_q
+            if q is None or self.future_parent_map is not None:
+                # The verifier owns the proposal table, or this is a tree.
+                self._draft_handoff = None
+                return
+            proposals = SparseDraftRows(q.q, q.q_ids, q.slot, q.pos)
+        self._draft_handoff = prepare_draft_handoff(
+            self.future_input_map,
+            self.draft_sample_ids,
+            proposals,
+            self.spec_candidates_ready,
+            self.stopped,
+            vocab=self.vocab_size,
+            start=self.draft_probs_vocab_start,
+        )
+
+    @property
+    def draft_handoff(self) -> DraftHandoff | None:
+        """Context-only prefill checks local rows too. A verifier may own q."""
+        if self.context_only_prefill or self.local_draft_mass is not None:
+            return None
+        return self._draft_handoff
 
     def context_bootstrap_rows(self, slots: torch.Tensor) -> torch.Tensor:
         """Only an untouched context-only slot can start with a single target draw."""
@@ -592,16 +623,23 @@ class RuntimeStates:
             self.future_draft_q.slot.index_fill_(0, extend_request_pool_indices, -1)
 
     def warmup_admission_kernels(self, padding_index: int) -> None:
-        """Compile the fused slot reset and stop binding before serving.
+        """Warm the configured handoff, slot reset and stop binding before serving.
 
-        Both rewrite the padding slot with the values it starts with. The
-        reset takes int64 lengths, as a served reset's packet supplies them.
+        The reset and stop binding restore the padding slot's initial values.
+        The reset takes int64 lengths, as a served reset's packet supplies them.
         """
-        if not fuses_admission_rows(self.device):
+        reset = fuses_admission_rows(self.device)
+        handoff = self.draft_handoff
+        if not reset and handoff is None:
             return
         rows, lengths = torch.tensor(
             [[padding_index], [0]], dtype=torch.int64, device=self.device
         ).unbind()
+        if handoff is not None:
+            # A local anchor warms the configured representation without consuming it.
+            handoff(rows, [-1])
+        if not reset:
+            return
         reset_request_rows(
             rows,
             lengths,

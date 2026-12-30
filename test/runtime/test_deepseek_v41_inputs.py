@@ -646,25 +646,45 @@ def test_local_decode_skips_handoff_and_clears_previous_masks(buffers, point):
         assert torch.equal(ib.input_ids_buf[: 3 * size], window[:size].flatten())
 
 
-def test_mixed_decode_consumes_only_explicit_proposals(buffers):
+@pytest.mark.parametrize("kind", ["dense", "point", "sparse"])
+def test_mixed_decode_consumes_only_explicit_proposals(buffers, kind):
     ib, _ = buffers
     runtime = _spec_runtime(ib, 3)
-    runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    if kind == "point":
+        runtime.init_point_proposals(3)
+    elif kind == "sparse":
+        runtime.init_draft_tree_q(num_nodes=3, num_slots=2, num_candidates=2)
+        runtime.init_draft_sample_ids(3)
+    else:
+        runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
     runtime.valid_cache_lengths.fill_(3)
     records = {rid: _state([10, 11, 12], [5]) for rid in ("local", "ok", "bad")}
     op = _op(records, list(records), [3, 1, 4], [3, 3, 3], [], [], [-1, 5, 5])
     slots = torch.tensor([3, 1, 4], device=ib.device)
     runtime.future_input_map.fill_(5)
-    runtime.draft_probs[slots, :-1] = 1.0 / VOCAB_SIZE
     runtime.record_draft_samples(slots, runtime.future_input_map[slots, 1:], step=0)
     runtime.mark_spec_candidates_drafted(slots)
-    runtime.draft_probs[4, 1, 5] = 0
+    if kind == "point":
+        runtime.draft_sample_ids[4, 1] = 6
+    elif kind == "sparse":
+        q = runtime.future_draft_q
+        q.slot[:, 1:] = torch.arange(2, device=ib.device)
+        q.pos[:, 1:] = 1
+        q.q_ids[:, :, 1] = 5
+        q.q[:, :, 1] = 1
+        q.slot[4, 2] = -1
+    else:
+        runtime.draft_probs[slots, :-1] = 1.0 / VOCAB_SIZE
+        runtime.draft_probs[4, 1, 5] = 0
+    if ib.device == "cuda":
+        assert runtime.draft_handoff is not None
+    runtime.warmup_admission_kernels(ib.state_write_padding_pool_index)
     ids = ib.fill_input_buffers(op, runtime, 9)
     bad = ib.load_round_inputs(
         op, runtime, 9, ids, ngram_inputs=_ngram_inputs(op, records, 3)
     )
     assert bad.tolist() == [False, False, True]
-    assert runtime.draft_sample_ids[3].tolist() == [5, 5]
+    assert runtime.draft_sample_ids[slots].tolist() == [[5, 5], [-2, -2], [-2, -2]]
     assert runtime.spec_candidates_ready[slots].tolist() == [True, False, False]
 
 
