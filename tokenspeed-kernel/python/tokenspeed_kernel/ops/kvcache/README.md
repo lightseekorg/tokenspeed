@@ -303,3 +303,15 @@ The Host block ID is one-based and the tail index is zero-based. The pool
 owner validates and pins the mappings for the lifetime of the transfer.
 Do not read the marker as a completion flag. Wait for stream completion
 before consuming a slot or recycling its tail.
+
+After calibration, `plan_huffman_write` can supply a direct arena-to-Host
+writer. The pool launches it once per chunk of at most `chunk_blocks` blocks
+and fences the whole batch before ACK. On NVIDIA, one CTA measures a page,
+scans the stream lengths and writes the same directory and payload. Each warp
+packs 16 streams in shared memory, two lanes per stream, then writes
+consecutive words to the slot.
+Long windows split into two groups of eight. Raw pages use the reserved
+physical tail as usual. The direct path needs full 512-byte streams in
+groups of 32, a channel cycle dividing 16 symbols and room for the encoding
+table, directory and at least one warp's window. Other layouts and devices
+keep the staged transfers, as do writes during online calibration.

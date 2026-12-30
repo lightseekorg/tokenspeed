@@ -25,6 +25,7 @@ from typing import NamedTuple
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.kvcache.huffman import STREAM_BYTES as _STREAM_BYTES
+from tokenspeed_kernel.ops.kvcache.huffman import _check
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -240,16 +241,6 @@ def _transfer(
     if ENCODE:
         word = buf << (32 - bits).to(tl.uint64)
         tl.store(slot + cursor, word.to(tl.int32), (lane < WIDTH) & (bits > 0))
-
-
-def _check(tensor, dtype, shape, device):
-    if (
-        tensor.device != device
-        or tensor.dtype != dtype
-        or tensor.shape != shape
-        or not tensor.is_contiguous()
-    ):
-        raise ValueError(f"expected contiguous {dtype} {shape} on {device}")
 
 
 class _PageLayout(NamedTuple):
