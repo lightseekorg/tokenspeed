@@ -30,6 +30,7 @@
 
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/coordinator/cleaning_branch.h"
+#include "cache/coordinator/cleaning_planner.h"
 #include "cache/tier/cleaning_ticket_builder.h"
 #include "utils.h"
 
@@ -52,10 +53,6 @@ std::int32_t HostCleanReserveTargetParents(const CacheStore& store, const BlockP
         config.clean_reserve_host_blocks > 0 ? config.clean_reserve_host_blocks : config.max_write_host_blocks;
     const std::int32_t by_reserve = CeilDiv(reserve_blocks, max_packing);
     return std::min(host_pool.NumLcmBlocks(), by_reserve);
-}
-
-bool MetadataIsCleanable(const PrefixCacheIndex::CachedBlockMetadata& metadata) {
-    return !metadata.demoted && !(metadata.session && metadata.session->demoted);
 }
 
 constexpr std::uint32_t kMaxConsecutiveWriteFailures = 3;
@@ -338,6 +335,9 @@ void DiskTransferManager::StartCleaning() {
     const std::size_t credits =
         std::min({limit - held, write_limit - write_held, static_cast<std::size_t>(config_.max_blocks_per_operation)});
 
+    // After an empty scan (filtered by min_clean_tokens, require_reuse, or
+    // demotion), avoid rescanning Host every tick; wake immediately on genuine
+    // Disk/Host signals until repeated empty wakeups trip unconditional backoff.
     bool woke_from_signal = false;
     if (idle_scan_backoff_ticks_ > 0) {
         if (consecutive_empty_wakeups_ < kMaxImmediateEmptyWakeups && cleaningWakeStateChanged()) {
@@ -455,11 +455,12 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
         write_backoff_ticks_remaining_ = 0;
         written_blocks_ += ticket.keys.size();
         if (!disabled_) {
-            const auto* host = coordinator_.Store().HostPool();
+            const CacheStore& store = coordinator_.Store();
+            const auto* host = store.HostPool();
             for (const Ticket::Branch& branch : ticket.branches) {
                 bool valid = branchDependenciesIndexed(branch);
                 for (std::size_t i = branch.first_row; valid && i < branch.past_end_row; ++i) {
-                    if (!mayClean(ticket.keys[i])) valid = false;
+                    if (!IsHostEntryCleanable(store, ticket.keys[i])) valid = false;
                 }
                 if (!valid) {
                     dropped_cleanings_ += branch.past_end_row - branch.first_row;
@@ -539,23 +540,6 @@ std::vector<DiskOperation> DiskTransferManager::TakeCommands() {
     return result;
 }
 
-bool DiskTransferManager::mayClean(const CacheKey& key) const {
-    const auto& store = coordinator_.Store();
-    const auto entry = store.Groups()[key.group_id].Index().Inspect(*store.HostPool(), key);
-    return entry && MetadataIsCleanable(entry->metadata);
-}
-
-bool DiskTransferManager::deviceCleanable(const CacheKey& key) const {
-    const auto& store = coordinator_.Store();
-    const auto entry = store.Groups()[key.group_id].Index().Inspect(store.DevicePool(), key);
-    if (!entry || !MetadataIsCleanable(entry->metadata)) return false;
-    if (store.GroupIsState(key.group_id) &&
-        entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
-        return false;
-    }
-    return true;
-}
-
 bool DiskTransferManager::branchDependenciesIndexed(const Ticket::Branch& branch) const {
     const CacheStore& store = coordinator_.Store();
     if (branch.required_tail_hash && !store.Boundaries().Tails().Contains(*branch.required_tail_hash)) {
@@ -567,20 +551,21 @@ bool DiskTransferManager::branchDependenciesIndexed(const Ticket::Branch& branch
     }
     return std::ranges::all_of(branch.required_device_deps, [&](const CacheKey& key) {
         if (store.GroupIsState(key.group_id)) {
-            return deviceCleanable(key) || coordinator_.Disk().ContainsDiskCachedBlock(key);
+            return IsDeviceEntryCleanable(store, key) || coordinator_.Disk().ContainsDiskCachedBlock(key);
         }
         // History Device prerequisites form the contiguous Device prefix below
         // `split` (and `device_tail`); substituting an individual Disk copy
         // after Device eviction would lower `split` and strand later
         // Device-only pages. Require the planned Device history tier to remain
         // cleanable on Device.
-        return deviceCleanable(key);
+        return IsDeviceEntryCleanable(store, key);
     });
 }
 
 void DiskTransferManager::filterCleaning(Ticket& ticket) {
     const CacheStore& store = coordinator_.Store();
-    const bool keys_ok = std::ranges::all_of(ticket.keys, [&](const CacheKey& key) { return mayClean(key); });
+    const bool keys_ok =
+        std::ranges::all_of(ticket.keys, [&](const CacheKey& key) { return IsHostEntryCleanable(store, key); });
     // Pre-existing Disk, Device, and tail dependencies must still be valid
     // before issuing (intra-ticket shared-prefix deps are validated at
     // Complete() after their owning earlier branch publishes).
@@ -595,10 +580,10 @@ void DiskTransferManager::filterCleaning(Ticket& ticket) {
         if (!pub_ok) return false;
         return std::ranges::all_of(branch.required_device_deps, [&](const CacheKey& key) {
             if (store.GroupIsState(key.group_id)) {
-                return ticket_keys.contains(key) || deviceCleanable(key) ||
+                return ticket_keys.contains(key) || IsDeviceEntryCleanable(store, key) ||
                        coordinator_.Disk().ContainsDiskCachedBlock(key);
             }
-            return deviceCleanable(key);
+            return IsDeviceEntryCleanable(store, key);
         });
     });
     if (keys_ok && deps_ok) return;

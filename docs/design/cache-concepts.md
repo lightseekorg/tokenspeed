@@ -2194,12 +2194,16 @@ Its responsibilities:
   * *Cleaning* copies dirty Host entries (those the Disk lacks) to Disk ahead
     of need whenever Host's empty plus legally reclaimable Disk-clean whole
     parents fall below the reserve target (derived from `max_write_host_blocks`
-    converted to whole LCM parents). Both GDS and LRU discover dirty candidates
-    from current residency in their active Host eviction order rather than
-    queuing write-back ACKs; each plan writes each candidate's dirty history
-    before State into Disk blocks `DiskCache` places (free capacity, then the
-    Disk's LRU through the shared `TierEvictionPlanner`, stopping at the first
-    infeasible row so discarded rows never trigger Disk evictions). The write
+    converted to whole LCM parents). Candidate selection runs through
+    `CacheCoordinator::VisitHostCleaningBranches` (`cleaning_planner.h` /
+    `cleaning_planner.cpp`), which discovers dirty candidates under both GDS
+    and LRU from current residency in their active Host eviction order rather
+    than queuing write-back ACKs; `CleaningTicketBuilder`
+    (`cleaning_ticket_builder.h` / `cleaning_ticket_builder.cpp`) then turns
+    the yielded branches into one transaction, writing each candidate's dirty
+    history before State into Disk blocks `DiskCache` places (free capacity,
+    then the Disk's LRU through the shared `TierEvictionPlanner`, stopping at
+    the first infeasible row so discarded rows never trigger Disk evictions). The write
     holds its Host sources, required Disk prerequisites, and Disk destinations
     until every owner finishes it, then revalidates its dependencies and
     publishes the Disk entries with the Host entries' metadata; a Host

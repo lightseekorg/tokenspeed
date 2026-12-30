@@ -22,52 +22,20 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <unordered_set>
-#include <vector>
 
 #include "cache/coordinator/cleaning_branch.h"
-#include "cache/core/cache_block_ref.h"
+#include "cache/coordinator/disk_cache.h"
 #include "cache/core/cache_types.h"
-#include "cache/prefix/prefix_index.h"
+#include "cache/tier/cleaning_ticket.h"
 #include "cache/tier/disk.h"
 
 namespace tokenspeed {
 
 class CacheCoordinator;
 
-// Owns the Host sources, Disk destinations, and Disk prerequisite pins of one
-// planned Host-to-Disk cleaning write until DiskTransferManager adopts or
-// discards it.
-struct CleaningTicket {
-    struct Branch {
-        std::size_t first_row{0};
-        std::size_t past_end_row{0};
-        // Prerequisites that must be indexed on Disk before publishing this
-        // branch's rows: pre-existing Disk deps and intra-ticket shared prefix
-        // rows deduplicated into an earlier branch.
-        std::vector<CacheKey> required_published_deps;
-        // Device-tier prerequisites along the recovery route: history keys must
-        // stay cleanable on Device; State keys may stay cleanable on Device or
-        // be published on Disk.
-        std::vector<CacheKey> required_device_deps;
-        // Tail hint that must stay live in BoundaryTree::Tails() through ACK.
-        std::optional<ContentHash> required_tail_hash;
-        // Pin handles for pre-existing Disk prerequisites through ACK.
-        std::vector<CacheBlockRef> disk_dependencies;
-    };
-
-    std::vector<CacheKey> keys;
-    std::vector<PrefixCacheIndex::CleaningSource> cleaning_sources;
-    std::vector<CacheBlockRef> disk_blocks;
-    std::vector<Branch> branches;
-    std::vector<PrefixCacheIndex::CachedBlockMetadata> metadata;
-};
-
 // Incremental per-branch transaction builder for one cleaning write operation.
-// Unifies Disk placement, key deduplication, credit accounting, clean-reserve
-// protection, and Disk prerequisite pinning across GDS and LRU candidates.
 class CleaningTicketBuilder final : public CleaningBranchSink {
 public:
     static constexpr std::size_t kMaxPlacementAttempts = 4;
@@ -86,23 +54,16 @@ public:
     CleaningTicketBuilder(CleaningTicketBuilder&&) = delete;
     CleaningTicketBuilder& operator=(CleaningTicketBuilder&&) = delete;
 
-    bool FeedBranch(const PlannedCleaningBranch& branch) override;
-    bool HasPlaced() const override { return !ticket_.keys.empty(); }
+    CleaningFeedStatus FeedBranch(const PlannedCleaningBranch& branch) override;
     bool IsChosen(const CacheKey& key) const override { return chosen_.contains(key); }
 
-    std::size_t PlacedBlocks() const noexcept { return ticket_.keys.size(); }
-    std::size_t FailedAttempts() const noexcept { return failed_attempts_; }
-    std::size_t ReserveDeclines() const noexcept { return reserve_declines_; }
-
-    // Finalizes the transaction, returning the built ticket (when at least one
-    // branch was placed) and the bounded count of skipped dirty keys.
+    // Finalizes the transaction, returning the built ticket (when non-empty)
+    // and the credit-capped count of skipped dirty keys.
     Result Finish();
 
 private:
     enum class PlaceOutcome : std::uint8_t { kPlacedFull, kPlacedPartial, kNoNewRows, kDeclinedByReserve, kFailed };
 
-    bool mayClean(const CacheKey& key) const;
-    bool isDirty(const CacheKey& key) const;
     PlaceOutcome tryPlaceBranch(const PlannedCleaningBranch& branch);
 
     CacheCoordinator& coordinator_;
@@ -110,7 +71,7 @@ private:
     std::size_t credits_{0};
     const std::unordered_set<CacheKey, CacheKeyHash>& in_flight_writes_;
     const std::unordered_set<std::int32_t>& counted_disk_clean_parents_;
-    std::function<bool(std::uint32_t, CacheBlockLocation)> avoid_clean_parent_;
+    DiskCache::VictimAvoidPredicate avoid_clean_parent_;
     CleaningTicket ticket_;
     std::unordered_set<CacheKey, CacheKeyHash> chosen_;
     std::unordered_set<CacheKey, CacheKeyHash> pinned_disk_deps_;

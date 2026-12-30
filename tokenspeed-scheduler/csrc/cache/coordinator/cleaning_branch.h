@@ -52,11 +52,11 @@ struct PlannedCleaningBranch {
 };
 
 struct CleaningCandidateQuery {
-    std::int32_t min_clean_tokens{0};
-    bool require_reuse_for_cleaning{false};
-    // Collection bounds for GDS upfront gathering (0 disables early stop).
-    std::size_t max_blocks_hint{0};
-    std::size_t max_branches_hint{0};
+    std::int32_t min_clean_tokens;
+    bool require_reuse_for_cleaning;
+    // Positive collection bounds for GDS upfront gathering.
+    std::size_t max_blocks_hint;
+    std::size_t max_branches_hint;
     std::optional<std::uint64_t> repair_scan_resume_epoch;
 };
 
@@ -64,14 +64,19 @@ struct CleaningScanResult {
     std::optional<std::uint64_t> next_repair_scan_resume_epoch;
 };
 
+struct CleaningFeedStatus {
+    bool keep_scanning{true};
+    bool placed{false};
+};
+
 class CleaningBranchSink {
 public:
     virtual ~CleaningBranchSink() = default;
-    // Attempt to place `branch`. Returns true to keep scanning candidates.
-    virtual bool FeedBranch(const PlannedCleaningBranch& branch) = 0;
-    // True once at least one branch has been placed into the current ticket.
-    virtual bool HasPlaced() const = 0;
-    // True when `key` has already been placed into the current ticket.
+    // Attempt to place `branch`; `placed` reports whether this call placed rows.
+    // Implementations may mutate Disk residency only (no Host entries or
+    // BoundaryTree nodes), which is why VisitHostCleaningBranches is `const`
+    // while scans may evict Disk entries through the sink.
+    virtual CleaningFeedStatus FeedBranch(const PlannedCleaningBranch& branch) = 0;
     virtual bool IsChosen(const CacheKey& key) const = 0;
 };
 

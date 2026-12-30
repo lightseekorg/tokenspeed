@@ -22,18 +22,13 @@
 
 #include <algorithm>
 #include <utility>
+#include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/cleaning_planner.h"
 #include "utils.h"
 
 namespace tokenspeed {
-namespace {
-
-bool MetadataIsCleanable(const PrefixCacheIndex::CachedBlockMetadata& metadata) {
-    return !metadata.demoted && !(metadata.session && metadata.session->demoted);
-}
-
-}  // namespace
 
 CleaningTicketBuilder::CleaningTicketBuilder(CacheCoordinator& coordinator, const DiskConfig& config,
                                              std::size_t credits,
@@ -77,19 +72,11 @@ CleaningTicketBuilder::CleaningTicketBuilder(CacheCoordinator& coordinator, cons
     }
 }
 
-bool CleaningTicketBuilder::mayClean(const CacheKey& key) const {
-    const CacheStore& store = coordinator_.Store();
-    const auto entry = store.Groups()[key.group_id].Index().Inspect(*store.HostPool(), key);
-    return entry && MetadataIsCleanable(entry->metadata);
-}
-
-bool CleaningTicketBuilder::isDirty(const CacheKey& key) const {
-    return coordinator_.Host().ContainsHostCachedBlock(key) && !coordinator_.Disk().ContainsDiskCachedBlock(key) &&
-           !in_flight_writes_.contains(key) && mayClean(key);
-}
-
+// Incremental per-branch placement: pin only this branch's new Disk deps,
+// allocate Disk blocks in prefix order so row-0 failures evict zero Disk
+// entries, and trim deps after any mid-branch truncation.
 CleaningTicketBuilder::PlaceOutcome CleaningTicketBuilder::tryPlaceBranch(const PlannedCleaningBranch& branch) {
-    if (ticket_.keys.size() >= credits_) return PlaceOutcome::kPlacedPartial;
+    _assert(ticket_.keys.size() < credits_, "tryPlaceBranch requires remaining write credits");
 
     CacheStore& store = coordinator_.Store();
     const BlockPool& host_pool = *store.HostPool();
@@ -107,7 +94,7 @@ CleaningTicketBuilder::PlaceOutcome CleaningTicketBuilder::tryPlaceBranch(const 
             shared_deps.push_back(PlannedCleaningBranch::Row{.boundary_tokens = boundary_tokens, .key = key});
             continue;
         }
-        if (!isDirty(key) || !local_seen.insert(key).second) continue;
+        if (!IsDirtyHostKey(store, key, in_flight_writes_) || !local_seen.insert(key).second) continue;
         if (new_rows.size() >= remaining) {
             credit_truncated = true;
             break;
@@ -261,35 +248,38 @@ CleaningTicketBuilder::PlaceOutcome CleaningTicketBuilder::tryPlaceBranch(const 
     return partial ? PlaceOutcome::kPlacedPartial : PlaceOutcome::kPlacedFull;
 }
 
-bool CleaningTicketBuilder::FeedBranch(const PlannedCleaningBranch& branch) {
+CleaningFeedStatus CleaningTicketBuilder::FeedBranch(const PlannedCleaningBranch& branch) {
     _assert(!finished_, "CleaningTicketBuilder::FeedBranch called after Finish");
-    const PlaceOutcome outcome = tryPlaceBranch(branch);
-    switch (outcome) {
+    if (ticket_.keys.size() >= credits_) {
+        return {.keep_scanning = false, .placed = false};
+    }
+    const bool has_placed = !ticket_.keys.empty();
+    switch (tryPlaceBranch(branch)) {
         case PlaceOutcome::kNoNewRows:
-            return true;
+            return {.keep_scanning = true, .placed = false};
         case PlaceOutcome::kDeclinedByReserve:
-            if (HasPlaced()) {
-                return false;
+            if (has_placed) {
+                return {.keep_scanning = false, .placed = false};
             }
             ++reserve_declines_;
-            return reserve_declines_ < kMaxReserveDeclines;
+            return {.keep_scanning = reserve_declines_ < kMaxReserveDeclines, .placed = false};
         case PlaceOutcome::kPlacedFull:
-            return ticket_.keys.size() < credits_;
+            return {.keep_scanning = ticket_.keys.size() < credits_, .placed = true};
         case PlaceOutcome::kPlacedPartial:
-            return false;
+            return {.keep_scanning = false, .placed = true};
         case PlaceOutcome::kFailed:
             for (const auto& row : branch.rows) {
-                if (!chosen_.contains(row.key) && isDirty(row.key)) {
+                if (!chosen_.contains(row.key) && IsDirtyHostKey(coordinator_.Store(), row.key, in_flight_writes_)) {
                     skipped_keys_.insert(row.key);
                 }
             }
-            if (HasPlaced()) {
-                return false;
+            if (has_placed) {
+                return {.keep_scanning = false, .placed = false};
             }
             ++failed_attempts_;
-            return failed_attempts_ < kMaxPlacementAttempts;
+            return {.keep_scanning = failed_attempts_ < kMaxPlacementAttempts, .placed = false};
     }
-    return false;
+    return {.keep_scanning = false, .placed = false};
 }
 
 CleaningTicketBuilder::Result CleaningTicketBuilder::Finish() {

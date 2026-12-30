@@ -31,7 +31,7 @@
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/prefix/prefix_index.h"
-#include "cache/tier/cleaning_ticket_builder.h"
+#include "cache/tier/cleaning_ticket.h"
 #include "cache/tier/disk.h"
 #include "cache/tier/storage_lease.h"
 
@@ -160,9 +160,7 @@ private:
     std::size_t numOperations(DiskOpKind kind) const;
     std::size_t heldHostBlocks(DiskOpKind kind) const;
     DiskOperation command(std::uint64_t id, const Ticket& ticket) const;
-    bool mayClean(const CacheKey& key) const;
     bool branchDependenciesIndexed(const Ticket::Branch& branch) const;
-    bool deviceCleanable(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
     CleaningWakeState captureCleaningWakeState() const;
     bool cleaningWakeStateChanged() const;

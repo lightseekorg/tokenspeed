@@ -179,9 +179,9 @@ TEST(CleaningTicketBuilderTest, DeduplicatesIntraBranchAndSharedPrefixKeys) {
     b1.rows.push_back({.boundary_tokens = kGrain, .key = keys_a[0]});
     b1.rows.push_back({.boundary_tokens = kGrain, .key = keys_a[0]});
     b1.rows.push_back({.boundary_tokens = 2 * kGrain, .key = keys_a[1]});
-    EXPECT_TRUE(builder.FeedBranch(b1));
-    EXPECT_TRUE(builder.HasPlaced());
-    EXPECT_EQ(builder.PlacedBlocks(), 2u);
+    const CleaningFeedStatus s1 = builder.FeedBranch(b1);
+    EXPECT_TRUE(s1.keep_scanning);
+    EXPECT_TRUE(s1.placed);
     EXPECT_TRUE(builder.IsChosen(keys_a[0]));
     EXPECT_TRUE(builder.IsChosen(keys_a[1]));
 
@@ -191,14 +191,16 @@ TEST(CleaningTicketBuilderTest, DeduplicatesIntraBranchAndSharedPrefixKeys) {
     b2.tip_boundary_tokens = 2 * kGrain;
     b2.rows.push_back({.boundary_tokens = kGrain, .key = keys_a[0]});
     b2.rows.push_back({.boundary_tokens = 2 * kGrain, .key = keys_b[0]});
-    EXPECT_TRUE(builder.FeedBranch(b2));
-    EXPECT_EQ(builder.PlacedBlocks(), 3u);
+    const CleaningFeedStatus s2 = builder.FeedBranch(b2);
+    EXPECT_TRUE(s2.keep_scanning);
+    EXPECT_TRUE(s2.placed);
 
-    // Branch 3 has only already-chosen keys: returns true (no new rows) without adding a branch.
+    // Branch 3 has only already-chosen keys: keeps scanning without placing rows.
     PlannedCleaningBranch b3{};
     b3.rows.push_back({.boundary_tokens = kGrain, .key = keys_a[0]});
-    EXPECT_TRUE(builder.FeedBranch(b3));
-    EXPECT_EQ(builder.PlacedBlocks(), 3u);
+    const CleaningFeedStatus s3 = builder.FeedBranch(b3);
+    EXPECT_TRUE(s3.keep_scanning);
+    EXPECT_FALSE(s3.placed);
 
     CleaningTicketBuilder::Result built = builder.Finish();
     ASSERT_TRUE(built.ticket.has_value());
@@ -233,9 +235,15 @@ TEST(CleaningTicketBuilderTest, TruncatesAtCreditBoundAndTrimsPostTruncationDeps
     branch.disk_deps.push_back({.boundary_tokens = kGrain, .key = dep_keys[0]});
     branch.disk_deps.push_back({.boundary_tokens = 4 * kGrain, .key = dep_keys[1]});
 
-    // Credit truncation returns false to stop scanning immediately.
-    EXPECT_FALSE(builder.FeedBranch(branch));
-    EXPECT_EQ(builder.PlacedBlocks(), 2u);
+    // Credit truncation places the prefix and stops scanning immediately.
+    const CleaningFeedStatus status = builder.FeedBranch(branch);
+    EXPECT_FALSE(status.keep_scanning);
+    EXPECT_TRUE(status.placed);
+
+    // Feeding another branch after credits are exhausted places nothing.
+    const CleaningFeedStatus extra = builder.FeedBranch(branch);
+    EXPECT_FALSE(extra.keep_scanning);
+    EXPECT_FALSE(extra.placed);
 
     CleaningTicketBuilder::Result built = builder.Finish();
     ASSERT_TRUE(built.ticket.has_value());
@@ -271,10 +279,10 @@ TEST(CleaningTicketBuilderTest, RetriesFailedPlacementsUpToBudgetAndClearsRecove
         for (std::size_t attempt = 0; attempt < CleaningTicketBuilder::kMaxPlacementAttempts; ++attempt) {
             PlannedCleaningBranch branch{};
             branch.rows.push_back({.boundary_tokens = kGrain, .key = dirty_keys[attempt]});
-            const bool keep = builder.FeedBranch(branch);
-            EXPECT_EQ(keep, attempt + 1 < CleaningTicketBuilder::kMaxPlacementAttempts);
+            const CleaningFeedStatus status = builder.FeedBranch(branch);
+            EXPECT_FALSE(status.placed);
+            EXPECT_EQ(status.keep_scanning, attempt + 1 < CleaningTicketBuilder::kMaxPlacementAttempts);
         }
-        EXPECT_EQ(builder.FailedAttempts(), CleaningTicketBuilder::kMaxPlacementAttempts);
         CleaningTicketBuilder::Result built = builder.Finish();
         EXPECT_FALSE(built.ticket.has_value());
         // 4 unique failed keys capped by credits (2).
@@ -290,13 +298,15 @@ TEST(CleaningTicketBuilderTest, RetriesFailedPlacementsUpToBudgetAndClearsRecove
         PlannedCleaningBranch missing_dep{};
         missing_dep.rows.push_back({.boundary_tokens = kGrain, .key = dirty_keys[0]});
         missing_dep.disk_deps.push_back({.boundary_tokens = kGrain, .key = dirty_keys[3]});  // Not on Disk.
-        EXPECT_TRUE(builder.FeedBranch(missing_dep));
-        EXPECT_EQ(builder.FailedAttempts(), 1u);
+        const CleaningFeedStatus failed = builder.FeedBranch(missing_dep);
+        EXPECT_TRUE(failed.keep_scanning);
+        EXPECT_FALSE(failed.placed);
 
         PlannedCleaningBranch valid{};
         valid.rows.push_back({.boundary_tokens = kGrain, .key = dirty_keys[0]});
-        EXPECT_TRUE(builder.FeedBranch(valid));
-        EXPECT_TRUE(builder.HasPlaced());
+        const CleaningFeedStatus ok = builder.FeedBranch(valid);
+        EXPECT_TRUE(ok.keep_scanning);
+        EXPECT_TRUE(ok.placed);
 
         CleaningTicketBuilder::Result built = builder.Finish();
         ASSERT_TRUE(built.ticket.has_value());
@@ -307,31 +317,64 @@ TEST(CleaningTicketBuilderTest, RetriesFailedPlacementsUpToBudgetAndClearsRecove
 }
 
 TEST(CleaningTicketBuilderTest, ReserveDeclineCapRespectsCleanParentsAndStopsAfterPlacement) {
-    CleaningFixture fix(FullOnly(), /*disk_parents=*/1);
-    const std::vector<CacheKey> clean_keys = fix.PublishHostOnly(TestPrompt(1, 7));
-    const std::vector<CacheKey> dirty_keys = fix.PublishHostOnly(TestPrompt(1, 8));
-    fix.CopyToDisk(clean_keys);
+    {
+        CleaningFixture fix(FullOnly(), /*disk_parents=*/1);
+        const std::vector<CacheKey> clean_keys = fix.PublishHostOnly(TestPrompt(1, 7));
+        const std::vector<CacheKey> dirty_keys = fix.PublishHostOnly(TestPrompt(1, 8));
+        fix.CopyToDisk(clean_keys);
 
-    const auto host_loc = fix.coordinator.Store().LocationOf(fix.host, clean_keys[0].group_id, clean_keys[0]);
-    ASSERT_TRUE(host_loc.has_value());
-    const std::unordered_set<std::int32_t> clean_parents{host_loc->lcm_block_id};
+        const auto host_loc = fix.coordinator.Store().LocationOf(fix.host, clean_keys[0].group_id, clean_keys[0]);
+        ASSERT_TRUE(host_loc.has_value());
+        const std::unordered_set<std::int32_t> clean_parents{host_loc->lcm_block_id};
 
-    const DiskConfig config = DefaultDiskConfig();
-    const std::unordered_set<CacheKey, CacheKeyHash> writing;
-    CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, writing, clean_parents};
-    const PlannedCleaningBranch branch = MakeLinearBranch(dirty_keys);
+        const DiskConfig config = DefaultDiskConfig();
+        const std::unordered_set<CacheKey, CacheKeyHash> writing;
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, writing, clean_parents};
+        const PlannedCleaningBranch branch = MakeLinearBranch(dirty_keys);
 
-    for (std::size_t decline = 0; decline < CleaningTicketBuilder::kMaxReserveDeclines; ++decline) {
-        const bool keep = builder.FeedBranch(branch);
-        EXPECT_EQ(keep, decline + 1 < CleaningTicketBuilder::kMaxReserveDeclines);
+        for (std::size_t decline = 0; decline < CleaningTicketBuilder::kMaxReserveDeclines; ++decline) {
+            const CleaningFeedStatus status = builder.FeedBranch(branch);
+            EXPECT_FALSE(status.placed);
+            EXPECT_EQ(status.keep_scanning, decline + 1 < CleaningTicketBuilder::kMaxReserveDeclines);
+        }
+
+        CleaningTicketBuilder::Result built = builder.Finish();
+        EXPECT_FALSE(built.ticket.has_value());
+        EXPECT_EQ(built.dropped_cleanings, 0u);
+        EXPECT_TRUE(fix.coordinator.Disk().ContainsDiskCachedBlock(clean_keys[0]));
     }
-    EXPECT_EQ(builder.ReserveDeclines(), CleaningTicketBuilder::kMaxReserveDeclines);
-    EXPECT_EQ(builder.FailedAttempts(), 0u);
 
-    CleaningTicketBuilder::Result built = builder.Finish();
-    EXPECT_FALSE(built.ticket.has_value());
-    EXPECT_EQ(built.dropped_cleanings, 0u);
-    EXPECT_TRUE(fix.coordinator.Disk().ContainsDiskCachedBlock(clean_keys[0]));
+    // Once a branch is placed, the very next reserve decline stops scanning immediately.
+    {
+        CleaningFixture fix(FullOnly(), /*disk_parents=*/2);
+        const std::vector<CacheKey> clean_keys = fix.PublishHostOnly(TestPrompt(1, 14));
+        const std::vector<CacheKey> dirty_a = fix.PublishHostOnly(TestPrompt(1, 15));
+        const std::vector<CacheKey> dirty_b = fix.PublishHostOnly(TestPrompt(1, 16));
+        fix.CopyToDisk(clean_keys);
+
+        const auto host_loc = fix.coordinator.Store().LocationOf(fix.host, clean_keys[0].group_id, clean_keys[0]);
+        ASSERT_TRUE(host_loc.has_value());
+        const std::unordered_set<std::int32_t> clean_parents{host_loc->lcm_block_id};
+
+        const DiskConfig config = DefaultDiskConfig();
+        const std::unordered_set<CacheKey, CacheKeyHash> writing;
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, writing, clean_parents};
+
+        const CleaningFeedStatus first = builder.FeedBranch(MakeLinearBranch(dirty_a));
+        EXPECT_TRUE(first.placed);
+        EXPECT_TRUE(first.keep_scanning);
+
+        const CleaningFeedStatus second = builder.FeedBranch(MakeLinearBranch(dirty_b));
+        EXPECT_FALSE(second.placed);
+        EXPECT_FALSE(second.keep_scanning);
+
+        CleaningTicketBuilder::Result built = builder.Finish();
+        ASSERT_TRUE(built.ticket.has_value());
+        EXPECT_EQ(built.dropped_cleanings, 0u);
+        ASSERT_EQ(built.ticket->keys.size(), 1u);
+        EXPECT_EQ(built.ticket->keys[0], dirty_a[0]);
+        EXPECT_TRUE(fix.coordinator.Disk().ContainsDiskCachedBlock(clean_keys[0]));
+    }
 }
 
 TEST(CleaningTicketBuilderTest, PinsDiskPrerequisitesAndReleasesAllResourcesOnDiscard) {
@@ -351,7 +394,9 @@ TEST(CleaningTicketBuilderTest, PinsDiskPrerequisitesAndReleasesAllResourcesOnDi
         branch.tip_boundary_tokens = 2 * kGrain;
         branch.rows.push_back({.boundary_tokens = 2 * kGrain, .key = keys[1]});
         branch.disk_deps.push_back({.boundary_tokens = kGrain, .key = keys[0]});
-        EXPECT_TRUE(builder.FeedBranch(branch));
+        const CleaningFeedStatus status = builder.FeedBranch(branch);
+        EXPECT_TRUE(status.keep_scanning);
+        EXPECT_TRUE(status.placed);
         EXPECT_EQ(fix.coordinator.Disk().NumPinnedDiskCachedBlocks(), 1);
         EXPECT_EQ(fix.coordinator.Host().NumPinnedHostCachedBlocks(), 1);
         // Discard without calling Finish(): RAII releases all held blocks.
@@ -448,6 +493,71 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesLruRepairAndResetsResumeCursorAfterF
         EXPECT_EQ(built.ticket->branches[0].disk_dependencies.size(), 1u);
         ASSERT_EQ(built.ticket->branches[0].required_published_deps.size(), 1u);
         EXPECT_EQ(built.ticket->branches[0].required_published_deps[0], keys[2]);
+    }
+}
+
+TEST(CleaningTicketBuilderTest, FacadeRoutesHybridLruCheckpointsAndRepairsDiskState) {
+    CleaningFixture fix(FullAndState(), /*disk_parents=*/16);
+    const std::vector<CacheKey> keys_a = fix.PublishHostOnly(TestPrompt(2, 17));
+    const std::vector<CacheKey> keys_b = fix.PublishHostOnly(TestPrompt(2, 18));
+    ASSERT_EQ(keys_a.size(), 3u);  // 2 Full KV pages + 1 State checkpoint
+    ASSERT_EQ(keys_b.size(), 3u);
+
+    const DiskConfig config = DefaultDiskConfig();
+    const std::unordered_set<std::int32_t> clean_parents;
+
+    // Primary hybrid ranking selects the older checkpoint (A) first and orders
+    // KV history rows strictly ahead of the State checkpoint row.
+    {
+        const std::unordered_set<CacheKey, CacheKeyHash> writing;
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/3, writing, clean_parents};
+        const CleaningCandidateQuery query{
+            .min_clean_tokens = 2 * kGrain,
+            .require_reuse_for_cleaning = false,
+            .max_blocks_hint = 3,
+            .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
+            .repair_scan_resume_epoch = std::nullopt,
+        };
+        fix.coordinator.VisitHostCleaningBranches(query, writing, builder);
+        CleaningTicketBuilder::Result built = builder.Finish();
+        ASSERT_TRUE(built.ticket.has_value());
+        ASSERT_EQ(built.ticket->keys.size(), 3u);
+        EXPECT_FALSE(fix.coordinator.GroupIsState(built.ticket->keys[0].group_id));
+        EXPECT_FALSE(fix.coordinator.GroupIsState(built.ticket->keys[1].group_id));
+        EXPECT_TRUE(fix.coordinator.GroupIsState(built.ticket->keys[2].group_id));
+        for (const CacheKey& key : keys_a) {
+            EXPECT_NE(std::ranges::find(built.ticket->keys, key), built.ticket->keys.end());
+        }
+    }
+
+    // With B's State already published on Disk and A excluded, the hybrid LRU
+    // facade repairs B's dirty KV history rows and pins B's Disk State dep.
+    const auto state_it =
+        std::ranges::find_if(keys_b, [&](const CacheKey& key) { return fix.coordinator.GroupIsState(key.group_id); });
+    ASSERT_NE(state_it, keys_b.end());
+    const CacheKey& state_b = *state_it;
+    fix.CopyToDisk(std::span{&state_b, 1});
+    {
+        const std::unordered_set<CacheKey, CacheKeyHash> writing{keys_a.begin(), keys_a.end()};
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, writing, clean_parents};
+        const CleaningCandidateQuery query{
+            .min_clean_tokens = 2 * kGrain,
+            .require_reuse_for_cleaning = false,
+            .max_blocks_hint = 8,
+            .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
+            .repair_scan_resume_epoch = std::nullopt,
+        };
+        fix.coordinator.VisitHostCleaningBranches(query, writing, builder);
+        CleaningTicketBuilder::Result built = builder.Finish();
+        ASSERT_TRUE(built.ticket.has_value());
+        ASSERT_EQ(built.ticket->keys.size(), 2u);
+        for (const CacheKey& key : built.ticket->keys) {
+            EXPECT_FALSE(fix.coordinator.GroupIsState(key.group_id));
+        }
+        ASSERT_EQ(built.ticket->branches.size(), 1u);
+        EXPECT_EQ(built.ticket->branches[0].disk_dependencies.size(), 1u);
+        ASSERT_EQ(built.ticket->branches[0].required_published_deps.size(), 1u);
+        EXPECT_EQ(built.ticket->branches[0].required_published_deps[0], state_b);
     }
 }
 
