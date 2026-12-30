@@ -47,6 +47,7 @@ from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.deepseek_nextn import (
     DeepseekModelNextN,
     DeepseekNextNWeights,
+    warm_nextn_projection,
 )
 from tokenspeed.runtime.models.deepseek_v3 import absorb_mla_kv_b_proj
 from tokenspeed.runtime.models.glm5 import (
@@ -93,9 +94,7 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
                 input_ids, token_positions, captured_hidden_states
             )
 
-        hidden_states, _ = self.eh_proj(fused)
-
-        residual = None
+        hidden_states, residual = self.project_input(fused, ctx)
         hidden_states, residual = self.decoder(
             self.decoder_positions(positions, ctx),
             hidden_states,
@@ -193,6 +192,10 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, logits_metadata
         )
+
+    def warmup_prefill_boundaries(self, num_tokens: int) -> None:
+        """Warm the all-reduce between a prompt's projection and its layer."""
+        warm_nextn_projection(self.model.eh_proj, self.model.zero_residual, num_tokens)
 
     def get_hot_token_id(self) -> None:
         return None

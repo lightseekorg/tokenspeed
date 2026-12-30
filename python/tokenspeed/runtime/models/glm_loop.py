@@ -979,7 +979,9 @@ class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
         )
 
     def warmup_prefill_boundaries(self, num_tokens: int) -> None:
-        """Warm the two boundaries after draft attention narrows the rows."""
+        """Warm the projection's all-reduce, then the two boundaries after draft
+        attention narrows the rows."""
+        super().warmup_prefill_boundaries(num_tokens)
         layer = self.model.decoder
         comm = layer.comm_manager
         rows = IRIS_PREFILL_TWO_SHOT_MIN_ROWS
