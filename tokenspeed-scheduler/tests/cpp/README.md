@@ -388,7 +388,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   with tail-first eviction (256 to 1,024 sessions). `ForwardBatch`
   construction and steady-state sparse `GroupAllocator` appends must not scale
   with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
-  must stay logarithmic across 4x more parents.
+  must stay logarithmic across 4x more parents. These runs use a large glibc
+  thread cache (`glibc.malloc.tcache_count`), so that the state of malloc's free
+  lists after setup does not change the counts.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
