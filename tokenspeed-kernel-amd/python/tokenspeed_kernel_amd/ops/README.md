@@ -5415,11 +5415,14 @@ stay as they are.
   plan serves the step (fewer than four requests, windows of four to eight
   tokens, record capacity at most 32 past the window, no raw gate, a ring in
   the projection's dtype) and one wave of workgroups covers the projection's
-  tiles, none wider than the decode GEMV's widest MFMA tile (two requests of
-  eight tokens leave too few workgroups for that). `kda_front_serves` checks
-  these per step; elsewhere the caller runs the projection on its own and then
-  the regular verify. The caller hands over only a projection the partials
-  launch takes.
+  tiles, none wider than the decode GEMV's widest MFMA tile. The launch picks
+  its own value splits: the plan's, halved while their verify tasks would take
+  more than half the projection's workgroups or leave its tiles too wide (two
+  requests take four splits, three take two). Each split then verifies more
+  value rows; the splits shape the launch, not the arithmetic.
+  `kda_front_serves` checks these per step; elsewhere the caller runs the
+  projection on its own and then the regular verify. The caller hands over
+  only a projection the partials launch takes.
 - Numerics: the projection, both partials, the verify's output, its records
   and its ring rows equal the partials GEMV launch
   (`linear_attnres_partials`) followed by the gfx950 retained verify
@@ -5446,7 +5449,10 @@ then waits for the flags of the tiles that hold its columns and reads them
 past the caches. Those workgroups take a few columns less than an even split.
 A head's value splits run on the workgroups of one or two XCDs, so they share
 those loads through the XCD's L2. The workgroups that host no verify task
-then project the output-gate columns.
+then project the output-gate columns. At twelve rows or more, those
+workgroups load the activation rows as whole cache lines and move them to the
+MFMA operand layout through LDS: a workgroup's load rate, not HBM, bounds the
+tiles, and each tile reads all of the activation rows.
 
 ## Residual
 
