@@ -878,8 +878,8 @@ TEST(BoundaryTreeTest, GdsSubtreeFieldsMatchBruteForceOracleAcrossAllTransitions
     enum class Slot : std::size_t {
         kDevKv0 = 0,
         kDevKv1Paired,
-        kHostKv,
-        kDiskKv,
+        kHostKv0,
+        kDiskKv0,
         kDevState0,
         kDevState1,
         kHostState0,
@@ -903,7 +903,7 @@ TEST(BoundaryTreeTest, GdsSubtreeFieldsMatchBruteForceOracleAcrossAllTransitions
         } else if (action < 8) {
             tree.InvalidateDiskEntries([&] {
                 for (auto& slots : holds) {
-                    slots[static_cast<std::size_t>(Slot::kDiskKv)].reset();
+                    slots[static_cast<std::size_t>(Slot::kDiskKv0)].reset();
                     slots[static_cast<std::size_t>(Slot::kDiskState0)].reset();
                 }
             });
@@ -933,10 +933,10 @@ TEST(BoundaryTreeTest, GdsSubtreeFieldsMatchBruteForceOracleAcrossAllTransitions
                         hold = tree.HoldEntry(hash, kDeviceKv);
                         hold.SetPaired(true);
                         break;
-                    case Slot::kHostKv:
+                    case Slot::kHostKv0:
                         hold = tree.HoldEntry(hash, kHostKv);
                         break;
-                    case Slot::kDiskKv:
+                    case Slot::kDiskKv0:
                         hold = tree.HoldEntry(hash, kDiskKv);
                         break;
                     case Slot::kDevState0:
