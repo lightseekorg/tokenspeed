@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
 class LogitsProcessorOutput:
     ## Part 1: This part will be assigned in python/tokenspeed/runtime/layers/logits_processor.py::LogitsProcessor
     # The logits of the next tokens.       shape: [#seq, vocab_size]
-    # None when the processor left them as ``vocab_shard``.
+    # None for a vocabulary shard or a greedy head returning only token IDs.
     next_token_logits: torch.Tensor | None
     # Used when ``do_argmax=True``.   shape: [#seq]
     next_token_ids: torch.Tensor | None = None
@@ -91,11 +92,20 @@ class LogitsProcessorOutput:
     # Pending (NanGuard, ForwardContext) tuple when decode NaN auditing is
     # deferred into a fused verify-sampling kernel.
     _deferred_nan_audit: tuple[Any, Any] | None = None
+    # The grammar mask may still be in flight when the target returns.
+    # Resolve only in greedy verification, after the executor joins its stream.
+    deferred_argmax: Callable[[torch.Tensor | None], torch.Tensor] | None = None
+
+    # A pending projection has no logits or IDs yet. The capture buffer
+    # can contain a different set of rows, or be absent.
+    deferred_argmax_rows: int | None = None
 
     @property
     def num_rows(self) -> int:
-        """Sampled rows, whichever of the logits, their vocabulary shard or
-        the argmax ids the processor returned."""
+        """Number of sampled rows, including rows waiting on a grammar mask."""
+        if self.deferred_argmax is not None:
+            assert self.deferred_argmax_rows is not None
+            return self.deferred_argmax_rows
         if self.next_token_logits is not None:
             return self.next_token_logits.shape[0]
         if self.vocab_shard is not None:

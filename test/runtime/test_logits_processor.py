@@ -2357,3 +2357,143 @@ def test_packed_key_argmax_reduces_through_a_prepared_word_max(monkeypatch, redu
 
     ids = VocabParallelArgmax((0, 1), 8)(torch.zeros((2, 4)))
     assert ids.tolist() == ([107, 103] if reduced else [207, 203])
+
+
+def test_decode_argmax_keeps_hidden_capture_and_full_vocab_fallback():
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.execution.forward_batch_info import CaptureHiddenMode
+
+    processor = LogitsProcessor(
+        config=PretrainedConfig(vocab_size=4),
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+        do_argmax=True,
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+    head = ParallelLMHead(
+        4,
+        4,
+        params_dtype=torch.float32,
+        padding_size=1,
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+    )
+    with torch.no_grad():
+        head.weight.copy_(torch.eye(4))
+    processor.prepare_communication(head)
+    processor.decode_argmax = lambda x: lambda mask: x.argmax(dim=-1)
+    hidden = torch.eye(4).repeat(2, 1)
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.DECODE,
+        query_shard=None,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+    )
+    output = processor(None, hidden, head, metadata)
+    assert output.next_token_logits is None
+    torch.testing.assert_close(output.next_token_ids, torch.arange(4).repeat(2))
+    torch.testing.assert_close(output.hidden_states, hidden)
+
+    processor.require_full_vocab_logits()
+    full = processor(None, hidden, head, metadata)
+    assert full.next_token_ids is None
+    torch.testing.assert_close(full.next_token_logits, hidden)
+
+
+def test_deferred_greedy_head_reads_the_verify_mask_and_retains_the_shard_fallback():
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.execution.forward_batch_info import CaptureHiddenMode
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
+    processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=8),
+        tp_rank=0,
+        tp_size=2,
+        tp_group=(0, 1),
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+    head = ParallelLMHead(
+        8,
+        4,
+        params_dtype=torch.bfloat16,
+        padding_size=1,
+        tp_rank=0,
+        tp_size=2,
+        tp_group=(0, 1),
+    )
+    with torch.no_grad():
+        head.weight.copy_(torch.eye(4))
+    assert processor.keep_sampled_logits_vocab_sharded(
+        head, lambda dtype, columns, tp_size: True
+    )
+
+    # Stand in for the GPU head, with the upper shard always below the lower.
+    def select(hidden, mask):
+        scores = hidden @ head.weight.T
+        if mask is not None:
+            allowed = (mask & (1 << torch.arange(4))) != 0
+            scores.masked_fill_(~allowed, -torch.inf)
+        return scores.argmax(dim=1)
+
+    def bind(hidden):
+        return (lambda mask: select(hidden, mask)) if len(hidden) == 8 else None
+
+    processor.decode_argmax = bind
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.DECODE,
+        query_shard=None,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+    )
+    hidden = torch.eye(4, dtype=torch.bfloat16).repeat(2, 1)
+    backend = GreedySamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=1,
+            max_draft_tokens_per_req=8,
+            max_req_pool_size=1,
+            vocab_size=8,
+            device="cpu",
+            enable_packed_verify=False,
+        )
+    )
+    for token in (1, 3):
+        output = processor(None, hidden, head, metadata)
+        torch.testing.assert_close(output.hidden_states, hidden)
+        assert output.num_rows == hidden.shape[0]
+        # Grammar finishes after target forward and can differ on the next step.
+        info = SamplingBatchInfo(
+            vocab_size=8,
+            device="cpu",
+            req_pool_indices=torch.tensor([0]),
+            vocab_mask=torch.full((8, 1), 1 << token, dtype=torch.int32),
+            point_proposal_ids=torch.full((2, 7), token, dtype=torch.int32),
+        )
+        candidates = torch.full((1, 8), token, dtype=torch.int32)
+        tokens, lengths = backend.verify(output, info, candidates, tree=None)
+        assert lengths.tolist() == [8]
+        assert tokens.flatten().tolist() == [token] * 8
+
+    short = processor(None, hidden[:3], head, metadata)
+    assert short.num_rows == 3
+    torch.testing.assert_close(short.vocab_shard.logits, hidden[:3])
+    prefill = processor(
+        None,
+        hidden,
+        head,
+        LogitsMetadata(
+            forward_mode=ForwardMode.EXTEND,
+            query_shard=None,
+            gather_ids=torch.tensor([1, 6]),
+        ),
+    )
+    assert prefill.num_rows == 2
+    torch.testing.assert_close(prefill.vocab_shard.logits, hidden[[1, 6]])

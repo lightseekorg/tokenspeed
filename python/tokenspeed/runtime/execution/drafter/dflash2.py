@@ -32,6 +32,7 @@ proposal sampler with -inf outside the candidate set, recording a full row.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -75,6 +76,9 @@ from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+
+
+logger = logging.getLogger(__name__)
 
 
 class _Fp8ShardHeadMethod:
@@ -197,6 +201,37 @@ class DFlash2(DFlash):
                 candidates.
         """
         super().bind_sampling_backend(sampling_backend)
+        # With grammar enabled, only the sharded greedy verifier can
+        # postpone the head until the executor has joined the mask stream.
+        processor = self.logits_processor
+        head = None
+        if (
+            self.model.monokernel_state is not None
+            and processor.can_fuse_decode_head()
+            and sampling_backend.reads_only_argmax()
+            and not sampling_backend.config.enable_nan_detection
+            and not sampling_backend.config.enable_output_cumulative_probs
+            and not self.requires_full_target_logits
+            and self.runtime_states.point_proposals
+        ):
+            head = self.model.monokernel_state.target_argmax(
+                scale=1.0 if processor.logit_scale is None else processor.logit_scale,
+                softcap=processor.final_logit_softcapping,
+            )
+        if self.model.monokernel_state is not None:
+            processor.decode_argmax = head
+            if head is not None:
+                when = (
+                    "at verification after the mask"
+                    if processor.sampled_logits_vocab_sharded
+                    else "during target forward"
+                )
+                logger.info(
+                    f"DFlash2 greedy target head enabled {when} for decode rows "
+                    f"{sorted(head.heads)}. Prefill and other shapes use the regular projection."
+                )
+            else:
+                logger.info("DFlash2 uses the regular target projection")
         self._walk_positions = None
         self._point_rows = None
         self._canonical_sparse_q = False
@@ -348,6 +383,9 @@ class DFlash2(DFlash):
     def on_target_weights_updated(self) -> None:
         super().on_target_weights_updated()
         self.model.copy_target_head_fp8(self.target_model)
+        # The packed copy belongs to the previous target weights.
+        if self.model.monokernel_state is not None:
+            self.logits_processor.decode_argmax = None
 
     @override
     def wire_target(self, target_model) -> None:

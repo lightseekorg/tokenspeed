@@ -880,7 +880,16 @@ def test_the_dense_walk_replays_in_a_cuda_graph(monkeypatch):
 def _dflash2(states: RuntimeStates) -> DFlash2:
     """A DFlash2 with the fields bind_sampling_backend reads, as its
     constructor leaves them (no draft model here)."""
+    from transformers import PretrainedConfig
+
     drafter = DFlash2.__new__(DFlash2)
+    drafter.model = _HeadlessDraftModel()
+    drafter.logits_processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=VOCAB),
+        do_argmax=True,
+        dp_lm_head_tp=False,
+        attn_tp_size=1,
+    )
     drafter._adaptive_enabled = False
     drafter.runtime_states = states
     drafter.draft_sampler = None
@@ -907,7 +916,6 @@ def _greedy_dflash2(
     drafter.device, drafter.draft_vocab_size = device, VOCAB
     drafter.draft_sampler, drafter._pick_logits = None, None
     drafter._shares_dp_head = False
-    drafter.logits_processor = SimpleNamespace(require_full_vocab_logits=lambda: None)
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.drafter, executor.runtime_states = drafter, states
     executor._samples_from_vocab_shard = False
@@ -1254,6 +1262,7 @@ class _HeadlessDraftModel(torch.nn.Module):
 
     def __init__(self):
         super().__init__()
+        self.monokernel_state = None
         self.logits_processor = SimpleNamespace()
 
 

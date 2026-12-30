@@ -426,6 +426,13 @@ class LogitsProcessor(nn.Module):
         self.config = config
         self.skip_all_gather = skip_all_gather
         self.do_argmax = do_argmax
+        # Bind hidden rows now. Only the verifier has the completed grammar mask.
+        self.decode_argmax: (
+            Callable[
+                [torch.Tensor], Callable[[torch.Tensor | None], torch.Tensor] | None
+            ]
+            | None
+        ) = None
         self.dp_sampling_enabled = False
         self.dp_num_tokens_per_req = 1
         self.dp_sampling_min_bs = 0
@@ -646,8 +653,9 @@ class LogitsProcessor(nn.Module):
         ``forward`` then returns ``next_token_logits=None`` with
         ``vocab_shard`` set, and skips the whole-row vocab all-gather and the
         softcap, which the sampler's selection or its own whole-row gather
-        applies. Prompt logprobs still gather whole rows. Call once after
-        construction and before the first forward.
+        applies. A fused greedy verifier may instead receive a deferred
+        projection that also consumes its mask. Prompt logprobs still gather
+        whole rows. Call once after construction and before the first forward.
 
         Args:
             lm_head: The vocab-parallel head the processor projects through.
@@ -911,6 +919,14 @@ class LogitsProcessor(nn.Module):
         self._LOGITS_DIST_ARGMAX_STATES[key] = state
         return state
 
+    def can_fuse_decode_head(self) -> bool:
+        """Whether this target can replace dense decode logits with distributed IDs."""
+        return (
+            (self.do_argmax or self._sampled_shard_start is not None)
+            and not self.dp_lm_head_tp
+            and self._dist_argmax_eligible()
+        )
+
     def _dist_argmax_eligible(self) -> bool:
         # The kernel's cross-rank reduce is a single warp shuffle.
         return (
@@ -1146,19 +1162,39 @@ class LogitsProcessor(nn.Module):
         # Compute logits for the sampled tokens.
         vocab_shard = None
         next_token_ids = None
+        deferred_argmax = None
+        select = None
+        if (
+            self.decode_argmax is not None
+            and logits_metadata.forward_mode.is_decode()
+            and logits_metadata.input_logprob_rows is None
+            # DFlash2 sets decode_query_indptr together with the adaptive
+            # layout. Packed rows require the ordinary logits before masking.
+            and logits_metadata.adaptive_verify_layout is None
+            and shard is None
+            and not self.dp_lm_head_tp
+        ):
+            select = self.decode_argmax(pruned_states)
         if self._sampled_shard_start is not None:
             # The sampler selects per shard, or gathers whole rows itself
             # through the same tail as the whole-row path.
             logits_layout_plan = None
             sampled_logits = None
-            vocab_shard = self.sampled_vocab_shard(
-                self._project_logits(pruned_states, lm_head, None), lm_head
-            )
+            if select is not None:
+                deferred_argmax = select
+            else:
+                vocab_shard = self.sampled_vocab_shard(
+                    self._project_logits(pruned_states, lm_head, None), lm_head
+                )
         else:
             logits_layout_plan = self._resolve_logits_layout_plan(
                 pruned_states, logits_metadata
             )
-            if self.do_argmax and self.dp_lm_head_tp:
+            if self.do_argmax and select is not None and logits_layout_plan is None:
+                next_token_ids = select(None)
+            if next_token_ids is not None:
+                sampled_logits = None
+            elif self.do_argmax and self.dp_lm_head_tp:
                 sampled_logits, next_token_ids = self._get_dp_greedy_output(
                     pruned_states,
                     lm_head,
@@ -1211,6 +1247,10 @@ class LogitsProcessor(nn.Module):
             hidden_states=hidden_states_to_store,
             logits_layout_plan=logits_layout_plan,
             vocab_shard=vocab_shard,
+            deferred_argmax=deferred_argmax,
+            deferred_argmax_rows=(
+                pruned_states.shape[0] if deferred_argmax is not None else None
+            ),
             untransposed_vocab_size=(
                 self.config.vocab_size
                 if sampled_logits is not None and sampled_logits.ndim == 3

@@ -144,6 +144,18 @@ same rule: when a piece of it cannot be packed, startup fails and names each
 piece and why. Every other draft keeps the regular path. The model's layer loop is the
 same with and without the switch.
 
+The Muse Spark greedy target head can use the BF16 shard already tiled
+for DFlash2. The sampler must need only IDs. The target's scale, rounding
+and softcap still apply before resolving ties by token ID. The two heads
+have independent launch counts, so each has its own tagged scratch.
+For one or two whole verify blocks the head can return IDs directly,
+leaving hidden-state capture to the logits processor. With a grammar,
+the greedy verifier launches the head after the mask stream joins.
+It indexes the mask by global token ID, including at unaligned shard
+boundaries. Banned tokens become negative infinity before NaN handling.
+Prompt scoring, full logits, NaN auditing and unsupported shapes keep
+the regular projection and reduction.
+
 **Deadlock freedom comes from the plan.** Each stage reads only regions that
 an earlier stage writes, and the plan checks this when it is constructed.
 Every CTA runs its tasks in plan order, and all CTAs are resident at once. One
