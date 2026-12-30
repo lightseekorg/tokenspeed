@@ -11,7 +11,7 @@ the building blocks in [`../README.md`](../README.md).
 | --- | --- |
 | `dims.py` | `Dims`: the model's sizes on a rank, checked against the tasks' tile sizes. The launch's grid. |
 | `tag.py` | The launch counter: the launch's tag and which of a region's two copies it uses. |
-| `words.py` | Alternating zero-sentinel words, the hand-off between the stages but for the selection's: layout, store, poll, clear. |
+| `words.py` | Alternating zero-sentinel words, the hand-off between the stages but for the selection's and the head's: layout, store, poll, clear. |
 | `wave_lds.py` | Branches and LDS accesses for code that only some waves of a CTA run. |
 | `attn_*.py` | The attention half, below. |
 | `index_topk.py`, `topk_score.py`, `topk_select.py` | The [index selection](../../../README.md#gfx950-dsa-decode-top-k-in-one-launch) of a layer that selects tokens: its launch, the score stage and the select stage. |
@@ -20,6 +20,7 @@ the building blocks in [`../README.md`](../README.md).
 | `index_plane.py` | The layout of the index-K plane. |
 | `ffn_*.py` | The FFN half, below. |
 | `layer.py` | The whole layer, or the layer from its core on, below: both halves' stages in one launch. |
+| `head.py` | The final norm, the LM head and the greedy token, below. |
 
 ## Hand-offs
 
@@ -28,7 +29,8 @@ arrive (`words.py`). The values come back with the poll, the writer waits for
 nothing, and there is no flag. Each region has two copies. Launch `n` uses
 copy `n & 1` and zeroes the other one, so nothing waits between two launches.
 The words from the score stage to the select stage have one copy instead, which
-the select stage zeroes after it read them (`topk_select.py`).
+the select stage zeroes after it read them (`topk_select.py`), and the head
+launch has tagged words (below).
 
 `counts` (int32 `[grid]`) holds `n`, one counter a CTA. The launch reads it
 and moves it on, so no host value enters a tag. All launches that share `wbuf`
@@ -239,3 +241,37 @@ the row stage against the regular quantizer, the router and pick stages against
 torch, and the whole launch on every rank against FP64 math: chained launches
 with changing row counts under graph replay and with ranks that start apart,
 operands next to unmapped pages, and rows with NaN and infinity.
+
+## Head
+
+`launch_gluon_glm5_head_gfx950`, from the last layer's complete rows (BF16
+`[rows, H]`) to the normed rows and each row's greedy token (int64 `[rows]`) on
+every rank: final norm, this rank's vocabulary shard, argmax, the best of the
+ranks. No launch follows it.
+
+| Stage | Tasks | Work |
+| --- | --- | --- |
+| `logits` | `shard / outputs` | Norms the token rows, multiplies them with `outputs` vocabulary rows over the whole K, and puts each token row's best logit (`best`). |
+| `merge1` | 1 | Stores the normed rows, takes the best of `best`, and puts it to every rank (`all`). |
+| `merge2` | 1 | The best of the ranks, and the token. |
+
+- **Streaming.** The weights are most of the work, and memory bounds them. A
+  `logits` CTA reads its weights once, past the caches, and waits for nobody. So
+  the grid can be larger than the CTAs that are resident, and each CTA stays
+  small: `HeadDims` cuts the shard into vocabulary rows, waves and columns.
+- **Placement.** The merge is the last CTA. It is dispatched after all others,
+  so it cannot keep one that it waits for from starting.
+- **Hand-offs.** One tagged word a CTA and token row, and one a rank and token
+  row (`mailbox.py`). `counts` (int32 `[1]`) is the head's own launch counter,
+  apart from the layers' counters. The last CTA moves it on after it has every
+  word of the launch.
+- **Numerics.** `x = bf16(a * rsqrt(mean(a^2) + eps) * norm)`, FP32 sums, logits
+  rounded to BF16, and the lowest token among equal logits, as on the regular
+  path. Only the order of the sums differs. A row whose logits are all NaN
+  gives -1.
+- **Limits.** 1, 2 or 4 rows (`head.ROWS`), each its own compiled plan, and at
+  most 2^16 vocabulary rows a rank, all of them tokens. The launch is tuned at
+  1 row and TP8. It uses vector instructions only, whose number grows with the
+  rows: at 1 and 2 rows it is faster than the regular head, at 4 rows slower.
+
+Tests: `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_glm5_head_gfx950.py`.
