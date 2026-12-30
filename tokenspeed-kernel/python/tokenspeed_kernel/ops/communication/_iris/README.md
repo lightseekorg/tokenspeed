@@ -323,6 +323,13 @@ to BF16 before their unchanged arithmetic, at 1.25 bytes an element. Both
 modes share each kernel; the int8 reduce-scatter runs a wider grid on its own
 ready flags.
 
+With the `bf16` payload and unit-scale FP8 KV, large cached TP4 prefills
+on equal shards can instead exchange FP8 Q/K/V when returning heads to
+token owners. Token owners normalize Q and K only and apply rotary
+embeddings to them where configured. Q rounds through BF16 before the
+FP8 cast. The packet borrows the return region until the exchange's exit
+wait. Each head owner receives FP8 Q/K/V and writes K and V to its cache.
+
 ## Heap configuration
 
 Configure the allocator and optional heap capacity on every rank before the
