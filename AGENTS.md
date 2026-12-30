@@ -189,6 +189,8 @@ change.
 * Mark a draft ready (`gh pr ready`) only when no more changes are planned. If
   it then needs more than a small fix, convert it back to a draft
   (`gh pr ready --undo`) before pushing further iterations.
+* Never merge a pull request while basic CI checks such as build or lint are
+  failing. Fix the failures and wait for those checks to pass before merging.
 
 ## Dependency boundaries
 
@@ -219,7 +221,7 @@ change.
 * NVIDIA GPU support is currently limited to `sm90`, `sm100`, `sm103`, and
   `sm107`.
 * AMD GPU support is currently limited to `gfx950`, `gfx1250`, and portable
-  kernels on `gfx1100` and `gfx1201`.
+  kernels on `gfx1100`, `gfx1151`, and `gfx1201`.
 * NPU support targets only one or two specific models. There are currently no
   plans to expand NPU model coverage.
 

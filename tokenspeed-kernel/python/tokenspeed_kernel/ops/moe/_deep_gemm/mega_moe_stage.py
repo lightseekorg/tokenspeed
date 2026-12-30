@@ -84,6 +84,7 @@ def _stage_mxfp4_mega_moe_inputs_kernel(
     GROUP_K: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
     STAGE_ACTIVATIONS: tl.constexpr,
+    SEPARATE_ROUTES: tl.constexpr,
     HAS_SHARED: tl.constexpr,
     HAS_LIVE: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -95,9 +96,9 @@ def _stage_mxfp4_mega_moe_inputs_kernel(
         tl.extra.cuda.gdc_launch_dependents()
     token_ids = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     token_mask = token_ids < num_tokens
-    k_block_id = tl.program_id(1)
+    k_block_id = tl.program_id(1) - (1 if SEPARATE_ROUTES else 0)
 
-    if STAGE_ACTIVATIONS:
+    if STAGE_ACTIVATIONS and (not SEPARATE_ROUTES or k_block_id >= 0):
         k_offsets = k_block_id * BLOCK_K + tl.arange(0, BLOCK_K)
         mask = token_mask[:, None] & (k_offsets[None, :] < hidden_size)
         hidden = tl.load(
@@ -155,7 +156,7 @@ def _stage_mxfp4_mega_moe_inputs_kernel(
                 mask=token_mask,
             )
 
-    if k_block_id == 0:
+    if tl.program_id(1) == 0:
         topk_offsets = tl.arange(0, BLOCK_TOPK)
         topk_mask = token_mask[:, None] & (topk_offsets[None, :] < top_k)
 
@@ -325,7 +326,9 @@ def _launch_stage_kernel(
             x_sf.stride(1),
         )
         num_k_blocks = triton.cdiv(hidden_size, block_k)
-    grid = (triton.cdiv(num_tokens, block_m), num_k_blocks)
+    # A dedicated CTA lets replica lookups run alongside quantization.
+    separate_routes = activations is not None and block_m >= 16
+    grid = (triton.cdiv(num_tokens, block_m), num_k_blocks + int(separate_routes))
     block_topk = triton.next_power_of_2(topk_ids.shape[1])
     enable_pdl = pdl_enabled()
     _stage_mxfp4_mega_moe_inputs_kernel[grid](
@@ -359,6 +362,7 @@ def _launch_stage_kernel(
         GROUP_K=32,
         BLOCK_TOPK=block_topk,
         STAGE_ACTIVATIONS=activations is not None,
+        SEPARATE_ROUTES=separate_routes,
         HAS_SHARED=shared_x_sf is not None,
         HAS_LIVE=live_requests is not None,
         ENABLE_PDL=enable_pdl,

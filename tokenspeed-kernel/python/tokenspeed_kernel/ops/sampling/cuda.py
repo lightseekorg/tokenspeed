@@ -29,6 +29,8 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, error_fn, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
+block_speculative_sampling_sparse_q = error_fn
+chain_speculative_sampling_sparse_q = error_fn
 chain_speculative_sampling_target_only = error_fn
 # Prepare is a side-stream registration helper. On non-NVIDIA the fused
 # kernel doesn't exist, so callers should never reach the renorm path —
@@ -44,6 +46,7 @@ verify_chain_greedy = error_fn
 # upstream #683 fixed the kernel's graph-capture addressing without losing
 # float4 throughput.
 fused_topk_topp_available = False
+sparse_speculative_sampling_available = False
 
 # Tiled Triton chain verification splits large vocabularies across CTAs to
 # raise SM occupancy while keeping fixed-tile FP32 reductions batch-invariant.
@@ -55,11 +58,17 @@ if current_platform().is_nvidia:
     try:
         from tokenspeed_kernel._triton import tl, triton
         from tokenspeed_kernel.thirdparty.cuda.sampling_chain import (
+            block_speculative_sampling_sparse_q,
+            chain_speculative_sampling_sparse_q,
+        )
+        from tokenspeed_kernel.thirdparty.cuda.sampling_chain import (
             chain_speculative_sampling_target_only as _flashinfer_chain_speculative_sampling_target_only,
         )
         from tokenspeed_kernel.thirdparty.cuda.sampling_chain import (
             verify_chain_greedy,
         )
+
+        sparse_speculative_sampling_available = True
     except ImportError:
         pass
     else:
@@ -718,10 +727,13 @@ if current_platform().is_nvidia:
 
 
 __all__ = [
+    "block_speculative_sampling_sparse_q",
+    "chain_speculative_sampling_sparse_q",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_available",
     "fused_topk_topp_prepare",
     "fused_topk_topp_renorm",
     "fused_topk_topp_workspace_size",
+    "sparse_speculative_sampling_available",
     "verify_chain_greedy",
 ]

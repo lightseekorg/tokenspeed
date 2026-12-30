@@ -1,0 +1,57 @@
+[MAIN]
+persistent=no
+jobs=4
+
+[MESSAGES CONTROL]
+disable=R,
+        abstract-method,
+        arguments-differ,
+        attribute-defined-outside-init,
+        c-extension-no-member,
+        consider-using-enumerate,
+        fixme,
+        global-statement,
+        implicit-str-concat,
+        import-error,
+        missing-function-docstring,
+        no-member,
+        no-name-in-module,
+        signature-differs,
+        trailing-newlines,
+        unnecessary-pass,
+        useless-else-on-loop,
+        wrong-import-order
+
+[REPORTS]
+score=no
+
+[BASIC]
+good-names=main,_
+bad-names=
+function-rgx=^(?:(?P<exempt>setUp|tearDown|setUpModule|tearDownModule)|(?P<camel_case>_?[A-Z][a-zA-Z0-9]*)|(?P<snake_case>_?[a-z][a-z0-9_]*))$
+variable-rgx=^[a-z][a-z0-9_]*$
+const-rgx=^(_?[A-Z][A-Z0-9_]*|__[a-z0-9_]+__|_?[a-z][a-z0-9_]*)$
+attr-rgx=^_{0,2}[a-z][a-z0-9_]*$
+argument-rgx=^[a-z][a-z0-9_]*$
+class-attribute-rgx=^(_?[A-Z][A-Z0-9_]*|__[a-z0-9_]+__|_?[a-z][a-z0-9_]*)$
+inlinevar-rgx=^[a-z][a-z0-9_]*$
+class-rgx=^_?[A-Z][a-zA-Z0-9]*$
+module-rgx=^(_?[a-z][a-z0-9_]*|__init__)$
+method-rgx=(?x)^(?:(?P<exempt>_[a-z0-9_]+__|runTest|setUp|tearDown|setUpTestCase|tearDownTestCase|setupSelf|tearDownClass|setUpClass|(test|assert)_*[A-Z0-9][a-zA-Z0-9_]*|next)|(?P<camel_case>_{0,2}[A-Z][a-zA-Z0-9_]*)|(?P<snake_case>_{0,2}[a-z][a-z0-9_]*))$
+no-docstring-rgx=(__.*__|main|test.*|.*test|.*Test)$
+docstring-min-length=12
+
+[FORMAT]
+max-line-length=120
+single-line-if-stmt=yes
+max-module-lines=99999
+
+[STRING]
+check-quote-consistency=yes
+
+[VARIABLES]
+dummy-variables-rgx=^\*{0,2}(_$|unused_|dummy_)
+callbacks=cb_,_cb
+
+[LOGGING]
+logging-modules=logging,absl.logging,tensorflow.io.logging

@@ -6,6 +6,7 @@ exclude = [
     "**/_vendor",
     "tokenspeed-kernel/python/tokenspeed_kernel/thirdparty",
     "tokenspeed-kernel/test/nvidia/thirdparty",
+    "tokenspeed-futuretensor",
 ]
 
 [lint]

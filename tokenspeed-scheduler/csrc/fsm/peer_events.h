@@ -30,7 +30,7 @@
 
 namespace tokenspeed::fsm {
 
-// A waiting prompt asks its holder: once per request.
+// A waiting prompt asks its holder under a fresh lease.
 struct StartPeerLookupEvent : InvalidTransitionHandler<StartPeerLookupEvent> {
     using InvalidTransitionHandler<StartPeerLookupEvent>::operator();
 

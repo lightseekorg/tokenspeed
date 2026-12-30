@@ -167,6 +167,7 @@ def _input_buffers() -> SimpleNamespace:
         state_write_padding_pool_index=MAX_REQ_POOL_SIZE,
         seq_lens_buf=torch.zeros(MAX_BS, dtype=torch.int32),
         req_pool_indices_buf=torch.zeros(MAX_BS, dtype=torch.int64),
+        state_write_req_pool_indices_buf=torch.zeros(MAX_BS, dtype=torch.int64),
         extend_prefix_lens_cpu=torch.zeros(MAX_BS, dtype=torch.int64),
     )
 
@@ -792,6 +793,29 @@ def test_drafter_slot_state_is_complete():
     _assert_slot_state_complete(mtp, exporter=mtp, slot_domains={POOL_ROWS})
     eagle = _eagle(states)
     _assert_slot_state_complete(eagle, exporter=eagle, slot_domains={POOL_ROWS})
+
+
+@pytest.mark.parametrize("build", [_mtp, _eagle])
+def test_greedy_draft_top_k_is_declared_constant(build, monkeypatch):
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(global_server_args_dict, "speculative_greedy_drafts", True)
+    states = _runtime_states(draft_probs=True, trees=False, history=True)
+    backend = _sampling_backend(TritonSamplingBackend)
+    drafter = build(states)
+    drafter.draft_sampler = backend.create_draft_sampler(
+        runtime_states=states,
+        input_buffers=drafter.input_buffers,
+        spec_num_tokens=SPEC_TOKENS,
+        vocab_map=None,
+    )
+    _assert_slot_state_complete(
+        drafter,
+        exporter=drafter,
+        slot_domains={POOL_ROWS},
+        shared_exporters=(states, backend),
+    )
+    assert (drafter.draft_sampler._draft_top_k == 1).all()
 
 
 def test_dflash2_sparse_walk_rebuilds_positions_after_slot_relocation(monkeypatch):
