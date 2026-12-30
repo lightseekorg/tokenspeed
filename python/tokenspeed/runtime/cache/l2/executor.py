@@ -127,7 +127,7 @@ from tokenspeed.runtime.utils.pinned_host_observation import (
 )
 
 if TYPE_CHECKING:
-    from tokenspeed.runtime.cache.host_storage import HostL2Allocator
+    from tokenspeed.runtime.cache.host_storage import HostL2Allocator, SnapshotAllocator
     from tokenspeed.runtime.cache.l2.huffman.config import HuffmanConfig
     from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
 
@@ -320,6 +320,23 @@ def allocate_blob_arena(
         return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
 
 
+def _external_blob_arena(
+    allocator: SnapshotAllocator, rows: int, width: int
+) -> torch.Tensor:
+    nbytes = rows * width
+    buffer = allocator.allocate(nbytes)
+    if (
+        buffer.device.type != "cpu"
+        or buffer.dtype != torch.uint8
+        or buffer.shape != (nbytes,)
+        or not buffer.is_contiguous()
+        or not buffer.data_ptr()
+        or not buffer.is_pinned()
+    ):
+        raise RuntimeError(f"Invalid external snapshot blob_arena for {nbytes} bytes")
+    return buffer.view(rows, width)
+
+
 class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
@@ -338,6 +355,7 @@ class HostCacheExecutor:
         release_host_cache_on_sleep: bool,
         release_snapshot_on_sleep: bool,
         host_l2_allocator: HostL2Allocator | None,
+        snapshot_allocator: SnapshotAllocator | None = None,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -370,6 +388,7 @@ class HostCacheExecutor:
             host_register_chunk_bytes: L2 and snapshot registration chunk bytes.
                 Zero uses PyTorch.
             host_l2_allocator: External L2 pool, or None for built-in allocation.
+            snapshot_allocator: Local external snapshot pool, shared with external L2.
             host_register_serialize: Serialize both pools' registrations across workers.
             release_host_cache_on_sleep: Return local L2 pages on weight sleep.
             release_snapshot_on_sleep: Return idle snapshot pages on weight sleep.
@@ -518,6 +537,12 @@ class HostCacheExecutor:
             raise ValueError(
                 "An external allocator requires local L2 without chunked registration"
             )
+        if snapshot_allocator is not None and (
+            not snapshot_lcm_blocks or chunked_registration
+        ):
+            raise ValueError(
+                "An external snapshot allocator requires an active snapshot pool without chunked registration"
+            )
         align_host_buffer = l2_tier and (
             chunked_registration
             or block_alignment > 1
@@ -531,14 +556,34 @@ class HostCacheExecutor:
             else 0
         )
         self.sleep_buffers = HostCacheSleep(host_node) if sleep_enabled else None
-        # Only the page pools use registered mappings. The slot-state arena
-        # stays allocated on the PyTorch pinned allocator across sleep.
+        # Chunked registration covers page pools only. An external snapshot
+        # allocator owns both the compact KV pages and the slot-state arena.
         page_pool_reservation = (
             registered_host_bytes if chunked_registration else pinned_host_bytes
         )
-        pool_pinned_bytes = page_pool_reservation(snapshot_bytes) + pinned_host_bytes(
-            arena_bytes
-        )
+        external_kv_bytes = external_blob_bytes = 0
+        arena_pinned_bytes = pool_pinned_bytes = 0
+        if snapshot_allocator is None:
+            arena_pinned_bytes = pinned_host_bytes(arena_bytes)
+            pool_pinned_bytes = (
+                page_pool_reservation(snapshot_bytes) + arena_pinned_bytes
+            )
+        else:
+            # The two independent mappings each have their own last page.
+            external_kv_bytes = snapshot_allocator.reservation_bytes(snapshot_bytes)
+            if arena_bytes:
+                external_blob_bytes = snapshot_allocator.reservation_bytes(arena_bytes)
+            required = external_kv_bytes + external_blob_bytes
+            try:
+                available = snapshot_allocator.available_bytes(nprocs_per_node)
+            except OSError:
+                logger.exception("Cannot query external snapshot capacity")
+                available = -1
+            if _min_over_ranks(available - required, world_cpu_group) < 0:
+                raise MemoryError(
+                    "External snapshot capacity unavailable or insufficient on at least "
+                    f"one rank: local need={required}, available={available} bytes"
+                )
         aligned_l2_blocks = host_lcm_blocks
         if l2_tier and alignment_padding:
             requested_l2_bytes = host_lcm_blocks * host_lcm_block_bytes
@@ -573,9 +618,12 @@ class HostCacheExecutor:
             # host. Their placement policy is owned by the plugin.
             ranks = nprocs_per_node
             try:
-                fitting_l2_blocks = (
-                    host_l2_allocator.available_bytes(ranks) // host_lcm_block_bytes
+                l2_room = (
+                    host_l2_allocator.available_bytes(ranks)
+                    - external_kv_bytes
+                    - external_blob_bytes
                 )
+                fitting_l2_blocks = max(0, l2_room) // host_lcm_block_bytes
             except OSError:
                 # A local pool can be missing on just one host. Join the
                 # agreement below before any rank refuses the allocation.
@@ -694,9 +742,19 @@ class HostCacheExecutor:
         )
         # An external L2 with no snapshot pool pins no ordinary Host memory,
         # even when the per-rank share is negative after headroom.
-        if host_l2_allocator is None or pool_pinned_bytes:
+        pinned_bytes = l2_pinned_bytes + pool_pinned_bytes
+        if snapshot_allocator is not None and l2_tier and host_l2_allocator is None:
+            fits = not pinned_bytes or pinned_bytes <= share_bytes
+            if not _min_over_ranks(int(fits), world_cpu_group):
+                raise ValueError(
+                    "Not enough Host memory for pinned L2 "
+                    f"on at least one rank: local need={pinned_bytes}, share={share_bytes} bytes"
+                )
+        elif snapshot_allocator is None and (
+            host_l2_allocator is None or pool_pinned_bytes
+        ):
             check_host_memory(
-                l2_pinned_bytes + pool_pinned_bytes,
+                pinned_bytes,
                 share_bytes=share_bytes,
                 share_source=share_source,
                 purpose="the compact Host cache",
@@ -711,7 +769,9 @@ class HostCacheExecutor:
         logger.info(
             f"Host pinned memory budget: L2 payload={l2_bytes / 1e9:.2f} GB, "
             f"L2 reservation={l2_pinned_bytes / 1e9:.2f} GB, "
-            f"snapshot reservation={pool_pinned_bytes / 1e9:.2f} GB, "
+            f"snapshot KV payload={snapshot_bytes} external={external_kv_bytes} "
+            f"pinned={pool_pinned_bytes - arena_pinned_bytes} bytes, "
+            f"blob payload={arena_bytes} external={external_blob_bytes} pinned budget={arena_pinned_bytes} bytes, "
             f"rank share={share_bytes / 1e9:.2f} GB"
         )
 
@@ -780,27 +840,53 @@ class HostCacheExecutor:
         # can be imaged; a capacity-blocked round aborts a resident instead).
         self.num_host_pages = host_lcm_blocks + 1 if l2_tier else 0
         self.num_snapshot_pages = snapshot_lcm_blocks + 1
+        self._external_snapshot = snapshot_allocator is not None
         self.snapshot_storage: HostCacheStorage | None = None
         self.snapshot_block_owners: BlockOwnerTranslation | None = None
         self._snapshot_geometry = None
         self.blob_arena: torch.Tensor | None = None
         if snapshot_lcm_blocks:
-            with trace_pinned_host_allocation("retraction_snapshot", snapshot_bytes):
-                self.snapshot_storage = HostCacheStorage(
-                    self.layout,
-                    group_specs=contract.group_specs,
-                    plan=host_plan,
-                    num_host_lcm_blocks=snapshot_lcm_blocks,
-                    host_l2_allocator=None,
-                    block_alignment=block_alignment,
-                    align_host_buffer=False,
-                    register_chunk_bytes=host_register_chunk_bytes,
-                    register_serialize=host_register_serialize,
-                    numa_node=host_node,
-                    sleep_buffers=(
-                        self.sleep_buffers if release_snapshot_on_sleep else None
-                    ),
-                )
+            allocation_error = None
+            try:
+                with trace_pinned_host_allocation(
+                    "retraction_snapshot", snapshot_bytes
+                ):
+                    self.snapshot_storage = HostCacheStorage(
+                        self.layout,
+                        group_specs=contract.group_specs,
+                        plan=host_plan,
+                        num_host_lcm_blocks=snapshot_lcm_blocks,
+                        host_l2_allocator=snapshot_allocator,
+                        block_alignment=block_alignment,
+                        align_host_buffer=False,
+                        register_chunk_bytes=host_register_chunk_bytes,
+                        register_serialize=host_register_serialize,
+                        numa_node=host_node if snapshot_allocator is None else None,
+                        sleep_buffers=(
+                            self.sleep_buffers if release_snapshot_on_sleep else None
+                        ),
+                    )
+                if snapshot_allocator is not None and arena_bytes:
+                    self.blob_arena = _external_blob_arena(
+                        snapshot_allocator,
+                        self.max_retracted_requests + 1,
+                        self.blob_bytes,
+                    )
+            except (MemoryError, OSError, RuntimeError, ValueError) as exc:
+                if snapshot_allocator is None:
+                    raise
+                allocation_error = exc
+            if snapshot_allocator is not None and not _min_over_ranks(
+                int(allocation_error is None), world_cpu_group
+            ):
+                # A peer can fail after the first registration. Release both
+                # references on every rank before native startup aborts.
+                self.blob_arena = None
+                self.snapshot_storage = None
+                raise RuntimeError(
+                    "External snapshot allocation failed on at least one rank "
+                    f"(KV={snapshot_bytes}, blob={arena_bytes}, local error={allocation_error})"
+                ) from allocation_error
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,
                 contract,
@@ -810,12 +896,13 @@ class HostCacheExecutor:
             )
             # One row per retracted request, indexed by the op's snapshot_slot.
             # The scheduler numbers slots from 1, like request-pool indices.
-            with trace_pinned_host_allocation("snapshot_slot_state", arena_bytes):
-                self.blob_arena = allocate_blob_arena(
-                    self.max_retracted_requests + 1,
-                    self.blob_bytes,
-                    numa_node=host_node,
-                )
+            if self.blob_arena is None:
+                with trace_pinned_host_allocation("snapshot_slot_state", arena_bytes):
+                    self.blob_arena = allocate_blob_arena(
+                        self.max_retracted_requests + 1,
+                        self.blob_bytes,
+                        numa_node=host_node,
+                    )
         if l2_tier:
             logger.info(
                 f"Allocated {l2_bytes / 1000000000.0:.2f} GB compact Host L2 ("
@@ -2207,6 +2294,11 @@ class HostCacheExecutor:
         # The fences and start events live on streams the callers named per
         # submission; the whole device covers them and the transfer streams.
         device_module.synchronize()
+        if self._external_snapshot:
+            # Native shutdown skips Python atexit. Drop our reference while
+            # the device is live. Tensor views still own the registration.
+            self.blob_arena = None
+            self.snapshot_storage = None
         self._unretired_write_event = None
         self._unretired_load_event = None
         self._completions.drop_all()

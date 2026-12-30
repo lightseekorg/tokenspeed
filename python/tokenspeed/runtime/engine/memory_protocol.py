@@ -51,6 +51,7 @@ def check_memory_protocol(
     *,
     replica_memory_transitions: bool,
     host_l2_allocator: HostL2Allocator | None,
+    snapshot_allocator: HostL2Allocator | None = None,
 ) -> None:
     """Reject a mixed Ascend replica before a rank starts saver-specific work."""
     if group.size() == 1:
@@ -66,6 +67,10 @@ def check_memory_protocol(
     if host_l2_allocator is not None:
         cls = type(host_l2_allocator)
         local = (protocol, f"{cls.__module__}.{cls.__qualname__}")
+    if snapshot_allocator is not None:
+        cls = type(snapshot_allocator)
+        l2 = "built-in" if isinstance(local, int) else local[1]
+        local = (protocol, f"{l2}, snapshot={cls.__module__}.{cls.__qualname__}")
     peers = [None] * group.size()
     dist.all_gather_object(peers, local, group=group)
     versions = [p if isinstance(p, int) else p[0] for p in peers]
@@ -78,5 +83,5 @@ def check_memory_protocol(
     if any(peer != local for peer in peers):
         allocators = ["built-in" if isinstance(p, int) else p[1] for p in peers]
         raise RuntimeError(
-            f"Host L2 allocator mismatch before serving. Allocators in rank order: {allocators}"
+            f"Host L2 allocator mismatch or snapshot allocator mismatch before serving. Allocators in rank order: {allocators}"
         )

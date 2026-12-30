@@ -303,6 +303,14 @@ class HostL2Allocator(Protocol):
         ...
 
 
+class SnapshotAllocator(HostL2Allocator, Protocol):
+    """External snapshot storage sharing the local pool with external L2."""
+
+    def reservation_bytes(self, nbytes: int) -> int:
+        """Pool bytes consumed by one allocation, including page rounding."""
+        ...
+
+
 class HostCacheStorage:
     """Shared Host allocation indexed by scheduler CacheBlock IDs.
 

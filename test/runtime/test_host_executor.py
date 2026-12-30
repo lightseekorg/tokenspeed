@@ -3969,5 +3969,112 @@ class TestCompactLayoutRoundTripTest:
                 torch.cuda.synchronize()
 
 
+def test_external_snapshot_budget(monkeypatch):
+    """Stop at the first allocation. No pinned allocator or accelerator needed."""
+    import torch
+
+    from tokenspeed.runtime.cache.l2 import executor
+    from tokenspeed.runtime.cache.transfer.layout import (
+        CacheField,
+        CacheGroupLayout,
+        CacheTransferLayout,
+    )
+
+    class Allocated(Exception):
+        pass
+
+    class Pool:
+        capacity = 1024
+
+        def available_bytes(self, ranks):
+            assert ranks == 2
+            return self.capacity
+
+        def reservation_bytes(self, nbytes):
+            return (nbytes + 127) // 128 * 128
+
+        def allocate(self, nbytes):
+            raise Allocated(self, nbytes)
+
+    layout = CacheTransferLayout(
+        50,
+        (CacheGroupLayout("kv", 1, (CacheField("k", 0, 0, 32, 32),)),),
+        (torch.empty(51 * 32, dtype=torch.uint8),),
+        (("k",),),
+    )
+    snapshot = Pool()
+    l2 = Pool()
+    share = 512
+    monkeypatch.setattr(executor, "host_memory_share", lambda **kw: (share, "test"))
+
+    def build(*, prefix=None, pool=snapshot):
+        executor.HostCacheExecutor(
+            _SyntheticPool(layout),
+            l2_tier=prefix is not None,
+            host_ratio=2,
+            host_size_gb=0,
+            host_l2_allocator=prefix,
+            snapshot_allocator=pool,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            snapshot_pool=RetractionPoolRequest(0, None, 1, 5),
+            slot_state_exporters=(SimpleNamespace(slot_state_bytes=lambda: 256),),
+            io_backend="direct",
+            huffman_config=None,
+            block_alignment=1,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=2,
+            world_cpu_group=None,
+        )
+
+    # Five KV blocks need two pages, two slot rows need four pages.
+    share = -1
+    snapshot.capacity = 768
+    with pytest.raises(Allocated) as caught:
+        build()
+    assert caught.value.args == (snapshot, 160)
+    with pytest.raises(ValueError, match="Not enough Host memory"):
+        build(pool=None)
+    # L2 has only two 128-byte pages left in this shared pool.
+    with pytest.raises(Allocated) as caught:
+        build(prefix=l2)
+    assert caught.value.args == (l2, 256)
+    snapshot.capacity = 767
+    with pytest.raises(MemoryError, match="snapshot capacity"):
+        build(prefix=l2)
+    snapshot.capacity = 768
+    l2.capacity = 768
+    with pytest.raises(MemoryError, match="external Host L2 capacity"):
+        build(prefix=l2)
+
+
+@pytest.mark.parametrize("case", ["null", "pageable", "shape", "ok"])
+def test_external_snapshot_blob(monkeypatch, case):
+    import torch
+
+    from tokenspeed.runtime.cache.l2 import executor
+
+    class Buffer(torch.Tensor):
+        def data_ptr(self):
+            return 0 if case == "null" else super().data_ptr()
+
+        def is_pinned(self):
+            return case != "pageable"
+
+    data = torch.zeros(512 if case != "shape" else 511, dtype=torch.uint8).as_subclass(
+        Buffer
+    )
+    allocator = SimpleNamespace(allocate=lambda n: data)
+    if case == "ok":
+        arena = executor._external_blob_arena(allocator, 2, 256)
+        assert arena.shape == (2, 256) and arena[1].data_ptr() == data.data_ptr() + 256
+    else:
+        with pytest.raises(RuntimeError, match="snapshot blob_arena"):
+            executor._external_blob_arena(allocator, 2, 256)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
