@@ -948,15 +948,16 @@ def _run(command: Sequence[str], log: Path, env: Mapping[str, str] | None) -> st
 
 
 def callgrind_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """Returns ``environ`` with a glibc thread cache that never fills up.
+    """Returns ``environ`` with the largest glibc thread cache bins.
 
     A thread cache bin keeps few chunks by default. Whether it is full after a
     benchmark's setup depends on the heap layout, and then every measured
     allocation takes malloc's slow path. An unrelated change in setup can flip
     that and move a count by more than the budget. With a large bin, all
-    allocations take the same path, and an added allocation still counts.
+    allocations take the same path, and an added allocation still counts. 65535
+    chunks per bin is the most that glibc accepts.
     """
-    tunables = [environ.get("GLIBC_TUNABLES", ""), "glibc.malloc.tcache_count=1000"]
+    tunables = [environ.get("GLIBC_TUNABLES", ""), "glibc.malloc.tcache_count=65535"]
     return {**environ, "GLIBC_TUNABLES": ":".join(filter(None, tunables))}
 
 

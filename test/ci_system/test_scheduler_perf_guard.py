@@ -891,15 +891,15 @@ def test_a_candidate_without_benchmarks_is_an_error(tmp_path):
 @pytest.mark.parametrize(
     ("inherited", "expected"),
     [
-        (None, "glibc.malloc.tcache_count=1000"),
+        (None, "glibc.malloc.tcache_count=65535"),
         (
             "glibc.malloc.arena_max=1",
-            "glibc.malloc.arena_max=1:glibc.malloc.tcache_count=1000",
+            "glibc.malloc.arena_max=1:glibc.malloc.tcache_count=65535",
         ),
     ],
 )
 def test_only_callgrind_runs_use_the_large_thread_cache(
-    tmp_path: Path,
+    tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     inherited: str | None,
     expected: str,
