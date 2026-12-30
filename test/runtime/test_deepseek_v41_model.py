@@ -7674,6 +7674,10 @@ def test_v41_decode_capture_threads_live_token_mask_dspark(monkeypatch):
     draft.block_size = 4
     draft.noise_token_id = 0
     draft.random_decode_gate = False
+    draft.aux_stream = None
+    draft._workspace_device_module = None
+    draft._workspace_fork_event = None
+    draft._workspace_join_event = None
     draft.config = SimpleNamespace(hc_mult=4, hidden_size=256)
     draft.norm = v41.RMSNorm(256, eps=1e-5)
     draft.embed_tokens = lambda ids: torch.zeros(ids.numel(), 256, dtype=torch.bfloat16)
