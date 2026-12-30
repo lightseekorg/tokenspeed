@@ -2144,7 +2144,8 @@ def test_muse_ep4_owned_a4w4_forward():
                 quantized=True,
                 down_columns=False,
                 expert_ep_size=4,
-                sizes=(192, 193, 1029),
+                # The first row count above the wide range leaves three pad rows.
+                sizes=(192, 193, 257, 1029),
             ),
             "nccl",
         ),
@@ -2152,23 +2153,21 @@ def test_muse_ep4_owned_a4w4_forward():
     )
 
 
-@pytest.mark.parametrize("world_size", [4, 8])
-def test_muse_owned_packet_forward(world_size):
-    _skip_if_unsupported(world_size, "Muse A4W4 owned packet forward")
+def test_muse_ep8_owned_a4w4_forward():
+    _skip_if_unsupported(8, "Muse EP8 A4W4 owned forward")
     _spawn_and_collect(
         _communication_worker,
         (
-            world_size,
+            8,
             file_rendezvous(),
             partial(
                 _muse_tp_owned_forward_worker,
                 quantized=True,
                 down_columns=False,
-                expert_ep_size=world_size,
-                # Above the EP4 wide range, the last owner has three pad rows.
-                sizes=(257,) if world_size == 4 else (192, 193, 1029),
+                expert_ep_size=8,
+                sizes=(192, 193, 1029),
             ),
             "nccl",
         ),
-        world_size,
+        8,
     )
