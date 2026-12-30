@@ -256,29 +256,48 @@ def load_three_times():
 
 
 @gpus(2)
-def test_a_deferred_loader_dropped_unopened_leaves_the_kept_window_to_the_next_load():
-    output = run_ranks(load_around_deferred_opens, timeout=120)
-    assert output.count("registered, kept: [(True, 1), 1, (False, 1), (False, 0)]") == 2, output
+def test_deferred_loaders_reuse_the_window_kept_when_they_open():
+    output = run_ranks(load_around_deferred_opens, timeout=180)
+    expected = "[(True, 1), 1, (False, 1), (False, 1), (False, 1), (False, 1), 'disagree', (False, 0)]"
+    assert output.count(f"registered, kept: {expected}") == 2, output
 
 
 def load_around_deferred_opens():
     torch.set_num_threads(1)
-    with rank_of_group("nccl", timeout=None) as (_, device), tempfile.TemporaryDirectory() as tmp:
+    with rank_of_group("nccl", timeout=None) as (rank, device), tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "shared.safetensors")
         tensors = {f"t{index}": torch.full((1 << 18,), index, dtype=torch.int32) for index in range(8)}
         save_file(tensors, path)
+        windows = loader_module._kept_transfer_windows
+
+        def prepare(**arguments):
+            return safe_open(path, device, process_group=dist.group.WORLD, **arguments)
 
         def load(loader):
             with loader:
                 assert all(torch.equal(tensor.cpu(), tensors[name]) for name, tensor in loader.tensors())
-            return loader.load_stats()["register_window_ns"] > 0, len(loader_module._kept_transfer_windows)
+            return loader.load_stats()["register_window_ns"] > 0, len(windows)
 
-        loads = [load(safe_open(path, device, process_group=dist.group.WORLD, keep_transfer_window=True))]
-        metadata_only = safe_open(path, device, process_group=dist.group.WORLD, load_now=False)
+        loads = [load(prepare(keep_transfer_window=True))]
+        metadata_only = prepare(load_now=False)
         assert sorted(metadata_only.keys()) == sorted(tensors)
         del metadata_only
-        loads.append(len(loader_module._kept_transfer_windows))
-        loads.append(
-            load(safe_open(path, device, process_group=dist.group.WORLD, load_now=False, keep_transfer_window=True)))
-        loads.append(load(safe_open(path, device, process_group=dist.group.WORLD)))
+        loads.append(len(windows))
+        # A load in between adopts the window and keeps it again, first of shared tensors, then of disjoint ones.
+        for selection in (None, [f"t{index}" for index in range(rank, 8, 2)]):
+            deferred = prepare(load_now=False, keep_transfer_window=True)
+            loads.append(load(prepare(tensor_filter=selection, keep_transfer_window=True)))
+            loads.append(load(deferred))
+        # Ranks that no longer agree on the kept window refuse the open instead of registering apart.
+        deferred = prepare(load_now=False)
+        (address, kept), = windows.items()
+        if rank == 1:
+            del windows[address]
+        try:
+            with deferred:
+                pass
+        except ValueError as error:
+            loads.append("disagree" if "differ across ranks" in str(error) else str(error))
+        windows[address] = kept
+        loads.append(load(prepare()))
         print("registered, kept:", loads, flush=True)
