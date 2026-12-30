@@ -1482,8 +1482,14 @@ def _launch_mxfp4_route_tiles(
     single_job = config.single_job and pair_scales
     programs = 2048
     if single_job:
-        # Each expert wastes at most BLOCK_M - 1 slots in its last group.
-        max_groups = (n_tokens * top_k + num_local_experts * (block_m - 1)) // block_m
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
+            _max_padded_route_capacity,
+        )
+
+        max_rows_padded = _max_padded_route_capacity(
+            n_tokens * top_k, num_local_experts, block_m
+        )
+        max_groups = max_rows_padded // block_m
         programs = max_groups * (2 * inter_dim // config.stage1.block_n)
     gluon_mxfp4_moe_stage1_route_tiles_gfx950[(programs,)](
         q_hidden,
