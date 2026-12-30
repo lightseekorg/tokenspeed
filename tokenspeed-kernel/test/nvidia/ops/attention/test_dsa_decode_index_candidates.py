@@ -63,7 +63,11 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack  # noqa: E402
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
-from tokenspeed_kernel.registry import KernelRegistry, KernelSpec  # noqa: E402
+from tokenspeed_kernel.registry import (  # noqa: E402
+    KernelRegistry,
+    KernelSpec,
+    Priority,
+)
 from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
 from tokenspeed_kernel.signature import (  # noqa: E402
     dense_tensor_format,
@@ -526,7 +530,7 @@ def _check_same_selection(positions, scores, ref_positions, ref_scores):
 def test_folded_fp8_queries_need_a_kernel_that_takes_them():
     """Only a kernel declaring ``folded_query_weights`` scores folded E4M3
     queries: a general scorer would quantize them again, so an unplanned call
-    selecting one refuses them. The portable Triton leaf and the DeepGEMM
+    or a plan that fell back to one refuses them. The portable Triton leaf and the DeepGEMM
     leaf a plan falls back to declare it, and select what the BF16 queries
     do."""
     lengths = [3, TOPK + 1, 40001]
@@ -545,6 +549,10 @@ def test_folded_fp8_queries_need_a_kernel_that_takes_them():
         weights_out=torch.empty_like(weights, dtype=torch.float32),
     )
     inputs = (q_fp8, folded, plane, table, requests, causal)
+    pages = plan_dsa_index_candidates(
+        q, weights, plane, table, requests, causal,
+        solution="deep_gemm", query_group_size=8, **common,
+    )  # fmt: skip
     registry = KernelRegistry.get()
     snapshot = registry.snapshot()
 
@@ -566,6 +574,8 @@ def test_folded_fp8_queries_need_a_kernel_that_takes_them():
                         )
                     }
                 ),
+                # Outranks DeepGEMM, so a plan falls back to it.
+                priority=Priority.PERFORMANT + 3,
                 traits={"logits_dtype": frozenset({torch.float32})},
             ),
             requantizes,
@@ -574,6 +584,15 @@ def test_folded_fp8_queries_need_a_kernel_that_takes_them():
             dsa_index_candidates(
                 *inputs, topk=TOPK, softmax_scale=1.0, initial_tokens=0,
                 local_tokens=0, solution="requantizing", **common,
+            )  # fmt: skip
+        refused = plan_dsa_decode_index_candidates(
+            q_fp8, folded, plane, pages, topk=2 * TOPK, solution=None, **common
+        )
+        assert refused.kernel_plan.spec.name == "requantizing_index_candidates"
+        with pytest.raises(ValueError, match="folded"):
+            dsa_index_candidates(
+                *inputs, plan=refused, topk=2 * TOPK, softmax_scale=1.0,
+                initial_tokens=0, local_tokens=0, solution=None, **common,
             )  # fmt: skip
     finally:
         registry.restore(snapshot)
@@ -589,10 +608,6 @@ def test_folded_fp8_queries_need_a_kernel_that_takes_them():
             q, weights, *inputs[2:], topk=TOPK, softmax_scale=SOFTMAX_SCALE,
             initial_tokens=0, local_tokens=0, solution="triton", **common,
         ),
-    )  # fmt: skip
-    pages = plan_dsa_index_candidates(
-        q, weights, plane, table, requests, causal,
-        solution="deep_gemm", query_group_size=8, **common,
     )  # fmt: skip
     # No decode leaf selects 4096 candidates from E4M3 queries.
     plan = plan_dsa_decode_index_candidates(
