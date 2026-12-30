@@ -7240,6 +7240,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         return not is_engram_embed_checkpoint_name(self._checkpoint_name(name))
 
     def checkpoint_row_shards(self) -> dict[str, CheckpointRowShard]:
+        """Return GPU Engram table shards keyed by raw and ``model.`` checkpoint names."""
         shards = {}
         if self.encoder_only:
             return shards

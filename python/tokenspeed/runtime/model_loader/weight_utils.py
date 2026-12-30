@@ -948,7 +948,11 @@ _MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024
 
 
 class CheckpointRowShard(NamedTuple):
-    """A local destination for rows [start, end) of a checkpoint matrix."""
+    """A local destination for rows ``[start, end)`` of a checkpoint matrix.
+
+    ``copy_rows(part, local_start)`` writes a row slice into ``parameter`` at
+    ``local_start`` rows past ``start``.
+    """
 
     parameter: torch.nn.Parameter
     global_rows: int
