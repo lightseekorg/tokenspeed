@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     ScheduledIndexCandidates,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    combine_topk_weights,
     mxfp4_scoring_weights,
     quantize_index_query_weights,
 )
@@ -374,6 +375,12 @@ if _paged_mqa is not None:
             q, weights = _prepare_fp8_decode_inputs(
                 q, weights, softmax_scale, logits_dtype
             )
+        elif q.dtype == torch.float8_e4m3fn:
+            # Per-head E4M3 scales fold into the weights, as the decode front folds them.
+            folded = torch.empty(weights.shape, dtype=logits_dtype, device=q.device)
+            scales = q_scales.contiguous()
+            weights = combine_topk_weights(weights, scales, softmax_scale, out=folded)
+            q_scales = None
         else:
             weights = mxfp4_scoring_weights(weights, softmax_scale, logits_dtype)
         # Only scoring shares pages. Selection uses every row's local length.
@@ -414,7 +421,12 @@ if _paged_mqa is not None:
         name="trtllm_cutedsl_dsa_decode_index_candidates_fp8",
         solution="trtllm_cutedsl",
         capability=_TRTLLM_CUTEDSL_CAPABILITY,
-        signatures=frozenset({format_signature(q=dense_tensor_format(torch.bfloat16))}),
+        # BF16 queries, or E4M3 ones with per-head scales or with them folded.
+        signatures=frozenset(
+            format_signature(q=dense_tensor_format(dtype))
+            for dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        ),
+        features=frozenset({"folded_query_weights"}),
         traits={
             **_CANDIDATE_TRAITS,
             "index_k_format": frozenset({"fp8_scaled"}),
