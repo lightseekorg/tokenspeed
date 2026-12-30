@@ -486,7 +486,8 @@ private:
         std::vector<BlockedRequest> capacity_blocked;
         // Set by a local prefill admission whose chunk the yield
         // (prefill_chunk_yield_tokens) cut shorter than the budget allowed;
-        // the phases clear it before each attempt.
+        // the phases clear it before each attempt and read it only after a
+        // successful admission.
         bool chunk_gave_way{false};
         // Set by the restore phase when a landed image waited for capacity
         // (scheduleReadmission). Like capacity_blocked, it makes the plan
@@ -531,6 +532,22 @@ private:
         bool state_prefix_cached{false};
         std::optional<fsm::SchedulePrefillFirstChunkEvent> event;
     };
+    // Bundled result of a successful first-chunk admission (ordinary or
+    // cold-start recovery) handed to finalizeFirstChunkAdmission.
+    struct AdmittedFirstChunk {
+        AdmissionResult admission;
+        std::vector<BlockTable> tables;
+        std::int32_t tokens{0};
+        std::int32_t hit_tokens{0};
+        std::int32_t junction_tokens{0};
+        std::int32_t host_gain_tokens{0};
+        std::int32_t probed_device_full_page_tokens{0};
+        std::int32_t state_checkpoint{0};
+        bool writes_checkpoint{false};
+        std::span<const std::string> prefix_hashes;
+        std::span<const std::string> extension_hashes;
+        std::string prefix_diagnostic;
+    };
     // `yield_tokens`: what a chunk that cannot finish gives up for whole
     // prompts behind it (YieldingChunkBudget). `must_complete`: admit only a
     // first chunk that completes the prompt -- a whole prompt carried in such
@@ -541,6 +558,10 @@ private:
                                                 std::int32_t remaining, std::int32_t decode_input_tokens,
                                                 std::int64_t kv_token_limit, std::int32_t yield_tokens,
                                                 bool must_complete);
+    FirstChunkOutcome finalizeFirstChunkAdmission(ExecutionPlan& plan, Request& request, fsm::PrefillSource source,
+                                                  std::int32_t decode_input_tokens,
+                                                  std::span<const std::string> candidate_prefix_hashes,
+                                                  AdmittedFirstChunk admitted);
     std::optional<fsm::SchedulePrefillEvent> schedulePrefill(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
@@ -593,23 +614,8 @@ private:
                                                          std::optional<CopyInPoint> copy_in_point);
     // Rare recovery paths when a State group's optional publication or prefix
     // hit does not fit a 1x-sized pool:
-    // - Bundled result of a successful first-chunk admission (ordinary or
-    //   cold-start recovery) handed to finalizeFirstChunkAdmission so the
-    //   ordinary path stays linear without fallback flags or variable resets.
-    struct AdmittedFirstChunk {
-        AdmissionResult admission;
-        std::vector<BlockTable> tables;
-        std::int32_t tokens{0};
-        std::int32_t hit_tokens{0};
-        std::int32_t junction_tokens{0};
-        std::int32_t host_gain_tokens{0};
-        std::int32_t probed_device_full_page_tokens{0};
-        std::int32_t state_checkpoint{0};
-        bool writes_checkpoint{false};
-        std::span<const std::string> prefix_hashes;
-        std::span<const std::string> extension_hashes;
-        std::string prefix_diagnostic;
-    };
+    // - Lone first chunk whose prefix hit needs both slot 0 and slot 1 retries
+    //   as a cold start (evicting cached checkpoints so slot 1 fits).
     struct FirstChunkColdStartInputs {
         fsm::PrefillSource source;
         std::int32_t unyielded_budget;
@@ -619,6 +625,7 @@ private:
         std::int32_t headroom;
         std::int32_t state_checkpoint;
         std::span<const std::string> candidate_prefix_hashes;
+        // Reported via feedback if the cold chunk aligns to zero tokens.
         AdmissionShortfall prior_shortfall;
     };
     // Whether a lone, quiescent first-chunk admission matching a cached State
@@ -626,12 +633,6 @@ private:
     // tryAdmitLoneFirstChunkWithoutPrefixHit).
     bool canRetryLoneFirstChunkColdStart(bool others_hold_pages, bool must_complete, bool had_state_hit,
                                          AdmissionShortfall shortfall) const;
-    FirstChunkOutcome finalizeFirstChunkAdmission(ExecutionPlan& plan, Request& request, fsm::PrefillSource source,
-                                                  std::int32_t decode_input_tokens,
-                                                  std::span<const std::string> candidate_prefix_hashes,
-                                                  AdmittedFirstChunk admitted);
-    // - Lone first chunk whose prefix hit needs both slot 0 and slot 1 retries
-    //   as a cold start (evicting cached checkpoints so slot 1 fits).
     FirstChunkOutcome tryAdmitLoneFirstChunkWithoutPrefixHit(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                              Request& request, const FirstChunkColdStartInputs& inputs);
     // - Intermediate chunk whose junction/checkpoint rotation cannot fit

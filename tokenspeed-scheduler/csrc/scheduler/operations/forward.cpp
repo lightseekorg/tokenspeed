@@ -762,6 +762,15 @@ Scheduler::FirstChunkOutcome Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
                                            .admission = std::get<AdmissionResult>(std::move(outcome)),
                                            .tables = std::move(tables),
                                            .tokens = cold_plan.chunk_tokens,
+                                           .hit_tokens = 0,
+                                           .junction_tokens = 0,
+                                           .host_gain_tokens = 0,
+                                           .probed_device_full_page_tokens = 0,
+                                           .state_checkpoint = inputs.state_checkpoint,
+                                           .writes_checkpoint = false,
+                                           .prefix_hashes = {},
+                                           .extension_hashes = {},
+                                           .prefix_diagnostic = {},
                                        });
 }
 
