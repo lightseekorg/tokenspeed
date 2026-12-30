@@ -98,6 +98,7 @@ _MXFP8_FORMAT_SIGNATURES = (
     traits={
         "a_contiguous": frozenset({True}),
         "b_contiguous": frozenset({True}),
+        "has_alpha": frozenset({False}),
     },
     priority=Priority.PERFORMANT + 3,
 )
@@ -346,6 +347,7 @@ if Platform.get().is_amd:
             "mnk_problem_filter": frozenset({_supports_mxfp8_skinny_shape}),
             "a_inner_stride_one": frozenset({True}),
             "b_inner_stride_one": frozenset({True}),
+            "has_alpha": frozenset({False}),
             "block_scale_layout": frozenset({"canonical"}),
             "out_dtype": frozenset({torch.bfloat16, torch.float16}),
             "out_inner_stride_one": frozenset({True}),

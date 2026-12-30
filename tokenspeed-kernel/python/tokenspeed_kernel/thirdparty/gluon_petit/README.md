@@ -47,6 +47,24 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
+## Stage 1 dispatch progress
+
+CTA 0 publishes the dispatch plan and opens the local epoch gate. Before
+opening the gate it resets both sets of work heads in the rank's private
+area. The first set schedules compute tiles. The first counter of the second
+set assigns payload copies to resident CTAs, including CTA 0. After the gate
+opens, the counter only increases. A CTA that sees an exhausted queue skips
+the atomic add. Otherwise it checks the slot returned by the atomic add
+because another CTA may have taken the last slot in the meantime.
+
+Each producer slot serves one destination. A CTA can process several slots
+before it starts compute, so a tile waiting on a payload no longer depends on
+a specific producer CTA getting scheduled.
+
+The planner and peer ranks still need to make progress. Keep launches that
+share a workspace ordered. Combine still requires its grid to be resident
+for synchronization.
+
 ## Workspace addressing
 
 The symmetric heap holds every rank's control record, every rank's receive slot
@@ -61,7 +79,7 @@ Lanes keep 32-bit offsets inside the row. The receive counters, arrival masks,
 token metadata and route weights take one resource per destination slot, the
 control records one at the heap base, and the private area one at its base.
 Every resource's destination is wave-uniform: the dispatch copies one row per
-wave (or per CTA), its producers serve one destination each, and the stage-two
+wave (or per CTA), each producer slot serves one destination, and the stage-two
 write-back reads each row's source rank with `readfirstlane`. Only the
 dispatch's receive-count publication, whose lanes hold experts of up to several
 destination ranks, is split: it stores once per destination rank among a wave's
@@ -82,6 +100,13 @@ one expert.
 
 ## Route outputs
 
+Dispatch groups rows by source rank within each expert. To spread return
+writes across peers, stage two interleaves row blocks across column tiles.
+For column tile `t`, expert-local block `b` swaps with `b ^ t` if that block
+exists. Otherwise it stays in place. The swap is its own inverse, so each
+tile runs once, including the final partial block. Each result goes to its
+original destination and the reduction order stays the same.
+
 By default, the combine sums each token's routes on its source rank.
 `MegaMoeConfig.run_routes` copies them instead. After the combine handshake,
 `SourceRouteReducer` reads each local token's routes with system-coherent
@@ -93,6 +118,16 @@ never read peer-written workspace memory.
 
 The vendored runtime exposes only MegaMoE and the registered Gluon Petit
 backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
+
+## JIT specializations
+
+Triton's compile hooks serialize each launch specialization as JSON. Each
+kernel takes the solution ID and a digest of the vendored device helpers as
+named compile-time arguments. Both projection stages take the external input
+flag. Only Stage 1 takes the tile flags, and only Combine takes the route
+reduction flag. The launcher and Gluon compiler use the same builders to
+construct the device helpers from these values. Changing the Stage 1 tile
+leaves Stage 2 and Combine specializations unchanged for the same solution.
 
 ## Tensor execution
 
@@ -126,7 +161,8 @@ comparisons to guard performance.
 Run the GFX950 helper tests and the EP8 sparse-weight numerical reference:
 
 ```bash
-python -m pytest tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_tensor.py \
+python -m pytest tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_scheduler.py \
+  tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_tensor.py \
   tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_mfma.py
 torchrun --standalone --nproc-per-node=8 -m pytest --import-mode=importlib \
   tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py

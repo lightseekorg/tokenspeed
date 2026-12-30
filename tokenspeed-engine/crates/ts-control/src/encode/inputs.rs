@@ -50,6 +50,27 @@ impl Default for InputLimits {
 }
 
 impl InputLimits {
+    /// Advertise only capacity every rank can honor. Do this before the
+    /// frontend handshake, when no forward can hold input space yet.
+    pub fn common(
+        self,
+        mesh: &mut ts_collective::Mesh,
+        group: &ts_collective::Group,
+    ) -> Result<Self, ts_collective::Error> {
+        if group.size() == 1 {
+            return Ok(self);
+        }
+        let mut common = self;
+        // The budgets are unsigned, including a potentially large byte limit.
+        for pair in mesh.all_gather_i64(group, &[self.items as i64, self.bytes as i64])? {
+            common.intersect(Self {
+                items: pair[0] as usize,
+                bytes: pair[1] as u64,
+            });
+        }
+        Ok(common)
+    }
+
     pub(super) fn intersect(&mut self, peer: Self) {
         self.items = self.items.min(peer.items);
         self.bytes = self.bytes.min(peer.bytes);
@@ -58,16 +79,18 @@ impl InputLimits {
 
 #[derive(Debug)]
 pub(super) enum Message {
-    Input(Incoming),
+    Input(Box<Incoming>),
     // A single item that cannot fit on the intake rank cannot fit the
     // TP minimum. Other ranks only need its room to fail the transfer.
     Overloaded(u64),
+    Withdraw(u64),
 }
 
 /// Only the intake rank inspects the segment before relay. Every peer
 /// uses its result, including when a late retry names consumed pixels.
 #[derive(Debug)]
 pub(super) struct Incoming {
+    pub ticket: Option<u64>,
     pub frames: Vec<Bytes>,
     pub request: ts_wire::Result<EncodeRequest>,
     pub bytes: Option<u64>,
@@ -91,6 +114,7 @@ pub(super) enum Refusal {
 #[derive(Debug)]
 struct State {
     free: InputLimits,
+    released: Vec<u64>,
     // A replay can refer to an accepted segment that Python has yet to open.
     inodes: HashMap<u64, usize>,
 }
@@ -106,6 +130,7 @@ impl InputBudget {
             limits,
             state: Arc::new(Mutex::new(State {
                 free: limits,
+                released: Vec::new(),
                 inodes: HashMap::new(),
             })),
         }
@@ -135,7 +160,27 @@ impl InputBudget {
         }
     }
 
-    pub(super) fn receive(&self, frames: Vec<Bytes>) -> Incoming {
+    pub(super) fn released(&self) -> Vec<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut state.released)
+    }
+
+    pub(super) fn receive(&self, mut frames: Vec<Bytes>) -> Message {
+        use ts_wire::frames::{REQ_TYPE_ENCODE_TRACKED, REQ_TYPE_ENCODE_WITHDRAW};
+
+        let mut ticket = None;
+        if let [kind, id, ..] = &frames[..] {
+            if let ([ty @ (REQ_TYPE_ENCODE_TRACKED | REQ_TYPE_ENCODE_WITHDRAW)], Ok(raw)) =
+                (kind.as_ref(), id.as_ref().try_into())
+            {
+                let id = u64::from_le_bytes(raw);
+                if *ty == REQ_TYPE_ENCODE_WITHDRAW {
+                    return Message::Withdraw(id);
+                }
+                ticket = Some(id);
+                frames.drain(..2);
+            }
+        }
         let request = ts_wire::decode_frames::<EncodeRequest>(&frames);
         let mut bytes = frames
             .iter()
@@ -162,17 +207,19 @@ impl InputBudget {
                 segments.push(segment);
             }
         }
-        Incoming {
+        Message::Input(Box::new(Incoming {
+            ticket,
             request,
             bytes,
             frames,
             segments,
-        }
+        }))
     }
 
     pub(super) fn reserve(
         &self,
         remaining: &mut InputLimits,
+        ticket: Option<u64>,
         bytes: Option<u64>,
         segments: Vec<EncoderSegment>,
     ) -> Result<InputLease, (Refusal, Vec<EncoderSegment>)> {
@@ -193,6 +240,7 @@ impl InputBudget {
             *state.inodes.entry(segment.inode).or_default() += 1;
         }
         Ok(InputLease {
+            ticket,
             state: self.state.clone(),
             segments,
             bytes,
@@ -203,6 +251,7 @@ impl InputBudget {
 /// Keeps one input charged through its last use by the data plane.
 #[derive(Debug)]
 pub struct InputLease {
+    pub(super) ticket: Option<u64>,
     state: Arc<Mutex<State>>,
     segments: Vec<EncoderSegment>,
     bytes: u64,
@@ -211,6 +260,9 @@ pub struct InputLease {
 impl Drop for InputLease {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ticket) = self.ticket {
+            state.released.push(ticket);
+        }
         state.free.items += 1;
         state.free.bytes += self.bytes;
         for segment in &self.segments {

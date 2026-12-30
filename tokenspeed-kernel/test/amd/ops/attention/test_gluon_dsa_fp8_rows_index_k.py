@@ -32,8 +32,6 @@ selected sets match up to near ties at the k-th score.
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import pytest
 import torch
 from dsa_helpers import make_dsa_decode_plan
@@ -42,7 +40,12 @@ from tokenspeed_kernel.numerics.torch.attention.dsa import (
     torch_dsa_workspace_index_topk,
 )
 from tokenspeed_kernel.ops.attention import dsa as dsa_ops
-from utils import assert_no_triton_compile, is_cdna4
+from utils import (
+    assert_no_triton_compile,
+    is_cdna4,
+    launched_constexpr,
+    recorded_kernel_launches,
+)
 
 if not is_cdna4():
     pytest.skip(
@@ -519,30 +522,24 @@ def test_fp8_pages_launch_tuning_keeps_the_selection_bitwise(monkeypatch) -> Non
         [9000, 2052, 6100], num_pages=512, generator=generator
     )
 
+    prefill_scorer = gluon_dsa_prefill_topk_fp8_rows_gfx950
+    decode_scorer = gluon_dsa_decode_topk_fp8_rows_gfx950
+
     def run() -> tuple[list[torch.Tensor], tuple[int, ...]]:
-        with (
-            patch.object(
-                gluon_dsa_prefill_topk_fp8_rows_gfx950,
-                "run",
-                wraps=gluon_dsa_prefill_topk_fp8_rows_gfx950.run,
-            ) as prefill_launch,
-            patch.object(
-                gluon_dsa_decode_topk_fp8_rows_gfx950,
-                "run",
-                wraps=gluon_dsa_decode_topk_fp8_rows_gfx950.run,
-            ) as decode_launch,
+        with recorded_kernel_launches(prefill_scorer, decode_scorer) as (
+            prefill_launches,
+            decode_launches,
         ):
             prefill_ids, prefill_lens = _prefill(q, q_scales, weights, workspace, plane)
             decode_ids, decode_lens = _decode(
                 q[:12], q_scales[:12], weights[:12], seq_lens, block_table, plane, 4
             )
-        prefill_kwargs = prefill_launch.call_args.kwargs
-        decode_kwargs = decode_launch.call_args.kwargs
+        prefill, decode = prefill_launches[-1], decode_launches[-1]
         shapes = (
-            prefill_kwargs["BLOCK_N"],
-            prefill_kwargs["CHUNK_N"],
-            decode_kwargs["NUM_STAGES"],
-            decode_kwargs["waves_per_eu"],
+            launched_constexpr(prefill_scorer, prefill, "BLOCK_N"),
+            launched_constexpr(prefill_scorer, prefill, "CHUNK_N"),
+            launched_constexpr(decode_scorer, decode, "NUM_STAGES"),
+            decode.metadata.waves_per_eu,
         )
         return [prefill_ids, prefill_lens, decode_ids, decode_lens], shapes
 
@@ -686,18 +683,10 @@ def test_fp8_queries_select_the_standard_decode_and_fp8_rows_prefill_scorers() -
     q, q_scales, q_ref = _fp8_query((2 * q_len, heads, _HEAD_DIM), generator)
     weights = _weights(2 * q_len, heads, torch.bfloat16, generator)
     workspace = _prefill_workspace([3000], [2 * q_len], num_pages=160, seed=808)
-    with (
-        patch.object(
-            gluon_dsa_decode_topk_standard_gfx950,
-            "run",
-            wraps=gluon_dsa_decode_topk_standard_gfx950.run,
-        ) as standard_decode,
-        patch.object(
-            gluon_dsa_prefill_topk_fp8_rows_gfx950,
-            "run",
-            wraps=gluon_dsa_prefill_topk_fp8_rows_gfx950.run,
-        ) as rows_prefill,
-    ):
+    with recorded_kernel_launches(
+        gluon_dsa_decode_topk_standard_gfx950,
+        gluon_dsa_prefill_topk_fp8_rows_gfx950,
+    ) as (standard_decode, rows_prefill):
         plan = make_dsa_decode_plan(
             q,
             weights,
@@ -721,8 +710,8 @@ def test_fp8_queries_select_the_standard_decode_and_fp8_rows_prefill_scorers() -
             q_scales=q_scales,
         )
         prefilled = _prefill(q, q_scales, weights, workspace, plane)
-    assert standard_decode.call_count == 1
-    assert rows_prefill.call_count == 1
+    assert len(standard_decode) == 1
+    assert len(rows_prefill) == 1
     _assert_selection(
         *decoded, *_expected_decode(q_ref, weights, keys, seq_lens, block_table, q_len)
     )

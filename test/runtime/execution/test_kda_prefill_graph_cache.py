@@ -73,6 +73,7 @@ def configure_prefill(backend, heads=8):
     backend._prefill_graph_enabled = True
     # As the CuteDSL kernel declares; the metadata tests run on any platform.
     backend._prefill_supports_capacity = True
+    backend._prefill_projects_gate = False
     backend._scan_stores_checkpoints = False
     backend._state_checkpoint_interval = None
     backend._prefill_uses_state_pages = False
@@ -211,6 +212,57 @@ def test_capacity_scrub_writes_only_the_padding_rows_of_strided_inputs():
     assert transposed[:5].eq(1).all() and transposed[5:].eq(0).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capacity_scrub_of_a_full_bucket_launches_nothing():
+    """An eager forward that fills its bucket has no padding rows, so its
+    scrub launches no kernel."""
+    metadata = prepare_capacity_prefill_metadata(
+        _live_metadata([5, 3], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    rows = torch.ones(8, 96, device="cuda", dtype=torch.bfloat16)
+    with _kernel_test_utils().recorded_triton_launches() as launched:
+        metadata.scrub_padding(rows, None)
+    assert launched == []
+    assert rows.eq(1).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capacity_scrub_captured_with_a_full_bucket_zeroes_later_padding():
+    """A capture that happens to fill its bucket still records the scrub, so
+    a replay refreshed to fewer live tokens zeroes their padding rows."""
+    retained = prepare_capacity_prefill_metadata(
+        _live_metadata([4, 4], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    rows = torch.ones(8, 96, device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        retained.scrub_padding(rows)  # compile and load outside the capture
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        retained.scrub_padding(rows)
+    prepare_capacity_prefill_metadata(
+        _live_metadata([3, 2], "cuda"),
+        8,
+        retained,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    rows.fill_(1)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert rows[:5].eq(1).all() and rows[5:].eq(0).all()
+
+
 def _kernel_test_utils():
     """tokenspeed-kernel's test helpers, for ``assert_no_triton_compile``."""
     import importlib.util
@@ -257,6 +309,29 @@ def test_capacity_scrub_compiles_nothing_new_across_forwards():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capacity_scrub_zeroes_every_input_of_a_batched_launch():
+    """More inputs than one launch takes, of different dtypes, widths and
+    row counts, each lose exactly their rows from the live bound on."""
+    from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
+        _ZERO_ROWS_MAX_TENSORS,
+        _ZERO_ROWS_PER_PROGRAM,
+        _zero_rows_from,
+    )
+
+    live = _ZERO_ROWS_PER_PROGRAM + 5
+    shapes = [(3 * _ZERO_ROWS_PER_PROGRAM, 2600), (live + 1, 7), (live, 12)]
+    shapes += [(2 * _ZERO_ROWS_PER_PROGRAM + 3, 1)] * _ZERO_ROWS_MAX_TENSORS
+    dtypes = (torch.bfloat16, torch.float32, torch.int32)
+    tensors = [
+        torch.ones(shape, device="cuda", dtype=dtypes[index % len(dtypes)])
+        for index, shape in enumerate(shapes)
+    ]
+    _zero_rows_from(tensors, torch.tensor([live], dtype=torch.int64, device="cuda"))
+    for tensor in tensors:
+        assert tensor[:live].eq(1).all() and tensor[live:].eq(0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_capacity_scrub_reaches_rows_past_int32_offsets():
     """A padding row starting past 2**31 elements is zeroed in place; the
     stride fits int32, so only an int64 row offset reaches it. Only the far
@@ -270,7 +345,7 @@ def test_capacity_scrub_reaches_rows_past_int32_offsets():
     view = torch.as_strided(storage, (rows, 64), (row_stride, 1))
     view[-2:].fill_(1)
     storage[-row_stride + 64 :].fill_(7)
-    _zero_rows_from(view, torch.tensor([rows - 1], dtype=torch.int32, device="cuda"))
+    _zero_rows_from([view], torch.tensor([rows - 1], dtype=torch.int32, device="cuda"))
     assert view[-2].eq(1).all() and view[-1].eq(0).all()
     assert storage[-row_stride + 64 :].eq(7).all()
 
@@ -877,6 +952,7 @@ def test_plain_metadata_norms_the_zero_padded_bucket():
     from tokenspeed_kernel.ops.attention.kda import (
         KdaOutputNorm,
         apply_kda_output_norm,
+        kda_paged_prefill_projects_gate,
         kda_recurrent_layout,
     )
 
@@ -909,6 +985,10 @@ def test_plain_metadata_norms_the_zero_padded_bucket():
         kda_backend="auto",
         kda_recurrent_layout=kda_recurrent_layout(),
         _scan_stores_checkpoints=False,
+        # As __init__ probes: gfx950 projects the gate from the f_a rows.
+        _prefill_projects_gate=kda_paged_prefill_projects_gate(
+            torch.bfloat16, solution=None
+        ),
     )
     host = torch.cat((torch.zeros(1, dtype=torch.int64), lengths.cumsum(0)))
     bounds = host.to(device="cuda", dtype=torch.int32)
@@ -1304,7 +1384,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
 
     owner.num_warmup = 3
 
-    def capture(bucket, wrapper, observer, *, num_warmup):
+    def capture(bucket, wrapper, observer, *, num_warmup, archive):
         label = (owner._ctx.bs, active_count)
         return label, CapturedForward(torch.ones(bucket, 1), None)
 

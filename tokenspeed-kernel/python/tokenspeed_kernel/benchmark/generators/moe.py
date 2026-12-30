@@ -60,6 +60,7 @@ _IMPLEMENTED_MODEL_PROFILES = frozenset(
         "glm53_flash_tp4",
         "glm53_tp4",
         "glm53_tp8",
+        "glm54_tp8",
         "kimi_k3_tp8",
         "muse_spark_tp4",
         "muse_spark_tp8",
@@ -90,7 +91,8 @@ _IMPLEMENTED_ROUTE_SCOPES = frozenset({"global", "local"})
 _IMPLEMENTED_ROUTE_DISTRIBUTIONS = frozenset({"router"})
 _IMPLEMENTED_TOKEN_COUNT_SCOPES = frozenset({"global", "local"})
 _IMPLEMENTED_INTERNAL_ACTIVATION_DTYPES = frozenset({"input", "mxfp4"})
-_IMPLEMENTED_FP8_BLOCK_SHAPES = frozenset({(128, 128)})
+# FP32 128x128 block scales, or MXFP8's UE8M0 scale per 32 columns.
+_IMPLEMENTED_FP8_BLOCK_SHAPES = frozenset({(1, 32), (128, 128)})
 _MXFP4_GROUP_SIZE = 32
 # Muse Spark's pre-expert norm stores its gain as a deviation from one.
 _PREQUANTIZED_NORM_WEIGHT_OFFSET = 1.0
@@ -290,7 +292,9 @@ def _zero_fp8(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
     return torch.empty(shape, dtype=dtype, device="cuda").zero_()
 
 
-def _ones(shape: tuple[int, ...]) -> torch.Tensor:
+def _unit_scales(shape: tuple[int, ...], block_shape: tuple[int, int]) -> torch.Tensor:
+    if block_shape == (1, 32):
+        return torch.full(shape, 127, dtype=torch.uint8, device="cuda")
     return torch.ones(shape, dtype=torch.float32, device="cuda")
 
 
@@ -328,9 +332,9 @@ def _make_fp8_weights(
     w2_weight.weight_loader = _noop_weight_loader
     return SimpleNamespace(
         w13_weight=w13_weight,
-        w13_weight_scale_inv=_ones(shapes["w13_scale"]),
+        w13_weight_scale_inv=_unit_scales(shapes["w13_scale"], block_shape),
         w2_weight=w2_weight,
-        w2_weight_scale_inv=_ones(shapes["w2_scale"]),
+        w2_weight_scale_inv=_unit_scales(shapes["w2_scale"], block_shape),
         w13_weight_bias=None,
         w2_weight_bias=None,
         activation=activation,
@@ -821,7 +825,9 @@ def prepare_moe_apply(
     ``do_finalize`` false returns the unweighted per-route outputs for the
     caller to normalize and reduce, and ``prequantized_input`` true hands the
     kernel MXFP4 rows the producer already normalized and quantized, as Muse
-    Spark does. Omitting them benchmarks a finalized apply of BF16 input.
+    Spark does. ``defer_topk_reduce`` true returns the weighted route rows for
+    a caller that sums them in its all-reduce. Omitting them
+    benchmarks a finalized apply of BF16 input.
     """
 
     _validate_request_options(request)
@@ -904,10 +910,19 @@ def prepare_moe_apply(
     )
     do_finalize = parameters.get("do_finalize", True)
     prequantized_input = parameters.get("prequantized_input", False)
-    if type(do_finalize) is not bool or type(prequantized_input) is not bool:
+    defer_topk_reduce = parameters.get("defer_topk_reduce", False)
+    if any(
+        type(value) is not bool
+        for value in (do_finalize, prequantized_input, defer_topk_reduce)
+    ):
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE,
-            "MoE do_finalize and prequantized_input must be boolean",
+            "MoE do_finalize, prequantized_input and defer_topk_reduce must be boolean",
+        )
+    if defer_topk_reduce and not do_finalize:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "MoE defer_topk_reduce returns weighted routes: do_finalize must be true",
         )
     if prequantized_input and weight_dtype_name != "mxfp4":
         raise BenchmarkCaseError(
@@ -964,6 +979,11 @@ def prepare_moe_apply(
             BenchmarkStatus.NOT_APPLICABLE,
             f"Selected registration {spec.name!r} cannot defer finalization",
         )
+    if defer_topk_reduce and not plan["supports_defer_topk_reduce"]:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"Selected registration {spec.name!r} cannot leave top-k slot rows",
+        )
     if prequantized_input and not plan["supports_prequantized_input"]:
         raise BenchmarkCaseError(
             BenchmarkStatus.NOT_APPLICABLE,
@@ -1019,6 +1039,7 @@ def prepare_moe_apply(
             ),
             do_finalize=do_finalize,
             x_quantized=x_quantized,
+            defer_topk_reduce=defer_topk_reduce,
             routing_staged=False,
         )
 
@@ -1052,6 +1073,7 @@ def prepare_moe_apply(
             "normalize_topk_weights": normalize_topk_weights,
             "do_finalize": do_finalize,
             "prequantized_input": prequantized_input,
+            "defer_topk_reduce": defer_topk_reduce,
             "fp8_scale_block_shape": block_shape,
             "mxfp4_group_size": (
                 _MXFP4_GROUP_SIZE if weight_dtype_name == "mxfp4" else None

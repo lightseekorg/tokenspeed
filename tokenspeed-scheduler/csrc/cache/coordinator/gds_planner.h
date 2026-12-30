@@ -31,9 +31,11 @@
 
 namespace tokenspeed {
 
+class GdsRankWorker;
+
 // All state is plan-local. A failed preview changes neither residency nor the
 // GDS watermark. Real group/bucket placement remains CacheEvictionPlan's job.
-std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store,
+std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store, GdsRankWorker* ranker,
                                                const AdmissionCandidateConstraints& constraints,
                                                std::span<const BlockPlacementDemand> demands,
                                                CacheEvictionPlan& capacity, std::pmr::memory_resource* resource);

@@ -30,6 +30,7 @@ from tokenspeed.runtime.configs.device_config import DeviceConfig
 from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.weight_memory import backup_weights
+from tokenspeed.runtime.layers.dense.fp8 import warmup_mxfp8_linear_decode
 from tokenspeed.runtime.model_loader import get_model_loader
 from tokenspeed.runtime.model_loader.loader import (
     CheckpointFileSelection,
@@ -50,6 +51,7 @@ from tokenspeed.runtime.utils import (
 from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer_dir
 from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
+from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
@@ -258,6 +260,9 @@ class WeightLoader:
                         )
                     )
                 )
+
+        with startup_phase("weights.mxfp8_decode_warmup"):
+            warmup_mxfp8_linear_decode(model)
 
         dtype = model_config.dtype
 

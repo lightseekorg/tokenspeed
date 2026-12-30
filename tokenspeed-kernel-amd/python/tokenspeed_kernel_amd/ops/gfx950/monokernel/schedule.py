@@ -121,6 +121,14 @@ def is_fixed(plan, name):
 
 
 @gluon.constexpr_function
+def may_hold(plan, name, word_format):
+    """Whether an access to region ``name`` in ``word_format`` agrees with
+    the plan (``Plan.word_format``): so does any on a region whose format
+    the plan does not declare."""
+    return plan.plan.word_format(name) in (None, word_format)
+
+
+@gluon.constexpr_function
 def is_zeroed(plan, name):
     """Whether a stage of the plan zeroes fixed region ``name``'s words
     (``Plan.is_zeroed``)."""
@@ -175,6 +183,18 @@ def stage_base(plan, name):
 def stage_tasks(plan, name):
     """The number of tasks of stage ``name``."""
     return _stage_tasks(plan, name)
+
+
+@gluon.constexpr_function
+def share_ctas(plan, first, second):
+    """Whether some CTA hosts a task of both stages. A kernel may run a stage
+    ahead of an earlier one that it waits for only if they share no CTA."""
+    grid = plan.plan.grid
+    ctas = [
+        {(stage.base + i) % grid for i in range(stage.tasks)}
+        for stage in (plan.plan.stage(first), plan.plan.stage(second))
+    ]
+    return not ctas[0].isdisjoint(ctas[1])
 
 
 @gluon.jit
@@ -240,6 +260,7 @@ __all__ = [
     "is_flag",
     "is_peer",
     "is_zeroed",
+    "may_hold",
     "peer_copy",
     "poll_check",
     "poll_timeout_shift",
@@ -248,6 +269,7 @@ __all__ = [
     "row_pairs",
     "row_task",
     "rows",
+    "share_ctas",
     "stage_base",
     "stage_event",
     "stage_rounds",

@@ -58,6 +58,12 @@ BUILTIN_MODELS = {
     "GlmMoeDsaForCausalLM": ImportRef(
         "tokenspeed.runtime.models.glm5", "GlmMoeDsaForCausalLM"
     ),
+    "GlmLoopForConditionalGeneration": ImportRef(
+        "tokenspeed.runtime.models.glm_loop", "GlmLoopForConditionalGeneration"
+    ),
+    "GlmLoopForConditionalGenerationNextN": ImportRef(
+        "tokenspeed.runtime.models.glm_loop", "GlmLoopForConditionalGenerationNextN"
+    ),
     "Glm53FlashForConditionalGeneration": ImportRef(
         "tokenspeed.runtime.models.glm53_flash", "Glm53FlashForConditionalGeneration"
     ),

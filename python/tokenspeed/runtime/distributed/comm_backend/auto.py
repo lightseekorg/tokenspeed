@@ -29,6 +29,7 @@ implementation serves a collective; every public method asks it first.
 
 import enum
 import logging
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from tokenspeed_kernel.ops.communication import DeferredExpertRows
@@ -120,10 +121,48 @@ class Route(enum.Enum):
     TIERED = "tiered"
 
 
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication.trtllm import (
+        TrtllmAllGatherState,
+        TrtllmReduceScatterState,
+    )
+
+
+class _OneShotTokenStates(NamedTuple):
+    """A group's prepared one-shot token reduce-scatter and all-gather states."""
+
+    reduction: "TrtllmReduceScatterState"
+    gather: "TrtllmAllGatherState"
+
+
 def _aligned(tensor: torch.Tensor) -> torch.Tensor:
     """``tensor`` contiguous at a 16-byte aligned address: itself, or a copy."""
     tensor = tensor.contiguous()
     return tensor.clone() if tensor.data_ptr() % 16 else tensor
+
+
+def _one_hop_score_rows(rows: int, row_bytes: int, float_cap_bytes: int) -> int:
+    """Rows per one-hop call of a score gather, or 0 where NCCL's gather is faster."""
+    if not 0 < row_bytes <= float_cap_bytes:
+        return 0
+    chunk = min(rows, float_cap_bytes // row_bytes)
+    # Two one-hop calls beat NCCL's gather up to 1.75x the capacity (8 ranks).
+    if rows > 2 * chunk or rows * row_bytes > 7 * float_cap_bytes // 4:
+        return 0
+    return chunk
+
+
+def _one_hop_joint_rows(
+    rows: int, row_score_bytes: int, rider_bytes: int, float_cap_bytes: int
+) -> int:
+    """Rows per one-hop call of a score gather with a rider, or 0 for NCCL."""
+    if rider_bytes % 16 or rows * row_score_bytes % 16:
+        return 0
+    chunk = _one_hop_score_rows(rows, row_score_bytes + rider_bytes, float_cap_bytes)
+    # Chunked calls start scores at a row boundary, which must be 16-byte aligned.
+    if chunk < rows and row_score_bytes % 16:
+        return 0
+    return chunk
 
 
 class AutoBackend(CommBackend):
@@ -143,6 +182,8 @@ class AutoBackend(CommBackend):
         self._small_exchanges: dict[Group, object] = {}
         # One-hop LL broadcasts from a group's first rank (prepare_broadcast).
         self._broadcasts: dict[Group, object] = {}
+        # One-shot token RS/AG states (prepare_token_rsag), keyed by (group, width).
+        self._token_rsag: dict[tuple[Group, int], _OneShotTokenStates] = {}
 
     @property
     def nccl(self) -> NcclBackend:
@@ -362,6 +403,70 @@ class AutoBackend(CommBackend):
 
     # ---- Token-aware ops ----
 
+    def _token_rsag_states(
+        self, collective: Collective, like: torch.Tensor, group: Group, rows: int
+    ) -> _OneShotTokenStates | None:
+        """The prepared one-shot states when they serve ``rows`` rows per rank."""
+        prepared = self._token_rsag.get((group, like.size(-1)))
+        if (
+            prepared is None
+            or like.dtype != torch.bfloat16
+            or not 0 < rows <= prepared.reduction.max_rows
+            or self.route(collective, like, group) is not Route.MULTIMEM
+        ):
+            return None
+        return prepared
+
+    @staticmethod
+    def _one_shot_token_reduce_scatter(
+        reduction: "TrtllmReduceScatterState",
+        tensor: torch.Tensor,
+        group: Group,
+        scattered_num_tokens: list[int],
+    ) -> torch.Tensor:
+        """Sum the ranks' partials of this rank's rows through the one-shot RS."""
+        from tokenspeed_kernel.ops.communication.trtllm import trtllm_reduce_scatter
+
+        rows = max(scattered_num_tokens)
+        partial = reduction.input_buffer(rows)
+        borrowed = partial.data_ptr() == tensor.data_ptr()
+        if not borrowed or any(count != rows for count in scattered_num_tokens):
+            # Rank r's rows start at r * rows of the padded partial.
+            source = tensor.clone() if borrowed else tensor
+            start = 0
+            for rank, count in enumerate(scattered_num_tokens):
+                partial[rank * rows : rank * rows + count].copy_(
+                    source[start : start + count]
+                )
+                start += count
+        owned = trtllm_reduce_scatter(reduction, partial, rows)
+        return owned[: scattered_num_tokens[group.index(torch.distributed.get_rank())]]
+
+    @staticmethod
+    def _one_shot_token_all_gather(
+        gather: "TrtllmAllGatherState",
+        tensor: torch.Tensor,
+        scattered_num_tokens: list[int],
+    ) -> torch.Tensor:
+        """Gather every rank's rows, in rank order, through the one-shot AG."""
+        from tokenspeed_kernel.ops.communication.trtllm import trtllm_allgather
+
+        rows = max(scattered_num_tokens)
+        local = tensor.contiguous()
+        if local.size(0) != rows:
+            padding = local.new_empty(rows - local.size(0), local.size(1))
+            local = torch.cat((local, padding))
+        padded = local.new_empty(len(scattered_num_tokens) * rows, local.size(1))
+        trtllm_allgather(gather, local, padded)
+        if all(count == rows for count in scattered_num_tokens):
+            return padded
+        return torch.cat(
+            [
+                padded[rank * rows : rank * rows + count]
+                for rank, count in enumerate(scattered_num_tokens)
+            ]
+        )
+
     def _direct_token_rsag_state(self, tensor: torch.Tensor, group: Group, rows: int):
         if (
             current_platform().is_nvidia
@@ -376,6 +481,17 @@ class AutoBackend(CommBackend):
     def acquire_token_reduce_scatter_input(
         self, like: torch.Tensor, group: Group
     ) -> torch.Tensor | None:
+        # Rows split evenly over the group land where the one-shot RS reads them.
+        rows, uneven = divmod(like.size(0), len(group))
+        prepared = (
+            None
+            if uneven
+            else self._token_rsag_states(
+                Collective.TOKEN_REDUCE_SCATTER, like, group, rows
+            )
+        )
+        if prepared is not None:
+            return prepared.reduction.input_buffer(rows)
         state = self._direct_token_rsag_state(like, group, like.size(0))
         return state.comm_buff[: like.size(0)] if state is not None else None
 
@@ -384,8 +500,21 @@ class AutoBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        addends: tuple[torch.Tensor, torch.Tensor],
+        addends: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
+        prepared = self._token_rsag_states(
+            Collective.TOKEN_ALL_GATHER, tensor, group, max(scattered_num_tokens)
+        )
+        if prepared is not None:
+            from tokenspeed_kernel.ops.activation.triton import add3
+
+            # add3 keeps the multicast FP32 order; -0.0 may arrive as +0.0.
+            rows = tensor if addends is None else add3(tensor, *addends)
+            return self._one_shot_token_all_gather(
+                prepared.gather, rows, scattered_num_tokens
+            )
+        if addends is None:
+            return self.token_all_gather(tensor, group, scattered_num_tokens)
         state = self._direct_token_rsag_state(tensor, group, sum(scattered_num_tokens))
         if state is None:
             return super().token_add3_all_gather(
@@ -413,6 +542,13 @@ class AutoBackend(CommBackend):
         group: Group,
         scattered_num_tokens: list[int],
     ) -> torch.Tensor:
+        prepared = self._token_rsag_states(
+            Collective.TOKEN_REDUCE_SCATTER, tensor, group, max(scattered_num_tokens)
+        )
+        if prepared is not None:
+            return self._one_shot_token_reduce_scatter(
+                prepared.reduction, tensor, group, scattered_num_tokens
+            )
         route = self.route(Collective.TOKEN_REDUCE_SCATTER, tensor, group)
         if route is Route.ORDERED_FOLD:
             return self._ordered_fold_token_reduce_scatter(
@@ -706,6 +842,19 @@ class AutoBackend(CommBackend):
             return False
         return self._iris.prepare_all_reduce_runtime(group, dtype)
 
+    def reserve_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> None:
+        if self.can_prepare_all_reduce_buffers(group, dtype):
+            self._iris.reserve_lamport_two_shot(group, max_numel, dtype)
+
+    def prepare_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> bool:
+        if not self.can_prepare_all_reduce_buffers(group, dtype):
+            return False
+        return self._iris.prepare_lamport_two_shot(group, max_numel, dtype)
+
     def can_acquire_all_reduce_outputs(
         self,
         shapes: tuple[tuple[int, ...], ...],
@@ -884,6 +1033,17 @@ class AutoBackend(CommBackend):
             )
         return None
 
+    def score_gather_takes_rider(
+        self, rows: int, score_row_bytes: int, rider_row_bytes: int, group: Group
+    ) -> bool:
+        state = self._small_exchanges.get(group)
+        if state is None or _one_hop_joint_rows(
+            rows, score_row_bytes, rider_row_bytes, state.float_cap_bytes
+        ):
+            return True
+        # Past the joint bound: the scores alone in one call, the rider beside them.
+        return not state.serves(rows * score_row_bytes, floats=True)
+
     def supports_gather_owned_topk(
         self, rows: int, topk: int, group: Group, rider_bytes: int
     ) -> bool:
@@ -967,6 +1127,17 @@ class AutoBackend(CommBackend):
         # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
         if group in self._broadcasts:
             return self._broadcasts[group].cap_bytes >= cap_bytes
+        from tokenspeed_kernel.ops.communication.iris import iris_broadcast_supported
+
+        if (
+            iris_broadcast_supported(len(group), cap_bytes)
+            and not self._group_spans_nodes(group)
+            and self.can_prepare_all_reduce_buffers(group, torch.bfloat16)
+        ):
+            # broadcast_from_first_rank's Iris arm (Lamport mailboxes) instead
+            # of the RCCL broadcast inside every decode graph, for calls it
+            # sends in one round; larger ones keep RCCL.
+            return self._iris.prepare_broadcast(group, cap_bytes)
         if len(group) < 2 or not current_platform().is_nvidia:
             return False
         from tokenspeed_kernel.ops.communication.cute_dsl import (
@@ -1021,14 +1192,14 @@ class AutoBackend(CommBackend):
     ) -> tuple[torch.Tensor, ScoreGather]:
         state = self._small_exchanges.get(group)
         rows, width = shape
-        score_bytes = rows * width * dtype.itemsize
-        if (
-            state is None
-            or query is None
-            or query.shape[1] % 16
-            or score_bytes % 16
-            or not state.serves(score_bytes + query.nbytes, floats=True)
-        ):
+        chunk = (
+            0
+            if state is None or query is None
+            else _one_hop_joint_rows(
+                rows, width * dtype.itemsize, query.shape[1], state.float_cap_bytes
+            )
+        )
+        if chunk == 0:
             return super().prepare_score_gather(shape, dtype, like, group, query)
 
         from tokenspeed_kernel.ops.communication.cute_dsl import (
@@ -1040,9 +1211,19 @@ class AutoBackend(CommBackend):
         def gather():
             scores = local.new_empty((len(group), *shape))
             heads = query.new_empty((rows, len(group), query.shape[1]))
-            cute_dsl_ll_all_gather_with_query(
-                state, local, _aligned(query), scores, heads
-            )
+            aligned = _aligned(query)
+            if chunk == rows:
+                cute_dsl_ll_all_gather_with_query(state, local, aligned, scores, heads)
+                return scores, heads.transpose(0, 1)
+            for start in range(0, rows, chunk):
+                stop = min(rows, start + chunk)
+                cute_dsl_ll_all_gather_with_query(
+                    state,
+                    local[start:stop],
+                    aligned[start:stop],
+                    scores[:, start:stop],
+                    heads[start:stop],
+                )
             return scores, heads.transpose(0, 1)
 
         return local, gather
@@ -1110,6 +1291,43 @@ class AutoBackend(CommBackend):
         if self.route(Collective.REDUCE_SCATTER, tensor, group) is Route.ORDERED_FOLD:
             return self._ordered_fold_reduce_scatter(tensor, group)
         return self._nccl.reduce_scatter(tensor, group)
+
+    def prepare_token_rsag(self, group: Group, width: int, max_rows: int) -> bool:
+        # The one-shot Lamport RS/AG: 2.4-3.2x the multicast pair at TP4 decode sizes.
+        world_size = len(group)
+        if (
+            self._force_deterministic_rsag()
+            or self._batch_invariant_collectives()
+            or not current_platform().is_nvidia
+            or world_size not in (2, 4, 8, 16)
+            or width % 128
+        ):
+            return False
+        from tokenspeed_kernel.ops.communication.trtllm import (
+            TrtllmAllGatherState,
+            TrtllmReduceScatterState,
+        )
+        from tokenspeed_kernel.workspace import persistent_workspace_region
+
+        # Rows past the kernel's int32 reach keep the ordinary token collectives.
+        max_rows = min(
+            max_rows, TrtllmReduceScatterState.max_rows_for(world_size, width)
+        )
+        if max_rows < 1 or not self._multicast_reachable(group):
+            return False
+        prepared = self._token_rsag.get((group, width))
+        if prepared is not None:
+            # Growing would move scratch that captured graphs hold.
+            return prepared.reduction.max_rows >= max_rows
+
+        device_group = pg_manager.get_device_process_group(group)
+        device = torch.device("cuda", torch.cuda.current_device())
+        with persistent_workspace_region():
+            self._token_rsag[(group, width)] = _OneShotTokenStates(
+                TrtllmReduceScatterState(device_group, max_rows, width, device),
+                TrtllmAllGatherState(device_group, max_rows, width, device, True),
+            )
+        return True
 
     def prepare_shard_exchange(
         self, group: Group, channels: int, max_rows: int, dtype: torch.dtype

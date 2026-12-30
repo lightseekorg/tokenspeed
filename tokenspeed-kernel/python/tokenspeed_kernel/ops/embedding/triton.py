@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import cached_launch, tl, triton
 from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -322,6 +322,7 @@ def _mla_rope_set_kv_buffer_token(
 
 
 # num_tokens is unspecialized so counts of 1 or multiples of 16 share one binary.
+@cached_launch
 @triton.jit(do_not_specialize=["num_tokens"])
 def _mla_rope_set_kv_buffer_kernel(
     q_rope_ptr,
@@ -1373,11 +1374,17 @@ def _vocab_shard_embedding_kernel(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     priority=Priority.PORTABLE,
 )
-def vocab_shard_embedding(weight, indices, org_range, num_org_padding, added_range):
-    """Gather this shard's rows for global IDs and zero every other row."""
-    out = torch.empty(
-        (*indices.shape, weight.shape[1]), dtype=weight.dtype, device=indices.device
-    )
+def vocab_shard_embedding(
+    weight, indices, org_range, num_org_padding, added_range, out=None
+):
+    """Gather this shard's rows for global IDs and zero every other row (into
+    ``out`` when given)."""
+    if out is None:
+        out = torch.empty(
+            (*indices.shape, weight.shape[1]),
+            dtype=weight.dtype,
+            device=indices.device,
+        )
     org_start, org_end = org_range
     added_start, added_end = added_range
     if indices.numel():

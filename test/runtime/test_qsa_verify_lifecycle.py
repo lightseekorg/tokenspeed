@@ -648,7 +648,7 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
             return binding
 
     def forward(*, bs, ctx, sampling_info):
-        # The warmups and capture reuse the same context. Snapshot each value.
+        # The warmup and capture reuse the same context. Snapshot each value.
         forwards.append((forward_step.get_is_capture_mode(), ctx.graph_state_commit))
         return ()
 
@@ -686,8 +686,8 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
     recorded = runner._capture_one(plan, observer=nullcontext())
 
     expected = binding if mode == "chain" else None
-    assert prepared == ([(plan.bs, 4)] if mode == "chain" else [])
-    assert forwards == [(False, None)] * 4 + [(True, expected)]
+    assert prepared == ([(plan.bs, 1)] if mode == "chain" else [])
+    assert forwards == [(False, None), (True, expected)]
     assert recorded.state_commit is expected
 
 
@@ -727,6 +727,76 @@ def _runner_with_graph_commit():
     del runner._cuda_graph_key
     runner.sampling_backend = None
     return runner, recorded, writes
+
+
+def test_profile_and_metrics_follow_the_replayed_decode_graph():
+    from prometheus_client import CollectorRegistry
+
+    from tokenspeed.runtime.execution.device import DeviceHandle
+    from tokenspeed.runtime.execution.types import PlannedForward
+    from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
+
+    runner, recorded, _ = _runner_with_graph_commit()
+    capacities = iter((16, 16, 6, 16))
+    runner.drafter.prepare_decode_graph_token_layout = lambda *a, **kw: next(capacities)
+
+    class CPUExecutor:
+        device = "cpu"
+        forward_step = runner
+
+        def execute_forward_op(self, op, *args, **kwargs):
+            if not sum(op.input_lengths):  # Fully cached prefill skips the step.
+                return
+            return _run(self.forward_step, ForwardMode.DECODE)
+
+    executor = CPUExecutor()
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    batch = SimpleNamespace(
+        num_extends=lambda: 0,
+        request_ids=["a", "b"],
+        input_lengths=[1, 1],
+        prefill_lengths=[],
+        extend_prefix_lens=[],
+    )
+    plan = PlannedForward(batch, (1, 2), [], None, None, None, None, None, None, 0, ())
+    handle._launch_forward(plan)  # startup
+    registry = CollectorRegistry()
+    handle.attach_decode_graph_metrics(
+        DecodeGraphMetrics(model_name="test", app_key="", dp_rank=1, registry=registry)
+    )
+    labels = dict(model_name="test", app_key="", dp_rank="1", padded_bs="4")
+
+    def replays(variant):
+        return registry.get_sample_value(
+            "tokenspeed:decode_graph_replays_total", dict(labels, variant=variant)
+        )
+
+    assert replays("default") == replays("default:query6") == 0
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        handle._launch_forward(plan)
+        handle._launch_forward(plan)
+        recorded.graph.fail_after_write = True
+        with pytest.raises(RuntimeError, match="failed after publication"):
+            handle._launch_forward(plan)
+        runner._can_use_graph = lambda bs, ctx: False
+        handle._launch_forward(plan)  # eager after a replay must not reuse its key
+    executor.forward_step, _, _ = _runner_with_graph_commit()
+    handle._launch_forward(plan)  # same bucket after recapture, profiler off
+    cached = SimpleNamespace(num_extends=lambda: 2, input_lengths=[0, 0])
+    handle._launch_forward(replace(plan, forward_op=cached))
+
+    markers = [
+        e for e in profile.events() if e.name.startswith("tokenspeed.decode_graph.v1:")
+    ]
+    assert [e.name for e in markers] == [
+        "tokenspeed.decode_graph.v1:padded_bs=4,variant=default",
+        "tokenspeed.decode_graph.v1:padded_bs=4,variant=default:query6",
+    ]
+    assert all(e.cpu_parent.name.startswith("tokenspeed.forward.v1:") for e in markers)
+    assert replays("default") == 2
+    assert replays("default:query6") == 1
 
 
 def test_startup_profile_cannot_bypass_state_commit_preparation():

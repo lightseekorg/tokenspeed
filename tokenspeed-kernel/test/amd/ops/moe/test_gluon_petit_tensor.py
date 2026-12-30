@@ -22,8 +22,15 @@ import importlib
 
 import pytest
 import torch
+from tokenspeed_kernel import compile_monitor
 from tokenspeed_kernel._triton import gluon as g
-from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
+from tokenspeed_kernel.ops.moe.gluon import (
+    _DSV4_PROFILE,
+    _DSV41_FLASH_PROFILE,
+    _GPT_OSS_120B_PROFILE,
+    _megamoe_config,
+    gluon_petit_capacity,
+)
 from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
 
 petit_kernel = load_petit_kernel()
@@ -36,6 +43,7 @@ from lib.gemm.rocm.intrinsics import (
     lds_store_masked,
 )
 from lib.moe.rocm.memory_ops import MakeBufferResource
+from lib.tal.device import source_key
 from lib.tal.tensor_ops import (
     atomic_add,
     atomic_or,
@@ -236,6 +244,80 @@ def _scale_load(source, out, Input: l.constexpr):
     storage._keep_alive()
 
 
+@g.jit
+def _dispatch_only(base, tokens, ids, weights, rows, Dispatch: l.constexpr):
+    # Stop before compute waits on the arrival masks. A missing producer
+    # then fails an assertion on the host instead of hanging the GPU.
+    tid = l.arange(
+        0, Dispatch.kThreads, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+    ).to(l.uint32)
+    storage = l.allocate_shared_memory(
+        l.uint32,
+        [(Dispatch.kShmWords + 3) // 4, 4],
+        l.SwizzledSharedLayout(1, 1, 1, [0]),
+    )
+    shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
+    workspace = Dispatch.Workspace.Initialize(base, 0)
+    state = Dispatch.Construct(rows, workspace, shm, tokens, ids, weights)
+    Dispatch.Run(state, l.program_id(0).to(l.uint32), tid, tid // 64, tid % 64)
+    storage._keep_alive()
+
+
+@pytest.mark.parametrize(
+    "profile,rows",
+    [(_DSV4_PROFILE, 8), (_GPT_OSS_120B_PROFILE, 64)],
+    ids=["dsv4", "gpt-oss-120b"],
+)
+@pytest.mark.parametrize("ctas", [1, 2])
+def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows, ctas):
+    """One or two CTAs must deliver every route without the rest of the grid."""
+    config = _megamoe_config(profile, world_size=8, max_tokens_per_rank=64)
+    mega = importlib.import_module("lib.moe.rocm.mega_moe")
+    adapter = mega._MegaMoESolution(config._solution_id_for_tokens(rows))
+    stage, _, _ = adapter.Kernels(True, *adapter.Stage1Tile(rows), True)
+    dispatch = stage.TokenDispatch
+    ws = dispatch.Workspace
+    base = torch.zeros(ws.kWorkspaceBytes, dtype=torch.uint8, device="cuda")
+    control = base.view(torch.int32)
+    tokens = torch.randint(
+        256, (rows, dispatch.kInputTokenBytes), device="cuda", dtype=torch.uint8
+    )
+    # All routes are local. The other ranks announce empty inputs.
+    ids = torch.arange(config.topk, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    weights = torch.ones(ids.shape, device="cuda")
+    start = ws.kRankSymBufferBase + ws.kL1PayloadArrivalMaskSlotOffset
+    expected = torch.full(
+        (config.topk, (rows + 31) // 32), -1, dtype=torch.int32, device="cuda"
+    )
+    if rows % 32:
+        expected[:, -1] = (1 << (rows % 32)) - 1
+    masks = base[start:].view(torch.int32)[: expected.numel()].view_as(expected)
+    # Exercise both buffers and reuse the first with a new generation.
+    for epoch in (1, 2, 3):
+        signal = ((epoch + 1) // 2) * config.world_size
+        for peer in range(1, config.world_size):
+            control[ws.DirectPushLaunchReadyOffset(0, peer) // 4] = epoch
+            control[ws.DirectPushCountDoneOffset(0, epoch & 1, peer) // 4] = signal
+            control[ws.DirectPushPlanReadyOffset(0, epoch & 1, peer) // 4] = signal
+        masks.zero_()
+        _dispatch_only[(ctas,)](
+            base,
+            tokens,
+            ids,
+            weights,
+            rows,
+            dispatch,
+            num_warps=stage.kNumWarps,
+            llvm_fn_attrs=mega.raw_lds_attrs(dispatch),
+        )
+        torch.testing.assert_close(masks, expected)
+        if ctas == 1:
+            # With no competing claims, discovering an empty queue must not
+            # increment the counter past the last producer slot.
+            head = ws.kLocalOffsetBase + ws.DirectPushWorkHeadOffset(0, 1)
+            assert control[head // 4].item() == dispatch.kProducerBlocks
+
+
 def _gpt_oss_capacity() -> int:
     """GPT-OSS-120B's per-rank capacity at EP8, as a server sizes its workspace."""
     return gluon_petit_capacity(128, 4, 2880, 2880, 8).max_tokens_per_rank
@@ -335,6 +417,55 @@ def test_tensor_quantization_padding_and_zero_groups(groups):
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("mode", ("warn", "error"))
+def test_petit_compile_monitor(mode):
+    """The server installs the monitor before its first Petit warmup."""
+    mega = importlib.import_module("lib.moe.rocm.mega_moe")
+    config = _megamoe_config(
+        _DSV41_FLASH_PROFILE, world_size=4, max_tokens_per_rank=1024
+    )
+    # These counts share the producer geometry and integer specialization.
+    # Only Stage 1 changes tiles at 480. Only Combine changes for route copies.
+    adapter = mega._MegaMoESolution(config._solution_id_for_tokens(16))
+    # Compile only. The pointers provide types and alignment for one rank.
+    buf = torch.empty(16, dtype=torch.uint8, device="cuda")
+
+    def warm(rows, reduce):
+        params = mega.MegaMoEParams(
+            out=buf.view(torch.bfloat16),
+            output_row_stride=config.model_dim,
+            w13=buf,
+            w2=buf,
+            scales_w13=buf,
+            scales_w2=buf,
+            input_tokens=buf,
+            input_topk_ids=buf.view(torch.int32),
+            input_topk_weights=buf.view(torch.float32),
+            num_tokens=rows,
+            hidden_size=config.compute_model_dim,
+            inter_dim=config.inter_dim,
+            w13_bias=None,
+            w2_bias=None,
+            workspace=buf,
+            rank=0,
+            reduce_routes=reduce,
+        )
+        assert adapter.Invoke(params, compile_only=True) == 0
+        return compile_monitor.compile_stats().startup_compiles
+
+    for kernel in (mega.MegaMoEStage1, mega.MegaMoEStage2, mega.MegaMoECombine):
+        kernel.device_caches.clear()
+    compile_monitor.install_compile_monitor(mode)
+    try:
+        assert warm(16, True) == 3
+        assert warm(480, True) == 4
+        assert warm(480, False) == 5
+        assert warm(496, False) == 5
+        assert warm(16, True) == 5
+    finally:
+        compile_monitor.uninstall_compile_monitor()
+
+
 # The route-copy combine body must keep num_tokens a runtime argument too.
 @pytest.mark.parametrize("reduce_routes", (True, False))
 def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
@@ -357,7 +488,8 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
         has_bias=True,
         max_tokens_per_rank=_gpt_oss_capacity(),
     )
-    adapter = mega_moe._MegaMoESolution(config._solution_id_for_tokens(1))
+    solution_id = config._solution_id_for_tokens(1)
+    adapter = mega_moe._MegaMoESolution(solution_id)
     stage1, _, combine = adapter.Kernels(True, False, False, reduce_routes)
     device = torch.device("cuda", 0)
     uint8 = torch.empty(1, dtype=torch.uint8, device=device)
@@ -378,7 +510,11 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             int32,
             float32,
             int32,  # live_rows: the launch's live-row pair
-            stage1,
+            SOLUTION_ID=solution_id,
+            SOURCES=source_key(),
+            EXTERNAL=True,
+            M64=False,
+            W8=False,
             grid=(stage1.kNumSMs,),
             num_warps=stage1.kNumWarps,
             enable_fp_fusion=False,
@@ -392,7 +528,9 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             uint8,
             0,
             int32,  # live_rows
-            combine,
+            SOLUTION_ID=solution_id,
+            SOURCES=source_key(),
+            REDUCE_ROUTES=reduce_routes,
             grid=(combine.kNumSMs,),
             num_warps=combine.kNumWarps,
             enable_fp_fusion=False,

@@ -49,6 +49,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import NamedTuple
 
+import numpy as np
 import torch
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
@@ -58,7 +59,10 @@ from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
-from tokenspeed.runtime.engine.scheduler_utils import CompactWindowTable
+from tokenspeed.runtime.engine.scheduler_utils import (
+    CompactWindowTable,
+    SlotBlockTable,
+)
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     break_point,
@@ -514,6 +518,32 @@ def _copy_rows(
         dst.index_copy_(0, target, rows)
 
 
+class _SlotGroupDeltaPlan(NamedTuple):
+    """Staged per-group delta runs for one incremental decode step.
+
+    Attributes:
+        group_id: Global cache group ID (``v41.global_r1`` or ``v41.global_r2``).
+        columns: Logical absolute column width reported by the scheduler.
+        window: Scheduler 2-D int32 page table window for this batch.
+        pages: ``[bs]`` int32 valid page count per batch row.
+        active_rows: Row indices in ``0..bs-1`` with non-empty delta runs.
+        run_slots: Request-pool slot index per delta run.
+        run_starts: Starting column index per delta run.
+        run_counts: Entry count per delta run.
+        run_offsets: Packed value offset per delta run.
+    """
+
+    group_id: str
+    columns: int
+    window: np.ndarray
+    pages: np.ndarray
+    active_rows: np.ndarray
+    run_slots: np.ndarray
+    run_starts: np.ndarray
+    run_counts: np.ndarray
+    run_offsets: np.ndarray
+
+
 class DeepseekV41AttentionBackend(AttentionBackend):
     # Decode uses fixed-capacity rows and refresh-time history validation. The
     # CED decoder runs on a per-request tail of the prefill rows, so the model
@@ -522,6 +552,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     # staying at its breaks in both.
     cuda_graph_support = CudaGraphSupport(decode_graph=True, prefill_graph=True)
     supports_layer_sliding_window = True
+    token_derived_slot_state: tuple[str, ...] = ("_slot_block_tables",)
 
     skips_incomplete_prefill_outputs = True
 
@@ -575,6 +606,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._block_table_dirty_rows: dict[str, int] = {}
         self._windowed_dirty_spans: dict[str, torch.Tensor] = {}
         self._windowed_dirty: dict[str, bool] = {}
+        self._slot_block_tables: dict[str, torch.Tensor] = {}
+        self._slot_table_host: dict[str, np.ndarray] = {}
+        self._slot_table_adm: dict[str, np.ndarray] = {}
+        self._slot_table_pages: dict[str, np.ndarray] = {}
         self._swa_plans: dict[tuple[ForwardMode, int], V41SWAQueryPlan] = {}
         self._sharded_swa_plans: dict[tuple[int, int], tuple] = {}
         self._prefill_spans: tuple[V41PrefillSpan, ...] = ()
@@ -688,6 +723,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._block_table_dirty_rows.clear()
         self._windowed_dirty_spans.clear()
         self._windowed_dirty.clear()
+        self._slot_block_tables.clear()
+        self._slot_table_host.clear()
+        self._slot_table_adm.clear()
+        self._slot_table_pages.clear()
         self._swa_plans.clear()
         self._sharded_swa_plans.clear()
         self._prefill_layouts.clear()
@@ -712,6 +751,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         **kwargs,
     ) -> None:
         """Allocate request tables and packed token views for eager and graph verify."""
+        incremental_slot_count = int(kwargs.pop("incremental_slot_count", 0))
         del kwargs
         if max_tokens_per_req != self.spec_num_tokens:
             raise ValueError(
@@ -725,6 +765,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 raise RuntimeError(
                     "V4.1 decode capacity cannot change after initialization"
                 )
+            if incremental_slot_count > 0:
+                self.init_incremental_slot_tables(incremental_slot_count)
             return
         self._max_decode_bs = max_bs
         horizon = (1 + overlap_schedule_depth) * max_tokens_per_req
@@ -769,25 +811,284 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             for gid in self._decode_buffers.block_tables
         }
         self._windowed_dirty = {gid: False for gid in self._decode_buffers.block_tables}
+        if incremental_slot_count > 0:
+            self.init_incremental_slot_tables(incremental_slot_count)
 
     def compact_decode_block_table_groups(self) -> frozenset[str]:
         """Return replayable groups updated directly from compact windows."""
         return frozenset({V41_SWA_GROUP_ID, V41_COMPRESSOR_TAIL_GROUP_ID})
 
+    def import_slot_state(
+        self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+    ) -> None:
+        """Restore slot state and invalidate cached slot-table mirrors."""
+        super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        for gid, adm_arr in self._slot_table_adm.items():
+            if 0 <= slot < adm_arr.shape[0]:
+                adm_arr[slot] = -1
+                self._slot_table_pages[gid][slot] = 0
+
+    def init_incremental_slot_tables(self, num_slots: int) -> None:
+        """Allocate persistent slot-indexed tables for global decode groups.
+
+        Args:
+            num_slots: Total number of request-pool slots (including padding).
+        """
+        device_type = torch.device(self.device).type
+        if (
+            self._decode_buffers is None
+            or device_type not in ("cuda", "cpu")
+            or num_slots <= 0
+            or self._slot_block_tables
+        ):
+            return
+        for gid in (V41_GLOBAL_R1_GROUP_ID, V41_GLOBAL_R2_GROUP_ID):
+            width = self._decode_buffers.block_tables[gid].shape[1]
+            self._slot_block_tables[gid] = torch.zeros(
+                (num_slots, width), dtype=torch.int32, device=self.device
+            )
+            self._slot_table_host[gid] = np.full((num_slots, width), -2, dtype=np.int32)
+            self._slot_table_adm[gid] = np.full(num_slots, -1, dtype=np.int64)
+            self._slot_table_pages[gid] = np.zeros(num_slots, dtype=np.int32)
+
+    def _plan_incremental_group_delta(
+        self,
+        gid: str,
+        slots_np: np.ndarray,
+        adms_np: np.ndarray,
+        windows_map: Mapping[str, tuple[np.ndarray, int]],
+        spans_map: Mapping[str, np.ndarray],
+    ) -> tuple[_SlotGroupDeltaPlan, int] | None:
+        """Compute delta runs for one global group against host mirrors.
+
+        Args:
+            gid: Global cache group identifier.
+            slots_np: ``[bs]`` int32 request-pool slot indices.
+            adms_np: ``[bs]`` int64 admission IDs.
+            windows_map: Scheduler ``block_table_windows()`` mapping.
+            spans_map: Scheduler ``block_table_spans()`` mapping.
+
+        Returns:
+            ``(plan, int32_count)`` for the shared upload buffer, or ``None``
+            when the group is ineligible for incremental upload on this step.
+        """
+        slot_table = self._slot_block_tables.get(gid)
+        if slot_table is None or gid not in windows_map or gid not in spans_map:
+            return None
+        bs = int(slots_np.shape[0])
+        arr, columns = windows_map[gid]
+        spans = spans_map[gid]
+        if (
+            not isinstance(arr, np.ndarray)
+            or arr.dtype != np.int32
+            or arr.ndim != 2
+            or arr.shape[0] != bs
+            or arr.shape[1] != columns
+            or columns <= 0
+            or columns > slot_table.shape[1]
+            or spans.shape != (bs, 2)
+            or bool((spans[:, 0] != 0).any())
+        ):
+            return None
+        num_slots = slot_table.shape[0]
+        if int(slots_np.min()) < 0 or int(slots_np.max()) >= num_slots:
+            return None
+        pages_np = spans[:, 1]
+        if bool(((pages_np < 0) | (pages_np > columns)).any()):
+            return None
+
+        adm_arr = self._slot_table_adm[gid]
+        prev_pages_arr = self._slot_table_pages[gid]
+        host_mirror = self._slot_table_host[gid]
+
+        # Compare each slot's retained prefix against the host mirror so both
+        # CoW last-page splits and interior block relocations (such as
+        # compaction SwapInFreshBlock) upload from the first differing column.
+        starts = np.zeros(bs, dtype=np.int32)
+        for row in range(bs):
+            pages = int(pages_np[row])
+            if pages <= 0:
+                continue
+            slot = int(slots_np[row])
+            prev_pages = int(prev_pages_arr[slot])
+            if adm_arr[slot] == int(adms_np[row]) and 0 < prev_pages <= pages:
+                cur_prefix = arr[row, :prev_pages]
+                mir_prefix = host_mirror[slot, :prev_pages]
+                if np.array_equal(cur_prefix, mir_prefix):
+                    starts[row] = prev_pages
+                else:
+                    starts[row] = int(np.flatnonzero(cur_prefix != mir_prefix)[0])
+        counts = np.maximum(pages_np - starts, 0).astype(np.int32, copy=False)
+        active_rows = np.flatnonzero(counts > 0)
+        num_runs = int(active_rows.shape[0])
+        if num_runs > 0:
+            run_slots = slots_np[active_rows]
+            run_starts = starts[active_rows]
+            run_counts = counts[active_rows]
+            run_offsets = np.empty(num_runs, dtype=np.int32)
+            run_offsets[0] = 0
+            if num_runs > 1:
+                np.cumsum(run_counts[:-1], out=run_offsets[1:])
+            val_count = int(run_offsets[-1] + run_counts[-1])
+        else:
+            empty = np.empty(0, dtype=np.int32)
+            run_slots = run_starts = run_counts = run_offsets = empty
+            val_count = 0
+
+        plan = _SlotGroupDeltaPlan(
+            group_id=gid,
+            columns=columns,
+            window=arr,
+            pages=pages_np,
+            active_rows=active_rows,
+            run_slots=run_slots,
+            run_starts=run_starts,
+            run_counts=run_counts,
+            run_offsets=run_offsets,
+        )
+        # Layout: [pages(bs), slots, starts, counts, offsets, vals].
+        return plan, bs + 4 * num_runs + val_count
+
+    def prepare_incremental_decode_tables(
+        self,
+        forward_op,
+        admission_ids,
+    ) -> dict[str, SlotBlockTable]:
+        """Incrementally upload changed global block-table pages into slots.
+
+        Args:
+            forward_op: Active scheduler forward operation.
+            admission_ids: Admission ID per request row in ``forward_op``.
+
+        Returns:
+            Mapping from eligible global group IDs to ``SlotBlockTable`` views.
+        """
+        device = torch.device(self.device)
+        if not self._slot_block_tables or device.type not in ("cuda", "cpu"):
+            return {}
+        slots_np = np.asarray(forward_op.request_pool_indices, dtype=np.int32)
+        adms_np = np.asarray(admission_ids, dtype=np.int64)
+        bs = int(slots_np.shape[0])
+        if bs == 0 or adms_np.shape[0] != bs:
+            return {}
+        windows_map = {str(k): v for k, v in forward_op.block_table_windows().items()}
+        spans_map = {str(k): v for k, v in forward_op.block_table_spans().items()}
+
+        plans: list[_SlotGroupDeltaPlan] = []
+        total_ints = bs  # Shared row_slots prefix.
+        for gid in (V41_GLOBAL_R1_GROUP_ID, V41_GLOBAL_R2_GROUP_ID):
+            planned = self._plan_incremental_group_delta(
+                gid, slots_np, adms_np, windows_map, spans_map
+            )
+            if planned is not None:
+                plan, group_ints = planned
+                plans.append(plan)
+                total_ints += group_ints
+        if not plans:
+            return {}
+
+        is_cuda = device.type == "cuda"
+        staged = torch.empty(total_ints, dtype=torch.int32, pin_memory=is_cuda)
+        staged_np = staged.numpy()
+        staged_np[:bs] = slots_np
+        cursor = bs
+        slices: list[tuple[str, int, int, int, int, int]] = []
+        for plan in plans:
+            gid = plan.group_id
+            host_mirror = self._slot_table_host[gid]
+            pages_off = cursor
+            staged_np[pages_off : pages_off + bs] = plan.pages
+            cursor += bs
+            nr = int(plan.run_slots.shape[0])
+            meta_off = cursor
+            val_off = meta_off + 4 * nr
+            val_count = int(plan.run_offsets[-1] + plan.run_counts[-1]) if nr > 0 else 0
+            if nr > 0:
+                staged_np[meta_off : meta_off + nr] = plan.run_slots
+                staged_np[meta_off + nr : meta_off + 2 * nr] = plan.run_starts
+                staged_np[meta_off + 2 * nr : meta_off + 3 * nr] = plan.run_counts
+                staged_np[meta_off + 3 * nr : meta_off + 4 * nr] = plan.run_offsets
+                vals_dst = staged_np[val_off : val_off + val_count]
+                if int(plan.run_counts.max()) == 1:
+                    vals = plan.window[plan.active_rows, plan.run_starts]
+                    vals_dst[:] = vals
+                    host_mirror[plan.run_slots, plan.run_starts] = vals
+                else:
+                    for idx in range(nr):
+                        row = int(plan.active_rows[idx])
+                        slot = int(plan.run_slots[idx])
+                        start = int(plan.run_starts[idx])
+                        count = int(plan.run_counts[idx])
+                        off = int(plan.run_offsets[idx])
+                        seg = plan.window[row, start : start + count]
+                        vals_dst[off : off + count] = seg
+                        host_mirror[slot, start : start + count] = seg
+            cursor = val_off + val_count
+            slices.append((gid, plan.columns, pages_off, meta_off, nr, val_off))
+
+            self._slot_table_adm[gid][slots_np] = adms_np
+            self._slot_table_pages[gid][slots_np] = plan.pages
+
+        uploaded = staged.to(self.device, non_blocking=is_cuda) if is_cuda else staged
+        row_slots_dev = uploaded[:bs]
+        from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+            scatter_slot_block_table_runs,
+        )
+
+        result: dict[str, SlotBlockTable] = {}
+        for gid, columns, pages_off, meta_off, nr, val_off in slices:
+            slot_table = self._slot_block_tables[gid]
+            row_pages_dev = uploaded[pages_off : pages_off + bs]
+            if nr > 0:
+                scatter_slot_block_table_runs(
+                    slot_table,
+                    uploaded[meta_off : meta_off + nr],
+                    uploaded[meta_off + nr : meta_off + 2 * nr],
+                    uploaded[meta_off + 2 * nr : meta_off + 3 * nr],
+                    uploaded[meta_off + 3 * nr : meta_off + 4 * nr],
+                    uploaded[val_off:],
+                )
+            result[gid] = SlotBlockTable(
+                slot_table=slot_table,
+                row_slots=row_slots_dev,
+                row_pages=row_pages_dev,
+                columns=columns,
+            )
+        return result
+
     def warmup_decode_kernels(self) -> None:
         """Precompile decode kernels only live requests invoke."""
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+            gather_slot_page_table,
+            scatter_slot_block_table_runs,
             update_windowed_page_table,
         )
 
         # Graph capture uses dense placeholder tables; compile the windowed
-        # updater on tiny scratch tensors so the first live step never JITs.
+        # and incremental slot updaters on tiny scratch tensors so the first
+        # live step never JITs.
         scratch_win = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
         scratch_first = torch.zeros((1,), dtype=torch.int32, device=self.device)
         scratch_out = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
         scratch_spans = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
         update_windowed_page_table(
             scratch_win, scratch_first, scratch_out, scratch_spans, 1
+        )
+        scratch_slot = torch.zeros((2, 4), dtype=torch.int32, device=self.device)
+        scratch_slot_out = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
+        scratch_idx = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        scratch_cnt = torch.ones((1,), dtype=torch.int32, device=self.device)
+        scratch_vals = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        scatter_slot_block_table_runs(
+            scratch_slot,
+            scratch_idx,
+            scratch_idx,
+            scratch_cnt,
+            scratch_idx,
+            scratch_vals,
+        )
+        gather_slot_page_table(
+            scratch_slot, scratch_idx, scratch_cnt, scratch_slot_out, 1, 2
         )
         super().warmup_decode_kernels()
 
@@ -829,12 +1130,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self,
         block_tables: Mapping[str, torch.Tensor],
         compact_windows: Mapping[str, CompactWindowTable],
+        slot_tables: Mapping[str, SlotBlockTable],
         bs: int,
     ) -> None:
         for gid in V41_GROUP_GEOMETRY:
             if gid in compact_windows:
-                if gid in block_tables:
-                    raise ValueError(f"V4.1 {gid} cannot be both dense and compact")
+                if gid in block_tables or gid in slot_tables:
+                    raise ValueError(
+                        f"V4.1 {gid} cannot belong to multiple table forms"
+                    )
                 cw = compact_windows[gid]
                 if (
                     cw.windows.ndim != 2
@@ -848,6 +1152,21 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     raise ValueError(
                         f"V4.1 {gid} requires int32 [>= batch, width] compact window"
                     )
+                continue
+            if gid in slot_tables:
+                if gid in block_tables:
+                    raise ValueError(
+                        f"V4.1 {gid} cannot be both dense and slot-indexed"
+                    )
+                st = slot_tables[gid]
+                if (
+                    st.slot_table.ndim != 2
+                    or st.slot_table.dtype != torch.int32
+                    or st.row_slots.shape[0] < bs
+                    or st.row_pages.shape[0] < bs
+                    or st.columns > st.slot_table.shape[1]
+                ):
+                    raise ValueError(f"V4.1 {gid} has invalid slot table view")
                 continue
             if gid not in block_tables:
                 raise ValueError(f"V4.1 missing cache block table: {gid}")
@@ -903,7 +1222,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if isinstance(block_tables, BatchBlockTables)
             else {}
         )
-        self._check_decode_tables(block_tables, compact_windows, actual_bs)
+        slot_tables: Mapping[str, SlotBlockTable] = (
+            block_tables.slot_tables
+            if isinstance(block_tables, BatchBlockTables)
+            else {}
+        )
+        self._check_decode_tables(block_tables, compact_windows, slot_tables, actual_bs)
         if num_extends:
             for key in [k for k in self._swa_plans if k[0] is ForwardMode.DECODE]:
                 del self._swa_plans[key]
@@ -915,6 +1239,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         meta = self._decode_view(bs, num_tokens)
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             copy_page_table,
+            gather_slot_page_table,
             update_windowed_page_table,
         )
 
@@ -942,6 +1267,40 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     actual_bs,
                 )
                 self._windowed_dirty[gid] = True
+                continue
+
+            if gid in slot_tables:
+                st = slot_tables[gid]
+                src_cols = st.columns
+                if src_cols > dest.shape[1]:
+                    raise ValueError(
+                        f"V4.1 {gid} table exceeds initialized context capacity"
+                    )
+                if self._windowed_dirty.get(gid, False):
+                    full_dest = self._decode_buffers.block_tables[gid]
+                    spans = self._windowed_dirty_spans[gid]
+                    update_windowed_page_table(
+                        full_dest[:0, :0], spans[:0, 0], full_dest, spans, 0
+                    )
+                    self._windowed_dirty[gid] = False
+                prev_cols = self._block_table_dirty_cols.get(gid, dest.shape[1])
+                prev_rows = self._block_table_dirty_rows.get(gid, self._max_decode_bs)
+                copy_cols = min(dest.shape[1], max(prev_cols, src_cols))
+                if copy_cols > 0:
+                    gather_slot_page_table(
+                        st.slot_table,
+                        st.row_slots,
+                        st.row_pages,
+                        dest[:, :copy_cols],
+                        actual_bs,
+                        src_cols,
+                    )
+                if bs >= prev_rows:
+                    self._block_table_dirty_cols[gid] = src_cols if actual_bs > 0 else 0
+                    self._block_table_dirty_rows[gid] = actual_bs
+                else:
+                    self._block_table_dirty_cols[gid] = copy_cols
+                    self._block_table_dirty_rows[gid] = max(prev_rows, actual_bs)
                 continue
 
             src = block_tables[gid]
@@ -2528,6 +2887,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         visible,
                         kvp_requests[start:stop],
                         history_rows=None if kvp_decode else (stop - start,),
+                        replicated_kv=False,
                     ),
                 )
             else:
@@ -5127,6 +5487,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         visible,
                         (requests[start:stop].contiguous() if ordered else None),
                         history_rows=history_rows,
+                        replicated_kv=True,
                     )
                     if cacheable
                     else None

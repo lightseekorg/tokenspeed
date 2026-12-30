@@ -28,8 +28,9 @@ as fast as the memory can, so the q | k | v blocks spread over 160 CTAs.
 * gate, 128 tasks: the output-gate blocks (rows 1280 .. 2303), on CTAs
   that run a qkvg task first. Attention does not wait for the gate, so its
   weights load after the q | k | v weights. When a full layer's attention
-  has a task on every CTA (one request), each block splits into two 8-row
-  tasks over all CTAs instead: 256 tasks (``gate_halves`` 2).
+  has a task on every CTA (one request of up to 7 rows), each block splits
+  into two 8-row tasks over all CTAs instead: 256 tasks (``gate_halves``
+  2).
 * qnext, 160 tasks (a launch whose next layer is fused too, see
   ``layer.layer_plan``): the next layer's qkvg tasks at the end of this
   launch. Their input is this launch's output rows, which the out tasks
@@ -48,6 +49,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     GATE_ROW,
     HIDDEN,
@@ -172,7 +174,8 @@ def _put_rows(mb, region: gl.constexpr, out, at, row_half):
     # ``row_half``: None puts all 16 sums of a whole-block task; 0 or 1 (a
     # half-block task's rows) keeps those 8 sums.
     keep = (i >= 0) if row_half is None else ((i // 8) == row_half)
-    mb.put(
+    puts.put(
+        mb,
         region,
         mb.row_offset(r) + at + i,
         v.to(gl.int32, bitcast=True),

@@ -482,6 +482,22 @@ class CachePoolBinding:
         """
         return frozenset()
 
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> Mapping[str, object]:
+        """Upload per-slot page-table deltas for eligible pure-decode groups.
+
+        Args:
+            forward_op: Active scheduler forward operation.
+            admission_ids: Admission ID per request row in ``forward_op``.
+
+        Returns:
+            Mapping from cache group ID to its ``SlotBlockTable`` view; empty
+            when the backend uses dense or compact-window uploads only.
+        """
+        del forward_op, admission_ids
+        return {}
+
     def adjust_profile_context(self, context: int, *, verify_width: int) -> int:
         """Choose a representative context compatible with every cache owner."""
         for backend in self.child_backends():

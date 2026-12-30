@@ -591,6 +591,49 @@ class LogitsProcessor(nn.Module):
         cap = self.final_logit_softcapping
         return (cap, "sigmoid") if cap else (None, None)
 
+    def projects_vocab_shards(self, lm_head: VocabParallelEmbedding) -> bool:
+        """Whether every rank projects whole columns of one unquantized head.
+
+        Plain TP vocabulary sharding, without the attention-DP row exchanges or
+        DP sampling, which the vocabulary-shard consumers all require.
+        """
+        # Plain vocab-parallel heads only (a replicated or absent head has no
+        # vocabulary shard).
+        if not isinstance(lm_head, VocabParallelEmbedding):
+            return False
+        return not (
+            self.tp_size <= 1
+            or self.skip_all_gather
+            or self.dp_lm_head_tp
+            or self.dp_sampling_enabled
+            # A quantized head's method; a dense head's (Inkling2's FP32
+            # output) only chooses the GEMM's output precision.
+            or (
+                should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
+                and not isinstance(lm_head.quant_method, UnquantizedEmbeddingMethod)
+            )
+        )
+
+    def gathers_shard_projections(self, lm_head: VocabParallelEmbedding) -> bool:
+        """Whether the gathered logits are the ranks' ``_project_logits`` side by side.
+
+        Equal, unpadded shards without added tokens tile the vocabulary, and
+        nothing scales or caps the logits after the projection. A processor
+        that caps them elsewhere than ``sampled_shard_softcap`` overrides this.
+        """
+        if not self.projects_vocab_shards(lm_head):
+            return False
+        shard = lm_head.shard_indices
+        columns = int(shard.num_org_elements)
+        return (
+            self.logit_scale is None
+            and self.sampled_shard_softcap() == (None, None)
+            and int(shard.num_added_elements) == 0
+            and int(shard.num_org_elements_padded) == columns
+            and columns * self.tp_size == self.config.vocab_size
+            and int(shard.org_vocab_start_index) == columns * self.tp_rank
+        )
+
     def keep_sampled_logits_vocab_sharded(
         self,
         lm_head: VocabParallelEmbedding,
@@ -618,27 +661,14 @@ class LogitsProcessor(nn.Module):
             exact in the fp32 the candidates travel in, in shards the sampler
             takes.
         """
-        # Plain vocab-parallel heads only (a replicated or absent head has no
-        # vocabulary shard).
-        if not isinstance(lm_head, VocabParallelEmbedding):
-            return False
-        shard = lm_head.shard_indices
-        weight = lm_head.weight
         if (
-            self.tp_size <= 1
-            or self.skip_all_gather
-            or self.dp_lm_head_tp
-            or self.dp_sampling_enabled
+            not self.projects_vocab_shards(lm_head)
             or self.do_argmax
-            # A quantized head's method; a dense head's (Inkling2's FP32
-            # output) only chooses the GEMM's output precision.
-            or (
-                should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
-                and not isinstance(lm_head.quant_method, UnquantizedEmbeddingMethod)
-            )
             or self.config.vocab_size > 2**24
         ):
             return False
+        shard = lm_head.shard_indices
+        weight = lm_head.weight
         columns = int(shard.num_org_elements)
         vocab_size = self.config.vocab_size
         # The real vocabulary ends in the last shard; the head's padding

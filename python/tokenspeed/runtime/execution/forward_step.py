@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
-import gc
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -33,6 +32,7 @@ import torch.distributed as dist
 import tqdm
 from tokenspeed_kernel.workspace import capture_session
 
+from tokenspeed.runtime.engine.gc_hooks import freeze_gc as freeze_gc
 from tokenspeed.runtime.execution._draft_overlap import (
     DRAFT_GRAPH_OVERLAP_ENV,
     DecodeGraphOverlap,
@@ -109,25 +109,6 @@ def get_is_capture_mode() -> bool:
 
 def get_is_cuda_graph_phase() -> bool:
     return _is_cuda_graph_phase
-
-
-@contextmanager
-def freeze_gc(enable_cudagraph_gc: bool):
-    """
-    Optimize garbage collection during CUDA graph capture.
-    Clean up, then freeze all remaining objects from being included
-    in future collections if GC is disabled during capture.
-    """
-    gc.collect()
-    should_freeze = not enable_cudagraph_gc
-    if should_freeze:
-        gc.freeze()
-    try:
-        yield
-    finally:
-        if should_freeze:
-            gc.unfreeze()
-            gc.collect()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -490,6 +471,8 @@ class ForwardStepRunner:
         runtime_states: RuntimeStates | None = None,
         decode_graph_supported: bool = True,
         moe_source_rows: tuple[MoESourceRows, ...] = (),
+        *,
+        capture_stream: torch.Stream | None = None,
     ):
         self.config = config
         self.moe_source_rows: tuple[MoESourceRows, ...] = moe_source_rows
@@ -568,6 +551,12 @@ class ForwardStepRunner:
                 max_tokens_per_req=self.max_tokens_per_req,
                 overlap_schedule_depth=self.overlap_schedule_depth,
                 max_extend_tokens=config.prefill_graph_max_tokens,
+                incremental_slot_count=(
+                    config.max_req_pool_size + 1
+                    if not config.prefill_only
+                    and draft_attn_backend in (None, attn_backend)
+                    else 0
+                ),
             )
             if draft_attn_backend is not None:
                 draft_attn_backend.init_cuda_graph_state(
@@ -610,8 +599,7 @@ class ForwardStepRunner:
             }
 
         self.graphs: dict[tuple[str, int], CapturedDecodeGraph] = {}
-        # The padded batch the last call replayed a decode graph at (None: eager).
-        self.last_graph_bs: int | None = None
+        self.last_graph_key: tuple[str, int] | None = None
         self._reported_query_graphs: set[tuple[str, int, int | None]] = set()
         self._decode_query_tokens: int | None = None
         # TOKENSPEED_GRAPH_DEBUG=1: capture-time tensor-identity snapshots,
@@ -652,12 +640,13 @@ class ForwardStepRunner:
             live = moe_live_requests(get_moe_backend(), self.device)
             if live is not None:
                 self._mega_moe_live_requests = live.pair
-        # The capture side stream. Created here, not in capture(): the
-        # prefill graph shares it (PrefillGraph._capture_bucket reads
-        # decode_wrapper.stream), and a backend may declare
-        # decode_graph=False while leaving the prefill graph on — decode
-        # capture never runs then, but the attribute must still exist.
-        self.stream = self.device_module.Stream()
+        # Prefill borrows this stream even when decode capture is disabled.
+        # Standalone runners without an executor own their capture stream.
+        self.stream = (
+            capture_stream
+            if capture_stream is not None
+            else self.device_module.Stream()
+        )
         self.draft_overlap: DecodeGraphOverlap | None = None
         if resolve_draft_overlap(
             os.environ.get(DRAFT_GRAPH_OVERLAP_ENV),
@@ -667,6 +656,11 @@ class ForwardStepRunner:
             self.draft_overlap = DecodeGraphOverlap()
         if self.drafter is not None:
             self.drafter.decode_overlap = self.draft_overlap
+
+    @property
+    def last_graph_bs(self) -> int | None:
+        """Padded batch size of the last decode replay, or None after eager."""
+        return self.last_graph_key[1] if self.last_graph_key is not None else None
 
     def _draft_overlap_ineligibility(self) -> str | None:
         """This runner's first unmet draft-overlap condition (stream and state ownership)."""
@@ -971,7 +965,7 @@ class ForwardStepRunner:
 
         Restores the query extent a round starts from first. Packed
         verification narrows ``ctx.input_num_tokens`` for the rest of the
-        forward that selected it, while the warmups and the capture share one
+        forward that selected it, while the warmup and the capture share one
         context. The grammar fill slices this round's verify candidates by
         that extent, so a narrowed context would record an empty copy and
         every replay would fill its masks from stale draft tokens.
@@ -1146,21 +1140,18 @@ class ForwardStepRunner:
         global _is_cuda_graph_phase
         _is_cuda_graph_phase = True
 
-        # Warm the same primary stream used by capture. Capture-only auxiliary
-        # branches use this graph phase to warm their own streams serially.
+        # Warm this exact shape and variant once on the capture stream.
+        # Auxiliary branches use the graph phase to warm their own streams.
         with self.device_module.stream(self.stream):
-            for _ in range(4):
-                self.device_module.synchronize()
-                self._capture_barrier()
-                self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
-                # Keep warmup seq_lens >= q_len_per_req so no query row gets an
-                # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
-                self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
-                self._init_capture_metadata(
-                    bs, query_tokens=query_tokens, variant=variant
-                )
-                run_once()
-            # Order the reset below after the last warmup's stateful kernels.
+            self.device_module.synchronize()
+            self._capture_barrier()
+            self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
+            # Keep warmup seq_lens >= q_len_per_req so no query row gets an
+            # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
+            self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+            self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
+            run_once()
+            # Finish stateful kernels before resetting the sampler.
             self.device_module.synchronize()
 
         # Clear any per-pool state that warm-up dirtied at pool row 0,
@@ -1171,22 +1162,22 @@ class ForwardStepRunner:
         self.device_module.synchronize()
         self._capture_barrier()
 
-        # Warmups can switch a backend back to eager metadata objects. Restore
+        # Warmup can switch a backend back to eager metadata objects. Restore
         # the graph-backed metadata immediately before capture so replay-time
         # metadata refreshes update the same tensors recorded by the graph.
         self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
 
         # Fill sampler buffers OUTSIDE the capture so RNG ops aren't recorded.
         self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
-        # Warmup forwards can mutate aliased metadata buffers, so refresh
+        # The warmup can mutate aliased metadata buffers, so refresh
         # them again immediately before graph capture records the final views.
         self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
 
         if self._graph_debug and self.device == "npu":
             self._snapshot_graph_metadata(plan.graph_key)
 
-        # Only the recorded forward owns publication. Eager warmups above
-        # use dummy rows and never establish a replay contract.
+        # Only the recorded forward owns publication. The eager warmup
+        # uses dummy rows and never establishes a replay contract.
         if (
             self.drafter is not None
             and self.drafter.supports_concurrent_state_commit
@@ -1747,7 +1738,9 @@ class ForwardStepRunner:
                 )
                 delivered = set(block_tables or {})
                 if isinstance(block_tables, BatchBlockTables):
-                    delivered |= set(block_tables.compact_windows)
+                    delivered |= set(block_tables.compact_windows) | set(
+                        block_tables.slot_tables
+                    )
                 missing = set(published) - delivered
                 if missing:
                     raise RuntimeError(
@@ -1956,6 +1949,14 @@ class ForwardStepRunner:
                         )
                     else:
                         graph.replay()
+                # Match the process-wide guard on the enclosing forward range.
+                if bs and getattr(
+                    torch.autograd.profiler, "_is_profiler_enabled", False
+                ):
+                    with torch.profiler.record_function(
+                        f"tokenspeed.decode_graph.v1:padded_bs={padded_bs},variant={graph_key[0]}"
+                    ):
+                        pass
             finally:
                 # Even after a failed replay: later eager forwards must not
                 # skip live rows, in MegaMoE or in the expert load counters.
@@ -2002,5 +2003,5 @@ class ForwardStepRunner:
                 ),
             )
 
-        self.last_graph_bs = padded_bs if use_graph else None
+        self.last_graph_key = graph_key if use_graph else None
         return result

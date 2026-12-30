@@ -82,6 +82,7 @@ from tokenspeed.runtime.models.deepseek_v41_moe import (
     _deepseek_v4_mega_moe_max_num_tokens,
     _deepseek_v4_routed_expert_quant_config,
 )
+from tokenspeed.runtime.moe import expert_location
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import (
     global_server_args_dict,
@@ -516,6 +517,92 @@ class TestDeepseekV4Config:
         assert (captured["routing_config"]["routed_scaling_factor"]) == (1.0)
         assert (topk_config["routed_scaling_factor"]) == (2.5)
         assert (topk_config["weights_dtype"]) == (torch.bfloat16)
+
+    def test_deepseek_v4_moe_static_placement_under_enable_eplb_without_counters(self):
+        """Use static_dispatch under EPLB when placement has no counters."""
+        captured = {}
+
+        class FakeExperts:
+            """Capture MoELayer construction kwargs."""
+
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+                self.topk_output_format = object()
+                self.topk_weights_dtype = torch.bfloat16
+
+        backend = SimpleNamespace(
+            is_mega_moe=lambda: True,
+            is_gluon_petit=lambda: False,
+            is_flashinfer_trtllm=lambda: False,
+        )
+        config = SimpleNamespace(
+            n_shared_experts=None,
+            routed_scaling_factor=1.0,
+            scoring_func="sqrtsoftplus",
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            hidden_size=256,
+            moe_intermediate_size=128,
+            hidden_act="silu",
+            norm_topk_prob=True,
+        )
+        mapping = SimpleNamespace(
+            attn=SimpleNamespace(tp_size=1),
+            moe=SimpleNamespace(
+                ep_size=2,
+                tp_size=1,
+                tp_ep_size=2,
+                tp_rank=0,
+                ep_rank=0,
+            ),
+        )
+        gate = SimpleNamespace(e_score_correction_bias=None, tid2eid=None)
+        placement = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+            torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 0, 1]], dtype=torch.int32),
+            8,
+            ep_size=2,
+            ep_rank=0,
+            ep_rank_nodes=(0, 0),
+        )
+        assert placement.physical_load is None
+
+        expert_location.set_global_expert_location_metadata(placement)
+        try:
+            with (
+                patch.dict(
+                    global_server_args_dict,
+                    {
+                        "enable_eplb": True,
+                        "ep_dispatch_algorithm": "static",
+                        "moe_mxfp4_fp8_activation": False,
+                    },
+                ),
+                patch.object(
+                    deepseek_v4_model, "get_moe_backend", return_value=backend
+                ),
+                patch.object(deepseek_v4_model, "DeepseekV4MoEGate", return_value=gate),
+                patch.object(
+                    deepseek_v4_model,
+                    "_deepseek_v4_routed_expert_quant_config",
+                    return_value=(None, False),
+                ),
+                patch.object(
+                    deepseek_v4_model,
+                    "_deepseek_v4_mega_moe_max_num_tokens",
+                    return_value=128,
+                ),
+                patch.object(deepseek_v4_model, "MoELayer", FakeExperts),
+                patch.object(
+                    deepseek_v4_model, "DeepseekV4TopK", return_value=SimpleNamespace()
+                ),
+            ):
+                moe = DeepseekV4MoE(config, mapping, None, 0, "model.layers.0.ffn")
+        finally:
+            expert_location.set_global_expert_location_metadata(None)
+
+        assert moe.eplb_routing is None
+        assert moe.static_dispatch is not None
+        assert captured["num_experts"] == 10
 
     @staticmethod
     def _fake_deferred_moe(

@@ -29,6 +29,7 @@ import torch
 
 from tokenspeed.runtime.engine.scheduler_utils import (
     CompactWindowTable,
+    SlotBlockTable,
     packed_block_tables_from_forward_op,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
@@ -45,18 +46,22 @@ if TYPE_CHECKING:
 
 
 class BatchBlockTables(Mapping[str, torch.Tensor]):
-    """One forward's table views, spans, and any unexpanded compact windows."""
+    """One forward's table views, spans, compact windows, and slot tables."""
 
     def __init__(
         self,
         tables: Mapping[str, torch.Tensor],
         spans: Mapping[str, np.ndarray],
         compact_windows: Mapping[str, CompactWindowTable] | None = None,
+        slot_tables: Mapping[str, SlotBlockTable] | None = None,
     ) -> None:
         self._tables = tables
         self.spans = spans
         self.compact_windows: Mapping[str, CompactWindowTable] = (
             MappingProxyType({}) if compact_windows is None else compact_windows
+        )
+        self.slot_tables: Mapping[str, SlotBlockTable] = (
+            MappingProxyType({}) if slot_tables is None else slot_tables
         )
 
     def __getitem__(self, group_id: str) -> torch.Tensor:
@@ -79,6 +84,7 @@ def build_managed_cache_metadata(
     validate_page_ids: bool,
     host_tables: bool,
     compact_group_ids: frozenset[str],
+    slot_tables: Mapping[str, SlotBlockTable] | None = None,
 ) -> CacheBatchMetadata:
     """Build forward tables in the pool that preserves them across weights sleep."""
     with memory_saver_adapter.named_region("attention_state"):
@@ -90,6 +96,7 @@ def build_managed_cache_metadata(
             validate_page_ids=validate_page_ids,
             host_tables=host_tables,
             compact_group_ids=compact_group_ids,
+            slot_tables=slot_tables,
         )
 
 
@@ -123,6 +130,7 @@ class CacheBatchMetadata:
         validate_page_ids: bool,
         host_tables: bool,
         compact_group_ids: frozenset[str] = frozenset(),
+        slot_tables: Mapping[str, SlotBlockTable] | None = None,
     ) -> CacheBatchMetadata:
         """Validate tables against the contract, pack once, and keep provenance.
 
@@ -134,7 +142,9 @@ class CacheBatchMetadata:
         copy for ``tables_cpu``: a forward with extends plans from it, a pure
         decode never reads it. ``compact_group_ids`` names groups whose decode
         consumers update persistent tables directly from compact scheduler
-        windows instead of expanding them into dense tables.
+        windows instead of expanding them into dense tables. ``slot_tables``
+        provides already-updated slot-indexed tables skipped by the dense
+        upload.
         """
         if forward_op is None:
             raise ValueError("forward_op must not be None")
@@ -158,6 +168,7 @@ class CacheBatchMetadata:
             raise ValueError(
                 "runtime contract must provide ordered nonempty unique group IDs"
             )
+        skip_group_ids = frozenset(slot_tables) if slot_tables else frozenset()
         tables = packed_block_tables_from_forward_op(
             forward_op,
             device,
@@ -173,6 +184,7 @@ class CacheBatchMetadata:
             # The packer scans every page ID against bounds it is given.
             max_page_ids=max_page_ids if validate_page_ids else None,
             compact_group_ids=compact_group_ids,
+            skip_group_ids=skip_group_ids,
         )
         return cls._from_validated_tables(
             group_ids=group_ids,
@@ -194,6 +206,11 @@ class CacheBatchMetadata:
                 for group_id in group_ids
                 if group_id in tables.compact_windows
             },
+            slot_tables={
+                group_id: slot_tables[group_id]
+                for group_id in group_ids
+                if slot_tables and group_id in slot_tables
+            },
             num_requests=num_requests,
             forward_op=forward_op,
         )
@@ -207,17 +224,31 @@ class CacheBatchMetadata:
         group_tables_cpu: Mapping[str, torch.Tensor] | None,
         group_table_spans: Mapping[str, np.ndarray],
         compact_windows: Mapping[str, CompactWindowTable],
+        slot_tables: Mapping[str, SlotBlockTable] = MappingProxyType({}),
         num_requests: int,
         forward_op: Any,
     ) -> CacheBatchMetadata:
-        if compact_windows and group_tables_cpu is not None:
-            raise ValueError("compact_windows cannot be combined with host tables")
-        if set(group_tables) & set(compact_windows):
-            raise ValueError("cache group cannot be both dense and compact")
-        expected_dense = tuple(gid for gid in group_ids if gid not in compact_windows)
+        if (compact_windows or slot_tables) and group_tables_cpu is not None:
+            raise ValueError(
+                "compact_windows/slot_tables cannot be combined with host tables"
+            )
+        if (
+            (set(group_tables) & set(compact_windows))
+            or (set(group_tables) & set(slot_tables))
+            or (set(compact_windows) & set(slot_tables))
+        ):
+            raise ValueError("cache group cannot belong to multiple table forms")
+        expected_dense = tuple(
+            gid
+            for gid in group_ids
+            if gid not in compact_windows and gid not in slot_tables
+        )
         expected_compact = tuple(gid for gid in group_ids if gid in compact_windows)
-        if tuple(group_tables) != expected_dense or (
-            tuple(compact_windows) != expected_compact
+        expected_slot = tuple(gid for gid in group_ids if gid in slot_tables)
+        if (
+            tuple(group_tables) != expected_dense
+            or tuple(compact_windows) != expected_compact
+            or tuple(slot_tables) != expected_slot
         ):
             raise ValueError(
                 "cache group table mapping must exactly match contract order"
@@ -286,6 +317,34 @@ class CacheBatchMetadata:
             if tuple(table.shape) != tuple(ordered[group_id].shape):
                 raise ValueError(f"CPU and device tables for {group_id!r} disagree")
 
+        ordered_slot = dict(slot_tables)
+        for group_id, st in ordered_slot.items():
+            if not isinstance(st, SlotBlockTable):
+                raise ValueError(f"slot group {group_id!r} must be a SlotBlockTable")
+            if (
+                st.slot_table.dtype != torch.int32
+                or st.row_slots.dtype != torch.int32
+                or st.row_pages.dtype != torch.int32
+            ):
+                raise ValueError(f"slot group {group_id!r} must use int32")
+            if (
+                st.slot_table.ndim != 2
+                or st.row_slots.shape != (num_requests,)
+                or st.row_pages.shape != (num_requests,)
+            ):
+                raise ValueError(f"slot group {group_id!r} has invalid shape")
+            if st.columns <= 0 or st.columns > st.slot_table.shape[1]:
+                raise ValueError(f"slot group {group_id!r} has invalid width")
+            if (
+                st.row_slots.device != st.slot_table.device
+                or st.row_pages.device != st.slot_table.device
+            ):
+                raise ValueError("cache group tables must use one CPU/CUDA/NPU device")
+            if table_device is None:
+                table_device = st.slot_table.device
+            elif st.slot_table.device != table_device:
+                raise ValueError("cache group tables must use one CPU/CUDA/NPU device")
+
         metadata = object.__new__(cls)
         object.__setattr__(metadata, "group_ids", group_ids)
         object.__setattr__(
@@ -295,6 +354,7 @@ class CacheBatchMetadata:
                 MappingProxyType(ordered),
                 MappingProxyType(dict(group_table_spans)),
                 MappingProxyType(ordered_compact),
+                MappingProxyType(ordered_slot),
             ),
         )
         object.__setattr__(
