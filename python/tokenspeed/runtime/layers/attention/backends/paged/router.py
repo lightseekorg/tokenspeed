@@ -49,15 +49,21 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from tokenspeed_kernel.ops.kvcache.triton import compact_window_rows
+from tokenspeed_kernel.ops.metadata.decode_tables import update_slot_block_tables
 
+from tokenspeed.runtime.engine.scheduler_utils import SlotBlockTable
 from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
 from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
     PrefillRequestLayout,
     reject_bounded_replay,
+)
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
@@ -134,6 +140,11 @@ class PagedGroupView:
 
 class CacheGroupRouter(AttentionBackend):
     """One paged leaf per attention cache group; see the module docstring."""
+
+    # Scheduler-rebuilt slot-indexed block tables; never copied into retraction
+    # snapshots (import_slot_state invalidates host mirrors so restored pages
+    # re-upload cleanly on the next decode).
+    token_derived_slot_state: tuple[str, ...] = ("_slot_block_tables",)
 
     def __init__(
         self,
@@ -224,6 +235,14 @@ class CacheGroupRouter(AttentionBackend):
         self._decode_request_offset = 0
         # Groups whose pages are dealt over KVP owners (configure_runtime).
         self._page_sharded_groups: frozenset[str] = frozenset()
+        # Persistent slot-indexed block tables ([G, num_slots, max_blocks])
+        # and their host mirrors for incremental delta decode uploads.
+        self._slot_block_tables: torch.Tensor | None = None
+        self._slot_table_views: tuple[torch.Tensor, ...] = ()
+        self._slot_table_host: np.ndarray | None = None
+        self._slot_table_adm: np.ndarray | None = None
+        self._slot_table_dirty_lo: np.ndarray | None = None
+        self._slot_table_dirty_hi: np.ndarray | None = None
 
     def _check_routable(
         self, geometry: CacheGroupGeometry, group_ids: tuple[str, ...]
@@ -411,8 +430,293 @@ class CacheGroupRouter(AttentionBackend):
             device=self.device,
         )
         self._decode_views = {}
+        incremental_slot_count = int(kwargs.get("incremental_slot_count", 0))
+        if incremental_slot_count > 0:
+            self.init_incremental_slot_tables(
+                incremental_slot_count,
+                max_tokens_per_req=int(
+                    kwargs.get("max_tokens_per_req", self.spec_num_tokens)
+                ),
+                overlap_schedule_depth=int(kwargs.get("overlap_schedule_depth", 0)),
+            )
         for leaf in self.leaves.values():
             leaf.init_cuda_graph_state(max_bs)
+
+    def init_incremental_slot_tables(
+        self,
+        num_slots: int,
+        *,
+        max_tokens_per_req: int | None = None,
+        overlap_schedule_depth: int = 0,
+    ) -> None:
+        """Allocate persistent slot-indexed tables for incremental decode uploads.
+
+        Args:
+            num_slots: Total request-pool slots (including null and padding).
+            max_tokens_per_req: Decode/verify token width for horizon sizing.
+            overlap_schedule_depth: Overlapped steps for reservation horizon.
+        """
+        device_type = torch.device(self.device).type
+        if device_type not in ("cuda", "cpu") or num_slots <= 0 or not self.leaves:
+            return
+        specs = self._table_specs()
+        tokens_per_req = max(
+            int(
+                self.spec_num_tokens
+                if max_tokens_per_req is None
+                else max_tokens_per_req
+            ),
+            1,
+        )
+        horizon = (max(int(overlap_schedule_depth), 0) + 1) * tokens_per_req
+        max_blocks = max(
+            max(
+                1,
+                -(-spec.max_num_pages // spec.ratio)
+                + -(-horizon // spec.block_granularity),
+            )
+            for spec in specs
+        )
+        # Align row width to 16 int32s (64 B) for coalesced slot loads and
+        # constant stride alignment in Triton's decode-table kernel.
+        max_blocks = ((max_blocks + 15) // 16) * 16
+        num_groups = len(specs)
+        if self._slot_block_tables is not None and tuple(
+            self._slot_block_tables.shape
+        ) == (num_groups, num_slots, max_blocks):
+            return
+        self._slot_block_tables = torch.zeros(
+            (num_groups, num_slots, max_blocks), dtype=torch.int32, device=self.device
+        )
+        self._slot_table_views = tuple(
+            self._slot_block_tables[g] for g in range(num_groups)
+        )
+        self._slot_table_host = np.zeros(
+            (num_groups, num_slots, max_blocks), dtype=np.int32
+        )
+        self._slot_table_adm = np.full((num_groups, num_slots), -1, dtype=np.int64)
+        self._slot_table_dirty_lo = np.zeros((num_groups, num_slots), dtype=np.int32)
+        self._slot_table_dirty_hi = np.zeros((num_groups, num_slots), dtype=np.int32)
+
+    def import_slot_state(
+        self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+    ) -> None:
+        """Restore slot state and invalidate cached slot-table mirrors."""
+        super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        if (
+            self._slot_table_adm is not None
+            and 0 <= slot < self._slot_table_adm.shape[1]
+        ):
+            # Keep dirty_lo/dirty_hi intact so stale device tail columns past
+            # the restored request's length are still zeroed on the next decode.
+            self._slot_table_adm[:, slot] = -1
+
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> dict[str, SlotBlockTable]:
+        """Incrementally upload changed paged block-table entries into slots.
+
+        Unchanged steady-state decode steps issue zero pinned allocations, zero
+        H2D copies, and zero scatter kernels. Changed, newly admitted, sliding,
+        or shrunk rows across all routed groups upload in one pinned H2D copy
+        and apply in one ``update_slot_block_tables`` launch.
+        """
+        if self._slot_block_tables is None or admission_ids is None:
+            return {}
+        device = torch.device(self.device)
+        if device.type not in ("cuda", "cpu"):
+            return {}
+        slots_np = np.asarray(forward_op.request_pool_indices, dtype=np.int32)
+        bs = int(slots_np.shape[0])
+        if bs == 0 or len(admission_ids) != bs:
+            return {}
+        slots_list = slots_np.tolist()
+        num_slots = self._slot_block_tables.shape[1]
+        max_blocks = self._slot_block_tables.shape[2]
+        if min(slots_list) < 0 or max(slots_list) >= num_slots:
+            return {}
+        if bs > 1 and len(set(slots_list)) != bs:
+            return {}
+        adms_list = [int(a) for a in admission_ids]
+
+        windows_raw = forward_op.block_table_windows()
+        spans_raw = forward_op.block_table_spans()
+        windows_map = (
+            windows_raw
+            if all(isinstance(k, str) for k in windows_raw)
+            else {str(k): v for k, v in windows_raw.items()}
+        )
+        spans_map = (
+            spans_raw
+            if all(isinstance(k, str) for k in spans_raw)
+            else {str(k): v for k, v in spans_raw.items()}
+        )
+
+        runs: list[tuple[int, int, int, int, int]] = []
+        val_segments: list[np.ndarray] = []
+        total_vals = 0
+        result: dict[str, SlotBlockTable] = {}
+
+        for g, gid in enumerate(self.group_ids):
+            win_entry = windows_map.get(gid)
+            spans = spans_map.get(gid)
+            if win_entry is None or spans is None:
+                continue
+            arr, columns = win_entry
+            if (
+                not isinstance(arr, np.ndarray)
+                or arr.dtype != np.int32
+                or arr.ndim != 2
+                or arr.shape[0] != bs
+                or type(columns) is not int
+                or columns <= 0
+                or arr.shape[1] > columns
+                or columns > max_blocks
+                or not isinstance(spans, np.ndarray)
+                or spans.dtype != np.int32
+                or spans.shape != (bs, 2)
+            ):
+                continue
+            width = int(arr.shape[1])
+            spans_list = spans.tolist()
+            if any(
+                cur_lo < 0
+                or cur_lo > cur_hi
+                or cur_hi > columns
+                or (cur_hi - cur_lo) > width
+                for cur_lo, cur_hi in spans_list
+            ):
+                continue
+
+            host_mirror = self._slot_table_host[g]
+            adm_arr = self._slot_table_adm[g]
+            dirty_lo = self._slot_table_dirty_lo[g]
+            dirty_hi = self._slot_table_dirty_hi[g]
+
+            for row, (cur_lo, cur_hi) in enumerate(spans_list):
+                slot = slots_list[row]
+                adm = adms_list[row]
+                prev_lo = int(dirty_lo[slot])
+                prev_hi = int(dirty_hi[slot])
+                same_adm = int(adm_arr[slot]) == adm
+
+                # Clear any previously non-zero columns outside [cur_lo, cur_hi).
+                if prev_lo < prev_hi:
+                    if cur_lo >= cur_hi:
+                        runs.append((g, slot, prev_lo, prev_hi - prev_lo, -1))
+                        host_mirror[slot, prev_lo:prev_hi] = 0
+                    else:
+                        if cur_lo > prev_lo:
+                            c1_end = min(prev_hi, cur_lo)
+                            if c1_end > prev_lo:
+                                runs.append((g, slot, prev_lo, c1_end - prev_lo, -1))
+                                host_mirror[slot, prev_lo:c1_end] = 0
+                        if cur_hi < prev_hi:
+                            c2_start = max(prev_lo, cur_hi)
+                            if prev_hi > c2_start:
+                                runs.append((g, slot, c2_start, prev_hi - c2_start, -1))
+                                host_mirror[slot, c2_start:prev_hi] = 0
+
+                if cur_lo < cur_hi:
+                    first = max(cur_hi - width, 0)
+                    live_slice = arr[row, cur_lo - first : cur_hi - first]
+                    if same_adm:
+                        mir_slice = host_mirror[slot, cur_lo:cur_hi]
+                        if not np.array_equal(live_slice, mir_slice):
+                            diff = np.flatnonzero(live_slice != mir_slice)
+                            d0 = int(diff[0])
+                            d1 = int(diff[-1]) + 1
+                            seg = live_slice[d0:d1]
+                            runs.append((g, slot, cur_lo + d0, d1 - d0, total_vals))
+                            val_segments.append(seg)
+                            total_vals += d1 - d0
+                            host_mirror[slot, cur_lo + d0 : cur_lo + d1] = seg
+                    else:
+                        count = cur_hi - cur_lo
+                        runs.append((g, slot, cur_lo, count, total_vals))
+                        val_segments.append(live_slice)
+                        total_vals += count
+                        host_mirror[slot, cur_lo:cur_hi] = live_slice
+                    dirty_lo[slot] = cur_lo
+                    dirty_hi[slot] = cur_hi
+                else:
+                    dirty_lo[slot] = 0
+                    dirty_hi[slot] = 0
+                adm_arr[slot] = adm
+
+            result[gid] = SlotBlockTable(
+                slot_table=self._slot_table_views[g],
+                row_slots=None,
+                row_pages=None,
+                columns=max_blocks,
+            )
+
+        if runs:
+            num_runs = len(runs)
+            meta_len = num_runs * 5
+            is_cuda = device.type == "cuda"
+            staged = torch.empty(
+                meta_len + total_vals, dtype=torch.int32, pin_memory=is_cuda
+            )
+            staged_np = staged.numpy()
+            staged_np[:meta_len].reshape(num_runs, 5)[:] = runs
+            if total_vals > 0:
+                cursor = meta_len
+                for seg in val_segments:
+                    n = int(seg.shape[0])
+                    staged_np[cursor : cursor + n] = seg
+                    cursor += n
+            uploaded = (
+                staged.to(self.device, non_blocking=is_cuda) if is_cuda else staged
+            )
+            runs_dev = uploaded[:meta_len].view(num_runs, 5)
+            values_dev = uploaded[meta_len:]
+            update_slot_block_tables(self._slot_block_tables, runs_dev, values_dev)
+
+        return result
+
+    def warmup_decode_kernels(self) -> None:
+        """Precompile decode kernels only live requests invoke."""
+        if self._slot_block_tables is not None and self._slot_block_tables.is_cuda:
+            scratch_tables = torch.zeros(
+                (1, 2, 4), dtype=torch.int32, device=self.device
+            )
+            scratch_runs = torch.tensor(
+                [[0, 1, 0, 1, 0], [0, 1, 1, 1, -1]],
+                dtype=torch.int32,
+                device=self.device,
+            )
+            scratch_vals = torch.ones((1,), dtype=torch.int32, device=self.device)
+            update_slot_block_tables(scratch_tables, scratch_runs, scratch_vals)
+            if self._stacks is not None and self._stacks.max_bs >= 1:
+                # Warm the slot-indexed decode table kernel with the router's
+                # exact group geometry and persistent slot-table alignment so
+                # live decode never JITs even on Triton builds without nested
+                # NamedTuple do_not_specialize support.
+                max_blocks = self._slot_block_tables.shape[2]
+                slot_tables = BatchBlockTables(
+                    {},
+                    {},
+                    {},
+                    {
+                        gid: SlotBlockTable(
+                            slot_table=self._slot_table_views[g],
+                            row_slots=None,
+                            row_pages=None,
+                            columns=max_blocks,
+                        )
+                        for g, gid in enumerate(self.group_ids)
+                    },
+                )
+                dummy_slots = torch.zeros((1,), dtype=torch.int64, device=self.device)
+                dummy_lens = torch.ones((1,), dtype=torch.int32, device=self.device)
+                self._fill_decode_stacks(
+                    1, 1, slot_tables, dummy_lens, req_pool_indices=dummy_slots
+                )
+                self._fill_decode_stacks(
+                    1, 0, {}, dummy_lens, req_pool_indices=dummy_slots
+                )
+        super().warmup_decode_kernels()
 
     @property
     def stacks(self) -> GroupTableStacks:
@@ -717,11 +1021,21 @@ class CacheGroupRouter(AttentionBackend):
         persistent decode buffers would otherwise serve stale pages."""
         if actual_bs <= 0:
             return
-        missing = [gid for gid in self.leaves if gid not in block_tables]
+        slot_tables = (
+            block_tables.slot_tables
+            if isinstance(block_tables, BatchBlockTables)
+            else {}
+        )
+        missing = [
+            gid
+            for gid in self.leaves
+            if gid not in block_tables and gid not in slot_tables
+        ]
         if missing:
+            delivered = sorted(set(block_tables) | set(slot_tables))
             raise RuntimeError(
                 f"{type(self).__name__}: block_tables at bs={actual_bs} is missing "
-                f"cache groups {missing} (delivered: {sorted(block_tables)})"
+                f"cache groups {missing} (delivered: {delivered})"
             )
 
     def init_forward_metadata(
@@ -867,7 +1181,13 @@ class CacheGroupRouter(AttentionBackend):
                 f"refresh_decode_metadata serves decode only ({forward_mode})"
             )
         self._check_live_delivery(actual_bs, block_tables)
-        targets = self._fill_decode_stacks(bs, actual_bs, block_tables, seq_lens)
+        targets = self._fill_decode_stacks(
+            bs,
+            actual_bs,
+            block_tables,
+            seq_lens,
+            req_pool_indices=req_pool_indices,
+        )
         # Draft refreshes after mixed rounds still publish only their decode tail.
         self._decode_request_offset = num_extends
         self._publish_decode_locations(bs, self._decode_tokens_per_req)
@@ -894,6 +1214,8 @@ class CacheGroupRouter(AttentionBackend):
         actual_bs: int,
         block_tables: Mapping[str, torch.Tensor],
         seq_lens: torch.Tensor,
+        *,
+        req_pool_indices: torch.Tensor | None = None,
     ) -> dict:
         """Fill the stacks, the decode write window and the leaves' copy-only
         buffers for a decode step of ``actual_bs`` live requests (0: idle);
@@ -913,6 +1235,7 @@ class CacheGroupRouter(AttentionBackend):
                 for gid, pair in targets.items()
                 if pair is not None
             },
+            req_pool_indices=req_pool_indices,
         )
         return targets
 
@@ -939,7 +1262,9 @@ class CacheGroupRouter(AttentionBackend):
         self._prefill_request_layout = None
         # The idle arm of the refresh replay runs, so capture compiles the
         # kernel replay launches.
-        self._fill_decode_stacks(bs, 0, block_tables, seq_lens)
+        self._fill_decode_stacks(
+            bs, 0, block_tables, seq_lens, req_pool_indices=req_pool_indices
+        )
         self._decode_request_offset = 0
         self._refresh_decode_locations(bs, seq_lens)
         for gid, leaf in self.leaves.items():

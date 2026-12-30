@@ -322,6 +322,11 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.linear_attn_backend.refresh_decode_metadata(*args, **kwargs)
         self.full_attn_backend.refresh_decode_metadata(*args, **kwargs)
 
+    def prepare_incremental_decode_tables(self, forward_op, admission_ids):
+        return self.full_attn_backend.prepare_incremental_decode_tables(
+            forward_op, admission_ids
+        )
+
     def arm_async_decode_prep(self) -> None:
         self.linear_attn_backend.arm_async_decode_prep()
         self.full_attn_backend.arm_async_decode_prep()

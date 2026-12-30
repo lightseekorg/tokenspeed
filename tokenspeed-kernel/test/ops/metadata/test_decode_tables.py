@@ -24,7 +24,9 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.metadata.decode_tables import (
     _decode_tables_kernel,
+    _update_slot_block_tables_kernel,
     prepare_decode_tables,
+    update_slot_block_tables,
 )
 
 
@@ -172,3 +174,307 @@ def test_cpu_decode_buffers(actual_bs, width, atoms):
             torch.testing.assert_close(
                 target[1], expected_tables[g, :3, : pages[g]], atol=0, rtol=0
             )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("actual_bs", [0, 2, 4])
+@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("with_row_pages", [False, True])
+def test_slot_indexed_prepare_decode_tables_matches_dense(
+    device, actual_bs, width, index_dtype, with_row_pages
+):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    bs = 5
+    num_slots = 16
+    max_blocks = 16
+    ratios = (2, 1, 4)
+    atoms = (4, 1, 8)
+    pages = (12, 10, 16)
+    sizes = (8, 4, 2)
+    slot_tables = torch.zeros(
+        (3, num_slots, max_blocks), dtype=torch.int32, device=device
+    )
+    row_slots = torch.tensor([11, 3, 14, 7, 15], dtype=index_dtype, device=device)
+    row_pages = torch.tensor([5, 3, 0, 6, 4], dtype=torch.int32, device=device)
+    dense_sources = []
+    for g in range(3):
+        dense = torch.zeros((bs, max_blocks), dtype=torch.int32, device=device)
+        for r in range(actual_bs):
+            s = int(row_slots[r].item())
+            valid = int(row_pages[r].item())
+            vals = torch.tensor(
+                [(g + 1) * 100 + r * 10 + c if c % 3 != 1 else 0 for c in range(valid)],
+                dtype=torch.int32,
+                device=device,
+            )
+            slot_tables[g, s, :valid] = vals
+            if with_row_pages:
+                # Stale tail entries past row_pages must be masked out when
+                # source_row_pages is supplied.
+                slot_tables[g, s, valid:8] = 999
+            dense[r, :valid] = vals
+        dense_sources.append(dense)
+
+    lengths = torch.tensor([25, 11, 1, 39, 1], dtype=torch.int32, device=device)
+    ref_tables = torch.full((3, bs, 16), -77, dtype=torch.int32, device=device)
+    ref_locs = torch.full((3, bs * width), -77, dtype=torch.int64, device=device)
+    got_tables = ref_tables.clone()
+    got_locs = ref_locs.clone()
+
+    def make_targets():
+        return tuple(
+            (
+                (
+                    torch.full((bs,), -9, dtype=torch.int32, device=device),
+                    torch.full((bs, p), -9, dtype=torch.int32, device=device),
+                    floor,
+                )
+                if g != 1
+                else None
+            )
+            for g, (p, floor) in enumerate(zip(pages, (4, 1, 1)))
+        )
+
+    ref_targets = make_targets()
+    got_targets = make_targets()
+    prepare_decode_tables(
+        tuple(dense_sources),
+        ref_tables,
+        ref_locs,
+        lengths,
+        actual_bs=actual_bs,
+        tokens_per_req=width,
+        ratios=ratios,
+        atom_pages_per_block=atoms,
+        pages=pages,
+        page_sizes=sizes,
+        targets=ref_targets,
+    )
+    prepare_decode_tables(
+        tuple(slot_tables[g] for g in range(3)),
+        got_tables,
+        got_locs,
+        lengths,
+        actual_bs=actual_bs,
+        tokens_per_req=width,
+        ratios=ratios,
+        atom_pages_per_block=atoms,
+        pages=pages,
+        page_sizes=sizes,
+        targets=got_targets,
+        source_row_indices=(row_slots,) * 3,
+        source_row_pages=(row_pages,) * 3 if with_row_pages else None,
+        source_columns=(max_blocks,) * 3,
+    )
+    torch.testing.assert_close(got_tables, ref_tables, atol=0, rtol=0)
+    torch.testing.assert_close(got_locs, ref_locs, atol=0, rtol=0)
+    for rt, gt in zip(ref_targets, got_targets, strict=True):
+        if rt is not None:
+            torch.testing.assert_close(gt[0], rt[0], atol=0, rtol=0)
+            torch.testing.assert_close(gt[1], rt[1], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_slot_indexed_prepare_decode_tables_no_recompile_and_graph_replay():
+    from utils import assert_no_triton_compile
+
+    num_slots = 32
+    max_blocks = 32
+    slot_tables = torch.zeros(
+        (2, num_slots, max_blocks), dtype=torch.int32, device="cuda"
+    )
+    slot_tables[0, 5, :4] = torch.tensor(
+        [10, 11, 12, 13], dtype=torch.int32, device="cuda"
+    )
+    slot_tables[1, 5, :4] = torch.tensor(
+        [20, 21, 22, 23], dtype=torch.int32, device="cuda"
+    )
+    slot_tables[0, 19, :3] = torch.tensor(
+        [30, 31, 32], dtype=torch.int32, device="cuda"
+    )
+    slot_tables[1, 19, :3] = torch.tensor(
+        [40, 41, 42], dtype=torch.int32, device="cuda"
+    )
+    tables = torch.zeros((2, 16, 64), dtype=torch.int32, device="cuda")
+    locations = torch.zeros((2, 16 * 8), dtype=torch.int64, device="cuda")
+    lengths = torch.full((16,), 10, dtype=torch.int32, device="cuda")
+    req_slots = torch.zeros((16,), dtype=torch.int64, device="cuda")
+    req_slots[:2] = torch.tensor([5, 19], dtype=torch.int64, device="cuda")
+
+    # Warm once on dense (capture-like) with 16-aligned strides; slot-indexed
+    # int64 refreshes across varying batch sizes and widths must not recompile.
+    prepare_decode_tables(
+        (tables[0], tables[1]),
+        tables,
+        locations,
+        lengths[:4],
+        actual_bs=0,
+        tokens_per_req=1,
+        ratios=(2, 1),
+        atom_pages_per_block=(2, 1),
+        pages=(64, 32),
+        page_sizes=(4, 8),
+        targets=(None, None),
+    )
+    with assert_no_triton_compile(_decode_tables_kernel):
+        for bs, actual, width in ((1, 1, 1), (4, 2, 4), (16, 2, 8), (8, 0, 2)):
+            prepare_decode_tables(
+                (slot_tables[0], slot_tables[1]),
+                tables,
+                locations,
+                lengths[:bs],
+                actual_bs=actual,
+                tokens_per_req=width,
+                ratios=(2, 1),
+                atom_pages_per_block=(2, 1),
+                pages=(64, 32),
+                page_sizes=(4, 8),
+                targets=(None, None),
+                source_row_indices=(req_slots[:bs], req_slots[:bs]),
+                source_columns=(max_blocks, max_blocks),
+            )
+
+    # Verify CUDA graph replay picks up in-place updates to slot_tables,
+    # req_slots, and lengths without re-capturing.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            prepare_decode_tables(
+                (slot_tables[0], slot_tables[1]),
+                tables,
+                locations,
+                lengths[:4],
+                actual_bs=2,
+                tokens_per_req=2,
+                ratios=(2, 1),
+                atom_pages_per_block=(2, 1),
+                pages=(64, 32),
+                page_sizes=(4, 8),
+                targets=(None, None),
+                source_row_indices=(req_slots[:4], req_slots[:4]),
+                source_columns=(max_blocks, max_blocks),
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+    slot_tables[0, 5, 4] = 99
+    lengths[0] = 34
+    graph.replay()
+    assert tables[0, 0, 8:10].tolist() == [198, 199]
+    assert tables[0, 2].abs().sum().item() == 0
+    assert locations[0, :2].tolist() == [198 * 4 + 0, 198 * 4 + 1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_slot_indexed_source_offsets_beyond_int32():
+    if torch.cuda.mem_get_info()[0] < 9 * (1 << 30):
+        pytest.skip("needs 9 GiB free addressable device memory")
+    stride = (1 << 31) + 16
+    storage = torch.empty(stride + 4, dtype=torch.int32, device="cuda")
+    slot_table = storage.as_strided((2, 4), (stride, 1))
+    slot_table[0].fill_(3)
+    slot_table[1].fill_(7)
+    row_slots = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
+    tables = torch.empty((1, 2, 16), dtype=torch.int32, device="cuda")
+    locations = torch.empty((1, 8), dtype=torch.int64, device="cuda")
+    lengths = torch.full((2,), 65, dtype=torch.int32, device="cuda")
+    prepare_decode_tables(
+        (slot_table,),
+        tables,
+        locations,
+        lengths,
+        actual_bs=2,
+        tokens_per_req=4,
+        ratios=(4,),
+        atom_pages_per_block=(8,),
+        pages=(16,),
+        page_sizes=(64,),
+        targets=(None,),
+        source_row_indices=(row_slots,),
+    )
+    torch.testing.assert_close(
+        tables[0, 0],
+        torch.tensor([56, 57, 58, 59] * 4, dtype=torch.int32, device="cuda"),
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        tables[0, 1],
+        torch.tensor([24, 25, 26, 27] * 4, dtype=torch.int32, device="cuda"),
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_update_slot_block_tables_writes_and_clears(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    slot_tables = torch.full((2, 6, 300), 99, dtype=torch.int32, device=device)
+    vals = torch.arange(1, 271, dtype=torch.int32, device=device)
+    runs = torch.tensor(
+        [
+            [0, 2, 0, 260, 0],  # multi-block write (> 256 cols)
+            [0, 2, 260, 40, -1],  # trailing clear
+            [1, 4, 5, 10, 260],  # second group write
+            [1, 4, 0, 5, -1],  # leading clear (sliding window)
+            [1, 1, 0, 300, -1],  # full-row clear
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    update_slot_block_tables(slot_tables, runs, vals)
+    torch.testing.assert_close(slot_tables[0, 2, :260], vals[:260], atol=0, rtol=0)
+    assert slot_tables[0, 2, 260:].abs().sum().item() == 0
+    assert slot_tables[1, 4, :5].abs().sum().item() == 0
+    torch.testing.assert_close(slot_tables[1, 4, 5:15], vals[260:270], atol=0, rtol=0)
+    assert (slot_tables[1, 4, 15:] == 99).all()
+    assert slot_tables[1, 1].abs().sum().item() == 0
+    # Clear-only update with empty values tensor.
+    clear_only = torch.tensor([[0, 2, 10, 20, -1]], dtype=torch.int32, device=device)
+    update_slot_block_tables(
+        slot_tables, clear_only, torch.empty(0, dtype=torch.int32, device=device)
+    )
+    assert slot_tables[0, 2, 10:30].abs().sum().item() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_update_slot_block_tables_no_recompile_and_int64_offsets():
+    from utils import assert_no_triton_compile
+
+    tables = torch.zeros((2, 8, 32), dtype=torch.int32, device="cuda")
+    runs = torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int32, device="cuda")
+    vals = torch.tensor([42], dtype=torch.int32, device="cuda")
+    update_slot_block_tables(tables, runs, vals)
+    with assert_no_triton_compile(_update_slot_block_tables_kernel):
+        for g, slots, cols, nruns, val_off in (
+            (1, 5, 17, 1, 1),
+            (3, 19, 64, 4, 3),
+            (2, 16, 33, 2, 0),
+        ):
+            t = torch.zeros((g, slots, cols), dtype=torch.int32, device="cuda")
+            v = torch.arange(1, 16, dtype=torch.int32, device="cuda")[val_off:]
+            r = torch.tensor(
+                [
+                    [i % g, (i + 1) % slots, 0, 2, 0 if i % 2 == 0 else -1]
+                    for i in range(nruns)
+                ],
+                dtype=torch.int32,
+                device="cuda",
+            )
+            update_slot_block_tables(t, r, v)
+
+    if torch.cuda.mem_get_info()[0] < 9 * (1 << 30):
+        pytest.skip("needs 9 GiB free addressable device memory")
+    stride = (1 << 31) + 16
+    storage = torch.zeros(stride + 8, dtype=torch.int32, device="cuda")
+    wide = storage.as_strided((1, 2, 8), (stride * 2, stride, 1))
+    wide_runs = torch.tensor(
+        [[0, 1, 2, 3, 0], [0, 1, 5, 2, -1]], dtype=torch.int32, device="cuda"
+    )
+    wide[0, 1, 5:7] = 77
+    wide_vals = torch.tensor([11, 22, 33], dtype=torch.int32, device="cuda")
+    update_slot_block_tables(wide, wide_runs, wide_vals)
+    assert wide[0, 1].tolist() == [0, 0, 11, 22, 33, 0, 0, 0]

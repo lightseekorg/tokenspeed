@@ -50,6 +50,9 @@ from dataclasses import dataclass
 import torch
 from tokenspeed_kernel.ops.metadata.decode_tables import prepare_decode_tables
 
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
 from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
     decode_write_locations,
     extend_write_locations,
@@ -489,13 +492,16 @@ class GroupTableStacks:
         tokens_per_req: int,
         *,
         targets: Mapping[str, tuple[torch.Tensor, torch.Tensor, int]],
+        req_pool_indices: torch.Tensor | None = None,
     ) -> None:
         """Refresh tables, write slots and disjoint leaf buffers in place.
 
         Targets map group IDs to (lengths, table, floor), as advertised by
         ``decode_buffer_targets``. Leaves without copy-only refreshes are absent.
         The existing buffers remain graph-stable; no intermediate table read
-        is needed to derive write slots from the scheduler blocks.
+        is needed to derive write slots from the scheduler blocks. Groups
+        present in ``block_tables.slot_tables`` gather directly from their
+        persistent slot-indexed table via ``row_slots`` (or ``req_pool_indices``).
         """
         if not 0 <= actual_bs <= bs <= self.max_bs:
             raise RuntimeError(f"invalid decode batch {actual_bs=} {bs=}")
@@ -503,21 +509,90 @@ class GroupTableStacks:
             raise RuntimeError(f"invalid decode width {tokens_per_req}")
         if bs == 0:
             return
-        # An idle batch has no delivered source tables. The masked kernel
-        # never reads these placeholders, including during graph warmup.
-        sources = tuple(
-            block_tables[gid] if actual_bs else self.tables[i]
-            for i, gid in enumerate(self.group_ids)
+        slot_tables = (
+            block_tables.slot_tables
+            if isinstance(block_tables, BatchBlockTables)
+            else {}
         )
-        for gid, source in zip(self.group_ids, sources):
-            if (
-                source.ndim != 2
-                or source.dtype != torch.int32
-                or source.shape[0] < actual_bs
-            ):
-                raise RuntimeError(
-                    f"cache group {gid!r} needs a 2-D int32 table covering {actual_bs} rows"
-                )
+        if not actual_bs:
+            # An idle batch has no delivered source tables. The masked kernel
+            # never reads these placeholders, including during graph warmup.
+            sources = tuple(self.tables[i] for i in range(len(self.group_ids)))
+            source_row_indices = None
+            source_row_pages = None
+            source_columns = None
+        else:
+            sources_list: list[torch.Tensor] = []
+            row_indices_list: list[torch.Tensor | None] = []
+            row_pages_list: list[torch.Tensor | None] = []
+            columns_list: list[int | None] = []
+            any_slot = False
+            for gid in self.group_ids:
+                st = slot_tables.get(gid)
+                if st is not None:
+                    if gid in block_tables:
+                        raise RuntimeError(
+                            f"cache group {gid!r} cannot be both dense and slot-indexed"
+                        )
+                    source = st.slot_table
+                    row_idx = (
+                        st.row_slots if st.row_slots is not None else req_pool_indices
+                    )
+                    if row_idx is None:
+                        raise RuntimeError(
+                            f"cache group {gid!r} slot table requires req_pool_indices"
+                        )
+                    if source.ndim != 2 or source.dtype != torch.int32:
+                        raise RuntimeError(
+                            f"cache group {gid!r} slot table must be a 2-D int32 tensor"
+                        )
+                    if (
+                        row_idx.ndim != 1
+                        or row_idx.dtype not in (torch.int32, torch.int64)
+                        or row_idx.shape[0] < actual_bs
+                    ):
+                        raise RuntimeError(
+                            f"cache group {gid!r} slot indices must cover {actual_bs} rows"
+                        )
+                    if st.columns <= 0 or st.columns > source.shape[1]:
+                        raise RuntimeError(
+                            f"cache group {gid!r} slot table width {st.columns} exceeds "
+                            f"capacity {source.shape[1]}"
+                        )
+                    if st.row_pages is not None and (
+                        st.row_pages.ndim != 1
+                        or st.row_pages.dtype != torch.int32
+                        or st.row_pages.shape[0] < actual_bs
+                    ):
+                        raise RuntimeError(
+                            f"cache group {gid!r} row_pages must cover {actual_bs} rows"
+                        )
+                    sources_list.append(source)
+                    row_indices_list.append(row_idx[:bs])
+                    row_pages_list.append(
+                        st.row_pages[:bs] if st.row_pages is not None else None
+                    )
+                    columns_list.append(st.columns)
+                    any_slot = True
+                else:
+                    source = block_tables[gid]
+                    if (
+                        source.ndim != 2
+                        or source.dtype != torch.int32
+                        or source.shape[0] < actual_bs
+                    ):
+                        raise RuntimeError(
+                            f"cache group {gid!r} needs a 2-D int32 table covering "
+                            f"{actual_bs} rows"
+                        )
+                    sources_list.append(source)
+                    row_indices_list.append(None)
+                    row_pages_list.append(None)
+                    columns_list.append(None)
+            sources = tuple(sources_list)
+            source_row_indices = tuple(row_indices_list) if any_slot else None
+            source_row_pages = tuple(row_pages_list) if any_slot else None
+            source_columns = tuple(columns_list) if any_slot else None
         prepare_decode_tables(
             sources,
             self.tables,
@@ -530,6 +605,9 @@ class GroupTableStacks:
             pages=self._max_num_pages,
             page_sizes=self.page_sizes_cpu,
             targets=tuple(targets.get(gid) for gid in self.group_ids),
+            source_row_indices=source_row_indices,
+            source_row_pages=source_row_pages,
+            source_columns=source_columns,
         )
 
     def _fill_torch(

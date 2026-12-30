@@ -75,6 +75,33 @@ def torch_expand_block_table_rows(
 
 @register_kernel(
     "metadata",
+    "update_slot_block_tables",
+    name="torch_update_slot_block_tables",
+    solution="torch",
+    signatures=format_signatures("slot_tables", "dense", {torch.int32}),
+    priority=Priority.REFERENCE,
+)
+def torch_update_slot_block_tables(
+    slot_tables: torch.Tensor,
+    runs: torch.Tensor,
+    values: torch.Tensor,
+) -> None:
+    """Torch implementation of ``update_slot_block_tables``' in-place contract."""
+    slot_cols = slot_tables.shape[2]
+    for group, slot, start, count, val_offset in runs.tolist():
+        end = min(start + count, slot_cols)
+        if end <= start:
+            continue
+        if val_offset >= 0:
+            slot_tables[group, slot, start:end].copy_(
+                values[val_offset : val_offset + (end - start)]
+            )
+        else:
+            slot_tables[group, slot, start:end].zero_()
+
+
+@register_kernel(
+    "metadata",
     "prepare_decode_tables",
     name="torch_prepare_decode_tables",
     solution="torch",
@@ -93,6 +120,10 @@ def torch_prepare_decode_tables(
     pages: tuple[int, ...],
     page_sizes: tuple[int, ...],
     targets: tuple[tuple[torch.Tensor, torch.Tensor, int] | None, ...],
+    *,
+    source_row_indices: tuple[torch.Tensor | None, ...] | None = None,
+    source_row_pages: tuple[torch.Tensor | None, ...] | None = None,
+    source_columns: tuple[int | None, ...] | None = None,
 ) -> None:
     """Torch implementation of ``prepare_decode_tables``' in-place contract."""
     bs = lengths.numel()
@@ -103,8 +134,24 @@ def torch_prepare_decode_tables(
     for g, source in enumerate(sources):
         dst = tables[g, :bs]
         if actual_bs:
-            num_blocks = min(source.shape[1], -(-pages[g] // ratios[g]))
-            blocks = source[:actual_bs, :num_blocks].to(torch.int64).unsqueeze(-1)
+            cols_g = (
+                source.shape[1]
+                if source_columns is None or source_columns[g] is None
+                else min(int(source_columns[g]), source.shape[1])
+            )
+            num_blocks = min(cols_g, -(-pages[g] // ratios[g]))
+            r_idx = None if source_row_indices is None else source_row_indices[g]
+            if r_idx is not None:
+                selected = source.index_select(0, r_idx[:actual_bs].to(torch.int64))[
+                    :, :num_blocks
+                ]
+            else:
+                selected = source[:actual_bs, :num_blocks]
+            r_pages = None if source_row_pages is None else source_row_pages[g]
+            if r_pages is not None and num_blocks > 0:
+                col_idx = torch.arange(num_blocks, device=selected.device)[None, :]
+                selected = torch.where(col_idx < r_pages[:actual_bs, None], selected, 0)
+            blocks = selected.to(torch.int64).unsqueeze(-1)
             offsets = torch.arange(ratios[g], device=blocks.device)
             live = torch.where(
                 blocks > 0, blocks * atom_pages_per_block[g] + offsets, 0

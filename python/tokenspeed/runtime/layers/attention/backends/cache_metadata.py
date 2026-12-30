@@ -321,25 +321,36 @@ class CacheBatchMetadata:
         for group_id, st in ordered_slot.items():
             if not isinstance(st, SlotBlockTable):
                 raise ValueError(f"slot group {group_id!r} must be a SlotBlockTable")
-            if (
-                st.slot_table.dtype != torch.int32
-                or st.row_slots.dtype != torch.int32
-                or st.row_pages.dtype != torch.int32
-            ):
+            if st.slot_table.dtype != torch.int32:
                 raise ValueError(f"slot group {group_id!r} must use int32")
-            if (
-                st.slot_table.ndim != 2
-                or st.row_slots.shape != (num_requests,)
-                or st.row_pages.shape != (num_requests,)
-            ):
+            if st.slot_table.ndim != 2:
                 raise ValueError(f"slot group {group_id!r} has invalid shape")
+            if st.slot_table.device.type not in ("cpu", "cuda", "npu"):
+                raise ValueError(
+                    f"slot group {group_id!r} must be on CPU, CUDA, or NPU"
+                )
             if st.columns <= 0 or st.columns > st.slot_table.shape[1]:
                 raise ValueError(f"slot group {group_id!r} has invalid width")
-            if (
-                st.row_slots.device != st.slot_table.device
-                or st.row_pages.device != st.slot_table.device
-            ):
-                raise ValueError("cache group tables must use one CPU/CUDA/NPU device")
+            if st.row_slots is not None:
+                if st.row_slots.dtype not in (torch.int32, torch.int64):
+                    raise ValueError(
+                        f"slot group {group_id!r} row_slots must use int32 or int64"
+                    )
+                if st.row_slots.shape != (num_requests,):
+                    raise ValueError(f"slot group {group_id!r} has invalid shape")
+                if st.row_slots.device != st.slot_table.device:
+                    raise ValueError(
+                        "cache group tables must use one CPU/CUDA/NPU device"
+                    )
+            if st.row_pages is not None:
+                if st.row_pages.dtype != torch.int32:
+                    raise ValueError(f"slot group {group_id!r} must use int32")
+                if st.row_pages.shape != (num_requests,):
+                    raise ValueError(f"slot group {group_id!r} has invalid shape")
+                if st.row_pages.device != st.slot_table.device:
+                    raise ValueError(
+                        "cache group tables must use one CPU/CUDA/NPU device"
+                    )
             if table_device is None:
                 table_device = st.slot_table.device
             elif st.slot_table.device != table_device:

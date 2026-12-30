@@ -38,6 +38,10 @@ class _GroupBuffers(NamedTuple):
     source: torch.Tensor
     source_stride: tuple[int, int]
     columns: int
+    row_indices: torch.Tensor
+    row_indices_stride: int
+    row_pages: torch.Tensor
+    row_pages_stride: int
     leaf_table: torch.Tensor
     leaf_lengths: torch.Tensor
     leaf_strides: tuple[int, int, int]
@@ -48,6 +52,10 @@ class _GroupBuffers(NamedTuple):
         "source",
         "source_stride",
         "columns",
+        "row_indices",
+        "row_indices_stride",
+        "row_pages",
+        "row_pages_stride",
         "leaf_table",
         "leaf_lengths",
         "leaf_strides",
@@ -61,6 +69,8 @@ class _GroupBuffers(NamedTuple):
         "group_stride",
         "location_stride",
         "tokens_per_req",
+        "slot_mask",
+        "pages_mask",
     ],
     do_not_specialize_on_alignment=[
         "actual_bs",
@@ -68,6 +78,8 @@ class _GroupBuffers(NamedTuple):
         "group_stride",
         "location_stride",
         "tokens_per_req",
+        "slot_mask",
+        "pages_mask",
     ],
 )
 def _decode_tables_kernel(
@@ -80,6 +92,8 @@ def _decode_tables_kernel(
     lengths,
     actual_bs,
     tokens_per_req,
+    slot_mask,
+    pages_mask,
     RATIOS: tl.constexpr,
     ATOM_PAGES: tl.constexpr,
     PAGES: tl.constexpr,
@@ -96,13 +110,29 @@ def _decode_tables_kernel(
     for g in tl.static_range(len(RATIOS)):
         if group == g:
             group_buffers = groups[g]
-            source = group_buffers.source + row * group_buffers.source_stride[0]
+            if (slot_mask & (1 << g)) != 0:
+                src_row = tl.load(
+                    group_buffers.row_indices + row * group_buffers.row_indices_stride,
+                    row < actual_bs,
+                    other=0,
+                ).to(tl.int64)
+            else:
+                src_row = row
+            row_limit = group_buffers.columns.to(tl.int32)
+            if (pages_mask & (1 << g)) != 0:
+                row_limit = tl.minimum(
+                    row_limit,
+                    tl.load(
+                        group_buffers.row_pages + row * group_buffers.row_pages_stride,
+                        row < actual_bs,
+                        other=0,
+                    ).to(tl.int32),
+                )
+            source = group_buffers.source + src_row * group_buffers.source_stride[0]
             raw_col = col // RATIOS[g]
             raw = tl.load(
                 source + raw_col.to(tl.int64) * group_buffers.source_stride[1],
-                (row < actual_bs)
-                & (raw_col < group_buffers.columns)
-                & (col < PAGES[g]),
+                (row < actual_bs) & (raw_col < row_limit) & (col < PAGES[g]),
                 other=0,
             ).to(tl.int64)
             page = tl.where(raw > 0, raw * ATOM_PAGES[g] + col % RATIOS[g], 0)
@@ -139,7 +169,7 @@ def _decode_tables_kernel(
                         (row < actual_bs)
                         & (step < tokens_per_req)
                         & (index < PAGES[g])
-                        & (block < group_buffers.columns),
+                        & (block < row_limit),
                         other=0,
                     ).to(tl.int64)
                     window_page = window_raw * ATOM_PAGES[g] + index % RATIOS[g]
@@ -158,6 +188,141 @@ def _decode_tables_kernel(
                     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "num_runs",
+        "group_stride",
+        "slot_stride",
+        "slot_cols",
+        "runs_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "slot_tables_ptr",
+        "runs_ptr",
+        "values_ptr",
+    ],
+)
+def _update_slot_block_tables_kernel(
+    slot_tables_ptr,
+    runs_ptr,
+    values_ptr,
+    num_runs,
+    group_stride,
+    slot_stride,
+    slot_cols,
+    runs_stride,
+    BLOCK: tl.constexpr,
+):
+    run = tl.program_id(0).to(tl.int64)
+    if run >= num_runs:
+        return
+    meta = runs_ptr + run * runs_stride
+    group = tl.load(meta).to(tl.int64)
+    slot = tl.load(meta + 1).to(tl.int64)
+    start = tl.load(meta + 2).to(tl.int64)
+    count = tl.load(meta + 3)
+    val_offset = tl.load(meta + 4).to(tl.int64)
+    dst_base = (
+        slot_tables_ptr
+        + group * group_stride.to(tl.int64)
+        + slot * slot_stride.to(tl.int64)
+        + start
+    )
+    if val_offset >= 0:
+        src_base = values_ptr + val_offset
+        for off in range(0, count, BLOCK):
+            col = off + tl.arange(0, BLOCK)
+            mask = (col < count) & ((start + col.to(tl.int64)) < slot_cols)
+            val = tl.load(src_base + col.to(tl.int64), mask, other=0)
+            tl.store(dst_base + col.to(tl.int64), val, mask)
+    else:
+        zeros = tl.zeros((BLOCK,), dtype=tl.int32)
+        for off in range(0, count, BLOCK):
+            col = off + tl.arange(0, BLOCK)
+            mask = (col < count) & ((start + col.to(tl.int64)) < slot_cols)
+            tl.store(dst_base + col.to(tl.int64), zeros, mask)
+
+
+def update_slot_block_tables(
+    slot_tables: torch.Tensor,
+    runs: torch.Tensor,
+    values: torch.Tensor,
+) -> None:
+    """Apply per-group, per-slot page-table delta and zero runs in one launch.
+
+    Args:
+        slot_tables: ``[num_groups, num_slots, max_cols]`` int32 persistent
+            slot-indexed block tables with unit column stride.
+        runs: ``[num_runs, 5]`` int32 contiguous run descriptors
+            ``(group_idx, slot_idx, start_col, count, val_offset)``;
+            ``val_offset >= 0`` copies ``count`` entries from ``values`` and
+            ``val_offset < 0`` zeroes ``count`` entries in place.
+        values: Packed 1-D int32 page IDs referenced by write runs.
+    """
+    if (
+        slot_tables.dtype != torch.int32
+        or runs.dtype != torch.int32
+        or values.dtype != torch.int32
+    ):
+        raise ValueError("slot block table update inputs must be int32")
+    if slot_tables.ndim != 3 or slot_tables.stride(2) != 1:
+        raise ValueError("slot_tables must be 3-D with contiguous columns")
+    if runs.ndim != 2 or runs.shape[1] != 5 or runs.stride(1) != 1:
+        raise ValueError("runs must have shape [num_runs, 5] with unit inner stride")
+    if values.ndim != 1 or not values.is_contiguous():
+        raise ValueError("values must be a contiguous 1-D tensor")
+    if runs.shape[0] == 0:
+        return
+    if runs.device != slot_tables.device or values.device != slot_tables.device:
+        raise ValueError("slot block table update tensors must share one device")
+    if not slot_tables.is_cuda:
+        from tokenspeed_kernel.numerics.torch.metadata import (
+            torch_update_slot_block_tables,
+        )
+
+        torch_update_slot_block_tables(slot_tables, runs, values)
+        return
+    kernel = select_kernel(
+        "metadata",
+        "update_slot_block_tables",
+        format_signature(slot_tables=dense_tensor_format(slot_tables.dtype)),
+    )
+    kernel(slot_tables, runs, values)
+
+
+@register_kernel(
+    "metadata",
+    "update_slot_block_tables",
+    name="triton_update_slot_block_tables",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures("slot_tables", "dense", {torch.int32}),
+    priority=Priority.PORTABLE,
+)
+def triton_update_slot_block_tables(
+    slot_tables: torch.Tensor,
+    runs: torch.Tensor,
+    values: torch.Tensor,
+) -> None:
+    """Portable Triton implementation of :func:`update_slot_block_tables`."""
+    num_runs = int(runs.shape[0])
+    if num_runs == 0:
+        return
+    values_arg = values if values.numel() else runs.reshape(-1)
+    _update_slot_block_tables_kernel[(num_runs,)](
+        slot_tables,
+        runs,
+        values_arg,
+        num_runs,
+        slot_tables.stride(0),
+        slot_tables.stride(1),
+        slot_tables.shape[2],
+        runs.stride(0),
+        BLOCK=256,
+        num_warps=4,
+    )
+
+
 def prepare_decode_tables(
     sources: tuple[torch.Tensor, ...],
     tables: torch.Tensor,
@@ -171,10 +336,15 @@ def prepare_decode_tables(
     pages: tuple[int, ...],
     page_sizes: tuple[int, ...],
     targets: tuple[tuple[torch.Tensor, torch.Tensor, int] | None, ...],
+    source_row_indices: tuple[torch.Tensor | None, ...] | None = None,
+    source_row_pages: tuple[torch.Tensor | None, ...] | None = None,
+    source_columns: tuple[int | None, ...] | None = None,
 ) -> None:
     """Fill existing decode buffers; return None.
 
-    ``sources`` contains 2-D int32 scheduler tables in group order. ``tables``
+    ``sources`` contains 2-D int32 scheduler tables in group order (either
+    batch-indexed dense tables or persistent slot-indexed tables when the
+    corresponding ``source_row_indices`` entry is supplied). ``tables``
     is the group's stacked int32 destination; int64 ``locations`` stores the trailing
     ``tokens_per_req`` write slots per request. ``lengths`` defines the padded
     batch. Only ``actual_bs`` source rows are live. ``ratios`` counts logical
@@ -183,10 +353,30 @@ def prepare_decode_tables(
     Each target is None or a disjoint
     (length buffer, page table, length floor) tuple owned by its leaf. Destinations
     must not alias live sources or each other. Length floors <= 1 preserve the input.
+    Optional ``source_row_indices`` gathers each live batch row ``r`` from
+    ``sources[g][source_row_indices[g][r]]``; optional ``source_row_pages`` and
+    ``source_columns`` clamp valid source columns per row and per group.
     CUDA/ROCm and Ascend int32 page tables use the kernel registry.
     """
     if locations.dtype != torch.int64:
         raise ValueError("write locations require an int64 destination")
+    if source_row_indices is not None and len(source_row_indices) != len(sources):
+        raise ValueError("source_row_indices must match sources length")
+    if source_row_pages is not None and len(source_row_pages) != len(sources):
+        raise ValueError("source_row_pages must match sources length")
+    if source_columns is not None and len(source_columns) != len(sources):
+        raise ValueError("source_columns must match sources length")
+    has_slot_args = (
+        (
+            source_row_indices is not None
+            and any(x is not None for x in source_row_indices)
+        )
+        or (
+            source_row_pages is not None
+            and any(x is not None for x in source_row_pages)
+        )
+        or (source_columns is not None and any(x is not None for x in source_columns))
+    )
     kernel = None
     if not tables.is_cuda:
         # Importing the reference also registers it for NPU kernel selection.
@@ -194,7 +384,7 @@ def prepare_decode_tables(
             torch_prepare_decode_tables,
         )
 
-        if tables.device.type != "npu" or tables.dtype != torch.int32:
+        if has_slot_args or tables.device.type != "npu" or tables.dtype != torch.int32:
             kernel = torch_prepare_decode_tables
     if kernel is None:
         kernel = select_kernel(
@@ -202,19 +392,37 @@ def prepare_decode_tables(
             "prepare_decode_tables",
             format_signature(tables=dense_tensor_format(tables.dtype)),
         )
-    kernel(
-        sources,
-        tables,
-        locations,
-        lengths,
-        actual_bs,
-        tokens_per_req,
-        ratios,
-        atom_pages_per_block,
-        pages,
-        page_sizes,
-        targets,
-    )
+    if has_slot_args:
+        kernel(
+            sources,
+            tables,
+            locations,
+            lengths,
+            actual_bs,
+            tokens_per_req,
+            ratios,
+            atom_pages_per_block,
+            pages,
+            page_sizes,
+            targets,
+            source_row_indices=source_row_indices,
+            source_row_pages=source_row_pages,
+            source_columns=source_columns,
+        )
+    else:
+        kernel(
+            sources,
+            tables,
+            locations,
+            lengths,
+            actual_bs,
+            tokens_per_req,
+            ratios,
+            atom_pages_per_block,
+            pages,
+            page_sizes,
+            targets,
+        )
 
 
 @register_kernel(
@@ -238,13 +446,45 @@ def triton_prepare_decode_tables(
     pages,
     page_sizes,
     targets,
+    *,
+    source_row_indices=None,
+    source_row_pages=None,
+    source_columns=None,
 ):
     """Portable implementation of :func:`prepare_decode_tables`."""
+    row_indices_seq = (
+        source_row_indices if source_row_indices is not None else (None,) * len(sources)
+    )
+    row_pages_seq = (
+        source_row_pages if source_row_pages is not None else (None,) * len(sources)
+    )
+    columns_seq = (
+        source_columns if source_columns is not None else (None,) * len(sources)
+    )
+    slot_mask = 0
+    pages_mask = 0
+    for g, (r_idx, r_pages) in enumerate(
+        zip(row_indices_seq, row_pages_seq, strict=True)
+    ):
+        if r_idx is not None:
+            slot_mask |= 1 << g
+        if r_pages is not None:
+            pages_mask |= 1 << g
+    # Dense groups reuse ``locations[0]`` (int64, stride 1) and ``lengths``
+    # (int32, stride 1) as unread typed pointers so dense and int64 slot-indexed
+    # launches share one compiled Triton kernel without recompiling.
+    dummy_row_indices = locations[0]
     groups = tuple(
         _GroupBuffers(
             source=source,
             source_stride=(source.stride(0), source.stride(1)),
-            columns=source.shape[1],
+            columns=(
+                source.shape[1] if cols is None else min(int(cols), source.shape[1])
+            ),
+            row_indices=r_idx if r_idx is not None else dummy_row_indices,
+            row_indices_stride=r_idx.stride(0) if r_idx is not None else 1,
+            row_pages=r_pages if r_pages is not None else lengths,
+            row_pages_stride=r_pages.stride(0) if r_pages is not None else 1,
             leaf_table=target[1] if target is not None else tables,
             leaf_lengths=target[0] if target is not None else lengths,
             leaf_strides=(
@@ -253,7 +493,9 @@ def triton_prepare_decode_tables(
                 else (0, 0, 0)
             ),
         )
-        for source, target in zip(sources, targets, strict=True)
+        for source, target, r_idx, r_pages, cols in zip(
+            sources, targets, row_indices_seq, row_pages_seq, columns_seq, strict=True
+        )
     )
     _decode_tables_kernel[
         (lengths.numel(), len(ratios), triton.cdiv(tables.shape[2], 256))
@@ -267,6 +509,8 @@ def triton_prepare_decode_tables(
         lengths,
         actual_bs,
         tokens_per_req,
+        slot_mask,
+        pages_mask,
         RATIOS=ratios,
         ATOM_PAGES=atom_pages_per_block,
         PAGES=pages,
