@@ -731,6 +731,7 @@ def _mm_traits(
         "b_layout": b_layout,
         "a_contiguous": online_contiguous_a or A.is_contiguous(),
         "a_inner_stride_one": online_contiguous_a or A.stride(-1) == 1,
+        "a_rank": A.ndim,
         "a_scales_inner_stride_one": (A_scales is None or A_scales.stride(-1) == 1),
         "a_scales_layout": _scales_major(A_scales),
         "b_contiguous": B.is_contiguous(),
@@ -790,6 +791,17 @@ def _mm_traits(
         traits["operands_aligned_32"] = A.data_ptr() % 32 == B.data_ptr() % 32 == 0
         traits["out_aligned_32"] = out is None or out.data_ptr() % 32 == 0
     return traits
+
+
+def _mm_weight_layout(B: torch.Tensor, K: int, quant: str | None) -> str:
+    """How ``mm`` reads ``B``: ``"NK"`` (``[N, K]``) or ``"KN"`` (``[K, N]``).
+
+    An unquantized weight is ``[N, K]``. A quantized one is told apart by its
+    shape, and read as ``[K, N]`` when it is square.
+    """
+    if quant in (None, "none") and B.shape[-1] == K:
+        return "NK"
+    return "KN" if B.shape[0] == K else "NK"
 
 
 def mm_activation_scale_layout(
@@ -910,7 +922,7 @@ def _mm_selected_kernel_name(
     :func:`mm`."""
     M, K = A.shape
     # mm's own reading of B's layout and width.
-    b_layout = "KN" if B.shape[0] == K else "NK"
+    b_layout = _mm_weight_layout(B, K, quant)
     N = B.shape[-1] if b_layout == "KN" else B.shape[0]
     traits = _mm_traits(
         A,
@@ -1089,7 +1101,7 @@ def mm(
         N = B.shape[0]
     else:
         K = A.shape[-1]
-        b_layout = "KN" if B.shape[0] == K else "NK"
+        b_layout = _mm_weight_layout(B, K, quant)
         N = B.shape[-1] if b_layout == "KN" else B.shape[0]
 
     if prepacked_scales:
