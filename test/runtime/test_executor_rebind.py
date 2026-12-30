@@ -384,33 +384,20 @@ def test_arming_draft_trees_tells_the_input_buffers_whether_the_drafter_reads_th
     assert executor.input_buffers.reads_mean_context_len is reads
 
 
-@pytest.mark.parametrize(
-    "draft_tree, pp_size, depth, refused",
-    [
-        (True, 1, 1, None),
-        (True, 1, 0, None),
-        (False, 1, 1, "draft trees only"),
-        (True, 2, 1, "PP=1"),
-        (True, 1, 2, "PP=1"),
-    ],
-)
-def test_a_drafter_reads_the_mean_context_only_where_the_buffers_track_it(
-    draft_tree, pp_size, depth, refused
-):
+@pytest.mark.parametrize("draft_tree", [True, False])
+def test_a_drafter_reads_the_mean_context_only_on_draft_trees(draft_tree):
     """The executor refuses a drafter that reads the batch's mean context
-    length off draft trees or past one pipeline stage and one forward in
-    flight; a drafter that does not read it is never refused."""
+    length off draft trees, where the input buffers do not compute it; a
+    drafter that does not read it is never refused."""
     executor = ModelExecutor.__new__(ModelExecutor)
-    executor.config = SimpleNamespace(
-        spec_draft_tree=draft_tree, pp_size=pp_size, overlap_schedule_depth=depth
-    )
+    executor.config = SimpleNamespace(spec_draft_tree=draft_tree)
     executor.drafter = Mock(reads_mean_context_len=False)
     executor._check_mean_context_reader()
     executor.drafter = Mock(reads_mean_context_len=True)
-    if refused is None:
+    if draft_tree:
         executor._check_mean_context_reader()
         return
-    with pytest.raises(NotImplementedError, match=refused):
+    with pytest.raises(NotImplementedError, match="draft trees only"):
         executor._check_mean_context_reader()
 
 

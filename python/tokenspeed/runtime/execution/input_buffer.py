@@ -20,9 +20,8 @@
 
 from __future__ import annotations
 
-from collections import deque
 from itertools import accumulate, compress
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -57,15 +56,6 @@ if TYPE_CHECKING:
 logger = get_colorful_logger(__name__)
 
 
-class _DecodeContextCopy(NamedTuple):
-    """A decode staging's summed seq lens on their way to the host."""
-
-    event: torch.Event  # recorded behind the copy
-    total: torch.Tensor  # pinned int64: the rows' cached and forward tokens
-    rows: int
-    tokens: int  # the forward's
-
-
 class InputBuffers:
     """
     ForwardContext tensor data source, read-only after fill. Holds only
@@ -96,17 +86,9 @@ class InputBuffers:
         self.all_extends_mid_chunk = False
         # The last staged batch's request pool rows, on the host.
         self.req_pool_indices_host: tuple[int, ...] = ()
-        # The last staged batch's mean cached length, on the host
-        # (_stage_mean_context_len; 0 when no drafter reads it): an estimate
-        # for performance hints only, whose decode part lags two stagings.
+        # The last staged batch's mean context length, on the host
+        # (_mean_context_len; 0 when no drafter reads it).
         self.mean_context_len = 0
-        # Its decode rows' part: the mean cached length of the last decode
-        # batch the host read.
-        self._decode_context = 0
-        # The decode context copies of the last two stagings, oldest first
-        # (None: a staging that made none); _stage_mean_context_len takes the
-        # oldest and queues the new one.
-        self._context_copies: deque[_DecodeContextCopy | None] = deque((None, None))
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
@@ -509,50 +491,22 @@ class InputBuffers:
         )
         return decode_ids
 
-    def _stage_mean_context_len(
-        self,
-        context_copy: _DecodeContextCopy | None,
-        prefix_lens: Sequence[int],
+    @staticmethod
+    def _mean_context_len(
+        extend_prefix_lens: Sequence[int],
         input_lengths: Sequence[int],
-        batch_size: int,
-        num_extends: int,
+        decode_context_lens: Sequence[int],
     ) -> int:
-        """Once per staging: queues the staging's decode context copy
-        (``_copy_decode_context``; None: it made none) and returns the batch's
-        mean cached length: each extend row's tokens through its chunk, and
-        for the decode rows the mean the device held for the decode batch
-        staged two forwards before (a generated token's count is on the
-        device alone), the copy it takes off the queue. 0 when no drafter
-        reads it. ``ModelExecutor._check_mean_context_reader`` refuses the
-        configurations where that copy may not have landed.
-
-        The estimate is a performance hint only, never a bound: right after
-        a batch replacement, the new batch's first two decode stagings still
-        read the old batch's mean."""
-        if not self.reads_mean_context_len:
+        """A batch's mean context length, from its plan alone: each extend
+        row's tokens through its chunk, and each decode row's committed
+        tokens (``ForwardBatch.decode_context_lens``), which leave out what
+        the forwards in flight accept. A performance hint, never a bound."""
+        if not input_lengths:
             return 0
-        landed = self._context_copies.popleft()
-        self._context_copies.append(context_copy)
-        if landed is not None:
-            landed.event.synchronize()  # Landed: returns at once.
-            self._decode_context = (int(landed.total) - landed.tokens) // landed.rows
-        if batch_size == 0:
-            return 0
-        extends = sum(prefix_lens[:num_extends]) + sum(input_lengths[:num_extends])
-        decodes = (batch_size - num_extends) * self._decode_context
-        return (extends + decodes) // batch_size
-
-    def _copy_decode_context(
-        self, batch_size: int, total_tokens: int
-    ) -> _DecodeContextCopy:
-        """Copy the staged decode batch's summed seq lens (cached tokens and
-        this forward's) to the host without a wait, for the staging two
-        forwards on."""
-        total = torch.empty((), dtype=torch.int64, pin_memory=True)
-        total.copy_(self.seq_lens_buf[:batch_size].sum(), non_blocking=True)
-        event = torch.get_device_module(self.device).Event()
-        event.record()
-        return _DecodeContextCopy(event, total, batch_size, total_tokens)
+        extends = sum(extend_prefix_lens) + sum(
+            input_lengths[: len(extend_prefix_lens)]
+        )
+        return (extends + sum(decode_context_lens)) // len(input_lengths)
 
     def stage_input_buffers(
         self,
@@ -632,6 +586,10 @@ class InputBuffers:
                 for i in range(num_extends)
             )
         )
+        if self.reads_mean_context_len:
+            self.mean_context_len = self._mean_context_len(
+                extend_prefix_lens, input_lengths, forward_op.decode_context_lens
+            )
 
         if num_extends > 0:
             # Fresh bulk pinned per step (see _bulk_pinned: persistent staging races overlap scheduling).
@@ -673,8 +631,6 @@ class InputBuffers:
         # Get valid cache lengths for requests
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]
         input_lengths_device = self.input_lengths_buf[:batch_size]
-        # A decode-only staging's copy for the mean context length two on.
-        context_copy = None
 
         # Decode-only fast path: one fused Triton kernel writes positions and
         # seq_lens in a single launch and reads valid_cache_lengths[pool_idx]
@@ -715,8 +671,6 @@ class InputBuffers:
                 valid_cache_lengths=runtime_states.valid_cache_lengths,
                 uniform_input_length=total_tokens // batch_size,
             )
-            if self.reads_mean_context_len:
-                context_copy = self._copy_decode_context(batch_size, total_tokens)
             # Decode path's seq_lens / positions are done.
             valid_cache_lengths = None
         else:
@@ -743,9 +697,6 @@ class InputBuffers:
                 extend_seq_lens_sum=total_tokens,
                 out=self.positions_buf[:total_tokens],
             )
-        self.mean_context_len = self._stage_mean_context_len(
-            context_copy, extend_prefix_lens, input_lengths, batch_size, num_extends
-        )
 
         # Determine input_ids and forward_mode
         if num_extends > 0:

@@ -1058,30 +1058,15 @@ class ModelExecutor:
 
     def _check_mean_context_reader(self) -> None:
         """Refuse a drafter that reads the batch's mean context length
-        (``BaseDrafter.reads_mean_context_len``) where the input buffers'
-        estimate (``InputBuffers._stage_mean_context_len``) does not hold.
-        It needs draft trees, PP=1 and in-flight depth at most 1:
-
-        * Only draft trees hand the input buffers the flag, and they run no
-          mixed batches (``ServerArgs._validate_tree_speculation``), so
-          every staging with decode rows is decode-only and refreshes the
-          decode part.
-        * At in-flight depth at most 1, the decode batch staged two forwards
-          before has committed, so its copy has landed: the staging's event
-          wait returns at once, and every rank reads the same value. Under
-          PP, ``resolve_in_flight_depth`` returns the stage count."""
+        (``BaseDrafter.reads_mean_context_len``) off draft trees: only
+        ``_init_tree_spec`` tells the input buffers to compute it, so any
+        other drafter would read 0."""
         if self.drafter is None or not self.drafter.reads_mean_context_len:
             return
-        config = self.config
-        if not config.spec_draft_tree:
+        if not self.config.spec_draft_tree:
             raise NotImplementedError(
                 f"{type(self.drafter).__name__} reads the batch's mean context "
-                "length, which the input buffers track for draft trees only"
-            )
-        if config.pp_size != 1 or config.overlap_schedule_depth > 1:
-            raise NotImplementedError(
-                "the batch's mean context length requires PP=1 and in-flight "
-                f"depth <= 1: {config.pp_size=}, {config.overlap_schedule_depth=}"
+                "length, which the input buffers compute for draft trees only"
             )
 
     def _init_tree_spec(self, max_bs: int) -> None:
