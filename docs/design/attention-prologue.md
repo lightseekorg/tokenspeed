@@ -489,7 +489,8 @@ and the gate and writes K/V with the bits of the FP8 projection followed by
 `gqa_prologue`. A model takes it where `fp8_projection_prologue_folds` finds a
 kernel, with the head steps, cache target and query dtype its attention layer
 states (`PagedAttention.prologue_request`), and otherwise runs the two
-operators.
+operators. An override of `gqa_prologue` also selects the two operators, since
+the folded launch would bypass the kernel it names.
 
 `("attention", "mla_prologue")`: RoPE of the query and latent key parts,
 FP8 quantization of the query for an FP8 cache, and the latent write into a

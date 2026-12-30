@@ -47,6 +47,11 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.warmup import (
+    compile_registered_variants,
+    kernel_launcher,
+    register_triton_warmup,
+)
 
 if current_platform().is_cdna4:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8 import skinny
@@ -134,7 +139,7 @@ def _norm_rotate(
     inv_rms = gl.rsqrt(gl.sum(rows * rows, axis=1) / 64 + EPS)
     w = cdna4.buffer_load(
         ptr=weight_ptr, offsets=gl.arange(0, 64, gl.SliceLayout(0, layout))
-    )
+    ).to(gl.float32)
     rows = rows * inv_rms[:, None]
     rows = rows * w[None, :]
     if ROPE:
@@ -427,6 +432,7 @@ def gluon_fp8_projection_prologue_gfx950(
     rotary: Rotary | None,
     cache: HeadKVCache,
     query_dtype: torch.dtype,
+    compile_only: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     rows, hidden = codes.shape
     columns = weight.shape[0]
@@ -438,30 +444,20 @@ def gluon_fp8_projection_prologue_gfx950(
     q, k, v, gate = projected.split(widths, -1)
     # The prologue reads the parts, not these rows, but its request is the same.
     check_gqa_request(q, k, v, norm, rotary, cache)
-    split_k = skinny._SKINNY_FP8_CONFIGS[(columns, hidden)][0]
-    tiles = columns // skinny.SKINNY_FP8_BLOCK_N
-    parts = skinny._get_partial_scratch(
-        codes.device,
-        tiles,
-        split_k,
-        skinny.SKINNY_FP8_BLOCK_N,
-        skinny.SKINNY_FP8_PARTIAL_M,
-    )
-    skinny._check_aligned(A=codes, A_scales=scales, B=weight, B_scales=weight_scales)
-    row_tile = next(t for t in skinny.SKINNY_FP8_ROW_TILES if rows <= t)
-    skinny.gluon_mm_fp8_skinny_gfx950[(tiles * split_k,)](
-        codes,
-        weight,
-        parts,
-        rows,
-        *skinny._main_constexprs(columns, hidden, row_tile),
-        num_warps=skinny._main_warps(row_tile),
-    )
+    if compile_only:
+        # Nothing runs. The parts pointer is not specialized: any FP32 tensor.
+        parts = torch.empty(1, dtype=torch.float32, device=codes.device)
+        split_k = skinny.gluon_mm_fp8_skinny_split_k_gfx950(columns, hidden)
+    else:
+        # Checks the GEMM operands as the standalone skinny GEMM does.
+        parts, split_k = skinny.launch_gluon_mm_fp8_skinny_parts_gfx950(
+            codes, scales, weight, weight_scales
+        )
     # A NoPE layer reads neither table nor positions.
     table = norm.q_weight if rotary is None else rotary.cos_sin_cache
     # The Triton prologue's rows a program: they fix the head norm's sum order.
     block_t = 8 if rows <= 64 else 16
-    fp8_parts_prologue[(triton.cdiv(rows, block_t), 2 * q_heads + kv_heads)](
+    args = (
         parts.view(-1),
         scales,
         weight_scales,
@@ -481,6 +477,8 @@ def gluon_fp8_projection_prologue_gfx950(
         cache.k_cache.stride(-3),
         cache.k_cache.stride(-2),
         gate.stride(0),
+    )
+    options = dict(
         COS_SIN_STRIDE=0 if rotary is None else table.stride(0),
         N=columns,
         PARTIAL_M=skinny.SKINNY_FP8_PARTIAL_M,
@@ -492,4 +490,13 @@ def gluon_fp8_projection_prologue_gfx950(
         BLOCK_T=block_t,
         num_warps=4,
     )
+    if compile_only:
+        compile_registered_variants(fp8_parts_prologue, *args, **options)
+    else:
+        grid = (triton.cdiv(rows, block_t), 2 * q_heads + kv_heads)
+        kernel_launcher(fp8_parts_prologue, grid)(*args, **options)
     return query, gate
+
+
+# Both row tiles: decode capture or the startup decode may reach only one.
+register_triton_warmup(fp8_parts_prologue, variants=({"BLOCK_T": (8, 16)},))

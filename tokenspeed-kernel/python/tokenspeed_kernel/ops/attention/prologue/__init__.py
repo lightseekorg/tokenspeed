@@ -229,6 +229,7 @@ def gqa_prologue(
 
 def _select_projection_prologue(
     num_tokens: int,
+    rows_dtype: torch.dtype,
     weight: torch.Tensor,
     *,
     norm: HeadNorm | None,
@@ -241,6 +242,18 @@ def _select_projection_prologue(
     # ``cache`` may be another target kind (MLA's); no kernel serves those.
     if not isinstance(cache, HeadKVCache) or not isinstance(norm, HeadNorm | None):
         raise NoKernelFoundError("fp8_projection_prologue takes per-head K/V rows")
+    # The weight rows are Q | K | V | gate, the gate as wide as Q.
+    kv_columns = 2 * cache.k_cache.shape[-2] * cache.head_dim
+    if (
+        weight.ndim != 2
+        or not weight.is_contiguous()
+        or weight.shape[0] <= kv_columns
+        or (weight.shape[0] - kv_columns) % (2 * cache.head_dim)
+    ):
+        raise NoKernelFoundError(
+            f"fp8_projection_prologue needs a contiguous Q | K | V | gate weight "
+            f"with {kv_columns} K/V rows, got {tuple(weight.shape)}"
+        )
     traits = {
         "num_tokens": num_tokens,
         "num_columns": weight.shape[0],
@@ -258,17 +271,31 @@ def _select_projection_prologue(
         "rope_style": "none" if rotary is None else rotary.style.value,
         "rope_table_below_2gb": rotary is None or rotary.cos_sin_cache.nbytes < 2**31,
     }
-    return select_kernel(
+    kernel = select_kernel(
         "attention",
         "fp8_projection_prologue",
         format_signature(
-            rows=dense_tensor_format(torch.float8_e4m3fn),
+            rows=dense_tensor_format(rows_dtype),
             weight=dense_tensor_format(weight.dtype),
         ),
         traits=traits,
         solution=solution,
         override=override,
     )
+    # An override skips the trait checks; the kernels drop inputs their
+    # traits exclude, such as a norm weight offset.
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    if not (
+        (spec.family, spec.mode) == ("attention", "fp8_projection_prologue")
+        and spec.capability.satisfied_by(current_platform())
+        and spec_matches_traits(spec, traits)
+        and spec_matches_shape_traits(spec, traits)
+    ):
+        raise NoKernelFoundError(
+            f"{kernel.name} does not serve attention.fp8_projection_prologue "
+            f"with {traits}"
+        )
+    return kernel
 
 
 def fp8_projection_prologue_folds(
@@ -282,7 +309,8 @@ def fp8_projection_prologue_folds(
     solution: str | None,
     override: str | None,
 ) -> bool:
-    """Whether :func:`fp8_projection_prologue` takes this request.
+    """Whether :func:`fp8_projection_prologue` takes this request, with the
+    rows quantized to FP8 E4M3.
 
     Args:
         num_tokens: Rows of the forward.
@@ -294,6 +322,7 @@ def fp8_projection_prologue_folds(
     try:
         _select_projection_prologue(
             num_tokens,
+            torch.float8_e4m3fn,
             weight,
             norm=norm,
             rotary=rotary,
@@ -319,6 +348,7 @@ def fp8_projection_prologue(
     query_dtype: torch.dtype,
     solution: str | None,
     override: str | None,
+    compile_only: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The FP8 packed projection with the GQA prologue folded in.
 
@@ -335,6 +365,11 @@ def fp8_projection_prologue(
         norm, rotary, cache, query_dtype: As :func:`gqa_prologue` takes them.
         solution: Optional registered solution name.
         override: Optional exact registered kernel name.
+        compile_only: Compile what the kernel selects at any row count and
+            launch nothing, for a startup that serves no row count in its
+            window. Only the dtypes and shapes of ``codes`` and ``scales``
+            count; the K/V rows are not written and the returned rows are
+            unset.
 
     Returns:
         The query ``[num_tokens, Q]`` in ``query_dtype`` and the BF16 gate
@@ -342,6 +377,7 @@ def fp8_projection_prologue(
     """
     kernel = _select_projection_prologue(
         codes.shape[0],
+        codes.dtype,
         weight,
         norm=norm,
         rotary=rotary,
@@ -374,6 +410,7 @@ def fp8_projection_prologue(
             rotary=rotary,
             cache=cache,
             query_dtype=query_dtype,
+            compile_only=compile_only,
         )
 
 
