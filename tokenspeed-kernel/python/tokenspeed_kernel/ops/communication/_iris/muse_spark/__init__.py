@@ -21,6 +21,8 @@
 
 """Muse Spark's prepared TP4/TP8 policy and decoder fusions."""
 
+import enum
+
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import triton
@@ -190,6 +192,19 @@ _MUSE_MOETAIL_MAX_ROWS = 8
 # (80 * 4096 = 327,680 elements) with zero extra heap; senders use 64-row blocks.
 _MUSE_MOETAIL_TP4_MAX_ROWS = 160
 _MUSE_MOETAIL_PARTS_BLOCK_M = 64
+
+
+class _MoetailProjection(enum.Enum):
+    """Who projects this rank's columns for the fused MLP boundary."""
+
+    # The exchange launch's senders, with a column GEMV.
+    GEMV = enum.auto()
+    # A GEMM before the exchange launch, which reads the finished columns.
+    COLUMNS = enum.auto()
+    # The skinny GEMM's main launch; the senders sum its split-K partials.
+    PARTIALS = enum.auto()
+
+
 # Most decode rows of the fused sliding attention tail: 8 and 16 verify rows
 # (one or two requests). Its two-shot shards rows, so rows are a multiple of 8.
 _MUSE_ATTNTAIL_MAX_ROWS = 16
@@ -3009,11 +3024,9 @@ class MuseIrisState:
     ) -> None:
         """Compile the TP4/TP8 column-sharded MLP boundary kernels without peer sync.
 
-        Warms ``iris_columns_lamport_allgather_muse_moetail`` (TP8 up to 64 rows;
-        TP4 up to 32 rows), ``iris_parts_lamport_allgather_muse_moetail`` (TP4
-        33-160 rows), both intermediate-layer ``HAS_PRE=True`` (with and without
-        ``WRITE_FP8`` at TP4) and last-layer ``HAS_PRE=False`` forms, plus the
-        local column-shard projection kernels.
+        Covers every row bucket of the three ``_MoetailProjection`` launches in
+        the intermediate-layer (``HAS_PRE=True``) and last-layer forms, and the
+        GEMMs that project the columns past ``_MUSE_MOETAIL_MAX_ROWS`` rows.
         """
         reduction = self.reduction
         if not (
@@ -3039,22 +3052,16 @@ class MuseIrisState:
         out_b = torch.empty(
             (1, _MUSE_BOUNDARY_WIDTH), dtype=torch.bfloat16, device=device
         )
-        out_fp8 = torch.empty(
-            (1, _MUSE_BOUNDARY_WIDTH), dtype=torch.float8_e4m3fn, device=device
-        )
-        out_scale = torch.empty((1,), dtype=torch.float32, device=device)
-        variants: list[tuple[bool, torch.Tensor, float, float, bool]] = [
-            (False, post_weight, 0.0, 0.0, False)
+        variants: list[tuple[bool, torch.Tensor, float, float]] = [
+            (False, post_weight, 0.0, 0.0)
         ]
         if pre_weight is not None:
-            variants.append((True, pre_weight, pre_eps, pre_weight_offset, False))
-            if self.world_size == 4:
-                variants.append((True, pre_weight, pre_eps, pre_weight_offset, True))
+            variants.append((True, pre_weight, pre_eps, pre_weight_offset))
         col_buckets = (16, 32, 64) if self.world_size == 8 else (16, 32)
         for block_m in col_buckets:
             if block_m * local_width > reduction.lamport_capacity:
                 continue
-            for has_pre, pre_w, p_eps, p_off, w_fp8 in variants:
+            for has_pre, pre_w, p_eps, p_off in variants:
                 iris_columns_lamport_allgather_muse_moetail.warmup(
                     cols,
                     reduction.lamport_region,
@@ -3067,8 +3074,6 @@ class MuseIrisState:
                     pre_w,
                     out_s,
                     out_b if has_pre else cols,
-                    out_fp8,
-                    out_scale,
                     1,
                     grid=(1,),
                     RANK=rank,
@@ -3082,7 +3087,6 @@ class MuseIrisState:
                     PRE_EPS=p_eps,
                     PRE_WEIGHT_OFFSET=p_off,
                     HAS_PRE=has_pre,
-                    WRITE_FP8=w_fp8,
                     PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
                     num_warps=16,
                 )
@@ -3090,6 +3094,48 @@ class MuseIrisState:
         dummy_w = torch.zeros(
             (local_width, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
         )
+        block_k, waves = gluon_rowcta_bf16_gemv_geometry_gfx950(
+            _MUSE_BOUNDARY_WIDTH, _MUSE_ROUTE_WIDTH
+        )
+        dummy_x1 = torch.zeros(
+            (1, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
+        )
+        block_m = 1
+        while block_m <= _MUSE_MOETAIL_MAX_ROWS:
+            for has_pre, pre_w, p_eps, p_off in variants:
+                iris_fused_gemv_lamport_allgather_muse_moetail.warmup(
+                    dummy_x1,
+                    dummy_w,
+                    reduction.lamport_region,
+                    reduction.lamport_epochs,
+                    reduction.lamport_peer_addresses[: self.world_size],
+                    stream,
+                    post_weight,
+                    alpha,
+                    beta,
+                    pre_w,
+                    out_s,
+                    out_b if has_pre else dummy_x1,
+                    1,
+                    grid=(1,),
+                    RANK=rank,
+                    WORLD_SIZE=self.world_size,
+                    K=_MUSE_ROUTE_WIDTH,
+                    LOCAL_WIDTH=local_width,
+                    MAX_ELEMENTS=reduction.lamport_capacity,
+                    BLOCK_M=block_m,
+                    BLOCK_K=block_k,
+                    WAVES_PER_OUTPUT=waves,
+                    POST_EPS=post_eps,
+                    POST_WEIGHT_OFFSET=post_weight_offset,
+                    PRE_EPS=p_eps,
+                    PRE_WEIGHT_OFFSET=p_off,
+                    HAS_PRE=has_pre,
+                    PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
+                    num_warps=16,
+                    **extern_compile_options(),
+                )
+            block_m *= 2
         if 16 * local_width <= reduction.lamport_capacity and (
             supports_gluon_mm_a16w16_column_shard_gfx950(
                 16, _MUSE_BOUNDARY_WIDTH, local_width, _MUSE_ROUTE_WIDTH
@@ -3124,7 +3170,14 @@ class MuseIrisState:
             partials, split_k = launch_gluon_mm_a16w16_skinny_parts_gfx950(
                 skinny_x, dummy_w
             )
-            for has_pre, pre_w, p_eps, p_off, w_fp8 in variants:
+            fp8 = torch.empty(
+                (1, _MUSE_BOUNDARY_WIDTH), dtype=torch.float8_e4m3fn, device=device
+            )
+            scale = torch.empty((1,), dtype=torch.float32, device=device)
+            forms = [(*variant, False) for variant in variants]
+            if pre_weight is not None:
+                forms.append((True, pre_weight, pre_eps, pre_weight_offset, True))
+            for has_pre, pre_w, p_eps, p_off, w_fp8 in forms:
                 iris_parts_lamport_allgather_muse_moetail.warmup(
                     partials,
                     reduction.lamport_region,
@@ -3137,8 +3190,8 @@ class MuseIrisState:
                     pre_w,
                     out_s,
                     out_b if has_pre else post_weight,
-                    out_fp8,
-                    out_scale,
+                    fp8 if w_fp8 else post_weight,
+                    scale if w_fp8 else alpha,
                     1,
                     grid=(1,),
                     RANK=rank,
@@ -3477,7 +3530,50 @@ class MuseIrisState:
         )
         return out_stream, pre_fp32, pre_bf16
 
-    def _moetail_geometry(
+    def _moetail_rows_projection(self, rows: int) -> _MoetailProjection | None:
+        """Return who projects ``rows`` in the fused tail, or None past its rows."""
+        reduction = self.reduction
+        if (
+            not current_platform().is_cdna4
+            or self.world_size not in (4, 8)
+            or rows < 1
+            or reduction.lamport_region is None
+        ):
+            return None
+        local_width = _MUSE_BOUNDARY_WIDTH // self.world_size
+        bucket_fits = (
+            1 << (rows - 1).bit_length()
+        ) * local_width <= reduction.lamport_capacity
+        if rows <= _MUSE_MOETAIL_MAX_ROWS:
+            # Senders repeat the replicated GEMV's per-output reduction, each
+            # storing an even number of outputs in its 16 subgroups.
+            block_k, waves = gluon_rowcta_bf16_gemv_geometry_gfx950(
+                _MUSE_BOUNDARY_WIDTH, _MUSE_ROUTE_WIDTH
+            )
+            fits = (
+                bucket_fits
+                and 8 % waves == 0
+                and block_k % (64 * waves) == 0
+                and _MUSE_ROUTE_WIDTH % block_k == 0
+            )
+            return _MoetailProjection.GEMV if fits else None
+        if self.world_size == 8:
+            fits = rows <= _MUSE_MOETAIL_COLUMN_MAX_ROWS and bucket_fits
+            return _MoetailProjection.COLUMNS if fits else None
+        if supports_gluon_mm_a16w16_column_shard_gfx950(
+            rows, _MUSE_BOUNDARY_WIDTH, local_width, _MUSE_ROUTE_WIDTH
+        ):
+            return _MoetailProjection.COLUMNS if bucket_fits else None
+        fits = (
+            rows <= _MUSE_MOETAIL_TP4_MAX_ROWS
+            and rows * local_width <= reduction.lamport_capacity
+            and supports_gluon_mm_a16w16_skinny_parts_gfx950(
+                rows, local_width, _MUSE_ROUTE_WIDTH
+            )
+        )
+        return _MoetailProjection.PARTIALS if fits else None
+
+    def _moetail_projection(
         self,
         rows: int,
         weight: torch.Tensor,
@@ -3486,33 +3582,11 @@ class MuseIrisState:
         alpha: torch.Tensor,
         beta: torch.Tensor,
         pre_weight: torch.Tensor | None,
-    ) -> tuple[int, int] | None:
-        """Return the senders' geometry if the fused tail applies, else None.
-
-        The geometry is the column GEMV's (BLOCK_K, WAVES_PER_OUTPUT); above
-        ``_MUSE_MOETAIL_MAX_ROWS`` rows a column-shard GEMM projects the rows
-        instead and the geometry is unused: (0, 0) when the exchange launch
-        reads its finished columns, (-1, 0) when that launch sums the skinny
-        GEMM's split-K partials.
-        """
-        reduction = self.reduction
-        max_rows = (
-            _MUSE_MOETAIL_COLUMN_MAX_ROWS
-            if self.world_size == 8
-            else _MUSE_MOETAIL_TP4_MAX_ROWS
-        )
-        local_width = _MUSE_BOUNDARY_WIDTH // self.world_size
-        capacity_needed = (
-            rows * local_width
-            if self.world_size == 4 and rows > _MUSE_MOETAIL_MAX_ROWS
-            else (1 << (rows - 1).bit_length()) * local_width
-        )
+    ) -> _MoetailProjection | None:
+        """Return who projects ``rows`` in the fused tail, or None if it does not apply."""
+        projection = self._moetail_rows_projection(rows)
         if (
-            not current_platform().is_cdna4
-            or self.world_size not in (4, 8)
-            or not 1 <= rows <= max_rows
-            or reduction.lamport_region is None
-            or capacity_needed > reduction.lamport_capacity
+            projection is None
             or weight.shape != (_MUSE_BOUNDARY_WIDTH, _MUSE_ROUTE_WIDTH)
             or weight.dtype != torch.bfloat16
             or weight.device != self.all_reduce.device
@@ -3536,24 +3610,7 @@ class MuseIrisState:
             for value, dtype in vectors
         ):
             return None
-        if rows > _MUSE_MOETAIL_MAX_ROWS:
-            if self.world_size == 8:
-                return 0, 0
-            if supports_gluon_mm_a16w16_column_shard_gfx950(
-                rows, weight.shape[0], local_width, weight.shape[1]
-            ):
-                return 0, 0
-            if supports_gluon_mm_a16w16_skinny_parts_gfx950(
-                rows, local_width, weight.shape[1]
-            ):
-                return -1, 0
-            return None
-        # Senders repeat the replicated GEMV's per-output reduction, each
-        # storing an even number of outputs in its 16 subgroups.
-        block_k, waves = gluon_rowcta_bf16_gemv_geometry_gfx950(*weight.shape)
-        if 8 % waves or block_k % (64 * waves) or _MUSE_ROUTE_WIDTH % block_k:
-            return None
-        return block_k, waves
+        return projection
 
     def can_gemv_all_gather_boundary(
         self,
@@ -3573,7 +3630,7 @@ class MuseIrisState:
         ``_MUSE_MOETAIL_TP4_MAX_ROWS``.
         """
         return (
-            self._moetail_geometry(
+            self._moetail_projection(
                 rows, weight, stream, post_weight, alpha, beta, pre_weight
             )
             is not None
@@ -3582,10 +3639,9 @@ class MuseIrisState:
     def gemv_all_gather_boundary_writes_fp8(self, rows: int) -> bool:
         """Whether ``gemv_all_gather_boundary`` can write the FP8 rows of ``rows``.
 
-        ``warmup_moetail_boundary`` compiles the FP8 forms at TP4 only, and the
-        launch that projects in its senders has none.
+        Only the launch that sums the skinny GEMM's partials has that form.
         """
-        return self.world_size == 4 and rows > _MUSE_MOETAIL_MAX_ROWS
+        return self._moetail_rows_projection(rows) is _MoetailProjection.PARTIALS
 
     def gemv_all_gather_boundary(
         self,
@@ -3620,10 +3676,10 @@ class MuseIrisState:
         also writes per-row FP8 E4M3 codes and FP32 scale in the same launch,
         matching ``post_norm_residual_pre_norm_bf16_fp8`` bit for bit.
         """
-        geometry = self._moetail_geometry(
+        projection = self._moetail_projection(
             x.shape[0], weight, stream, post_weight, alpha, beta, pre_weight
         )
-        assert geometry is not None
+        assert projection is not None
         rows = x.shape[0]
         assert x.shape == (rows, _MUSE_ROUTE_WIDTH) and x.dtype == torch.bfloat16
         assert x.is_contiguous() and x.device == weight.device
@@ -3631,11 +3687,9 @@ class MuseIrisState:
             pre_weight is None or not self.gemv_all_gather_boundary_writes_fp8(rows)
         ):
             raise ValueError(
-                f"the FP8 rows need TP4, a next norm and more than "
-                f"{_MUSE_MOETAIL_MAX_ROWS} rows, got TP{self.world_size}, "
-                f"{rows} rows, {pre_weight is not None=}"
+                f"the FP8 rows need the skinny GEMM's partials and a next norm, "
+                f"got TP{self.world_size}, {rows} rows, {pre_weight is not None=}"
             )
-        block_k, waves = geometry
         if pre_weight is None:
             # Unused without a next norm: one specialization for every caller.
             pre_eps = pre_weight_offset = 0.0
@@ -3648,18 +3702,16 @@ class MuseIrisState:
             if pre_weight is not None
             else None
         )
-        pre_fp8_pair: tuple[torch.Tensor, torch.Tensor] | None = None
-        if write_fp8:
-            pre_fp8 = torch.empty(
-                stream.shape, dtype=torch.float8_e4m3fn, device=stream.device
-            )
-            pre_scale = torch.empty((rows,), dtype=torch.float32, device=stream.device)
-            pre_fp8_pair = (pre_fp8, pre_scale)
-        else:
-            pre_fp8 = torch.empty(0, dtype=torch.float8_e4m3fn, device=stream.device)
-            pre_scale = alpha
         local_weight = weight[rank * local_width : (rank + 1) * local_width]
-        if block_k == -1:
+        if projection is _MoetailProjection.PARTIALS:
+            pre_fp8_pair: tuple[torch.Tensor, torch.Tensor] | None = None
+            if write_fp8:
+                pre_fp8_pair = (
+                    torch.empty(
+                        stream.shape, dtype=torch.float8_e4m3fn, device=stream.device
+                    ),
+                    torch.empty((rows,), dtype=torch.float32, device=stream.device),
+                )
             partials, split_k = launch_gluon_mm_a16w16_skinny_parts_gfx950(
                 x, local_weight
             )
@@ -3678,8 +3730,8 @@ class MuseIrisState:
                 pre_weight if pre_weight is not None else post_weight,
                 out_stream,
                 pre_bf16 if pre_bf16 is not None else post_weight,
-                pre_fp8,
-                pre_scale,
+                pre_fp8_pair[0] if pre_fp8_pair is not None else post_weight,
+                pre_fp8_pair[1] if pre_fp8_pair is not None else alpha,
                 rows,
                 RANK=rank,
                 WORLD_SIZE=self.world_size,
@@ -3699,7 +3751,7 @@ class MuseIrisState:
                 num_warps=16,
             )
             return out_stream, pre_bf16, pre_fp8_pair
-        if rows > _MUSE_MOETAIL_MAX_ROWS:
+        if projection is _MoetailProjection.COLUMNS:
             from tokenspeed_kernel.ops.gemm import mm
 
             columns = torch.empty(
@@ -3714,9 +3766,11 @@ class MuseIrisState:
                 if result.data_ptr() != columns.data_ptr():
                     columns.copy_(result)
             outputs = _MUSE_MOETAIL_COLUMN_OUTPUTS
-            block_m = 1 << (rows - 1).bit_length()
-            senders = triton.cdiv(rows, block_m) * (local_width // outputs)
-            iris_columns_lamport_allgather_muse_moetail[(senders + rows,)](
+            # Sixteen-subgroup senders of `outputs` columns each, then one
+            # reducer per row.
+            iris_columns_lamport_allgather_muse_moetail[
+                (local_width // outputs + rows,)
+            ](
                 columns,
                 reduction.lamport_region,
                 reduction.lamport_epochs,
@@ -3730,25 +3784,23 @@ class MuseIrisState:
                 # Unused without a next norm: pass this launch's own columns, as
                 # the warmup does, so the compiled form does not depend on `x`.
                 pre_bf16 if pre_bf16 is not None else columns,
-                pre_fp8,
-                pre_scale,
                 rows,
                 RANK=rank,
                 WORLD_SIZE=self.world_size,
                 LOCAL_WIDTH=local_width,
                 MAX_ELEMENTS=reduction.lamport_capacity,
-                BLOCK_M=block_m,
+                BLOCK_M=1 << (rows - 1).bit_length(),
                 OUTPUTS=outputs,
                 POST_EPS=post_eps,
                 POST_WEIGHT_OFFSET=post_weight_offset,
                 PRE_EPS=pre_eps,
                 PRE_WEIGHT_OFFSET=pre_weight_offset,
                 HAS_PRE=pre_weight is not None,
-                WRITE_FP8=write_fp8,
                 PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
                 num_warps=16,
             )
-            return out_stream, pre_bf16, pre_fp8_pair
+            return out_stream, pre_bf16, None
+        block_k, waves = gluon_rowcta_bf16_gemv_geometry_gfx950(*weight.shape)
         # Sixteen-subgroup programs of 16 // waves outputs each, then one
         # reducer per row.
         iris_fused_gemv_lamport_allgather_muse_moetail[

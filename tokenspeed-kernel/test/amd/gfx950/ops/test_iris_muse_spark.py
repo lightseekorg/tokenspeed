@@ -3379,7 +3379,7 @@ def _muse_moetail_worker(rank, world_size, device):
     the replicated decode GEMM. Past 32 rows each rank projects its column shard
     first: TP8 up to 64 rows via ``gemm.mm``, TP4 up to 160 rows via the skinny
     GEMM's split-K partials, which the senders sum. TP4 also writes the FP8 rows
-    past 8 rows. Row counts cover every TP8 power-of-two bucket and odd counts.
+    past 32 rows. Row counts cover every TP8 power-of-two bucket and odd counts.
     Two layers alternate weights and next norms, one rank lags, row counts
     interleave in one graph, and the stage counters start at the last stage so
     eager calls and replays wrap them.
@@ -3452,7 +3452,7 @@ def _muse_moetail_worker(rank, world_size, device):
                 torch.cuda._sleep(20000)
             pre_eps = 1e-6 if pres[layer] is not None else 0.0
             pre_off = 1.0 if pres[layer] is not None else 0.0
-            write_fp8 = world_size == 4 and rows > 8 and pres[layer] is not None
+            write_fp8 = world_size == 4 and rows > 32 and pres[layer] is not None
             outputs.append(
                 state.gemv_all_gather_boundary(
                     xs[rows][layer],
@@ -3501,7 +3501,7 @@ def _muse_moetail_worker(rank, world_size, device):
             return total.bfloat16()
 
         for layer, (out_stream, pre_bf16, pre_fp8_pair) in enumerate(outputs):
-            write_fp8 = world_size == 4 and rows > 8 and pres[layer] is not None
+            write_fp8 = world_size == 4 and rows > 32 and pres[layer] is not None
             if rows <= 32:
                 expected = _muse_moetail_reference(
                     xs[rows][layer],
@@ -3646,7 +3646,7 @@ def _muse_moetail_worker(rank, world_size, device):
     if world_size == 8:
         # The warmup compiles no FP8 form at TP8, so a caller must not get one.
         assert not state.gemv_all_gather_boundary_writes_fp8(64)
-        with pytest.raises(ValueError, match="FP8 rows need TP4"):
+        with pytest.raises(ValueError, match="FP8 rows need the skinny GEMM"):
             state.gemv_all_gather_boundary(
                 xs[64][0],
                 weights[0],
@@ -3664,7 +3664,7 @@ def _muse_moetail_worker(rank, world_size, device):
     else:
         assert [
             rows for rows in counts if state.gemv_all_gather_boundary_writes_fp8(rows)
-        ] == [rows for rows in counts if rows > 8]
+        ] == [rows for rows in counts if rows > 32]
 
     # Production-equivalent first eager calls across all column-shard widths
     # must trigger zero Triton/Gluon compilations across gather and GEMMs.
@@ -3674,7 +3674,7 @@ def _muse_moetail_worker(rank, world_size, device):
         for rows in counts:
             advanced = (tiles < rows * 8192 // world_size // 512).int() * 2
             before = reduction.lamport_epochs.clone()
-            if phase == 0 and rows > 8:
+            if phase == 0:
                 with assert_no_triton_compile():
                     outputs = step(rows)
             else:

@@ -39,6 +39,10 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_sanitize_lamport_bf16,
     _iris_subgroup_any,
 )
+from tokenspeed_kernel.ops.quantization._triton_fp8_rows import (
+    FP8_E4M3_MAX,
+    FP8_ROW_SCALE_MIN,
+)
 from tokenspeed_kernel.platform import current_platform
 
 if current_platform().is_cdna4:
@@ -129,7 +133,6 @@ def iris_muse_moetail_project_staged(
 @gluon.jit
 def iris_muse_moetail_load_columns(
     y_ptr,
-    first_row,
     first_output,
     M,
     LOCAL_WIDTH: gl.constexpr,
@@ -137,13 +140,13 @@ def iris_muse_moetail_load_columns(
     OUTPUTS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
-    """Load outputs [first_output, first_output + OUTPUTS) of rows [first_row, first_row + BLOCK_M).
+    """Load outputs [first_output, first_output + OUTPUTS) of every row of y [M, LOCAL_WIDTH].
 
     Returns:
         BF16 [BLOCK_M, OUTPUTS] in the send layout.
     """
     layout: gl.constexpr = _send_layout(OUTPUTS, NUM_WARPS)
-    rows = first_row + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, layout))
+    rows = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, layout))
     outputs = first_output + gl.arange(0, OUTPUTS, layout=gl.SliceLayout(0, layout))
     elements = rows[:, None] * LOCAL_WIDTH + outputs[None, :]
     valid = (rows < M)[:, None] & (outputs >= 0)[None, :]
@@ -415,8 +418,10 @@ def iris_muse_moetail_publish(
             # Matches _post_norm_residual_pre_norm_fp8_kernel / fp8_row_codes bit for bit.
             pre_f32 = pre_bf16.to(gl.float32)
             amax = gl.max(gl.abs(pre_f32), 0)
-            scale = gl.maximum(tl.div_rn(amax, 448.0), 1e-12)
-            codes = gl.clamp(tl.div_rn(pre_f32, scale), -448.0, 448.0).to(gl.float8e4nv)
+            scale = gl.maximum(tl.div_rn(amax, FP8_E4M3_MAX), FP8_ROW_SCALE_MIN)
+            codes = gl.clamp(tl.div_rn(pre_f32, scale), -FP8_E4M3_MAX, FP8_E4M3_MAX).to(
+                gl.float8e4nv
+            )
             gl.amd.cdna4.buffer_store(
                 codes, pre_fp8_ptr + row * WIDTH, columns, cache=OUT_CACHE
             )
@@ -601,8 +606,6 @@ def iris_columns_lamport_allgather_muse_moetail(
     pre_weight_ptr,
     out_stream_ptr,
     pre_bf16_ptr,
-    pre_fp8_ptr,
-    pre_scale_ptr,
     M,
     RANK: gl.constexpr,
     WORLD_SIZE: gl.constexpr,
@@ -615,43 +618,39 @@ def iris_columns_lamport_allgather_muse_moetail(
     PRE_EPS: gl.constexpr,
     PRE_WEIGHT_OFFSET: gl.constexpr,
     HAS_PRE: gl.constexpr,
-    WRITE_FP8: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
     """Gather and normalize M decode rows from this rank's projected columns.
 
     The moetail launch with its projection done beforehand: y_ptr holds this
-    rank's BF16 columns [M, LOCAL_WIDTH] of the post-expert projection.
-    Supports row-blocked senders so M can exceed BLOCK_M (up to MAX_ELEMENTS //
-    LOCAL_WIDTH): grid (cdiv(M, BLOCK_M) * (LOCAL_WIDTH // OUTPUTS) + M,) with
-    16 waves; senders dispatch before any reducer spins.
+    rank's BF16 columns [M, LOCAL_WIDTH] of the post-expert projection (for
+    example a decode GEMM over the column shard, which keeps the replicated
+    GEMM's per-output reduction). Grid (LOCAL_WIDTH // OUTPUTS + M,) with 16
+    waves; senders and reducers otherwise match
+    iris_fused_gemv_lamport_allgather_muse_moetail.
     """
     NUM_WARPS: gl.constexpr = 16
-    COL_TILES: gl.constexpr = LOCAL_WIDTH // OUTPUTS
     gl.static_assert(WORLD_SIZE == 4 or WORLD_SIZE == 8)
     gl.static_assert(OUTPUTS % 2 == 0 and 512 % OUTPUTS == 0)
     gl.static_assert(LOCAL_WIDTH % 512 == 0)
     gl.static_assert(MAX_ELEMENTS % 512 == 0 and BLOCK_M * LOCAL_WIDTH <= MAX_ELEMENTS)
-    senders = ((M + BLOCK_M - 1) // BLOCK_M) * COL_TILES
     program = gl.program_id(0)
-    if program >= senders:
+    if program >= LOCAL_WIDTH // OUTPUTS:
         _iris_muse_moetail_row(
             region, epochs, stream_ptr, post_weight_ptr, alpha_ptr, beta_ptr,
-            pre_weight_ptr, out_stream_ptr, pre_bf16_ptr, pre_fp8_ptr, pre_scale_ptr,
-            program - senders, WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS, POST_EPS,
-            POST_WEIGHT_OFFSET, PRE_EPS, PRE_WEIGHT_OFFSET, HAS_PRE, WRITE_FP8,
+            pre_weight_ptr, out_stream_ptr, pre_bf16_ptr, pre_bf16_ptr, alpha_ptr,
+            program - LOCAL_WIDTH // OUTPUTS, WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS,
+            POST_EPS, POST_WEIGHT_OFFSET, PRE_EPS, PRE_WEIGHT_OFFSET, HAS_PRE, False,
             NUM_WARPS
         )  # fmt: skip
     else:
-        first_row = (program // COL_TILES) * BLOCK_M
-        first_output = (program % COL_TILES) * OUTPUTS
         values = iris_muse_moetail_load_columns(
-            y_ptr, first_row, first_output, M, LOCAL_WIDTH, BLOCK_M, OUTPUTS, NUM_WARPS
+            y_ptr, program * OUTPUTS, M, LOCAL_WIDTH, BLOCK_M, OUTPUTS, NUM_WARPS
         )
         iris_muse_moetail_send(
-            values, first_row, first_output, program, epochs, regions, M,
-            _iris_lamport_push, RANK, WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS, BLOCK_M,
-            OUTPUTS, NUM_WARPS, PEER_SIGNAL_STORE_CACHE, ".wt"
+            values, 0, program * OUTPUTS, program, epochs, regions, M, _iris_lamport_push,
+            RANK, WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS, BLOCK_M, OUTPUTS, NUM_WARPS,
+            PEER_SIGNAL_STORE_CACHE, ".wt"
         )  # fmt: skip
 
 
@@ -690,7 +689,7 @@ def iris_parts_lamport_allgather_muse_moetail(
     """Sum split-K FP32 column-shard partials, Lamport-gather, and run the boundary.
 
     ``partial_ptr`` is ``[SPLIT_K, PARTIAL_M, LOCAL_WIDTH]`` FP32 from
-    ``gluon_mm_a16w16_skinny_gfx950``. Each sender sums ``SPLIT_K`` splits in
+    ``gluon_mm_a16w16_skinny_parts_gfx950``. Each sender sums ``SPLIT_K`` splits in
     order ``0..SPLIT_K - 1`` over ``[BLOCK_M, OUTPUTS]``, converts to BF16,
     and pushes through the Lamport mailbox; reducers wait, update the residual
     and norm, and optionally emit the per-row FP8 E4M3 copy in one launch.

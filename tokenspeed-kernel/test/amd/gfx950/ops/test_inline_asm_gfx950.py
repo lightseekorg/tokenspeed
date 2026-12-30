@@ -412,6 +412,41 @@ def _moetail_columns():
     return _compile_gfx950(fn, types, constexprs, 16, ("region", "M"))
 
 
+def _moetail_parts(write_fp8):
+    # TP4: 2,048 columns a rank.
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import (
+        _MUSE_BOUNDARY_WIDTH,
+        _MUSE_MOETAIL_COLUMN_OUTPUTS,
+        _MUSE_MOETAIL_PARTS_BLOCK_M,
+    )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
+        iris_parts_lamport_allgather_muse_moetail as fn,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import SKINNY_PARTIAL_M
+
+    types = dict(
+        _MOETAIL_POINTERS,
+        regions=("i64",) * 4,
+        partial_ptr="*fp32",
+        pre_fp8_ptr="*fp8e4nv",
+        pre_scale_ptr="*fp32",
+    )
+    constexprs = dict(
+        _MOETAIL,
+        RANK=3,
+        WORLD_SIZE=4,
+        MAX_ELEMENTS=80 * 4096,
+        LOCAL_WIDTH=_MUSE_BOUNDARY_WIDTH // 4,
+        PARTIAL_M=SKINNY_PARTIAL_M,
+        SPLIT_K=8,
+        BLOCK_M=_MUSE_MOETAIL_PARTS_BLOCK_M,
+        OUTPUTS=_MUSE_MOETAIL_COLUMN_OUTPUTS,
+        WRITE_FP8=write_fp8,
+        PEER_SIGNAL_STORE_CACHE=_peer_signal_store(),
+    )
+    return _compile_gfx950(fn, types, constexprs, 16, ("region", "M"))
+
+
 # The router of one rank: 256 experts over K = 8192, FP32.
 def _router_gemv():
     # Up to 8 rows run the GEMV.
@@ -869,6 +904,8 @@ VARIANTS = {
     "rows_gemv-rows4": lambda: _rows_gemv(4),
     "moetail_fused-rows8": _moetail_fused,
     "moetail_columns-rows16": _moetail_columns,
+    "moetail_parts-tp4": lambda: _moetail_parts(False),
+    "moetail_parts-tp4-fp8": lambda: _moetail_parts(True),
     "router_gemv-rows8": _router_gemv,
     "router_splitk-rows16": _router_splitk,
     "router_with_mm-rows8": lambda: _router_with_mm(8),
