@@ -245,7 +245,6 @@ def fused_decode_input_prep(
         "input_ids_ptr",
         "mrope_positions_ptr",
         "actual_bs_ptr",
-        "use_actual_bs_ptr",
     ],
 )
 def fused_decode_input_prep_padded_kernel(
@@ -305,10 +304,15 @@ def fused_decode_input_prep_padded_kernel(
         tl.int64
     )
     cache_start = tl.load(valid_cache_lengths_ptr + pool_idx, mask=in_live_req, other=0)
+    pad_seq_val = tl.where(
+        offs < padded_bs_i64,
+        tl.cast(uniform_input_length, cache_start.dtype),
+        1,
+    )
     seq_val = tl.where(
         in_live_req,
         cache_start + tl.cast(uniform_input_length, cache_start.dtype),
-        1,
+        pad_seq_val,
     )
     tl.store(seq_lens_out_ptr + offs, seq_val, mask=in_req)
     sw_val = tl.where(

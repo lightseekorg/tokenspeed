@@ -346,7 +346,8 @@ def test_fused_decode_input_prep_padded_matches_reference(
     )
     assert req_pool[padded_bs:].tolist() == [0] * (max_bs - padded_bs)
     assert seq_lens[:actual_bs].tolist() == [53, 23, 73]
-    assert seq_lens[actual_bs:].tolist() == [1] * (max_bs - actual_bs)
+    assert seq_lens[actual_bs:padded_bs].tolist() == [width] * (padded_bs - actual_bs)
+    assert seq_lens[padded_bs:].tolist() == [1] * (max_bs - padded_bs)
     assert state_write[:actual_bs].tolist() == [5, 2, 7]
     assert state_write[actual_bs:].tolist() == [state_pad] * (max_bs - actual_bs)
     assert input_lengths[:actual_bs].tolist() == [width] * actual_bs
@@ -584,7 +585,10 @@ def test_fused_decode_input_prep_padded_actual_bs_dev_graph_replay_and_no_recomp
         )
         assert req_pool[padded_bs:].tolist() == [0] * (max_bs - padded_bs)
         assert seq_lens[:actual_bs].tolist() == [s * 10 + width for s in slots_val]
-        assert seq_lens[actual_bs:].tolist() == [1] * (max_bs - actual_bs)
+        assert seq_lens[actual_bs:padded_bs].tolist() == [width] * (
+            padded_bs - actual_bs
+        )
+        assert seq_lens[padded_bs:].tolist() == [1] * (max_bs - padded_bs)
         assert state_write[:actual_bs].tolist() == slots_val
         assert state_write[actual_bs:].tolist() == [state_pad] * (max_bs - actual_bs)
         assert input_lengths[:actual_bs].tolist() == [width] * actual_bs

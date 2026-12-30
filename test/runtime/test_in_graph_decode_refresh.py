@@ -433,6 +433,16 @@ def test_in_graph_decode_prologue_dynamic_actual_bs_and_zero_compiles():
                 atol=0,
                 rtol=0,
             )
+        # Padded rows in [actual_bs, padded_bs) must keep seq_lens == width
+        # (>= q_len_per_req) across idle (actual_bs=0) and padded spec decode,
+        # while the tail [padded_bs, max_bs) scrubs to 1.
+        assert ib.seq_lens_buf[:actual_bs].tolist() == [
+            10 + s + width for s in slots_val
+        ]
+        assert ib.seq_lens_buf[actual_bs:padded_bs].tolist() == [width] * (
+            padded_bs - actual_bs
+        )
+        assert ib.seq_lens_buf[padded_bs:max_bs].tolist() == [1] * (max_bs - padded_bs)
         # Check gathered input_ids and padding tail.
         expected_ids = []
         for r in range(padded_bs):

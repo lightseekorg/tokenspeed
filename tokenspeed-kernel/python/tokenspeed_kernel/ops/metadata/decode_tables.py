@@ -76,7 +76,6 @@ class _GroupBuffers(NamedTuple):
     do_not_specialize_on_alignment=[
         "actual_bs_ptr",
         "actual_bs",
-        "use_actual_bs_ptr",
         "table_stride",
         "group_stride",
         "location_stride",

@@ -26,6 +26,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
@@ -3731,7 +3732,7 @@ class ModelExecutor:
                             slot_tables=slot_tables,
                             num_requests=bs,
                         )
-                        if all(
+                        if isinstance(slot_tables, MappingProxyType) and all(
                             st.row_slots is None and st.row_pages is None
                             for st in slot_tables.values()
                         ):
@@ -4348,9 +4349,9 @@ class ModelExecutor:
                         forward_logprobs = ForwardLogprobs()
                 finally:
                     if d2h_stream is not None:
+                        self.device_module.set_stream(self.execution_stream)
                         copy_event.record(d2h_stream)
                         self._d2h_done_event.record(d2h_stream)
-                        self.device_module.set_stream(self.execution_stream)
                     else:
                         copy_event.record()
                 if timing_enabled:

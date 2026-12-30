@@ -452,6 +452,10 @@ class InputBuffers:
         self._padded_decode_state = None
         self._steady_row_slots_key = None
 
+    def invalidate_steady_row_slots(self) -> None:
+        """Force the next decode step to re-upload ``_row_slots``."""
+        self._steady_row_slots_key = None
+
     def steady_row_slots_match(
         self,
         req_pool_indices: tuple[int, ...],

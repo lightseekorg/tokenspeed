@@ -1136,6 +1136,7 @@ class ForwardStepRunner:
             _is_cuda_graph_phase = False
             self.in_graph_decode_refresh_active = False
             self.reset_decode_step_ctrl()
+            self.input_buffers.invalidate_steady_row_slots()
             if self.drafter is not None:
                 self.drafter.set_decode_graph_query_extent(None)
             if self.capturable_grammar is not None:
@@ -1497,6 +1498,7 @@ class ForwardStepRunner:
             _is_cuda_graph_phase = old_cuda_graph_phase
             self.in_graph_decode_refresh_active = old_in_graph_refresh
             self.reset_decode_step_ctrl()
+            self.input_buffers.invalidate_steady_row_slots()
 
     def placeholder_block_tables(self, bs: int) -> dict[str, torch.Tensor]:
         """Per-group placeholder tables for capture / idle / warmup forwards.
