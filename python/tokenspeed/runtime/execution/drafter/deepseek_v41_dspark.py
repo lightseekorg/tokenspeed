@@ -2425,6 +2425,9 @@ class DeepseekV41DSpark(BaseDrafter):
                                     )
                                     ib.seq_lens_buf[:bs].fill_(measured_context)
                                     states = executor.runtime_states
+                                    states.future_input_map[slots].copy_(
+                                        ib.input_ids_buf[: bs * width].view(bs, width)
+                                    )
                                     states.valid_cache_lengths[:bs].fill_(
                                         measured_context - width
                                     )

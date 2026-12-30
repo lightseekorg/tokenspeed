@@ -294,20 +294,18 @@ def test_fused_advance_next_inputs_compiles_once_across_shapes():
 def test_fused_advance_next_inputs_handles_int32_overflow_offset():
     """Global-memory offsets past 2^31 elements in future_inputs must stay in int64."""
     stride0 = 1 << 20
-    # Logical slot index 2050 * 2^20 = 2,149,580,800 > 2^31 - 1.
-    # Back the strided view with a single-row buffer aliased at stride 0? No: use a
-    # real far-end allocation large enough in bytes (>2^31 bytes = 2.05 GiB) so the
-    # far-end write lands on valid GPU memory without wrapping into negative int32.
+    # Logical element offset 2048 * 2^20 = 2,147,483,648 = 2^31 > INT32_MAX.
+    # Use int8 so the allocation is 2.05 GiB while the element offset computed
+    # by the kernel (slots * future_stride0) genuinely overflows int32.
     num_rows = 2050
     width = 1
-    big_bytes = num_rows * (1 << 18)  # 537M int32 elems = 2.15 GiB (> 2^31 bytes)
-    storage = torch.zeros(big_bytes, dtype=torch.int32, device=_DEVICE)
-    future = storage.as_strided((num_rows, width), (1 << 18, 1))
-    slots = torch.tensor([0, num_rows - 2], dtype=torch.int64, device=_DEVICE)
+    storage = torch.zeros(num_rows * stride0, dtype=torch.int8, device=_DEVICE)
+    future = storage.as_strided((num_rows, width), (stride0, 1))
+    slots = torch.tensor([0, 2048], dtype=torch.int64, device=_DEVICE)
     inputs = torch.tensor([1, 1], dtype=torch.int32, device=_DEVICE)
     accepts = torch.tensor([1, 1], dtype=torch.int32, device=_DEVICE)
     valid = torch.zeros(num_rows, dtype=torch.int32, device=_DEVICE)
-    emitted = torch.tensor([123, 456], dtype=torch.int32, device=_DEVICE)
+    emitted = torch.tensor([123, 45], dtype=torch.int32, device=_DEVICE)
 
     advance_accepted_frontier(
         slots,
@@ -320,7 +318,7 @@ def test_fused_advance_next_inputs_handles_int32_overflow_offset():
     )
     _synchronize()
     assert int(future[0, 0]) == 123
-    assert int(future[num_rows - 2, 0]) == 456
-    assert int(valid[num_rows - 2]) == 1
+    assert int(future[2048, 0]) == 45
+    assert int(valid[2048]) == 1
     del storage, future
     torch.cuda.empty_cache()

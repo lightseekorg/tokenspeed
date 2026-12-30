@@ -713,7 +713,7 @@ class InputBuffers:
                     req_pool_padding_slot=req_pool_padding_slot,
                     state_write_padding_slot=self.state_write_padding_pool_index,
                 )
-                self._dirty_mrope_tokens = 0
+                self._dirty_mrope_tokens = min(total_tokens, clear_mrope_tokens)
                 self._padded_decode_state = (
                     batch_size,
                     eff_padded_bs,
@@ -825,7 +825,7 @@ class InputBuffers:
         # execution-slot tail needs none: _stage_row_slots uploads it.
         if packed_extend:
             self._padded_decode_state = None
-            self._dirty_mrope_tokens = 0
+            self._dirty_mrope_tokens = min(total_tokens, self._dirty_mrope_tokens)
             return decode_input_ids, rebound_slots
         self._padded_decode_state = None
         if self._pad_tape is not None:
@@ -842,7 +842,7 @@ class InputBuffers:
                 )
                 self.seq_lens_buf[batch_size:].fill_(1)
             self.input_lengths_buf[batch_size:].zero_()
-        self._dirty_mrope_tokens = 0
+        self._dirty_mrope_tokens = min(total_tokens, self._dirty_mrope_tokens)
         return decode_input_ids, None
 
     def _stage_packed_prefill(

@@ -315,7 +315,11 @@ def test_cache_progress_is_independent_of_generated_tokens(width):
         ngram_token_mask_buf=None,
     )
     executor = SimpleNamespace(
-        tree_spec=None, drafter=None, runtime_states=states, input_buffers=buffers
+        tree_spec=None,
+        drafter=None,
+        _pp_is_last_stage=True,
+        runtime_states=states,
+        input_buffers=buffers,
     )
     update(
         executor,
@@ -335,6 +339,67 @@ def test_cache_progress_is_independent_of_generated_tokens(width):
         [11] + [77] * (width - 1),
         [21, 22, 23][:width],
     ]
+
+
+@pytest.mark.parametrize(
+    ("num_extends", "prefill_outputs", "decode_width"),
+    ((0, 0, 4), (2, 1, 4), (2, 1, 1)),
+)
+def test_mid_pp_update_runtime_state_skips_next_inputs(
+    num_extends: int, prefill_outputs: int, decode_width: int
+):
+    """Non-last PP stages emit placeholder outputs (bs,) and must advance
+    valid_cache_lengths without failing FrontierNextInputs shape validation."""
+    from dataclasses import dataclass
+
+    advance = load_symbol(
+        "tokenspeed-kernel/python/tokenspeed_kernel/ops/metadata/accepted_frontier.py",
+        "_advance_accepted_frontier_torch",
+    )
+    next_inputs_cls = load_symbol(
+        "tokenspeed-kernel/python/tokenspeed_kernel/ops/metadata/accepted_frontier.py",
+        "FrontierNextInputs",
+        dataclass=dataclass,
+    )
+    update = load_symbol(
+        RUNTIME + "execution/model_executor.py",
+        "_update_runtime_state",
+        owner="ModelExecutor",
+        advance_accepted_frontier=advance,
+        FrontierNextInputs=next_inputs_cls,
+    )
+    bs = 4
+    states = SimpleNamespace(
+        future_input_map=torch.full((6, decode_width), 77, dtype=torch.int32),
+        valid_cache_lengths=torch.zeros(6, dtype=torch.int32),
+        ngram_accepted_tokens=None,
+    )
+    buffers = SimpleNamespace(
+        state_write_padding_pool_index=0,
+        ngram_previous_tokens_buf=None,
+        ngram_token_mask_buf=None,
+    )
+    executor = SimpleNamespace(
+        tree_spec=None,
+        drafter=None,
+        _pp_is_last_stage=False,
+        runtime_states=states,
+        input_buffers=buffers,
+    )
+    update(
+        executor,
+        torch.tensor([4, 2, 5, 1]),
+        torch.zeros(bs, dtype=torch.int32),
+        torch.ones(bs, dtype=torch.int32),
+        torch.tensor([8, 8, decode_width, decode_width], dtype=torch.int32),
+        num_extends,
+        output_layout=ForwardOutputLayout(
+            num_extends, prefill_outputs, bs - num_extends, decode_width
+        ),
+    )
+    expected_valid = [0, 1, 8 if num_extends else 1, 0, 8 if num_extends else 1, 1]
+    assert states.valid_cache_lengths.tolist() == expected_valid
+    assert (states.future_input_map == 77).all()
 
 
 def test_zero_rows_return_before_lm_head_and_retain_empty_taps():

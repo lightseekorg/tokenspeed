@@ -1810,7 +1810,7 @@ class ModelExecutor:
                     1,
                     1,
                 )
-                if self.drafter is None
+                if self.drafter is None and self._pp_is_last_stage
                 else None
             )
             commit_ngram_inputs(
@@ -1837,7 +1837,7 @@ class ModelExecutor:
                     1,
                     1,
                 )
-                if self.drafter is None
+                if self.drafter is None and self._pp_is_last_stage
                 else None
             )
             advance_accepted_frontier(
@@ -2881,6 +2881,7 @@ class ModelExecutor:
         tail = self.runtime_states.ngram_accepted_tokens
         bs = req_pool_indices.shape[0]
         ib = self.input_buffers
+        publish_next_inputs = self.drafter is None and self._pp_is_last_stage
         if tail is not None:
             next_inputs = (
                 NGramNextInputs(
@@ -2890,7 +2891,7 @@ class ModelExecutor:
                     output_layout.num_decodes,
                     output_layout.decode_width,
                 )
-                if self.drafter is None
+                if publish_next_inputs
                 else None
             )
             commit_ngram_inputs(
@@ -2917,7 +2918,7 @@ class ModelExecutor:
                 output_layout.num_decodes,
                 output_layout.decode_width,
             )
-            if self.drafter is None
+            if publish_next_inputs
             else None
         )
         advance_accepted_frontier(

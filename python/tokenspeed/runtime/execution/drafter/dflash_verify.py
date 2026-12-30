@@ -1122,6 +1122,11 @@ class DFlashVerifyState:
                                     )[:, 1:],
                                     step=0,
                                 )
+                                states.future_input_map[slots].copy_(
+                                    ib.input_ids_buf[: bs * self.width].view(
+                                        bs, self.width
+                                    )
+                                )
                                 states.valid_cache_lengths[:bs].fill_(
                                     measured_context - self.width
                                 )
