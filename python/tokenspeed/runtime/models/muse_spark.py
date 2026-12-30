@@ -30,10 +30,6 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 import torch.distributed as dist
-from tokenspeed_kernel.ops.attention.prologue import (
-    fp8_projection_prologue,
-    fp8_projection_prologue_folds,
-)
 from tokenspeed_kernel.ops.gemm import (
     fp32_router_gemv_counters,
     fp32_router_gemv_execute,
@@ -83,7 +79,7 @@ from tokenspeed_kernel.ops.residual import (
     post_norm_residual_pre_norm_bf16_fp8,
     residual_gate_coefficients,
 )
-from tokenspeed_kernel.ops.tuning import is_warming_up, kernel_warmup
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import resolve_kernel_override
 from torch import nn
@@ -1362,27 +1358,6 @@ class MuseSparkAttention(nn.Module):
             elif normalized.shape[0] == 0:
                 return normalized.new_empty((0, self.hidden_size)), None, 1
             else:
-                fused = self._fp8_projection_prologue(
-                    normalized, normalized_fp8, positions, ctx
-                )
-                if fused is not None:
-                    query, output_gate = fused
-                    # K/V are in the cache and the query is prepared.
-                    output = self.attn(
-                        query,
-                        None,
-                        None,
-                        positions,
-                        ctx,
-                        rmsnorm_output_gate=RMSNormOutputGate(
-                            output_gate, self.rms_norm_eps
-                        ),
-                    )
-                    if heads_to_owners:
-                        return self._project_owned_heads(
-                            output, None, heads_to_owners_rows
-                        )
-                    return self._project(output)
                 qkv_gate = (
                     self.qkv_proj.forward_rows(normalized, normalized_fp8)
                     if _fp8_projections(ctx.forward_mode)
@@ -1451,88 +1426,6 @@ class MuseSparkAttention(nn.Module):
             # No QKVG exchange ran (all rows projected here): gated already.
             return self._project_owned_heads(output, None, heads_to_owners_rows)
         return self._project(output)
-
-    def _fp8_projection_prologue(
-        self,
-        normalized: torch.Tensor,
-        normalized_fp8: tuple[torch.Tensor, torch.Tensor] | None,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Decode rows' FP8 projection and prologue in two launches: the prepared
-        query and the output gate, with K/V written. None where the regular
-        projection and prologue run."""
-        rows = normalized.shape[0]
-        projection = self.qkv_proj.dense_fp8
-        # The fused launch replaces the FP8 GEMM and the GQA prologue, so a
-        # numerics policy or an override of either keeps them apart.
-        if (
-            not ctx.forward_mode.is_decode()
-            or not _fp8_projections(ctx.forward_mode)
-            or projection.weight is None
-            or _gemm_dispatch_required()
-            or resolve_kernel_override("attention", "gqa_prologue", None) is not None
-        ):
-            return None
-        if rows > projection.max_rows and is_warming_up():
-            # A startup decode past the window (the only decode of an eager
-            # startup) compiles the window's prologue without running it.
-            rows = projection.max_rows
-            # Nothing runs, so the FP8 rows need no values.
-            stand_in = (
-                normalized.new_empty(
-                    (rows, normalized.shape[1]), dtype=torch.float8_e4m3fn
-                ),
-                normalized.new_empty((rows,), dtype=torch.float32),
-            )
-            self._fp8_projection_prologue_at(
-                normalized[:rows],
-                stand_in,
-                positions[:rows],
-                ctx,
-                compile_only=True,
-            )
-            return None
-        if not projection.applies(rows):
-            return None
-        return self._fp8_projection_prologue_at(
-            normalized, normalized_fp8, positions, ctx, compile_only=False
-        )
-
-    def _fp8_projection_prologue_at(
-        self,
-        normalized: torch.Tensor,
-        normalized_fp8: tuple[torch.Tensor, torch.Tensor] | None,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-        *,
-        compile_only: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        projection = self.qkv_proj.dense_fp8
-        request = self.attn.prologue_request(normalized, positions, ctx)
-        if not fp8_projection_prologue_folds(
-            normalized.shape[0],
-            projection.weight,
-            **request,
-            solution=None,
-            override=None,
-        ):
-            return None
-        codes, scales = (
-            normalized_fp8
-            if normalized_fp8 is not None
-            else _quantize_rows_fp8(normalized)
-        )
-        return fp8_projection_prologue(
-            codes,
-            scales,
-            projection.weight,
-            projection.scale,
-            **request,
-            solution=None,
-            override=None,
-            compile_only=compile_only,
-        )
 
     def _project_owned_heads(
         self, heads: torch.Tensor, gate: torch.Tensor | None, rows: int

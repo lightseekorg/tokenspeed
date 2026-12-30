@@ -437,96 +437,6 @@ def supports_gluon_mm_fp8_skinny_gfx950(M: int, N: int, K: int) -> bool:
     return config is not None and SKINNY_FP8_MIN_M <= M <= config[1]
 
 
-def _check_operands(
-    A: torch.Tensor, A_scales: torch.Tensor, B: torch.Tensor, B_scales: torch.Tensor
-) -> tuple[int, int, int]:
-    """Check the GEMM operands of both launchers; returns ``(M, N, K)``."""
-    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
-        raise ValueError(
-            f"skinny FP8 GEMM expects [M, K] x [N, K], got {A.shape} {B.shape}"
-        )
-    M, K = A.shape
-    N = B.shape[0]
-    if A.dtype != _FP8 or B.dtype != _FP8:
-        raise TypeError(
-            f"skinny FP8 GEMM expects E4M3 codes, got {A.dtype=} {B.dtype=}"
-        )
-    if (
-        not A.is_cuda
-        or B.device != A.device
-        or A_scales.device != A.device
-        or B_scales.device != A.device
-    ):
-        raise ValueError(
-            f"skinny FP8 GEMM expects operands on one GPU, got {A.device} {B.device}"
-        )
-    if (
-        A_scales.dtype != torch.float32
-        or B_scales.dtype != torch.float32
-        or A_scales.numel() != M
-        or B_scales.numel() != N
-        or not A_scales.is_contiguous()
-        or not B_scales.is_contiguous()
-    ):
-        raise ValueError("skinny FP8 GEMM expects contiguous FP32 [M] and [N] scales")
-    if not supports_gluon_mm_fp8_skinny_gfx950(M, N, K):
-        raise ValueError(f"skinny FP8 GEMM has no config for M={M}, N={N}, K={K}")
-    if not A.is_contiguous() or not B.is_contiguous():
-        raise ValueError("skinny FP8 GEMM expects contiguous activations and weight")
-    _check_aligned(A=A, A_scales=A_scales, B=B, B_scales=B_scales)
-    return M, N, K
-
-
-def _launch_parts(
-    A: torch.Tensor, B: torch.Tensor, M: int, N: int, K: int
-) -> tuple[torch.Tensor, int]:
-    split_k, _ = _SKINNY_FP8_CONFIGS[(N, K)]
-    num_tiles = N // SKINNY_FP8_BLOCK_N
-    partials = _get_partial_scratch(
-        A.device, num_tiles, split_k, SKINNY_FP8_BLOCK_N, SKINNY_FP8_PARTIAL_M
-    )
-    row_tile = next(tile for tile in SKINNY_FP8_ROW_TILES if M <= tile)
-    gluon_mm_fp8_skinny_gfx950[(num_tiles * split_k,)](
-        A,
-        B,
-        partials,
-        M,
-        *_main_constexprs(N, K, row_tile),
-        num_warps=_main_warps(row_tile),
-    )
-    return partials, split_k
-
-
-def gluon_mm_fp8_skinny_split_k_gfx950(N: int, K: int) -> int:
-    """The split count of the skinny FP8 GEMM for a configured ``[N, K]``."""
-    return _SKINNY_FP8_CONFIGS[(N, K)][0]
-
-
-def launch_gluon_mm_fp8_skinny_parts_gfx950(
-    A: torch.Tensor,
-    A_scales: torch.Tensor,
-    B: torch.Tensor,
-    B_scales: torch.Tensor,
-) -> tuple[torch.Tensor, int]:
-    """Run the K slices of :func:`launch_gluon_mm_fp8_skinny_gfx950` only.
-
-    For a caller that adds the parts and applies the scales in its own launch,
-    in split order as the reduce does. The operands are checked as there.
-
-    Args:
-        A, A_scales, B, B_scales: As :func:`launch_gluon_mm_fp8_skinny_gfx950`
-            takes them.
-
-    Returns:
-        The unscaled FP32 parts, laid out as
-        ``gluon_mm_fp8_skinny_reduce_gfx950`` reads them, and the split count.
-        They sit in the stream's part scratch (``_get_partial_scratch``), which
-        the next skinny GEMM on the stream overwrites.
-    """
-    M, N, K = _check_operands(A, A_scales, B, B_scales)
-    return _launch_parts(A, B, M, N, K)
-
-
 def launch_gluon_mm_fp8_skinny_gfx950(
     A: torch.Tensor,
     A_scales: torch.Tensor,
@@ -549,7 +459,33 @@ def launch_gluon_mm_fp8_skinny_gfx950(
     Returns:
         ``[M, N]`` BF16 ``(A * A_scales) @ (B * B_scales).T``.
     """
-    M, N, K = _check_operands(A, A_scales, B, B_scales)
+    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
+        raise ValueError(
+            f"skinny FP8 GEMM expects [M, K] x [N, K], got {A.shape} {B.shape}"
+        )
+    M, K = A.shape
+    N = B.shape[0]
+    if A.dtype != _FP8 or B.dtype != _FP8:
+        raise TypeError(
+            f"skinny FP8 GEMM expects E4M3 codes, got {A.dtype=} {B.dtype=}"
+        )
+    if not A.is_cuda or B.device != A.device:
+        raise ValueError(
+            f"skinny FP8 GEMM expects inputs on one GPU, got {A.device} {B.device}"
+        )
+    if (
+        A_scales.dtype != torch.float32
+        or B_scales.dtype != torch.float32
+        or A_scales.numel() != M
+        or B_scales.numel() != N
+        or not A_scales.is_contiguous()
+        or not B_scales.is_contiguous()
+    ):
+        raise ValueError("skinny FP8 GEMM expects contiguous FP32 [M] and [N] scales")
+    if not supports_gluon_mm_fp8_skinny_gfx950(M, N, K):
+        raise ValueError(f"skinny FP8 GEMM has no config for M={M}, N={N}, K={K}")
+    if not A.is_contiguous() or not B.is_contiguous():
+        raise ValueError("skinny FP8 GEMM expects contiguous activations and weight")
     if out is None:
         out = torch.empty((M, N), dtype=torch.bfloat16, device=A.device)
     elif (
@@ -561,9 +497,21 @@ def launch_gluon_mm_fp8_skinny_gfx950(
         raise ValueError(
             f"skinny FP8 GEMM out must be contiguous [{M}, {N}] BF16 on {A.device}"
         )
-    _check_aligned(out=out)
-    partials, _ = _launch_parts(A, B, M, N, K)
+    split_k, _ = _SKINNY_FP8_CONFIGS[(N, K)]
     num_tiles = N // SKINNY_FP8_BLOCK_N
+    _check_aligned(A=A, A_scales=A_scales, B=B, B_scales=B_scales, out=out)
+    partials = _get_partial_scratch(
+        A.device, num_tiles, split_k, SKINNY_FP8_BLOCK_N, SKINNY_FP8_PARTIAL_M
+    )
+    row_tile = next(tile for tile in SKINNY_FP8_ROW_TILES if M <= tile)
+    gluon_mm_fp8_skinny_gfx950[(num_tiles * split_k,)](
+        A,
+        B,
+        partials,
+        M,
+        *_main_constexprs(N, K, row_tile),
+        num_warps=_main_warps(row_tile),
+    )
     gluon_mm_fp8_skinny_reduce_gfx950[(-(-M // SKINNY_FP8_REDUCE_M) * num_tiles,)](
         partials, A_scales, B_scales, out, M, *_reduce_constexprs(N, K), num_warps=4
     )

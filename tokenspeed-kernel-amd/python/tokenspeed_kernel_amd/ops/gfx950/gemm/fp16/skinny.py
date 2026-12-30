@@ -220,8 +220,8 @@ def gluon_mm_a16w16_skinny_gfx950(
     ``[N, K]`` one, both 16-byte aligned like ``partial_ptr``. The programs
     come in blocks of ``N // BLOCK_N * SPLIT_K``, one block per row tile
     (``pid`` divided by the block size). Within a block, program ``p`` (after
-    the XCD remap) computes column tile ``p % (N // BLOCK_N)`` over K slice
-    ``p // (N // BLOCK_N)`` for the tile's rows and stores its FP32 partial at
+    the XCD remap) computes column tile ``p // SPLIT_K`` over K slice
+    ``p % SPLIT_K`` for the tile's rows and stores its FP32 partial at
     ``partial_ptr[split, row, column]``, a ``[SPLIT_K, PARTIAL_M, N]`` array,
     for ``gluon_mm_a16w16_skinny_reduce_gfx950``. A row's K slices and their
     order do not depend on its row tile.
@@ -289,10 +289,8 @@ def gluon_mm_a16w16_skinny_gfx950(
         rows = M
     if NUM_XCDS > 1:
         pid = _remap_xcd(pid, BLOCK_PROGRAMS, NUM_XCDS)
-    # An XCD's programs share K slices, so each slice of A enters one L2 instead
-    # of every XCD's.
-    tile = pid % NUM_TILES
-    split = pid // NUM_TILES
+    tile = pid // SPLIT_K
+    split = pid % SPLIT_K
 
     mfmaLayout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[32, 32, 16], transposed=True, warps_per_cta=[2, 2]
