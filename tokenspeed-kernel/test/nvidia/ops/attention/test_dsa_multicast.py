@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Run with torchrun on a multicast-capable group of 2, 4 or 8 GPUs."""
+"""Run with torchrun on 2, 4 or 8 GPUs with tokenspeed-kernel/test on PYTHONPATH."""
 
 import os
 from unittest.mock import patch
@@ -87,6 +87,8 @@ def _capture_case(group, device, selection, rows, q_len, heads):
     from tokenspeed_kernel.ops.communication.cute_dsl import (
         cute_dsl_ll_all_gather_floats,
     )
+    from tokenspeed_kernel.selection import kernel_override
+    from utils import assert_no_cute_compile
 
     ranks, rank = group.size(), group.rank()
     width = 160 * 1024 // ranks
@@ -111,18 +113,52 @@ def _capture_case(group, device, selection, rows, q_len, heads):
     config = dict(
         page_size=PAGE, topk=TOPK, logits_dtype=logits.dtype, index_k_format="mxfp4"
     )
-    q = query.new_empty((rows, 32, 64))
-    scales = starts.new_empty(q.shape[:2])
+    q = query.new_zeros((rows, 32, 64))
+    scales = starts.new_full(q.shape[:2], 0x7F7F7F7F)
+    weights = logits.new_ones(q.shape[:2])
+    cache = query.new_zeros((width + PAGE, 68))
     plan = plan_dsa_decode_index_candidates(
         q,
-        logits.new_empty(q.shape[:2]),
-        query.new_empty((width + PAGE, 68)),
+        weights,
+        cache,
         DSAIndexCandidatePages(None, physical, inverse.int(), lengths[:, None], q_len),
         **config,
     )
     assert selection.supports(q, scales, plan, query, **config)
+    for mode, name in (
+        (plan.kernel_plan.mode, plan.kernel_plan.spec.name),
+        ("dsa_select_owned_candidates", "cute_dsl_dsa_select_owned_candidates"),
+    ):
+        with kernel_override("attention", mode, name):
+            assert not selection.supports(q, scales, plan, query, **config)
     unaligned = query.new_empty((rows, query.shape[1] - 4))
     assert not selection.supports(q, scales, plan, unaligned, **config)
+
+    # Warm a different batch, larger than the multicast mailbox. Both MQA
+    # grids must then launch without compiling on the first eligible batch.
+    copies = selection.max_rows // rows + 1
+    warm_plan = plan_dsa_decode_index_candidates(
+        q.repeat(copies, 1, 1),
+        weights.repeat(copies, 1),
+        cache,
+        DSAIndexCandidatePages(
+            None,
+            physical.repeat(copies, 1),
+            inverse.int().repeat(copies, 1),
+            lengths.repeat(copies)[:, None],
+            q_len,
+        ),
+        **config,
+    )
+    selection.warmup(warm_plan)
+    with assert_no_cute_compile():
+        for overlap in (True, False):
+            slots, lens = starts.new_empty((rows, TOPK)), torch.empty_like(lengths)
+            selection.score_and_select(
+                q, scales, weights, cache, 1.0, plan, slots, lens, query_overlap=overlap
+            )
+            dist.all_reduce(lens)
+            assert (lens == TOPK).all()
 
     def select(scores, positions):
         cute_dsl_ll_all_gather_floats(selection.exchange, scores, gathered)
@@ -187,7 +223,9 @@ def _capture_case(group, device, selection, rows, q_len, heads):
         assert torch.equal(
             scores.sort(descending=True).values, expected.topk(TOPK).values
         )
-        ref_out, ref_counts = select(scores, pos)
+        # A mixed batch falls back to the ordinary owned selector.
+        with assert_no_cute_compile():
+            ref_out, ref_counts = select(scores, pos)
         assert torch.equal(out, ref_out) and torch.equal(counts, ref_counts), case
         assert selection.ctrl[1].item() == 0
         assert (selection.buffer[:-16] == 255).all()

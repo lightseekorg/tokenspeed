@@ -67,7 +67,7 @@ def _send_pair(dst, lo, hi, *, loc=None, ip=None):
         mov.b32 a,$1; mov.b32 b,$2;
         prmt.b32 word,a,b,0x7632;
         setp.eq.u32 p,word,0xffffffff; @p mov.b32 word,0x7fffffff;
-        st.relaxed.sys.global.b32 [$0],word; }""",
+        multimem.st.relaxed.sys.global.b32 [$0],word; }""",
         "l,f,f",
         has_side_effects=True,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -401,6 +401,52 @@ class MulticastSelection:
         self.dst = int(self.handle.multicast_ptr or 0) + exchange.rank * rank_bytes
         torch.cuda.synchronize(exchange.device)
 
+    @staticmethod
+    def _uses_default_kernels(plan):
+        return (
+            plan.kernel_plan.spec.name == _TRT_SCORER
+            and resolve_kernel_override("attention", plan.kernel_plan.mode, None)
+            is None
+            and resolve_kernel_override(
+                "attention", "dsa_select_owned_candidates", None
+            )
+            is None
+        )
+
+    def warmup(self, plan):
+        """Compile both routes even when the dummy batch only reaches one."""
+        if not self._uses_default_kernels(plan) or not pdl_enabled():
+            return
+        traits = dict(plan.kernel_plan.static_traits)
+        if traits["topk"] != TOPK or traits["logits_dtype"] != torch.bfloat16:
+            return
+        from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection import (
+            compile_owned_select,
+        )
+        from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import (
+            _paged_mqa,
+            _trtllm_arch_tag,
+        )
+
+        # Mixed batches have no query rider and need the ordinary selector.
+        compile_owned_select(self.exchange.ranks, TOPK, PAGE, torch.bfloat16, True)
+        arch = _trtllm_arch_tag()
+        # A large warmup batch can exceed the mailbox or span multiple tiles.
+        # The scorer specializes on grid size and query group, not batch size.
+        for sms in (plan.schedule.shape[0] - 1, plan.trt_overlap_sms):
+            _paged_mqa.compile_paged_mqa_schedule(_paged_mqa.SPLIT_KV, sms, True, arch)
+            _paged_mqa.compile_fp4_paged_mqa_logits(
+                PAGE,
+                traits["index_heads"],
+                traits["head_dim"],
+                plan.pages.query_group_size,
+                1,
+                sms,
+                torch.bfloat16,
+                True,
+                arch,
+            )
+
     def supports(
         self, q, scales, plan, query, *, page_size, topk, logits_dtype, index_k_format
     ):
@@ -408,9 +454,7 @@ class MulticastSelection:
         pages = plan.pages
         rows = q.shape[0]
         return (
-            plan.kernel_plan.spec.name == _TRT_SCORER
-            and resolve_kernel_override("attention", plan.kernel_plan.mode, None)
-            is None
+            self._uses_default_kernels(plan)
             and page_size == PAGE
             and pages.query_group_size in _TRTLLM_DECODE_GEOMETRY["q_len"]
             and rows % pages.query_group_size == 0

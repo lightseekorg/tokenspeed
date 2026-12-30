@@ -47,6 +47,7 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     virtual_pages_to_local_table,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 
 from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -463,6 +464,13 @@ def build_dcp_index_metadata(
                 )
             )
         candidate_plans = tuple(plans)
+        # Warm before row count, tiling or a missing query rider rules out
+        # multicast for this particular dummy forward.
+        if is_warming_up() and len(placement.group) > 1:
+            selection = get_global_backend().multicast_selection(placement.group)
+            if selection is not None:
+                for plan in candidate_plans:
+                    selection.warmup(plan)
     elif (
         columns is not None
         and q.shape[0] * columns * _PAGES_BYTES_PER_COLUMN <= _MAX_FORWARD_PAGES_BYTES

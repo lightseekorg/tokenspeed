@@ -340,8 +340,10 @@ stride across graph replays.
 The query gather takes 16-byte-aligned row widths within the exchange's
 capacity and uses up to 64 CTAs. When it can overlap scoring, the tile caches
 a separate `sm_count - 2` CTA schedule for MQA. Without overlap, scoring
-reuses the full schedule. Unsupported shapes, DeepGEMM, split tiles and
-explicit kernel overrides use the ordinary score and query exchange.
+reuses the full schedule. Decode warmup compiles both MQA grids and the
+ordinary owned selector, even when the warmup batch only takes one path.
+Unsupported shapes, DeepGEMM, split tiles and explicit overrides of either
+the candidate scorer or the owned selector use the ordinary exchange.
 
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first
