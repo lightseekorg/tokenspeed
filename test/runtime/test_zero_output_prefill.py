@@ -629,6 +629,8 @@ def test_idle_graph_grammar_adds_an_identity_batch():
         forward_step=step,
         config=SimpleNamespace(output_length=1),
         capturable_grammar=grammar,
+        _invalidate_steady_decode_state=lambda: None,
+        _in_graph_decode_refresh_enabled=False,
     )
     idle(
         executor,
@@ -706,6 +708,7 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
         _record_draft_final_cache_step=lambda num_extends: None,
         _gather_decode_ids_in_forward=False,
         _update_runtime_state_in_forward=False,
+        _in_graph_decode_refresh_enabled=False,
         _wait_d2h_done=lambda: None,
     )
     ctx = SimpleNamespace(
@@ -1005,6 +1008,9 @@ def test_graph_padding_restores_live_output_layout(live_bs):
             bs,
         ),
         _graph_debug=False,
+        in_graph_decode_refresh_enabled=False,
+        _published_group_ids=frozenset(),
+        _last_validated_block_tables=None,
         _expert_load_rows=None,
         moe_source_rows=(),
         _mega_moe_live_requests=live_requests,

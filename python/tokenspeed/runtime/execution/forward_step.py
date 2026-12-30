@@ -460,6 +460,8 @@ class ForwardStepRunner:
     in_graph_decode_refresh_active: bool = False
     _published_group_ids: frozenset[str] = frozenset()
     _last_validated_block_tables: BatchBlockTables | None = None
+    _mega_moe_live_requests: torch.Tensor | None = None
+    _mega_moe_live_state: tuple[int, int] = (1, 1)
 
     def __init__(
         self,

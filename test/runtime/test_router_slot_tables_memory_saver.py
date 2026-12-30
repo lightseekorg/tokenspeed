@@ -144,13 +144,17 @@ def _check_router_slot_tables_release() -> None:
 
         # Run a 0-delta refresh first, then a page-crossing delta refresh.
         full_same, swa_same, _ = run_refresh(
-            [[10, 11, 12], [20, 21, -1]]
-            if cycle == 0
-            else [[10, 11, 12, 13], [20, 21, 22, -1]],
+            (
+                [[10, 11, 12], [20, 21, -1]]
+                if cycle == 0
+                else [[10, 11, 12, 13], [20, 21, 22, -1]]
+            ),
             [[0, 3], [0, 2]] if cycle == 0 else [[0, 4], [0, 3]],
-            [[30, 31, 32], [40, 41, -1]]
-            if cycle == 0
-            else [[31, 32, 33], [40, 41, 42]],
+            (
+                [[30, 31, 32], [40, 41, -1]]
+                if cycle == 0
+                else [[31, 32, 33], [40, 41, 42]]
+            ),
             [[0, 3], [0, 2]] if cycle == 0 else [[1, 4], [0, 3]],
             3 if cycle == 0 else 4,
         )

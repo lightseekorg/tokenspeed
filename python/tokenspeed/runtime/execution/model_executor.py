@@ -917,13 +917,20 @@ class ModelExecutor:
             # Carved from the sampler's packed int32 slab (already inside
             # named_region("runtime_states")) alongside predict, accept_length,
             # and nan_flags so all four ship in one contiguous D2H.
-            self.request_ends = self.sampling_backend.request_ends_view(max_bs)
+            if self.sampling_backend is not None:
+                self.request_ends = self.sampling_backend.request_ends_view(max_bs)
+                nan_flags = self.sampling_backend.nan_flags_view(max_bs)
+            else:
+                self.request_ends = torch.zeros(
+                    max_bs, dtype=torch.int32, device=self.device
+                )
+                nan_flags = None
             # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
             self.nan_guard = NanGuard.create(
                 config.enable_nan_detection,
                 max_bs,
                 self.device,
-                flags=self.sampling_backend.nan_flags_view(max_bs),
+                flags=nan_flags,
             )
         self.dspark_context_producer = select_dspark_context_producer(
             spec_algo=config.spec_algo,
@@ -2478,22 +2485,29 @@ class ModelExecutor:
     def _incremental_decode_slot_tables(
         self, forward_op, admission_ids: tuple[int, ...] | None
     ):
-        target_slots = self.attn_backend.prepare_incremental_decode_tables(
-            forward_op, admission_ids
-        )
         if self.draft_attn_backend in (None, self.attn_backend):
-            return target_slots or None
+            return (
+                self.attn_backend.prepare_incremental_decode_tables(
+                    forward_op, admission_ids
+                )
+                or None
+            )
         draft_slots = self.draft_attn_backend.prepare_incremental_decode_tables(
             forward_op, admission_ids
         )
-        if not target_slots and not draft_slots:
-            return None
         if (
             self._cached_merged_slot_tables is not None
-            and target_slots is self._cached_merged_target_slots_src
             and draft_slots is self._cached_merged_draft_slots_src
         ):
-            return self._cached_merged_slot_tables
+            target_slots = self.attn_backend.prepare_incremental_decode_tables(
+                forward_op, admission_ids
+            )
+            if target_slots is self._cached_merged_target_slots_src:
+                return self._cached_merged_slot_tables
+            target_prepared = True
+        else:
+            target_slots = None
+            target_prepared = False
         has_group_sets = bool(self._target_group_ids or self._draft_group_ids)
         target_groups = (
             self._target_group_ids
@@ -2505,6 +2519,23 @@ class ModelExecutor:
             if has_group_sets
             else frozenset(self._published_group_ids)
         )
+        if not target_prepared:
+            # Skip target incremental prep (avoiding host-mirror mutation and
+            # wasted delta H2D) when no target group can survive the merge:
+            # every target group is also owned by the draft backend and draft
+            # produced none of them.
+            target_can_contribute = bool(target_groups - draft_groups) or (
+                bool(draft_slots) and any(gid in draft_slots for gid in target_groups)
+            )
+            if not target_can_contribute:
+                if not draft_slots:
+                    return None
+            else:
+                target_slots = self.attn_backend.prepare_incremental_decode_tables(
+                    forward_op, admission_ids
+                )
+        if not target_slots and not draft_slots:
+            return None
         merged: dict[str, object] = {}
         for gid in self._published_group_ids:
             need_target = gid in target_groups

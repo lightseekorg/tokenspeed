@@ -355,6 +355,32 @@ def test_incremental_decode_slot_tables_target_and_draft_merge_and_cache():
     partial = partial_exec._incremental_decode_slot_tables(op, (100, 101))
     assert set(partial.keys()) == {SWA}
 
+    # When every target group is shared with a draft backend that produces no
+    # slot tables, short-circuit before calling target prep so target host
+    # mirrors are untouched and no wasted delta H2D runs.
+    fresh_target_router = CacheGroupRouter(
+        lambda gid, gran: _StubLeaf(
+            kernel_page_size=4, max_num_pages=64, device="cuda"
+        ),
+        is_draft=False,
+        spec_num_tokens=2,
+        device="cuda",
+        consumed_group_ids=(FULL,),
+    )
+    fresh_target_router.set_cache_pool(target_pool)
+    fresh_target_router.init_cuda_graph_state(
+        8, incremental_slot_count=16, max_tokens_per_req=2, overlap_schedule_depth=1
+    )
+    shared_only_exec = _make_stub_executor(
+        attn_backend=fresh_target_router,
+        draft_attn_backend=draft_no_slots,
+        published_group_ids=(FULL, DRAFT_ONLY),
+        target_group_ids=frozenset({FULL}),
+        draft_group_ids=frozenset({FULL, DRAFT_ONLY}),
+    )
+    assert shared_only_exec._incremental_decode_slot_tables(op, (100, 101)) is None
+    assert (fresh_target_router._slot_table_adm == -1).all()
+
 
 def _separate_target_draft_pools() -> tuple[MHATokenToKVPool, MHATokenToKVPool]:
     """Build a single shared CacheArena with target layer 0 in g0 and

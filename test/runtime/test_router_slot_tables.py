@@ -31,13 +31,14 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
 from test.runtime.cache_pool_test_utils import (  # noqa: E402
     assert_no_alias,
     binding_state,
     reachable_tensors,
     storages_of,
 )
+
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -665,7 +666,11 @@ def test_hybrid_backend_uses_slot_tables_for_paged_and_dense_for_state(device):
     # RuntimeStates.masked_state_tables must mask stopped state rows in place
     # while preserving slot_tables for CacheGroupRouter.
     states = RuntimeStates(
-        req_pool_size=15, input_vocab_size=32, vocab_size=32, output_length=1, device=device
+        req_pool_size=15,
+        input_vocab_size=32,
+        vocab_size=32,
+        output_length=1,
+        device=device,
     )
     states.stopped[7] = True
     req_slots = torch.tensor([2, 7, 0, 0], dtype=torch.int64, device=device)
