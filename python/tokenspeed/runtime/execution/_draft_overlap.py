@@ -27,7 +27,7 @@ stream; the result fence always covers the graph tail and output copies.
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -215,17 +215,26 @@ class DecodeGraphOverlap:
                 raise RuntimeError("draft prefix recorded more than once")
             self._capture_event.record()
 
-    def replay(self, graph: torch.cuda.CUDAGraph, *, live_rows: int) -> None:
+    def replay(
+        self,
+        graph: torch.cuda.CUDAGraph,
+        *,
+        live_rows: int,
+        profile_replay: AbstractContextManager[None] | None = None,
+    ) -> None:
         if self._pending is not None:
             raise RuntimeError("model graph replay before pending draft settled")
+        replay_ctx = profile_replay if profile_replay is not None else nullcontext()
         if live_rows == 0:
-            graph.replay()
+            with replay_ctx:
+                graph.replay()
             return
         ready = self._events[graph]
         execution = torch.cuda.current_stream()
         self.round_stream.wait_stream(execution)
         with torch.cuda.stream(self.round_stream):
-            graph.replay()
+            with replay_ctx:
+                graph.replay()
         execution.wait_event(ready)
         self._pending = _PendingRound(graph, execution, None)
 

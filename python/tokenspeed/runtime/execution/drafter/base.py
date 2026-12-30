@@ -506,6 +506,13 @@ class BaseDrafter:
         """Mark live target rows for ``bs`` requests in the packed graph."""
         raise ValueError(f"{type(self).__name__} does not support packed verification")
 
+    def packed_verify_live_query_tokens(
+        self, *, bs: int, query_capacity: int
+    ) -> int | None:
+        """Return the host-known live query row count for a packed verify replay, or None."""
+        del bs, query_capacity
+        return None
+
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """Lend temporary input storage; restore it before sampling and commit.
 
@@ -694,7 +701,12 @@ class BaseDrafter:
         Default: ignored."""
 
     def replay_decode_graph(
-        self, graph: torch.cuda.CUDAGraph, *, bs: int, graph_bs: int
+        self,
+        graph: torch.cuda.CUDAGraph,
+        *,
+        bs: int,
+        graph_bs: int,
+        profile_replay: AbstractContextManager[None] | None = None,
     ) -> None:
         """Replay the target's decode graph for ``bs`` live requests padded to
         ``graph_bs``, the forward's stream ordered after it; a drafter may
@@ -702,9 +714,12 @@ class BaseDrafter:
         the current stream."""
         del graph_bs
         if self.decode_overlap is None:
-            graph.replay()
+            with profile_replay if profile_replay is not None else nullcontext():
+                graph.replay()
         else:
-            self.decode_overlap.replay(graph, live_rows=bs)
+            self.decode_overlap.replay(
+                graph, live_rows=bs, profile_replay=profile_replay
+            )
 
     def observe_round_outcomes(
         self,

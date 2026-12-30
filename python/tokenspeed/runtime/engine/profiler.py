@@ -59,7 +59,6 @@ from tokenspeed_kernel.profiling import (
     start_profiling,
     stop_profiling,
 )
-from viztracer import VizTracer
 
 from tokenspeed.runtime.engine.io_struct import (
     ProfileReq,
@@ -243,6 +242,7 @@ class Profiler:
         # Rendezvous buffer for _profile_sync, allocated once -- see
         # _profile_sync.
         self._profile_sync_buf = torch.zeros(1, dtype=torch.int32, device="cpu")
+        self._utilization_window_count = 0
         self.init_profiler()
 
     def note_forward(self, forward_mode: ForwardMode) -> None:
@@ -265,6 +265,106 @@ class Profiler:
         self.profile_by_stage: bool = False
         self.profile_in_progress: bool = False
         self.viztracer = None
+        self._active_utilization_suffix: str | None = None
+        self._requested_num_steps: int | None = None
+
+    def _validate_init_profile(
+        self,
+        *,
+        activities: list[str],
+        profile_by_stage: bool,
+    ) -> str | None:
+        if self.profile_in_progress:
+            return "Profiling is already in progress. Call /stop_profile first."
+
+        # All validation must precede any state mutation: the event loop runs
+        # _profile_batch_predicate on every batch, so a rejected request that
+        # left partial profiler state behind would crash the scheduler.
+        if "UTILIZATION" in activities:
+            if profile_by_stage:
+                return (
+                    "UTILIZATION profiling does not support profile_by_stage; "
+                    "use explicit start_step/num_steps or /stop_profile windows."
+                )
+            if not bool(
+                getattr(self.server_args, "enable_utilization_profiler", False)
+            ):
+                return (
+                    "UTILIZATION profiling requires starting the server with "
+                    "--enable-utilization-profiler."
+                )
+            conflicting = sorted(
+                {"CPU", "GPU", "PROTON", "CUDA_PROFILER"} & set(activities)
+            )
+            if conflicting:
+                return (
+                    f"UTILIZATION cannot be combined with {', '.join(conflicting)} "
+                    "in the same window: CUPTI supports only one GPU profiling "
+                    "client per process. Run them in separate /start_profile "
+                    "windows instead."
+                )
+        gpu_activities = sorted({"GPU", "PROTON"} & set(activities))
+        if (
+            gpu_activities
+            and torch.version.hip
+            and os.environ.get("HSA_TOOLS_DISABLE_REGISTER") == "1"
+        ):
+            # set_rocm_tool_registration_default turns registration off.
+            return (
+                f"{', '.join(gpu_activities)} profiling records no "
+                "kernels on ROCm without profiler-tool registration; launch "
+                "the server with HSA_TOOLS_DISABLE_REGISTER=0 to profile the GPU."
+            )
+        if "PROTON" in activities:
+            conflicting = sorted({"GPU", "CUDA_PROFILER"} & set(activities))
+            if conflicting:
+                return (
+                    "PROTON cannot be combined with "
+                    f"{', '.join(conflicting)}: CUPTI/roctracer supports only "
+                    "one GPU profiling client per process."
+                )
+            if not proton_available():
+                return (
+                    "Proton is not available: the installed "
+                    "tokenspeed-triton does not provide a profiler."
+                )
+            if torch.version.hip and "HIP_VISIBLE_DEVICES" in os.environ:
+                return (
+                    "Proton on AMD requires ROCR_VISIBLE_DEVICES; "
+                    "unset HIP_VISIBLE_DEVICES before calling /start_profile."
+                )
+            if ProfilingState.get().active:
+                return (
+                    "A Proton session is already active in this "
+                    "process (e.g. via TOKENSPEED_KERNEL_PROFILE); it cannot "
+                    "be controlled through /start_profile."
+                )
+        if "EXPERT_LOAD" in activities:
+            if self._device is None:
+                return "EXPERT_LOAD needs the device handle."
+            if self.server_args.enable_eplb:
+                # The rebalance owns the counters: its snapshot zeroes them,
+                # so a profile window would be cut at every snapshot.
+                return (
+                    "EXPERT_LOAD cannot run under --enable-eplb: the "
+                    "online rebalance snapshots and resets the same load "
+                    "counters (its log reports the balancedness it saw)."
+                )
+            if not expert_load_recording_enabled():
+                return (
+                    "EXPERT_LOAD needs the routing load counters; start "
+                    "the server with --expert-distribution-recorder-mode stat."
+                )
+
+        if {"CPU", "GPU"} & set(activities):
+            try:
+                _all_thread_profile_config()
+            except RuntimeError as exc:
+                return (
+                    "This PyTorch runtime cannot provide all-thread phase "
+                    f"profiling: {exc}"
+                )
+        return None
 
     def init_profile(
         self,
@@ -277,91 +377,42 @@ class Profiler:
         profile_by_stage: bool,
         profile_id: str,
     ) -> ProfileReqOutput:
-        if self.profile_in_progress:
-            return ProfileReqOutput(
-                success=False,
-                message="Profiling is already in progress. Call /stop_profile first.",
-            )
-
         if output_dir is None:
             output_dir = envs.TOKENSPEED_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
 
-        # All validation must precede any state mutation: the event loop runs
-        # _profile_batch_predicate on every batch, so a rejected request that
-        # left partial profiler state behind would crash the scheduler.
-        gpu_activities = sorted({"GPU", "PROTON"} & set(activities))
-        if (
-            gpu_activities
-            and torch.version.hip
-            and os.environ.get("HSA_TOOLS_DISABLE_REGISTER") == "1"
-        ):
-            # set_rocm_tool_registration_default turns registration off.
-            return ProfileReqOutput(
-                success=False,
-                message=f"{', '.join(gpu_activities)} profiling records no "
-                "kernels on ROCm without profiler-tool registration; launch "
-                "the server with HSA_TOOLS_DISABLE_REGISTER=0 to profile the GPU.",
-            )
+        validation_error = self._validate_init_profile(
+            activities=activities,
+            profile_by_stage=profile_by_stage,
+        )
         if "PROTON" in activities:
-            conflicting = sorted({"GPU", "CUDA_PROFILER"} & set(activities))
-            if conflicting:
+            if validation_error is not None:
+                logger.warning(
+                    f"Rejecting Proton profiling request on "
+                    f"{self.profile_rank_tag}: {validation_error}"
+                )
+            # Share validation across attention TP peers before committing
+            # profile state or scheduling a start, so a per-rank rejection
+            # (e.g. an active TOKENSPEED_KERNEL_PROFILE session) cannot leave
+            # peers blocked in start_profile's collective.
+            any_validation_error = self._profile_sync(
+                local_error=validation_error is not None
+            )
+            if any_validation_error:
                 return ProfileReqOutput(
                     success=False,
-                    message="PROTON cannot be combined with "
-                    f"{', '.join(conflicting)}: CUPTI/roctracer supports only "
-                    "one GPU profiling client per process.",
+                    message=(
+                        validation_error
+                        if validation_error is not None
+                        else (
+                            "A peer rank rejected the Proton profiling request; "
+                            "check the peer ranks' logs for details."
+                        )
+                    ),
                 )
-            if not proton_available():
-                return ProfileReqOutput(
-                    success=False,
-                    message="Proton is not available: the installed "
-                    "tokenspeed-triton does not provide a profiler.",
-                )
-            if torch.version.hip and "HIP_VISIBLE_DEVICES" in os.environ:
-                return ProfileReqOutput(
-                    success=False,
-                    message="Proton on AMD requires ROCR_VISIBLE_DEVICES; "
-                    "unset HIP_VISIBLE_DEVICES before calling /start_profile.",
-                )
-            if ProfilingState.get().active:
-                return ProfileReqOutput(
-                    success=False,
-                    message="A Proton session is already active in this "
-                    "process (e.g. via TOKENSPEED_KERNEL_PROFILE); it cannot "
-                    "be controlled through /start_profile.",
-                )
-        if "EXPERT_LOAD" in activities:
-            if self._device is None:
-                return ProfileReqOutput(
-                    success=False,
-                    message="EXPERT_LOAD needs the device handle.",
-                )
-            if self.server_args.enable_eplb:
-                # The rebalance owns the counters: its snapshot zeroes them,
-                # so a profile window would be cut at every snapshot.
-                return ProfileReqOutput(
-                    success=False,
-                    message="EXPERT_LOAD cannot run under --enable-eplb: the "
-                    "online rebalance snapshots and resets the same load "
-                    "counters (its log reports the balancedness it saw).",
-                )
-            if not expert_load_recording_enabled():
-                return ProfileReqOutput(
-                    success=False,
-                    message="EXPERT_LOAD needs the routing load counters; start "
-                    "the server with --expert-distribution-recorder-mode stat.",
-                )
-
-        if {"CPU", "GPU"} & set(activities):
-            try:
-                _all_thread_profile_config()
-            except RuntimeError as exc:
-                return ProfileReqOutput(
-                    success=False,
-                    message=f"This PyTorch runtime cannot provide all-thread phase profiling: {exc}",
-                )
+        elif validation_error is not None:
+            return ProfileReqOutput(success=False, message=validation_error)
 
         self.profile_by_stage = profile_by_stage
         self.profiler_output_dir = output_dir
@@ -369,6 +420,7 @@ class Profiler:
         self.torch_profiler_record_shapes = record_shapes
         self.profiler_activities = activities
         self.profile_id = profile_id
+        self._requested_num_steps = num_steps
 
         if start_step:
             self.profiler_start_forward_ct = max(start_step, self.forward_ct + 1)
@@ -394,10 +446,10 @@ class Profiler:
     def start_profile(
         self, stage: ForwardMode | None = None
     ) -> ProfileReqOutput | None:
+        activities = self.profiler_activities
         stage_str = f" for {stage.name}" if stage else ""
         stage_suffix = f"-{stage.name}" if stage else ""
 
-        activities = self.profiler_activities
         with_stack = self.torch_profiler_with_stack
         record_shapes = self.torch_profiler_record_shapes
 
@@ -409,6 +461,7 @@ class Profiler:
             activity_map[a] for a in activities if a in activity_map
         ]
 
+        host_spans_started = False
         if torchprof_activities:
             try:
                 experimental_config = _all_thread_profile_config()
@@ -426,6 +479,46 @@ class Profiler:
             self.torch_profiler.start()
             if self._host_spans is not None:
                 self._host_spans.start()
+                host_spans_started = True
+
+        window_suffix: str | None = None
+        if "UTILIZATION" in activities:
+            local_util_error: Exception | None = None
+            next_window_count = self._utilization_window_count + 1
+            window_suffix = self.profile_id or f"w{next_window_count}"
+            if self._device is not None:
+                try:
+                    self._device.start_utilization_window(
+                        window_id=window_suffix,
+                        output_dir=self.profiler_output_dir,
+                        run_id=self.profile_id,
+                        start_step=1,
+                        num_steps=self._requested_num_steps,
+                        unbounded=self._requested_num_steps is None,
+                    )
+                except Exception as exc:
+                    logger.exception("Failed to start utilization window")
+                    local_util_error = exc
+            any_util_error = self._profile_sync(
+                local_error=local_util_error is not None
+            )
+            if any_util_error:
+                if local_util_error is None and self._device is not None:
+                    try:
+                        self._device.abort_utilization_window()
+                    except Exception:
+                        logger.exception("Failed to unwind utilization window")
+                self.init_profiler()
+                detail = (
+                    f"{local_util_error}"
+                    if local_util_error is not None
+                    else "a peer rank failed to start the utilization window"
+                )
+                return ProfileReqOutput(
+                    success=False,
+                    message=f"Failed to start utilization window: {detail}",
+                )
+            self._utilization_window_count += 1
 
         if "MEM" in activities:
             torch.cuda.memory._record_memory_history(max_entries=100000)
@@ -438,29 +531,60 @@ class Profiler:
             self._device.reset_expert_load()
 
         if "PROTON" in activities:
-            Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
-            # Proton appends the output format extension (e.g. ".hatchet").
-            proton_output = os.path.join(
-                self.profiler_output_dir,
-                f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.proton",
-            )
+            local_proton_error: Exception | None = None
             try:
+                Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
+                # Proton appends the output format extension (e.g. ".hatchet").
+                proton_output = os.path.join(
+                    self.profiler_output_dir,
+                    f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.proton",
+                )
                 start_profiling(profile_config_from_env(output=proton_output))
             except Exception as exc:
                 logger.exception("Failed to start Proton profiling")
+                local_proton_error = exc
+            any_proton_error = self._profile_sync(
+                local_error=local_proton_error is not None
+            )
+            if any_proton_error:
+                if local_proton_error is None:
+                    try:
+                        stop_profiling()
+                    except Exception:
+                        logger.exception("Failed to stop Proton profiling on unwind")
                 if self.torch_profiler is not None:
-                    self.torch_profiler.stop()
-                    self.torch_profiler = None
-                    if self._host_spans is not None:
+                    try:
+                        self.torch_profiler.stop()
+                    except Exception:
+                        logger.exception("Failed to stop torch profiler on unwind")
+                    finally:
+                        self.torch_profiler = None
+                if host_spans_started and self._host_spans is not None:
+                    try:
                         self._host_spans.stop()
+                    except Exception:
+                        logger.exception("Failed to stop host spans on unwind")
+                if "CUDA_PROFILER" in activities:
+                    try:
+                        torch.cuda.cudart().cudaProfilerStop()
+                    except Exception:
+                        logger.exception("Failed to stop CUDA profiler on unwind")
                 if "MEM" in activities:
                     torch.cuda.memory._record_memory_history(enabled=None)
+                self.init_profiler()
+                detail = (
+                    f"{local_proton_error}"
+                    if local_proton_error is not None
+                    else "a peer rank failed to start Proton profiling"
+                )
                 return ProfileReqOutput(
                     success=False,
-                    message=f"Failed to start Proton profiling: {exc}",
+                    message=f"Failed to start Proton profiling: {detail}",
                 )
 
         if "VIZTRACER" in activities:
+            from viztracer import VizTracer
+
             Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
             self.viztracer = VizTracer(
                 output_file=os.path.join(
@@ -481,11 +605,12 @@ class Profiler:
                     f"{self.profiler_output_dir!s} (with profile id: "
                     f"{self.profile_id!s})",
                 )
+            self._active_utilization_suffix = window_suffix
             self.profile_in_progress = True
 
         return ProfileReqOutput(success=True, message="Succeeded")
 
-    def _profile_sync(self) -> None:
+    def _profile_sync(self, *, local_error: bool = False) -> bool:
         """Rendezvous the attention TP peers without touching the device.
 
         Not ``torch.distributed.barrier``: it prefers
@@ -494,12 +619,16 @@ class Profiler:
         the gloo ones -- to force eager NCCL init, so a gloo barrier allocates
         ``aten.empty`` on CUDA. An all-reduce over a preallocated CPU tensor
         rendezvouses identically and allocates nothing.
+
+        Returns True if this rank or any peer reported ``local_error``.
         """
         if self.attn_tp_size == 1:
-            return
+            return local_error
+        self._profile_sync_buf[0] = int(local_error)
         torch.distributed.all_reduce(
             self._profile_sync_buf, group=self.attn_tp_cpu_group
         )
+        return bool(self._profile_sync_buf.item())
 
     def stop_profile(self, stage: ForwardMode | None = None) -> ProfileReqOutput | None:
         if not self.profile_in_progress:
@@ -508,85 +637,126 @@ class Profiler:
                 message="Profiling is not in progress. Call /start_profile first.",
             )
 
-        Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
+        try:
+            Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
 
-        stage_suffix = f"-{stage.name}" if stage else ""
-        logger.info(f"Stop profiling{stage_suffix!s}...")
+            stage_suffix = f"-{stage.name}" if stage else ""
+            logger.info(f"Stop profiling{stage_suffix!s}...")
 
-        if self.torch_profiler is not None:
-            self.torch_profiler.stop()
-            trace_path = os.path.join(
-                self.profiler_output_dir,
-                f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
-            )
-            if self._host_spans is None:
-                self.torch_profiler.export_chrome_trace(trace_path)
-            else:
-                spans, threads = self._host_spans.stop()
-                _export_with_host_spans(
-                    self.torch_profiler, trace_path, spans, threads, os.getpid()
+            util_error: Exception | None = None
+            peer_util_error = False
+
+            if self.torch_profiler is not None:
+                try:
+                    self.torch_profiler.stop()
+                    trace_path = os.path.join(
+                        self.profiler_output_dir,
+                        f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
+                    )
+                    if self._host_spans is None:
+                        self.torch_profiler.export_chrome_trace(trace_path)
+                    else:
+                        spans, threads = self._host_spans.stop()
+                        _export_with_host_spans(
+                            self.torch_profiler,
+                            trace_path,
+                            spans,
+                            threads,
+                            os.getpid(),
+                        )
+                finally:
+                    self._profile_sync()
+
+            if (
+                self.profiler_activities is not None
+                and "MEM" in self.profiler_activities
+            ):
+                memory_profile_path = os.path.join(
+                    self.profiler_output_dir,
+                    f"{self.profile_id}-{self.profile_rank_tag}-memory{stage_suffix}.pickle",
                 )
-            self._profile_sync()
+                torch.cuda.memory._dump_snapshot(memory_profile_path)
+                torch.cuda.memory._record_memory_history(enabled=None)
 
-        if self.profiler_activities is not None and "MEM" in self.profiler_activities:
-            memory_profile_path = os.path.join(
-                self.profiler_output_dir,
-                f"{self.profile_id}-{self.profile_rank_tag}-memory{stage_suffix}.pickle",
-            )
-            torch.cuda.memory._dump_snapshot(memory_profile_path)
-            torch.cuda.memory._record_memory_history(enabled=None)
+            if self._active_utilization_suffix is not None:
+                try:
+                    if self._device is not None:
+                        self._device.stop_utilization_window(
+                            suffix=self._active_utilization_suffix
+                        )
+                except Exception as exc:
+                    logger.exception("Failed to stop utilization window")
+                    util_error = exc
+                finally:
+                    peer_util_error = self._profile_sync(
+                        local_error=util_error is not None
+                    )
 
-        if "CUDA_PROFILER" in self.profiler_activities:
-            torch.cuda.cudart().cudaProfilerStop()
+            if "CUDA_PROFILER" in self.profiler_activities:
+                torch.cuda.cudart().cudaProfilerStop()
 
-        if "EXPERT_LOAD" in self.profiler_activities:
-            # Per-rank, unreduced (a collective here would wait on DP peers);
-            # the ranks' records are summed when the directory is consumed.
-            record_path = os.path.join(
-                self.profiler_output_dir,
-                f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}"
-                f"{EXPERT_LOAD_RECORD_SUFFIX}",
-            )
-            record = self._device.dump_expert_load(record_path)
-            logger.info(
-                f"Expert load: {int(record['physical_count'].sum())} routes counted "
-                f"on EP rank {record['ep_rank']} written to {record_path}; pass the "
-                "directory to --init-expert-location to merge every rank's record"
-            )
+            if "EXPERT_LOAD" in self.profiler_activities:
+                # Per-rank, unreduced (a collective here would wait on DP peers);
+                # the ranks' records are summed when the directory is consumed.
+                record_path = os.path.join(
+                    self.profiler_output_dir,
+                    f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}"
+                    f"{EXPERT_LOAD_RECORD_SUFFIX}",
+                )
+                record = self._device.dump_expert_load(record_path)
+                logger.info(
+                    f"Expert load: {int(record['physical_count'].sum())} routes counted "
+                    f"on EP rank {record['ep_rank']} written to {record_path}; pass the "
+                    "directory to --init-expert-location to merge every rank's record"
+                )
 
-        proton_error: Exception | None = None
-        if "PROTON" in self.profiler_activities:
-            # Finalizes the session and writes the profile now, while this
-            # process is still alive (shutdown is SIGKILL; no atexit).
-            try:
-                stop_profiling()
-            except Exception as exc:
-                logger.exception("Failed to finalize Proton profiling")
-                proton_error = exc
-            finally:
-                # Do not reply until every TP peer has finished writing.
-                self._profile_sync()
+            proton_error: Exception | None = None
+            if "PROTON" in self.profiler_activities:
+                # Finalizes the session and writes the profile now, while this
+                # process is still alive (shutdown is SIGKILL; no atexit).
+                try:
+                    stop_profiling()
+                except Exception as exc:
+                    logger.exception("Failed to finalize Proton profiling")
+                    proton_error = exc
+                finally:
+                    # Do not reply until every TP peer has finished writing.
+                    self._profile_sync()
 
-        if "VIZTRACER" in self.profiler_activities and self.viztracer is not None:
-            self.viztracer.stop()
-            self.viztracer.save()
-            self.viztracer = None
+            if "VIZTRACER" in self.profiler_activities and self.viztracer is not None:
+                self.viztracer.stop()
+                self.viztracer.save()
+                self.viztracer = None
 
-        if self.profiler_activities and self.profiler_activities != ["CUDA_PROFILER"]:
-            logger.info(
-                f"Profiling done. Traces are saved to: {self.profiler_output_dir!s}",
-            )
+            if self.profiler_activities and self.profiler_activities != [
+                "CUDA_PROFILER"
+            ]:
+                logger.info(
+                    f"Profiling done. Traces are saved to: {self.profiler_output_dir!s}",
+                )
 
-        self.torch_profiler = None
-        self.profile_in_progress = False
-        self.profiler_start_forward_ct = None
-
-        if proton_error is not None:
-            return ProfileReqOutput(
-                success=False,
-                message=f"Failed to finalize Proton profiling: {proton_error}",
-            )
-        return ProfileReqOutput(success=True, message="Succeeded.")
+            if util_error is not None:
+                return ProfileReqOutput(
+                    success=False,
+                    message=f"Failed to finalize utilization profiling: {util_error}",
+                )
+            if peer_util_error:
+                return ProfileReqOutput(
+                    success=False,
+                    message="Failed to finalize utilization profiling on a peer rank.",
+                )
+            if proton_error is not None:
+                return ProfileReqOutput(
+                    success=False,
+                    message=f"Failed to finalize Proton profiling: {proton_error}",
+                )
+            return ProfileReqOutput(success=True, message="Succeeded.")
+        finally:
+            self.torch_profiler = None
+            self.profile_in_progress = False
+            self.profiler_start_forward_ct = None
+            self._active_utilization_suffix = None
+            self._requested_num_steps = None
 
     def _profile_batch_predicate(self, forward_mode=None):
         """Check and toggle profiling based on forward step count.
@@ -598,7 +768,9 @@ class Profiler:
         if self.profile_by_stage and forward_mode is not None:
             if forward_mode.is_extend_or_mixed():
                 if self.profiler_prefill_ct == 0:
-                    self.start_profile(forward_mode)
+                    start_res = self.start_profile(forward_mode)
+                    if start_res is not None and not start_res.success:
+                        return
                 self.profiler_prefill_ct += 1
                 if self.profiler_prefill_ct > self.profiler_target_prefill_ct:
                     if self.profile_in_progress:
@@ -607,7 +779,9 @@ class Profiler:
                 if self.profiler_decode_ct == 0:
                     if self.profile_in_progress:
                         self.stop_profile(ForwardMode.EXTEND)
-                    self.start_profile(forward_mode)
+                    start_res = self.start_profile(forward_mode)
+                    if start_res is not None and not start_res.success:
+                        return
                 self.profiler_decode_ct += 1
                 if self.profiler_decode_ct > self.profiler_target_decode_ct:
                     if self.profile_in_progress:

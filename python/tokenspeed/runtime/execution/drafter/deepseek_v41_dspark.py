@@ -37,7 +37,7 @@ from __future__ import annotations
 import os
 from collections import deque
 from collections.abc import Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
@@ -665,6 +665,15 @@ class DeepseekV41DSpark(BaseDrafter):
         # The selected graph may have spare query rows even on an active rank.
         assert self._verify_indptr is not None
         mark_verify_live_rows(mask, self._verify_indptr, actual_bs=bs)
+
+    def packed_verify_live_query_tokens(
+        self, *, bs: int, query_capacity: int
+    ) -> int | None:
+        del query_capacity
+        counts = self._verify_layout_counts
+        if counts is None or len(counts) < bs:
+            return None
+        return sum(counts[:bs])
 
     def prepare_verify_layout(
         self, counts: tuple[int, ...], *, num_tokens: int
@@ -1577,15 +1586,26 @@ class DeepseekV41DSpark(BaseDrafter):
             return
         self.adaptive_verify.poll()
 
-    def replay_decode_graph(self, graph, *, bs: int, graph_bs: int) -> None:
+    def replay_decode_graph(
+        self,
+        graph,
+        *,
+        bs: int,
+        graph_bs: int,
+        profile_replay: AbstractContextManager[None] | None = None,
+    ) -> None:
         # The draft proposes a full block even when the target packs queries.
         placement = self.draft_model_runner.expert_placement
         if placement is None or placement.load_rows is None:
-            return super().replay_decode_graph(graph, bs=bs, graph_bs=graph_bs)
+            return super().replay_decode_graph(
+                graph, bs=bs, graph_bs=graph_bs, profile_replay=profile_replay
+            )
         with placement.load_rows.local_replay(
             graph_bs * self.block_size, bs * self.block_size
         ):
-            super().replay_decode_graph(graph, bs=bs, graph_bs=graph_bs)
+            super().replay_decode_graph(
+                graph, bs=bs, graph_bs=graph_bs, profile_replay=profile_replay
+            )
 
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Schedule async verification feedback or device budget selection.

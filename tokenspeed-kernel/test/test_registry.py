@@ -605,3 +605,102 @@ def test_load_builtin_kernels_reregisters_every_reference_after_a_reset():
         [sys.executable, "-c", script], capture_output=True, text=True, timeout=600
     )
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def _sample_deferred_mm(a, b, *, bias=None):
+    return a @ b.T if bias is None else a @ b.T + bias
+
+
+def test_register_kernel_defers_profiling_for_import_ref_and_partial():
+    from functools import partial
+
+    from tokenspeed_kernel.import_ref import ImportRef
+    from tokenspeed_kernel.op_profile import OpProfile, ProfileSession
+
+    ref = ImportRef(__name__, "_sample_deferred_mm")
+    registered = register_kernel(
+        "gemm",
+        "mm",
+        name="test_deferred_partial_mm",
+        solution="triton",
+        signatures=frozenset(),
+        profile=OpProfile("torch_mm"),
+    )(partial(ref, bias=None))
+    assert isinstance(registered, partial)
+    resolved = KernelRegistry.get().get_impl("test_deferred_partial_mm")
+    assert resolved is not None
+    session = ProfileSession(run_id="deferred", model_id="m", rank=0, backend="none")
+    with session.iteration(iter_id=0):
+        out = resolved(torch.ones(2, 4), torch.ones(3, 4))
+    assert out.shape == (2, 3)
+    assert len(session.ops) == 1
+    assert session.ops[0].implementation == "test_deferred_partial_mm"
+
+
+def _sample_deferred_mm_alt(a, b):
+    return a @ b.T
+
+
+def _sample_factory_mm():
+    return _sample_deferred_mm_alt
+
+
+def test_reregister_deferred_profile_preserved_and_snapshotted():
+    from tokenspeed_kernel.import_ref import FactoryRef, ImportRef
+    from tokenspeed_kernel.op_profile import OpProfile, ProfileSession
+
+    registry = KernelRegistry.get()
+    spec_first = KernelSpec(
+        name="test_reregister_deferred_mm",
+        family="gemm",
+        mode="mm",
+        solution="triton",
+        format_signatures=frozenset(),
+    )
+    registry.register(
+        spec_first,
+        ImportRef(__name__, "_sample_deferred_mm"),
+        profile=OpProfile("rule_first"),
+    )
+    assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
+        "rule_first"
+    )
+    snap = registry.snapshot()
+
+    # Re-registering the same name with a new deferred FactoryRef & profile must
+    # keep the new deferred profile after _unregister removes the old one.
+    spec_second = replace(spec_first, solution="cutlass")
+    registry.register(
+        spec_second,
+        FactoryRef(ImportRef(__name__, "_sample_factory_mm"), (), ()),
+        profile=OpProfile("rule_second"),
+    )
+    assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
+        "rule_second"
+    )
+    resolved_second = registry.get_impl("test_reregister_deferred_mm")
+    assert resolved_second is not None
+    session_second = ProfileSession(
+        run_id="rereg-second", model_id="m", rank=0, backend="none"
+    )
+    with session_second.iteration(iter_id=0):
+        out_second = resolved_second(torch.ones(2, 4), torch.ones(3, 4))
+    assert out_second.shape == (2, 3)
+    assert len(session_second.ops) == 1
+    assert session_second.ops[0].cost_rule == "rule_second"
+
+    # Restoring the snapshot must restore the original deferred profile.
+    registry.restore(snap)
+    assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
+        "rule_first"
+    )
+    resolved_first = registry.get_impl("test_reregister_deferred_mm")
+    assert resolved_first is not None
+    session_first = ProfileSession(
+        run_id="rereg-first", model_id="m", rank=0, backend="none"
+    )
+    with session_first.iteration(iter_id=0):
+        out_first = resolved_first(torch.ones(2, 4), torch.ones(3, 4))
+    assert out_first.shape == (2, 3)
+    assert len(session_first.ops) == 1
+    assert session_first.ops[0].cost_rule == "rule_first"

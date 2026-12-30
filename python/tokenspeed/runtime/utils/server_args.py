@@ -721,6 +721,10 @@ class ServerArgs:
     eplb_window_size: int | None = None
     eplb_balance_draft: bool | None = None
 
+    # Utilization profiler (Op / Layer / Model MFU / MBU / CommBW)
+    enable_utilization_profiler: bool = False
+    utilization_hardware_profile: str | None = None
+
     # Dense GEMM selection is independent of routed-expert kernels.
     dense_gemm_backend: str = "auto"
     # Online W8A8 for Qwen3.5/Qwen4-Exp attention projections only.
@@ -4469,11 +4473,23 @@ class ServerArgs:
 
         self.validate_expert_placement_options()
 
+        self.validate_utilization_profiler()
+
         if not self.disable_pdl:
             os.environ.setdefault("TORCHINDUCTOR_ENABLE_PDL", "1")
             # Enable PDL for fused attention kernels.
             os.environ.setdefault("TRTLLM_ENABLE_PDL", "1")
         os.environ.setdefault("TLLM_LOG_LEVEL", "INFO")
+
+    def validate_utilization_profiler(self) -> None:
+        if (
+            not self.enable_utilization_profiler
+            and self.utilization_hardware_profile is not None
+        ):
+            raise ValueError(
+                "--utilization-hardware-profile has no effect without "
+                "--enable-utilization-profiler."
+            )
 
     def validate_decode_extra_slots(self) -> None:
         extra = self.disaggregation_decode_extra_slots
@@ -5680,6 +5696,22 @@ class ServerArgs:
             help="'stat' counts the routes to every physical expert so the "
             "EXPERT_LOAD profile activity can dump a load record and "
             "--enable-eplb can rebalance from it.",
+        )
+        parser.add_argument(
+            "--enable-utilization-profiler",
+            action="store_true",
+            help="Arm low-overhead Op/Layer/Model utilization profiling at startup "
+            "(records static CUDA Graph node ownership with zero in-graph observer "
+            "nodes, then unsubscribes CUPTI until /start_profile with "
+            'activities=["UTILIZATION"]).',
+        )
+        parser.add_argument(
+            "--utilization-hardware-profile",
+            type=str,
+            default=ServerArgs.utilization_hardware_profile,
+            help="Optional hardware profile YAML/JSON path for "
+            "--enable-utilization-profiler; omitting it auto-matches the active "
+            "device against docs/hardware-profiles/.",
         )
         parser.add_argument(
             "--enable-eplb",
