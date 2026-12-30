@@ -262,7 +262,7 @@ def iris_fused_lamport_allgather_rmsnorm_mxfp4_topk(
         sigmoid_bias_topk_row_gfx950(
             program - rows, logits, bias, topk_ids, topk_weights, EXPERTS, 1, 1,
             TOPK, 1, TOPK, 1, EXPERTS, TOPK, EXPERTS, TOPK, True,
-            ROUTED_SCALING_FACTOR, gl.float32, 1, ""
+            ROUTED_SCALING_FACTOR, gl.float32, 1
         )  # fmt: skip
 
 
@@ -448,14 +448,11 @@ def iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs(
                 loaded_data[step], data + row64 * DATA_BYTES, data_lanes, mask=valid
             )
             tail_val = loaded_tail[step]
-            scale_swizzle = (
-                ((tail_lanes // 8 * 4 + tail_lanes % 4) * 16 + row % 16) * 2
-                + tail_lanes % 8 // 4
-            ) * 2 + row % 32 // 16
+            # Rows stay below 128 a rank, so the offset fits 32 bits.
             gl.amd.cdna4.buffer_store(
                 tail_val,
-                scales + (row64 // 32) * 4096,
-                scale_swizzle,
+                scales,
+                _mxfp4_scale_offset(row, tail_lanes),
                 mask=valid & is_scale,
             )
             gl.amd.cdna4.buffer_store(

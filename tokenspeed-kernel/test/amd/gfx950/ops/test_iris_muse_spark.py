@@ -1125,15 +1125,38 @@ def _muse_owned_fused_rmsnorm_mxfp4_topk_worker(rank, world_size, device):
         logits = torch.empty((local_rows, 256), device=device, dtype=torch.float32)
         return rows, first, valid_rows, local, logits
 
+    if world_size != 4:
+        # Both fusions are timed at TP4 only; TP8 keeps the separate kernels.
+        local_rows = 192 // world_size
+        assert not state.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+            torch.empty((local_rows, 4096), device=device, dtype=torch.bfloat16),
+            norm_weight,
+            bias,
+            256,
+            8,
+            192,
+        )
+        assert not state.can_fuse_owned_mlp_boundary_all_gather(
+            torch.empty((local_rows, 8192), device=device, dtype=torch.float32),
+            torch.empty((local_rows, 8192), device=device, dtype=torch.bfloat16),
+            torch.ones(8192, device=device, dtype=torch.bfloat16),
+            torch.ones(8192, device=device),
+            torch.ones(8192, device=device),
+            torch.ones(8192, device=device, dtype=torch.bfloat16),
+            192,
+        )
+        return
     inputs = [make_inputs(rows) for rows in (192, 193, 128 * world_size)]
-    assert not state.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
-        torch.empty((129, 4096), device=device, dtype=torch.bfloat16),
-        norm_weight,
-        torch.empty((129, 256), device=device, dtype=torch.float32),
-        bias,
-        8,
-        128 * world_size + 1,
-    )
+    for rows, local_rows in ((128 * world_size + 1, 129), (192, 47)):
+        # Above 128 rows a rank, and a local input of another row count.
+        assert not state.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+            torch.empty((local_rows, 4096), device=device, dtype=torch.bfloat16),
+            norm_weight,
+            bias,
+            256,
+            8,
+            rows,
+        )
 
     def update(item, step):
         rows, first, valid_rows, local, logits = item
@@ -5239,19 +5262,48 @@ def _muse_owned_mlp_boundary_allgather_worker(
             exit_wait=exit_wait,
         )
 
+    def check(case, outputs, full_s, full_b):
+        rows, local_rows, _, _ = case
+        act_s, act_full = outputs
+        ref_s_all, ref_pre_all = post_norm_residual_pre_norm_bf16(
+            full_s,
+            full_b,
+            post_w,
+            1e-6,
+            1.0,
+            alpha,
+            beta,
+            pre_w,
+            1e-6,
+            1.0,
+            False,
+            None,
+            1,
+        )
+        first = rank * local_rows
+        assert torch.equal(
+            act_s.view(torch.int32),
+            ref_s_all[first : first + local_rows].view(torch.int32),
+        )
+        assert torch.equal(
+            act_full.view(torch.int16), ref_pre_all[:rows].view(torch.int16)
+        )
+
     prod = state.all_reduce.producer.data[: cases[0][0] * width].view(
         cases[0][0], width
     )
     prod.zero_()
     with assert_no_triton_compile(iris_fused_owned_mlp_boundary_allgather_rows):
         for case in cases:
-            fill(case, 0)
+            full_s, full_b = fill(case, 0)
             rows, local_rows, stream, branch = case
-            # The owned experts leave the branch in the producer.
+            # The owned experts leave the branch in the producer, whose storage
+            # is past 2 GiB: the served form, checked bit for bit.
             served = state.acquire_owned_post_expert_output(rows, width)
             served.copy_(branch)
-            run_fused((rows, local_rows, stream, served), exit_wait=True)
-            run_fused((rows, local_rows, stream, served), exit_wait=False)
+            for exit_wait in (True, False):
+                outputs = run_fused((rows, local_rows, stream, served), exit_wait)
+                check(case, outputs, full_s, full_b)
             state.reduce_scatter_owned_rows(prod, payload="bf16", exit_wait=True)
 
     state.row_gather_flags.fill_(2**32 - 2)
@@ -5265,37 +5317,16 @@ def _muse_owned_mlp_boundary_allgather_worker(
         if rank == step % world_size:
             torch.cuda._sleep(10000)
         graph.replay()
-        for case, (act_s, act_full), (full_s, full_b) in zip(
+        for case, outputs, (full_s, full_b) in zip(
             cases, graph_outputs, refs, strict=True
         ):
-            rows, local_rows, _, _ = case
-            ref_s_all, ref_pre_all = post_norm_residual_pre_norm_bf16(
-                full_s,
-                full_b,
-                post_w,
-                1e-6,
-                1.0,
-                alpha,
-                beta,
-                pre_w,
-                1e-6,
-                1.0,
-                False,
-                None,
-                1,
-            )
-            first = rank * local_rows
-            assert torch.equal(
-                act_s.view(torch.int32),
-                ref_s_all[first : first + local_rows].view(torch.int32),
-            )
-            assert torch.equal(
-                act_full.view(torch.int16), ref_pre_all[:rows].view(torch.int16)
-            )
+            check(case, outputs, full_s, full_b)
     torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("world_size", [4, 8])
+# Both owned-row fusions serve TP4 only; the TP8 gate is checked with the
+# fused MoE input gather.
+@pytest.mark.parametrize("world_size", [4])
 def test_muse_owned_mlp_boundary_allgather_replay(world_size: int) -> None:
     """Fused owned-row MLP boundary + all-gather matches unfused bit-for-bit under graph replay."""
     skip_if_unsupported(world_size, "Muse fused owned MLP boundary all-gather")
@@ -5505,7 +5536,7 @@ def _muse_owned_layer_fusions_worker(
             rows = item["rows"]
             full_moe, full_logits, full_s, full_b = fill_inputs(item, 0)
             fuse_gather = state.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
-                item["moe_in"], moe_norm_w, item["logits"], bias, topk, rows
+                item["moe_in"], moe_norm_w, bias, experts, topk, rows
             )
             fuse_boundary = state.can_fuse_owned_mlp_boundary_all_gather(
                 item["stream"], item["branch"], post_w, alpha, beta, pre_w, rows
@@ -5736,7 +5767,7 @@ def _muse_owned_layer_fusions_worker(
     torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("world_size", [4])
 def test_muse_owned_layer_fusions_graph_replay(world_size: int) -> None:
     """Both owned-row fusions match the separate kernels bit for bit in one layer order."""
     skip_if_unsupported(world_size, "Muse owned-row layer fusions")

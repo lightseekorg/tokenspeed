@@ -1928,6 +1928,8 @@ class MuseIrisState:
         """Whether the owned-row MLP boundary and next-input row gather can fuse."""
         if (
             not current_platform().is_cdna4
+            # Timed at TP4 only.
+            or self.world_size != 4
             or post_weight is None
             or pre_weight is None
             or not self.can_use_owned_rows(rows)
@@ -2278,19 +2280,23 @@ class MuseIrisState:
         self,
         local_input: torch.Tensor,
         norm_weight: torch.Tensor,
-        logits: torch.Tensor,
         bias: torch.Tensor,
+        experts: int,
         topk: int,
         rows: int,
     ) -> bool:
         """Whether RMSNorm + MXFP4 quant + biased-sigmoid top-k + owned MoE gather
-        can fuse into one launch."""
-        experts = bias.shape[0] if bias.ndim == 1 else -1
+        can fuse into one launch.
+
+        It reads no data, so a caller can decide before the router runs; the
+        launch takes the router's FP32 ``(local rows, experts)`` logits.
+        """
         return (
             current_platform().is_cdna4
+            # Timed at TP4 only.
+            and self.world_size == 4
             and rows > 0
-            and local_input.ndim == 2
-            and local_input.shape[1] == 4096
+            and local_input.shape == (triton.cdiv(rows, self.world_size), 4096)
             and local_input.dtype == torch.bfloat16
             and local_input.is_contiguous()
             and local_input.device == self.all_reduce.device
@@ -2298,10 +2304,7 @@ class MuseIrisState:
             and norm_weight.dtype == torch.bfloat16
             and norm_weight.is_contiguous()
             and norm_weight.device == self.all_reduce.device
-            and logits.shape == (local_input.shape[0], experts)
-            and logits.dtype == torch.float32
-            and logits.is_contiguous()
-            and logits.device == self.all_reduce.device
+            and bias.shape == (experts,)
             and bias.dtype == torch.float32
             and bias.is_contiguous()
             and bias.device == self.all_reduce.device
@@ -2335,9 +2338,13 @@ class MuseIrisState:
         assert valid_rows == min(
             local_rows, max(0, rows - self.all_reduce.rank_in_group * local_rows)
         )
+        experts = bias.shape[0]
         assert self.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
-            local_input, norm_weight, logits, bias, topk, rows
+            local_input, norm_weight, bias, experts, topk, rows
         )
+        assert logits.shape == (local_rows, experts)
+        assert logits.dtype == torch.float32 and logits.is_contiguous()
+        assert logits.device == self.all_reduce.device
         device = self.all_reduce.device
         output = torch.empty((rows, 2048), dtype=torch.uint8, device=device)
         output_scales = torch.empty(
@@ -2446,8 +2453,10 @@ class MuseIrisState:
         peers wait at entry. Covers each launch ``exit_wait=False`` reaches:
         the attention (8192) and expert (4096) reduce-scatters, the routed-sum
         one with its write-through producer, the expert TP route
-        reduce-scatter, the BF16 and MXFP4 MoE-input gathers, and the row
-        gather with and without a write-through source.
+        reduce-scatter, the BF16 and MXFP4 MoE-input gathers, the row gather
+        with and without a write-through source, and on CDNA4 both exit-wait
+        variants of the two fused launches (norm, quantization and top-k with
+        the MoE-input gather; MLP boundary with the row gather).
         """
         rows = _MUSE_OWNED_MIN_ROWS
         if not self.can_skip_owned_exit_waits(rows):

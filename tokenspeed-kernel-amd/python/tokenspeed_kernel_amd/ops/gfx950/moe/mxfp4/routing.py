@@ -522,10 +522,11 @@ def sigmoid_bias_topk_row_gfx950(
     EP: gl.constexpr,
     TKP: gl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: gl.constexpr,
-    routed_scaling_factor,
+    # A run-time value; the name is kept for callers that pass it by keyword.
+    ROUTED_SCALING_FACTOR,
     X_DTYPE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    STORE_CACHE: gl.constexpr,
+    STORE_CACHE: gl.constexpr = "",
 ):
     """Select one token's experts as a tournament over per-lane candidates.
 
@@ -641,10 +642,10 @@ def sigmoid_bias_topk_row_gfx950(
         denominator = gl.sum(selected_weights, axis=0)
         denominator = gl.where(denominator != 0.0, denominator, 1.0)
         selected_weights = selected_weights.to(gl.float32) * (
-            routed_scaling_factor / denominator
+            ROUTED_SCALING_FACTOR / denominator
         )
     else:
-        selected_weights *= routed_scaling_factor
+        selected_weights *= ROUTED_SCALING_FACTOR
 
     topk_mask = topk_lane < TOPK
     cdna4.buffer_store(
@@ -707,7 +708,6 @@ def gluon_sigmoid_bias_topk_gfx950(
         ROUTED_SCALING_FACTOR,
         X_DTYPE,
         NUM_WARPS,
-        "",
     )
 
 

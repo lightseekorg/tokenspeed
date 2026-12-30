@@ -279,11 +279,12 @@ behind it, with the same bits as the separate kernels:
 - **MLP boundary and row gather, up to 64 rows a rank:** post-norm, gated
   residual and the next layer's pre-norm, then the gather of its input rows.
 
-Each program writes its rows into the pull scratch, meets the same program of
-every other rank, and reads the same rows from them. Larger batches keep the
-separate kernels, which spread their work over more programs. A launch reads
-its peers only after they wrote their rows in the same launch, so the exit-wait
-rules above do not change.
+Each program writes its rows into a symmetric source, meets the same program
+of every other rank, and reads the same rows from them: the MoE packet goes to
+the producer's post-expert region, as in the separate MoE input gather, and the
+MLP rows go to the pull scratch. Without exit waits each source must stay intact
+until the next collective enters, as for the separate kernels. Larger batches
+and TP8 keep the separate kernels.
 
 The column-owned path completes routes in one launch with its own mailboxes
 and per-(token, owner) stages. Rank q sums

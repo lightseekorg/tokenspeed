@@ -2636,7 +2636,17 @@ class MuseSparkMoE(nn.Module):
                         and bias is not None
                         and resolve_kernel_override("moe", "sigmoid_bias_topk", None)
                         is None
+                        and iris.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+                            compressed,
+                            norm_weight,
+                            bias,
+                            self.num_experts,
+                            self.topk,
+                            owned_global_rows,
+                        )
                     ):
+                        # One launch normalizes, quantizes, selects the experts
+                        # and gathers the rows after the router.
                         fused_owned_gather = True
                         compressed_quantized = None
                     elif (
@@ -2698,18 +2708,7 @@ class MuseSparkMoE(nn.Module):
                         if owned_global_rows is None
                         else None
                     )
-                    if not (
-                        fused_owned_gather
-                        and iris.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
-                            compressed,
-                            norm_weight,
-                            router_logits,
-                            self.gate.e_score_correction_bias,
-                            self.topk,
-                            owned_global_rows,
-                        )
-                    ):
-                        fused_owned_gather = False
+                    if not fused_owned_gather:
                         topk_weights, topk_ids = self._select_experts(
                             router_logits, prepared
                         )
@@ -2740,19 +2739,6 @@ class MuseSparkMoE(nn.Module):
                     )
                 )
             else:
-                # Fallback quantization runs on main stream after leaving fork.branch()
-                # so it strictly follows forward_owned_rows writing `compressed`.
-                if (
-                    compressed_quantized is None
-                    and self.expert_quant_kind == "mxfp4"
-                    and self.experts.supports_prequantized_input
-                ):
-                    compressed_quantized = rmsnorm_mxfp4_quant(
-                        compressed,
-                        norm_weight,
-                        self.pre_expert_norm.eps,
-                        self.pre_expert_norm.weight_offset,
-                    )
                 expert_input = (
                     compressed_quantized
                     if compressed_quantized is not None
