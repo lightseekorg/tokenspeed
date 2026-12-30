@@ -34,12 +34,14 @@ from tokenspeed_kernel_amd._extern import (  # noqa: E402
     extern_compile_options,
     release_wait_vmem,
     sched_group,
+    shared_add_i32_masked,
     wait_vmem,
     wave_all_equal,
     wave_ballot_i64,
     wave_index,
     wave_mbcnt,
     wave_popcount_i64,
+    wave_read_lane_i32,
     wave_uniform_i32,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
@@ -175,3 +177,42 @@ def test_wave_ballot_and_rank(pattern):
     assert counts.cpu().tolist() == [
         (m & ((1 << 64) - 1)).bit_count() for m in expected_masks
     ]
+
+
+@gluon.jit
+def _shared_count_probe(values, counts, picked):
+    """Count the live lanes' values in LDS, and read a lane that each wave
+    names by itself."""
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+    lane = gl.arange(0, 256, layout)
+    value = gl.load(values + lane)
+    memory = gl.allocate_shared_memory(
+        gl.int32, [16], gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    )
+    memory.scatter(lane * 0, lane % 16, axis=0)
+    gl.barrier()
+    # asm: an empty template; Gluon has no op that exposes the LDS address.
+    base = gl.inline_asm("", "=s,0", (memory,), gl.int32, is_pure=False)
+    live = (lane % 4 != 1).to(gl.int32)
+    shared_add_i32_masked(base, value, value + 1, live)
+    gl.barrier()
+    gl.store(counts + lane, memory.gather(lane % 16, axis=0), mask=lane < 16)
+    lane_of_wave = wave_uniform_i32(lane // 64 * 17 + 5)
+    gl.store(picked + lane, wave_read_lane_i32(value, lane_of_wave))
+
+
+def test_shared_add_and_read_lane():
+    g = torch.Generator("cuda").manual_seed(0)
+    values = torch.randint(0, 16, (256,), generator=g, dtype=torch.int32, device="cuda")
+    counts = torch.empty(16, dtype=torch.int32, device="cuda")
+    picked = torch.empty(256, dtype=torch.int32, device="cuda")
+    _shared_count_probe[(1,)](
+        values, counts, picked, num_warps=4, **extern_compile_options()
+    )
+    lane = torch.arange(256, device="cuda")
+    live = values[lane % 4 != 1].long()
+    want = torch.zeros(16, dtype=torch.int64, device="cuda")
+    want.index_add_(0, live, live + 1)
+    assert torch.equal(counts.long(), want)
+    wave = lane // 64
+    assert torch.equal(picked, values[wave * 64 + wave * 17 + 5])

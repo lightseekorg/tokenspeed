@@ -318,6 +318,23 @@ def wave_index(_semantic):
 
 
 @tl.core.extern
+def wave_read_lane_i32(value, lane, _semantic):
+    """Return int32 ``value`` of lane ``lane``, wave-uniform (in an SGPR).
+    ``lane`` must be one number across the wave. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _call(
+        "wave",
+        "readlane_i32",
+        [value, lane],
+        (tl.int32, tl.int32),
+        tl.int32,
+        is_pure=True,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
 def wave_ballot_i64(predicate, _semantic):
     """Return an int64 mask of active lanes with nonzero int32 ``predicate``.
 
@@ -504,6 +521,23 @@ def shared_or_i32_masked(address, index, value, live, _semantic):
     return _call(
         "shared",
         "or_i32_masked",
+        [address, index, value, live],
+        (tl.int32, tl.int32, tl.int32, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
+def shared_add_i32_masked(address, index, value, live, _semantic):
+    """Atomically add ``value`` to a 32-bit LDS element in live lanes.
+    Workgroup scope, relaxed order. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "add_i32_masked",
         [address, index, value, live],
         (tl.int32, tl.int32, tl.int32, tl.int32),
         tl.int32,

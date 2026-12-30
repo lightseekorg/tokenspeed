@@ -27,11 +27,16 @@ Stages in plan order (each module's docstring has the math):
 * ``attn_core.py``: core, merge: the sparse core over the given slots, and the
   merge of its splits with w_vc.
 * ``attn_out.py``: o: o_proj, its all-reduce and the residual add.
+
+A layer that selects its own slots has the selection between abs and core. The
+stages up to abs are part of launches of their own there (``index_front.py``,
+``index_select.py``), which leave the absorbed query in a tensor.
 """
 
 from __future__ import annotations
 
 import functools
+from dataclasses import replace
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -48,6 +53,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
     attn_proj,
     attn_words,
     dims,
+    index_proj,
     tag,
     words,
 )
@@ -122,6 +128,28 @@ def regions(d: dims.Dims) -> tuple[tuple[str, int], ...]:
     return tuple((name, (size + line - 1) // line * line) for name, size in each)
 
 
+def cut(
+    every: tuple[Stage, ...],
+    row_words: tuple[tuple[str, int], ...],
+    names: tuple[str, ...],
+) -> tuple[tuple[Stage, ...], tuple[tuple[str, int], ...]]:
+    """The stages ``names`` out of ``every`` as a launch of their own, and the
+    regions out of ``row_words`` that pass between them. The launch takes what the
+    other stages wrote in tensors, and leaves what they read in tensors, so
+    neither has a region."""
+    kept = tuple(stage for stage in every if stage.name in names)
+    read = {name for stage in kept for name in stage.reads}
+    passed = read & {name for stage in kept for name in stage.writes}
+
+    def own(of):
+        return tuple(name for name in of if name in passed)
+
+    return (
+        tuple(replace(s, reads=own(s.reads), writes=own(s.writes)) for s in kept),
+        tuple(region for region in row_words if region[0] in passed),
+    )
+
+
 @functools.cache
 def attn_plan(d: dims.Dims, rows: int, chain: int) -> Plan:
     """The plan of ``rows`` token rows, requests of ``chain`` tokens each."""
@@ -159,11 +187,24 @@ def _keys_after_qb(plan):
 
 
 @gluon.constexpr_function
+def _index_key_after_qb(plan):
+    """Whether the index key follows the qb and iqb stages. More waits for
+    their columns than for the key, so a CTA with both runs them first."""
+    if not schedule.has_stage(plan, "ik"):
+        return False
+    share = schedule.share_ctas
+    return share(plan, "ik", "qb") or share(plan, "ik", "iqb")
+
+
+@gluon.constexpr_function
 def _qb_weights_first(plan):
     """Whether qb's weights go out ahead of the qa stage: where the keys follow
     them, and for 4096 columns or more. Those take twice the weights of 2048 on
-    as many CTAs, and would still be on their way when the q latents come."""
-    if not schedule.has_stage(plan, "qb"):
+    as many CTAs, and would still be on their way when the q latents come.
+
+    Beside the index q_b they follow the qa stage at every width: ahead of it
+    they delay the index key's projection, which the same CTAs run."""
+    if not schedule.has_stage(plan, "qb") or schedule.has_stage(plan, "iqb"):
         return False
     return _keys_after_qb(plan) or schedule.dims(plan).attn >= 4096
 
@@ -182,15 +223,20 @@ def first_loads(pops, PLAN: gl.constexpr):
 
 
 @gluon.jit
-def attention_stages(mb, local, qa_in, pops, cops, oops, first, stride, code_offset, code_quads, SCALE: gl.constexpr, INPUT_EPS: gl.constexpr, LATENT_EPS: gl.constexpr, KV_WIDE: gl.constexpr,):  # fmt: skip
-    """This CTA's tasks in those stages before ``o`` that ``mb.plan`` has. The
-    kernel itself reads and advances the launch's count.
+def attention_stages(mb, local, qa_in, pops, iops, cops, oops, query, first, stride, code_offset, code_quads, SCALE: gl.constexpr, INPUT_EPS: gl.constexpr, LATENT_EPS: gl.constexpr, KV_WIDE: gl.constexpr,):  # fmt: skip
+    """This CTA's tasks in those stages before ``o`` that ``mb.plan`` has, for
+    every kernel that holds them. The kernel itself reads and advances the
+    launch's count.
 
     Args:
         mb: The launch's mailbox. Its buffer has the peer words.
         local: The launch's local words.
         qa_in: :func:`first_loads`.
-        pops, cops, oops: The operands.
+        pops, iops, cops, oops: The operands, or None where the plan has no
+            stage that takes them. ``iops`` are those of an indexer layer's
+            index stages (``index_proj.py``).
+        query: None when the plan has both abs and core. Without core, the
+            absorbed query E4M3 ``[R, heads, 576]``, which abs writes.
         first, stride, code_offset, code_quads, SCALE, INPUT_EPS, LATENT_EPS,
             KV_WIDE: As for :func:`gluon_glm5_attn_gfx950`.
 
@@ -218,6 +264,10 @@ def attention_stages(mb, local, qa_in, pops, cops, oops, first, stride, code_off
     # A wave's loads complete in the order of issue, so a wait also waits for
     # every load before it, and each load goes out early enough to land before
     # the poll that follows it would end anyway.
+    if schedule.has_stage(PLAN, "ikw"):
+        t_kw, ikw = schedule.stage_task(PLAN, "ikw")
+        kw_rows = index_proj.ikw_rows(t_kw, ikw, pops, PLAN)
+        kw_ws = index_proj.ikw_weights(t_kw, ikw, iops, PLAN)
     if schedule.has_stage(PLAN, "code"):
         t_code, code = schedule.stage_task(PLAN, "code")
         if code:
@@ -233,6 +283,10 @@ def attention_stages(mb, local, qa_in, pops, cops, oops, first, stride, code_off
         if qa:
             attn_proj.qa_stage(mb, local, t_qa, qa_in[0], qa_in[1], "qa")
         gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "ikw"):
+        if ikw:
+            index_proj.ikw_stage(mb, local, t_kw, kw_rows, kw_ws, "ikw")
+        gl.amd.hint.sched_barrier()
     # The zeros can follow the first product: they have to land before this
     # CTA sends its part of the output, and the polls before that wait for them.
     if schedule.has_stage(PLAN, "o"):
@@ -242,7 +296,19 @@ def attention_stages(mb, local, qa_in, pops, cops, oops, first, stride, code_off
         _, rms = schedule.stage_task(PLAN, "rms")
         if rms:
             attn_proj.rms_stage(mb, local, pops, INPUT_EPS, "rms")
-    if schedule.has_stage(PLAN, "qb") and not QB_FIRST:
+    if schedule.has_stage(PLAN, "iqb"):
+        # No CTA has a task of both stages, so their weights take the same
+        # registers.
+        gl.static_assert(not schedule.share_ctas(PLAN, "qb", "iqb"))
+        gl.static_assert(SPAN == index_proj.IQB_SPAN)
+        t_iqb, iqb = schedule.stage_task(PLAN, "iqb")
+        if qb:
+            qb_ws = attn_proj.qb_weights(t_qb, qb, pops.w_qb, pops.s_qb, A, SPAN)
+        else:
+            qb_ws = attn_proj.qb_weights(
+                t_iqb, iqb, iops.w_iq, iops.s_iq, index_proj.COLUMNS, SPAN
+            )
+    elif schedule.has_stage(PLAN, "qb") and not QB_FIRST:
         qb_ws = attn_proj.qb_weights(t_qb, qb, pops.w_qb, pops.s_qb, A, SPAN)
     if schedule.has_stage(PLAN, "abs"):
         t_ab, ab = schedule.stage_task(PLAN, "abs")
@@ -258,11 +324,29 @@ def attention_stages(mb, local, qa_in, pops, cops, oops, first, stride, code_off
     if schedule.has_stage(PLAN, "kvn"):
         t_kv, kvn = schedule.stage_task(PLAN, "kvn")
         if kvn:
-            attn_proj.kvn_stage(mb, local, t_kv, pops, LATENT_EPS, "kvn")
+            attn_proj.kvn_stage(mb, local, t_kv, pops, query, LATENT_EPS, "kvn")
         gl.amd.hint.sched_barrier()
+    KEY_LAST: gl.constexpr = _index_key_after_qb(PLAN)
+    if schedule.has_stage(PLAN, "ik"):
+        t_ik, ik = schedule.stage_task(PLAN, "ik")
+        if not KEY_LAST:
+            if ik:
+                index_proj.ik_stage(mb, local, t_ik, iops, "ik")
+            gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "qb"):
         if qb:
             attn_proj.qb_stage(mb, local, t_qb, pops.w_qn, qb_ws, A, SPAN, "qp", "qb")
+        gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "iqb"):
+        if iqb:
+            attn_proj.qb_stage(
+                mb, local, t_iqb, pops.w_qn, qb_ws, index_proj.COLUMNS, SPAN, "iqp",
+                "iqb",
+            )  # fmt: skip
+        gl.amd.hint.sched_barrier()
+    if KEY_LAST:
+        if ik:
+            index_proj.ik_stage(mb, local, t_ik, iops, "ik")
         gl.amd.hint.sched_barrier()
     if SHARED:
         if core:
@@ -270,7 +354,7 @@ def attention_stages(mb, local, qa_in, pops, cops, oops, first, stride, code_off
         gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "abs"):
         if ab:
-            attn_proj.abs_stage(mb, local, t_ab, pops, ab_ws, "abs")
+            attn_proj.abs_stage(mb, local, t_ab, pops, query, ab_ws, "abs")
         gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "merge"):
         t_mg, merge = schedule.stage_task(PLAN, "merge")
@@ -342,8 +426,8 @@ def _launch(local_words, wbuf, counts, bases, first, stride, pops, cops, oops, t
     mb = mailbox.Mailbox(wbuf, tag.tag_of(count), PLAN, table, peers)
     local = attn_words.Local(local_words, copy)
     o_ws = attention_stages(
-        mb, local, qa_in, pops, cops, oops, first, stride, code_offset, code_quads,
-        SCALE, INPUT_EPS, LATENT_EPS, KV_WIDE,
+        mb, local, qa_in, pops, None, cops, oops, None, first, stride, code_offset,
+        code_quads, SCALE, INPUT_EPS, LATENT_EPS, KV_WIDE,
     )  # fmt: skip
     if schedule.has_stage(PLAN, "o"):
         t_o, _ = schedule.stage_task(PLAN, "o")
@@ -518,6 +602,7 @@ __all__ = [
     "attention_stages",
     "attn_plan",
     "compile_gluon_glm5_attn_gfx950",
+    "cut",
     "first_loads",
     "fitting_qb_tasks",
     "gluon_glm5_attn_gfx950",

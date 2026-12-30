@@ -1,7 +1,8 @@
 # GLM-5.3 decode monokernel (gfx950)
 
-One persistent launch a TP rank runs the attention of a GLM-5.3 layer for a
-decode step of 1 to 12 token rows. The design and its invariants are in
+One persistent launch a TP rank runs the attention of a GLM-5.3 layer, or its
+front, for a decode step of 1 to 12 token rows. The design and its invariants
+are in
 [`docs/design/monokernel.md`](../../../../../../../docs/design/monokernel.md);
 the building blocks in [`../README.md`](../README.md).
 
@@ -11,8 +12,13 @@ the building blocks in [`../README.md`](../README.md).
 | --- | --- |
 | `dims.py` | `Dims`: the model's sizes on a rank, checked against the tasks' tile sizes. The launch's grid. |
 | `tag.py` | The launch counter: the launch's tag and which of a region's two copies it uses. |
-| `words.py` | Alternating zero-sentinel words, the hand-off of every stage: layout, store, poll, clear. |
+| `words.py` | Alternating zero-sentinel words, the hand-off between the stages but for the selection's: layout, store, poll, clear. |
+| `wave_lds.py` | Branches and LDS accesses for code that only some waves of a CTA run. |
 | `attn_*.py` | The attention, below. |
+| `index_topk.py`, `topk_score.py`, `topk_select.py` | The [index selection](../../../README.md#gfx950-dsa-decode-top-k-in-one-launch) of a layer that selects tokens: its launch, the score stage and the select stage. |
+| `index_front.py`, `index_proj.py` | The [front](../../../README.md#gfx950-glm-53-indexer-layer-front) of such a layer: its launch, and the stages of the index query and key. |
+| `index_select.py` | The [front and the selection](../../../README.md#gfx950-glm-53-indexer-layer-front-with-its-selection) in one launch. |
+| `index_plane.py` | The layout of the index-K plane. |
 
 ## Hand-offs
 
@@ -20,6 +26,8 @@ Every stage hands its output on as 64-bit words that are zero until they
 arrive (`words.py`). The values come back with the poll, the writer waits for
 nothing, and there is no flag. Each region has two copies. Launch `n` uses
 copy `n & 1` and zeroes the other one, so nothing waits between two launches.
+The words from the score stage to the select stage have one copy instead, which
+the select stage zeroes after it read them (`topk_select.py`).
 
 `counts` (int32 `[grid]`) holds `n`, one counter a CTA. The launch reads it
 and moves it on, so no host value enters a tag. All launches that share `wbuf`

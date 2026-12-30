@@ -645,9 +645,10 @@ def _squares(v):
 
 
 @gluon.jit
-def kvn_stage(mb, local, row, ops, EPS: gl.constexpr, STAGE: gl.constexpr):
-    """Row ``row``'s q latent factor for abs, and its new key for the cache and
-    the core. ``EPS`` is the latent norms' epsilon."""
+def kvn_stage(mb, local, row, ops, query, EPS: gl.constexpr, STAGE: gl.constexpr):
+    """Row ``row``'s q latent factor for abs, and its new cache key. The core
+    of the same launch (``query`` is None) also gets the key. ``EPS`` is the
+    latent norms' epsilon."""
     mb.stamp(STAGE, trace.START)
     P: gl.constexpr = mb.plan
     NW: gl.constexpr = gl.num_warps()
@@ -710,11 +711,12 @@ def kvn_stage(mb, local, row, ops, EPS: gl.constexpr, STAGE: gl.constexpr):
     o = gl.arange(0, 128, gl.SliceLayout(0, key.type.layout))[None, :]
     live = o < KV_DIM // 8
     gl.store(as_words(ops.kv + slot * KV_DIM) + (o + m), key, mask=live & cached)
-    mail = local.base + local.at(P, "nkey", row + m, o)
-    gl.store(mail, key, mask=live, cache_modifier=".wt")
-    _extern.wait_vmem()
-    gl.barrier()
-    local.store(local.at(P, "nok", row + o1, 0), o1.to(gl.int64) + 1, o1 == 0)
+    if query is None:
+        mail = local.base + local.at(P, "nkey", row + m, o)
+        gl.store(mail, key, mask=live, cache_modifier=".wt")
+        _extern.wait_vmem()
+        gl.barrier()
+        local.store(local.at(P, "nok", row + o1, 0), o1.to(gl.int64) + 1, o1 == 0)
     mb.stamp(STAGE, trace.END)
 
 
@@ -753,9 +755,21 @@ def _turns(ops, P: gl.constexpr):
 
 
 @gluon.jit
-def abs_stage(mb, local, task, ops, ws, STAGE: gl.constexpr):
+def _store_query(local, query, row, word, codes, mask, P: gl.constexpr):
+    """Store ``codes`` at word ``word`` of row ``row`` of the absorbed query,
+    for the core of this launch, or for a later one in ``query``."""
+    if query is None:
+        local.store(local.at(P, "qry", row, word), codes, mask)
+    else:
+        ROW: gl.constexpr = schedule.dims(P).heads * (KV_DIM // 8)
+        gl.store(as_words(query) + (row * ROW + word), codes, mask=mask)
+
+
+@gluon.jit
+def abs_stage(mb, local, task, ops, query, ws, STAGE: gl.constexpr):
     """A tile of a head's latent query columns, or its position channels
-    (:func:`_abs_place`)."""
+    (:func:`_abs_place`). ``query``: E4M3 ``[R, heads, 576]``, or None
+    (:func:`_store_query`)."""
     mb.stamp(STAGE, trace.START)
     P: gl.constexpr = mb.plan
     R: gl.constexpr = schedule.rows(P)
@@ -809,7 +823,7 @@ def abs_stage(mb, local, task, ops, ws, STAGE: gl.constexpr):
         m = gl.arange(0, RP, gl.SliceLayout(1, w.type.layout))[:, None]
         o = gl.arange(0, SPAN // 8, gl.SliceLayout(0, w.type.layout))[None, :]
         at_o = first + tile * (SPAN // 8) + o
-        local.store(local.at(P, "qry", m, at_o), w, m < R)
+        _store_query(local, query, m, at_o, w, m < R, P)
     else:
         PE: gl.constexpr = HEAD_Q - NOPE
         pe = buf.slice(0, RP, dim=1).slice(NOPE, PE, dim=2)
@@ -826,7 +840,7 @@ def abs_stage(mb, local, task, ops, ws, STAGE: gl.constexpr):
         wp = attn_words.word_e4m3(v.to(gl.float8e4nv))
         mp = gl.arange(0, RP, gl.SliceLayout(1, wp.type.layout))[:, None]
         op = gl.arange(0, PE // 8, gl.SliceLayout(0, wp.type.layout))[None, :]
-        local.store(local.at(P, "qry", mp, first + KV_LORA // 8 + op), wp, mp < R)
+        _store_query(local, query, mp, first + KV_LORA // 8 + op, wp, mp < R, P)
     mb.stamp(STAGE, trace.END)
 
 
