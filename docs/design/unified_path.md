@@ -273,6 +273,13 @@ unconditionally at wrapper construction, `enforce_eager` included. A decode
 above the ladder runs the same refresh with no graph; it is a first-class
 path, not a fallback.
 
+The DSA layers' decode top-k selections follow the same bound: startup
+reserves each layer's, before cache planning, for the scheduler's batch bound
+times a request's decode input tokens, and every round fills a prefix of
+them, captured or eager. A mixed round's extend rows take none: its selection
+starts at its first decode row (`GlmDsaDecodeTopK.row_start`), so a long
+prefill chunk beside the decodes neither grows nor reallocates it.
+
 State paging finalizes immutable metadata tapes for every supported decode
 batch size when the buffers are built. Finalization uploads CPU descriptions,
 so it belongs to startup, including sizes outside the capture ladder. Refresh
@@ -596,16 +603,23 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
-V4.1 can skip activation staging: its MegaMHC join writes the FFN input's FP8
-codes and scales straight into MegaMoE's buffer (`MegaMoEStagingBuffers`) on
-uncaptured forwards and captured decode graphs above `_MHC_FFN_MAX_ROWS`, and
-the fused router writes the routes directly on uncaptured forwards without
-expert placement. Captured decode graphs and prefill graph segments still stage
-routing through the kernel so padded replays mask filler rows via
-`mega_moe_live_requests`; under expert placement the kernel also maps and
-counts the routes. The fused router allocates its per-stream barrier at its
-first uncaptured launch on a stream, inside the persistent workspace region, so
-a capture must follow a warmup on its stream.
+V4.1 can skip activation staging: its packed CuTe mHC join (for decode up to
+`_MHC_SINGLE_WAVE_MAX_ROWS`, including captured decode graphs) and its MegaMHC
+join (for uncaptured forwards and larger captured decode graphs) write the FFN
+input's FP8 codes and scales straight into MegaMoE's buffer
+(`MegaMoEStagingBuffers`). The fused router (`deep_gemm_bf16_mega_gate`) writes
+routes directly across unplaced, static-placement, and online-EPLB forwards
+(mapping physical replicas with `expert_dispatch` and recording EPLB loads via
+`record_expert_load`) as well as captured decode graphs that pass a live-row
+`token_mask` (derived from `metadata.request_indices >= 0` for unpacked graphs,
+or from the persistent CSR-bounded `decode_live_rows` /
+`AdaptiveVerifyLayout.live_rows` mask for packed graphs so padded request
+anchors stay masked). Captures without `token_mask` (prefill graph segments and
+small decode batches) keep staging routing through
+`stage_mega_moe_routing_inputs` so padded replays mask filler rows via
+`mega_moe_live_requests`. The fused router allocates its per-stream barrier at
+its first uncaptured launch on a stream, inside the persistent workspace
+region, so a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
@@ -1014,8 +1028,8 @@ before capture begins. This applies to ordinary, encoder, and decoder captures.
 Graph-memory observation wraps only capture; eager warmups, decoder rearming
 and smoke-test replay stay outside the measured region.
 
-Only full captures of ordinary and inline target variants can use a
-[single warmup](../configuration/scheduler-memory.md#prefill-graph-warmup).
+Full in-memory captures default to a [single warmup](../configuration/scheduler-memory.md#prefill-graph-warmup)
+per ordinary or inline target variant.
 Each variant still checks the shared output layout and runs a smoke replay.
 The sampled memory probe, narrowing stages, drafter and decode keep their
 own warmup counts. Eager warmups can issue collectives, so prefill and
@@ -1025,8 +1039,9 @@ the count, with zero for a disabled prefill graph.
 
 With [prefill graph archives](../configuration/scheduler-memory.md#experimental-prefill-graph-archives),
 only the initial serving capture uses the startup archive. Reload and
-rollback recapture in memory. The worker reserves addresses before process
-group setup. Before the first warmup it verifies the selected archive
+rollback recapture in memory. When forward reload is enabled, ranks also
+compare the in-memory warmup count at boot. The worker reserves addresses
+before process group setup. Before the first warmup it verifies the selected archive
 against the model and input layouts, capture plan, allocation cursor and
 live ranges. Saved pointers must remain valid at their original addresses.
 
@@ -1183,8 +1198,9 @@ preceding layer's own FFN and joins the fork before returning complete rows.
 The fork opens after the attention break, so this overlap relies on the FFN
 holding no graph break; a decode monokernel launch skips Engram prefetch.
 On SM100/SM103/SM107, target and DSpark decode use packed CuTe mHC for up to 16
-local attention rows or 336 local FFN rows after padding and row selection.
-Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
+local BF16 attention rows or 336 local FP8 attention and FFN rows after padding
+and row selection. Its reduction order can change greedy tokens, so bitwise
+numerics use the canonical path.
 Eligible shifted MegaMHC joins run inside the prefill graph segments. Warmup
 on the capture stream initializes its split barriers, and DeepGEMM advances
 their epoch on every replay. Allocation observers wrap capture alone, leaving eager
@@ -3552,3 +3568,23 @@ mixed batch, the plan covers just the decode rows. The backend refreshes
 the plan and schedule storage in place for graph replay, single-row Eagle
 steps and full-width MTP updates. KVP prepares the candidate metadata for
 each tile once per forward.
+
+## Incremental slot-indexed decode page tables
+
+For append-only global decode groups (`v41.global_r1` and `v41.global_r2`),
+`DeepseekV41AttentionBackend` allocates persistent `[num_slots, max_cols]`
+int32 tables inside the CPU-backed `attention_state` memory-saver region when
+`ForwardStepRunner` initializes decode buffers. During pure decode without
+page-ID diagnostic scans, the backend compares each batch row's scheduler
+window against a full host mirror keyed by `(slot, admission_id)`. Steady-state
+decode uploads only from the first differing column (or zero entries when the
+retained prefix and page count are unchanged), catching both partial-page CoW
+splits and interior compaction relocations (`SwapInFreshBlock`), scatters those
+delta runs into the slot table on device, and gathers the batch rows into the
+persistent decode table during `refresh_decode_metadata`.
+
+The slot tables are purely scheduler-derived mirrors (`token_derived_slot_state`),
+so retraction images omit them. `import_slot_state` invalidates the restored
+slot's host mirror entries so the next decode step re-uploads the full page
+table for that slot, and `_publish_cache_pool` clears both device tables and
+host mirrors on a cache-pool rebind.

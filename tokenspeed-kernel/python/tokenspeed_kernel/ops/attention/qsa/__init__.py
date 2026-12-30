@@ -117,6 +117,7 @@ def select_qsa_sparse_attention_kernel(
 
     from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
         can_use_cute_dsl_fp8_prefill_layout,
+        can_use_cute_dsl_nvfp4_prefill_layout,
     )
     from tokenspeed_kernel.ops.attention.qsa.flashinfer_prims import (
         can_use_primts_fp4_layout,
@@ -188,6 +189,15 @@ def select_qsa_sparse_attention_kernel(
         ),
     }
     if fp4_kv:
+        traits["supported_nvfp4_prefill_layout"] = (
+            max_seqlen_q is None
+            and k_scale is None
+            and v_scale is None
+            and (scale is None or (math.isfinite(scale) and scale > 0))
+            and can_use_cute_dsl_nvfp4_prefill_layout(
+                q, k_cache, v_cache, selected_slots, sparse_metadata
+            )
+        )
         signature = format_signature(
             q=dense_tensor_format(q.dtype),
             k_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
@@ -399,6 +409,42 @@ def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
         and platform.arch_version == ArchVersion(10, 7)
         and kv_heads == 2
         and q_heads in (16, 24)
+    )
+
+
+def prefer_qsa_block_prefill(
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    q_dtype: torch.dtype,
+    page_size: int,
+    block_size: int,
+    block_topk: int,
+) -> bool:
+    """Decide at startup whether to prefer grouped prefill over E4M3 KV.
+
+    Head counts are per rank, head_dim is the shared Q/K/V width, and
+    q_dtype is the query dtype. Page and block sizes count tokens and
+    block_topk counts selected blocks per query.
+
+    Return True to reserve the direct reader's output. Actual tensor
+    layouts and visible context are checked again at dispatch.
+    """
+    if not qsa_prefill_reads_fp8_cache(q_heads, kv_heads) or q_dtype != torch.bfloat16:
+        return False
+    # Grouped prefill bypasses ordinary sparse attention and its overrides.
+    if resolve_kernel_override("attention", "qsa_sparse_attention", None) is not None:
+        return False
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qsa_byte_union_geometry,
+    )
+
+    return can_use_cute_dsl_qsa_byte_union_geometry(
+        head_dim=head_dim,
+        page_size=page_size,
+        block_size=block_size,
+        block_topk=block_topk,
     )
 
 
@@ -1209,6 +1255,7 @@ import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
 
 
 __all__ = [
+    "prefer_qsa_block_prefill",
     "qsa_bf16_kv_scratch",
     "qsa_bf16_scratch_pages",
     "qsa_block_prefill_if_supported",

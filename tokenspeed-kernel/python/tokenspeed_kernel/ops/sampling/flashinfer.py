@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Optional, Union
 
 import torch
+from tokenspeed_kernel.ops.sampling._deferred_target import DeferredTargetProbs
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import error_fn
 from tokenspeed_kernel.selection import select_kernel
@@ -39,10 +40,14 @@ _LARGE_VOCAB_SOFTMAX_SIGNATURES = {
     dtype: format_signature(logits=dense_tensor_format(dtype))
     for dtype in _SUPPORTED_SOFTMAX_DTYPES
 }
+_SPARSE_LARGE_VOCAB_SOFTMAX_SIGNATURE = format_signature(
+    scores=dense_tensor_format(torch.float32)
+)
 
 min_p_sampling_from_probs = error_fn
 softmax = error_fn
 softmax_batch_invariant = error_fn
+sparse_softmax_batch_invariant = error_fn
 top_k_renorm_prob = error_fn
 top_k_top_p_sampling_from_probs = error_fn
 top_k_top_p_sampling_from_logits = error_fn
@@ -68,6 +73,9 @@ if current_platform().is_nvidia:
         )
         from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
             softmax as _cuda_softmax,
+        )
+        from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
+            sparse_softmax_batch_invariant as _cuda_sparse_softmax_batch_invariant,
         )
     except ImportError:
         pass
@@ -168,6 +176,95 @@ if current_platform().is_nvidia:
             """
             return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
 
+        def sparse_softmax_batch_invariant(
+            ids: torch.Tensor,
+            scores: torch.Tensor,
+            *,
+            vocab_size: int,
+            temperature: Optional[Union[float, torch.Tensor]] = None,
+            enable_pdl: bool | None = None,
+            out: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            """Normalize sparse ``[rows, K]`` candidate rows with the exact
+            reduction order of :func:`softmax_batch_invariant`.
+
+            Uses the registered ``sparse_large_vocab_softmax`` Triton kernel for
+            vocabularies of at least 24,576 tokens (matching
+            ``triton_large_vocab_softmax`` bit-for-bit) and the vendored CUDA
+            ``sparse_softmax`` kernel for smaller vocabularies.
+            """
+            if not ids.is_cuda or ids.dim() != 2 or not ids.is_contiguous():
+                raise ValueError(
+                    "sparse_softmax_batch_invariant expects contiguous 2D CUDA ids"
+                )
+            if ids.dtype != torch.int32:
+                raise ValueError(
+                    f"sparse_softmax_batch_invariant ids must be int32, got {ids.dtype}"
+                )
+            if (
+                not scores.is_cuda
+                or scores.device != ids.device
+                or scores.dim() != 2
+                or not scores.is_contiguous()
+                or scores.dtype != torch.float32
+                or scores.shape != ids.shape
+            ):
+                raise ValueError(
+                    "sparse_softmax_batch_invariant scores must be contiguous 2D FP32 "
+                    f"matching {tuple(ids.shape)} on {ids.device}"
+                )
+            if vocab_size <= 0:
+                raise ValueError(f"vocab_size must be positive, got {vocab_size}")
+            if isinstance(temperature, torch.Tensor):
+                if (
+                    not temperature.is_contiguous()
+                    or temperature.dtype != torch.float32
+                    or temperature.device != ids.device
+                ):
+                    raise ValueError(
+                        "sparse_softmax_batch_invariant temperature tensor must be "
+                        "contiguous fp32 on the ids device"
+                    )
+                temp_arr: Optional[torch.Tensor] = temperature.view(-1)
+                if temp_arr.numel() != scores.shape[0]:
+                    raise ValueError(
+                        f"temperature length {temp_arr.numel()} != rows {scores.shape[0]}"
+                    )
+                temp_val = 0.0
+            else:
+                temp_arr = None
+                temp_val = 1.0 if temperature is None else float(temperature)
+
+            if vocab_size >= _LARGE_VOCAB_TRITON_THRESHOLD:
+                resolved_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
+                output = (
+                    torch.empty_like(scores, dtype=torch.float32)
+                    if out is None
+                    else out
+                )
+                kernel = select_kernel(
+                    "sampling",
+                    "sparse_large_vocab_softmax",
+                    _SPARSE_LARGE_VOCAB_SOFTMAX_SIGNATURE,
+                )
+                return kernel(
+                    ids,
+                    scores,
+                    output,
+                    vocab_size=int(vocab_size),
+                    temp_arr=temp_arr,
+                    temp_val=float(temp_val),
+                    enable_pdl=resolved_pdl,
+                )
+            return _cuda_sparse_softmax_batch_invariant(
+                ids,
+                scores,
+                vocab_size=int(vocab_size),
+                temperature=temperature,
+                enable_pdl=enable_pdl,
+                out=out,
+            )
+
 
 def try_verify_softmax(
     logits: torch.Tensor, temperatures: torch.Tensor, top_ks: torch.Tensor
@@ -203,14 +300,65 @@ def try_verify_softmax(
     )
 
 
+def try_verify_softmax_deferred(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+) -> tuple[torch.Tensor, DeferredTargetProbs] | None:
+    """Return filtered-only target probabilities plus deferred descriptors.
+
+    Greedy rows (``top_k == 1``) and uncut stochastic rows (``top_k > 128``
+    and ``top_p >= 1.0``) skip writing full FP32 probability rows in pass 2;
+    only filtered rows are written into the returned probability tensor for
+    in-place Top-K/Top-P renormalization.
+
+    Args:
+        logits: Contiguous 2D CUDA verify logits of shape ``[rows, vocab]``.
+        temperatures: Contiguous 1D FP32 per-row temperatures ``[rows]``.
+        top_ks: Contiguous 1D int32 per-row top-k limits ``[rows]``.
+        top_ps: Contiguous 1D FP32 per-row top-p thresholds ``[rows]``.
+
+    Returns:
+        ``(probs, deferred)`` where ``probs`` holds materialized FP32 softmax
+        rows for filtered rows only and ``deferred`` carries per-row
+        descriptors for uncut and greedy rows, or ``None`` when the regular
+        materialized path is required.
+    """
+    if (
+        not logits.is_cuda
+        or logits.ndim != 2
+        or not logits.is_contiguous()
+        or logits.shape[1] < _IN_PLACE_VERIFY_MIN_VOCAB
+        or logits.dtype not in _SUPPORTED_SOFTMAX_DTYPES
+    ):
+        return None
+    kernel = select_kernel(
+        "sampling",
+        "large_vocab_softmax_deferred",
+        _LARGE_VOCAB_SOFTMAX_SIGNATURES[logits.dtype],
+    )
+    return kernel(
+        logits,
+        torch.empty_like(logits, dtype=torch.float32),
+        temp_arr=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=pdl_enabled(),
+    )
+
+
 __all__ = [
+    "DeferredTargetProbs",
     "min_p_sampling_from_probs",
     "softmax",
     "softmax_batch_invariant",
+    "sparse_softmax_batch_invariant",
     "top_k_renorm_prob",
     "top_k_top_p_sampling_from_logits",
     "top_k_top_p_sampling_from_probs",
     "top_p_renorm_prob",
     "top_p_renorm_probs",
     "try_verify_softmax",
+    "try_verify_softmax_deferred",
 ]

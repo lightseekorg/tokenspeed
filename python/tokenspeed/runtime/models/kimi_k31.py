@@ -92,7 +92,6 @@ from tokenspeed.runtime.models.glm5 import (
 from tokenspeed.runtime.models.kimi_k3 import (
     KimiK3ForConditionalGeneration,
     KimiLinearMLAAttention,
-    _decode_verify_width,
 )
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
@@ -424,7 +423,6 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         )
         self._decode_topk_indices_buffer: torch.Tensor | None = None
         self._decode_topk_lens_buffer: torch.Tensor | None = None
-        self._retired_decode_workspaces: list[torch.Tensor] = []
         # NVIDIA only: on AMD the forked round was not bit-identical to one stream.
         self.decode_topk_fork = StreamFork(
             alt_stream if current_platform().is_nvidia else None
@@ -493,10 +491,13 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             IrisTopkGatherMerge,
         )
 
+        kvp_size = self.mapping.attn.kvp_size
         if (
             max_rows <= 0
             or not self.owned_decode_topk
-            or not IrisTopkGatherMerge.supported(self.mapping.attn.kvp_size)
+            or not IrisTopkGatherMerge.supported(kvp_size)
+            # Groups whose packets cannot hold the top-k keep the gather: no mailbox.
+            or not IrisTopkGatherMerge.packets_cover_topk(kvp_size, self.index_topk)
         ):
             return 0, 0
         rows = IrisTopkGatherMerge.max_rows_for(max_rows, self.index_topk)
@@ -574,11 +575,18 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
                 dim=-1,
             )
-            gate = kimi3_mla_gate_projection(
-                hidden_states,
-                self.fused_qkv_a_proj_with_mqa.weight,
-                self._qkv_a_width,
-            )
+            if self.qkv_gate_indexer_weight is None:
+                gate = kimi3_mla_gate_projection(
+                    hidden_states,
+                    self.fused_qkv_a_proj_with_mqa.weight,
+                    self._qkv_a_width,
+                )
+            else:
+                # The packed weight's indexer key and head-weight rows follow
+                # the gate rows: one GEMM over the attention input projects both.
+                gate, index_key_weights = kimi3_mla_gate_projection(
+                    hidden_states, self.qkv_gate_indexer_weight, self._qkv_a_width
+                ).split([self._gate_width, self._indexer_output_size], dim=-1)
         elif (
             self.qkv_gate_indexer_weight is not None
             and block_scale is None
@@ -907,8 +915,8 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             or is_breakable_capture_active()
         ):
             return False
-        # With KVP the front writes local keys and the candidate scorer
-        # quantizes its own query. Replicated decode consumes the write.
+        # With KVP the front writes local keys, and the candidate scorer
+        # takes or requantizes its query. Replicated decode consumes the write.
         if (
             not self.index_query_mxfp4
             and ctx.attn_backend.cache_placement(self.attn_mqa) is None
@@ -1217,26 +1225,7 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
             for layer in self.language_model.model.layers:
                 if isinstance(layer.self_attn, KimiK31SparseMLAAttention):
                     layer.self_attn.topk_iris_state = layer.k3_comm.iris_state
-        self._prepare_decode_topk_workspaces(max_num_tokens)
         return self._prepare_query_gather() or prepared
-
-    def _prepare_decode_topk_workspaces(self, max_num_tokens: int) -> None:
-        """Size every DSA layer's decode top-k workspaces for a full decode
-        batch, before KV sizing and capture."""
-        decode_rows = min(
-            max_num_tokens,
-            global_server_args_dict["max_num_seqs"]
-            // self.mapping.attn.dp_size
-            * _decode_verify_width(),
-        )
-        saver = TorchMemorySaverAdapter.create(
-            enable=global_server_args_dict["enable_memory_saver"],
-            device=global_server_args_dict["device"],
-        )
-        device = torch.device("cuda", torch.cuda.current_device())
-        with saver.named_region("runtime_states"):
-            for attention in self._dsa_attentions():
-                attention.prepare_decode_topk_workspaces(decode_rows, device)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()

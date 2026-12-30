@@ -45,6 +45,9 @@ For platform checks:
 from tokenspeed_kernel.platform import current_platform
 ```
 
+On ROCm, `current_platform()` recognizes AMD Strix Halo (`gfx1151`) as RDNA 3.5.
+It uses portable kernels and keeps CDNA-specific capabilities disabled.
+
 Ascend platform detection enables timing by default for `torch.npu.Event()`.
 Explicit `enable_timing` arguments and the other event options retain their
 original behavior.
@@ -350,6 +353,23 @@ once per batch shape and cannot bucket it, such as FlashInfer's joint BF16
 GEMM, checks `compile_monitor.is_serving()` where it is dispatched: startup
 tuning and graph capture use it, and eager calls while serving take a GEMM
 that never compiles.
+
+### Launch overhead of eager Triton kernels
+
+`kernel[grid](...)` re-binds every argument and re-derives its
+specialization on each launch. On ROCm each tensor argument also takes a
+Python callback for the buffer-op 2 GB range check, so binding, not HIP's
+own launch, takes most of a launch's host time. An eager prefill forward
+issues thousands of launches. A kernel launched eagerly on a
+hot path takes `@cached_launch` above its jit decorator
+(`tokenspeed_kernel._triton` and `tokenspeed_kernel_amd.launch_cache`). It
+remembers the compiled kernel that Triton's `run` returned under a key that
+determines Triton's specialization: each tensor's dtype, alignment and
+storage range, Triton's native specialization of every other argument, the
+constexprs, launch options, compile knobs and a stages inspection hook's
+hash, kept per device. A repeat launch then
+skips the binder. On other platforms the decorator returns
+the kernel unchanged.
 
 ## Nightly installation
 

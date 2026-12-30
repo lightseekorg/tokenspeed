@@ -60,6 +60,7 @@ def _reference(
     probs = softmax(logits, temperature=temperatures[slots, None])
     invalid = ~torch.isfinite(probs).all(1, keepdim=True)
     canonical = argmax(logits).long().clamp_min_(0)[:, None]
+    row_max = logits.gather(1, canonical).squeeze(1).to(torch.float32).contiguous()
     probs.masked_fill_(greedy, 0)
     probs.scatter_add_(1, canonical, greedy.float())
     probs.masked_fill_(invalid, 3.0)
@@ -79,6 +80,7 @@ def _reference(
         local_ids,
         local_scores,
         sampled,
+        row_max=row_max,
     )
     sampled.clamp_(0, logits.shape[1] - 1)
     out.copy_(torch.where(greedy[:, 0], canonical[:, 0].int(), sampled))

@@ -333,7 +333,9 @@ def test_residual_family_exports_and_modes():
         "mhc_init",
         "mhc_mixes",
         "mhc_post",
+        "mhc_post_normalized_dot_gate",
         "mhc_pre",
+        "mhc_stream_mean",
         "pad_gated_residual_projection_weight",
         "post_norm_residual_pre_norm",
         "post_norm_residual_pre_norm_bf16",
@@ -344,6 +346,7 @@ def test_residual_family_exports_and_modes():
         "set_gated_residual_workspace_region",
         "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
+        "try_mhc_decode_boundary_quantize_fp8",
         "try_mhc_pre_quantize_fp8",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
@@ -367,15 +370,17 @@ def test_residual_family_exports_and_modes():
         "hyperconnection_finalize_combine_norm",
         "hyperconnection_mix",
         "mhc_apply_pre",
-        *({"mhc_apply_pre_fp8_group32"} if Platform.get().is_amd else set()),
+        "mhc_apply_pre_fp8_group32",
         "mhc_init",
         "mhc_mixes",
         "mhc_post",
+        "mhc_post_normalized_dot_gate",
         "mhc_pre",
         *({"mhc_pre_fp8_group128"} if Platform.get().is_amd else set()),
         "mhc_shifted_post_pre_norm",
         "mhc_shifted_post_pre_norm_quantize_fp8",
         *({"mhc_shifted_weight"} if Platform.get().is_amd else set()),
+        "mhc_stream_mean",
         "normalized_dot_gate",
         "wide_residual_init",
         "wide_residual_read",
@@ -3869,15 +3874,40 @@ def test_gluon_mxfp4_swiglu_args_default_missing_values_to_standard_swiglu() -> 
     assert _moe_gluon._swiglu_args(w) == (1.702, 7.0, 1.0)
 
 
-def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size() -> None:
+def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size(
+    mi350_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = KernelRegistry.get()
-    if registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950") is None:
+    kernel = registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950")
+    if kernel is None:
         pytest.skip("Gluon DSA top-k is AMD-only")
 
+    # Reach page-size filtering even on hosts without a matching CDNA kernel.
+    monkeypatch.setattr(Platform, "_instance", mi350_platform)
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
+
+
+def test_gluon_dsa_prefill_topk_rejects_strix_halo(
+    mi350_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = KernelRegistry.get().get_by_name("gluon_dsa_prefill_topk_fp8_gfx950")
+    if kernel is None:
+        pytest.skip("Gluon DSA top-k is AMD-only")
+
+    halo = replace(
+        mi350_platform,
+        arch_version=ArchVersion(11, 5),
+        device_name="Strix Halo",
+        sm_features=frozenset(),
+    )
+    assert kernel.capability.satisfied_by(mi350_platform)
+    assert not kernel.capability.satisfied_by(halo)
+    monkeypatch.setattr(Platform, "_instance", halo)
+    with pytest.raises(kernel_NoKernelFoundError):
+        _attention_dsa_prefill_topk(page_size=64, solution="gluon")
 
 
 def test_gluon_dsa_prefill_topk_exact_override_checks_page_size() -> None:

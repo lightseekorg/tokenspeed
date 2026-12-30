@@ -168,6 +168,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
     ReasoningGrammar,
     reasoning_grammar,
 )
+from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
 from tokenspeed.runtime.metrics.multiprocess import mark_process_dead
@@ -1083,7 +1084,13 @@ class HostDataPlane:
         dp: tuple[list[int], list[int], list[int], list[int], bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
-        logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
+        logprobs: (
+            tuple[
+                tuple[list[int], list[int], list[int], int, list[int], bytes] | None,
+                int,
+            ]
+            | None
+        ),
         history: tuple[list[int], list[int], list[list[int]]] | None,
         retirement_id: int | None = None,
     ) -> _Dispatched | None:
@@ -1100,7 +1107,8 @@ class HostDataPlane:
                 row's sampled token advances its matcher; None without one.
             logprobs: With a batch, the logprobs it computes beyond the
                 sampled tokens': the prompt rows (``InputLogprobPlan``'s
-                row starts, counts, positions and top-k), None when no row
+                row starts, counts, positions, top-k, per-row token id counts
+                and the token ids as int32 bytes), None when no row
                 needs one, and the prefill rows' sampled-token top-k.
             history: For a model that reads request token history, the
                 committed prefixes the batch seeds (``RequestHistorySeeds``'
@@ -1173,6 +1181,8 @@ class HostDataPlane:
                         counts=tuple(input_rows[1]),
                         position_starts=tuple(input_rows[2]),
                         top_k=input_rows[3],
+                        token_id_counts=tuple(input_rows[4]),
+                        token_ids=input_rows[5],
                     )
                     if input_rows is not None
                     else None
@@ -1681,6 +1691,7 @@ def _peer_sharing_settings(
         incarnation=incarnation[0],
         deployment_id=deployment_id,
         weight_version=str(server_args.weight_version),
+        preconnect=server_args.peer_prefix_preconnect,
         answer_timeout_s=server_args.peer_prefix_answer_timeout_ms / 1000,
         quarantine_s=QUARANTINE_S,
         push_timeout_s=PUSH_TIMEOUT_S,
@@ -2382,6 +2393,19 @@ class HostBootstrap:
         mark_jit_compile_serving()
         freeze_startup_heap()
         self._start_memory_metrics()
+        # One representative per attention DP rank, after all startup requests.
+        if (
+            self.config.engine_metrics
+            and self.config.metrics_prometheus_dir is not None
+            and self._server_args.mapping.pp_rank == 0
+        ):
+            self._device.attach_decode_graph_metrics(
+                DecodeGraphMetrics(
+                    model_name=self.config.metrics_model_name,
+                    app_key=self.config.metrics_app_key,
+                    dp_rank=self.config.dp_rank,
+                )
+            )
 
     def close(self) -> None:
         """Release the device side's caches, once the forward thread and the

@@ -204,6 +204,27 @@ class OwnedSelect:
         for i in cutlass.range_constexpr(self.keys):
             column = tid + THREADS * i
             raw.append(scores[column // W, row, column % W])
+        # This rank's candidates [tid * own, tid * own + own) in candidate
+        # order, with their local slots: loads that overlap the radix digits.
+        first = tid * self.own
+        request = requests[row]
+        own_raw = []
+        held = []
+        for e in cutlass.range_constexpr(self.own):
+            candidate = cutlass.min(first + e, Int32(W - 1))
+            own_raw.append(scores[rank, row, candidate])
+            held.append(positions[row, candidate])
+        # Pages load whatever the keys: a dead candidate (key 0) is never kept.
+        pages = []
+        for e in cutlass.range_constexpr(self.own):
+            page = Int32(-1)
+            if first + e < W:
+                if held[e] >= Int32(0):
+                    column = held[e] // Int32(self.page)
+                    # A dead candidate's position may lie past the table.
+                    if column < Int32(table.shape[1]):
+                        page = table_entry(table, request, column)
+            pages.append(page)
         keys = []
         live = Uint32(0)
         for i in cutlass.range_constexpr(self.keys):
@@ -211,25 +232,12 @@ class OwnedSelect:
             if key != Uint32(0):
                 live += Uint32(1)
             keys.append(key)
-        # This rank's candidates [tid * own, tid * own + own) in candidate
-        # order, with their local slots: loads that overlap the radix digits.
-        first = tid * self.own
-        request = requests[row]
         own_keys = []
-        slots = []
         for e in cutlass.range_constexpr(self.own):
             key = Uint32(0)
-            slot = Int32(-1)
             if first + e < W:
-                key = _live_key(scores[rank, row, first + e])
-            if key != Uint32(0):
-                position = positions[row, first + e]
-                if position >= Int32(0):
-                    page = table_entry(table, request, position // Int32(self.page))
-                    if page >= Int32(0):
-                        slot = page * Int32(self.page) + position % Int32(self.page)
+                key = _live_key(own_raw[e])
             own_keys.append(key)
-            slots.append(slot)
         live = warp_sum(live)
         if tid == 0:
             info[4] = Int32(0)
@@ -251,7 +259,9 @@ class OwnedSelect:
         kept_slots = []
         for e in cutlass.range_constexpr(self.own):
             key = own_keys[e]
-            slot = slots[e]
+            slot = Int32(-1)
+            if pages[e] >= Int32(0):
+                slot = pages[e] * Int32(self.page) + held[e] % Int32(self.page)
             keep = Int32(0)
             if key > threshold:
                 keep = Int32(1)

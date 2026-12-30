@@ -56,14 +56,21 @@ from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
-from tokenspeed_kernel_amd._triton import triton  # noqa: E402
+from tokenspeed_kernel_amd._extern import (  # noqa: E402
+    extern_compile_options,
+    realtime_clock,
+    wait_vmem,
+)
+from tokenspeed_kernel_amd._triton import gl, gluon, triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import (  # noqa: E402
     skinny as skinny_module,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
+    gluon_mm_a16w16_prefill_wait_rows_gfx950,
     launch_gluon_mm_a16w16_prefill_gfx950,
     launch_gluon_mm_a16w16_prefill_publish_rows_gfx950,
     launch_gluon_mm_a16w16_prefill_skip_rows_gfx950,
+    launch_gluon_mm_a16w16_prefill_wait_rows_gfx950,
     supports_gluon_mm_a16w16_prefill_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
@@ -332,6 +339,169 @@ def test_largem_skip_rows_keeps_the_full_gemm_bits(m, skip_start, skip_rows) -> 
         )
 
 
+@gluon.jit
+def _row_tile_producer(
+    src,
+    dst,
+    ready,
+    ROWS_PER_SOURCE,
+    FIRST_SOURCE,
+    DELAY_TICKS,
+    K: gl.constexpr,
+    NUM_SOURCES: gl.constexpr,
+    TILE_ROWS: gl.constexpr,
+    BLOCK: gl.constexpr,
+    NUM_PROGRAMS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Copy ``src`` rows into ``dst`` tile by tile, in the order the wait-rows
+    GEMM takes them, holding each tile back ``DELAY_TICKS`` (100 MHz) before
+    every program adds 1 to its ready counter."""
+    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    lanes = gl.arange(0, BLOCK, layout=layout)
+    pid = gl.program_id(0)
+    tiles_per_source = gl.cdiv(ROWS_PER_SOURCE, TILE_ROWS)
+    for order_m in range(0, NUM_SOURCES * tiles_per_source):
+        start = realtime_clock()
+        source = (FIRST_SOURCE + order_m % NUM_SOURCES) % NUM_SOURCES
+        tile = order_m // NUM_SOURCES
+        row0 = source * ROWS_PER_SOURCE + tile * TILE_ROWS
+        elements = gl.minimum(TILE_ROWS, (source + 1) * ROWS_PER_SOURCE - row0) * K
+        base = row0.to(gl.int64) * K
+        for block in range(pid, gl.cdiv(elements, BLOCK), NUM_PROGRAMS):
+            offsets = block * BLOCK + lanes
+            mask = offsets < elements
+            value = gl.amd.cdna4.buffer_load(src + base, offsets, mask, 0)
+            gl.amd.cdna4.buffer_store(value, dst + base, offsets, mask, cache=".wt")
+        while realtime_clock() - start < DELAY_TICKS:
+            pass
+        wait_vmem()
+        gl.barrier()
+        gl.atomic_add(
+            ready + source * tiles_per_source + tile, 1, sem="release", scope="sys"
+        )
+
+
+_PRODUCER_PROGRAMS = 16
+
+
+def _produce_row_tiles(src, dst, ready, rows_per_source, first_source, delay_us):
+    _row_tile_producer[(_PRODUCER_PROGRAMS,)](
+        src,
+        dst,
+        ready,
+        rows_per_source,
+        first_source,
+        int(delay_us * 100),
+        K=src.shape[1],
+        NUM_SOURCES=8,
+        TILE_ROWS=256,
+        BLOCK=2048,
+        NUM_PROGRAMS=_PRODUCER_PROGRAMS,
+        NUM_WARPS=4,
+        num_warps=4,
+        **extern_compile_options(),
+    )
+
+
+# Whole 256-row source tiles, and 300 rows a source (a 44-row partial last tile).
+@pytest.mark.parametrize(
+    "m,n,k,first_source", [(8192, 6288, 7168, 3), (2400, 7168, 1536, 6)]
+)
+def test_largem_wait_rows_takes_rows_as_they_land(m, n, k, first_source) -> None:
+    torch.manual_seed(m + k)
+    src = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / 84
+    full = launch_gluon_mm_a16w16_prefill_gfx950(src, b, torch.bfloat16)
+    rows_per_source = m // 8
+    tiles = 8 * triton.cdiv(rows_per_source, 256)
+    # Counters near the int32 limit: the second call's target wraps.
+    ready = torch.full(
+        (tiles,), 2**31 - 1 - _PRODUCER_PROGRAMS, device="cuda", dtype=torch.int32
+    )
+    target = 2**31 - 1
+    side = torch.cuda.Stream(priority=-1)
+    for call in range(2):
+        # NaN rows the GEMM must not read before their tile is ready.
+        a = torch.full_like(src, float("nan"))
+        out = torch.full_like(full, 7.0)
+        torch.cuda.synchronize()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            _produce_row_tiles(src, a, ready, rows_per_source, first_source, 20)
+        # The producer runs beside 192 of the persistent programs.
+        assert (
+            launch_gluon_mm_a16w16_prefill_wait_rows_gfx950(
+                a,
+                b,
+                out,
+                ready,
+                num_sources=8,
+                first_source=first_source,
+                ready_target=target,
+                num_programs=192,
+            )
+            is out
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, full, atol=0, rtol=0)
+        target = (target + _PRODUCER_PROGRAMS + 2**31) % 2**32 - 2**31
+
+
+def test_largem_wait_rows_rejects_invalid_launches() -> None:
+    a = torch.zeros((2048, 1536), device="cuda", dtype=torch.bfloat16)
+    b = torch.zeros((7168, 1536), device="cuda", dtype=torch.bfloat16)
+    out = torch.empty((2048, 7168), device="cuda", dtype=torch.bfloat16)
+    ready = torch.zeros((8,), device="cuda", dtype=torch.int32)
+    launch = dict(num_sources=8, first_source=0, ready_target=0, num_programs=64)
+    for override in (
+        {"num_programs": 60},
+        {"num_sources": 3},
+        {"first_source": 8},
+        {"ready_target": 2**31},
+    ):
+        with pytest.raises(ValueError):
+            launch_gluon_mm_a16w16_prefill_wait_rows_gfx950(
+                a, b, out, ready, **{**launch, **override}
+            )
+    with pytest.raises(ValueError):
+        launch_gluon_mm_a16w16_prefill_wait_rows_gfx950(a, b, out, ready[:7], **launch)
+
+
+def test_largem_wait_rows_compiles_once_across_token_counts() -> None:
+    b = torch.randn((7168, 1536), device="cuda", dtype=torch.bfloat16)
+    target = 0
+    for warm, rows in ((True, 2048), (False, 2400), (False, 4096), (False, 8200)):
+        a = torch.randn((rows, 1536), device="cuda", dtype=torch.bfloat16)
+        out = torch.empty((rows, 7168), device="cuda", dtype=torch.bfloat16)
+        ready = torch.ones(
+            (8 * triton.cdiv(rows // 8, 256),), device="cuda", dtype=torch.int32
+        )
+        context = (
+            contextlib.nullcontext()
+            if warm
+            else assert_no_triton_compile(gluon_mm_a16w16_prefill_wait_rows_gfx950)
+        )
+        with context:
+            launch_gluon_mm_a16w16_prefill_wait_rows_gfx950(
+                a,
+                b,
+                out,
+                ready,
+                num_sources=8,
+                first_source=(rows // 8) % 8,
+                ready_target=target,
+                num_programs=128,
+            )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            out,
+            launch_gluon_mm_a16w16_prefill_gfx950(a, b, torch.bfloat16),
+            atol=0,
+            rtol=0,
+        )
+
+
 @pytest.mark.parametrize(
     "shape",
     [
@@ -356,6 +526,64 @@ def test_largem_masks_partial_tiles(shape: tuple[int, int, int]) -> None:
     assert torch.all(backing[:, n:] == 7.0)
 
 
+def test_largem_rows_past_two_to_the_31_elements_land_in_place() -> None:
+    # A and C rows interleave in one storage, 4M elements apart: the fourth
+    # 256-row tile starts past 2**31 elements (6.1 GB in), while offsets within
+    # a tile stay under 2**31 bytes. Only the rows the GEMM reads and writes
+    # are touched.
+    m, n, k, stride = 800, 512, 512, 4_000_000
+    assert 768 * stride >= 2**31 and 255 * stride * 2 < 2**31
+    torch.manual_seed(0)
+    near_a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    storage = torch.empty(
+        ((m - 1) * stride + k + n,), device="cuda", dtype=torch.bfloat16
+    )
+    far_a = storage.as_strided((m, k), (stride, 1))
+    far_c = storage.as_strided((m, n), (stride, 1), k)
+    far_a.copy_(near_a)
+
+    launch_gluon_mm_a16w16_prefill_gfx950(far_a, b, torch.bfloat16, out=far_c)
+
+    near_c = launch_gluon_mm_a16w16_prefill_gfx950(near_a, b, torch.bfloat16)
+    assert torch.equal(far_c, near_c)
+    del storage
+
+
+def test_largem_weight_rows_past_two_to_the_31_elements_load_in_place() -> None:
+    # Weight rows 4M elements apart, as in a padded weight: the fourth
+    # 256-column tile starts past 2**31 elements (6.1 GB in), while offsets
+    # within a tile stay under 2**31 bytes. Only the rows the GEMM reads are
+    # written.
+    m, n, k, stride = 512, 800, 512, 4_000_000
+    assert 768 * stride >= 2**31 and 255 * stride * 2 < 2**31
+    torch.manual_seed(0)
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    near_b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    storage = torch.empty(((n - 1) * stride + k,), device="cuda", dtype=torch.bfloat16)
+    far_b = storage.as_strided((n, k), (stride, 1))
+    far_b.copy_(near_b)
+    near_c = launch_gluon_mm_a16w16_prefill_gfx950(a, near_b, torch.bfloat16)
+
+    far_c = launch_gluon_mm_a16w16_prefill_gfx950(a, far_b, torch.bfloat16)
+    assert torch.equal(far_c, near_c)
+    # The wait-rows GEMM over rows already in place: every counter is at its
+    # target.
+    ready = torch.zeros((8,), device="cuda", dtype=torch.int32)
+    far_c = launch_gluon_mm_a16w16_prefill_wait_rows_gfx950(
+        a,
+        far_b,
+        torch.empty_like(near_c),
+        ready,
+        num_sources=8,
+        first_source=0,
+        ready_target=0,
+        num_programs=64,
+    )
+    assert torch.equal(far_c, near_c)
+    del storage
+
+
 def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     # qkvfab spans 25 workgroups across N. 4096 tokens launch 400 workgroups,
     # busying 78% of 256 CUs over two rounds; 3072 tokens launch 300, which
@@ -364,15 +592,29 @@ def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     assert supports_gluon_mm_a16w16_prefill_gfx950(4000, 6288, 7168)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(3072, 6288, 7168)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(1024, 6288, 7168)
-    # Past two rounds the long qkvfab reduction needs nearly every CU busy:
-    # 8192 tokens busy 78% over four rounds, 12288 tokens 94% over five. The
-    # short attention output reduction keeps the base rule.
-    assert not supports_gluon_mm_a16w16_prefill_gfx950(8192, 6288, 7168)
+    # K3 shapes need 70% of the CU time busy however many rounds the long
+    # reductions take: 8192 tokens busy 78% over four rounds, 7168 tokens 91%
+    # over three, 3584 tokens 68% over two.
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 6288, 7168)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(7168, 6288, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(3584, 6288, 7168)
     assert supports_gluon_mm_a16w16_prefill_gfx950(12288, 6288, 7168)
     assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 7168, 1536)
+    # The attention output at 3328 tokens: 364 workgroups, 71% over two rounds.
+    assert supports_gluon_mm_a16w16_prefill_gfx950(3328, 7168, 1536)
+    # K3.1 MLA: the packed input projection spans 15 workgroups across N and
+    # its gate-and-indexer rows 7, so 8192 tokens busy 94% and 88% of the CUs.
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 3808, 7168)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(4096, 3808, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(2816, 3808, 7168)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 1696, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 1696, 7168)
     # Unmeasured or losing shapes keep hipBLASLt at any token count.
     assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 4096, 4096)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(7168, 2304, 1536)
+    # Empty operands keep it too, with no CU math on zero workgroups.
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(0, 6288, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 0, 7168)
 
 
 def test_prefill_routes_qwen4_in_proj_and_qkv_with_busy_cus() -> None:
@@ -569,6 +811,9 @@ _K31_VERIFY_BUCKETS = [
     ((1536, 128), (36, 100, 192)),
     ((2112, 7168), (60, 100, 188)),
     ((1536, 1536), (44, 100)),
+    # The MLA input projection [q_a | kv_a | gate | wk | weights_proj].
+    ((3808, 7168), (5, 16, 24, 40, 60, 72, 100, 140, 150, 160, 180)),
+    ((6288, 7168), (40, 70, 96)),
 ]
 
 # The K3.1 DSpark drafters' TP8 buckets: the preview drafter's q_a with kv_a
@@ -579,10 +824,19 @@ _K31_DSPARK_BUCKETS = [
     ((2112, 7168), (7, 14, 28)),
     ((7168, 1792), (6, 7, 16, 28)),
     ((2880, 7168), (14, 32, 56)),
-    ((896, 35840), (6, 7, 16, 28)),
-    ((1024, 7168), (6, 16, 28, 48)),
-    ((1280, 7168), (6, 16, 28, 48)),
-    ((3584, 7168), (6, 8)),
+    ((896, 35840), (6, 7, 16, 28, 42, 270)),
+    ((1024, 7168), (6, 16, 28, 48, 216, 288)),
+    ((1280, 7168), (6, 16, 28, 48, 264)),
+    ((3584, 7168), (6, 8, 42, 60)),
+    ((7168, 1792), (42,)),
+    ((7168, 768), (42,)),
+    # 49-96 rows: 8-16 requests of a seven- or five-row draft block, and the
+    # verify rows of their context writes.
+    ((1024, 7168), (65, 80, 96)),
+    ((3584, 7168), (65, 80, 96)),
+    ((7168, 1792), (49, 56, 64, 65, 80, 96)),
+    ((896, 35840), (49, 64, 65, 72, 96)),
+    ((1280, 7168), (65, 72, 96)),
 ]
 
 # Qwen3.8-Flash-Next TP1 GDN out_proj and attention o_proj: verify rows of
@@ -637,7 +891,7 @@ def test_decode_gemm_k31_buckets(n: int, k: int, rows: tuple[int, ...]) -> None:
         pytest.param(7168, 1536, (128, 64, 64, 1, 4, 4, 1, 1, 64), id="tail64"),
     ],
 )
-@pytest.mark.parametrize("m", [100, 129, 144, 160, 161, 300])
+@pytest.mark.parametrize("m", [100, 129, 144, 160, 161, 288, 300])
 def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
     torch.manual_seed(0)
     b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -1167,6 +1421,75 @@ def test_k_major_value_projection_row_count_does_not_recompile() -> None:
     with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
         for rows in (3, 5, 8, 9, 15, 24, 31, 40, 48, 61):
             run(rows)
+
+
+def test_value_projection_warmup_compiles_every_row_bucket() -> None:
+    """A startup prefill's gated value projection compiles every row bucket.
+
+    The startup forward projects more rows than any grouped decode config
+    (torch.bmm takes them), yet a short chunk or a mixed batch's extend rows
+    take the grouped decode GEMM at any row count while serving. Those rows
+    are sliced after other rows of the K3.1 buffers: attended latents
+    ``[T, 12, 512]``, the gate a column slice of the 3808-wide packed
+    projection, and the output rows. An odd row offset keeps every pointer
+    16-byte aligned, so the warmed binaries serve them."""
+    from tokenspeed_kernel.ops.attention.mla import mla_project_value
+
+    torch.manual_seed(0)
+    heads, latent, value, offset = 12, 512, 128, 3
+    total = offset + 128
+    attn = torch.randn((total, heads, latent), device="cuda", dtype=torch.bfloat16)
+    w_vc = (
+        torch.randn((heads, value, latent), device="cuda", dtype=torch.bfloat16) * 0.05
+    ).transpose(1, 2)
+    packed = torch.randn((total, 3808), device="cuda", dtype=torch.bfloat16)
+    gate = packed[:, 2112 : 2112 + heads * value]
+    out = torch.empty((total, heads * value), device="cuda", dtype=torch.bfloat16)
+
+    def project(start, rows):
+        rows_out = out[start : start + rows]
+        mla_project_value(
+            attn[start : start + rows],
+            w_vc,
+            gate=gate[start : start + rows],
+            out=rows_out,
+        )
+        return rows_out
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            project(0, 100)
+
+    def run(rows):
+        got = project(offset, rows)
+        expected = torch.einsum(
+            "mhk,hkn->mhn", attn[offset : offset + rows].float(), w_vc.float()
+        ).flatten(1)
+        expected = expected.to(torch.bfloat16).float() * torch.sigmoid(
+            gate[offset : offset + rows].float()
+        )
+        torch.testing.assert_close(got.float(), expected, atol=1e-3, rtol=2**-6)
+
+    assert_warmup_covers(
+        (gluon_mm_a16w16_medium_gfx950,), warm, run, (1, 7, 16, 17, 31, 33, 64)
+    )
+
+
+def test_absorbed_query_bmm_warmup_compiles_every_row_bucket() -> None:
+    """A warm-up absorption at one row count compiles every bucket's binary."""
+    torch.manual_seed(0)
+    q_nope, w_kc_t, query = _absorbed_query_operands(64)
+
+    def absorb(rows):
+        bmm(q_nope[:, :rows], w_kc_t, out=query[:rows, :, :512].transpose(0, 1))
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            absorb(2)
+
+    assert_warmup_covers(
+        (gluon_mm_a16w16_medium_gfx950,), warm, absorb, (1, 5, 16, 17, 33, 64)
+    )
 
 
 def test_grouped_decode_gemm_splitk_writes_strided_out() -> None:

@@ -20,12 +20,10 @@
 
 """Stopping a non-zero-rank node of a multi-node deployment (CPU-only).
 
-Each test runs ``launch_scheduler_headless`` as node rank 1 in a subprocess,
-with a stand-in ``ts-host`` binary in place of the real one, signals the node
-and checks that none of its schedulers is left running. Only ``host_binary``
-and the node's service setup are substituted: the ranks start through the
-real ``start_rust_host``, so the parent-death signal they report is the one
-the launcher asked the kernel for.
+The Linux tests run ``launch_scheduler_headless`` as node rank 1 in a subprocess,
+signal the node and check that none of its schedulers is left running.
+The ranks start through the real ``start_rust_host`` with a stand-in binary
+and service setup, so they report the signal the launcher asked the kernel for.
 """
 
 from __future__ import annotations
@@ -39,6 +37,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from pathlib import Path
 
 import psutil
 import pytest
@@ -49,7 +48,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 # CPU-only; scheduled in runtime-1gpu because the node imports the full runtime.
 register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
-pytestmark = pytest.mark.skipif(
+linux_only = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="parent-death signal is Linux-only"
 )
 
@@ -192,6 +191,7 @@ def left_running(procs, timeout):
     return [p for p in alive if p.status() != psutil.STATUS_ZOMBIE]
 
 
+@linux_only
 @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGUSR1"])
 def test_signal_stops_schedulers_then_node(tmp_path, name):
     signum = signal.Signals[name]
@@ -208,6 +208,7 @@ def test_signal_stops_schedulers_then_node(tmp_path, name):
         )
 
 
+@linux_only
 def test_stuck_scheduler_is_killed_after_the_grace_period(tmp_path):
     waits = {"EXIT_GRACE_S": "2", "CLEANUP_JOIN_S": "0.1"}
     with node_rank_1(tmp_path, "stuck", **waits) as (node, _, report, tree):
@@ -219,6 +220,7 @@ def test_stuck_scheduler_is_killed_after_the_grace_period(tmp_path):
         assert left_running(tree, timeout=10) == []
 
 
+@linux_only
 def test_schedulers_die_with_killed_node(tmp_path):
     with node_rank_1(tmp_path, "stuck") as (node, schedulers, _, _):
         assert [s["pdeathsig"] for s in schedulers] == [signal.SIGKILL] * 2
@@ -230,16 +232,23 @@ def test_schedulers_die_with_killed_node(tmp_path):
 
 def test_parent_death_signal_when_parent_is_already_gone():
     # The process was reparented before it could ask for the signal.
+    # Load the helper without importing GPU dependencies on non-Linux hosts.
+    root = Path(__file__).resolve().parents[2]
+    helper = root / "python/tokenspeed/runtime/utils/process.py"
     code = (
-        "import os\n"
-        "from tokenspeed.runtime.utils.process import run_with_parent_death_signal\n"
-        "run_with_parent_death_signal(os.getpid(), print, 'target ran')\n"
+        "import os, runpy\n"
+        f"run = runpy.run_path({str(helper)!r})['run_with_parent_death_signal']\n"
+        "run(os.getpid(), print, 'target ran')\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
     )
-    assert result.returncode == -signal.SIGKILL
-    assert "target ran" not in result.stdout
+    if sys.platform.startswith("linux"):
+        assert result.returncode == -signal.SIGKILL
+        assert "target ran" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "target ran" in result.stdout
 
 
 if __name__ == "__main__":

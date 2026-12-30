@@ -1604,7 +1604,7 @@ the flags are not given; they are positive on the fused role only, since
 every P-role plan extends or has no forward and so holds nothing; elsewhere
 they are unset or both 0; never negative)
 a decode-only plan keeps its pinned stores in
-`held_write_backs_`, and the next plan that has an extend, a stream-ordered
+`HeldWriteBacks`, and the next plan that has an extend, a stream-ordered
 store, an image, a load-back, a restore or a state commit emits every held
 store in its one `WriteBackBatch`. So does a plan with no forward (an idle,
 paused or frozen round), a capacity-blocked round (below; a landed image
@@ -2095,7 +2095,8 @@ alone; decodes get the round only when no prefill scheduled. No prefill
 reserve is needed — scheduling order is the capacity priority.
 
 **Prefill/decode interval** (`prefill_decode_interval` `N`, either mode; `0`
-is off): a round that schedules a local prefill chunk owes the running decodes
+is off; tracked by `PrefillDecodePacer` in `scheduler/prefill_decode_pacer.h`):
+a round that schedules a local prefill chunk owes the running decodes
 `N` decode rounds. Until they have run, decodes are scheduled first, and a
 round that scheduled any skips the prefill phases. Every chunk starts a new
 interval, but no prompt is held back more than `N` rounds in total. Each

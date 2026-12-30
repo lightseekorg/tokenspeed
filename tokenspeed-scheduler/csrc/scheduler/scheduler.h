@@ -32,6 +32,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -50,10 +51,12 @@
 #include "scheduler/cache_event_sink.h"
 #include "scheduler/execution_event.h"
 #include "scheduler/execution_plan.h"
+#include "scheduler/held_write_backs.h"
 #include "scheduler/kv_cache_events.h"
 #include "scheduler/kv_event_reconciler.h"
 #include "scheduler/lone_request_recovery.h"
 #include "scheduler/operations/cache.h"
+#include "scheduler/prefill_decode_pacer.h"
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
@@ -287,7 +290,7 @@ public:
     // not idle: a held store names Device pages and Host blocks, and only a
     // later plan emits it, so the event loop must keep planning (a plan with
     // no forward emits every held store) and must not release memory under it.
-    bool HasUnplannedWriteBacks() const { return !held_write_backs_.empty(); }
+    bool HasUnplannedWriteBacks() const { return !held_write_backs_.Empty(); }
     struct PeerStats {
         std::size_t leases{0};
         std::size_t pinned_blocks{0};
@@ -461,7 +464,7 @@ private:
     struct AdmissionFeedback {
         struct BlockedRequest {
             Request* request{nullptr};
-            CacheCoordinator::AdmissionShortfall shortfall{};
+            AdmissionShortfall shortfall{};
         };
         // Set by the admission paths (recordAdmission, admitStep, the first
         // chunk's and a restore's) when the last admission failed for capacity (as
@@ -469,13 +472,13 @@ private:
         // it before each attempt.
         bool admission_failed{false};
         // Pool shortfall recorded for the last failed admission attempt.
-        CacheCoordinator::AdmissionShortfall last_shortfall{};
+        AdmissionShortfall last_shortfall{};
         // The first candidate whose admission failed for capacity, in phase
         // order -- the request a retraction would serve. A readmission is
         // never recorded here: when it needs a victim, the two simply do not
         // fit together, and swapping them is pure thrash.
         Request* capacity_blocker{nullptr};
-        CacheCoordinator::AdmissionShortfall blocker_shortfall{};
+        AdmissionShortfall blocker_shortfall{};
         // Every candidate whose admission failed for capacity this round, in
         // phase order (the blocker first). When the victim turns out to be
         // the blocker itself, the next of these, if any, is who its pages
@@ -551,6 +554,7 @@ private:
     PrefillOperation applyEventAndBuildOperation(Request* request, fsm::SchedulePrefillEvent event);
     DecodeOperation applyEventAndBuildOperation(Request* request, fsm::ScheduleDecodeEvent event);
 
+    bool repairLostDeviceCoverage(Request& request, const AdmissionMatch& match, std::int32_t hit_tokens);
     AdmissionMatch matchPrefixAtAdmission(Request* request);
     // The same probe, matching no further than max_probe_tokens.
     AdmissionMatch matchPrefixAtAdmission(Request* request, std::int32_t max_probe_tokens);
@@ -562,7 +566,7 @@ private:
     // Records a coordinator admission's pages on the plan, or notes the
     // failure in `feedback`; returns the admission.
     std::optional<AdmissionResult> recordAdmission(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                   std::optional<AdmissionResult> admission);
+                                                   AdmissionOutcome outcome);
     // Admits a scheduled request's next step against its live cache progress,
     // which the caller has advanced for the step (and commits on success).
     // The publication of a prompt end spends the copy-in
@@ -595,7 +599,8 @@ private:
         AdmissionResult admission;
         std::int32_t tokens{0};
     };
-    std::optional<ColdFirstChunkAdmission> tryAdmitLoneFirstChunkWithoutPrefixHit(
+    using ColdFirstChunkOutcome = std::variant<ColdFirstChunkAdmission, AdmissionShortfall>;
+    std::optional<ColdFirstChunkOutcome> tryAdmitLoneFirstChunkWithoutPrefixHit(
         ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
         std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
         std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint);
@@ -622,9 +627,6 @@ private:
     // and one whose finish overtook an overlapped decode settles with that
     // decode's result -- paused or not, plan or no plan.
     void settleFinishedRequests();
-    // Queues a pinned Host store for a later plan's emission
-    // (held_write_backs_), stamping the hold's age and counting its transfers.
-    void holdWriteBack(WriteBackOperation store);
     void publishCompletedPages(Request& request);
     struct SharedL2WriteSources {
         std::int32_t first_store_page{0};
@@ -730,6 +732,7 @@ private:
                                                              std::optional<TailPublication>& tail);
     void startPeerHostLanding(Request& request);
     void handleEvent(const cache::PeerTick& event);
+    void handleEvent(const cache::PeerPublicationTime& event);
     void handleEvent(const cache::PeerLookupAnswered& event);
     void handleEvent(const cache::PeerFetchDone& event);
     void handleEvent(const cache::PeerTargetRetired& event);
@@ -931,7 +934,7 @@ private:
     };
     // `ignore_exemption`: the empty-round retraction (docs/design/scheduler.md §2).
     VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
-                              CacheCoordinator::AdmissionShortfall shortfall = {}) const;
+                              AdmissionShortfall shortfall) const;
     // The first half of a retraction: publishes the pages the victim completed
     // since its last admission (see forward.cpp). `live_state` is the
     // victim's liveDeferredStatePages, taken before the publication.
@@ -977,23 +980,6 @@ private:
                                std::vector<WriteBackOperation>& write_back_operations);
     void buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                         std::vector<WriteBackOperation>& write_back_operations);
-    // True when a local-prefill candidate has been held back by the
-    // prefill/decode interval for prefill_decode_interval rounds: in total,
-    // or since its last chunk ran under max_consecutive_prefill_rounds
-    // (docs/design/scheduler.md §3.3).
-    bool prefillDeferralExhausted(std::span<Request* const> candidates) const;
-    // Whether an overdue prompt may suspend the interval this round:
-    // always without max_consecutive_prefill_rounds; with it, only until a
-    // run of back-to-back prefill rounds reaches the cap.
-    bool prefillSuspensionAllowed() const;
-    // Whether enough candidates are ready to decode (PrefillDone or
-    // Decoding) for the interval to be owed this round: always without
-    // prefill_interval_min_decoding; with it, at least that many.
-    bool intervalDecodingThresholdMet(std::span<Request* const> candidates) const;
-    // Below the threshold, whether the round owes a decode round anyway:
-    // once the run of back-to-back prefill rounds holding a decode back has
-    // reached max_consecutive_prefill_rounds.
-    bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
@@ -1061,13 +1047,12 @@ private:
     // Pinned Host stores no plan has carried yet: finishes' stores started
     // between plans and the publications decode-only plans held back
     // (NextExecutionPlan, docs/design/scheduler.md §2). Their tickets are in
-    // flight from the first, so later stores skip their keys and the gates on
-    // pinned stores (maybeRetractForCapacity, lone-request compaction) see
-    // them. held_since_plan_ is the plan_calls_ value when the oldest was
-    // started (empty when nothing is held) and held_blocks_ their transfers.
-    std::vector<WriteBackOperation> held_write_backs_;
-    std::optional<std::int64_t> held_since_plan_{};
-    std::size_t held_blocks_{0};
+    // flight in tier_transfers_ from the first, so later stores skip their
+    // keys and the gates on pinned stores see them.
+    HeldWriteBacks held_write_backs_{
+        config_.HoldsPinnedHostStores() ? *config_.host_store_hold_max_plans : 0,
+        config_.HoldsPinnedHostStores() ? *config_.host_store_hold_max_blocks : 0,
+    };
     // Device pages made peer-visible by a plan's retraction state folds or
     // lone-request compaction copies while peers can pin: gathered during
     // planning, then held under state_commit_fence until cache::StateCommitDone.
@@ -1090,19 +1075,14 @@ private:
     std::int64_t plan_calls_{0};
     std::string forced_victim_id_;
 
-    // prefill_decode_interval: reset by a prefill round, counted down by a
-    // decode round. Derived from the plans alone, so mirrored ranks agree.
-    std::int32_t prefill_deferral_rounds_left_{0};
-    // prefill_decode_min_interval: the same clock, but no overdue prompt
-    // suspends it.
-    std::int32_t prefill_min_rounds_left_{0};
-    // max_consecutive_prefill_rounds: back-to-back prefill rounds that held
-    // a decode back (saturating at the cap), and whether the current
-    // interval was owed by a run that reached the cap (no overdue prompt
-    // suspends it until it has been paid). Derived from the plans and the
-    // candidates, identical on every rank, like the interval.
-    std::int32_t consecutive_prefill_rounds_{0};
-    bool prefill_interval_held_{false};
+    // Fused-role prefill/decode pacing state (docs/design/scheduler.md §3.3).
+    // Derived from round states and outcomes alone, so mirrored ranks agree.
+    PrefillDecodePacer pacer_{PrefillDecodePacer::Config{
+        .prefill_decode_interval = config_.prefill_decode_interval,
+        .prefill_decode_min_interval = config_.prefill_decode_min_interval,
+        .max_consecutive_prefill_rounds = config_.max_consecutive_prefill_rounds,
+        .prefill_interval_min_decoding = config_.prefill_interval_min_decoding,
+    }};
 
     // Consecutive stalled rounds (trackStalledRounds); 0 after any round
     // that schedules work, leaves work in flight or aborts a request (the

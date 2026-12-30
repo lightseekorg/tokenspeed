@@ -55,11 +55,13 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/operations/prefill_chunk.cpp
 
     csrc/scheduler/capacity_model.cpp
+    csrc/scheduler/held_write_backs.cpp
     csrc/scheduler/kv_cache_events.cpp
     csrc/scheduler/kv_event_reconciler.cpp
     csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
+    csrc/scheduler/prefill_decode_pacer.cpp
     csrc/scheduler/prefill_policy.cpp
     csrc/scheduler/prefill_scheduling.cpp
     csrc/scheduler/outside_event_handler.cpp
@@ -165,6 +167,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(tokenspeed_scheduler_tests
+        tests/cpp/test_held_write_backs.cpp
         tests/cpp/test_kv_event_prefix_view.cpp
         tests/cpp/test_kv_event_reconciler.cpp
         tests/cpp/test_prefix_hasher.cpp
@@ -209,6 +212,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_scenarios.cpp
         tests/cpp/test_cache_scenarios_retraction.cpp
         tests/cpp/test_cache_scenarios_prefix_and_tiers.cpp
+        tests/cpp/test_prefill_decode_pacer.cpp
         tests/cpp/test_prefill_policy.cpp
         tests/cpp/test_scheduler_plan.cpp
         tests/cpp/test_delayed_decode_admission.cpp

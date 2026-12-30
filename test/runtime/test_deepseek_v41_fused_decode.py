@@ -1068,14 +1068,14 @@ with torch.device("cuda"), torch.inference_mode():
         attn.prepare_fused_decode()
         assert (attn.fused_q_weight is not None) == (groups == 8)
         attentions.append(attn)
-    _warmup_query_projections(attentions, 300)
+    _warmup_query_projections(attentions, 300, 64)
     compiled = set(cache.rglob("*"))
     assert compiled, "the warmup compiled nothing into the JIT cache"
     for attn in attentions:
         layers = [attn.wq_a_wkv, attn.wq_b]
         if attn.indexer is not None:
             layers.append(attn.indexer.wq_b)
-        for tokens in (1, 7, 16, 17, 100, 255, 256, 300):
+        for tokens in (1, 7, 16, 17, 64, 100, 255, 256, 300):
             for layer in layers:
                 width = layer.weight.shape[1]
                 codes = torch.zeros(tokens, width, dtype=torch.float8_e4m3fn)
@@ -1089,6 +1089,13 @@ with torch.device("cuda"), torch.inference_mode():
                                      dtype=torch.int32).mT[:tokens]
                 fp8_projection(codes, scales, attn.fused_q_weight,
                                attn.fused_q_projection_scales, None)
+            if attn.fused_joint_q_weight is not None and tokens <= 64:
+                width = attn.fused_joint_q_weight.shape[1]
+                codes = torch.zeros(tokens, width, dtype=torch.float8_e4m3fn)
+                scales = torch.zeros(width // 128, (tokens + 3) // 4 * 4,
+                                     dtype=torch.int32).mT[:tokens]
+                fp8_projection(codes, scales, attn.fused_joint_q_weight,
+                               attn.fused_joint_q_scales, None)
     torch.cuda.synchronize()
     new = set(cache.rglob("*")) - compiled
     assert not new, f"attention-front projections compiled after warmup: {new}"
@@ -1112,3 +1119,52 @@ def test_warmup_covers_every_deep_gemm_front_projection(tmp_path, groups):
         timeout=900,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _index_source_attention(*, seed: int, aux_stream=None) -> DeepseekV41Attention:
+    """Construct a ratio-2 index-source attention layer on CUDA."""
+    torch.manual_seed(seed)
+    config = _supported_config(q_rank=1280)
+    config.hidden_size = 512
+    config.index_head_dim = 128
+    config.index_n_heads = 32
+    config.index_topk = 4
+    with torch.device("cuda"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.2.attn",
+            aux_stream=aux_stream,
+        )
+    _initialize(attn)
+    return attn
+
+
+def _seed_ratio2_cache(backend, tables, *, seed: int) -> None:
+    """Populate global KV and index K pages with live random rows."""
+    torch.manual_seed(seed)
+    pages = tables[cache_test.R2][:, 0].tolist()
+    slots = torch.cat(
+        [torch.arange(page * 64, (page + 1) * 64, device="cuda") for page in pages]
+    )
+    kv_rows = torch.randn(slots.numel(), 512, device="cuda", dtype=torch.bfloat16)
+    idx_rows = torch.randn(slots.numel(), 128, device="cuda", dtype=torch.bfloat16)
+    dsv41.cache_scatter(kv_rows, backend.cache_pool.global_kv(2), slots, "global")
+    dsv41.cache_scatter(idx_rows, backend.cache_pool.index_k(2), slots, "index")
+
+
+def _load_indexer_q_projection(
+    attn: DeepseekV41Attention, *, seed: int, scale_exp: int
+) -> None:
+    """Reload indexer wq_b weights and refresh its FP8 scales."""
+    torch.manual_seed(seed)
+    layer = attn.indexer.wq_b
+    weight = _random_codes(layer.weight.shape, layer.weight.device)
+    scales = _checkpoint_scales(*weight.shape, weight.device, exponent=scale_exp)
+    layer.weight.data.copy_(weight)
+    layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, scales)
+    layer.quant_method.process_weights_after_loading(layer)
+    layer.quant_method.prepare_weight_scales(layer)

@@ -166,6 +166,9 @@ if platform.is_amd:
         supports_gluon_mm_a16w16_prefill_gfx950 as _supports_mm_a16w16_prefill,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        compile_gluon_grouped_mm_a16w16_decode_gfx950 as _compile_grouped_decode,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         compile_gluon_mm_a16w16_decode_gfx950 as _compile_mm_a16w16_decode,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
@@ -1343,6 +1346,12 @@ if platform.is_amd:
             or not _supports_grouped_decode(m, batch, n, k)
         ):
             return _torch_bmm_a16w16(A, B, out_dtype, alpha=alpha, out=out)
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            # The other row buckets' binaries, so a row count the startup
+            # forward did not run compiles nothing while serving.
+            _compile_grouped_decode(
+                x, B, False, out=None if out is None else out.transpose(0, 1)
+            )
         counters = zeroed_state(
             _grouped_decode_counters(m, batch, n, k), dtype=torch.int32, device=A.device
         )
@@ -1943,10 +1952,12 @@ if platform.is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
+            "m_min": frozenset({1}),
             "m_max": frozenset({_BF16_DECODE_MAX_ROWS}),
             "k_align": frozenset({_BF16_DECODE_BLOCK_K}),
             "b_layout": frozenset({"NK"}),
             "a_contiguous": frozenset({True}),
+            "a_rank": frozenset({2}),
             "b_contiguous": frozenset({True}),
             "out_contiguous": frozenset({True}),
             "out_dtype": frozenset({torch.bfloat16}),

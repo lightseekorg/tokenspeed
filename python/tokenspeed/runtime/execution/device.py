@@ -159,7 +159,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import torch
 from tokenspeed_engine.scheduler import Cache
@@ -231,6 +231,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
+    from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
     from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -521,7 +522,7 @@ class DeviceHandle:
         rebuild_peer_geometry: Callable[[str], PeerGeometry] | None = None,
         forward_reloader: ForwardReloader | None = None,
         peer_outbox=None,
-        fence_l2_transfers_before_forward: bool,
+        fence_l2_transfers_before_forward: bool | Literal["decode"],
     ) -> None:
         """Bind the device-side executors behind the control-plane handle.
 
@@ -539,11 +540,13 @@ class DeviceHandle:
             fence_l2_transfers_before_forward: Whether to order the default
                 stream behind unretired kernel-IO L2 transfers right before
                 launching a forward (needed for cooperative all-SM kernels
-                such as MegaMoE and Gluon Petit).
+                such as MegaMoE, Gluon Petit and decode monokernels).
+                ``"decode"`` leaves out forwards with prompt rows.
         """
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
+        self._decode_graph_metrics: DecodeGraphMetrics | None = None
         self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's folds and device copies.
@@ -579,9 +582,13 @@ class DeviceHandle:
         # With peer prefix sharing, where the host learns that a plan's
         # landings may be read (``PeerOutbox.reads_ready``); None without.
         self._peer_outbox = peer_outbox
-        self._fence_l2_transfers_before_forward: bool = (
-            fence_l2_transfers_before_forward
-        )
+        self._fence_l2_transfers_before_forward = fence_l2_transfers_before_forward
+
+    def attach_decode_graph_metrics(self, metrics: DecodeGraphMetrics) -> None:
+        """Publish zero counts and open the counter file before serving."""
+        for key in self._executor.forward_step.graphs:
+            metrics.bind(key)
+        self._decode_graph_metrics = metrics
 
     def bind_device_thread(self) -> None:
         """Bind the calling thread to this rank's device. Called once per
@@ -900,7 +907,7 @@ class DeviceHandle:
             self._prepare_remote_prefill_slots(remote_prefill)
 
         if planned is not None:
-            self._fence_l2_before_forward()
+            self._fence_l2_before_forward(planned)
 
         if planned is None:
             result = None
@@ -976,7 +983,7 @@ class DeviceHandle:
                 f"tokenspeed.forward.v1:{json.dumps(metadata, separators=(',', ':'))}"
             )
         with phase_range:
-            return self._executor.execute_forward_op(
+            result = self._executor.execute_forward_op(
                 planned.forward_op,
                 planned.sampling_params_list,
                 dp_metadata=planned.dp_metadata,
@@ -990,6 +997,15 @@ class DeviceHandle:
                 stop_criteria=planned.stop_criteria,
                 admission_ids=planned.admission_ids,
             )
+        # A fully cached prefill skips the step and leaves its previous key intact.
+        if (
+            self._decode_graph_metrics is not None
+            and not planned.forward_op.num_extends()
+        ):
+            key = self._executor.forward_step.last_graph_key
+            if key is not None:
+                self._decode_graph_metrics.record(key)
+        return result
 
     def poll_cache_results(self) -> list:
         """Collect completed cache ops; never blocks.
@@ -1067,10 +1083,20 @@ class DeviceHandle:
         if self._l2 is not None:
             self._l2.shutdown()
 
-    def _fence_l2_before_forward(self) -> None:
-        """Order cooperative forwards behind in-flight kernel-IO L2 work."""
-        if self._l2 is not None and self._fence_l2_transfers_before_forward:
-            self._l2.fence_pending_transfers(self._executor.default_stream)
+    def _fence_l2_before_forward(self, planned: PlannedForward | None) -> None:
+        """Order cooperative forwards behind in-flight kernel-IO L2 work.
+
+        Args:
+            planned: This rank's round, None for a DP-idle forward. Transfers
+                that an unfenced round leaves pending wait for the next fence.
+        """
+        mode = self._fence_l2_transfers_before_forward
+        if self._l2 is None or not mode:
+            return
+        has_prompt_rows = planned is not None and planned.forward_op.num_extends() > 0
+        if mode == "decode" and has_prompt_rows:
+            return
+        self._l2.fence_pending_transfers(self._executor.default_stream)
 
     def run_idle_forward(self, dp_metadata: DpForwardMetadata) -> None:
         """Run a zero-token forward so this DP rank joins the round's collectives.
@@ -1081,7 +1107,7 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.require_usable()
         self.settle()
-        self._fence_l2_before_forward()
+        self._fence_l2_before_forward(None)
         self._executor.execute_idle_forward(dp_metadata)
 
     def _prepare_remote_prefill_slots(self, remote_prefill) -> None:
@@ -1523,7 +1549,7 @@ class DeviceHandle:
                     placement = runner.expert_placement
                     if enabled:
                         placement.reset_load()
-                    placement.load_rows.recording_enabled.fill_(enabled)
+                    placement.load_rows.set_recording_enabled(enabled)
 
     def apply_expert_placement(
         self,
@@ -1836,7 +1862,11 @@ def _warmup_expert_placements(
     if target is None or target.physical_load is None:
         return ()
     draft = executor.draft_model_runner
-    if draft is not None and draft.expert_placement is not None:
+    if (
+        draft is not None
+        and draft.expert_placement is not None
+        and draft.expert_placement.physical_load is not None
+    ):
         return target, draft.expert_placement
     return (target,)
 
@@ -1859,7 +1889,7 @@ def start_expert_load_window(executor: ModelExecutor) -> None:
         for placement in placements:
             placement.reset_load()
             if placement.load_rows.recording_enabled is not None:
-                placement.load_rows.recording_enabled.fill_(True)
+                placement.load_rows.set_recording_enabled(True)
 
 
 def arm_data_plane_sync_debug(device: str) -> None:
@@ -2210,27 +2240,33 @@ def _retraction_pool_request(
     )
 
 
-def _uses_cooperative_mega_moe(server_args: ServerArgs) -> bool:
-    """Check whether target or draft MoE runs cooperative all-SM kernels.
+def _l2_transfer_fence(
+    server_args: ServerArgs, draft_model_config: ModelConfig | None
+) -> bool | Literal["decode"]:
+    """Which forwards can require the whole grid, in the target or the draft.
 
-    Covers CUDA MegaMoE and AMD Gluon Petit MegaMoE, whose persistent all-SM
-    kernels synchronize across the whole grid and cannot share compute units
-    with concurrent L2 transfer streams.
-
-    Args:
-        server_args: Parsed server arguments selecting the MoE backends.
-
-    Returns:
-        True when target or draft MoE uses a cooperative MegaMoE backend.
+    MegaMoE, Gluon Petit and decode monokernels require concurrent residency
+    and cannot share compute units with kernel-IO transfers. The MoE kernels
+    run in every forward (True). A monokernel runs in decode steps only
+    (``"decode"``), but a draft that takes monokernels can launch such steps
+    in a prefill round too (True).
     """
     from tokenspeed.runtime.layers.moe.utils import MoeBackend
 
     backends = [MoeBackend(server_args.moe_backend)]
     if server_args.draft_moe_backend is not None:
         backends.append(MoeBackend(server_args.draft_moe_backend))
-    return any(
-        backend.is_mega_moe() or backend.is_gluon_petit() for backend in backends
-    )
+    if any(backend.is_mega_moe() or backend.is_gluon_petit() for backend in backends):
+        return True
+    if not server_args.decode_monokernel:
+        return False
+    # ``load_model_config`` sets the switch on every draft's config.
+    if (
+        draft_model_config is not None
+        and draft_model_config.hf_text_config.decode_monokernel
+    ):
+        return True
+    return "decode"
 
 
 def build_device_side(
@@ -2438,6 +2474,28 @@ def build_device_side(
                 prepare_logits_exchanges(
                     runner.model, max_tokens=max_batch_size * decode_input_tokens
                 )
+        # The DSA layers' decode top-k selections, as many rows as a forward
+        # decodes at most; reserved before cache planning, so no forward grows them.
+        reserved_topk: set[int] = set()
+        for runner in (target, draft):
+            if runner is None:
+                continue
+            # A layer a draft shares with its target is reserved once.
+            sparse_layers = [
+                module
+                for module in runner.model.modules()
+                if isinstance(module, GlmDsaSparseAttentionMixin)
+                and id(module) not in reserved_topk
+            ]
+            if not sparse_layers:
+                continue
+            with runner.memory_saver_adapter.named_region("runtime_states"):
+                for module in sparse_layers:
+                    reserved_topk.add(id(module))
+                    module.reserve_decode_topk_workspace(
+                        max_batch_size * decode_input_tokens,
+                        torch.device(server_args.device, gpu_id),
+                    )
         if (
             draft is not None
             and drafter_impl is not None
@@ -3192,7 +3250,9 @@ def build_device_side(
                 else None
             ),
             peer_outbox=peer_outbox,
-            fence_l2_transfers_before_forward=_uses_cooperative_mega_moe(server_args),
+            fence_l2_transfers_before_forward=_l2_transfer_fence(
+                server_args, draft_model_config
+            ),
         ),
     )
 

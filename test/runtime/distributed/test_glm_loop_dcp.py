@@ -191,6 +191,8 @@ def _stack(directory: str, rank: int, world_size: int, kvp_size: int):
             reduce_attn_results=False,
         )
         norm = RMSNorm(_HIDDEN)
+    # As startup reserves it: the batch bound times the decode rows a request feeds.
+    attention.reserve_decode_topk_workspace(8 * _WIDTH, torch.device("cuda"))
     shared = torch.Generator("cuda").manual_seed(5)
     own = torch.Generator("cuda").manual_seed(100 + rank)
     with torch.no_grad():

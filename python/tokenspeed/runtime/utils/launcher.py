@@ -659,15 +659,29 @@ def prepare_worker_start_context(
     if bind_cpu is None:
         return lambda _: configure_subprocess()
 
+    import torch
+
+    dedicated_cpu_slice = device == "cuda" and bool(torch.version.hip)
+
     @contextlib.contextmanager
     def start_context(rank_mapping: Mapping):
         # The native host and its new threads inherit the spawning thread's mask
         # and memory policy.
-        with (
-            bind_cpu(rank_mapping.gpu_id) as numa_node,
-            numa_bound_worker_start(rank_mapping.gpu_id, numa_node),
-            configure_subprocess(),
-        ):
-            yield
+        prev_dedicated = os.environ.get("TOKENSPEED_WORKER_DEDICATED_CPUS")
+        if dedicated_cpu_slice:
+            os.environ["TOKENSPEED_WORKER_DEDICATED_CPUS"] = "1"
+        try:
+            with (
+                bind_cpu(rank_mapping.gpu_id) as numa_node,
+                numa_bound_worker_start(rank_mapping.gpu_id, numa_node),
+                configure_subprocess(),
+            ):
+                yield
+        finally:
+            if dedicated_cpu_slice:
+                if prev_dedicated is None:
+                    os.environ.pop("TOKENSPEED_WORKER_DEDICATED_CPUS", None)
+                else:
+                    os.environ["TOKENSPEED_WORKER_DEDICATED_CPUS"] = prev_dedicated
 
     return start_context

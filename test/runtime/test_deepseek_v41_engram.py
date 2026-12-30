@@ -640,6 +640,62 @@ def test_cuda_quantized_projection_forward():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_engram_mhc_post_strided_fallback_matches_reference():
+    """Verify strided mhc_post inputs on CUDA fallback match unfused gate."""
+    torch.manual_seed(43)
+    model = _model("cuda:0", None)
+    codes, scales = _weights(72, 32)
+    model.embed.weight_loader(model.embed.weight, codes)
+    model.embed.weight_loader(model.embed.scale, scales)
+    model.wkv.weight.data.copy_(
+        (torch.randn(160, 192, device="cuda:0") * 0.03).bfloat16()
+    )
+    model.q_weight.data.copy_(torch.randn(4, 32, device="cuda:0").bfloat16())
+    model.k_weight.data.copy_(torch.randn(4, 32, device="cuda:0").bfloat16())
+
+    tokens = 6
+    ids = torch.randint(72, (tokens, 6), device="cuda:0")
+    mask = torch.tensor(
+        [True, False, True, True, False, True], dtype=torch.bool, device="cuda:0"
+    )
+    x_wide = torch.randn(tokens, 64, dtype=torch.bfloat16, device="cuda:0")
+    hidden_wide = torch.randn(tokens, 4, 64, dtype=torch.bfloat16, device="cuda:0")
+    post_wide = torch.randn(tokens, 8, dtype=torch.float32, device="cuda:0")
+    comb_wide = torch.randn(tokens, 4, 8, dtype=torch.float32, device="cuda:0")
+
+    x_sliced = x_wide[:, ::2]
+    hidden_sliced = hidden_wide[:, :, ::2]
+    post_sliced = post_wide[:, ::2]
+    comb_sliced = comb_wide[:, :, ::2]
+    assert not post_sliced.is_contiguous()
+
+    unfused_post = (
+        post_sliced.unsqueeze(-1) * x_sliced.float().unsqueeze(1)
+        + torch.einsum("tik,tih->tkh", comb_sliced, hidden_sliced.float())
+    ).to(torch.bfloat16)
+    expected = model(unfused_post, ids, mask, query_shard=None)
+
+    # Strided post_mix alone skips fusion and exercises the mhc_post fallback.
+    actual_post_only = model(
+        hidden_sliced.contiguous(),
+        ids,
+        mask,
+        query_shard=None,
+        mhc_post=(x_sliced.contiguous(), post_sliced, comb_sliced.contiguous()),
+    )
+    torch.testing.assert_close(actual_post_only, expected, rtol=2**-6, atol=2e-3)
+
+    actual_all_strided = model(
+        hidden_sliced,
+        ids,
+        mask,
+        query_shard=None,
+        mhc_post=(x_sliced, post_sliced, comb_sliced),
+    )
+    torch.testing.assert_close(actual_all_strided, expected, rtol=2**-6, atol=2e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("alloc", ["mmap", "cumem"])
 def test_cuda_host_table_feeds_wkv_its_mxfp8_rows(alloc):
     """A shared host table hands wkv quantized rows; the output is the GPU
@@ -2509,3 +2565,58 @@ def test_ascend_two_ranks_read_one_host_engram(tmp_path):
     if not engram.current_platform().is_ascend_950 or torch.npu.device_count() < 2:
         pytest.skip("requires two Ascend 950 devices")
     mp.spawn(_ascend_shared_host_table_worker, args=(tmp_path,), nprocs=2)
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+)
+def test_engram_forward_optional_out_matches_out_of_place(device):
+    """Verify DeepseekV41Engram optional out matches out-of-place bitwise.
+
+    Tests out=None (non-mutating), explicit disjoint out, and in-place
+    out=hidden_states on both CPU and CUDA when available.
+    """
+    torch.manual_seed(301)
+    cfg = _config()
+    module = DeepseekV41Engram(
+        cfg,
+        1,
+        _mapping(0, 1, 1),
+        None,
+        "model.layers.1.engram",
+        device,
+        None,
+    )
+    codes, scales = _weights(72, 32)
+    module.embed.weight_loader(module.embed.weight, codes)
+    module.embed.weight_loader(module.embed.scale, scales)
+    module.wkv.weight.data.copy_(torch.randn(160, 192) * 0.03)
+    module.q_weight.data.copy_(torch.randn(4, 32))
+    module.k_weight.data.copy_(torch.randn(4, 32))
+    hidden = torch.randn(
+        5, cfg.hc_mult, cfg.hidden_size, dtype=torch.bfloat16, device=device
+    )
+    ids = torch.randint(0, 72, (5, 6), device=device)
+    mask = torch.tensor([True, False, True, False, True], device=device)
+    orig = hidden.clone()
+
+    expected = module(hidden, ids, mask, query_shard=None)
+    assert torch.equal(hidden, orig)
+    assert torch.isfinite(expected).all()
+    assert not torch.equal(expected[mask], orig[mask])
+    assert torch.equal(
+        expected[~mask].view(torch.uint16), orig[~mask].view(torch.uint16)
+    )
+
+    disjoint = torch.empty_like(hidden)
+    got_disjoint = module(hidden, ids, mask, query_shard=None, out=disjoint)
+    assert got_disjoint is disjoint
+    assert torch.equal(got_disjoint.view(torch.uint16), expected.view(torch.uint16))
+
+    in_place = orig.clone()
+    got_inplace = module(in_place, ids, mask, query_shard=None, out=in_place)
+    assert got_inplace is in_place
+    assert torch.equal(got_inplace.view(torch.uint16), expected.view(torch.uint16))
+    assert torch.equal(
+        in_place[~mask].view(torch.uint16), orig[~mask].view(torch.uint16)
+    )
