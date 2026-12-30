@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.metadata import (
     PrefillTokenIds,
     PrepTape,
     Reg,
+    load_decode_window,
     prefill_input_rows,
     stages_packed_prefill_inputs,
 )
@@ -1070,6 +1071,22 @@ class InputBuffers:
                     decode_ids,
                     non_blocking=True,
                 )
+        elif (
+            raw_ids is None
+            and ngram_inputs is None
+            and self.ngram_previous_tokens_buf is None
+        ):
+            # The draft is settled and any handoff has checked the raw IDs.
+            # Only the copy for the next embedding lookup may be bounded.
+            width = runtime_states.future_input_map.shape[1]
+            load_decode_window(
+                req_pool_indices_device,
+                runtime_states.future_input_map,
+                self.input_ids_buf[:total_tokens].view(-1, width),
+                input_vocab_size=runtime_states.input_vocab_size,
+                vocab_size=runtime_states.vocab_size,
+            )
+            return invalid
         else:
             width = runtime_states.future_input_map.shape[1]
             torch.index_select(

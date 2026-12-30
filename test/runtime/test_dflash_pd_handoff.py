@@ -169,6 +169,27 @@ def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(backend_cls,
     assert not ib.force_single_token_verify_buf.any()
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_next_round_bounds_candidates_without_changing_the_draws(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA or ROCm")
+    from test.runtime.test_deepseek_v41_inputs import _op, _state
+
+    states = RuntimeStates(4, 64, 16, 4, device)
+    ib = InputBuffers(3, 12, 4, device)
+    slots = [2, 1]
+    ib.req_pool_indices_buf[:2].copy_(torch.tensor(slots, device=device))
+    records = {rid: _state([1, 2], [5]) for rid in ("second", "first")}
+    op = _op(records, list(records), slots, [4, 4], [], [], [-1, -1])
+    windows = states.future_input_map[1:3]
+    windows.copy_(torch.tensor([[80, -1, 19, 4], [32, 20, 5, 6]], device=device))
+    original = windows.clone()
+    ib.input_ids_buf.fill_(1)
+    assert ib.load_round_inputs(op, states, 8, None, ngram_inputs=None) is None
+    assert ib.input_ids_buf.tolist() == [32, 15, 5, 6, 63, 0, 15, 4, 1, 1, 1, 1]
+    assert torch.equal(windows, original)
+
+
 def handoff_drafter(states, buffers, backend):
     # The checkpoint and attention network are absent. The projection, proposal
     # sampler, buffers, transport encoding and landing use their real classes.

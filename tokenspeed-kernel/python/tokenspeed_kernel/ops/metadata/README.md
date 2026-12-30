@@ -152,3 +152,11 @@ are unique. Repeated trailing graph padding writes only the sink slot.
 The writes complete together at the existing stream boundary. The bit
 does not synchronize other streams. Invalid token IDs stay intact so a
 handoff can detect them. Dense proposals keep their own draw records.
+
+## Reading the next decode window
+
+After the previous draft completes and handoff validation reads the raw
+proposals, `load_decode_window` gathers slots in the next batch's order.
+The anchor may name an input-only embedding. Candidate IDs must fit
+both vocabularies. The bounds apply only to the copy sent to the model.
+Mixed rounds and n-gram history still assemble raw IDs before clamping.

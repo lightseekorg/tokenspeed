@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.metadata import (
     advance_accepted_frontier,
     expand_block_table_rows,
     fuses_admission_rows,
+    load_decode_window,
     stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramNextInputs, commit_ngram_inputs
@@ -1736,6 +1737,15 @@ class ModelExecutor:
         padding_slots = torch.full(
             (1,), padding_index, dtype=torch.int64, device=device
         )
+        if ib.ngram_previous_tokens_buf is None:
+            windows = self.runtime_states.future_input_map
+            load_decode_window(
+                padding_slots,
+                windows,
+                torch.empty_like(windows[:1]),
+                input_vocab_size=self.runtime_states.input_vocab_size,
+                vocab_size=self.runtime_states.vocab_size,
+            )
         decode_widths = {1}
         if self.drafter is not None:
             decode_widths.add(self.drafter.spec_num_tokens)
