@@ -43,13 +43,13 @@ from typing import NamedTuple
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.routes_decode import (
-    _decode_config,
-    _route_gemm,
-    _swiglu_layout,
-    _weight_layout,
+    decode_config,
+    down_tile,
+    gate_up_swiglu_tile,
 )
 
 __all__ = [
+    "STANDARD_PLAN_WARMUP_TOKENS",
     "gluon_bf16_moe_routes_medium_stage1_gfx950",
     "gluon_bf16_moe_routes_medium_stage2_gfx950",
     "gluon_bf16_moe_routes_prefill_stage1_gfx950",
@@ -59,7 +59,7 @@ __all__ = [
 ]
 
 # Route aligner: per-block expert histograms (count), one prefix sum into the
-# 256- and 128-row tile lists (offsets), and a stable scatter of each route to
+# big and small tile lists (offsets), and a stable scatter of each route to
 # its sorted row (scatter). Batch-varying integers are runtime values.
 _ALIGN_BLOCK_ROUTES = 256
 _RANK_STEP = 64
@@ -357,8 +357,9 @@ _NUM_WARPS = 8
 # Local experts, hidden width, intermediate width, top-k -> tuned token limit.
 # Streaming saves work on sparse tiles but rereads weights for busy experts.
 # Keep the grouped GEMMs for shapes without a tuning entry.
-_MEDIUM_MAX_TOKENS = 384
-_MEDIUM_TOKEN_LIMITS = {(32, 4096, 4096, 8): _MEDIUM_MAX_TOKENS}
+_MEDIUM_TOKEN_LIMITS = {(32, 4096, 4096, 8): 384}
+# Warming this count compiles the standard plan for every shape.
+STANDARD_PLAN_WARMUP_TOKENS = max(_MEDIUM_TOKEN_LIMITS.values()) + 1
 _MEDIUM_BIG_ROWS = 128
 _MEDIUM_SMALL_TILE_ROWS = 32
 _MEDIUM_SMALL_MAX_ROWS = 64
@@ -696,7 +697,12 @@ def _tile_ids(
     return pid_n, expert, row0, num_rows
 
 
-@gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_tokens",))
+# Each plan passes its own element of the tile counts, so the alignment differs.
+@gluon.jit(
+    launch_metadata=_prefill_launch_metadata,
+    do_not_specialize=("num_tokens",),
+    do_not_specialize_on_alignment=("num_tiles_ptr",),
+)
 def gluon_bf16_moe_routes_prefill_stage1_gfx950(
     x_ptr,
     w13_ptr,
@@ -762,7 +768,11 @@ def gluon_bf16_moe_routes_prefill_stage1_gfx950(
             )
 
 
-@gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_tokens",))
+@gluon.jit(
+    launch_metadata=_prefill_launch_metadata,
+    do_not_specialize=("num_tokens",),
+    do_not_specialize_on_alignment=("num_tiles_ptr",),
+)
 def gluon_bf16_moe_routes_prefill_stage2_gfx950(
     inter_ptr,
     w2_ptr,
@@ -901,17 +911,18 @@ def gluon_bf16_moe_routes_medium_stage1_gfx950(
         valid = r < num_rows
         routes = gl.load(sorted_routes_ptr + row0 + r, mask=valid, other=-1)
         a_rows = gl.where(valid, routes // TOPK, -1)
-        WL: gl.constexpr = _weight_layout(BLOCK_K, gl.num_warps())
-        n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gl.SliceLayout(1, WL)))
-        w_rows = (n % 2) * INTERMEDIATE + n_tile * (BLOCK_N // 2) + n // 2
-        w_base = w13_ptr + expert.to(gl.int64) * (2 * INTERMEDIATE * HIDDEN)
-        acc = _route_gemm(
-            x_ptr, a_rows, w_base, w_rows, HIDDEN, BLOCK_M, BLOCK_N, BLOCK_K
-        )
-        SL: gl.constexpr = _swiglu_layout(BLOCK_N, gl.num_warps())
-        acc = gl.convert_layout(acc, SL)
-        gate, up = gl.split(acc.reshape((BLOCK_M, BLOCK_N // 2, 2)))
-        h = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(inter_ptr.dtype.element_ty)
+        h = gate_up_swiglu_tile(
+            x_ptr,
+            a_rows,
+            w13_ptr,
+            expert,
+            n_tile,
+            HIDDEN,
+            INTERMEDIATE,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+        ).to(inter_ptr.dtype.element_ty)
         col = n_tile * (BLOCK_N // 2) + gl.arange(
             0, BLOCK_N // 2, gl.SliceLayout(0, h.type.layout)
         )
@@ -957,14 +968,13 @@ def gluon_bf16_moe_routes_medium_stage2_gfx950(
         r = gl.arange(0, BLOCK_M, L1)
         valid = r < num_rows
         routes = gl.load(sorted_routes_ptr + row0 + r, mask=valid, other=-1)
-        WL: gl.constexpr = _weight_layout(BLOCK_K, gl.num_warps())
-        n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gl.SliceLayout(1, WL)))
-        w_base = w2_ptr + expert.to(gl.int64) * (HIDDEN * INTERMEDIATE)
-        acc = _route_gemm(
+        acc = down_tile(
             inter_ptr,
             routes,
-            w_base,
-            n_tile * BLOCK_N + n,
+            w2_ptr,
+            expert,
+            n_tile,
+            HIDDEN,
             INTERMEDIATE,
             BLOCK_M,
             BLOCK_N,
@@ -1029,7 +1039,7 @@ def launch_gluon_bf16_moe_routes_prefill_gfx950(
             _MEDIUM_SMALL_TILE_ROWS,
             _MEDIUM_SMALL_MAX_ROWS,
         )
-        s1_bn, s1_bk, s2_bn, s2_bk = _decode_config(intermediate_size)
+        s1_bn, s1_bk, s2_bn, s2_bk = decode_config(intermediate_size)
         gluon_bf16_moe_routes_medium_stage1_gfx950[
             (2 * intermediate_size // s1_bn, tiles.small_expert.shape[0])
         ](
@@ -1050,26 +1060,25 @@ def launch_gluon_bf16_moe_routes_prefill_gfx950(
             BLOCK_K=s1_bk,
             num_warps=_MEDIUM_NUM_WARPS,
         )
-        if tiles.big_expert.shape[0] > 0:
-            gluon_bf16_moe_routes_prefill_stage1_gfx950[
-                (tiles.big_expert.shape[0] * (intermediate_size // 128),)
-            ](
-                x,
-                w13,
-                inter,
-                tiles.sorted_routes,
-                tiles.big_expert,
-                tiles.big_row0,
-                tiles.big_num_rows,
-                tiles.num_tiles[0:],
-                num_tokens,
-                HIDDEN=hidden,
-                INTERMEDIATE=intermediate_size,
-                TOPK=top_k,
-                BLOCK_M=_MEDIUM_BIG_ROWS,
-                num_warps=_NUM_WARPS,
-                llvm_fn_attrs=attrs,
-            )
+        gluon_bf16_moe_routes_prefill_stage1_gfx950[
+            (tiles.big_expert.shape[0] * (intermediate_size // 128),)
+        ](
+            x,
+            w13,
+            inter,
+            tiles.sorted_routes,
+            tiles.big_expert,
+            tiles.big_row0,
+            tiles.big_num_rows,
+            tiles.num_tiles[0:],
+            num_tokens,
+            HIDDEN=hidden,
+            INTERMEDIATE=intermediate_size,
+            TOPK=top_k,
+            BLOCK_M=_MEDIUM_BIG_ROWS,
+            num_warps=_NUM_WARPS,
+            llvm_fn_attrs=attrs,
+        )
         gluon_bf16_moe_routes_medium_stage2_gfx950[
             (hidden // s2_bn, tiles.small_expert.shape[0])
         ](
@@ -1089,25 +1098,24 @@ def launch_gluon_bf16_moe_routes_prefill_gfx950(
             BLOCK_K=s2_bk,
             num_warps=_MEDIUM_NUM_WARPS,
         )
-        if tiles.big_expert.shape[0] > 0:
-            gluon_bf16_moe_routes_prefill_stage2_gfx950[
-                (tiles.big_expert.shape[0] * (hidden // _BLOCK_N),)
-            ](
-                inter,
-                w2,
-                output,
-                tiles.sorted_routes,
-                tiles.big_expert,
-                tiles.big_row0,
-                tiles.big_num_rows,
-                tiles.num_tiles[0:],
-                num_tokens,
-                HIDDEN=hidden,
-                INTERMEDIATE=intermediate_size,
-                BLOCK_M=_MEDIUM_BIG_ROWS,
-                num_warps=_NUM_WARPS,
-                llvm_fn_attrs=attrs,
-            )
+        gluon_bf16_moe_routes_prefill_stage2_gfx950[
+            (tiles.big_expert.shape[0] * (hidden // _BLOCK_N),)
+        ](
+            inter,
+            w2,
+            output,
+            tiles.sorted_routes,
+            tiles.big_expert,
+            tiles.big_row0,
+            tiles.big_num_rows,
+            tiles.num_tiles[0:],
+            num_tokens,
+            HIDDEN=hidden,
+            INTERMEDIATE=intermediate_size,
+            BLOCK_M=_MEDIUM_BIG_ROWS,
+            num_warps=_NUM_WARPS,
+            llvm_fn_attrs=attrs,
+        )
         return output
 
     tiles = _align_routes(

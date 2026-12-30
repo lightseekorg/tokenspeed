@@ -2642,9 +2642,9 @@ def _check_bf16_route_destination(
 # still compile once. On NVIDIA the deep-pipeline tile switch sits at 32
 # routes per local expert instead, past these counts, so the first larger
 # prefill batch there compiles once too.
-# On tuned shapes 17 warms the 32/128-row kernels and 385 warms the
-# 256/128-row kernels. Other Gluon shapes reach the latter at 17.
-_BF16_ROUTES_WARMUP_TOKENS = (1, 2, 16, 17, 18, 32, 385)
+# A kernel that switches binaries at a larger count of its own lists the counts
+# past these in ``_tokenspeed_warmup_token_counts``, in ascending order.
+_BF16_ROUTES_WARMUP_TOKENS = (1, 2, 16, 17, 18, 32)
 
 
 def bf16_moe_routes_warmup(
@@ -2668,6 +2668,17 @@ def bf16_moe_routes_warmup(
     """
     num_experts, _, hidden = w13.shape
     intermediate_size = w2.shape[2]
+    small_batch_kernel = _select_bf16_routes_kernel(
+        w13.dtype,
+        hidden,
+        intermediate_size,
+        top_k,
+        buffer_offsets_fit_int32=True,
+        batch_invariant=batch_invariant,
+    )
+    token_counts = _BF16_ROUTES_WARMUP_TOKENS + getattr(
+        small_batch_kernel.impl, "_tokenspeed_warmup_token_counts", ()
+    )
     # Batches past the 2 GiB offset bound select another kernel. Its binaries
     # depend only on token classes the counts below already cover above 16
     # tokens, so compile it on those counts too.
@@ -2683,17 +2694,9 @@ def bf16_moe_routes_warmup(
             buffer_offsets_fit_int32=False,
             batch_invariant=batch_invariant,
         )
-        small_batch_kernel = _select_bf16_routes_kernel(
-            w13.dtype,
-            hidden,
-            intermediate_size,
-            top_k,
-            buffer_offsets_fit_int32=True,
-            batch_invariant=batch_invariant,
-        )
         if large_batch_kernel.name == small_batch_kernel.name:
             large_batch_kernel = None
-    for num_tokens in _BF16_ROUTES_WARMUP_TOKENS:
+    for num_tokens in token_counts:
         if num_tokens > max_num_tokens:
             break
         topk_ids = (

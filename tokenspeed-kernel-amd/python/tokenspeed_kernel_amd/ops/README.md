@@ -4708,8 +4708,8 @@ a stable scatter). The standard plan uses 256-row tiles plus at most one
 of 4096 and top-k 8, batches of 17 through 384 tokens use 128-row tiles.
 The last 1 to 64 routes of each expert use one or two 32-row streaming
 tiles to reduce wasted work. A larger remainder uses a single 128-row tile
-to limit weight reads. Warmup covers both plans at 17 and 385 tokens when
-the configured batch limit allows them.
+to limit weight reads. Warmup runs one batch of each plan when the configured
+batch limit allows it: 17 tokens, and one more than the largest tuned limit.
 
 For 128- and 256-row tiles, both GEMMs run the eight-wave tile of the BF16 prefill
 kernel and gather activation rows through the sorted route ids. Programs are
