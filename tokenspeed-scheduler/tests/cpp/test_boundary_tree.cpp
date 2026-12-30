@@ -62,6 +62,7 @@ BoundaryTree::Config TreeConfig(std::int32_t closed_blocks_per_page, bool queue_
         .has_host_tier = true,
         .has_disk_tier = false,
         .queue_dead_candidates = queue_dead_candidates,
+        .checkpoint_retention_enabled = false,
     };
 }
 

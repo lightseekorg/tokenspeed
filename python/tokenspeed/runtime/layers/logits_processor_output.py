@@ -86,6 +86,9 @@ class LogitsProcessorOutput:
     # values and int64 ids, most likely first.  shape: [#rows, k]
     input_top_logprobs_val: torch.Tensor | None = None
     input_top_logprobs_idx: torch.Tensor | None = None
+    # With the plan's token ids: their logprobs, fp32, flat in row then id
+    # order.  shape: [#ids]
+    input_token_ids_logprobs_val: torch.Tensor | None = None
 
     ## Part 4: Internal per-step handoff state.
     # Pending (NanGuard, ForwardContext) tuple when decode NaN auditing is
@@ -102,3 +105,73 @@ class LogitsProcessorOutput:
             return self.vocab_shard.logits.shape[0]
         assert self.next_token_ids is not None
         return self.next_token_ids.shape[0]
+
+
+@dataclasses.dataclass(frozen=True)
+class DeferredVerifyResult:
+    """Outcome of a fused ``DeferredLogitsOutput.verify_deferred`` call.
+
+    Attributes:
+        predict: Verified token IDs flattened to ``[B * W]``.
+        accept_length: Per-request accepted counts ``[B]``.
+        counts_and_tail_applied: Set ``True`` only when the fused kernel has
+            both zeroed every rejected tail column past ``accept_length``
+            (required by ``NanGuard.merge_oov``) and accumulated the accepted
+            prefix into ``backend._counts``. Requires ``backend._tp_pg is None``.
+        remote_anchor_consumed: Set ``True`` when the fused kernel consumed
+            ``backend._pending_remote_anchor`` into ``backend._counts`` and
+            cleared the pending flags for the batch.
+    """
+
+    predict: torch.Tensor
+    accept_length: torch.Tensor
+    counts_and_tail_applied: bool = False
+    remote_anchor_consumed: bool = False
+
+
+@dataclasses.dataclass
+class DeferredLogitsOutput(LogitsProcessorOutput):
+    """Logits output whose LM-head projection is deferred until sampling/verify.
+
+    Subclasses implement ``materialize()`` to populate ``next_token_logits`` on
+    demand. They may additionally override ``can_defer_nan_audit(ctx)`` to opt
+    in to deferred ``NanGuard`` auditing and ``verify_deferred(...)`` to run a
+    fused target-head projection or end-to-end verification.
+
+    Returning ``None`` from ``verify_deferred`` leaves remote-anchor
+    consumption, TP synchronization, rejected-tail zeroing, and accepted-prefix
+    count updates to the host backend; a call that returns ``None`` must not
+    consume ``backend._pending_remote_anchor``. Returning a
+    :class:`DeferredVerifyResult` reports explicitly whether the fused kernel
+    already applied both rejected-tail zeroing and ``backend._counts``
+    accumulation (``counts_and_tail_applied=True``, only valid when
+    ``backend._tp_pg is None``) and whether it consumed
+    ``backend._pending_remote_anchor`` (``remote_anchor_consumed=True``, paired
+    with ``can_consume_remote_anchor_in_deferred_verify`` returning ``True``).
+    """
+
+    def can_defer_nan_audit(self, ctx: Any) -> bool:
+        return False
+
+    def can_consume_remote_anchor_in_deferred_verify(
+        self,
+        backend: Any,
+        sampling_info: Any,
+        candidates: torch.Tensor,
+        *,
+        query_start_loc: torch.Tensor | None = None,
+    ) -> bool:
+        return False
+
+    def materialize(self) -> None:
+        raise NotImplementedError
+
+    def verify_deferred(
+        self,
+        backend: Any,
+        sampling_info: Any,
+        candidates: torch.Tensor,
+        *,
+        query_start_loc: torch.Tensor | None = None,
+    ) -> DeferredVerifyResult | None:
+        return None
