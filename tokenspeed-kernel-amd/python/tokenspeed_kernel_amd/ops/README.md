@@ -70,6 +70,9 @@ follow these rules:
   transcendental result, or an SGPR that a VALU instruction just wrote. Pass
   the value through a compiler-visible op first.
 - Do not pad with `s_nop`.
+- Call `_extern.convergent_marker()` right before a block that waits for a word
+  that another lane of the same wave may store. LLVM may otherwise copy the
+  block into both sides of a branch, where one side waits for the other.
 
 `tokenspeed-kernel/test/amd/gfx950/ops/test_inline_asm_gfx950.py` lists the
 allowed helpers and checks these rules on the compiled kernels.
