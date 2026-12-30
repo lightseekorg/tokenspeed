@@ -379,6 +379,7 @@ def gluon_muse_spark_draft_layer_gfx950(
             False,
         )
     gl.static_assert(not schedule.share_ctas(PLAN, "acoef", "isum1"))
+    gl.static_assert(not schedule.share_ctas(PLAN, "acoef", "attn"))
     task, active = schedule.stage_task(PLAN, "acoef")
     if active:
         tiles = draft_mlp.coef_issue(task, a_coef)

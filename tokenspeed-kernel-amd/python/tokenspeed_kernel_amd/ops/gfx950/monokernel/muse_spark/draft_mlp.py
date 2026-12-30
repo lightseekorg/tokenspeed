@@ -647,7 +647,7 @@ def act_stage(mb, task, STAGE: gl.constexpr):
     q = gl.arange(0, ACT_COLS // 2, gl.SliceLayout(0, gl.SliceLayout(1, ll)))[
         None, None, :
     ]
-    # Each 32-column tile is inside one gate group and the matching up
+    # Each 64-column tile is inside one gate group and the matching up
     # group. Wait for every K part of both groups before reading any row.
     gl.static_assert(GU_ROWS % ACT_COLS == 0)
     idx = gl.arange(0, 2 * GU_KPARTS, gl.BlockedLayout([1], [64], [nw], [0]))
