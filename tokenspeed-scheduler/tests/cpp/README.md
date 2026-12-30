@@ -418,12 +418,13 @@ python3 tokenspeed-scheduler/tests/check_cpp_architecture.py
 ```
 
 The pre-commit hook uses the same command. It enforces both the cross-layer
-include DAG and declarative file-level forbidden-include rules (such as keeping
-`cache/tier/` headers off `cache_coordinator.h`/`storage_queries.h` and
-`cache/prefix/` off `gds_*` headers). The
-`tests/cpp_architecture_baseline.json` file records existing reverse layer
-dependencies by source and target; unregistered layers and forbidden-include
-rules cannot be baselined. Stale baseline entries fail the check so
+include DAG (direct edges) and declarative file-level forbidden-include rules
+evaluated across transitive quoted includes (such as keeping `cache/tier/`
+headers off `cache_coordinator.h`/`storage_queries.h` and `cache/prefix/` off
+`gds_*` headers). The `tests/cpp_architecture_baseline.json` file records
+existing reverse layer dependencies by source and target; unregistered layers,
+forbidden-include rules, and stale allowlist entries cannot be baselined. Stale
+baseline entries fail the check so
 that removed dependencies stay removed. When you intentionally remove an
 exception, rerun the command with `--update-baseline` and verify that the diff
 only removes that exception.
