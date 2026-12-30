@@ -121,3 +121,20 @@ def test_a_host_without_an_accelerator_keeps_the_per_field_admission(
     monkeypatch.setattr(metadata, "current_platform", no_accelerator)
     assert not metadata.fuses_admission_rows(device)
     assert not metadata.stages_packed_prefill_inputs(device)
+
+
+def test_cpu_chain_handoff_reuses_bound_tables():
+    window = torch.tensor([[2, 1, 0], [1, 2, 3]], dtype=torch.int32)
+    samples = window[:, 1:].contiguous()
+    ready = torch.ones(2, dtype=torch.bool)
+    probs = torch.ones(2, 2, 4)
+    consume = metadata.prepare_draft_handoff(
+        window, samples, probs, ready, torch.zeros_like(ready), vocab=4, start=0
+    )
+    slots = torch.tensor([1, 0])
+    assert consume(slots, [1, -1]).tolist() == [False, False]
+    assert ready.tolist() == [True, False]
+    assert samples.tolist() == [[1, 0], [-2, -2]]
+    probs[0, 0, 1] = 0
+    assert consume(slots, [1, 2]).tolist() == [True, True]
+    assert samples.tolist() == [[-2, -2], [-2, -2]]

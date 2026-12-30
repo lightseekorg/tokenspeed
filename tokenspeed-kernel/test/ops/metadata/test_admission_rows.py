@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.metadata.admission import (
     _reset_request_rows,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import kernel_override
 from utils import assert_no_triton_compile, assert_warmup_covers
 
 # Ascend 950 runs the same kernels in test/npu/ops/test_v41_prefill_metadata.py.
@@ -375,3 +376,43 @@ def test_sparse_handoff_checks_owner_lane_token_and_mass():
     assert consume is not None
     bad = consume(slots, [5] * 6)
     assert bad.tolist() == [False, True, True, True, True, True]
+
+
+@pytest.mark.parametrize("kind", ["shard", "point", "sparse"])
+def test_draft_handoff_matches_torch_on_mixed_rows(kind):
+    slots = torch.tensor([1, 0, 3, 5, 2, 4], device=_DEVICE, dtype=torch.int32)
+    anchors = [7, -1, 7, 7, 6, 8]
+
+    def run(solution):
+        window = torch.tensor([[7, 2, 9]] * 6, device=_DEVICE, dtype=torch.int32)
+        draws = window[:, 1:].contiguous()
+        ready = torch.ones(6, device=_DEVICE, dtype=torch.bool)
+        stopped = torch.zeros_like(ready)
+        ready[5] = False
+        stopped[4] = True
+        proposals = None
+        if kind == "shard":
+            proposals = torch.zeros((6, 2, 4), device=_DEVICE)
+            proposals[:, 1, 1] = 0.25
+            proposals[3, 1, 1] = float("nan")
+        elif kind == "sparse":
+            proposals = SparseDraftRows(
+                torch.ones(6, 2, 1, device=_DEVICE),
+                draws.clone().unsqueeze(-1),
+                torch.tensor([[-1, 0, 1]] * 6, device=_DEVICE, dtype=torch.int32),
+                torch.zeros_like(window),
+            )
+            proposals.pos[3, 2] = 1
+        else:
+            draws[3, 1] = -2
+        with kernel_override("metadata", "prepare_draft_handoff", solution):
+            consume = prepare_draft_handoff(
+                window, draws, proposals, ready, stopped, vocab=12, start=8
+            )
+        failures = consume(slots, anchors)
+        return failures, window, draws, ready
+
+    expected = run("torch")
+    assert expected[0].tolist() == [False, False, True, True, True, False]
+    for actual, reference in zip(run("triton"), expected, strict=True):
+        assert torch.equal(actual, reference)

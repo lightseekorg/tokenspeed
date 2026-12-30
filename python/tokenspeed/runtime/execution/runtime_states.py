@@ -28,11 +28,13 @@ import numpy as np
 import torch
 from tokenspeed_kernel.ops.metadata import (
     DraftHandoff,
+    DraftProposals,
     PrefillAdmission,
     SparseDraftRows,
     apply_stop_conditions,
     bind_stop_rows,
     fuses_admission_rows,
+    invalid_draft_rows,
     prepare_draft_handoff,
     reset_request_rows,
 )
@@ -128,7 +130,7 @@ class RuntimeStates:
         self.draft_probs: torch.Tensor | None = None
         # Each q producer records its draw independently of window publication.
         self.draft_sample_ids: torch.Tensor | None = None
-        self._draft_handoff: DraftHandoff | None = None
+        self.draft_handoff: DraftHandoff | None = None
         # Only a deterministic producer and a greedy verifier can share this representation.
         self.point_proposals = False
         self.context_only_prefill = False
@@ -211,38 +213,68 @@ class RuntimeStates:
         self.draft_sample_ids = torch.full(
             (pool_size, spec_num_tokens - 1), -1, dtype=torch.int32, device=self.device
         )
-        # Bind the proposal tables once. A point proposal needs only its draw.
-        proposals: torch.Tensor | SparseDraftRows | None = self.draft_probs
-        if self.point_proposals:
-            proposals = None
-        elif proposals is None:
-            q = self.future_draft_q
-            if q is None or self.future_parent_map is not None:
-                # The verifier owns the proposal table, or this is a tree.
-                self._draft_handoff = None
-                return
-            proposals = SparseDraftRows(q.q, q.q_ids, q.slot, q.pos)
-        self._draft_handoff = prepare_draft_handoff(
+        if self.context_only_prefill:
+            self.draft_handoff = None
+            return
+        self.draft_handoff = prepare_draft_handoff(
             self.future_input_map,
             self.draft_sample_ids,
-            proposals,
+            self._draft_proposals(),
             self.spec_candidates_ready,
             self.stopped,
             vocab=self.vocab_size,
             start=self.draft_probs_vocab_start,
         )
 
-    @property
-    def draft_handoff(self) -> DraftHandoff | None:
-        """Context-only prefill checks local rows too. A verifier may own q."""
-        if self.context_only_prefill or self.local_draft_mass is not None:
+    def _draft_proposals(self) -> DraftProposals:
+        """The distribution recorded by the drafter for each sampled ID."""
+        if self.point_proposals:
             return None
-        return self._draft_handoff
+        if self.local_draft_mass is not None:
+            return self.local_draft_mass
+        if self.draft_probs is not None:
+            return self.draft_probs
+        q = self.future_draft_q
+        assert q is not None and self.future_parent_map is None
+        return SparseDraftRows(q.q, q.q_ids, q.slot, q.pos)
+
+    @property
+    def uses_explicit_chain_handoff(self) -> bool:
+        """Context-only prefill must check local rows even without an anchor."""
+        return self.draft_sample_ids is not None and not self.context_only_prefill
+
+    def consume_draft_handoff(
+        self, slots: torch.Tensor, anchors: list[int]
+    ) -> torch.Tensor:
+        """Consume the handed-off rows of a chain and return per-row failures."""
+        assert self.draft_handoff is not None
+        return self.draft_handoff(slots, anchors)
 
     def context_bootstrap_rows(self, slots: torch.Tensor) -> torch.Tensor:
         """Only an untouched context-only slot can start with a single target draw."""
         assert self.context_only_prefill and self.draft_sample_ids is not None
         return (self.draft_sample_ids.index_select(0, slots) == -1).all(dim=1)
+
+    def apply_bootstrap_anchors(
+        self, slots: torch.Tensor, ids: torch.Tensor, force_single: torch.Tensor
+    ) -> None:
+        """Fill single-token rows with valid IDs and discard their stale trees."""
+        window = self.future_input_map
+        anchors = torch.where(ids != -1, ids, window[slots, 0])
+        if window.shape[1] > 1:
+            window[slots, 1:] = torch.where(
+                force_single[:, None], anchors[:, None], window[slots, 1:]
+            )
+        if self.future_parent_map is not None:
+            parents = self.future_parent_map
+            parents[slots] = torch.where(
+                force_single[:, None], self.chain_parents, parents[slots]
+            )
+        if self.future_draft_q is not None:
+            lanes = self.future_draft_q.slot
+            lanes[slots] = torch.where(force_single[:, None], -1, lanes[slots])
+        window[slots, 0] = anchors
+        self.spec_candidates_ready.index_fill_(0, slots, False)
 
     def consume_draft_samples(self, slots: torch.Tensor) -> None:
         # -1 marks a fresh slot. A consumed slot (-2) needs a new draw at every
@@ -282,33 +314,14 @@ class RuntimeStates:
         across ranks. Advanced indexing reads one value per step directly.
         """
         assert self.draft_sample_ids is not None
-        if self.point_proposals:
-            valid = (candidates >= 0) & (candidates < self.vocab_size)
-            valid &= candidates == self.draft_sample_ids.index_select(0, slots)
-            return ~valid.all(dim=1)
-        steps = torch.arange(candidates.shape[1], device=candidates.device)
-        if self.local_draft_mass is not None:
-            mass = self.local_draft_mass(slots, candidates)
-            valid = (mass > 0) & (mass <= 1)
-        elif self.draft_probs is None:
-            q = self.future_draft_q
-            assert q is not None and self.future_parent_map is None
-            lanes = q.pos[slots, 1:].long()
-            safe = lanes.clamp(0, q.q.shape[2] - 1)
-            mass = q.q[slots[:, None], steps, safe]
-            valid = (q.slot[slots, 1:] == steps) & (safe == lanes)
-            valid &= q.q_ids[slots[:, None], steps, safe] == candidates
-            valid &= (mass > 0) & (mass <= 1)
-        else:
-            columns = self.draft_probs.shape[-1]
-            local = candidates.to(torch.int64) - self.draft_probs_vocab_start
-            mass = self.draft_probs[slots[:, None], steps, local.clamp(0, columns - 1)]
-            valid = (mass > 0) & (mass <= 1)
-            if columns != self.vocab_size:
-                valid |= (local < 0) | (local >= columns)
-        valid &= (candidates >= 0) & (candidates < self.vocab_size)
-        valid &= candidates == self.draft_sample_ids.index_select(0, slots)
-        return ~valid.all(dim=1)
+        return invalid_draft_rows(
+            slots,
+            candidates,
+            self.draft_sample_ids,
+            self._draft_proposals(),
+            vocab=self.vocab_size,
+            start=self.draft_probs_vocab_start,
+        )
 
     def reset_draft_probs(self, pool_indices: torch.Tensor) -> None:
         """Mark ``pool_indices`` as having no recorded proposal.
@@ -629,15 +642,14 @@ class RuntimeStates:
         The reset takes int64 lengths, as a served reset's packet supplies them.
         """
         reset = fuses_admission_rows(self.device)
-        handoff = self.draft_handoff
-        if not reset and handoff is None:
+        if not reset and not self.uses_explicit_chain_handoff:
             return
         rows, lengths = torch.tensor(
             [[padding_index], [0]], dtype=torch.int64, device=self.device
         ).unbind()
-        if handoff is not None:
+        if self.uses_explicit_chain_handoff:
             # A local anchor warms the configured representation without consuming it.
-            handoff(rows, [-1])
+            self.consume_draft_handoff(rows, [-1])
         if not reset:
             return
         reset_request_rows(

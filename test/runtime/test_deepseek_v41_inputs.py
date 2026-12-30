@@ -646,7 +646,7 @@ def test_local_decode_skips_handoff_and_clears_previous_masks(buffers, point):
         assert torch.equal(ib.input_ids_buf[: 3 * size], window[:size].flatten())
 
 
-@pytest.mark.parametrize("kind", ["dense", "point", "sparse"])
+@pytest.mark.parametrize("kind", ["dense", "point", "sparse", "verifier"])
 def test_mixed_decode_consumes_only_explicit_proposals(buffers, kind):
     ib, _ = buffers
     runtime = _spec_runtime(ib, 3)
@@ -654,6 +654,13 @@ def test_mixed_decode_consumes_only_explicit_proposals(buffers, kind):
         runtime.init_point_proposals(3)
     elif kind == "sparse":
         runtime.init_draft_tree_q(num_nodes=3, num_slots=2, num_candidates=2)
+        runtime.init_draft_sample_ids(3)
+    elif kind == "verifier":
+        mass = torch.ones(6, 2, VOCAB_SIZE, device=ib.device)
+        mass[4, 1, 5] = 0
+        runtime.local_draft_mass = lambda rows, tokens: mass[
+            rows[:, None], torch.arange(2, device=ib.device), tokens.long()
+        ]
         runtime.init_draft_sample_ids(3)
     else:
         runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
@@ -673,11 +680,9 @@ def test_mixed_decode_consumes_only_explicit_proposals(buffers, kind):
         q.q_ids[:, :, 1] = 5
         q.q[:, :, 1] = 1
         q.slot[4, 2] = -1
-    else:
+    elif kind == "dense":
         runtime.draft_probs[slots, :-1] = 1.0 / VOCAB_SIZE
         runtime.draft_probs[4, 1, 5] = 0
-    if ib.device == "cuda":
-        assert runtime.draft_handoff is not None
     runtime.warmup_admission_kernels(ib.state_write_padding_pool_index)
     ids = ib.fill_input_buffers(op, runtime, 9)
     bad = ib.load_round_inputs(
@@ -686,6 +691,12 @@ def test_mixed_decode_consumes_only_explicit_proposals(buffers, kind):
     assert bad.tolist() == [False, False, True]
     assert runtime.draft_sample_ids[slots].tolist() == [[5, 5], [-2, -2], [-2, -2]]
     assert runtime.spec_candidates_ready[slots].tolist() == [True, False, False]
+    # A replay with identical IDs must reject the already consumed draws.
+    retry = ib.load_round_inputs(
+        op, runtime, 9, ids, ngram_inputs=_ngram_inputs(op, records, 3)
+    )
+    assert retry.tolist() == [False, True, True]
+    assert runtime.spec_candidates_ready[3].item()
 
 
 @pytest.mark.parametrize("nan_detection", [False, True])

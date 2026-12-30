@@ -27,7 +27,13 @@ from typing import NamedTuple
 import torch
 from tokenspeed_kernel.ops.metadata.accepted_frontier import advance_accepted_frontier
 from tokenspeed_kernel.ops.metadata.accepted_rows import gather_last_accepted_rows
-from tokenspeed_kernel.ops.metadata.admission import DraftHandoff, SparseDraftRows
+from tokenspeed_kernel.ops.metadata.admission import (
+    DraftHandoff,
+    DraftProposals,
+    SparseDraftRows,
+    invalid_draft_rows,
+    torch_prepare_draft_handoff,
+)
 from tokenspeed_kernel.ops.metadata.block_lengths import broadcast_block_lengths
 from tokenspeed_kernel.ops.metadata.block_table_rows import (
     BLOCK_TABLE_ROW_FIELDS,
@@ -60,7 +66,9 @@ __all__ = [
     "reset_request_rows",
     "bind_stop_rows",
     "DraftHandoff",
+    "DraftProposals",
     "SparseDraftRows",
+    "invalid_draft_rows",
     "prepare_draft_handoff",
     "fuses_admission_rows",
     "prefill_input_rows",
@@ -158,35 +166,74 @@ def bind_stop_rows(slots, criteria, token_ids, token_limits):
 def prepare_draft_handoff(
     window: torch.Tensor,
     samples: torch.Tensor,
-    proposals: torch.Tensor | SparseDraftRows | None,
+    proposals: DraftProposals,
     ready: torch.Tensor,
     stopped: torch.Tensor,
     *,
     vocab: int,
     start: int,
-) -> DraftHandoff | None:
-    """Bind the device implementation for explicit chain handoffs at startup.
+) -> DraftHandoff:
+    """Bind one implementation for explicit chain handoffs at startup.
 
     Args:
         window: Integer [pool, width] anchors and candidates, updated in place.
         samples: Recorded int32 [pool, width - 1] draws, consumed in place.
         proposals: Dense probabilities indexed by slot, step and local token,
-            sparse chain rows, or None for deterministic point proposals.
+            sparse chain rows, a verifier's mass lookup, or None for point proposals.
         ready: Per-slot readiness bits, cleared for explicit rows.
         stopped: Per-slot stop bits suppressing errors for ended requests.
         vocab: Global vocabulary size.
         start: First token ID owned by the local probability shard.
 
     Returns:
-        A callable taking distinct int32 or int64 slots and their host anchors,
-        or None if the device has no implementation. It returns one failure bit
-        per row. An anchor of -1 leaves the local slot alone and returns False.
+        A callable taking distinct int32 or int64 slots and their host anchors.
+        It returns one failure bit per row. An anchor of -1 leaves the local
+        slot alone and returns False.
         The bound tensors may be updated in place throughout serving.
     """
-    signature = dense_format_signature(("window",), (window.dtype,))
-    if not _offers(window.device.type, "prepare_draft_handoff", signature):
-        return None
-    prepare = select_kernel("metadata", "prepare_draft_handoff", signature)
+    pool, width = window.shape
+    if (
+        samples.shape != (pool, width - 1)
+        or ready.shape != (pool,)
+        or stopped.shape != (pool,)
+    ):
+        raise ValueError(
+            "Draft state and proposal window must use the same pool and width"
+        )
+    tables = [samples, ready, stopped]
+    probs = proposals.probs if isinstance(proposals, SparseDraftRows) else proposals
+    if isinstance(probs, torch.Tensor):
+        rows, steps, columns = probs.shape
+        if rows != pool or steps < width - 1 or columns < 1:
+            raise ValueError("Draft probabilities must cover every slot and step")
+        if isinstance(proposals, SparseDraftRows):
+            if (
+                proposals.ids.shape != probs.shape
+                or proposals.slot.shape != window.shape
+                or proposals.pos.shape != window.shape
+            ):
+                raise ValueError(
+                    "Sparse draft indices must match their probability and window tables"
+                )
+            tables.extend(proposals)
+        else:
+            if not 0 <= start < start + columns <= vocab:
+                raise ValueError("Draft probability shard lies outside the vocabulary")
+            tables.append(probs)
+    if any(t.device != window.device for t in tables):
+        raise ValueError("Draft handoff tensors must share a device")
+
+    # Host tensors work without probing for an accelerator. A verifier-owned
+    # mass lookup needs the tensor implementation even on a GPU.
+    if window.device.type == "cpu":
+        prepare = torch_prepare_draft_handoff
+    else:
+        prepare = select_kernel(
+            "metadata",
+            "prepare_draft_handoff",
+            dense_format_signature(("window",), (window.dtype,)),
+            solution="torch" if callable(proposals) else None,
+        )
     return prepare(window, samples, proposals, ready, stopped, vocab, start)
 
 

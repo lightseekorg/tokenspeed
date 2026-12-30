@@ -144,7 +144,7 @@ and the two adds it replaces.
 
 ## Chain proposal handoff
 
-`prepare_draft_handoff` binds the proposal tables at startup.
-On CUDA and ROCm, one Triton launch validates and consumes explicit
-draft windows for dense, point and sparse chain proposals.
-Rows without an explicit anchor retain their recorded proposals.
+`prepare_draft_handoff` binds the proposal tables and selects an implementation
+at startup. CUDA and ROCm use one Triton launch for dense, point and sparse
+chains. The Torch reference also handles verifier-owned probability lookups.
+Both consume only rows with an explicit anchor and return one failure bit per row.
