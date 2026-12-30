@@ -27,7 +27,6 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.communication._triton.vocab_projection import VocabProjection
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 logger = logging.getLogger(__file__)
@@ -101,7 +100,6 @@ def triton_pack_channel_shards_for_a2a(
 
 
 __all__ = [
-    "VocabProjection",
     "triton_pack_channel_shards_for_a2a",
     "create_state",
     "TritonRSAGState",

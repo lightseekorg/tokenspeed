@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.communication.fabric import symm_mem_reachable
 from tokenspeed_kernel.ops.communication.multimem import multimem_available
 from tokenspeed_kernel.platform import (
@@ -101,8 +102,9 @@ def create_fused_tp_column_projection_state(
         group: NVLink-connected projection ranks, in output-shard order.
         device: This peer's SM100 or SM103 CUDA device.
         max_rows: Maximum physical rows on any owner, used to prepare row buckets.
-        input_size: Full input width, divisible by 128.
-        output_size: Padded output width, divisible by group size times tile alignment.
+        input_size: Full width, a multiple of 64 for BF16 or 128 for FP8.
+        output_size: Full padded width, with shards aligned to eight BF16
+            channels or 128 FP8 channels.
         weight_dtype: BF16 or E4M3 weights; fixes the prepared GEMM variant.
 
     Returns:
@@ -208,6 +210,7 @@ def fused_tp_column_projection_supported(
             and device.type == "cuda"
             and max_rows >= 1
             and dtype == torch.bfloat16
+            and has_optional_package("cutlass", "cutlass.cute")
         ):
             return False
         from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (

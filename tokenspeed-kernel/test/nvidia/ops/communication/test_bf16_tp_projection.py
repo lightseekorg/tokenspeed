@@ -20,14 +20,20 @@
 
 """Push-overlapped BF16 TP projection with changing rows and graph replay."""
 
-import importlib.util
+import functools
 from datetime import timedelta
-from pathlib import Path
+from itertools import combinations_with_replacement
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from utils import assert_no_cute_compile
+
+pytest.importorskip("cutlass.cute")
+from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (  # noqa: E402
+    ColumnTilePlan,
+)
 
 
 @torch.no_grad()
@@ -40,12 +46,8 @@ def _worker(
         cute_dsl_fused_bf16_dp_column_linear,
         cute_dsl_fused_bf16_dp_row_linear,
     )
+    from tokenspeed_kernel.workspace import register_workspace_region
 
-    spec = importlib.util.spec_from_file_location(
-        "bf16_projection_test_utils", Path(__file__).resolve().parents[3] / "utils.py"
-    )
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -67,6 +69,9 @@ def _worker(
         if row_parallel
         else cute_dsl_fused_bf16_dp_column_linear
     )
+    # Isolate retained metadata from the ordinary allocator, as during startup.
+    pool = torch.cuda.MemPool()
+    register_workspace_region(functools.partial(torch.cuda.use_mem_pool, pool, device))
     state = factory(
         dist.group.WORLD,
         device,
@@ -85,6 +90,13 @@ def _worker(
     weight = (
         torch.randint(-3, 4, weight_shape, device=device).to(torch.bfloat16).div_(8)
     )
+    if not row_parallel:
+        # A temporary weight in this long-lived pool can strand a whole
+        # segment after warmup, reducing the subsequent KV cache budget.
+        assert not any(
+            seg["total_size"] >= weight.nbytes and not seg["allocated_size"]
+            for seg in pool.snapshot()
+        )
     parts = [torch.empty_like(weight) for _ in range(world_size)]
     dist.all_gather(parts, weight)
     full_weight = torch.cat(parts).float() if not row_parallel else None
@@ -102,6 +114,12 @@ def _worker(
         (0,) * world_size,
         (16,) * world_size,
     ]
+    if not row_parallel:
+        patterns.extend(
+            (n,) * world_size
+            for n in (1, 47, 48, 79, 95, 96, 129, 132)
+            if n <= capacity
+        )
     for counts in patterns:
         x = source[: counts[rank]]
         out = (
@@ -109,6 +127,8 @@ def _worker(
             if row_parallel
             else state.borrow_column_output(counts)
         )
+        # Check the final TMA store without materializing another 4 GiB result.
+        check = slice(-1, None) if out.numel() > 2**31 else slice(None)
         if row_parallel:
             expected = torch.zeros((counts[rank], output_size), device=device)
             for peer in range(world_size):
@@ -122,16 +142,16 @@ def _worker(
                 expected.add_(partial.float())
             expected = expected.to(torch.bfloat16)
         else:
-            expected = (x.float() @ full_weight.T).to(torch.bfloat16)
+            expected = (x[check].float() @ full_weight.T).to(torch.bfloat16)
 
         def forward():
-            with helper.assert_no_cute_compile():
+            with assert_no_cute_compile():
                 return project(state, x, weight, None, counts, out)
 
         for _ in range(2):
             result = forward()
             torch.cuda.synchronize()
-            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+            torch.testing.assert_close(result[check], expected, rtol=0, atol=0)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
@@ -140,8 +160,8 @@ def _worker(
         for _ in range(3):
             graph.replay()
         torch.cuda.synchronize()
-        torch.testing.assert_close(result, expected, rtol=0, atol=0)
-        del graph, result, x
+        torch.testing.assert_close(result[check], expected, rtol=0, atol=0)
+        del graph, result, x, out
         print(f"rank {rank}: rows {counts} exact", flush=True)
     if row_parallel:
         # Cancellation distinguishes the public rank-ordered FP32 reduction.
@@ -156,7 +176,25 @@ def _worker(
         torch.testing.assert_close(
             out, torch.full_like(out, 2**26 if world_size == 2 else 1), rtol=0, atol=0
         )
+    else:
+        # Changing the weight does not require another compilation.
+        x = source[:47]
+        replacement = -weight
+        with assert_no_cute_compile():
+            logits = state.run(x, replacement, (len(x),) * world_size)
+        assert logits.data_ptr() == state.receive.data_ptr()
+        expected = -(x.float() @ full_weight.T).bfloat16()
+        torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+        del logits
+        with pytest.raises(ValueError, match="weight must be contiguous"):
+            state.run(x, weight.T.contiguous().T, (len(x),) * world_size)
+        with pytest.raises(ValueError, match="capacity"):
+            state.run(x, weight, (capacity + 1,) * world_size)
     state.close()
+    register_workspace_region(None)
+    if not row_parallel:
+        with pytest.raises(RuntimeError, match="closed"):
+            state.run(x, weight, (len(x),) * world_size)
     dist.destroy_process_group()
 
 
@@ -165,6 +203,11 @@ def _worker(
     [(world, 256, world * 256, 64, False) for world in (2, 4, 8)]
     + [(world, world * 192, 528, 64, True) for world in (2, 4, 8)]
     + [
+        # Last receive row starts at element 2**31.
+        (2, 64, 65536, 32769, False),
+        # Uneven final weight tiles, including a full-width TP4 LM head.
+        (2, 1024, 4112, 150, False),
+        (4, 1024, 129280, 150, False),
         (4, 7168, 14592, 128, False),
         (4, 7168, 49664, 128, False),
         (4, 12288, 7168, 192, True),
@@ -190,3 +233,29 @@ def test_changing_rows_and_graphs(
         ),
         nprocs=world_size,
     )
+
+
+def test_column_tiles_keep_independent_store_widths():
+    # A single plan covers the fused attention projections and LM heads.
+    for clusters in (74, 76):
+        plan = ColumnTilePlan(4, 150, 5120, 32320, clusters)
+        assert plan.select((48,) * 4) == (192, 16)
+        assert plan.select((96,) * 4) == (192, 32)
+        assert plan.select((132,) * 4) == (144, 16)
+    assert ColumnTilePlan(4, 128, 7168, 14592 // 4, 74).select((100,) * 4) == (112, 16)
+    assert ColumnTilePlan(4, 128, 7168, 49664 // 4, 74).select((100,) * 4) == (160, 16)
+
+
+@pytest.mark.parametrize("capacity", [1, 16, 17, 32, 33, 48, 49, 64, 65, 150])
+def test_column_plan_reuses_warm_tiles_for_every_partition(capacity):
+    plan = ColumnTilePlan(4, capacity, 7168, 49664 // 4, 74)
+    # Each nonempty 16-row bucket has identical padding for every count
+    # inside it. Include a completely idle owner and a partial last bucket.
+    counts = [0, *range(1, capacity + 1, 16)]
+    chosen = set()
+    for rows in combinations_with_replacement(counts, 4):
+        if not any(rows):
+            continue
+        chosen.add(plan.select(rows))
+        assert plan.select(rows[::-1]) == plan.select(rows)
+    assert chosen == set(plan.tiles)

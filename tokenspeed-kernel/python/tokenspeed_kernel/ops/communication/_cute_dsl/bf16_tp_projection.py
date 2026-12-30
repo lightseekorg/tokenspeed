@@ -20,6 +20,9 @@
 
 """BF16 column/row projection workspaces and startup compilation."""
 
+from collections.abc import Iterator
+from typing import NamedTuple
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -33,6 +36,7 @@ from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
 )
 from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection_kernel import (
     CHUNK_K,
+    COLUMN_STORE_STEP,
     GROUP_K,
     ROW_ALIGN,
     Bf16TPProjectionKernel,
@@ -44,7 +48,9 @@ from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection_kernel imp
 from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication import (
     _row_bucket,
 )
+from tokenspeed_kernel.ops.communication.fabric import MulticastUnavailable
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 
 def _aligned_rows(rows: int) -> int:
@@ -82,6 +88,73 @@ def _dynamic_row_tensor(tensor: torch.Tensor):
     return from_dlpack(tensor, assumed_align=16).mark_compact_shape_dynamic(
         mode=0, stride_order=tensor.dim_order()
     )
+
+
+class ColumnTile(NamedTuple):
+    tile_n: int
+    store_rows: int
+
+
+_COLUMN_TILES = tuple(
+    ColumnTile(width, store)
+    for width in range(64, 257, COLUMN_STORE_STEP)
+    for store in (ROW_ALIGN, COLUMN_STORE_STEP)
+    if width % store == 0
+)
+
+
+def _column_layouts(world: int, max_rows: int) -> Iterator[tuple[int, int]]:
+    """Yield the reachable (16-row, 32-row) padded totals for any split."""
+    # Each nonempty owner can save one half of its last 32-row block.
+    # If capacity ends in the first half, owners reaching it must save it.
+    full_blocks = world * (ceil_div(max_rows, COLUMN_STORE_STEP) // 2)
+    for blocks in range(1, world * ceil_div(max_rows, ROW_ALIGN) + 1):
+        packed32 = blocks * ROW_ALIGN
+        for halves in range(max(0, blocks - full_blocks), min(blocks, world) + 1):
+            yield packed32 - halves * COLUMN_STORE_STEP, packed32
+
+
+class ColumnTilePlan:
+    """Warm each distinct winner across all reachable owner layouts."""
+
+    def __init__(
+        self,
+        world: int,
+        max_rows: int,
+        input_size: int,
+        shard_size: int,
+        clusters: int,
+    ) -> None:
+        if min(world, max_rows, input_size, shard_size, clusters) < 1:
+            raise ValueError(
+                "Column projection dimensions and cluster count must be positive"
+            )
+        self._weight_tiles = ceil_div(shard_size, 256)
+        self._input_size = input_size
+        self._clusters = clusters
+        self._plan = {
+            layout: self._pick(*layout) for layout in _column_layouts(world, max_rows)
+        }
+        self.tiles = tuple(sorted(set(self._plan.values())))
+
+    def _pick(self, packed16: int, packed32: int) -> ColumnTile:
+        def cost(tile: ColumnTile) -> tuple[int, int, int]:
+            width, store = tile
+            packed = packed16 if store == COLUMN_STORE_STEP else packed32
+            blocks = self._weight_tiles * ceil_div(packed, width)
+            waves = ceil_div(blocks, self._clusters)
+            # Charge a 32-column prologue per wave and one extra K stage
+            # when narrower stores double the number of TMA instructions.
+            work = self._input_size + (CHUNK_K if store < ROW_ALIGN else 0)
+            return waves * (width + 32) * work, -width, -store
+
+        return min(_COLUMN_TILES, key=cost)
+
+    def select(self, owner_rows: tuple[int, ...]) -> ColumnTile:
+        """Choose a warmed tile using the actual padding, including idle owners."""
+        packed16 = sum(ceil_div(n, COLUMN_STORE_STEP) for n in owner_rows)
+        packed32 = sum(ceil_div(n, ROW_ALIGN) for n in owner_rows)
+        return self._plan[packed16 * COLUMN_STORE_STEP, packed32 * ROW_ALIGN]
 
 
 class Bf16TPColumnProjectionState:
@@ -148,11 +221,24 @@ class Bf16TPColumnProjectionState:
         )
         self.control.zero_()
         tensors = (self.inputs, self.receive, self.control)
-        self.handles = [symm_mem.rendezvous(t, group) for t in tensors]
+        # Keep peer pointer tables in the persistent pool and warmup tensors outside.
+        with persistent_workspace_region():
+            self.handles = [symm_mem.rendezvous(t, group) for t in tensors]
         multicast = int(self.handles[2].multicast_ptr or 0)
         input_multicast = int(self.handles[0].multicast_ptr or 0)
-        if not multicast or not input_multicast:
-            raise ValueError("BF16 TP column projection requires NVLink multicast")
+        # Vote zero if either mapping is missing so all peers decline before warmup.
+        max_clusters = (
+            utils.HardwareInfo(device_id=device.index).get_max_active_clusters(2)
+            if multicast and input_multicast
+            else 0
+        )
+        clusters = torch.tensor(max_clusters, dtype=torch.int32, device=device)
+        dist.all_reduce(clusters, op=dist.ReduceOp.MIN, group=group)
+        self.num_ctas = int(clusters.item()) * 2
+        if not self.num_ctas:
+            raise MulticastUnavailable(
+                "BF16 TP column projection requires NVLink multicast"
+            )
         peer_receives = [
             self.handles[1].get_buffer(p, self.receive.shape, self.receive.dtype)
             for p in range(self.world_size)
@@ -174,43 +260,34 @@ class Bf16TPColumnProjectionState:
         self.inputs_cute = from_dlpack(self.inputs.unsqueeze(-1), assumed_align=16)
         self.control_cute = from_dlpack(self.control, assumed_align=16)
 
-        max_clusters = utils.HardwareInfo(
-            device_id=device.index
-        ).get_max_active_clusters(2)
-        clusters = torch.tensor(max_clusters, dtype=torch.int32, device=device)
-        dist.all_reduce(clusters, op=dist.ReduceOp.MIN, group=group)
-        self.num_ctas = int(clusters.item()) * 2
-        tiles = sorted(
-            {
-                pick_tile_n(self.shard_size, packed, self.num_ctas // 2, max_tile_n=256)
-                for packed in range(
-                    ROW_ALIGN, self.world_size * self.capacity + 1, ROW_ALIGN
-                )
-            }
+        self.plan = ColumnTilePlan(
+            self.world_size, max_rows, input_size, self.shard_size, self.num_ctas // 2
         )
         weight = torch.zeros(
             (self.shard_size, input_size), dtype=torch.bfloat16, device=device
         )
-        warm_rows = (min(self.capacity, ROW_ALIGN),) * self.world_size
+        warm_rows = (ROW_ALIGN,) * self.world_size
         warm_inputs = self.inputs[self.rank * ROW_ALIGN : (self.rank + 1) * ROW_ALIGN]
+        warm_inputs.zero_()
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
         self.compiled = {}
-        for tile_n in tiles:
+        args = self._arguments(warm_inputs, weight, warm_rows)
+        for tile in self.plan.tiles:
             kernel = Bf16TPProjectionKernel(
                 self.capacity,
                 self.num_ctas,
-                tile_n,
+                tile.tile_n,
+                store_rows=tile.store_rows,
                 world_size=self.world_size,
                 row_parallel=False,
                 use_input_multicast=True,
                 enable_pdl=self.enable_pdl,
             )
-            args = self._arguments(warm_inputs, weight, warm_rows)
-            self.compiled[tile_n] = cute.compile(kernel, *args, options="--opt-level=2")
+            self.compiled[tile] = cute.compile(kernel, *args, options="--opt-level=2")
             # Warm every launch before capture; the call also advances epochs
             # identically on every rank.
-            self.compiled[tile_n](*args)
+            self.compiled[tile](*args)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
@@ -289,11 +366,8 @@ class Bf16TPColumnProjectionState:
         output = self.receive[: owner_rows[self.rank]]
         if max(owner_rows) == 0:
             return output
-        packed = sum(_aligned_rows(rows) for rows in owner_rows)
-        tile_n = pick_tile_n(
-            self.shard_size, packed, self.num_ctas // 2, max_tile_n=256
-        )
-        self.compiled[tile_n](*self._arguments(inputs, weight, owner_rows))
+        tile = self.plan.select(owner_rows)
+        self.compiled[tile](*self._arguments(inputs, weight, owner_rows))
         return output
 
     def close(self) -> None:

@@ -56,6 +56,7 @@ from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication i
 )
 
 ROW_ALIGN = 32
+COLUMN_STORE_STEP = 16
 CHUNK_K = 64
 GROUP_K = 14
 PUSH_WARPS = 4
@@ -370,13 +371,14 @@ class Bf16TPRowCommunication(TPProjectionCommunication):
 class Bf16TPProjectionKernel:
     """One column or row projection launch for a configured TP group.
 
-    Compile-time: receive capacity, grid size and token tile width. Runtime:
-    rows per owner, the weight shard, and the state's buffers.
+    Receive capacity, grid size and tile sizes are static. Owner row counts,
+    the weight shard and the state's buffers are runtime arguments.
 
     Args:
         capacity: Receive rows per owner, a multiple of 32.
         num_ctas: Persistent grid size, an even CTA count (2-CTA clusters).
-        tile_n: Token tile width, a multiple of 32 in [64, 256].
+        tile_n: Token tile width in [64, 256], divisible by store_rows.
+        store_rows: Rows per owner-aligned TMA store. Row reductions require 32.
         row_parallel: Shard input channels and reduce the GEMM partials.
     """
 
@@ -386,6 +388,7 @@ class Bf16TPProjectionKernel:
         num_ctas: int,
         tile_n: int,
         *,
+        store_rows: int,
         world_size: int,
         row_parallel: bool,
         use_input_multicast: bool,
@@ -421,13 +424,16 @@ class Bf16TPProjectionKernel:
         if (
             capacity % ROW_ALIGN
             or num_ctas % 2
-            or tile_n % 32
+            or store_rows not in (COLUMN_STORE_STEP, ROW_ALIGN)
+            or (row_parallel and store_rows != ROW_ALIGN)
+            or tile_n % store_rows
             or not 64 <= tile_n <= 256
         ):
             raise ValueError("Unsupported TP projection launch shape")
         self.capacity = capacity
         self.num_ctas = num_ctas
         self.tile_n = tile_n
+        self.store_rows = store_rows
         self.push_warp_id = 6
         self.threads_per_cta = 32 * (self.push_warp_id + PUSH_WARPS)
         self.communication = (
@@ -483,6 +489,8 @@ class Bf16TPProjectionKernel:
                 self.c_layout,
                 self.c_dtype,
             )
+            if cutlass.const_expr(self.store_rows == COLUMN_STORE_STEP):
+                self.epi_tile = (self.epi_tile[0], self.store_rows)
         else:
             self.epi_tile = self.cta_tile_shape_mnk[:2]
         c_smem_layout = None
@@ -660,11 +668,14 @@ class Bf16TPProjectionKernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        # A TMA store has one destination. Keep every owner's start on a
+        # store boundary even when a single MMA tile spans several owners.
+        store_rows = cute.size(epi_tile[1])
         offsets = ()
         packed = Int32(0)
         for owner in cutlass.range_constexpr(self.world_size):
             offsets += (packed,)
-            packed += (owner_rows[owner] + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+            packed += (owner_rows[owner] + store_rows - 1) // store_rows * store_rows
         n_live = (packed + self.tile_n - 1) // self.tile_n
         mma_tile_coord_v = bidx % cute.size(tiled_mma.thr_id.shape)
         is_leader_cta = mma_tile_coord_v == 0
@@ -1077,7 +1088,7 @@ class Bf16TPProjectionKernel:
                     cute.group_modes(tCgC_epi, 0, 2),
                 )
                 parts.append(part)
-            subtiles_per_tile = self.tile_n // ROW_ALIGN
+            subtiles_per_tile = self.tile_n // store_rows
             epi_bar = pipeline.NamedBarrier(
                 barrier_id=self.epilog_sync_bar_id, num_threads=128
             )
@@ -1139,12 +1150,12 @@ class Bf16TPProjectionKernel:
                     cute.arch.fence_proxy("async.shared", space="cta")
                     epi_bar.arrive_and_wait()
                     if warp_idx == self.epilogue_warp_id[0]:
-                        n0 = j * self.tile_n + sub * ROW_ALIGN
+                        n0 = j * self.tile_n + sub * store_rows
                         for o in cutlass.range_constexpr(self.world_size):
                             lo = offsets[o]
                             hi = lo + owner_rows[o]
                             if n0 >= lo and n0 < hi:
-                                g = (n0 - lo) // ROW_ALIGN
+                                g = (n0 - lo) // store_rows
                                 dst = parts[o][
                                     (
                                         None,
@@ -1262,6 +1273,7 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
             capacity,
             num_ctas,
             tile_n,
+            store_rows=ROW_ALIGN,
             world_size=world_size,
             row_parallel=True,
             use_input_multicast=use_input_multicast,

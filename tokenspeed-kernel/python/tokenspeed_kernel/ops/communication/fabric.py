@@ -45,6 +45,7 @@ from tokenspeed_kernel.platform import current_platform
 
 __all__ = [
     "FabricRowAllocator",
+    "MulticastUnavailable",
     "fabric_allocation_supported",
     "gather_fabric_map",
     "group_has_fabric",
@@ -429,6 +430,10 @@ def symm_mem_reachable(group: torch.distributed.ProcessGroup) -> bool:
     if span <= 1:
         return True
     return group_has_fabric(ranks)
+
+
+class MulticastUnavailable(ValueError):
+    """The group could not establish a required multicast mapping."""
 
 
 def multicast_reachable(group: torch.distributed.ProcessGroup) -> bool:

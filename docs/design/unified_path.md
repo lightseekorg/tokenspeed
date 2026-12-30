@@ -2390,18 +2390,16 @@ allocates its workspace in `runtime_states`. Sampled drafting gathers sharded
 LM head logits once per block. Each rank records full-vocabulary proposal
 probabilities even when Sonic verifies sharded target logits.
 
-Native V4.1 DSpark uses separate target and draft buffers for its
-[sharded LM head](../configuration/speculative-decoding.md#deepseek-v4-1-dspark-with-a-sharded-lm-head).
-Fused greedy argmax skips the target buffer. Idle ranks join the exchange.
-The Markov walk uses the unpadded vocabulary on each DP owner. Only the
-target masks control tokens.
+Native V4.1 DSpark reserves separate target and draft buffers for its
+[sharded LM head](../configuration/speculative-decoding.md#deepseek-v4-1-dspark-with-a-sharded-lm-head)
+before sizing the KV cache. Fused greedy argmax skips the target buffer.
+Idle ranks join the exchange. The Markov walk uses the unpadded vocabulary
+on each DP owner. Only the target masks control tokens.
 
-Uniform Blackwell decode graphs split each BF16 vocabulary shard into
-four equal tiles when the LM head group can map symmetric memory. Each
-rank writes its hidden rows to all peers, then overlaps tile GEMMs with
-returning logits to row owners. The input barrier protects reuse of the
-previous output. The final barrier publishes complete logits and protects
-input reuse. Other layouts use the standard TP exchange.
+On SM100 and SM103, the sharded BF16 LM head can use the shared TP column
+kernel for uniform, nonempty decode graphs within capacity. All ranks
+must support the layout and NVLink multicast. Otherwise the head uses the
+standard TP exchange.
 
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's

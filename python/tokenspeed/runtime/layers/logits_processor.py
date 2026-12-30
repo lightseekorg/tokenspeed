@@ -24,13 +24,20 @@ import dataclasses
 import functools
 from collections.abc import Callable, Iterator
 from itertools import accumulate, pairwise
+from typing import TYPE_CHECKING, cast
 
 import torch
-from tokenspeed_kernel.ops.communication.fabric import symm_mem_reachable
+from tokenspeed_kernel.ops.communication.cute_dsl import (
+    create_fused_tp_column_projection_state,
+    fused_tp_column_projection_supported,
+)
+from tokenspeed_kernel.ops.communication.fabric import (
+    MulticastUnavailable,
+    multicast_reachable,
+)
 from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.ops.communication.triton import (
     TritonRSAGState,
-    VocabProjection,
     all_gather_inner,
     create_state,
 )
@@ -102,12 +109,25 @@ from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.triton import tl, triton
 
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
+        Bf16TPColumnProjectionState,
+    )
+
 logger = get_colorful_logger(__name__)
 
 
 _UNQUANTIZED_LM_HEAD_METHODS = frozenset(
     {"UnquantizedEmbeddingMethod", "UnquantizedLinearMethod"}
 )
+
+
+def _aligned_projection_operand(tensor: torch.Tensor) -> torch.Tensor:
+    # A sliced operand may be misaligned on one rank. Keep the collective
+    # identical across ranks and copy only where needed.
+    if tensor.is_contiguous() and tensor.data_ptr() % 16 == 0:
+        return tensor
+    return tensor.clone(memory_format=torch.contiguous_format)
 
 
 def _has_lm_head_runtime_attrs(lm_head, attr_names: tuple[str, ...]) -> bool:
@@ -499,7 +519,7 @@ class LogitsProcessor(nn.Module):
 
         # Gate the fused lm_head GEMM to Kimi only. See ``_lm_head_matmul``.
         self._use_fused_lm_head = getattr(self.config, "model_type", None) == "kimi_k2"
-        self._vocab_projection: VocabProjection | None = None
+        self._decode_projection: Bf16TPColumnProjectionState | None = None
         # Global token id of this rank's first vocabulary column when the
         # sampled rows stay vocab-sharded; see keep_sampled_logits_vocab_sharded.
         self._sampled_shard_start: int | None = None
@@ -508,32 +528,64 @@ class LogitsProcessor(nn.Module):
         # ``all_to_all_transpose`` skips the materializing transpose copy.
         self._allow_untransposed_decode_logits: bool = False
 
-    @torch.inference_mode()
+    @torch.inference_mode(False)
     def prepare_decode_projection(
         self, lm_head: VocabParallelEmbedding, max_rows: int
     ) -> None:
         """Prepare the peer exchange for eligible uniform decode graphs."""
         weight = lm_head.weight
-        channels = weight.shape[0] * self.tp_size
         if (
             not self._head_spans_dp
             or self._row_replicas != 1
-            or not current_platform().is_blackwell
             or not weight.is_cuda
-            or weight.dtype != torch.bfloat16
-            or channels != self.config.vocab_size
             or lm_head.num_added_embeddings
             or self._use_fused_lm_head
             or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
             or _dist_argmax_vetoed()
         ):
             return
+        assert self.tp_group is not None
         group = pg_manager.get_device_process_group(self.tp_group)
-        if not symm_mem_reachable(group):
+        if not multicast_reachable(group):
             return
-        self._vocab_projection = VocabProjection(group, weight, max_rows)
+        channels = weight.shape[0] * self.tp_size
+        supported = (
+            weight.dtype == torch.bfloat16
+            and channels == self.config.vocab_size
+            and weight.is_contiguous()
+            and weight.data_ptr() % 16 == 0
+            and fused_tp_column_projection_supported(
+                self.tp_size,
+                weight.shape[1],
+                channels,
+                max_rows,
+                weight.dtype,
+                weight.device,
+                weight_dtype=weight.dtype,
+            )
+        )
+        if not self._agree_across_tp(supported, group, weight.device):
+            return
+        # The head already owns its standard TP exchange. Prepare only the
+        # fused state to avoid allocating a second full-width receive buffer.
+        try:
+            state = create_fused_tp_column_projection_state(
+                group,
+                weight.device,
+                max_rows,
+                weight.shape[1],
+                channels,
+                weight_dtype=weight.dtype,
+            )
+        except MulticastUnavailable:
+            # Even a reachable group can lack a mapping for this allocation.
+            return
+        projection = cast("Bf16TPColumnProjectionState", state)
         # Cache the full-vocabulary mask before capture, separately from the shard mask.
-        self._mask_logits(self._vocab_projection.output[:1], 0)
+        self._mask_logits(projection.borrow_column_output((1,) * self.tp_size), 0)
+        if self._decode_projection is not None:
+            self._decode_projection.close()
+        self._decode_projection = projection
 
     def _mask_logits(self, logits: torch.Tensor, start: int) -> torch.Tensor:
         """Apply model-specific vocabulary exclusions starting at global column start."""
@@ -1600,7 +1652,7 @@ class LogitsProcessor(nn.Module):
                 hidden_states, plan
             )
 
-        lm_head_tp_row_counts: list[int] | None = None
+        counts: list[int] | None = None
         local_dp_rows: slice | None = None
         if self.dp_lm_head_tp and not dp_sampling:
             if self._row_replicas == self.tp_size:
@@ -1612,33 +1664,33 @@ class LogitsProcessor(nn.Module):
                     raise RuntimeError(
                         "dp_lm_head_tp row-count exchange requires logits_metadata"
                     )
-                lm_head_tp_row_counts = self._lm_head_tp_row_counts(
-                    hidden_states, logits_metadata
-                )
+                counts = self._lm_head_tp_row_counts(hidden_states, logits_metadata)
                 if self._row_replicas == 1:
+                    rows = counts[0]
+                    projection = self._decode_projection
                     if (
-                        self._vocab_projection is not None
+                        projection is not None
                         and not self.do_argmax
                         and embedding_bias is None
                         and logits_metadata.forward_mode.is_decode()
                         and logits_metadata.all_decode_or_idle
                         and not logits_metadata.logits_rows_selected
                         and is_current_stream_capturing(hidden_states.device)
+                        and 0 < rows <= projection.max_rows
+                        and counts == [rows] * self.tp_size
                     ):
-                        logits = self._vocab_projection.try_project(
-                            hidden_states,
-                            lm_head.weight,
-                            lm_head_tp_row_counts,
+                        logits = projection.run(
+                            _aligned_projection_operand(hidden_states),
+                            _aligned_projection_operand(lm_head.weight),
+                            tuple(counts),
                         )
-                        if logits is not None:
-                            return self._mask_logits(logits, 0), None, None
+                        return self._mask_logits(logits, 0), None, None
                     hidden_states = token_all_gather(
-                        hidden_states, self.tp_group, lm_head_tp_row_counts
+                        hidden_states, self.tp_group, counts
                     )
                 else:
                     # Attention TP peers hold identical rows. Only one peer writes
                     # each DP slot, so the LM-head GEMM sees each token once.
-                    counts = lm_head_tp_row_counts
                     replicas = self._row_replicas
                     for begin in range(0, self.tp_size, replicas):
                         if any(
@@ -1663,7 +1715,7 @@ class LogitsProcessor(nn.Module):
                         else gathered
                     )
         logits = self._project_logits(hidden_states, lm_head, embedding_bias)
-        return logits, lm_head_tp_row_counts, local_dp_rows
+        return logits, counts, local_dp_rows
 
     def _get_dp_greedy_output(
         self,
