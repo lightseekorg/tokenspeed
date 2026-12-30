@@ -27,6 +27,12 @@ from tokenspeed_kernel.ops.kvcache.huffman import STREAM_BYTES
 
 
 @cute.jit
+def _byte_index(value: Uint8):
+    # CuTe can sign-extend a byte when converting directly to Int32.
+    return Int32(value) & 255
+
+
+@cute.jit
 def _inclusive_sum(value: Int32, lane: Int32):
     for shift in cutlass.range_constexpr(5):
         previous = cute.arch.shuffle_sync_up(value, 1 << shift)
@@ -81,7 +87,7 @@ class HuffmanWrite:
         )
         # The same byte channels repeat in each 16-symbol tile.
         banks = tuple(
-            Int32(groups[field * self.channels + j * self.width + column]) * 256
+            _byte_index(groups[field * self.channels + j * self.width + column]) * 256
             for j in range(self.period)
         )
         return base + column, banks
@@ -92,7 +98,7 @@ class HuffmanWrite:
         front = Int32(0)
         for i in range(0, STREAM_BYTES, 16):
             for j in cutlass.range_constexpr(16):
-                symbol = Int32(arena[base + (i + j) * self.width])
+                symbol = _byte_index(arena[base + (i + j) * self.width])
                 bits += table[banks[j % self.period] + symbol] >> 16
             if i + 16 == STREAM_BYTES // 2:
                 front = bits
@@ -105,8 +111,8 @@ class HuffmanWrite:
         buf = Uint32(0)
         for i in range(0, STREAM_BYTES // 2, 16):
             for j in cutlass.range_constexpr(0, 16, 2):
-                a = Int32(arena[base + (i + j) * self.width])
-                b = Int32(arena[base + (i + j + 1) * self.width])
+                a = _byte_index(arena[base + (i + j) * self.width])
+                b = _byte_index(arena[base + (i + j + 1) * self.width])
                 x = table[banks[j % self.period] + a]
                 y = table[banks[(j + 1) % self.period] + b]
                 right = y >> 16
