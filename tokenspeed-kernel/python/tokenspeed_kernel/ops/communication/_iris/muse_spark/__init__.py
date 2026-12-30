@@ -238,7 +238,6 @@ class MuseIrisState:
     owned-row collective.
     """
 
-    # Sliding attention lost 3.59% at 2048 rows. The first measured win was at 8192.
     FP8_QKV_MIN_ROWS = 8192
 
     @staticmethod
@@ -926,8 +925,8 @@ class MuseIrisState:
         """Prepare each owner's four head bundles, then exchange one byte per element.
 
         The sender uses the same per-head prologue with dense temporary slots.
-        Its packet borrows the first 2560 bytes of every 4096 bytes available
-        per row for returned heads. The gate stays live in the projection.
+        The FP8 packet occupies the first ``rows * 2560`` bytes of the return buffer.
+        The gate stays live in the projection.
         """
         rows = cache.slots.numel()
         assert self.can_exchange_fp8_qkv(rows) and cache.scales is None

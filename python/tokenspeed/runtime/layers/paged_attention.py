@@ -357,6 +357,8 @@ class PagedAttention(nn.Module):
     def fp8_extend_target(self, ctx: ForwardContext, rows: int) -> HeadKVCache | None:
         """Expose the unscaled FP8 write target when every input row has a local slot."""
         backend = ctx.attn_backend
+        if not backend.can_prepare_cached_extend(self):
+            return None
         if self.fp8_kv_scales is not None or backend.cache_placement(self) is not None:
             return None
         slots = backend.forward_write_locations(self, ctx.forward_mode)

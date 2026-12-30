@@ -1256,8 +1256,6 @@ class MuseSparkAttention(nn.Module):
         assert iris is not None
         if not iris.can_exchange_fp8_qkv(rows) or positions.shape != (rows,):
             return None
-        if not ctx.attn_backend.can_prepare_cached_extend(self.attn):
-            return None
         cache = self.attn.fp8_extend_target(ctx, rows)
         if cache is None:
             return None
@@ -1268,10 +1266,7 @@ class MuseSparkAttention(nn.Module):
             local = shard.repeat_interleave(self.tp_size)
         norm, rotary = self.attn.head_steps(local)
         assert norm is not None
-        query = iris.all_to_all_fp8_qkv(projected, norm, rotary, cache)
-        # A fresh warmup exercises both exchanges on the actual symmetric heap
-        # and cache. Its attention still consumes the original BF16 rows.
-        return None if is_warming_up() else query
+        return iris.all_to_all_fp8_qkv(projected, norm, rotary, cache)
 
     def forward(
         self,
@@ -1361,7 +1356,8 @@ class MuseSparkAttention(nn.Module):
                     if defer_gate
                     else None
                 )
-                if query is not None:
+                # Warmup runs both exchanges. Fresh attention still needs BF16 K/V.
+                if query is not None and not is_warming_up():
                     q, k, v = query, None, None
                 else:
                     qkv_gate = iris.all_to_all_transpose_qkvg(
