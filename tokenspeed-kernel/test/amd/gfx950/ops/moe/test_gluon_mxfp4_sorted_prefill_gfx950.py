@@ -737,18 +737,22 @@ def _stage2(
     sort_block_m: int,
     wide_tile: bool,
     do_finalize: bool,
+    *,
+    deferred=None,
+    owner_half: int | None = None,
 ):
     """Stage 2's per-route BF16 rows (``do_finalize=False``, filled with a
     sentinel first so an unwritten route differs), or the reduced token rows
     with routed weights."""
-    deferred = None
+    hidden = w2.shape[1]
     if do_finalize:
-        out = torch.empty((tokens, HIDDEN), device="cuda", dtype=torch.bfloat16)
+        out = torch.empty((tokens, hidden), device="cuda", dtype=torch.bfloat16)
     else:
-        deferred = torch.full(
-            (tokens * TOP_K, HIDDEN), -7.0, device="cuda", dtype=torch.bfloat16
-        )
-        out = deferred.view(tokens, TOP_K * HIDDEN)[:, :HIDDEN]
+        if deferred is None:
+            deferred = torch.full(
+                (tokens * TOP_K, hidden), -7.0, device="cuda", dtype=torch.bfloat16
+            )
+        out = deferred.view(tokens, TOP_K * hidden)[:, :hidden]
     result = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
         inter,
         w2,
@@ -772,12 +776,66 @@ def _stage2(
         a_format="e2m1",
         wide_tile=wide_tile,
         out_initialized=False,
+        owner_half=owner_half,
     )
     return result.view(torch.int16)
 
 
 # The BF16 bits ``_stage2`` fills unwritten routes with.
 _SENTINEL_BITS = int(torch.tensor(-7.0, dtype=torch.bfloat16).view(torch.int16))
+
+
+@pytest.mark.parametrize("rows", [16384, 24576])
+def test_split_down_completes_early_routes_before_late_tiles(rows: int) -> None:
+    """Exercise both owner halves on one GPU, including straddling tiles."""
+    g = torch.Generator(device="cuda").manual_seed(57)
+    hidden = 4096
+    ids = torch.arange(rows * TOP_K, device="cuda", dtype=torch.int32).view(rows, TOP_K)
+    ids.remainder_(64)
+    # Early counts are multiples of 64 until one route moves from expert
+    # 0 to 8. Their last early tiles now include 1 and 63 late routes.
+    ids[0, 0] = 8
+    sorted_ids, weights, experts, valid, _ = moe_sorting.gluon_moe_sorting(
+        ids,
+        torch.rand(ids.shape, device="cuda", generator=g),
+        64,
+        hidden,
+        torch.bfloat16,
+        64,
+        use_minimum_route_chunks=False,
+        runtime_rows=False,
+        deterministic_order=False,
+        single_chunk=False,
+        owner_rows=rows // 4,
+    )
+    w2 = prepare_moe_sorted_down_weight(
+        _codes(g, 64, hidden, hidden // 2), _scales(g, 64, hidden, hidden // 32)
+    )
+    padded = sorted_ids.numel()
+    args = (
+        w2.gluon_package_prefill_weight.view(torch.uint8),
+        w2.gluon_package_prefill_scale.view(torch.uint8),
+        _codes(g, padded, hidden // 2),
+        _scales(g, padded, hidden // 32),
+        sorted_ids,
+        weights,
+        experts,
+        valid,
+        rows,
+        64,
+        64,
+        True,
+        False,
+    )
+    reference = _stage2(*args)
+    written = torch.full(
+        (rows * TOP_K, hidden), -7.0, device="cuda", dtype=torch.bfloat16
+    )
+    early = _stage2(*args, deferred=written, owner_half=0).view(8, -1, hidden)
+    assert torch.equal(early[::2], reference.view_as(early)[::2])
+    assert (early[1::2] != _SENTINEL_BITS).any(dim=-1).sum().item() == 64
+    result = _stage2(*args, deferred=written, owner_half=1)
+    assert torch.equal(result, reference)
 
 
 def _sorted_stage2_inputs(rows: int, k: int, sort_block_m: int, routing: str):

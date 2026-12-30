@@ -1893,6 +1893,7 @@ if platform.is_amd:
         A8W4_SORT_BLOCK_SIZE,
         A8W4_SORTED_DECODE_ROWS,
         _apply_precomputed_mxfp4,
+        _has_ep4_gdot128_aliases,
         gluon_mxfp4_fp8_precomputed_situ,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
@@ -1908,6 +1909,9 @@ if platform.is_amd:
         set_sorted_ready_region,
         sorted_route_capacity,
         warm_gluon_mxfp4_situ_prefill_rows,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
+        SplitRoutePlan,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
         A4W4PreparedRouting,
@@ -2266,6 +2270,7 @@ if platform.is_amd:
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         deferred_out: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        routing_prepared: SplitRoutePlan | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
         """Run gfx950 dynamic-A4W4 experts with optional finalization.
 
@@ -2282,6 +2287,7 @@ if platform.is_amd:
             do_finalize: Whether to combine weighted routes into hidden states.
             enable_pdl: Unused launch hint.
             x_quantized: Optional packed E2M1 input and CDNA4 E8M0 scales.
+            routing_prepared: Optional per-call split of deferred routes by owner.
             deferred_out: Optional contiguous BF16 ``[tokens * top_k, hidden]``
                 destination for unweighted routes with ``do_finalize=False``.
                 It must not overlap inputs; the route map marks defined rows.
@@ -2303,6 +2309,11 @@ if platform.is_amd:
         swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
         w13_precision_config = w.w13_precision_config
         w2_precision_config = w.w2_precision_config
+        if routing_prepared is not None and (
+            not isinstance(routing_prepared, SplitRoutePlan)
+            or routing_prepared.output is not None
+        ):
+            raise ValueError("expected an unused split route plan")
         return _apply_precomputed_mxfp4(
             x,
             topk_weights,
@@ -2325,6 +2336,16 @@ if platform.is_amd:
             deferred_out=deferred_out,
             out_addend=None,
             assume_concentrated_routes=plan.get("routing_profile") == "muse_spark",
+            split=routing_prepared,
+        )
+
+    def _can_split_expert_return(w: torch.nn.Module) -> bool:
+        """Only the deferred A4W4 plan consumes a split as prepared routing."""
+        return w.peer_weights is None and _has_ep4_gdot128_aliases(
+            w.w13_weight_triton_tensor,
+            w.w13_precision_config.b_mx_scale,
+            w.w2_weight_triton_tensor,
+            w.w2_precision_config.b_mx_scale,
         )
 
     def _warmup_a4w4_ep_deferred(plan: dict, w: torch.nn.Module) -> None:
@@ -2332,7 +2353,6 @@ if platform.is_amd:
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
             _extract_gluon_raw_s,
             _extract_gluon_raw_w,
-            _has_ep4_gdot128_aliases,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
             _LOCAL_ROUTE_MAP_ROWS,
@@ -2482,6 +2502,9 @@ if platform.is_amd:
             torch.cuda.synchronize(device)
         _warmed_a4w4_ep_families.update((geometry, rows) for rows in pending)
 
+    gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply._tokenspeed_can_split_expert_return = (  # type: ignore[attr-defined]
+        _can_split_expert_return
+    )
     gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply._tokenspeed_warmup = (  # type: ignore[attr-defined]
         _warmup_a4w4_ep_deferred
     )

@@ -293,7 +293,7 @@ def _check_on_cuda():
     print("DFLASH_FULL_Q_RELEASE_RESUME_OK cycles=3 ordinary_bytes=0")
 
 
-def _build_dspark_inplace_state(saver):
+def _build_dspark_inplace_state(saver, *, base_dtype: torch.dtype):
     """Allocate persistent weights and runtime buffers for in-place DSpark."""
     from tokenspeed.runtime.layers.vocab_parallel_embedding import (
         ParallelLMHead,
@@ -309,7 +309,7 @@ def _build_dspark_inplace_state(saver):
     )
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
-    rows, block, pool, vocab, rank = 4, 3, 8, 4096, 64
+    rows, block, pool, vocab, rank = 4, 3, 8, 8256, 64
     with (
         torch.no_grad(),
         saver.region(tag="weights", enable_cpu_backup=True),
@@ -350,9 +350,7 @@ def _build_dspark_inplace_state(saver):
             renorm_probs=backend.renorm_dspark_probabilities,
             device="cuda",
         )
-        source_logits = torch.randn(
-            rows, block, vocab, dtype=torch.float32, generator=gen
-        )
+        source_logits = torch.randn(rows, block, vocab, dtype=base_dtype, generator=gen)
         work_logits = torch.empty_like(source_logits)
         draft_probs = torch.full((pool + 1, block + 1, vocab), -2.0)
         anchors = torch.tensor([3, 17, 41, 99], dtype=torch.int32)
@@ -399,7 +397,7 @@ def _kernel_test_utils():
     return utils
 
 
-def _check_dspark_inplace_on_cuda():
+def _check_dspark_inplace_on_cuda(base_dtype: torch.dtype = torch.bfloat16):
     """Verify in-place DSpark Markov drafting survives memory-saver releases.
 
     Warms ``sample_dspark_block_sampled_inplace`` eagerly on a capture stream,
@@ -439,7 +437,7 @@ def _check_dspark_inplace_on_cuda():
             start_pos,
             slots,
             output,
-        ) = _build_dspark_inplace_state(saver)
+        ) = _build_dspark_inplace_state(saver, base_dtype=base_dtype)
         assert ws.kernel_ws.draw_stats is not None
 
         @torch.no_grad()
@@ -562,7 +560,8 @@ def test_draft_proposal_release_resume_and_slot_restore():
         )
 
 
-def test_dspark_markov_inplace_release_resume():
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float32"])
+def test_dspark_markov_inplace_release_resume(dtype_name: str):
     """Verify in-place DSpark Markov drafting survives VMM release cycles."""
     if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("requires NVIDIA CUDA VMM memory saver hooks")
@@ -577,8 +576,10 @@ def test_dspark_markov_inplace_release_resume():
             [
                 sys.executable,
                 "-c",
+                "import torch; "
                 "from test.runtime.test_draft_proposal_memory_saver import "
-                "_check_dspark_inplace_on_cuda; _check_dspark_inplace_on_cuda()",
+                f"_check_dspark_inplace_on_cuda; "
+                f"_check_dspark_inplace_on_cuda(torch.{dtype_name})",
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,

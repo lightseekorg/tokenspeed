@@ -284,12 +284,15 @@ class _RouteTileConfig(NamedTuple):
     tiles mean fewer weight reads for experts with many routes. It does not
     change any row's K order, so results are bitwise identical across values.
     Both are compile-time parameters, fixed per table entry at server start.
+    ``pack_members`` selects a prefix scan over 16-slot runs for stage 1
+    when it groups routes directly from the top-k IDs.
     """
 
     route_capacity: int
     stage1: _RouteTileStage
     stage2: _RouteTileStage
     block_m: int
+    pack_members: bool
 
 
 _WIDE_STAGE1 = _RouteTileStage(128, 256, 1, 4, pair_scales=False)
@@ -325,7 +328,13 @@ _EP1_ID_STAGE2 = _RouteTileStage(128, 128, 8, 4, pair_scales=False)
 # kernels it replaced, with verify and with plain decode routing. The
 # EP4 4-16 row entries were not re-measured.
 _ID_ROUTE_TILES = (
-    (4, 16, _RouteTileConfig(16, _ID_GROUPS_STAGE, _ID_GROUPS_STAGE, block_m=16)),
+    (
+        4,
+        16,
+        _RouteTileConfig(
+            16, _ID_GROUPS_STAGE, _ID_GROUPS_STAGE, block_m=16, pack_members=False
+        ),
+    ),
 )
 # EP8 (32 local experts), 49-256 rows: faster than the staged package with
 # uniform and Zipf routing, except one very skewed 224-row sample. Zipf
@@ -342,6 +351,7 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
             _WIDE_STAGE1,
             _RouteTileStage(64, 256, 1, 1, pair_scales=False),
             block_m=16,
+            pack_members=False,
         ),
     ),
     (
@@ -352,6 +362,7 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
             _WIDE_STAGE1,
             _RouteTileStage(64, 128, 1, 1, pair_scales=False),
             block_m=16,
+            pack_members=False,
         ),
     ),
     # More routes per expert favor the longer down-projection K tile.
@@ -363,6 +374,7 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
             _WIDE_STAGE1,
             _RouteTileStage(64, 256, 1, 1, pair_scales=False),
             block_m=16,
+            pack_members=False,
         ),
     ),
 )
@@ -385,8 +397,11 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             _RouteTileStage(256, 256, 1, 4, pair_scales=False),
             _RouteTileStage(128, 128, 1, 1, pair_scales=False),
             block_m=16,
+            pack_members=False,
         ),
     ),
+    # Packing the lookup saved 1.07–2.19% at 56–128 rows on these 32-route
+    # tiles. It slowed the earlier 16-route EP4 tiles at 56 and 64 rows.
     (
         56,
         64,
@@ -395,6 +410,7 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             _EP4_WIDE_STAGE1,
             _EP4_VERIFY_STAGE2,
             block_m=32,
+            pack_members=True,
         ),
     ),
     (
@@ -405,6 +421,7 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             _EP4_WIDE_STAGE1,
             _EP4_VERIFY_STAGE2,
             block_m=32,
+            pack_members=True,
         ),
     ),
     # 129-256 rows: 32-route tiles. A popular expert holds more than 16 routes
@@ -418,6 +435,7 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             _EP4_WIDE_STAGE1,
             _RouteTileStage(128, 128, 1, 1, pair_scales=False),
             block_m=32,
+            pack_members=False,
         ),
     ),
 )
@@ -431,12 +449,36 @@ _ROUTE_TILE_CONFIGS = {
     # them. 17-128 rows: faster than the staged package; with uniform and
     # Zipf routing it breaks even at 160 rows.
     (4096, 512, 256, 256, 8): (
-        (10, 16, _RouteTileConfig(16, _ID_GROUPS_STAGE, _EP1_ID_STAGE2, block_m=16)),
+        (
+            10,
+            16,
+            _RouteTileConfig(
+                16, _ID_GROUPS_STAGE, _EP1_ID_STAGE2, block_m=16, pack_members=False
+            ),
+        ),
         # Stage 1's grouping cost grows with the route capacity, so 17-32
         # rows take a 32-route capacity.
-        (17, 32, _RouteTileConfig(32, _EP1_STAGE, _EP1_STAGE2, block_m=16)),
-        (33, 64, _RouteTileConfig(64, _EP1_STAGE, _EP1_STAGE2, block_m=16)),
-        (65, 128, _RouteTileConfig(128, _EP1_STAGE, _EP1_STAGE2, block_m=16)),
+        (
+            17,
+            32,
+            _RouteTileConfig(
+                32, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+            ),
+        ),
+        (
+            33,
+            64,
+            _RouteTileConfig(
+                64, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+            ),
+        ),
+        (
+            65,
+            128,
+            _RouteTileConfig(
+                128, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+            ),
+        ),
     ),
 }
 assert all(

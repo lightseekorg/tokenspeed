@@ -71,6 +71,7 @@ from collections import Counter
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import partial
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
@@ -221,6 +222,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.model_loader.weight_utils import (
     SAFE_WEIGHTS_INDEX_NAME,
+    CheckpointRowShard,
     bind_checkpoint_dir,
     default_weight_loader,
 )
@@ -7497,6 +7499,31 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             )
         return not is_engram_embed_checkpoint_name(self._checkpoint_name(name))
 
+    def checkpoint_row_shards(self) -> dict[str, CheckpointRowShard]:
+        """Return GPU Engram table shards keyed by raw and ``model.`` checkpoint names."""
+        shards = {}
+        if self.encoder_only:
+            return shards
+        for module in self.modules():
+            if not isinstance(module, DeepseekV41Engram):
+                continue
+            embed = module.embed
+            if embed.weight.device.type != "cuda":
+                continue
+            for name in module.checkpoint_weight_aliases():
+                if not is_engram_embed_checkpoint_name(name):
+                    continue
+                param = embed.weight if name.endswith(".weight") else embed.scale
+                shard = CheckpointRowShard(
+                    param,
+                    embed.num_embeddings,
+                    embed.row_start,
+                    embed.row_end,
+                    partial(embed._copy_rows, param),
+                )
+                shards[name] = shards["model." + name] = shard
+        return shards
+
     def resolve_lm_head(self, config, quant_config, prefix):
         """Keep the checkpoint head unquantized in the model loading dtype."""
         config = config.text_config
@@ -7723,10 +7750,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
 
         Args:
             weights: One-pass generic iterator of raw or model-prefixed names and
-                CPU tensors. Engram embed.weight/scale must not appear here;
-                bind_checkpoint_dir plus safetensors get_slice loads those.
-                Other Engram parameters use this iterator. No whole-table
-                dtype/device conversion is performed.
+                tensors. A row loader yields the destination parameter after
+                filling its shard. Other loaders omit Engram tables for get_slice.
 
         Returns:
             None. checkpoint_load_report records loaded/local and explicit skip
@@ -7838,11 +7863,10 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     raise ValueError(f"Unexpected V4.1 checkpoint tensor: {raw_name}")
                 self._load_wo_a(name, tensor, pending)
             elif is_engram_embed_checkpoint_name(name):
-                raise ValueError(
-                    f"{raw_name}: Engram embed tables load only via safetensors "
-                    "get_slice; omit them from the generic iterator and call "
-                    "bind_checkpoint_dir"
-                )
+                if name not in targets or tensor is not params[targets[name][0]]:
+                    raise ValueError(
+                        f"{raw_name}: expected a loaded Engram shard or get_slice"
+                    )
             elif name in targets:
                 param_name, shard_id = targets[name]
                 param = params[param_name]
@@ -7904,7 +7928,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         logger.info(f"V4.1 checkpoint coverage: {self.checkpoint_load_report!s}")
 
     def _load_missing_engram_tables(self, loaded: set[str]) -> None:
-        """Load Engram embed tables from safetensors get_slice only."""
+        """Read tables omitted by the weight stream through get_slice."""
         pending = [
             raw
             for raw in self._checkpoint_targets()
@@ -7935,8 +7959,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     break
             if mapped is None:
                 raise ValueError(
-                    f"Missing {raw} in {index_path} weight_map; "
-                    "Engram embed tables load only via get_slice"
+                    f"Missing {raw} in {index_path} weight_map for get_slice"
                 )
             param_name, _ = targets[raw]
             embed = self.get_submodule(param_name.rsplit(".", 1)[0])
