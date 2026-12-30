@@ -1444,11 +1444,12 @@ class PrefillGraph:
             # The upper bound is the group's own block count, enforced by the
             # contract packer: block_tables_from_forward_op rejects anything
             # past group_page_counts[gid] - 1, and capture failure is fatal, so
-            # a violation is a loud dead boot rather than a bad table. It is
-            # never reached in practice, but not because bs is bounded by the
-            # pool -- the bucket ladder does not clamp against max_bs, and an
-            # oversized bs dies earlier on the max_bs-sized request buffers
-            # make_dummy_batch writes before it gets here.
+            # a violation is a loud dead boot rather than a bad table. A caller
+            # reaches it by asking for more requests than the bound arena has
+            # blocks for, as the warm-up's prompt rounds would on a probe
+            # arena, so such callers stay within max_dummy_requests. A bs above
+            # max_bs dies earlier, on the request buffers make_dummy_batch
+            # writes before it gets here.
             out[str(spec.group_id)] = first_block[:, None].expand(bs, cols).contiguous()
         return out
 
