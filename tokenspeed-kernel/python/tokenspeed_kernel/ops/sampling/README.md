@@ -1,5 +1,20 @@
 # Sampling kernels
 
+## Triton Gumbel retries
+
+With top-k disabled, the generic and parallel top-p samplers derive a seed
+from the request seed and absolute position. The high and low words of the
+random counter encode the attempt and token ID. Attempt zero preserves the
+unfiltered draw, and retries cannot consume the next position's draw.
+
+After the initial independent proposals, each rejected repair candidate
+excludes itself and all lower-ranked tokens from the next proposal. Top-p
+and min-p both retain prefixes in descending logit order with lower IDs
+first on ties. This strictly shrinks the search without removing any valid
+token or changing their relative weights. Top-p always uses the original
+row mass. There is no fixed retry limit that would bias the result toward
+the highest logit.
+
 ## Packed grammar masks on Ascend
 
 The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation
