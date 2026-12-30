@@ -440,15 +440,11 @@ def _two_requests_worker(
                 run(a, tables[0:1], step, keys_a),
                 run(b, tables[1:2], step + 1, keys_b),
             ]
-            both = run(
-                {
-                    k: torch.cat([a[k], b[k]])
-                    for k in ("x", "residual", "seq_len", "positions", "slots")
-                },
-                tables,
-                step + 2,
-                keys_a + keys_b,
-            )
+            joined = {
+                k: torch.cat([a[k], b[k]])
+                for k in ("x", "residual", "seq_len", "positions", "slots")
+            }
+            both = run(joined, tables, step + 2, keys_a + keys_b)
             step += 3
             for q in range(2):
                 block = slice(q * rows, (q + 1) * rows)
@@ -456,6 +452,18 @@ def _two_requests_worker(
                 # stored); the output: every column.
                 assert torch.equal(both[0][block, own], one[q][0][:, own])
                 assert torch.equal(both[1][block], one[q][1]), (layer, q)
+
+            if not last:
+                # Reuse the scratch at both widths after replacing the weights.
+                # Every gate/up round must publish the new zero partials.
+                weights.gu.zero_()
+                _, cleared = run(a, tables[0:1], step, keys_a)
+                step += 1
+                assert torch.count_nonzero(one[0][1]) > 0
+                assert torch.count_nonzero(cleared) == 0
+                _, cleared_pair = run(joined, tables, step, keys_a + keys_b)
+                step += 1
+                assert torch.count_nonzero(cleared_pair) == 0
     finally:
         dist.destroy_process_group()
 
