@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <utility>
 
@@ -27,34 +27,34 @@
 
 namespace tokenspeed::test {
 
-TEST(ReqPoolAllocatorTest, RAIIReleasesSlotOnDestruction) {
+TEST_CASE("ReqPoolAllocatorTest.RAIIReleasesSlotOnDestruction") {
     ReqPoolAllocator allocator(1);
     {
         auto index = allocator.Allocate();
-        EXPECT_TRUE(index.valid());
-        EXPECT_EQ(allocator.AvailableSlots(), 0);
+        CHECK(index.valid());
+        CHECK(allocator.AvailableSlots() == 0);
     }
-    EXPECT_EQ(allocator.AvailableSlots(), 1);
+    CHECK(allocator.AvailableSlots() == 1);
 }
 
-TEST(ReqPoolAllocatorTest, MoveAssignmentReleasesPreviouslyOwnedSlot) {
+TEST_CASE("ReqPoolAllocatorTest.MoveAssignmentReleasesPreviouslyOwnedSlot") {
     ReqPoolAllocator allocator(2);
     {
         auto dst = allocator.Allocate();
         auto src = allocator.Allocate();
-        ASSERT_EQ(allocator.AvailableSlots(), 0);
+        REQUIRE(allocator.AvailableSlots() == 0);
 
         dst = std::move(src);
 
-        EXPECT_TRUE(dst.valid());
+        CHECK(dst.valid());
         // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
-        EXPECT_EQ(src.slot_, -1);
-        EXPECT_EQ(allocator.AvailableSlots(), 1);
+        CHECK(src.slot_ == -1);
+        CHECK(allocator.AvailableSlots() == 1);
     }
-    EXPECT_EQ(allocator.AvailableSlots(), 2);
+    CHECK(allocator.AvailableSlots() == 2);
 }
 
-TEST(ReqPoolAllocatorTest, OwnershipMovesWithoutASecondAssignmentAndReleasesExactlyOnce) {
+TEST_CASE("ReqPoolAllocatorTest.OwnershipMovesWithoutASecondAssignmentAndReleasesExactlyOnce") {
     RecordingCacheEventSink sink;
     ReqPoolAllocator allocator(1);
     allocator.SetEventSink(&sink);
@@ -64,26 +64,26 @@ TEST(ReqPoolAllocatorTest, OwnershipMovesWithoutASecondAssignmentAndReleasesExac
         const auto generation = original.generation();
         auto moved = std::move(original);
         // NOLINTNEXTLINE(clang-analyzer-cplusplus.Move,bugprone-use-after-move)
-        EXPECT_FALSE(original.valid());
-        EXPECT_EQ(moved.generation(), generation);
-        EXPECT_EQ(sink.slots.size(), 1u);
-        EXPECT_THROW(moved.BindOwner("other", 12), std::logic_error);
+        CHECK_FALSE(original.valid());
+        CHECK(moved.generation() == generation);
+        CHECK(sink.slots.size() == 1u);
+        CHECK_THROWS_AS(moved.BindOwner("other", 12), std::logic_error);
     }
-    ASSERT_EQ(sink.slots.size(), 2u);
-    EXPECT_TRUE(sink.slots[0].assigned);
-    EXPECT_FALSE(sink.slots[1].assigned);
-    EXPECT_EQ(sink.slots[1].generation, 1u);
-    EXPECT_EQ(sink.slots[1].admission_id, 11u);
+    REQUIRE(sink.slots.size() == 2u);
+    CHECK(sink.slots[0].assigned);
+    CHECK_FALSE(sink.slots[1].assigned);
+    CHECK(sink.slots[1].generation == 1u);
+    CHECK(sink.slots[1].admission_id == 11u);
     auto reused = allocator.Allocate();
     reused.BindOwner("same-rid", 22);
-    ASSERT_EQ(sink.slots.size(), 3u);
-    EXPECT_EQ(sink.slots[2].slot, sink.slots[0].slot);
-    EXPECT_EQ(sink.slots[2].generation, 2u);
-    EXPECT_EQ(sink.slots[2].previous_admission_id, 11u);
-    EXPECT_EQ(sink.slots[2].admission_id, 22u);
+    REQUIRE(sink.slots.size() == 3u);
+    CHECK(sink.slots[2].slot == sink.slots[0].slot);
+    CHECK(sink.slots[2].generation == 2u);
+    CHECK(sink.slots[2].previous_admission_id == 11u);
+    CHECK(sink.slots[2].admission_id == 22u);
 }
 
-TEST(ReqPoolAllocatorTest, MoveAssignmentReleasesTheDestinationOwnerBeforeTakingTheSource) {
+TEST_CASE("ReqPoolAllocatorTest.MoveAssignmentReleasesTheDestinationOwnerBeforeTakingTheSource") {
     RecordingCacheEventSink sink;
     ReqPoolAllocator allocator(2);
     allocator.SetEventSink(&sink);
@@ -94,31 +94,31 @@ TEST(ReqPoolAllocatorTest, MoveAssignmentReleasesTheDestinationOwnerBeforeTaking
         second.BindOwner("b", 22);
         const auto second_slot = second.slot_;
         first = std::move(second);
-        ASSERT_EQ(sink.slots.size(), 3u);
-        EXPECT_FALSE(sink.slots.back().assigned);
-        EXPECT_EQ(sink.slots.back().admission_id, 11u);
-        EXPECT_EQ(first.slot_, second_slot);
+        REQUIRE(sink.slots.size() == 3u);
+        CHECK_FALSE(sink.slots.back().assigned);
+        CHECK(sink.slots.back().admission_id == 11u);
+        CHECK(first.slot_ == second_slot);
     }
-    ASSERT_EQ(sink.slots.size(), 4u);
-    EXPECT_FALSE(sink.slots.back().assigned);
-    EXPECT_EQ(sink.slots.back().admission_id, 22u);
-    EXPECT_EQ(allocator.AvailableSlots(), 2);
+    REQUIRE(sink.slots.size() == 4u);
+    CHECK_FALSE(sink.slots.back().assigned);
+    CHECK(sink.slots.back().admission_id == 22u);
+    CHECK(allocator.AvailableSlots() == 2);
 }
 
-TEST(ReqPoolAllocatorTest, ObservedOwnershipRequiresAnIdentityAndCannotBeEnabledAfterReuse) {
+TEST_CASE("ReqPoolAllocatorTest.ObservedOwnershipRequiresAnIdentityAndCannotBeEnabledAfterReuse") {
     RecordingCacheEventSink sink;
     ReqPoolAllocator allocator(1);
     allocator.SetEventSink(&sink);
     {
         auto slot = allocator.Allocate();
-        EXPECT_THROW(slot.BindOwner("a", 0), std::invalid_argument);
-        EXPECT_TRUE(sink.slots.empty());
+        CHECK_THROWS_AS(slot.BindOwner("a", 0), std::invalid_argument);
+        CHECK(sink.slots.empty());
         slot.BindOwner("a", 1);
     }
-    EXPECT_THROW(allocator.SetEventSink(nullptr), std::logic_error);
+    CHECK_THROWS_AS(allocator.SetEventSink(nullptr), std::logic_error);
 }
 
-TEST(ReqPoolAllocatorTest, ObservationOwnsTheRequestIdUntilTheLastHandleMoveReleasesIt) {
+TEST_CASE("ReqPoolAllocatorTest.ObservationOwnsTheRequestIdUntilTheLastHandleMoveReleasesIt") {
     RecordingCacheEventSink sink;
     ReqPoolAllocator allocator(1);
     allocator.SetEventSink(&sink);
@@ -132,37 +132,37 @@ TEST(ReqPoolAllocatorTest, ObservationOwnsTheRequestIdUntilTheLastHandleMoveRele
         }
         auto moved = std::move(slot);
         slot = std::move(moved);
-        EXPECT_EQ(slot.generation(), 1u);
-        EXPECT_EQ(slot.previous_admission_id(), 0u);
-        ASSERT_EQ(sink.slots.size(), 1u);
-        EXPECT_EQ(sink.slots.front().request_id, expected_id);
+        CHECK(slot.generation() == 1u);
+        CHECK(slot.previous_admission_id() == 0u);
+        REQUIRE(sink.slots.size() == 1u);
+        CHECK(sink.slots.front().request_id == expected_id);
     }
-    ASSERT_EQ(sink.slots.size(), 2u);
-    EXPECT_FALSE(sink.slots.back().assigned);
-    EXPECT_EQ(sink.slots.back().request_id, expected_id);
-    EXPECT_EQ(sink.slots.back().admission_id, 11u);
+    REQUIRE(sink.slots.size() == 2u);
+    CHECK_FALSE(sink.slots.back().assigned);
+    CHECK(sink.slots.back().request_id == expected_id);
+    CHECK(sink.slots.back().admission_id == 11u);
 
     // An allocation that never binds must not release the previous owner
     // again, even though this physical slot keeps its generation history.
     {
         auto unbound = allocator.Allocate();
-        EXPECT_EQ(unbound.generation(), 2u);
-        EXPECT_EQ(unbound.previous_admission_id(), 11u);
+        CHECK(unbound.generation() == 2u);
+        CHECK(unbound.previous_admission_id() == 11u);
     }
-    EXPECT_EQ(sink.slots.size(), 2u);
+    CHECK(sink.slots.size() == 2u);
     {
         auto successor = allocator.Allocate();
         successor.BindOwner("next", 22);
-        EXPECT_EQ(successor.generation(), 3u);
-        EXPECT_EQ(successor.previous_admission_id(), 11u);
+        CHECK(successor.generation() == 3u);
+        CHECK(successor.previous_admission_id() == 11u);
     }
-    ASSERT_EQ(sink.slots.size(), 4u);
-    EXPECT_EQ(sink.slots.back().request_id, "next");
-    EXPECT_EQ(sink.slots.back().generation, 3u);
-    EXPECT_EQ(sink.slots.back().previous_admission_id, 11u);
+    REQUIRE(sink.slots.size() == 4u);
+    CHECK(sink.slots.back().request_id == "next");
+    CHECK(sink.slots.back().generation == 3u);
+    CHECK(sink.slots.back().previous_admission_id == 11u);
 }
 
-TEST(ReqPoolAllocatorTest, MovingBetweenAllocatorsPreservesEachOwnersObservation) {
+TEST_CASE("ReqPoolAllocatorTest.MovingBetweenAllocatorsPreservesEachOwnersObservation") {
     RecordingCacheEventSink first_sink;
     RecordingCacheEventSink second_sink;
     ReqPoolAllocator first_allocator(1);
@@ -175,35 +175,35 @@ TEST(ReqPoolAllocatorTest, MovingBetweenAllocatorsPreservesEachOwnersObservation
         auto second = second_allocator.Allocate();
         second.BindOwner("second", 22);
         first = std::move(second);
-        EXPECT_EQ(first_allocator.AvailableSlots(), 1);
-        EXPECT_EQ(second_allocator.AvailableSlots(), 0);
-        ASSERT_EQ(first_sink.slots.size(), 2u);
-        EXPECT_FALSE(first_sink.slots.back().assigned);
-        EXPECT_EQ(first_sink.slots.back().request_id, "first");
-        EXPECT_EQ(second_sink.slots.size(), 1u);
+        CHECK(first_allocator.AvailableSlots() == 1);
+        CHECK(second_allocator.AvailableSlots() == 0);
+        REQUIRE(first_sink.slots.size() == 2u);
+        CHECK_FALSE(first_sink.slots.back().assigned);
+        CHECK(first_sink.slots.back().request_id == "first");
+        CHECK(second_sink.slots.size() == 1u);
     }
-    ASSERT_EQ(second_sink.slots.size(), 2u);
-    EXPECT_FALSE(second_sink.slots.back().assigned);
-    EXPECT_EQ(second_sink.slots.back().request_id, "second");
-    EXPECT_EQ(second_sink.slots.back().admission_id, 22u);
-    EXPECT_EQ(second_allocator.AvailableSlots(), 1);
+    REQUIRE(second_sink.slots.size() == 2u);
+    CHECK_FALSE(second_sink.slots.back().assigned);
+    CHECK(second_sink.slots.back().request_id == "second");
+    CHECK(second_sink.slots.back().admission_id == 22u);
+    CHECK(second_allocator.AvailableSlots() == 1);
 }
 
-TEST(ReqPoolAllocatorTest, UnobservedOwnershipStillKeepsGenerationAndBindingSemantics) {
+TEST_CASE("ReqPoolAllocatorTest.UnobservedOwnershipStillKeepsGenerationAndBindingSemantics") {
     ReqPoolAllocator allocator(1);
     {
         auto slot = allocator.Allocate();
         slot.BindOwner("first", 11);
         auto moved = std::move(slot);
-        EXPECT_EQ(moved.generation(), 1u);
-        EXPECT_THROW(moved.BindOwner("second", 22), std::logic_error);
+        CHECK(moved.generation() == 1u);
+        CHECK_THROWS_AS(moved.BindOwner("second", 22), std::logic_error);
         // NOLINTNEXTLINE(clang-analyzer-cplusplus.Move,bugprone-use-after-move)
-        EXPECT_FALSE(slot.valid());
-        EXPECT_EQ(slot.generation(), 0u);
+        CHECK_FALSE(slot.valid());
+        CHECK(slot.generation() == 0u);
     }
     auto reused = allocator.Allocate();
-    EXPECT_EQ(reused.generation(), 2u);
-    EXPECT_EQ(reused.previous_admission_id(), 11u);
+    CHECK(reused.generation() == 2u);
+    CHECK(reused.previous_admission_id() == 11u);
     reused.BindOwner("second", 22);
 }
 
