@@ -154,6 +154,7 @@ from tokenspeed.runtime.layers.logits_processor import (
     LogitsProcessorOutput,
     prepare_logits_communication,
 )
+from tokenspeed.runtime.layers.logits_processor_output import DeferredLogitsOutput
 from tokenspeed.runtime.layers.paged_attention import (
     bind_cache_groups,
     check_block_drafter_storage,
@@ -227,6 +228,17 @@ def _sampling_info_for_requests(
         )
         info.vocab_mask = mask.contiguous() if prefill else mask
     return info
+
+
+def _materialize_deferred_logits(logits_output: LogitsProcessorOutput) -> None:
+    if (
+        isinstance(logits_output, DeferredLogitsOutput)
+        and logits_output.next_token_logits is None
+    ):
+        logits_output.materialize()
+        pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
+        if pending_audit is not None:
+            pending_audit[0]._audit_logits_eager(logits_output, pending_audit[1])
 
 
 def _set_sampled_top_logprobs(
@@ -1647,6 +1659,7 @@ class ModelExecutor:
             )
             # Extend warmup never samples, including on prefill-only workers.
             if self.full_vocab_topk is not None:
+                _materialize_deferred_logits(logits_output)
                 self.full_vocab_topk.prepare(logits_output.next_token_logits)
             del logits_output
         if self.drafter is not None:
@@ -2226,6 +2239,11 @@ class ModelExecutor:
         frontier, the drafter, the reported tokens)."""
         drafter = self.drafter
         full_scores = None
+        if (
+            self.full_vocab_topk is not None
+            or self.sampling_backend.config.enable_output_cumulative_probs
+        ):
+            _materialize_deferred_logits(logits_output)
         if self.full_vocab_topk is not None:
             if (
                 logits_output.vocab_shard is not None
@@ -2366,6 +2384,7 @@ class ModelExecutor:
             return output_tokens, accept_lengths
 
         # Parameters remain request-indexed; logits may omit open prefills.
+        _materialize_deferred_logits(logits_output)
         prefill = layout.prefill_slice
         decode_requests = layout.decode_request_slice
         decode_outputs = layout.decode_output_slice
@@ -2594,6 +2613,7 @@ class ModelExecutor:
         if ctx.decode_query_indptr is not None and sampling_info.vocab_mask is not None:
             if self.drafter is None:
                 raise ValueError("packed grammar masks require a drafter")
+            _materialize_deferred_logits(logits_output)
             sampling_info = replace(
                 sampling_info,
                 vocab_mask=self.drafter.pack_grammar_vocab_mask(
