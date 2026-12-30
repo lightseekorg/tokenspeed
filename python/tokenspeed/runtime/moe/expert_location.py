@@ -1084,16 +1084,11 @@ def build_expert_placement(
     if server_args.expert_distribution_recorder_mode is not None and (
         not draft or draft_eplb_enabled
     ):
-        windowed = (
-            server_args.enable_eplb
-            and server_args.eplb_window_size is not None
-            and server_args.eplb_window_size
-            != server_args.eplb_rebalance_num_iterations
-        )
+        # Even a full EPLB window needs its captured gate for health-only rounds.
         placement.enable_load_recording(
             server_args.mapping,
             local_rows=is_causal_lm and model_class.expert_placement_local_rows,
-            windowed=windowed,
+            windowed=server_args.enable_eplb,
         )
     if server_args.ep_dispatch_algorithm in STATIC_EP_DISPATCH_ALGORITHMS and (
         server_args.all2all_backend != "none"

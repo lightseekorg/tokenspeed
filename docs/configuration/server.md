@@ -48,7 +48,7 @@ start with [Compatible parameters](compatible-parameters.md).
   parsers and the thinking budget.
 - [Weight updates](weight-updates.md): weight versions, checkpoint and
   distributed weight updates, and GPU memory release.
-- [Observability](observability.md): logs, metrics, traces, and KV cache
-  events.
+- [Observability](observability.md): [serving health](observability.md#serving-health),
+  logs, metrics, traces, and KV cache events.
 - [Plugin server arguments](plugins.md): typed configuration for installed
   plugins.

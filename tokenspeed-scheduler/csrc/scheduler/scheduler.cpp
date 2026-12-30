@@ -91,6 +91,18 @@ std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig
                              config.short_prefill_aging);
 }
 
+std::int64_t pendingPrefillTokens(const Request& request) {
+    if (const auto* admission = request.AdmissionResourcesPtr()) {
+        return std::int64_t{request.PrefillSize()} - admission->cached_prefix_tokens;
+    }
+    return request.Is<fsm::Prefilling>() ? std::int64_t{request.PrefillSize()} - request.NumComputedTokens() : 0;
+}
+
+bool isWaitingRequest(const Request& request) {
+    return request.IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking, fsm::Retracted, fsm::Restoring>() &&
+           !request.AwaitsBootstrap();
+}
+
 }  // namespace
 
 Scheduler::Scheduler(const SchedulerConfig& config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
@@ -367,6 +379,17 @@ void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {
 }
 
 void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
+    submitRequests(request_specs, /*local_prefill=*/false);
+}
+
+void Scheduler::SubmitLocalPrefillProbe(const RequestSpec& spec) {
+    if (config_.role != Role::kP) {
+        throw std::invalid_argument("local prefill probe requires the P role");
+    }
+    submitRequests({spec}, /*local_prefill=*/true);
+}
+
+void Scheduler::submitRequests(const std::vector<RequestSpec>& request_specs, bool local_prefill) {
     ProfileSpan profile_span{"Scheduler::SubmitRequests"};
     std::unordered_set<std::string> request_ids;
     request_ids.reserve(request_specs.size());
@@ -415,7 +438,9 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
             throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
                                         " exceeds cache capacity " + std::to_string(cache_limit));
         }
-        pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
+        pending_requests.push_back(
+            local_prefill ? std::make_unique<Request>(spec, config_.prefix_granularity, Request::LocalPrefill{})
+                          : std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
     }
 
     // With prefix caching, every first admission reads the prompt's page
@@ -464,10 +489,8 @@ std::size_t Scheduler::BootstrappingSize() const {
 }
 
 std::size_t Scheduler::WaitingSize() const {
-    return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking, fsm::Retracted, fsm::Restoring>() &&
-               !request->AwaitsBootstrap();
-    }));
+    return static_cast<std::size_t>(std::ranges::count_if(
+        requests_, [](const std::unique_ptr<Request>& request) { return isWaitingRequest(*request); }));
 }
 
 std::size_t Scheduler::RetractedSize() const {
@@ -479,13 +502,15 @@ std::size_t Scheduler::RetractedSize() const {
 std::int64_t Scheduler::PendingPrefillTokens() const {
     std::int64_t tokens = 0;
     for (const auto& request : requests_) {
-        if (const auto* admission = request->AdmissionResourcesPtr()) {
-            tokens += std::int64_t{request->PrefillSize()} - admission->cached_prefix_tokens;
-        } else if (request->Is<fsm::Prefilling>()) {
-            tokens += std::int64_t{request->PrefillSize()} - request->NumComputedTokens();
-        }
+        tokens += pendingPrefillTokens(*request);
     }
     return tokens;
+}
+
+std::pair<bool, std::int64_t> Scheduler::RequestLoad(const std::string& id) const {
+    const auto it = requests_by_id_.find(id);
+    if (it == requests_by_id_.end()) return {};
+    return {isWaitingRequest(*it->second), pendingPrefillTokens(*it->second)};
 }
 
 std::size_t Scheduler::DecodingSize() const {

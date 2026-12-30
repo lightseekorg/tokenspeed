@@ -24,7 +24,7 @@
 //! completed_result exporter called by HostDataPlane.complete. This does
 //! not invoke a model, synchronize a GPU event, or replace the Rust extractor.
 
-use super::{complete, interpreter};
+use super::{complete, interpreter, CompletionStamp};
 use pyo3::{prelude::*, types::PyDict};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
@@ -36,6 +36,10 @@ import torch
 from tokenspeed.runtime.engine.result_buffers import completed_result
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 torch.set_num_threads(1)
+
+class LandedResult:
+    def sync(self):
+        pass
 
 class CpuResultPlane:
     def __init__(self, batch, prompt, mode, top_k):
@@ -52,14 +56,16 @@ class CpuResultPlane:
         )
         self.last_cpu_ns = 0
         self.last_wall_ns = 0
+        self.landed = LandedResult()
 
     def complete(self, launched):
         cpu = time.thread_time_ns()
         wall = time.perf_counter_ns()
+        stamp = synchronize_forward_result(self.landed)
         result = completed_result(self.results, serving_compiles=None, grammar_terminated_at=None)
         self.last_wall_ns = time.perf_counter_ns() - wall
         self.last_cpu_ns = time.thread_time_ns() - cpu
-        return result
+        return (stamp, result)
 
     def add_draft_rows(self):
         self.results.next_input_ids = torch.tensor([[1, 0], [0, 1], [0, 0]])
@@ -90,6 +96,12 @@ fn plane<'py>(
         )
         .unwrap();
     let globals = PyDict::new(py);
+    globals
+        .set_item(
+            "synchronize_forward_result",
+            wrap_pyfunction!(crate::data_plane::synchronize_forward_result, py).unwrap(),
+        )
+        .unwrap();
     py.run(&CString::new(PLANE).unwrap(), Some(&globals), None)
         .unwrap();
     globals
@@ -125,7 +137,7 @@ fn measured(
         for i in 0..warmups + repeats {
             let cpu = cpu_ms();
             let wall = Instant::now();
-            let result = complete(&plane, &launched).unwrap();
+            let result = complete(&plane, &launched).unwrap().result;
             let wall_ms = wall.elapsed().as_secs_f64() * 1000.0;
             let cpu_ms = cpu_ms() - cpu;
             let python_cpu_ms = plane
@@ -212,7 +224,7 @@ fn only_final_prompt_rows_cross_the_bridge_with_draft_probabilities() {
     Python::attach(|py| {
         let plane = plane(py, 3, 17, "output", 0);
         plane.call_method0("add_draft_rows").unwrap();
-        let result = complete(&plane, &py.None()).unwrap();
+        let result = complete(&plane, &py.None()).unwrap().result;
         assert_eq!(result.next_input_ids.unwrap(), [[1, 0], [0, 1], [0, 0]]);
         let rows = result.draft_bootstrap_rows;
         assert_eq!(rows.len(), 2);
@@ -232,7 +244,7 @@ fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
         let plane = plane(py, 3, 17, "prompt", 5);
         // The result tuple evolves. Check sequence extraction on the arrays
         // themselves using the current layout.
-        let result: super::Completed = plane
+        let (_stamp, result): (Py<CompletionStamp>, super::Completed) = plane
             .call_method1("complete", (py.None(),))
             .unwrap()
             .extract()

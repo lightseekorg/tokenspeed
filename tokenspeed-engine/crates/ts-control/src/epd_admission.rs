@@ -65,6 +65,9 @@ impl Gate {
             queries: owner.then(|| Queries::start(limit).expect("starting EPD query worker")),
         }
     }
+    pub fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
     pub fn contains(&self, rid: &str) -> bool {
         self.rids.contains_key(rid)
     }

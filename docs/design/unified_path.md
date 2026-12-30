@@ -48,6 +48,25 @@ Adaptive DSpark confidence and verification feedback use the same admission
 identity, so a reused public RID cannot retain the previous admission’s
 predictions. Retraction preserves confidence for the restored admission.
 
+A D liveness check enters the existing idle forward with zero live requests
+and zero local tokens. When every rank is idle and padding is enabled,
+every participant selects the smallest positive decode bucket captured for
+the default sampler. This gives peers the same replay even when their last
+business batches used different sampler variants. The runner
+fills dummy inputs, supplies placeholder block tables for every cache group
+and queues a dummy grammar batch for the graph. The captured sampler and
+drafter collectives run with reserved slots and pages. No live request owns
+these rows. When a peer has a real batch, its ordinary DP graph or eager
+shape determines the idle forward.
+
+Disabling padding or lacking the default graph selects eager execution.
+After the target and draft zero-row forwards, every participant reduces
+one device scalar on the existing multi-rank device groups within the
+globally idle round. Each member completing a local probe writes a device
+scalar on its execution stream after the idle forward and synchronizes that
+stream. The same completion runs when another DP has real work. This path needs no
+request admission, slot initialization or request retirement fence.
+
 A retraction keeps the admission identity. A sampler snapshot records whether
 that admission prepared the slot: an image taken before the first local
 prepare contains no previous occupant's payload. Restoring a prepared image

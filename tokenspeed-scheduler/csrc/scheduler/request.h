@@ -47,6 +47,14 @@ class Request {
 public:
     Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool awaits_bootstrap);
 
+    struct LocalPrefill {};
+    Request(const RequestSpec& spec, std::int32_t prefix_granularity, LocalPrefill)
+        : Request(spec, prefix_granularity, /*awaits_bootstrap=*/false) {
+        local_prefill_probe_ = true;
+    }
+
+    bool IsLocalPrefillProbe() const { return local_prefill_probe_; }
+
     // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
     const char* peer_local_reason{nullptr};
     std::chrono::steady_clock::time_point SubmittedAt() const { return submitted_at_; }
@@ -442,6 +450,7 @@ private:
         return std::int64_t{safe_steps} * (std::int64_t{retraction_count_} + 1);
     }
 
+    bool local_prefill_probe_{false};
     std::chrono::steady_clock::time_point submitted_at_{std::chrono::steady_clock::now()};
     std::string id_;
     std::uint64_t admission_id_{0};

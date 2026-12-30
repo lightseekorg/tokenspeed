@@ -201,6 +201,9 @@ if platform.is_nvidia:
         do_finalize: bool = True,
         enable_pdl: bool = False,
     ):
+        # Idle DP ranks can have zero rows. CUTLASS rejects a null input pointer.
+        if x.shape[0] == 0:
+            return x
         if enable_pdl:
             # Not silently: a caller enabling PDL globally would otherwise
             # misread its perf measurements with nothing in the logs.
@@ -784,6 +787,8 @@ if platform.is_nvidia:
         do_finalize: bool = True,
         enable_pdl: bool = False,
     ):
+        if x.shape[0] == 0:
+            return x
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
             topk_weights, topk_ids = torch.topk(
@@ -1768,6 +1773,8 @@ if platform.is_nvidia:
             )
         if getattr(w, "_flashinfer_cutlass_mxfp4_layout", None) != layout:
             raise ValueError(f"MXFP4 experts were not preprocessed for {layout}")
+        if x.shape[0] == 0:
+            return x
         output = torch.empty(x.shape[0], x.shape[1], dtype=x.dtype, device=x.device)
         # Expert ids stay global: FlashInfer keeps the ``ep_rank`` slice and
         # contributes zero for the others, like the marlin EP mask.
@@ -3905,6 +3912,8 @@ if platform.is_nvidia:
         do_finalize: bool = True,
         enable_pdl: bool = False,
     ):
+        if x.shape[0] == 0:
+            return x.new_empty(x.shape, dtype=torch.bfloat16)
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
             topk_weights, topk_ids = torch.topk(

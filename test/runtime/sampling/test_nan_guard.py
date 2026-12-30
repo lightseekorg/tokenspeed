@@ -165,3 +165,15 @@ def test_flags_cpu_returns_this_steps_flags():
 
     assert flags.device.type == "cpu"
     assert flags.tolist() == [0, 1]
+
+
+def test_invalid_draft_bit_is_decode_only_and_survives_disabled_nan_guard():
+    invalid = torch.tensor([False, False, True, True])
+    for enabled in (True, False):
+        guard = NanGuard.create(enabled, 5, "cpu")
+        guard.reset(5)
+        logits = torch.zeros((5, 8))
+        logits[[0, 2, 4], 0] = NAN
+        guard.audit_logits(_logits_output(logits), _ctx(bs=5, num_extends=1))
+        flags = guard.flags_with_invalid_drafts(invalid, num_extends=1)
+        assert flags.tolist() == ([1, 0, 1, 2, 3] if enabled else [0, 0, 0, 2, 2])

@@ -421,6 +421,57 @@ def _plan(
     )
 
 
+@pytest.mark.parametrize("poller", [False, True])
+def test_explicit_empty_retirement_waits_for_device_completion(poller):
+    from unittest.mock import Mock
+
+    """No recurrent slots still leaves real queued device work to fence."""
+
+    class _Event:
+        ready = False
+
+        def record(self, stream):
+            pass
+
+        def query(self):
+            return self.ready
+
+    event = _Event()
+
+    class _DeviceModule:
+        @staticmethod
+        def Event():
+            return event
+
+        @staticmethod
+        def stream(stream):
+            return nullcontext()
+
+    class _Executor:
+        device = "cpu"
+        device_module = _DeviceModule()
+        execution_stream = object()
+
+        def complete_pending_drafting(self):
+            pass
+
+    # A CPU test substitutes only the unavailable device event and stream.
+    handle = DeviceHandle(_Executor(), fence_l2_transfers_before_forward=False)
+    if poller:
+        emitter = Mock()
+        emitter.completed_replay_retirement.return_value = 0
+        handle._signal_emitter = emitter
+    handle.execute(_plan(), None, cache_ops=(), retirement_id=7)
+    if poller:
+        emitter.emit_replay_retirement.assert_called_once_with(
+            7, stream=handle._executor.execution_stream
+        )
+
+    assert handle.poll_replay_retirement() == 0
+    event.ready = True
+    assert handle.poll_replay_retirement() == 7
+
+
 class _WriteBackOp:
     """The wire face of ``Cache.WriteBackOp`` (no Python constructor), passed
     through to the executor as one batch."""
@@ -1886,6 +1937,7 @@ def test_first_expert_load_window_excludes_startup_routes(windowed):
             return contextlib.nullcontext()
 
     executor = SimpleNamespace(
+        device="cpu",
         device_module=_DeviceModule(),
         execution_stream="execution-stream",
         draft_model_runner=SimpleNamespace(expert_placement=draft),
@@ -1902,6 +1954,27 @@ def test_first_expert_load_window_excludes_startup_routes(windowed):
         load = LayerExpertLoad(bank.physical_load[0], bank.load_rows)
         load.record(torch.tensor([[0]]))
         assert bank.physical_load[0, 0].item() == 1
+    if windowed:
+        handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+        expert_location.set_global_expert_location_metadata(placement)
+        try:
+            with pytest.raises(
+                RuntimeError, match="probe failed"
+            ), handle.exclude_probe_routes():
+                for bank in (placement, draft):
+                    LayerExpertLoad(bank.physical_load[0], bank.load_rows).record(
+                        torch.tensor([[0]])
+                    )
+                raise RuntimeError("probe failed")
+            for bank in (placement, draft):
+                assert bank.physical_load[0, 0].item() == 1
+                LayerExpertLoad(bank.physical_load[0], bank.load_rows).record(
+                    torch.tensor([[0]])
+                )
+                assert bank.physical_load[0, 0].item() == 2
+        finally:
+            expert_location.set_global_expert_location_metadata(None)
+
     # A static draft placement without load counters beside a recording target
     # must leave the draft untouched while still resetting the target counters.
     static_draft = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
@@ -1909,6 +1982,7 @@ def test_first_expert_load_window_excludes_startup_routes(windowed):
     )
     placement.physical_load.fill_(9)
     static_executor = SimpleNamespace(
+        device="cpu",
         device_module=_DeviceModule(),
         execution_stream="execution-stream",
         draft_model_runner=SimpleNamespace(expert_placement=static_draft),
@@ -1916,9 +1990,19 @@ def test_first_expert_load_window_excludes_startup_routes(windowed):
     expert_location.set_global_expert_location_metadata(placement)
     try:
         start_expert_load_window(static_executor)
+        assert not placement.physical_load.any()
+        if windowed:
+            handle = DeviceHandle(
+                static_executor, fence_l2_transfers_before_forward=False
+            )
+            load = LayerExpertLoad(placement.physical_load[0], placement.load_rows)
+            with handle.exclude_probe_routes():
+                load.record(torch.tensor([[0]]))
+            assert not placement.physical_load.any()
+            load.record(torch.tensor([[0]]))
+            assert placement.physical_load[0, 0].item() == 1
     finally:
         expert_location.set_global_expert_location_metadata(None)
-    assert not placement.physical_load.any()
     assert static_draft.physical_load is None
     # Without load recording there is nothing to reset and nothing is touched.
     start_expert_load_window(SimpleNamespace())

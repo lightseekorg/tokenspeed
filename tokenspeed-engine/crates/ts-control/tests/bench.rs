@@ -33,8 +33,8 @@ use ts_collective::{Group, Listener, Mesh};
 use ts_control::batch_log::BatchLogConfig;
 use ts_control::control::ControlConfig;
 use ts_control::event_loop::{
-    DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
-    SpeculativeLanding, Subsystems,
+    CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+    LoopConfig, Ranks, SpeculativeLanding, Subsystems,
 };
 use ts_control::ingress::{Admission, IngressLimits, LogprobServability};
 use ts_control::output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput};
@@ -109,7 +109,6 @@ fn bench_commit_decode() {
     for i in 0..bs {
         let rid = format!("r{i}");
         let mut state = RequestState::new(vec![0; 16], 1 << 30, BTreeSet::new(), true, None, false);
-        p.assign_admission(&mut state);
         p.assign_admission(&mut state);
         p.register(rid.clone(), state, &SamplingParams::default());
         let _ = p
@@ -271,8 +270,11 @@ impl DataPlane for InstantDevice {
         Ok(true)
     }
 
-    fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
-        Ok(pending)
+    fn complete(&mut self, pending: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
+        Ok(CompletedForward {
+            result: pending,
+            completed_at: Instant::now(),
+        })
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
@@ -297,6 +299,10 @@ impl DataPlane for InstantDevice {
         _: Option<i32>,
     ) -> Result<(), DataPlaneError> {
         unreachable!("no PD in the benchmark")
+    }
+
+    fn complete_idle_forward(&mut self) -> Result<std::time::Instant, DataPlaneError> {
+        Ok(std::time::Instant::now())
     }
 
     fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {

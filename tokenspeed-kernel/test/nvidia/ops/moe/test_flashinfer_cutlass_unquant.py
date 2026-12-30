@@ -193,6 +193,37 @@ class _MoEWeights(torch.nn.Module):
         self.tp_rank = 0
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fused_finalize", [False, True])
+def test_cutlass_idle_rank_returns_empty_rows(
+    dtype: torch.dtype, fused_finalize: bool
+) -> None:
+    _requires_flashinfer_hopper()
+    from tokenspeed_kernel.ops.moe.flashinfer import (
+        flashinfer_cutlass_unquant_moe_apply,
+    )
+
+    hidden, inter, experts, top_k = 256, 128, 8, 2
+    x = torch.empty(0, hidden, dtype=dtype, device="cuda")
+    layer = _MoEWeights(
+        x.new_zeros((experts, 2 * inter, hidden)),
+        x.new_zeros((experts, hidden, inter)),
+        ep_size=1,
+        ep_rank=0,
+    )
+    out = flashinfer_cutlass_unquant_moe_apply(
+        {"cutlass_fused_finalize": fused_finalize},
+        x,
+        layer,
+        None,
+        topk_weights=x.new_empty((0, top_k), dtype=torch.float32),
+        topk_ids=x.new_empty((0, top_k), dtype=torch.int32),
+    )
+    assert out.shape == (0, hidden)
+    assert out.dtype == dtype
+    assert out.device == x.device
+
+
 @pytest.mark.parametrize("ep_rank", [0, 1])
 def test_ep_rank_with_repeated_placeholder_experts(ep_rank: int) -> None:
     _requires_flashinfer_hopper()

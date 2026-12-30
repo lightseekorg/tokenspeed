@@ -271,3 +271,41 @@ fn sending_to_a_peer_that_stops_reading_is_bounded() {
         "{result:?}"
     );
 }
+
+#[test]
+fn startup_cancellation_reaches_late_ranks_but_not_independent_replicas() {
+    use std::sync::atomic::AtomicBool;
+    let results = ranks(6, |rank, mesh| {
+        let replica = rank / 3;
+        let group = Group::new(
+            replica as u32,
+            (replica * 3..replica * 3 + 3).collect(),
+            rank,
+        )
+        .unwrap();
+        if rank == 0 {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let stop = AtomicBool::new(rank == 2);
+        let entered = mesh.startup_barrier(&group, &stop).unwrap();
+        if entered {
+            assert_eq!(mesh.all_gather(&group, &[1]).unwrap().len(), 3);
+        }
+        entered
+    });
+    assert_eq!(results, [false, false, false, true, true, true]);
+}
+
+#[test]
+fn startup_disconnect_without_a_vote_is_an_error() {
+    ranks(2, |rank, mesh| {
+        if rank == 0 {
+            let group = Group::new(0, vec![0, 1], rank).unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            assert!(matches!(
+                mesh.startup_barrier(&group, &stop),
+                Err(Error::PeerClosed(1))
+            ));
+        }
+    });
+}
