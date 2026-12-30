@@ -3468,7 +3468,13 @@ if platform.is_nvidia:
                 topk_weights = topk_weights.to(torch.bfloat16).contiguous()
             if not is_autotuning():
                 routing = _mxfp4_routing_slot(
-                    w, x, topk_ids, topk_weights, output, do_finalize, ActivationType.Situ
+                    w,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    output,
+                    do_finalize,
+                    ActivationType.Situ,
                 )
             if routing is None and route_weights is not None:
                 # No plan launch (past its capacity, no routing tile, or autotuning): a cast rounds them.
