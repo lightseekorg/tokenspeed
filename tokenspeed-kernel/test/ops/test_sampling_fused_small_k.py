@@ -1027,12 +1027,12 @@ def test_fused_small_k_sample_fp32_prob_tie_overflow_triggers_fallback():
     seeds = torch.tensor([12345], dtype=torch.int64, device=device)
     offsets = torch.tensor([0], dtype=torch.int64, device=device)
 
-    from tokenspeed_kernel.ops.sampling.flashinfer import (
-        top_k_top_p_sampling_from_probs,
+    # Confirm FP32 softmax collapses all 14 logits to identical FP32 probability.
+    probs_ref = (
+        softmax(logits, temperature=temps)
+        if fused_topk_topp_available
+        else torch.softmax(logits, dim=-1)
     )
-
-    # Confirm FlashInfer softmax collapses all 14 logits to identical FP32 probability.
-    probs_ref = softmax(logits, temperature=temps)
     assert torch.all(probs_ref[0, :total_tied] == probs_ref[0, 0])
     assert torch.all(probs_ref[0, total_tied:] == 0.0)
 
@@ -1134,25 +1134,31 @@ def test_fused_small_k_sample_fp32_prob_tie_overflow_triggers_fallback():
         max_k=max_k,
         enable_pdl=False,
     )
-    fi_out = top_k_top_p_sampling_from_probs(
-        probs_ref.expand(n_draws, vocab).contiguous(),
-        torch.full((n_draws,), k, dtype=torch.int32, device=device),
-        torch.ones((n_draws,), dtype=torch.float32, device=device),
-        filter_apply_order="joint",
-    )
     torch.cuda.synchronize()
-
     got_counts = torch.bincount(out.long(), minlength=vocab)
-    fi_counts = torch.bincount(fi_out.long(), minlength=vocab)
     assert got_counts[total_tied:].sum().item() == 0
-    assert fi_counts[total_tied:].sum().item() == 0
     assert torch.all(got_counts[:total_tied] > 0)
-    assert torch.all(fi_counts[:total_tied] > 0)
     got_probs = got_counts[:total_tied].float() / n_draws
-    fi_probs = fi_counts[:total_tied].float() / n_draws
     expected_u = torch.full((total_tied,), 1.0 / total_tied, device=device)
     assert (got_probs - expected_u).abs().max().item() < 0.035
-    assert (got_probs - fi_probs).abs().max().item() < 0.04
+
+    if fused_topk_topp_available:
+        from tokenspeed_kernel.ops.sampling.flashinfer import (
+            top_k_top_p_sampling_from_probs,
+        )
+
+        fi_out = top_k_top_p_sampling_from_probs(
+            probs_ref.expand(n_draws, vocab).contiguous(),
+            torch.full((n_draws,), k, dtype=torch.int32, device=device),
+            torch.ones((n_draws,), dtype=torch.float32, device=device),
+            filter_apply_order="joint",
+        )
+        torch.cuda.synchronize()
+        fi_counts = torch.bincount(fi_out.long(), minlength=vocab)
+        assert fi_counts[total_tied:].sum().item() == 0
+        assert torch.all(fi_counts[:total_tied] > 0)
+        fi_probs = fi_counts[:total_tied].float() / n_draws
+        assert (got_probs - fi_probs).abs().max().item() < 0.04
 
 
 def test_fused_small_k_verify_profile_params_avoid_fallback():
