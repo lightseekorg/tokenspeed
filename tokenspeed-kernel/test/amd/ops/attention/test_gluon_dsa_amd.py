@@ -1343,13 +1343,16 @@ def test_dsa_decode_topk_selects_largest_values_on_ragged_rows(
         storage[:, :cols] = values
 
     check(length_sets[0])
-    compile_kernels = (
-        dsa_topk_backend._dsa_oneblock_manual_radix_topk_kernel,
-        dsa_topk_backend._dsa_multi_cta_histogram_kernel,
-        dsa_topk_backend._dsa_multi_cta_select_kernel,
-        dsa_topk_backend._dsa_sampled_multi_cta_topk_kernel,
-    )
-    with assert_no_triton_compile(*compile_kernels) if is_cdna4() else nullcontext():
+    if is_cdna4():
+        no_compile = assert_no_triton_compile(
+            dsa_topk_backend._dsa_oneblock_manual_radix_topk_kernel,
+            dsa_topk_backend._dsa_multi_cta_histogram_kernel,
+            dsa_topk_backend._dsa_multi_cta_select_kernel,
+            dsa_topk_backend._dsa_sampled_multi_cta_topk_kernel,
+        )
+    else:
+        no_compile = nullcontext()
+    with no_compile:
         check(length_sets[1])
 
 
