@@ -50,6 +50,7 @@
 namespace tokenspeed {
 
 class GdsRankWorker;
+struct TieredGdsPlan;
 
 class CacheEvictor {
 public:

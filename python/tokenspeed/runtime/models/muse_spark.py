@@ -1250,6 +1250,30 @@ class MuseSparkAttention(nn.Module):
             else mv(x, linear.weight, out=output)
         )
 
+    def _transpose_fp8_qkv(
+        self,
+        projected: torch.Tensor,
+        positions: torch.Tensor,
+        rows: int,
+        ctx: ForwardContext,
+    ) -> torch.Tensor | None:
+        """Exchange prepared heads on equal TP4 shards of a cached extend."""
+        iris = self.iris_state
+        assert iris is not None
+        if not iris.can_exchange_fp8_qkv(rows) or positions.shape != (rows,):
+            return None
+        cache = self.attn.fp8_extend_target(ctx, rows)
+        if cache is None:
+            return None
+        # Each local token has one bundle per destination in projection order.
+        local = None
+        if self.rotary_emb is not None:
+            shard = positions.chunk(self.tp_size)[iris.all_reduce.rank_in_group]
+            local = shard.repeat_interleave(self.tp_size)
+        norm, rotary = self.attn.head_steps(local)
+        assert norm is not None
+        return iris.all_to_all_fp8_qkv(projected, norm, rotary, cache)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1332,19 +1356,31 @@ class MuseSparkAttention(nn.Module):
                     normalized, owned_global_rows, self.qkv_proj.weight, owned.qkv
                 )
             elif owned_global_rows is not None:
-                qkv_gate = iris.all_to_all_transpose_qkvg(
-                    projected,
-                    owned_global_rows,
-                    payload=_collective_payload(ctx.forward_mode),
-                    gate=not heads_to_owners,
-                )
-                if is_warming_up():
-                    # Smaller decodes own no rows and take the merged launch.
-                    self._fp8_projection_prologue(qkv_gate, None, positions, ctx)
-                if heads_to_owners:
-                    q, k, v = qkv_gate.split(
-                        (self.q_size, self.kv_size, self.kv_size), dim=-1
+                query = (
+                    self._transpose_fp8_qkv(
+                        projected, positions, owned_global_rows, ctx
                     )
+                    if defer_gate
+                    else None
+                )
+                # Warmup runs both exchanges. Fresh attention still needs BF16 K/V.
+                if query is not None and not is_warming_up():
+                    q, k, v = query, None, None
+                else:
+                    qkv_gate = iris.all_to_all_transpose_qkvg(
+                        projected,
+                        owned_global_rows,
+                        payload=_collective_payload(ctx.forward_mode),
+                        gate=not heads_to_owners,
+                    )
+                    if is_warming_up():
+                        # Smaller decodes own no rows and take the merged launch.
+                        self._fp8_projection_prologue(qkv_gate, None, positions, ctx)
+                    if heads_to_owners:
+                        q, k, v = qkv_gate.split(
+                            (self.q_size, self.kv_size, self.kv_size), dim=-1
+                        )
+                if heads_to_owners:
                     if defer_gate:
                         # The transpose retires all ranks' previous reads.
                         target = iris.acquire_owner_heads(owned_global_rows)
@@ -4135,6 +4171,29 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             and not self.model._can_use_owned_rows(rows, ctx)
             and state.stores_taps(rows, ctx)
         )
+
+    def extra_extend_warmup_rows(
+        self, max_rows: int, kv_dtype: torch.dtype
+    ) -> tuple[int, ...]:
+        # A full dummy extend may miss the FP8 exchange on a tail or above
+        # the owned-row limit. Use the same projection, heap and cache as serving.
+        iris = self.model.iris_state
+        if iris is None:
+            return ()
+        rows = iris.FP8_QKV_MIN_ROWS
+        if (
+            max_rows <= rows
+            or kv_dtype != torch.float8_e4m3fn
+            or not iris.can_exchange_fp8_qkv(rows)
+            or self.model.layers[0].self_attn.owned_output_proj is None
+            or global_server_args_dict["prefill_collective_payload"] != "bf16"
+        ):
+            return ()
+        if iris.can_exchange_fp8_qkv(max_rows) and (
+            self.mapping.moe.tp_size == 1 or max_rows <= iris.owned_route_max_rows
+        ):
+            return ()
+        return (rows,)
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Prepare and bind Muse's TP4/TP8 state before cache sizing and capture."""

@@ -330,9 +330,8 @@ class DFlash2MonokernelState(MonokernelState):
             before it).
         rank: This process's rank in the TP8 group, which every piece is
             packed for.
-        compiled: Which binaries every rank compiled, by ``(last, rows)``:
-            the last layer's (True) and the others' (False), at each row
-            count.
+        compiled: Binaries compiled on each rank by ``(last, rows)``: the
+            last layer's (True) and the others' (False), at each row count.
         block_pending: Whether the layers' launches ran a block whose head
             has not run yet (the head reads their step counter).
         packed_head: The packed draft head, from :meth:`pack_head` (None
@@ -669,15 +668,19 @@ class DFlash2MonokernelLayer(MonokernelLayer):
             step=state.step[:1],
             peer_bases=state.bases,
             layer_index=self.layer_id,
+            # A packed draft launches all five layers, in order, and passes
+            # each partial on unchanged.
+            chained=True,
         )
-        if (last, rows) not in state.compiled:
+        key = (last, rows)
+        if key not in state.compiled:
             # A launch traps when its peers' values do not come within about
             # a minute, and a first launch compiles for longer on some ranks
             # than on others: every rank compiles, then the ranks meet. The
             # layers before the last share one binary.
             muse_spark_draft_layer_decode(self.fused, compile_only=True, **operands)
             dist.barrier(group=state.cpu_group)
-            state.compiled.add((last, rows))
+            state.compiled.add(key)
         muse_spark_draft_layer_decode(self.fused, compile_only=False, **operands)
         if last:
             state.lm_head_input = out

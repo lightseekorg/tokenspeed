@@ -54,11 +54,13 @@ register_cuda_ci(
     disabled_on_runners_reason="The flashinfer sampling backend runs on NVIDIA GPUs.",
 )
 
+from tokenspeed_kernel.ops.sampling import cuda as cuda_sampling  # noqa: E402
 from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available  # noqa: E402
 from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
     block_verify,
     common,
     dspark_markov,
+    large_vocab_softmax,
     positions,
     synthetic,
     verify_coins,
@@ -675,6 +677,108 @@ def test_dp_local_capacities_replay_drafting_and_synthetic_verify(monkeypatch):
         _, idle_lengths = _assert_idle_replay_stays_on_padding(state, 2, stream)
     assert (busy_lengths == 2).all()
     assert (idle_lengths == 2).all()
+
+
+@pytest.mark.parametrize("method", ["standard", "synthetic"])
+@torch.inference_mode()
+def test_large_vocab_deferred_verify_cuda_graph_filter_transitions(
+    monkeypatch, method: str
+) -> None:
+    """Deferred verify replays one CUDA graph across all filter modes."""
+    if not fused_topk_topp_available:
+        pytest.skip("requires fused Top-K/Top-P extension")
+    vocab = 65536
+    rows = 4
+    backend = _backend(
+        monkeypatch,
+        rows,
+        rejection_method=method,
+        synthetic_acceptance_length=2.0 if method == "synthetic" else None,
+        vocab=vocab,
+    )
+    gen = torch.Generator(device="cuda").manual_seed(307)
+    logits = torch.randn((rows * WIDTH, vocab), device="cuda", generator=gen).bfloat16()
+    draft_probs = torch.softmax(
+        torch.randn((POOL + 1, WIDTH, vocab), device="cuda", generator=gen), dim=-1
+    )
+    candidates = torch.randint(
+        0, vocab, (rows, WIDTH), dtype=torch.int32, device="cuda", generator=gen
+    )
+    slots = torch.arange(1, rows + 1, dtype=torch.int64, device="cuda")
+    frontier = torch.arange(POOL + 1, dtype=torch.int32, device="cuda") * 13
+    info = SamplingBatchInfo(
+        req_pool_indices=slots,
+        valid_cache_lengths=frontier,
+        vocab_size=vocab,
+        device="cuda",
+        draft_probs=draft_probs,
+    )
+
+    def run_verify() -> tuple[torch.Tensor, torch.Tensor]:
+        return backend.verify(
+            LogitsProcessorOutput(next_token_logits=logits),
+            info,
+            candidates,
+            tree=None,
+        )
+
+    def set_filters(mode: str) -> None:
+        backend._temperature_pool[1 : rows + 1].fill_(0.9)
+        backend._top_k_pool[1 : rows + 1].fill_(_TOP_K_DISABLED)
+        backend._top_p_pool[1 : rows + 1].fill_(1.0)
+        if mode == "mixed":
+            backend._top_k_pool[1] = 1
+            backend._top_k_pool[2] = 32
+            backend._top_p_pool[3] = 0.9
+        elif mode == "greedy":
+            backend._top_k_pool[1 : rows + 1].fill_(1)
+        elif mode == "top_p":
+            backend._top_p_pool[1 : rows + 1].fill_(0.95)
+        elif mode == "top_k":
+            backend._top_k_pool[1 : rows + 1].fill_(64)
+
+    utils = _kernel_test_utils()
+    stream = torch.cuda.Stream()
+    set_filters("open")
+    backend.prepare_capture(rows, WIDTH)
+    stream.wait_stream(torch.cuda.current_stream())
+    with utils.recorded_triton_launches() as launched:
+        with torch.cuda.stream(stream):
+            run_verify()
+    stream.synchronize()
+    assert "_triton_softmax_pass2_deferred" in launched
+    assert "_triton_chain_verify_accept" in launched
+
+    kernels = (
+        large_vocab_softmax._triton_softmax_pass1,
+        large_vocab_softmax._triton_softmax_pass2_deferred,
+        cuda_sampling._triton_chain_verify_accept,
+        cuda_sampling._triton_chain_verify_tile_mass,
+        cuda_sampling._triton_chain_verify_sample,
+        synthetic._synthetic_target_partials,
+        synthetic._synthetic_target_reduce,
+        synthetic._write_synthetic_outputs,
+        common._gather_and_expand_scalars_kernel,
+        positions._prepare_sampling_offsets,
+        verify_coins._chain_verify_coins,
+    )
+    with utils.assert_no_triton_compile(*kernels):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            g_predict, g_lengths = run_verify()
+        for mode in ("open", "mixed", "greedy", "top_p", "top_k", "open"):
+            set_filters(mode)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+                got_p, got_l = g_predict.clone(), g_lengths.clone()
+                eager_p, eager_l = run_verify()
+            stream.synchronize()
+            assert torch.equal(got_p, eager_p)
+            assert torch.equal(got_l, eager_l)
+            if method == "synthetic":
+                assert (got_l == 2).all()
+        graph.reset()
 
 
 if __name__ == "__main__":
