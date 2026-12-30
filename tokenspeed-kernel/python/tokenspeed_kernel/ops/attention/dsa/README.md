@@ -722,8 +722,9 @@ mapping them to KV slots.
 
 The gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
 `gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
-and order a row's selection by position in one extra launch. For more
-information, see the
+and order a row's selection by position in one extra launch. Which of the keys
+tied at the cutoff the decode leaf keeps with `selection` depends on the
+batch's shape. For more information, see the
 [AMD operations documentation](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
 A model whose reference breaks ties as FlashInfer's deterministic top-k does

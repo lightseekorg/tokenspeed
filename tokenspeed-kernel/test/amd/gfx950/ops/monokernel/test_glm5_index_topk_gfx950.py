@@ -29,6 +29,10 @@ the launch: the higher score first, and of equal scores the lower position.
 from __future__ import annotations
 
 import dataclasses
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
 
 import pytest
 import torch
@@ -39,6 +43,8 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import glm5_index_reference as ix  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import gluon as dsa_gluon  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # noqa: E402
     launch_gluon_dsa_decode_topk_standard_gfx950,
 )
@@ -356,6 +362,32 @@ def test_a_request_alone_beside_another_and_on_other_pages(words):
         assert torch.equal(chosen[0], chosen[2])
 
 
+def _sharing(inputs: Inputs, pages: int) -> Inputs:
+    """``inputs`` whose second request has the first ``pages`` pages of the
+    first one, as after a cached prefix. No table names its own any more, and
+    they hold NaN."""
+    table, cache = inputs.block_table.clone(), inputs.index_k_cache.clone()
+    cache[table[1, :pages].long()] = 0x7F
+    table[1, :pages] = table[0, :pages]
+    return dataclasses.replace(inputs, block_table=table, index_k_cache=cache)
+
+
+@pytest.mark.parametrize("chain", [1, 4, 6])
+def test_two_requests_that_share_a_prefix(chain, words):
+    """Against the rule for ties, and against the regular path with queries that
+    differ between the requests."""
+    lens, pages = [70_003, 61_000], 900
+    scores = _scores("few", chain, lens)
+    scores[1][:, : pages * PAGE] = scores[0][:, : pages * PAGE]
+    inputs = _sharing(_inputs(scores), pages)
+    _check(inputs, scores, *_select(inputs, words))
+    inputs = _sharing(_random_inputs(chain, lens, seed=9), pages)
+    out, count = _select(inputs, words)
+    want, want_count = _regular(inputs)
+    assert torch.equal(count, want_count)
+    assert torch.equal(out.sort(-1).values, want.sort(-1).values)
+
+
 def _random_inputs(chain: int, lens: list[int], *, seed: int) -> Inputs:
     """Inputs of the served formats, without any structure."""
     g = _generator(seed)
@@ -379,8 +411,10 @@ def _random_inputs(chain: int, lens: list[int], *, seed: int) -> Inputs:
     )
 
 
-def _regular(inputs: Inputs) -> tuple[torch.Tensor, torch.Tensor]:
-    return launch_gluon_dsa_decode_topk_standard_gfx950(
+def _regular(
+    inputs: Inputs, launch=launch_gluon_dsa_decode_topk_standard_gfx950, **options
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return launch(
         inputs.q,
         inputs.weights,
         inputs.seq_lens,
@@ -391,7 +425,7 @@ def _regular(inputs: Inputs) -> tuple[torch.Tensor, torch.Tensor]:
         q_len_per_req=inputs.chain,
         index_k_cache=inputs.index_k_cache,
         q_scales=inputs.q_scales,
-        slot_order="selection",
+        **{"slot_order": "selection", **options},
     )
 
 
@@ -534,3 +568,145 @@ def test_lengths_and_table_widths_do_not_recompile(words):
             table = inputs.block_table[:, :width].contiguous()
             inputs = dataclasses.replace(inputs, block_table=table)
             _check(inputs, scores, *_select(inputs, words))
+
+
+@pytest.mark.parametrize("slot_order", ["selection", "sorted"])
+@pytest.mark.parametrize("reqs,chain", [(1, 4), (2, 6), (1, 8), (3, 4)])
+def test_the_decode_leaf_serves_every_shape(reqs, chain, slot_order):
+    """The one launch where it fits, else the regular path."""
+    inputs = _random_inputs(chain, [30_000, 1_500, 80_000, 5_000][:reqs], seed=6)
+    out, count = _regular(
+        inputs,
+        index_topk.launch_dsa_decode_topk_gfx950,
+        slot_order=slot_order,
+        warm_variants=False,
+    )
+    want, want_count = _regular(inputs, slot_order=slot_order)
+    assert torch.equal(count, want_count)
+    if slot_order == "selection":
+        out, want = out.sort(-1).values, want.sort(-1).values
+    assert torch.equal(out, want)
+
+
+def _behind(inputs: Inputs, prefills: int, width: int) -> Inputs:
+    """``inputs`` as the decode requests of a batch that starts with
+    ``prefills`` others, whose block tables are ``width`` pages wide."""
+
+    def slice_of_batch(rows: torch.Tensor) -> torch.Tensor:
+        others = torch.full((prefills, *rows.shape[1:]), 7).to(rows)
+        return torch.cat((others, rows))[prefills:]
+
+    return dataclasses.replace(
+        inputs,
+        seq_lens=slice_of_batch(inputs.seq_lens),
+        block_table=slice_of_batch(inputs.block_table[:, :width]),
+    )
+
+
+@pytest.mark.parametrize("warm_chain, chain", [(1, 1), (6, 6), (6, 1)])
+def test_warmup_compiles_every_batch_of_the_one_launch(warm_chain, chain):
+    """A server warms up with one batch size. Later it may decode fewer
+    requests, also behind the prefills of a mixed batch, and a draft selects
+    for one row a request after a prompt."""
+    kernel = index_topk.gluon_glm5_index_topk_gfx950
+    leaf = partial(
+        dsa_gluon.gluon_dsa_decode_topk_standard_gfx950, logits_dtype=torch.float32
+    )
+    kernel.device_caches.clear()
+    warm = _random_inputs(warm_chain, [9_000] * (index_topk.MAX_REQS + 1), seed=1)
+    with kernel_warmup(enabled=True):
+        _regular(warm, leaf)
+    with assert_no_triton_compile(kernel):
+        for lens in ([30_000], [1_500, 40_000]):
+            for prefills in (0, 1, 3):
+                inputs = _random_inputs(chain, lens, seed=2)
+                inputs = _behind(inputs, prefills, 1_563)
+                out, count = _regular(inputs, leaf)
+                want, want_count = _regular(inputs)
+                assert torch.equal(count, want_count)
+                assert torch.equal(out.sort(-1).values, want.sort(-1).values)
+
+
+def _check_words_placement() -> None:
+    import tokenspeed_kernel.workspace as workspace
+    from amd.gfx950.ops.attention.test_dsa_topk_workspace_memory_gfx950 import (
+        _ordinary_bytes,
+        _pool_of,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import sparse_mla
+
+    words_pool, inputs_pool = torch.cuda.MemPool(), torch.cuda.MemPool()
+    workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(words_pool))
+    # Forwards the region to the kernels.
+    import tokenspeed_kernel.ops.attention.dsa  # noqa: F401
+
+    with torch.cuda.use_mem_pool(inputs_pool):
+        problems = [
+            (
+                _random_inputs(6, lens, seed=8),
+                torch.empty((6 * len(lens), TOPK), dtype=torch.int32, device=DEVICE),
+                torch.empty((6 * len(lens),), dtype=torch.int32, device=DEVICE),
+            )
+            for lens in ([50_000], [20_000, 70_000])
+        ]
+        graph = torch.cuda.CUDAGraph()
+
+    def select(problem: int) -> torch.Tensor:
+        inputs, out, lens_out = problems[problem]
+        _regular(
+            inputs,
+            index_topk.launch_dsa_decode_topk_gfx950,
+            out=out,
+            lens_out=lens_out,
+            warm_variants=False,
+        )
+        return out
+
+    # As the runtime captures: warm the capture stream, then capture.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        select(0)
+        with workspace.capture_session(graph), torch.cuda.graph(graph, stream=stream):
+            select(0)
+    torch.cuda.current_stream().wait_stream(stream)
+    expected = select(0).cpu()
+    late = None
+    for _ in range(3):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        # What a release leaves mapped: nothing outside of the regions.
+        assert _ordinary_bytes() == 0
+        for on in (torch.cuda.current_stream(), stream):
+            with torch.cuda.stream(on):
+                (words,) = sparse_mla._persistent_topk_workspace(
+                    1, DEVICE, index_topk._allocate_words
+                )
+            assert _pool_of(words) == words_pool.id
+            assert not words.any()
+        assert torch.equal(select(0).cpu(), expected)
+        problems[0][1].zero_()
+        graph.replay()
+        assert torch.equal(problems[0][1].cpu(), expected)
+        # Another shape, first launched after a release, shares the words.
+        if late is None:
+            late = select(1).cpu()
+        assert torch.equal(select(1).cpu(), late)
+
+
+def test_hand_off_words_stay_in_the_state_region() -> None:
+    # A fresh process, so no earlier test's allocations are counted.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; "
+            "sys.path[:0] = ['.', 'amd', 'amd/gfx950/ops/monokernel']; "
+            "from amd.gfx950.ops.monokernel.test_glm5_index_topk_gfx950 "
+            "import _check_words_placement; "
+            "_check_words_placement()",
+        ],
+        cwd=Path(__file__).resolve().parents[4],
+        check=True,
+        timeout=600,
+    )

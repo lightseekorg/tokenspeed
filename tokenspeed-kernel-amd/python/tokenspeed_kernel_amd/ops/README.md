@@ -1604,8 +1604,9 @@ KPool row writes its `row_ends_out`.
 ### gfx950 standard-cache DSA decode scoring
 
 `gluon_dsa_decode_topk_standard_gfx950` scores decode rows against the
-standard fp8_scaled pages, then hands the logits to the radix top-k. It
-outranks the multi-row `fp8_rows` decode leaf for E4M3 queries: faster at
+standard fp8_scaled pages, then hands the logits to the radix top-k, or runs
+the [one-launch top-k](#gfx950-dsa-decode-top-k-in-one-launch) where that fits.
+It outranks the multi-row `fp8_rows` decode leaf for E4M3 queries: faster at
 every measured shape (32 or 64 heads, 1-8 rows a request, 1-64 requests)
 except 64 heads with 4-8 rows a request at one or two requests. Prefill E4M3
 queries keep the multi-row leaf, which is faster there.
@@ -2246,8 +2247,9 @@ the all-to-all and `combine_dcp_attention_partials`, bit for bit.
 
 ### gfx950 DSA decode top-k across workgroups
 
-`_dsa_topk_indices` in `dsa/sparse_mla.py` selects the decode top-k of up to
-32 query rows (72 for a top-2048, as MTP verify batches reach) with
+`_dsa_topk_indices` in `dsa/sparse_mla.py` selects the decode top-k that the
+[one-launch top-k](#gfx950-dsa-decode-top-k-in-one-launch) does not take, of up
+to 32 query rows (72 for a top-2048, as MTP verify batches reach), with
 workgroups that spread each row; larger batches, prefill and decode logits of
 at most 16384 columns keep one workgroup per row. Below 12 rows it runs two
 kernels (`_dsa_multi_cta_histogram_kernel`, `_dsa_multi_cta_select_kernel`,
@@ -2364,8 +2366,9 @@ Recovery, each in its own function:
 
 `gluon_glm5_index_topk_gfx950` (`monokernel/glm5/index_topk.py`) scores and
 selects GLM-5.3's decode top-2048 in one launch, for one or two requests of 1-6
-rows whose shapes and formats fit (`fits_index_topk`). The stages are written so
-that a layer launch can host them.
+rows. `launch_dsa_decode_topk_gfx950` takes it when the shapes and formats fit
+(`fits_index_topk`), and the scorer with its selection launches otherwise. The
+stages are written so that a layer launch can host them.
 
 #### Contract
 
@@ -2375,22 +2378,26 @@ that a layer launch can host them.
   input ends with distinct slots of the row's own keys.
 - **Ties**: a higher score wins, and of equal scores the lower position in the
   request. A row's set depends neither on the other requests nor on where its
-  pages lie. The scorer with its selection launches keeps the same keys except
-  among those whose score equals the 2048th, where it takes them in its own
-  listing order.
+  pages lie. Two requests may share pages, as after a cached prefix. The scorer
+  with its selection launches keeps the same keys except among those whose score
+  equals the 2048th, where it takes them in its own listing order.
 - The slots of a row come in an order that only the inputs decide, -1 after
   the last. Consumers must not expect an order of positions.
 - Key counts, table widths and pool sizes are runtime values. The numbers of
-  requests and of a request's rows each compile a variant.
-- The caller keeps the hand-off words. A launch leaves them zero.
+  requests and of a request's rows each compile a variant. During warm-up the
+  decode leaf compiles those of one and of two requests, at its batch's rows a
+  request and at one (`warm_variants`): fewer requests may decode later, and a
+  draft selects for one row a request after a prompt.
+- The hand-off words persist by stream in the region of the other selections'
+  workspaces. A launch leaves them zero.
 
 Against the scorer with its selection launches it is faster for one request at
-every measured length (1K to 1M keys), and for two requests of up to 250K keys
-each. From there to 450K keys each the two take about the same time. At 1M keys
-each this one takes up to 11% longer: its tasks compute the place of every key,
-where the scorer walks whole pages. The host does not know the key counts, so no
-gate follows them. Three requests take the scorer: with them only four rows a
-request gain, and only below 200K keys each.
+every measured length (1K to 1M random keys, at 1, 4 and 6 rows), and for two
+requests of up to 250K keys each. From there to 450K keys each the two take
+about the same time. At 1M keys each this one takes up to 12% longer: its tasks
+compute the place of every key, where the scorer walks whole pages. The host
+does not know the key counts, so no gate follows them. Three requests take the
+scorer: with them only four rows a request gain, and only below 200K keys each.
 
 #### Algorithm
 
@@ -2423,8 +2430,9 @@ Recovery, each in its own function of `topk_select.py`:
   belongs to the selection. The selector scores that task's keys for the row
   again. A row stays exact, but each such task takes about 20 us more, longer
   than the whole launch otherwise. With independent keys about 1 task in 10^7
-  comes up short, and best keys that recur with a period do no worse (simulated
-  for every period up to 20,000 positions). Keys chosen against the deal can
+  comes up short, and best keys that recur with a period come up short about as
+  rarely (simulated for every period up to 20,000 positions, at 90K and 300K
+  keys). Keys chosen against the deal can
   make a launch take 1 ms.
 
 ### gfx950 GLM-5.3 indexer layer front
@@ -2437,9 +2445,9 @@ above and the core follow as launches of their own.
 #### Contract
 
 - **Input**: complete BF16 rows before the input norm, at most 12. The tests
-  cover 4, 6, 8 and 12, as one request or two. Lengths, slots, positions and
-  pool sizes are runtime values. The work depends on the number of rows alone,
-  so two requests may have any two lengths.
+  cover 4, 6, 8 and 12, as one request or two, and 12 as three. Lengths, slots,
+  positions and pool sizes are runtime values. The work depends on the number of
+  rows alone, so two requests may have any two lengths.
 - **Outputs for the selection**: the index queries, E4M3 with an FP32 scale a
   head, and the BF16 head weights, contiguous.
 - **Output for the core**: the absorbed query, E4M3 `[rows, heads, 576]`.
@@ -2777,6 +2785,9 @@ the selection kernels has run (see the prefill top-k above):
 `{"selection", "sorted"}`. Under `"sorted"` each row's selection is emitted in
 ascending token position order (decode: global slots ordered by position;
 prefill: request-relative positions ascending), the same set as `"selection"`.
+The one exception is the decode leaf's
+[one-launch top-k](#gfx950-dsa-decode-top-k-in-one-launch), which serves only
+`"selection"` and can keep other keys of those tied at the cutoff.
 
 - The trivial top-k (rows of at most `topk` candidates) already emits
   positions in order. Otherwise the selection kernels (multi-CTA, one-block,

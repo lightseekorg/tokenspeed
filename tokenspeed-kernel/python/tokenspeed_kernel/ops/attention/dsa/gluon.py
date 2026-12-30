@@ -83,9 +83,6 @@ if current_platform().is_amd:
         launch_gluon_dsa_decode_topk_fp8_rows_gfx950 as _dsa_decode_topk_fp8_rows_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
-        launch_gluon_dsa_decode_topk_standard_gfx950 as _dsa_decode_topk_standard_impl,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_bf16_gfx950 as _dsa_prefill_topk_bf16_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
@@ -102,6 +99,9 @@ if current_platform().is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.union_prefill import (
         launch_gluon_dsa_prefill_union_gfx950 as _dsa_prefill_union_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5.index_topk import (
+        launch_dsa_decode_topk_gfx950 as _dsa_decode_topk_standard_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
         launch_gluon_dsa_decode_gfx1250 as _dsa_decode_gfx1250_impl,
@@ -164,7 +164,9 @@ if current_platform().is_amd:
     def gluon_dsa_decode_topk_standard_gfx950(
         *args, logits_dtype: torch.dtype, **kwargs
     ):
-        return _dsa_decode_topk_standard_impl(*args, **kwargs)
+        return _dsa_decode_topk_standard_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     @register_kernel(
         "attention",

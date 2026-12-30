@@ -328,3 +328,98 @@ def launch_gluon_glm5_index_topk_gfx950(
     )
     gluon_glm5_index_topk_gfx950[grid](*args, **kwargs)
     return out, lens_out
+
+
+def _allocate_words(row_bucket: int, device: torch.device) -> tuple[torch.Tensor, ...]:
+    del row_bucket  # one buffer serves every row count
+    return (torch.zeros(WORDS, dtype=torch.int64, device=device),)
+
+
+def launch_dsa_decode_topk_gfx950(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    page_size: int,
+    topk: int,
+    softmax_scale: float,
+    q_len_per_req: int,
+    index_k_cache: torch.Tensor,
+    q_scales: torch.Tensor | None = None,
+    seq_lens_2d: torch.Tensor | None = None,
+    plan: object | None = None,
+    out: torch.Tensor | None = None,
+    lens_out: torch.Tensor | None = None,
+    slot_order: str,
+    warm_variants: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The decode top-k over the standard paged index-K cache: one launch for
+    the inputs that :func:`fits_index_topk`, and otherwise the regular path,
+    ``sparse_mla.launch_gluon_dsa_decode_topk_standard_gfx950``, whose
+    arguments these are.
+
+    With ``warm_variants`` this also compiles the one launch for every number
+    of requests that it serves, at this batch's rows a request and at one: a
+    server warms up with one batch size, but fewer requests may decode beside a
+    prefill later, and a draft selects for one row a request after a prompt.
+
+    The hand-off words persist by stream in the region of the regular path's
+    workspaces, so that a captured graph replays their address."""
+    tensors = (q, q_scales, weights, seq_lens, block_table, index_k_cache)
+    fits = slot_order == "selection" and _fits_formats(
+        *tensors, page_size=page_size, topk=topk, q_len_per_req=q_len_per_req
+    )
+    if fits and warm_variants:
+        (wbuf,) = sparse_mla._persistent_topk_workspace(1, q.device, _allocate_words)
+        slots = torch.empty((1, int(TOPK)), dtype=torch.int32, device=q.device)
+        for reqs in range(1, MAX_REQS + 1):
+            for chain in sorted({1, q_len_per_req}):
+                compile_gluon_glm5_index_topk_gfx950(
+                    wbuf,
+                    *tensors,
+                    softmax_scale=softmax_scale,
+                    reqs=reqs,
+                    q_len_per_req=chain,
+                    out=slots,
+                    lens_out=slots[0],
+                    trace_buf=None,
+                )
+    if not (fits and _fits_shapes(q, seq_lens, block_table, q_len_per_req)):
+        return sparse_mla.launch_gluon_dsa_decode_topk_standard_gfx950(
+            q,
+            weights,
+            seq_lens,
+            block_table,
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=softmax_scale,
+            q_len_per_req=q_len_per_req,
+            index_k_cache=index_k_cache,
+            q_scales=q_scales,
+            seq_lens_2d=seq_lens_2d,
+            plan=plan,
+            out=out,
+            lens_out=lens_out,
+            slot_order=slot_order,
+        )
+    rows = q.shape[0]
+    if out is None:
+        out = torch.empty((rows, int(TOPK)), dtype=torch.int32, device=q.device)
+    if lens_out is None:
+        lens_out = torch.empty((rows,), dtype=torch.int32, device=q.device)
+    (wbuf,) = sparse_mla._persistent_topk_workspace(1, q.device, _allocate_words)
+    return launch_gluon_glm5_index_topk_gfx950(
+        wbuf,
+        q,
+        q_scales,
+        weights,
+        seq_lens,
+        block_table,
+        index_k_cache,
+        softmax_scale=softmax_scale,
+        q_len_per_req=q_len_per_req,
+        out=out,
+        lens_out=lens_out,
+        trace_buf=None,
+    )
