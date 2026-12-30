@@ -3,10 +3,13 @@
 Use the CPU benchmarks in `benchmarks/cpp/` for changes to indexing, load
 planning, read scheduling, buffer management, transfer routing and control frames.
 
-## Pull requests
+## Continuous integration
 
-Pull requests touching `tokenspeed-futuretensor/` run lint, Catch2 with ASan + UBSan
-and TSan in separate jobs, and a CPU comparison of the PR base and head.
+Pull requests and pushes to `main` that change `tokenspeed-futuretensor/` run lint,
+Catch2 with ASan + UBSan and TSan in separate jobs, and CPU benchmarks.
+The benchmarks compare the PR base and head or the tips of `main` before and
+after the push.
+
 The benchmark summary reports a simulated four-rank read plan and the median
 of ten Google Benchmark samples per revision. Positive time deltas mean slower
 execution. Timings on shared runners are informational. A failed benchmark or

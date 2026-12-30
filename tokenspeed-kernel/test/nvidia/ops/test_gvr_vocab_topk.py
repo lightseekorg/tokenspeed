@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.sampling._cute_dsl.vocab_topk import (
     _encode_vocab_keys,
     _pack_vocab_topk,
     _refine_vocab_cutoff,
+    cute_dsl_gvr_vocab_shard_topk,
 )
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import (
     _vocab_shard_topk_kernel,
@@ -118,6 +119,25 @@ def test_ties_strides_and_padding(dtype, scale):
     out = torch.empty((7, 35), dtype=torch.float32, device="cuda")[:, 1:33]
     _select(x, scale, out)
     _check(x, scale, out)
+
+
+def test_direct_call_refuses_skip_nan():
+    logits = torch.zeros((1, 8192), dtype=torch.bfloat16, device="cuda")
+    out = torch.empty((1, 32), device="cuda")
+    with pytest.raises(ValueError, match="ranks NaNs"):
+        cute_dsl_gvr_vocab_shard_topk(
+            logits,
+            16,
+            None,
+            0,
+            out,
+            softcap=None,
+            softcap_form=None,
+            vocab_mask=None,
+            values_out=None,
+            halo_out=None,
+            skip_nan=True,
+        )
 
 
 def test_fp32_low_mantissa_bits_break_a_cutoff_tie_across_tiles():

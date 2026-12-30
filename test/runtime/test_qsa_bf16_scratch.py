@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import os
 import sys
@@ -41,6 +42,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import tokenspeed.runtime.layers.attention.backends.paged.qsa as qsa_leaf
+from tokenspeed.runtime.cache.l3.factory import _kv_producer_options
 from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention import registry as attention_registry
@@ -49,6 +51,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
@@ -76,6 +79,7 @@ from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
     slots_for_attention,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 # Executed as a script by run_ci_suite: the test dir must be importable.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -179,10 +183,15 @@ def _recipe(
     kv_cache_dtype=FP8,
     chunk=2048,
     indexer_heads=1,
+    heads=(24, 2),
+    attn_tp_size=1,
+    block_topk=512,
+    numerics="auto",
+    batch_invariant=False,
     budget=512 << 20,
     recipe_class=Qwen4ExpRecipe,
 ):
-    """A real cache recipe: two QSA full-attention layers with 24/2 heads and,
+    """A real cache recipe: two QSA full-attention layers and,
     with ``speculative``, one QSA draft layer verifying three tokens."""
     layer_types = (FULL_ATTENTION, FULL_ATTENTION)
     width = 3 if speculative else 1
@@ -191,16 +200,39 @@ def _recipe(
         indexer_n_heads=indexer_heads,
         indexer_head_dim=8,
         indexer_compress_ratio=4,
+        indexer_budget=4 * block_topk,
     )
     spec = MHAConfig(
         backend_name="qsa",
-        num_attention_heads=24,
-        num_kv_heads=2,
+        num_attention_heads=heads[0],
+        num_kv_heads=heads[1],
         head_dim=256,
-        attn_tp_size=1,
+        attn_tp_size=attn_tp_size,
         cache_layer_types=layer_types,
         sliding_window_tokens=None,
     )
+    server_args = SimpleNamespace(
+        kv_offload_config=None,
+        block_size=64,
+        max_total_tokens=None,
+        speculative_num_draft_tokens=width,
+        speculative_eagle_topk=1,
+        speculative_draft_tree=False,
+        enable_replay_ssm=False,
+        mamba_ssm_dtype="float32",
+        disaggregation_mode=role,
+        enable_qsa_prefill_bf16_scratch=enabled,
+        chunked_prefill_size=chunk,
+        numerics=numerics,
+        batch_invariant_collectives=batch_invariant,
+    )
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(text_config=text_config),
+        hf_text_config=text_config,
+        num_attention_layers=len(layer_types),
+    )
+    qsa = QSAConfig.generate(server_args, model_config)
+    components = (spec,) if qsa is None else (spec, qsa)
     config = AttnConfig(
         device="cpu",
         dtype=torch.bfloat16,
@@ -216,7 +248,7 @@ def _recipe(
         speculative_num_draft_tokens=width,
         is_draft=False,
         draft_block_decode=False,
-        components=(spec,),
+        components=components,
     )
     draft_config = (
         replace(
@@ -228,24 +260,8 @@ def _recipe(
         else None
     )
     recipe_args = dict(
-        server_args=SimpleNamespace(
-            kv_offload_config=None,
-            block_size=64,
-            max_total_tokens=None,
-            speculative_num_draft_tokens=width,
-            speculative_eagle_topk=1,
-            speculative_draft_tree=False,
-            enable_replay_ssm=False,
-            mamba_ssm_dtype="float32",
-            disaggregation_mode=role,
-            enable_qsa_prefill_bf16_scratch=enabled,
-            chunked_prefill_size=chunk,
-        ),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(text_config=text_config),
-            hf_text_config=text_config,
-            num_attention_layers=len(layer_types),
-        ),
+        server_args=server_args,
+        model_config=model_config,
         attn_config=config,
         draft_model_config=(
             SimpleNamespace(num_attention_layers=1, hf_text_config=text_config)
@@ -323,6 +339,8 @@ def test_recipe_plans_the_route_the_kernel_package_picks(
     output_bytes = 2048 * 24 * 256 * 2
     assert (plan.nbytes == output_bytes) is reads_fp8_cache
     assert recipe.setup().fixed_workspace_bytes == plan.nbytes
+    automatic = _recipe(enabled=None).qsa_bf16_scratch_plan
+    assert automatic == (plan if reads_fp8_cache else None)
 
 
 @pytest.mark.parametrize(
@@ -344,6 +362,103 @@ def test_only_sm107_two_kv_head_prefill_reads_the_fp8_cache(
     platform = replace(current_platform(), vendor="nvidia", arch_version=arch)
     monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
     assert qsa_ops.qsa_prefill_reads_fp8_cache(*heads) is reads
+
+
+@pytest.mark.parametrize("heads,attn_tp_size", [((24, 2), 1), ((32, 4), 2)])
+def test_auto_prefill_reserves_only_the_direct_output(monkeypatch, heads, attn_tp_size):
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 7)
+    )
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+
+    def recipe(*flags):
+        args = parser.parse_args(flags)
+        return _recipe(
+            enabled=args.enable_qsa_prefill_bf16_scratch,
+            heads=heads,
+            attn_tp_size=attn_tp_size,
+            speculative=True,
+        )
+
+    automatic = recipe()
+    plan = automatic.qsa_bf16_scratch_plan
+    assert plan is not None and plan.reads_fp8_cache
+    assert plan.nbytes == MIN_ROWS * (heads[0] // attn_tp_size) * 256 * 2
+    ordinary = recipe("--disable-qsa-prefill-bf16-scratch")
+    assert automatic.workspace_bytes() == ordinary.workspace_bytes() + plan.nbytes
+    assert plan == recipe("--enable-qsa-prefill-bf16-scratch").qsa_bf16_scratch_plan
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"chunk": -1},
+        {"chunk": MIN_ROWS - 1},
+        {"role": "decode"},
+        {"kv_cache_dtype": torch.bfloat16},
+        {"indexer_heads": None},
+        {"attn_tp_size": 2},  # 24/2 heads globally, only 12/1 per rank.
+        {"block_topk": 2048},
+        {"numerics": "rl-bitwise"},
+        {"batch_invariant": True},
+    ],
+)
+def test_auto_prefill_leaves_other_calls_unreserved(monkeypatch, options):
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 7)
+    )
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    assert _recipe(enabled=None, **options).qsa_bf16_scratch_plan is None
+
+
+@pytest.mark.parametrize(
+    "role,enabled,expected",
+    [
+        ("null", None, True),
+        ("null", False, False),
+        ("prefill", None, False),
+        ("decode", None, False),
+        ("prefill", True, True),
+        ("decode", True, True),
+    ],
+)
+def test_qsa_prefill_policy_in_kv_identity(monkeypatch, role, enabled, expected):
+    # A decode holder can run on different hardware from the prefill producer.
+    arch = ArchVersion(10, 0) if role == "decode" else ArchVersion(10, 7)
+    platform = replace(current_platform(), vendor="nvidia", arch_version=arch)
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    args = ServerArgs(
+        model="unused",
+        device="cpu",
+        disaggregation_mode=role,
+        enable_qsa_prefill_bf16_scratch=enabled,
+    )
+    plan = _recipe(enabled=enabled, role=role).qsa_bf16_scratch_plan
+    assert (plan is not None) is (expected and role != "decode")
+
+    resolved = attention_registry._resolve_qsa_prefill_policy(
+        args.enable_qsa_prefill_bf16_scratch, plan
+    )
+    assert resolved is expected
+    args.enable_qsa_prefill_bf16_scratch = resolved
+    options = _kv_producer_options(args, draft_dtype="", plugin_runtime_config=False)
+    if expected:
+        assert options["enable_qsa_prefill_bf16_scratch"] is True
+    else:
+        assert "enable_qsa_prefill_bf16_scratch" not in options
+
+
+def test_auto_prefill_preserves_sparse_kernel_override(monkeypatch):
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 7)
+    )
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    monkeypatch.setenv(
+        "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION", "flashinfer"
+    )
+    assert _recipe(enabled=None).qsa_bf16_scratch_plan is None
 
 
 def test_recipe_reserves_nothing_on_the_decode_role_or_when_off():
@@ -372,9 +487,9 @@ def test_families_without_qsa_layers_refuse_the_scratch():
     # has no QSA layers.
     with pytest.raises(ValueError, match="serves QSA sparse-attention models"):
         _recipe(enabled=True, recipe_class=QwenGDNRecipe).qsa_bf16_scratch_plan
-    assert (
-        _recipe(enabled=False, recipe_class=QwenGDNRecipe).qsa_bf16_scratch_plan is None
-    )
+    for enabled in (None, False):
+        recipe = _recipe(enabled=enabled, recipe_class=QwenGDNRecipe)
+        assert recipe.qsa_bf16_scratch_plan is None
 
 
 # ---------------------------------------------------------------------------
@@ -563,12 +678,12 @@ def kernels(monkeypatch):
 
 def test_leaf_allocates_the_reserved_plan_once(kernels):
     root, router = _root(_config())
-    assert not root.uses_logical_qsa_prefill
+    assert not root.uses_logical_qsa_prefill(MIN_ROWS)
     leaf = router.leaves[FULL_ATTENTION]
     plan = _plan(reads_fp8_cache=False)
     # Exactly the reserved bytes: the page map takes none of its own.
     assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes
-    assert not root.uses_logical_qsa_prefill
+    assert not root.uses_logical_qsa_prefill(MIN_ROWS)
     scratch = leaf._bf16_scratch
     k_address = scratch.k.data_ptr()
     # Padded slots address scratch page 0, which the copy never writes.
@@ -835,9 +950,13 @@ def test_direct_route_attends_the_fp8_cache_without_a_copy(kernels):
     root, router = _root(_config(heads=heads))
     plan = _plan(reads_fp8_cache=True, heads=heads)
     # Only the output is reserved.
-    assert not root.uses_logical_qsa_prefill
+    assert not root.uses_logical_qsa_prefill(MIN_ROWS)
     assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes == 4096 * 24 * 256 * 2
-    assert root.uses_logical_qsa_prefill
+    assert not root.uses_logical_qsa_prefill(256)
+    assert not root.uses_logical_qsa_prefill(MIN_ROWS - 1)
+    assert root.uses_logical_qsa_prefill(MIN_ROWS)
+    assert root.uses_logical_qsa_prefill(plan.max_rows)
+    assert not root.uses_logical_qsa_prefill(plan.max_rows + 1)
     scratch = router.leaves[FULL_ATTENTION]._bf16_scratch
     forward = _Forward(router, [(1000, 1400), (0, 600), (37, 100)], seed=1, heads=heads)
     output = forward.run(root)
@@ -968,21 +1087,31 @@ def test_contexts_at_and_past_the_capacity(kernels):
     assert torch.equal(output, forward.fp8_reference())
 
 
-def test_mixed_batches_keep_the_fp8_path(kernels):
-    root, router = _root(_config())
-    root.preallocate_qsa_bf16_scratch(_plan(reads_fp8_cache=False))
-    # The prefill's 2500 rows would qualify alone, but the decode request in
-    # the same forward has no host lengths to size a copy by.
+@pytest.mark.parametrize("reads_fp8_cache", [False, True])
+def test_mixed_batches_keep_the_fp8_path(kernels, reads_fp8_cache):
+    heads = (24, 2) if reads_fp8_cache else (2, 1)
+    root, router = _root(_config(heads=heads))
+    root.preallocate_qsa_bf16_scratch(
+        _plan(reads_fp8_cache=reads_fp8_cache, heads=heads)
+    )
+    # Only the prefill has host lengths. Its 2500 rows would qualify alone.
     mixed = _Forward(
-        router, [(100, 2500), (900, 1)], seed=6, mode=ForwardMode.MIXED, num_extends=1
+        router,
+        [(100, 2500), (900, 1)],
+        seed=6,
+        mode=ForwardMode.MIXED,
+        num_extends=1,
+        heads=heads,
     )
     output = mixed.run(root)
-    assert kernels.copy.count == 0 and kernels.fp8_path.count == 1
+    assert kernels.copy.count == kernels.direct.count == 0
+    assert kernels.fp8_path.count == 1
     assert torch.equal(output, mixed.fp8_reference())
-    # The next pure extend sizes its copy by its own lengths again.
-    forward = _Forward(router, [(100, 2500), (0, 600)], seed=7)
+    # The next pure extend uses its own lengths again.
+    forward = _Forward(router, [(100, 2500), (0, 600)], seed=7, heads=heads)
     output = forward.run(root)
-    assert kernels.copy.count == 1 and kernels.fp8_path.count == 1
+    assert kernels.fp8_path.count == 1
+    assert (kernels.direct if reads_fp8_cache else kernels.copy).count == 1
     assert torch.equal(output, forward.fp8_reference())
 
 
@@ -1202,9 +1331,15 @@ _HEADS = [(24, 2), (12, 1), (6, 1)]
 
 
 @requires_cute_qsa
-# The default FP8 prefill kernel (FlashInfer FA2), and the CuTe kernel's FP8
-# path a kernel override selects for prefill too.
-@pytest.mark.parametrize("override", [None, "cute_dsl_blackwell_qsa_sparse_attention"])
+# Compare readers with BF16 queries and probabilities. The SM107 default
+# with twelve queries per KV head quantizes both operands to FP8.
+@pytest.mark.parametrize(
+    "override",
+    [
+        "flashinfer_fa2_fp8_qsa_sparse_attention",
+        "cute_dsl_blackwell_qsa_sparse_attention",
+    ],
+)
 @pytest.mark.parametrize("heads", _HEADS)
 def test_scratch_matches_the_fp8_prefill_path(heads, override):
     scratch = QSABf16PrefillScratch(

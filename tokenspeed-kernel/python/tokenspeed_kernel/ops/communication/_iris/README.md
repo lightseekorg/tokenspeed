@@ -267,6 +267,10 @@ window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
 column-split intermediate exchange and each forward's last gather keep their
 exit waits.
 
+The MoE input gather copies a 2048-byte packet tile with two 64-lane
+subgroups at 16 bytes per lane on TP4 and for TP8 MXFP4. TP8 BF16 retains
+four subgroups. Both launches use the same packet layout and peer waits.
+
 The column-owned path completes routes in one launch with its own mailboxes
 and per-(token, owner) stages. Rank q sums
 the partials of columns [512q, 512q + 512) of every route and publishes them
@@ -275,6 +279,35 @@ and sums all columns. The final BF16 sum preserves the sign of zero through
 the two-shot window (up to 43 rows). Only a full two-shot heap serves larger
 batches on this path. For rows 44 through 64, it converts negative zero to
 positive zero to match the token-owner gather.
+
+At TP4 with EP4, one launch normalizes and sums each token's local routes and
+reduces the sums across the ranks with a Lamport two-shot. It serves the rows
+past the one-shot window, from 44 through 256 in multiples of 4. Other counts
+keep the separate sum and all-reduce. It adds the ranks in the order of the
+collective it replaces, so the result is the same bit for bit: in pairs like
+the plain two-shot, or in rank order like the pull reduce-scatter for owned
+rows, except that a negative zero from the pull becomes zero here. Its
+mailboxes are separate and take at most 12 MiB on each GPU: three stages of
+both phases for 256 rows. Owned-row layers (from 192 rows) run only
+the reduce-scatter phase and ignore `exit_wait`. The launch pushes its sums
+into the peers' mailboxes, so no peer reads its buffers. Every rank owns at
+least one row and returns only after the parts of all three peers have arrived.
+A peer sends its part after its earlier launches, so its reads of the MoE-input
+packet have ended by then.
+
+For TP4 prefill with BF16 exchanges and FP8 attention, Muse can offer a
+return destination when all four ranks own the same number of rows.
+The QKVG projection occupies the first 18,432 elements per owned row
+of the producer buffer. The next contiguous region
+holds all 8,192 head features per owned row, so gating can read the
+projection's original gate columns. The QKVG transpose waits at entry and
+exit before senders can reuse the return region. After write-through stores,
+`iris_join_owner_heads` advances both epochs of the regular return exchange
+before consumption. Startup gates one local row from the producer because
+the Iris heap can select a different Triton specialization than the copied
+gate and exchange output. The caller reads the result on the same stream and
+consumes it before the next transpose. Unsupported schedules copy out the
+gate and use the regular exchange. This placement requires eager execution.
 
 The owned-row prefill collectives (the QKVG all-to-all and the attention and
 expert reduce-scatters) take an explicit payload encoding. `bf16` pulls the

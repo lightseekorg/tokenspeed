@@ -365,7 +365,7 @@ def test_weekly_schedule_and_failure_resume_contract():
     upload = reusable["jobs"]["stage"]["steps"][-1]
     assert upload["if"] == "always()" and upload["with"]["overwrite"] is True
     assert reusable["jobs"]["stage"]["steps"][0]["with"]["persist-credentials"] is False
-    for component in ("scheduler", "mla"):
+    for component in ("scheduler", "mla", "futuretensor"):
         pipeline = yaml.safe_load(
             (ROOT / f".github/workflows/release-{component}.yml").read_text()
         )
@@ -865,6 +865,7 @@ def version_repository(release_module, tmp_path, monkeypatch):
         *sum(release_module.PR_FILES.values(), []),
         release_module.PROJECTS["tokenspeed-scheduler"],
         release_module.PROJECTS["tokenspeed-mla"],
+        release_module.PROJECTS["tokenspeed-futuretensor"],
         "tokenspeed-kernel/python/requirements/cuda-thirdparty.txt",
     }:
         path = source / name
@@ -1049,6 +1050,103 @@ def test_version_fast_forward_refuses_main_race(
     with pytest.raises(release_module.subprocess.CalledProcessError):
         controller.fast_forward_version("amd", pr)
     assert command("git", "ls-remote", "origin", "refs/heads/main").split()[0] == other
+
+
+def test_version_pr_ignores_closed_pr_from_previous_attempt(
+    release_module, version_repository, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    command = release_module.command
+    base = command("git", "rev-parse", "HEAD")
+    bare = tmp_path / "origin.git"
+    command("git", "clone", "--bare", str(version_repository), str(bare))
+    command("git", "remote", "add", "origin", str(bare))
+    package = "futuretensor"
+    current = release_module.read_version(package)
+    version = release_module.next_version(current, current, "")
+    controller = release_module.FutureTensorRelease(
+        tmp_path / "state.json", "futuretensor-version"
+    )
+    controller.state.update(
+        versions={package: version},
+        initial_versions={package: current},
+        stages={"futuretensor-version": {"base": base}},
+    )
+    branch = controller.pr_branch("futuretensor-version", version)
+    title = controller.pr_title("futuretensor-version", version)
+    prs = [
+        {
+            "number": 5401,
+            "state": "CLOSED",
+            "headRefName": branch,
+            "headRefOid": "a" * 40,
+            "baseRefOid": "b" * 40,
+            "title": title,
+            "body": controller.pr_body,
+        }
+    ]
+    head = None
+
+    def fake_command(*args, **kwargs):
+        nonlocal head
+        if args[:3] == ("gh", "pr", "list"):
+            state = args[args.index("--state") + 1]
+            ref = args[args.index("--head") + 1]
+            rows = [
+                {"number": pr["number"]}
+                for pr in prs
+                if pr["headRefName"] == ref
+                and (state == "all" or pr["state"].lower() == state)
+            ]
+            return json.dumps(rows)
+        if args[:3] == ("gh", "pr", "create"):
+            head = command("git", "rev-parse", "HEAD")
+            body = Path(args[args.index("--body-file") + 1]).read_text()
+            prs.append(
+                {
+                    "number": 5402,
+                    "state": "OPEN",
+                    "headRefName": branch,
+                    "headRefOid": head,
+                    "baseRefOid": base,
+                    "title": args[args.index("--title") + 1],
+                    "body": body,
+                }
+            )
+            return "https://github.com/lightseekorg/tokenspeed/pull/5402"
+        if args[:3] == ("gh", "pr", "view"):
+            pr = next(pr for pr in prs if pr["number"] == int(args[3]))
+            fields = args[args.index("--json") + 1].split(",")
+            values = {
+                "state": pr["state"],
+                "headRefOid": pr["headRefOid"],
+                "baseRefOid": pr["baseRefOid"],
+                "mergeCommit": {"oid": pr["headRefOid"]},
+                "isDraft": False,
+                "reviewDecision": "",
+                "mergeable": "MERGEABLE",
+                "title": pr["title"],
+                "body": pr["body"],
+            }
+            # Model the fast-forward merge observed on the next poll.
+            if "mergeable" in fields and pr["state"] == "OPEN":
+                values["state"] = "MERGED"
+            return json.dumps({name: values[name] for name in fields})
+        return command(*args, **kwargs)
+
+    real_run = release_module.subprocess.run
+
+    def fake_run(args, *pos, **kwargs):
+        if list(args)[:2] == ["pre-commit", "run"]:
+            return release_module.subprocess.CompletedProcess(args, 0)
+        return real_run(args, *pos, **kwargs)
+
+    monkeypatch.setattr(release_module, "command", fake_command)
+    monkeypatch.setattr(release_module.subprocess, "run", fake_run)
+    assert controller.pr("futuretensor-version") == head
+    assert [pr["number"] for pr in prs] == [5401, 5402]
+    assert controller.state["stages"]["futuretensor-version"]["pr"] == 5402
+    assert release_module.read_version(package) == version
 
 
 @pytest.mark.parametrize("component", ["mla"])
@@ -1304,7 +1402,7 @@ def test_component_failed_publication_blocks_dependency_and_resumes_same_run(
     )
 
 
-@pytest.mark.parametrize("component", ["scheduler", "mla"])
+@pytest.mark.parametrize("component", ["scheduler", "mla", "futuretensor"])
 def test_component_version_rerun_keeps_reservation(
     release_module, version_repository, tmp_path, monkeypatch, component
 ):
@@ -1316,8 +1414,11 @@ def test_component_version_rerun_keeps_reservation(
     controller_type = {
         "scheduler": release_module.SchedulerRelease,
         "mla": release_module.MLARelease,
+        "futuretensor": release_module.FutureTensorRelease,
     }[component]
-    package = f"tokenspeed-{component}"
+    package = (
+        "futuretensor" if component == "futuretensor" else f"tokenspeed-{component}"
+    )
     current = release_module.read_version(package)
     expected = release_module.next_version(current, current, "")
     reserved = []

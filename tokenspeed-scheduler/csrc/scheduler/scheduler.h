@@ -57,6 +57,7 @@
 #include "scheduler/kv_event_reconciler.h"
 #include "scheduler/lone_request_recovery.h"
 #include "scheduler/operations/cache.h"
+#include "scheduler/prefill_decode_pacer.h"
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
@@ -982,23 +983,6 @@ private:
                                std::vector<WriteBackOperation>& write_back_operations);
     void buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                         std::vector<WriteBackOperation>& write_back_operations);
-    // True when a local-prefill candidate has been held back by the
-    // prefill/decode interval for prefill_decode_interval rounds: in total,
-    // or since its last chunk ran under max_consecutive_prefill_rounds
-    // (docs/design/scheduler.md §3.3).
-    bool prefillDeferralExhausted(std::span<Request* const> candidates) const;
-    // Whether an overdue prompt may suspend the interval this round:
-    // always without max_consecutive_prefill_rounds; with it, only until a
-    // run of back-to-back prefill rounds reaches the cap.
-    bool prefillSuspensionAllowed() const;
-    // Whether enough candidates are ready to decode (PrefillDone or
-    // Decoding) for the interval to be owed this round: always without
-    // prefill_interval_min_decoding; with it, at least that many.
-    bool intervalDecodingThresholdMet(std::span<Request* const> candidates) const;
-    // Below the threshold, whether the round owes a decode round anyway:
-    // once the run of back-to-back prefill rounds holding a decode back has
-    // reached max_consecutive_prefill_rounds.
-    bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark(std::int64_t extra_parents) const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
@@ -1095,19 +1079,14 @@ private:
     std::int64_t plan_calls_{0};
     std::string forced_victim_id_;
 
-    // prefill_decode_interval: reset by a prefill round, counted down by a
-    // decode round. Derived from the plans alone, so mirrored ranks agree.
-    std::int32_t prefill_deferral_rounds_left_{0};
-    // prefill_decode_min_interval: the same clock, but no overdue prompt
-    // suspends it.
-    std::int32_t prefill_min_rounds_left_{0};
-    // max_consecutive_prefill_rounds: back-to-back prefill rounds that held
-    // a decode back (saturating at the cap), and whether the current
-    // interval was owed by a run that reached the cap (no overdue prompt
-    // suspends it until it has been paid). Derived from the plans and the
-    // candidates, identical on every rank, like the interval.
-    std::int32_t consecutive_prefill_rounds_{0};
-    bool prefill_interval_held_{false};
+    // Fused-role prefill/decode pacing state (docs/design/scheduler.md §3.3).
+    // Derived from round states and outcomes alone, so mirrored ranks agree.
+    PrefillDecodePacer pacer_{PrefillDecodePacer::Config{
+        .prefill_decode_interval = config_.prefill_decode_interval,
+        .prefill_decode_min_interval = config_.prefill_decode_min_interval,
+        .max_consecutive_prefill_rounds = config_.max_consecutive_prefill_rounds,
+        .prefill_interval_min_decoding = config_.prefill_interval_min_decoding,
+    }};
 
     // Consecutive stalled rounds (trackStalledRounds); 0 after any round
     // that schedules work, leaves work in flight or aborts a request (the

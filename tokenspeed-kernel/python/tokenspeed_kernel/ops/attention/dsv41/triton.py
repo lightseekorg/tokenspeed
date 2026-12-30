@@ -6849,6 +6849,102 @@ def finish_write_selection(rows, pool, out, slots, short_rows_unscored):
 
 
 @triton.jit(
+    do_not_specialize=["indices_stride", "scores_stride", "pool_k"],
+    do_not_specialize_on_alignment=[
+        "ends_ptr",
+        "blocks_ptr",
+        "block_lengths_ptr",
+    ],
+)
+def _finish_write_candidates(
+    indices_ptr,
+    scores_ptr,
+    ends_ptr,
+    blocks_ptr,
+    block_lengths_ptr,
+    indices_stride,
+    scores_stride,
+    pool_k,
+    pool_block: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, pool_block)
+    # Candidate IDs carry no score order; publish them ascending.
+    ids = _finished_ids(
+        indices_ptr,
+        scores_ptr,
+        ends_ptr,
+        indices_ptr,
+        row,
+        col,
+        indices_stride,
+        scores_stride,
+        0,
+        pool_k,
+        0,
+        1,
+        False,
+        False,
+    )
+    tl.store(blocks_ptr + row * pool_k + col, ids, col < pool_k)
+    tl.store(block_lengths_ptr + row, tl.sum((ids >= 0).to(tl.int32)))
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def finish_write_candidates(
+    pool: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    blocks: torch.Tensor,
+    block_lengths: torch.Tensor,
+) -> None:
+    """Finish candidate-block picks straight into caller-owned outputs.
+
+    Bit-identical to the candidate-pool branch of ``finish_write_selection``,
+    allowing candidate-block extraction to run asynchronously after row picks
+    and physical slots have already been published.
+
+    Args:
+        pool: Tuple ``(indices, scores, ends)`` of candidate-block picks with
+            ``indices`` int32 ``[rows, pool_k]``, ``scores`` BF16/FP32
+            ``[rows, width]``, and ``ends`` int32 ``[rows]``.
+        blocks: Contiguous int32 ``[rows, pool_k]`` destination for ascending
+            candidate block IDs padded with ``-1``.
+        block_lengths: Contiguous int32 ``[rows]`` destination for valid
+            candidate block counts.
+    """
+    pool_indices, pool_scores, pool_ends = pool
+    n, pool_k = pool_indices.shape
+    if (
+        pool_k == 0
+        or blocks.shape != (n, pool_k)
+        or block_lengths.shape != (n,)
+        or not blocks.is_contiguous()
+        or not block_lengths.is_contiguous()
+    ):
+        raise ValueError("candidate outputs disagree with the picks they finish")
+    if n == 0:
+        return
+    enable_pdl = pdl_enabled()
+    kernel_launcher(_finish_write_candidates, (n,))(
+        pool_indices,
+        pool_scores,
+        pool_ends,
+        blocks,
+        block_lengths,
+        pool_indices.stride(0),
+        pool_scores.stride(0),
+        pool_k,
+        pool_block=triton.next_power_of_2(pool_k),
+        enable_pdl=enable_pdl,
+        num_warps=8,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+@triton.jit(
     do_not_specialize=[
         "BS",
         "ACTUAL",
@@ -9183,6 +9279,10 @@ def _finish_write_selection_variants(args):
 register_triton_warmup(
     _finish_write_selection,
     variants=_finish_write_selection_variants,
+)
+register_triton_warmup(
+    _finish_write_candidates,
+    variants=({"pool_block": _SELECTION_BLOCKS},),
 )
 register_triton_warmup(
     _reduce_blocks,

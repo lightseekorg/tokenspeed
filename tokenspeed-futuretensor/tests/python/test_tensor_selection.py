@@ -59,3 +59,13 @@ def test_selected_size_counts_only_the_requested_rows_of_a_part(machine, save):
     table = torch.zeros((5, 3), dtype=torch.int16)
     loader = machine.prepare(save({"table": table}), row_ranges={"table": (1, 3)})
     assert loader.selected_tensor_size == table[1:3].nbytes
+    assert loader.checkpoint_shapes() == {"table": (5, 3)}
+
+
+@pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="requires packed F4 support")
+def test_checkpoint_shapes_include_unselected_logical_f4_values(machine, tmp_path):
+    header = {"packed": {"dtype": "F4", "shape": [2, 6], "data_offsets": [0, 6]}}
+    path = write_safetensors(tmp_path / "packed.safetensors", header, bytes(6))
+    loader = machine.prepare(path, tensor_filter=[])
+    assert loader.checkpoint_shapes() == {"packed": (2, 6)}
+    assert loader.get_tensor_metadata("packed")[1] == (2, 3)

@@ -506,6 +506,7 @@ class TritonSamplingBackend(SamplingBackend):
             ids,
             values,
             logprob_values,
+            skip_nan=False,
         )
         return ids, values, logprob_values
 

@@ -753,13 +753,6 @@ def test_draft_forward_graph_and_context_seeding(
             SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()
         )
     adapter.load_weights(_draft_checkpoint(adapter.model).items())
-    if hidden_size == 5120:
-        assert [
-            layer.hc_attn_packed_weight is not None for layer in adapter.model.layers
-        ] == [False, True, True]
-        assert all(
-            layer.hc_ffn_packed_weight is not None for layer in adapter.model.layers
-        )
     # The target lends its BF16 embedding and head; the draft's own are placeholders.
     adapter.set_embed_and_head(
         *(
@@ -773,6 +766,15 @@ def test_draft_forward_graph_and_context_seeding(
             module.quant_method.process_weights_after_loading(module)
         elif isinstance(module, MoELayer):
             module.process_weights_after_loading(module)
+    for layer in model.layers:
+        layer.prepare_decode_mhc_weights()
+    if hidden_size == 5120:
+        assert [layer.hc_attn_packed_weight is not None for layer in model.layers] == [
+            False,
+            True,
+            True,
+        ]
+        assert all(layer.hc_ffn_packed_weight is not None for layer in model.layers)
     # Three stage fields over eight 64-row pages; page 0 is the null page.
     windows = torch.zeros(3, 8, 64, 512, dtype=torch.bfloat16, device="cuda:0")
     pool = SimpleNamespace(dspark_kv=lambda stage: windows[stage])

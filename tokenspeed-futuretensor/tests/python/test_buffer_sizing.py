@@ -22,6 +22,8 @@ def resolve(sizes, *, offset=PAGE, **settings):
                     chunk_size=PAGE,
                     io_depth=2,
                     max_local_world_size=1,
+                    mooncake_ranks=0,
+                    memory_fraction=0.5,
                     staging_budget=GIB,
                     device_budget=GIB,
                     staging_buffer_size=None,
@@ -64,6 +66,15 @@ def test_default_device_buffer(sizes, device_budget, aligned_maximum_tensor_size
     sizes = resolve(sizes, device_budget=device_budget)
     assert sizes.largest_aligned_tensor == aligned_maximum_tensor_size
     assert sizes.device_buffer_size == device_buffer_size
+
+
+def test_mooncake_window_scales_with_readers_within_the_shared_budget():
+    settings = dict(chunk_size=8 * MIB, io_depth=128, mooncake_ranks=8)
+    sizes = [GIB] * 256
+    assert resolve(sizes, device_budget=32 * GIB, **settings).device_buffer_size == 16 * GIB
+    assert resolve([GIB] * 95, device_budget=50 * GIB, **settings).device_buffer_size == 2 * GIB + 512 * MIB
+    assert resolve(sizes, device_budget=7 * GIB + 1, **settings).device_buffer_size == 7 * GIB
+    assert resolve(sizes, device_budget=32 * GIB, device_buffer_size=4 * GIB, **settings).device_buffer_size == 4 * GIB
 
 
 def test_explicit_sizes_are_taken_as_they_are():

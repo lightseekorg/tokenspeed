@@ -1172,12 +1172,31 @@ if current_platform().is_amd:
             gather_index_candidates,
         )
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
+            gluon_dsa_row_bounded_candidates_gfx950,
             gluon_dsa_row_bounded_logical_topk_gfx950,
+            row_bounded_candidates_supported,
         )
 
         if not 0 < topk <= 2048:
             raise ValueError("gfx950 owned-page top-k supports at most 2048 candidates")
         select_width = next(width for width in (512, 1024, 2048) if width >= topk)
+        if (
+            scores_out is not None
+            and not ascending
+            and select_width == topk
+            and row_bounded_candidates_supported(scores, topk)
+        ):
+            # The selection gathers its candidates' positions and scores in
+            # the same launch.
+            return gluon_dsa_row_bounded_candidates_gfx950(
+                scores,
+                lengths,
+                positions,
+                page_size=page_size,
+                topk=topk,
+                scores_out=scores_out,
+                warm_variants=is_warming_up(),
+            )
         # Owned rows are a fraction of the table-wide scores buffer.
         offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx950(
             scores,

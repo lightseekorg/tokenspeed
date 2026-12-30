@@ -355,6 +355,7 @@ class QSAAttnBackend(MHAAttnBackend):
                 self._bf16_scratch is not None
                 and max_seqlen_q is None
                 and ctx.draft_narrowing is None
+                and self._bf16_scratch.plan.supports_rows(rows)
             ):
                 output = self._bf16_scratch.attention(
                     q,

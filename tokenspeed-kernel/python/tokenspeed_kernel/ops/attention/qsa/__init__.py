@@ -402,6 +402,42 @@ def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
     )
 
 
+def prefer_qsa_block_prefill(
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    q_dtype: torch.dtype,
+    page_size: int,
+    block_size: int,
+    block_topk: int,
+) -> bool:
+    """Decide at startup whether to prefer grouped prefill over E4M3 KV.
+
+    Head counts are per rank, head_dim is the shared Q/K/V width, and
+    q_dtype is the query dtype. Page and block sizes count tokens and
+    block_topk counts selected blocks per query.
+
+    Return True to reserve the direct reader's output. Actual tensor
+    layouts and visible context are checked again at dispatch.
+    """
+    if not qsa_prefill_reads_fp8_cache(q_heads, kv_heads) or q_dtype != torch.bfloat16:
+        return False
+    # Grouped prefill bypasses ordinary sparse attention and its overrides.
+    if resolve_kernel_override("attention", "qsa_sparse_attention", None) is not None:
+        return False
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qsa_byte_union_geometry,
+    )
+
+    return can_use_cute_dsl_qsa_byte_union_geometry(
+        head_dim=head_dim,
+        page_size=page_size,
+        block_size=block_size,
+        block_topk=block_topk,
+    )
+
+
 def qsa_block_prefill_if_supported(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1209,6 +1245,7 @@ import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
 
 
 __all__ = [
+    "prefer_qsa_block_prefill",
     "qsa_bf16_kv_scratch",
     "qsa_bf16_scratch_pages",
     "qsa_block_prefill_if_supported",

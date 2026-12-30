@@ -51,6 +51,7 @@
 #include "scheduler/operations/group_demands.h"
 #include "scheduler/operations/prefill_chunk.h"
 #include "scheduler/operations/progress.h"
+#include "scheduler/prefill_decode_pacer.h"
 #include "scheduler/request.h"
 #include "utils.h"
 
@@ -2629,53 +2630,42 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
 // mixed mode prefill work runs alone, and decodes get a round only when no
 // prefill scheduled.
 //
-// With prefill_decode_interval N, a round that schedules a prefill chunk owes
-// the running decodes N decode rounds: until they have run, decodes are
-// scheduled first, and a round that scheduled any skips the prefill phases.
-// A round with no decode to schedule runs prefill work as usual, so the
-// engine never idles to honor the interval. No prompt is held back more
-// than N rounds in total, across its chunks and other prompts' intervals: a
-// prompt held back N rounds suspends the interval, and the round runs as if
-// none were owed.
-//
-// prefill_decode_min_interval M is owed the same way, but nothing suspends
-// it: an overdue prompt's chunks alternate with M decode rounds instead of
-// running back to back.
-// With max_consecutive_prefill_rounds K, the suspension is bounded instead:
-// an overdue prompt suspends the interval only until K prefill rounds have
-// run back to back; the round that reaches K owes the decodes the whole
-// interval again, which no overdue prompt can suspend. In exchange the
-// held-back count restarts whenever a prompt's chunk runs, so the N-round
-// bound applies to each chunk, not to the prompt in total.
-// With prefill_interval_min_decoding T (which requires K), N and M (held or
-// not) are owed only while at least T requests are ready to decode before
-// the round. With fewer, K still bounds the run: once K prefill rounds in a
-// row have held a decode back, the next round owes one decode round, which
-// ends the run; otherwise the round runs as if none were owed. The counters
-// follow its plan as for any other round.
+// When pacing is configured, PrefillDecodePacer decides whether this round
+// owes decodes ahead of local prefill (docs/design/scheduler.md §3.3).
 void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                                std::vector<WriteBackOperation>& write_back_operations) {
     ProfileSpan profile_span{"Scheduler::buildFusedPlan"};
     maybeForceRetraction(build, candidates, write_back_operations);
 
     const bool new_prompts_sealed = scheduleReadmission(feedback, build, candidates);
-    const bool interval_owes_decodes =
-        intervalDecodingThresholdMet(candidates)
-            ? (prefill_min_rounds_left_ > 0 || (prefill_deferral_rounds_left_ > 0 &&
-                                                !(prefillSuspensionAllowed() && prefillDeferralExhausted(candidates))))
-            : prefillRunCappedBelowThreshold();
-    // The prompts waiting for a prefill chunk before this round: the ones
-    // whose chunk the round runs restart their held-back count below.
+    std::int64_t ready_decoding_count = 0;
+    // The prompts waiting for a prefill chunk before this round: under bounded
+    // suspension, the ones whose chunk runs restart their held-back count below.
     std::vector<Request*> waiting_prefill;
-    // Whether a request was ready to decode before this round: a prefill
-    // round stalls a decode only then.
-    bool decodes_waiting = false;
-    if (config_.max_consecutive_prefill_rounds > 0) {
-        std::ranges::copy_if(candidates, std::back_inserter(waiting_prefill), [](const Request* request) {
-            return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>();
+    bool interval_owes_decodes = false;
+    if (pacer_.Enabled()) {
+        bool has_overdue_prefill = false;
+        if (pacer_.ReadsReadyDecodingCount() || pacer_.ResetsDeferredRoundsOnPrefill()) {
+            for (Request* request : candidates) {
+                if (request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>()) {
+                    ++ready_decoding_count;
+                } else if (request->IsAnyOf<fsm::Submitted, fsm::Prefilling>()) {
+                    waiting_prefill.push_back(request);
+                    if (!has_overdue_prefill && pacer_.IsPrefillOverdue(request->PrefillDeferredRounds())) {
+                        has_overdue_prefill = true;
+                    }
+                }
+            }
+        } else if (pacer_.CanSuspendWithOverduePrefill()) {
+            has_overdue_prefill = std::ranges::any_of(candidates, [this](const Request* request) {
+                return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>() &&
+                       pacer_.IsPrefillOverdue(request->PrefillDeferredRounds());
+            });
+        }
+        interval_owes_decodes = pacer_.OwesDecodeRound(PrefillDecodePacer::RoundState{
+            .ready_decoding_count = CheckedInt32(ready_decoding_count),
+            .has_overdue_prefill = has_overdue_prefill,
         });
-        decodes_waiting = std::ranges::any_of(
-            candidates, [](const Request* request) { return request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>(); });
     }
     if (config_.enable_mixed_prefill_decode) {
         // The decode batch's prefill reserve exists to protect a prefill that
@@ -2729,60 +2719,13 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
             request->ResetPrefillDeferred();
         }
     }
-    if (build.pushed_prefill) {
-        prefill_deferral_rounds_left_ = config_.prefill_decode_interval;
-        prefill_min_rounds_left_ = config_.prefill_decode_min_interval;
-    } else if (build.pushed_decode) {
-        prefill_deferral_rounds_left_ = std::max(prefill_deferral_rounds_left_ - 1, 0);
-        prefill_min_rounds_left_ = std::max(prefill_min_rounds_left_ - 1, 0);
+    if (pacer_.Enabled()) {
+        pacer_.RecordRound(PrefillDecodePacer::RoundOutcome{
+            .pushed_prefill = build.pushed_prefill,
+            .pushed_decode = build.pushed_decode,
+            .decodes_waiting = ready_decoding_count > 0,
+        });
     }
-    if (config_.max_consecutive_prefill_rounds > 0) {
-        // A round that decodes ends the run (in mixed mode, even beside a
-        // prefill chunk), and so does one with no decode to hold back: a run
-        // of prefill while nothing decodes stalls nothing. A run that
-        // reaches the cap holds the interval its last round started until
-        // the decodes have been paid.
-        if (build.pushed_decode || !decodes_waiting) {
-            consecutive_prefill_rounds_ = 0;
-        } else if (build.pushed_prefill) {
-            consecutive_prefill_rounds_ =
-                std::min(consecutive_prefill_rounds_ + 1, config_.max_consecutive_prefill_rounds);
-        }
-        if (build.pushed_prefill && consecutive_prefill_rounds_ >= config_.max_consecutive_prefill_rounds) {
-            prefill_interval_held_ = true;
-        } else if (prefill_deferral_rounds_left_ == 0) {
-            prefill_interval_held_ = false;
-        }
-    }
-}
-
-bool Scheduler::intervalDecodingThresholdMet(std::span<Request* const> candidates) const {
-    if (config_.prefill_interval_min_decoding == 0) {
-        return true;
-    }
-    // The same set decodes_waiting tests: a fused prompt is PrefillDone from
-    // the round that schedules its last chunk, before that forward lands.
-    const auto ready_to_decode = std::ranges::count_if(
-        candidates, [](const Request* request) { return request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>(); });
-    return ready_to_decode >= config_.prefill_interval_min_decoding;
-}
-
-bool Scheduler::prefillRunCappedBelowThreshold() const {
-    // The run count is kept whenever K > 0, which the threshold requires; it
-    // is capped at K and reset by every round that decodes.
-    return consecutive_prefill_rounds_ >= config_.max_consecutive_prefill_rounds;
-}
-
-bool Scheduler::prefillSuspensionAllowed() const {
-    return config_.max_consecutive_prefill_rounds == 0 ||
-           (!prefill_interval_held_ && consecutive_prefill_rounds_ < config_.max_consecutive_prefill_rounds);
-}
-
-bool Scheduler::prefillDeferralExhausted(std::span<Request* const> candidates) const {
-    return std::ranges::any_of(candidates, [this](const Request* request) {
-        return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>() &&
-               request->PrefillDeferredRounds() >= config_.prefill_decode_interval;
-    });
 }
 
 Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
