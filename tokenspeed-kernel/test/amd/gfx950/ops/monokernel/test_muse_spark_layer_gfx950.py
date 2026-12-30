@@ -58,6 +58,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E4
     draft_context,
     draft_head,
     draft_layer,
+    front,
     layer,
     moe_experts,
     moe_tail,
@@ -66,6 +67,8 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.qkvg import (  # noq
     PROJ_WORDS,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.weights import (  # noqa: E402
+    FrontWeights,
+    pack_front,
     pack_layer,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
@@ -139,31 +142,13 @@ class _Shards:
 FULL_MODEL = _Shards(tuple(range(WORLD)))
 
 
-def _reference(
-    sh,
-    length,
-    full,
-    kernel_pooled,
-    kernel_hp,
-    dev,
-    shards,
-    cache_end,
-    *,
-    kv_dtype,
-    long_splits,
-):
-    """Each row's pooled row, FP32 residual ``h''`` and next BF16 attention
-    input (``[rows, ...]``) of one request. ``cache_end``: the length the
-    KV cache was made for (:func:`inputs.layer_rank_weights`). ``kv_dtype``:
-    the cache's dtype. ``long_splits``: as :func:`ref.attention_z` takes it.
-
-    MXFP4 quantization is discontinuous: a pooled value one BF16 step from
-    the reference's can quantize one E2M1 step away and move every expert
-    output a little. So the pooled rows are checked on their own, and the
-    expert math downstream of them starts from the kernel's
-    ``kernel_pooled``. In the same way the FFN residual gate starts from the
-    kernel's ``h'`` (``kernel_hp``), which is checked on its own.
-    """
+def _front_reference(
+    sh, length, full, shards, cache_end, *, kv_dtype, long_splits
+) -> tuple[torch.Tensor, ...]:
+    """The layer before its experts, as :func:`_reference` takes its
+    arguments: each row's FP32 residual ``h'``, the size of what the attention
+    gate adds to it, the BF16 pooled row, and the routes' expert ids and
+    weights."""
     rows = sh["a_in"].shape[0]
     end = length + rows - 1
     window = 0 if full else layer.WINDOW
@@ -192,15 +177,53 @@ def _reference(
         [shards.rank_weights(r, cache_end)["w_pool"] for r in range(WORLD)]
     )
     pooled = (u.to(torch.bfloat16).float() @ w_pool.float().T).to(torch.bfloat16)
+    # The router: sigmoid scores, the bias picks, unbiased weights (one group).
+    logits = (u.double() @ sh["router"].double().T) * 0.17677669529663687
+    ids, route_weights = torch_grouped_sigmoid_topk(logits, sh["bias"], 8, 1, 1, 1.0)
+    return hp, gated1, pooled, ids, route_weights
+
+
+def _reference(
+    sh,
+    length,
+    full,
+    kernel_pooled,
+    kernel_hp,
+    dev,
+    shards,
+    cache_end,
+    *,
+    kv_dtype,
+    long_splits,
+):
+    """Each row's pooled row, FP32 residual ``h''`` and next BF16 attention
+    input (``[rows, ...]``) of one request. ``cache_end``: the length the
+    KV cache was made for (:func:`inputs.layer_rank_weights`). ``kv_dtype``:
+    the cache's dtype. ``long_splits``: as :func:`ref.attention_z` takes it.
+
+    MXFP4 quantization is discontinuous: a pooled value one BF16 step from
+    the reference's can quantize one E2M1 step away and move every expert
+    output a little. So the pooled rows are checked on their own, and the
+    expert math downstream of them starts from the kernel's
+    ``kernel_pooled``. In the same way the FFN residual gate starts from the
+    kernel's ``h'`` (``kernel_hp``), which is checked on its own.
+    """
+    rows = sh["a_in"].shape[0]
+    hp, gated1, pooled, ids, route_weights = _front_reference(
+        sh,
+        length,
+        full,
+        shards,
+        cache_end,
+        kv_dtype=kv_dtype,
+        long_splits=long_splits,
+    )
     w_post = torch.cat(
         [shards.rank_weights(r, cache_end)["w_post"] for r in range(WORLD)]
     )
     h2 = torch.empty(rows, HIDDEN)
     a = torch.empty(rows, HIDDEN, dtype=torch.bfloat16)
     gated = torch.empty(rows, HIDDEN)
-    # The router: sigmoid scores, the bias picks, unbiased weights (one group).
-    logits = (u.double() @ sh["router"].double().T) * 0.17677669529663687
-    ids, route_weights = torch_grouped_sigmoid_topk(logits, sh["bias"], 8, 1, 1, 1.0)
     # The experts on the worker's GPU, every row at once.
     routes = torch.zeros(rows, 8, POOLED)
     for r in range(WORLD):
@@ -689,6 +712,231 @@ def test_layer_matches_the_regular_path_math(full, rows):
             args=(init_method, 3000, full, rows, 1, torch.bfloat16),
             nprocs=WORLD,
             join=True,
+        )
+
+
+def _front_worker(rank: int, init_method: str, full: bool, rows: int) -> None:
+    """One request of ``rows`` rows through a sliding layer's launch that
+    projects the next layer's q | k | v, then through the front launch of a
+    boundary layer (``full``: its attention) with and without that
+    projection."""
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=WORLD,
+        timeout=timedelta(seconds=900),
+    )
+    try:
+        dev = torch.device(f"cuda:{rank}")
+        ctx = get_or_create_context(heap_size=256 << 20)
+        group = IrisGroup(ctx, dist.group.WORLD, rank, dev)
+        length, end = 3000, 3000 + rows - 1
+        plan = layer.layer_plan(
+            full=full,
+            rows=rows,
+            chain=rows,
+            warm_next=False,
+            own_qkvg=True,
+            next_qkvg=False,
+            check_parity=False,
+        )
+        # A front shares the layers' scratch, in the same places.
+        for own_qkvg in (True, False):
+            other = front.front_plan(
+                full=full, rows=rows, chain=rows, own_qkvg=own_qkvg
+            )
+            assert other.scratch_pairs == plan.scratch_pairs
+            assert _layout(other) == _layout(plan)
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        sh = inputs.layer_shared(42, length, rows)
+        w = inputs.layer_rank_weights(rank, end)
+        tensors = _layer_tensors(rank, dev, sh, end, full, FULL_MODEL)
+        packed = pack_layer(**tensors)
+        names = {f.name for f in dataclasses.fields(FrontWeights)}
+        fused = pack_front(**{k: v for k, v in tensors.items() if k in names})
+        own = slice(rank * OWNED, (rank + 1) * OWNED)
+        proj = torch.zeros(rows, int(PROJ_WORDS), dtype=torch.int32, device=dev)
+        table, cos_sin = sh["table"][None].to(dev), ref.rope_table(end + 1).to(dev)
+        fresh = [w["k_cache"].to(dev), w["v_cache"].to(dev)]
+
+        def positions(shift: int) -> dict[str, torch.Tensor]:
+            pos = torch.arange(length - 1 + shift, end + shift)
+            slot = sh["table"][pos // 64].long() * 64 + pos % 64
+            return dict(seq_len=(pos + 1).to(torch.int32).to(dev), slot=slot.to(dev))
+
+        def step_of(step: int) -> torch.Tensor:
+            return torch.full((1,), step, dtype=torch.int32, device=dev)
+
+        def meet() -> None:
+            torch.cuda.synchronize()
+            dist.barrier()
+
+        def launch_layer(index, weights, h, a, caches, proj_out):
+            h_out = torch.empty(rows, OWNED, device=dev)
+            a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
+            layer.launch_gluon_muse_spark_layer_gfx950(
+                weights,
+                h=h,
+                a=a,
+                h_out=h_out,
+                a_out=a_out,
+                **positions(0),
+                page_table=table,
+                k_cache=caches[0],
+                v_cache=caches[1],
+                cos_sin=cos_sin,
+                scratch=scratch,
+                step=step_of(3),
+                peer_bases=group.bases,
+                layer=index,
+                chain=rows,
+                whole_rows=False,
+                tap=None,
+                tap_slot=None,
+                warm_next=None if proj_out is None else packed,
+                proj_in=None,
+                proj_out=proj_out,
+                trace_buf=None,
+                stuck_rec=None,
+                check_parity=False,
+                compile_only=False,
+            )
+            meet()
+            return h_out, a_out
+
+        def launch_front(
+            index, h, a, caches, proj_in, *, step=3, shift=0, compile_only=False
+        ):
+            out = dict(
+                h_mid_out=torch.full((rows, HIDDEN), float("nan"), device=dev),
+                pooled_out=torch.zeros(
+                    rows, POOLED, dtype=torch.bfloat16, device=dev
+                ),
+                topk_ids_out=torch.full((rows, 8), -1, dtype=torch.int32, device=dev),
+                topk_weights_out=torch.zeros(rows, 8, device=dev),
+            )
+            at = positions(shift)
+            front.launch_gluon_muse_spark_front_gfx950(
+                scratch=scratch,
+                step=step_of(step),
+                layer=index,
+                peer_bases=group.bases,
+                attn_ops=(
+                    fused.qkvg,
+                    a,
+                    at["seq_len"],
+                    at["slot"],
+                    table,
+                    *caches,
+                    cos_sin,
+                    fused.o,
+                    h,
+                    fused.alpha1,
+                    fused.beta1,
+                    fused.pre_gain,
+                ),
+                table_stride=table.stride(0),
+                router_w=fused.router,
+                router_bias=fused.router_bias,
+                w_pool=fused.pool,
+                pre_exp_gain=fused.pre_exp_gain,
+                **out,
+                proj_in=proj_in,
+                full=full,
+                rows=rows,
+                chain=rows,
+                rank=rank,
+                own_qkvg=proj_in is None,
+                compile_only=compile_only,
+            )
+            meet()
+            return {k: v.cpu() for k, v in out.items()}
+
+        group.finish_prepare()
+        h_in, a_in = sh["h"][:, own].contiguous().to(dev), sh["a_in"].to(dev)
+
+        # Compiling alone runs nothing.
+        launch_front(1, h_in, a_in, fresh, None, compile_only=True)
+        assert not scratch.any()
+        dist.barrier()
+        caches = [c.clone() for c in fresh]
+        got = launch_front(1, h_in, a_in, caches, None)
+
+        # Against the regular path's math, with the bounds of _worker.
+        hp, gated1, pooled, ids, route_weights = _front_reference(
+            sh,
+            length,
+            full,
+            FULL_MODEL,
+            end,
+            kv_dtype=torch.bfloat16,
+            long_splits=full and rows == 8,
+        )
+        err = (got["h_mid_out"] - hp).abs()
+        bound = 2**-7 * hp.abs() + 2**-6 * gated1.amax(-1, keepdim=True)
+        assert torch.all(err <= bound), float(err.max())
+        assert torch.equal(got["topk_ids_out"].long(), ids.long())
+        torch.testing.assert_close(
+            got["topk_weights_out"], route_weights.float(), rtol=2**-6, atol=0
+        )
+        p = pooled.float()
+        expert_input = (
+            p * torch.rsqrt(p.pow(2).mean(1, keepdim=True) + 1e-5) * sh["pre_exp_gain"]
+        )
+        for t in range(rows):
+            atol = 2**-9 * float(expert_input[t].abs().max())
+            torch.testing.assert_close(
+                got["pooled_out"][t].float(), expert_input[t], rtol=2**-6, atol=atol
+            )
+
+        # The layer's own launch has the same residual after attention and
+        # writes the same cache rows, bit for bit.
+        layer_caches = [c.clone() for c in fresh]
+        launch_layer(2, packed, h_in, a_in, layer_caches, None)
+        hp_own = torch.stack(
+            [
+                payloads(scratch, plan, "hp", OWNED, launch_tag(3, 2), row=t)
+                .view(torch.float32)
+                .cpu()
+                for t in range(rows)
+            ]
+        )
+        assert torch.equal(got["h_mid_out"][:, own], hp_own)
+        for mine, theirs, before in zip(caches, layer_caches, fresh):
+            assert torch.equal(mine, theirs)
+            assert not torch.equal(mine, before)
+
+        # A front that takes the projection of the launch before gives the
+        # bits of one that projects its own rows. It reads no attention input.
+        before = dataclasses.replace(packed, full=False)
+        h, a = launch_layer(3, before, h_in, a_in, [c.clone() for c in fresh], proj)
+        handed, own_caches = [c.clone() for c in fresh], [c.clone() for c in fresh]
+        unread = torch.full_like(a, float("nan"))
+        got = launch_front(4, h, unread, handed, proj)
+        want = launch_front(5, h, a, own_caches, None)
+        for name, value in want.items():
+            assert torch.equal(got[name], value), name
+        for mine, theirs in zip(handed, own_caches):
+            assert torch.equal(mine, theirs)
+
+        # One binary serves every layer index, step and length.
+        with assert_no_triton_compile(front.gluon_muse_spark_front_gfx950):
+            launch_front(20, h, a, own_caches, None, step=4, shift=-1)
+            launch_front(37, h, a, own_caches, None, step=5, shift=-70)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 5, 8])
+@pytest.mark.parametrize("full", [False, True])
+def test_front_matches_the_regular_path_math(full, rows):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _front_worker, args=(init_method, full, rows), nprocs=WORLD, join=True
         )
 
 
