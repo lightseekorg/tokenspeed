@@ -2207,11 +2207,12 @@ Its responsibilities:
     The write holds its Host sources, required Disk prerequisites, and Disk
     destinations until every owner finishes it, then revalidates its
     dependencies and publishes the Disk entries with the Host entries'
-    metadata; a Host placement can then drop the Host copy without loss. The write-back segment
-    plan (`AcquireHostSegments`) ranks a victim as clean only when Disk holds
-    every entry its expansion takes, and counts these evictions separately.
-    Block-by-block Host placement also reclaims safe Disk-backed copies
-    before ordinary dirty candidates. Cleaning never removes a Host entry.
+    metadata; a Host placement can then drop the Host copy without loss. The
+    write-back segment plan (`AcquireHostSegments`) ranks a victim as clean
+    only when Disk holds every entry its expansion takes, and counts these
+    evictions separately. Block-by-block Host placement also reclaims safe
+    Disk-backed copies before ordinary dirty candidates. Cleaning never removes
+    a Host entry.
   * *Prefetch* reads a waiting prompt's Disk-only prefix into Host before
     admission: the Disk's keys of the prompt stand in as Host hits for
     `ReserveDiskPrefix` (the Host-suffix rule picks the boundary and the

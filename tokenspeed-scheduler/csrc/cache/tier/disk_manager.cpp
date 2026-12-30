@@ -363,10 +363,13 @@ void DiskTransferManager::StartCleaning() {
         if (ticket.kind == DiskOpKind::kWrite) in_flight_writes.insert(ticket.keys.begin(), ticket.keys.end());
     }
 
-    CleaningTicketBuilder builder{coordinator_, config_, credits, in_flight_writes, reserve.counted_disk_clean_parents};
-    const CleaningCandidateQuery query{
+    const CleaningGates gates{
         .min_clean_tokens = config_.min_clean_tokens,
         .require_reuse_for_cleaning = config_.require_reuse_for_cleaning,
+    };
+    CleaningTicketBuilder builder{coordinator_, gates, credits, in_flight_writes, reserve.counted_disk_clean_parents};
+    const CleaningCandidateQuery query{
+        .gates = gates,
         .max_blocks_hint = credits,
         .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
         .repair_scan_resume_epoch = repair_scan_resume_epoch_,

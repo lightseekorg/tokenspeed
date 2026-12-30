@@ -55,20 +55,19 @@ bool MetadataIsCleanable(const PrefixCacheIndex::CachedBlockMetadata& metadata) 
 
 // Admission filter applied to the branch tip only so cold ancestors of
 // qualifying branches stay cleanable; skipped tips are rediscovered later.
-bool AdmitsEntry(const CacheStore& store, const CleaningCandidateQuery& query,
-                 const PrefixCacheIndex::CachedBlockMetadata& meta, const CacheKey& key,
-                 const BoundaryTree::Node& node) {
-    if (query.min_clean_tokens == 0 && !query.require_reuse_for_cleaning) return true;
-    if (query.min_clean_tokens > 0) {
+bool AdmitsEntry(const CacheStore& store, const CleaningGates& gates, const PrefixCacheIndex::CachedBlockMetadata& meta,
+                 const CacheKey& key, const BoundaryTree::Node& node) {
+    if (gates.min_clean_tokens == 0 && !gates.require_reuse_for_cleaning) return true;
+    if (gates.min_clean_tokens > 0) {
         std::int64_t branch_tokens = node.boundary_tokens;
         if (branch_tokens <= 0 && meta.eviction.logical_block_index >= 0) {
             const std::int32_t group_granularity = store.Groups()[key.group_id].Spec().block_granularity;
             const std::int64_t span = group_granularity > 0 ? group_granularity : store.PrefixGranularity();
             branch_tokens = (static_cast<std::int64_t>(meta.eviction.logical_block_index) + 1) * span;
         }
-        if (branch_tokens > 0 && branch_tokens < query.min_clean_tokens) return false;
+        if (branch_tokens > 0 && branch_tokens < gates.min_clean_tokens) return false;
     }
-    return !query.require_reuse_for_cleaning || meta.eviction.was_acquired;
+    return !gates.require_reuse_for_cleaning || meta.eviction.was_acquired;
 }
 
 void VisitGdsCleaningBranches(const CacheStore& store, GdsRankWorker* ranker, const CleaningCandidateQuery& query,
@@ -85,17 +84,17 @@ void VisitGdsCleaningBranches(const CacheStore& store, GdsRankWorker* ranker, co
     std::unordered_set<CacheKey, CacheKeyHash> planned_keys;
     VisitGdsHostCleaningCandidates(store, ranker, [&](HostCleaningCandidate candidate) {
         const auto* node = store.Boundaries().Find(candidate.hash);
-        if (query.min_clean_tokens > 0 || query.require_reuse_for_cleaning) {
+        if (query.gates.min_clean_tokens > 0 || query.gates.require_reuse_for_cleaning) {
             if (node == nullptr) return true;
             const auto qualifies = [&](const CacheKey& key) {
                 if (key.content_hash != candidate.hash) return false;
                 const auto entry = store.Groups()[key.group_id].Index().Inspect(host_pool, key);
-                return entry && AdmitsEntry(store, query, entry->metadata, key, *node);
+                return entry && AdmitsEntry(store, query.gates, entry->metadata, key, *node);
             };
             const bool host_tip = std::ranges::any_of(candidate.keys, qualifies);
             // A published Disk tip already passed admission; its tier-local
             // entry does not inherit was_acquired, so it still allows repair.
-            const bool disk_tip = node->boundary_tokens >= query.min_clean_tokens &&
+            const bool disk_tip = node->boundary_tokens >= query.gates.min_clean_tokens &&
                                   std::ranges::any_of(candidate.disk_dependencies, [&](const CacheKey& key) {
                                       return key.content_hash == candidate.hash;
                                   });
@@ -650,7 +649,7 @@ private:
     // Returns whether `n` qualifies as a repair tip, and whether Disk/Device
     // State entries should be included in `disk_deps` so placement pins them.
     RepairTip qualifyRepairTip(const BoundaryTree::Node& n) const {
-        if (disk_pool_ == nullptr || n.boundary_tokens <= 0 || n.boundary_tokens < query_.min_clean_tokens) {
+        if (disk_pool_ == nullptr || n.boundary_tokens <= 0 || n.boundary_tokens < query_.gates.min_clean_tokens) {
             return RepairTip::kNone;
         }
         if (n.tail_tokens > 0 && !store_.Boundaries().Tails().Contains(n.hash)) {
@@ -673,7 +672,7 @@ private:
                     dev_entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
                     return RepairTip::kNone;
                 }
-                if (!disk_checkpoint && !AdmitsEntry(store_, query_, dev_entry->metadata, skey, n)) {
+                if (!disk_checkpoint && !AdmitsEntry(store_, query_.gates, dev_entry->metadata, skey, n)) {
                     return RepairTip::kNone;
                 }
             }
@@ -812,9 +811,9 @@ private:
     }
 
     bool nodeIsHostTip(const BoundaryTree::Node& node) const {
-        if (query_.min_clean_tokens == 0 && !query_.require_reuse_for_cleaning) return true;
-        if (node.boundary_tokens < query_.min_clean_tokens) return false;
-        if (!query_.require_reuse_for_cleaning) return true;
+        if (query_.gates.min_clean_tokens == 0 && !query_.gates.require_reuse_for_cleaning) return true;
+        if (node.boundary_tokens < query_.gates.min_clean_tokens) return false;
+        if (!query_.gates.require_reuse_for_cleaning) return true;
         bool any_dirty_on_node = false;
         bool all_dirty_reused = true;
         store_.ForEachBoundaryKey(
@@ -826,7 +825,7 @@ private:
                     return;
                 }
                 any_dirty_on_node = true;
-                if (!AdmitsEntry(store_, query_, entry->metadata, bkey, node)) all_dirty_reused = false;
+                if (!AdmitsEntry(store_, query_.gates, entry->metadata, bkey, node)) all_dirty_reused = false;
             });
         return any_dirty_on_node && all_dirty_reused;
     }
@@ -849,11 +848,12 @@ private:
                     const BoundaryTree::Node* node =
                         bound_node != nullptr ? bound_node : store_.Boundaries().Find(key.content_hash);
                     if (node == nullptr) return;
-                    if (query_.min_clean_tokens > 0 && node->boundary_tokens > 0 &&
-                        node->boundary_tokens < query_.min_clean_tokens) {
+                    if (query_.gates.min_clean_tokens > 0 && node->boundary_tokens > 0 &&
+                        node->boundary_tokens < query_.gates.min_clean_tokens) {
                         return;
                     }
-                    if (query_.require_reuse_for_cleaning && !entry.metadata.eviction.was_acquired && !node->OnDisk()) {
+                    if (query_.gates.require_reuse_for_cleaning && !entry.metadata.eviction.was_acquired &&
+                        !node->OnDisk()) {
                         return;
                     }
                     if (!seen_ckpt_nodes.insert(node).second) return;
@@ -894,7 +894,7 @@ private:
                             !MetadataIsCleanable(sentry->metadata) ||
                             sentry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
                             any_uncleanable = true;
-                        } else if (!AdmitsEntry(store_, query_, sentry->metadata, skey, *node)) {
+                        } else if (!AdmitsEntry(store_, query_.gates, sentry->metadata, skey, *node)) {
                             all_dirty_admitted = false;
                         }
                     }
@@ -906,11 +906,11 @@ private:
                         if (present_on_any_tier < store_.NumStateGroups()) return;
                         include_state = true;
                     } else if (node->StateEntries(BoundaryTree::kDisk) == store_.NumStateGroups() &&
-                               node->boundary_tokens >= query_.min_clean_tokens) {
+                               node->boundary_tokens >= query_.gates.min_clean_tokens) {
                         // State is already clean on Disk; keep it in `disk_deps` while repairing ancestors.
                         include_state = true;
                     } else if (any_state_on_disk && present_on_disk_or_device == store_.NumStateGroups() &&
-                               node->boundary_tokens >= query_.min_clean_tokens) {
+                               node->boundary_tokens >= query_.gates.min_clean_tokens) {
                         include_state = true;
                     } else {
                         return;

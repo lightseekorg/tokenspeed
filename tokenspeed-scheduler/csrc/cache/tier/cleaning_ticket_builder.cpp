@@ -31,12 +31,11 @@
 
 namespace tokenspeed {
 
-CleaningTicketBuilder::CleaningTicketBuilder(CacheCoordinator& coordinator, const DiskConfig& config,
-                                             std::size_t credits,
+CleaningTicketBuilder::CleaningTicketBuilder(CacheCoordinator& coordinator, CleaningGates gates, std::size_t credits,
                                              const std::unordered_set<CacheKey, CacheKeyHash>& in_flight_writes,
                                              const std::unordered_set<std::int32_t>& counted_disk_clean_parents)
     : coordinator_{coordinator},
-      config_{config},
+      gates_{gates},
       credits_{credits},
       in_flight_writes_{in_flight_writes},
       counted_disk_clean_parents_{counted_disk_clean_parents} {
@@ -232,8 +231,8 @@ CleaningTicketBuilder::PlaceOutcome CleaningTicketBuilder::tryPlaceBranch(const 
     const bool post_dep_need_state = has_kept_state || repair_state;
     CleaningTicket::Branch tb{.first_row = first_row, .past_end_row = past_end_row};
     if (branch.tip_hash.has_value() && branch.tip_tail_tokens > 0 &&
-        (kept_reaches_tip || repair_branch || max_kept_boundary < config_.min_clean_tokens ||
-         config_.require_reuse_for_cleaning)) {
+        (kept_reaches_tip || repair_branch || max_kept_boundary < gates_.min_clean_tokens ||
+         gates_.require_reuse_for_cleaning)) {
         tb.required_tail_hash = *branch.tip_hash;
     }
     for (const auto& [dep_boundary, dep_key] : required_published) {

@@ -29,7 +29,6 @@
 #include "cache/coordinator/disk_cache.h"
 #include "cache/core/cache_types.h"
 #include "cache/tier/cleaning_ticket.h"
-#include "cache/tier/disk.h"
 
 namespace tokenspeed {
 
@@ -46,7 +45,7 @@ public:
         std::uint64_t dropped_cleanings{0};
     };
 
-    CleaningTicketBuilder(CacheCoordinator& coordinator, const DiskConfig& config, std::size_t credits,
+    CleaningTicketBuilder(CacheCoordinator& coordinator, CleaningGates gates, std::size_t credits,
                           const std::unordered_set<CacheKey, CacheKeyHash>& in_flight_writes,
                           const std::unordered_set<std::int32_t>& counted_disk_clean_parents);
     CleaningTicketBuilder(const CleaningTicketBuilder&) = delete;
@@ -68,7 +67,7 @@ private:
     PlaceOutcome tryPlaceBranch(const PlannedCleaningBranch& branch);
 
     CacheCoordinator& coordinator_;
-    const DiskConfig& config_;
+    CleaningGates gates_;
     std::size_t credits_{0};
     const std::unordered_set<CacheKey, CacheKeyHash>& in_flight_writes_;
     const std::unordered_set<std::int32_t>& counted_disk_clean_parents_;

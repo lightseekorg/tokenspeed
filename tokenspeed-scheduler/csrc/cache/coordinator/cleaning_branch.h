@@ -58,12 +58,16 @@ struct PlannedCleaningBranch {
     std::vector<Row> device_deps;
 };
 
+struct CleaningGates {
+    std::int32_t min_clean_tokens{0};
+    bool require_reuse_for_cleaning{false};
+};
+
 struct CleaningCandidateQuery {
-    std::int32_t min_clean_tokens;
-    bool require_reuse_for_cleaning;
+    CleaningGates gates;
     // Positive collection bounds for GDS upfront gathering.
-    std::size_t max_blocks_hint;
-    std::size_t max_branches_hint;
+    std::size_t max_blocks_hint{0};
+    std::size_t max_branches_hint{0};
     std::optional<std::uint64_t> repair_scan_resume_epoch;
 };
 
@@ -80,8 +84,11 @@ class CleaningBranchSink {
 public:
     virtual ~CleaningBranchSink() = default;
     // Attempt to place `branch`; `placed` reports whether this call placed rows.
-    // Host residency and BoundaryTree structure remain unchanged across calls;
-    // sinks may pin Host cleaning sources and evict Disk entries.
+    // Host and Device entries are never added or removed; sinks may pin Host
+    // cleaning sources and evict Disk entries (updating Disk counts and Host
+    // Disk pairing, and potentially unlinking/destroying Disk-only BoundaryTree
+    // nodes). Callers must not dereference nodes without Host or Device
+    // residency after FeedBranch returns.
     virtual CleaningFeedStatus FeedBranch(const PlannedCleaningBranch& branch) = 0;
     virtual bool IsChosen(const CacheKey& key) const = 0;
     virtual const std::unordered_set<CacheKey, CacheKeyHash>& InFlightWrites() const = 0;
