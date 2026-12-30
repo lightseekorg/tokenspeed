@@ -2273,11 +2273,13 @@ history destinations through `write_locations`.
   KV follows the draft group's pages even when its retention differs from
   the target's. Extend rows take the draft's extend span. Verify rows take
   the target's verify width from each request's first verify position,
-  resolved through `draft_write_locations_uniform`: the draft's own decode
-  window has the draft's query width, which DSpark narrows by the anchor
-  row. The runner refreshes both routers before the target forward;
-  capture-tap writes and the fallback context write resolve over that same
-  round's draft table.
+  resolved through the draft router. A uniform decode with matching query
+  and verify widths reuses that router's freshly published window. Mixed,
+  packed and narrower queries (including DSpark) resolve the verify slots
+  separately through `draft_write_locations_uniform`. The context write
+  precedes proposal publication on the same stream. During decode only
+  `dflash_prepare_decode` advances the accepted prefix. Other rounds derive
+  it from the last accepted target position.
 * **Writes outside the backend** (the attention prologue) fetch their slots
   immediately before the write. An offloaded latent
   projection uses the compute slots returned by its sparse prepare. When a draft step-0

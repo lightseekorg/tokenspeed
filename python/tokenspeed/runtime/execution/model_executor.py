@@ -478,6 +478,9 @@ def drafter_accept_lengths(
     Returns:
         A new ``[bs]`` tensor.
     """
+    bs = accept_lengths.shape[0]
+    if decode_requests.indices(bs) == (0, bs, 1):
+        return accept_lengths.clamp_min(1)
     lengths = accept_lengths.clone()
     lengths[decode_requests].clamp_(min=1)
     return lengths

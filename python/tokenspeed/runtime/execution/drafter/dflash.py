@@ -1007,6 +1007,14 @@ class DFlash(BaseDrafter):
     ) -> None:
         """Advance accepted history and write context only when the drafter owns it."""
         self._update_draft_prefix_lengths(base_ctx, accept_lengths)
+        self._write_context_from_target(base_ctx, logits_output, accept_lengths)
+
+    def _write_context_from_target(
+        self,
+        base_ctx: ForwardContext,
+        logits_output: LogitsProcessorOutput,
+        accept_lengths: torch.Tensor,
+    ) -> None:
         if base_ctx.dspark_context_producer is not None:
             # The configured producer writes during target forward, before this
             # call on the same stream. Missing production is not a fallback mode.
@@ -1084,6 +1092,12 @@ class DFlash(BaseDrafter):
             # A PD prefill worker may never publish a decode window.
             return backend.extend_span_locations()
         width = self.spec_num_tokens
+        if ctx.num_extends == 0 and self.draft_query_width == width:
+            # The draft router still holds this round's verify slots. The
+            # proposal replaces them on the same stream after the context write.
+            window = backend.decode_window_locations()
+            if window.numel() == ctx.input_num_tokens:
+                return window
         first = ctx.input_num_tokens - (ctx.bs - ctx.num_extends) * width
         # Extend requests resolve stale non-negative starts; their slots are dropped.
         starts = self.context_starts_buf[: ctx.bs]
@@ -2181,13 +2195,13 @@ class DFlash(BaseDrafter):
                 "DFLASH armed the capture sink, but the target never handed "
                 "over its last tap."
             )
-        if not self._context_written:
-            self._update_native_cache_from_target(
-                base_ctx, logits_output, accept_lengths
-            )
         bs = base_ctx.bs
         current_tokens = self.block_ids_buf[:bs, 0]
         if base_ctx.num_extends == 0:
+            # The context writer consumes target rows, not accepted prefix
+            # lengths. The prepare kernel below advances the prefix once.
+            if not self._context_written:
+                self._write_context_from_target(base_ctx, logits_output, accept_lengths)
             history = self.attn_backend.draft_history_view()
             max_draft_prefix = history.max_tokens - self.draft_query_width
             dflash_prepare_decode(
@@ -2205,6 +2219,10 @@ class DFlash(BaseDrafter):
             )
             return self._draft_native(current_tokens, prepared=True, base_ctx=base_ctx)
 
+        if not self._context_written:
+            self._update_native_cache_from_target(
+                base_ctx, logits_output, accept_lengths
+            )
         self._current_tokens_from_output(
             output_tokens,
             accept_lengths,
