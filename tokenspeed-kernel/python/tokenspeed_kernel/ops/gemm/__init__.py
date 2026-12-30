@@ -92,7 +92,7 @@ __all__ = [
     "mm",
     "mm_activation_scale_layout",
     "plan_dense_gemm",
-    "gemms_beside_communication",
+    "gemms_beside_concurrent_work",
     # NVFP4 x BF16 weight preparation
     "has_flashinfer_cute_dsl_nvfp4_a16",
     "prepare_nvfp4_a16_weights",
@@ -976,13 +976,13 @@ def prepare_fp8_channel_weight(
 
 
 @contextmanager
-def gemms_beside_communication() -> Iterator[None]:
-    """Leave SMs free for a communication kernel beside the BLAS GEMMs launched inside.
+def gemms_beside_concurrent_work() -> Iterator[None]:
+    """Leave SMs free for the work beside the BLAS GEMMs launched inside.
 
-    cuBLAS tiles hold a whole SM each and fill the GPU, so a communication kernel
-    on another stream (such as an expert-parallel all-to-all) otherwise runs on
-    the few SMs they leave until they retire. Inside this scope cuBLAS takes at
-    most half the SMs, as side-by-side projections do; other GEMM solutions are
+    cuBLAS tiles hold a whole SM each and fill the GPU, so kernels on another
+    stream (such as an expert-parallel all-to-all) otherwise run on the few SMs
+    they leave until they retire. Inside this scope cuBLAS takes at most half
+    the SMs, as side-by-side projections do; other GEMM solutions are
     unaffected. A CUDA graph captured inside keeps that target.
     """
     previous = torch._C._get_sm_carveout_experimental()

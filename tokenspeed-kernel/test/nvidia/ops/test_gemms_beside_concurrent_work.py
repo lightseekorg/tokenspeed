@@ -17,13 +17,13 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""BLAS GEMMs beside a communication kernel leave it SMs, with unchanged results."""
+"""BLAS GEMMs beside concurrent work leave it SMs, with unchanged results."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.gemm import gemms_beside_communication
+from tokenspeed_kernel.ops.gemm import gemms_beside_concurrent_work
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
@@ -32,7 +32,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU requi
 @pytest.mark.parametrize("previous", [None, 3])
 def test_the_scope_leaves_half_the_sms_and_restores_the_target(previous):
     torch._C._set_sm_carveout_experimental(previous)
-    with gemms_beside_communication():
+    with gemms_beside_concurrent_work():
         assert (
             torch._C._get_sm_carveout_experimental() == current_platform().sm_count // 2
         )
@@ -48,7 +48,7 @@ def test_gemms_in_the_scope_match_the_reference_eagerly_and_captured(rows, n, k)
     x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
     reference = (x.float() @ w.float().T).bfloat16()
-    with gemms_beside_communication():
+    with gemms_beside_concurrent_work():
         eager = torch.mm(x, w.T)
     torch.testing.assert_close(eager, reference, atol=2e-2, rtol=1.6e-2)
 
@@ -56,7 +56,7 @@ def test_gemms_in_the_scope_match_the_reference_eagerly_and_captured(rows, n, k)
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream), gemms_beside_communication():
+    with torch.cuda.stream(stream), gemms_beside_concurrent_work():
         torch.mm(x, w.T, out=out)
         with torch.cuda.graph(graph, stream=stream):
             torch.mm(x, w.T, out=out)
