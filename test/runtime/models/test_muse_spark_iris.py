@@ -1961,28 +1961,26 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
                     )
         torch.cuda.synchronize()
         dist.barrier()
-        # And both routed sums past 16 rows: a prefill of 17 to 23 rows takes
-        # another form of the one-shot kernel than the decode rows below it.
-        norm = _muse_routed_norm(device)
-        with assert_no_triton_compile(
-            iris_fused_lamport_allreduce_routed_rmsnorm_sum,
-            iris_fused_lamport_twoshot_routed_rmsnorm_sum,
-        ):
-            for rows in (17, 23, 24, 64):
-                args = (
-                    torch.randn(rows * 8, 4096, device=device).bfloat16(),
-                    torch.arange(rows * 8, dtype=torch.int32, device=device),
-                    rows,
-                    8,
-                    torch.rand(rows, 8, device=device),
-                    norm.weight,
-                )
-                assert state.can_all_reduce_routed_rmsnorm_sum(
-                    *args, norm.weight_offset
-                )
-                state.all_reduce_routed_rmsnorm_sum(*args, norm.eps, norm.weight_offset)
-        torch.cuda.synchronize()
-        dist.barrier()
+    # And both routed sums past 16 rows: the one-shot kernel takes another form
+    # there, up to 23 rows at TP8 and 43 at TP4, and the two-shot starts above.
+    norm = _muse_routed_norm(device)
+    with assert_no_triton_compile(
+        iris_fused_lamport_allreduce_routed_rmsnorm_sum,
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
+    ):
+        for rows in (17, 23, 24, 64) if world_size == 8 else (17, 43, 44):
+            args = (
+                torch.randn(rows * 8, 4096, device=device).bfloat16(),
+                torch.arange(rows * 8, dtype=torch.int32, device=device),
+                rows,
+                8,
+                torch.rand(rows, 8, device=device),
+                norm.weight,
+            )
+            assert state.can_all_reduce_routed_rmsnorm_sum(*args, norm.weight_offset)
+            state.all_reduce_routed_rmsnorm_sum(*args, norm.eps, norm.weight_offset)
+    torch.cuda.synchronize()
+    dist.barrier()
     # Exit-free decode layers write their next input into the row gather's
     # source, a boundary variant no warm forward reaches; preparation compiles
     # it from each layer's norms, so owned decode rows compile nothing.

@@ -2910,6 +2910,69 @@ def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
     return out_stream, pre_bf16
 
 
+def _muse_moetail_shared_heap_worker(rank, world_size, device):
+    """With the shared Iris heap past 2 GiB, warmup_moetail_boundary() compiles
+    all that serving launches at 9 to 64 rows, whether the projection reads the
+    gathered routes (EP8) or an ordinary tensor (EP1), with and without a next
+    norm, and both give the same outputs."""
+    from unittest.mock import patch
+
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+    from tokenspeed_triton.runtime.jit import JITFunction
+
+    reserve_iris_heap("other_collectives", 2 << 30)
+    state = _muse_state(rank, device, 64, True)
+    gathered = state.gather.output
+    generator = torch.Generator(device=device).manual_seed(2611)
+    weight = torch.randn(8192, 4096, device=device, generator=generator).bfloat16() / 64
+    post, pre = (
+        (torch.randn(8192, device=device, generator=generator) * 0.1).bfloat16()
+        for _ in range(2)
+    )
+    beta = torch.sigmoid(torch.randn(8192, device=device, generator=generator))
+    alpha = torch.sqrt(1 - beta.square())
+    state.warmup_moetail_boundary(post, pre, 1e-5, 1.0, 1e-6, 1.0)
+    dist.barrier()
+    for rows in (9, 16, 24, 32, 33, 48, 64):
+        ordinary = torch.randn(rows, 4096, device=device, generator=generator)
+        ordinary = ordinary.bfloat16()
+        view = gathered[: rows * 4096].view(rows, 4096)
+        view.copy_(ordinary)
+        stream = torch.randn(rows, 8192, device=device, generator=generator)
+        # The last layer has no next input norm.
+        for next_norm, eps, offset in ((pre, 1e-6, 1.0), (None, 0.0, 0.0)):
+            outputs = []
+            # Any Triton or Gluon kernel: the gather, the projection GEMMs.
+            with patch.object(
+                JITFunction,
+                "_do_compile",
+                autospec=True,
+                side_effect=JITFunction._do_compile,
+            ) as compiles:
+                for x in (view, ordinary):
+                    outputs.append(
+                        state.gemv_all_gather_boundary(
+                            x,
+                            weight,
+                            stream,
+                            post,
+                            alpha,
+                            beta,
+                            next_norm,
+                            1e-5,
+                            1.0,
+                            eps,
+                            offset,
+                        )
+                    )
+            assert compiles.call_count == 0, f"rows={rows}"
+            for got, want in zip(*outputs, strict=True):
+                assert (got is None) == (want is None)
+                assert got is None or torch.equal(got, want)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+
 def _muse_moetail_worker(rank, world_size, device):
     """The fused tail matches the replicated projection plus the boundary.
 
@@ -3012,7 +3075,6 @@ def _muse_moetail_worker(rank, world_size, device):
     )
 
     local_w = 8192 // world_size
-    full_proj_max_err: dict[int, list[float]] = {}
 
     def check(rows, outputs):
         for layer, (out_stream, pre_bf16) in enumerate(outputs):
@@ -3072,16 +3134,8 @@ def _muse_moetail_worker(rank, world_size, device):
                     1,
                 )
                 torch.testing.assert_close(out_stream, full_s, rtol=1e-2, atol=2e-2)
-                s_err = float((out_stream - full_s).abs().max().item())
-                b_err = 0.0
                 if pre_bf16 is not None:
                     torch.testing.assert_close(pre_bf16, full_b, rtol=2e-2, atol=5e-2)
-                    b_err = float(
-                        (pre_bf16.float() - full_b.float()).abs().max().item()
-                    )
-                prev = full_proj_max_err.setdefault(rows, [0.0, 0.0])
-                prev[0] = max(prev[0], s_err)
-                prev[1] = max(prev[1], b_err)
             assert torch.equal(out_stream, expected[0])
             assert (pre_bf16 is None) == (expected[1] is None)
             if pre_bf16 is not None:
@@ -3095,7 +3149,7 @@ def _muse_moetail_worker(rank, world_size, device):
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         gluon_mm_a16w16_medium_gfx950,
     )
-    from tokenspeed_triton.compiler import compiler as triton_compiler
+    from tokenspeed_triton.runtime.jit import JITFunction
     from utils import assert_no_triton_compile
 
     # Mirror production startup (muse_spark.py:4115): attention boundary has
@@ -3122,7 +3176,10 @@ def _muse_moetail_worker(rank, world_size, device):
                         gluon_mm_a16w16_medium_gfx950,
                     ),
                     patch.object(
-                        triton_compiler, "compile", wraps=triton_compiler.compile
+                        JITFunction,
+                        "_do_compile",
+                        autospec=True,
+                        side_effect=JITFunction._do_compile,
                     ) as any_compile,
                 ):
                     outputs = step(rows)
@@ -3149,12 +3206,6 @@ def _muse_moetail_worker(rank, world_size, device):
     epochs = [torch.empty_like(reduction.lamport_epochs) for _ in range(world_size)]
     dist.all_gather(epochs, reduction.lamport_epochs)
     assert all(torch.equal(e, reduction.lamport_epochs) for e in epochs)
-    if rank == 0 and full_proj_max_err:
-        summary = ", ".join(
-            f"M={r}: stream={errs[0]:.6f} pre={errs[1]:.6f}"
-            for r, errs in sorted(full_proj_max_err.items())
-        )
-        print(f"[moetail >32 vs full projection max abs err] {summary}")
 
 
 def _muse_sliding_attention_tail_worker(rank, world_size, device, first_epoch):
@@ -5191,11 +5242,18 @@ _MUSE_REPLAY_CHECKS = (
         "nccl",
         id="routed_lamport_shared_heap",
     ),
+    pytest.param(
+        _muse_moetail_shared_heap_worker, "nccl", id="mlp_boundary_shared_heap"
+    ),
 )
 # At TP4 these checks only build the state, as every other TP4 check does: the
 # route scatter returns, and the sliding tail's one TP4 assertion (no tail
 # region) does not depend on its first epoch.
-_MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
+_MUSE_TP8_ONLY_CHECKS = {
+    "tp_route_scatter",
+    "sliding_attention_tail_epoch_wrap",
+    "mlp_boundary_shared_heap",
+}
 _MUSE_TP4_ONLY_CHECKS = {"routed_lamport_small_heap", "routed_lamport_shared_heap"}
 
 

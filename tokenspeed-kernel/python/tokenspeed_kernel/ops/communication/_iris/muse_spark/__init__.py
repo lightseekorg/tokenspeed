@@ -148,7 +148,11 @@ _MUSE_ROUTE_WIDTH = 4096
 _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS = 48
 _MUSE_ROUTED_TWOSHOT_MAX_ROWS = 256
 _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS_TP8 = 24
-_MUSE_ROUTED_TWOSHOT_MAX_ROWS_TP8 = 64
+# Group size -> (smallest capacity, most rows) of the routed two-shot.
+_MUSE_ROUTED_TWOSHOT_ROWS = {
+    4: (_MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS, _MUSE_ROUTED_TWOSHOT_MAX_ROWS),
+    8: (_MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS_TP8, 64),
+}
 # TP8 column-owned completion beat token-owner scatter and gather through
 # 64 rows in MI355X graph replay. Each extra row costs 366 KiB per rank.
 _MUSE_COLUMN_ROUTES_MAX_ROWS = 64
@@ -341,16 +345,7 @@ class MuseIrisState:
         two_shot = ProducerAllReduce.lamport_two_shot_capacity(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         )
-        cap = (
-            _MUSE_ROUTED_TWOSHOT_MAX_ROWS
-            if world_size == 4
-            else _MUSE_ROUTED_TWOSHOT_MAX_ROWS_TP8
-        )
-        min_rows = (
-            _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS
-            if world_size == 4
-            else _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS_TP8
-        )
+        min_rows, cap = _MUSE_ROUTED_TWOSHOT_ROWS[world_size]
         rows = min(cap, two_shot // _MUSE_ROUTE_WIDTH // world_size * world_size)
         return rows if rows >= min_rows else 0
 
@@ -432,7 +427,7 @@ class MuseIrisState:
     def _routed_twoshot_region_shape(
         max_rows: int, world_size: int
     ) -> tuple[int, int, int, int]:
-        """Shape of the fused TP4 routed two-shot mailbox region."""
+        """Shape of the fused TP4/TP8 routed two-shot mailbox region."""
         return (3, 2, world_size, max_rows // world_size * _MUSE_ROUTE_WIDTH)
 
     @staticmethod
@@ -2571,8 +2566,10 @@ class MuseIrisState:
         dummy_w = torch.zeros(
             (local_width, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
         )
-        if supports_gluon_mm_a16w16_column_shard_gfx950(
-            16, _MUSE_BOUNDARY_WIDTH, local_width, _MUSE_ROUTE_WIDTH
+        if 16 * local_width <= self.reduction.lamport_capacity and (
+            supports_gluon_mm_a16w16_column_shard_gfx950(
+                16, _MUSE_BOUNDARY_WIDTH, local_width, _MUSE_ROUTE_WIDTH
+            )
         ):
             dummy_x16 = torch.zeros(
                 (16, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
@@ -3021,6 +3018,9 @@ class MuseIrisState:
         assert x.shape == (rows, _MUSE_ROUTE_WIDTH) and x.dtype == torch.bfloat16
         assert x.is_contiguous() and x.device == weight.device
         block_k, waves = geometry
+        if pre_weight is None:
+            # Unused without a next norm: one specialization for every caller.
+            pre_eps = pre_weight_offset = 0.0
         rank = self.all_reduce.rank_in_group
         local_width = _MUSE_BOUNDARY_WIDTH // self.world_size
         reduction = self.reduction
@@ -3061,7 +3061,9 @@ class MuseIrisState:
                 beta,
                 pre_weight if pre_weight is not None else post_weight,
                 out_stream,
-                pre_bf16 if pre_bf16 is not None else x,
+                # Unused without a next norm: pass this launch's own columns, as
+                # the warmup does, so the compiled form does not depend on `x`.
+                pre_bf16 if pre_bf16 is not None else columns,
                 rows,
                 RANK=rank,
                 WORLD_SIZE=self.world_size,
@@ -3484,7 +3486,7 @@ class MuseIrisState:
         )
 
     def _warmup_routed_twoshot(self) -> None:
-        """Compile both TP4 fused Lamport two-shot routed-sum variants at startup."""
+        """Compile both fused Lamport two-shot routed-sum variants at startup."""
         if self.routed_twoshot_region is None:
             return
         device = self.all_reduce.device
@@ -3534,7 +3536,7 @@ class MuseIrisState:
 
     def warmup_reduce_outputs(self) -> None:
         """Compile the two-shot pull that ``reduce_outputs`` takes between
-        the Lamport two-shot and owned-row windows, and any prepared TP4 fused
+        the Lamport two-shot and owned-row windows, and any prepared fused
         routed two-shot variants, without running them."""
         self.reduction.warmup_pull_two_shot(self.gather.output)
         self._warmup_routed_twoshot()
