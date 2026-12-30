@@ -2637,9 +2637,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     else:
                         cute.autovec_copy(tSsM, tSrM)
 
-                    if cutlass.const_expr(tAsK.element_type is not cutlass.BFloat16):
-                        # Capture this tile's maxima in every warp before a faster
-                        # warp can raise the shared maxima for the next tile.
+                    # Byte unions release S before reducing maxima, even when
+                    # packed KV is staged as BF16. Every warp must read this
+                    # tile's maxima before another warp can raise them.
+                    if cutlass.const_expr(
+                        self.byte_union or tAsK.element_type is not cutlass.BFloat16
+                    ):
                         softmax_nbar.arrive_and_wait()
 
                     # Compute online softmax

@@ -45,17 +45,36 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _slots(metadata):
+    return qwen4_exp_qsa_selected_slots(
+        metadata.selected_blocks,
+        ((metadata.query_positions + 1) // metadata.block_size).int(),
+        metadata.query_positions,
+        metadata.token_to_request,
+        metadata.block_table,
+        metadata.page_size,
+        metadata.block_size,
+        metadata.selected_blocks.shape[1] * metadata.block_size,
+        enable_pdl=False,
+    )
+
+
 def _inputs(rows, pages):
     # One empty request between a short request and a chunk at a long prefix.
+    page_size = 64
+    prefix = 32768
+    offsets = (0, 65, 65, rows)
+    seq_lens = (offsets[1], 0, prefix + rows - offsets[2])
     q = torch.randn((rows, 16, 256), dtype=torch.bfloat16, device="cuda")
     pos = torch.arange(rows, device="cuda")
-    pos[65:] += 32768 - 65
-    owner = (pos >= 32768).int() * 2
-    offsets = (0, 65, 65, rows)
-    table = torch.randint(1, pages, (3, 520), dtype=torch.int32, device="cuda")
+    pos[offsets[2] :] += prefix - offsets[2]
+    owner = (pos >= prefix).int() * 2
+    # Keep the alias and hole even when the last chunk spans fewer than four pages.
+    first_page = prefix // page_size
+    columns = max(first_page + 4, (max(seq_lens) + page_size - 1) // page_size)
+    table = torch.randint(1, pages, (3, columns), dtype=torch.int32, device="cuda")
     table[0, 0] = 0
-    # Two logical pages alias the same physical page. The multiplicity matters.
-    table[2, 512:516] = torch.tensor([7, 0, 7, 3], device="cuda")
+    table[2, first_page : first_page + 4] = torch.tensor([7, 0, 7, 3], device="cuda")
     complete = ((pos + 1) // 4).int()
     blocks = (
         complete[:, None] - 1 - torch.arange(512, device="cuda", dtype=torch.int32)
@@ -66,33 +85,20 @@ def _inputs(rows, pages):
         token_to_request=owner,
         query_positions=pos,
         query_start_loc=offsets,
-        page_size=64,
+        page_size=page_size,
         block_size=4,
         workspace=QSAWorkspace(),
-        seq_lens=torch.tensor(
-            [65, 0, 32768 + rows - 65], device="cuda", dtype=torch.int32
-        ),
+        seq_lens=torch.tensor(seq_lens, device="cuda", dtype=torch.int32),
         cu_query_lens=torch.tensor(offsets, device="cuda", dtype=torch.int32),
         num_target_extends=3,
     )
-    slots = qwen4_exp_qsa_selected_slots(
-        blocks,
-        complete,
-        pos,
-        owner,
-        table,
-        64,
-        4,
-        2048,
-        enable_pdl=False,
-    )
     # Exercise all nibble pairs. Different scales in every 16-channel group.
     cache = torch.randint(
-        256, (2, pages * 64, 2, 144), device="cuda", dtype=torch.uint8
+        256, (2, pages * page_size, 2, 144), device="cuda", dtype=torch.uint8
     )
     cache[..., 128:].random_(32, 49)
-    cache[:, :64, :, 128:] = 127
-    return q, *cache.unbind(), slots, metadata
+    cache[:, :page_size, :, 128:] = 127
+    return q, *cache.unbind(), _slots(metadata), metadata
 
 
 def _attention(q, k, v, slots, metadata):
@@ -112,7 +118,7 @@ def _attention(q, k, v, slots, metadata):
     )
 
 
-def _selected(q, k, v, slots, metadata):
+def _selected(q, k, v, slots, metadata, *, scale):
     return select_qsa_sparse_attention_kernel(
         q,
         k,
@@ -124,7 +130,7 @@ def _selected(q, k, v, slots, metadata):
         sparse_metadata=metadata,
         override=None,
         solution=None,
-        scale=0.0625,
+        scale=scale,
     ).name
 
 
@@ -144,13 +150,16 @@ def test_inline_nvfp4_union_dispatch_and_replay():
     torch.manual_seed(18)
     inputs = _inputs(323, 32)
     q, k, v, slots, metadata = inputs
-    assert _selected(*inputs) == "cute_dsl_nvfp4_qsa_sparse_prefill"
+    assert _selected(*inputs, scale=0.0625) == "cute_dsl_nvfp4_qsa_sparse_prefill"
     for other in (
         replace(metadata, num_target_extends=None),
         replace(metadata, num_target_extends=2),
         replace(metadata, cu_query_lens=None),
     ):
-        assert _selected(q, k, v, slots, other) == "triton_qsa_sparse_attention"
+        assert (
+            _selected(q, k, v, slots, other, scale=0.0625)
+            == "triton_qsa_sparse_attention"
+        )
     _check(q, k, v, slots, _attention(*inputs))
     graph = torch.cuda.CUDAGraph()
     with capture_session(graph), torch.cuda.graph(graph):
@@ -172,7 +181,10 @@ def test_inline_nvfp4_union_dispatch_and_replay():
 def test_inline_nvfp4_union_slot_width_and_small_prefill():
     q, k, v, slots, metadata = _inputs(128, 32)
     wide = slots.long()
-    assert _selected(q, k, v, wide, metadata) == "cute_dsl_nvfp4_qsa_sparse_prefill"
+    assert (
+        _selected(q, k, v, wide, metadata, scale=0.0625)
+        == "cute_dsl_nvfp4_qsa_sparse_prefill"
+    )
     expected = _attention(q, k, v, slots, metadata)
     _check(q, k, v, slots, expected)
     with assert_no_cute_compile():
@@ -181,7 +193,7 @@ def test_inline_nvfp4_union_slot_width_and_small_prefill():
 
     # A forced kernel bypasses the automatic size policy, never the mask contract.
     small = _inputs(127, 32)
-    assert _selected(*small) == "triton_qsa_sparse_attention"
+    assert _selected(*small, scale=0.0625) == "triton_qsa_sparse_attention"
     with kernel_override(
         "attention", "qsa_sparse_attention", "cute_dsl_nvfp4_qsa_sparse_prefill"
     ):
@@ -190,27 +202,60 @@ def test_inline_nvfp4_union_slot_width_and_small_prefill():
             _attention(*small[:4], replace(small[-1], num_target_extends=None))
 
 
+def test_inline_nvfp4_union_scale_selection():
+    inputs = _inputs(128, 16)
+    for scale in (0.0, -1.0, float("nan"), float("inf"), -float("inf")):
+        assert _selected(*inputs, scale=scale) == "triton_qsa_sparse_attention"
+    assert _selected(*inputs, scale=None) == "cute_dsl_nvfp4_qsa_sparse_prefill"
+
+
+def test_inline_nvfp4_union_online_softmax():
+    q, k, v, _, metadata = _inputs(128, 16)
+    # The long request sees four complete 128-token tiles and no causal tail.
+    first = metadata.query_start_loc[2]
+    metadata.block_table.zero_()
+    metadata.block_table[2, :8] = torch.arange(1, 9, device="cuda")
+    metadata.selected_blocks.fill_(-1)
+    metadata.selected_blocks[first:, :128] = torch.arange(128, device="cuda")
+    slots = _slots(metadata)
+
+    # With unit E4M3 scales, the first two E2M1 channels yield logits
+    # 0, 48, 49, 50. The second tile exceeds 64 in base 2 and each
+    # subsequent tile raises the maximum while earlier values still matter.
+    q.zero_()
+    q[..., 0] = 768
+    q[..., 1] = 16
+    k.zero_()
+    v.zero_()
+    k[..., 128:] = 0x38
+    v[..., 128:] = 0x38
+    for tile, (key, value) in enumerate(
+        ((0x00, 0x22), (0x02, 0x44), (0x22, 0xAA), (0x42, 0x22))
+    ):
+        start = metadata.page_size + tile * 128
+        k[start : start + 128, :, 0] = key
+        v[start : start + 128, :, :128] = value
+
+    inputs = q, k, v, slots, metadata
+    assert _selected(*inputs, scale=0.0625) == "cute_dsl_nvfp4_qsa_sparse_prefill"
+    # Equal tile lengths and constant values let us check every output head.
+    weights = torch.tensor([0.0, 48.0, 49.0, 50.0]).softmax(0)
+    expected = torch.zeros_like(q)
+    expected[first:] = (weights @ torch.tensor([1.0, 2.0, -1.0, 1.0])).item()
+    for _ in range(4):
+        torch.testing.assert_close(_attention(*inputs), expected, atol=0.004, rtol=0)
+
+
 def test_inline_nvfp4_union_large_offset():
     # Touch just the final page beyond 2 GiB, including the last scale byte.
     page = 2**31 // (64 * 2 * 144) + 1
-    q, _, _, slots, metadata = _inputs(256, 16)
+    q, _, _, _, metadata = _inputs(256, 16)
     k, v = torch.empty((2, (page + 1) * 64, 2, 144), dtype=torch.uint8, device="cuda")
     k[-64:].zero_()
     v[-64:, :, :128] = 0x21
     v[-64:, :, 128:] = 0x38
     metadata.block_table.fill_(page)
-    slots = qwen4_exp_qsa_selected_slots(
-        metadata.selected_blocks,
-        ((metadata.query_positions + 1) // 4).int(),
-        metadata.query_positions,
-        metadata.token_to_request,
-        metadata.block_table,
-        64,
-        4,
-        2048,
-        enable_pdl=False,
-    )
-    out = _attention(q, k, v, slots, metadata)
+    out = _attention(q, k, v, _slots(metadata), metadata)
     assert (out[..., 0::2] == 0.5).all()
     assert (out[..., 1::2] == 1.0).all()
 
@@ -247,15 +292,17 @@ def _check_release():
 def test_inline_nvfp4_union_release_resume():
     import subprocess
     import sys
+    from pathlib import Path
 
     memory_saver = pytest.importorskip("torch_memory_saver")
+    path = Path(__file__).resolve()
+    test_root = path.parents[2]
+    paths = [str(test_root), str(test_root.parent / "python")]
+    # runpy does not load conftest.py, which puts the local utils first.
+    source = (
+        "import runpy, sys; "
+        f"sys.path[:0] = {paths!r}; "
+        f"runpy.run_path({str(path)!r})['_check_release']()"
+    )
     with memory_saver.configure_subprocess():
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                f"import runpy; runpy.run_path({__file__!r})['_check_release']()",
-            ],
-            check=True,
-            timeout=180,
-        )
+        subprocess.run([sys.executable, "-c", source], check=True, timeout=180)

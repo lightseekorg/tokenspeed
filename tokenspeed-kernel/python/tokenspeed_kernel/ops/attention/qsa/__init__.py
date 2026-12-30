@@ -193,6 +193,7 @@ def select_qsa_sparse_attention_kernel(
             max_seqlen_q is None
             and k_scale is None
             and v_scale is None
+            and (scale is None or (math.isfinite(scale) and scale > 0))
             and can_use_cute_dsl_nvfp4_prefill_layout(
                 q, k_cache, v_cache, selected_slots, sparse_metadata
             )

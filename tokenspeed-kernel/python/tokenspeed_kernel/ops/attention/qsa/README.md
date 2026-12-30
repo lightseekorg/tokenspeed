@@ -239,10 +239,11 @@ The four operand stages and reader masks fit with 48 columns per KV head.
 The reader requires aligned contiguous inputs, logical selections of at
 most 512 four-token blocks, device request offsets and a page size divisible
 by four. Logical blocks, pages and device offsets use int32. The equivalent
-physical slots may be int32 or int64. Automatic selection starts at 128 query
-rows. An explicit kernel override can use smaller target prefills with the
-same layout. Physical-slot-only calls, separate scales, mixed batches, draft,
-verification, decode and bitwise modes keep their existing dispatch.
+physical slots may be int32 or int64. Automatic selection requires a finite,
+positive softmax scale and at least 128 query rows. An explicit override can
+use smaller target prefills with the same layout and scale requirements.
+Physical-slot-only calls, separate scales, mixed batches, draft, verification,
+decode and bitwise modes keep their existing dispatch.
 
 ## SM90 FlashInfer default (NVFP4 / FP8 / BF16)
 
