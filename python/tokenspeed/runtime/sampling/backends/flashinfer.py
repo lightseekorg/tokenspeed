@@ -266,6 +266,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._small_k_epoch: int = -1
         self._fused_small_k_sample_warmed_dtypes: set[torch.dtype] = set()
         self._fused_small_k_verify_warmed_dtypes: set[torch.dtype] = set()
+        self._fused_small_k_verify_warmed_keys: set[tuple[torch.dtype, bool]] = set()
         # Reusable 4-slot contiguous CPU pinned ring buffers for legacy coin H2D
         # refills (eliminates 2x per-step cudaHostAlloc/cudaFreeHost on
         # ts-forward; resides strictly in host pinned RAM with 0 B GPU memory).
@@ -797,6 +798,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         *,
         num_tokens_per_req: int,
         draft_probs: torch.Tensor | None,
+        draft_q: DraftTreeQ | None = None,
         variants: Sequence[str] | None = None,
     ) -> None:
         """Compile fused small-K verify kernels on a 1-request scratch call."""
@@ -805,21 +807,31 @@ class FlashInferSamplingBackend(SamplingBackend):
             if variants is None
             else tuple(variants)
         )
+        use_sparse_q = draft_probs is None and draft_q is not None
         if (
             CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K not in active_variants
             or logits is None
             or logits.ndim != 2
             or logits.shape[0] < num_tokens_per_req
-            or logits.dtype in self._fused_small_k_verify_warmed_dtypes
-            or draft_probs is None
+            or (logits.dtype, use_sparse_q) in self._fused_small_k_verify_warmed_keys
+            or (draft_probs is None and draft_q is None)
             or not self._can_use_fused_small_k_verify(num_tokens_per_req)
         ):
             return
         verify_logits = logits[:num_tokens_per_req]
         if not fused_small_k_supports(verify_logits, num_draft=num_tokens_per_req):
             return
-        raw_draft_probs = self._validate_draft_probs(draft_probs, num_tokens_per_req)
-        assert raw_draft_probs is not None
+        raw_draft_probs: torch.Tensor | None = None
+        raw_draft_q: DraftTreeQ | None = None
+        if use_sparse_q:
+            assert draft_q is not None
+            self._validate_draft_q(draft_q, num_tokens_per_req)
+            raw_draft_q = draft_q
+        else:
+            raw_draft_probs = self._validate_draft_probs(
+                draft_probs, num_tokens_per_req
+            )
+            assert raw_draft_probs is not None
         device = verify_logits.device
         slot0 = torch.zeros((1,), dtype=torch.int64, device=device)
         temperatures, top_ks, top_ps, _, _, _ = gather_and_expand_scalars(
@@ -848,7 +860,8 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         accept_token_num = torch.empty((1,), dtype=torch.int32, device=device)
         can_defer = (
-            not self.config.enable_output_logprobs
+            raw_draft_probs is not None
+            and not self.config.enable_output_logprobs
             and deferred_chain_verify_supports(
                 predicts=predicts,
                 accept_index=accept_index,
@@ -885,8 +898,13 @@ class FlashInferSamplingBackend(SamplingBackend):
                 verify_logits, can_defer=can_defer
             ),
             enable_pdl=None,
+            draft_q=raw_draft_q.q if raw_draft_q is not None else None,
+            draft_q_ids=raw_draft_q.q_ids if raw_draft_q is not None else None,
+            draft_q_slot=raw_draft_q.slot if raw_draft_q is not None else None,
+            draft_q_pos=raw_draft_q.pos if raw_draft_q is not None else None,
         )
         self._fused_small_k_verify_warmed_dtypes.add(verify_logits.dtype)
+        self._fused_small_k_verify_warmed_keys.add((verify_logits.dtype, use_sparse_q))
 
     def _set_small_k_mode(self, enabled: bool) -> None:
         if enabled == self._all_small_k_batch:
@@ -1412,8 +1430,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                 and self._can_use_fused_small_k_verify(n)
                 and use_draft_prob
                 and not dp_sampling
-                and raw_draft_q is None
-                and raw_draft_probs is not None
+                and (raw_draft_probs is not None or raw_draft_q is not None)
                 and fused_small_k_supports(logits, num_draft=n)
             )
             use_chain_draft_pool = (
@@ -1448,7 +1465,12 @@ class FlashInferSamplingBackend(SamplingBackend):
             target_probs: torch.Tensor | None = None
             deferred_target = None
             if use_fused_small_k_verify:
-                assert raw_draft_probs is not None
+                fused_pool_indices = (
+                    draft_pool_indices
+                    if draft_pool_indices is not None
+                    else self._req_pool_indices_for_kernels(pool_indices, bs)
+                )
+                use_sparse_q = raw_draft_q is not None
                 fused_small_k_chain_verify(
                     logits=logits,
                     temperatures=temperatures,
@@ -1457,8 +1479,8 @@ class FlashInferSamplingBackend(SamplingBackend):
                     candidates=candidates,
                     coins=coins,
                     final_coins=final_coins,
-                    draft_probs=raw_draft_probs,
-                    draft_pool_indices=draft_pool_indices,
+                    draft_probs=None if use_sparse_q else raw_draft_probs,
+                    draft_pool_indices=fused_pool_indices,
                     predicts=predict,
                     accept_index=accept_index,
                     accept_token_num=accept_length,
@@ -1469,8 +1491,13 @@ class FlashInferSamplingBackend(SamplingBackend):
                         logits, can_defer=can_defer
                     ),
                     enable_pdl=None,
+                    draft_q=raw_draft_q.q if raw_draft_q is not None else None,
+                    draft_q_ids=raw_draft_q.q_ids if raw_draft_q is not None else None,
+                    draft_q_slot=raw_draft_q.slot if raw_draft_q is not None else None,
+                    draft_q_pos=raw_draft_q.pos if raw_draft_q is not None else None,
                 )
                 self._fused_small_k_verify_warmed_dtypes.add(logits.dtype)
+                self._fused_small_k_verify_warmed_keys.add((logits.dtype, use_sparse_q))
             else:
                 target_probs, deferred_target = (
                     self._native_verify_probabilities_for_chain(

@@ -1426,3 +1426,308 @@ def test_fused_small_k_sample_zero_mass_tail_does_not_fallback():
         fallback_flags[0].item() == 0
     ), "zero-mass underflowed tail must stay on the fused fast path"
     assert out[0].item() == 0
+
+
+def test_fused_small_k_chain_verify_sparse_draft_q_parity():
+    """Verify sparse DraftTreeQ fast path, fallback path, bad hints, missing slots, and zero-residual fallback."""
+    device = torch.device("cuda")
+    vocab = 32768
+    bs, n, pool, top_k_q = 6, 4, 16, 24
+    rows = bs * n
+    g = torch.Generator(device=device).manual_seed(2026)
+
+    logits = torch.randn(
+        (rows, vocab), dtype=torch.bfloat16, device=device, generator=g
+    )
+    # Req 0: normal acceptance / rejection with valid hint.
+    # Req 1: bonus (all accepted) with wrong pos hint (forces scan in lookup_sparse_q).
+    # Req 2: missing proposal (q_slot == -1) -> immediate reject + target draw.
+    # Req 3: zero-residual degeneracy (one-hot target at 42, q[42] == 1.0, coin forces reject) -> target fallback 42.
+    # Req 4: candidate overflow fallback path (all equal logits on step 0, top_k=20) with valid sparse q.
+    # Req 5: overflow fallback path with zero-residual degeneracy -> target fallback.
+    logits[0, 100] = 8.0
+    logits[1, 200] = -8.0
+    logits[1, 205] = 8.0
+    logits[4:8, :] = -10.0
+    logits[4, 300] = 10.0
+    logits[5, 301] = 10.0
+    logits[6, 302] = 10.0
+    logits[7, 303] = 10.0
+    logits[8, :] = -10.0
+    logits[8, 400] = 10.0
+    logits[12, :] = float("-inf")
+    logits[12, 42] = 5.0
+    logits[16:20, :] = 0.0  # > CAP ties triggers _small_k_fallback_verify_kernel
+    logits[20, :] = 0.0  # overflow fallback + zero residual
+    logits[20, :10] = 2.0  # 10 tied winners at 0..9
+
+    temps = torch.full((rows,), 0.7, dtype=torch.float32, device=device)
+    top_ks = torch.full((rows,), 20, dtype=torch.int32, device=device)
+    top_ks[20] = 10
+    top_ps = torch.full((rows,), 0.95, dtype=torch.float32, device=device)
+    top_ps[20] = 1.0
+
+    pool_idx = torch.tensor([2, 5, 7, 9, 11, 14], dtype=torch.int32, device=device)
+    candidates = torch.tensor(
+        [
+            [0, 100, 200, 210],
+            [0, 300, 301, 302],
+            [0, 400, 401, 402],
+            [0, 42, 43, 44],
+            [0, 5, 6, 7],
+            [0, 0, 1, 2],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    coins = torch.full((bs, n), 0.25, dtype=torch.float32, device=device)
+    coins[3, 0] = 1.0  # Reject step 0 even though p(42) == q(42) == 1.0
+    coins[5, 0] = 1.0  # Reject step 0 even though p == q on 0..9
+    final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device=device)
+
+    draft_q = torch.zeros((pool, n - 1, top_k_q), dtype=torch.float32, device=device)
+    draft_q_ids = torch.zeros((pool, n - 1, top_k_q), dtype=torch.int32, device=device)
+    draft_q_slot = torch.full((pool, n), -1, dtype=torch.int32, device=device)
+    draft_q_pos = torch.zeros((pool, n), dtype=torch.int32, device=device)
+
+    # Req 0 (pool 2): standard sparse rows with exact hints.
+    for s, cand_id in enumerate((100, 200, 210)):
+        ids = torch.arange(cand_id, cand_id + top_k_q, dtype=torch.int32, device=device)
+        probs = torch.linspace(1.0, 0.1, top_k_q, dtype=torch.float32, device=device)
+        probs = probs / probs.sum()
+        draft_q[2, s] = probs
+        draft_q_ids[2, s] = ids
+        draft_q_slot[2, s + 1] = s
+        draft_q_pos[2, s + 1] = 0
+
+    # Req 1 (pool 5): deliberately wrong pos hints (force scan), q_ids[s, 17] = cand.
+    for s, cand_id in enumerate((300, 301, 302)):
+        ids = torch.arange(
+            cand_id - 17, cand_id - 17 + top_k_q, dtype=torch.int32, device=device
+        )
+        probs = torch.full(
+            (top_k_q,), 1.0 / top_k_q, dtype=torch.float32, device=device
+        )
+        draft_q[5, s] = probs
+        draft_q_ids[5, s] = ids
+        draft_q_slot[5, s + 1] = s
+        draft_q_pos[5, s + 1] = 3  # Wrong hint; true lane is 17
+
+    # Req 2 (pool 7): all slots stay -1 (no proposal).
+
+    # Req 3 (pool 9): one-hot q(42) = 1.0 -> zero residual -> target fallback picks 42.
+    draft_q[9, 0, 0] = 1.0
+    draft_q_ids[9, 0, 0] = 42
+    draft_q_slot[9, 1] = 0
+    draft_q_pos[9, 1] = 0
+
+    # Req 4 (pool 11): sparse q on candidate-overflow fallback row.
+    draft_q[11, 0, :top_k_q] = 1.0 / top_k_q
+    draft_q_ids[11, 0, :top_k_q] = torch.arange(
+        0, top_k_q, dtype=torch.int32, device=device
+    )
+    draft_q_slot[11, 1] = 0
+    draft_q_pos[11, 1] = 5
+
+    # Req 5 (pool 14): fallback row with q == p on 0..9 (zero residual -> target fallback).
+    draft_q[14, 0, :10] = 0.1
+    draft_q_ids[14, 0, :10] = torch.arange(0, 10, dtype=torch.int32, device=device)
+    draft_q_slot[14, 1] = 0
+    draft_q_pos[14, 1] = 0
+
+    got_pred = torch.full((rows,), -1, dtype=torch.int32, device=device)
+    got_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+    got_len = torch.zeros((bs,), dtype=torch.int32, device=device)
+    fused_small_k_chain_verify(
+        logits=logits,
+        temperatures=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        candidates=candidates,
+        coins=coins,
+        final_coins=final_coins,
+        draft_probs=None,
+        draft_pool_indices=pool_idx,
+        predicts=got_pred,
+        accept_index=got_idx,
+        accept_token_num=got_len,
+        max_k=FUSED_SMALL_K_MAX_K,
+        reject_draft_prob_threshold=1.01,
+        seed_unscored_argmax=True,
+        greedy_raw_logit_argmax=False,
+        enable_pdl=False,
+        draft_q=draft_q,
+        draft_q_ids=draft_q_ids,
+        draft_q_slot=draft_q_slot,
+        draft_q_pos=draft_q_pos,
+    )
+
+    # Req 0: step 0 accepts 100, step 1 rejects 200 -> draws 205.
+    assert got_len[0].item() == 1
+    assert got_pred[0].item() == 100
+    assert got_pred[1].item() == 205
+    # Req 1: all 3 draft steps accepted (despite wrong hint) + bonus token 303.
+    assert got_len[1].item() == 3
+    assert got_pred[4:8].tolist() == [300, 301, 302, 303]
+    # Req 2: slot == -1 -> rejects immediately and draws target token 400.
+    assert got_len[2].item() == 0
+    assert got_pred[8].item() == 400
+    # Req 3: zero-residual degeneracy on fast path -> target fallback draws 42 (not vocab-1).
+    assert got_len[3].item() == 0
+    assert got_pred[12].item() == 42
+    # Req 4: fallback path accepts step 0 (p(5)=1/20=0.05 > 0.25*(1/24)=0.0104), rejects step 1 (slot=-1).
+    assert got_len[4].item() == 1
+    assert got_pred[16].item() == 5
+    assert 0 <= got_pred[17].item() < 20
+    # Req 5: fallback path zero-residual degeneracy -> target fallback draws within 0..9 (not vocab-1).
+    assert got_len[5].item() == 0
+    assert 0 <= got_pred[20].item() < 10
+
+    # Compare dense-equivalent requests (Reqs 0, 1, 2, 4) directly against dense fused_small_k_chain_verify.
+    dense_dp = torch.full((pool, n, vocab), 2.0, dtype=torch.float32, device=device)
+    for slot_id in (2, 5, 11):
+        for s in range(n - 1):
+            qs = int(draft_q_slot[slot_id, s + 1].item())
+            if qs >= 0:
+                dense_dp[slot_id, s].zero_()
+                dense_dp[slot_id, s].scatter_(
+                    0, draft_q_ids[slot_id, qs].long(), draft_q[slot_id, qs]
+                )
+    ref_pred = torch.full((rows,), -1, dtype=torch.int32, device=device)
+    ref_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+    ref_len = torch.zeros((bs,), dtype=torch.int32, device=device)
+    fused_small_k_chain_verify(
+        logits=logits,
+        temperatures=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        candidates=candidates,
+        coins=coins,
+        final_coins=final_coins,
+        draft_probs=dense_dp,
+        draft_pool_indices=pool_idx,
+        predicts=ref_pred,
+        accept_index=ref_idx,
+        accept_token_num=ref_len,
+        max_k=FUSED_SMALL_K_MAX_K,
+        reject_draft_prob_threshold=1.01,
+        seed_unscored_argmax=True,
+        greedy_raw_logit_argmax=False,
+        enable_pdl=False,
+    )
+    for req_i in (0, 1, 2, 4):
+        assert got_len[req_i].item() == ref_len[req_i].item()
+        assert torch.equal(got_idx[req_i], ref_idx[req_i])
+        al = int(ref_len[req_i].item())
+        assert torch.equal(
+            got_pred[req_i * n : req_i * n + al + 1],
+            ref_pred[req_i * n : req_i * n + al + 1],
+        )
+
+
+def test_fused_small_k_chain_verify_sparse_draft_q_no_recompile_and_validation():
+    """Verify sparse DraftTreeQ does not specialize on batch size or dq_top_k and validates inputs."""
+    device = torch.device("cuda")
+    vocab = 32768
+    n = 4
+
+    def _run(bs: int, top_k_q: int) -> None:
+        rows = bs * n
+        logits = torch.randn((rows, vocab), dtype=torch.bfloat16, device=device)
+        temps = torch.full((rows,), 0.7, dtype=torch.float32, device=device)
+        top_ks = torch.full((rows,), 20, dtype=torch.int32, device=device)
+        top_ps = torch.full((rows,), 0.95, dtype=torch.float32, device=device)
+        candidates = torch.zeros((bs, n), dtype=torch.int32, device=device)
+        coins = torch.full((bs, n), 0.5, dtype=torch.float32, device=device)
+        final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device=device)
+        dq = torch.full(
+            (bs, n - 1, top_k_q), 1.0 / top_k_q, dtype=torch.float32, device=device
+        )
+        dq_ids = (
+            torch.arange(top_k_q, dtype=torch.int32, device=device)
+            .view(1, 1, top_k_q)
+            .expand(bs, n - 1, top_k_q)
+            .contiguous()
+        )
+        dq_slot = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+        dq_slot[:, 1:] = torch.arange(n - 1, dtype=torch.int32, device=device)
+        dq_pos = torch.zeros((bs, n), dtype=torch.int32, device=device)
+        pool_idx = torch.arange(bs, dtype=torch.int32, device=device)
+        fused_small_k_chain_verify(
+            logits=logits,
+            temperatures=temps,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            candidates=candidates,
+            coins=coins,
+            final_coins=final_coins,
+            draft_probs=None,
+            draft_pool_indices=pool_idx,
+            predicts=torch.empty((rows,), dtype=torch.int32, device=device),
+            accept_index=torch.full((bs, n), -1, dtype=torch.int32, device=device),
+            accept_token_num=torch.empty((bs,), dtype=torch.int32, device=device),
+            max_k=FUSED_SMALL_K_MAX_K,
+            reject_draft_prob_threshold=1.01,
+            seed_unscored_argmax=False,
+            greedy_raw_logit_argmax=False,
+            enable_pdl=False,
+            draft_q=dq,
+            draft_q_ids=dq_ids,
+            draft_q_slot=dq_slot,
+            draft_q_pos=dq_pos,
+        )
+
+    # Warm once, then vary both bs and top_k_q under assert_no_triton_compile.
+    _run(bs=2, top_k_q=16)
+    torch.cuda.synchronize()
+    with assert_no_triton_compile():
+        _run(bs=1, top_k_q=32)
+        _run(bs=5, top_k_q=96)
+        _run(bs=8, top_k_q=128)
+        torch.cuda.synchronize()
+
+    # Passing both dense draft_probs and sparse draft_q (or neither) raises ValueError.
+    rows = n
+    logits = torch.zeros((rows, vocab), dtype=torch.bfloat16, device=device)
+    temps = torch.ones((rows,), dtype=torch.float32, device=device)
+    top_ks = torch.full((rows,), 20, dtype=torch.int32, device=device)
+    top_ps = torch.ones((rows,), dtype=torch.float32, device=device)
+    candidates = torch.zeros((1, n), dtype=torch.int32, device=device)
+    coins = torch.full((1, n), 0.5, dtype=torch.float32, device=device)
+    final_coins = torch.full((1,), 0.5, dtype=torch.float32, device=device)
+    dp = torch.zeros((1, n, vocab), dtype=torch.float32, device=device)
+    dq = torch.zeros((1, n - 1, 8), dtype=torch.float32, device=device)
+    dq_ids = torch.zeros((1, n - 1, 8), dtype=torch.int32, device=device)
+    dq_slot = torch.full((1, n), -1, dtype=torch.int32, device=device)
+    dq_pos = torch.zeros((1, n), dtype=torch.int32, device=device)
+    common = dict(
+        logits=logits,
+        temperatures=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        candidates=candidates,
+        coins=coins,
+        final_coins=final_coins,
+        draft_pool_indices=None,
+        predicts=torch.empty((rows,), dtype=torch.int32, device=device),
+        accept_index=torch.full((1, n), -1, dtype=torch.int32, device=device),
+        accept_token_num=torch.empty((1,), dtype=torch.int32, device=device),
+        max_k=FUSED_SMALL_K_MAX_K,
+        reject_draft_prob_threshold=1.01,
+        seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
+        enable_pdl=False,
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        fused_small_k_chain_verify(
+            **common,
+            draft_probs=dp,
+            draft_q=dq,
+            draft_q_ids=dq_ids,
+            draft_q_slot=dq_slot,
+            draft_q_pos=dq_pos,
+        )
+    with pytest.raises(ValueError, match="either draft_probs or sparse"):
+        fused_small_k_chain_verify(**common, draft_probs=None)
+    with pytest.raises(ValueError, match="must all be provided together"):
+        fused_small_k_chain_verify(**common, draft_probs=None, draft_q=dq)
