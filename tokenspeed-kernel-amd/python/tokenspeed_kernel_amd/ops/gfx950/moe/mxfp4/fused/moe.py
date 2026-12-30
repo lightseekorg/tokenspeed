@@ -93,6 +93,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
     _select_grouped_moe_config,
     _select_route_tile_config,
     _select_route_tile_stage2_single_round_jobs,
+    _select_sorted_moe_config,
     _stage1_wide_tile,
     _stage2_wide_tile,
 )
@@ -1375,6 +1376,16 @@ def gluon_mxfp_fused_moe(
 _STAGE1_GROUPING_MAX_ROWS = 128
 
 
+def _can_load_scale_pairs(scale: torch.Tensor) -> bool:
+    """Check word alignment of the swizzled expert and column panels."""
+    return (
+        scale.stride(1) == 1
+        and scale.stride(2) % 4 == 0
+        and scale.stride(0) % 4 == 0
+        and scale.data_ptr() % 4 == 0
+    )
+
+
 def _launch_mxfp4_route_tiles(
     q_hidden: torch.Tensor,
     q_hidden_scale: torch.Tensor,
@@ -1507,6 +1518,7 @@ def _launch_mxfp4_route_tiles(
         NUM_EXPERTS=num_local_experts,
         MAX_ROWS=max_rows,
         PREGROUPED=pregrouped,
+        PAIR_SCALES=config.stage1.pair_scales and _can_load_scale_pairs(w13_scale),
         num_warps=config.stage1.num_warps,
     )
     gluon_mxfp4_moe_stage2_route_tiles_gfx950[
@@ -1535,6 +1547,7 @@ def _launch_mxfp4_route_tiles(
         PREFETCH_TILES=config.stage2.prefetch_tiles,
         PERSISTENT_PROGRAMS=stage2_programs,
         SINGLE_ROUND_JOBS=stage2_single_round_jobs,
+        PAIR_SCALES=config.stage2.pair_scales and _can_load_scale_pairs(w2_scale),
         num_warps=config.stage2.num_warps,
     )
     return out, None, expanded_idx
@@ -2763,8 +2776,10 @@ def _package_prefill_gate_up(
         block_m=sort_block_m,
         num_warps=config.stage1_num_warps,
         weight_nt=config.weight_nt,
+        # A strided destination needs the general stores. Every TP rank
+        # must still sort into the same blocks before gathering its slices.
         wide_tile=_stage1_wide_tile(
-            config.wide_tiles,
+            config.wide_tiles and intermediate.stride(1) == 1,
             sort_block_m,
             hidden_dim,
             int(package_w13.shape[1]) // 2,
@@ -2988,19 +3003,13 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
             f"{inter_dim // MXFP4_BLOCK}] scales; got {tuple(intermediate.shape)} "
             f"and {tuple(intermediate_scale.shape)}"
         )
-    config = _select_grouped_moe_config(
+    config = _select_sorted_moe_config(
         rows,
         hidden_dim=hidden_dim,
         inter_dim=inter_dim,
-        stage2_k=inter_dim,
-        num_local_experts=experts,
         num_experts=experts,
         top_k=top_k,
-        activation_format="e2m1",
-        do_finalize=False,
-        precomputed_routes=True,
         swiglu_args=(swiglu_alpha, swiglu_limit, swiglu_beta),
-        situ_linear_beta=None,
     )
     routes, _, _, _ = _package_prefill_gate_up(
         x_quantized,
