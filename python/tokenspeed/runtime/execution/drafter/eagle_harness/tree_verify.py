@@ -74,7 +74,7 @@ class TreeRejectionSampler:
         path: torch.Tensor,
         predict: torch.Tensor,
         accept_length: torch.Tensor,
-        table_ids: torch.Tensor | None = None,
+        table_ids: torch.Tensor | None,
     ) -> None:
         """Verify ``candidates`` (``[bs, N]`` tree tokens) against the target
         ``probs`` (``[bs * N, V]`` fp32 p') of ``logits`` (``[bs * N, V]``),
@@ -82,8 +82,9 @@ class TreeRejectionSampler:
         per child in ``coins`` (``[bs, N]``) and per bonus in ``final_coins``
         (``[bs]``); writes ``path`` (``[bs, N]``), ``predict`` (``[bs * N]``)
         and ``accept_length`` (``[bs]``) as ``SamplingBackend.verify`` returns
-        them. With ``table_ids`` (int32 ``[bs * N, T]``), ``probs`` is the
-        compact p' (fp32 ``[bs * N, T]``) of ``target_probs_top_k_compact``."""
+        them. With ``table_ids`` (int32 ``[bs * N, T]``; None: dense p'),
+        ``probs`` is the compact p' (fp32 ``[bs * N, T]``) of
+        ``target_probs_top_k_compact``."""
         bs, n = candidates.shape
         last_row = self.last_row[:bs]
         argmax = sampling_argmax(logits)

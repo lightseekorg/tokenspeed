@@ -242,6 +242,39 @@ def test_compact_target_probs_list_the_dense_rows(
         assert (dense[row, rest] == 0).all(), f"row {row}"
 
 
+def test_compact_target_probs_need_equally_strided_scratch(device: str) -> None:
+    """Both kernels index the candidate scratch with the ids' row stride: a
+    logits scratch strided otherwise raises instead of being written past."""
+    rows, vocab, pad = 2, _BLOCK, 64
+    logits = torch.zeros(rows, vocab, device=device)
+    req = torch.zeros(1, dtype=torch.int32, device=device)
+    pools = (
+        torch.ones(1, device=device),
+        torch.full((1,), 8, dtype=torch.int32, device=device),
+        torch.ones(1, device=device),
+    )
+    cand_ids = torch.empty((rows, 2 * pad), dtype=torch.int32, device=device)[:, :pad]
+    out = (
+        torch.empty((rows, pad), dtype=torch.int32, device=device),
+        torch.empty((rows, pad), device=device),
+    )
+    for cand_logits in (
+        torch.empty((rows, pad), device=device),
+        torch.empty((rows, 4 * pad), device=device)[:, :pad],
+    ):
+        with pytest.raises(ValueError, match="candidate scratch"):
+            target_probs_top_k_compact(
+                logits, req, *pools, cand_ids, cand_logits, *out, block_size=_BLOCK,
+                top_k_pad=pad, num_tokens_per_req=rows,
+            )  # fmt: skip
+    target_probs_top_k_compact(
+        logits, req, *pools, cand_ids,
+        torch.empty((rows, 2 * pad), device=device)[:, :pad], *out,
+        block_size=_BLOCK, top_k_pad=pad, num_tokens_per_req=rows,
+    )  # fmt: skip
+    assert out[0][:, :8].tolist() == [list(range(8))] * rows
+
+
 def test_top_k_clears_reused_rows_without_touching_padding(device: str) -> None:
     vocab, pad = 8 * _BLOCK + 1, 64
     logits = torch.empty(2, vocab, dtype=torch.bfloat16, device=device)

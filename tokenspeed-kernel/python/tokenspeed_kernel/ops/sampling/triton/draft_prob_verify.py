@@ -299,7 +299,7 @@ def target_probs_top_k_compact(
         or candidate_ids.shape[1] < num_blocks * top_k_pad
         or candidate_logits.shape != candidate_ids.shape
         or candidate_ids.stride(-1) != 1
-        or candidate_logits.stride(-1) != 1
+        or candidate_logits.stride() != candidate_ids.stride()
     ):
         raise ValueError(
             "target_probs_top_k_compact: candidate scratch is too small or strided"
