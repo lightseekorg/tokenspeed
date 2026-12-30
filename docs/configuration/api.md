@@ -169,9 +169,9 @@ every token id returns that position's whole distribution.
 One request may name at most 4,194,304 token ids in all, repeats counted;
 split a larger set across requests. The limit is per request, not per
 forward: the ids of all requests scored in one forward are on the device
-together, at about 28 bytes each. One request at the limit takes 112 MiB and
-64 of them take 7 GiB, so leave that much device memory free or send fewer
-large requests at a time. The ingress returns an HTTP
+together, at a peak of about 33 bytes each. One request at the limit takes
+132 MiB and 64 of them take 8.25 GiB, so leave that much device memory free or
+send fewer large requests at a time. The ingress returns an HTTP
 `400 Bad Request` status code for a request over that limit, with
 `logprob_start_len` left at `-1`, with a number of lists other than
 `len(input_ids) - logprob_start_len - 1`, with an id outside the vocabulary,

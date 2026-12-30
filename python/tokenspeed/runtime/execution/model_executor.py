@@ -3815,7 +3815,7 @@ class ModelExecutor:
                 self.runtime_states.vocab_size,
                 token_id_rows,
             )
-            token_ids = token_ids.clamp(0, self.runtime_states.vocab_size - 1)
+            token_ids.clamp_(0, self.runtime_states.vocab_size - 1)
         rows_per_rank = gathered_to_rows = None
         num_input_rows = total_tokens
         if split is not None:
