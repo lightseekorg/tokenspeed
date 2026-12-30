@@ -1520,6 +1520,7 @@ def _launch_mxfp4_route_tiles(
         MAX_ROWS=max_rows,
         PREGROUPED=pregrouped,
         PAIR_SCALES=config.stage1.pair_scales and _can_load_scale_pairs(w13_scale),
+        PACK_MEMBERS=config.pack_members,
         num_warps=config.stage1.num_warps,
     )
     gluon_mxfp4_moe_stage2_route_tiles_gfx950[
