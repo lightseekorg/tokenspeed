@@ -9,7 +9,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "futuretensor"
-version = "1.0.1"
+version = "1.0.2"
 description = "FutureTensor is a fast distributed safetensors loader for SSD, NFS, memory, and RDMA."
 readme = "README.md"
 requires-python = ">=3.11"
