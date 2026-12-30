@@ -78,6 +78,34 @@ def test_reload_warms_buffers_created_by_serving(monkeypatch):
     torch.multiprocessing.spawn(_reload_serving_buffer, nprocs=1)
 
 
+def _failed_capture_leaves_every_sm(rank: int) -> None:
+    from tokenspeed_kernel.ops.gemm import gemms_beside_concurrent_work
+
+    from tokenspeed.runtime.execution.forward_reload import ForwardReloader
+
+    reloader = ForwardReloader(group=None, planner_rank=rank, is_planner=True)
+    targets: list[str | int | None] = []
+
+    def capture() -> None:
+        if not targets:
+            targets.append("failed")
+            with gemms_beside_concurrent_work():
+                raise RuntimeError("capture failed")
+        targets.append(torch._C._get_sm_carveout_experimental())
+
+    success, message = reloader.reload([], warm=lambda: None, recapture=capture)
+    assert not success and "capture failed" in message
+    # The restored code recaptures in the same process, with every SM.
+    assert targets == ["failed", None]
+
+
+def test_a_failed_capture_leaves_no_gemm_sm_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
+    torch.multiprocessing.spawn(_failed_capture_leaves_every_sm, nprocs=1)
+
+
 class Engine:
     """A headless engine with the forward reload enabled, driven over its wire."""
 

@@ -93,6 +93,7 @@ __all__ = [
     "mm_activation_scale_layout",
     "plan_dense_gemm",
     "gemms_beside_concurrent_work",
+    "release_gemm_sm_budget",
     # NVFP4 x BF16 weight preparation
     "has_flashinfer_cute_dsl_nvfp4_a16",
     "prepare_nvfp4_a16_weights",
@@ -1002,6 +1003,11 @@ def gemms_beside_concurrent_work() -> Iterator[None]:
     torch._C._set_sm_carveout_experimental(current_platform().sm_count // 2)
     yield
     torch._C._set_sm_carveout_experimental(previous)
+
+
+def release_gemm_sm_budget() -> None:
+    """Give BLAS GEMMs every SM again, for a caller that recovers in-process from a failure inside ``gemms_beside_concurrent_work``."""
+    torch._C._set_sm_carveout_experimental(None)
 
 
 def mm(
