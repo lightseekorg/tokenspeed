@@ -50,9 +50,11 @@ bit. The runtime uses it in these steps:
    on this platform, the answer is `None` and the model keeps the regular
    path. The buffers persist across launches in the persistent workspace
    region, and every KDA layer's launch shares them.
-2. On the tail path, the model hands the layer's verify the projection
-   unlaunched (`KimiK3KdaInputProjection`) instead of running it: its output
-   buffer, whose column views are the verify's inputs and the tail's gate.
+2. On the tail path, where the tail applies the layer's gated output norm
+   (`kimi_k3_moe_tail_applies_attn_norm`), the model hands the layer's verify
+   the projection unlaunched (`KimiK3KdaInputProjection`) instead of running
+   it: its output buffer, whose column views are the verify's inputs and the
+   tail's gate.
 3. The KDA backend asks whether one launch serves the step
    (`kimi_k3_kda_front_serves`: the rows, the verify window, the heads and
    the records' capacity). If so, it runs the front (`kimi_k3_kda_front`);

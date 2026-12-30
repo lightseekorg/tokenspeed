@@ -268,8 +268,15 @@ private:
             CacheBlockLocation location;
             CacheEvictor::HostEvictionCounts CacheEvictor::HostEvictionStats::*reason{nullptr};
         };
+        struct DiscoveredHostStatePin {
+            BoundaryTree::Node* node{nullptr};
+            const CacheBlockRef* block{nullptr};
+        };
         std::size_t num_placed{0};
         std::vector<Victim> victims;
+        // Borrowed pointers into live BoundaryTree nodes and PrefixCacheIndex
+        // entries; execute this plan before any cache mutation.
+        std::vector<DiscoveredHostStatePin> discovered_host_state_pins;
         std::shared_ptr<const TieredGdsPlan> tiered;
     };
     // The plan AcquireHostSegments carries out and planHostBoundaries'

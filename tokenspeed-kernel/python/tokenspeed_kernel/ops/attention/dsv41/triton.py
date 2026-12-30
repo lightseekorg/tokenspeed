@@ -4122,38 +4122,13 @@ def _can_use_ascend_dspark_tilelang_gather(window, page, row) -> bool:
     )
 
 
-@register_kernel(
-    "attention",
-    "dsv41_dspark_workspace",
-    name="triton_dsv41_dspark_workspace",
-    solution="triton",
-    capability=_CACHE_CAPABILITY,
-    signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
-    traits={},
-    priority=Priority.PORTABLE,
-)
-def triton_dsv41_dspark_workspace(
-    values,
-    norm_weight,
-    norm_eps,
-    positions,
-    cos_sin_cache,
-    window,
-    page,
-    row,
-    block_size,
-):
-    if values.ndim != 2 or values.shape[1] != 512 or values.stride(1) != 1:
-        raise ValueError(
-            "DSpark workspace values must be BF16 [tokens,512] with unit column stride"
-        )
+def _validate_dspark_workspace_history_inputs(window, page, row):
+    """Validate history inputs and return ``(batch, history)``."""
     if page.ndim != 2:
         raise ValueError("DSpark workspace pages must be [batch,history_width]")
     batch, history = page.shape
     _integers(page, (batch, history), "page")
     _integers(row, (batch, history), "row")
-    if block_size < 1 or values.shape[0] != batch * block_size:
-        raise ValueError("DSpark workspace values must cover batch * block_size rows")
     if (
         window.ndim != 3
         or window.dtype != torch.bfloat16
@@ -4163,6 +4138,20 @@ def triton_dsv41_dspark_workspace(
         raise ValueError(
             "DSpark workspace history must be BF16 [pages,page_rows,512] with unit column stride"
         )
+    _same_device(window, (page, row))
+    return batch, history
+
+
+def _validate_dspark_workspace_current_inputs(
+    values, norm_weight, norm_eps, positions, cos_sin_cache, batch, block_size
+):
+    """Validate current-block inputs and return whether RoPE is active."""
+    if values.ndim != 2 or values.shape[1] != 512 or values.stride(1) != 1:
+        raise ValueError(
+            "DSpark workspace values must be BF16 [tokens,512] with unit column stride"
+        )
+    if block_size < 1 or values.shape[0] != batch * block_size:
+        raise ValueError("DSpark workspace values must cover batch * block_size rows")
     if norm_weight is not None:
         if (
             norm_weight.shape != (512,)
@@ -4193,7 +4182,291 @@ def triton_dsv41_dspark_workspace(
             )
     elif positions is not None:
         raise ValueError("DSpark workspace without a RoPE table takes no positions")
-    _same_device(values, (norm_weight, positions, cos_sin_cache, window, page, row))
+    _same_device(values, (norm_weight, positions, cos_sin_cache))
+    return has_rope
+
+
+def _validate_dspark_workspace_out(
+    out: torch.Tensor, batch: int, min_cols: int, device: torch.device
+) -> None:
+    """Validate a caller-owned ``[batch, >= min_cols, 512]`` BF16 workspace."""
+    if (
+        out.ndim != 3
+        or out.dtype != torch.bfloat16
+        or out.device != device
+        or out.shape[0] != batch
+        or out.shape[1] < min_cols
+        or out.shape[2] != 512
+        or out.stride(1) != 512
+        or out.stride(2) != 1
+        or (batch > 1 and out.stride(0) < out.shape[1] * 512)
+    ):
+        raise ValueError(
+            "DSpark workspace out must be BF16 [batch, >= cols, 512] with "
+            "contiguous rows on the input device"
+        )
+
+
+def _launch_dspark_workspace_history(
+    window: torch.Tensor,
+    page: torch.Tensor,
+    row: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    batch: int,
+    history: int,
+    enable_pdl: bool,
+) -> None:
+    """Launch ``_dspark_workspace_kernel`` to copy history rows into ``out``.
+
+    Writes columns ``out[:, :history, :]`` in place without touching the
+    trailing current-block columns.
+
+    Args:
+        window: BF16 ``[pages, page_rows, 512]`` history field.
+        page: Integer ``[batch, history]`` page addresses.
+        row: Integer ``[batch, history]`` page-row offsets.
+        out: BF16 ``[batch, >= history, 512]`` destination written in place.
+        batch: Number of requests.
+        history: Number of history columns per request.
+        enable_pdl: Whether to launch with Programmatic Dependent Launch.
+    """
+    if batch == 0 or history == 0:
+        return
+    pdl_kwargs = {"launch_pdl": True} if enable_pdl else {}
+    vec_u64 = (
+        window.data_ptr() % 16 == 0
+        and window.stride(0) % 8 == 0
+        and window.stride(1) % 8 == 0
+        and out.data_ptr() % 16 == 0
+        and out.stride(0) % 8 == 0
+    )
+    col_tile = 2 if vec_u64 else 4
+    history_tiles = triton.cdiv(history, col_tile)
+    _dspark_workspace_kernel[(batch * history_tiles,)](
+        window,
+        page,
+        row,
+        out,
+        window.stride(0),
+        window.stride(1),
+        page.stride(0),
+        page.stride(1),
+        row.stride(0),
+        row.stride(1),
+        out.stride(0),
+        history,
+        history_tiles,
+        window.shape[0],
+        window.shape[1],
+        col_tile=col_tile,
+        vec_u64=vec_u64,
+        enable_pdl=enable_pdl,
+        num_warps=2 if vec_u64 else 4,
+        debug=True,
+        **pdl_kwargs,
+    )
+
+
+def _launch_dspark_workspace_current(
+    values: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    positions: torch.Tensor | None,
+    cos_sin_cache: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    batch: int,
+    history: int,
+    block_size: int,
+    has_rope: bool,
+    enable_pdl: bool,
+) -> None:
+    """Launch ``_dspark_workspace_current_kernel`` into ``out`` suffix.
+
+    Writes columns ``out[:, history : history + block_size, :]`` in place
+    without touching the history prefix.
+
+    Args:
+        values: BF16 ``[batch * block_size, 512]`` current rows.
+        norm_weight: Optional BF16 ``[512]`` RMSNorm weight.
+        norm_eps: Optional RMSNorm epsilon paired with ``norm_weight``.
+        positions: Optional integer ``[batch * block_size]`` RoPE positions.
+        cos_sin_cache: Optional FP32 interleaved-tail RoPE table.
+        out: BF16 ``[batch, >= history + block_size, 512]`` destination written
+            in place.
+        batch: Number of requests.
+        history: History prefix column count.
+        block_size: Number of current rows per request.
+        has_rope: Whether ``cos_sin_cache`` is supplied.
+        enable_pdl: Whether to launch with Programmatic Dependent Launch.
+    """
+    if batch == 0:
+        return
+    pdl_kwargs = {"launch_pdl": True} if enable_pdl else {}
+    _dspark_workspace_current_kernel[(batch * block_size,)](
+        values,
+        norm_weight if norm_weight is not None else values,
+        positions if has_rope else values,
+        cos_sin_cache if has_rope else values,
+        out,
+        values.stride(0),
+        positions.stride(0) if has_rope else 0,
+        cos_sin_cache.stride(0) if has_rope else 0,
+        out.stride(0),
+        history,
+        block_size,
+        max_pos=cos_sin_cache.shape[0] if has_rope else 1,
+        rotary=cos_sin_cache.shape[1] if has_rope else 2,
+        eps=norm_eps if norm_weight is not None else 0.0,
+        has_norm=norm_weight is not None,
+        has_rope=has_rope,
+        enable_pdl=enable_pdl,
+        num_warps=4,
+        enable_fp_fusion=False,
+        debug=True,
+        **pdl_kwargs,
+    )
+
+
+@register_kernel(
+    "attention",
+    "dsv41_dspark_workspace_history",
+    name="triton_dsv41_dspark_workspace_history",
+    solution="triton",
+    capability=_CACHE_CAPABILITY,
+    signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+    traits={},
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_dspark_workspace_history(
+    window: torch.Tensor,
+    page: torch.Tensor,
+    row: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Copy DSpark history rows into the prefix of a preallocated workspace.
+
+    Args:
+        window: BF16 ``[pages, page_rows, 512]`` history field with unit column
+            stride.
+        page: Integer ``[batch, history_width]`` history page addresses.
+        row: Integer ``[batch, history_width]`` history row offsets.
+        out: Caller-owned BF16 ``[batch, >= history_width, 512]`` workspace
+            whose prefix ``[:, :history_width, :]`` is written in place.
+
+    Returns:
+        ``out``, with its history prefix populated.
+    """
+    batch, history = _validate_dspark_workspace_history_inputs(window, page, row)
+    _validate_dspark_workspace_out(out, batch, history, window.device)
+    _launch_dspark_workspace_history(
+        window,
+        page,
+        row,
+        out,
+        batch=batch,
+        history=history,
+        enable_pdl=pdl_enabled(),
+    )
+    return out
+
+
+@register_kernel(
+    "attention",
+    "dsv41_dspark_workspace_current",
+    name="triton_dsv41_dspark_workspace_current",
+    solution="triton",
+    capability=_CACHE_CAPABILITY,
+    signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+    traits={},
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_dspark_workspace_current(
+    values: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    positions: torch.Tensor | None,
+    cos_sin_cache: torch.Tensor | None,
+    out: torch.Tensor,
+    history: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Encode current DSpark block rows into the suffix of ``out``.
+
+    Args:
+        values: BF16 ``[batch * block_size, 512]`` current rows with unit
+            column stride.
+        norm_weight: Optional BF16 ``[512]`` RMSNorm weight.
+        norm_eps: Optional RMSNorm epsilon paired with ``norm_weight``.
+        positions: Optional integer ``[batch * block_size]`` RoPE positions.
+        cos_sin_cache: Optional FP32 interleaved-tail RoPE table.
+        out: Caller-owned BF16 ``[batch, >= history + block_size, 512]``
+            workspace whose suffix ``[:, history : history + block_size, :]``
+            is written in place.
+        history: Non-negative number of leading history columns in ``out``.
+        block_size: Positive number of current rows per request.
+
+    Returns:
+        ``out``, with its current-block suffix populated.
+    """
+    if history < 0:
+        raise ValueError(
+            f"DSpark workspace history must be non-negative, got {history}"
+        )
+    if out.ndim != 3:
+        raise ValueError(
+            "DSpark workspace out must be BF16 [batch, >= cols, 512] with "
+            "contiguous rows on the input device"
+        )
+    batch = out.shape[0]
+    has_rope = _validate_dspark_workspace_current_inputs(
+        values, norm_weight, norm_eps, positions, cos_sin_cache, batch, block_size
+    )
+    _validate_dspark_workspace_out(out, batch, history + block_size, values.device)
+    _launch_dspark_workspace_current(
+        values,
+        norm_weight,
+        norm_eps,
+        positions,
+        cos_sin_cache,
+        out,
+        batch=batch,
+        history=history,
+        block_size=block_size,
+        has_rope=has_rope,
+        enable_pdl=pdl_enabled(),
+    )
+    return out
+
+
+@register_kernel(
+    "attention",
+    "dsv41_dspark_workspace",
+    name="triton_dsv41_dspark_workspace",
+    solution="triton",
+    capability=_CACHE_CAPABILITY,
+    signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+    traits={},
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_dspark_workspace(
+    values,
+    norm_weight,
+    norm_eps,
+    positions,
+    cos_sin_cache,
+    window,
+    page,
+    row,
+    block_size,
+):
+    """Gather history and encode current rows into a fresh workspace tensor."""
+    batch, history = _validate_dspark_workspace_history_inputs(window, page, row)
+    has_rope = _validate_dspark_workspace_current_inputs(
+        values, norm_weight, norm_eps, positions, cos_sin_cache, batch, block_size
+    )
+    _same_device(values, (window,))
     out = torch.empty(
         (batch, history + block_size, 512), dtype=torch.bfloat16, device=values.device
     )
@@ -4233,62 +4506,27 @@ def triton_dsv41_dspark_workspace(
             kernel(values, w_arg, pos_arg, cs_arg, window, page, row, out)
             return out
         enable_pdl = pdl_enabled()
-        pdl_kwargs = {"launch_pdl": True} if enable_pdl else {}
-        vec_u64 = (
-            window.data_ptr() % 16 == 0
-            and window.stride(0) % 8 == 0
-            and window.stride(1) % 8 == 0
-            and out.data_ptr() % 16 == 0
-            and out.stride(0) % 8 == 0
-        )
-        col_tile = 2 if vec_u64 else 4
-        if history > 0:
-            history_tiles = triton.cdiv(history, col_tile)
-            _dspark_workspace_kernel[(batch * history_tiles,)](
-                window,
-                page,
-                row,
-                out,
-                window.stride(0),
-                window.stride(1),
-                page.stride(0),
-                page.stride(1),
-                row.stride(0),
-                row.stride(1),
-                out.stride(0),
-                history,
-                history_tiles,
-                window.shape[0],
-                window.shape[1],
-                col_tile=col_tile,
-                vec_u64=vec_u64,
-                enable_pdl=enable_pdl,
-                num_warps=2 if vec_u64 else 4,
-                debug=True,
-                **pdl_kwargs,
-            )
-        _dspark_workspace_current_kernel[(batch * block_size,)](
-            values,
-            norm_weight if norm_weight is not None else values,
-            positions if has_rope else values,
-            cos_sin_cache if has_rope else values,
+        _launch_dspark_workspace_history(
+            window,
+            page,
+            row,
             out,
-            values.stride(0),
-            positions.stride(0) if has_rope else 0,
-            cos_sin_cache.stride(0) if has_rope else 0,
-            out.stride(0),
-            history,
-            block_size,
-            max_pos=cos_sin_cache.shape[0] if has_rope else 1,
-            rotary=cos_sin_cache.shape[1] if has_rope else 2,
-            eps=norm_eps if norm_weight is not None else 0.0,
-            has_norm=norm_weight is not None,
+            batch=batch,
+            history=history,
+            enable_pdl=enable_pdl,
+        )
+        _launch_dspark_workspace_current(
+            values,
+            norm_weight,
+            norm_eps,
+            positions,
+            cos_sin_cache,
+            out,
+            batch=batch,
+            history=history,
+            block_size=block_size,
             has_rope=has_rope,
             enable_pdl=enable_pdl,
-            num_warps=4,
-            enable_fp_fusion=False,
-            debug=True,
-            **pdl_kwargs,
         )
     return out
 
