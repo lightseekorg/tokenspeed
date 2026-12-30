@@ -3099,7 +3099,10 @@ class MuseIrisState:
             (1, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
         )
         block_m = 1
-        while block_m <= _MUSE_MOETAIL_MAX_ROWS:
+        while (
+            block_m <= _MUSE_MOETAIL_MAX_ROWS
+            and block_m * local_width <= reduction.lamport_capacity
+        ):
             for has_pre, pre_w, p_eps, p_off in variants:
                 iris_fused_gemv_lamport_allgather_muse_moetail.warmup(
                     dummy_x1,

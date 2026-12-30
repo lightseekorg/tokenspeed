@@ -3671,6 +3671,10 @@ def _muse_moetail_worker(rank, world_size, device):
         assert not state.gemv_all_gather_boundary_writes_fp8(40)
         reduction.lamport_capacity = 64 * 2048
         assert state.gemv_all_gather_boundary_writes_fp8(40)
+        # A mailbox of one full row holds the sender blocks up to four rows, and
+        # the warmup must not compile the larger ones.
+        reduction.lamport_capacity = 8192
+        state.warmup_moetail_boundary(post, pres[0], 1e-5, 1.0, 1e-6, 1.0)
         reduction.lamport_capacity = capacity
 
     # Production-equivalent first eager calls across all column-shard widths
