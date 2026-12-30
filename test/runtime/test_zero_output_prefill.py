@@ -152,11 +152,19 @@ class SharedBufferSampler:
 def test_sampling_preserves_request_parameters_and_shared_outputs(
     p, e, d, width, with_mask
 ):
+    from tokenspeed.runtime.layers.logits_processor_output import DeferredLogitsOutput
+
     sample = load_symbol(
         RUNTIME + "execution/model_executor.py",
         "_sample_and_verify",
         owner="ModelExecutor",
         LogitsProcessorOutput=Output,
+        _materialize_deferred_logits=load_symbol(
+            RUNTIME + "execution/model_executor.py",
+            "_materialize_deferred_logits",
+            DeferredLogitsOutput=DeferredLogitsOutput,
+            NanGuard=NanGuard,
+        ),
         _sampling_info_for_requests=load_symbol(
             RUNTIME + "execution/model_executor.py",
             "_sampling_info_for_requests",

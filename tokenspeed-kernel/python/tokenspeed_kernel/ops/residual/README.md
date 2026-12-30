@@ -81,8 +81,16 @@ can change greedy tokens. Exact-numerics execution retains the standard mixer.
 `triton_mhc_post` (`_mhc_post_hc4_triton_kernel`) widens its hidden tile to
 `min(2048, max(256, next_power_of_2(hidden_size)))` with four warps, reducing
 CTA scheduling and repeated `post`/`comb` coefficient loads while preserving
-the exact FP32 FMA accumulation order. Both `_mhc_post_hc4_triton_kernel` and
-`_mhc_pre_layer_norm_hc4_kernel` compute row base offsets in `int64` so token
+the exact FP32 FMA accumulation order. `_mhc_pre_layer_norm_hc4_kernel` and
+`triton_mhc_apply_pre_fp8_group32` (`_mhc_pre_layer_norm_fp8_group32_hc4_kernel`)
+run a single pass with four warps up to `hidden_size = 8192` (avoiding a
+second read of the four residual streams) and fall back to two tiled
+`block_d = 1024` passes for wider hidden sizes to bound register pressure.
+`triton_mhc_apply_pre_fp8_group32` emits group-32 UE8M0 scales in either
+`"canonical"` uint8 `[T, H / 32]` or `"packed"` MN-major int32 `[T, H / 128]`
+(`stride=(1, (T + 3) // 4 * 4)`) for DeepGEMM `fp8_projection`, keeping
+`scale_stride` as a runtime argument (`do_not_specialize`) so varying batch
+sizes compile once. All kernels compute row base offsets in `int64` so token
 batches spanning more than `2**31` elements never wrap.
 
 ## Engram gate
@@ -96,15 +104,29 @@ per stream while streaming keys with `evict_first`, and pass two loads the
 shared value once across all four streams (`hc=4`) and writes the gated update
 with `evict_first`.
 
+`mhc_post_normalized_dot_gate` (`triton_mhc_post_normalized_dot_gate`) fuses an
+unreduced `hc=4` mHC post-mapping with Engram's normalized dot-product gate in
+one two-pass tiled kernel (`block_d` up to 1,024 with two warps and scalar
+gate accumulators to keep vectorized loads and limit register pressure) on
+NVIDIA and AMD GPUs. Pass one forms the BF16-rounded post-mapped streams on
+the fly using the exact FP32 FMA order of `_mhc_post_hc4_triton_kernel`,
+requesting `evict_last` on the input residual and previous output to encourage
+cache reuse while streaming keys with `evict_first`; pass two reloads those
+tiles with `evict_first` to recompute the post-mapped tile, applies the shared
+value once, and writes the updated streams without materializing the
+intermediate post-mapped residual in HBM. False mask rows complete in a single
+pass writing only the post-mapped streams.
+
 A false token mask exits early without loading keys, weights, or values. An
 optional `out` buffer must either alias `residual` at the exact same address
 for an in-place update (skipping the residual copy on masked rows as well) or
-be memory-disjoint from all inputs; `DeepseekV41Model._run_layer` uses the
-in-place path when finishing an unreduced `V41HCPost` produces an exclusively
-owned HC buffer. Tiling the FP32 variance and dot-product sums across
-`block_d` changes the FP32 reduction order relative to a single full-width
-reduction while preserving tight FP32/BF16 accuracy. Startup warmup
-precompiles both out-of-place and in-place specializations.
+be memory-disjoint from all inputs; `DeepseekV41Model._run_layer` uses
+`mhc_post_normalized_dot_gate` for unreduced `hc=4` CUDA `V41HCPost` inputs and
+keeps the in-place `out` path for other backends. Tiling the FP32 variance and
+dot-product sums across `block_d` changes the FP32 reduction order relative to
+a single full-width reduction while preserving tight FP32/BF16 accuracy. Startup
+warmup precompiles both out-of-place and in-place `normalized_dot_gate`
+specializations.
 
 On Ascend 950, a V4.1 layer with Engram materializes the four-stream BF16
 residual with TileKernels mHC post before the lookup and gate. After the gate,

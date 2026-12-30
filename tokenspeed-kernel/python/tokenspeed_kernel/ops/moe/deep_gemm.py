@@ -30,6 +30,7 @@ import torch.distributed as dist
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.moe import (
     EplbDispatch,
+    ExpertDispatch,
     MegaMoEStagingBuffers,
     require_ue8m0_expert_scales,
 )
@@ -954,6 +955,7 @@ if _HAS_MEGA_GATE:
             "supports_out": frozenset({False, True}),
             "supports_image_bias": frozenset({False, True}),
         },
+        features=frozenset({"expert_dispatch", "token_mask"}),
         priority=Priority.SPECIALIZED,
     )
     def deep_gemm_bf16_mega_gate(
@@ -968,6 +970,8 @@ if _HAS_MEGA_GATE:
         *,
         image_bias: torch.Tensor | None = None,
         image_token_mask: torch.Tensor | None = None,
+        token_mask: torch.Tensor | None = None,
+        expert_dispatch: tuple[ExpertDispatch, int] | None = None,
         out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """BF16 router GEMM and sqrt-softplus top-k in one DeepGEMM launch.
@@ -991,16 +995,29 @@ if _HAS_MEGA_GATE:
             image_token_mask: Optional ``[tokens]`` bool mask selecting
                 ``image_bias`` rows; must be supplied together with
                 ``image_bias``.
+            token_mask: Optional contiguous ``[tokens]`` bool live-row mask;
+                False rows receive expert ID ``-1`` and weight ``0.0``.
+            expert_dispatch: Optional ``(ExpertDispatch, ep_rank)`` pair for
+                in-kernel logical-to-physical replica mapping.
             out: Optional contiguous ``(topk_weights, topk_ids)`` pair shaped
                 ``[tokens, top_k]`` (FP32 and INT64), written in place.
 
         Returns:
             Tuple ``(topk_weights, topk_ids)`` with FP32 weights and INT64
-            logical IDs. When ``out`` is given, writes into it in place and
+            expert IDs (physical when ``expert_dispatch`` is given, logical
+            otherwise). When ``out`` is given, writes into it in place and
             returns it (see ``bf16_mega_gate``).
         """
         if hash_indices_table is not None or input_ids is not None:
             raise ValueError("deep_gemm_bf16_mega_gate does not route by hash")
+        dispatch_kwargs: dict[str, Any] = {}
+        if expert_dispatch is not None:
+            dispatch, ep_rank = expert_dispatch
+            dispatch_kwargs = {
+                "ep_rank": ep_rank,
+                "to_physical_map": dispatch.replicas,
+                "logical_count": dispatch.num_replicas,
+            }
         return bf16_mega_gate(
             hidden_states,
             gate_weight,
@@ -1010,5 +1027,7 @@ if _HAS_MEGA_GATE:
             correction_bias=correction_bias,
             image_bias=image_bias,
             image_token_mask=image_token_mask,
+            token_mask=token_mask,
             out=out,
+            **dispatch_kwargs,
         )
