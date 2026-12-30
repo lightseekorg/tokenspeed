@@ -27,11 +27,17 @@
 #include <unordered_set>
 #include <utility>
 
+#include "cache/coordinator/cache_coordinator.h"
 #include "cache/coordinator/flat_hash_map.h"
 #include "core/profile_span.h"
 #include "utils.h"
 
 namespace tokenspeed {
+
+struct TierTransferManager::InFlightSegment {
+    CacheEvictor::EvictedSegment segment;
+    std::vector<StoreWait> stores;
+};
 
 TierTransferManager::TierTransferManager(CacheCoordinator& coordinator) : coordinator_{coordinator} {
     const auto num_groups = static_cast<std::size_t>(coordinator_.NumGroups());
@@ -41,6 +47,8 @@ TierTransferManager::TierTransferManager(CacheCoordinator& coordinator) : coordi
     prefix_load_stats_.blocks.resize(num_groups);
     restore_load_stats_.blocks.resize(num_groups);
 }
+
+TierTransferManager::~TierTransferManager() = default;
 
 std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreSourceGuard guard,
                                                                           HostStoreCause cause) {
@@ -132,7 +140,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
 
 CacheBlockRef TierTransferManager::acquireStoreSource(const CacheKey& key, WriteBackStats& stats,
                                                       std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
-                                                      CacheCoordinator::PinnedStoreSources* pinned_sources) const {
+                                                      PinnedStoreSources* pinned_sources) const {
     if (coordinator_.Host().ContainsHostCachedBlock(key)) {
         ++stats.host_cached;
         return {};
@@ -195,15 +203,15 @@ std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(con
     return startSharedL2WriteBatches(limits, /*pinned_sources=*/nullptr);
 }
 
-std::vector<SharedL2WriteOperation> TierTransferManager::StartEarlySharedL2Writes(
-    const SharedL2Config& limits, CacheCoordinator::PinnedStoreSources pinned_sources) {
+std::vector<SharedL2WriteOperation> TierTransferManager::StartEarlySharedL2Writes(const SharedL2Config& limits,
+                                                                                  PinnedStoreSources pinned_sources) {
     ProfileSpan span("TierTransferManager::StartEarlySharedL2Writes");
     if (pinned_sources.empty()) return {};
     return startSharedL2WriteBatches(limits, &pinned_sources);
 }
 
-std::vector<SharedL2WriteOperation> TierTransferManager::startSharedL2WriteBatches(
-    const SharedL2Config& limits, CacheCoordinator::PinnedStoreSources* pinned_sources) {
+std::vector<SharedL2WriteOperation> TierTransferManager::startSharedL2WriteBatches(const SharedL2Config& limits,
+                                                                                   PinnedStoreSources* pinned_sources) {
     if (!coordinator_.Host().HasPendingStores() || !HasSharedL2WriteCapacity(limits)) return {};
     const auto max_keys = static_cast<std::size_t>(limits.max_keys_per_write);
 

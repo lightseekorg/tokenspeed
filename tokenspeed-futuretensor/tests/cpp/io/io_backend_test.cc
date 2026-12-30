@@ -3,6 +3,8 @@
 
 #include "futuretensor/io/io_backend.h"
 
+#include <absl/synchronization/notification.h>
+#include <absl/time/time.h>
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <unistd.h>
@@ -16,6 +18,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +28,7 @@
 #include "futuretensor/base/monotonic_clock.h"
 #include "futuretensor/fiber/condition.h"
 #include "futuretensor/fiber/reactor.h"
+#include "futuretensor/io/mooncake_backend.h"
 #include "futuretensor/io/uring_submission.h"
 
 namespace futuretensor::test {
@@ -148,6 +152,52 @@ CATCH_TEST_CASE("IoBackendReadTest.ReadsAFileThatEndsInsideAPage") {
   CATCH_CHECK(ReadWholeFile(backend, file, 16 * PageSize(), 4) == file.Content());
   CATCH_CHECK(ReadWholeFile(backend, file, 1024 * PageSize(), 1) == file.Content());
   UnmapDeferredMappings();
+}
+
+CATCH_TEST_CASE("IoBackendTest.MooncakeReportsSecondBatchFailureBeforeDrainingFirst") {
+  absl::Notification started;
+  absl::Notification release;
+  absl::Notification finished;
+  bool drained = false;
+  std::vector<std::pair<int, StatusCode>> ended;
+  babylon::ConcurrentAdder retries;
+  IoContext context{.read_retries = retries};
+  context.read_requests = {{.staging_offset = 0}, {.staging_offset = 1}, {.staging_offset = 2}};
+  context.on_read_ended = [&](int slot, Status status) { ended.emplace_back(slot, status.code()); };
+  context.mooncake_reader = [&](char*, std::span<const ReadRequest> requests) {
+    if (requests.empty()) {
+      drained = finished.HasBeenNotified();
+      return OkStatus();
+    }
+    if (requests.front().staging_offset != 0) {
+      return Unavailable("Store read failed");
+    }
+    started.Notify();
+    release.WaitForNotification();
+    finished.Notify();
+    return OkStatus();
+  };
+
+  MooncakeBackend backend{context};
+  backend.Start();
+  backend.ReadChunk(0);
+  backend.Poll();
+  CATCH_CHECK(started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  backend.ReadChunk(1);
+  backend.Poll();
+  backend.ReadChunk(2);
+  const auto deadline = MonotonicNow() + absl::Seconds(5);
+  while (ended.empty() && MonotonicNow() < deadline) {
+    backend.Poll();
+  }
+  const bool resubmitted = backend.Poll();
+  release.Notify();
+  CATCH_CHECK_FALSE(resubmitted);
+  CATCH_CHECK(backend.AbandonReads().ok());
+  CATCH_CHECK(drained);
+  const std::vector<std::pair<int, StatusCode>> expected{
+      {1, StatusCode::kUnavailable}, {0, StatusCode::kCancelled}, {2, StatusCode::kCancelled}};
+  CATCH_CHECK(ended == expected);
 }
 
 CATCH_TEST_CASE("IoBackendTest.AbortingMmapCancelsOnlyUnreportedReads") {

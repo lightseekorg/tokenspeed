@@ -603,16 +603,23 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
-V4.1 can skip activation staging: its MegaMHC join writes the FFN input's FP8
-codes and scales straight into MegaMoE's buffer (`MegaMoEStagingBuffers`) on
-uncaptured forwards and captured decode graphs above `_MHC_FFN_MAX_ROWS`, and
-the fused router writes the routes directly on uncaptured forwards without
-expert placement. Captured decode graphs and prefill graph segments still stage
-routing through the kernel so padded replays mask filler rows via
-`mega_moe_live_requests`; under expert placement the kernel also maps and
-counts the routes. The fused router allocates its per-stream barrier at its
-first uncaptured launch on a stream, inside the persistent workspace region, so
-a capture must follow a warmup on its stream.
+V4.1 can skip activation staging: its packed CuTe mHC join (for decode up to
+`_MHC_SINGLE_WAVE_MAX_ROWS`, including captured decode graphs) and its MegaMHC
+join (for uncaptured forwards and larger captured decode graphs) write the FFN
+input's FP8 codes and scales straight into MegaMoE's buffer
+(`MegaMoEStagingBuffers`). The fused router (`deep_gemm_bf16_mega_gate`) writes
+routes directly across unplaced, static-placement, and online-EPLB forwards
+(mapping physical replicas with `expert_dispatch` and recording EPLB loads via
+`record_expert_load`) as well as captured decode graphs that pass a live-row
+`token_mask` (derived from `metadata.request_indices >= 0` for unpacked graphs,
+or from the persistent CSR-bounded `decode_live_rows` /
+`AdaptiveVerifyLayout.live_rows` mask for packed graphs so padded request
+anchors stay masked). Captures without `token_mask` (prefill graph segments and
+small decode batches) keep staging routing through
+`stage_mega_moe_routing_inputs` so padded replays mask filler rows via
+`mega_moe_live_requests`. The fused router allocates its per-stream barrier at
+its first uncaptured launch on a stream, inside the persistent workspace
+region, so a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
@@ -1191,8 +1198,9 @@ preceding layer's own FFN and joins the fork before returning complete rows.
 The fork opens after the attention break, so this overlap relies on the FFN
 holding no graph break; a decode monokernel launch skips Engram prefetch.
 On SM100/SM103/SM107, target and DSpark decode use packed CuTe mHC for up to 16
-local attention rows or 336 local FFN rows after padding and row selection.
-Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
+local BF16 attention rows or 336 local FP8 attention and FFN rows after padding
+and row selection. Its reduction order can change greedy tokens, so bitwise
+numerics use the canonical path.
 Eligible shifted MegaMHC joins run inside the prefill graph segments. Warmup
 on the capture stream initializes its split barriers, and DeepGEMM advances
 their epoch on every replay. Allocation observers wrap capture alone, leaving eager

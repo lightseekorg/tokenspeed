@@ -52,7 +52,7 @@ if current_platform().is_ascend_950 and all(
         (
             "mhc_apply_pre_fp8_group32",
             format_signature(residual=bf16, pre=fp32),
-            {"hc_mult": frozenset({4})},
+            {"hc_mult": frozenset({4}), "scale_layout": frozenset({"canonical"})},
         ),
         (
             "mhc_mixes",

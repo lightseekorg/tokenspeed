@@ -16,7 +16,22 @@ strides as runtime parameters so standalone and joint compressor outputs share
 one compiled kernel.
 
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
-through masking, alignment, candidate gathering, and DeepSelect. Full dense and
+through masking, alignment, candidate gathering, and Top-K selection. For
+replicated-KV decode and verification (where `history_rows` is `None` and
+`replicated_kv` is `True`), eligible BF16 selections with `k` in
+`{512, 1024, 2048}` and sequence bound `<= 16384` (such as sparse Reindex
+`2048 x 8 = 16384` rows and short-context Full/candidate pools) dispatch to
+the vendored Blackwell CuTe DSL GVR selector (`gvr_row_decode_topk`), which
+allocates its shared workspace inside the runtime's zeroed state region and
+warms the shared prefill fallback plans before serving so uncaptured serving
+batches never trigger CuTe DSL compilation. Sharded-KV decode
+(`replicated_kv=False`) and callers that leave KV ownership unspecified
+(`replicated_kv=None` or no `index_metadata`) stay on DeepSelect so every
+KV-parallel rank breaks cutoff ties consistently before filtering by local
+page ownership. Wider decode rows (`> 16384`), prefill, and other `k` values
+or layouts also keep DeepSelect because GVR's `R=1` self-sampling path
+regresses on sparse or tied ReLU MQA logits above 16,384 columns. Full dense
+and
 paged scoring reduce heads in FP32 by default. Set
 `TOKENSPEED_DSV41_MQA_REDUCE_DTYPE=bfloat16` before worker startup to use BF16
 head weights and BF16 reduction. Native sparse candidate scoring uses BF16.
@@ -118,13 +133,21 @@ Each native selection tile finishes in one kernel (`finish_write_selection`):
 the filter and position sort of `finish_selection`, the output copy and
 counts of `write_selection`, and, when the caller passes `SelectionSlots`,
 the `global_slots` lookup. A candidate-source pass finishes its row and block
-picks in the same launch, on separate programs. Native sparse Reindex skips
-the candidate mask: rows whose candidate pool fits the selection width were
-not scored, and the kernel takes such a pool whole, as the mask's equal 0.0
-scores did; scored rows are read only on [0, end). DeepSelect does not run
-its NaN check on rows that short, so their uninitialized logits are never
-inspected. Rows, lengths, candidate blocks and slots stay bit-identical to
-the separate finish, write and slot passes.
+picks in the same launch, on separate programs, unless the caller enters
+`defer_candidate_extraction(collector)` on a decode candidate-source layer.
+Under deferred candidate extraction, `index_topk` finishes row picks and
+physical slots immediately and queues candidate block reduction
+(`block_max_from_logits` or `prepare_native_block_scores`), block Top-K, and
+`finish_write_candidates` onto `collector` so the model can join row picks for
+core attention and run candidate extraction asynchronously on `aux_stream`
+before Reindex geometry preparation reads the published blocks. Native sparse
+Reindex skips the candidate mask: rows whose candidate pool fits the selection
+width were not scored, and the kernel takes such a pool whole, as the mask's
+equal 0.0 scores did; scored rows are read only on [0, end). DeepSelect and
+GVR both take the short-row identity path without inspecting scores on rows
+that short, so their uninitialized logits are never evaluated. Rows, lengths,
+candidate blocks and slots stay bit-identical to the separate finish, write
+and slot passes.
 
 Native candidate block maxima preserve the producer's score dtype (BF16 on
 Blackwell, FP32 on Hopper), with the newest-block pinning and logical-position

@@ -36,7 +36,8 @@ namespace tokenspeed {
 namespace {
 
 BoundaryTree::Config boundaryTreeConfig(const std::vector<CacheGroup>& groups, std::int32_t prefix_granularity,
-                                        bool write_back_evictions, bool has_host_tier, bool has_disk_tier) {
+                                        bool write_back_evictions, bool has_host_tier, bool has_disk_tier,
+                                        bool checkpoint_retention_enabled) {
     BoundaryTree::Config config{
         .prefix_granularity = prefix_granularity,
         .closed_blocks_per_page = 0,
@@ -45,6 +46,7 @@ BoundaryTree::Config boundaryTreeConfig(const std::vector<CacheGroup>& groups, s
         .has_host_tier = has_host_tier,
         .has_disk_tier = has_disk_tier,
         .queue_dead_candidates = write_back_evictions,
+        .checkpoint_retention_enabled = checkpoint_retention_enabled,
     };
     for (const CacheGroup& group : groups) {
         config.num_state_groups += group.Spec().attn_kind == AttnKind::kState ? 1 : 0;
@@ -105,7 +107,8 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
 
 CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-                       std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound)
+                       bool checkpoint_retention_enabled, std::int32_t checkpoint_retention_leaf_distance,
+                       bool use_pinned_entry_bound)
     : write_back_evictions_{write_back_evictions},
       use_pinned_entry_bound_{use_pinned_entry_bound},
       pool_{pool},
@@ -115,7 +118,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
       prefix_granularity_{prefix_granularity},
       checkpoints_{prefix_granularity, checkpoint_retention_leaf_distance},
       boundary_tree_{boundaryTreeConfig(groups, prefix_granularity, write_back_evictions, host_pool != nullptr,
-                                        disk_pool != nullptr),
+                                        disk_pool != nullptr, checkpoint_retention_enabled),
                      &checkpoints_},
       groups_{std::move(groups)},
       metadata_{buildGroupMetadata(groups_, prefix_granularity)},

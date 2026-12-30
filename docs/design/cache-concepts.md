@@ -507,6 +507,15 @@ It rechecks the reference count on reuse and clears the path on removal.
 A peer CLOSE releases the offer under the scheduler lock. The next scan
 can evict the subtree once no other owner holds its blocks.
 
+For Host L2 write-back placement on hybrid models under LRU eviction (disabled
+under GDS), `BoundaryTree` indexes Host State checkpoints by victim bucket and
+State LRU/aged rank alongside bounded lists for checkpointless Host leaves and
+the higher-priority dead and Device-covered classes. `HostCache::planHostSegments`
+seeds those priority classes and lazily pulls only the lowest-ranked remaining
+checkpoints it needs instead of scanning every Host State entry, keeping the
+same victim order as a full scan. `acquireHostPlacement` lazily suspends pinned
+Host State boundaries until their last external holder drops.
+
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
 `--kv-cache-proactive-eviction-watermark 0.95` targets 5% free Device KV

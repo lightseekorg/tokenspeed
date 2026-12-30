@@ -551,9 +551,13 @@ def _worker(
         torch.cuda.synchronize()
         dist.barrier(group=coordination)
         # The bs 1 rider gathers ran through the pull exchange, and the bs 16
-        # owned selections through the gather-merge where it is installed.
+        # owned selections through the gather-merge where it is installed and
+        # its ranks' packets hold the top-k. Fewer ranks, two here, keep the
+        # gathered selection, which the checks above compared all the same.
         assert exchange is None or int(exchange.state[0]) > 0
-        assert not topk_merge or int(merge.calls[0]) > 0
+        if topk_merge:
+            merges = IrisTopkGatherMerge.packets_cover_topk(degree, _TOPK)
+            assert (int(merge.calls[0]) > 0) == merges
     finally:
         # NCCL shutdown waits for communicators retained by captured graphs.
         if graph is not None:
@@ -562,7 +566,8 @@ def _worker(
 
 
 # NCCL at two and four ranks, with and without the owned-score region, the
-# pull exchange at two and at K3.1's eight, then the gather-merge beside it.
+# pull exchange at two and at K3.1's eight, then the gather-merge beside it,
+# which two ranks install but do not take.
 @pytest.mark.parametrize(
     "degree,pull_exchange,topk_merge,owned_topm,logits_dtype",
     [

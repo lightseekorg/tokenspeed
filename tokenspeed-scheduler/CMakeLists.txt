@@ -53,6 +53,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/operations/forward.cpp
     csrc/scheduler/operations/group_demands.cpp
     csrc/scheduler/operations/prefill_chunk.cpp
+    csrc/scheduler/operations/retraction.cpp
 
     csrc/scheduler/capacity_model.cpp
     csrc/scheduler/held_write_backs.cpp
@@ -61,6 +62,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
+    csrc/scheduler/prefill_decode_pacer.cpp
     csrc/scheduler/prefill_policy.cpp
     csrc/scheduler/prefill_scheduling.cpp
     csrc/scheduler/outside_event_handler.cpp
@@ -211,6 +213,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_scenarios.cpp
         tests/cpp/test_cache_scenarios_retraction.cpp
         tests/cpp/test_cache_scenarios_prefix_and_tiers.cpp
+        tests/cpp/test_prefill_decode_pacer.cpp
         tests/cpp/test_prefill_policy.cpp
         tests/cpp/test_scheduler_plan.cpp
         tests/cpp/test_delayed_decode_admission.cpp
@@ -270,6 +273,12 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     )
     target_link_libraries(tokenspeed_scheduler_hybrid_chain_eviction_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_hybrid_chain_eviction_benchmark PRIVATE csrc tests/cpp)
+
+    add_executable(tokenspeed_scheduler_hybrid_host_segments_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_hybrid_host_segments.cpp
+    )
+    target_link_libraries(tokenspeed_scheduler_hybrid_host_segments_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_hybrid_host_segments_benchmark PRIVATE csrc tests/cpp)
 
     add_executable(tokenspeed_scheduler_cache_scan_benchmark
         tests/cpp/benchmark_cache_scans.cpp

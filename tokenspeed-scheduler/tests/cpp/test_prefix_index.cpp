@@ -252,7 +252,8 @@ TEST(PrefixCacheIndexInspectionTest, EvictionShowsTheTreeNodeStillCountingTheEnt
                                            .has_prefix_closed_groups = true,
                                            .has_host_tier = false,
                                            .has_disk_tier = false,
-                                           .queue_dead_candidates = false},
+                                           .queue_dead_candidates = false,
+                                           .checkpoint_retention_enabled = false},
                       /*checkpoints=*/nullptr);
     std::vector<PrefixCacheIndex> indexes;
     indexes.reserve(2);
@@ -1134,7 +1135,8 @@ TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
                                            .has_prefix_closed_groups = true,
                                            .has_host_tier = false,
                                            .has_disk_tier = false,
-                                           .queue_dead_candidates = false},
+                                           .queue_dead_candidates = false,
+                                           .checkpoint_retention_enabled = false},
                       nullptr};
     tree.EnableDeviceSegmentRanking();
     PrefixCacheIndex index(kGroupId);
@@ -1200,7 +1202,8 @@ TEST(PrefixCacheIndexDeviceOrderTest, DestroyingAnIndexDetachesOnlyItsRankedDevi
                                            .has_prefix_closed_groups = true,
                                            .has_host_tier = true,
                                            .has_disk_tier = false,
-                                           .queue_dead_candidates = true},
+                                           .queue_dead_candidates = true,
+                                           .checkpoint_retention_enabled = false},
                       nullptr};
     tree.EnableDeviceSegmentRanking();
     const std::vector<std::string> hashes{"shared"};
@@ -1701,7 +1704,8 @@ TEST(PrefixCacheIndexEvictionOrderTest, RelocatesAnEntryOntoItsCopyWithItsAgePin
                                            .has_prefix_closed_groups = true,
                                            .has_host_tier = false,
                                            .has_disk_tier = false,
-                                           .queue_dead_candidates = false},
+                                           .queue_dead_candidates = false,
+                                           .checkpoint_retention_enabled = false},
                       /*checkpoints=*/nullptr);
     PrefixCacheIndex index(kGroupId);
     index.TrackBoundaries(tree, pool, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*state=*/false,
@@ -2236,7 +2240,8 @@ TEST(PrefixCacheIndexTest, DestructionWithOutlivingRefsUnbindsPinnedCountersClea
                                            .has_prefix_closed_groups = true,
                                            .has_host_tier = true,
                                            .has_disk_tier = false,
-                                           .queue_dead_candidates = true},
+                                           .queue_dead_candidates = true,
+                                           .checkpoint_retention_enabled = false},
                       /*checkpoints=*/nullptr);
     const CacheKey key{.group_id = 0, .content_hash = ContentHash{"outlive"}, .page_offset = 0};
     CacheBlockRef outliving_host;
