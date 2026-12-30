@@ -647,7 +647,8 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
         x: BF16 ``[rows, 8192]``: this rank's partial of the layer input
             (the previous layer's MLP partial, or the embedding's).
         residual: BF16 ``[rows, 8192]``: the residual before the layer (the
-            same on every rank).
+            same on every rank). The launch only reads it, so the caller may
+            pass one shared buffer of zeros to layer 0.
         residual_out: BF16 ``[rows, 8192]``: this rank stores its owned
             columns (``1024 rank ..``) of the residual after the attention
             sublayer.

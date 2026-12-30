@@ -44,6 +44,9 @@ from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
 )
 from tokenspeed.runtime.layers.attention.backends.paged import mha  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.qsa import (  # noqa: E402
+    QSAAttnBackend,
+)
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig  # noqa: E402
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
@@ -506,7 +509,7 @@ def test_each_request_of_a_block_forward_reads_its_own_length() -> None:
     )
 
 
-def _draft_length_router(device: str):
+def _draft_length_router(device: str, leaf=mha.MHAAttnBackend):
     from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
 
     from tokenspeed.runtime.layers.attention.backends.paged.router import (
@@ -535,7 +538,7 @@ def _draft_length_router(device: str):
         components=(spec,),
     )
     router = CacheGroupRouter(
-        lambda gid, grain: mha.MHAAttnBackend(config, spec, kernel_page_size=grain),
+        lambda gid, grain: leaf(config, spec, kernel_page_size=grain),
         is_draft=True,
         spec_num_tokens=BLOCK_ROWS,
         device=device,
@@ -543,7 +546,11 @@ def _draft_length_router(device: str):
     )
     router.set_cache_pool(
         make_mha_pool_for_groups(
-            (CacheGroupSpec("full", "full_history", 64, 1, replayable=False),),
+            (
+                CacheGroupSpec(
+                    "full_attention", "full_history", 64, 1, replayable=False
+                ),
+            ),
             device=device,
         )
     )
@@ -559,14 +566,24 @@ def test_hybrid_draft_keeps_the_separate_block_update() -> None:
     router = _draft_length_router("cpu")
     hybrid = HybridLinearAttnBackend(router, None, [0])
     assert hybrid.draft_single_group_step_targets(BLOCK_ROWS) is None
-    leaf = router.leaves["full"]
+    leaf = router.leaves["full_attention"]
     captured = request_seq_lens(leaf, 2)
     hybrid.fill_block_decode_seq_lens(2, torch.tensor([7, 4096], dtype=torch.int32))
     assert captured.tolist() == [BLOCK_ROWS, 4096]
 
 
-def test_draft_length_targets_reach_the_captured_views() -> None:
-    leaf = _draft_length_router("cpu").leaves["full"]
+@pytest.mark.parametrize("backend", [mha.MHAAttnBackend, QSAAttnBackend])
+def test_draft_length_targets_reach_the_captured_views(backend) -> None:
+    """The fused targets are every destination of the leaf's own update.
+
+    A leaf that inherits ``fused_block_length_buffers`` but updates more in
+    ``fill_block_decode_seq_lens`` must opt out."""
+    leaf = _draft_length_router("cpu", backend).leaves["full_attention"]
+    reference = _draft_length_router("cpu", backend).leaves["full_attention"]
+    assert (
+        type(leaf).fill_block_decode_seq_lens
+        is mha.MHAAttnBackend.fill_block_decode_seq_lens
+    )
     single = request_seq_lens(leaf, 1)
     pair = request_seq_lens(leaf, 2)
     entries, requests = leaf.fused_block_length_buffers()
@@ -575,6 +592,11 @@ def test_draft_length_targets_reach_the_captured_views() -> None:
         entries[: 2 * BLOCK_ROWS].view(2, BLOCK_ROWS).copy_(requests[:2, None])
         assert single.tolist() == ends[:1]
         assert pair.tolist() == ends
+        reference.fill_block_decode_seq_lens(2, torch.tensor(ends, dtype=torch.int32))
+        assert torch.equal(
+            leaf.decode_seq_lens_buffer, reference.decode_seq_lens_buffer
+        )
+        assert torch.equal(leaf.block_request_lengths(2), torch.tensor(ends))
 
 
 @pytest.mark.parametrize("bs", [1, 2])
@@ -613,8 +635,8 @@ def test_captured_draft_lengths_match_separate_broadcast(bs: int) -> None:
             return current_tokens
 
     router = _draft_length_router("cuda")
-    leaf = router.leaves["full"]
-    reference = _draft_length_router("cuda").leaves["full"]
+    leaf = router.leaves["full_attention"]
+    reference = _draft_length_router("cuda").leaves["full_attention"]
     router.draft_history_view().table.fill_(1)
     drafter = PrepareOnly(router)
     ctx = _ctx(ForwardMode.DECODE, bs, bs * BLOCK_ROWS)
@@ -674,12 +696,12 @@ def test_const_zero_residual_capture_order_and_immutability():
     # Capture 1-request graph FIRST, then 2-request graph SECOND.
     g1 = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g1):
-        r1 = model._zeroed_residual(x1, ctx)
+        r1 = model._first_residual(x1, ctx)
         out1.copy_(r1 + x1)
 
     g2 = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g2):
-        r2 = model._zeroed_residual(x2, ctx)
+        r2 = model._first_residual(x2, ctx)
         out2.copy_(r2 + x2)
 
     # Replay 1-request graph FIRST, then 2-request graph SECOND.
@@ -694,9 +716,9 @@ def test_const_zero_residual_capture_order_and_immutability():
     assert model._const_zero_residual.data_ptr() == orig_ptr
     assert int(torch.count_nonzero(model._const_zero_residual).item()) == 0
 
-    # Rows larger than pre-allocated buffer fall back to base _zeroed_residual.
+    # A forward the monokernels do not serve gets its own cleared buffer.
     x_big = torch.randn((LAYER_ROWS + 8, hidden), dtype=torch.bfloat16, device=dev)
-    r_big = model._zeroed_residual(x_big, ctx)
+    r_big = model._first_residual(x_big, ctx)
     assert r_big.shape == x_big.shape
     assert r_big.data_ptr() != orig_ptr
     assert int(torch.count_nonzero(r_big).item()) == 0

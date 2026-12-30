@@ -53,9 +53,11 @@ from tokenspeed.runtime.execution.cache_loc_kernel import (
     compute_out_cache_loc_kernel,
     compute_out_cache_loc_uniform,
     dflash_prepare_decode,
+    dflash_prepare_decode_kernel,
     fused_decode_input_prep,
     fused_decode_input_prep_kernel,
 )
+from tokenspeed.runtime.layers.attention.backends.base import DraftStepTargets
 
 _P = 16  # kernel page size for the tests
 
@@ -134,6 +136,7 @@ def test_empty_decode_preparations_preserve_outputs() -> None:
         3,
         4,
         32,
+        step_targets=None,
     )
     compute_out_cache_loc_uniform(
         out, 4, lengths, torch.empty((0, 1), dtype=torch.int32), _P
@@ -204,6 +207,7 @@ def test_dflash_prepare_writes_the_block_end_lengths() -> None:
         verify_width=verify,
         draft_query_width=width,
         max_draft_prefix=96,
+        step_targets=None,
     )
     expected = torch.minimum(valid[slots] + accept_lengths, torch.tensor(96).cuda())
     assert torch.equal(prefix, expected.int())
@@ -219,7 +223,8 @@ def test_dflash_prepare_writes_the_block_end_lengths() -> None:
 
 
 @requires_cuda
-def test_dflash_prepare_decode_fused_step_targets() -> None:
+@pytest.mark.parametrize("per_request", [False, True])
+def test_dflash_prepare_decode_fused_step_targets(per_request: bool) -> None:
     """Fused decode_seq_lens and decode_locs match separate clamp/broadcast and
     page-table slot resolution, including overflow and unmapped page holes."""
     verify, width, page_size = 8, 8, 16
@@ -247,6 +252,9 @@ def test_dflash_prepare_decode_fused_step_targets() -> None:
     positions = torch.empty(4, width, dtype=torch.int64, device="cuda")
     decode_seq_lens = torch.full((4 * width,), -1, dtype=torch.int32, device="cuda")
     decode_locs = torch.full((4 * width,), -1, dtype=torch.int64, device="cuda")
+    request_lens = (
+        torch.full((4,), -1, dtype=torch.int32, device="cuda") if per_request else None
+    )
 
     dflash_prepare_decode(
         output_tokens.view(-1),
@@ -260,16 +268,21 @@ def test_dflash_prepare_decode_fused_step_targets() -> None:
         verify_width=verify,
         draft_query_width=width,
         max_draft_prefix=96,
-        decode_seq_lens=decode_seq_lens,
-        min_seq_len=verify,
-        max_context_len=76,
-        decode_locs=decode_locs,
-        page_table=page_table,
-        page_size=page_size,
+        step_targets=DraftStepTargets(
+            decode_seq_lens=decode_seq_lens,
+            request_lens=request_lens,
+            min_seq_len=verify,
+            max_context_len=76,
+            decode_locs=decode_locs,
+            page_table=page_table,
+            page_size=page_size,
+        ),
     )
 
     exp_seq_lens = block_end.clamp(verify, 76).unsqueeze(1).expand(4, width).reshape(-1)
     assert torch.equal(decode_seq_lens, exp_seq_lens)
+    if per_request:
+        assert torch.equal(request_lens, block_end.clamp(verify, 76))
 
     pos = positions.clamp_min(0)
     page_idx = pos // page_size
@@ -279,6 +292,9 @@ def test_dflash_prepare_decode_fused_step_targets() -> None:
         overflow | (pages <= 0), 0, pages * page_size + pos % page_size
     ).reshape(-1)
     assert torch.equal(decode_locs, exp_locs)
+    uniform = torch.full_like(decode_locs, -1)
+    compute_out_cache_loc_uniform(uniform, width, prefix, page_table, page_size)
+    assert torch.equal(decode_locs, uniform)
 
 
 # --------------------------------------------------------------------------
@@ -288,15 +304,13 @@ def test_dflash_prepare_decode_fused_step_targets() -> None:
 
 @pytest.mark.parametrize(
     "kernel",
-    [compute_out_cache_loc_kernel],
-    ids=["out_cache_loc"],
+    [compute_out_cache_loc_kernel, dflash_prepare_decode_kernel],
+    ids=["out_cache_loc", "dflash_prepare"],
 )
 def test_max_pages_is_not_constexpr(kernel) -> None:
     """Re-annotating it ``tl.constexpr`` is the regression to catch.
 
-    Only the uniform slot-resolve kernel still reads a page table; the
-    decode-prep and DFLASH-prep kernels stopped producing write locations
-    (the router owns all slot math)."""
+    These two kernels read a page table, whose width grows with context."""
     parameter = inspect.signature(kernel.fn).parameters["max_pages"]
     assert parameter.annotation is inspect.Parameter.empty
 

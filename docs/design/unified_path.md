@@ -2166,6 +2166,8 @@ on a valid request row and select column zero for overflow before addressing
 the table. Overflow still produces dummy slot zero, even if the first page
 is live. A table with zero columns yields zero slots without a page load.
 Only the active output prefix is written.
+The drafters' Triton launches (`execution/cache_loc_kernel.py`) apply the same
+rule on the device through one helper, `page_table_slots`.
 
 `CacheBatchMetadata` travels no further than the runner; no backend receives
 it (`cache_metadata` / `forward_batch` kwargs are gone). V4.1 consumes the

@@ -2217,24 +2217,6 @@ class DFlash(BaseDrafter):
                 if is_current_stream_capturing(self.device)
                 else None
             )
-            if fused_targets is not None:
-                (
-                    decode_seq_lens,
-                    request_lens,
-                    min_seq_len,
-                    max_context_len,
-                    decode_locs,
-                    page_table,
-                    page_size,
-                ) = fused_targets
-            else:
-                decode_seq_lens = None
-                request_lens = None
-                min_seq_len = 0
-                max_context_len = 0
-                decode_locs = None
-                page_table = None
-                page_size = 1
             dflash_prepare_decode(
                 output_tokens=output_tokens,
                 accept_lengths=accept_lengths[:bs],
@@ -2247,13 +2229,7 @@ class DFlash(BaseDrafter):
                 verify_width=self.spec_num_tokens,
                 draft_query_width=self.draft_query_width,
                 max_draft_prefix=max_draft_prefix,
-                decode_seq_lens=decode_seq_lens,
-                request_lens=request_lens,
-                min_seq_len=min_seq_len,
-                max_context_len=max_context_len,
-                decode_locs=decode_locs,
-                page_table=page_table,
-                page_size=page_size,
+                step_targets=fused_targets,
             )
             return self._draft_native(
                 current_tokens,

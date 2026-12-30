@@ -526,8 +526,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         # set when enable_draft_monokernels packs them after loading. None
         # runs every forward on the regular code.
         self.monokernel_state: DFlash2MonokernelState | None = None
-        # Read-only pre-zeroed residual for monokernel layer 0 (which writes
-        # residual_out to a fresh tensor without mutating its residual input).
+        # Zeros that no layer writes, for a first layer that only reads its
+        # residual input (_first_layer_keeps_residual).
         self._const_zero_residual: torch.Tensor | None = None
 
     def _build_candidate_selector(
@@ -567,26 +567,23 @@ class DFlash2DraftModel(DFlashDraftModel):
             conv.block_size = block_size
         self.block_size = block_size
 
-    def _zeroed_residual(
-        self, template: torch.Tensor, ctx: ForwardContext | None = None
+    def _first_layer_keeps_residual(self, rows: int, ctx: ForwardContext) -> bool:
+        """Whether the first layer only reads its residual input: its
+        monokernel does, the regular layer adds in place."""
+        return (
+            self.monokernel_state is not None
+            and self.layers[0].launch_chain(rows, ctx) is not None
+        )
+
+    def _first_residual(
+        self, hidden_states: torch.Tensor, ctx: ForwardContext
     ) -> torch.Tensor:
-        if (
-            ctx is not None
-            and self.monokernel_state is not None
-            and self.layers
-            and self.layers[0].launch_chain(template.shape[0], ctx) is not None
+        rows = hidden_states.shape[0]
+        if self._const_zero_residual is not None and self._first_layer_keeps_residual(
+            rows, ctx
         ):
-            rows, width = template.shape
-            buf = self._const_zero_residual
-            if (
-                buf is not None
-                and buf.shape[0] >= rows
-                and buf.shape[1] == width
-                and buf.dtype == template.dtype
-                and buf.device == template.device
-            ):
-                return buf[:rows]
-        return super()._zeroed_residual(template, ctx)
+            return self._const_zero_residual[:rows]
+        return super()._first_residual(hidden_states, ctx)
 
     def run_decoder(
         self,

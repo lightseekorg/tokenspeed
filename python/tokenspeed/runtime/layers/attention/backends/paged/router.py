@@ -31,7 +31,8 @@ scheduler bridge and the kernels that expands raw group tables:
   logical -> physical mapping point cache-concepts.md Principle 5 asks for;
 * it derives every KV write location (extend spans, the decode / verify
   window, and the draft steps the drafters publish) from those same tables,
-  so slot math has exactly one home;
+  so slot math has exactly one home (a captured DFLASH step hands them to the
+  prepare kernel, which applies ``page_table_slots`` as the uniform resolve does);
 * it dispatches a layer's forward to the leaf of ``layer.group_id`` with
   that group's write locations.
 
@@ -56,6 +57,7 @@ from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLa
 from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
+    DraftStepTargets,
     PrefillRequestLayout,
     reject_bounded_replay,
 )
@@ -1084,12 +1086,7 @@ class CacheGroupRouter(AttentionBackend):
 
     def draft_single_group_step_targets(
         self, draft_query_width: int
-    ) -> (
-        tuple[
-            torch.Tensor, torch.Tensor | None, int, int, torch.Tensor, torch.Tensor, int
-        ]
-        | None
-    ):
+    ) -> DraftStepTargets | None:
         """Return fused write targets for a single-group captured DFLASH step,
         or ``None`` when the router has multiple groups or a non-matching
         expansion."""
@@ -1109,14 +1106,14 @@ class CacheGroupRouter(AttentionBackend):
         decode_locs = self.stacks.decode_locs[i]
         if page_table.shape[1] == 0:
             return None
-        return (
-            decode_seq_lens,
-            request_lens,
-            leaf.spec_num_tokens,
-            leaf.max_context_len,
-            decode_locs,
-            page_table,
-            int(self.stacks.page_sizes_cpu[i]),
+        return DraftStepTargets(
+            decode_seq_lens=decode_seq_lens,
+            request_lens=request_lens,
+            min_seq_len=leaf.spec_num_tokens,
+            max_context_len=leaf.max_context_len,
+            decode_locs=decode_locs,
+            page_table=page_table,
+            page_size=int(self.stacks.page_sizes_cpu[i]),
         )
 
     def finish_fused_draft_step_locations(self, bs: int, num_tokens: int) -> None:

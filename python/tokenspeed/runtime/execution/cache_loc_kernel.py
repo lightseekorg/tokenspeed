@@ -24,12 +24,44 @@ Triton kernels for computing cache locations and updating page tables.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.triton import tl, triton
 
+if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.attention.backends.base import DraftStepTargets
+
 logger = get_colorful_logger(__name__)
+
+
+@triton.jit
+def page_table_slots(
+    page_row_ptr,  # the request's row of the page table
+    positions,
+    mask,
+    max_pages,
+    page_size: tl.constexpr,
+):
+    """Resolve one request's positions to KV cache slots.
+
+    ``slot = page_row[pos // page_size] * page_size + pos % page_size``. A
+    position past the table and a null or hole page both give the fixed dummy
+    slot 0.
+    """
+    page_indices = positions // page_size
+    # Clamp before forming the address because Ascend can access masked-off
+    # lanes.
+    safe_page_indices = tl.minimum(page_indices, tl.maximum(max_pages - 1, 0))
+    page_ids = tl.load(
+        page_row_ptr + safe_page_indices,
+        mask=mask & (page_indices < max_pages),
+        other=0,
+    ).to(tl.int64)
+    slots = page_ids * page_size + positions % page_size
+    return tl.where(page_ids > 0, slots, 0)
 
 
 @triton.jit(do_not_specialize=["max_pages", "uniform_input_length"])
@@ -103,21 +135,10 @@ def compute_out_cache_loc_kernel(
         # Compute logical positions
         positions = valid_cache_len + token_offsets
 
-        # Compute page indices and offsets
-        page_indices = positions // page_size
-        offsets_in_page = positions % page_size
-
-        # Load page IDs from the batch-ordered page table. Clamp before forming
-        # the address because Ascend can access masked-off lanes.
-        safe_page_indices = tl.minimum(page_indices, tl.maximum(max_pages - 1, 0))
-        page_ptrs = page_table_ptr + req_idx * max_pages + safe_page_indices
-        page_ids = tl.load(
-            page_ptrs, mask=mask & (page_indices < max_pages), other=0
-        ).to(tl.int64)
-
-        # Masked overflow reads and null/hole pages both use the fixed dummy slot.
-        cache_locs = page_ids * page_size + offsets_in_page
-        cache_locs = tl.where(page_ids > 0, cache_locs, 0)
+        # Look the pages up in the request's row of the batch-ordered table.
+        cache_locs = page_table_slots(
+            page_table_ptr + req_idx * max_pages, positions, mask, max_pages, page_size
+        )
 
         # Store to output
         output_ptrs = out_cache_loc_ptr + output_offset + token_offsets
@@ -202,7 +223,7 @@ def fused_decode_input_prep(
         "min_seq_len",
         "max_context_len",
         "page_table_stride",
-        "max_num_pages",
+        "max_pages",
     ]
 )
 def dflash_prepare_decode_kernel(
@@ -224,7 +245,7 @@ def dflash_prepare_decode_kernel(
     min_seq_len,
     max_context_len,
     page_table_stride,
-    max_num_pages,
+    max_pages,
     page_size: tl.constexpr,
     block_ids_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -253,34 +274,23 @@ def dflash_prepare_decode_kernel(
         positions,
         mask=mask,
     )
+    # The draft step's own metadata (DraftStepTargets), when the caller fuses it.
     if decode_seq_lens_ptr is not None:
         clamped_end = tl.minimum(
             tl.maximum(block_end_len, min_seq_len), max_context_len
         )
         if request_lens_ptr is not None:
             tl.store(request_lens_ptr + req_idx, clamped_end)
-        tl.store(
-            decode_seq_lens_ptr + req_idx * draft_query_width + offsets,
-            clamped_end,
-            mask=mask,
+        row = req_idx * draft_query_width
+        tl.store(decode_seq_lens_ptr + row + offsets, clamped_end, mask=mask)
+        slots = page_table_slots(
+            page_table_ptr + req_idx * page_table_stride,
+            positions,
+            mask,
+            max_pages,
+            page_size,
         )
-    if decode_locs_ptr is not None:
-        pos = tl.maximum(positions.to(tl.int64), 0)
-        page_idx = pos // page_size
-        overflow = page_idx >= max_num_pages
-        safe_page_idx = tl.where(overflow, 0, page_idx)
-        page = tl.load(
-            page_table_ptr + req_idx * page_table_stride + safe_page_idx,
-            mask=mask,
-            other=0,
-        ).to(tl.int64)
-        loc = page * page_size + pos % page_size
-        loc = tl.where(overflow | (page <= 0), 0, loc)
-        tl.store(
-            decode_locs_ptr + req_idx * draft_query_width + offsets,
-            loc,
-            mask=mask,
-        )
+        tl.store(decode_locs_ptr + row + offsets, slots, mask=mask)
 
 
 def dflash_prepare_decode(
@@ -296,34 +306,45 @@ def dflash_prepare_decode(
     draft_query_width: int,
     max_draft_prefix: int,
     *,
-    decode_seq_lens: torch.Tensor | None = None,
-    request_lens: torch.Tensor | None = None,
-    min_seq_len: int = 0,
-    max_context_len: int = 0,
-    decode_locs: torch.Tensor | None = None,
-    page_table: torch.Tensor | None = None,
-    page_size: int = 1,
+    step_targets: DraftStepTargets | None,
 ) -> None:
     """Advance the DFLASH block anchor in one launch: the committed prefix
     length (clamped to the draft table's capacity), the block-end length
-    (prefix plus ``draft_query_width``), the anchor token, and the
-    block's positions. When the optional captured single-group draft targets
-    are supplied, also writes the expanded ``decode_seq_lens``, the optional
-    contiguous per-request ``request_lens`` and the draft step's ``decode_locs``
-    in the same launch. Both attention views use the clamped end."""
-    if request_lens is not None and decode_seq_lens is None:
-        raise ValueError("request_lens requires decode_seq_lens")
+    (prefix plus ``draft_query_width``), the anchor token, and the block's
+    positions.
+
+    With ``step_targets`` the same launch also writes the draft step's lengths
+    and cache slots. Without it the draft router publishes them
+    (``publish_draft_step_locations``).
+    """
     batch_size = req_pool_indices.shape[0]
     if batch_size == 0:
         return
-    if decode_locs is not None:
-        if page_table is None:
-            raise ValueError("decode_locs requires page_table")
-        page_table_stride = page_table.stride(0)
-        max_num_pages = page_table.shape[1]
+    if step_targets is None:
+        target_args = dict(
+            decode_seq_lens_ptr=None,
+            request_lens_ptr=None,
+            decode_locs_ptr=None,
+            page_table_ptr=None,
+            min_seq_len=0,
+            max_context_len=0,
+            page_table_stride=0,
+            max_pages=0,
+            page_size=1,
+        )
     else:
-        page_table_stride = 0
-        max_num_pages = 0
+        page_table = step_targets.page_table
+        target_args = dict(
+            decode_seq_lens_ptr=step_targets.decode_seq_lens,
+            request_lens_ptr=step_targets.request_lens,
+            decode_locs_ptr=step_targets.decode_locs,
+            page_table_ptr=page_table,
+            min_seq_len=step_targets.min_seq_len,
+            max_context_len=step_targets.max_context_len,
+            page_table_stride=page_table.stride(0),
+            max_pages=page_table.shape[1],
+            page_size=step_targets.page_size,
+        )
     BLOCK_SIZE = triton.next_power_of_2(draft_query_width)
     grid = (batch_size,)
     dflash_prepare_decode_kernel[grid](
@@ -335,20 +356,12 @@ def dflash_prepare_decode(
         block_end_lens,
         block_ids,
         block_positions,
-        decode_seq_lens,
-        request_lens,
-        decode_locs,
-        page_table,
         verify_width=verify_width,
         draft_query_width=draft_query_width,
         max_draft_prefix=max_draft_prefix,
-        min_seq_len=min_seq_len,
-        max_context_len=max_context_len,
-        page_table_stride=page_table_stride,
-        max_num_pages=max_num_pages,
-        page_size=page_size,
         block_ids_stride=block_ids.stride(0),
         BLOCK_SIZE=BLOCK_SIZE,
+        **target_args,
     )
 
 
