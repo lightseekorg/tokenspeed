@@ -137,9 +137,10 @@ struct CacheCoordinatorTestAccess {
     // Where the boundary tree disagrees with the indexes, recounted from
     // scratch: every indexed hash has a node whose entry, State, prefix-closed
     // and pair counts match its entries on both tiers, and a node without
-    // entries stays only for a child or a write-back on its way to the Host.
-    // The CheckpointTree tracks only checkpoints a node holds, and ranks each
-    // by the residency the node's counts give. Empty when they agree. Call it
+    // entries stays only for a child, a write-back on its way to the Host, or
+    // an active publication/recovery-metadata hold. The CheckpointTree tracks
+    // only checkpoints held by residency or metadata holds, and ranks each by
+    // the residency the node's counts give. Empty when they agree. Call it
     // between coordinator operations.
     static std::vector<std::string> BoundaryTreeMismatches(const CacheCoordinator& coordinator) {
         struct Counts {
@@ -220,13 +221,17 @@ struct CacheCoordinatorTestAccess {
             const BoundaryTree::Node* node = pending.back();
             pending.pop_back();
             ++reached;
-            if (!expected.contains(node->hash) && node->first_child == nullptr && node->PendingHostStores() == 0) {
+            if (!expected.contains(node->hash) && node->first_child == nullptr && node->PendingHostStores() == 0 &&
+                node->publications_ == 0) {
                 mismatches.push_back("nothing holds the node " + node->hash.ToString());
             }
             if (checkpoints.Contains(node->hash)) {
                 ++tracked_checkpoints;
                 const CheckpointTree::Residency residency = tree.CheckpointResidency(*node);
-                if (!residency.held) {
+                const auto ckpt_it = checkpoints.nodes_.find(node->hash);
+                const bool has_metadata_holds =
+                    ckpt_it != checkpoints.nodes_.end() && ckpt_it->second.metadata_holds > 0;
+                if (!residency.held && !has_metadata_holds) {
                     mismatches.push_back("the checkpoint tree tracks the unheld checkpoint " + node->hash.ToString());
                 }
                 // Distance is reported for a checkpoint present on any tier.
@@ -561,6 +566,26 @@ struct CacheCoordinatorTestAccess {
             }
         }
         return mismatches;
+    }
+
+    static bool HasRecoveryMetadataHolds(const CacheCoordinator& coordinator) {
+        const BoundaryTree& tree = coordinator.store_.Boundaries();
+        std::vector<const BoundaryTree::Node*> pending;
+        for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+            pending.push_back(root);
+        }
+        while (!pending.empty()) {
+            const BoundaryTree::Node* node = pending.back();
+            pending.pop_back();
+            if (node->publications_ > 0) {
+                return true;
+            }
+            for (const BoundaryTree::Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+                pending.push_back(child);
+            }
+        }
+        return std::ranges::any_of(coordinator.Checkpoints().nodes_,
+                                   [](const auto& entry) { return entry.second.metadata_holds > 0; });
     }
 };
 

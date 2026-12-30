@@ -232,6 +232,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_data_flow.cpp
         tests/cpp/test_flat_hash_map.cpp
         tests/cpp/test_closed_loop_random.cpp
+        tests/cpp/test_peer_closed_loop_random.cpp
         tests/cpp/test_lone_request_compaction.cpp
         tests/cpp/test_utils.cpp
     )
