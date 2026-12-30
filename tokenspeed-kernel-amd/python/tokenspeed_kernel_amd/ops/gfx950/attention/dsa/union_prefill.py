@@ -133,7 +133,7 @@ _UNION_TABLE_WORDS = 16384
 _UNION_SKETCH_WORDS = 2048
 # Every slot of a KV block that is a multiple of this joins the overlap
 # sketch: a sample large enough to measure the overlap, small enough to leave
-# the sketch's bits at most 1/64 set (false repeats). It must divide the
+# the sketch's bits at most 1/32 set (false repeats). It must divide the
 # block size, so that a key is in the sample wherever its block lies.
 _UNION_SKETCH_SAMPLING = 8
 # A group deduplicates its union when more than one sampled entry in this
@@ -227,19 +227,21 @@ def gluon_dsa_prefill_union_build_gfx950(
     appears twice (one gather more in the core). To choose, the entries
     whose slot is a multiple of ``SKETCH_SAMPLING`` first set the slot's bit
     in a sketch of ``2**SKETCH_BITS`` bits; those that find it set (repeated
-    slots, plus false repeats on bits at most 1/64 set) decide: more than
-    one sampled entry in ``DEDUP_RATIO`` deduplicates. The count does not
-    depend on the order of the updates, so the choice, and a launch's
-    output, are deterministic.
+    slots, plus false repeats on bits at most 1/32 set) decide: more than
+    one sampled entry in ``DEDUP_RATIO``, or more than ``MAX_SAMPLED``
+    sampled entries, deduplicates. The count does not depend on the order of
+    the updates, so the choice, and a launch's output, are deterministic.
 
     A block moves in the pool as a whole, so the sample holds the same keys
     in any blocks. Which slots share a bit does follow the blocks: the false
     repeats can take a group over the limit in some blocks and not in others
     if its true repeats are just below it, about 4% of the sampled entries or
-    more. They never keep a group under the limit."""
+    more, as rows of two requests that share a cached prefix can have. They
+    never keep a group under the limit."""
     EMPTY: gl.constexpr = -1
     TABLE: gl.constexpr = 1 << TABLE_BITS
     SKETCH_WORDS: gl.constexpr = 1 << (SKETCH_BITS - 5)
+    MAX_SAMPLED: gl.constexpr = (1 << SKETCH_BITS) // 32
     W: gl.constexpr = gl.num_warps()
     LANES: gl.constexpr = 64 * W
     ENTRIES: gl.constexpr = ROWS * TOPK
@@ -307,7 +309,11 @@ def gluon_dsa_prefill_union_build_gfx950(
     # A use of the sketch after the reduction: its scratch stays off the
     # sketch, which other waves may still be updating.
     _lds_address(sketch)
-    if (counts >> 15) * DEDUP_RATIO > (counts & ((1 << 15) - 1)):
+    num_sampled = counts & ((1 << 15) - 1)
+    # False repeats alone can reach the limit in a sample far larger than
+    # evenly spread keys give: deduplicate above MAX_SAMPLED, at least twice
+    # that size.
+    if (num_sampled > MAX_SAMPLED) | ((counts >> 15) * DEDUP_RATIO > num_sampled):
         table.store(
             gl.full(
                 [TABLE],

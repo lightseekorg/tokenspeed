@@ -1902,16 +1902,16 @@ row), and walks the union of their selections in 128-key tiles:
 1. `gluon_dsa_prefill_union_build_gfx950` builds each group's union once per
    launch. First the entries at every eighth slot of a KV block, the sample,
    set their slot's hashed bit in an 8 KB LDS sketch; those that find it set
-   count the group's repeated slots (false repeats stay under 1/64), and one
+   count the group's repeated slots (false repeats stay under 1/32), and one
    reduction chooses:
-   - More than one sampled entry in 16 repeats a slot: every live entry
-     joins an LDS hash table (`slot << 4 | bits` words, at most a quarter
-     full where 64 KB allows), claiming an empty word by compare-and-swap
-     or ORing its bit into its slot's word, through the extern library's
-     masked LDS atomics (three probes unconditionally, then a loop until
-     none is pending); then each entry whose slot no lower row selected
-     writes `slot << ROWS | bits` in row-major entry order (first
-     selection order), positions from one scan.
+   - More than one sampled entry in 16 repeats a slot, or the sample holds
+     more than 2,048 entries: every live entry joins an LDS hash table
+     (`slot << 4 | bits` words, at most a quarter full where 64 KB allows),
+     claiming an empty word by compare-and-swap or ORing its bit into its
+     slot's word, through the extern library's masked LDS atomics (three
+     probes unconditionally, then a loop until none is pending); then each
+     entry whose slot no lower row selected writes `slot << ROWS | bits` in
+     row-major entry order (first selection order), positions from one scan.
    - Otherwise the union is the rows' live entries in row order, one row
      bit each, at their own positions when every entry is live (one
      coalesced store) or compacted by a scan. A slot two rows share
@@ -1927,9 +1927,9 @@ row), and walks the union of their selections in 128-key tiles:
    just below the limit, about 4% of the sampled entries or more, these false
    repeats can take the count over it in some blocks and not in others.
    Neighbouring rows of one prompt repeat far more: with the unions above, 45%
-   of a pair's entries and 70% of a group of four's. One case in that range is
-   known: a group of the last row of a prompt of 225 to about 350 tokens and the
-   first three rows of the next prompt.
+   of a pair's entries and 70% of a group of four's. A group with rows of two
+   requests can fall in that range, for example when they share a cached
+   prefix that makes up about 4% to 6% of the group's keys.
 
    An entry's first probe is its slot's Fibonacci hash, which spreads a run of
    consecutive slots evenly over the table; each later probe is a fresh word,

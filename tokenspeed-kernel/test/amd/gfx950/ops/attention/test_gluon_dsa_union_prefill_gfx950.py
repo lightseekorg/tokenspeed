@@ -284,6 +284,22 @@ def test_union_is_the_same_list_in_any_blocks(rows: int) -> None:
         assert torch.equal(union_lens, want_lens) and torch.equal(keys, want)
 
 
+def test_union_of_sampled_slots_is_the_same_list_in_any_blocks() -> None:
+    """Every key lies on a slot of the overlap sample and few repeat: the false
+    repeats alone pass the limit in the first blocks and not in the second."""
+    rows, topk = 4, 2048
+    row = torch.arange(rows, device="cuda")[:, None]
+    column = torch.arange(topk, device="cuda")
+    keys = union_prefill._UNION_SKETCH_SAMPLING * ((topk - 4) * row + column)
+    lens = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    lists = []
+    for block in (1, 64):
+        sel = (keys + block * _PAGE).int()
+        entries, union_lens = union_prefill.build_union_selection(sel, lens, rows=rows)
+        lists.append(entries[0, : union_lens[0]] - (block * _PAGE << rows))
+    assert torch.equal(*lists)
+
+
 def test_union_resolves_colliding_slots() -> None:
     """Slots that all take one first table word (their Fibonacci hash)
     probe past each other."""
