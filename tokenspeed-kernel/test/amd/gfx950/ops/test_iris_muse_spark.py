@@ -2291,6 +2291,245 @@ def _muse_lamport_gather_mxfp4_topk_worker(rank, world_size, device):
     assert bool((region == -(2**31)).all())
 
 
+def _muse_route_and_quantize_worker(rank, world_size, device):
+    """The two-launch router + pre-expert path against the separate kernels."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.pre_expert import (
+        iris_lamport_allgather_parts_rmsnorm_mxfp4_topk,
+        iris_router_and_projection_parts,
+    )
+    from tokenspeed_kernel.ops.gemm import (
+        fp32_router_gemv_counters,
+        fp32_router_gemv_execute,
+        fp32_router_gemv_plan,
+        fp32_router_gemv_process_weight,
+        mm,
+    )
+    from utils import assert_no_triton_compile
+
+    state = _muse_state(rank, device, 8192, True)
+    hidden, width, experts, topk = 8192, 4096, 256, 8
+    scale, multiplier, local_width = 2.5, 0.0883, width // world_size
+    norm = (torch.randn(width, device=device) * 0.1).bfloat16()
+    bias = torch.randn(experts, device=device) * 0.01
+    # Every rank holds the whole router and its own columns of the projection.
+    router = torch.randn(hidden, experts, device=device) * 0.01
+    projection = (torch.randn(width, hidden, device=device) * 0.01).bfloat16()
+    projection = projection[rank * local_width : (rank + 1) * local_width].contiguous()
+    plan = fp32_router_gemv_plan(
+        hidden_size=hidden,
+        output_size=experts,
+        dtype=torch.float32,
+        solution=None,
+        batch_invariant=False,
+    )
+    router = fp32_router_gemv_process_weight(plan, router)
+    counters = fp32_router_gemv_counters(experts, device)
+
+    def inputs(rows):
+        return (
+            torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device),
+            torch.zeros((rows, hidden), dtype=torch.float32, device=device),
+        )
+
+    def fused(rows, activations, router_input):
+        args = (activations, projection, router_input, router)
+        if not state.can_route_and_quantize(*args, norm, bias, topk):
+            return None
+        return state.route_and_quantize(
+            *args, multiplier, norm, 1e-6, 1.0, bias, topk, scale
+        )
+
+    for rows in (16, 32, 97, 104, 128):
+        assert fused(rows, *inputs(rows)) is None, rows
+    if world_size != 4:
+        # No skinny pre-expert GEMM for an eighth of the latent.
+        assert fused(64, *inputs(64)) is None
+        return
+    # Operands on another device are declined, and route_and_quantize refuses
+    # what can_route_and_quantize declines instead of launching it.
+    activations, router_input = inputs(64)
+    args = (activations, projection, router_input.cpu(), router)
+    assert not state.can_route_and_quantize(*args, norm, bias, topk)
+    with pytest.raises(RuntimeError, match="unsupported Iris router"):
+        state.route_and_quantize(*args, multiplier, norm, 1e-6, 1.0, bias, topk, scale)
+    state.warmup_route_and_quantize(
+        projection, router, multiplier, norm, 1e-6, 1.0, bias, topk, scale
+    )
+    with assert_no_triton_compile(
+        iris_router_and_projection_parts,
+        iris_lamport_allgather_parts_rmsnorm_mxfp4_topk,
+    ):
+        for rows in range(33, 97):
+            assert fused(rows, *inputs(rows)) is not None
+    # The split-K router's config changes past 64 rows; 33, 71 and 95 leave their
+    # last row tiles partly empty.
+    for rows in (33, 56, 64, 71, 95, 96):
+        activations, router_input = inputs(rows)
+        generator = torch.Generator(device=device)
+
+        def update(phase):
+            generator.manual_seed(1000 * rows + phase)
+            full = torch.randn((rows, hidden), generator=generator, device=device)
+            activations.copy_(full)
+            router_input.copy_(full * (1 + 2.0**-10))
+
+        update(0)
+        assert fused(rows, activations, router_input) is not None
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            (packed, scales), logits, weights, ids = fused(
+                rows, activations, router_input
+            )
+        for phase in range(1, 4):
+            update(phase)
+            for out in (packed, scales, logits, weights, ids):
+                out.zero_()
+            if rank == phase % world_size:
+                torch.cuda._sleep(20000)
+            graph.replay()
+            local = mm(activations, projection, out=None)
+            reference = fp32_router_gemv_execute(
+                plan, router_input, router, multiplier, counters, False
+            )
+            assert torch.equal(logits, reference)
+            (want, want_scales), want_weights, want_ids = (
+                state.all_gather_rmsnorm_mxfp4_quant_topk(
+                    local, norm, 1e-6, 1.0, logits, bias, topk, scale
+                )
+            )
+            assert torch.equal(packed, want)
+            assert torch.equal(
+                _logical_cdna4_scales(scales, rows, width // 32),
+                _logical_cdna4_scales(want_scales, rows, width // 32),
+            )
+            assert torch.equal(ids, want_ids)
+            assert torch.equal(weights, want_weights)
+    torch.cuda.synchronize()
+    dist.barrier()
+    region = state.reduction.lamport_region.view(torch.int32)
+    assert bool((region == -(2**31)).all())
+
+
+def _muse_route_and_quantize_release_worker(rank, world_size, device):
+    """The two-launch router + pre-expert path keeps its cached split-K parts
+    across weight releases, eager and under graph replay.
+
+    A release pauses only the memory saver's regions, so the router's and the
+    GEMM's per-stream FP32 parts must sit in the region registered with
+    ``set_zeroed_state_region`` (the runtime's CPU-backed kernel state, paused
+    with the weights), never in an ordinary Torch segment
+    (``segment_pool_id == (0, 0)``), and the launches after a resume must
+    reuse them.
+    """
+    import tokenspeed_kernel.workspace as workspace
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import pre_expert
+    from tokenspeed_kernel.ops.gemm import (
+        fp32_router_gemv_plan,
+        fp32_router_gemv_process_weight,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import skinny
+    from torch_memory_saver import TorchMemorySaver
+
+    def ordinary_bytes():
+        # Live bytes, not segment sizes: a new buffer can fit in a segment
+        # the communication buffers already hold.
+        torch.cuda.synchronize(device)
+        return sum(
+            segment["allocated_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == device.index
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+
+    saver = TorchMemorySaver()
+
+    def region():
+        return saver.region(tag="weights", enable_cpu_backup=True)
+
+    state = _muse_state(rank, device, 8192, True)
+    # Communication outlives a release, as in the runtime.
+    communication_bytes = ordinary_bytes()
+    workspace.set_zeroed_state_region(region)
+    rows, hidden, width, experts, topk = 48, 8192, 4096, 256, 8
+    local_width = width // world_size
+    generator = torch.Generator(device=device).manual_seed(11 + rank)
+    with region():
+        norm = (torch.randn(width, device=device, generator=generator) * 0.1).bfloat16()
+        bias = torch.randn(experts, device=device, generator=generator) * 0.01
+        plan = fp32_router_gemv_plan(
+            hidden_size=hidden,
+            output_size=experts,
+            dtype=torch.float32,
+            solution=None,
+            batch_invariant=False,
+        )
+        router = fp32_router_gemv_process_weight(
+            plan,
+            torch.randn(hidden, experts, device=device, generator=generator) * 0.01,
+        )
+        projection = (
+            torch.randn(local_width, hidden, device=device, generator=generator) * 0.01
+        ).bfloat16()
+        activations = torch.randn(
+            rows, hidden, device=device, generator=generator
+        ).bfloat16()
+        router_input = activations.float()
+    args = (activations, projection, router_input, router)
+    assert state.can_route_and_quantize(*args, norm, bias, topk)
+
+    def run():
+        (packed, scales), logits, weights, ids = state.route_and_quantize(
+            *args, 0.0883, norm, 1e-6, 1.0, bias, topk, 2.5
+        )
+        return packed, scales, logits, weights, ids
+
+    def values(outputs):
+        # The scales' padding is never written: compare their logical values.
+        packed, scales, logits, weights, ids = outputs
+        scales = _logical_cdna4_scales(scales, rows, width // 32)
+        return [out.cpu() for out in (packed, scales, logits, weights, ids)]
+
+    def cached():
+        # This stream's cache entries, looked up again each time.
+        return [
+            pre_expert._router_scratch(device, experts, hidden),
+            skinny._partials(device, local_width, hidden),
+        ]
+
+    # The first eager run allocates the cached parts on this stream. Holding
+    # them keeps a replacement from reusing their addresses.
+    expected = values(run())
+    first = cached()
+    torch.cuda.synchronize(device)
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for _ in range(3):
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        saver.pause(tag="weights")
+        # What a release leaves mapped: only the communication buffers.
+        assert ordinary_bytes() == communication_bytes
+        saver.resume(tag="weights")
+        for got, want in zip(values(run()), expected, strict=True):
+            assert torch.equal(got, want)
+        assert [buffer.data_ptr() for buffer in cached()] == [
+            buffer.data_ptr() for buffer in first
+        ]
+        for out in captured:
+            out.zero_()
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        graph.replay()
+        for got, want in zip(values(captured), expected, strict=True):
+            assert torch.equal(got, want)
+    torch.cuda.synchronize(device)
+    dist.barrier()
+
+
 def _set_routed_order_case(routes, mapping, weights, norm, rank):
     """Rank r adds 1, 2^-8, 2^-24, 2^-24. In rank order each 2^-24 is lost and
     the sum rounds to 1.0; added in pairs, they push it up to 1.0078125."""
@@ -4874,6 +5113,7 @@ _MUSE_REPLAY_CHECKS = (
         "nccl",
         id="lamport_gather_mxfp4_topk",
     ),
+    pytest.param(_muse_route_and_quantize_worker, "nccl", id="route_and_quantize"),
     pytest.param(_muse_decode_step_lamport_worker, "nccl", id="decode_step_lamport"),
     pytest.param(_muse_moetail_worker, "nccl", id="moetail"),
     pytest.param(
@@ -4956,6 +5196,19 @@ def test_muse_collective_replay(check, backend, world_size):
     )
 
 
+def test_muse_tp4_route_and_quantize_release():
+    skip_if_unsupported(4, "Muse route and quantize release")
+    if not current_platform().is_cdna4:
+        pytest.skip("Muse collectives require CDNA4")
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        spawn_and_collect(
+            _communication_worker,
+            (4, get_open_port(), _muse_route_and_quantize_release_worker, "nccl"),
+            4,
+        )
+
+
 def _int8_block16_payloads(seed):
     """Payload families [4096, 2048] (BF16), all from one generator: Gaussian,
     Student t with 3 degrees of freedom (a Gaussian over the root of a scaled
@@ -4989,6 +5242,31 @@ def _int8_block16_reference(x):
     scales = blocks.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 127.0
     codes = torch.round(blocks / scales).clamp(-127.0, 127.0).to(torch.int8)
     return codes.reshape(-1), scales.reshape(-1)
+
+
+def test_route_and_quantize_declines_router_configs_it_cannot_tile(monkeypatch):
+    if not current_platform().is_cdna4:
+        pytest.skip("The Muse pre-expert fold requires CDNA4")
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import pre_expert
+
+    shape = (1024, 8192, 256)
+    key = (256, 8192)
+    configs = dict(pre_expert._PREFERRED_SPLITK_CONFIGS[key])
+    assert pre_expert.supports_parts(64, *shape)
+    assert pre_expert.supports_parts(96, *shape)
+    # 16 column tiles times 24 K slices leave some of the 256 router programs
+    # without a tile.
+    monkeypatch.setitem(
+        pre_expert._PREFERRED_SPLITK_CONFIGS, key, {**configs, 64: (16, 16, 24, 4, 1)}
+    )
+    assert not pre_expert.supports_parts(64, *shape)
+    assert pre_expert.supports_parts(96, *shape)
+    # 64-row tiles pad 96 rows to 128, past the 96 rows of the parts scratch.
+    monkeypatch.setitem(
+        pre_expert._PREFERRED_SPLITK_CONFIGS, key, {**configs, 96: (64, 16, 16, 4, 2)}
+    )
+    assert not pre_expert.supports_parts(96, *shape)
+    assert pre_expert.supports_parts(64, *shape)
 
 
 def test_int8_block16_encode_matches_the_reference_bit_for_bit():
