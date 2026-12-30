@@ -786,7 +786,7 @@ bool Scheduler::repairLostDeviceCoverage(Request& request, const AdmissionMatch&
     const auto& landed = waiting.peer_landing;
     if (!landed || waiting.peer_repair_attempted || landed->cache_cleared || landed->ready_hold_expired ||
         !waiting.storage_hold || !peer_host_landings_ || !waiting.storage_hold->lease.IssuedBy(*peer_host_landings_) ||
-        !peer_frozen_targets_.empty() || match.max_cacheable_tokens < landed->end_tokens ||
+        peer_target_leases_.HasFrozenTargets() || match.max_cacheable_tokens < landed->end_tokens ||
         hit_tokens >= landed->end_tokens || landed->end_tokens - hit_tokens < config_.peer_config->min_fetch_tokens) {
         return false;
     }

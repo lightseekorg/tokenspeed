@@ -56,6 +56,7 @@
 #include "scheduler/kv_event_reconciler.h"
 #include "scheduler/lone_request_recovery.h"
 #include "scheduler/operations/cache.h"
+#include "scheduler/peer_target_leases.h"
 #include "scheduler/prefill_decode_pacer.h"
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
@@ -308,10 +309,7 @@ public:
     std::optional<PeerFetchOperation> ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens, bool& retry);
     bool PinPeerOffer(const cache::PeerLookup& checkpoint, const PeerAnswer& answer, std::int64_t now_us);
     bool ClosePeerOffer(const PeerLeaseId& lease, std::int64_t now_us);
-    void RetirePeerTarget(const PeerLeaseId& lease) {
-        peer_target_holds_.erase(lease);
-        peer_frozen_targets_.erase(lease);
-    }
+    void RetirePeerTarget(const PeerLeaseId& lease) { peer_target_leases_.Retire(lease); }
 
     // Lifecycle counters read the current FSM state; they do not schedule work.
     std::size_t BootstrappingSize() const;
@@ -1023,9 +1021,7 @@ private:
     // Peer prefix sharing, when configured: the holder's leases, the peer
     // clock, the reader's lease counter and what goes out to other replicas.
     std::unique_ptr<PeerExports> peer_offer_tickets_;
-    std::unordered_map<std::string, PeerLeaseId> peer_target_attempts_;
-    std::unordered_map<PeerLeaseId, std::vector<CacheBlockRef>, PeerLeaseIdHash> peer_target_holds_;
-    std::unordered_set<PeerLeaseId, PeerLeaseIdHash> peer_frozen_targets_;
+    PeerTargetLeases peer_target_leases_;
     // A reader's landings into Host, with PeerLandingTier::kHost; null
     // otherwise. The fetches started since the last plan go out with it.
     std::unique_ptr<PeerHostLandings> peer_host_landings_;
@@ -1037,7 +1033,6 @@ private:
     std::uint64_t peer_landed_tokens_{0};
     std::uint64_t peer_failed_landings_{0};
     std::uint64_t peer_unused_host_landings_{0};
-    std::uint64_t peer_frozen_landings_{0};
     std::int64_t storage_now_us_{0};
     std::uint64_t storage_wait_timeouts_{0};
     std::uint64_t storage_ready_expirations_{0};

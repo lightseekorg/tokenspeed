@@ -1833,7 +1833,10 @@ that extends the prefix observed at lookup proceeds to Host reservation. The
 scheduler checks the current local hit and available Host capacity at reservation.
 Lookup and transfer can overlap another prompt's non-final chunk. The reader
 reserves only Host destinations for the fetch, subject to its per-rank byte
-limit. A completed fetch makes the prefix available in Host memory. When the
+limit. For versioned landings, `PeerTargetLeases`
+(`scheduler/peer_target_leases.h`) owns the active attempt mapping, destination
+Host block holds, and frozen-target state until retirement. A completed fetch
+makes the prefix available in Host memory. When the
 prefill policy selects the request, ordinary first-chunk admission rechecks
 the local Device and Host hits and grants the pages for load-back and suffix
 computation together.
