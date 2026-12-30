@@ -112,6 +112,10 @@ def _gumbel_sample_pool_stage1_kernel(
         kept = mask & (
             (scaled > threshold) | ((scaled == threshold) & (token_offsets <= limit))
         )
+        # Score above the boundary: next to a large logit, fp32 would round
+        # the noise away.
+        finite = (threshold > float("-inf")) & (threshold < float("inf"))
+        scaled = scaled - tl.where(finite, threshold, 0.0)
     scores = tl.where(kept, scaled + gumbel, float("-inf"))
 
     max_score = tl.max(scores, axis=0)
@@ -334,13 +338,15 @@ def gumbel_sample_from_pools_in_nucleus(
 ) -> torch.Tensor:
     """Gumbel-Max over each row's top-p nucleus: an exact top-p sample.
 
-    The same noise as ``gumbel_sample_from_pools``, with the tokens outside
-    the nucleus dropped, so a row that keeps every token draws what that
-    sampler draws.
+    The same noise as ``gumbel_sample_from_pools``, added to each kept token's
+    score above the row's threshold, so fp32 does not round it away when the
+    logits are large. A row without a threshold (``-inf``, top-p 1) draws what
+    that sampler draws.
 
     Args:
         logits, req_pool_indices, temperature_pool, seed_pool, offsets_pool,
-        local_ids, local_scores, out: As for ``gumbel_sample_from_pools``.
+        local_ids, local_scores, out: As for ``gumbel_sample_from_pools``; the
+            pools, ``req_pool_indices`` and ``out`` must be contiguous.
         nucleus: Each row's ``([rows] fp32 threshold, [rows] int32 limit)``
             from ``top_p_thresholds_from_pools``.
         num_tokens_per_req: Rows per request.
@@ -350,11 +356,23 @@ def gumbel_sample_from_pools_in_nucleus(
     """
     threshold, limit = nucleus
     rows = logits.shape[0]
+    # The kernels index every vector as a flat array.
+    for name, tensor in (
+        ("req_pool_indices", req_pool_indices),
+        ("temperature_pool", temperature_pool),
+        ("seed_pool", seed_pool),
+        ("offsets_pool", offsets_pool),
+        ("out", out),
+    ):
+        if not tensor.is_contiguous():
+            raise ValueError(
+                f"{name} must be contiguous, got {tuple(tensor.shape)} "
+                f"stride {tensor.stride()}"
+            )
     for name, tensor, dtype in (
         ("threshold", threshold, torch.float32),
         ("limit", limit, torch.int32),
     ):
-        # The kernel indexes the nucleus as flat arrays.
         if (
             tensor.dtype != dtype
             or tensor.ndim != 1
@@ -377,7 +395,8 @@ def gumbel_sample_from_pools_in_nucleus(
         nucleus,
         fn_name="gumbel_sample_from_pools_in_nucleus",
         num_tokens_per_req=num_tokens_per_req,
-        # The thresholds hold logits / T of the unshifted logits.
+        # The thresholds hold logits / T of the unshifted logits; the kernel
+        # subtracts them after it has compared.
         row_max=None,
     )
 

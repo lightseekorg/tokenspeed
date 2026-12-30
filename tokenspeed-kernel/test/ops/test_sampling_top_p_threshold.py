@@ -353,23 +353,35 @@ def test_thresholds_reject_vectors_the_kernels_cannot_index(device) -> None:
         for dtype in (torch.int32, torch.float32)
     )
     column = torch.zeros((rows, 2), dtype=torch.float32, device=device)[:, 0]
+    vectors = {
+        "req_pool_indices": thresholds.pool,
+        "temperature_pool": ones,
+        "seed_pool": torch.zeros(rows, dtype=torch.int64, device=device),
+        "offsets_pool": torch.zeros(rows, dtype=torch.int64, device=device),
+        "out": torch.empty(rows, dtype=torch.int32, device=device),
+    }
 
-    def sample(ids, scores, nucleus):
+    def sample(ids, scores, nucleus, **overrides):
         gumbel_sample_from_pools_in_nucleus(
             logits,
-            thresholds.pool,
-            ones,
-            torch.zeros(rows, dtype=torch.int64, device=device),
-            torch.zeros(rows, dtype=torch.int64, device=device),
-            ids,
-            scores,
-            torch.empty(rows, dtype=torch.int32, device=device),
-            nucleus,
+            local_ids=ids,
+            local_scores=scores,
+            nucleus=nucleus,
             num_tokens_per_req=1,
+            **{**vectors, **overrides},
         )
 
     with pytest.raises(ValueError, match="threshold"):
         sample(ids, scores, (column, thresholds.limit))
+    for name, vector in vectors.items():
+        strided = torch.stack([vector, vector], dim=1)[:, 0]
+        with pytest.raises(ValueError, match=f"{name} must be contiguous"):
+            sample(
+                ids,
+                scores,
+                (thresholds.threshold, thresholds.limit),
+                **{name: strided},
+            )
     # Both stages index the scores with the IDs' row stride.
     wide_ids = torch.empty((rows, 2 * ids.shape[1]), dtype=torch.int32, device=device)[
         :, : ids.shape[1]
@@ -449,6 +461,42 @@ def test_a_row_with_an_infinite_maximum_samples_its_infinite_tokens(
             num_tokens_per_req=1,
         )
         assert int(sampled[-1]) in infinite
+
+
+def test_large_logits_do_not_round_the_noise_away(device) -> None:
+    """In fp32, 2**30 plus any noise the kernel draws is 2**30 again: tied
+    tokens there must share the draws just as they do at zero, instead of all
+    of them going to the lowest id."""
+    rows, vocab = 64, 8192
+    tied = [5, 1030, 4000, 8000]
+    ones = torch.ones(rows, device=device)
+    thresholds = _Thresholds(rows, vocab, device)
+    ids, scores = (
+        torch.empty(gumbel_scratch_shape(rows, vocab), dtype=dtype, device=device)
+        for dtype in (torch.int32, torch.float32)
+    )
+    draws = []
+    for value in (0.0, 2.0**30):
+        logits = torch.full((rows, vocab), float("-inf"), device=device)
+        logits[:, tied] = value
+        # Half the mass: the nucleus is the two lowest ids.
+        kept = thresholds.kept(logits, ones, torch.full_like(ones, 0.5))
+        assert kept[0].nonzero().flatten().tolist() == tied[:2]
+        sampled = gumbel_sample_from_pools_in_nucleus(
+            logits,
+            thresholds.pool,
+            ones,
+            torch.arange(rows, dtype=torch.int64, device=device),
+            torch.zeros(rows, dtype=torch.int64, device=device),
+            ids,
+            scores,
+            torch.empty(rows, dtype=torch.int32, device=device),
+            (thresholds.threshold, thresholds.limit),
+            num_tokens_per_req=1,
+        )
+        draws.append(sampled.tolist())
+    assert draws[1] == draws[0]
+    assert set(draws[0]) == set(tied[:2])
 
 
 def test_a_rare_row_keeps_one_nucleus_on_either_side_of_the_slot_cutoff(

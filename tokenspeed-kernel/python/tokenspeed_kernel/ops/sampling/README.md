@@ -113,9 +113,10 @@ This keeps excluded tokens at zero when the output buffer is reused.
 below `top_p` of the row. It returns the last kept token's scaled logit and id,
 and `gumbel_sample_from_pools_in_nucleus` then draws the plain Gumbel-Max over
 the kept tokens only, so the draw follows the nucleus distribution exactly,
-whatever the top-p. (A sampler that retries a bounded number of draws from the
-whole row and then takes the argmax over-draws the argmax when the nucleus
-holds little mass.)
+whatever the top-p. It adds the noise to each token's score above that
+boundary, so fp32 does not round the noise away when the logits are large.
+(A sampler that retries a bounded number of draws from the whole row and then
+takes the argmax over-draws the argmax when the nucleus holds little mass.)
 
 1. Per 1024-token block: the block's max, its sum of `exp(s - max)` and its 32
    best tokens as rank keys (scaled-logit bits above the inverted id). Both
