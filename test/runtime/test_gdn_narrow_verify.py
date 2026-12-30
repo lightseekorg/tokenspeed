@@ -392,11 +392,11 @@ def test_a_narrow_verify_needing_node_states_a_chunked_window_lacks_is_refused()
 @pytest.mark.parametrize(
     ("rows", "declared", "error"),
     [
-        (1, False, "no set_verify_query_width"),
-        (8, False, "no set_verify_query_width"),
-        (8, None, "declared 16"),
-        (8, 16, "declared 16"),
-        (1, 8, "declared 8"),
+        (1, False, "declared width None"),
+        (8, False, "declared width None"),
+        (8, None, "declared width None"),
+        (8, 16, "declared width 16"),
+        (1, 8, "declared width 8"),
     ],
 )
 def test_a_verify_of_another_width_than_declared_is_refused(rows, declared, error):

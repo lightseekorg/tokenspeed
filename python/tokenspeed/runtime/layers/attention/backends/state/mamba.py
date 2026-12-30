@@ -388,10 +388,9 @@ class MambaAttnBackend(AttentionBackend):
         # itself (resolved when a pool binds; see GdnAttnBackend).
         self._verify_fuses_output_norm = False
         self._verify_commit_ctx = None
-        # Rows per request of the round's narrower verify graph (None: window),
-        # and whether it was declared since the verify metadata refresh.
+        # Rows per request of the round's narrower verify graph (None: the
+        # window); the verify metadata refresh clears it.
         self._verify_payload_width: int | None = None
-        self._verify_width_declared = False
         self._verify_copy_tables: dict[str, torch.Tensor | int | None] | None = None
 
     @property
@@ -898,7 +897,6 @@ class MambaAttnBackend(AttentionBackend):
         (``_check_verify_query_width``); one request's narrower rows sit where
         the window's do."""
         self._verify_payload_width = rows_per_request
-        self._verify_width_declared = True
 
     def _check_verify_query_width(self, bs: int, q_len_per_req: int) -> None:
         """An armed commit reads the verify at the declared width: refuse a
@@ -919,15 +917,11 @@ class MambaAttnBackend(AttentionBackend):
             width is None and tree_verify_query_width(bs, q_len_per_req, window) is None
         ):
             return
-        declared = (
-            f"declared {width or window}"
-            if self._verify_width_declared
-            else "no set_verify_query_width since the refresh"
-        )
+        declared = "None (the window)" if width is None else width
         raise RuntimeError(
             f"a verify of {q_len_per_req} rows per request ({bs} requests, "
-            f"{window}-node window) has {declared}: its commit would write "
-            "the wrong state"
+            f"{window}-node window) has declared width {declared}: its commit "
+            "would write the wrong state"
         )
 
     def _decodes_root_verify(self, bs: int, q_len_per_req: int) -> bool:
@@ -1102,14 +1096,12 @@ class MambaAttnBackend(AttentionBackend):
         ctx = self._verify_commit_ctx
         if ctx is None:
             self._verify_payload_width = None
-            self._verify_width_declared = False
             return
         if self._verify_payload_width == 1 and self.tree_verify is not None:
             # The root-only verify already wrote the live state pages
             # (_decodes_root_verify).
             self._verify_commit_ctx = None
             self._verify_payload_width = None
-            self._verify_width_declared = False
             return
         _, draft_token_num, read_pages_by_group = ctx
         bs = accepted_length.shape[0]
@@ -1190,7 +1182,6 @@ class MambaAttnBackend(AttentionBackend):
             )
         self._verify_commit_ctx = None
         self._verify_payload_width = None
-        self._verify_width_declared = False
 
     def _cache_contract_state_blocks(
         self,
@@ -1782,7 +1773,6 @@ class MambaAttnBackend(AttentionBackend):
                 )
                 # The drafter narrows it after this refresh (set_verify_query_width).
                 self._verify_payload_width = None
-                self._verify_width_declared = False
             else:
                 self._verify_commit_ctx = None
                 for group_id in self._state_groups():
