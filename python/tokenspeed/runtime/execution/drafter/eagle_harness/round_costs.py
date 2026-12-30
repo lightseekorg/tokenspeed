@@ -143,13 +143,29 @@ class RoundCosts:
                 f"expected {_VERSION}"
             )
         self._entries = {int(k): v for k, v in data.get("graph", {}).items()}
+        # The keys holding each width's verify line, the depth line and each
+        # cap's priors, ascending: the entries never change, and a plan reads
+        # them many times.
+        verify = collections.defaultdict(list)
+        priors = collections.defaultdict(list)
+        for key, entry in sorted(self._entries.items()):
+            for width, line in entry["verify"].items():
+                if line:
+                    verify[int(width)].append(key)
+            for cap in entry.get("caps", {}):
+                priors[int(cap)].append(key)
+        self._verify_held: dict[int, list[int]] = dict(verify)
+        self._depth_held = [
+            k for k, e in sorted(self._entries.items()) if e.get("depth")
+        ]
+        self._prior_held: dict[int, list[int]] = dict(priors)
 
-    def _term(self, key: int, pick) -> tuple[float, float] | None:
-        """``pick(entry)``'s line at ``key``, interpolated linearly in the key."""
-        entries = self._entries
-        held = sorted(k for k, e in entries.items() if pick(e))
+    def _term(self, key: int, held: list[int], pick) -> tuple[float, float] | None:
+        """``pick(entry)``'s line at ``key``, interpolated linearly in the key
+        between the ``held`` keys (ascending) holding one."""
         if not held:
             return None
+        entries = self._entries
         i = bisect.bisect_left(held, key)
         if i < len(held) and held[i] == key:
             return tuple(pick(entries[key]))
@@ -161,10 +177,10 @@ class RoundCosts:
         return a0 + t * (a1 - a0), b0 + t * (b1 - b0)
 
     def _held(self, width: int) -> list[int]:
-        return sorted(k for k, e in self._entries.items() if str(width) in e["verify"])
+        return self._verify_held.get(width, [])
 
     def _verify_line(self, key: int, ctx: float, width: int) -> float:
-        line = self._term(key, lambda e: e["verify"].get(str(width)))
+        line = self._term(key, self._held(width), lambda e: e["verify"][str(width)])
         return line[0] + line[1] * ctx / 1000.0
 
     def verify(self, key: int, ctx: float, width: int) -> float | None:
@@ -192,17 +208,16 @@ class RoundCosts:
 
     def depth(self, key: int, ctx: float) -> float | None:
         """One draft depth (ms) at mean context ``ctx``."""
-        line = self._term(key, lambda e: e.get("depth"))
+        line = self._term(key, self._depth_held, lambda e: e["depth"])
         return None if line is None else line[0] + line[1] * ctx / 1000.0
 
     def prior(self, key: int, cap: int) -> dict | None:
         """The nearest held key's measured ``{"depth", "mix"}`` at ``cap``."""
-        entries = self._entries
-        held = [k for k, e in entries.items() if str(cap) in e.get("caps", {})]
+        held = self._prior_held.get(cap)
         if not held:
             return None
         nearest = min(held, key=lambda k: (abs(k - key), -k))
-        return entries[nearest]["caps"][str(cap)]
+        return self._entries[nearest]["caps"][str(cap)]
 
 
 def load_round_costs(cost_dir: str, config: dict) -> RoundCosts | None:
