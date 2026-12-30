@@ -25,7 +25,7 @@ trees, through the ``TreeDraftInputs`` hooks
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 
 import torch
 from typing_extensions import override
@@ -62,7 +62,7 @@ class Eagle4TreeLanes(TreeDraftInputs):
         device: torch.device,
         *,
         slides: bool,
-        allocation_region: Callable[[], AbstractContextManager] = nullcontext,
+        allocation_region: Callable[[], AbstractContextManager],
     ) -> None:
         super().__init__(topk, num_steps, max_bs, device)
         self.max_bs = max_bs
