@@ -6520,6 +6520,63 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
     }
 }
 
+TEST_F(StateSingleSlotSuite, LoneColdStartFallbackClearsHostPrefixStatsAndSkipsLoadBack) {
+    // Fused role on a 1-State-block pool (9 usable Device blocks) with Host L2
+    // enabled. r1 warms both tiers, then Device L1 is cleared so r2 matches
+    // r1's 12-token prefix purely on Host L2 (which would need 4 KV + 6 State
+    // = 10 > 9 usable blocks). Lone cold-start fallback must admit r2 at
+    // prefix 0 without emitting a LoadBackBatch or charging Host/Device hit
+    // stats from the discarded probe.
+    config_ = MakeTightConfig(/*total_pages=*/10, Role::kFused, /*max_batch_size=*/1, /*in_forward=*/false);
+    config_.max_scheduled_tokens = 16;
+    config_.disable_l2_cache = false;
+    config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    config_.host_allocator.total_pages = 20;
+    config_.enable_kv_cache_events = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+    ASSERT_GE(scheduler_->MaxSingleRequestTokens(), 16);
+
+    const std::vector<std::int32_t> p1 = MakeTokens(12, 300);
+    Submit(RequestSpec{.request_id = "r1", .tokens = p1, .max_new_tokens = 4});
+    const ExecutionPlan p1_plan = PlanOnce();
+    ASSERT_NE(FindForwardBatch(p1_plan), nullptr);
+    AckWriteBacks(p1_plan);
+    SendForwardDone("r1", {901});
+    SendFinish("r1");
+    AckWriteBacks(PlanOnce());
+    ASSERT_GT(scheduler_->HostPoolCachedBlocks(), 0);
+    ASSERT_TRUE(scheduler_->ClearL1Cache());
+
+    const PrefixHitStats hits_before = scheduler_->GetHostCacheStats().prefix_hits;
+    std::vector<std::int32_t> p2 = p1;
+    p2.push_back(77);
+    Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 3});
+    const ExecutionPlan p2_plan = PlanOnce();
+    EXPECT_TRUE(p2_plan.aborts.empty());
+    EXPECT_TRUE(ExtractCacheOpsOfKind<LoadBackBatch>(p2_plan).empty())
+        << "cold-start fallback must not emit a Host load-back from the discarded probe";
+    const ForwardBatch* b2 = FindForwardBatch(p2_plan);
+    ASSERT_NE(b2, nullptr);
+    ASSERT_EQ(b2->request_ids, std::vector<std::string>{"r2"});
+    EXPECT_EQ(b2->extend_prefix_lens, std::vector<std::int32_t>{0});
+    EXPECT_EQ(b2->input_lengths, std::vector<std::int32_t>{static_cast<std::int32_t>(p2.size())});
+    EXPECT_EQ(StateRow(*b2, "state0", "r2").at(0), 0);
+    EXPECT_GT(StateRow(*b2, "state0", "r2").at(1), 0);
+
+    const PrefixHitStats hits_after = scheduler_->GetHostCacheStats().prefix_hits;
+    EXPECT_EQ(hits_after.prompt_tokens - hits_before.prompt_tokens, p2.size());
+    EXPECT_EQ(hits_after.device_hit_tokens, hits_before.device_hit_tokens);
+    EXPECT_EQ(hits_after.host_hit_tokens, hits_before.host_hit_tokens);
+    EXPECT_EQ(hits_after.host_gain_tokens, hits_before.host_gain_tokens);
+    EXPECT_EQ(hits_after.unresumable_kv_tokens, hits_before.unresumable_kv_tokens);
+
+    AckWriteBacks(p2_plan);
+    SendForwardDone("r2", {902});
+    SendFinish("r2");
+    AckWriteBacks(PlanOnce());
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+}
+
 TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFailedAdmission) {
     // Two decoding residents r1 (older access_epoch) and r2 (newer), each with
     // a 22-token prompt and an optional retained_input_checkpoint at 20 (3

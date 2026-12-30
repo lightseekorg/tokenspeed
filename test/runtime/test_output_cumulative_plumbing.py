@@ -102,6 +102,7 @@ def test_graph_replay_preserves_full_vocab_rows_in_live_token_order(live_bs, wid
         ForwardLogprobs(input_token_logprobs=torch.tensor([-0.5])),
         ForwardLogprobs(input_top_logprobs_val=torch.tensor([[-0.5]])),
         ForwardLogprobs(input_top_logprobs_idx=torch.tensor([[1]])),
+        ForwardLogprobs(input_token_ids_logprobs=torch.tensor([-0.5])),
         ForwardLogprobs(output_top_logprobs_val=torch.tensor([[-0.5]])),
         ForwardLogprobs(output_top_logprobs_idx=torch.tensor([[1]])),
     ],

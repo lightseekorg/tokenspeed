@@ -22,6 +22,7 @@
 
 #include <array>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <tuple>
@@ -253,7 +254,7 @@ TEST_F(GdsEviction, AdmissionCommitsGdsMetadataWithoutPhysicalVictims) {
     // Exercise commit independently of selection: logical metadata remains
     // work even when the plan removes no physical Device blocks.
     AdmissionPlan plan{.prefix = cache.Prober().ProbePrefix({})};
-    plan.eviction.gds = std::make_unique<GdsEvictionCommit>();
+    plan.eviction.gds = MakeGdsEvictionCommit();
     plan.eviction.gds->stats.watermark = 0.8;
     plan.eviction.gds->stats.committed_plans = 1;
     auto result = CacheCoordinatorTestAccess::CommitAdmission(
@@ -1616,6 +1617,22 @@ TEST(GdsCost, ValidatesExplicitCoefficientsAndWidensTokenArithmetic) {
     EXPECT_THROW(PrefixCacheEvictionConfig::Gds({1, std::numeric_limits<double>::quiet_NaN()}), std::invalid_argument);
     const PrefillCost cost{1, 2};
     EXPECT_DOUBLE_EQ(cost.Between(1000000, 1000001), 1 + 2.0 * 2000001 / 200000);
+}
+
+TEST_F(GdsWriteBack, DiscardingPlannedEvictionReleasesTieredPlanThroughCustomDeleter) {
+    std::weak_ptr<const TieredGdsPlan> weak_plan;
+    {
+        auto raw_plan = std::make_shared<TieredGdsPlan>();
+        raw_plan->stats.watermark = 3.5;
+        raw_plan->stats.committed_plans = 1;
+        weak_plan = raw_plan;
+        PlannedEviction discarded = TieredVictims(std::move(raw_plan), &arena);
+        ASSERT_TRUE(discarded.gds);
+        EXPECT_FALSE(weak_plan.expired());
+    }
+    EXPECT_TRUE(weak_plan.expired());
+    EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0.0);
+    EXPECT_EQ(cache.GdsStats().committed_plans, 0u);
 }
 
 }  // namespace

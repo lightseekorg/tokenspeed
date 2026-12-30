@@ -189,6 +189,14 @@ public:
         return it == nodes_.end() ? 0 : it->second.aged_distance[static_cast<std::size_t>(tier)];
     }
 
+    // Registers a lightweight observer notified whenever a checkpoint's Host
+    // aged distance changes (0 when unaged or incomplete on Host).
+    using HostAgedDistanceFn = void (*)(void*, const ContentHash&, std::int32_t);
+    void SetHostAgedDistanceObserver(HostAgedDistanceFn fn, void* context) noexcept {
+        host_aged_observer_ = fn;
+        host_aged_observer_context_ = context;
+    }
+
     // Visits the hashes AgedDistance(hash, tier) == distance, in no order.
     template <typename Visit>
     void ForEachAged(CacheTier tier, std::int32_t distance, const Visit& visit) const {
@@ -532,6 +540,9 @@ private:
                 aged_[tier][static_cast<std::size_t>(wanted)].insert(&node);
             }
             current = wanted;
+            if (tier == static_cast<std::size_t>(CacheTier::kHost) && host_aged_observer_ != nullptr) {
+                host_aged_observer_(host_aged_observer_context_, *node.hash, wanted);
+            }
         }
     }
 
@@ -781,6 +792,8 @@ private:
     std::uint64_t generation_{0};
     bool gds_enabled_{false};
     PrefixMutationSink* prefix_mutation_sink_{nullptr};
+    HostAgedDistanceFn host_aged_observer_{nullptr};
+    void* host_aged_observer_context_{nullptr};
     double watermark_{0};
     double host_watermark_{0};
     std::uint64_t publication_sequence_{0};

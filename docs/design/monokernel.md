@@ -193,6 +193,15 @@ rank's part of it. So a peer region holds two copies, which the launches pick
 by a parity that alternates on every rank. Puts and polls of a peer region use
 system scope: another GPU's store does not update the local caches.
 
+In a consecutive DFlash2 draft forward, each of the first four layer
+launches also sends its unchanged output partial to the next input sum.
+All `DRAFT_LAYERS` launches use the same scratch layout, width and step. The
+put uses the next tag and peer copy. Only the first layer scatters its input.
+The current layer cannot finish before receiving every rank's sum of
+squares, which means all ranks have finished the previous launch and
+released the copy being reused. An independent launch scatters its own
+input and needs no predecessor.
+
 **Bulk values go as plain words and one flag.** A tagged pair carries 32 bits
 of payload in 64. A producer of many values per task may instead store them
 as plain words past the caches, wait until its stores land, and then put one

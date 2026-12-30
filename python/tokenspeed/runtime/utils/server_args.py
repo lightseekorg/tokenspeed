@@ -832,18 +832,21 @@ class ServerArgs:
     # BLASST skip-softmax sparsity, gluon MHA prefill only (gfx950). 0.0
     # (default) is exact dense attention; see --skip-softmax-threshold help.
     skip_softmax_threshold: float = 0.0
-    # Opt-in: large QSA prefill calls over an FP8 KV cache attend a BF16 copy
-    # of their pages, reserved from the KV cache budget; see the flag's help.
-    enable_qsa_prefill_bf16_scratch: bool = False
+    # None permits direct FP8 reads only. A BF16 KV copy requires True.
+    enable_qsa_prefill_bf16_scratch: bool | None = None
     enable_ple_hot_cache: bool = False
     sampling_backend: str | None = None
-    # Random stream of the non-greedy rows of the FlashInfer sampling backends:
+    # Random stream of the non-greedy rows of sampling backends:
+    # None resolves to "per-request" when device == "npu", else "batch".
     # "batch" keys flashinfer's Philox stream by the batch row, so a request's
-    # draw depends on its co-batch; "per-request" keys it by (request seed,
-    # position) through the Gumbel-max pool kernels and keys chain verify
-    # coins by the request seed and verify round's first position. See
-    # docs/design/numerics.md, sampling.deterministic.
-    sampling_stream: str = "batch"
+    # draw depends on its co-batch (and uses per-slot CPU generators on Ascend);
+    # "per-request" keys FlashInfer draws by (request seed, position) through
+    # the Gumbel-max pool kernels and keys chain verify coins by request seed
+    # and the round's first position. On Ascend, "per-request" keys multi-token
+    # chain verify and draft proposal draws on device via chain_verify_coins,
+    # while prefill first-token and single-token decode steps still draw from
+    # the per-slot CPU generator. See docs/design/numerics.md, sampling.deterministic.
+    sampling_stream: str | None = None
     dp_sampling: bool = False
     dp_sampling_min_bs: int | None = None
     attention_use_fp4_indexer_cache: bool | None = None
@@ -1852,6 +1855,8 @@ class ServerArgs:
             self.dense_gemm_backend,
             ("auto", "trtllm_cutedsl", "deepgemm"),
         )
+        if self.sampling_stream is None:
+            self.sampling_stream = "per-request" if self.device == "npu" else "batch"
         # The numerics switches (docs/design/numerics.md) are closed sets.
         for flag, value, choices in (
             ("--sampling-stream", self.sampling_stream, SAMPLING_STREAMS),
@@ -5912,29 +5917,27 @@ class ServerArgs:
             "error there if they lack gluon skip-softmax support, rather "
             "than silently ignoring it.",
         )
-        parser.add_argument(
+        qsa_prefill = parser.add_mutually_exclusive_group()
+        qsa_prefill.add_argument(
             "--enable-qsa-prefill-bf16-scratch",
             action="store_true",
             dest="enable_qsa_prefill_bf16_scratch",
             default=ServerArgs.enable_qsa_prefill_bf16_scratch,
-            help="QSA sparse-attention models (Qwen4-Exp) with --kv-cache-dtype "
-            "fp8_e4m3 on SM100 to SM107: a target prefill call of at least "
-            "2048 rows copies the FP8 KV pages it can read into a BF16 scratch "
-            "and attends there with the CuTe kernel's BF16 path instead of the "
-            "FP8 prefill kernel. Smaller and mixed calls, calls whose context "
-            "exceeds the scratch or 128 cache tokens per row, decode, verify "
-            "and drafts keep the FP8 path; the cache stays FP8. The scratch "
-            "holds one maximum-length context plus one --chunked-prefill-size "
-            "chunk, with that chunk's remapped slots and attention output, and "
-            "is reserved from the KV cache budget before the pool is sized. "
-            "On SM107 with 16 or 24 query heads and two KV heads per rank, such "
-            "calls of up to --chunked-prefill-size rows read the FP8 cache "
-            "directly, without the copy's context limits, and only the "
-            "attention output is reserved. "
-            "Startup fails for a model without QSA layers, another KV cache "
-            "dtype (mxfp8 included), chunked prefill below 2048 tokens or "
-            "disabled, or a GPU without the CuTe QSA kernel. The decode role, "
-            "which runs no prefill, reserves no scratch.",
+            help="Enable optimized large target QSA prefills with FP8 E4M3 KV. "
+            "Eligible SM107 layouts read the cache directly by default on "
+            "unified workers and reserve only the BF16 output. For disaggregated "
+            "serving, enable on both workers. Explicit enable also permits copying "
+            "KV to BF16 scratch on other supported SM100 to SM107 layouts. "
+            "Requires QSA and a prefill chunk of at least 2048 rows. "
+            "The decode role reserves no scratch.",
+        )
+        qsa_prefill.add_argument(
+            "--disable-qsa-prefill-bf16-scratch",
+            action="store_false",
+            dest="enable_qsa_prefill_bf16_scratch",
+            default=ServerArgs.enable_qsa_prefill_bf16_scratch,
+            help="Keep ordinary QSA prefill even when direct FP8 cache reads "
+            "would be selected automatically on SM107.",
         )
         parser.add_argument(
             "--enable-ple-hot-cache",
@@ -5980,14 +5983,17 @@ class ServerArgs:
             type=str,
             choices=list(SAMPLING_STREAMS),
             default=ServerArgs.sampling_stream,
-            help="Random stream of the non-greedy rows of the flashinfer and "
-            "flashinfer_full sampling backends. 'batch': flashinfer's "
-            "top_k_top_p / min_p sampling kernels, whose Philox stream is keyed "
-            "by the batch row, so a request's draw depends on its co-batch. "
-            "'per-request': the Gumbel-max pool kernels keyed by the request's "
-            "seed and position (finite top_k is capped at 128). Chain verify "
-            "coins are keyed by the request's seed and the round's first "
-            "target position. Folded to per-request by --numerics rl-bitwise.",
+            help="Random stream of the non-greedy rows of sampling backends. "
+            "Defaults to 'per-request' on NPU (--device npu) and 'batch' "
+            "otherwise. 'batch': flashinfer's top_k_top_p / min_p sampling "
+            "kernels keyed by batch row (or per-slot CPU generators for all "
+            "steps on Ascend). 'per-request': on FlashInfer, Gumbel-max pool "
+            "kernels keyed by request seed and position (finite top_k capped "
+            "at 128) plus position-keyed chain verify coins; on Ascend, "
+            "device-side position-keyed Philox coins for multi-token chain "
+            "verify and draft proposals, while prefill first-token and "
+            "single-token decode steps still use the per-slot CPU generator. "
+            "Folded to per-request by --numerics rl-bitwise on non-NPU devices.",
         )
         parser.add_argument(
             "--dp-sampling",
