@@ -188,10 +188,7 @@ _MUSE_COLUMN_NORM_PROGRAMS = 256
 # Decode rows whose post-expert tail projects in the gather's senders (column
 # GEMV) at TP8/TP4. Rows match the single-row tail bit for bit within 1-8 rows.
 _MUSE_MOETAIL_MAX_ROWS = 8
-# Most rows of the tail at TP4, where every smaller count that was timed gained
-# over projecting the replicated weight and 160 rows lost. They fit the present
-# Lamport mailbox. The partials' senders take blocks of 64 rows.
-_MUSE_MOETAIL_TP4_MAX_ROWS = 152
+# Rows of one sender block when the senders sum the skinny GEMM's partials.
 _MUSE_MOETAIL_PARTS_BLOCK_M = 64
 
 
@@ -3566,9 +3563,8 @@ class MuseIrisState:
         ):
             return _MoetailProjection.COLUMNS if bucket_fits else None
         fits = (
-            rows <= _MUSE_MOETAIL_TP4_MAX_ROWS
             # A sender block is at least one whole mailbox block of rows.
-            and max(rows, _MUSE_MOETAIL_PARTS_BLOCK_M) * local_width
+            max(rows, _MUSE_MOETAIL_PARTS_BLOCK_M) * local_width
             <= reduction.lamport_capacity
             and supports_gluon_mm_a16w16_skinny_parts_gfx950(
                 rows, local_width, _MUSE_ROUTE_WIDTH
@@ -3629,8 +3625,8 @@ class MuseIrisState:
 
         ``weight`` is the replicated ``[8192, 4096]`` projection; the rows are
         gathered through the Lamport one-shot mailbox. TP8 takes up to
-        ``_MUSE_MOETAIL_COLUMN_MAX_ROWS`` rows, TP4 up to
-        ``_MUSE_MOETAIL_TP4_MAX_ROWS``.
+        ``_MUSE_MOETAIL_COLUMN_MAX_ROWS`` rows, TP4 as many as
+        the skinny GEMM's partials.
         """
         return (
             self._moetail_projection(
