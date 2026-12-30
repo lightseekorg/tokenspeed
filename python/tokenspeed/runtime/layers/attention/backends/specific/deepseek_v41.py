@@ -2887,6 +2887,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         visible,
                         kvp_requests[start:stop],
                         history_rows=None if kvp_decode else (stop - start,),
+                        replicated_kv=False,
                     ),
                 )
             else:
@@ -5486,6 +5487,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         visible,
                         (requests[start:stop].contiguous() if ordered else None),
                         history_rows=history_rows,
+                        replicated_kv=True,
                     )
                     if cacheable
                     else None

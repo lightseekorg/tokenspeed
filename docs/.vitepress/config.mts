@@ -276,6 +276,10 @@ export default defineConfig({
         text: "Operations",
         items: [
           { text: "Publish and recover releases", link: "/operations/weekly-release" },
+          {
+            text: "Troubleshoot Host memory",
+            link: "/operations/host-memory-troubleshooting"
+          },
           { text: "L3 release validation and rollback", link: "/operations/l3-release-validation" },
           { text: "Ascend NPU ARM operator CI", link: "/operations/npu-operator-ci" }
         ]

@@ -357,11 +357,10 @@ std::vector<bool> AdmitIntoFullDevice(CacheCoordinator& cache, BlockPool& device
         GroupDemand{.table = &incoming[0], .extent = StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}},
         GroupDemand{.table = &incoming[1], .extent = StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}},
     };
-    EXPECT_TRUE(cache
-                    .Admit(cache.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
-                           /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
-                           /*session_id=*/{}, /*cache_group_id=*/{})
-                    .has_value());
+    EXPECT_TRUE(std::holds_alternative<AdmissionResult>(
+        cache.Admit(cache.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
+                    /*session_id=*/{}, /*cache_group_id=*/{})));
     EXPECT_EQ(incoming[0].NumBlocks(), 2);
     std::vector<bool> kept;
     for (const Checkpoint* point : points) kept.push_back(Holds(cache, device, *point));
