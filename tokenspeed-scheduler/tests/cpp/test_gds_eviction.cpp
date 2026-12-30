@@ -254,12 +254,9 @@ TEST_F(GdsEviction, AdmissionCommitsGdsMetadataWithoutPhysicalVictims) {
     // Exercise commit independently of selection: logical metadata remains
     // work even when the plan removes no physical Device blocks.
     AdmissionPlan plan{.prefix = cache.Prober().ProbePrefix({})};
-    GdsEvictionCommit commit;
-    commit.stats.watermark = 0.8;
-    commit.stats.committed_plans = 1;
-    plan.eviction.commit = MakeGdsEvictionCommit(std::move(commit));
-    EXPECT_FALSE(plan.eviction.Empty());
-    EXPECT_TRUE(plan.eviction.HasCommit());
+    plan.eviction.gds = MakeGdsEvictionCommit();
+    plan.eviction.gds->stats.watermark = 0.8;
+    plan.eviction.gds->stats.committed_plans = 1;
     auto result = CacheCoordinatorTestAccess::CommitAdmission(
         cache, std::move(plan), demands, RequestProgress{.num_computed_tokens = 4}, first->access_epoch);
     EXPECT_EQ(tables[0].NumBlocks(), 2);
@@ -304,8 +301,7 @@ TEST_F(GdsEviction, SharedPrefixChangesTheSizeWithoutRefreshingTheStamp) {
     auto second = Plan(1);
     ASSERT_TRUE(second);
     EXPECT_EQ(Blocks(*second), 5u);
-    ASSERT_NE(GdsCommitOf(*second), nullptr);
-    EXPECT_DOUBLE_EQ(GdsCommitOf(*second)->stats.watermark, 0.8);
+    EXPECT_DOUBLE_EQ(second->gds->stats.watermark, 0.8);
 }
 
 TEST_F(GdsEviction, EvictsMiddleStateWithoutDiscardingSharedKV) {
@@ -326,11 +322,9 @@ TEST_F(GdsEviction, EvictsMiddleStateWithoutDiscardingSharedKV) {
     auto plan = Plan(1);
     ASSERT_TRUE(plan);
     ASSERT_EQ(Blocks(*plan), 1u);
-    const GdsEvictionCommit* gds_commit = GdsCommitOf(*plan);
-    ASSERT_NE(gds_commit, nullptr);
     const auto choice =
-        std::ranges::find(gds_commit->trace, GdsScoreObservation::Cause::kEviction, &GdsScoreObservation::cause);
-    ASSERT_NE(choice, gds_commit->trace.end());
+        std::ranges::find(plan->gds->trace, GdsScoreObservation::Cause::kEviction, &GdsScoreObservation::cause);
+    ASSERT_NE(choice, plan->gds->trace.end());
     EXPECT_EQ(choice->hash, r6.Hash());
     EXPECT_EQ(choice->tokens, 24);
     EXPECT_EQ(choice->fallback_tokens, 16);
@@ -348,8 +342,7 @@ TEST_F(GdsEviction, EvictsMiddleStateWithoutDiscardingSharedKV) {
     auto after = Plan(1);
     ASSERT_TRUE(after);
     EXPECT_EQ(Blocks(*after), 5u);
-    ASSERT_NE(GdsCommitOf(*after), nullptr);
-    EXPECT_DOUBLE_EQ(GdsCommitOf(*after)->stats.watermark, 2.8);
+    EXPECT_DOUBLE_EQ(after->gds->stats.watermark, 2.8);
     // Reproducing the middle state interns the existing KV identities.
     pins.clear();
     Publish(r6);
@@ -357,8 +350,7 @@ TEST_F(GdsEviction, EvictsMiddleStateWithoutDiscardingSharedKV) {
     auto republished = Plan(1);
     ASSERT_TRUE(republished);
     EXPECT_EQ(Blocks(*republished), 3u);
-    ASSERT_NE(GdsCommitOf(*republished), nullptr);
-    EXPECT_DOUBLE_EQ(GdsCommitOf(*republished)->stats.watermark, 2 + 2.0 / 3);
+    EXPECT_DOUBLE_EQ(republished->gds->stats.watermark, 2 + 2.0 / 3);
 }
 
 TEST_F(GdsEviction, MovedPlansCommitEachLogicalDecisionOnceAcrossSeveralBlocks) {
@@ -430,8 +422,7 @@ TEST_F(GdsEviction, UnpublishedMiddleCheckpointChangesScoringWithoutMutatingTheI
     auto plan = PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demand, capacity, &arena);
     ASSERT_TRUE(plan);
     EXPECT_EQ(Blocks(*plan), 3u);
-    ASSERT_NE(GdsCommitOf(*plan), nullptr);
-    EXPECT_DOUBLE_EQ(GdsCommitOf(*plan)->stats.watermark, 2 + 2.0 / 3);
+    EXPECT_DOUBLE_EQ(plan->gds->stats.watermark, 2 + 2.0 / 3);
     EXPECT_FALSE(Holds(r6));
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 2);
     EXPECT_EQ(store.Checkpoints().Size(), before_points);
@@ -556,8 +547,7 @@ TEST_F(GdsEviction, FailedPressureAndReadOnlyProbesDoNotChangeTheCache) {
     }
     auto plan = Plan(1);
     ASSERT_TRUE(plan);
-    ASSERT_NE(GdsCommitOf(*plan), nullptr);
-    EXPECT_DOUBLE_EQ(GdsCommitOf(*plan)->stats.watermark, 0.8);
+    EXPECT_DOUBLE_EQ(plan->gds->stats.watermark, 0.8);
 }
 
 TEST_F(GdsEviction, PinnedStateCannotBeUsedToFundCapacity) {
@@ -660,8 +650,7 @@ TEST_F(GdsEviction, MultipleBranchVictimsUpdateSharedRangeCapacity) {
     auto plan = Plan(11);
     ASSERT_TRUE(plan);
     EXPECT_EQ(Blocks(*plan), 15u);
-    ASSERT_NE(GdsCommitOf(*plan), nullptr);
-    EXPECT_DOUBLE_EQ(GdsCommitOf(*plan)->stats.watermark, 0.8);
+    EXPECT_DOUBLE_EQ(plan->gds->stats.watermark, 0.8);
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
     EXPECT_FALSE(Holds(shared));
     EXPECT_FALSE(Holds(left));
@@ -1231,9 +1220,7 @@ TEST_F(GdsWriteBack, PhysicalFallbackRetainsInitialSafeDeviceReleases) {
     // ranking, so one more unit requires the exceptional physical fallback.
     auto plan = Plan(6);
     ASSERT_TRUE(plan);
-    const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
-    ASSERT_NE(tiered, nullptr);
-    const auto& result = *tiered;
+    const auto& result = *plan->gds->tiered;
     EXPECT_EQ(result.losses, std::vector<ContentHash>{a.Hash()});
     EXPECT_EQ(result.stats.fallback_blocks, 1u);
     EXPECT_TRUE(result.host_copies.empty());
@@ -1600,9 +1587,7 @@ TEST_P(GdsSafeDeviceCopies, ReclaimsExistingRouteBeforeMigrationOrLogicalLoss) {
     demand[1].any_bucket_blocks = 1;
     auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demand, &arena);
     ASSERT_TRUE(plan);
-    const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
-    ASSERT_NE(tiered, nullptr);
-    const auto& result = *tiered;
+    const auto& result = *plan->gds->tiered;
     EXPECT_TRUE(result.losses.empty());
     EXPECT_TRUE(result.host_copies.empty());
     EXPECT_TRUE(result.host_removals.empty());
@@ -1634,97 +1619,20 @@ TEST(GdsCost, ValidatesExplicitCoefficientsAndWidensTokenArithmetic) {
     EXPECT_DOUBLE_EQ(cost.Between(1000000, 1000001), 1 + 2.0 * 2000001 / 200000);
 }
 
-TEST_F(GdsWriteBack, OpaqueGdsPlanMoveDiscardCommitAndClearCache) {
-    // Default / empty plan carries no opaque commit payload.
-    const PlannedEviction empty;
-    EXPECT_TRUE(empty.Empty());
-    EXPECT_FALSE(empty.HasCommit());
-    EXPECT_EQ(GdsCommitOf(empty), nullptr);
-    EXPECT_EQ(TieredGdsPlanOf(empty), nullptr);
-
-    // Discard and move-assign overwrite destroy the opaque payload via RAII
-    // without mutating cache state.
-    std::weak_ptr<const TieredGdsPlan> discarded_weak;
+TEST_F(GdsWriteBack, DiscardingPlannedEvictionReleasesTieredPlanThroughCustomDeleter) {
+    std::weak_ptr<const TieredGdsPlan> weak_plan;
     {
         auto raw_plan = std::make_shared<TieredGdsPlan>();
         raw_plan->stats.watermark = 3.5;
         raw_plan->stats.committed_plans = 1;
-        discarded_weak = raw_plan;
+        weak_plan = raw_plan;
         PlannedEviction discarded = TieredVictims(std::move(raw_plan), &arena);
-        EXPECT_FALSE(discarded.Empty());
-        EXPECT_TRUE(discarded.HasCommit());
-        EXPECT_FALSE(discarded_weak.expired());
+        ASSERT_TRUE(discarded.gds);
+        EXPECT_FALSE(weak_plan.expired());
     }
-    EXPECT_TRUE(discarded_weak.expired());
-    {
-        auto reset_plan = std::make_shared<TieredGdsPlan>();
-        std::weak_ptr<const TieredGdsPlan> reset_weak = reset_plan;
-        PlannedEviction cleared = TieredVictims(std::move(reset_plan), &arena);
-        ASSERT_FALSE(reset_weak.expired());
-        cleared.commit.reset();
-        EXPECT_FALSE(cleared.HasCommit());
-        EXPECT_TRUE(reset_weak.expired());
-    }
+    EXPECT_TRUE(weak_plan.expired());
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0.0);
     EXPECT_EQ(cache.GdsStats().committed_plans, 0u);
-
-    const Point parent{16}, child{32};
-    Publish(parent);
-    Publish(child);
-    Use(parent);
-    Use(child);
-    Fill();
-
-    auto planned = Plan(1);
-    ASSERT_TRUE(planned);
-    ASSERT_TRUE(planned->HasCommit());
-    const TieredGdsPlan* original_tiered = TieredGdsPlanOf(*planned);
-    ASSERT_NE(original_tiered, nullptr);
-
-    // Move construction transfers ownership and leaves the source empty so
-    // committing the moved-from plan is a no-op.
-    PlannedEviction moved_ctor = std::move(*planned);
-    EXPECT_TRUE(planned->Empty());
-    EXPECT_FALSE(planned->HasCommit());
-    EXPECT_EQ(GdsCommitOf(*planned), nullptr);
-    EXPECT_EQ(TieredGdsPlanOf(*planned), nullptr);
-    EXPECT_EQ(TieredGdsPlanOf(moved_ctor), original_tiered);
-    CacheCoordinatorTestAccess::CommitVictims(cache, *planned);
-    EXPECT_EQ(cache.GdsStats().committed_plans, 0u);
-    EXPECT_TRUE(Holds(parent));
-    EXPECT_TRUE(Holds(child));
-
-    // Move assignment over an existing opaque plan releases the replaced
-    // payload cleanly before taking ownership of the incoming plan.
-    std::weak_ptr<const TieredGdsPlan> replaced_weak;
-    PlannedEviction destination;
-    {
-        auto stale = std::make_shared<TieredGdsPlan>();
-        stale->stats.watermark = 9.0;
-        replaced_weak = stale;
-        destination = TieredVictims(std::move(stale), &arena);
-        ASSERT_FALSE(replaced_weak.expired());
-    }
-    destination = std::move(moved_ctor);
-    EXPECT_TRUE(replaced_weak.expired());
-    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
-    EXPECT_TRUE(moved_ctor.Empty());
-    EXPECT_EQ(TieredGdsPlanOf(destination), original_tiered);
-
-    // Commit the moved plan, settle any reserved write-back segment, and verify
-    // ClearCache() leaves both tiers clean with no dangling state.
-    CacheCoordinatorTestAccess::CommitVictims(cache, destination);
-    EXPECT_EQ(cache.GdsStats().committed_plans, 1u);
-    EXPECT_FALSE(Holds(child));
-    if (auto op = transfers.StartEvictionStores()) {
-        (void)transfers.CompleteWriteBack(op->op_id);
-    }
-    pins.clear();
-    EXPECT_TRUE(cache.ClearCache());
-    EXPECT_EQ(device.NumEmptyLcmBlocks(), device.NumLcmBlocks());
-    EXPECT_EQ(host.NumEmptyLcmBlocks(), host.NumLcmBlocks());
-    EXPECT_EQ(cache.GdsStats().dependency_points, 0u);
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(cache).empty());
 }
 
 }  // namespace

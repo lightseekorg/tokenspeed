@@ -454,20 +454,20 @@ std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(std::span<
 
 std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(const PlannedEviction& plan, bool write_back,
                                                                       const VictimReasons& reasons) {
-    const GdsEvictionCommit* commit = plan.HasCommit() ? GdsCommitOf(plan) : nullptr;
-    if (commit == nullptr) return EvictPlanned(plan.victims, write_back, reasons);
-    if (commit->tiered) prepareTieredPlan(*commit->tiered);
-    for (const auto& hash : commit->fresh_rejections) store_.Checkpoints().RejectFreshProduction(hash);
-    auto unevicted = EvictPlanned(plan.victims, write_back && !commit->tiered, reasons);
-    if (commit->tiered) {
-        store_.Checkpoints().CommitWatermark(commit->tiered->stats.watermark);
-        store_.Checkpoints().CommitHostWatermark(commit->tiered->stats.host_watermark);
-        gds_stats_.Add(commit->tiered->stats);
-        CommitGdsTrace(commit->tiered->trace);
+    if (!plan.gds) return EvictPlanned(plan.victims, write_back, reasons);
+    const auto& commit = *plan.gds;
+    if (commit.tiered) prepareTieredPlan(*commit.tiered);
+    for (const auto& hash : commit.fresh_rejections) store_.Checkpoints().RejectFreshProduction(hash);
+    auto unevicted = EvictPlanned(plan.victims, write_back && !commit.tiered, reasons);
+    if (commit.tiered) {
+        store_.Checkpoints().CommitWatermark(commit.tiered->stats.watermark);
+        store_.Checkpoints().CommitHostWatermark(commit.tiered->stats.host_watermark);
+        gds_stats_.Add(commit.tiered->stats);
+        CommitGdsTrace(commit.tiered->trace);
     } else {
-        store_.Checkpoints().CommitWatermark(commit->stats.watermark);
-        gds_stats_.Add(commit->stats);
-        CommitGdsTrace(commit->trace);
+        store_.Checkpoints().CommitWatermark(commit.stats.watermark);
+        gds_stats_.Add(commit.stats);
+        CommitGdsTrace(commit.trace);
     }
     return unevicted;
 }

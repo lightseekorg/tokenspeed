@@ -4233,9 +4233,7 @@ peer estimation-error histogram support attribution without introducing
 per-prefix Prometheus labels or a permanent decision journal.
 
 Physical victim sets carry only their members and removal semantics.
-`PlannedEviction` owns policy commit metadata behind an opaque handle
-(`EvictionCommitHandle`) once per plan so GDS plan internals stay out of
-`planned_eviction.h` and generic coordinator headers; LRU selections
+`PlannedEviction` owns GDS commit metadata once per plan; LRU selections
 allocate none. Moving or abandoning a selection has no cache side effects.
 Commit prepares required Host reservations and records fresh rejection before
 Device removal, then applies the plan's watermarks, statistics and trace once.

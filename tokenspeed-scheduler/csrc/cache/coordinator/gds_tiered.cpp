@@ -2097,26 +2097,14 @@ private:
 
 }  // namespace
 
-struct EvictionCommit {
-    GdsEvictionCommit gds;
-};
-
-void EvictionCommitDeleter::operator()(EvictionCommit* commit) const noexcept {
-    std::default_delete<EvictionCommit>{}(commit);
+void GdsEvictionCommitDeleter::operator()(GdsEvictionCommit* commit) const noexcept {
+    delete commit;
 }
 
-EvictionCommitHandle MakeGdsEvictionCommit(GdsEvictionCommit commit) {
-    return EvictionCommitHandle{std::make_unique<EvictionCommit>(EvictionCommit{.gds = std::move(commit)}).release()};
-}
-
-const GdsEvictionCommit* GdsCommitOf(const PlannedEviction& plan) noexcept {
-    const EvictionCommit* commit = plan.commit.get();
-    return commit != nullptr ? &commit->gds : nullptr;
-}
-
-const TieredGdsPlan* TieredGdsPlanOf(const PlannedEviction& plan) noexcept {
-    const GdsEvictionCommit* gds = GdsCommitOf(plan);
-    return gds != nullptr ? gds->tiered.get() : nullptr;
+std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter> MakeGdsEvictionCommit(GdsEvictionCommit commit) {
+    // Allocate via make_unique so clang-analyzer does not misreport a leak on custom-deleter unique_ptr.
+    return std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter>{
+        std::make_unique<GdsEvictionCommit>(std::move(commit)).release()};
 }
 
 PlannedEviction TieredVictims(std::shared_ptr<const TieredGdsPlan> plan, std::pmr::memory_resource* resource) {
@@ -2125,7 +2113,7 @@ PlannedEviction TieredVictims(std::shared_ptr<const TieredGdsPlan> plan, std::pm
     set.exact_removal = true;
     for (const auto& member : plan->device_removals)
         set.members.push_back({member.group, member.location, false, member.request_reclaim});
-    result.commit = MakeGdsEvictionCommit(GdsEvictionCommit{.tiered = std::move(plan)});
+    result.gds = MakeGdsEvictionCommit(GdsEvictionCommit{.tiered = std::move(plan)});
     return result;
 }
 

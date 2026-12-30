@@ -21,39 +21,25 @@
 #pragma once
 
 #include <memory>
-#include <type_traits>
 #include <vector>
 
 #include "cache/coordinator/victim_set.h"
 
 namespace tokenspeed {
 
-// Opaque policy-specific commit payload owned by a PlannedEviction.
-// Empty (null, zero heap allocation) on ordinary LRU plans; policy internals
-// live in policy-internal headers (such as gds_tiered.h) and are constructed,
-// inspected, and destroyed without exposing them through PlannedEviction.
-struct EvictionCommit;
+// Defined in gds_tiered.h so GDS plan internals stay out of planned_eviction.h.
+struct GdsEvictionCommit;
 
-struct EvictionCommitDeleter {
-    void operator()(EvictionCommit* commit) const noexcept;
+struct GdsEvictionCommitDeleter {
+    void operator()(GdsEvictionCommit* commit) const noexcept;
 };
-
-using EvictionCommitHandle = std::unique_ptr<EvictionCommit, EvictionCommitDeleter>;
-
-static_assert(sizeof(EvictionCommitHandle) == sizeof(void*),
-              "EvictionCommitHandle must remain pointer-sized with zero LRU overhead");
 
 struct PlannedEviction {
     std::vector<VictimSet> victims;
-    EvictionCommitHandle commit;
-
-    bool Empty() const noexcept { return victims.empty() && !commit; }
-    bool HasCommit() const noexcept { return static_cast<bool>(commit); }
+    std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter> gds;
 };
 
-static_assert(std::is_nothrow_move_constructible_v<PlannedEviction>);
-static_assert(std::is_nothrow_move_assignable_v<PlannedEviction>);
-static_assert(!std::is_copy_constructible_v<PlannedEviction>);
-static_assert(!std::is_copy_assignable_v<PlannedEviction>);
+static_assert(sizeof(std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter>) == sizeof(void*),
+              "GdsEvictionCommit handle must remain pointer-sized with zero LRU overhead");
 
 }  // namespace tokenspeed

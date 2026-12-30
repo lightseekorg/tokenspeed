@@ -65,12 +65,7 @@ struct GdsEvictionCommit {
     std::shared_ptr<const TieredGdsPlan> tiered;
 };
 
-// Wraps GDS commit metadata inside the opaque handle carried by PlannedEviction.
-EvictionCommitHandle MakeGdsEvictionCommit(GdsEvictionCommit commit);
-// Returns the GDS commit metadata attached to `plan`, or nullptr if none.
-const GdsEvictionCommit* GdsCommitOf(const PlannedEviction& plan) noexcept;
-// Returns the tiered GDS plan attached to `plan`, or nullptr if none.
-const TieredGdsPlan* TieredGdsPlanOf(const PlannedEviction& plan) noexcept;
+std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter> MakeGdsEvictionCommit(GdsEvictionCommit commit = {});
 
 struct TieredHostAllocation {
     std::shared_ptr<const TieredGdsPlan> plan;

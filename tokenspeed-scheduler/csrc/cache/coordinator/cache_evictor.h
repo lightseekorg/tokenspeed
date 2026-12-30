@@ -313,8 +313,8 @@ public:
     // it prefetches for the victims a few places ahead (hints only).
     std::vector<UnevictedVictim> EvictPlanned(std::span<const VictimSet> victims, bool write_back,
                                               const VictimReasons& reasons);
-    // Prepares any attached policy commit (such as GDS reservations and fresh
-    // rejections) before Device removal, then commits its metadata once afterward.
+    // GDS prepares reservations and fresh rejections before Device removal,
+    // then commits the plan's watermarks and diagnostics once afterward.
     std::vector<UnevictedVictim> EvictPlanned(const PlannedEviction& plan, bool write_back,
                                               const VictimReasons& reasons);
     // Device eviction of a planned or flushed victim, with its cascade (its

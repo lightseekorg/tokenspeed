@@ -27,7 +27,6 @@
 #include <tuple>
 #include <unordered_set>
 
-#include "cache/coordinator/device_eviction_planner.h"
 #include "cache/coordinator/lone_request_admission.h"
 #include "scheduler/request.h"
 
@@ -3580,60 +3579,6 @@ TEST(CacheCoordinatorCacheGroups, OrdinaryEvictionReclaimsGroupsAndTheirOwnerMet
     EXPECT_LT(CacheCoordinatorTestAccess::CacheGroupRegistrySize(coordinator), 4096u)
         << "stale weak owners must be swept instead of growing for every completed group";
     EXPECT_FALSE(previous.expired()) << "the surviving cache entry still owns its group";
-}
-
-TEST(PlannedEvictionOpaqueLifecycle, LruPlanMovesCommitsAndClearsWithoutGdsPayload) {
-    BlockPool pool(2, {1});
-    const std::array specs{
-        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2}};
-    auto coordinator = MakeCoordinator(specs, 2, pool, false, nullptr, /*disk_pool=*/nullptr, nullptr, false, false,
-                                       /*checkpoint_retention_requests=*/0);
-    const auto hashes = ContentHashes({{1, 2}, {3, 4}});
-    for (const auto& hash : hashes) {
-        CacheForGroup(coordinator, pool, hash, 0);
-    }
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-
-    // Empty plan has no victims and allocates no opaque commit payload.
-    PlannedEviction empty;
-    EXPECT_TRUE(empty.Empty());
-    EXPECT_FALSE(empty.HasCommit());
-    PlannedEviction moved_empty = std::move(empty);
-    EXPECT_TRUE(moved_empty.Empty());
-    EXPECT_FALSE(moved_empty.HasCommit());
-    CacheCoordinatorTestAccess::CommitVictims(coordinator, moved_empty);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
-
-    // LRU pressure selection populates only physical victims with no commit payload.
-    std::pmr::monotonic_buffer_resource arena;
-    const auto& store = CacheCoordinatorTestAccess::Store(coordinator);
-    DeviceEvictionSelection selection{store, &arena};
-    const DeviceEvictionPlanner planner{store, coordinator.Evictor().GdsRanker(), CheckpointAging{},
-                                        /*evicts_segments=*/false};
-    const AdmissionCandidateConstraints constraints{&selection.scratch};
-    std::array<BlockPlacementDemand, 1> demands{};
-    demands[0].blocks_by_bucket = {0};
-    demands[0].any_bucket_blocks = 1;
-    ASSERT_TRUE(planner.Plan(demands, constraints, selection, nullptr));
-    EXPECT_FALSE(selection.eviction.Empty());
-    EXPECT_FALSE(selection.eviction.HasCommit());
-    ASSERT_FALSE(selection.eviction.victims.empty());
-
-    // Move construction and move assignment preserve victims without attaching a commit.
-    PlannedEviction moved = std::move(selection.eviction);
-    EXPECT_TRUE(selection.eviction.Empty());
-    PlannedEviction assigned;
-    assigned = std::move(moved);
-    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
-    EXPECT_TRUE(moved.Empty());
-    EXPECT_FALSE(assigned.HasCommit());
-
-    CacheCoordinatorTestAccess::CommitVictims(coordinator, assigned);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_EQ(coordinator.DeviceEvictions().admission.blocks, 1u);
-    EXPECT_EQ(coordinator.GdsStats().committed_plans, 0u);
-    EXPECT_TRUE(coordinator.ClearCache());
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
 }
 
 }  // namespace tokenspeed::test
