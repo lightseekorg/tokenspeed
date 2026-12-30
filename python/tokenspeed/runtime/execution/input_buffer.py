@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_
 
 from tokenspeed.runtime.execution.cache_loc_kernel import (
     fused_decode_input_prep,
+    fused_decode_input_prep_padded,
     gather_decode_input_ids,
 )
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
@@ -95,6 +96,8 @@ class InputBuffers:
         self._ngram_vocab_size = 0
         self._ngram_active_tokens = 0
         self._verify_masks_dirty = False
+        self._dirty_mrope_tokens: int = 0
+        self._padded_decode_state: tuple[int, int, int] | None = None
         # Per-modality in-vocab draft tokens; when set, fill rewrites the
         # drafter-only shift-1 buffer's media pad ids in place so drafters
         # only ever see embeddable input ids.
@@ -443,6 +446,18 @@ class InputBuffers:
         """Restore execution slots to padding, request rows to 0, and clear fresh slots."""
         self._fresh_execution_slots = self._row_slots[0, :0]
         self._row_slots[1:].copy_(self._dummy_row_slots)
+        self._padded_decode_state = None
+
+    def decode_padding_matches(
+        self, bs: int, padded_bs: int, padding_slot: int
+    ) -> bool:
+        """Whether the fused decode prep already padded graph inputs for this shape."""
+        return self._padded_decode_state == (bs, padded_bs, padding_slot)
+
+    def mark_mrope_dirty(self, total_tokens: int) -> None:
+        """Record that M-RoPE positions were written up to ``total_tokens``."""
+        if total_tokens > self._dirty_mrope_tokens:
+            self._dirty_mrope_tokens = total_tokens
 
     def fresh_execution_slots(self) -> torch.Tensor:
         """Device execution slots of the last filled forward's fresh rows (empty if none)."""
@@ -477,6 +492,9 @@ class InputBuffers:
         total_tokens: int,
         *,
         last_token_rows: torch.Tensor | None = None,
+        padded_bs: int | None = None,
+        req_pool_padding_slot: int = 0,
+        defer_decode_input_gather: bool = False,
     ):
         decode_ids, _ = self.stage_input_buffers(
             forward_op,
@@ -484,6 +502,9 @@ class InputBuffers:
             total_tokens,
             last_token_rows=last_token_rows,
             admission=None,
+            padded_bs=padded_bs,
+            req_pool_padding_slot=req_pool_padding_slot,
+            defer_decode_input_gather=defer_decode_input_gather,
         )
         return decode_ids
 
@@ -496,6 +517,9 @@ class InputBuffers:
         last_token_rows: torch.Tensor | None,
         admission,
         raw_ids: torch.Tensor | None = None,
+        padded_bs: int | None = None,
+        req_pool_padding_slot: int = 0,
+        defer_decode_input_gather: bool = False,
     ):
         """The inputs the batch fixes on its own; a pending draft round reads
         and writes none of them (see ``load_round_inputs``). When supplied,
@@ -661,12 +685,49 @@ class InputBuffers:
 
             valid_cache_lengths = None
         elif num_extends == 0 and batch_size > 0:
+            width = total_tokens // batch_size
+            if uniform_pure_decode and self.positions_buf.is_cuda:
+                eff_padded_bs = max(batch_size, padded_bs or batch_size)
+                eff_padded_tokens = eff_padded_bs * width
+                clear_mrope_tokens = min(self._dirty_mrope_tokens, self.max_num_tokens)
+                input_ids_clear_start = (
+                    eff_padded_tokens if defer_decode_input_gather else total_tokens
+                )
+                fused_decode_input_prep_padded(
+                    req_pool_indices=self.req_pool_indices_buf,
+                    valid_cache_lengths=runtime_states.valid_cache_lengths,
+                    positions=self.positions_buf,
+                    seq_lens=self.seq_lens_buf,
+                    state_write_req_pool_indices=self.state_write_req_pool_indices_buf,
+                    input_lengths=self.input_lengths_buf,
+                    input_ids=self.input_ids_buf,
+                    mrope_positions=self.mrope_positions_buf,
+                    actual_bs=batch_size,
+                    padded_bs=eff_padded_bs,
+                    clear_bs=self.max_bs,
+                    clear_tokens=self.max_num_tokens,
+                    clear_input_lengths=self.max_num_tokens,
+                    clear_mrope_tokens=clear_mrope_tokens,
+                    input_ids_clear_start=input_ids_clear_start,
+                    uniform_input_length=width,
+                    req_pool_padding_slot=req_pool_padding_slot,
+                    state_write_padding_slot=self.state_write_padding_pool_index,
+                )
+                self._dirty_mrope_tokens = 0
+                self._padded_decode_state = (
+                    batch_size,
+                    eff_padded_bs,
+                    req_pool_padding_slot,
+                )
+                return decode_input_ids, None
+
+            self._padded_decode_state = None
             fused_decode_input_prep(
                 positions_ptr=self.positions_buf[:total_tokens],
                 seq_lens_out_ptr=self.seq_lens_buf[:batch_size],
                 req_pool_indices=req_pool_indices_device,
                 valid_cache_lengths=runtime_states.valid_cache_lengths,
-                uniform_input_length=total_tokens // batch_size,
+                uniform_input_length=width,
                 state_write_req_pool_indices_out=(
                     self.state_write_req_pool_indices_buf[:batch_size]
                     if uniform_pure_decode
@@ -763,7 +824,10 @@ class InputBuffers:
         # tail-only fills; the active prefix was written above). The
         # execution-slot tail needs none: _stage_row_slots uploads it.
         if packed_extend:
+            self._padded_decode_state = None
+            self._dirty_mrope_tokens = 0
             return decode_input_ids, rebound_slots
+        self._padded_decode_state = None
         if self._pad_tape is not None:
             self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
         else:
@@ -778,6 +842,7 @@ class InputBuffers:
                 )
                 self.seq_lens_buf[batch_size:].fill_(1)
             self.input_lengths_buf[batch_size:].zero_()
+        self._dirty_mrope_tokens = 0
         return decode_input_ids, None
 
     def _stage_packed_prefill(
@@ -924,12 +989,34 @@ class InputBuffers:
             state_write_req_pool_indices_out=state_write_scratch,
             input_lengths_out=input_lengths_scratch,
         )
+        if device.type == "cuda":
+            fused_decode_input_prep_padded(
+                req_pool_indices=req_pool_scratch,
+                valid_cache_lengths=valid_cache_lengths,
+                positions=positions_scratch,
+                seq_lens=seq_lens_scratch,
+                state_write_req_pool_indices=state_write_scratch,
+                input_lengths=input_lengths_scratch,
+                input_ids=torch.ones((1,), dtype=torch.int32, device=device),
+                mrope_positions=torch.zeros((3, 1), dtype=torch.int64, device=device),
+                actual_bs=1,
+                padded_bs=1,
+                clear_bs=1,
+                clear_tokens=1,
+                clear_input_lengths=1,
+                clear_mrope_tokens=0,
+                input_ids_clear_start=1,
+                uniform_input_length=1,
+                req_pool_padding_slot=0,
+                state_write_padding_slot=self.state_write_padding_pool_index,
+            )
         gather_decode_input_ids(
             torch.zeros((1, 1), dtype=torch.int32, device=device),
             req_pool_scratch,
             torch.zeros((1,), dtype=torch.int32, device=device),
             input_vocab_size=2,
             vocab_size=2,
+            padding_index=self.state_write_padding_pool_index,
         )
         compute_position_triton(
             torch.zeros((0,), dtype=torch.int32, device=device),
@@ -946,6 +1033,8 @@ class InputBuffers:
         if self._pad_tape is not None:
             # Scrubbing from row 0 also clears the dummy extends' inputs.
             self._pad_tape.run({Reg.TOKENS: 0, Reg.BS: 0})
+            self._dirty_mrope_tokens = 0
+            self._padded_decode_state = None
 
     def _prepare_decode_handoff(
         self,
@@ -1051,6 +1140,7 @@ class InputBuffers:
         *,
         ngram_inputs: NGramInputs | None,
         raw_ids: torch.Tensor | None = None,
+        defer_decode_input_gather: bool = False,
     ) -> torch.Tensor | None:
         """The inputs the previous draft round writes (decode ids, n-gram
         inputs), after ``fill_input_buffers`` and once that round completes.
@@ -1094,6 +1184,10 @@ class InputBuffers:
             and self.ngram_previous_tokens_buf is None
             and self.input_ids_buf.is_cuda
         ):
+            if defer_decode_input_gather:
+                # The decode prologue in _forward_step gathers and clamps
+                # future_input_map into input_ids_buf inside the graph/eager step.
+                return invalid
             gather_decode_input_ids(
                 runtime_states.future_input_map,
                 req_pool_indices_device,
@@ -1218,3 +1312,4 @@ class InputBuffers:
             # correction never goes negative.
             num_tokens_per_req = total_tokens // batch_size if batch_size > 0 else 1
             self.seq_lens_buf[:batch_size].fill_(max(num_tokens_per_req, 1))
+        self._padded_decode_state = None

@@ -26,7 +26,10 @@ from typing import NamedTuple
 
 import tokenspeed_kernel.ops.metadata.admission  # noqa: F401
 import torch
-from tokenspeed_kernel.ops.metadata.accepted_frontier import advance_accepted_frontier
+from tokenspeed_kernel.ops.metadata.accepted_frontier import (
+    FrontierNextInputs,
+    advance_accepted_frontier,
+)
 from tokenspeed_kernel.ops.metadata.accepted_rows import gather_last_accepted_rows
 from tokenspeed_kernel.ops.metadata.block_lengths import broadcast_block_lengths
 from tokenspeed_kernel.ops.metadata.block_table_rows import (
@@ -62,6 +65,7 @@ __all__ = [
     "prefill_input_rows",
     "stages_packed_prefill_inputs",
     "uses_packed_prefill_metadata",
+    "FrontierNextInputs",
     "PrefillAdmission",
     "PrefillTokenIds",
     "PrepTape",

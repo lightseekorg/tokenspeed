@@ -590,10 +590,12 @@ and clear right after it, on the same stream. Eager forwards are unpadded
 and read the all-True mask; the router counts a route if and only if its row is marked.
 
 DeepGEMM MegaMoE also routes no experts for the filler rows of a padded
-decode replay. `ForwardStepRunner` writes the replay's live and padded
-request counts into one int32 device pair (`mega_moe_live_requests`) that
-every MegaMoE input staging reads, and writes (1, 1) back right after the
-replay, on the same stream, also when the replay raises. Staging gives each
+decode replay. `ForwardStepRunner` tracks the last written pair on the host
+and updates one int32 device pair (`mega_moe_live_requests`) that every
+MegaMoE input staging reads only when `(live, padded)` changes; consecutive
+padded replays with the same `(live, padded)` reuse it without launching, and
+transitions to an unpadded, packed, eager, prefill, idle, or failed forward
+restore `(1, 1)` on the same stream. Staging gives each
 row at or past `num_tokens * live // padded` expert id -1 and weight 0, which
 MegaMoE skips in dispatch and combine; a filler row's MoE output is then
 zero, or the fused shared expert's alone. Eager forwards and ordinary prefill

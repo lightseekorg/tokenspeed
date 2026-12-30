@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.gemm.hipblaslt import (
     load_hipblaslt_tuned_solutions,
 )
 from tokenspeed_kernel.ops.metadata import (
+    FrontierNextInputs,
     advance_accepted_frontier,
     expand_block_table_rows,
     fuses_admission_rows,
@@ -77,6 +78,7 @@ from tokenspeed.runtime.execution.accept_simulation import (
     simulated_output_tokens,
 )
 from tokenspeed.runtime.execution.breakable_cuda_graph import active_forward
+from tokenspeed.runtime.execution.cache_loc_kernel import gather_decode_input_ids
 from tokenspeed.runtime.execution.context import ForwardContext, InputLogprobRows
 from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
@@ -1021,6 +1023,14 @@ class ModelExecutor:
 
         self._active_multimodal_context = None
         self._active_positions_override = None
+        self._gather_decode_ids_in_forward: bool = (
+            torch.device(self.device).type == "cuda"
+            and self.input_buffers.ngram_previous_tokens_buf is None
+            and not (
+                config.grammar_backend != "none" and self.capturable_grammar is None
+            )
+        )
+        self._update_runtime_state_in_forward: bool = False
 
         self._graph_support = graph_support
         self.device_module = torch.get_device_module(self.device)
@@ -1259,6 +1269,15 @@ class ModelExecutor:
                 and isinstance(runner.model, MoESourceRowsModel)
                 and (rows := runner.model.moe_source_rows) is not None
             ),
+        )
+        # Keep _update_runtime_state inside _forward_step (and therefore inside
+        # the decode CUDA graph) whenever nothing after graph replay needs the
+        # pre-step frontier: GdnPendingState's accept_facts reads pre-step
+        # valid_cache_lengths after replay, and DecodeGraphOverlap overlaps the
+        # frontier update on execution_stream with the draft tail on round_stream.
+        self._update_runtime_state_in_forward = (
+            not self.attn_backend.replay_retirement_enabled()
+            and self.forward_step.draft_overlap is None
         )
         # Breakable prefill (extend) CUDA graphs, the extend-mode analogue of
         # the decode wrapper above; borrows the decode capture stream so all
@@ -1783,6 +1802,17 @@ class ModelExecutor:
         # The accepted-input commit of _update_runtime_state.
         tail = self.runtime_states.ngram_accepted_tokens
         if tail is not None:
+            ngram_next = (
+                NGramNextInputs(
+                    ones_i32,
+                    self.runtime_states.future_input_map,
+                    0,
+                    1,
+                    1,
+                )
+                if self.drafter is None
+                else None
+            )
             commit_ngram_inputs(
                 padding_slots,
                 ones_i32,
@@ -1796,8 +1826,20 @@ class ModelExecutor:
                 self.runtime_states.valid_cache_lengths,
                 0,
                 padding_index,
+                next_inputs=ngram_next,
             )
         else:
+            frontier_next = (
+                FrontierNextInputs(
+                    ones_i32,
+                    self.runtime_states.future_input_map,
+                    0,
+                    1,
+                    1,
+                )
+                if self.drafter is None
+                else None
+            )
             advance_accepted_frontier(
                 padding_slots,
                 ib.input_lengths_buf[:1],
@@ -1805,6 +1847,7 @@ class ModelExecutor:
                 self.runtime_states.valid_cache_lengths,
                 0,
                 padding_index,
+                next_inputs=frontier_next,
             )
 
     def _sampling_warmup_logits_dtype(self) -> torch.dtype:
@@ -2586,6 +2629,25 @@ class ModelExecutor:
         ctx: ForwardContext,
         sampling_info: SamplingBatchInfo,
     ):
+        # Gather and clamp pure-decode inputs inside the forward (shared by
+        # eager and captured decode) ahead of capturable grammar and embedding.
+        # Padding rows carry state_write_padding_pool_index and receive pad id 1.
+        if (
+            self._gather_decode_ids_in_forward
+            and ctx.forward_mode.is_decode()
+            and ctx.num_extends == 0
+            and ctx.bs > 0
+        ):
+            width = self.runtime_states.future_input_map.shape[1]
+            gather_decode_input_ids(
+                self.runtime_states.future_input_map,
+                self.input_buffers.state_write_req_pool_indices_buf[: ctx.bs],
+                self.input_buffers.input_ids_buf[: ctx.bs * width],
+                input_vocab_size=self.runtime_states.input_vocab_size,
+                vocab_size=self.runtime_states.vocab_size,
+                padding_index=self.input_buffers.state_write_padding_pool_index,
+            )
+
         # Fork grammar onto its side stream so fill + H2D overlap with
         # attention/MoE. Rejoined at wait_bitmask() before apply_mask.
         if self.capturable_grammar is not None:
@@ -2639,6 +2701,17 @@ class ModelExecutor:
             self._pp_send_stage_state(logits_output)
             output_tokens = torch.zeros(bs, dtype=torch.int32, device=self.device)
             accept_lengths = torch.ones(bs, dtype=torch.int32, device=self.device)
+            if self._update_runtime_state_in_forward:
+                self._update_runtime_state(
+                    req_pool_indices=self.input_buffers.state_write_req_pool_indices_buf[
+                        : ctx.bs
+                    ],
+                    output_tokens=output_tokens,
+                    accept_lengths=accept_lengths,
+                    input_lengths=self.input_buffers.input_lengths_buf[: ctx.bs],
+                    num_extends=ctx.num_extends,
+                    output_layout=ctx.output_layout,
+                )
             return output_tokens, accept_lengths, None, None
 
         # Flag NaN per request and sanitize in place, before any sampling kernel.
@@ -2759,6 +2832,25 @@ class ModelExecutor:
 
         if self.capturable_grammar is not None:
             self.capturable_grammar.join_post_sampler()
+
+        # Defensive clamp into the valid vocab range after merge_oov has
+        # audited raw sampled ids and after drafter/grammar have consumed them.
+        # In-place so output_tokens keeps aliasing _output_pack_buf for
+        # get_packed_output_d2h's single-D2H fast path.
+        output_tokens.clamp_(0, self.runtime_states.vocab_size - 1)
+
+        if self._update_runtime_state_in_forward:
+            self._update_runtime_state(
+                req_pool_indices=self.input_buffers.state_write_req_pool_indices_buf[
+                    : ctx.bs
+                ],
+                output_tokens=output_tokens,
+                accept_lengths=accept_lengths,
+                input_lengths=self.input_buffers.input_lengths_buf[: ctx.bs],
+                num_extends=ctx.num_extends,
+                output_layout=ctx.output_layout,
+            )
+
         return (
             output_tokens,
             accept_lengths,
@@ -2780,43 +2872,27 @@ class ModelExecutor:
     ):
         """Advance accepted inputs and cache lengths together on execution_stream.
 
-        Serving calls this after eager execution or graph replay. All writes
-        are tensor-only, including padding masks, so recording this update has
-        the same semantics. Callers must pass the state-write pool indices.
+        Serving calls this inside ``_forward_step`` (recorded in decode CUDA
+        graphs) except when post-replay deferred state acceptance or draft-tail
+        overlap requires running it after ``forward_step``. All writes are
+        tensor-only, including padding masks, so recording this update has the
+        same semantics. Callers must pass the state-write pool indices.
         """
         tail = self.runtime_states.ngram_accepted_tokens
-        next_inputs = None
-        if (
-            self.drafter is None
-            and tail is not None
-            and req_pool_indices.device.type == "npu"
-        ):
-            next_inputs = NGramNextInputs(
-                output_tokens,
-                self.runtime_states.future_input_map,
-                output_layout.num_prefill_outputs,
-                output_layout.num_decodes,
-                output_layout.decode_width,
-            )
-        elif self.drafter is None:
-            prefill = output_layout.prefill_slice
-            if output_layout.num_prefill_outputs:
-                self.runtime_states.future_input_map[req_pool_indices[prefill], :1] = (
-                    output_tokens[prefill, None].to(torch.int32)
-                )
-            if output_layout.num_decodes:
-                requests = output_layout.decode_request_slice
-                self.runtime_states.future_input_map[
-                    req_pool_indices[requests], : output_layout.decode_width
-                ] = (
-                    output_tokens[output_layout.decode_output_slice]
-                    .view(output_layout.num_decodes, output_layout.decode_width)
-                    .to(torch.int32)
-                )
-
         bs = req_pool_indices.shape[0]
         ib = self.input_buffers
         if tail is not None:
+            next_inputs = (
+                NGramNextInputs(
+                    output_tokens,
+                    self.runtime_states.future_input_map,
+                    output_layout.num_prefill_outputs,
+                    output_layout.num_decodes,
+                    output_layout.decode_width,
+                )
+                if self.drafter is None
+                else None
+            )
             commit_ngram_inputs(
                 req_pool_indices,
                 input_lengths,
@@ -2833,6 +2909,17 @@ class ModelExecutor:
                 next_inputs=next_inputs,
             )
             return
+        frontier_next = (
+            FrontierNextInputs(
+                output_tokens,
+                self.runtime_states.future_input_map,
+                output_layout.num_prefill_outputs,
+                output_layout.num_decodes,
+                output_layout.decode_width,
+            )
+            if self.drafter is None
+            else None
+        )
         advance_accepted_frontier(
             req_pool_indices,
             input_lengths,
@@ -2840,6 +2927,7 @@ class ModelExecutor:
             self.runtime_states.valid_cache_lengths,
             num_extends,
             ib.state_write_padding_pool_index,
+            next_inputs=frontier_next,
         )
 
     def _init_sampled_drafting(
@@ -3020,6 +3108,7 @@ class ModelExecutor:
                 return
 
             ctx.forward_mode = ForwardMode.IDLE
+            self.forward_step.reset_mega_moe_live_requests()
             buckets = (
                 None
                 if ctx.all_decode_or_idle
@@ -3508,10 +3597,23 @@ class ModelExecutor:
                         rebound_slots, stream=self.execution_stream
                     )
             else:
+                decode_padded_bs = (
+                    self.forward_step.decode_padded_bs(bs, dp_metadata)
+                    if num_extends == 0 and bs > 0
+                    else None
+                )
+                decode_padding_slot = (
+                    self.forward_step.decode_padding_slot
+                    if num_extends == 0 and bs > 0
+                    else 0
+                )
                 decode_input_ids = self.input_buffers.fill_input_buffers(
                     forward_op,
                     self.runtime_states,
                     total_tokens,
+                    padded_bs=decode_padded_bs,
+                    req_pool_padding_slot=decode_padding_slot,
+                    defer_decode_input_gather=self._gather_decode_ids_in_forward,
                 )
             fresh_execution_slots = self.input_buffers.fresh_execution_slots()
             if fresh_execution_slots.numel():
@@ -3550,6 +3652,7 @@ class ModelExecutor:
                     decode_input_ids,
                     ngram_inputs=ngram_inputs,
                     raw_ids=raw_ids,
+                    defer_decode_input_gather=self._gather_decode_ids_in_forward,
                 )
                 if invalid_drafts is not None:
                     group = self.sampling_backend.config.tp_group
@@ -3586,6 +3689,8 @@ class ModelExecutor:
                         total_tokens=total_tokens,
                     )
                 )
+                if self._active_positions_override is not None:
+                    self.input_buffers.mark_mrope_dirty(total_tokens)
                 if timing_enabled:
                     mrope_ms = (time.perf_counter() - mrope_start) * 1000.0
                 if total_tokens > 0:
@@ -3828,17 +3933,17 @@ class ModelExecutor:
                             time.perf_counter() - forward_step_start
                         ) * 1000.0
 
-                # Update runtime state on execution_stream (NOT in the CUDA graph).
-                self._update_runtime_state(
-                    req_pool_indices=self.input_buffers.state_write_req_pool_indices_buf[
-                        :bs
-                    ],
-                    output_tokens=output_tokens,
-                    accept_lengths=output_lengths,
-                    input_lengths=self.input_buffers.input_lengths_buf[:bs],
-                    num_extends=num_extends,
-                    output_layout=ctx.output_layout,
-                )
+                if not self._update_runtime_state_in_forward:
+                    self._update_runtime_state(
+                        req_pool_indices=self.input_buffers.state_write_req_pool_indices_buf[
+                            :bs
+                        ],
+                        output_tokens=output_tokens,
+                        accept_lengths=output_lengths,
+                        input_lengths=self.input_buffers.input_lengths_buf[:bs],
+                        num_extends=num_extends,
+                        output_layout=ctx.output_layout,
+                    )
             if self.drafter is not None and total_tokens > 0:
                 self.drafter.observe_round_outcomes(
                     ctx,
@@ -3862,23 +3967,9 @@ class ModelExecutor:
                         : bs * self.config.spec_num_tokens
                     ].to("cpu", non_blocking=True)
 
-                # Defensive clamp into the valid vocab range (kept from the
-                # pre-pack path). An out-of-range token id -- e.g. a stale/corrupt
-                # value surfaced by the intermittent spec-decode decode-state race
-                # -- would otherwise reach the frontend's detokenizer as a
-                # token outside the vocabulary.
-                # It must run on-GPU *before* the non_blocking D2H: clamping the
-                # CPU result afterwards would race the in-flight copy. In-place
-                # (clamp_) so output_tokens keeps aliasing _output_pack_buf and
-                # the get_packed_output_d2h data_ptr fast-path still fires -- and
-                # in-place on the forward's inference tensors is only legal inside
-                # inference mode, so re-enter it (maybe_inference_mode mirrors the
-                # forward and reduces to no_grad when inference mode is disabled,
-                # where output_tokens isn't an inference tensor anyway).
-                vocab_size = self.runtime_states.vocab_size
-                with maybe_inference_mode():
-                    output_tokens.clamp_(0, vocab_size - 1)
-
+                # Output tokens were clamped in-place inside _forward_step
+                # (after merge_oov), preserving _output_pack_buf aliasing for
+                # get_packed_output_d2h's single-D2H fast path.
                 packed = self.sampling_backend.get_packed_output_d2h(
                     output_tokens, output_lengths
                 )

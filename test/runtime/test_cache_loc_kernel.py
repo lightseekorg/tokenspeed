@@ -55,6 +55,10 @@ from tokenspeed.runtime.execution.cache_loc_kernel import (
     dflash_prepare_decode,
     fused_decode_input_prep,
     fused_decode_input_prep_kernel,
+    fused_decode_input_prep_padded,
+    fused_decode_input_prep_padded_kernel,
+    gather_decode_input_ids,
+    gather_decode_input_ids_kernel,
 )
 
 _P = 16  # kernel page size for the tests
@@ -276,6 +280,195 @@ def test_fused_decode_input_prep_reuses_compilation_across_step_widths() -> None
                 )
                 assert torch.equal(pos_slice.view(bs, width), expected_pos)
                 assert torch.equal(seq_slice, expected_start.int() + width)
+
+
+def _load_kernel_test_utils():
+    kernel_test_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "..",
+        "tokenspeed-kernel",
+        "test",
+    )
+    helper_spec = importlib.util.spec_from_file_location(
+        "cache_loc_kernel_test_utils", os.path.join(kernel_test_dir, "utils.py")
+    )
+    helper = importlib.util.module_from_spec(helper_spec)
+    helper_spec.loader.exec_module(helper)
+    return helper
+
+
+@requires_cuda
+@pytest.mark.parametrize("req_pool_pad", [0, 31])
+@pytest.mark.parametrize("defer_gather", [False, True])
+def test_fused_decode_input_prep_padded_matches_reference(
+    req_pool_pad: int, defer_gather: bool
+) -> None:
+    """Single launch fills live rows, graph padding rows, and full tail scrub."""
+    max_bs, max_tokens, width = 16, 64, 3
+    actual_bs, padded_bs = 3, 8
+    state_pad = 31
+    req_pool = torch.full((max_bs,), -9, dtype=torch.int64, device="cuda")
+    req_pool[:actual_bs] = torch.tensor([5, 2, 7], dtype=torch.int64, device="cuda")
+    valid = torch.arange(32, dtype=torch.int32, device="cuda") * 10
+    positions = torch.full((max_tokens,), -5, dtype=torch.int64, device="cuda")
+    seq_lens = torch.full((max_bs,), -5, dtype=torch.int32, device="cuda")
+    state_write = torch.full((max_bs,), -5, dtype=torch.int64, device="cuda")
+    input_lengths = torch.full((max_tokens,), -5, dtype=torch.int32, device="cuda")
+    input_ids = torch.full((max_tokens,), 99, dtype=torch.int32, device="cuda")
+    mrope = torch.full((3, max_tokens), 7, dtype=torch.int64, device="cuda")
+
+    ids_clear_start = padded_bs * width if defer_gather else actual_bs * width
+    fused_decode_input_prep_padded(
+        req_pool_indices=req_pool,
+        valid_cache_lengths=valid,
+        positions=positions,
+        seq_lens=seq_lens,
+        state_write_req_pool_indices=state_write,
+        input_lengths=input_lengths,
+        input_ids=input_ids,
+        mrope_positions=mrope,
+        actual_bs=actual_bs,
+        padded_bs=padded_bs,
+        clear_bs=max_bs,
+        clear_tokens=max_tokens,
+        clear_input_lengths=max_tokens,
+        clear_mrope_tokens=20,
+        input_ids_clear_start=ids_clear_start,
+        uniform_input_length=width,
+        req_pool_padding_slot=req_pool_pad,
+        state_write_padding_slot=state_pad,
+    )
+    torch.cuda.synchronize()
+
+    assert req_pool[:actual_bs].tolist() == [5, 2, 7]
+    assert req_pool[actual_bs:padded_bs].tolist() == [req_pool_pad] * (
+        padded_bs - actual_bs
+    )
+    assert req_pool[padded_bs:].tolist() == [0] * (max_bs - padded_bs)
+    assert seq_lens[:actual_bs].tolist() == [53, 23, 73]
+    assert seq_lens[actual_bs:].tolist() == [1] * (max_bs - actual_bs)
+    assert state_write[:actual_bs].tolist() == [5, 2, 7]
+    assert state_write[actual_bs:].tolist() == [state_pad] * (max_bs - actual_bs)
+    assert input_lengths[:actual_bs].tolist() == [width] * actual_bs
+    assert input_lengths[actual_bs:].tolist() == [0] * (max_tokens - actual_bs)
+    assert positions[: actual_bs * width].tolist() == [
+        50,
+        51,
+        52,
+        20,
+        21,
+        22,
+        70,
+        71,
+        72,
+    ]
+    assert positions[actual_bs * width :].tolist() == [0] * (
+        max_tokens - actual_bs * width
+    )
+    assert input_ids[:ids_clear_start].tolist() == [99] * ids_clear_start
+    assert input_ids[ids_clear_start:].tolist() == [1] * (max_tokens - ids_clear_start)
+    assert (mrope[:, : actual_bs * width] == 7).all()
+    assert (mrope[:, actual_bs * width : 20] == 0).all()
+    assert (mrope[:, 20:] == 7).all()
+
+
+@requires_cuda
+def test_fused_decode_input_prep_padded_compiles_once() -> None:
+    """Varying batch, padded size, width, padding slot, and mrope extent must not recompile."""
+    helper = _load_kernel_test_utils()
+    max_bs, max_tokens = 32, 256
+    req_pool = torch.zeros(max_bs, dtype=torch.int64, device="cuda")
+    valid = torch.arange(64, dtype=torch.int32, device="cuda")
+    positions = torch.zeros(max_tokens, dtype=torch.int64, device="cuda")
+    seq_lens = torch.ones(max_bs, dtype=torch.int32, device="cuda")
+    state_write = torch.zeros(max_bs, dtype=torch.int64, device="cuda")
+    input_lengths = torch.zeros(max_tokens, dtype=torch.int32, device="cuda")
+    input_ids = torch.ones(max_tokens, dtype=torch.int32, device="cuda")
+    mrope = torch.zeros((3, max_tokens), dtype=torch.int64, device="cuda")
+
+    def run(actual_bs, padded_bs, width, pad_slot, clear_mrope):
+        fused_decode_input_prep_padded(
+            req_pool_indices=req_pool,
+            valid_cache_lengths=valid,
+            positions=positions,
+            seq_lens=seq_lens,
+            state_write_req_pool_indices=state_write,
+            input_lengths=input_lengths,
+            input_ids=input_ids,
+            mrope_positions=mrope,
+            actual_bs=actual_bs,
+            padded_bs=padded_bs,
+            clear_bs=max_bs,
+            clear_tokens=max_tokens,
+            clear_input_lengths=max_tokens,
+            clear_mrope_tokens=clear_mrope,
+            input_ids_clear_start=padded_bs * width,
+            uniform_input_length=width,
+            req_pool_padding_slot=pad_slot,
+            state_write_padding_slot=63,
+        )
+
+    run(1, 1, 1, 0, 0)
+    with helper.assert_no_triton_compile(fused_decode_input_prep_padded_kernel):
+        for cfg in (
+            (1, 4, 1, 0, 0),
+            (3, 8, 4, 63, 0),
+            (8, 8, 1, 0, 32),
+            (16, 32, 8, 63, 128),
+        ):
+            run(*cfg)
+
+
+@requires_cuda
+def test_gather_decode_input_ids_padding_and_compiles_once() -> None:
+    """In-graph gather pads sentinel rows to 1 without reading garbage and compiles once."""
+    helper = _load_kernel_test_utils()
+    pad_slot = 7
+    future = torch.tensor(
+        [
+            [5, 6, 7],
+            [-3, 100, 999],
+            [12, 13, 14],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [99999, -99999, 88888],  # sentinel row: must never be read
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    slots = torch.tensor([1, 2, pad_slot, pad_slot], dtype=torch.int64, device="cuda")
+    out = torch.empty(4 * 3, dtype=torch.int32, device="cuda")
+
+    gather_decode_input_ids(
+        future,
+        slots,
+        out,
+        input_vocab_size=200,
+        vocab_size=50,
+        padding_index=pad_slot,
+    )
+    torch.cuda.synchronize()
+    assert out.view(4, 3).tolist() == [
+        [0, 49, 49],
+        [12, 13, 14],
+        [1, 1, 1],
+        [1, 1, 1],
+    ]
+
+    with helper.assert_no_triton_compile(gather_decode_input_ids_kernel):
+        for bs in (1, 2, 4):
+            for width in (1, 3):
+                for pad in (None, pad_slot, 5):
+                    gather_decode_input_ids(
+                        future[:, :width],
+                        slots[:bs],
+                        out[: bs * width],
+                        input_vocab_size=200,
+                        vocab_size=50,
+                        padding_index=pad,
+                    )
 
 
 if __name__ == "__main__":

@@ -286,15 +286,23 @@ def test_dspark_anchors_do_not_read_or_write_incomplete_prefill():
 
 @pytest.mark.parametrize("width", [1, 3])
 def test_cache_progress_is_independent_of_generated_tokens(width):
+    from dataclasses import dataclass
+
     advance = load_symbol(
         "tokenspeed-kernel/python/tokenspeed_kernel/ops/metadata/accepted_frontier.py",
         "_advance_accepted_frontier_torch",
+    )
+    next_inputs_cls = load_symbol(
+        "tokenspeed-kernel/python/tokenspeed_kernel/ops/metadata/accepted_frontier.py",
+        "FrontierNextInputs",
+        dataclass=dataclass,
     )
     update = load_symbol(
         RUNTIME + "execution/model_executor.py",
         "_update_runtime_state",
         owner="ModelExecutor",
         advance_accepted_frontier=advance,
+        FrontierNextInputs=next_inputs_cls,
     )
     states = SimpleNamespace(
         future_input_map=torch.full((6, width), 77, dtype=torch.int32),
@@ -631,6 +639,8 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
         _decode_candidates=lambda ctx: None,
         _run_sampling=lambda *args: (tokens, lengths),
         _record_draft_final_cache_step=lambda num_extends: None,
+        _gather_decode_ids_in_forward=False,
+        _update_runtime_state_in_forward=False,
     )
     ctx = SimpleNamespace(
         forward_mode=ForwardMode.MIXED,
@@ -894,6 +904,11 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         "_pad_graph_inputs",
         owner="ForwardStepRunner",
     )
+    set_mega_moe_live = load_symbol(
+        RUNTIME + "execution/forward_step.py",
+        "_set_mega_moe_live_requests",
+        owner="ForwardStepRunner",
+    )
     width, padded_bs = 3, 4
     live_layout = ForwardOutputLayout(0, 0, live_bs, width)
     ctx = SimpleNamespace(
@@ -926,6 +941,8 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         _expert_load_rows=None,
         moe_source_rows=(),
         _mega_moe_live_requests=live_requests,
+        _mega_moe_live_state=(1, 1),
+        decode_padding_slot=21,
         device="cuda",
         config=SimpleNamespace(
             spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
@@ -945,6 +962,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         input_buffers=SimpleNamespace(
             req_pool_indices_buf=req_pool_indices,
             seq_lens_buf=seq_lens,
+            decode_padding_matches=lambda *args: False,
         ),
         graphs={
             (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): captured_graph(
@@ -965,6 +983,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         },
     )
     runner._pad_graph_inputs = pad_graph_inputs.__get__(runner)
+    runner._set_mega_moe_live_requests = set_mega_moe_live.__get__(runner)
     empty = torch.empty(0, dtype=torch.int32)
     tokens, lengths, _, _, _ = run(
         runner,
@@ -982,11 +1001,14 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         settle=lambda: None,
     )
     # A padded replay routes only the live requests' MegaMoE rows; an unpadded
-    # one routes every row. Either way the counts are (1, 1) afterwards.
+    # one routes every row. Padded state persists across consecutive replays and
+    # restores to (1, 1) on reset / non-padded transitions.
     counts = [live_bs, padded_bs] if live_bs < padded_bs else [1, 1]
     assert observed == [
         (padded_bs, ForwardOutputLayout(0, 0, padded_bs, width), counts)
     ]
+    assert live_requests.tolist() == counts
+    runner._set_mega_moe_live_requests((1, 1))
     assert live_requests.tolist() == [1, 1]
     assert ctx.bs == live_bs
     assert ctx.output_layout is live_layout
