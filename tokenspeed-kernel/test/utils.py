@@ -42,7 +42,6 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import KernelRegistry, register_kernel
 from tokenspeed_kernel.signature import FormatSignature, format_signatures
-from tokenspeed_triton.runtime.jit import JITFunction
 
 SampleRegistration = tuple[dict, Callable]
 
@@ -154,9 +153,10 @@ def assert_no_triton_compile(*kernels: Any) -> Iterator[None]:
     ``do_not_specialize_on_alignment``) warms once and sweeps across them.
     """
     compiled: Counter[str] = Counter()
+    JITFunction = triton.runtime.JITFunction
     do_compile = JITFunction._do_compile
 
-    def record(kernel: JITFunction, *args: Any, **kwargs: Any) -> Any:
+    def record(kernel: Any, *args: Any, **kwargs: Any) -> Any:
         if not kernels or any(kernel is watched for watched in kernels):
             compiled[kernel.fn.__name__] += 1
         return do_compile(kernel, *args, **kwargs)

@@ -2911,15 +2911,16 @@ def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
 
 
 def _muse_moetail_shared_heap_worker(rank, world_size, device):
-    """With the shared Iris heap past 2 GiB, warmup_moetail_boundary() compiles
-    all that serving launches at 9 to 64 rows, whether the projection reads the
-    gathered routes (EP8) or an ordinary tensor (EP1), with and without a next
-    norm, and both give the same outputs."""
+    """With the shared Iris heap past 2 GiB, which the mailbox arguments live in,
+    warmup_moetail_boundary() compiles all that serving launches at 9 to 64
+    rows, with and without a next norm. The projection gives the same outputs
+    for the gathered routes (EP8) and an ordinary tensor (EP1)."""
     from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
     from utils import assert_no_triton_compile
 
     reserve_iris_heap("other_collectives", 2 << 30)
     state = _muse_state(rank, device, 64, True)
+    assert state.reduction.lamport_region.untyped_storage().nbytes() > 2**31 - 1
     gathered = state.gather.output
     generator = torch.Generator(device=device).manual_seed(2611)
     weight = torch.randn(8192, 4096, device=device, generator=generator).bfloat16() / 64
@@ -2937,8 +2938,9 @@ def _muse_moetail_shared_heap_worker(rank, world_size, device):
         view = gathered[: rows * 4096].view(rows, 4096)
         view.copy_(ordinary)
         stream = torch.randn(rows, 8192, device=device, generator=generator)
-        # The last layer has no next input norm.
-        for next_norm, eps, offset in ((pre, 1e-6, 1.0), (None, 0.0, 0.0)):
+        # The last layer has no next input norm, and any epsilon and offset it
+        # passes along must not select another binary.
+        for next_norm, eps, offset in ((pre, 1e-6, 1.0), (None, 1e-6, 1.0)):
             outputs = []
             # Any Triton or Gluon kernel: the gather, the projection GEMMs.
             with assert_no_triton_compile():
