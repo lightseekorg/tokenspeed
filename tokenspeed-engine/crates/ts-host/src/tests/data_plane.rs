@@ -564,6 +564,11 @@ class CompletionGuard:
         self.plane.note("completion guard exit")
 
 
+class LaunchedHandle:
+    def __init__(self, token):
+        self.token = token
+
+
 class Plane:
     def __init__(self):
         self.calls = []
@@ -582,6 +587,12 @@ class Plane:
         self.signals_forwards = False
         self.logprob_plan = None
         self.token_id_logprobs = None
+        self.profiling = False
+        self.profile_steps_remaining = 0
+        self.skipped_steps = 0
+        self.committed_steps = 0
+        self.wrap_launched = False
+        self.launched_refs = []
 
     def note(self, name):
         self.calls.append((name, threading.get_ident()))
@@ -591,6 +602,18 @@ class Plane:
 
     def supports_cache_signals(self):
         return self.cache_signals
+
+    def profiler_active(self):
+        return self.profiling
+
+    def advance_profiler_steps(self, count):
+        self.note("advance_profiler_steps")
+        self.skipped_steps += count
+
+    def profile(self, payload):
+        self.note("profile")
+        self.profiling = not self.profiling
+        return (True, "ok")
 
     def set_signal_poller(self, handle):
         self.signal_handle = handle
@@ -628,11 +651,17 @@ class Plane:
                 self.signal_handle.record_forward_signal(1)
             except ValueError:
                 self.note("forward signal refused")
+        if self.wrap_launched:
+            import weakref
+            handle = LaunchedHandle(token)
+            self.launched_refs.append(weakref.ref(handle))
+            return handle
         return token
 
     def complete(self, launched):
         self.note("complete")
-        if launched == self.completion_held and not self.completion_unblock.wait(timeout=10):
+        token = launched.token if isinstance(launched, LaunchedHandle) else launched
+        if token == self.completion_held and not self.completion_unblock.wait(timeout=10):
             raise TimeoutError("test did not release the held completion")
         if self.completion_failing:
             raise RuntimeError("the completion failed")
@@ -641,10 +670,27 @@ class Plane:
         logprobs = None
         if self.token_id_logprobs is not None:
             logprobs = (None, None, None, None, array('f', self.token_id_logprobs))
-        return ([launched], [1], None, None, None, None, None, logprobs, cumulative, [0], None)
+        return (
+            array('i', [token]),
+            array('i', [1]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            logprobs,
+            cumulative,
+            array('i', [0]),
+            None,
+        )
 
     def note_committed(self, launched):
         self.note("note_committed")
+        self.committed_steps += 1
+        if self.profile_steps_remaining > 0:
+            self.profile_steps_remaining -= 1
+            if self.profile_steps_remaining == 0:
+                self.profiling = False
 
     def release(self, rids):
         self.note("release")
@@ -997,7 +1043,6 @@ fn the_forward_thread_runs_the_queue_and_the_control_thread_its_queries() {
         [
             "enter_forward_thread",
             "execute",
-            "note_committed",
             "release",
             "exit_forward_thread"
         ]
@@ -1898,4 +1943,187 @@ fn polling_a_stalled_forward_surfaces_device_errors() {
 #[test]
 fn blocking_on_a_stalled_forward_surfaces_device_errors() {
     assert_stalled_forward_error(PythonDataPlane::complete);
+}
+
+#[test]
+fn inactive_profiler_skips_committed_wakeups_drops_handles_on_complete_and_syncs_steps() {
+    let (plane, mut scheduler) = plane();
+    Python::attach(|py| {
+        plane.setattr(py, "wrap_launched", true).unwrap();
+        plane.setattr(py, "profile_steps_remaining", 2).unwrap();
+    });
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    let mut data_plane = start(&plane);
+
+    // Run 2 forwards with profiling inactive: neither wakes ts-forward for
+    // Op::Committed, and both launched handles are dropped on ts-complete.
+    for expected in [100, 101] {
+        let forward = data_plane
+            .execute(scheduler.next_execution_plan(true, false), &dispatch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            data_plane.complete(forward).unwrap().output_tokens,
+            [expected]
+        );
+    }
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+    Python::attach(|py| {
+        let refs = plane.bind(py).getattr("launched_refs").unwrap();
+        assert_eq!(refs.len().unwrap(), 2);
+        for index in 0..2 {
+            assert!(
+                refs.get_item(index).unwrap().call0().unwrap().is_none(),
+                "launched handle {index} should be dropped on ts-complete when profiling is off"
+            );
+        }
+        assert_eq!(
+            plane
+                .getattr(py, "committed_steps")
+                .unwrap()
+                .extract::<usize>(py)
+                .unwrap(),
+            0
+        );
+    });
+
+    // Enable profiling: skipped commits flush into the profiler before profile() runs.
+    let start_req = ProfileReq {
+        rid: None,
+        http_worker_ipc: None,
+        kind: 1,
+        output_dir: None,
+        start_step: None,
+        num_steps: Some(2),
+        activities: None,
+        profile_by_stage: false,
+        with_stack: None,
+        record_shapes: None,
+        profile_id: None,
+    };
+    assert_eq!(
+        data_plane.profile(&start_req).unwrap(),
+        (true, "ok".to_owned())
+    );
+    Python::attach(|py| {
+        assert_eq!(
+            plane
+                .getattr(py, "skipped_steps")
+                .unwrap()
+                .extract::<u64>(py)
+                .unwrap(),
+            2
+        );
+    });
+
+    // Run 2 forwards while profiling is active: both invoke note_committed on ts-forward,
+    // and the second auto-stops profiling.
+    for expected in [102, 103] {
+        let forward = data_plane
+            .execute(scheduler.next_execution_plan(true, false), &dispatch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            data_plane.complete(forward).unwrap().output_tokens,
+            [expected]
+        );
+    }
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+
+    // Run 1 more forward after auto-stop: note_committed must not run again.
+    let after = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(data_plane.complete(after).unwrap().output_tokens, [104]);
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+    drop(data_plane);
+
+    let forward_calls: Vec<&str> = {
+        let recorded = calls(&plane);
+        let forward_thread = recorded
+            .iter()
+            .find(|(name, _)| name == "enter_forward_thread")
+            .unwrap()
+            .1;
+        recorded
+            .into_iter()
+            .filter(|(_, tid)| *tid == forward_thread)
+            .map(|(name, _)| Box::leak(name.into_boxed_str()) as &str)
+            .collect()
+    };
+    assert_eq!(
+        forward_calls,
+        [
+            "enter_forward_thread",
+            "execute",
+            "execute",
+            "advance_profiler_steps",
+            "profile",
+            "execute",
+            "note_committed",
+            "execute",
+            "note_committed",
+            "execute",
+            "exit_forward_thread",
+        ]
+    );
+}
+
+#[test]
+fn explicit_stop_profile_disables_further_committed_wakeups() {
+    let (plane, mut scheduler) = plane();
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    let mut data_plane = start(&plane);
+    let req = ProfileReq {
+        rid: None,
+        http_worker_ipc: None,
+        kind: 1,
+        output_dir: None,
+        start_step: None,
+        num_steps: None,
+        activities: None,
+        profile_by_stage: false,
+        with_stack: None,
+        record_shapes: None,
+        profile_id: None,
+    };
+    assert_eq!(data_plane.profile(&req).unwrap(), (true, "ok".to_owned()));
+    let first = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(data_plane.complete(first).unwrap().output_tokens, [100]);
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+
+    // Stop profiling; the next forward must skip note_committed.
+    let stop_req = ProfileReq { kind: 2, ..req };
+    assert_eq!(
+        data_plane.profile(&stop_req).unwrap(),
+        (true, "ok".to_owned())
+    );
+    let second = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(data_plane.complete(second).unwrap().output_tokens, [101]);
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+    Python::attach(|py| {
+        assert_eq!(
+            plane
+                .getattr(py, "committed_steps")
+                .unwrap()
+                .extract::<usize>(py)
+                .unwrap(),
+            1
+        );
+    });
 }

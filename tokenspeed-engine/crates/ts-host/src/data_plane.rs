@@ -48,7 +48,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::{mpsc, Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Condvar, Mutex, MutexGuard,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -230,9 +233,9 @@ struct AdmitRow {
 /// commit on the control thread.
 struct CompletedForward {
     result: ForwardResult,
-    /// Kept alive until the control thread commits and queues `Op::Committed`
-    /// back to the forward thread for profiler step accounting.
-    launched: Py<PyAny>,
+    /// Kept alive only while the profiler needs `Op::Committed` on `ts-forward`;
+    /// dropped directly on `ts-complete` while profiling is inactive.
+    launched: Option<Py<PyAny>>,
 }
 
 /// What the threads share. The lock is a leaf: nobody takes the GIL while
@@ -243,6 +246,14 @@ struct Shared {
     /// Signalled when a forward completed, the completion thread exited, or
     /// the data plane failed.
     changed: Condvar,
+    /// Whether the profiler needs per-commit `Op::Committed` notifications on
+    /// `ts-forward` (active trace, pending `start_step`, or pending stage).
+    /// Read lock-free on `ts-complete` and `ts-control`; updated on `ts-forward`.
+    profiling_active: AtomicBool,
+    /// Committed forwards whose `Op::Committed` wakeup was skipped while
+    /// profiling was inactive, flushed into `Profiler.forward_ct` before the
+    /// next `Op::Profile`.
+    skipped_commits: AtomicU64,
 }
 
 #[derive(Default)]
@@ -349,6 +360,22 @@ impl Shared {
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
+
+    fn profiling_active(&self) -> bool {
+        self.profiling_active.load(Ordering::Acquire)
+    }
+
+    fn set_profiling_active(&self, active: bool) {
+        self.profiling_active.store(active, Ordering::Release);
+    }
+
+    fn note_skipped_commit(&self) {
+        self.skipped_commits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn take_skipped_commits(&self) -> u64 {
+        self.skipped_commits.swap(0, Ordering::AcqRel)
+    }
 }
 
 /// Wake waiters if a panic kills a worker thread unexpectedly.
@@ -430,35 +457,42 @@ impl PythonDataPlane {
                     .map_err(|error| describe(py, &error))
             })?;
         let signal_poller = Arc::new(SignalPoller::new(cache_lanes, forward_lane));
-        let (guard, plane_control, plane_complete, resume_sampler) = Python::attach(|py| {
-            let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
-                .map_err(|error| describe(py, &error))?;
-            plane
-                .call_method1(py, "set_signal_poller", (handle,))
-                .map_err(|error| describe(py, &error))?;
-            let guard = plane
-                .call_method0(py, "control_thread_guard")
-                .and_then(|guard| guard.call_method0(py, "__enter__").map(|_| guard))
-                .map_err(|error| describe(py, &error))?;
-            // Resolve while Python is available. A stalled forward may hold the GIL.
-            let resume_sampler = resume_timeout.map(|timeout| {
-                let executable = py
-                    .import("sys")
-                    .and_then(|sys| sys.getattr("executable"))
-                    .and_then(|value| value.extract::<PathBuf>())
-                    .ok();
-                (timeout, resume_watch::sampler(executable.as_deref()))
-            });
-            Ok::<_, String>((
-                guard,
-                plane.clone_ref(py),
-                plane.clone_ref(py),
-                resume_sampler,
-            ))
-        })?;
+        let (guard, plane_control, plane_complete, resume_sampler, initial_profiling_active) =
+            Python::attach(|py| {
+                let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
+                    .map_err(|error| describe(py, &error))?;
+                plane
+                    .call_method1(py, "set_signal_poller", (handle,))
+                    .map_err(|error| describe(py, &error))?;
+                let initial_profiling_active = plane
+                    .call_method0(py, "profiler_active")
+                    .and_then(|value| value.extract::<bool>(py))
+                    .map_err(|error| describe(py, &error))?;
+                let guard = plane
+                    .call_method0(py, "control_thread_guard")
+                    .and_then(|guard| guard.call_method0(py, "__enter__").map(|_| guard))
+                    .map_err(|error| describe(py, &error))?;
+                // Resolve while Python is available. A stalled forward may hold the GIL.
+                let resume_sampler = resume_timeout.map(|timeout| {
+                    let executable = py
+                        .import("sys")
+                        .and_then(|sys| sys.getattr("executable"))
+                        .and_then(|value| value.extract::<PathBuf>())
+                        .ok();
+                    (timeout, resume_watch::sampler(executable.as_deref()))
+                });
+                Ok::<_, String>((
+                    guard,
+                    plane.clone_ref(py),
+                    plane.clone_ref(py),
+                    resume_sampler,
+                    initial_profiling_active,
+                ))
+            })?;
         let (ops, queue) = mpsc::channel();
         let (launched_forward_tx, launched_forward_rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
+        shared.set_profiling_active(initial_profiling_active);
         let mut data_plane = Self {
             plane: plane_control,
             resume_sampler,
@@ -709,8 +743,21 @@ impl DataPlane for PythonDataPlane {
             self.wait_for_completion(&forward, self.signal_poller.health_probe_interval())?;
         };
         self.signal_poller.remove_forward(forward);
-        // The profiler counts committed forwards, on the thread it traces.
-        self.queue(Op::Committed(launched))?;
+        match launched {
+            Some(launched) if self.shared.profiling_active() => {
+                // The profiler counts committed forwards, on the thread it traces.
+                self.queue(Op::Committed(launched))?;
+            }
+            Some(launched) => {
+                // Profiling stopped between completion and commit: drop the
+                // handle without waking `ts-forward`.
+                self.shared.note_skipped_commit();
+                Python::attach(|_| drop(launched));
+            }
+            None => {
+                self.shared.note_skipped_commit();
+            }
+        }
         Ok(result)
     }
 
@@ -1015,7 +1062,18 @@ fn completion_loop(
         }
         let _span = profile::span("completion_loop::complete");
         match complete(plane, &launched) {
-            Ok(result) => shared.record_completed(forward, CompletedForward { result, launched }),
+            Ok(result) => {
+                let launched = if shared.profiling_active() {
+                    Some(launched)
+                } else {
+                    // Profiling is inactive: drop the Python handle while this
+                    // thread already holds the GIL so neither `ts-control` nor
+                    // `ts-forward` takes a wakeup or GIL turn for it.
+                    drop(launched);
+                    None
+                };
+                shared.record_completed(forward, CompletedForward { result, launched });
+            }
             Err(error) => {
                 let failure = describe(py, &error);
                 drop(launched);
@@ -1105,7 +1163,15 @@ fn forward_loop(
             continue;
         }
         let _span = profile::span(op.span_name());
-        if let Err(error) = run(py, plane, op, &launched_forward_tx, streams, signal_poller) {
+        if let Err(error) = run(
+            py,
+            plane,
+            op,
+            &launched_forward_tx,
+            shared,
+            streams,
+            signal_poller,
+        ) {
             shared.fail(error);
         }
     }
@@ -1126,6 +1192,7 @@ fn run(
     plane: &Bound<'_, PyAny>,
     op: Op,
     launched_forward_tx: &mpsc::Sender<(ForwardId, Py<PyAny>)>,
+    shared: &Shared,
     streams: Option<&Streams>,
     signal_poller: &SignalPoller,
 ) -> Result<(), String> {
@@ -1277,6 +1344,11 @@ fn run(
             plane
                 .call_method1("note_committed", (launched,))
                 .map_err(python)?;
+            let active: bool = plane
+                .call_method0("profiler_active")
+                .and_then(|value| value.extract())
+                .map_err(python)?;
+            shared.set_profiling_active(active);
         }
         Op::Barrier { reply } => {
             answer(reply, Ok(()))?;
@@ -1336,10 +1408,29 @@ fn run(
             answer(reply, done)?;
         }
         Op::Profile { payload, reply } => {
+            let skipped = shared.take_skipped_commits();
+            if skipped > 0 {
+                if let Err(error) = plane
+                    .call_method1("advance_profiler_steps", (skipped,))
+                    .map_err(python)
+                {
+                    return answer(reply, Err(error));
+                }
+            }
             let done = plane
                 .call_method1("profile", (PyBytes::new(py, &payload),))
                 .and_then(|result| result.extract())
                 .map_err(python);
+            if done.is_ok() {
+                match plane
+                    .call_method0("profiler_active")
+                    .and_then(|value| value.extract::<bool>())
+                    .map_err(python)
+                {
+                    Ok(active) => shared.set_profiling_active(active),
+                    Err(error) => return answer(reply, Err(error)),
+                }
+            }
             answer(reply, done)?;
         }
         Op::ReloadForward { payload, reply } => {
@@ -1493,10 +1584,10 @@ fn answer<T>(
 type TopLogprobBuffers = (Py<PyAny>, Py<PyAny>);
 
 type Completed = (
-    Vec<i32>,
-    Vec<i32>,
+    Py<PyAny>,
+    Py<PyAny>,
     Option<Py<PyAny>>,
-    Option<Vec<i32>>,
+    Option<Py<PyAny>>,
     Option<Vec<Vec<i32>>>,
     Option<(u64, f64)>,
     Option<Vec<i32>>,
@@ -1508,7 +1599,7 @@ type Completed = (
         Option<Py<PyAny>>,
     )>,
     Option<Py<PyAny>>,
-    Option<Vec<i32>>,
+    Option<Py<PyAny>>,
     Option<BTreeMap<usize, Py<PyBytes>>>,
 );
 
@@ -1535,17 +1626,18 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         input_token_ids_logprobs,
     ) = logprobs.unwrap_or_default();
     let py = plane.py();
+    let ints = |value: Py<PyAny>| result_buffers::i32_vector(value.bind(py));
     let floats = |value: Py<PyAny>| result_buffers::float_vector(value.bind(py));
     let top = |(values, ids): TopLogprobBuffers| {
         result_buffers::top_logprobs(values.bind(py), ids.bind(py))
     };
     Ok(ForwardResult {
-        output_tokens,
-        output_lengths,
+        output_tokens: ints(output_tokens)?,
+        output_lengths: ints(output_lengths)?,
         output_logprobs: output_logprobs.map(floats).transpose()?,
         output_token_cumulative_probs: output_token_cumulative_probs.map(floats).transpose()?,
-        nan_flags,
-        request_ends,
+        nan_flags: nan_flags.map(ints).transpose()?,
+        request_ends: request_ends.map(ints).transpose()?,
         next_input_ids,
         draft_bootstrap_rows: draft_bootstrap_rows
             .unwrap_or_default()

@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Copy landed logprob buffers while the buffer exports retain their owners.
+//! Copy landed result buffers while the buffer exports retain their owners.
 //!
 //! No Python pointer escapes this query. PyUntypedBuffer releases its export on
 //! every return/unwind path, and the returned vectors use Rust's allocator.
@@ -79,17 +79,24 @@ fn float_values(buffer: &PyUntypedBuffer, py: Python<'_>) -> PyResult<Vec<f64>> 
     }
 }
 
-fn token_ids(buffer: &PyUntypedBuffer, py: Python<'_>) -> PyResult<Vec<i32>> {
+fn i32_values(buffer: &PyUntypedBuffer, py: Python<'_>) -> PyResult<Vec<i32>> {
     if has_format::<i32>(buffer) {
         copy::<i32>(buffer, py)
     } else {
         copy::<i64>(buffer, py)?
             .into_iter()
             .map(|id| {
-                i32::try_from(id).map_err(|_| PyOverflowError::new_err("token ID does not fit i32"))
+                i32::try_from(id)
+                    .map_err(|_| PyOverflowError::new_err("integer value does not fit i32"))
             })
             .collect()
     }
+}
+
+pub(super) fn i32_vector(value: &Bound<'_, PyAny>) -> PyResult<Vec<i32>> {
+    let buffer = PyUntypedBuffer::get(value)?;
+    require_rank(&buffer, 1)?;
+    i32_values(&buffer, value.py())
 }
 
 pub(super) fn float_vector(value: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
@@ -120,7 +127,7 @@ pub(super) fn top_logprobs(
     }
     Ok((
         split(float_values(&values_buffer, values.py())?, rows, columns),
-        split(token_ids(&ids_buffer, ids.py())?, rows, columns),
+        split(i32_values(&ids_buffer, ids.py())?, rows, columns),
     ))
 }
 

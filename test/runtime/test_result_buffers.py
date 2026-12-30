@@ -21,6 +21,7 @@
 import gc
 import weakref
 
+import numpy as np
 import pytest
 import torch
 
@@ -127,9 +128,14 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
         result, serving_compiles=(3, 0.25), grammar_terminated_at=[2]
     )
     assert event.waits == 1
-    assert exported[:2] == ([7], [1])
+    assert isinstance(exported[0], np.ndarray)
+    assert isinstance(exported[1], np.ndarray)
+    assert exported[0].dtype == np.int32 and exported[0].tolist() == [7]
+    assert exported[1].dtype == np.int32 and exported[1].tolist() == [1]
     assert exported[2].tolist() == [-0.5]
-    assert exported[3:7] == ([0], [[1, 2]], (3, 0.25), [2])
+    assert isinstance(exported[3], np.ndarray)
+    assert exported[3].dtype == np.int32 and exported[3].tolist() == [0]
+    assert exported[4:7] == ([[1, 2]], (3, 0.25), [2])
     assert exported[7][0].tolist() == [-0.25, -1.0]
     assert exported[7][1][0].tolist() == [[-0.25, -2.0], [-1.0, -3.0]]
     assert exported[7][1][1].tolist() == [[70000, 1], [70001, 2]]
@@ -141,7 +147,8 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
     del result
     gc.collect()
     assert exported[8].tolist() == [0.875]
-    assert exported[9] == [1]
+    assert isinstance(exported[9], np.ndarray)
+    assert exported[9].dtype == np.int32 and exported[9].tolist() == [1]
     assert exported[10] is None
 
 
@@ -153,7 +160,57 @@ def test_completed_result_keeps_absent_columns_absent():
     exported = completed_result(
         result, serving_compiles=None, grammar_terminated_at=None
     )
-    assert exported == ([7], [1], None, None, None, None, None, None, None, None, None)
+    assert isinstance(exported[0], np.ndarray)
+    assert isinstance(exported[1], np.ndarray)
+    assert exported[0].tolist() == [7]
+    assert exported[1].tolist() == [1]
+    assert exported[2:] == (None,) * 9
+
+
+def test_completed_result_core_outputs_are_zero_copy_views_and_handle_empty():
+    tokens = torch.tensor([10, 20], dtype=torch.int32, device="cpu")
+    lengths = torch.tensor([1, 2], dtype=torch.int32, device="cpu")
+    nan_flags = torch.tensor([0, 1], dtype=torch.int32, device="cpu")
+    request_ends = torch.tensor([0, 1], dtype=torch.int32, device="cpu")
+    result = ModelExecutionResult(
+        output_tokens=tokens,
+        output_lengths=lengths,
+        output_nan_flags=nan_flags,
+        output_request_ends=request_ends,
+    )
+    exported = completed_result(
+        result, serving_compiles=None, grammar_terminated_at=None
+    )
+    for tensor, view in (
+        (tokens, exported[0]),
+        (lengths, exported[1]),
+        (nan_flags, exported[3]),
+        (request_ends, exported[9]),
+    ):
+        assert isinstance(view, np.ndarray)
+        assert view.dtype == np.int32
+        assert view.flags.c_contiguous
+        assert view.ctypes.data == tensor.data_ptr()
+
+    # In-place mutation of the backing CPU tensor is reflected immediately,
+    # proving no per-element copy was made.
+    tokens[0] = 99
+    assert exported[0].tolist() == [99, 20]
+
+    empty_result = ModelExecutionResult(
+        output_tokens=torch.empty(0, dtype=torch.int32, device="cpu"),
+        output_lengths=torch.empty(0, dtype=torch.int32, device="cpu"),
+        output_nan_flags=torch.empty(0, dtype=torch.int32, device="cpu"),
+        output_request_ends=torch.empty(0, dtype=torch.int32, device="cpu"),
+    )
+    empty_exported = completed_result(
+        empty_result, serving_compiles=None, grammar_terminated_at=None
+    )
+    for idx in (0, 1, 3, 9):
+        assert isinstance(empty_exported[idx], np.ndarray)
+        assert empty_exported[idx].dtype == np.int32
+        assert empty_exported[idx].shape == (0,)
+        assert empty_exported[idx].tolist() == []
 
 
 def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():

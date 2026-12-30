@@ -181,6 +181,7 @@ class CpuDevice:
         self.stopped = False
     def control_thread_guard(self): return nullcontext()
     def supports_cache_signals(self): return True
+    def profiler_active(self): return False
     def set_signal_poller(self, handle): pass
     def check_device_health(self): pass
     def enter_forward_thread(self): pass
@@ -195,7 +196,8 @@ class CpuDevice:
             time.sleep(0.02)
         return rows
     def complete(self, rows):
-        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None, None)
+        from array import array
+        return (array('i', [3] * rows), array('i', [1] * rows), None, None, None, None, None, None, None, None, None)
     def note_committed(self, result): pass
     def release(self, rids): pass
     def replay_retirement_enabled(self): return False

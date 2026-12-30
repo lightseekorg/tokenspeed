@@ -237,8 +237,8 @@ fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
             .unwrap()
             .extract()
             .unwrap();
-        assert_eq!(result.0, [120000; 3]);
-        assert_eq!(result.1, [1; 3]);
+        assert_eq!(result.0.extract::<Vec<i32>>(py).unwrap(), [120000; 3]);
+        assert_eq!(result.1.extract::<Vec<i32>>(py).unwrap(), [1; 3]);
         let floats = |column: Py<PyAny>| column.extract::<Vec<f64>>(py).unwrap();
         let top = |(values, ids): super::TopLogprobBuffers| {
             (
