@@ -913,6 +913,27 @@ class AttentionBackend(CachePoolBinding, ABC):
             f"{type(self).__name__} must implement refresh_decode_metadata"
         )
 
+    def supports_in_graph_decode_refresh(self) -> bool:
+        """Whether this backend can refresh pure-decode metadata inside the forward/graph."""
+        return False
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh pure-decode metadata in place inside ``_forward_step`` / CUDA graph.
+
+        Reads persistent slot-indexed tables and device-resident ``actual_bs_dev``
+        so one captured graph for ``padded_bs`` serves any live batch size
+        ``0 <= actual_bs <= padded_bs`` without host-side pre-graph launches.
+        """
+        raise NotImplementedError
+
     def arm_async_decode_prep(self) -> None:
         """Allow the next ``refresh_decode_metadata`` to overlap async prep work.
 

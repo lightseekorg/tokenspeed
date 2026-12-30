@@ -610,6 +610,53 @@ class GroupTableStacks:
             source_columns=source_columns,
         )
 
+    def fill_decode_from_slot_tables(
+        self,
+        bs: int,
+        actual_bs_dev: torch.Tensor,
+        slot_tables: tuple[torch.Tensor, ...],
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        tokens_per_req: int,
+        *,
+        targets: Mapping[str, tuple[torch.Tensor, torch.Tensor, int]],
+        max_columns: int,
+    ) -> None:
+        """Refresh tables, decode write slots, and copy-only leaf buffers in-graph.
+
+        Reads persistent ``slot_tables`` indexed by ``req_pool_indices[:bs]`` and
+        device-resident ``actual_bs_dev`` so one captured graph serves any
+        ``0 <= actual_bs <= bs`` without host scalar specialization.
+        """
+        if not 0 <= bs <= self.max_bs:
+            raise RuntimeError(f"invalid decode batch {bs=} (max {self.max_bs})")
+        if not 1 <= tokens_per_req <= self.max_tokens_per_req:
+            raise RuntimeError(f"invalid decode width {tokens_per_req}")
+        if bs == 0:
+            return
+        num_groups = len(self.group_ids)
+        if len(slot_tables) != num_groups:
+            raise RuntimeError(
+                f"expected {num_groups} slot tables, got {len(slot_tables)}"
+            )
+        row_indices = req_pool_indices[:bs]
+        prepare_decode_tables(
+            slot_tables,
+            self.tables,
+            self.decode_locs,
+            seq_lens[:bs],
+            actual_bs=0,
+            actual_bs_dev=actual_bs_dev,
+            tokens_per_req=tokens_per_req,
+            ratios=self._ratios,
+            atom_pages_per_block=self._atom_pages,
+            pages=self._max_num_pages,
+            page_sizes=self.page_sizes_cpu,
+            targets=tuple(targets.get(gid) for gid in self.group_ids),
+            source_row_indices=(row_indices,) * num_groups,
+            source_columns=(max_columns,) * num_groups,
+        )
+
     def _fill_torch(
         self, bs: int, actual_bs: int, srcs: Sequence[torch.Tensor]
     ) -> None:

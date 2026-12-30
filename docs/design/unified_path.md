@@ -96,6 +96,40 @@ seq_lens, *, forward_mode, block_tables, num_extends, for_graph_replay,
 DECODE call raises. There is deliberately no fresh-allocation decode arm
 anywhere. `init_forward_metadata_replay_cuda_graph` no longer exists.
 
+#### In-graph decode refresh and steady-state fast path
+
+When a backend declares `supports_in_graph_decode_refresh() == True` (CUDA
+`CacheGroupRouter` with persistent slot-indexed block tables and copy-only
+paged leaves, or composites delegating to such children) and the configuration
+has no distinct draft backend, adaptive verify, `DecodeGraphOverlap`, draft
+tree, M-RoPE, Engram, request-token history, eager grammar, or
+`TOKENSPEED_VALIDATE_PAGE_IDS`:
+
+* Pure-decode input preparation (`fused_decode_input_prep_padded`),
+  slot-indexed metadata refresh (`refresh_decode_metadata_in_graph`), and
+  decode input-ID gather (`gather_decode_input_ids`) run in that order inside
+  `_forward_step`'s prologue across graph capture, graph replay, and eager
+  decode.
+* `ForwardStepRunner` owns a persistent 2-element int32 device control pair
+  `_decode_step_ctrl` (`[actual_bs, padded_bs]`) allocated in
+  `named_region("runtime_states")` so memory release/resume preserves its
+  address and contents. Both `fused_decode_input_prep_padded` and
+  `prepare_decode_tables` read `actual_bs` from `_decode_step_ctrl[:1]`, so
+  one captured graph for `padded_bs` serves any `0 <= actual_bs <= padded_bs`
+  (including `actual_bs == 0` capture warmup and idle replay) without
+  host-side pre-graph launches. The host uploads `_decode_step_ctrl` only when
+  `(actual_bs, padded_bs)` changes.
+* When pure-decode batch membership (`admission_ids`, `req_pool_indices`,
+  `execution_slots`, `padded_bs`) is unchanged with no fresh execution slots,
+  no `decode_input_ids` override, and no intervening non-steady transition,
+  `ModelExecutor` and `InputBuffers` elide the `_stage_row_slots` H2D copy,
+  `CacheGroupRouter.prepare_incremental_decode_tables` detects zero-delta
+  tables via contiguous buffer comparison without per-row allocations, and the
+  executor reuses the validated all-slot `BatchBlockTables` view. Any step
+  that cannot run in-graph refresh (such as a `decode_input_ids` handoff
+  override or a dense fallback group) runs eager decode with pre-forward
+  refresh so a captured in-graph-refresh graph never reads stale control state.
+
 Its extend inputs are one required, keyword-only bundle on every node —
 runner-facing (`backends/base.py`: router, V4.1, Mamba/KDA, composites)
 and leaf (`backends/paged/base.py`) alike: `extend_seq_lens`,

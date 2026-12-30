@@ -471,5 +471,135 @@ def test_gather_decode_input_ids_padding_and_compiles_once() -> None:
                     )
 
 
+@requires_cuda
+def test_fused_decode_input_prep_padded_actual_bs_dev_graph_replay_and_no_recompile() -> (
+    None
+):
+    """One captured graph with actual_bs_dev handles 0..padded_bs without recompiling."""
+    helper = _load_kernel_test_utils()
+    max_bs, padded_bs, max_tokens, width = 16, 8, 64, 2
+    req_pad, state_pad = 31, 31
+    req_pool = torch.zeros(max_bs, dtype=torch.int64, device="cuda")
+    valid = torch.arange(32, dtype=torch.int32, device="cuda") * 10
+    positions = torch.zeros(max_tokens, dtype=torch.int64, device="cuda")
+    seq_lens = torch.ones(max_bs, dtype=torch.int32, device="cuda")
+    state_write = torch.full((max_bs,), state_pad, dtype=torch.int64, device="cuda")
+    input_lengths = torch.zeros(max_tokens, dtype=torch.int32, device="cuda")
+    input_ids = torch.ones(max_tokens, dtype=torch.int32, device="cuda")
+    mrope = torch.zeros((3, max_tokens), dtype=torch.int64, device="cuda")
+    actual_bs_dev = torch.zeros((1,), dtype=torch.int32, device="cuda")
+
+    # Warm once with scalar actual_bs; switching to actual_bs_dev must not recompile.
+    fused_decode_input_prep_padded(
+        req_pool_indices=req_pool,
+        valid_cache_lengths=valid,
+        positions=positions,
+        seq_lens=seq_lens,
+        state_write_req_pool_indices=state_write,
+        input_lengths=input_lengths,
+        input_ids=input_ids,
+        mrope_positions=mrope,
+        actual_bs=1,
+        padded_bs=padded_bs,
+        clear_bs=max_bs,
+        clear_tokens=max_tokens,
+        clear_input_lengths=max_tokens,
+        clear_mrope_tokens=0,
+        input_ids_clear_start=padded_bs * width,
+        uniform_input_length=width,
+        req_pool_padding_slot=req_pad,
+        state_write_padding_slot=state_pad,
+    )
+    with helper.assert_no_triton_compile(fused_decode_input_prep_padded_kernel):
+        fused_decode_input_prep_padded(
+            req_pool_indices=req_pool,
+            valid_cache_lengths=valid,
+            positions=positions,
+            seq_lens=seq_lens,
+            state_write_req_pool_indices=state_write,
+            input_lengths=input_lengths,
+            input_ids=input_ids,
+            mrope_positions=mrope,
+            actual_bs=0,
+            actual_bs_dev=actual_bs_dev,
+            padded_bs=padded_bs,
+            clear_bs=max_bs,
+            clear_tokens=max_tokens,
+            clear_input_lengths=max_tokens,
+            clear_mrope_tokens=0,
+            input_ids_clear_start=padded_bs * width,
+            uniform_input_length=width,
+            req_pool_padding_slot=req_pad,
+            state_write_padding_slot=state_pad,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fused_decode_input_prep_padded(
+                req_pool_indices=req_pool,
+                valid_cache_lengths=valid,
+                positions=positions,
+                seq_lens=seq_lens,
+                state_write_req_pool_indices=state_write,
+                input_lengths=input_lengths,
+                input_ids=input_ids,
+                mrope_positions=mrope,
+                actual_bs=0,
+                actual_bs_dev=actual_bs_dev,
+                padded_bs=padded_bs,
+                clear_bs=max_bs,
+                clear_tokens=max_tokens,
+                clear_input_lengths=max_tokens,
+                clear_mrope_tokens=0,
+                input_ids_clear_start=padded_bs * width,
+                uniform_input_length=width,
+                req_pool_padding_slot=req_pad,
+                state_write_padding_slot=state_pad,
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+
+    for actual_bs, slots_val in [
+        (0, []),
+        (3, [5, 2, 7]),
+        (8, [1, 3, 5, 7, 9, 11, 13, 15]),
+        (2, [20, 4]),
+        (0, []),
+    ]:
+        actual_bs_dev.fill_(actual_bs)
+        req_pool.fill_(-9)
+        if actual_bs > 0:
+            req_pool[:actual_bs] = torch.tensor(
+                slots_val, dtype=torch.int64, device="cuda"
+            )
+        input_ids.fill_(77)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        assert req_pool[:actual_bs].tolist() == slots_val
+        assert req_pool[actual_bs:padded_bs].tolist() == [req_pad] * (
+            padded_bs - actual_bs
+        )
+        assert req_pool[padded_bs:].tolist() == [0] * (max_bs - padded_bs)
+        assert seq_lens[:actual_bs].tolist() == [s * 10 + width for s in slots_val]
+        assert seq_lens[actual_bs:].tolist() == [1] * (max_bs - actual_bs)
+        assert state_write[:actual_bs].tolist() == slots_val
+        assert state_write[actual_bs:].tolist() == [state_pad] * (max_bs - actual_bs)
+        assert input_lengths[:actual_bs].tolist() == [width] * actual_bs
+        assert input_lengths[actual_bs:].tolist() == [0] * (max_tokens - actual_bs)
+        expected_pos = [s * 10 + c for s in slots_val for c in range(width)]
+        assert positions[: actual_bs * width].tolist() == expected_pos
+        assert positions[actual_bs * width :].tolist() == [0] * (
+            max_tokens - actual_bs * width
+        )
+        assert input_ids[: padded_bs * width].tolist() == [77] * (padded_bs * width)
+        assert input_ids[padded_bs * width :].tolist() == [1] * (
+            max_tokens - padded_bs * width
+        )
+    graph.reset()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -223,6 +223,7 @@ def fused_decode_input_prep(
 @triton.jit(
     do_not_specialize=[
         "actual_bs",
+        "use_actual_bs_ptr",
         "padded_bs",
         "clear_bs",
         "clear_tokens",
@@ -243,6 +244,8 @@ def fused_decode_input_prep(
         "input_lengths_out_ptr",
         "input_ids_ptr",
         "mrope_positions_ptr",
+        "actual_bs_ptr",
+        "use_actual_bs_ptr",
     ],
 )
 def fused_decode_input_prep_padded_kernel(
@@ -254,7 +257,9 @@ def fused_decode_input_prep_padded_kernel(
     input_lengths_out_ptr,  # [max_num_tokens] int32
     input_ids_ptr,  # [max_num_tokens] int32
     mrope_positions_ptr,  # [3, max_num_tokens] int64
+    actual_bs_ptr,  # [1] int32 device scalar (unread when use_actual_bs_ptr == 0)
     actual_bs,
+    use_actual_bs_ptr,
     padded_bs,
     clear_bs,
     clear_tokens,
@@ -271,14 +276,19 @@ def fused_decode_input_prep_padded_kernel(
     """Fuse uniform decode input prep, padding-tail scrub, and graph padding.
 
     Replaces ``fused_decode_input_prep`` + ``_pad_tape`` (H2D + kernel) +
-    ``_pad_graph_inputs`` (2 fills) with one launch.
+    ``_pad_graph_inputs`` (2 fills) with one launch. When ``use_actual_bs_ptr``
+    is non-zero, reads the live batch size from ``actual_bs_ptr`` so one
+    captured graph serves any ``actual_bs <= padded_bs`` (including idle 0).
     """
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
-    actual_bs_i64 = tl.cast(actual_bs, tl.int64)
+    if use_actual_bs_ptr != 0:
+        actual_bs_i64 = tl.maximum(tl.load(actual_bs_ptr).to(tl.int64), 0)
+    else:
+        actual_bs_i64 = tl.cast(actual_bs, tl.int64)
     padded_bs_i64 = tl.cast(padded_bs, tl.int64)
     clear_bs_i64 = tl.cast(clear_bs, tl.int64)
     clear_tokens_i64 = tl.cast(clear_tokens, tl.int64)
@@ -366,11 +376,31 @@ def fused_decode_input_prep_padded(
     uniform_input_length: int,
     req_pool_padding_slot: int,
     state_write_padding_slot: int,
+    actual_bs_dev: torch.Tensor | None = None,
 ) -> None:
-    """One launch for uniform decode input prep, padding scrub, and graph padding."""
+    """One launch for uniform decode input prep, padding scrub, and graph padding.
+
+    When ``actual_bs_dev`` is supplied (a 1-element int32 device tensor), the
+    kernel reads the live batch size from device memory instead of scalar
+    ``actual_bs``.
+    """
     max_elems = max(clear_bs, clear_tokens, clear_input_lengths, clear_mrope_tokens)
     if max_elems == 0 or uniform_input_length <= 0:
         return
+    if actual_bs_dev is not None:
+        if (
+            actual_bs_dev.dtype != torch.int32
+            or actual_bs_dev.numel() != 1
+            or actual_bs_dev.device != req_pool_indices.device
+        ):
+            raise ValueError(
+                "actual_bs_dev must be a 1-element int32 tensor on req_pool_indices' device"
+            )
+        actual_bs_ptr = actual_bs_dev
+        use_actual_bs_ptr = 1
+    else:
+        actual_bs_ptr = seq_lens
+        use_actual_bs_ptr = 0
     BLOCK_SIZE = 128
     grid = (triton.cdiv(max_elems, BLOCK_SIZE),)
     use_pdl = pdl_enabled() and req_pool_indices.is_cuda
@@ -384,7 +414,9 @@ def fused_decode_input_prep_padded(
         input_lengths,
         input_ids,
         mrope_positions,
+        actual_bs_ptr,
         actual_bs,
+        use_actual_bs_ptr,
         padded_bs,
         clear_bs,
         clear_tokens,

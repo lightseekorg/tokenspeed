@@ -478,3 +478,194 @@ def test_update_slot_block_tables_no_recompile_and_int64_offsets():
     wide_vals = torch.tensor([11, 22, 33], dtype=torch.int32, device="cuda")
     update_slot_block_tables(wide, wide_runs, wide_vals)
     assert wide[0, 1].tolist() == [0, 0, 11, 22, 33, 0, 0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_actual_bs_dev_dynamic_graph_replay_and_no_recompile():
+    """One captured graph with actual_bs_dev serves any 0 <= actual_bs <= padded_bs
+    and shares the compiled kernel with scalar actual_bs calls."""
+    from utils import assert_no_triton_compile
+
+    padded_bs = 8
+    num_slots = 32
+    max_blocks = 32
+    ratios = (2, 1)
+    atoms = (4, 1)
+    pages = (64, 32)
+    sizes = (4, 8)
+    width = 2
+
+    slot_tables = torch.zeros(
+        (2, num_slots, max_blocks), dtype=torch.int32, device="cuda"
+    )
+    for s in range(1, num_slots):
+        slot_tables[0, s, :6] = torch.tensor(
+            [s * 10 + c + 1 for c in range(6)], dtype=torch.int32, device="cuda"
+        )
+        slot_tables[1, s, :5] = torch.tensor(
+            [s * 20 + c + 1 for c in range(5)], dtype=torch.int32, device="cuda"
+        )
+
+    tables = torch.zeros((2, padded_bs, 64), dtype=torch.int32, device="cuda")
+    locations = torch.zeros((2, padded_bs * width), dtype=torch.int64, device="cuda")
+    lengths = torch.ones((padded_bs,), dtype=torch.int32, device="cuda")
+    req_slots = torch.zeros((padded_bs,), dtype=torch.int64, device="cuda")
+    actual_bs_dev = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    leaf_lens = [
+        torch.zeros((padded_bs,), dtype=torch.int32, device="cuda") for _ in range(2)
+    ]
+    leaf_tables = [
+        torch.zeros((padded_bs, p), dtype=torch.int32, device="cuda") for p in pages
+    ]
+    targets = (
+        (leaf_lens[0], leaf_tables[0], 2),
+        (leaf_lens[1], leaf_tables[1], 1),
+    )
+
+    # Warm once with scalar actual_bs and once with actual_bs_dev.
+    prepare_decode_tables(
+        (slot_tables[0], slot_tables[1]),
+        tables,
+        locations,
+        lengths,
+        actual_bs=0,
+        tokens_per_req=width,
+        ratios=ratios,
+        atom_pages_per_block=atoms,
+        pages=pages,
+        page_sizes=sizes,
+        targets=targets,
+        source_row_indices=(req_slots, req_slots),
+        source_columns=(max_blocks, max_blocks),
+    )
+    with assert_no_triton_compile(_decode_tables_kernel):
+        prepare_decode_tables(
+            (slot_tables[0], slot_tables[1]),
+            tables,
+            locations,
+            lengths,
+            actual_bs=0,
+            actual_bs_dev=actual_bs_dev,
+            tokens_per_req=width,
+            ratios=ratios,
+            atom_pages_per_block=atoms,
+            pages=pages,
+            page_sizes=sizes,
+            targets=targets,
+            source_row_indices=(req_slots, req_slots),
+            source_columns=(max_blocks, max_blocks),
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            prepare_decode_tables(
+                (slot_tables[0], slot_tables[1]),
+                tables,
+                locations,
+                lengths,
+                actual_bs=0,
+                actual_bs_dev=actual_bs_dev,
+                tokens_per_req=width,
+                ratios=ratios,
+                atom_pages_per_block=atoms,
+                pages=pages,
+                page_sizes=sizes,
+                targets=targets,
+                source_row_indices=(req_slots, req_slots),
+                source_columns=(max_blocks, max_blocks),
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+
+    ref_tables = torch.zeros_like(tables)
+    ref_locs = torch.zeros_like(locations)
+    ref_leaf_lens = [torch.zeros_like(x) for x in leaf_lens]
+    ref_leaf_tables = [torch.zeros_like(x) for x in leaf_tables]
+    ref_targets = (
+        (ref_leaf_lens[0], ref_leaf_tables[0], 2),
+        (ref_leaf_lens[1], ref_leaf_tables[1], 1),
+    )
+
+    for actual_bs, slots_val, lens_val in [
+        (0, [], [1] * padded_bs),
+        (3, [5, 19, 2], [12, 25, 7, 1, 1, 1, 1, 1]),
+        (8, [1, 4, 7, 10, 13, 16, 19, 22], [5, 9, 13, 17, 21, 25, 29, 33]),
+        (2, [31, 8], [39, 3, 1, 1, 1, 1, 1, 1]),
+        (0, [], [1] * padded_bs),
+    ]:
+        actual_bs_dev.fill_(actual_bs)
+        req_slots.zero_()
+        if actual_bs > 0:
+            req_slots[:actual_bs] = torch.tensor(
+                slots_val, dtype=torch.int64, device="cuda"
+            )
+        lengths.copy_(torch.tensor(lens_val, dtype=torch.int32, device="cuda"))
+        graph.replay()
+        prepare_decode_tables(
+            (slot_tables[0], slot_tables[1]),
+            ref_tables,
+            ref_locs,
+            lengths,
+            actual_bs=actual_bs,
+            tokens_per_req=width,
+            ratios=ratios,
+            atom_pages_per_block=atoms,
+            pages=pages,
+            page_sizes=sizes,
+            targets=ref_targets,
+            source_row_indices=(req_slots, req_slots),
+            source_columns=(max_blocks, max_blocks),
+        )
+        torch.testing.assert_close(tables, ref_tables, atol=0, rtol=0)
+        torch.testing.assert_close(locations, ref_locs, atol=0, rtol=0)
+        for g in range(2):
+            torch.testing.assert_close(leaf_lens[g], ref_leaf_lens[g], atol=0, rtol=0)
+            torch.testing.assert_close(
+                leaf_tables[g], ref_leaf_tables[g], atol=0, rtol=0
+            )
+    graph.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_actual_bs_dev_source_offsets_beyond_int32():
+    if torch.cuda.mem_get_info()[0] < 9 * (1 << 30):
+        pytest.skip("needs 9 GiB free addressable device memory")
+    stride = (1 << 31) + 16
+    storage = torch.empty(stride + 4, dtype=torch.int32, device="cuda")
+    slot_table = storage.as_strided((2, 4), (stride, 1))
+    slot_table[0].fill_(3)
+    slot_table[1].fill_(7)
+    row_slots = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
+    actual_bs_dev = torch.tensor([2], dtype=torch.int32, device="cuda")
+    tables = torch.empty((1, 2, 16), dtype=torch.int32, device="cuda")
+    locations = torch.empty((1, 8), dtype=torch.int64, device="cuda")
+    lengths = torch.full((2,), 65, dtype=torch.int32, device="cuda")
+    prepare_decode_tables(
+        (slot_table,),
+        tables,
+        locations,
+        lengths,
+        actual_bs=0,
+        actual_bs_dev=actual_bs_dev,
+        tokens_per_req=4,
+        ratios=(4,),
+        atom_pages_per_block=(8,),
+        pages=(16,),
+        page_sizes=(64,),
+        targets=(None,),
+        source_row_indices=(row_slots,),
+    )
+    torch.testing.assert_close(
+        tables[0, 0],
+        torch.tensor([56, 57, 58, 59] * 4, dtype=torch.int32, device="cuda"),
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        tables[0, 1],
+        torch.tensor([24, 25, 26, 27] * 4, dtype=torch.int32, device="cuda"),
+        atol=0,
+        rtol=0,
+    )

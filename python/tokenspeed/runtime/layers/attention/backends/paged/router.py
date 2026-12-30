@@ -47,6 +47,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -239,6 +240,11 @@ class CacheGroupRouter(AttentionBackend):
         # and their host mirrors for incremental delta decode uploads.
         self._slot_block_tables: torch.Tensor | None = None
         self._slot_table_views: tuple[torch.Tensor, ...] = ()
+        self._slot_table_objs: tuple[SlotBlockTable, ...] = ()
+        self._all_slot_tables_result: Mapping[str, SlotBlockTable] = MappingProxyType(
+            {}
+        )
+        self._slot_table_fast_cache: tuple | None = None
         self._slot_table_host: np.ndarray | None = None
         self._slot_table_adm: np.ndarray | None = None
         self._slot_table_dirty_lo: np.ndarray | None = None
@@ -491,6 +497,19 @@ class CacheGroupRouter(AttentionBackend):
         self._slot_table_views = tuple(
             self._slot_block_tables[g] for g in range(num_groups)
         )
+        self._slot_table_objs = tuple(
+            SlotBlockTable(
+                slot_table=self._slot_table_views[g],
+                row_slots=None,
+                row_pages=None,
+                columns=max_blocks,
+            )
+            for g in range(num_groups)
+        )
+        self._all_slot_tables_result = MappingProxyType(
+            dict(zip(self.group_ids, self._slot_table_objs, strict=True))
+        )
+        self._slot_table_fast_cache = None
         self._slot_table_host = np.zeros(
             (num_groups, num_slots, max_blocks), dtype=np.int32
         )
@@ -503,6 +522,7 @@ class CacheGroupRouter(AttentionBackend):
     ) -> None:
         """Restore slot state and invalidate cached slot-table mirrors."""
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        self._slot_table_fast_cache = None
         if (
             self._slot_table_adm is not None
             and 0 <= slot < self._slot_table_adm.shape[1]
@@ -513,7 +533,7 @@ class CacheGroupRouter(AttentionBackend):
 
     def prepare_incremental_decode_tables(
         self, forward_op, admission_ids
-    ) -> dict[str, SlotBlockTable]:
+    ) -> Mapping[str, SlotBlockTable]:
         """Incrementally upload changed paged block-table entries into slots.
 
         Unchanged steady-state decode steps issue zero pinned allocations, zero
@@ -526,29 +546,86 @@ class CacheGroupRouter(AttentionBackend):
         device = torch.device(self.device)
         if device.type not in ("cuda", "cpu"):
             return {}
-        slots_np = np.asarray(forward_op.request_pool_indices, dtype=np.int32)
-        bs = int(slots_np.shape[0])
+        slots_raw = forward_op.request_pool_indices
+        bs = len(slots_raw)
         if bs == 0 or len(admission_ids) != bs:
             return {}
-        slots_list = slots_np.tolist()
-        num_slots = self._slot_block_tables.shape[1]
-        max_blocks = self._slot_block_tables.shape[2]
-        if min(slots_list) < 0 or max(slots_list) >= num_slots:
-            return {}
-        if bs > 1 and len(set(slots_list)) != bs:
-            return {}
-        adms_list = [int(a) for a in admission_ids]
+        slots_tuple = (
+            tuple(slots_raw)
+            if type(slots_raw) is list
+            else tuple(int(s) for s in slots_raw)
+        )
+        adms_tuple = (
+            tuple(admission_ids)
+            if type(admission_ids) in (list, tuple)
+            else tuple(int(a) for a in admission_ids)
+        )
 
         windows_raw = forward_op.block_table_windows()
         spans_raw = forward_op.block_table_spans()
+
+        # Zero-delta steady-state fast path: compare contiguous C buffers via
+        # memoryview equality (single memcmp per group) and reuse the immutable
+        # SlotBlockTable mapping without per-row NumPy/dict/set allocations.
+        fast_cache = self._slot_table_fast_cache
+        if (
+            fast_cache is not None
+            and slots_tuple == fast_cache[0]
+            and adms_tuple == fast_cache[1]
+        ):
+            all_unchanged = True
+            for (
+                gid,
+                prev_cols,
+                prev_arr_shape,
+                prev_spans_shape,
+                prev_spans_mv,
+                prev_arr_mv,
+            ) in fast_cache[2]:
+                win_entry = windows_raw.get(gid)
+                spans = spans_raw.get(gid)
+                if win_entry is None or spans is None:
+                    all_unchanged = False
+                    break
+                arr, columns = win_entry
+                if (
+                    columns != prev_cols
+                    or not isinstance(arr, np.ndarray)
+                    or not isinstance(spans, np.ndarray)
+                    or arr.dtype != np.int32
+                    or spans.dtype != np.int32
+                    or arr.shape != prev_arr_shape
+                    or spans.shape != prev_spans_shape
+                    or not arr.flags.c_contiguous
+                    or not spans.flags.c_contiguous
+                    or memoryview(spans).cast("B") != prev_spans_mv
+                    or memoryview(arr).cast("B") != prev_arr_mv
+                ):
+                    all_unchanged = False
+                    break
+            if all_unchanged:
+                return self._all_slot_tables_result
+
+        num_slots = self._slot_block_tables.shape[1]
+        max_blocks = self._slot_block_tables.shape[2]
+        if bs == 1:
+            s0 = slots_tuple[0]
+            if s0 < 0 or s0 >= num_slots:
+                return {}
+        else:
+            if min(slots_tuple) < 0 or max(slots_tuple) >= num_slots:
+                return {}
+            if len(set(slots_tuple)) != bs:
+                return {}
+
         windows_map = (
             windows_raw
-            if all(isinstance(k, str) for k in windows_raw)
+            if all(gid in windows_raw for gid in self.group_ids)
             else {str(k): v for k, v in windows_raw.items()}
         )
         spans_map = (
             spans_raw
-            if all(isinstance(k, str) for k in spans_raw)
+            if all(gid in spans_raw for gid in self.group_ids)
             else {str(k): v for k, v in spans_raw.items()}
         )
 
@@ -556,11 +633,14 @@ class CacheGroupRouter(AttentionBackend):
         val_segments: list[np.ndarray] = []
         total_vals = 0
         result: dict[str, SlotBlockTable] = {}
+        fast_entries: list[tuple] = []
+        can_fast_cache = True
 
         for g, gid in enumerate(self.group_ids):
             win_entry = windows_map.get(gid)
             spans = spans_map.get(gid)
             if win_entry is None or spans is None:
+                can_fast_cache = False
                 continue
             arr, columns = win_entry
             if (
@@ -576,6 +656,7 @@ class CacheGroupRouter(AttentionBackend):
                 or spans.dtype != np.int32
                 or spans.shape != (bs, 2)
             ):
+                can_fast_cache = False
                 continue
             width = int(arr.shape[1])
             spans_list = spans.tolist()
@@ -586,6 +667,7 @@ class CacheGroupRouter(AttentionBackend):
                 or (cur_hi - cur_lo) > width
                 for cur_lo, cur_hi in spans_list
             ):
+                can_fast_cache = False
                 continue
 
             host_mirror = self._slot_table_host[g]
@@ -594,8 +676,8 @@ class CacheGroupRouter(AttentionBackend):
             dirty_hi = self._slot_table_dirty_hi[g]
 
             for row, (cur_lo, cur_hi) in enumerate(spans_list):
-                slot = slots_list[row]
-                adm = adms_list[row]
+                slot = slots_tuple[row]
+                adm = adms_tuple[row]
                 prev_lo = int(dirty_lo[slot])
                 prev_hi = int(dirty_hi[slot])
                 same_adm = int(adm_arr[slot]) == adm
@@ -644,12 +726,20 @@ class CacheGroupRouter(AttentionBackend):
                     dirty_hi[slot] = 0
                 adm_arr[slot] = adm
 
-            result[gid] = SlotBlockTable(
-                slot_table=self._slot_table_views[g],
-                row_slots=None,
-                row_pages=None,
-                columns=max_blocks,
-            )
+            result[gid] = self._slot_table_objs[g]
+            if can_fast_cache and arr.flags.c_contiguous and spans.flags.c_contiguous:
+                fast_entries.append(
+                    (
+                        gid,
+                        columns,
+                        arr.shape,
+                        spans.shape,
+                        memoryview(spans.tobytes()),
+                        memoryview(arr.tobytes()),
+                    )
+                )
+            else:
+                can_fast_cache = False
 
         if runs:
             num_runs = len(runs)
@@ -673,6 +763,14 @@ class CacheGroupRouter(AttentionBackend):
             values_dev = uploaded[meta_len:]
             update_slot_block_tables(self._slot_block_tables, runs_dev, values_dev)
 
+        if len(result) == len(self.group_ids):
+            self._slot_table_fast_cache = (
+                (slots_tuple, adms_tuple, tuple(fast_entries))
+                if can_fast_cache and len(fast_entries) == len(self.group_ids)
+                else None
+            )
+            return self._all_slot_tables_result
+        self._slot_table_fast_cache = None
         return result
 
     def warmup_decode_kernels(self) -> None:
@@ -716,6 +814,16 @@ class CacheGroupRouter(AttentionBackend):
                 self._fill_decode_stacks(
                     1, 0, {}, dummy_lens, req_pool_indices=dummy_slots
                 )
+                if self.supports_in_graph_decode_refresh():
+                    dummy_actual_bs = torch.zeros(
+                        (1,), dtype=torch.int32, device=self.device
+                    )
+                    self.refresh_decode_metadata_in_graph(
+                        padded_bs=1,
+                        actual_bs_dev=dummy_actual_bs,
+                        req_pool_indices=dummy_slots,
+                        seq_lens=dummy_lens,
+                    )
         super().warmup_decode_kernels()
 
     @property
@@ -1155,6 +1263,65 @@ class CacheGroupRouter(AttentionBackend):
             if layout is None
             else dict(verify_layout=layout, decode_query_indptr=layout.query_start_loc)
         )
+
+    def supports_in_graph_decode_refresh(self) -> bool:
+        """True when persistent CUDA slot tables and copy-only leaves allow
+        refreshing pure-decode metadata inside ``_forward_step`` / CUDA graph."""
+        return (
+            self._slot_block_tables is not None
+            and self._stacks is not None
+            and torch.device(self.device).type == "cuda"
+            and self._offload_adapter is None
+            and bool(self.leaves)
+            and all(
+                leaf.decode_buffer_targets(1) is not None
+                for leaf in self.leaves.values()
+            )
+        )
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh page tables, decode write slots, and copy-only leaf views
+        inside ``_forward_step`` / CUDA graph from persistent slot tables."""
+        del stopped
+        if not self.supports_in_graph_decode_refresh():
+            raise RuntimeError(
+                "CacheGroupRouter.refresh_decode_metadata_in_graph requires "
+                "initialized CUDA slot tables and copy-only paged leaves"
+            )
+        self._prefill_request_layout = None
+        self._verify_layout = None
+        self.sparse_topk.clear()
+        targets = {}
+        for gid, leaf in self.leaves.items():
+            pair = leaf.decode_buffer_targets(padded_bs)
+            if pair is None:
+                raise RuntimeError(
+                    f"leaf {gid!r} does not support copy-only in-graph decode refresh"
+                )
+            targets[gid] = (*pair, leaf.decode_seq_lens_floor)
+        self.stacks.fill_decode_from_slot_tables(
+            padded_bs,
+            actual_bs_dev,
+            self._slot_table_views,
+            req_pool_indices[:padded_bs],
+            seq_lens[:padded_bs],
+            self._decode_tokens_per_req,
+            targets=targets,
+            max_columns=self._slot_block_tables.shape[2],
+        )
+        self._decode_request_offset = 0
+        self._publish_decode_locations(padded_bs, self._decode_tokens_per_req)
+        for leaf in self.leaves.values():
+            leaf.publish_decode_metadata(padded_bs, seq_lens, num_extends=0)
+            leaf.set_request_slots(req_pool_indices[:padded_bs])
 
     def refresh_decode_metadata(
         self,

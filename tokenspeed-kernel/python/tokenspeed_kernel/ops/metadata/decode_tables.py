@@ -65,6 +65,7 @@ class _GroupBuffers(NamedTuple):
 @triton.jit(
     do_not_specialize=[
         "actual_bs",
+        "use_actual_bs_ptr",
         "table_stride",
         "group_stride",
         "location_stride",
@@ -73,7 +74,9 @@ class _GroupBuffers(NamedTuple):
         "pages_mask",
     ],
     do_not_specialize_on_alignment=[
+        "actual_bs_ptr",
         "actual_bs",
+        "use_actual_bs_ptr",
         "table_stride",
         "group_stride",
         "location_stride",
@@ -90,7 +93,9 @@ def _decode_tables_kernel(
     locations,
     location_stride,
     lengths,
+    actual_bs_ptr,
     actual_bs,
+    use_actual_bs_ptr,
     tokens_per_req,
     slot_mask,
     pages_mask,
@@ -107,13 +112,18 @@ def _decode_tables_kernel(
     group = tl.program_id(1)
     tile = tl.program_id(2)
     col = tile * BLOCK + tl.arange(0, BLOCK)
+    if use_actual_bs_ptr != 0:
+        live_bs = tl.maximum(tl.load(actual_bs_ptr).to(tl.int64), 0)
+    else:
+        live_bs = tl.cast(actual_bs, tl.int64)
+    row_live = row < live_bs
     for g in tl.static_range(len(RATIOS)):
         if group == g:
             group_buffers = groups[g]
             if (slot_mask & (1 << g)) != 0:
                 src_row = tl.load(
                     group_buffers.row_indices + row * group_buffers.row_indices_stride,
-                    row < actual_bs,
+                    row_live,
                     other=0,
                 ).to(tl.int64)
             else:
@@ -124,7 +134,7 @@ def _decode_tables_kernel(
                     row_limit,
                     tl.load(
                         group_buffers.row_pages + row * group_buffers.row_pages_stride,
-                        row < actual_bs,
+                        row_live,
                         other=0,
                     ).to(tl.int32),
                 )
@@ -132,7 +142,7 @@ def _decode_tables_kernel(
             raw_col = col // RATIOS[g]
             raw = tl.load(
                 source + raw_col.to(tl.int64) * group_buffers.source_stride[1],
-                (row < actual_bs) & (raw_col < row_limit) & (col < PAGES[g]),
+                row_live & (raw_col < row_limit) & (col < PAGES[g]),
                 other=0,
             ).to(tl.int64)
             page = tl.where(raw > 0, raw * ATOM_PAGES[g] + col % RATIOS[g], 0)
@@ -166,7 +176,7 @@ def _decode_tables_kernel(
                     block = index // RATIOS[g]
                     window_raw = tl.load(
                         source + block * group_buffers.source_stride[1],
-                        (row < actual_bs)
+                        row_live
                         & (step < tokens_per_req)
                         & (index < PAGES[g])
                         & (block < row_limit),
@@ -339,6 +349,7 @@ def prepare_decode_tables(
     source_row_indices: tuple[torch.Tensor | None, ...] | None = None,
     source_row_pages: tuple[torch.Tensor | None, ...] | None = None,
     source_columns: tuple[int | None, ...] | None = None,
+    actual_bs_dev: torch.Tensor | None = None,
 ) -> None:
     """Fill existing decode buffers; return None.
 
@@ -347,10 +358,12 @@ def prepare_decode_tables(
     corresponding ``source_row_indices`` entry is supplied). ``tables``
     is the group's stacked int32 destination; int64 ``locations`` stores the trailing
     ``tokens_per_req`` write slots per request. ``lengths`` defines the padded
-    batch. Only ``actual_bs`` source rows are live. ``ratios`` counts logical
-    subpages; ``atom_pages_per_block`` gives their physical spacing, including
-    FlatKV padding. Both, ``pages`` and ``page_sizes`` are model-static geometry.
-    Each target is None or a disjoint
+    batch. Only ``actual_bs`` source rows are live (or the 1-element int32
+    device scalar ``actual_bs_dev`` when provided, enabling CUDA graphs to
+    serve any ``actual_bs <= padded_bs`` without recapture). ``ratios`` counts
+    logical subpages; ``atom_pages_per_block`` gives their physical spacing,
+    including FlatKV padding. Both, ``pages`` and ``page_sizes`` are
+    model-static geometry. Each target is None or a disjoint
     (length buffer, page table, length floor) tuple owned by its leaf. Destinations
     must not alias live sources or each other. Length floors <= 1 preserve the input.
     Optional ``source_row_indices`` gathers each live batch row ``r`` from
@@ -360,6 +373,14 @@ def prepare_decode_tables(
     """
     if locations.dtype != torch.int64:
         raise ValueError("write locations require an int64 destination")
+    if actual_bs_dev is not None and (
+        actual_bs_dev.dtype != torch.int32
+        or actual_bs_dev.numel() != 1
+        or actual_bs_dev.device != tables.device
+    ):
+        raise ValueError(
+            "actual_bs_dev must be a 1-element int32 tensor on tables' device"
+        )
     if source_row_indices is not None and len(source_row_indices) != len(sources):
         raise ValueError("source_row_indices must match sources length")
     if source_row_pages is not None and len(source_row_pages) != len(sources):
@@ -384,7 +405,12 @@ def prepare_decode_tables(
             torch_prepare_decode_tables,
         )
 
-        if has_slot_args or tables.device.type != "npu" or tables.dtype != torch.int32:
+        if (
+            has_slot_args
+            or actual_bs_dev is not None
+            or tables.device.type != "npu"
+            or tables.dtype != torch.int32
+        ):
             kernel = torch_prepare_decode_tables
     if kernel is None:
         kernel = select_kernel(
@@ -392,22 +418,32 @@ def prepare_decode_tables(
             "prepare_decode_tables",
             format_signature(tables=dense_tensor_format(tables.dtype)),
         )
-    if has_slot_args:
+    if has_slot_args or actual_bs_dev is not None:
+        extra: dict[str, object] = {}
+        if has_slot_args:
+            extra["source_row_indices"] = source_row_indices
+            extra["source_row_pages"] = source_row_pages
+            extra["source_columns"] = source_columns
+        if actual_bs_dev is not None and tables.is_cuda:
+            extra["actual_bs_dev"] = actual_bs_dev
+            eff_actual_bs = actual_bs
+        elif actual_bs_dev is not None:
+            eff_actual_bs = max(int(actual_bs_dev.item()), 0)
+        else:
+            eff_actual_bs = actual_bs
         kernel(
             sources,
             tables,
             locations,
             lengths,
-            actual_bs,
+            eff_actual_bs,
             tokens_per_req,
             ratios,
             atom_pages_per_block,
             pages,
             page_sizes,
             targets,
-            source_row_indices=source_row_indices,
-            source_row_pages=source_row_pages,
-            source_columns=source_columns,
+            **extra,
         )
     else:
         kernel(
@@ -450,8 +486,11 @@ def triton_prepare_decode_tables(
     source_row_indices=None,
     source_row_pages=None,
     source_columns=None,
+    actual_bs_dev=None,
 ):
     """Portable implementation of :func:`prepare_decode_tables`."""
+    if lengths.numel() == 0:
+        return
     row_indices_seq = (
         source_row_indices if source_row_indices is not None else (None,) * len(sources)
     )
@@ -497,6 +536,8 @@ def triton_prepare_decode_tables(
             sources, targets, row_indices_seq, row_pages_seq, columns_seq, strict=True
         )
     )
+    actual_bs_ptr = actual_bs_dev if actual_bs_dev is not None else lengths
+    use_actual_bs_ptr = 1 if actual_bs_dev is not None else 0
     _decode_tables_kernel[
         (lengths.numel(), len(ratios), triton.cdiv(tables.shape[2], 256))
     ](
@@ -507,7 +548,9 @@ def triton_prepare_decode_tables(
         locations,
         locations.stride(0),
         lengths,
+        actual_bs_ptr,
         actual_bs,
+        use_actual_bs_ptr,
         tokens_per_req,
         slot_mask,
         pages_mask,

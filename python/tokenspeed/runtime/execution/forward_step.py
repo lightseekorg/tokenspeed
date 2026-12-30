@@ -600,6 +600,20 @@ class ForwardStepRunner:
         self.last_graph_key: tuple[str, int] | None = None
         self._reported_query_graphs: set[tuple[str, int, int | None]] = set()
         self._decode_query_tokens: int | None = None
+        # Persistent device control pair [actual_bs, padded_bs] in CPU-backed
+        # runtime_states so in-graph decode refresh serves any actual_bs <= padded_bs
+        # with zero H2D in steady state and zero ordinary-pool occupancy on release.
+        with self.memory_saver_adapter.named_region("runtime_states"):
+            self._decode_step_ctrl = torch.zeros(
+                2, dtype=torch.int32, device=self.device
+            )
+        self._decode_step_ctrl_host: tuple[int, int] = (-1, -1)
+        self.in_graph_decode_refresh_enabled: bool = False
+        self.in_graph_decode_refresh_active: bool = False
+        self._published_group_ids: frozenset[str] = frozenset(
+            str(spec.group_id) for spec in token_to_kv_pool.arena.cache_group_specs
+        )
+        self._last_validated_block_tables: BatchBlockTables | None = None
         # TOKENSPEED_GRAPH_DEBUG=1: capture-time tensor-identity snapshots,
         # re-verified before every replay (graph_ptr_guard). Off by default —
         # replays then pay a single bool check.
@@ -783,6 +797,8 @@ class ForwardStepRunner:
         global global_graph_memory_pool
 
         self.reset_mega_moe_live_requests()
+        self.reset_decode_step_ctrl()
+        self._last_validated_block_tables = None
         if self.draft_overlap is not None:
             self.draft_overlap.release()
         self.graphs.clear()
@@ -999,6 +1015,31 @@ class ForwardStepRunner:
         self._set_mega_moe_live_requests((1, 1))
 
     @property
+    def decode_actual_bs_dev(self) -> torch.Tensor:
+        """1-element int32 device view holding live ``actual_bs`` for in-graph refresh."""
+        return self._decode_step_ctrl[:1]
+
+    def set_decode_step_ctrl(self, actual_bs: int, padded_bs: int) -> None:
+        """Update persistent ``[actual_bs, padded_bs]`` control buffer only on change."""
+        state = (int(actual_bs), int(padded_bs))
+        if self._decode_step_ctrl_host == state:
+            return
+        if state == (0, 0):
+            self._decode_step_ctrl.zero_()
+        else:
+            staged = torch.tensor(
+                state,
+                dtype=torch.int32,
+                pin_memory=self._decode_step_ctrl.is_cuda,
+            )
+            self._decode_step_ctrl.copy_(staged, non_blocking=True)
+        self._decode_step_ctrl_host = state
+
+    def reset_decode_step_ctrl(self) -> None:
+        """Invalidate the host shadow so the next decode step re-uploads control state."""
+        self._decode_step_ctrl_host = (-1, -1)
+
+    @property
     def decode_padding_slot(self) -> int:
         """Request-pool slot written into padded graph rows."""
         if self.config.spec_algo in ("DFLASH", "DSPARK"):
@@ -1093,6 +1134,8 @@ class ForwardStepRunner:
         finally:
             _is_capture_mode = False
             _is_cuda_graph_phase = False
+            self.in_graph_decode_refresh_active = False
+            self.reset_decode_step_ctrl()
             if self.drafter is not None:
                 self.drafter.set_decode_graph_query_extent(None)
             if self.capturable_grammar is not None:
@@ -1245,6 +1288,10 @@ class ForwardStepRunner:
                 self.input_buffers.state_write_padding_pool_index
             )
             self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
+            if self.in_graph_decode_refresh_enabled:
+                self.reset_decode_step_ctrl()
+                self.set_decode_step_ctrl(0, bs)
+                self.in_graph_decode_refresh_active = True
             run_once()
             # Finish stateful kernels before resetting the sampler.
             self.device_module.synchronize()
@@ -1356,6 +1403,7 @@ class ForwardStepRunner:
         self.reset_mega_moe_live_requests()
         global _is_cuda_graph_phase
         old_cuda_graph_phase = _is_cuda_graph_phase
+        old_in_graph_refresh = self.in_graph_decode_refresh_active
         _is_cuda_graph_phase = graph_phase
         try:
             for bs in batch_sizes:
@@ -1433,6 +1481,10 @@ class ForwardStepRunner:
                 )
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
                 self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
+                if self.in_graph_decode_refresh_enabled:
+                    self.reset_decode_step_ctrl()
+                    self.set_decode_step_ctrl(0, bs)
+                    self.in_graph_decode_refresh_active = True
                 self._capture_forward(bs, ctx, sampling_info)
                 self.device_module.synchronize()
                 self._capture_barrier()
@@ -1443,6 +1495,8 @@ class ForwardStepRunner:
                     self.sampling_backend.reset_capture_state()
         finally:
             _is_cuda_graph_phase = old_cuda_graph_phase
+            self.in_graph_decode_refresh_active = old_in_graph_refresh
+            self.reset_decode_step_ctrl()
 
     def placeholder_block_tables(self, bs: int) -> dict[str, torch.Tensor]:
         """Per-group placeholder tables for capture / idle / warmup forwards.
@@ -1738,6 +1792,7 @@ class ForwardStepRunner:
         extend_state_checkpoint_lens_cpu: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         block_tables: dict | None = None,
+        in_graph_decode_refresh: bool = False,
     ):
         """
         Unified forward entry point.
@@ -1770,6 +1825,15 @@ class ForwardStepRunner:
         share the tokens' rows on both paths.
         """
         use_graph = self._can_use_graph(bs, ctx)
+        if (
+            use_graph
+            and self.in_graph_decode_refresh_enabled
+            and not in_graph_decode_refresh
+        ):
+            # Captured decode graphs embed the in-graph metadata refresh; fall
+            # back to eager when this step cannot use it (e.g. decode_input_ids
+            # override or a dense fallback group).
+            use_graph = False
         captured = None
         padded_bs = self._padded_bs(bs, ctx) if use_graph else bs
 
@@ -1795,8 +1859,11 @@ class ForwardStepRunner:
                 ctx.output_layout = ForwardOutputLayout(
                     0, 0, padded_bs, self.max_tokens_per_req
                 )
-                if not self.input_buffers.decode_padding_matches(
-                    bs, padded_bs, self.decode_padding_slot
+                if (
+                    not in_graph_decode_refresh
+                    and not self.input_buffers.decode_padding_matches(
+                        bs, padded_bs, self.decode_padding_slot
+                    )
                 ):
                     self._pad_graph_inputs(bs, padded_bs)
                 # Execution slots take no padding pass: the fill uploads every row
@@ -1829,23 +1896,30 @@ class ForwardStepRunner:
             # metadata) would otherwise serve stale pages. The bs==0 idle replay
             # synthesizes placeholders downstream.
             if bs > 0 and not ctx.forward_mode.is_idle():
-                published = tuple(
-                    str(spec.group_id)
-                    for spec in self.token_to_kv_pool.arena.cache_group_specs
-                )
-                delivered = set(block_tables or {})
-                if isinstance(block_tables, BatchBlockTables):
-                    delivered |= set(block_tables.compact_windows) | set(
-                        block_tables.slot_tables
-                    )
-                missing = set(published) - delivered
-                if missing:
-                    raise RuntimeError(
-                        f"ForwardStepRunner: block_tables at bs={bs} "
-                        f"({ctx.forward_mode.name}) is missing published cache "
-                        f"groups {sorted(missing)} (delivered: "
-                        f"{sorted(delivered)})."
-                    )
+                if not (
+                    isinstance(block_tables, BatchBlockTables)
+                    and block_tables is self._last_validated_block_tables
+                ):
+                    delivered = set(block_tables or {})
+                    if isinstance(block_tables, BatchBlockTables):
+                        delivered |= set(block_tables.compact_windows) | set(
+                            block_tables.slot_tables
+                        )
+                    missing = self._published_group_ids - delivered
+                    if missing:
+                        raise RuntimeError(
+                            f"ForwardStepRunner: block_tables at bs={bs} "
+                            f"({ctx.forward_mode.name}) is missing published cache "
+                            f"groups {sorted(missing)} (delivered: "
+                            f"{sorted(delivered)})."
+                        )
+                    if (
+                        in_graph_decode_refresh
+                        and isinstance(block_tables, BatchBlockTables)
+                        and not block_tables
+                        and not block_tables.compact_windows
+                    ):
+                        self._last_validated_block_tables = block_tables
 
             verify_layout = None
             metadata_settle = settle
@@ -1894,18 +1968,22 @@ class ForwardStepRunner:
             # Both stay inside the selection scope so an overlapped agreement is
             # joined after the draft refresh, before the scope drains it.
             if ctx.forward_mode.is_decode():
-                self._prepare_decode_metadata(
-                    padded_bs,
-                    bs,
-                    req_pool_indices,
-                    seq_lens,
-                    forward_mode=ctx.forward_mode,
-                    use_graph=use_graph,
-                    settle=metadata_settle,
-                    block_tables=block_tables,
-                    verify_layout=verify_layout,
-                    resolve_verify_layout=resolve_verify_layout,
-                )
+                if in_graph_decode_refresh:
+                    self.set_decode_step_ctrl(bs, padded_bs)
+                    metadata_settle()
+                else:
+                    self._prepare_decode_metadata(
+                        padded_bs,
+                        bs,
+                        req_pool_indices,
+                        seq_lens,
+                        forward_mode=ctx.forward_mode,
+                        use_graph=use_graph,
+                        settle=metadata_settle,
+                        block_tables=block_tables,
+                        verify_layout=verify_layout,
+                        resolve_verify_layout=resolve_verify_layout,
+                    )
             else:
                 settle()
                 # Extend/mixed (and the never-in-practice eager idle): dynamic
@@ -1973,7 +2051,7 @@ class ForwardStepRunner:
                     f"full_query_capacity={padded_bs * self.max_tokens_per_req}, "
                     f"variant={graph_key[0]}"
                 )
-            if self._graph_debug:
+            if self._graph_debug and not in_graph_decode_refresh:
                 self._verify_graph_metadata(graph_key)
             if self.device == "npu":
                 self.update_npu_graph_lengths(graph, seq_lens)
@@ -2060,7 +2138,17 @@ class ForwardStepRunner:
         else:
             self._set_mega_moe_live_requests((1, 1))
             self.attn_backend.wait_pending_decode_prep()
-            result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
+            if in_graph_decode_refresh:
+                prev_active = self.in_graph_decode_refresh_active
+                self.in_graph_decode_refresh_active = True
+                try:
+                    result = self._forward_func(
+                        bs=bs, ctx=ctx, sampling_info=sampling_info
+                    )
+                finally:
+                    self.in_graph_decode_refresh_active = prev_active
+            else:
+                result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
         # Adaptive graphs can commit through their layout even without a
         # graph state writer. Ordinary forwards still publish acceptance here.

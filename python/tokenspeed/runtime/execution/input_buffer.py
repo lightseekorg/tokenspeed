@@ -98,6 +98,9 @@ class InputBuffers:
         self._verify_masks_dirty = False
         self._dirty_mrope_tokens: int = 0
         self._padded_decode_state: tuple[int, int, int] | None = None
+        self._steady_row_slots_key: tuple[tuple[int, ...], tuple[int, ...]] | None = (
+            None
+        )
         # Per-modality in-vocab draft tokens; when set, fill rewrites the
         # drafter-only shift-1 buffer's media pad ids in place so drafters
         # only ever see embeddable input ids.
@@ -447,6 +450,35 @@ class InputBuffers:
         self._fresh_execution_slots = self._row_slots[0, :0]
         self._row_slots[1:].copy_(self._dummy_row_slots)
         self._padded_decode_state = None
+        self._steady_row_slots_key = None
+
+    def steady_row_slots_match(
+        self,
+        req_pool_indices: tuple[int, ...],
+        execution_slots: tuple[int, ...],
+    ) -> bool:
+        """Whether device ``_row_slots`` already holds this exact decode membership."""
+        return self._steady_row_slots_key == (req_pool_indices, execution_slots)
+
+    def stage_steady_decode_noop(
+        self,
+        *,
+        req_pool_indices_host: tuple[int, ...],
+        execution_slots_host: tuple[int, ...],
+    ) -> bool:
+        """Skip row-slot H2D and pre-graph prep when steady decode runs in-graph."""
+        if (
+            not self.positions_buf.is_cuda
+            or self._dirty_mrope_tokens != 0
+            or self._steady_row_slots_key
+            != (req_pool_indices_host, execution_slots_host)
+        ):
+            return False
+        self.req_pool_indices_host = req_pool_indices_host
+        self.all_extends_mid_chunk = False
+        self._fresh_execution_slots = self._row_slots[0, :0]
+        self._padded_decode_state = None
+        return True
 
     def decode_padding_matches(
         self, bs: int, padded_bs: int, padding_slot: int
@@ -495,6 +527,8 @@ class InputBuffers:
         padded_bs: int | None = None,
         req_pool_padding_slot: int = 0,
         defer_decode_input_gather: bool = False,
+        defer_decode_input_prep: bool = False,
+        skip_row_slots_upload: bool = False,
     ):
         decode_ids, _ = self.stage_input_buffers(
             forward_op,
@@ -505,6 +539,8 @@ class InputBuffers:
             padded_bs=padded_bs,
             req_pool_padding_slot=req_pool_padding_slot,
             defer_decode_input_gather=defer_decode_input_gather,
+            defer_decode_input_prep=defer_decode_input_prep,
+            skip_row_slots_upload=skip_row_slots_upload,
         )
         return decode_ids
 
@@ -520,6 +556,8 @@ class InputBuffers:
         padded_bs: int | None = None,
         req_pool_padding_slot: int = 0,
         defer_decode_input_gather: bool = False,
+        defer_decode_input_prep: bool = False,
+        skip_row_slots_upload: bool = False,
     ):
         """The inputs the batch fixes on its own; a pending draft round reads
         and writes none of them (see ``load_round_inputs``). When supplied,
@@ -553,17 +591,33 @@ class InputBuffers:
         )
         if not packed_extend:
             if uniform_pure_decode:
-                # One H2D for row slots only; fused_decode_input_prep fills
-                # state_write_req_pool_indices_buf and input_lengths_buf in
-                # the same GPU launch, saving 2 small H2Ds and a CPU tensor.
-                (row_slots_cpu,) = self._bulk_pinned((3 * self.max_bs, torch.int64))
-                self._stage_row_slots(
-                    row_slots_cpu,
-                    fresh_execution_slots,
-                    execution_slots,
-                    req_pool_indices,
+                execution_slots_tuple = tuple(execution_slots)
+                can_skip_row_slots = (
+                    skip_row_slots_upload
+                    and self.positions_buf.is_cuda
+                    and not fresh_execution_slots
+                    and self._steady_row_slots_key
+                    == (self.req_pool_indices_host, execution_slots_tuple)
                 )
+                if can_skip_row_slots:
+                    self._fresh_execution_slots = self._row_slots[0, :0]
+                else:
+                    # One H2D for row slots only; fused_decode_input_prep fills
+                    # state_write_req_pool_indices_buf and input_lengths_buf in
+                    # the same GPU launch, saving 2 small H2Ds and a CPU tensor.
+                    (row_slots_cpu,) = self._bulk_pinned((3 * self.max_bs, torch.int64))
+                    self._stage_row_slots(
+                        row_slots_cpu,
+                        fresh_execution_slots,
+                        execution_slots,
+                        req_pool_indices,
+                    )
+                    self._steady_row_slots_key = (
+                        self.req_pool_indices_host,
+                        execution_slots_tuple,
+                    )
             else:
+                self._steady_row_slots_key = None
                 row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
                     (3 * self.max_bs, torch.int64),
                     (len(input_lengths), torch.int32),
@@ -687,6 +741,9 @@ class InputBuffers:
         elif num_extends == 0 and batch_size > 0:
             width = total_tokens // batch_size
             if uniform_pure_decode and self.positions_buf.is_cuda:
+                if defer_decode_input_prep and self._dirty_mrope_tokens == 0:
+                    self._padded_decode_state = None
+                    return decode_input_ids, None
                 eff_padded_bs = max(batch_size, padded_bs or batch_size)
                 eff_padded_tokens = eff_padded_bs * width
                 clear_mrope_tokens = min(self._dirty_mrope_tokens, self.max_num_tokens)
@@ -825,6 +882,7 @@ class InputBuffers:
         # execution-slot tail needs none: _stage_row_slots uploads it.
         if packed_extend:
             self._padded_decode_state = None
+            self._steady_row_slots_key = None
             self._dirty_mrope_tokens = min(total_tokens, self._dirty_mrope_tokens)
             return decode_input_ids, rebound_slots
         self._padded_decode_state = None
@@ -990,6 +1048,9 @@ class InputBuffers:
             input_lengths_out=input_lengths_scratch,
         )
         if device.type == "cuda":
+            input_ids_scratch = torch.ones((1,), dtype=torch.int32, device=device)
+            mrope_scratch = torch.zeros((3, 1), dtype=torch.int64, device=device)
+            actual_bs_scratch = torch.ones((1,), dtype=torch.int32, device=device)
             fused_decode_input_prep_padded(
                 req_pool_indices=req_pool_scratch,
                 valid_cache_lengths=valid_cache_lengths,
@@ -997,9 +1058,30 @@ class InputBuffers:
                 seq_lens=seq_lens_scratch,
                 state_write_req_pool_indices=state_write_scratch,
                 input_lengths=input_lengths_scratch,
-                input_ids=torch.ones((1,), dtype=torch.int32, device=device),
-                mrope_positions=torch.zeros((3, 1), dtype=torch.int64, device=device),
+                input_ids=input_ids_scratch,
+                mrope_positions=mrope_scratch,
                 actual_bs=1,
+                padded_bs=1,
+                clear_bs=1,
+                clear_tokens=1,
+                clear_input_lengths=1,
+                clear_mrope_tokens=0,
+                input_ids_clear_start=1,
+                uniform_input_length=1,
+                req_pool_padding_slot=0,
+                state_write_padding_slot=self.state_write_padding_pool_index,
+            )
+            fused_decode_input_prep_padded(
+                req_pool_indices=req_pool_scratch,
+                valid_cache_lengths=valid_cache_lengths,
+                positions=positions_scratch,
+                seq_lens=seq_lens_scratch,
+                state_write_req_pool_indices=state_write_scratch,
+                input_lengths=input_lengths_scratch,
+                input_ids=input_ids_scratch,
+                mrope_positions=mrope_scratch,
+                actual_bs=0,
+                actual_bs_dev=actual_bs_scratch,
                 padded_bs=1,
                 clear_bs=1,
                 clear_tokens=1,
@@ -1035,6 +1117,7 @@ class InputBuffers:
             self._pad_tape.run({Reg.TOKENS: 0, Reg.BS: 0})
             self._dirty_mrope_tokens = 0
             self._padded_decode_state = None
+            self._steady_row_slots_key = None
 
     def _prepare_decode_handoff(
         self,
