@@ -97,7 +97,9 @@ probability materialization when rows use finite small Top-K
   token ID and sampled with Philox4x32-10.
 * **Exact `verify()` Top-K-first then Top-P + sparse chain rejection**:
   `_small_k_verify_merge_renorm_kernel` applies Top-K first (lowest-index
-  tie-broken, canonical one-hot for `top_k == 1`) then Top-P renormalization
+  tie-broken, canonical one-hot for `top_k == 1`, selecting the maximum raw
+  logit when `greedy_raw_logit_argmax=True` to match deferred large-vocabulary
+  verification or FP32 probabilities otherwise) then Top-P renormalization
   over the `<= 128` candidates. `_small_k_sparse_chain_verify_kernel` checks
   acceptance and draws the residual `max(p - q, 0)` or bonus token using at
   most `K` scalar 64-bit gathers from `draft_probs`, sorted in ascending

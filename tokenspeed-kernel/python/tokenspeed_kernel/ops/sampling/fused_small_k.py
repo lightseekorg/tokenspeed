@@ -166,6 +166,7 @@ def fused_small_k_chain_verify(
     max_k: int,
     reject_draft_prob_threshold: float,
     seed_unscored_argmax: bool,
+    greedy_raw_logit_argmax: bool,
     enable_pdl: bool | None,
 ) -> None:
     """Verify draft chains directly from target logits under Top-K-first then Top-P.
@@ -191,6 +192,9 @@ def fused_small_k_chain_verify(
         reject_draft_prob_threshold: Sentinel cutoff (``>= 1.0``).
         seed_unscored_argmax: Whether to pre-seed ``predicts`` with each row's
             top-1 token ID (used when output logprobs are enabled).
+        greedy_raw_logit_argmax: When True, ``top_k == 1`` rows select the
+            lowest-index maximum raw logit (matching deferred large-vocabulary
+            verification) rather than ranking FP32 softmax probabilities.
         enable_pdl: Explicit PDL override, or None to follow ``pdl_enabled()``.
     """
     if (
@@ -300,6 +304,7 @@ def fused_small_k_chain_verify(
         max_k=max_k,
         reject_draft_prob_threshold=reject_draft_prob_threshold,
         seed_unscored_argmax=seed_unscored_argmax,
+        greedy_raw_logit_argmax=bool(greedy_raw_logit_argmax),
         enable_pdl=resolve_enable_pdl(enable_pdl),
     )
 

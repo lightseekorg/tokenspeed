@@ -64,6 +64,7 @@ from tokenspeed_kernel.ops.sampling.flashinfer import (
     top_p_renorm_prob,
     try_verify_softmax,
     try_verify_softmax_deferred,
+    verify_softmax_deferred_supports,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
     gather_and_expand_scalars,
@@ -769,6 +770,27 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         self._fused_small_k_sample_warmed_dtypes.add(row_logits.dtype)
 
+    def _fused_small_k_greedy_raw_logit_argmax(
+        self,
+        logits: torch.Tensor,
+        *,
+        can_defer: bool,
+    ) -> bool:
+        """Whether fused small-K verify selects K=1 winners from raw logits.
+
+        Matches the default chain route so adding an unfiltered peer never
+        changes a greedy token: use raw-logit argmax when the default route
+        would run deferred verification or the small-vocab non-fused filter,
+        and FP32-probability ranking otherwise.
+        """
+        if not self._uses_fused_filter(logits):
+            return True
+        return (
+            can_defer
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+            and verify_softmax_deferred_supports(logits)
+        )
+
     def warmup_verify_sampling(
         self,
         logits: torch.Tensor | None,
@@ -807,35 +829,61 @@ class FlashInferSamplingBackend(SamplingBackend):
             top_p=self._top_p_pool,
             n=num_tokens_per_req,
         )
+        candidates = torch.zeros(
+            (1, num_tokens_per_req), dtype=torch.int32, device=device
+        )
+        coins = torch.full(
+            (1, num_tokens_per_req),
+            0.5,
+            dtype=self._coins_buf.dtype,
+            device=device,
+        )
+        final_coins = torch.full(
+            (1,), 0.5, dtype=self._final_coins_buf.dtype, device=device
+        )
+        draft_pool_indices = torch.zeros((1,), dtype=torch.int32, device=device)
+        predicts = torch.empty((num_tokens_per_req,), dtype=torch.int32, device=device)
+        accept_index = torch.full(
+            (1, num_tokens_per_req), -1, dtype=torch.int32, device=device
+        )
+        accept_token_num = torch.empty((1,), dtype=torch.int32, device=device)
+        can_defer = (
+            not self.config.enable_output_logprobs
+            and deferred_chain_verify_supports(
+                predicts=predicts,
+                accept_index=accept_index,
+                accept_token_num=accept_token_num,
+                candidates=candidates,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=final_coins,
+                logits=verify_logits,
+                draft_probs=raw_draft_probs,
+                threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+                threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+                use_draft_prob=True,
+                reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                draft_pool_indices=draft_pool_indices,
+            )
+        )
         fused_small_k_chain_verify(
             logits=verify_logits,
             temperatures=temperatures,
             top_ks=top_ks,
             top_ps=top_ps,
-            candidates=torch.zeros(
-                (1, num_tokens_per_req), dtype=torch.int32, device=device
-            ),
-            coins=torch.full(
-                (1, num_tokens_per_req),
-                0.5,
-                dtype=self._coins_buf.dtype,
-                device=device,
-            ),
-            final_coins=torch.full(
-                (1,), 0.5, dtype=self._final_coins_buf.dtype, device=device
-            ),
+            candidates=candidates,
+            coins=coins,
+            final_coins=final_coins,
             draft_probs=raw_draft_probs,
-            draft_pool_indices=torch.zeros((1,), dtype=torch.int32, device=device),
-            predicts=torch.empty(
-                (num_tokens_per_req,), dtype=torch.int32, device=device
-            ),
-            accept_index=torch.full(
-                (1, num_tokens_per_req), -1, dtype=torch.int32, device=device
-            ),
-            accept_token_num=torch.empty((1,), dtype=torch.int32, device=device),
+            draft_pool_indices=draft_pool_indices,
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
             max_k=FUSED_SMALL_K_MAX_K,
             reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
             seed_unscored_argmax=self.config.enable_output_logprobs,
+            greedy_raw_logit_argmax=self._fused_small_k_greedy_raw_logit_argmax(
+                verify_logits, can_defer=can_defer
+            ),
             enable_pdl=None,
         )
         self._fused_small_k_verify_warmed_dtypes.add(verify_logits.dtype)
@@ -1368,6 +1416,35 @@ class FlashInferSamplingBackend(SamplingBackend):
                 and raw_draft_probs is not None
                 and fused_small_k_supports(logits, num_draft=n)
             )
+            use_chain_draft_pool = (
+                use_draft_prob
+                and raw_draft_q is None
+                and not (self._block_verify and not synthetic)
+            )
+            draft_pool_indices = (
+                self._req_pool_indices_for_kernels(pool_indices, bs)
+                if use_chain_draft_pool
+                else None
+            )
+            can_defer = (
+                use_chain_draft_pool
+                and not self.config.enable_output_logprobs
+                and deferred_chain_verify_supports(
+                    predicts=predict,
+                    accept_index=accept_index,
+                    accept_token_num=accept_length,
+                    candidates=candidates,
+                    uniform_samples=coins,
+                    uniform_samples_for_final_sampling=final_coins,
+                    logits=logits,
+                    draft_probs=raw_draft_probs,
+                    threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+                    threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+                    use_draft_prob=use_draft_prob,
+                    reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                    draft_pool_indices=draft_pool_indices,
+                )
+            )
             target_probs: torch.Tensor | None = None
             deferred_target = None
             if use_fused_small_k_verify:
@@ -1381,48 +1458,20 @@ class FlashInferSamplingBackend(SamplingBackend):
                     coins=coins,
                     final_coins=final_coins,
                     draft_probs=raw_draft_probs,
-                    draft_pool_indices=self._req_pool_indices_for_kernels(
-                        pool_indices, bs
-                    ),
+                    draft_pool_indices=draft_pool_indices,
                     predicts=predict,
                     accept_index=accept_index,
                     accept_token_num=accept_length,
                     max_k=FUSED_SMALL_K_MAX_K,
                     reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
                     seed_unscored_argmax=self.config.enable_output_logprobs,
+                    greedy_raw_logit_argmax=self._fused_small_k_greedy_raw_logit_argmax(
+                        logits, can_defer=can_defer
+                    ),
                     enable_pdl=None,
                 )
                 self._fused_small_k_verify_warmed_dtypes.add(logits.dtype)
             else:
-                use_chain_draft_pool = (
-                    use_draft_prob
-                    and raw_draft_q is None
-                    and not (self._block_verify and not synthetic)
-                )
-                draft_pool_indices = (
-                    self._req_pool_indices_for_kernels(pool_indices, bs)
-                    if use_chain_draft_pool
-                    else None
-                )
-                can_defer = (
-                    use_chain_draft_pool
-                    and not self.config.enable_output_logprobs
-                    and deferred_chain_verify_supports(
-                        predicts=predict,
-                        accept_index=accept_index,
-                        accept_token_num=accept_length,
-                        candidates=candidates,
-                        uniform_samples=coins,
-                        uniform_samples_for_final_sampling=final_coins,
-                        logits=logits,
-                        draft_probs=raw_draft_probs,
-                        threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
-                        threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
-                        use_draft_prob=use_draft_prob,
-                        reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
-                        draft_pool_indices=draft_pool_indices,
-                    )
-                )
                 target_probs, deferred_target = (
                     self._native_verify_probabilities_for_chain(
                         logits,

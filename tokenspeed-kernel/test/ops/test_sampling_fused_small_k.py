@@ -181,6 +181,7 @@ def test_fused_small_k_chain_verify_matches_baseline(k_list, p_list, dtype):
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     assert torch.equal(ref_len, got_len)
@@ -311,6 +312,7 @@ def test_fused_small_k_verify_fallback_tie_overflow_ascending_id():
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     assert acc_len.tolist() == [3, 0, 0]
@@ -359,6 +361,7 @@ def test_fused_small_k_verify_top_p_one_keeps_tiny_weight(top_k):
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     assert acc_len[0].item() == 3
@@ -420,6 +423,7 @@ def test_fused_small_k_verify_fp32_prob_tie_break(dtype, val0):
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     assert acc_len.tolist() == [3, 0]
@@ -428,12 +432,17 @@ def test_fused_small_k_verify_fp32_prob_tie_break(dtype, val0):
     assert pred[4].item() in (0, 1)
 
 
-def test_fused_small_k_verify_k1_consistent_with_later_row_overflow():
-    """Verify K=1 FP32 tie-breaking is identical on fast path and fallback path."""
+@pytest.mark.parametrize("greedy_raw_logit_argmax", [False, True])
+def test_fused_small_k_verify_k1_consistent_with_later_row_overflow(
+    greedy_raw_logit_argmax: bool,
+):
+    """Verify K=1 winner selection is identical on fast path and overflow fallback."""
     device = torch.device("cuda")
     vocab = 32768
     bs, n = 1, 4
-    # Row 0: [-1e-8, 0.0] + masked -> FP32 weights both round to 1.0, winner is ID 0.
+    # Row 0: [-1e-8, 0.0] + masked:
+    # - FP32 prob ranking rounds both weights to 1.0 -> accepts draft ID 0.
+    # - Raw-logit ranking selects ID 1 -> rejects draft ID 0 and emits ID 1.
     logits_fast = torch.full(
         (n, vocab), -float("inf"), dtype=torch.float32, device=device
     )
@@ -475,13 +484,46 @@ def test_fused_small_k_verify_k1_consistent_with_later_row_overflow():
             max_k=FUSED_SMALL_K_MAX_K,
             reject_draft_prob_threshold=1.01,
             seed_unscored_argmax=False,
+            greedy_raw_logit_argmax=greedy_raw_logit_argmax,
             enable_pdl=False,
         )
         results.append((acc_len[0].item(), pred.tolist()))
 
-    # Both paths must accept draft ID 0 on row 0 (and all 3 steps).
-    assert results[0] == (3, [0, 0, 0, 0])
-    assert results[1] == (3, [0, 0, 0, 0])
+    if greedy_raw_logit_argmax:
+        assert results[0] == (0, [1, 0, 0, 0])
+        assert results[1] == (0, [1, 0, 0, 0])
+        # Exact tie on raw logits still selects the lowest ID (0) on both paths.
+        tie_fast = logits_fast.clone()
+        tie_fast[0, 0] = 0.0
+        tie_overflow = tie_fast.clone()
+        tie_overflow[1, :] = 0.0
+        for logits in (tie_fast, tie_overflow):
+            pred = torch.zeros(n, dtype=torch.int32, device=device)
+            acc_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+            acc_len = torch.zeros(bs, dtype=torch.int32, device=device)
+            fused_small_k_chain_verify(
+                logits=logits,
+                temperatures=temps,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                candidates=candidates,
+                coins=coins,
+                final_coins=final_coins,
+                draft_probs=draft_probs,
+                draft_pool_indices=None,
+                predicts=pred,
+                accept_index=acc_idx,
+                accept_token_num=acc_len,
+                max_k=FUSED_SMALL_K_MAX_K,
+                reject_draft_prob_threshold=1.01,
+                seed_unscored_argmax=False,
+                greedy_raw_logit_argmax=True,
+                enable_pdl=False,
+            )
+            assert (acc_len[0].item(), pred.tolist()) == (3, [0, 0, 0, 0])
+    else:
+        assert results[0] == (3, [0, 0, 0, 0])
+        assert results[1] == (3, [0, 0, 0, 0])
 
 
 @pytest.mark.skipif(
@@ -561,6 +603,7 @@ def test_fused_small_k_verify_normalization_induced_tie_matches_native():
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     assert got_len.tolist()[:2] == [3, 0]
@@ -668,6 +711,7 @@ def test_fused_small_k_verify_sparse_grammar_row_stays_on_fast_path():
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     assert acc_len[0].item() == 3
@@ -694,6 +738,7 @@ def test_fused_small_k_verify_sparse_grammar_row_stays_on_fast_path():
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     assert acc_len[0].item() == 0
@@ -738,6 +783,7 @@ def test_fused_small_k_verify_fallback_seed_unscored_argmax():
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=True,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     assert acc_len[0].item() == 0
@@ -783,6 +829,7 @@ def test_fused_small_k_chain_verify_validates_draft_probs_batch_size():
                 max_k=FUSED_SMALL_K_MAX_K,
                 reject_draft_prob_threshold=1.01,
                 seed_unscored_argmax=False,
+                greedy_raw_logit_argmax=False,
                 enable_pdl=False,
             )
 
@@ -839,6 +886,7 @@ def test_fused_small_k_no_recompile_across_runtime_shapes():
             max_k=FUSED_SMALL_K_MAX_K,
             reject_draft_prob_threshold=1.01,
             seed_unscored_argmax=False,
+            greedy_raw_logit_argmax=False,
             enable_pdl=False,
         )
 
@@ -912,6 +960,7 @@ def test_fused_small_k_cuda_graph_mixed_replay():
             max_k=FUSED_SMALL_K_MAX_K,
             reject_draft_prob_threshold=1.01,
             seed_unscored_argmax=False,
+            greedy_raw_logit_argmax=False,
             enable_pdl=False,
         )
 
@@ -988,6 +1037,7 @@ def test_fused_small_k_chain_verify_int64_far_end_draft_pool():
         max_k=FUSED_SMALL_K_MAX_K,
         reject_draft_prob_threshold=1.01,
         seed_unscored_argmax=False,
+        greedy_raw_logit_argmax=False,
         enable_pdl=False,
     )
     torch.cuda.synchronize()
@@ -1255,6 +1305,7 @@ def test_fused_small_k_verify_profile_params_avoid_fallback():
         NUM_DRAFT=n,
         IS_16BIT=True,
         IS_BF16=True,
+        GREEDY_RAW_LOGIT_ARGMAX=False,
         ENABLE_PDL=False,
         num_warps=4,
     )

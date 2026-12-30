@@ -623,6 +623,7 @@ def _small_k_verify_merge_renorm_kernel(
     NUM_DRAFT: tl.constexpr,
     IS_16BIT: tl.constexpr,
     IS_BF16: tl.constexpr,
+    GREEDY_RAW_LOGIT_ARGMAX: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     """Merge Top-K candidates and apply exact Top-K-first then Top-P renormalization."""
@@ -678,10 +679,15 @@ def _small_k_verify_merge_renorm_kernel(
 
     inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
     zero_inv_t = inv_t == 0.0
+    if GREEDY_RAW_LOGIT_ARGMAX:
+        use_raw_logit_rank = zero_inv_t | (k == 1)
+    else:
+        use_raw_logit_rank = zero_inv_t
 
-    # Rank candidates by FP32 unnormalized probability weight descending, then
-    # ascending token ID (matching native softmax -> fused_topk_topp_renorm).
-    if zero_inv_t:
+    # Rank candidates by raw logit descending (for temp == 0 or deferred-compatible
+    # K == 1) or by FP32 unnormalized probability weight descending, breaking ties
+    # by ascending token ID.
+    if use_raw_logit_rank:
         p0 = k0
         u0 = tl.zeros((MERGE_BLOCK,), dtype=tl.uint32)
     else:
@@ -700,7 +706,7 @@ def _small_k_verify_merge_renorm_kernel(
         idx = pos + offs
         m_next = idx < cnt
         k_next = tl.load(row_base + idx.to(tl.int64), mask=m_next, other=-1)
-        if zero_inv_t:
+        if use_raw_logit_rank:
             p_next = k_next
         else:
             v_next = _decode_key_value(k_next >> 24, IS_16BIT, IS_BF16)
@@ -730,7 +736,7 @@ def _small_k_verify_merge_renorm_kernel(
     # tie winners at the Top-K (or Top-P) boundary. Route rows with any near-ULP
     # neighbor (<= 16 ULPs) to _small_k_fallback_verify_kernel so they are ranked
     # using the exact full-row normalized FP32 probabilities.
-    if not zero_inv_t:
+    if not use_raw_logit_rank:
         u_top = tl.where(
             present,
             (best >> 24).to(tl.uint32),
@@ -791,7 +797,7 @@ def _small_k_verify_merge_renorm_kernel(
             return
 
     if k == 1:
-        # Exact canonical one-hot at lowest-index FP32-probability argmax.
+        # Exact canonical one-hot at the rank-0 winner (raw logit or FP32 prob).
         probs = tl.where(ranks == 0, 1.0, 0.0)
         ids = tl.where(ranks == 0, gcol, vocab_size)
     else:
@@ -979,18 +985,18 @@ def _fallback_row_argmax(
     tiles: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Find lowest-index argmax token ID for one logits row."""
+    """Find lowest-index maximum non-NaN raw logit token ID (vocab_size if all-NaN)."""
     best_val = tl.full((), -float("inf"), tl.float32)
-    best_col = tl.full((), 0, tl.int32)
+    best_col = tl.full((), vocab_size, tl.int32)
     for t in tl.range(0, tiles):
         cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
         valid = cols < vocab_size
-        x = tl.load(row_base + cols.to(tl.int64), mask=valid, other=-float("inf")).to(
+        x = tl.load(row_base + cols.to(tl.int64), mask=valid, other=float("nan")).to(
             tl.float32
         )
-        t_max = tl.max(x, axis=0)
+        t_max = tl.max(tl.where(x == x, x, -float("inf")), axis=0)
         t_col = tl.min(tl.where(valid & (x == t_max), cols, vocab_size), axis=0)
-        better = (t_max > best_val) & (t_col < vocab_size)
+        better = (t_col < vocab_size) & ((best_col == vocab_size) | (t_max > best_val))
         best_val = tl.where(better, t_max, best_val)
         best_col = tl.where(better, t_col, best_col)
     return best_col
@@ -1005,14 +1011,20 @@ def _fallback_verify_row_filter(
     vocab_size: tl.constexpr,
     tiles: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    GREEDY_RAW_LOGIT_ARGMAX: tl.constexpr,
 ):
     """Compute exact Top-K (ascending-ID tie-broken) then Top-P filter parameters."""
     inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
     zero_inv_t = inv_t == 0.0
     eff_k = tl.where((k <= 0) | (k > vocab_size), vocab_size, k)
 
-    # Exact canonical one-hot for K == 1 with temp == 0 (raw-logit argmax).
-    if (eff_k == 1) & zero_inv_t:
+    # Exact canonical one-hot for K == 1 when raw-logit argmax is selected
+    # (temp == 0 or deferred-compatible greedy verification).
+    if GREEDY_RAW_LOGIT_ARGMAX:
+        use_raw_greedy = eff_k == 1
+    else:
+        use_raw_greedy = (eff_k == 1) & zero_inv_t
+    if use_raw_greedy:
         argmax_col = _fallback_row_argmax(row_base, vocab_size, tiles, BLOCK_V)
         return (
             tl.full((), 0.0, tl.float32),
@@ -1057,41 +1069,41 @@ def _fallback_verify_row_filter(
     inv_z = tl.where((gmax != -float("inf")) & (gsum > 0.0), 1.0 / gsum, 0.0)
     gshift = tl.where(zero_inv_t, 0.0, gmax)
 
-    # For K == 1 with temp > 0, use the exact same FP32 normalized probability
-    # ordering and lowest-ID tie-break as native softmax -> fused_topk_topp_renorm
-    # and _small_k_verify_merge_renorm_kernel (preventing a later overflowing row
-    # from changing an earlier row's K == 1 winner).
-    if eff_k == 1:
-        best_p = tl.full((), -1.0, tl.float32)
-        best_col = tl.full((), 0, tl.int32)
-        for t in tl.range(0, tiles):
-            cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-            valid = cols < vocab_size
-            x = tl.load(
-                row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
-            ).to(tl.float32)
-            p = tl.where(
-                valid & (x != -float("inf")),
-                tl.exp2((x - gshift) * inv_t) * inv_z,
-                0.0,
+    # For K == 1 with temp > 0 when raw-logit argmax is disabled, use the exact
+    # same FP32 normalized probability ordering and lowest-ID tie-break as
+    # native softmax -> fused_topk_topp_renorm and _small_k_verify_merge_renorm_kernel.
+    if not GREEDY_RAW_LOGIT_ARGMAX:
+        if eff_k == 1:
+            best_p = tl.full((), -1.0, tl.float32)
+            best_col = tl.full((), 0, tl.int32)
+            for t in tl.range(0, tiles):
+                cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                valid = cols < vocab_size
+                x = tl.load(
+                    row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+                ).to(tl.float32)
+                p = tl.where(
+                    valid & (x != -float("inf")),
+                    tl.exp2((x - gshift) * inv_t) * inv_z,
+                    0.0,
+                )
+                t_max = tl.max(tl.where(valid, p, -1.0), axis=0)
+                t_col = tl.min(tl.where(valid & (p == t_max), cols, vocab_size), axis=0)
+                better = (t_max > best_p) & (t_col < vocab_size)
+                best_p = tl.where(better, t_max, best_p)
+                best_col = tl.where(better, t_col, best_col)
+            return (
+                gshift,
+                inv_t,
+                zero_inv_t,
+                inv_z,
+                tl.full((), 0.0, tl.float32),
+                tl.full((), vocab_size, tl.int32),
+                tl.full((), 0.0, tl.float32),
+                tl.full((), vocab_size, tl.int32),
+                tl.full((), 1.0, tl.float32),
+                best_col,
             )
-            t_max = tl.max(tl.where(valid, p, -1.0), axis=0)
-            t_col = tl.min(tl.where(valid & (p == t_max), cols, vocab_size), axis=0)
-            better = (t_max > best_p) & (t_col < vocab_size)
-            best_p = tl.where(better, t_max, best_p)
-            best_col = tl.where(better, t_col, best_col)
-        return (
-            gshift,
-            inv_t,
-            zero_inv_t,
-            inv_z,
-            tl.full((), 0.0, tl.float32),
-            tl.full((), vocab_size, tl.int32),
-            tl.full((), 0.0, tl.float32),
-            tl.full((), vocab_size, tl.int32),
-            tl.full((), 1.0, tl.float32),
-            best_col,
-        )
     u_inv_z = tl.minimum(
         tl.maximum(inv_z, 0.0).to(tl.uint32, bitcast=True),
         tl.full((), 0x40000000, tl.uint32),
@@ -1346,6 +1358,7 @@ def _small_k_fallback_verify_kernel(
     HAS_POOL_IDX: tl.constexpr,
     SEED_UNSCORED_ARGMAX: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    GREEDY_RAW_LOGIT_ARGMAX: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     """Zero-sync fallback verify for requests outside finite small-K or on candidate overflow."""
@@ -1403,10 +1416,21 @@ def _small_k_fallback_verify_kernel(
                     surv_mass,
                     only_col,
                 ) = _fallback_verify_row_filter(
-                    row_base, temp, k, top_p, vocab_size, tiles, BLOCK_V
+                    row_base,
+                    temp,
+                    k,
+                    top_p,
+                    vocab_size,
+                    tiles,
+                    BLOCK_V,
+                    GREEDY_RAW_LOGIT_ARGMAX,
                 )
                 if only_col >= 0:
-                    t_prob = tl.where(draft_id == only_col.to(tl.int64), 1.0, 0.0)
+                    t_prob = tl.where(
+                        (only_col < vocab_size) & (draft_id == only_col.to(tl.int64)),
+                        1.0,
+                        0.0,
+                    )
                 else:
                     xd = tl.load(row_base + draft_id).to(tl.float32)
                     pd = tl.where(
@@ -1458,7 +1482,14 @@ def _small_k_fallback_verify_kernel(
         surv_mass,
         only_col,
     ) = _fallback_verify_row_filter(
-        row_base, temp, k, top_p, vocab_size, tiles, BLOCK_V
+        row_base,
+        temp,
+        k,
+        top_p,
+        vocab_size,
+        tiles,
+        BLOCK_V,
+        GREEDY_RAW_LOGIT_ARGMAX,
     )
 
     inv_surv = tl.where(surv_mass > 0.0, 1.0 / surv_mass, 0.0)
@@ -1466,7 +1497,9 @@ def _small_k_fallback_verify_kernel(
     draft_base = draft_probs_ptr + slot * dp_slot_stride + acc64 * dp_step_stride
 
     if only_col >= 0:
-        if is_residual:
+        if only_col >= vocab_size:
+            sampled = tl.full((), vocab_size - 1, tl.int32)
+        elif is_residual:
             dp_only = tl.load(draft_base + only_col.to(tl.int64)).to(tl.float32)
             dp_only = tl.where(dp_only > reject_thresh, 0.0, dp_only)
             sampled = tl.where(
@@ -1565,7 +1598,10 @@ def _small_k_fallback_verify_kernel(
                 best_col = _fallback_row_argmax(
                     unscored_base, vocab_size, tiles, BLOCK_V
                 )
-                tl.store(predicts_ptr + base_idx + j, best_col)
+                tl.store(
+                    predicts_ptr + base_idx + j,
+                    tl.where(best_col < vocab_size, best_col, 0),
+                )
 
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -1733,6 +1769,7 @@ def triton_fused_small_k_chain_verify(
     max_k: int,
     reject_draft_prob_threshold: float,
     seed_unscored_argmax: bool,
+    greedy_raw_logit_argmax: bool,
     enable_pdl: bool,
 ) -> None:
     """Direct-from-logits small-K Top-K/Top-P renorm + sparse chain verification."""
@@ -1821,6 +1858,7 @@ def triton_fused_small_k_chain_verify(
             NUM_DRAFT=num_draft,
             IS_16BIT=is_16,
             IS_BF16=is_bf16,
+            GREEDY_RAW_LOGIT_ARGMAX=greedy_raw_logit_argmax,
             ENABLE_PDL=enable_pdl,
             num_warps=4,
             **pdl_kw,
@@ -1872,6 +1910,7 @@ def triton_fused_small_k_chain_verify(
             HAS_POOL_IDX=has_pool,
             SEED_UNSCORED_ARGMAX=seed_unscored_argmax,
             BLOCK_V=_FUSED_SMALL_K_FALLBACK_BLOCK,
+            GREEDY_RAW_LOGIT_ARGMAX=greedy_raw_logit_argmax,
             ENABLE_PDL=enable_pdl,
             num_warps=4,
             **pdl_kw,

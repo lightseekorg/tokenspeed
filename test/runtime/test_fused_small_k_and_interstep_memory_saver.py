@@ -812,6 +812,176 @@ def test_flashinfer_small_k_auto_routing():
         ), f"{k.fn.__name__} compiled {mock.call_count} time(s) on first live FP32 forward"
 
 
+def test_flashinfer_small_k_greedy_parity_with_unfiltered_peer():
+    """Adding an unfiltered peer must not change a greedy token across fused and default routes."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
+    from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
+        _small_k_fallback_verify_kernel,
+        _small_k_verify_merge_renorm_kernel,
+    )
+
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DEFAULT,
+        SamplingBackendConfig,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    global_server_args_dict.update(
+        numerics="auto",
+        enable_memory_saver=False,
+        speculative_rejection_sample_method="standard",
+    )
+
+    def _norm(sp: SamplingParams) -> SamplingParams:
+        sp.normalize(None)
+        return sp
+
+    width, pool = 4, 8
+    for vocab, enable_output_logprobs in (
+        (65536, False),
+        (65536, True),
+        (32768, False),
+    ):
+        cfg = SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order="blockwise",
+            enable_packed_verify=False,
+            enable_output_logprobs=enable_output_logprobs,
+            max_bs=4,
+            max_draft_tokens_per_req=width,
+            max_req_pool_size=pool,
+            vocab_size=vocab,
+            device="cuda",
+        )
+        backend = FlashInferSamplingBackend(cfg)
+        states = RuntimeStates(pool, vocab, vocab, width, "cuda")
+        states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+        states.draft_probs.zero_()
+        states.draft_probs[1, :, 0] = 0.5
+        states.draft_probs[2, :, 0] = 0.5
+
+        sp_greedy = _norm(SamplingParams(temperature=1.0, top_k=1, top_p=1.0, seed=0))
+        sp_unfiltered = _norm(
+            SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, seed=7)
+        )
+
+        base_logits = torch.full(
+            (width, vocab), float("-inf"), dtype=torch.float32, device="cuda"
+        )
+        base_logits[0, 0] = -1e-8
+        base_logits[0, 1] = 0.0
+        base_logits[1:, 0] = 0.0
+
+        overflow_logits = base_logits.clone()
+        overflow_logits[1, :] = 0.0
+        peer_logits = torch.zeros((width, vocab), dtype=torch.float32, device="cuda")
+
+        # Warmup must compile the matching greedy_raw_logit_argmax specialization.
+        backend.warmup_verify_sampling(
+            base_logits,
+            num_tokens_per_req=width,
+            draft_probs=states.draft_probs,
+        )
+
+        backend.prepare_step([1], [1], [sp_greedy], num_tokens_per_req=width)
+        assert (
+            backend.cuda_graph_replay_variant(width)
+            == CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K
+        )
+        c1 = torch.tensor([[0, 0, 0, 0]], dtype=torch.int32, device="cuda")
+        info1 = SamplingBatchInfo(
+            req_pool_indices=torch.tensor([1], dtype=torch.int64, device="cuda"),
+            valid_cache_lengths=states.valid_cache_lengths,
+            draft_probs=states.draft_probs,
+            vocab_size=vocab,
+            device="cuda",
+        )
+        torch.cuda.synchronize()
+        with ExitStack() as stack:
+            mocks = [
+                stack.enter_context(patch.object(k, "_do_compile", wraps=k._do_compile))
+                for k in (
+                    _small_k_verify_merge_renorm_kernel,
+                    _small_k_fallback_verify_kernel,
+                )
+            ]
+            p_fast, l_fast = backend.verify(
+                LogitsProcessorOutput(next_token_logits=base_logits.clone()),
+                info1,
+                c1,
+                tree=None,
+            )
+            p_fast, l_fast = p_fast.cpu().tolist(), l_fast.cpu().tolist()
+            p_ovf, l_ovf = backend.verify(
+                LogitsProcessorOutput(next_token_logits=overflow_logits.clone()),
+                info1,
+                c1,
+                tree=None,
+            )
+            p_ovf, l_ovf = p_ovf.cpu().tolist(), l_ovf.cpu().tolist()
+            torch.cuda.synchronize()
+        for k, mock in zip(
+            (_small_k_verify_merge_renorm_kernel, _small_k_fallback_verify_kernel),
+            mocks,
+            strict=True,
+        ):
+            assert (
+                mock.call_count == 0
+            ), f"{k.fn.__name__} recompiled after warmup for vocab={vocab}, logprobs={enable_output_logprobs}"
+
+        backend.prepare_step(
+            [1, 2], [1, 2], [sp_greedy, sp_unfiltered], num_tokens_per_req=width
+        )
+        assert backend.cuda_graph_replay_variant(width) == CUDA_GRAPH_VARIANT_DEFAULT
+        c2 = torch.tensor(
+            [[0, 0, 0, 0], [0, 0, 0, 0]], dtype=torch.int32, device="cuda"
+        )
+        info2 = SamplingBatchInfo(
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64, device="cuda"),
+            valid_cache_lengths=states.valid_cache_lengths,
+            draft_probs=states.draft_probs,
+            vocab_size=vocab,
+            device="cuda",
+        )
+        mixed_logits = torch.cat([base_logits, peer_logits], dim=0)
+        p_mix, l_mix = backend.verify(
+            LogitsProcessorOutput(next_token_logits=mixed_logits),
+            info2,
+            c2,
+            tree=None,
+        )
+        p_mix, l_mix = p_mix[:width].cpu().tolist(), l_mix[:1].cpu().tolist()
+
+        assert l_fast == l_mix, (vocab, enable_output_logprobs, l_fast, l_mix)
+        assert l_ovf == l_mix, (vocab, enable_output_logprobs, l_ovf, l_mix)
+        accepted = l_mix[0]
+        assert p_fast[:accepted] == p_mix[:accepted]
+        assert p_ovf[:accepted] == p_mix[:accepted]
+        expect_raw_logit = (not fused_topk_topp_available) or (
+            vocab >= 65536 and not enable_output_logprobs
+        )
+        if expect_raw_logit:
+            assert l_fast == [1]
+            assert p_fast[0] == 1
+        else:
+            assert l_fast == [width]
+            assert p_fast == [0, 0, 0, 0]
+
+
 def test_interstep_decode_prep_kernels_and_legacy_coins():
     """Verify fused decode input prep, decode ID gather/clamp, state-table mask, and single-call coins."""
     if not torch.cuda.is_available():
