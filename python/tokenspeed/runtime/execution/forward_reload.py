@@ -45,7 +45,6 @@ from tokenspeed_kernel.hot_reload import (
     dependent_modules,
     reload_modules,
 )
-from tokenspeed_kernel.ops.gemm import release_gemm_sm_budget
 
 from tokenspeed.runtime.engine.gc_hooks import (
     freeze_startup_heap,
@@ -268,7 +267,9 @@ class ForwardReloader:
 
         def revert() -> None:
             report.revert()
-            # A failure inside a GEMM SM budget leaves it set; the restored code runs with every SM.
+            # A failure inside a GEMM SM budget leaves it set; imported late, so this module loads without native kernels.
+            from tokenspeed_kernel.ops.gemm import release_gemm_sm_budget
+
             release_gemm_sm_budget()
             if retire_native is not None:
                 retire_native()
