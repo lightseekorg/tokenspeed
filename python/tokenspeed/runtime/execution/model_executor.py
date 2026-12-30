@@ -1082,11 +1082,6 @@ class ModelExecutor:
                 )
             if self.drafter is not None:
                 self.drafter.prepare_communication()
-        # Decode and prefill share this stream across graph rebuilds. Kernels
-        # cache scratch by stream, so a new one per rebind retains old buffers.
-        self._capture_stream = self.device_module.Stream()
-        self._build_graph_owners()
-
         # Encoder graphs are installed before KV-cache sizing and retained by
         # the model runner; preserve the executor-level handle for callers.
         self.encoder_graph_wrappers = getattr(
@@ -1106,7 +1101,9 @@ class ModelExecutor:
         # execution_stream overlapped with the next step's target forward.
         # _d2h_done_event is waited in-graph right before nan_guard.clear_flags
         # and sampling to prevent WAR races on the shared output slab without
-        # stalling between steps.
+        # stalling between steps. Initialized before _build_graph_owners() so
+        # enforce_eager's warmup_decode_path() finds all executor streams,
+        # events, and multimodal runtime state ready.
         self._d2h_stream: torch.Stream | None = None
         self._outputs_ready_event: object | None = None
         self._d2h_done_event: object | None = None
@@ -1128,6 +1125,11 @@ class ModelExecutor:
             model_is_mrope=config.model_is_mrope,
             draft_uses_mrope=self.drafter is not None and self.drafter.draft_uses_mrope,
         )
+
+        # Decode and prefill share this stream across graph rebuilds. Kernels
+        # cache scratch by stream, so a new one per rebind retains old buffers.
+        self._capture_stream = self.device_module.Stream()
+        self._build_graph_owners()
 
         logger.info("ModelExecutor initialized")
 

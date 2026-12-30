@@ -896,6 +896,213 @@ def test_fused_decode_input_prep_padded_mrope_int64_offsets():
         assert mrope_positions[dim].tolist() == expected
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_model_executor_enforce_eager_init_and_decode_step():
+    """ModelExecutor.__init__ with enforce_eager=True initializes streams/events
+    (including _d2h_done_event) before _build_graph_owners() runs
+    warmup_decode_path(), and completes an eager decode step cleanly."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import CaptureHiddenMode
+    from tokenspeed.runtime.execution.model_executor import (
+        ModelExecutor,
+        ModelExecutorConfig,
+    )
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    specs = _two_group_specs()
+    contract = _contract_for(specs)
+    router, pool = _make_router(
+        "cuda", max_bs=4, num_slots=16, spec_num_tokens=1, specs=specs
+    )
+    pool.arena.runtime_contract = contract
+    pool.arena.cache_group_page_counts = contract.group_page_counts
+
+    vocab_size = 64
+    chosen_token = 19
+
+    class _DummyLogitsProcessor:
+        tp_rank = 0
+        tp_size = 1
+        tp_group = None
+        dp_sampling_replicated_head = False
+        config = SimpleNamespace(tie_word_embeddings=False)
+
+        def fuse_argmax(self):
+            return None
+
+        def keep_sampled_logits_vocab_sharded(self, *_args, **_kwargs):
+            return False
+
+    class _DummyModel:
+        def __init__(self):
+            self.logits_processor = _DummyLogitsProcessor()
+            self.lm_head = None
+
+    class _DummyModelRunner:
+        def __init__(self):
+            self.model = _DummyModel()
+            self.model_config = SimpleNamespace(
+                hf_text_config=SimpleNamespace(),
+                requires_request_token_history=False,
+            )
+            self.mapping = SimpleNamespace(
+                attn=SimpleNamespace(kvp_rank=0, dp_size=1),
+                requires_forward_coordination=False,
+            )
+            self.encoder_graph_wrappers = {}
+            self.forward_positions: list[torch.Tensor] = []
+
+        def forward(self, ctx, input_ids, positions, **_kwargs):
+            self.forward_positions.append(positions.clone())
+            logits = torch.full(
+                (ctx.bs, vocab_size), -10.0, dtype=torch.float32, device="cuda"
+            )
+            logits[:, chosen_token] = 10.0
+            return LogitsProcessorOutput(next_token_logits=logits)
+
+    config = ModelExecutorConfig(
+        max_req_pool_size=15,
+        output_length=1,
+        enforce_eager=True,
+        acl_graph_memory_policy="default",
+        enable_dp_local_cuda_graph=False,
+        prefix_granularity=8,
+        max_num_seqs=4,
+        chunked_prefill_size=16,
+        vocab_size=vocab_size,
+        input_vocab_size=vocab_size,
+        context_len=64,
+        physical_context_len=64,
+        device="cuda",
+        gpu_id=0,
+        global_rank=0,
+        cudagraph_capture_sizes=[1, 4],
+        disable_cuda_graph_padding=False,
+        spec_topk=1,
+        max_cudagraph_capture_size=4,
+        model_is_mrope=True,
+        autotune_cache_key=None,
+        prefill_only=False,
+        decode_only_attention=False,
+        prefill_graph_capture_batch_sizes=None,
+        input_logprob_chunk_tokens=16,
+        full_vocab_top_k=0,
+        enable_adaptive_verify=False,
+        query_shard_size=1,
+        query_shard_rank=0,
+        enable_memory_saver=False,
+        disable_prefill_graph=True,
+        overlap_schedule_depth=1,
+        grammar_backend="none",
+        dp_sampling=False,
+    )
+    sampling_backend = TritonSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="per-request",
+            logprob_order="torch",
+            enable_packed_verify=False,
+            max_bs=4,
+            max_draft_tokens_per_req=1,
+            max_req_pool_size=15,
+            vocab_size=vocab_size,
+            device=torch.device("cuda"),
+        )
+    )
+    runner = _DummyModelRunner()
+
+    with (
+        patch("tokenspeed.runtime.execution.model_executor.validate_scheduler_config"),
+        patch("tokenspeed.runtime.execution.model_executor.bind_cache_groups"),
+        patch(
+            "tokenspeed.runtime.execution.model_executor.prepare_logits_communication"
+        ),
+        patch("tokenspeed.runtime.execution.forward_step.dist.barrier"),
+    ):
+        executor = ModelExecutor(
+            config=config,
+            model_runner=runner,
+            attn_backend=router,
+            token_to_kv_pool=pool,
+            sampling_backend=sampling_backend,
+        )
+
+    assert executor.forward_step.disable is True
+    assert executor._in_graph_decode_refresh_enabled is True
+    assert executor._d2h_done_event is not None
+    assert executor.mm_runtime is not None
+    # warmup_decode_path() inside _build_graph_owners() ran one decode step cleanly.
+    assert len(runner.forward_positions) == 1
+
+    # Run a live eager decode step through forward_step with in_graph_decode_refresh=True.
+    executor.runtime_states.valid_cache_lengths[3] = 25
+    executor.runtime_states.future_input_map[3, 0] = 7
+    executor.input_buffers.req_pool_indices_buf[0] = 3
+    op = _SlotForwardOp(
+        slots=[3],
+        windows={
+            FULL: (np.array([[10, 11]], dtype=np.int32), 2),
+            SWA: (np.array([[20, 21]], dtype=np.int32), 2),
+        },
+        spans={
+            FULL: np.array([[0, 2]], dtype=np.int32),
+            SWA: np.array([[0, 2]], dtype=np.int32),
+        },
+    )
+    slot_tables = router.prepare_incremental_decode_tables(op, [101])
+    bt = CacheBatchMetadata.validated_slot_block_tables(
+        group_ids=executor._published_group_ids,
+        slot_tables=slot_tables,
+        num_requests=1,
+    )
+    sampling_backend.prepare_step(
+        admission_ids=[101],
+        request_pool_indices=[3],
+        sampling_params_list=[SamplingParams(temperature=0.0)],
+        num_tokens_per_req=1,
+    )
+    ctx = ForwardContext(
+        attn_backend=router,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=1,
+        forward_mode=ForwardMode.DECODE,
+        capture_hidden_mode=CaptureHiddenMode.NULL,
+        output_layout=ForwardOutputLayout(0, 0, 1, 1),
+    )
+    sampling_info = executor._build_sampling_info(1, 0)
+    empty_i32 = torch.empty(0, dtype=torch.int32, device="cuda")
+    empty_cpu = torch.empty(0, dtype=torch.int32)
+    out_tokens, out_lengths, _, _, _ = executor.forward_step(
+        bs=1,
+        ctx=ctx,
+        sampling_info=sampling_info,
+        extend_with_prefix=False,
+        extend_prefix_lens=empty_i32,
+        extend_prefix_lens_cpu=empty_cpu,
+        extend_seq_lens=empty_i32,
+        extend_seq_lens_cpu=empty_cpu,
+        extend_replay_lens_cpu=empty_cpu,
+        extend_prompt_lens_cpu=empty_cpu,
+        block_tables=bt,
+        block_tables_cpu={},
+        settle=lambda: None,
+        in_graph_decode_refresh=True,
+    )
+    torch.cuda.synchronize()
+    assert out_tokens.tolist() == [chosen_token]
+    assert out_lengths.tolist() == [1]
+    assert runner.forward_positions[-1].tolist() == [[25], [25], [25]]
+
+
 @torch.inference_mode()
 def _check_decode_step_ctrl_and_in_graph_refresh_release() -> None:
     """Verify _decode_step_ctrl + router slot tables + captured in-graph refresh
