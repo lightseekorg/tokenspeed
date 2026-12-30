@@ -1058,10 +1058,18 @@ class ModelExecutor:
 
     def _check_mean_context_reader(self) -> None:
         """Refuse a drafter that reads the batch's mean context length
-        (``BaseDrafter.reads_mean_context_len``) where the input buffers do
-        not track it: off draft trees, which alone hand them the flag, or
-        past the one pipeline stage and one forward in flight the estimate
-        relies on (``InputBuffers._stage_mean_context_len``)."""
+        (``BaseDrafter.reads_mean_context_len``) where the input buffers'
+        estimate (``InputBuffers._stage_mean_context_len``) does not hold.
+        It needs draft trees, PP=1 and in-flight depth at most 1:
+
+        * Only draft trees hand the input buffers the flag, and they run no
+          mixed batches (``ServerArgs._validate_tree_speculation``), so
+          every staging with decode rows is decode-only and refreshes the
+          decode part.
+        * At in-flight depth at most 1, the decode batch staged two forwards
+          before has committed, so its copy has landed: the staging's event
+          wait returns at once, and every rank reads the same value. Under
+          PP, ``resolve_in_flight_depth`` returns the stage count."""
         if self.drafter is None or not self.drafter.reads_mean_context_len:
             return
         config = self.config

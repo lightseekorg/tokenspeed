@@ -143,10 +143,8 @@ class BaseDrafter:
         host (``InputBuffers.mean_context_len``), which the input buffers
         track only for a drafter that does (EAGLE-Harness verify caps), as
         a performance hint only: its decode part lags two stagings.
-        The estimate relies on draft trees' limits of one pipeline stage and
-        no mixed batches (``ServerArgs._validate_tree_speculation``) and on
-        one forward in flight: the executor refuses a drafter that reads it
-        elsewhere (``ModelExecutor._check_mean_context_reader``)."""
+        ``ModelExecutor._check_mean_context_reader`` refuses a drafter that
+        reads it where the estimate does not hold."""
         return False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``

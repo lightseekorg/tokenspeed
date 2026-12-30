@@ -522,19 +522,13 @@ class InputBuffers:
         mean cached length: each extend row's tokens through its chunk, and
         for the decode rows the mean the device held for the decode batch
         staged two forwards before (a generated token's count is on the
-        device alone), the copy it takes off the queue. That forward has
-        committed (the in-flight depth is at most 1), so its copy has landed
-        and every rank reads the same one. 0 when no drafter reads it.
+        device alone), the copy it takes off the queue. 0 when no drafter
+        reads it. ``ModelExecutor._check_mean_context_reader`` refuses the
+        configurations where that copy may not have landed.
 
         The estimate is a performance hint only, never a bound: right after
         a batch replacement, the new batch's first two decode stagings still
-        read the old batch's mean.
-
-        Only a draft-tree drafter reads it, at PP=1 and in-flight depth at
-        most 1 (``ModelExecutor._check_mean_context_reader``; under PP
-        ``resolve_in_flight_depth`` returns the stage count), and draft trees
-        run no mixed batches, so every staging with decode rows is
-        decode-only and refreshes their part."""
+        read the old batch's mean."""
         if not self.reads_mean_context_len:
             return 0
         landed = self._context_copies.popleft()
