@@ -152,6 +152,42 @@ def test_mask_rejects_a_forward_wider_than_the_reservation():
         )
 
 
+def test_windowed_recording_toggle_skips_uncaptured_loads_when_closed(monkeypatch):
+    """Closing the windowed gate skips uncaptured load recording on host."""
+    from tokenspeed.runtime.moe import expert_load_rows as load_rows_mod
+
+    rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1), local_rows=True)
+    rows.reserve(4, "cpu")
+    with pytest.raises(RuntimeError, match="window is not enabled"):
+        rows.set_recording_enabled(False)
+
+    rows.recording_enabled = torch.zeros((), dtype=torch.bool)
+    load = LayerExpertLoad(torch.zeros(4, dtype=torch.int64), rows)
+    ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
+    calls: list[torch.Tensor] = []
+    orig_record = load_rows_mod.record_expert_load
+
+    def tracked_record(topk_ids, live_rows, physical_load, **kwargs):
+        calls.append(topk_ids)
+        return orig_record(topk_ids, live_rows, physical_load, **kwargs)
+
+    monkeypatch.setattr(load_rows_mod, "record_expert_load", tracked_record)
+
+    rows.set_recording_enabled(False)
+    assert rows.is_recording_window_closed is True
+    assert bool(rows.recording_enabled.item()) is False
+    load.record(ids)
+    assert not calls
+    assert load.physical_load.tolist() == [0, 0, 0, 0]
+
+    rows.set_recording_enabled(True)
+    assert rows.is_recording_window_closed is False
+    assert bool(rows.recording_enabled.item()) is True
+    load.record(ids)
+    assert len(calls) == 1
+    assert load.physical_load.tolist() == [1, 2, 2, 1]
+
+
 # ----------------------------------------------------------------------
 # The graph owners bracket every padded replay: mark before, clear after.
 # ----------------------------------------------------------------------
