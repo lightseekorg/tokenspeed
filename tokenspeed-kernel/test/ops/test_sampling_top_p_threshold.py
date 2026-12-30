@@ -209,12 +209,13 @@ def test_a_rare_row_keeps_its_nucleus_however_many_share_the_launches(
     thresholds = _Thresholds(rows, vocab, device)
     kept = thresholds.kept(logits, temperature, top_p)
     flat = top_p == 0.9
-    assert int(flat.sum()) == rare
-    assert thresholds.rare_rows() == flat.nonzero().flatten().tolist()
+    rare_rows = thresholds.rare_rows()
+    assert len(rare_rows) == rare
+    assert rare_rows == flat.nonzero().flatten().tolist()
     want = _reference_kept(logits[flat], 1.0, 0.9)
     assert int((kept[flat] != want).sum(-1).max()) <= 2
     alone = _Thresholds(1, vocab, device)
-    for row in (1, rows - 1):
+    for row in (rare_rows[0], rare_rows[-1]):
         one = slice(row, row + 1)
         assert torch.equal(
             alone.kept(logits[one], temperature[one], top_p[one])[0], kept[row]
