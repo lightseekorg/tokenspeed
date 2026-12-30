@@ -26,7 +26,18 @@ import torch
 from tokenspeed_kernel.ops.gemm import gemms_beside_concurrent_work
 from tokenspeed_kernel.platform import current_platform
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required"),
+    pytest.mark.usefixtures("process_sm_carveout"),
+]
+
+
+@pytest.fixture
+def process_sm_carveout():
+    """Give each test the process-wide SM target back, even when it fails."""
+    previous = torch._C._get_sm_carveout_experimental()
+    yield
+    torch._C._set_sm_carveout_experimental(previous)
 
 
 @pytest.mark.parametrize("previous", [None, 3])
@@ -37,7 +48,6 @@ def test_the_scope_leaves_half_the_sms_and_restores_the_target(previous):
             torch._C._get_sm_carveout_experimental() == current_platform().sm_count // 2
         )
     assert torch._C._get_sm_carveout_experimental() == previous
-    torch._C._set_sm_carveout_experimental(None)
 
 
 # Decode-sized BF16 projections, wide and narrow.
@@ -48,6 +58,7 @@ def test_gemms_in_the_scope_match_the_reference_eagerly_and_captured(rows, n, k)
     x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
     reference = (x.float() @ w.float().T).bfloat16()
+    before = torch._C._get_sm_carveout_experimental()
     with gemms_beside_concurrent_work():
         eager = torch.mm(x, w.T)
     torch.testing.assert_close(eager, reference, atol=2e-2, rtol=1.6e-2)
@@ -65,4 +76,4 @@ def test_gemms_in_the_scope_match_the_reference_eagerly_and_captured(rows, n, k)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
-    assert torch._C._get_sm_carveout_experimental() is None
+    assert torch._C._get_sm_carveout_experimental() == before
