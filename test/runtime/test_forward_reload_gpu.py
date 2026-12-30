@@ -22,6 +22,7 @@
 
 import os
 import sys
+import types
 import uuid
 
 import pytest
@@ -106,11 +107,13 @@ def test_a_failed_capture_leaves_no_gemm_sm_budget(
     torch.multiprocessing.spawn(_failed_capture_leaves_every_sm, nprocs=1)
 
 
-def _rollback_without_the_gemm_package(rank: int) -> None:
+def _rollback_beside_the_gemm_package(rank: int, loaded: bool) -> None:
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
 
-    # A Python-only process that never loaded the GEMM package: its rollback must not import it.
-    sys.modules["tokenspeed_kernel.ops.gemm"] = None
+    # Never loaded, the package must not be imported; loaded from an older kernel package, it lacks the reset.
+    older = types.ModuleType("tokenspeed_kernel.ops.gemm")
+    older.__path__ = []
+    sys.modules["tokenspeed_kernel.ops.gemm"] = older if loaded else None
     reloader = ForwardReloader(group=None, planner_rank=rank, is_planner=True)
     captures: list[int] = []
 
@@ -124,11 +127,14 @@ def _rollback_without_the_gemm_package(rank: int) -> None:
     assert captures == [0, 1]
 
 
-def test_a_rollback_runs_without_the_gemm_package(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("loaded", [False, True])
+def test_a_rollback_runs_without_the_gemm_sm_budget_reset(
+    monkeypatch: pytest.MonkeyPatch, loaded: bool
 ) -> None:
     monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
-    torch.multiprocessing.spawn(_rollback_without_the_gemm_package, nprocs=1)
+    torch.multiprocessing.spawn(
+        _rollback_beside_the_gemm_package, args=(loaded,), nprocs=1
+    )
 
 
 class Engine:

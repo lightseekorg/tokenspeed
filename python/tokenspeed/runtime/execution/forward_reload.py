@@ -104,6 +104,21 @@ def _read_native_reload() -> NativeReload | None:
     return NativeReload.read()
 
 
+def _release_gemm_sm_budget() -> None:
+    """Give BLAS GEMMs every SM again, which a failure inside a GEMM SM budget leaves capped."""
+    if sys.modules.get("tokenspeed_kernel.ops.gemm") is None:
+        # A process that never loaded the GEMM package ran no budget, and importing it loads native kernels.
+        return
+    try:
+        from tokenspeed_kernel.ops.gemm import release_gemm_sm_budget
+    except ImportError as exc:
+        if exc.name != "tokenspeed_kernel.ops.gemm":
+            raise
+        # Older kernel packages lack the reset and stay rollback-safe, as in _read_native_reload.
+        return
+    release_gemm_sm_budget()
+
+
 @dataclass(frozen=True)
 class ReloadPlan:
     """What every rank re-executes, as the planning rank read it."""
@@ -267,10 +282,7 @@ class ForwardReloader:
 
         def revert() -> None:
             report.revert()
-            # A failure inside a GEMM SM budget leaves it set; a process without the GEMM package loaded ran none.
-            gemm = sys.modules.get("tokenspeed_kernel.ops.gemm")
-            if gemm is not None:
-                gemm.release_gemm_sm_budget()
+            _release_gemm_sm_budget()
             if retire_native is not None:
                 retire_native()
 
