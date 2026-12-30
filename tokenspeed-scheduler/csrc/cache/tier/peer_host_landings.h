@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "cache/coordinator/recovery_metadata.h"
+#include "cache/coordinator/warm_host_block.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/tier/peer.h"

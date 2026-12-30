@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.attention.qsa import (
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_valid_rows,
     slice_to_real_tokens,
@@ -61,7 +62,7 @@ from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
     DeferredQSASlots,
     physical_slots,
 )
-from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -350,11 +351,20 @@ class QSAAttnBackend(MHAAttnBackend):
                     self.spec_num_tokens,
                 ),
                 cu_query_lens=cu_query_lens,
+                num_target_extends=(
+                    ctx.num_extends
+                    if k_cache.dtype == torch.uint8
+                    and max_seqlen_q is None
+                    and not self.is_draft
+                    and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+                    else None
+                ),
             )
             if (
                 self._bf16_scratch is not None
                 and max_seqlen_q is None
                 and ctx.draft_narrowing is None
+                and self._bf16_scratch.plan.supports_rows(rows)
             ):
                 output = self._bf16_scratch.attention(
                     q,
