@@ -22,6 +22,7 @@
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.attention.qsa import prefer_qsa_block_prefill
 from tokenspeed_kernel.ops.attention.qsa.cute_dsl import cute_dsl_qsa_byte_union_prefill
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import assert_no_cute_compile
@@ -31,6 +32,32 @@ pytestmark = pytest.mark.skipif(
     or current_platform().arch_version != ArchVersion(10, 7),
     reason="byte-union FP8 QSA uses Rubin tensor cores",
 )
+
+
+@pytest.mark.parametrize(
+    "changes,expected",
+    [
+        ({}, True),
+        ({"q_heads": 24, "page_size": 128, "block_topk": 256}, True),
+        ({"q_dtype": torch.float16}, False),
+        ({"head_dim": 128}, False),
+        ({"page_size": 0}, False),
+        ({"page_size": 63}, False),
+        ({"block_size": 8}, False),
+        ({"block_topk": 513}, False),
+    ],
+)
+def test_prefill_plan_checks_the_union_layout(changes, expected):
+    layout = dict(
+        q_heads=16,
+        kv_heads=2,
+        q_dtype=torch.bfloat16,
+        head_dim=256,
+        page_size=64,
+        block_size=4,
+        block_topk=512,
+    )
+    assert prefer_qsa_block_prefill(**(layout | changes)) is expected
 
 
 @pytest.fixture

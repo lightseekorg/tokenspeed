@@ -183,3 +183,9 @@ outputs are not bit-identical to the merge-then-project path: they agree to
 cosine above 0.9999 and a maximum error within 2^-7 of the output's maximum.
 The kernel's contract and protocol are in the `tokenspeed_kernel_amd` ops
 README.
+
+For a model whose values project after the merge, `create_dcp_partials_merge`
+builds a merge of the latents alone (gfx950 `GluonDcpPartialsMerge`, eight ranks
+and 512-wide partials), with the bits of the all-to-all and
+`combine_dcp_attention_partials`. Calls past its prepared rows keep those. Its
+protocol is in the `tokenspeed_kernel_amd` ops README too.

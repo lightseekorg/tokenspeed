@@ -69,6 +69,7 @@ global_server_args_dict: dict = {
     "speculative_rejection_sample_method": (
         ServerArgs.speculative_rejection_sample_method
     ),
+    "speculative_greedy_drafts": ServerArgs.speculative_greedy_drafts,
     "yarn_ramp_mask_device": ServerArgs.yarn_ramp_mask_device,
     "yarn_frequency_device": ServerArgs.yarn_frequency_device,
     "mla_lora_scale": ServerArgs.mla_lora_scale,
@@ -169,6 +170,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "speculative_rejection_sample_method": (
                 server_args.speculative_rejection_sample_method
             ),
+            "speculative_greedy_drafts": server_args.speculative_greedy_drafts,
             "yarn_ramp_mask_device": server_args.yarn_ramp_mask_device,
             "yarn_frequency_device": server_args.yarn_frequency_device,
             "mla_lora_scale": server_args.mla_lora_scale,
@@ -239,6 +241,10 @@ class EnvField:
         raise NotImplementedError()
 
     def get(self) -> Any:
+        return self.get_or(self.default)
+
+    def get_or(self, default: Any) -> Any:
+        """Return the parsed value, or ``default`` if it is unset or invalid."""
         value = os.getenv(self.name)
         if self._set_to_none:
             if value is not None:
@@ -246,15 +252,15 @@ class EnvField:
             return None
 
         if value is None:
-            return self.default
+            return default
 
         try:
             return self.parse(value)
         except ValueError as e:
             warnings.warn(
-                f'Invalid value for {self.name}: {e}, using default "{self.default}"'
+                f'Invalid value for {self.name}: {e}, using default "{default}"'
             )
-            return self.default
+            return default
 
     def is_set(self):
         #  If None is manually set, it is considered as set.
@@ -280,6 +286,7 @@ class EnvField:
         self.set(value)
         yield
         if backup_present:
+            assert backup_value is not None
             os.environ[self.name] = backup_value
         else:
             os.environ.pop(self.name, None)
@@ -323,16 +330,16 @@ class EnvInt(EnvField):
     def parse(self, value: str) -> int:
         try:
             return int(value)
-        except ValueError:
-            raise ValueError(f'"{value}" is not a valid integer value')
+        except ValueError as error:
+            raise ValueError(f'"{value}" is not a valid integer value') from error
 
 
 class EnvFloat(EnvField):
     def parse(self, value: str) -> float:
         try:
             return float(value)
-        except ValueError:
-            raise ValueError(f'"{value}" is not a valid float value')
+        except ValueError as error:
+            raise ValueError(f'"{value}" is not a valid float value') from error
 
 
 class Envs:
@@ -346,7 +353,9 @@ class Envs:
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
 
     # Breakable prefill capture
-    TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(False)
+    TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(True)
+    TOKENSPEED_PREFILL_GRAPH_SAVE = EnvStr(None)
+    TOKENSPEED_PREFILL_GRAPH_LOAD = EnvStr(None)
 
     # Test and debug
     TOKENSPEED_CUDA_COREDUMP = EnvBool(False)

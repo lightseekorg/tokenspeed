@@ -54,6 +54,13 @@ if _IS_NVIDIA_BLACKWELL:
 
 _HEAD_DIM = 256
 _SELECTED_WIDTH = 2051
+_DECODE_Q_HEADS = frozenset({6, 12, 24})
+_DECODE_KV_HEADS = frozenset({1, 2, 4})
+_DECODE_HEADS_PER_KV = frozenset({3, 6, 12, 24})
+if _PLATFORM.arch_version == ArchVersion(10, 7):
+    # The extra head counts are for one full eight-column tile per KV head.
+    _DECODE_Q_HEADS |= {8, 16}
+    _DECODE_HEADS_PER_KV |= {8}
 
 
 def can_use_cute_dsl_tma_gather_qsa(
@@ -508,11 +515,11 @@ def _warmup_qsa_sparse_attention(q, k, v, selected, *, max_rows):
         or selected.ndim != 2
         or not q.is_cuda
         or any(tensor.device != q.device for tensor in (k, v, selected))
-        or q.shape[1] not in (6, 12, 24)
-        or k.shape[1] not in (1, 2, 4)
+        or q.shape[1] not in _DECODE_Q_HEADS
+        or k.shape[1] not in _DECODE_KV_HEADS
         or k.shape[0] < 2
-        or q.shape[1] <= k.shape[1]
         or q.shape[1] % k.shape[1]
+        or q.shape[1] // k.shape[1] not in _DECODE_HEADS_PER_KV
         or q.shape[2] != _HEAD_DIM
         or k.shape[2] != _HEAD_DIM
         or v.shape != k.shape
@@ -681,7 +688,8 @@ def cute_dsl_blackwell_qsa_sparse_attention(
 
     Args:
         q: BF16 query tensor shaped [tokens, query_heads, 256], with 6,
-            12 or 24 query heads, divisible by the KV-head count.
+            12 or 24 query heads, divisible by the KV-head count. SM107
+            also supports 8 Q / 1 KV and 16 Q / 2 KV heads.
         k_cache: BF16 or FP8 E4M3 key cache shaped [slots, kv_heads, 256],
             with 1, 2 or 4 KV heads.
         v_cache: Value cache with the same shape and dtype as k_cache.
@@ -733,6 +741,23 @@ def cute_dsl_blackwell_qsa_sparse_attention(
     )
 
 
+def can_use_cute_dsl_qsa_byte_union_geometry(
+    *, head_dim: int, page_size: int, block_size: int, block_topk: int
+) -> bool:
+    """Return whether the union builder supports this static query layout.
+
+    head_dim counts elements, page_size and block_size count tokens and
+    block_topk counts selected blocks per query.
+    """
+    return (
+        head_dim == _HEAD_DIM
+        and block_size == 4
+        and page_size > 0
+        and page_size % block_size == 0
+        and 0 <= block_topk <= 512
+    )
+
+
 def can_use_cute_dsl_qsa_byte_union(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -766,16 +791,20 @@ def can_use_cute_dsl_qsa_byte_union(
         or not q.is_cuda
         or torch.cuda.get_device_capability(q.device) != (10, 7)
         or q.dtype != torch.bfloat16
-        or q.shape[1:] not in ((16, _HEAD_DIM), (24, _HEAD_DIM))
+        or q.ndim != 3
+        or q.shape[1] not in (16, 24)
         or k.dtype != torch.float8_e4m3fn
         or k.shape[1:] != (2, _HEAD_DIM)
         or v.shape != k.shape
         or v.dtype != k.dtype
         or any(not t.is_contiguous() or t.data_ptr() % 16 != 0 for t in (q, k, v))
         or metadata.cu_query_lens is None
-        or metadata.block_size != 4
-        or metadata.page_size % 4 != 0
-        or metadata.selected_blocks.shape[1] > 512
+        or not can_use_cute_dsl_qsa_byte_union_geometry(
+            head_dim=q.shape[2],
+            page_size=metadata.page_size,
+            block_size=metadata.block_size,
+            block_topk=metadata.selected_blocks.shape[1],
+        )
     ):
         return False
     from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.union_builder import (
@@ -1004,8 +1033,9 @@ if _IS_NVIDIA_BLACKWELL:
             }
         ),
         traits={
-            "num_q_heads": frozenset({6, 12, 24}),
-            "num_kv_heads": frozenset({1, 2, 4}),
+            "num_q_heads": _DECODE_Q_HEADS,
+            "num_kv_heads": _DECODE_KV_HEADS,
+            "q_heads_per_kv": _DECODE_HEADS_PER_KV,
             "head_dim": frozenset({_HEAD_DIM}),
             "value_head_dim": frozenset({_HEAD_DIM}),
             "selected_width": frozenset({_SELECTED_WIDTH}),

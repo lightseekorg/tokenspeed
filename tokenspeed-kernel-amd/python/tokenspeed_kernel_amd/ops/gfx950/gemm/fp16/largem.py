@@ -32,6 +32,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 cdna4 = gl.amd.cdna4
 async_copy = gl.amd.cdna4.async_copy
@@ -50,15 +51,23 @@ LARGEM_MIN_K = 4 * LARGEM_BLOCK_K
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
 
-# Kimi K3 TP8 per-rank BF16 projections, as (N, K), where cold-cache rocprofv3
-# sweeps on MI355X find this kernel ahead of hipBLASLt when its workgroups keep
-# enough CUs busy.
-_PREFILL_SHAPES = frozenset(
+# Kimi K3 TP8 per-rank BF16 projections, as (N, K). On MI355X (cold weights:
+# event timing over rotated copies past the MALL, 2560-16384 rows) this kernel
+# is at least even with hipBLASLt, and up to 1.28x faster, wherever its
+# workgroups keep _K3_PREFILL_MIN_CU_UTILIZATION of the CU time busy over all
+# rounds, however long the reduction; below that hipBLASLt's smaller blocks
+# win by up to 1.6x.
+_K3_PREFILL_SHAPES = frozenset(
     {
         (6288, 7168),  # KDA fused q/k/v/gate/f_a/beta
         (2112, 7168),  # MLA q_a + kv_a
         (1536, 7168),  # MLA output gate; shared expert gate/up
         (3648, 7168),  # MLA q_a + kv_a + output gate
+        # K3.1 MLA packed input projection: q_a | kv_a | gate | indexer wk |
+        # weights_proj.
+        (3808, 7168),
+        # Its gate and indexer rows alone, after a precomputed q_a/kv_a.
+        (1696, 7168),
         (3072, 512),  # MLA kv_b
         (7168, 1536),  # attention output
         (7168, 768),  # shared expert down
@@ -66,15 +75,21 @@ _PREFILL_SHAPES = frozenset(
         (7168, 4224),  # dense MLP down
         (3584, 7168),  # latent down
         (7168, 3584),  # latent up
-        # Qwen4-35B-A3B TP1 GDN in_proj and attention q|gate|k|v: 1-11%
-        # faster than hipBLASLt at every token count from 512 to 16384 where
-        # the CU rule below takes this kernel (cold-cache graph replay on
-        # MI350X). Its PLE key/value projection (10240 x 2048) lost 6% at
-        # 3072 tokens and stays off the list.
+    }
+)
+_K3_PREFILL_MIN_CU_UTILIZATION = 0.70
+# Qwen4-35B-A3B TP1 BF16 projections, as (N, K), measured on MI350X.
+_QWEN4_PREFILL_SHAPES = frozenset(
+    {
+        # GDN in_proj and attention q|gate|k|v: 1-11% faster than hipBLASLt
+        # at every token count from 512 to 16384 where the CU rule below takes
+        # this kernel (cold-cache graph replay on MI350X). Its PLE key/value
+        # projection (10240 x 2048) lost 6% at 3072 tokens and stays off the
+        # list.
         (12352, 2048),
         (9216, 2048),
-        # Qwen4 attention o_proj (2048 x 4096): rows where the CU rule takes
-        # this kernel, 6145-8192 and 12545-16384 (audit harness: cold weights,
+        # Attention o_proj (2048 x 4096): rows where the CU rule takes this
+        # kernel, 6145-8192 and 12545-16384 (audit harness: cold weights,
         # graph replay, two placements, every 256th row): 0.90-0.93x
         # hipBLASLt at 6145-6656 and 12545-13056, 0.87x at 16384, 1.00-1.01x
         # at 7424-8192 and 14592-16128, 1.02-1.04x at 6912-7168 and
@@ -87,12 +102,12 @@ _PREFILL_SHAPES = frozenset(
 # costs as much as a full one. This is the minimum fraction of CU time doing
 # work over all rounds; hipBLASLt picks among many block shapes and wins when
 # this kernel leaves more CUs idle.
-_PREFILL_MIN_CU_UTILIZATION = 0.77
-# Long reductions past two rounds favor hipBLASLt's larger blocks unless
-# nearly every CU stays busy.
-_PREFILL_LONG_K = 3584
-_PREFILL_LONG_K_MAX_ROUNDS = 2
-_PREFILL_LONG_K_MIN_CU_UTILIZATION = 0.92
+_QWEN4_PREFILL_MIN_CU_UTILIZATION = 0.77
+# On MI350X long reductions past two rounds favored hipBLASLt's larger blocks
+# unless nearly every CU stayed busy.
+_QWEN4_PREFILL_LONG_K = 3584
+_QWEN4_PREFILL_LONG_K_MAX_ROUNDS = 2
+_QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION = 0.92
 
 
 def _dense16_mm_launch_metadata(grid, kernel, args):
@@ -299,8 +314,12 @@ def largem_mfma_lds_tile(
     offs_bn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gLoadLayoutB))
     offs_bk = gl.arange(0, BLOCK_K, gl.SliceLayout(1, gLoadLayoutB))
 
-    a_base = a_ptr + row_base * stride_am
-    b_base = b_ptr + col_base * stride_bn
+    # The tile's first row offset grows with the token count, and its first
+    # weight row's with the weight's row stride, which a padded or sliced
+    # weight can make arbitrary: widen both before the stride so they cannot
+    # wrap. Rows within the tile stay int32 offsets.
+    a_base = a_ptr + row_base.to(gl.int64) * stride_am
+    b_base = b_ptr + col_base.to(gl.int64) * stride_bn
 
     rows_top = gl.minimum(offs_am, last_row)
     rows_bot = gl.minimum(offs_am + BLOCK_M // 2, last_row)
@@ -463,6 +482,7 @@ def largem_mfma_lds_tile(
 
 # M and GRID_MN follow the token count and only feed row masks and the tile
 # order, so every batch shape shares one binary.
+@cached_launch
 @gluon.jit(
     launch_metadata=_dense16_mm_launch_metadata,
     do_not_specialize=("M", "GRID_MN"),
@@ -739,6 +759,124 @@ def gluon_mm_a16w16_prefill_publish_rows_gfx950(
 
 
 @gluon.jit
+def _wait_row_tile_ready(ready_ptr, index, target):
+    """Spin until ``ready[index]`` reaches ``target`` (int32s that wrap), then acquire."""
+    seen = gl.load(ready_ptr + index, cache_modifier=".cv", volatile=True)
+    while seen - target < 0:
+        seen = gl.load(ready_ptr + index, cache_modifier=".cv", volatile=True)
+    # The system-scope acquire invalidates the caches the producer's rows bypass.
+    gl.atomic_add(ready_ptr + index, 0, sem="acquire", scope="sys")
+
+
+# M, the per-source rows, the first source and the ready target follow the token
+# count or the call, so they stay runtime arguments.
+@gluon.jit(
+    launch_metadata=_dense16_mm_launch_metadata,
+    do_not_specialize=("M", "ROWS_PER_SOURCE", "FIRST_SOURCE", "READY_TARGET"),
+)
+def gluon_mm_a16w16_prefill_wait_rows_gfx950(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    ready_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    ROWS_PER_SOURCE,
+    FIRST_SOURCE,
+    READY_TARGET,
+    NUM_SOURCES: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    WARPS_N: gl.constexpr,
+    NUM_XCDS: gl.constexpr,
+    GROUP_SIZE_M: gl.constexpr,
+):
+    """``gluon_mm_a16w16_prefill_gfx950`` over rows that land while it runs.
+
+    The rows form ``NUM_SOURCES`` consecutive ranges of ``ROWS_PER_SOURCE``
+    rows, each cut into row tiles from its first row (only a source's last
+    tile can be partial). Row tile ``c`` of source ``q`` may be read once the
+    int32 ``ready[q * tiles_per_source + c]`` reaches ``READY_TARGET``
+    (counts wrap). The programs are persistent: work is taken in the order
+    the rows are expected to land, tile ``c`` of every source (from
+    ``FIRST_SOURCE`` on) before tile ``c + 1``, grouped ``GROUP_SIZE_M`` row
+    tiles over all column tiles, and each round's consecutive work ids go to
+    one XCD. Every tile does the work, in the order, of the full GEMM's tile,
+    so the output bits match it.
+    """
+    num_programs = gl.num_programs(0)
+    pid = gl.program_id(0)
+    tiles_per_source = gl.cdiv(ROWS_PER_SOURCE, BLOCK_M)
+    num_pid_m = NUM_SOURCES * tiles_per_source
+    num_pid_n = gl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    # Hardware deals program i to XCD i % NUM_XCDS; the launcher keeps the
+    # program count a multiple of NUM_XCDS, so this permutes a round's ids.
+    first_work = (pid % NUM_XCDS) * (num_programs // NUM_XCDS) + pid // NUM_XCDS
+    for work in range(first_work, num_pid_m * num_pid_n, num_programs):
+        group_id = work // num_pid_in_group
+        first_order_m = group_id * GROUP_SIZE_M
+        group_size_m = min(num_pid_m - first_order_m, GROUP_SIZE_M)
+        order_m = first_order_m + (work % num_pid_in_group) % group_size_m
+        pid_n = (work % num_pid_in_group) // group_size_m
+        source = (FIRST_SOURCE + order_m % NUM_SOURCES) % NUM_SOURCES
+        source_tile = order_m // NUM_SOURCES
+        row_base = source * ROWS_PER_SOURCE + source_tile * BLOCK_M
+        # A partial tile stops at its source's last row, not the next source's.
+        row_end = gl.minimum(row_base + BLOCK_M, (source + 1) * ROWS_PER_SOURCE)
+        col_base = pid_n * BLOCK_N
+        _wait_row_tile_ready(
+            ready_ptr, source * tiles_per_source + source_tile, READY_TARGET
+        )
+        acc_tl, acc_bl, acc_tr, acc_br = largem_mfma_lds_tile(
+            a_ptr,
+            b_ptr,
+            row_base,
+            col_base,
+            row_end - 1 - row_base,
+            N - 1 - col_base,
+            BLOCK_N // 2,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            K,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            WARPS_M=WARPS_M,
+            WARPS_N=WARPS_N,
+        )
+        _largem_store_tile(
+            c_ptr,
+            acc_tl,
+            acc_bl,
+            acc_tr,
+            acc_br,
+            row_base,
+            col_base,
+            row_end,
+            N,
+            stride_cm,
+            stride_cn,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            WARPS_M=WARPS_M,
+            WARPS_N=WARPS_N,
+            CACHE="",
+        )
+
+
+@gluon.jit
 def _largem_store_tile(
     c_ptr,
     acc_tl,
@@ -767,7 +905,8 @@ def _largem_store_tile(
     offs_cm = gl.arange(0, BLOCK_M // 2, gl.SliceLayout(1, gStoreLayoutC))
     offs_cn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gStoreLayoutC))
     c_quad_offsets = stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-    c_tl_base = c_ptr + row_base * stride_cm + col_base * stride_cn
+    # As for the A rows: widen the token-scaled row offset, keep tile offsets int32.
+    c_tl_base = c_ptr + row_base.to(gl.int64) * stride_cm + col_base * stride_cn
     c_bl_base = c_tl_base + (BLOCK_M // 2) * stride_cm
     c_tr_base = c_tl_base + (BLOCK_N // 2) * stride_cn
     c_br_base = c_bl_base + (BLOCK_N // 2) * stride_cn
@@ -818,7 +957,7 @@ def _supports_largem_shape(M: int, N: int, K: int) -> bool:
 
 
 def supports_gluon_mm_a16w16_prefill_gfx950(M: int, N: int, K: int) -> bool:
-    """Whether the prefill GEMM beats hipBLASLt for this K3 projection.
+    """Whether the prefill GEMM beats hipBLASLt for this K3 or Qwen4 projection.
 
     Args:
         M: Token count.
@@ -827,20 +966,25 @@ def supports_gluon_mm_a16w16_prefill_gfx950(M: int, N: int, K: int) -> bool:
 
     Returns:
         True for a measured K3 ``(N, K)`` whose workgroups keep the CUs at
-        least ``_PREFILL_MIN_CU_UTILIZATION`` busy, and for ``K`` of at least
-        ``_PREFILL_LONG_K``, run in at most ``_PREFILL_LONG_K_MAX_ROUNDS``
-        rounds or keep the CUs ``_PREFILL_LONG_K_MIN_CU_UTILIZATION`` busy.
+        least ``_K3_PREFILL_MIN_CU_UTILIZATION`` busy; for a measured Qwen4
+        ``(N, K)`` whose workgroups keep them ``_QWEN4_PREFILL_MIN_CU_UTILIZATION``
+        busy and, for ``K`` of at least ``_QWEN4_PREFILL_LONG_K``, run in at
+        most ``_QWEN4_PREFILL_LONG_K_MAX_ROUNDS`` rounds or keep them
+        ``_QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION`` busy.
     """
-    if M < 1 or (N, K) not in _PREFILL_SHAPES:
+    # Every gemm.mm selection asks; turn away unmeasured shapes before any math.
+    k3 = (N, K) in _K3_PREFILL_SHAPES
+    if M < 1 or not (k3 or (N, K) in _QWEN4_PREFILL_SHAPES):
         return False
     workgroups = triton.cdiv(M, LARGEM_BLOCK_M) * triton.cdiv(N, LARGEM_BLOCK_N)
     rounds = triton.cdiv(workgroups, LARGEM_NUM_CUS)
-    if workgroups < _PREFILL_MIN_CU_UTILIZATION * rounds * LARGEM_NUM_CUS:
-        return False
-    return (
-        K < _PREFILL_LONG_K
-        or rounds <= _PREFILL_LONG_K_MAX_ROUNDS
-        or workgroups >= _PREFILL_LONG_K_MIN_CU_UTILIZATION * rounds * LARGEM_NUM_CUS
+    busy = workgroups / (rounds * LARGEM_NUM_CUS)
+    if k3:
+        return busy >= _K3_PREFILL_MIN_CU_UTILIZATION
+    return busy >= _QWEN4_PREFILL_MIN_CU_UTILIZATION and (
+        K < _QWEN4_PREFILL_LONG_K
+        or rounds <= _QWEN4_PREFILL_LONG_K_MAX_ROUNDS
+        or busy >= _QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION
     )
 
 
@@ -1008,6 +1152,116 @@ def launch_gluon_mm_a16w16_prefill_publish_rows_gfx950(
         WARPS_N=LARGEM_WARPS_N,
         num_warps=LARGEM_NUM_WARPS,
         **extern_compile_options(),
+        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
+    )
+    return C
+
+
+def launch_gluon_mm_a16w16_prefill_wait_rows_gfx950(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out: torch.Tensor,
+    ready: torch.Tensor,
+    *,
+    num_sources: int,
+    first_source: int,
+    ready_target: int,
+    num_programs: int,
+) -> torch.Tensor:
+    """Compute ``out = A @ B.T`` with the large-M GEMM's bits as A's rows land.
+
+    For a GEMM whose activation rows arrive from ``num_sources`` producers
+    (such as the ranks of a gather) while it runs. A's rows form
+    ``num_sources`` equal consecutive ranges, each cut into
+    ``LARGEM_BLOCK_M``-row tiles from its first row; row tile ``c`` of source
+    ``q`` is read only once the int32 ``ready[q * tiles_per_source + c]`` has
+    reached ``ready_target`` (counts wrap, so a producer can add to the same
+    counters every call). The persistent programs take tile ``c`` of every
+    source, from ``first_source`` on, before tile ``c + 1``.
+
+    The producer must be able to finish while this kernel's programs wait:
+    launch it first and leave it CUs, since each program holds a whole CU.
+
+    Args:
+        A: ``[M, K]`` activation, row major, ``M`` a multiple of
+            ``num_sources``.
+        B: ``[N, K]`` weight of A's dtype (BF16 or FP16).
+        out: ``[M, N]`` destination of A's dtype, unit column stride.
+        ready: int32 ready counters on A's device, at least ``num_sources *
+            cdiv(M // num_sources, LARGEM_BLOCK_M)`` of them.
+        num_sources: Producers, each owning ``M // num_sources`` rows.
+        first_source: Source whose tiles the programs take first.
+        ready_target: Count (an int32, wrapping) each tile's counter must
+            reach.
+        num_programs: Persistent programs, a positive multiple of
+            ``LARGEM_NUM_XCDS``; at most the CUs the producer leaves free.
+
+    Returns:
+        ``out``.
+    """
+    if A.ndim != 2 or B.ndim != 2 or A.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            f"wait-rows GEMM expects 2-D BF16/FP16 operands, got {A.dtype} "
+            f"{tuple(A.shape)} and {tuple(B.shape)}"
+        )
+    M, K = A.shape
+    N, K_b = B.shape
+    if B.dtype != A.dtype or K_b != K or not _supports_largem_shape(M, N, K):
+        raise ValueError(
+            f"wait-rows GEMM does not support A {A.dtype} {tuple(A.shape)} with "
+            f"B {B.dtype} {tuple(B.shape)}"
+        )
+    if num_sources < 1 or M % num_sources or not 0 <= first_source < num_sources:
+        raise ValueError(
+            f"wait-rows GEMM needs {M} rows split over {num_sources} sources, "
+            f"first source {first_source}"
+        )
+    if num_programs < LARGEM_NUM_XCDS or num_programs % LARGEM_NUM_XCDS:
+        raise ValueError(
+            f"wait-rows GEMM needs a positive multiple of {LARGEM_NUM_XCDS} "
+            f"programs, got {num_programs}"
+        )
+    if not -(1 << 31) <= ready_target < (1 << 31):
+        raise ValueError(f"ready target {ready_target} is not an int32")
+    rows_per_source = M // num_sources
+    tiles = num_sources * triton.cdiv(rows_per_source, LARGEM_BLOCK_M)
+    if (
+        ready.dtype != torch.int32
+        or ready.device != A.device
+        or not ready.is_contiguous()
+        or ready.numel() < tiles
+    ):
+        raise ValueError(
+            f"wait-rows GEMM needs {tiles} contiguous int32 ready counters on "
+            f"{A.device}"
+        )
+    C = _resolve_largem_output(A, M, N, A.dtype, out)
+    gluon_mm_a16w16_prefill_wait_rows_gfx950[(num_programs,)](
+        A,
+        B,
+        C,
+        ready,
+        M,
+        N,
+        K,
+        A.stride(0),
+        A.stride(1),
+        B.stride(1),
+        B.stride(0),
+        C.stride(0),
+        C.stride(1),
+        rows_per_source,
+        first_source,
+        ready_target,
+        NUM_SOURCES=num_sources,
+        BLOCK_M=LARGEM_BLOCK_M,
+        BLOCK_N=LARGEM_BLOCK_N,
+        BLOCK_K=LARGEM_BLOCK_K,
+        WARPS_M=LARGEM_WARPS_M,
+        WARPS_N=LARGEM_WARPS_N,
+        NUM_XCDS=LARGEM_NUM_XCDS,
+        GROUP_SIZE_M=LARGEM_GROUP_SIZE_M,
+        num_warps=LARGEM_NUM_WARPS,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
     )
     return C

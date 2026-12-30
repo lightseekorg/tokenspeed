@@ -522,6 +522,7 @@ def _mha_extend_warp_pipelined():
         "cu_seqlens_q_ptr": "*i32",
         "cache_seqlens_ptr": "*i32",
         "num_seqs": "i32",
+        "rows_per_owner": "i32",
     }
     constexprs = dict(
         Q_STRIDE_T=1024, Q_STRIDE_H=64, Q_STRIDE_D=1,
@@ -529,14 +530,14 @@ def _mha_extend_warp_pipelined():
         PAGE_SIZE=64, N_HEADS=16, N_KV_HEADS=2, HEAD_DIM=64, BLOCK_M=block_m,
         BLOCK_Q=block_q, BLOCK_N=block_n, NUM_WARPS=num_warps, IS_CAUSAL=True,
         HAS_SINK=False, HAS_LSE=False, WINDOW_LEFT=-1, IS_FP8=False,
-        RAGGED=False, NUM_STAGES=extend._EXTEND_STAGES,
+        RAGGED=False, NUM_STAGES=extend._EXTEND_STAGES, owner_addresses=None,
     )  # fmt: skip
     return _compile_gfx950(
         extend.gluon_mha_extend_gfx950,
         types,
         constexprs,
         num_warps,
-        ("num_seqs",),
+        ("num_seqs", "rows_per_owner"),
         _sched_options(),
     )
 
@@ -601,6 +602,7 @@ def _dsa_persistent_topk():
     constexprs = dict(
         out_stride=2048, page_size=64, q_len_per_req=1, IS_DECODE=True,
         EMIT_POSITIONS=False, TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
+        FLASHINFER_TIES=False,
     )  # fmt: skip
     return _compile_gfx950(
         sparse_mla._dsa_persistent_radix_topk_kernel,

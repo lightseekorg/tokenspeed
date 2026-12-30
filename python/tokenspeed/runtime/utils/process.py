@@ -40,9 +40,8 @@ _process_shutdown_started = False
 
 _PR_SET_PDEATHSIG = 1
 
-if sys.platform.startswith("linux"):
-    # Bound once so a post-fork child (a ``preexec_fn``) only calls prctl.
-    _libc = ctypes.CDLL(None, use_errno=True)
+# Bind libc before fork so the Linux child only calls prctl in preexec_fn.
+_libc = ctypes.CDLL(None, use_errno=True) if sys.platform.startswith("linux") else None
 
 
 def begin_process_shutdown() -> bool:
@@ -71,7 +70,9 @@ def register_child_failure_signals():
     signal.signal(signal.SIGQUIT, signal_handler)
 
 
-def kill_process_tree(parent_pid, include_parent: bool = True, skip_pid: int = None):
+def kill_process_tree(
+    parent_pid, include_parent: bool = True, skip_pid: int | None = None
+):
     """Kill the target process and all of its child processes."""
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
@@ -114,7 +115,7 @@ def set_parent_death_signal(parent_pid: int) -> None:
     *thread* this process was started from, so start the process from a
     thread that lives as long as the parent needs it.
     """
-    if not sys.platform.startswith("linux"):
+    if _libc is None:
         return
     if _libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
         errno = ctypes.get_errno()
@@ -202,7 +203,7 @@ def receive_ready_messages(
     reader_indices = {reader: index for index, reader in enumerate(readers)}
     pending = set(readers)
     sentinels = {proc.sentinel: index for index, proc in enumerate(procs)}
-    waitables = [*reader_indices, *sentinels]
+    waitables: list[Connection | int] = [*reader_indices, *sentinels]
     poll_timeout = _READY_WAIT_POLL_S if stop_requested is not None else None
     while True:
         if stop_requested is not None and stop_requested():
@@ -212,7 +213,9 @@ def receive_ready_messages(
         ready = connection.wait(waitables, timeout=poll_timeout)
         if stop_requested is not None and stop_requested():
             raise InterruptedError("Scheduler startup interrupted by shutdown request")
-        for reader in [obj for obj in ready if obj in reader_indices]:
+        for reader in ready:
+            if not isinstance(reader, Connection):
+                continue
             index = reader_indices[reader]
             try:
                 message = reader.recv()
@@ -224,8 +227,9 @@ def receive_ready_messages(
                 )
             messages[index] = message
             pending.remove(reader)
-        for index in [sentinels[obj] for obj in ready if obj in sentinels]:
-            _raise_process_died(procs, index)
+        for obj in ready:
+            if isinstance(obj, int):
+                _raise_process_died(procs, sentinels[obj])
 
 
 def _raise_process_died(procs: Sequence[mp.Process], index: int) -> None:

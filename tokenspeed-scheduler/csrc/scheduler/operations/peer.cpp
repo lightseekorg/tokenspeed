@@ -38,10 +38,9 @@
 namespace tokenspeed {
 
 bool Scheduler::peerPagesReady(std::span<const PeerPage> pages) const {
-    // A decoded endpoint a retraction published holds its deferred state only
-    // after the runtime acknowledged the commit (ExecutionPlan::
-    // state_commit_fence); local forwards order behind it, a remote read
-    // does not.
+    // Device pages whose bytes are still being folded or copied on-device by a
+    // plan wait for its state_commit_fence; local forwards order behind them,
+    // a remote read does not.
     if (std::ranges::any_of(pages, [&](const PeerPage& page) {
             return page.tier == CacheTier::kDevice && awaitsStateCommit(page.group_id, page.block_id);
         })) {
@@ -122,6 +121,16 @@ void Scheduler::handleEvent(const cache::PeerTick& event) {
             }
         }
     }
+}
+
+void Scheduler::handleEvent(const cache::PeerPublicationTime& event) {
+    if (!config_.peer_config) {
+        throw std::invalid_argument("a peer publication without configured peer sharing");
+    }
+    if (event.now_us < peer_now_us_) {
+        throw std::invalid_argument("the peer clock moved backwards");
+    }
+    peer_now_us_ = event.now_us;
 }
 
 void Scheduler::handleEvent(const cache::PeerLookupAnswered& event) {

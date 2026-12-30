@@ -976,6 +976,7 @@ impl MultiRankReplica {
                             CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
                             CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
                             CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                            CacheOpKind::StateCommit => CacheEventKind::StateCommitDone,
                             _ => unreachable!(),
                         },
                         op_id: op.op_id,

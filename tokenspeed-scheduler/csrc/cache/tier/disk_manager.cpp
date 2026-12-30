@@ -33,6 +33,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include "cache/coordinator/cache_coordinator.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "utils.h"
@@ -682,7 +683,7 @@ void DiskTransferManager::StartCleaning() {
         // the per-tick placement-failure budget.
         std::vector<PlannedBranch> branches;
         std::unordered_set<CacheKey, CacheKeyHash> planned_keys;
-        VisitGdsHostCleaningCandidates(store, [&](HostCleaningCandidate candidate) {
+        VisitGdsHostCleaningCandidates(store, coordinator_.Evictor().GdsRanker(), [&](HostCleaningCandidate candidate) {
             // Gate only the recovery point, not its cold ancestor dependencies.
             // A skipped GDS candidate is rediscovered on the next cleaning pass.
             const auto* node = store.Boundaries().Find(candidate.hash);

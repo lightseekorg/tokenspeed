@@ -89,18 +89,29 @@ def _k3_latent_publish(
 
 
 @gluon.jit
+def _k3_latent_fp8_slots(sync_ptr, MAX_ROWS: gl.constexpr):
+    """This launch's rendezvous slots and its successor's.
+
+    ``sync_ptr`` holds two banks of MAX_ROWS slots, then the launch epoch,
+    whose parity picks this launch's bank.
+    """
+    parity = gl.load(sync_ptr + 2 * MAX_ROWS) & 1
+    return sync_ptr + parity * MAX_ROWS, sync_ptr + (1 - parity) * MAX_ROWS
+
+
+@gluon.jit
 def _k3_latent_publish_row_max(
     payload,
     routed,
-    sync_ptr,
+    slots,
     row,
     MAX_ROWS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
-    """Write this row's latent maximum |x| to its rendezvous slot.
+    """Write this row's latent maximum |x| to its slot of this launch's bank.
 
-    ``sync_ptr`` holds one slot per row, -1 while empty, so the non-negative
-    FP32 bits of a maximum are their own flag, then a departure counter.
+    ``slots`` hold -1 while empty, so the non-negative FP32 bits of a maximum
+    are their own flag.
     """
     low = (payload << 16).to(gl.float32, bitcast=True)
     high = (payload & 0xFFFF0000).to(gl.float32, bitcast=True)
@@ -110,7 +121,7 @@ def _k3_latent_publish_row_max(
     slot = gl.arange(0, MAX_ROWS, layout=slots_layout)
     gl.amd.cdna4.buffer_store(
         gl.full([MAX_ROWS], 0, gl.int32, slots_layout) + row_max,
-        gl.multiple_of(sync_ptr, 16),
+        gl.multiple_of(slots, 16),
         slot,
         mask=slot == row,
         cache=".wt",
@@ -124,6 +135,8 @@ def _k3_latent_quantize_row(
     routed_index,
     fp8_ptr,
     sync_ptr,
+    current,
+    successor,
     scale_ptr,
     row,
     tokens,
@@ -136,7 +149,12 @@ def _k3_latent_quantize_row(
 
     The scale is ``max(amax |x|, MIN_AMAX) / FP8_MAX`` over every row, as the
     MoE's own dynamic quantizer computes it, from every row's published slot.
-    The last program to leave empties the slots for the next launch.
+    Launches alternate between two banks of slots, so no program waits to
+    empty the bank it reads: once every row has published, each row empties
+    its share of the other bank, which the previous launch read, for the next
+    launch, and row 0 advances the epoch (every row read it, once, before
+    publishing: ``current`` and ``successor`` are the banks it picked). Nothing
+    counts the rows out, so no single word takes one atomic a row.
     """
     # Each lane polls its own run of slots: the subgroup vote takes one flag a lane.
     LANES: gl.constexpr = 64 * NUM_WARPS
@@ -148,7 +166,7 @@ def _k3_latent_quantize_row(
     lane = gl.arange(0, LANES, layout=gl.SliceLayout(1, slots_layout))
     run = gl.arange(0, PER_LANE, layout=gl.SliceLayout(0, slots_layout))
     slot = lane[:, None] * PER_LANE + run[None, :]
-    slots = gl.multiple_of(sync_ptr, 16)
+    slots = gl.multiple_of(current, 16)
     active = slot < tokens
     maxima = gl.amd.cdna4.buffer_load(slots, slot, mask=active, other=0, cache=".cv")
     while _iris_subgroup_any(gl.max((active & (maxima < 0)).to(gl.int32), 1)):
@@ -157,17 +175,17 @@ def _k3_latent_quantize_row(
         )
     amax = gl.max(gl.max(maxima, 1), 0).to(gl.float32, bitcast=True)
     scale = gl.maximum(amax, MIN_AMAX) / FP8_MAX
-    left = gl.atomic_add(sync_ptr + MAX_ROWS, 1, sem="relaxed", scope="gpu")
-    if left == tokens - 1:
-        gl.amd.cdna4.buffer_store(
-            gl.full([LANES, PER_LANE], -1, gl.int32, slots_layout),
-            slots,
-            slot,
-            cache=".wt",
-        )
-        gl.atomic_xchg(sync_ptr + MAX_ROWS, 0, sem="relaxed", scope="gpu")
+    # Every slot of the other bank, row r taking those congruent to r.
+    gl.amd.cdna4.buffer_store(
+        gl.full([LANES, PER_LANE], -1, gl.int32, slots_layout),
+        gl.multiple_of(successor, 16),
+        slot,
+        mask=slot % tokens == row,
+        cache=".wt",
+    )
     if row == 0:
         gl.store(scale_ptr, scale)
+        gl.atomic_add(sync_ptr + 2 * MAX_ROWS, 1, sem="relaxed", scope="gpu")
     low = (payload << 16).to(gl.float32, bitcast=True)
     high = (payload & 0xFFFF0000).to(gl.float32, bitcast=True)
     low_bits = (low / scale).to(gl.float8e4nv).to(gl.uint8, bitcast=True)
@@ -220,6 +238,9 @@ def _k3_latent_gather_row(
     valid = ((first >= UNPOLLED) & (first < PUBLISHED))[:, None] & (lane_word >= 0)[
         None, :
     ]
+    if QUANTIZE:
+        # The launch's FP8 rendezvous banks, read once before this row publishes.
+        current, successor = _k3_latent_fp8_slots(sync_ptr, MAX_ROWS)
     low_stage = gl.load(epochs + row * 2).to(gl.uint32) % 3
     high_stage = gl.load(epochs + row * 2 + 1).to(gl.uint32) % 3
     stage = gl.where(first < 256, low_stage, high_stage)
@@ -244,7 +265,7 @@ def _k3_latent_gather_row(
     is_router = first < ROUTER_LOCAL
     routed = valid & (~is_router)[:, None]
     if QUANTIZE:
-        _k3_latent_publish_row_max(payload, routed, sync_ptr, row, MAX_ROWS, NUM_WARPS)
+        _k3_latent_publish_row_max(payload, routed, current, row, MAX_ROWS, NUM_WARPS)
     gl.amd.cdna4.buffer_store(
         gl.full_like(payload, 0x80000000), words_ptr, mailbox, mask=valid, cache=".wt"
     )
@@ -282,6 +303,8 @@ def _k3_latent_gather_row(
             routed_index,
             fp8_ptr,
             sync_ptr,
+            current,
+            successor,
             scale_ptr,
             row,
             tokens,
@@ -498,8 +521,10 @@ def iris_k3moe_latent_input_gather(
 
     With QUANTIZE the gathering programs also write ``fp8_ptr`` (E4M3
     ``[tokens, LATENT_N]``) and its per-tensor ``scale_ptr`` exactly as the
-    MoE's dynamic quantizer would from ``routed_ptr``; ``sync_ptr`` holds
-    MAX_ROWS int32 slots of -1 and a zero counter, as the launch leaves them.
+    MoE's dynamic quantizer would from ``routed_ptr``; ``sync_ptr`` holds two
+    banks of MAX_ROWS int32 slots and the launch epoch
+    (``_k3_latent_fp8_slots``), the bank the next launch reads empty (-1), as
+    the launch leaves them.
     """
     BLOCK_N: gl.constexpr = 128
     ROUTER_LOCAL: gl.constexpr = ROUTER_N // WORLD_SIZE

@@ -33,11 +33,13 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <spdlog/spdlog.h>
 
 #include "cache/core/cache_types.h"
+#include "cache/prefix/prefix_hasher.h"
 #include "cache/tier/transfer.h"
 #include "core/profile_span.h"
 #include "fsm/forward_events.h"
@@ -49,6 +51,7 @@
 #include "scheduler/operations/group_demands.h"
 #include "scheduler/operations/prefill_chunk.h"
 #include "scheduler/operations/progress.h"
+#include "scheduler/prefill_decode_pacer.h"
 #include "scheduler/request.h"
 #include "utils.h"
 
@@ -561,13 +564,15 @@ void Scheduler::recordAdmittedPages(ExecutionPlan& plan, const AdmissionResult& 
 }
 
 std::optional<AdmissionResult> Scheduler::recordAdmission(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                          std::optional<AdmissionResult> admission) {
-    if (!admission) {
+                                                          AdmissionOutcome outcome) {
+    if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome)) {
         feedback.admission_failed = true;
-        feedback.last_shortfall = coordinator_.LastAdmissionShortfall();
+        feedback.last_shortfall = *shortfall;
         return std::nullopt;
     }
-    recordAdmittedPages(plan, *admission);
+    AdmissionResult admission = std::get<AdmissionResult>(std::move(outcome));
+    feedback.last_shortfall = {};
+    recordAdmittedPages(plan, admission);
     return admission;
 }
 
@@ -578,7 +583,7 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
                                                                    std::optional<CopyInPoint> copy_in_point) {
     fsm::CacheProgress& cache_progress = request.CacheProgressRef();
     if (progress.completed_pages) {
-        registerKvEventPublication(request, cache_progress.prefix_hashes, *progress.completed_pages);
+        kv_events_.RegisterPublication(request, cache_progress.prefix_hashes, *progress.completed_pages);
     }
     const StepCopyIns copy_ins = StepCopyInsOf(request, progress, copy_in_point);
     const auto attempt = [&] {
@@ -636,16 +641,22 @@ std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, Admissi
             }
         }
     }
-    std::optional<AdmissionResult> admission =
-        lone_requests_.AdmitStep(plan, request, staged, demands, progress, copy_in_point);
-    feedback.admission_failed = !admission;
-    if (!admission) {
-        feedback.last_shortfall = coordinator_.LastAdmissionShortfall();
+    if (std::optional<AdmissionOutcome> lone =
+            lone_requests_.AdmitStep(plan, request, staged, demands, progress, copy_in_point)) {
+        if (auto* admission = std::get_if<AdmissionResult>(&*lone)) {
+            feedback.admission_failed = false;
+            feedback.last_shortfall = {};
+            return std::move(*admission);
+        }
+        feedback.admission_failed = true;
+        feedback.last_shortfall = std::get<AdmissionShortfall>(*lone);
+        return std::nullopt;
     }
-    return admission;
+    feedback.admission_failed = true;
+    return std::nullopt;
 }
 
-std::optional<Scheduler::ColdFirstChunkAdmission> Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
+std::optional<Scheduler::ColdFirstChunkOutcome> Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
     ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
     std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
     std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint) {
@@ -674,17 +685,20 @@ std::optional<Scheduler::ColdFirstChunkAdmission> Scheduler::tryAdmitLoneFirstCh
     const std::optional<CopyInPoint> copy_in_point =
         source != fsm::PrefillSource::kRemote ? promptEndCopyInPoint(request, /*resume_tokens=*/0) : std::nullopt;
     PrefixProbe empty_probe = coordinator_.Prober().ProbePrefix(std::span<const std::string>{});
-    std::optional<AdmissionResult> admission =
+    AdmissionOutcome outcome =
         coordinator_.Admit(PrefixProbe{empty_probe}, demands, RequestProgress{}, /*copy_in_blocks=*/{}, copy_in_point,
                            /*request_access_epoch=*/std::nullopt, request.SessionId(), request.CacheGroupId());
-    if (!admission) {
-        admission = lone_requests_.AdmitFirstChunk(plan, request, std::move(empty_probe), demands, copy_in_point);
+    if (!std::holds_alternative<AdmissionResult>(outcome)) {
+        if (std::optional<AdmissionOutcome> lone =
+                lone_requests_.AdmitFirstChunk(plan, request, std::move(empty_probe), demands, copy_in_point)) {
+            outcome = std::move(*lone);
+        }
     }
-    if (!admission) {
-        return std::nullopt;
+    if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome)) {
+        return *shortfall;
     }
     return ColdFirstChunkAdmission{
-        .admission = std::move(*admission),
+        .admission = std::get<AdmissionResult>(std::move(outcome)),
         .tokens = cold_plan.chunk_tokens,
     };
 }
@@ -764,6 +778,45 @@ bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& pl
     return true;
 }
 
+// An asynchronous Host landing skips Device-resident blocks, which may be
+// evicted before admission. Try once under a new lease. KV reach alone does
+// not imply that a full-page checkpoint or its sliding window survived.
+bool Scheduler::repairLostDeviceCoverage(Request& request, const AdmissionMatch& match, std::int32_t hit_tokens) {
+    auto& waiting = request.GetIf<fsm::Submitted>()->admission;
+    const auto& landed = waiting.peer_landing;
+    if (!landed || waiting.peer_repair_attempted || landed->cache_cleared || landed->ready_hold_expired ||
+        !waiting.storage_hold || !peer_host_landings_ || !waiting.storage_hold->lease.IssuedBy(*peer_host_landings_) ||
+        !peer_frozen_targets_.empty() || match.max_cacheable_tokens < landed->end_tokens ||
+        hit_tokens >= landed->end_tokens || landed->end_tokens - hit_tokens < config_.peer_config->min_fetch_tokens) {
+        return false;
+    }
+    const auto grain = coordinator_.PrefixGranularity();
+    const auto tail = landed->end_tokens % grain;
+    if (landed->has_tail && tail != 0) {
+        // Reservation can skip a Device KV tail or State checkpoint. While
+        // this exact boundary is still published, losing either part needs
+        // repair even when every full history page is present.
+        const auto pages = static_cast<std::size_t>(landed->end_tokens / grain);
+        const ContentHash prior = pages == 0 ? ContentHash{} : ContentHash{match.candidate_prefix_hashes[pages - 1]};
+        const auto hash = HashPrefixPage(request.TokenSlice(landed->end_tokens - tail, tail), prior);
+        if (coordinator_.Store().Boundaries().Tails().TailTokensOf(hash) != tail &&
+            coordinator_.Prober().CoversHistoryPages(match.probe, landed->end_tokens)) {
+            return false;
+        }
+    }
+
+    // Keep both holds until a lookup actually starts. A local hit or an
+    // exhausted lease space must allow this same plan to admit the request.
+    waiting.peer_repair_attempted = true;
+    waiting.peer_prepared = false;
+    preparePeer(request, /*planning_forward=*/true);
+    auto* looking = request.GetIf<fsm::PeerLooking>();
+    if (!looking) return false;
+    auto& admission = looking->admission;
+    admission.storage_hold = std::exchange(admission.storage_base_hold, std::nullopt);
+    return true;
+}
+
 Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                                   Request* request, std::int32_t remaining,
                                                                   std::int32_t decode_input_tokens,
@@ -790,6 +843,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // junction: the first chunk is cut there so its natural checkpoint lands
     // where the KV is already cached.
     const std::int32_t kv_tokens = std::max(match.probe.device.kv_tokens, match.probe.host.kv_tokens);
+    if (repairLostDeviceCoverage(*request, match, hit_tokens)) {
+        return FirstChunkOutcome{};
+    }
     std::int32_t junction_tokens = kv_tokens > hit_tokens ? kv_tokens : 0;
     _assert(junction_tokens == 0 || junction_tokens < request->PrefillSize(),
             "a junction lies inside the unmatched prompt");
@@ -878,19 +934,24 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     const bool had_state_hit = hit_tokens > 0 || match.probe.state_at_prompt_end.has_value();
     bool cold_start_fallback = false;
     std::optional<AdmissionResult> admission;
+    AdmissionShortfall last_shortfall{};
     if (writes_checkpoint) {
         ++checkpoint_stats_->planned;
-        admission = coordinator_.Admit(PrefixProbe{match.probe}, chunk_demands(checkpoint_plan), RequestProgress{},
-                                       /*copy_in_blocks=*/{}, copy_in_point, /*request_access_epoch=*/std::nullopt,
-                                       request->SessionId(), request->CacheGroupId());
-        if (!admission && must_complete) {
-            // Ending at the checkpoint would leave a carried prompt
-            // incomplete: it waits, as for any block that does not fit.
-            feedback.admission_failed = true;
-            feedback.last_shortfall = coordinator_.LastAdmissionShortfall();
-            return FirstChunkOutcome{};
-        }
-        if (!admission) {
+        AdmissionOutcome outcome =
+            coordinator_.Admit(PrefixProbe{match.probe}, chunk_demands(checkpoint_plan), RequestProgress{},
+                               /*copy_in_blocks=*/{}, copy_in_point, /*request_access_epoch=*/std::nullopt,
+                               request->SessionId(), request->CacheGroupId());
+        if (auto* result = std::get_if<AdmissionResult>(&outcome)) {
+            admission = std::move(*result);
+        } else {
+            last_shortfall = std::get<AdmissionShortfall>(outcome);
+            if (must_complete) {
+                // Ending at the checkpoint would leave a carried prompt
+                // incomplete: it waits, as for any block that does not fit.
+                feedback.admission_failed = true;
+                feedback.last_shortfall = last_shortfall;
+                return FirstChunkOutcome{};
+            }
             ++checkpoint_stats_->chunk_end_fallbacks;
             checkpoint_plan = checkpoint_plan.WithoutExtraOutput();
             writes_checkpoint = checkpoint_plan.NeedsExtraOutput();
@@ -904,15 +965,23 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                       copy_in_point, /*request_access_epoch=*/std::nullopt, request->SessionId(),
                                       request->CacheGroupId());
         };
-        admission = admit_with_probe();
-        if (!admission) {
+        AdmissionOutcome outcome = admit_with_probe();
+        if (!std::holds_alternative<AdmissionResult>(outcome)) {
             ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, /*exclude=*/nullptr};
             if (peer_holds.AnyReleased()) {
-                admission = admit_with_probe();
+                outcome = admit_with_probe();
             }
         }
-        if (!admission) {
-            admission = lone_requests_.AdmitFirstChunk(plan, *request, std::move(match.probe), demands, copy_in_point);
+        if (!std::holds_alternative<AdmissionResult>(outcome)) {
+            if (std::optional<AdmissionOutcome> lone =
+                    lone_requests_.AdmitFirstChunk(plan, *request, std::move(match.probe), demands, copy_in_point)) {
+                outcome = std::move(*lone);
+            }
+        }
+        if (auto* result = std::get_if<AdmissionResult>(&outcome)) {
+            admission = std::move(*result);
+        } else {
+            last_shortfall = std::get<AdmissionShortfall>(outcome);
         }
         // Under kStateLiveBlocksPerRequest = 1, a lone, quiescent request matching a cached
         // State checkpoint needs both slot 0 (claimed hit) and slot 1 (live),
@@ -920,29 +989,33 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // compaction are in flight, and only fall back to a cold start when
         // quiescent so the cached checkpoint can be evicted to fund slot 1.
         if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 && had_state_hit &&
-            !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && lone_requests_.QuiescentForFirstChunk()) {
-            if (std::optional<ColdFirstChunkAdmission> cold_admission = tryAdmitLoneFirstChunkWithoutPrefixHit(
+            !last_shortfall.L1MappedHostOnly() && lone_requests_.QuiescentForFirstChunk()) {
+            if (std::optional<ColdFirstChunkOutcome> cold = tryAdmitLoneFirstChunkWithoutPrefixHit(
                     plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
                     headroom, state_checkpoint)) {
-                cold_start_fallback = true;
-                admission = std::move(cold_admission->admission);
-                tokens_this_round = cold_admission->tokens;
-                hit_tokens = 0;
-                junction_tokens = 0;
-                unscheduled = request->PrefillSize();
-                host_gain_tokens = 0;
-                probed_device_full_page_tokens = 0;
-                writes_checkpoint = false;
-                feedback.chunk_gave_way = false;
-                match.prefix_hashes = {};
-                match.extension_hashes = {};
-                match.prefix_diagnostic.clear();
+                if (auto* cold_admission = std::get_if<ColdFirstChunkAdmission>(&*cold)) {
+                    cold_start_fallback = true;
+                    admission = std::move(cold_admission->admission);
+                    tokens_this_round = cold_admission->tokens;
+                    hit_tokens = 0;
+                    junction_tokens = 0;
+                    unscheduled = request->PrefillSize();
+                    host_gain_tokens = 0;
+                    probed_device_full_page_tokens = 0;
+                    writes_checkpoint = false;
+                    feedback.chunk_gave_way = false;
+                    match.prefix_hashes = {};
+                    match.extension_hashes = {};
+                    match.prefix_diagnostic.clear();
+                } else {
+                    last_shortfall = std::get<AdmissionShortfall>(*cold);
+                }
             }
         }
     }
     if (!admission) {
         feedback.admission_failed = true;
-        feedback.last_shortfall = coordinator_.LastAdmissionShortfall();
+        feedback.last_shortfall = last_shortfall;
         return FirstChunkOutcome{};
     }
     if (const auto& landed = request->GetIf<fsm::Submitted>()->admission.peer_landing) {
@@ -1005,15 +1078,15 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // the bytes available before any forward reads them). A Host tail is
         // loaded into the hitter's private page and stays unpublished.
         const std::int32_t first_extension_prefix_page = probed_device_full_page_tokens / prefix_granularity;
-        registerKvEventPrefixPages(*request, match.prefix_hashes, first_extension_prefix_page,
-                                   static_cast<std::int32_t>(match.prefix_hashes.size()));
+        kv_events_.RegisterPrefixPages(*request, match.prefix_hashes, first_extension_prefix_page,
+                                       static_cast<std::int32_t>(match.prefix_hashes.size()));
         for (std::size_t i = 0; i < match.extension_hashes.size(); ++i) {
             coordinator_.CacheFullBlocks(
                 tables, std::span<const std::string>(match.extension_hashes).subspan(i, 1), admission->access_epoch,
                 first_extension_prefix_page + static_cast<std::int32_t>(i), CacheBoundaryKind::kChunk);
         }
     }
-    registerUndescribedLowerTierKvEventPages(*request, match.candidate_prefix_hashes);
+    kv_events_.RegisterUndescribedLowerTierPages(*request, match.candidate_prefix_hashes);
     const std::int32_t shared_l2_hit_prefix_pages =
         shared_l2_proxy_ ? request->GetIf<fsm::Submitted>()->admission.shared_l2_hit_prefix_pages : 0;
     _assert(shared_l2_hit_prefix_pages >= 0, "shared L2 hit prefix pages must be non-negative");
@@ -1512,7 +1585,7 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPla
 // caller decides which residents to offer (maybeRetractForCapacity offers
 // none its own round has dispatched work for).
 Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
-                                                CacheCoordinator::AdmissionShortfall shortfall) const {
+                                                AdmissionShortfall shortfall) const {
     ProfileSpan profile_span{"Scheduler::chooseVictim"};
     const auto retractable = [ignore_exemption](const Request& request) {
         return request.IsAnyOf<fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>() &&
@@ -1603,7 +1676,7 @@ void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& 
         // no admission has registered yet, and any page below them it
         // publishes under) and the tail need their token descriptors first,
         // exactly as publishCompletedPages registers before it caches.
-        registerKvEventPublication(victim, cache_progress.prefix_hashes, *progress.completed_pages);
+        kv_events_.RegisterPublication(victim, cache_progress.prefix_hashes, *progress.completed_pages);
         coordinator_.CacheCompletedBlocks(victim.BlockTablesRef(), progress, cache_progress.access_epoch);
         if (config_.peer_config) {
             // The live blocks hold their state only once the runtime folds it
@@ -1782,7 +1855,7 @@ std::optional<ImageShortfall> Scheduler::retractVictim(Request& victim, PlanBuil
         write_back_operations.push_back(std::move(*stores->host_store));
     }
     build.snapshot_stores.push_back(std::move(stores->snapshot_store));
-    std::vector<std::int32_t> kv_event_tails = kvEventTailsOf(stores->image);
+    std::vector<std::int32_t> kv_event_tails = kv_events_.TailsOf(stores->image);
     victim.Apply(fsm::SnapshotRetractEvent{&coordinator_, next_retraction_epoch_++, victim.HasGeneratedOutput(),
                                            std::move(stores->image), std::move(kv_event_tails), std::move(blob_slot),
                                            std::move(stores->image_stores)});
@@ -1878,7 +1951,7 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
                                         std::span<Request* const> candidates,
                                         std::vector<WriteBackOperation>& write_back_operations) {
     Request* blocker = std::exchange(feedback.capacity_blocker, nullptr);
-    CacheCoordinator::AdmissionShortfall blocker_shortfall = std::exchange(feedback.blocker_shortfall, {});
+    AdmissionShortfall blocker_shortfall = std::exchange(feedback.blocker_shortfall, {});
     if (!build.NoPrefillProgress() || blocker == nullptr) {
         return;
     }
@@ -2262,27 +2335,31 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
         std::holds_alternative<fsm::ResumeDecoding>(retracted->shape)
             ? std::nullopt
             : promptEndCopyInPoint(*request, retracted->cache_progress.resume_tokens);
-    std::optional<AdmissionResult> result =
+    AdmissionOutcome outcome =
         coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
-    if (!result) {
+    if (!std::holds_alternative<AdmissionResult>(outcome)) {
         ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, /*exclude=*/nullptr};
         if (peer_holds.AnyReleased()) {
-            result =
+            outcome =
                 coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
         }
     }
-    if (!result) {
-        result = lone_requests_.Restore(*request, retracted->image, demands, copy_in_point,
-                                        retracted->cache_progress.access_epoch);
+    if (!std::holds_alternative<AdmissionResult>(outcome)) {
+        if (std::optional<AdmissionOutcome> lone = lone_requests_.Restore(
+                *request, retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch)) {
+            outcome = std::move(*lone);
+        }
     }
-    if (!result) {
+    if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome)) {
         spdlog::debug("[Scheduler] restore blocked: rid={} reserve_tokens={} headroom_tokens={}", request->Id(),
                       reserve.decode_input_tokens, reserve.prompt_headroom_tokens);
         feedback.admission_failed = true;
-        feedback.last_shortfall = coordinator_.LastAdmissionShortfall();
+        feedback.last_shortfall = *shortfall;
         return false;
     }
-    recordAdmittedPages(build.plan, *result);
+    AdmissionResult result = std::get<AdmissionResult>(std::move(outcome));
+    feedback.last_shortfall = {};
+    recordAdmittedPages(build.plan, result);
     // The restore op owns the request-pool row it imports the blob into until
     // its ACK hands it to the resumed state (an abort meanwhile must not
     // re-grant a row still being written), and shares the blob slot.
@@ -2290,7 +2367,7 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     restore_slot.BindOwner(request->Id(), request->AdmissionId());
     SnapshotRestoreOperation op = tier_transfers_.StartSnapshotRestore(
         request->Id(), std::move(restore_slot), std::move(decode_slot), retracted->blob_slot,
-        std::move(result->load_pairs), std::move(result->snapshot_pairs), retracted->cache_progress.access_epoch);
+        std::move(result.load_pairs), std::move(result.snapshot_pairs), retracted->cache_progress.access_epoch);
     op.telemetry.admission_id = request->AdmissionId();
     op.telemetry.previous_slot = retracted->previous_slot;
     op.telemetry.previous_slot_generation = retracted->previous_slot_generation;
@@ -2300,7 +2377,7 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     op.telemetry.prompt_tokens = request->PrefillSize();
     const std::uint32_t restore_op = op.op_id;
     request->Apply(
-        fsm::ScheduleRestoreEvent{&coordinator_, std::move(tables), std::move(result->copy_in_blocks), restore_op});
+        fsm::ScheduleRestoreEvent{&coordinator_, std::move(tables), std::move(result.copy_in_blocks), restore_op});
     if (cache_event_sink_) {
         cache_event_sink_->OnRestoreScheduled(op);
     }
@@ -2541,60 +2618,49 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
 // mixed mode prefill work runs alone, and decodes get a round only when no
 // prefill scheduled.
 //
-// With prefill_decode_interval N, a round that schedules a prefill chunk owes
-// the running decodes N decode rounds: until they have run, decodes are
-// scheduled first, and a round that scheduled any skips the prefill phases.
-// A round with no decode to schedule runs prefill work as usual, so the
-// engine never idles to honor the interval. No prompt is held back more
-// than N rounds in total, across its chunks and other prompts' intervals: a
-// prompt held back N rounds suspends the interval, and the round runs as if
-// none were owed.
-//
-// prefill_decode_min_interval M is owed the same way, but nothing suspends
-// it: an overdue prompt's chunks alternate with M decode rounds instead of
-// running back to back.
-// With max_consecutive_prefill_rounds K, the suspension is bounded instead:
-// an overdue prompt suspends the interval only until K prefill rounds have
-// run back to back; the round that reaches K owes the decodes the whole
-// interval again, which no overdue prompt can suspend. In exchange the
-// held-back count restarts whenever a prompt's chunk runs, so the N-round
-// bound normally applies per chunk. An early batch can restart the
-// interval before it expires, extending the wait for other prompts.
-// With prefill_interval_min_decoding T (which requires K), N and M (held or
-// not) are owed only while at least T requests are ready to decode before
-// the round. With fewer, K still bounds the run: once K prefill rounds in a
-// row have held a decode back, the next round owes one decode round, which
-// ends the run; otherwise the round runs as if none were owed. The counters
-// follow its plan as for any other round.
+// When pacing is configured, PrefillDecodePacer decides whether this round
+// owes decodes ahead of local prefill (docs/design/scheduler.md §3.3).
 void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                                std::vector<WriteBackOperation>& write_back_operations) {
     ProfileSpan profile_span{"Scheduler::buildFusedPlan"};
     maybeForceRetraction(build, candidates, write_back_operations);
 
     const bool new_prompts_sealed = scheduleReadmission(feedback, build, candidates);
-    const bool threshold_met = intervalDecodingThresholdMet(candidates);
-    const bool interval_owes_decodes =
-        threshold_met
-            ? (prefill_min_rounds_left_ > 0 || (prefill_deferral_rounds_left_ > 0 &&
-                                                !(prefillSuspensionAllowed() && prefillDeferralExhausted(candidates))))
-            : prefillRunCappedBelowThreshold();
-    // The prompts waiting for a prefill chunk before this round: the ones
-    // whose chunk the round runs restart their held-back count below.
+    std::int64_t ready_decoding_count = 0;
+    // The prompts waiting for a prefill chunk before this round: under bounded
+    // suspension, the ones whose chunk runs restart their held-back count below.
     std::vector<Request*> waiting_prefill;
-    // Whether a request was ready to decode before this round: a prefill
-    // round stalls a decode only then.
-    bool decodes_waiting = false;
-    if (config_.max_consecutive_prefill_rounds > 0) {
-        std::ranges::copy_if(candidates, std::back_inserter(waiting_prefill), [](const Request* request) {
-            return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>();
-        });
-        decodes_waiting = std::ranges::any_of(
-            candidates, [](const Request* request) { return request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>(); });
+    bool interval_owes_decodes = false;
+    bool early_prefill_allowed = false;
+    if (pacer_.Enabled()) {
+        bool has_overdue_prefill = false;
+        if (pacer_.ReadsReadyDecodingCount() || pacer_.ResetsDeferredRoundsOnPrefill()) {
+            for (Request* request : candidates) {
+                if (request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>()) {
+                    ++ready_decoding_count;
+                } else if (request->IsAnyOf<fsm::Submitted, fsm::Prefilling>()) {
+                    waiting_prefill.push_back(request);
+                    if (!has_overdue_prefill && pacer_.IsPrefillOverdue(request->PrefillDeferredRounds())) {
+                        has_overdue_prefill = true;
+                    }
+                }
+            }
+        } else if (pacer_.CanSuspendWithOverduePrefill()) {
+            has_overdue_prefill = std::ranges::any_of(candidates, [this](const Request* request) {
+                return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>() &&
+                       pacer_.IsPrefillOverdue(request->PrefillDeferredRounds());
+            });
+        }
+        const PrefillDecodePacer::RoundState state{
+            .ready_decoding_count = CheckedInt32(ready_decoding_count),
+            .has_overdue_prefill = has_overdue_prefill,
+        };
+        interval_owes_decodes = pacer_.OwesDecodeRound(state);
+        early_prefill_allowed = pacer_.AllowsEarlyPrefill(state);
     }
     bool early_prefill = false;
-    if (config_.prefill_scheduling_policy == PrefillSchedulingPolicyKind::kShortPrefillFirstEarly && threshold_met &&
-        interval_owes_decodes && !last_prefill_was_early_ && !new_prompts_sealed && build.options.allow_prefill &&
-        prefill_deferral_rounds_left_ < config_.prefill_decode_interval) {
+    if (config_.prefill_scheduling_policy == PrefillSchedulingPolicyKind::kShortPrefillFirstEarly &&
+        early_prefill_allowed && !new_prompts_sealed && build.options.allow_prefill) {
         // Optional work must never make a waiting prompt a retraction blocker.
         AdmissionFeedback optional_feedback;
         PrefillContext context{*this,      optional_feedback,  build,
@@ -2603,8 +2669,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
         early_prefill = early_prefill_search_.TrySchedule(context);
         if (early_prefill) {
             spdlog::debug("[Scheduler] early prefill: {} requests, {} input tokens, {} decodes served",
-                          build.prefilled.size(), budget_before - build.token_budget,
-                          config_.prefill_decode_interval - prefill_deferral_rounds_left_);
+                          build.prefilled.size(), budget_before - build.token_budget, pacer_.DecodeRoundsServed());
         }
     }
     if (config_.enable_mixed_prefill_decode) {
@@ -2659,65 +2724,14 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
             request->ResetPrefillDeferred();
         }
     }
-    if (build.pushed_prefill) {
-        // Credit one of every 16 decodes already served so an early group
-        // does not restart the entire wait for a queued long prompt.
-        const auto interval = config_.prefill_decode_interval;
-        const auto credit = early_prefill ? (interval - prefill_deferral_rounds_left_) / 16 : 0;
-        prefill_deferral_rounds_left_ = interval - credit;
-        last_prefill_was_early_ = early_prefill;
-        prefill_min_rounds_left_ = config_.prefill_decode_min_interval;
-    } else if (build.pushed_decode) {
-        prefill_deferral_rounds_left_ = std::max(prefill_deferral_rounds_left_ - 1, 0);
-        prefill_min_rounds_left_ = std::max(prefill_min_rounds_left_ - 1, 0);
+    if (pacer_.Enabled()) {
+        pacer_.RecordRound(PrefillDecodePacer::RoundOutcome{
+            .pushed_prefill = build.pushed_prefill,
+            .early_prefill = early_prefill,
+            .pushed_decode = build.pushed_decode,
+            .decodes_waiting = ready_decoding_count > 0,
+        });
     }
-    if (config_.max_consecutive_prefill_rounds > 0) {
-        // A round that decodes ends the run (in mixed mode, even beside a
-        // prefill chunk), and so does one with no decode to hold back: a run
-        // of prefill while nothing decodes stalls nothing. A run that
-        // reaches the cap holds the interval its last round started until
-        // the decodes have been paid.
-        if (build.pushed_decode || !decodes_waiting) {
-            consecutive_prefill_rounds_ = 0;
-        } else if (build.pushed_prefill) {
-            consecutive_prefill_rounds_ =
-                std::min(consecutive_prefill_rounds_ + 1, config_.max_consecutive_prefill_rounds);
-        }
-        if (build.pushed_prefill && consecutive_prefill_rounds_ >= config_.max_consecutive_prefill_rounds) {
-            prefill_interval_held_ = true;
-        } else if (prefill_deferral_rounds_left_ == 0) {
-            prefill_interval_held_ = false;
-        }
-    }
-}
-
-bool Scheduler::intervalDecodingThresholdMet(std::span<Request* const> candidates) const {
-    if (config_.prefill_interval_min_decoding == 0) {
-        return true;
-    }
-    // The same set decodes_waiting tests: a fused prompt is PrefillDone from
-    // the round that schedules its last chunk, before that forward lands.
-    const auto ready_to_decode = std::ranges::count_if(
-        candidates, [](const Request* request) { return request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>(); });
-    return ready_to_decode >= config_.prefill_interval_min_decoding;
-}
-
-bool Scheduler::prefillRunCappedBelowThreshold() const {
-    // The run count is kept whenever K > 0, which the threshold requires; it
-    // is capped at K and reset by every round that decodes.
-    return consecutive_prefill_rounds_ >= config_.max_consecutive_prefill_rounds;
-}
-
-bool Scheduler::prefillSuspensionAllowed() const {
-    return config_.max_consecutive_prefill_rounds == 0 ||
-           (!prefill_interval_held_ && consecutive_prefill_rounds_ < config_.max_consecutive_prefill_rounds);
-}
-
-bool Scheduler::prefillDeferralExhausted(std::span<Request* const> candidates) const {
-    return std::ranges::any_of(candidates, [this](const Request* request) {
-        return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>() &&
-               request->PrefillDeferredRounds() >= config_.prefill_decode_interval;
-    });
 }
 
 Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
@@ -2770,7 +2784,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
         .snapshot_stores = std::move(build.snapshot_stores),
         .snapshot_restores = std::move(build.snapshot_restores),
         .blocked_alone = alone ? stuck : nullptr,
-        // A pinned store the scheduler still holds (held_write_backs_) has
+        // A pinned store the scheduler still holds (HeldWriteBacks) has
         // no copy out yet, and it pins exactly the kind of pages a blocked
         // admission or restore waits for (a finish's decode pages, blocks a
         // sliding window let go): such a plan emits every held store,

@@ -150,6 +150,10 @@ def expert_placement_requested(server_args) -> bool:
     """
     return (
         server_args.ep_num_redundant_experts > 0
+        or (
+            server_args.draft_ep_num_redundant_experts is not None
+            and server_args.draft_ep_num_redundant_experts > 0
+        )
         or server_args.init_expert_location != "trivial"
         or server_args.expert_distribution_recorder_mode is not None
         or server_args.enable_eplb
@@ -186,13 +190,13 @@ def _checkpoint_architectures(
     elif is_object_store_uri(model):
         return None
     else:
-        import huggingface_hub.constants
-        from huggingface_hub import hf_hub_download, try_to_load_from_cache
-
+        from tokenspeed.runtime import model_hub
         from tokenspeed.runtime.utils.env import envs
 
         try:
-            path = try_to_load_from_cache(model, "config.json", revision=revision)
+            path = model_hub.try_to_load_from_cache(
+                model, "config.json", revision=revision
+            )
             if (
                 not isinstance(path, str)
                 and download
@@ -201,11 +205,11 @@ def _checkpoint_architectures(
                 from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
                 with get_lock(model):
-                    path = hf_hub_download(
+                    path = model_hub.hf_hub_download(
                         model,
                         "config.json",
                         revision=revision,
-                        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                        local_files_only=model_hub.is_offline(),
                     )
         except Exception:  # not a repo id, offline and not cached, unreachable
             return None
@@ -227,6 +231,7 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
     "Glm53FlashForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -258,6 +263,7 @@ DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
 # draft, a Muse Spark target's other drafts) keeps its regular layers.
 DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
+    "GlmLoopForConditionalGenerationNextN": ("GlmLoopForConditionalGeneration",),
     # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
     # draft's architecture to it).
     "Qwen4ExpForCausalLMNextN": (
@@ -698,6 +704,7 @@ class ServerArgs:
     ep_size: int = 1
     init_expert_location: str = "trivial"
     ep_num_redundant_experts: int = 0
+    draft_ep_num_redundant_experts: int | None = None
     ep_dispatch_algorithm: (
         Literal[
             "static",
@@ -768,6 +775,7 @@ class ServerArgs:
     # the node's replica leaders share for external control messages;
     # None turns it off.
     peer_prefix_port: int | None = None
+    peer_prefix_preconnect: bool = False
     # The host other replicas and the router reach this replica's endpoint at;
     # its name is host:port. None takes this host's detected address.
     peer_prefix_host: str | None = None
@@ -829,9 +837,8 @@ class ServerArgs:
     # BLASST skip-softmax sparsity, gluon MHA prefill only (gfx950). 0.0
     # (default) is exact dense attention; see --skip-softmax-threshold help.
     skip_softmax_threshold: float = 0.0
-    # Opt-in: large QSA prefill calls over an FP8 KV cache attend a BF16 copy
-    # of their pages, reserved from the KV cache budget; see the flag's help.
-    enable_qsa_prefill_bf16_scratch: bool = False
+    # None permits direct FP8 reads only. A BF16 KV copy requires True.
+    enable_qsa_prefill_bf16_scratch: bool | None = None
     enable_ple_hot_cache: bool = False
     sampling_backend: str | None = None
     # Random stream of the non-greedy rows of the FlashInfer sampling backends:
@@ -926,6 +933,7 @@ class ServerArgs:
     speculative_rejection_sample_method: Literal["standard", "block", "synthetic"] = (
         "standard"
     )
+    speculative_greedy_drafts: bool = False
     enable_replay_ssm: bool = True
     gdn_verify_backend: str = "triton"
     enable_deferred_gdn_state: bool = False
@@ -1553,7 +1561,13 @@ class ServerArgs:
         if self.served_model_name is None:
             self.served_model_name = self.model
 
-        if self.ep_num_redundant_experts > 0 and self.ep_dispatch_algorithm is None:
+        if (
+            self.ep_num_redundant_experts > 0
+            or (
+                self.draft_ep_num_redundant_experts is not None
+                and self.draft_ep_num_redundant_experts > 0
+            )
+        ) and self.ep_dispatch_algorithm is None:
             self.ep_dispatch_algorithm = "static"
 
         if self.seed is None:
@@ -2716,6 +2730,17 @@ class ServerArgs:
                     "and recorded, but the accepted length is forced and the "
                     "verify outcome is discarded."
                 )
+        if self.speculative_greedy_drafts and (
+            self.speculative_algorithm != "MTP"
+            or self.speculative_eagle_topk != 1
+            or self.speculative_draft_tree
+            or self.sampling_backend == "ascend_full"
+        ):
+            raise ValueError(
+                "--speculative-greedy-drafts requires an MTP chain "
+                "(--speculative-eagle-topk 1) and does not support the "
+                "ascend_full sampling backend"
+            )
         if self.speculative_algorithm is not None:
             self._validate_speculative_sampling()
 
@@ -3277,6 +3302,14 @@ class ServerArgs:
     def validate_peer_prefix_options(self):
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
+        decode_only = self.disaggregation_mode == "decode"
+        if self.peer_prefix_preconnect and (
+            self.peer_prefix_port is None or not self.enable_memory_saver or decode_only
+        ):
+            logger.warning(
+                "Skipping --peer-prefix-preconnect because there are no peer links "
+                "to warm on KV resume"
+            )
         if self.peer_prefix_port is None:
             if self.peer_prefix_max_host_landing_size is not None:
                 raise ValueError(
@@ -3287,7 +3320,6 @@ class ServerArgs:
                     "--peer-prefix-landing-tier requires --peer-prefix-port"
                 )
             return
-        decode_only = self.disaggregation_mode == "decode"
         # Decode only exports cached prefixes. Accept tier values from older launchers.
         if not decode_only or self.peer_prefix_landing_tier is not None:
             _require_choice(
@@ -3835,6 +3867,22 @@ class ServerArgs:
                         "checkpoints always stream live bucket state"
                     )
 
+    def _validate_futuretensor_options(self) -> None:
+        if self.load_format not in ("futuretensor", "mooncake"):
+            return
+        import torch
+
+        from tokenspeed.runtime.configs.load_config import LoadFormat
+        from tokenspeed.runtime.model_loader.loader import (
+            validate_futuretensor_environment,
+        )
+
+        validate_futuretensor_environment(
+            LoadFormat(self.load_format),
+            device=torch.device(self.device),
+            collective=False,
+        )
+
     def _parse_model_loader_extra_config(self) -> None:
         raw = self.model_loader_extra_config
         if raw is None or raw == "":
@@ -4032,6 +4080,22 @@ class ServerArgs:
                 f"layers run with ep_size={self.mapping.moe.ep_size}; enable "
                 "expert parallelism (--ep-size > 1) or drop the redundant experts."
             )
+        if self.draft_ep_num_redundant_experts is not None:
+            if self.draft_ep_num_redundant_experts < 0:
+                raise ValueError(
+                    "--draft-ep-num-redundant-experts must be non-negative"
+                )
+            if (
+                self.draft_ep_num_redundant_experts > 0
+                and self.mapping.moe.ep_size <= 1
+            ):
+                raise ValueError(
+                    "--draft-ep-num-redundant-experts "
+                    f"{self.draft_ep_num_redundant_experts} replicates draft "
+                    "experts across expert-parallel ranks, but the MoE layers "
+                    f"run with ep_size={self.mapping.moe.ep_size}; enable "
+                    "expert parallelism (--ep-size > 1) or drop the redundant experts."
+                )
         if expert_placement_requested(self):
             if self.ep_dispatch_algorithm is None:
                 raise ValueError(
@@ -4082,9 +4146,13 @@ class ServerArgs:
         if self.engram_group_store is not None:
             # Reject malformed tcp://HOST:PORT before the model starts loading.
             tcp_store_address(self.engram_group_store)
-        if self.engram_group_size < self.mapping.world_size:
+        if (
+            self.engram_group_size < self.mapping.world_size
+            and self.mapping.world_size % self.engram_group_size != 0
+        ):
             raise ValueError(
-                "Engram group size must include all GPUs of the participating engines"
+                "Engram group size must either divide the engine world size "
+                "or include all GPUs of the participating engines"
             )
         if self.disaggregation_mode == "encode":
             raise ValueError("An encoder-only engine has no Engram tables to share")
@@ -4380,6 +4448,7 @@ class ServerArgs:
 
         self.validate_model_update_options()
         self._validate_object_store_options()
+        self._validate_futuretensor_options()
         self._parse_model_loader_extra_config()
 
         if (
@@ -4572,6 +4641,8 @@ class ServerArgs:
                 "auto",
                 "pt",
                 "safetensors",
+                "futuretensor",
+                "mooncake",
                 "runai_streamer",
                 "npcache",
                 "dummy",
@@ -4583,6 +4654,8 @@ class ServerArgs:
             "is not available. "
             '"pt" will load the weights in the pytorch bin format. '
             '"safetensors" will load the weights in the safetensors format. '
+            '"futuretensor" loads safetensors directly to CUDA. '
+            '"mooncake" reads prewarmed safetensors through FutureTensor. '
             '"runai_streamer" streams safetensors weights from local storage '
             "or cloud object stores (gs://, s3://) via Run:ai Model Streamer. "
             '"npcache" will load the weights in pytorch format and store '
@@ -5122,6 +5195,11 @@ class ServerArgs:
             "global_segment_size, protocol, device_name, tenant_id.",
         )
         parser.add_argument(
+            "--peer-prefix-preconnect",
+            action="store_true",
+            help="Warm reader links within the memory domain on KV resume. Skipped for decode-only workers.",
+        )
+        parser.add_argument(
             "--peer-prefix-port",
             type=int,
             default=ServerArgs.peer_prefix_port,
@@ -5591,6 +5669,14 @@ class ServerArgs:
             "of hot experts; the total must divide over the EP size.",
         )
         parser.add_argument(
+            "--draft-ep-num-redundant-experts",
+            type=int,
+            default=ServerArgs.draft_ep_num_redundant_experts,
+            help="Override --ep-num-redundant-experts for the draft model's MoE "
+            "layers when target and draft expert counts have different "
+            "remainders modulo ep_size.",
+        )
+        parser.add_argument(
             "--ep-dispatch-algorithm",
             type=str,
             default=ServerArgs.ep_dispatch_algorithm,
@@ -5851,29 +5937,27 @@ class ServerArgs:
             "error there if they lack gluon skip-softmax support, rather "
             "than silently ignoring it.",
         )
-        parser.add_argument(
+        qsa_prefill = parser.add_mutually_exclusive_group()
+        qsa_prefill.add_argument(
             "--enable-qsa-prefill-bf16-scratch",
             action="store_true",
             dest="enable_qsa_prefill_bf16_scratch",
             default=ServerArgs.enable_qsa_prefill_bf16_scratch,
-            help="QSA sparse-attention models (Qwen4-Exp) with --kv-cache-dtype "
-            "fp8_e4m3 on SM100 to SM107: a target prefill call of at least "
-            "2048 rows copies the FP8 KV pages it can read into a BF16 scratch "
-            "and attends there with the CuTe kernel's BF16 path instead of the "
-            "FP8 prefill kernel. Smaller and mixed calls, calls whose context "
-            "exceeds the scratch or 128 cache tokens per row, decode, verify "
-            "and drafts keep the FP8 path; the cache stays FP8. The scratch "
-            "holds one maximum-length context plus one --chunked-prefill-size "
-            "chunk, with that chunk's remapped slots and attention output, and "
-            "is reserved from the KV cache budget before the pool is sized. "
-            "On SM107 with 16 or 24 query heads and two KV heads per rank, such "
-            "calls of up to --chunked-prefill-size rows read the FP8 cache "
-            "directly, without the copy's context limits, and only the "
-            "attention output is reserved. "
-            "Startup fails for a model without QSA layers, another KV cache "
-            "dtype (mxfp8 included), chunked prefill below 2048 tokens or "
-            "disabled, or a GPU without the CuTe QSA kernel. The decode role, "
-            "which runs no prefill, reserves no scratch.",
+            help="Enable optimized large target QSA prefills with FP8 E4M3 KV. "
+            "Eligible SM107 layouts read the cache directly by default on "
+            "unified workers and reserve only the BF16 output. For disaggregated "
+            "serving, enable on both workers. Explicit enable also permits copying "
+            "KV to BF16 scratch on other supported SM100 to SM107 layouts. "
+            "Requires QSA and a prefill chunk of at least 2048 rows. "
+            "The decode role reserves no scratch.",
+        )
+        qsa_prefill.add_argument(
+            "--disable-qsa-prefill-bf16-scratch",
+            action="store_false",
+            dest="enable_qsa_prefill_bf16_scratch",
+            default=ServerArgs.enable_qsa_prefill_bf16_scratch,
+            help="Keep ordinary QSA prefill even when direct FP8 cache reads "
+            "would be selected automatically on SM107.",
         )
         parser.add_argument(
             "--enable-ple-hot-cache",
@@ -5979,8 +6063,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.deepseek_v4_indexer_prefill_max_logits_mb,
             help=(
-                "Sparse indexer prefill workspace cap (MiB) for the "
-                "softplus_sqrt logits buffer."
+                "Sparse indexer workspace cap (MiB) for one logits tile of a "
+                "prefill or mixed forward: its extend rows, and under KV "
+                "parallelism a mixed forward's decode rows."
             ),
         )
         parser.add_argument(
@@ -5998,6 +6083,8 @@ class ServerArgs:
             type=int,
             default=ServerArgs.engram_group_size,
             help="Workers sharing V4.1 Engram tables in one NVLink or Ascend scale-up domain. "
+            "On CUDA, a value dividing the engine world size partitions the engine into "
+            "disjoint contiguous shard groups (for example, one group per node). "
             "NVLink workers require a shared IMEX channel and --engram-group-store.",
         )
         parser.add_argument(
@@ -6352,6 +6439,14 @@ class ServerArgs:
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
             "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
+        )
+        parser.add_argument(
+            "--speculative-greedy-drafts",
+            action="store_true",
+            default=ServerArgs.speculative_greedy_drafts,
+            help="Propose each MTP draft step's most likely token instead of a sample "
+            "from the draft distribution. The target still samples, so the output "
+            "distribution is unchanged; sampled requests usually accept fewer drafts.",
         )
         parser.add_argument(
             "--gdn-verify-backend",
@@ -7189,7 +7284,10 @@ class ServerArgs:
             "--comm-fusion-max-num-tokens",
             type=int,
             default=ServerArgs.comm_fusion_max_num_tokens,
-            help="Max num tokens for communication fusion workspace",
+            help=(
+                "Maximum tokens for the communication fusion workspace. "
+                "A value of 0 also disables the staged Iris prefill reduction."
+            ),
         )
         parser.add_argument(
             "--allreduce-quantization",

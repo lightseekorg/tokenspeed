@@ -35,12 +35,12 @@
 
 using namespace tokenspeed;  // NOLINT(google-build-using-namespace): a standalone benchmark binary
 namespace tokenspeed::benchmark {
-[[gnu::noinline]] std::size_t RunGdsIntervalsStep(const CacheStore& store, int cut) {
+[[gnu::noinline]] std::size_t RunGdsIntervalsStep(const CacheStore& store, GdsRankWorker* ranker, int cut) {
     std::pmr::monotonic_buffer_resource arena;
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = cut;
-    auto result = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto result = PlanTieredDeviceEviction(store, ranker, constraints, demands, &arena);
     FatalCheck(result.has_value(), "pressure plan fits");
     std::size_t selected = 0;
     for (const auto& victim : result->victims) selected += victim.members.size();
@@ -150,11 +150,11 @@ int main(int argc, char** argv) {
         std::size_t selected = 0;
         for (int repeat = 0; repeat < iterations + 2; ++repeat) {
             const auto before = CpuNs();
-            selected = benchmark::RunGdsIntervalsStep(store, cut);
+            selected = benchmark::RunGdsIntervalsStep(store, cache.Evictor().GdsRanker(), cut);
             if (repeat >= 2) times.push_back((CpuNs() - before) / 1e6);
         }
         std::ranges::sort(times);
-        const auto stats = store.GdsStats();
+        const auto stats = cache.GdsStats();
         std::cout << points << ',' << specs.size() << ',' << stats.dependency_leaves << ',' << cut << ',' << policy
                   << ',' << times[times.size() / 2] << ',' << times.back() << ',' << selected << '\n';
     }

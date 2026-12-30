@@ -20,6 +20,9 @@
 
 """DSpark samples directly into final proposal views with anchor columns."""
 
+import importlib.util
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -106,6 +109,151 @@ def test_direct_proposals_graph_replay_then_eager():
         torch.testing.assert_close(captured, eager, rtol=0, atol=0)
 
 
+def _kernel_test_utils():
+    """Load tokenspeed-kernel test utilities for compile/launch assertions."""
+    path = (
+        Path(__file__).resolve().parents[2] / "tokenspeed-kernel" / "test" / "utils.py"
+    )
+    spec = importlib.util.spec_from_file_location("v41_dspark_kernel_test_utils", path)
+    utils = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(utils)
+    return utils
+
+
+def _assert_inplace_graph_replay_matches_eager(
+    source_logits: torch.Tensor,
+    anchors: torch.Tensor,
+    markov: DSparkVanillaMarkov,
+    slots: torch.Tensor,
+    write_slots: torch.Tensor,
+    start_pos: torch.Tensor,
+    fused_draft_probs: torch.Tensor,
+    ws,
+    vocab: int,
+    output: torch.Tensor,
+    *,
+    gen: torch.Generator,
+    expect_readonly_stage1: bool,
+    fused_topk_topp_enabled: bool,
+) -> None:
+    """Capture and replay in-place DSpark Markov across filter transitions."""
+    from tokenspeed_kernel.ops.sampling.triton import dspark_markov
+
+    from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+        sample_dspark_block_sampled_inplace,
+    )
+
+    utils = _kernel_test_utils()
+    work_logits = torch.empty_like(source_logits)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with utils.recorded_triton_launches() as launched:
+        with torch.cuda.stream(stream):
+            work_logits.copy_(source_logits)
+            sample_dspark_block_sampled_inplace(
+                work_logits,
+                anchors,
+                markov,
+                slots,
+                write_slots,
+                start_pos,
+                fused_draft_probs,
+                ws,
+                vocab,
+                output,
+            )
+    stream.synchronize()
+    if expect_readonly_stage1:
+        assert "_dspark_markov_stage1_readonly_kernel" in launched
+
+    kernels = (
+        dspark_markov._dspark_markov_init_kernel,
+        dspark_markov._dspark_markov_stage1_kernel,
+        dspark_markov._dspark_markov_stage1_vector_kernel,
+        dspark_markov._dspark_markov_stage1_readonly_kernel,
+        dspark_markov._dspark_markov_stage1_triton_dot_kernel,
+        dspark_markov._dspark_markov_stage2_norm_kernel,
+        dspark_markov._dspark_scatter_and_mass_kernel,
+        dspark_markov._dspark_scatter_filtered_kernel,
+        dspark_markov._dspark_select_and_embed_kernel,
+    )
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with utils.assert_no_triton_compile(*kernels):
+            with torch.cuda.graph(graph, stream=stream):
+                work_logits.copy_(source_logits)
+                captured = sample_dspark_block_sampled_inplace(
+                    work_logits,
+                    anchors,
+                    markov,
+                    slots,
+                    write_slots,
+                    start_pos,
+                    fused_draft_probs,
+                    ws,
+                    vocab,
+                    output,
+                )
+            # Reuse one graph as slots switch between direct writes and
+            # filters. Poison destinations to catch leftover values.
+            for top_k, top_p in [(-1, 1.0), (12, 0.9), (1, 1.0), (-1, 0.95)]:
+                ws.pools.top_k[slots] = (1 << 30) if top_k == -1 else top_k
+                ws.pools.top_p[slots] = top_p
+                source_logits.normal_(generator=gen)
+                start_pos += 29
+                anchors.copy_((anchors + 5) % vocab)
+                fused_draft_probs.fill_(-5.0)
+                ws.kernel_ws.probs.fill_(float("nan"))
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    graph.replay()
+                stream.synchronize()
+                captured_tokens = captured.clone()
+                captured_probs = fused_draft_probs[write_slots].clone()
+                fused_draft_probs.fill_(-5.0)
+                eager = torch.empty_like(
+                    captured_tokens, memory_format=torch.contiguous_format
+                )
+                with torch.cuda.stream(stream):
+                    work_logits.copy_(source_logits)
+                    sample_dspark_block_sampled_inplace(
+                        work_logits,
+                        anchors,
+                        markov,
+                        slots,
+                        write_slots,
+                        start_pos,
+                        fused_draft_probs,
+                        ws,
+                        vocab,
+                        eager,
+                    )
+                stream.synchronize()
+                assert torch.equal(captured_tokens, eager)
+                # Without fusion, FlashInfer's generic Top-K uses unordered
+                # FP32 atomics; keep exact replay for the fused path.
+                torch.testing.assert_close(
+                    captured_probs,
+                    fused_draft_probs[write_slots],
+                    atol=0 if fused_topk_topp_enabled else 2e-7,
+                    rtol=0,
+                )
+                assert (fused_draft_probs[slots] == -5.0).all()
+                if top_k == 1:
+                    assert ((captured_probs > 0).sum(-1) == 1).all()
+                elif top_k == 12:
+                    assert ((captured_probs > 0).sum(-1) <= 12).all()
+                torch.testing.assert_close(
+                    captured_probs.sum(-1),
+                    torch.ones_like(captured_probs[..., 0]),
+                    rtol=2e-5,
+                    atol=2e-6,
+                )
+    finally:
+        stream.synchronize()
+        graph.reset()
+
+
 @pytest.mark.parametrize(
     "numerics,base_dtype",
     [("auto", torch.float32), ("auto", torch.bfloat16), ("rl-bitwise", torch.float32)],
@@ -118,6 +266,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
     from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
     from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.thirdparty.deepgemm import has_cublaslt_gemm_nt
 
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.flashinfer import (
@@ -136,6 +285,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
         dspark_sampled_workspace,
         sample_dspark_block_sampled,
+        sample_dspark_block_sampled_inplace,
     )
 
     rows, rank, pool_rows = 4, 64, 10
@@ -268,67 +418,52 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     )
     assert torch.equal(tokens[1 : 1 + rows, 1:], ref_tokens[:, 1:])
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = sample_dspark_block_sampled(
-            base_logits,
-            anchors,
-            markov,
-            slots,
-            write_slots,
-            start_pos,
-            fused_draft_probs,
-            ws,
-            vocab,
-            output,
-        )
-    # Reuse the same graph as slots move between direct writes and filtering.
-    # Poison both destinations to catch any leftover values from the last step.
-    for top_k, top_p in [(-1, 1.0), (12, 0.9), (1, 1.0), (-1, 0.95)]:
-        ws.pools.top_k[slots] = (1 << 30) if top_k == -1 else top_k
-        ws.pools.top_p[slots] = top_p
-        base_logits.normal_(generator=gen)
-        start_pos += 29
-        anchors.copy_((anchors + 5) % vocab)
-        fused_draft_probs.fill_(-5.0)
-        ws.kernel_ws.probs.fill_(float("nan"))
-        graph.replay()
-        captured_tokens = captured.clone()
-        captured_probs = fused_draft_probs[write_slots].clone()
-        fused_draft_probs.fill_(-5.0)
-        eager = torch.empty_like(captured_tokens, memory_format=torch.contiguous_format)
-        sample_dspark_block_sampled(
-            base_logits,
-            anchors,
-            markov,
-            slots,
-            write_slots,
-            start_pos,
-            fused_draft_probs,
-            ws,
-            vocab,
-            eager,
-        )
-        assert torch.equal(captured_tokens, eager)
-        # With fusion disabled, FlashInfer's generic Top-K normalization
-        # uses unordered FP32 atomics. Keep exact replay for the fused path.
-        torch.testing.assert_close(
-            captured_probs,
-            fused_draft_probs[write_slots],
-            atol=0 if fused_topk_topp_available else 2e-7,
-            rtol=0,
-        )
-        assert (fused_draft_probs[slots] == -5.0).all()
-        if top_k == 1:
-            assert ((captured_probs > 0).sum(-1) == 1).all()
-        elif top_k == 12:
-            assert ((captured_probs > 0).sum(-1) <= 12).all()
-        torch.testing.assert_close(
-            captured_probs.sum(-1),
-            torch.ones_like(captured_probs[..., 0]),
-            rtol=2e-5,
-            atol=2e-6,
-        )
+    # Verify the in-place bias accumulation path matches the read-only path.
+    inplace_probs = torch.full_like(fused_draft_probs, -2.0)
+    inplace_out = torch.full_like(output, -99)
+    sample_dspark_block_sampled_inplace(
+        base_logits.clone(),
+        anchors,
+        markov,
+        slots,
+        write_slots,
+        start_pos,
+        inplace_probs,
+        ws,
+        vocab,
+        inplace_out,
+    )
+    torch.testing.assert_close(
+        inplace_probs[write_slots],
+        fused_draft_probs[write_slots],
+        atol=2e-6,
+        rtol=2e-6,
+    )
+    assert torch.equal(inplace_out, output)
+
+    fused_enabled = fused_topk_topp_available
+    if numerics == "auto" and vocab >= 1024 and fused_enabled:
+        assert ws.kernel_ws.draw_stats is not None
+    _assert_inplace_graph_replay_matches_eager(
+        base_logits,
+        anchors,
+        markov,
+        slots,
+        write_slots,
+        start_pos,
+        fused_draft_probs,
+        ws,
+        vocab,
+        output,
+        gen=gen,
+        expect_readonly_stage1=(
+            numerics == "auto"
+            and base_dtype == torch.float32
+            and ws.kernel_ws.draw_stats is not None
+            and has_cublaslt_gemm_nt()
+        ),
+        fused_topk_topp_enabled=fused_enabled,
+    )
 
 
 def test_small_vocab_topk1_matches_fused_topk_topp_renorm():

@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.moe.flashinfer import (
     TRTLLM_UNQUANT_ISPP_ALIGNMENT,
 )
 from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
+from tokenspeed_kernel.ops.moe.types import MoEInputQuantizer
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -136,7 +137,7 @@ class MoELayer(torch.nn.Module):
         swiglu_beta: float | None = None,
         w13_input_layout: str = "concatenated",
         with_bias=False,
-        routing_config: dict = {},
+        routing_config: dict | None = None,
         routing_mode: str | None = None,
         requires_deferred_finalize: bool = False,
         internal_activation_dtype_override: str | None = None,
@@ -254,6 +255,8 @@ class MoELayer(torch.nn.Module):
         )
 
         # Routing config
+        if routing_config is None:
+            routing_config = {}
         self.routing_config = routing_config
         self._correction_bias = routing_config.get("correction_bias", None)
         self._routing_method_type = routing_config.get(
@@ -704,6 +707,12 @@ class MoELayer(torch.nn.Module):
             self.quant_config,
             with_bias=with_bias,
             solution=self.plan["solution"],
+        )
+        resolve_input_quantizer = self.plan.get("quantize_input")
+        self.input_quantizer: MoEInputQuantizer | None = (
+            None
+            if resolve_input_quantizer is None
+            else resolve_input_quantizer(self.plan, self)
         )
         self._weights_processed = False
         self.cutedsl_fc1_alpha: torch.nn.Parameter | None = None

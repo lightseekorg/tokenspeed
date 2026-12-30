@@ -181,20 +181,118 @@ def test_nan_guard_flags_the_slot_of_a_non_finite_prompt_logprob():
 def test_sampled_top_logprobs_are_the_prefill_rows_log_softmax_top_k():
     from tokenspeed.runtime.execution.model_executor import _set_sampled_top_logprobs
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.utils import gather_token_logprobs_torch
 
     torch.manual_seed(0)
     logits = (torch.randn(3, 50) * 4).to(torch.bfloat16)
-    out = LogitsProcessorOutput(next_token_logits=logits)
-    _set_sampled_top_logprobs(out, logits, 0)
+    sampled = logits.argmax(dim=-1).to(torch.int32)
+    sampled_logprobs = gather_token_logprobs_torch(logits, sampled.long())
+    out = LogitsProcessorOutput(
+        next_token_logits=logits, next_token_logprobs=sampled_logprobs.clone()
+    )
+    _set_sampled_top_logprobs(out, out, sampled, 0)
     assert out.sampled_top_logprobs_val is None
     assert ForwardLogprobs.of(out) is None
-    _set_sampled_top_logprobs(out, logits, 5)
+    _set_sampled_top_logprobs(out, out, sampled, 5)
     expected = torch.log_softmax(logits.float(), dim=-1).topk(5, dim=-1)
     assert torch.equal(out.sampled_top_logprobs_val, expected.values)
     assert torch.equal(out.sampled_top_logprobs_idx, expected.indices)
     bundle = ForwardLogprobs.of(out).to_host()
     assert bundle.input_token_logprobs is None
     assert torch.equal(bundle.output_top_logprobs_idx, expected.indices)
+
+
+def _client_check_top(token, value, top):
+    """A client's check of one sampled token against its top-five, keyed by token."""
+    return len(top) == 5 and token in top and value == top[token] == max(top.values())
+
+
+def _fused_like(own_gather):
+    """A backend's own gather, one ULP below the log-softmax value."""
+    return torch.nextafter(own_gather, torch.full_like(own_gather, -float("inf")))
+
+
+def test_sampled_logprob_is_gathered_from_the_top_k_log_softmax():
+    """A backend may gather the sampled logprob with a kernel of its own (the
+    triton backend's fused gather), a few ULPs off the log-softmax. With a
+    top-k requested, the sampled logprob is replaced by the fp32 log-softmax
+    gathered at the sampled id: inside the top-k it is its entry bit for bit,
+    outside it is still that log-softmax value, and the top-k list itself is
+    the plain log-softmax top-k."""
+    from tokenspeed.runtime.execution.model_executor import _set_sampled_top_logprobs
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+
+    torch.manual_seed(0)
+    logits = (torch.randn(3, 50) * 4).to(torch.bfloat16)
+    logprobs = torch.log_softmax(logits.float(), dim=-1)
+    expected = logprobs.topk(5, dim=-1)
+    # Rows 0 and 1 sample a token in their top-k (the first and the third
+    # most likely); row 2 samples its least likely token.
+    sampled = torch.stack(
+        [expected.indices[0, 0], expected.indices[1, 2], logprobs[2].argmin()]
+    ).to(torch.int32)
+    own_gather = logprobs.gather(-1, sampled.long().unsqueeze(-1)).squeeze(-1)
+    fused = _fused_like(own_gather)
+    assert not torch.equal(fused, own_gather)
+
+    out = LogitsProcessorOutput(next_token_logits=logits, next_token_logprobs=fused)
+    _set_sampled_top_logprobs(out, out, sampled, 5)
+
+    assert torch.equal(out.sampled_top_logprobs_idx, expected.indices)
+    assert torch.equal(out.sampled_top_logprobs_val, expected.values)
+    assert torch.equal(out.next_token_logprobs, own_gather)
+    assert out.next_token_logprobs[0] == out.sampled_top_logprobs_val[0, 0]
+    assert out.next_token_logprobs[1] == out.sampled_top_logprobs_val[1, 2]
+
+
+def test_exact_top_k_tie_keeps_the_greedy_token_at_the_maximum():
+    """Coarse logits tie exactly. A greedy sample of either tied token must
+    report the top-k maximum and its own entry, as one value, even when the
+    backend's own gather rounded it one ULP lower: a client's top-five check
+    passes for both tied tokens."""
+    from tokenspeed.runtime.execution.model_executor import _set_sampled_top_logprobs
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+
+    torch.manual_seed(1)
+    logits = (torch.randint(-16, 9, (2, 64)) / 8).to(torch.bfloat16)
+    logits[:, [7, 21]] = 2.5  # an exact tie for the largest logit
+    logprobs = torch.log_softmax(logits.float(), dim=-1)
+    sampled = torch.tensor([7, 21], dtype=torch.int32)  # either tied token
+    fused = _fused_like(logprobs.gather(-1, sampled.long().unsqueeze(-1)).squeeze(-1))
+
+    out = LogitsProcessorOutput(next_token_logits=logits, next_token_logprobs=fused)
+    _set_sampled_top_logprobs(out, out, sampled, 5)
+
+    for row in range(2):
+        top = dict(
+            zip(
+                out.sampled_top_logprobs_idx[row].tolist(),
+                out.sampled_top_logprobs_val[row].tolist(),
+            )
+        )
+        assert top[7] == top[21]
+        token, value = int(sampled[row]), out.next_token_logprobs[row].item()
+        assert _client_check_top(token, value, top), (row, token, value, top)
+
+
+def test_rows_without_a_top_k_keep_the_backends_sampled_logprob():
+    """No log-softmax is computed for a forward without a top-k, so its
+    sampled logprobs stay the backend's own values, untouched."""
+    from tokenspeed.runtime.execution.model_executor import _set_sampled_top_logprobs
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+
+    torch.manual_seed(2)
+    logits = (torch.randn(2, 50) * 4).to(torch.bfloat16)
+    sampled = logits.argmax(dim=-1).to(torch.int32)
+    logprobs = torch.log_softmax(logits.float(), dim=-1)
+    fused = _fused_like(logprobs.gather(-1, sampled.long().unsqueeze(-1)).squeeze(-1))
+    kept = fused.clone()
+
+    out = LogitsProcessorOutput(next_token_logits=logits, next_token_logprobs=fused)
+    _set_sampled_top_logprobs(out, out, sampled, 0)
+
+    assert out.sampled_top_logprobs_val is None
+    assert torch.equal(out.next_token_logprobs, kept)
 
 
 @pytest.mark.parametrize("chunk_tokens", [1, 2, 64])
@@ -270,6 +368,7 @@ def test_prompt_rows_and_sampled_rows_take_the_same_top_k_of_the_same_logits():
         LogitsMetadata,
         LogitsProcessor,
     )
+    from tokenspeed.runtime.sampling.utils import gather_token_logprobs_torch
 
     torch.manual_seed(0)
     vocab, k, num_rows = 64, 8, 5
@@ -303,7 +402,11 @@ def test_prompt_rows_and_sampled_rows_take_the_same_top_k_of_the_same_logits():
             ),
         ),
     )
-    _set_sampled_top_logprobs(out, out.next_token_logits, k)
+    sampled = out.next_token_logits.argmax(dim=-1)
+    out.next_token_logprobs = gather_token_logprobs_torch(
+        out.next_token_logits, sampled
+    )
+    _set_sampled_top_logprobs(out, out, sampled, k)
 
     assert torch.equal(out.input_top_logprobs_val, out.sampled_top_logprobs_val)
     assert torch.equal(out.input_top_logprobs_idx, out.sampled_top_logprobs_idx)

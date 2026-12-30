@@ -24,9 +24,11 @@ share of the merged selection."""
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -37,6 +39,9 @@ from tokenspeed_kernel.ops.attention.dsa import (  # isort: skip
     dsa_merge_candidates,
     dsa_select_owned_candidates,
     dsa_select_owned_candidates_supported,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (  # isort: skip
+    gather_index_candidates,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (  # isort: skip
     rank_major_scores,
@@ -57,7 +62,11 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.candidate_merge import (  # 
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.owned_selection import (  # isort: skip
     _select_owned_from_gathered_kernel,
 )
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # isort: skip
+    sparse_mla,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # isort: skip
+    gluon_dsa_row_bounded_candidates_gfx950,
     gluon_dsa_row_bounded_logical_topk_gfx950,
 )
 
@@ -112,6 +121,53 @@ def test_row_bounded_topk_selects_each_rows_largest_owned_scores(topk, width):
         _assert_row_topk(logits, offsets, counts, lengths, row, topk)
 
 
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_row_bounded_topk_ascends_whatever_the_arrival_order(topk, monkeypatch):
+    # The selection stores a row's columns as its waves arrive. Shuffle them
+    # after the launch: the result must stay the same, also where many scores
+    # tie at the cutoff.
+    rows, width = 64, 1 << 20
+    generator = torch.Generator(device="cuda").manual_seed(topk)
+    logits = torch.randint(0, 997, (rows, width), device="cuda", generator=generator)
+    logits = logits.float()
+    lengths = torch.randint(
+        topk // 2, 40 * topk, (rows,), device="cuda", generator=generator
+    ).int()
+    lengths[:4] = torch.tensor([0, topk - 3, topk, 300000])
+    select = sparse_mla._dsa_oneblock_topk_indices
+
+    def shuffled(*args, **kwargs):
+        out, counts = select(*args, **kwargs)
+        for row, count in enumerate(counts.tolist()):
+            out[row, :count] = out[row, torch.randperm(count, device="cuda")]
+        return out, counts
+
+    def ascending():
+        return gluon_dsa_row_bounded_logical_topk_gfx950(
+            logits, None, lengths, topk=topk, ascending=True
+        )
+
+    want, want_counts = ascending()
+    monkeypatch.setattr(sparse_mla, "_dsa_oneblock_topk_indices", shuffled)
+    for _ in range(3):
+        offsets, counts = ascending()
+        assert torch.equal(offsets, want) and torch.equal(counts, want_counts)
+    for row in range(rows):
+        _assert_row_topk(logits, want, want_counts, lengths, row, topk)
+        picked = want[row, : int(want_counts[row])]
+        assert (picked[1:] > picked[:-1]).all(), f"row {row}"
+
+
+def test_row_bounded_topk_refuses_to_sort_rows_with_a_start():
+    # The sort and the tie order count columns from zero.
+    logits = torch.zeros((1, 4096), device="cuda")
+    bounds = torch.tensor([1000, 4096], device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="rows from column 0"):
+        gluon_dsa_row_bounded_logical_topk_gfx950(
+            logits, bounds[:1], bounds[1:], topk=512, ascending=True
+        )
+
+
 def test_row_bounded_topk_reads_rows_past_int32_offsets():
     # A max-model-len-wide buffer whose last rows start past 2**31 logits;
     # the rows before them are empty and never read.
@@ -131,6 +187,233 @@ def test_row_bounded_topk_reads_rows_past_int32_offsets():
     assert (counts[:-tail] == 0).all()
     for row in range(rows - tail, rows):
         _assert_row_topk(logits, offsets, counts, lengths, row, topk)
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+@pytest.mark.parametrize("warm_width", [2048, 8192])
+def test_row_bounded_topk_warmup_covers_every_row_count_and_width(
+    warm_width, ascending
+):
+    # Rows no wider than the top-k take another kernel than wider ones.
+    topk = 2048
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+
+    def run(shape, warm_variants=False):
+        rows, width = shape
+        gluon_dsa_row_bounded_logical_topk_gfx950(
+            torch.zeros((rows, width), device="cuda"),
+            None,
+            torch.full((rows,), width, device="cuda", dtype=torch.int32),
+            topk=topk,
+            ascending=ascending,
+            warm_variants=warm_variants,
+        )
+
+    assert_warmup_covers(
+        (
+            sparse_mla._dsa_trivial_topk_kernel,
+            sparse_mla._dsa_oneblock_manual_radix_topk_kernel,
+        )
+        + ((sparse_mla._dsa_sort_topk_kernel,) if ascending else ()),
+        lambda: run((1, warm_width), warm_variants=True),
+        run,
+        itertools.product((1, cus, cus + 1), (2048, 8192)),
+    )
+
+
+def test_row_bounded_topk_captures_no_scratch_over_a_table_wide_buffer():
+    # KVP decode's owned scores keep the page table's width (max_model_len
+    # columns), and every captured batch size holds what its graph allocates:
+    # a selection sized by that width (two-kernel scratch: about 0.5 GB at 48
+    # rows of 1M columns) would grow the decode graphs per captured size.
+    rows, width, topk = 48, 1 << 20, 2048
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    logits = torch.rand((rows, width), device="cuda", generator=generator)
+    lengths = torch.randint(
+        topk // 2, 40000, (rows,), device="cuda", generator=generator
+    ).int()
+    out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+    counts = torch.empty((rows,), device="cuda", dtype=torch.int32)
+
+    def select():
+        gluon_dsa_row_bounded_logical_topk_gfx950(
+            logits, None, lengths, topk=topk, out=out, lens_out=counts
+        )
+
+    select()
+    torch.cuda.synchronize()
+    want = out.clone(), counts.clone()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.graph(graph, stream=stream):
+        select()
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() == base
+    out.fill_(-7)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(counts, want[1])
+    for row in range(rows):
+        _assert_row_topk(logits, out, counts, lengths, row, topk)
+
+
+def _owned_candidate_rows(rows, width, topk, page_size, seed):
+    """Owned scores of a table-wide buffer (rows of every length up to past
+    the top-k, larger values past each row's length) and each row's logical
+    pages, as KVP decode's compact owned pages give them."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    logits = torch.rand((rows, width), device="cuda", generator=generator)
+    lengths = torch.randint(
+        topk // 2, 4 * topk, (rows,), device="cuda", generator=generator
+    ).int()
+    lengths[0] = 0
+    # Fewer live scores than the top-k, one short of a page boundary.
+    lengths[1] = topk - 3
+    lengths[2] = topk
+    lengths[3] = topk
+    for row in range(rows):
+        logits[row, int(lengths[row]) :] += 2.0
+    # A dead score among a row's selected columns is no candidate.
+    logits[3, 5] = -torch.inf
+    pages = torch.stack(
+        [
+            torch.randperm(1 << 16, device="cuda", generator=generator)[
+                : width // page_size
+            ]
+            for _ in range(rows)
+        ]
+    ).int()
+    return logits, lengths, pages
+
+
+@pytest.mark.parametrize("rows", [1, 6, 48])
+def test_row_bounded_candidates_are_the_gathered_selection(rows):
+    # One launch gives what the selection's offsets give through the
+    # candidate gather: the same positions with the same scores, -1 and
+    # -inf past the selection.
+    topk, width, page_size = 2048, 16384, 64
+    logits, lengths, pages = _owned_candidate_rows(
+        max(rows, 4), width, topk, page_size, seed=rows
+    )
+    logits, lengths, pages = logits[:rows], lengths[:rows], pages[:rows]
+    offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx950(
+        logits, None, lengths, topk=topk
+    )
+    want_positions, want_scores = gather_index_candidates(
+        offsets,
+        logits,
+        pages,
+        page_size,
+        lengths=lengths,
+        scores_out=torch.empty((rows, topk), device="cuda"),
+    )
+    scores_out = torch.full((rows, topk), 7.0, device="cuda")
+
+    positions, scores = gluon_dsa_row_bounded_candidates_gfx950(
+        logits, lengths, pages, page_size=page_size, topk=topk, scores_out=scores_out
+    )
+
+    assert scores is scores_out
+    # Scores do not tie, so both pick the same set; the order within a row
+    # is the selection's arrival order.
+    got, got_order = positions.sort(dim=1)
+    want, want_order = want_positions.sort(dim=1)
+    assert torch.equal(got, want)
+    assert torch.equal(scores.gather(1, got_order), want_scores.gather(1, want_order))
+    if rows > 3:
+        assert int((positions[1] >= 0).sum()) == topk - 3
+        assert int((positions[3] >= 0).sum()) == topk - 1
+
+
+def test_row_bounded_candidates_of_rows_past_2_31_output_elements():
+    # The last rows' output offsets pass 2**31 int32 elements; they select
+    # what they select launched alone. Only they hold live scores, so the
+    # rows before them read none.
+    topk, page_size, far = 2048, 64, 4
+    width = topk + page_size
+    rows = (1 << 31) // topk + far
+    # FP32 logits and scores, int32 positions and pages.
+    required_bytes = 4 * rows * (width + 2 * topk + width // page_size)
+    if torch.cuda.mem_get_info()[0] < required_bytes + (1 << 30):
+        pytest.skip("requires space for 2**31 output elements")
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.empty((rows, width), device="cuda")
+    logits[-far:] = torch.rand((far, width), device="cuda", generator=generator)
+    lengths = torch.zeros((rows,), device="cuda", dtype=torch.int32)
+    lengths[-far:] = torch.tensor([width, topk + 1, topk - 3, width])
+    pages = torch.zeros((rows, width // page_size), device="cuda", dtype=torch.int32)
+    pages[-far:] = torch.stack(
+        [
+            torch.randperm(1 << 16, device="cuda", generator=generator)[
+                : width // page_size
+            ]
+            for _ in range(far)
+        ]
+    ).int()
+
+    positions, scores = gluon_dsa_row_bounded_candidates_gfx950(
+        logits,
+        lengths,
+        pages,
+        page_size=page_size,
+        topk=topk,
+        scores_out=torch.empty((rows, topk), device="cuda"),
+    )
+    want_positions, want_scores = gluon_dsa_row_bounded_candidates_gfx950(
+        logits[-far:],
+        lengths[-far:],
+        pages[-far:],
+        page_size=page_size,
+        topk=topk,
+        scores_out=torch.empty((far, topk), device="cuda"),
+    )
+
+    got, got_order = positions[-far:].sort(dim=1)
+    want, want_order = want_positions.sort(dim=1)
+    assert torch.equal(got, want)
+    assert torch.equal(
+        scores[-far:].gather(1, got_order), want_scores.gather(1, want_order)
+    )
+
+
+def test_row_bounded_candidates_refuse_rows_no_wider_than_the_topk():
+    logits = torch.zeros((2, 2048), device="cuda")
+    with pytest.raises(ValueError, match="wider than 2048"):
+        gluon_dsa_row_bounded_candidates_gfx950(
+            logits,
+            torch.full((2,), 2048, device="cuda", dtype=torch.int32),
+            torch.zeros((2, 32), device="cuda", dtype=torch.int32),
+            page_size=64,
+            topk=2048,
+            scores_out=torch.empty((2, 2048), device="cuda"),
+        )
+
+
+def test_row_bounded_candidates_warmup_covers_every_row_count_and_width():
+    topk, page_size = 2048, 64
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+
+    def run(shape, warm_variants=False):
+        rows, width = shape
+        gluon_dsa_row_bounded_candidates_gfx950(
+            torch.zeros((rows, width), device="cuda"),
+            torch.full((rows,), width, device="cuda", dtype=torch.int32),
+            torch.zeros((rows, width // page_size), device="cuda", dtype=torch.int32),
+            page_size=page_size,
+            topk=topk,
+            scores_out=torch.empty((rows, topk), device="cuda"),
+            warm_variants=warm_variants,
+        )
+
+    assert_warmup_covers(
+        (sparse_mla._dsa_oneblock_manual_radix_topk_kernel,),
+        lambda: run((1, 4096), warm_variants=True),
+        run,
+        itertools.product((1, 6, cus, cus + 1), (4096, 8192)),
+    )
 
 
 # K3.1's cache geometry: 64-token index pages inside 128-token cache blocks,
@@ -319,10 +602,13 @@ def test_owned_selection_reads_positions_past_int32_offsets():
 
 
 def test_owned_selection_launches_one_specialization_across_batch_rows():
-    def select(rows):
+    def select(rows, first=0):
         table, virtual_blocks, positions, scores = _owned_candidates(
             2, rows, 1, 2048, seed=rows
         )
+        # A mixed batch's decode rows follow its `first` prefill rows.
+        out = torch.empty((first + rows, 2048), device="cuda", dtype=torch.int32)
+        lens_out = torch.empty(first + rows, device="cuda", dtype=torch.int32)
         dsa_select_owned_candidates(
             scores,
             positions[1].contiguous(),
@@ -332,12 +618,16 @@ def test_owned_selection_launches_one_specialization_across_batch_rows():
             topk=2048,
             page_size=_PAGE,
             solution="gluon",
+            out=out[first:],
+            lens_out=lens_out[first:],
         )
 
     select(1)
     with assert_no_triton_compile(_select_owned_from_gathered_kernel):
         for rows in (3, 8, 37, 64):
             select(rows)
+        for first in (1, 2, 3):
+            select(8, first)
 
 
 def test_owned_selection_refuses_gathered_scores_it_cannot_take():
