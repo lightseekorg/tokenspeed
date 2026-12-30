@@ -39,6 +39,8 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
+from tokenspeed_kernel.platform import current_platform
+
 from tokenspeed.runtime.models import kimi_k3
 from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE
 
@@ -55,6 +57,7 @@ class _SpyFork:
         self.inside_branch = False
         self.router_at: list[tuple[bool, bool]] = []
         self._active = False
+        self.overlaps = False
 
     @contextmanager
     def scope(self, *, enable: bool, overlap: bool = True):
@@ -217,6 +220,34 @@ def test_moe_overlaps_the_shared_branch_in_eager_warmup_and_capture(
         graph_phase=graph_phase, capture_mode=capture_mode, num_tokens=num_tokens
     )
     assert call == {"enable": True, "overlap": True}
+
+
+@pytest.mark.parametrize("mailbox", [False, True])
+@pytest.mark.parametrize("overlaps", [False, True])
+def test_shared_gemms_leave_half_the_sms_beside_the_mailbox_gather(mailbox, overlaps):
+    fork = _SpyFork()
+    fork.overlaps = overlaps
+    moe = _make_moe(fork, num_tokens=33)
+    moe.routed_expert_down_proj.publishes_to_mailbox = lambda num_tokens: mailbox
+    seen = []
+
+    def shared_experts(hs, down_out=None):
+        seen.append(torch._C._get_sm_carveout_experimental())
+        return hs
+
+    moe.shared_experts = shared_experts
+    KimiLinearMoE.forward(
+        moe,
+        torch.zeros(33, 4),
+        torch.zeros(33, 4),
+        num_global_tokens=33,
+        max_num_tokens_per_gpu=33,
+        prefix_is_sharded=False,
+    )
+    # Past the mailbox the gather and the quantize fill the GPU themselves.
+    budget = current_platform().sm_count // 2 if overlaps and mailbox else None
+    assert seen == [budget]
+    assert torch._C._get_sm_carveout_experimental() is None
 
 
 def test_one_rank_moe_adds_the_residual_after_the_join():
