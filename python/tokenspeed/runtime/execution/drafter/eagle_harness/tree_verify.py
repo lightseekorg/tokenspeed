@@ -69,7 +69,7 @@ class TreeRejectionSampler:
         path: torch.Tensor,
         predict: torch.Tensor,
         accept_length: torch.Tensor,
-        argmax: torch.Tensor | None = None,
+        argmax: torch.Tensor | None,
     ) -> None:
         """Verify ``candidates`` (``[bs, N]`` tree tokens) against the target
         ``probs`` (``[bs * N, V]`` fp32 p') of ``logits`` (``[bs * N, V]``),
@@ -78,7 +78,7 @@ class TreeRejectionSampler:
         (``[bs]``); writes ``path`` (``[bs, N]``), ``predict`` (``[bs * N]``)
         and ``accept_length`` (``[bs]``) as ``SamplingBackend.verify`` returns
         them. ``argmax`` (int64 ``[bs * N]``) is the greedy rows' token when
-        the backend computed it, else the logits' argmax."""
+        the backend computed it (None: the logits' argmax)."""
         bs, n = candidates.shape
         last_row = self.last_row[:bs]
         if argmax is None:
