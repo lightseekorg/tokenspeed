@@ -569,7 +569,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
             self._retained_history.skip_round(bs)
 
     def supports_in_graph_decode_refresh(self) -> bool:
-        if self._history_capacity is not None or self._retained_history is not None:
+        if (
+            self._history_capacity is not None
+            or self._retained_history is not None
+            or self._defer_recurrent_state
+            or self._pending_state is not None
+        ):
             return False
         return super().supports_in_graph_decode_refresh()
 
@@ -577,6 +582,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
         if (
             self._history_capacity is not None
             or self._retained_history is not None
+            or self._defer_recurrent_state
             or self._pending_state is not None
         ):
             return None

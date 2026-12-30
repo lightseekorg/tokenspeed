@@ -441,6 +441,7 @@ class MambaAttnBackend(AttentionBackend):
         # itself (resolved when a pool binds; see GdnAttnBackend).
         self._verify_fuses_output_norm = False
         self._verify_commit_ctx = None
+        self._verify_commit_packed: bool = False
         self._verify_copy_tables: dict[str, torch.Tensor | int | None] | None = None
         self._request_stopped: torch.Tensor | None = None
         self._slot_state_tables: torch.Tensor | None = None
@@ -562,6 +563,7 @@ class MambaAttnBackend(AttentionBackend):
         self._verify_scratch = None
         self._verify_copy_tables = None
         self._verify_commit_ctx = None
+        self._verify_commit_packed = False
         self._mixed_forward_metadata = None
         self._gdn_replay = None
         self._tree_node_states = None
@@ -841,6 +843,7 @@ class MambaAttnBackend(AttentionBackend):
                 draft_token_num,
                 state_in_blocks_by_group,
             )
+            self._verify_commit_packed = False
             self._in_graph_verify_captured = True
         self._prefill_request_layout = None
         self._mixed_forward_metadata = None
@@ -1398,6 +1401,8 @@ class MambaAttnBackend(AttentionBackend):
             and self._verify_commit_write_buf.numel() >= num_groups * max_bs
         ):
             return
+        if self._verify_commit_rows is not None:
+            self._graph_state_generation += 1
         with self._verify_workspace_region():
             self._verify_commit_rows = torch.empty(
                 (2, num_layers * max_bs), dtype=torch.int32, device=self.device
@@ -1458,6 +1463,7 @@ class MambaAttnBackend(AttentionBackend):
             gid: self.state_in_by_group[gid][bs - 1] for gid in self._state_group_ids
         }
         self._verify_commit_ctx = (None, draft_token_num, state_in_by_group)
+        self._verify_commit_packed = False
         self._commit_verified_state_impl(
             accepted_length,
             accepted_path=None,
@@ -1477,32 +1483,52 @@ class MambaAttnBackend(AttentionBackend):
         ReplaySSM layer-major read pages without dynamic allocations."""
         tables, draft_token_num, read_pages_by_group = self._verify_commit_ctx
         bs = accepted_length.shape[0]
-        packed = (
-            self.forward_metadata is not None and self.forward_metadata.packed_verify
-        )
+        packed = self._verify_commit_packed
         if packed:
             accepted_length = packed_commit_lengths(
                 accepted_length, self.forward_metadata.query_start_loc
             )
         num_groups = len(group_ids)
+        has_prealloc_write = (
+            self._verify_commit_write_buf is not None
+            and self._verify_commit_steps_buf is not None
+            and bs <= self._verify_commit_max_bs
+        )
         if (
             tables is None
             and self._state_io_tables is not None
             and bs <= self._state_io_tables.shape[2]
         ):
-            self._init_verify_commit_scratch(bs)
-            write_stack = self._verify_commit_write_buf[: num_groups * bs].view(
-                num_groups, bs
-            )
-            steps = self._verify_commit_steps_buf[:bs]
+            if has_prealloc_write:
+                write_stack = self._verify_commit_write_buf[: num_groups * bs].view(
+                    num_groups, bs
+                )
+                steps = self._verify_commit_steps_buf[:bs]
+            else:
+                write_stack = torch.empty(
+                    (num_groups, bs), dtype=torch.int32, device=accepted_length.device
+                )
+                steps = torch.empty(
+                    bs, dtype=torch.int32, device=accepted_length.device
+                )
             read_indices = None
             state_in_table = None
             group_sel = None
             if self.replay_ssm and copy_tables is not None:
                 num_layers = int(copy_tables["num_layers"])
-                read_indices = self._verify_commit_read_buf[: num_layers * bs].view(
-                    num_layers, bs
-                )
+                if (
+                    self._verify_commit_read_buf is not None
+                    and bs <= self._verify_commit_max_bs
+                ):
+                    read_indices = self._verify_commit_read_buf[: num_layers * bs].view(
+                        num_layers, bs
+                    )
+                else:
+                    read_indices = torch.empty(
+                        (num_layers, bs),
+                        dtype=torch.int32,
+                        device=accepted_length.device,
+                    )
                 state_in_table = self._state_io_tables[0][:, :bs]
                 group_sel = copy_tables["group_sel"]
             prepare_state_verify_commit(
@@ -1518,12 +1544,7 @@ class MambaAttnBackend(AttentionBackend):
             )
             return write_stack, steps, read_indices
 
-        self._init_verify_commit_scratch(bs)
-        if (
-            self._verify_commit_write_buf is not None
-            and self._verify_commit_steps_buf is not None
-            and bs <= self._verify_commit_max_bs
-        ):
+        if has_prealloc_write:
             write_stack = self._verify_commit_write_buf[: num_groups * bs].view(
                 num_groups, bs
             )
@@ -1633,7 +1654,6 @@ class MambaAttnBackend(AttentionBackend):
             mask_zero_counts=mask_zero_counts,
             copy_tables=copy_tables,
         )
-        self._init_verify_commit_scratch(bs)
         if self._verify_commit_rows is not None and bs <= self._verify_commit_max_bs:
             total_rows = num_layers * bs
             src_tiled = self._verify_commit_rows[0, :total_rows]
@@ -2039,7 +2059,7 @@ class MambaAttnBackend(AttentionBackend):
             and self._in_graph_verify_captured
             and self.deferred_state_commit
             and self._state_io_tables is not None
-            and accepted_lengths.numel() > 0
+            and 0 < accepted_lengths.numel() <= len(self.state_in_tables)
         ):
             bs = int(accepted_lengths.shape[0])
             self._verify_commit_ctx = (
@@ -2050,7 +2070,9 @@ class MambaAttnBackend(AttentionBackend):
                     for gid in self._state_group_ids
                 },
             )
+            self._verify_commit_packed = False
         self.commit_verified_state(accepted_lengths, accepted_path=accepted_path)
+        self._verify_commit_packed = False
         self._mixed_forward_metadata = None
 
     # ---- CUDA graph state ----
@@ -2331,6 +2353,7 @@ class MambaAttnBackend(AttentionBackend):
                         draft_token_num,
                         state_in_blocks_by_group,
                     )
+                    self._verify_commit_packed = layout is not None
                 else:
                     # The commit runs before the next refresh, so it may read the captured pages.
                     verify_tables = self._verify_state_blocks(
@@ -2345,8 +2368,10 @@ class MambaAttnBackend(AttentionBackend):
                         draft_token_num,
                         state_in_blocks_by_group,
                     )
+                    self._verify_commit_packed = layout is not None
             else:
                 self._verify_commit_ctx = None
+                self._verify_commit_packed = False
                 for group_id in self._state_groups():
                     state_in_blocks_by_group[group_id].fill_(self.pad_slot_id)
                     state_out_blocks_by_group[group_id].fill_(self.pad_slot_id)
