@@ -1006,6 +1006,23 @@ def _muse_tp_owned_forward_worker(
         assert bool((flags == 2).all())
         dist.barrier()
 
+        # One stale scale alias must disable the split on every rank.
+        from tokenspeed.runtime.models.muse_spark import _prepare_expert_return
+
+        weight = moe.experts.w2_weight_triton_tensor
+        saved = weight.gluon_package_prefill_scale
+        try:
+            if rank == 0:
+                weight.gluon_package_prefill_scale = saved.clone()
+            _prepare_expert_return([SimpleNamespace(mlp=moe)], state, group, rows)
+        finally:
+            weight.gluon_package_prefill_scale = saved
+        assert moe.expert_return is None
+        fallback, _ = moe(*args, project=True, payload="bf16", exit_wait=True)
+        assert torch.equal(reference.view(torch.int16), fallback.view(torch.int16))
+        assert bool((flags == 4).all())
+        dist.barrier()
+
     sizes = (192, 193, 1029)
     if down_columns:
         # Exercise the wider sort and a partial last shard beyond 8192 rows.

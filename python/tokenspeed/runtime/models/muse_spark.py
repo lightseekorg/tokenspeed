@@ -2297,6 +2297,12 @@ class MuseSparkMoE(nn.Module):
                 return_stream,
                 compile_only=False,
             )
+        if (
+            return_stream is not None
+            and split is None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError("cannot prepare the agreed split expert return")
         gemm2_out, _, expanded_idx = self.experts(
             hidden_states=compressed,
             topk_output=StandardTopKOutput(topk_weights, topk_ids, router_logits),
@@ -3323,7 +3329,8 @@ class MuseSparkDecoderLayer(nn.Module):
                 return_stream=(
                     self.mlp.expert_return[1]
                     if self.mlp.expert_return is not None
-                    and owned_global_rows
+                    and num_global_tokens
+                    == owned_global_rows
                     == ctx.input_num_tokens
                     == self.mlp.expert_return[0]
                     and not ctx.is_prefill_graph_dummy
@@ -4007,8 +4014,6 @@ def _prepare_expert_return(
     layers: nn.ModuleList, iris: MuseIrisState, group: tuple[int, ...], rows: int
 ) -> None:
     """Warm a full prefill chunk and agree on each layer before any peer waits."""
-    from tokenspeed_kernel.ops.moe.gluon import _has_ep4_gdot128_aliases
-
     device = iris.all_reduce.device
     stream = torch.cuda.Stream(device=device, priority=-1)
     scores = torch.full((rows, 8), 0.125, device=device, dtype=torch.float32)
@@ -4024,24 +4029,13 @@ def _prepare_expert_return(
         mlp = layer.mlp
         experts = mlp.experts
         norm = mlp.post_expert_norm
-        # Only this plan accepts a split as its prepared routing. The actual
-        # expert launch checks the loaded weights and the selected schedule.
+        can_split = experts.plan.get("can_split_expert_return")
         split = None
         if (
             mlp.expert_quant_kind == "mxfp4"
-            and experts.peer_weights is None
-            and experts._weights_processed
-            and experts.supports_prequantized_input
-            and experts.plan["apply_kernel_name"]
-            == "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
-            and experts.plan.get("prepare_routing") is None
             and norm.weight is not None
-            and _has_ep4_gdot128_aliases(
-                experts.w13_weight_triton_tensor,
-                experts.w13_precision_config.b_mx_scale,
-                experts.w2_weight_triton_tensor,
-                experts.w2_precision_config.b_mx_scale,
-            )
+            and can_split is not None
+            and can_split(experts.plan, experts)
         ):
             split = iris.split_routed_sum(
                 scores,

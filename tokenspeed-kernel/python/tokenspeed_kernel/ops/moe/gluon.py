@@ -2332,6 +2332,21 @@ if platform.is_amd:
             split=routing_prepared,
         )
 
+    def _can_split_expert_return(plan: dict, w: torch.nn.Module) -> bool:
+        """Only the deferred A4W4 plan consumes a split as prepared routing."""
+        return (
+            w.peer_weights is None
+            and w._weights_processed
+            and w.supports_prequantized_input
+            and plan.get("prepare_routing") is None
+            and _has_ep4_gdot128_aliases(
+                w.w13_weight_triton_tensor,
+                w.w13_precision_config.b_mx_scale,
+                w.w2_weight_triton_tensor,
+                w.w2_precision_config.b_mx_scale,
+            )
+        )
+
     def _warmup_a4w4_ep_deferred(plan: dict, w: torch.nn.Module) -> None:
         """Compile Muse's bounded row families using the processed expert layout."""
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
@@ -2482,6 +2497,9 @@ if platform.is_amd:
             torch.cuda.synchronize(device)
         _warmed_a4w4_ep_families.update((geometry, rows) for rows in pending)
 
+    gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply._tokenspeed_can_split_expert_return = (  # type: ignore[attr-defined]
+        _can_split_expert_return
+    )
     gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply._tokenspeed_warmup = (  # type: ignore[attr-defined]
         _warmup_a4w4_ep_deferred
     )

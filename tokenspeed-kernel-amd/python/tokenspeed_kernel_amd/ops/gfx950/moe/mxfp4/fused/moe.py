@@ -2601,8 +2601,8 @@ def _maybe_gluon_package_mxfp4_prefill(
             gluon_local_route_map,
         )
 
-        # W2 B reads W13 and writes only complete late tiles. Both pulls
-        # stay on the main stream, so the first exit precedes prefix reuse.
+        # The side stream projects the remaining tiles from the gate/up output.
+        # Both pulls stay on the main stream so the first exits before reuse.
         main = torch.cuda.current_stream(device)
         split.stream.wait_stream(main)
         local_route_map = gluon_local_route_map(topk_ids, expert_start, n_experts)
