@@ -2141,8 +2141,8 @@ TEST_P(PeerDualSchedulerClosedLoopTest, UpholdsPeerInvariantsAndDrains) {
 
 INSTANTIATE_TEST_SUITE_P(PeerClosedLoopRandom, PeerDualSchedulerClosedLoopTest,
                          ::testing::Range<std::size_t>(0, CorePeerScenarios().size()),
-                         [](const ::testing::TestParamInfo<std::size_t>& info) {
-                             return CorePeerScenarios()[info.param].name;
+                         [](const ::testing::TestParamInfo<std::size_t>& param_info) {
+                             return CorePeerScenarios()[param_info.param].name;
                          });
 
 class PeerDiskTierDualClosedLoopTest : public ::testing::TestWithParam<std::size_t> {};
@@ -2188,8 +2188,8 @@ TEST_P(PeerDiskTierDualClosedLoopTest, UpholdsMultiTierDiskPeerInvariantsAndDrai
 
 INSTANTIATE_TEST_SUITE_P(PeerClosedLoopRandom, PeerDiskTierDualClosedLoopTest,
                          ::testing::Range<std::size_t>(0, DiskPeerScenarios().size()),
-                         [](const ::testing::TestParamInfo<std::size_t>& info) {
-                             return DiskPeerScenarios()[info.param].name;
+                         [](const ::testing::TestParamInfo<std::size_t>& param_info) {
+                             return DiskPeerScenarios()[param_info.param].name;
                          });
 
 // Deterministic targeted test for Disk slot_gen ABA protection and Holder
