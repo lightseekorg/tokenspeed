@@ -22,7 +22,12 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    is_cdna4,
+    recorded_triton_launches,
+)
 
 if not is_cdna4():
     pytest.skip(
@@ -41,7 +46,6 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
     launch_gluon_gemv_a16w8_gfx950,
     prefers_gluon_gemv_a16w8_gfx950,
 )
-from torch.profiler import ProfilerActivity, profile  # noqa: E402
 
 # FP32 sums of exact products, one scale multiply and one rounding: within one
 # output ULP of the FP64 reference; atol covers summation-order noise on
@@ -257,17 +261,10 @@ _DRAFT_SHAPES = [(16384, 5120), (5120, 8192), (5120, 5120)]
 
 
 def _gemv_launches(fn) -> int:
-    """FP8-weight GEMV launches of one ``fn()`` call, traced after a first
-    call compiled them."""
-    fn()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    """FP8-weight GEMV launches of one ``fn()`` call."""
+    with recorded_triton_launches() as launches:
         fn()
-        torch.cuda.synchronize()
-    return sum(
-        "gluon_gemv_a16w8_gfx950" in event.name
-        for event in prof.events()
-        if event.device_type.name == "CUDA"
-    )
+    return sum("gluon_gemv_a16w8_gfx950" in name for name in launches)
 
 
 @pytest.mark.parametrize("n,k", _DRAFT_SHAPES)
