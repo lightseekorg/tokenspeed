@@ -622,9 +622,6 @@ class TritonSamplingBackend(SamplingBackend):
         self._top_p_limit = torch.empty(
             (config.max_bs,), dtype=torch.int32, device=config.device
         )
-        self._top_p_rare = torch.empty(
-            (config.max_bs,), dtype=torch.int32, device=config.device
-        )
         top_p_rows = max(config.max_bs * config.max_draft_tokens_per_req, 1)
         self._selected_logprob_out = torch.empty(
             (top_p_rows,), dtype=torch.float32, device=config.device
@@ -1020,7 +1017,6 @@ class TritonSamplingBackend(SamplingBackend):
             self._top_p_scratch,
             self._top_p_threshold[:rows],
             self._top_p_limit[:rows],
-            self._top_p_rare[:rows],
             num_tokens_per_req=num_tokens_per_req,
         )
         return gumbel_sample_from_pools_in_nucleus(

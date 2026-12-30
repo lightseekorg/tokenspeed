@@ -67,7 +67,6 @@ class _Thresholds:
         }
         self.threshold = torch.empty(rows, dtype=torch.float32, device=device)
         self.limit = torch.empty(rows, dtype=torch.int32, device=device)
-        self.rare = torch.empty(rows, dtype=torch.int32, device=device)
 
     def kept(self, logits, temperature: torch.Tensor, top_p: torch.Tensor):
         rows, vocab = logits.shape
@@ -79,7 +78,6 @@ class _Thresholds:
             self.scratch,
             self.threshold[:rows],
             self.limit[:rows],
-            self.rare[:rows],
             num_tokens_per_req=1,
         )
         s = logits.float() / temperature[:, None]
@@ -87,6 +85,11 @@ class _Thresholds:
         return (s > threshold[:, None]) | (
             (s == threshold[:, None]) & (ids[None, :] <= limit[:, None])
         )
+
+    def rare_rows(self) -> list[int]:
+        """The rows of the last call that took the rare path."""
+        listed = self.scratch["rare_rows"].tolist()
+        return sorted(listed[1 : 1 + listed[0]])
 
 
 def _rows(kind: str, rows: int, device: str) -> torch.Tensor:
@@ -150,19 +153,16 @@ def test_top_p_underflow_keeps_only_the_first_ranked_token(device) -> None:
 def test_top_p_underflow_beside_a_nan_keeps_the_first_ranked_token(
     best, device
 ) -> None:
-    """The NaN sends every row to a rare path, where a target of zero would be
-    reached before any token."""
-    rows = topp_threshold._MAX_RARE_ROWS + 1
+    """The NaN sends every row to the rare path, where a target of zero would
+    be reached before any token."""
+    rows = 3
     logits = torch.zeros((rows, 8192), device=device)
     logits[:, 5:7] = best
     logits[:, 4000] = float("nan")
     top_p = torch.full((rows,), 1.0e-50, device=device, dtype=torch.float32)
     thresholds = _Thresholds(rows, logits.shape[1], device)
     kept = thresholds.kept(logits, torch.ones(rows, device=device), top_p)
-    assert set(thresholds.rare.tolist()) == {
-        topp_threshold._RARE_HISTOGRAM,
-        topp_threshold._RARE_SEARCH,
-    }
+    assert thresholds.rare_rows() == [0, 1, 2]
     assert kept.nonzero()[:, 1].tolist() == [5] * rows
 
 
@@ -172,95 +172,118 @@ def test_only_rows_past_the_candidates_take_the_rare_path(device) -> None:
     thresholds = _Thresholds(rows, VOCAB, device)
     top_p = torch.full((rows,), 0.95, device=device)
     got = thresholds.kept(logits, torch.ones(rows, device=device), top_p)
-    assert thresholds.rare.tolist() == [0, 0, 1, 1]
+    assert thresholds.rare_rows() == [2, 3]
     want = _reference_kept(logits, 1.0, 0.95)
     assert int((got != want).sum(-1).max()) <= 2
 
 
-def test_signed_zeros_tie_by_token_id_on_all_three_paths(device) -> None:
-    rows, vocab = topp_threshold._MAX_RARE_ROWS + 2, 8192
+def test_signed_zeros_tie_by_token_id_on_both_paths(device) -> None:
+    rows, vocab = 2, 8192
     logits = torch.full((rows, vocab), -64.0, device=device)
     logits[:, :128] = 0.0
     logits[:, :128:2] = -0.0
-    # The first row needs just one candidate. All others need 64 tied
-    # tokens from one block, one more row than fits in the histogram slots.
-    top_p = torch.full((rows,), 0.5, device=device)
-    top_p[0] = 1 / 128
+    # The first row needs one candidate, the second 64 tied tokens of a block.
+    top_p = torch.tensor([1 / 128, 0.5], device=device)
     thresholds = _Thresholds(rows, vocab, device)
     kept = thresholds.kept(logits, torch.ones(rows, device=device), top_p)
-    rare = thresholds.rare.tolist()
-    assert rare[0] == 0
-    assert rare.count(topp_threshold._RARE_HISTOGRAM) == topp_threshold._MAX_RARE_ROWS
-    assert rare.count(topp_threshold._RARE_SEARCH) == 1
+    assert thresholds.rare_rows() == [1]
     ids = torch.arange(vocab, device=device)
     assert torch.equal(kept[0], ids < 1)
-    assert torch.equal(kept[1:], (ids < 64).expand(rows - 1, -1))
+    assert torch.equal(kept[1], ids < 64)
 
 
-def test_rare_rows_past_the_histogram_slots_take_the_per_row_search(device) -> None:
-    rows = topp_threshold._MAX_RARE_ROWS + 3
-    vocab = 8192
-    generator = torch.Generator().manual_seed(5)
-    logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
-    thresholds = _Thresholds(rows, vocab, device)
-    top_p = torch.full((rows,), 0.9, device=device)
-    got = thresholds.kept(logits, torch.ones(rows, device=device), top_p)
-    rare = thresholds.rare.tolist()
-    assert rare.count(topp_threshold._RARE_HISTOGRAM) == topp_threshold._MAX_RARE_ROWS
-    assert rare.count(topp_threshold._RARE_SEARCH) == 3
-    want = _reference_kept(logits, 1.0, 0.9)
-    assert int((got != want).sum(-1).max()) <= 2
-
-
-def _searched_rows(row: torch.Tensor, top_p: float, device: str):
-    """``row`` repeated past the histogram slots, so some copies take the
-    per-row search; every copy must keep the reference nucleus."""
-    rows = topp_threshold._MAX_RARE_ROWS + 3
-    logits = row.expand(rows, -1).contiguous().to(device)
-    thresholds = _Thresholds(rows, row.numel(), device)
-    got = thresholds.kept(
-        logits,
-        torch.ones(rows, device=device),
-        torch.full((rows,), top_p, device=device),
-    )
-    assert thresholds.rare.tolist().count(topp_threshold._RARE_SEARCH) == 3
-    want = _reference_kept(logits, 1.0, top_p)
-    assert int((got != want).sum(-1).max()) <= 2
-    return got[thresholds.rare == topp_threshold._RARE_SEARCH]
-
-
-def test_the_per_row_search_counts_the_lowest_value_of_a_large_magnitude_row(
-    device,
+@pytest.mark.parametrize("rows", [3, 200, topp_threshold._HIST_PROGRAMS + 40])
+def test_a_rare_row_keeps_its_nucleus_however_many_share_the_launches(
+    rows, device
 ) -> None:
-    """Scaled logits past 2**24 apart by less than 1: ``row_min - 1`` rounds
-    back to ``row_min``, so the search's first lower pivot must lie strictly
-    below it for the total to count the row's lowest tokens."""
-    _searched_rows(torch.full((8192,), 3.0e7), 0.5, device)
+    """A few rare rows split their blocks over many programs; with more rare
+    rows than programs, a program takes several. Either way a row keeps the
+    nucleus it keeps alone."""
+    vocab = 8192
+    generator = torch.Generator().manual_seed(11)
+    logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
+    # The candidates resolve every fifth row.
+    top_p = torch.full((rows,), 0.9, device=device)
+    top_p[::5] = 1.0e-3
+    temperature = torch.ones(rows, device=device)
+    thresholds = _Thresholds(rows, vocab, device)
+    kept = thresholds.kept(logits, temperature, top_p)
+    flat = top_p == 0.9
+    assert thresholds.rare_rows() == flat.nonzero().flatten().tolist()
+    want = _reference_kept(logits[flat], 1.0, 0.9)
+    assert int((kept[flat] != want).sum(-1).max()) <= 2
+    alone = _Thresholds(1, vocab, device)
+    for row in (1, rows - 1):
+        one = slice(row, row + 1)
+        assert torch.equal(
+            alone.kept(logits[one], temperature[one], top_p[one])[0], kept[row]
+        )
 
 
-def test_the_per_row_search_keeps_the_first_token_in_the_bracket(device) -> None:
-    # The first block's mass is one fp32 step below 128. The next block
-    # contributes 0.002, so the target rounds to 128. Adding that token to
-    # the first block and then subtracting it also rounds to 128, which
-    # would leave the bracket empty and keep the entire vocabulary.
+def _awkward_row(kind: str) -> tuple[torch.Tensor, float]:
+    """Rows whose boundary lies between values fp32 barely separates, with
+    their top-p."""
+    if kind == "subnormal_gap":
+        row = torch.full((8192,), float("-inf"))
+        row[0], row[1], row[2:5002] = 1.0, 2.0**-149, 0.0
+        return row, 0.5
+    if kind == "one_ulp_gap":
+        above = torch.tensor(2.0**-124)
+        row = torch.full((8192,), float("-inf"))
+        row[0], row[1] = 1.0, above
+        row[2:5002] = torch.nextafter(above, torch.tensor(0.0))
+        return row, 0.5
+    if kind == "large_ties":
+        return torch.full((8192,), 3.0e7), 0.5
+    if kind == "large_steps_of_two":
+        top = 1.5 * 2**24
+        row = torch.full((8192,), top - 4096)
+        row[0], row[1], row[2:5002] = top, top - 10, top - 12
+        return row, 0.99
+    # The first block's mass is one fp32 step below 128 and the next block
+    # adds 0.002, so in fp32 the target and both prefix masses are all 128.
+    assert kind == "mass_rounds_onto_the_target"
     row = torch.full((8192,), -64.0)
     row[:127] = 0.0
     row[127] = -(2**-17)
     row[1024] = torch.tensor(0.002).log()
-    kept = _searched_rows(row, 128 / 128.002, device)
-    assert kept[:, 1024].all() and (kept.sum(-1) == 129).all()
+    return row, 128 / 128.002
 
 
-def test_the_per_row_search_bracket_keeps_its_lowest_value_inside(device) -> None:
-    """Where fp32 spacing is 2, the first round brackets (M - 14, M - 10] around
-    a boundary among many tokens at M - 12 and one at M - 10. Halving the gap
-    below M - 12 rounds (to even) onto M - 12 itself, which would drop those
-    tokens from the bracket; the bracket's low end must stay strictly below
-    its lowest value."""
-    top = 1.5 * 2**24
-    row = torch.full((8192,), top - 4096)
-    row[0], row[1], row[2:5002] = top, top - 10, top - 12
-    _searched_rows(row, 0.99, device)
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "subnormal_gap",
+        "one_ulp_gap",
+        "large_ties",
+        "large_steps_of_two",
+        "mass_rounds_onto_the_target",
+    ],
+)
+def test_the_rare_path_resolves_values_fp32_barely_separates(kind, device) -> None:
+    row, top_p = _awkward_row(kind)
+    logits = row[None].to(device)
+    thresholds = _Thresholds(1, row.numel(), device)
+    got = thresholds.kept(
+        logits, torch.ones(1, device=device), torch.full((1,), top_p, device=device)
+    )
+    assert thresholds.rare_rows() == [0]
+    want = _reference_kept(logits, 1.0, top_p)
+    assert int((got != want).sum()) <= 2
+
+
+def test_the_rare_path_counts_ties_against_the_fp64_target(device) -> None:
+    """50 tied tokens at top_p 0.8 (0.800000011920929 in the fp32 pool) put the
+    41st token's prefix, 40, just below the target: the row keeps 41."""
+    vocab = 8192
+    logits = torch.full((1, vocab), -1000.0, device=device)
+    logits[0, :50] = 0.0
+    thresholds = _Thresholds(1, vocab, device)
+    kept = thresholds.kept(
+        logits, torch.ones(1, device=device), torch.full((1,), 0.8, device=device)
+    )
+    assert thresholds.rare_rows() == [0]
+    assert torch.equal(kept[0], torch.arange(vocab, device=device) < 41)
 
 
 def test_rare_path_thresholds_repeat_bitwise(device) -> None:
@@ -275,38 +298,69 @@ def test_rare_path_thresholds_repeat_bitwise(device) -> None:
     for _ in range(3):
         thresholds.kept(logits, temperature, top_p)
         results.append((thresholds.threshold.clone(), thresholds.limit.clone()))
-    assert (thresholds.rare == topp_threshold._RARE_HISTOGRAM).all()
+    assert thresholds.rare_rows() == [0, 1, 2, 3]
     for threshold, limit in results[1:]:
         assert torch.equal(threshold, results[0][0])
         assert torch.equal(limit, results[0][1])
 
 
-def test_the_first_rare_rows_in_row_order_take_the_histogram_slots(device) -> None:
-    """The histogram slots go to the rare rows in row order, so each row takes
-    the same path on every run, whichever programs finish first."""
-    rows, vocab = topp_threshold._MAX_RARE_ROWS + 24, 8192
-    generator = torch.Generator().manual_seed(11)
-    logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
-    # The candidates resolve every fifth row, so ranks differ from row ids.
-    top_p = torch.full((rows,), 0.9, device=device)
-    top_p[::5] = 1.0e-3
-    temperature = torch.ones(rows, device=device)
-    rare_rows = (top_p == 0.9).nonzero().flatten().cpu()
-    want = torch.zeros(rows, dtype=torch.int32)
-    want[rare_rows[: topp_threshold._MAX_RARE_ROWS]] = topp_threshold._RARE_HISTOGRAM
-    want[rare_rows[topp_threshold._MAX_RARE_ROWS :]] = topp_threshold._RARE_SEARCH
-    thresholds = _Thresholds(rows, vocab, device)
-    runs = []
-    for _ in range(3):
-        kept = thresholds.kept(logits, temperature, top_p)
-        assert torch.equal(thresholds.rare.cpu(), want)
-        runs.append((thresholds.threshold.clone(), thresholds.limit.clone()))
-    for threshold, limit in runs[1:]:
-        assert torch.equal(threshold, runs[0][0])
-        assert torch.equal(limit, runs[0][1])
-    flat = top_p == 0.9
-    reference = _reference_kept(logits[flat], 1.0, 0.9)
-    assert int((kept[flat] != reference).sum(-1).max()) <= 2
+def test_rows_of_one_request_read_its_pool_slot(device) -> None:
+    """A verify step has several rows per request: they share the request's
+    temperature, top-p and seed, and the j-th draws at its offset plus j."""
+    requests, per_request, vocab = 2, 3, 8192
+    rows = requests * per_request
+    generator = torch.Generator().manual_seed(7)
+    logits = (torch.randn(rows, vocab, generator=generator) * 2).to(device)
+    slots = torch.tensor([2, 0], dtype=torch.int32, device=device)
+    temperature = torch.tensor([0.5, 9.0, 2.0], device=device)
+    top_p = torch.tensor([0.3, 0.01, 0.8], device=device)
+    seed = torch.tensor([5, 6, 7], device=device)
+    offsets = torch.tensor([11, 12, 13], device=device)
+
+    def draw(slots, temperature, top_p, seed, offsets, num_tokens_per_req):
+        scratch = _Thresholds(rows, vocab, device)
+        nucleus = top_p_thresholds_from_pools(
+            logits,
+            slots,
+            temperature,
+            top_p,
+            scratch.scratch,
+            scratch.threshold,
+            scratch.limit,
+            num_tokens_per_req=num_tokens_per_req,
+        )
+        ids, scores = (
+            torch.empty(gumbel_scratch_shape(rows, vocab), dtype=dtype, device=device)
+            for dtype in (torch.int32, torch.float32)
+        )
+        sampled = gumbel_sample_from_pools_in_nucleus(
+            logits,
+            slots,
+            temperature,
+            seed,
+            offsets,
+            ids,
+            scores,
+            torch.empty(rows, dtype=torch.int32, device=device),
+            nucleus,
+            num_tokens_per_req=num_tokens_per_req,
+        )
+        return *nucleus, sampled
+
+    grouped = draw(slots, temperature, top_p, seed, offsets, per_request)
+    # The same rows, each as a request with a pool slot of its own.
+    source = slots.long().repeat_interleave(per_request)
+    position = torch.arange(per_request, device=device).repeat(requests)
+    spread = draw(
+        torch.arange(rows, dtype=torch.int32, device=device),
+        temperature[source],
+        top_p[source],
+        seed[source],
+        offsets[source] + position,
+        1,
+    )
+    for got, want in zip(grouped, spread):
+        assert torch.equal(got, want)
 
 
 def test_thresholds_reject_vectors_the_kernels_cannot_index(device) -> None:
@@ -317,7 +371,6 @@ def test_thresholds_reject_vectors_the_kernels_cannot_index(device) -> None:
     outputs = {
         "threshold": thresholds.threshold,
         "limit": thresholds.limit,
-        "rare": thresholds.rare,
     }
 
     def call(pool=thresholds.pool, num_tokens_per_req=1, **overrides):
@@ -332,11 +385,7 @@ def test_thresholds_reject_vectors_the_kernels_cannot_index(device) -> None:
         )
 
     # A [rows] column of a [rows, 2] buffer has the right shape but stride 2.
-    for name, dtype in (
-        ("threshold", torch.float32),
-        ("limit", torch.int32),
-        ("rare", torch.int32),
-    ):
+    for name, dtype in (("threshold", torch.float32), ("limit", torch.int32)):
         column = torch.zeros((rows, 2), dtype=dtype, device=device)[:, 0]
         with pytest.raises(ValueError, match=name):
             call(**{name: column})
@@ -422,9 +471,23 @@ def test_a_nan_logit_leaves_the_other_rows_nucleus(device) -> None:
         logits, torch.ones(rows, device=device), torch.full((rows,), 0.9, device=device)
     )
     torch.cuda.synchronize()
-    assert thresholds.rare.tolist() == [topp_threshold._RARE_HISTOGRAM] * rows
+    assert thresholds.rare_rows() == [0, 1]
     assert int((kept[0] != _reference_kept(logits[:1], 1.0, 0.9)[0]).sum()) <= 2
     assert not bool(kept[1, 77])
+
+
+def test_a_row_without_a_finite_logit_keeps_no_token(device) -> None:
+    rows, vocab = 2, 8192
+    generator = torch.Generator().manual_seed(9)
+    logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
+    logits[0] = float("-inf")
+    thresholds = _Thresholds(rows, vocab, device)
+    kept = thresholds.kept(
+        logits, torch.ones(rows, device=device), torch.full((rows,), 0.9, device=device)
+    )
+    assert thresholds.rare_rows() == [1]
+    assert not bool(kept[0].any()) and bool(thresholds.threshold[0].isneginf())
+    assert int((kept[1] != _reference_kept(logits[1:], 1.0, 0.9)[0]).sum()) <= 2
 
 
 @pytest.mark.parametrize("infinite", [(777,), (777, 4000)])
@@ -433,17 +496,17 @@ def test_a_row_with_an_infinite_maximum_samples_its_infinite_tokens(
 ) -> None:
     """An overflowing logit bias leaves +inf in a row. The masses relative to
     that maximum are NaN, so the row's nucleus is its infinite tokens, both
-    alone and behind enough flat rows to use up the histogram slots."""
+    alone and among rows on the rare path."""
     vocab = 8192
     generator = torch.Generator().manual_seed(3)
-    for rows in (1, topp_threshold._MAX_RARE_ROWS + 2):
+    for rows in (1, 3):
         logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
         logits[-1, list(infinite)] = float("inf")
         ones = torch.ones(rows, device=device)
         thresholds = _Thresholds(rows, vocab, device)
         kept = thresholds.kept(logits, ones, torch.full_like(ones, 0.9))
         assert kept[-1].nonzero().flatten().tolist() == list(infinite)
-        assert int(thresholds.rare[-1]) == 0
+        assert thresholds.rare_rows() == list(range(rows - 1))
         ids, scores = (
             torch.empty(gumbel_scratch_shape(rows, vocab), dtype=dtype, device=device)
             for dtype in (torch.int32, torch.float32)
@@ -499,35 +562,6 @@ def test_large_logits_do_not_round_the_noise_away(device) -> None:
     assert set(draws[0]) == set(tied[:2])
 
 
-def test_a_rare_row_keeps_one_nucleus_on_either_side_of_the_slot_cutoff(
-    device,
-) -> None:
-    """The histograms and the per-row search share mass units, target and tie
-    rule. 50 tied tokens at top_p 0.8 (0.800000011920929 in the fp32 pool) put
-    the 41st token's prefix, 40, just below the target: whether or not 64
-    earlier rare rows took the histogram slots, the row keeps 41 tokens."""
-    vocab = 8192
-    tied = torch.full((vocab,), -1000.0)
-    tied[:50] = 0.0
-    generator = torch.Generator().manual_seed(5)
-    fillers = (
-        torch.randn(topp_threshold._MAX_RARE_ROWS, vocab, generator=generator) * 0.3
-    )
-    ids = torch.arange(vocab, device=device)
-    paths = []
-    for logits in (tied[None], torch.cat([fillers, tied[None]])):
-        rows = logits.shape[0]
-        thresholds = _Thresholds(rows, vocab, device)
-        kept = thresholds.kept(
-            logits.to(device),
-            torch.ones(rows, device=device),
-            torch.full((rows,), 0.8, device=device),
-        )
-        paths.append(int(thresholds.rare[-1]))
-        assert torch.equal(kept[-1], ids < 41)
-    assert paths == [topp_threshold._RARE_HISTOGRAM, topp_threshold._RARE_SEARCH]
-
-
 def test_thresholds_reject_vocabularies_whose_mass_overflows_int64(device) -> None:
     """Each token adds at most 2**40 units: 2**23 equal tokens reach 2**63."""
     vocab = topp_threshold._MAX_VOCAB
@@ -541,7 +575,6 @@ def test_thresholds_reject_vocabularies_whose_mass_overflows_int64(device) -> No
             thresholds.scratch,
             thresholds.threshold,
             thresholds.limit,
-            thresholds.rare,
             num_tokens_per_req=1,
         )
 
@@ -558,9 +591,7 @@ def test_thresholds_do_not_recompile_across_row_counts(device) -> None:
     with assert_no_triton_compile(
         topp_threshold._top_p_candidates_kernel,
         topp_threshold._top_p_select_kernel,
-        topp_threshold._top_p_rare_slots_kernel,
         topp_threshold._top_p_rare_level_kernel,
-        topp_threshold._top_p_threshold_exact_kernel,
     ):
         for rows in (1, 5, 8, 13, 24):
             thresholds.kept(logits[:rows], temperature[:rows], top_p[:rows])
@@ -595,19 +626,19 @@ def _chi2_p_value(counts: torch.Tensor, probs: torch.Tensor) -> float:
 
 
 @pytest.mark.parametrize(
-    "kind,scale,fraction,rare",
+    "kind,scale,fraction,takes_rare_path",
     [
         # Most mass on a few tokens: the candidates hold the nucleus.
-        ("peaked", 3.0, 0.6, 0),
+        ("peaked", 3.0, 0.6, False),
         # A low top-p over a flat-ish head, where a sampler that retries a
         # bounded number of times and then takes the argmax over-draws it.
-        ("low_top_p", 1.0, 0.12, 0),
-        # A nucleus past every block's candidates: the histogram rare path.
-        ("flat", 0.3, 0.5, 1),
+        ("low_top_p", 1.0, 0.12, False),
+        # A nucleus past every block's candidates: the rare path.
+        ("flat", 0.3, 0.5, True),
     ],
 )
 def test_sampling_in_the_nucleus_follows_the_top_p_distribution(
-    kind, scale, fraction, rare, device
+    kind, scale, fraction, takes_rare_path, device
 ) -> None:
     rows, vocab, draws = 64, 8192, 400
     generator = torch.Generator().manual_seed(23)
@@ -636,7 +667,6 @@ def test_sampling_in_the_nucleus_follows_the_top_p_distribution(
             thresholds.scratch,
             thresholds.threshold,
             thresholds.limit,
-            thresholds.rare,
             num_tokens_per_req=1,
         )
         sampled = gumbel_sample_from_pools_in_nucleus(
@@ -652,7 +682,7 @@ def test_sampling_in_the_nucleus_follows_the_top_p_distribution(
             num_tokens_per_req=1,
         )
         counts += torch.bincount(sampled.long(), minlength=vocab).double()
-    assert int(thresholds.rare.max()) == rare
+    assert thresholds.rare_rows() == (list(range(rows)) if takes_rare_path else [])
     counts = counts.cpu()
     assert counts[probs == 0].sum() == 0, "a draw outside the nucleus"
     assert _chi2_p_value(counts, probs) > 1.0e-3
