@@ -34,12 +34,10 @@ parallel group, so each rank's pause stalls every rank.
 objects into the permanent generation (``gc.freeze``), which no collection
 walks, and raises the generation-2 threshold far enough that CPython does not
 start full collections by itself while the data plane runs its own.
-``GcHooks`` makes one due every ``FULL_COLLECTION_INTERVAL`` forwarded rounds
-and runs it on the forward thread in the next round with a prefill, so that it
-does not interrupt a running decode. A PD decode node, which never prefills,
-runs it at once. Both the count and the prefill are the same on every rank, so
-all ranks collect in the same round, and each collection walks only the objects
-serving keeps alive. The young generations keep their automatic collections.
+``GcHooks`` runs one on the forward thread every ``FULL_COLLECTION_INTERVAL``
+forwarded rounds. That count is the same on every rank, so all ranks collect
+in the same round, and each collection walks only the objects serving keeps
+alive. The young generations keep their automatic collections.
 """
 
 from __future__ import annotations
@@ -59,23 +57,19 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# Forwarded rounds until the next full collection is due: about 15 s of decoding
-# at a 15 ms step; longer on an EPD encode rank, whose vision-tower batches take
+# Forwarded rounds between two full collections: about 15 s of decoding at a
+# 15 ms step; longer on an EPD encode rank, whose vision-tower batches take
 # longer. With the startup objects frozen, one collection walks only what
 # serving keeps alive in Python: each admitted request's sampling parameters,
 # stop criteria and multimodal inputs. Its tokens live in the Rust control
 # plane, so the walk does not grow with the requests' lengths.
 FULL_COLLECTION_INTERVAL = 1024
 
-# Intervals after which a collection runs even without a prefill. What it frees
-# comes mostly from admitted requests, so little piles up while none arrives.
-_MAX_INTERVALS_WITHOUT_PREFILL = 8
-
 # The generation-2 threshold while serving: how many generation-1 collections
 # CPython lets pass before it starts a full collection (10 by default). The
-# hooks' collections reset that count long before it gets here; this bound only
+# interval above resets that count long before it gets here; this bound only
 # matters for a process that keeps allocating without forwarding.
-_SERVING_GEN2_THRESHOLD = 10_000 * _MAX_INTERVALS_WITHOUT_PREFILL
+_SERVING_GEN2_THRESHOLD = 10_000
 
 
 def freeze_startup_heap() -> None:
@@ -130,10 +124,10 @@ def freeze_gc(enable_cudagraph_gc: bool):
 
 
 class GcHooks:
-    """Runs a full garbage collection about every N forwarded rounds.
+    """Runs a full garbage collection every N forwarded rounds.
 
     Self-contained: it depends only on its interval. The data plane calls
-    ``note_round`` on the forward thread with flags that are the same on
+    ``note_round`` on the forward thread with a flag that is the same on
     every rank, so every rank collects in the same round: a language-model
     rank after it launches each round's forward (a real or a DP-idle one, as
     the expert rebalance counts), an EPD encode rank after each vision-tower
@@ -147,24 +141,12 @@ class GcHooks:
                 f"{full_collection_interval:d}"
             )
         self._full_collection_interval = full_collection_interval
-        self._max_rounds = full_collection_interval * _MAX_INTERVALS_WITHOUT_PREFILL
-        self._rounds_since_collection = 0
+        self._forwarded_rounds = 0
 
-    def note_round(self, *, forwarded: bool, collect_when_due: bool) -> None:
-        """Count a round that forwarded; run a due collection.
-
-        Args:
-            forwarded: Whether any rank forwarded a batch this round.
-            collect_when_due: Whether a due collection runs in this round: any
-                rank's batch had a prefill row, or this node never prefills.
-                Behind a prefill, the collection overlaps it on the device and
-                delays that request's first token by at most its own length.
-                Otherwise the collection waits, for up to eight intervals.
-        """
+    def note_round(self, *, forwarded: bool) -> None:
+        """Count a round that forwarded; collect when the count is due."""
         if not forwarded:
             return
-        self._rounds_since_collection += 1
-        due = self._full_collection_interval if collect_when_due else self._max_rounds
-        if self._rounds_since_collection >= due:
+        self._forwarded_rounds += 1
+        if self._forwarded_rounds % self._full_collection_interval == 0:
             gc.collect()
-            self._rounds_since_collection = 0

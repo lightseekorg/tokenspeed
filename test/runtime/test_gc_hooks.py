@@ -95,12 +95,7 @@ def test_freeze_takes_startup_objects_out_and_raises_only_gen2() -> None:
         gc.collect()
 
 
-def _collection_rounds(rounds: list[tuple[bool, bool]]) -> list[int]:
-    """The rounds, counted from 1, in which hooks with an interval of 3 collect.
-
-    Args:
-        rounds: Whether each round forwarded, and whether it had a prefill.
-    """
+def test_hooks_collect_every_interval_of_forwarded_rounds(serving_collector) -> None:
     hooks = GcHooks(full_collection_interval=3)
     full_collections: list[int] = []
     round_index = 0
@@ -111,31 +106,14 @@ def _collection_rounds(rounds: list[tuple[bool, bool]]) -> list[int]:
 
     gc.callbacks.append(record)
     try:
-        for round_index, (forwarded, prefilled) in enumerate(rounds, start=1):
-            hooks.note_round(forwarded=forwarded, collect_when_due=prefilled)
+        forwarded_by_round = [True, False, True, True, False, True, True, True]
+        for round_index, forwarded in enumerate(forwarded_by_round, start=1):
+            hooks.note_round(forwarded=forwarded)
     finally:
         gc.callbacks.remove(record)
-    return full_collections
 
-
-def test_hooks_collect_every_interval_of_forwarded_rounds(serving_collector) -> None:
-    forwarded_by_round = [True, False, True, True, False, True, True, True]
     # The 3rd and 6th forwarded rounds; rounds without a forward do not count.
-    assert _collection_rounds([(f, f) for f in forwarded_by_round]) == [4, 8]
-
-
-def test_a_due_collection_waits_for_a_prefill(serving_collector) -> None:
-    prefill, decode = (True, True), (True, False)
-    # Due in round 3 but held back until round 6; the next interval starts
-    # there, so the prefills of rounds 7 and 8 are too early.
-    rounds = [prefill, *[decode] * 4, *[prefill] * 4]
-    assert _collection_rounds(rounds) == [6, 9]
-
-
-def test_without_a_prefill_a_collection_runs_after_eight_intervals(
-    serving_collector,
-) -> None:
-    assert _collection_rounds([(True, False)] * 50) == [24, 48]
+    assert full_collections == [4, 8]
 
 
 def test_cycles_dropped_in_gen2_are_freed_by_the_hooks(serving_collector) -> None:
@@ -149,7 +127,7 @@ def test_cycles_dropped_in_gen2_are_freed_by_the_hooks(serving_collector) -> Non
         # Dropped in generation 2: no young collection frees it, and CPython
         # starts no full collection by itself while serving.
         del request
-        hooks.note_round(forwarded=True, collect_when_due=True)
+        hooks.note_round(forwarded=True)
         # The hooks bound what is left to the rounds since their last
         # collection.
         assert len(live) == round_index % interval

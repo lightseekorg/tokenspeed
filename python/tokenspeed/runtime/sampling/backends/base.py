@@ -445,13 +445,16 @@ class SamplingBackend(ABC):
         """Allocate the packed outputs, with ``max_rows`` request ends behind them.
 
         One host copy covers both. The request ends are no part of the pack:
-        every rank writes its own after ``broadcast_verify_outputs``.
+        every rank writes its own after ``broadcast_verify_outputs``. They start
+        on 16 bytes, as in the startup warmup: Triton compiles a kernel once
+        more for a pointer that does not.
         """
+        ends_at = -(-words // 4) * 4
         self._host_outputs_buf = torch.zeros(
-            (words + max_rows,), dtype=torch.int32, device=self.config.device
+            (ends_at + max_rows,), dtype=torch.int32, device=self.config.device
         )
         self._output_pack_buf = self._host_outputs_buf[:words]
-        self.request_ends_buf = self._host_outputs_buf[words:]
+        self.request_ends_buf = self._host_outputs_buf[ends_at:]
 
     def _allocate_pool_index_buffer(self, max_rows: int) -> None:
         """Size the int32 pool-index staging buffer for up to ``max_rows`` rows."""
@@ -1037,7 +1040,7 @@ class SamplingBackend(ABC):
         return (
             cpu_pack[:n_t].view(output_tokens.shape),
             cpu_pack[self._predict_max : self._predict_max + n_l],
-            cpu_pack[self._output_pack_buf.numel() :],
+            cpu_pack[-self.request_ends_buf.numel() :],
         )
 
     @abstractmethod
