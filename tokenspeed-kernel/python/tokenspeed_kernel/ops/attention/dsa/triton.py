@@ -1392,6 +1392,8 @@ def triton_dsa_merge_candidates(
     "dsa_index_candidates",
     name="triton_dsa_sharded_index_candidates",
     solution="triton",
+    # It widens E4M3 queries without q_scales to BF16, which is exact.
+    features={"folded_query_weights"},
     signatures=frozenset(
         format_signature(
             q=dense_tensor_format(q_dtype), weights=dense_tensor_format(w_dtype)

@@ -1281,6 +1281,8 @@ if _HAS_DEEP_GEMM:
         features={
             INDEX_CANDIDATE_PAGES_FEATURE,
             INDEX_CANDIDATE_SCORES_OUT_FEATURE,
+            # E4M3 queries without q_scales score as written (_prepare_fp8_index_query).
+            "folded_query_weights",
         },
         priority=Priority.PERFORMANT,
         capability=CapabilityRequirement(

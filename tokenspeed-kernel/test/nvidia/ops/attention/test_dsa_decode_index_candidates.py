@@ -63,7 +63,12 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack  # noqa: E402
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec  # noqa: E402
 from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
+from tokenspeed_kernel.signature import (  # noqa: E402
+    dense_tensor_format,
+    format_signature,
+)
 
 if cute_dsl._fused_indexer is None:
     pytest.skip("the fused CuTe DSL decode top-k is not built", allow_module_level=True)
@@ -497,10 +502,33 @@ def test_folded_fp8_queries_select_the_bf16_queries_candidates(group, logits_dty
         select(q_fp8, folded, SOFTMAX_SCALE)
 
 
+def _check_same_selection(positions, scores, ref_positions, ref_scores):
+    """Rows hold the same scores bit for bit and the same keys, any order;
+    keys tied at a full row's k-th score may differ, in equal number."""
+    for row in range(positions.shape[0]):
+        got, order = scores[row].sort(descending=True)
+        want, ref_order = ref_scores[row].sort(descending=True)
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32)), row
+        live = want > -float("inf")
+        assert (positions[row][order][~live] == -1).all(), row
+        if not live.any():
+            continue
+        picked, ref_picked = positions[row][order], ref_positions[row][ref_order]
+        threshold = want[live][-1]
+        if int(live.sum()) < want.numel():
+            threshold = -float("inf")
+        assert set(picked[got > threshold].tolist()) == set(
+            ref_picked[want > threshold].tolist()
+        ), row
+        assert (picked[live] >= 0).all(), row
+
+
 def test_folded_fp8_queries_need_a_kernel_that_takes_them():
     """Only a kernel declaring ``folded_query_weights`` scores folded E4M3
     queries: a general scorer would quantize them again, so an unplanned call
-    and a plan that fell back to one refuse them."""
+    selecting one refuses them. The portable Triton leaf and the DeepGEMM
+    leaf a plan falls back to declare it, and select what the BF16 queries
+    do."""
     lengths = [3, TOPK + 1, 40001]
     plane, table, requests, causal, q, weights = _inputs(
         len(lengths), 8, lengths, 8, 0, seed=47
@@ -517,11 +545,51 @@ def test_folded_fp8_queries_need_a_kernel_that_takes_them():
         weights_out=torch.empty_like(weights, dtype=torch.float32),
     )
     inputs = (q_fp8, folded, plane, table, requests, causal)
-    with pytest.raises(ValueError, match="folded"):
-        dsa_index_candidates(
-            *inputs, topk=TOPK, softmax_scale=1.0, initial_tokens=0,
-            local_tokens=0, solution="triton", **common,
-        )  # fmt: skip
+    registry = KernelRegistry.get()
+    snapshot = registry.snapshot()
+
+    def requantizes(*args, **kwargs):
+        raise AssertionError("a refused kernel must not run")
+
+    try:
+        registry.register(
+            KernelSpec(
+                name="requantizing_index_candidates",
+                family="attention",
+                mode="dsa_index_candidates",
+                solution="requantizing",
+                format_signatures=frozenset(
+                    {
+                        format_signature(
+                            q=dense_tensor_format(torch.float8_e4m3fn),
+                            weights=dense_tensor_format(torch.float32),
+                        )
+                    }
+                ),
+                traits={"logits_dtype": frozenset({torch.float32})},
+            ),
+            requantizes,
+        )
+        with pytest.raises(ValueError, match="folded"):
+            dsa_index_candidates(
+                *inputs, topk=TOPK, softmax_scale=1.0, initial_tokens=0,
+                local_tokens=0, solution="requantizing", **common,
+            )  # fmt: skip
+    finally:
+        registry.restore(snapshot)
+
+    # The Triton leaf quantizes BF16 queries this way on NVIDIA.
+    triton_fp8, triton_folded = quantize_index_query_weights(q, weights, SOFTMAX_SCALE)
+    _check_same_selection(
+        *dsa_index_candidates(
+            triton_fp8, triton_folded, *inputs[2:], topk=TOPK, softmax_scale=1.0,
+            initial_tokens=0, local_tokens=0, solution="triton", **common,
+        ),
+        *dsa_index_candidates(
+            q, weights, *inputs[2:], topk=TOPK, softmax_scale=SOFTMAX_SCALE,
+            initial_tokens=0, local_tokens=0, solution="triton", **common,
+        ),
+    )  # fmt: skip
     pages = plan_dsa_index_candidates(
         q, weights, plane, table, requests, causal,
         solution="deep_gemm", query_group_size=8, **common,
@@ -531,11 +599,17 @@ def test_folded_fp8_queries_need_a_kernel_that_takes_them():
         q_fp8, folded, plane, pages, topk=2 * TOPK, solution=None, **common
     )
     assert plan.kernel_plan.mode == "dsa_index_candidates"
-    with pytest.raises(ValueError, match="folded"):
-        dsa_index_candidates(
+    _check_same_selection(
+        *dsa_index_candidates(
             *inputs, plan=plan, topk=2 * TOPK, softmax_scale=1.0, initial_tokens=0,
             local_tokens=0, solution=None, **common,
-        )  # fmt: skip
+        ),
+        *dsa_index_candidates(
+            q, weights, *inputs[2:], pages=pages, topk=2 * TOPK,
+            softmax_scale=SOFTMAX_SCALE, initial_tokens=0, local_tokens=0,
+            solution="deep_gemm", **common,
+        ),
+    )  # fmt: skip
 
 
 @pytest.mark.parametrize("group", [1, 8])

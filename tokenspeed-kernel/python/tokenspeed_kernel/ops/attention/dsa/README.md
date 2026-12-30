@@ -282,6 +282,11 @@ weights), or the fused decode front's E4M3 ones, whose scales are already
 folded (no `q_scales`, softmax scale 1); it declares `folded_query_weights`.
 `dsa_decode_index_candidates_take_folded_fp8` tells a KVP decode whether the
 selected candidates take that written query, so it skips quantizing again.
+`deep_gemm_dsa_index_candidates` and `triton_dsa_sharded_index_candidates`
+also declare `folded_query_weights`: they score E4M3 queries without
+`q_scales` as written (DeepGEMM directly, Triton widened to BF16), so a KVP
+prefill passes them sparse MQA's folded queries. `dsa_index_candidates`
+refuses folded queries on a leaf that does not declare it.
 
 `deep_gemm_dsa_index_candidates` scores compact owned Index-K pages. It reads
 index queries with any row stride (a projection's column view) and declares
@@ -1353,7 +1358,9 @@ Zero-RoPE sparse multi-query attention (NemoChonk: `head_dim=256`, 1 KV head,
   E4M3 with ceil-pow2 per-head scales and folds `q_scale * softmax_scale` into
   FP32 weights; `deep_gemm_dsa_decode_topk`, `deep_gemm_dsa_prefill_topk`, and
   `deep_gemm_dsa_index_candidates` accept these folded FP8 queries and pad
-  4-, 8-, or 16-head inputs with zeros to DeepGEMM's 32-head ABI. For decode,
+  4-, 8-, or 16-head inputs with zeros to DeepGEMM's 32-head ABI. For KVP
+  candidates, `deep_gemm_dsa_index_candidates` and
+  `triton_dsa_sharded_index_candidates` declare `folded_query_weights`. For decode,
   `deep_gemm_dsa_decode_topk_narrow` and `triton_dsa_decode_topk_fp8_narrow`
   serve 4 and 8 index heads, take E4M3 queries with FP32 weights and declare
   `folded_query_weights`. Build the decode plan from those folded inputs
