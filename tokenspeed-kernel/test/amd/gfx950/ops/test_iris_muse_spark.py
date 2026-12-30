@@ -4016,6 +4016,13 @@ def _int8_block16_round_trip(x):
 
 def _owner_heads_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.attention.mha import mha_extend_with_kvcache
+    from tokenspeed_kernel.ops.attention.prologue import (
+        HeadKVCache,
+        HeadNorm,
+        RopeStyle,
+        Rotary,
+        gqa_prologue,
+    )
     from tokenspeed_kernel.ops.communication._iris.muse_spark import (
         iris_join_owner_heads,
     )
@@ -4045,6 +4052,50 @@ def _owner_heads_worker(rank, world_size, device):
     k = torch.randn(1024, 64, 4, 64, device=device, generator=rng).to(fp8)
     v = torch.randn(1024, 64, 4, 64, device=device, generator=rng).to(fp8)
     pages = torch.arange(1024, device=device, dtype=torch.int32).view(2, 512)
+
+    # Compare the two orders over all rank boundaries. Each destination
+    # permutes its own slots and immediately reuses the packet for heads.
+    rows = 8192
+    source = state.acquire_owned_qkvg_output(rows)
+    source.normal_(generator=rng)
+    saved_gate = source.view(rows, 4608)[:, 2560:].clone()
+    slots = torch.randperm(rows, generator=rng, device=device) + 4096
+    positions = torch.arange(rows, device=device) * 31 % rows
+    angles = torch.arange(rows, device=device, dtype=torch.float32)[:, None] / (
+        torch.arange(32, device=device, dtype=torch.float32)[None, :] + 1
+    )
+    table = torch.cat((angles.cos(), angles.sin()), dim=1)
+    weight = torch.ones(64, device=device, dtype=torch.float32)
+    head_norm = HeadNorm(weight * 5.47, weight, 0.0, 1e-5, False, False)
+    expected_k, expected_v = k.clone(), v.clone()
+    qkv = state.all_to_all_transpose_qkvg(source, rows, payload="bf16", gate=False)
+    prepared = gqa_prologue(
+        *qkv.split((2048, 256, 256), dim=1),
+        norm=head_norm,
+        rotary=Rotary(table, positions, RopeStyle.GPTJ, None),
+        cache=HeadKVCache(expected_k, expected_v, None, slots),
+        query_dtype=torch.bfloat16,
+        return_kv=True,
+        solution=None,
+        override=None,
+    )
+    local = positions.chunk(world_size)[rank].repeat_interleave(world_size)
+    if rank == 1:
+        torch.cuda._sleep(2_000_000)
+    query = state.all_to_all_fp8_qkv(
+        source,
+        head_norm,
+        Rotary(table, local, RopeStyle.GPTJ, None),
+        HeadKVCache(k, v, None, slots),
+    )
+    state.acquire_owner_heads(rows).output.fill_(torch.nan)
+    for actual, reference in (
+        (query, prepared.q.to(fp8)),
+        (k, expected_k),
+        (v, expected_v),
+    ):
+        assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+    assert torch.equal(source.view(rows, 4608)[:, 2560:], saved_gate)
 
     def norm(heads, gate, out=None):
         return weightless_rmsnorm_gated_sigmoid(

@@ -21,6 +21,10 @@
 """Verify outputs of a synthetic acceptance length."""
 
 import torch
+from tokenspeed_kernel.ops.sampling._deferred_target import (
+    DeferredTargetProbs,
+    validate_deferred_target,
+)
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -31,27 +35,52 @@ def sample_synthetic_targets(
     slots: torch.Tensor,
     seeds: torch.Tensor,
     frontiers: torch.Tensor,
+    *,
+    deferred_target: DeferredTargetProbs | None = None,
 ) -> torch.Tensor:
     """Draw the target token at each synthetic acceptance cutoff.
 
     Args:
-        target_probs: FP32 ``[rows, width, vocab]`` filtered probabilities.
+        target_probs: FP32 ``[rows, width, vocab]`` filtered probabilities
+            (filtered rows only when ``deferred_target`` is provided).
         lengths: ``[rows]`` acceptance lengths in ``[1, width]``.
         slots: ``[rows]`` request-pool indices in target row order.
         seeds: Pool-indexed int64 request seeds.
         frontiers: Pool-indexed accepted input lengths before this forward.
+        deferred_target: Optional per-row deferred softmax descriptors for
+            uncut and greedy target rows.
 
     Returns:
         Int64 ``[rows]`` target token IDs, sampled with position-keyed
         Gumbel-max. Zero-probability tokens cannot win.
     """
+    if deferred_target is not None:
+        if target_probs.ndim != 3:
+            raise ValueError(
+                "sample_synthetic_targets requires 3D [rows, width, vocab] "
+                f"target_probs, got shape {tuple(target_probs.shape)}"
+            )
+        rows, width, vocab = target_probs.shape
+        validate_deferred_target(
+            deferred_target,
+            rows=rows * width,
+            vocab_size=vocab,
+            device=target_probs.device,
+        )
     kernel = select_kernel(
         "sampling",
         "synthetic_targets",
         format_signature(probs=dense_tensor_format(target_probs.dtype)),
         solution="torch" if target_probs.device.type == "cpu" else None,
     )
-    return kernel(target_probs, lengths, slots, seeds, frontiers)
+    return kernel(
+        target_probs,
+        lengths,
+        slots,
+        seeds,
+        frontiers,
+        deferred_target=deferred_target,
+    )
 
 
 def write_synthetic_verify_outputs(

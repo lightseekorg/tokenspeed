@@ -25,6 +25,12 @@ import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.ops.attention.mha import OwnerHeads
+from tokenspeed_kernel.ops.attention.prologue import (
+    HeadKVCache,
+    HeadNorm,
+    Rotary,
+    gqa_prologue,
+)
 from tokenspeed_kernel.ops.communication._iris import (
     HEAP_HEADROOM_BYTES,
     MIN_HEAP_BYTES,
@@ -54,6 +60,7 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
     iris_pull_allgather_moe_inputs,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.all_to_all import (
+    iris_a2a_fp8_qkv,
     iris_a2a_heads_to_owners,
     iris_a2a_transpose_qkvg,
     iris_fused_a2a_transpose_qkvg_norm_rope,
@@ -260,6 +267,9 @@ class MuseIrisState:
     check: none may run between an exit-free launch and the group's next
     owned-row collective.
     """
+
+    # This is the smallest tested size that sped up both full and sliding attention.
+    FP8_QKV_MIN_ROWS = 8192
 
     @staticmethod
     def heap_bytes(
@@ -1057,14 +1067,17 @@ class MuseIrisState:
             <= self.all_reduce.producer_direct_max_numel
         )
 
-    def acquire_owner_heads(self, rows: int) -> OwnerHeads:
-        """Borrow a return destination after the QKVG transpose's exit wait.
+    def can_exchange_fp8_qkv(self, rows: int) -> bool:
+        # One K/V transfer tile covers 16 local rows on each of four ranks.
+        return (
+            rows >= self.FP8_QKV_MIN_ROWS
+            and rows % 64 == 0
+            and self.can_return_owner_heads(rows)
+            # The largest AMD buffer offset is the last byte of the FP8 packet.
+            and rows * 2560 < 2**31
+        )
 
-        On TP4 the QKVG projection and returned heads fit side by side in
-        the producer. Keep the projection's gate columns live until gating,
-        and consume the result before reusing the producer. The next
-        transpose must wait for every owner before the next peer store.
-        """
+    def _owner_heads_buffer(self, rows: int) -> torch.Tensor:
         assert self.can_return_owner_heads(rows)
         local_rows = rows // self.world_size
         data = self.all_reduce.producer.data
@@ -1074,6 +1087,82 @@ class MuseIrisState:
         assert data.is_contiguous() and data.dtype == torch.bfloat16
         heads = data[start:end].view(local_rows, _MUSE_BOUNDARY_WIDTH)
         self._check_local_write(heads)
+        return heads
+
+    def all_to_all_fp8_qkv(
+        self,
+        projected: torch.Tensor,
+        norm: HeadNorm,
+        rotary: Rotary | None,
+        cache: HeadKVCache,
+    ) -> torch.Tensor:
+        """Prepare each owner's four head bundles, then exchange one byte per element.
+
+        The sender uses the same per-head prologue with dense temporary slots.
+        The FP8 packet occupies the first ``rows * 2560`` bytes of the return buffer.
+        The gate stays live in the projection.
+        """
+        rows = cache.slots.numel()
+        assert self.can_exchange_fp8_qkv(rows) and cache.scales is None
+        expected = self.acquire_owned_qkvg_output(rows)
+        assert (
+            projected.shape == expected.shape
+            and projected.data_ptr() == expected.data_ptr()
+        )
+        assert projected.is_contiguous() and projected.dtype == torch.bfloat16
+        packet = (
+            self._owner_heads_buffer(rows)
+            .view(torch.float8_e4m3fn)
+            .view(-1)[: rows * 2560]
+        )
+        query = packet[: rows * 2048].view(rows, 2048)
+        key, value = packet[rows * 2048 :].view(2, rows, 4, 64).unbind()
+        local = HeadKVCache(
+            key, value, None, torch.arange(rows, device=projected.device)
+        )
+        q, k, v = projected.view(rows, 4608)[:, :2560].split((2048, 256, 256), dim=1)
+        prepared = gqa_prologue(
+            q,
+            k,
+            v,
+            norm=norm,
+            rotary=rotary,
+            cache=local,
+            query_dtype=torch.bfloat16,
+            return_kv=False,
+            solution=None,
+            override=None,
+        )
+        # Preserve the BF16 rounding before the backend's FP8 query cast.
+        query.copy_(prepared.q)
+        output = torch.empty_like(query)
+        self._record_peer_reads(packet, True)
+        iris_a2a_fp8_qkv[(_MUSE_ROW_GATHER_PROGRAMS,)](
+            packet.view(torch.int32),
+            output.view(torch.int32),
+            cache.k_cache.view(torch.int32),
+            cache.v_cache.view(torch.int32),
+            cache.slots,
+            self.row_gather_flags,
+            self.all_reduce.peers.addresses[:4],
+            rows // 4,
+            RANK=self.all_reduce.rank_in_group,
+            FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
+            NUM_WARPS=4,
+            WAIT_VMEM=self._arch.wait_vmem,
+            num_warps=4,
+        )
+        return output
+
+    def acquire_owner_heads(self, rows: int) -> OwnerHeads:
+        """Borrow a return destination after the QKVG transpose's exit wait.
+
+        On TP4 the QKVG projection and returned heads fit side by side in
+        the producer. Keep the projection's gate columns live until gating,
+        and consume the result before reusing the producer. The next
+        transpose must wait for every owner before the next peer store.
+        """
+        heads = self._owner_heads_buffer(rows)
         # Resolve from this invocation's live heap. Only the addresses,
         # never the peer directory or a captured graph, travel to attention.
         rank = self.all_reduce.rank_in_group

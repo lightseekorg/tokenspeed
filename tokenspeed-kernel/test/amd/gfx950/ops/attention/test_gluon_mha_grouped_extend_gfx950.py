@@ -1147,7 +1147,8 @@ _PLACEMENT_CASES = {
         # 8 XCDs (129 blocks a request), alone and batched.
         pytest.param([4112] * 3, [9000 + 5] * 3, id="rect-tail"),
         pytest.param([4096] * 2, [12000 + 3] * 2, id="rect"),
-        pytest.param([4100, 6000, 4500], [9000 + 7, 12000, 8500 + 1], id="ragged"),
+        # Put the longest context first in the input, last under plain reversal.
+        pytest.param([4100, 6000, 4500], [24000 + 7, 12000, 8500 + 1], id="ragged"),
     ],
     2047: [
         pytest.param([2100] * 2, [9000 + 5] * 2, id="rect"),
@@ -1263,8 +1264,15 @@ def test_extend_refuses_an_arena_off_16_bytes(require_gfx950):
 if is_cdna4():
     from tokenspeed_kernel_amd._triton import gl, gluon
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha.extend import (
+        _order_by_cache_length,
         _remap_extend_program,
     )
+
+    @gluon.jit
+    def _order_probe(out, cu_q, lengths):
+        pid = gl.program_id(0)
+        block, _, _ = _remap_extend_program(pid, 0, gl.program_id(1), True, 1)
+        gl.store(out + pid, _order_by_cache_length(block, cu_q, lengths, 5, 32))
 
     @gluon.jit
     def _remap_probe(out, RAGGED: gl.constexpr, N_KV_HEADS: gl.constexpr):
@@ -1289,6 +1297,18 @@ if is_cdna4():
             # A ragged launch has one batch: its slot keeps the host's zero.
             gl.store(out + (launch * 3 + 1), pid_batch)
         gl.store(out + (launch * 3 + 2), kv_head)
+
+
+def test_ragged_cache_order_preserves_ties_and_padding(require_gfx950):
+    """Each request keeps its original block range, including empty requests."""
+    cu_q = torch.tensor([0, 1, 64, 64, 127, 192], device="cuda", dtype=torch.int32)
+    lengths = torch.tensor(
+        [40000, 9000, 0, 40000, 20000], device="cuda", dtype=torch.int32
+    )
+    # Three surplus graph blocks precede the five requests in launch order.
+    blocks = torch.full((14,), -1, device="cuda", dtype=torch.int32)
+    _order_probe[(14,)](blocks, cu_q, lengths, num_warps=8)
+    assert blocks.tolist() == [13, 12, 11, 6, 5, 0, 10, 9, 8, 7, 3, 2, 1, 4]
 
 
 # Launch shapes without the KV-head dimension: ragged (blocks,) and rectangular

@@ -159,6 +159,42 @@ def _muse_routed_norm(device):
     return norm
 
 
+def test_cached_fp8_exchange_warmup(monkeypatch):
+    pytest.importorskip("iris")
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
+
+    from tokenspeed.runtime.models import muse_spark
+
+    # Exercise the real ownership limits without allocating a symmetric heap.
+    state = MuseIrisState.__new__(MuseIrisState)
+    state.world_size = 4
+    state.row_boundary_supported = True
+    state.owned_route_max_rows = 8192
+    state.all_reduce = SimpleNamespace(
+        producer_direct_max_numel=16384 * 8192,
+        producer_pull=SimpleNamespace(scratch=torch.empty(4096, 8192, device="meta")),
+    )
+    layer = SimpleNamespace(self_attn=SimpleNamespace(owned_output_proj=object()))
+    owner = SimpleNamespace(
+        model=SimpleNamespace(iris_state=state, layers=[layer]),
+        mapping=SimpleNamespace(moe=SimpleNamespace(tp_size=1)),
+    )
+    warm = muse_spark.MuseSparkForConditionalGeneration.extra_extend_warmup_rows
+    args = muse_spark.global_server_args_dict
+    monkeypatch.setitem(args, "prefill_collective_payload", "bf16")
+    fp8 = torch.float8_e4m3fn
+    assert warm(owner, 8192, fp8) == ()
+    assert warm(owner, 8224, fp8) == (8192,)
+    assert warm(owner, 16384, fp8) == ()
+    assert warm(owner, 16448, fp8) == (8192,)
+    assert warm(owner, 8224, torch.bfloat16) == ()
+
+    owner.mapping.moe.tp_size = 4
+    assert warm(owner, 16384, fp8) == (8192,)
+    monkeypatch.setitem(args, "prefill_collective_payload", "int8-block16")
+    assert warm(owner, 8224, fp8) == ()
+
+
 def _prepare_muse_backend(
     world_size, projection, moe, *, expert_tp_size, max_num_tokens=8192
 ):
