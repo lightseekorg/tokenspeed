@@ -27,9 +27,19 @@ whatever its depth, plus ``D`` draft depths (none in a W=0 round), each a
 line ``a + b * ctx / 1000`` (ms) in the batch's mean context per decode graph
 key. They are fitted from serving's own rounds (every cap's, run in turn by
 :class:`online_w.SweepVerifyWidth` and timed by :class:`RoundTimer`):
-per-stage microbenchmarks miss the cycle's fixed part (1 to 11 ms on MI355X)
-and price a draft step's attention two to ten times too steep at long
-contexts. Rounds that another job on the host disturbed are left out.
+the per-stage costs (:mod:`cost`) miss the cycle's fixed part (1 to 11 ms on
+MI355X) and price a draft step as growing with the context about twice as
+fast as the rounds show (batches of 1 to 128 on MI355X). Rounds that another
+job on the host disturbed are left out.
+
+The device policy still picks each round's depth and ``verify_num`` from the
+per-stage costs, as EAGLE-4 does: it reads them only as ratios (the verify's
+cost over a draft step's, and the verify widths' to the first) through the
+tiers and thresholds EAGLE-4 tuned on them. The two models never price the
+same thing: the controller prices a cap by the depths and verify widths the
+policy's rounds at it ran, each at its fitted cost. A steeper per-stage slope
+can make the policy draft shallower at long contexts, as it does without the
+controller; the controller then measures those rounds as they ran.
 
 ``<speculative-data-path>/cost/round_costs.json``::
 
