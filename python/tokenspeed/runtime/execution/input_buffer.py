@@ -53,8 +53,23 @@ if TYPE_CHECKING:
 
 logger = get_colorful_logger(__name__)
 
-# Register slots the padding tape reads (see InputBuffers._record_pad_tape).
-_PAD_TAPE_REGS = max(Reg.BS, Reg.TOKENS) + 1
+# Register slots uploaded for the padding tape (see InputBuffers._record_pad_tape).
+_PAD_TAPE_REGS = 4
+assert max(Reg.BS, Reg.TOKENS) < _PAD_TAPE_REGS
+
+
+def _batch_row_offsets(max_bs: int) -> tuple[int, int, int]:
+    """Where the parts behind the slot vectors start in a batch-row block.
+
+    In int64 words: the state-write rows, the padding tape's registers and the
+    input lengths. Each start is even, so 16-byte aligned. Triton compiles a
+    kernel once more for a pointer that is not, and the startup warmup covers
+    only aligned ones.
+    """
+    odd = max_bs % 2
+    state_writes_at = 3 * max_bs + odd
+    regs_at = state_writes_at + max_bs + odd
+    return state_writes_at, regs_at, regs_at + _PAD_TAPE_REGS
 
 
 class InputBuffers:
@@ -130,13 +145,11 @@ class InputBuffers:
             # What a fill knows about each row lives in one block, so that one
             # H2D uploads it (_stage_batch_rows). The upload ends with the
             # lengths of max_bs rows; the padding tape clears the rest.
+            *_, lengths_at = _batch_row_offsets(max_bs)
             batch_rows = torch.zeros(
-                4 * max_bs + _PAD_TAPE_REGS + (max_num_tokens + 1) // 2,
-                dtype=torch.int64,
+                lengths_at + (max_num_tokens + 1) // 2, dtype=torch.int64
             )
-            self._staged_batch_rows = batch_rows[
-                : 4 * max_bs + _PAD_TAPE_REGS + (max_bs + 1) // 2
-            ]
+            self._staged_batch_rows = batch_rows[: lengths_at + (max_bs + 1) // 2]
             # Stacked (3, max_bs) slot vectors: [0]=fresh execution slots,
             # [1]=execution slots (tail padded to max_bs + 1), [2]=request-pool
             # rows (tail 0).
@@ -440,11 +453,11 @@ class InputBuffers:
         ``[max_bs]``, the padding tape's registers and the int32 input lengths.
         """
         max_bs = self.max_bs
-        lengths_at = 4 * max_bs + _PAD_TAPE_REGS
+        state_writes_at, regs_at, lengths_at = _batch_row_offsets(max_bs)
         return (
             block[: 3 * max_bs].view(3, max_bs),
-            block[3 * max_bs : 4 * max_bs],
-            block[4 * max_bs : lengths_at],
+            block[state_writes_at : state_writes_at + max_bs],
+            block[regs_at:lengths_at],
             block[lengths_at:].view(torch.int32),
         )
 
