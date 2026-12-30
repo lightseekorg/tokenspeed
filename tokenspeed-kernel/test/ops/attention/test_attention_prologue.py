@@ -86,7 +86,11 @@ from tokenspeed_kernel.ops.layernorm import qk_rmsnorm
 from tokenspeed_kernel.ops.quantization.triton import fp8_quantize
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    kernel_override,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from utils import (
     ARENA_DIM,
@@ -2744,6 +2748,25 @@ def test_prologue_kernels_constrain_only_traits_the_entries_state(monkeypatch):
         for spec in KernelRegistry.get().list_kernels("attention", mode):
             bounds = {f"{key}{end}" for key in keys for end in ("_min", "_max")}
             assert set(spec.traits) <= keys | bounds, spec.name
+
+
+@pytest.mark.parametrize(
+    "mode,entry,request_args",
+    [
+        ("gqa_prologue", gqa_prologue, _gqa_request),
+        ("mla_prologue", mla_prologue, _mla_request),
+    ],
+)
+def test_a_scoped_override_applies_to_a_request_selected_before(
+    mode, entry, request_args
+):
+    other = "triton_mla_prologue" if mode == "gqa_prologue" else "triton_gqa_prologue"
+    request = request_args()
+    entry(**request)
+    with kernel_override("attention", mode, other):
+        with pytest.raises(NoKernelFoundError, match="does not serve"):
+            entry(**request)
+    entry(**request)
 
 
 @pytest.mark.parametrize("inline_scales", [False, True], ids=["separate", "inline"])

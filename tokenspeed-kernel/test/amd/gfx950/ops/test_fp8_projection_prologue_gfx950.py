@@ -43,7 +43,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
 )
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.tuning import kernel_warmup
-from tokenspeed_kernel.selection import NoKernelFoundError
+from tokenspeed_kernel.selection import NoKernelFoundError, kernel_override
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8 import skinny
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (
     gluon_mm_fp8_skinny_gfx950,
@@ -255,6 +255,10 @@ def test_refuses_other_problems() -> None:
 
     assert folds()
     assert folds(override=forced)
+    # A scoped override counts for a request that was selected before it.
+    with kernel_override("attention", "fp8_projection_prologue", "triton_gqa_prologue"):
+        assert not folds()
+    assert folds()
     assert not folds(rows=16)
     assert not folds(rows=129)
     assert not folds(offset=1.0)

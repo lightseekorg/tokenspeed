@@ -77,6 +77,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
     NoKernelFoundError,
     SelectedKernel,
+    resolve_kernel_override,
     select_kernel,
     spec_matches_shape_traits,
     spec_matches_traits,
@@ -88,8 +89,22 @@ from tokenspeed_kernel.signature import (
 )
 
 
-@lru_cache(maxsize=4096)
 def _select(
+    mode: str,
+    signature: FormatSignature,
+    traits: tuple[tuple[str, object], ...],
+    features: frozenset[str],
+    solution: str | None,
+    override: str | None,
+) -> SelectedKernel:
+    """Select the kernel for a request. An override from the environment or
+    ``kernel_override`` can change between calls, so it is part of the key."""
+    override = resolve_kernel_override("attention", mode, override)
+    return _select_cached(mode, signature, traits, features, solution, override)
+
+
+@lru_cache(maxsize=4096)
+def _select_cached(
     mode: str,
     signature: FormatSignature,
     traits: tuple[tuple[str, object], ...],

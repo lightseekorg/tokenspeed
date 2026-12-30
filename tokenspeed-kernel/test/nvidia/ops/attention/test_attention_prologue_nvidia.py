@@ -334,7 +334,7 @@ def test_an_override_this_platform_cannot_run_raises(monkeypatch):
     """The Triton kernel has no Ascend build; naming it there raises."""
     ascend = _platform("ascend")
     monkeypatch.setattr(prologue, "current_platform", lambda: ascend)
-    prologue._select.cache_clear()
+    prologue._select_cached.cache_clear()
     hq, hkv, dim, tokens = 4, 2, 128, 130
     q, k, v = split(qkv(tokens, hq, hkv, dim, seed=15), hq, hkv, dim)
     k_cache, v_cache = gqa_cache(256, hkv, dim, BF16)
@@ -363,7 +363,7 @@ def test_an_override_this_platform_cannot_run_raises(monkeypatch):
                 solution=None,
             )
     finally:
-        prologue._select.cache_clear()
+        prologue._select_cached.cache_clear()
 
 
 @pytest.mark.parametrize("tokens,heads", [(17, 12), (65, 96), (1537, 12)])
