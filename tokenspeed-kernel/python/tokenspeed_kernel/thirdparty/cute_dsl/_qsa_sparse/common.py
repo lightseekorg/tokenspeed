@@ -244,6 +244,29 @@ def ld_shared_remote_f32(remote_addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def copy_gmem_to_smem_u32(smem_ptr, gmem_ptr, *, loc=None, ip=None):
+    """Stage one 4-byte reader word with cp.async (only 4-byte alignment required)."""
+    _llvm.inline_asm(
+        None,
+        [
+            smem_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            gmem_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        ".reg .u32 smem_addr;\n"
+        "cvt.u32.u64 smem_addr, $0;\n"
+        "cp.async.ca.shared.global [smem_addr], [$1], 4;\n"
+        "}\n",
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def copy_gmem_to_smem_u128(smem_ptr, gmem_ptr, *, loc=None, ip=None):
     """Issue one aligned 16-byte FP8 asynchronous global-to-shared copy."""
     _llvm.inline_asm(
