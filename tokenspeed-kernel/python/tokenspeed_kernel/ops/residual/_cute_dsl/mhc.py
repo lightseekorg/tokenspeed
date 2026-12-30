@@ -142,6 +142,51 @@ def _ensure_plans_compiled(
                 )
 
 
+@cache
+def _compiled_mhc_sinkhorn(
+    device: torch.device, sinkhorn_iters: int
+) -> Callable[[torch.Tensor, float], None]:
+    from tokenspeed_kernel.thirdparty.cute_dsl import mhc_boundary
+
+    with torch.cuda.device(device):
+        return mhc_boundary.compile_mhc_sinkhorn(sinkhorn_iters)
+
+
+def prepare_mhc_decode_ffn(
+    weight: torch.Tensor,
+    sinkhorn_iters: int,
+    *,
+    overlap: bool,
+    out: torch.Tensor | None,
+    variants: Collection[tuple[str, bool]],
+) -> tuple[torch.Tensor | None, Callable[[torch.Tensor, float], None] | None]:
+    """Pack the FFN mixer and warm its boundary and optional Sinkhorn continuation.
+
+    Args:
+        weight: FP32 mixer accepted by ``prepare_mhc_decode_weight``.
+        sinkhorn_iters: Total number of Sinkhorn iterations.
+        overlap: Whether the FFN has an auxiliary coefficient stream.
+        out: Existing packed buffer to refresh in place, or None on first use.
+        variants: Reachable (quantize_mode, store_y_bf16) pairs.
+
+    Returns:
+        The packed weight and an optional in-place continuation. When present,
+        run the boundary with one iteration and pass the flattened combination
+        matrix and epsilon to the continuation on the coefficient stream.
+    """
+    split = overlap and pdl_enabled()
+    # Cap valid counts at one while preserving invalid counts for validation.
+    packed = prepare_mhc_decode_weight(
+        weight,
+        min(1, sinkhorn_iters) if split else sinkhorn_iters,
+        out=out,
+        variants=variants,
+    )
+    if packed is None or not split:
+        return packed, None
+    return packed, _compiled_mhc_sinkhorn(weight.device, sinkhorn_iters)
+
+
 def prepare_mhc_decode_weight(
     weight: torch.Tensor,
     sinkhorn_iters: int,

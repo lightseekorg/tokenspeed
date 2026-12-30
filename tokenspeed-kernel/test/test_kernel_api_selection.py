@@ -340,6 +340,7 @@ def test_residual_family_exports_and_modes():
         "post_norm_residual_pre_norm",
         "post_norm_residual_pre_norm_bf16",
         "post_norm_residual_pre_norm_bf16_fp8",
+        "prepare_mhc_decode_ffn",
         "prepare_mhc_decode_weight",
         "prepare_mhc_shifted_weight",
         "residual_gate_coefficients",

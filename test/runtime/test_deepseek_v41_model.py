@@ -2140,6 +2140,32 @@ def test_packed_mhc_uses_consumer_decode_rows(rows, kept, mode, has_stream, expe
     assert used == expected
 
 
+@pytest.mark.parametrize("kept", [None, 127])
+@torch.inference_mode()
+def test_packed_mhc_balance_overlaps_ffn(kept, request):
+    _require_packed_mhc()
+    previous = pdl_enabled()
+    request.addfinalizer(lambda: pdl_enabled(previous))
+    pdl_enabled(True)
+    rows = 128 if kept is None else 337
+    layer, forward = _packed_mhc_layer_case(rows, kept, ForwardMode.DECODE, True)
+    layer.prepare_decode_mhc_weights()
+    assert layer.hc_ffn_balance is not None
+    saver = TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    graph, output = _capture_mhc_step(forward, saver)
+
+    # Recompute the same boundary with all normalizations in the packed kernel.
+    streams = layer.hc_stream_fork
+    layer.hc_stream_fork = v41.StreamFork(None)
+    layer.prepare_decode_mhc_weights()
+    layer.hc_stream_fork = streams
+    assert layer.hc_ffn_balance is None
+    for _ in range(2):
+        layer.hc_ffn_scale.normal_()
+        graph.replay()
+        assert torch.equal(output, forward())
+
+
 @pytest.mark.parametrize(
     "role,numerics,dtype",
     [
@@ -8925,7 +8951,15 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
         recorded.append((weight is active_layer.hc_attn_fn, variants))
         return torch.zeros(1, dtype=torch.int32)
 
+    def fake_prepare_ffn(weight, sinkhorn_iters, *, overlap, out, variants):
+        assert not overlap
+        packed = v41.prepare_mhc_decode_weight(
+            weight, sinkhorn_iters, out=out, variants=variants
+        )
+        return packed, None
+
     monkeypatch.setattr(v41, "prepare_mhc_decode_weight", fake_prepare)
+    monkeypatch.setattr(v41, "prepare_mhc_decode_ffn", fake_prepare_ffn)
 
     # BF16 attention + dense FFN warms only BF16 ("none", True).
     with set_default_torch_dtype(torch.bfloat16):

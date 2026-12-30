@@ -40,6 +40,7 @@ CLUSTER = 16
 # Two CTAs of 320 threads (96 registers each) and at most ~110 KB of shared memory share
 # an SM; 14 such 16-CTA clusters are co-resident on GB300.
 THREADS = 320
+SINKHORN_THREADS = 128
 CTAS_PER_SM = 2
 MMA_WARPS = 10
 CLUSTERS = 14
@@ -1704,9 +1705,12 @@ class MhcBoundaryKernel:
         Applies one column normalization followed by `sinkhorn_iters - 1`
         alternating row and column normalizations.
         """
-        c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15 = (
-            self.col_normalize(c, eps)
-        )
+        return self.continue_sinkhorn(self.col_normalize(c, eps), eps)
+
+    @cute.jit
+    def continue_sinkhorn(self, c, eps: Float32):
+        """Complete the row and column steps after the first column normalization."""
+        c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15 = c
         for _ in cutlass.range(self.sinkhorn_iters - 1, unroll=1):
             cc = [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15]
             rr = []
@@ -1871,6 +1875,36 @@ class MhcBoundaryMegaMoeKernel(MhcBoundaryKernel):
         )
 
 
+class MhcSinkhornContinuationKernel(MhcBoundaryKernel):
+    """Finish the packed boundary's combination matrix in place alongside the FFN."""
+
+    def __init__(self, sinkhorn_iters: int):
+        self.sinkhorn_iters = sinkhorn_iters
+
+    @cute.jit
+    def __call__(self, comb, eps: Float32, stream):
+        self.finish(comb, eps).launch(
+            grid=[cute.ceil_div(comb.shape[0], SINKHORN_THREADS), 1, 1],
+            block=[SINKHORN_THREADS, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def finish(self, comb, eps: Float32):
+        row = cute.arch.block_idx()[0] * SINKHORN_THREADS + cute.arch.thread_idx()[0]
+        if row < comb.shape[0]:
+            start = comb.iterator.toint() + Int64(row) * Int64(64)
+            values = []
+            for i in cutlass.range_constexpr(MULT):
+                values.extend(ldg_v4_f32(start + Int64(i * 16)))
+            result = self.continue_sinkhorn(values, eps)
+            for i in cutlass.range_constexpr(MULT):
+                stg_v4_u32(
+                    start + Int64(i * 16),
+                    [f32_bits(x) for x in result[4 * i : 4 * i + 4]],
+                )
+
+
 def boundary_weight_shape(hidden: int) -> tuple[int, int, int, int, int]:
     """Shape of `prepare_boundary_weight`'s int32 fragments for `hidden`."""
     return (CLUSTER, MULT * (hidden // CLUSTER) // 16, 3, 32, 4)
@@ -1942,6 +1976,24 @@ def _mn_major_sf(tokens, hidden: int):
         (tokens, hidden // 128),
         stride=(1, cute.sym_int64()),
         assumed_align=4,
+    )
+
+
+def compile_mhc_sinkhorn(sinkhorn_iters: int) -> Callable:
+    """Compile the in-place continuation for a dynamic number of 4x4 matrices.
+
+    Args:
+        sinkhorn_iters: Total iterations, including the boundary's first column step.
+
+    Returns:
+        Compiled callable taking a contiguous FP32 [rows, 16] tensor and epsilon.
+    """
+    return cute.compile(
+        MhcSinkhornContinuationKernel(sinkhorn_iters),
+        _mat(Float32, cute.sym_int(), MULT * MULT),
+        Float32(0.0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--opt-level 2 --enable-tvm-ffi",
     )
 
 

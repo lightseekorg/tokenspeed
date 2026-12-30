@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
     try_gated_residual_prefill,
 )
 from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
+    prepare_mhc_decode_ffn,
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
     try_mhc_decode_boundary_quantize_fp8,
@@ -1809,6 +1810,7 @@ __all__ = [
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",
     "post_norm_residual_pre_norm_bf16_fp8",
+    "prepare_mhc_decode_ffn",
     "prepare_mhc_decode_weight",
     "prepare_mhc_shifted_weight",
     "residual_gate_coefficients",

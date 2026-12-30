@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.residual import (
+    prepare_mhc_decode_ffn,
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
     try_mhc_decode_boundary_quantize_fp8,
@@ -114,6 +115,92 @@ def test_shifted_mhc_matches_reference(tokens, hidden, iters):
         torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
     for name, original in before.items():
         torch.testing.assert_close(args[name], original, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "staged,iters", [(False, 1), (False, 3), (False, 20), (True, 7), (True, 20)]
+)
+def test_packed_decode_continuation_matches_inline(staged, iters, request):
+    previous = pdl_enabled()
+    request.addfinalizer(lambda: pdl_enabled(previous))
+    pdl_enabled(True)
+    weight = _inputs(17, 5120, iters)["weight"]
+    variants = (("mega_moe" if staged else "none", True),)
+    packed, inline_tail = prepare_mhc_decode_ffn(
+        weight, iters, overlap=False, out=None, variants=variants
+    )
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+    assert inline_tail is None
+
+    refreshed, tail = prepare_mhc_decode_ffn(
+        weight, iters, overlap=True, out=packed, variants=variants
+    )
+    assert refreshed is packed and tail is not None
+
+    def boundary(args, iterations, shared):
+        inputs = dict(args, sinkhorn_iters=iterations, packed_weight=packed)
+        if not staged:
+            return try_mhc_decode_boundary(**inputs)
+        rows = args["x"].shape[0]
+        return try_mhc_decode_boundary_quantize_fp8(
+            **inputs,
+            quantize_mode="mega_moe",
+            store_y_bf16=True,
+            y_fp8_out=torch.empty_like(args["x"], dtype=torch.float8_e4m3fn),
+            y_routed_sf_out=torch.empty((rows, 40), dtype=torch.int32, device="cuda"),
+            y_shared_sf_out=shared[:rows],
+            shared_sf_block_m=128,
+        )
+
+    with assert_no_cute_compile():
+        # A second layer on the same device reuses the warmed continuation.
+        _, balance = prepare_mhc_decode_ffn(
+            weight.clone(), iters, overlap=True, out=None, variants=variants
+        )
+        assert balance is not None
+        for rows in (1, 17, 127, 128, 129, 320, 336):
+            args = _inputs(rows, 5120, iters)
+            args.pop("weight")
+            first = torch.full((40, 384), -1, dtype=torch.int32, device="cuda").mT
+            second = torch.empty_like(first)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                inline = boundary(args, iters, first)
+                separate = boundary(args, 1, second)
+                assert inline is not None and separate is not None
+                balance(separate[4].view(-1, 16), args["hc_eps"])
+            for _ in range(2):
+                args["residual"].normal_()
+                args["scale"].normal_()
+                first.fill_(-1)
+                second.fill_(-1)
+                graph.replay()
+                if staged:
+                    assert torch.equal(first, second)
+                for got, expected in zip(separate, inline, strict=True):
+                    assert torch.equal(
+                        got.view(torch.uint8), expected.view(torch.uint8)
+                    )
+
+
+def test_packed_decode_ffn_keeps_sinkhorn_inline_without_pdl(request):
+    previous = pdl_enabled()
+    request.addfinalizer(lambda: pdl_enabled(previous))
+    pdl_enabled(False)
+    args = _inputs(17, 5120, 20)
+    packed, tail = prepare_mhc_decode_ffn(
+        args["weight"], 20, overlap=True, out=None, variants=(("none", True),)
+    )
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+    assert tail is None
+    expected = _reference(args)
+    args.pop("weight")
+    with assert_no_cute_compile():
+        result = try_mhc_decode_boundary(**args, packed_weight=packed)
+    assert result is not None
+    torch.testing.assert_close(result[4], expected[4], atol=0.02, rtol=0.01)
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
