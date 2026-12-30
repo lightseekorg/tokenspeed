@@ -415,6 +415,22 @@ def test_write_round_costs_merges_its_configs_rounds_and_loads(tmp_path) -> None
     assert read_round_samples([str(path)]) == _records()
 
 
+def test_write_round_costs_leaves_the_file_whole_on_a_failed_write(tmp_path) -> None:
+    """A write that fails midway leaves the file as it was and no temporary
+    file beside it."""
+    cost_dir = str(tmp_path)
+    path = write_round_costs(cost_dir, fit_round_costs(_records(8)))
+    with open(path) as f:
+        before = f.read()
+    fitted = fit_round_costs(_records(16))
+    fitted["graph"]["16"]["samples"] = object()
+    with pytest.raises(TypeError):
+        write_round_costs(cost_dir, fitted)
+    with open(path) as f:
+        assert f.read() == before
+    assert os.listdir(cost_dir) == [ROUND_COSTS_FILE]
+
+
 def _costs() -> RoundCosts:
     return RoundCosts({"version": 1, **fit_round_costs(_records())})
 

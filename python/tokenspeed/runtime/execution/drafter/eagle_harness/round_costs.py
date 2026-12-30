@@ -54,6 +54,15 @@ platform, TP, dtypes, backends, decode graphs; the sweep's :class:`RoundTimer`
 header holds it). A file merges only rounds of its own config, and a server
 of another config reads none of it. ``caps``: the measured rounds' depth and
 verify widths per verify cap, the controller's priors.
+
+The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
+is filled at boot, under a digest of the whole runtime (the weight files and
+every installed module, so any code change misses it), and a server whose
+digest misses silently measures again. Round costs come from a separate
+sweep a server cannot redo at boot, merge several runs of one config, and
+keep that config in plain, so a server of another config is told what
+differs. The file is published as that cache publishes its own: a synced
+temporary file in the same directory, renamed over it.
 """
 
 from __future__ import annotations
@@ -287,9 +296,16 @@ def write_round_costs(cost_dir: str, fitted: dict) -> str:
     data["graph"].update(fitted["graph"])
     os.makedirs(cost_dir, exist_ok=True)
     tmp = f"{path}.{os.getpid()}"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        # Gone once renamed; a failed write leaves none behind.
+        if os.path.exists(tmp):
+            os.remove(tmp)
     return path
 
 
