@@ -91,7 +91,9 @@ def _case(rank: int) -> None:
     drafter = DFlash.__new__(DFlash)
     drafter.hidden_size = _HIDDEN
     drafter.lm_head, drafter.logits_processor = head, processor
-    states, slots = bind_greedy_block(drafter, _BS, _WIDTH, _VOCAB, device)
+    states, slots = bind_greedy_block(
+        drafter, _BS, _WIDTH, _VOCAB, device, point_proposals=False
+    )
     processor.prepare_communication(head)
     hidden = torch.randn(
         _BS, _WIDTH, _HIDDEN, device=device, generator=generator

@@ -42,24 +42,35 @@ def _prepare_dsa_topk_for_mtp_decode(
     *,
     num_prefill_rows: int = 0,
 ) -> tuple[Any | None, Any | None]:
-    """Gather accepted DSA prefill/decode rows for the next MTP step."""
+    """Gather accepted DSA prefill/decode rows for the next MTP step.
+
+    ``gather_ids`` are forward rows. The decode top-k's selections start at
+    its ``row_start`` forward row (a mixed round's first decode row); the
+    gathered selection starts at row 0.
+    """
     prefill_topk, decode_topk = dsa_topk
     if decode_topk is None or decode_topk.topk_indices.shape[0] == 0:
         return dsa_topk
 
     topk_indices = decode_topk.topk_indices
     topk_lens = decode_topk.topk_lens
-    if num_prefill_rows <= 0 and topk_indices.shape[0] <= gather_ids.numel():
+    row_start = decode_topk.row_start
+    if (
+        num_prefill_rows <= 0
+        and row_start == 0
+        and topk_indices.shape[0] <= gather_ids.numel()
+    ):
         return dsa_topk
     if num_prefill_rows <= 0:
-        selected_indices = topk_indices.index_select(0, gather_ids)
-        selected_lens = topk_lens.index_select(0, gather_ids)
+        decode_rows = gather_ids if row_start == 0 else gather_ids - row_start
+        selected_indices = topk_indices.index_select(0, decode_rows)
+        selected_lens = topk_lens.index_select(0, decode_rows)
     else:
         if prefill_topk is None:
             return dsa_topk
         num_prefill_rows = min(int(num_prefill_rows), gather_ids.numel())
         prefill_rows = gather_ids[:num_prefill_rows]
-        decode_rows = gather_ids[num_prefill_rows:]
+        decode_rows = gather_ids[num_prefill_rows:] - row_start
         selected_indices = prefill_topk.topk_slots.index_select(0, prefill_rows).to(
             device=topk_indices.device, dtype=topk_indices.dtype
         )
@@ -80,4 +91,5 @@ def _prepare_dsa_topk_for_mtp_decode(
         decode_topk,
         topk_indices=selected_indices,
         topk_lens=selected_lens,
+        row_start=0,
     )

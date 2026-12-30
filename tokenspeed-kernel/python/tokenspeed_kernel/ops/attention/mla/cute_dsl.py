@@ -211,7 +211,10 @@ class DcpValueTail:
         mailbox: The group's symmetric-memory mailboxes and call count.
         project: Whether :meth:`serves` admits projecting calls; when false,
             the tail serves merges only (:meth:`merge`).
+        value_dim: Value width of the projecting calls.
     """
+
+    value_dim = _VALUE
 
     def __init__(self, mailbox, *, project: bool) -> None:
         self.mailbox = mailbox

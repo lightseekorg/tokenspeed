@@ -103,6 +103,7 @@ import tokenspeed_kernel.ops.residual._triton.wide_residual as _residual_triton_
 import tokenspeed_kernel.ops.residual.cuda as _residual_cuda
 import tokenspeed_kernel.ops.residual.cute_fused as _residual_cute_fused
 import tokenspeed_kernel.ops.residual.deep_gemm as _residual_deep_gemm
+import tokenspeed_kernel.ops.residual.gated_blend as _residual_gated_blend
 import tokenspeed_kernel.ops.residual.gluon as _residual_gluon
 import tokenspeed_kernel.ops.residual.torch as _residual_torch
 import tokenspeed_kernel.ops.residual.triton as _residual_triton
@@ -209,6 +210,7 @@ _RELOAD_MODULES = [
     _gemm_trtllm,
     _gemm_pkg,
     # Residual registration modules.
+    _residual_gated_blend,
     _residual_gated_prefill,
     _residual_triton_wide_residual,
     _residual_cuda,
@@ -320,6 +322,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd",
         "attn_res_fwd_available",
         "boundary_gathers_mailbox",
+        "gated_blend_rmsnorm",
         "gated_residual_combine",
         "gated_residual_finalize_combine_norm",
         "gated_residual_mix",
@@ -331,6 +334,7 @@ def test_residual_family_exports_and_modes():
         "mhc_mixes",
         "mhc_post",
         "mhc_pre",
+        "mhc_stream_mean",
         "pad_gated_residual_projection_weight",
         "post_norm_residual_pre_norm",
         "post_norm_residual_pre_norm_bf16",
@@ -341,6 +345,7 @@ def test_residual_family_exports_and_modes():
         "set_gated_residual_workspace_region",
         "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
+        "try_mhc_decode_boundary_quantize_fp8",
         "try_mhc_pre_quantize_fp8",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
@@ -358,6 +363,7 @@ def test_residual_family_exports_and_modes():
     }
     assert residual_modes == {
         "attn_res_fwd",
+        "gated_blend_rmsnorm",
         "gated_residual_prefill",
         "hyperconnection_combine",
         "hyperconnection_finalize_combine_norm",
@@ -372,6 +378,7 @@ def test_residual_family_exports_and_modes():
         "mhc_shifted_post_pre_norm",
         "mhc_shifted_post_pre_norm_quantize_fp8",
         *({"mhc_shifted_weight"} if Platform.get().is_amd else set()),
+        "mhc_stream_mean",
         "normalized_dot_gate",
         "wide_residual_init",
         "wide_residual_read",
@@ -3697,6 +3704,63 @@ def test_deepep_apply_kernels_only_register_bf16(kernel_name: str) -> None:
     assert spec.storage_dtypes_for_role("x") == frozenset({torch.bfloat16})
 
 
+@pytest.mark.parametrize("platform_fixture", ["b200_platform", "b300_platform"])
+@pytest.mark.parametrize("capacity", [None, 8192])
+def test_omitted_scale_block_never_selects_mxfp8_experts(
+    platform_fixture, capacity, request
+) -> None:
+    """Legacy FP8 plans can omit the scale block; [1, 32] kernels misread them."""
+    if not Platform.get().is_nvidia:
+        pytest.skip("Blackwell MoE kernels are registered only on NVIDIA")
+    if capacity is None:
+        pytest.importorskip("flashinfer")
+        module = "tokenspeed_kernel.ops.moe._flashinfer.block_scaled"
+        kernel_name = "flashinfer_trtllm_mxfp8_moe_apply"
+    else:
+        module = "tokenspeed_kernel.ops.moe.deep_gemm"
+        kernel_name = "deep_gemm_mxfp8_mega_moe_apply"
+    # The fresh registry does not reload these modules.
+    importlib.reload(importlib.import_module(module))
+    registry = KernelRegistry.get()
+    if registry.get_by_name(kernel_name) is None:
+        pytest.skip(f"{kernel_name!r} is unavailable (optional backend missing)")
+
+    real_platform = Platform.get()
+    try:
+        Platform.override(request.getfixturevalue(platform_fixture))
+        registry.clear_cache()
+        selected = kernel_moe_plan(
+            "fp8",
+            input_dtype=torch.bfloat16,
+            activation="swiglu",
+            routing_mode="precomputed_topk",
+            a2a_backend="none",
+            ep_size=4,
+            ispp=2048,
+            hidden=6144,
+            num_experts=256,
+            top_k=8,
+            swiglu_form="standard",
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fp8_scale_block_shape=None,
+            internal_activation_dtype="input",
+            persistent_max_num_tokens_per_gpu=capacity,
+            process_group=object(),
+            fast_math=True,
+            combine_order="rank",
+            features=frozenset(),
+        )["apply_kernel_name"]
+    except (kernel_NoKernelFoundError, ValueError):
+        selected = None  # No legacy kernel keeps a persistent workspace.
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
+    assert selected == (
+        "flashinfer_trtllm_fp8_routed_moe_apply" if capacity is None else None
+    )
+
+
 def test_deepep_plan_carries_mode_and_low_latency_capacity(b200_platform) -> None:
     """Mode and capacity live on the plan, not on the first forward's shapes.
 
@@ -3808,15 +3872,40 @@ def test_gluon_mxfp4_swiglu_args_default_missing_values_to_standard_swiglu() -> 
     assert _moe_gluon._swiglu_args(w) == (1.702, 7.0, 1.0)
 
 
-def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size() -> None:
+def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size(
+    mi350_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = KernelRegistry.get()
-    if registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950") is None:
+    kernel = registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950")
+    if kernel is None:
         pytest.skip("Gluon DSA top-k is AMD-only")
 
+    # Reach page-size filtering even on hosts without a matching CDNA kernel.
+    monkeypatch.setattr(Platform, "_instance", mi350_platform)
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
+
+
+def test_gluon_dsa_prefill_topk_rejects_strix_halo(
+    mi350_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = KernelRegistry.get().get_by_name("gluon_dsa_prefill_topk_fp8_gfx950")
+    if kernel is None:
+        pytest.skip("Gluon DSA top-k is AMD-only")
+
+    halo = replace(
+        mi350_platform,
+        arch_version=ArchVersion(11, 5),
+        device_name="Strix Halo",
+        sm_features=frozenset(),
+    )
+    assert kernel.capability.satisfied_by(mi350_platform)
+    assert not kernel.capability.satisfied_by(halo)
+    monkeypatch.setattr(Platform, "_instance", halo)
+    with pytest.raises(kernel_NoKernelFoundError):
+        _attention_dsa_prefill_topk(page_size=64, solution="gluon")
 
 
 def test_gluon_dsa_prefill_topk_exact_override_checks_page_size() -> None:
@@ -7544,6 +7633,7 @@ _CASES = [
     # kernel through 256 rows (ahead of the skinny kernel's 64-row range), or
     # 512 for shapes with a 512-row config, the large-tile kernel beyond, and
     # from 64 rows on for 2**26-element weights.
+    # K 256 stays on the gfx950 decode kernel even above 256 rows.
     *[
         _case(
             _is_cdna4,
@@ -7566,6 +7656,14 @@ _CASES = [
             (257, 2048, 2048, "gluon_mm_mxfp8_gfx950"),
             (65, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
             (256, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
+            (257, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (2048, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (174763, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (2048, 1024, 32, "triton_mm_fp8_blockscale"),
+            (2048, 1024, 64, "triton_mm_fp8_blockscale"),
+            (2048, 1024, 96, "triton_mm_fp8_blockscale"),
+            (2048, 8, 128, "triton_mm_fp8_blockscale"),
+            (2048, 6144, 2048, "gluon_mm_mxfp8_gfx950"),
         )
     ],
     _case(

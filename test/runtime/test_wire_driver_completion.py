@@ -22,9 +22,12 @@
 
 import asyncio
 import sys
+import threading
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import psutil
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -284,3 +287,59 @@ def test_driver_keeps_an_explicit_port(monkeypatch, port):
     assert [a for a in command if a.startswith("--port")] == port[:1]
     assert command[3 : 3 + len(server_args)] == server_args
     assert driver.server_args == server_args
+
+
+def test_spawn_failure_releases_listener_with_live_traceback():
+    def fail_spawn():
+        # Popen rejects the embedded NUL before starting a child.
+        with pytest.raises(ValueError, match="embedded null") as error:
+            WireDriver(
+                ["bad\0arg"], num_engines=1, routing="round_robin", startup_timeout_s=60
+            )
+        return error.value
+
+    process = psutil.Process()
+    errors = [fail_spawn()]  # Initialize the native runtime before counting.
+    initial = process.num_fds()
+    errors.extend(fail_spawn() for _ in range(3))
+    deadline = time.monotonic() + 5
+    while process.num_fds() > initial and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert process.num_fds() <= initial
+
+
+@pytest.mark.parametrize("interrupt_shutdown", [False, True])
+def test_launcher_exit_reaps_pending_registration(tmp_path, interrupt_shutdown):
+    from tokenspeed_engine import PendingFrontend
+
+    # Wheels released before handshake cancellation only have a timeout.
+    try:
+        _ = PendingFrontend.cancel
+    except AttributeError:
+        pytest.skip("requires the matching native frontend")
+
+    # Fail the launcher in the interpreter, while the real listener waits.
+    (tmp_path / "sitecustomize.py").write_text("import os\nos._exit(73)\n")
+
+    class InterruptedDriver(WireDriver):
+        def _stop_process(self):
+            super()._stop_process()
+            raise KeyboardInterrupt("shutdown interrupted")
+
+    driver = InterruptedDriver if interrupt_shutdown else WireDriver
+    failure, message = (
+        (KeyboardInterrupt, "shutdown interrupted")
+        if interrupt_shutdown
+        else (RuntimeError, "rc=73")
+    )
+    initial = set(threading.enumerate())
+    for _ in range(2):
+        with pytest.raises(failure, match=message):
+            driver(
+                [],
+                num_engines=1,
+                routing="round_robin",
+                startup_timeout_s=60,
+                env={"PYTHONPATH": str(tmp_path)},
+            )
+        assert not set(threading.enumerate()) - initial

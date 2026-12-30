@@ -6,8 +6,32 @@ native Blackwell kernel applies RoPE to Q, packs it as MXFP4 and rounds the
 scaled head weights once to BF16. A Reindex window can use the same rounded
 values for Full or native sparse scoring.
 
+Blackwell paged fused decode (`selected_attention_fp8` with `prefill_kv=None`)
+accepts 16-byte-aligned strided token rows with dense `[H, 512]` heads,
+matching Ascend. This allows a joint main-and-index FP8 query projection to
+split its output without copying either slice. Startup warmup compiles
+`_index_query_rope_quant` for both dense and strided query layouts, while
+`_compressor_pool` and `_compressor_tail_scatter_kernel` keep projection row
+strides as runtime parameters so standalone and joint compressor outputs share
+one compiled kernel.
+
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
-through masking, alignment, candidate gathering, and DeepSelect. Full dense and
+through masking, alignment, candidate gathering, and Top-K selection. For
+replicated-KV decode and verification (where `history_rows` is `None` and
+`replicated_kv` is `True`), eligible BF16 selections with `k` in
+`{512, 1024, 2048}` and sequence bound `<= 16384` (such as sparse Reindex
+`2048 x 8 = 16384` rows and short-context Full/candidate pools) dispatch to
+the vendored Blackwell CuTe DSL GVR selector (`gvr_row_decode_topk`), which
+allocates its shared workspace inside the runtime's zeroed state region and
+warms the shared prefill fallback plans before serving so uncaptured serving
+batches never trigger CuTe DSL compilation. Sharded-KV decode
+(`replicated_kv=False`) and callers that leave KV ownership unspecified
+(`replicated_kv=None` or no `index_metadata`) stay on DeepSelect so every
+KV-parallel rank breaks cutoff ties consistently before filtering by local
+page ownership. Wider decode rows (`> 16384`), prefill, and other `k` values
+or layouts also keep DeepSelect because GVR's `R=1` self-sampling path
+regresses on sparse or tied ReLU MQA logits above 16,384 columns. Full dense
+and
 paged scoring reduce heads in FP32 by default. Set
 `TOKENSPEED_DSV41_MQA_REDUCE_DTYPE=bfloat16` before worker startup to use BF16
 head weights and BF16 reduction. Native sparse candidate scoring uses BF16.
@@ -69,13 +93,28 @@ the current per-row lengths on the device. It writes a BF16 maximum for
 each live block into aligned rows. DeepSelect consumes these rows up to
 their exclusive block counts on each graph replay. The full-width
 cleaner and generic score-preparation helpers retain their contracts.
-Paged Full without prepared blocks skips that copy, as dense Full does: it
-sets invalid table pages inside [0, end) to -inf in DeepGEMM's own rows
-(`mask_invalid_table_pages`) and selects from them at the cleaned copy's
-padded width. It keeps the cleaned copy when DeepGEMM's row stride misses
-DeepSelect's input alignment. The cleaner remains for prepared blocks.
-The mask runs one program per row and 1024-page chunk, so a long row's
-pages are checked in parallel rather than by one looping program.
+Paged Full skips the cleaned copy whenever DeepGEMM's row stride meets
+DeepSelect's input alignment, both with and without prepared blocks. It sets
+invalid table pages inside `[0, end)` to `-inf` in place
+(`mask_invalid_table_pages`) and returns DeepGEMM's rows at the cleaned copy's
+padded width. For candidate sources (`prepare_blocks`), it then computes
+aligned eight-row maxima and block ends read-only from those masked rows
+(`block_max_from_logits`) instead of allocating a full `[queries, capacity]`
+cleaned matrix. The full cleaner (`clean_logits_and_block_max` or
+`clean_logits_for_selection`) remains as the fallback when DeepGEMM's row
+stride misses DeepSelect's input alignment.
+
+Paged DeepGEMM scoring obtains a device-side invalid-page flag from
+`safe_metadata_with_invalid_flag` (which already scans the active table
+prefix across parallel column chunks) and passes it to
+`mask_invalid_table_pages`. Dense prefill scoring mirrors this pattern:
+`gather_index_pages_with_invalid_flag` records a 0D `int32` device flag in
+`_gather_index_pages_i32` (and its unaligned fallback) whenever any gathered
+history page is out of range, and `_dense_scores` passes that flag to
+`mask_invalid_pages`. When the flag is zero, a single persistent wave in
+either mask kernel exits immediately without rescanning page tables; when
+nonzero, the wave strides over `(row, 1024-page chunk)` tasks in parallel
+across SMs so a long row's pages do not serialize on one CTA.
 
 On Ascend, paged Full prepares a contiguous int32 page table, bounded row
 lengths and query IDs for DeepGEMM in one launch. Consecutive verified
@@ -94,13 +133,21 @@ Each native selection tile finishes in one kernel (`finish_write_selection`):
 the filter and position sort of `finish_selection`, the output copy and
 counts of `write_selection`, and, when the caller passes `SelectionSlots`,
 the `global_slots` lookup. A candidate-source pass finishes its row and block
-picks in the same launch, on separate programs. Native sparse Reindex skips
-the candidate mask: rows whose candidate pool fits the selection width were
-not scored, and the kernel takes such a pool whole, as the mask's equal 0.0
-scores did; scored rows are read only on [0, end). DeepSelect does not run
-its NaN check on rows that short, so their uninitialized logits are never
-inspected. Rows, lengths, candidate blocks and slots stay bit-identical to
-the separate finish, write and slot passes.
+picks in the same launch, on separate programs, unless the caller enters
+`defer_candidate_extraction(collector)` on a decode candidate-source layer.
+Under deferred candidate extraction, `index_topk` finishes row picks and
+physical slots immediately and queues candidate block reduction
+(`block_max_from_logits` or `prepare_native_block_scores`), block Top-K, and
+`finish_write_candidates` onto `collector` so the model can join row picks for
+core attention and run candidate extraction asynchronously on `aux_stream`
+before Reindex geometry preparation reads the published blocks. Native sparse
+Reindex skips the candidate mask: rows whose candidate pool fits the selection
+width were not scored, and the kernel takes such a pool whole, as the mask's
+equal 0.0 scores did; scored rows are read only on [0, end). DeepSelect and
+GVR both take the short-row identity path without inspecting scores on rows
+that short, so their uninitialized logits are never evaluated. Rows, lengths,
+candidate blocks and slots stay bit-identical to the separate finish, write
+and slot passes.
 
 Native candidate block maxima preserve the producer's score dtype (BF16 on
 Blackwell, FP32 on Hopper), with the newest-block pinning and logical-position
@@ -111,11 +158,6 @@ boundary ties from an FP32-score Top-K. Correctness checks therefore compare
 selected score multisets against the same BF16 input, while model-quality
 checks must assess the precision change separately. The Hopper score producer
 retains FP32 output.
-
-The native DeepGEMM indexer and the DeepSelect selectors stay on SM100 and
-SM103: the pinned `tokenspeed-deepselect` wheel has no SM107 cubins, so raising
-their caps makes serving fail at startup. SM107 scores and selects with the
-portable Triton kernels until a wheel with that target is pinned.
 
 Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
 batching MXFP4 prefill queries across requests. The dense scorer packs each
@@ -317,14 +359,37 @@ the same live row spans. Full index layers gather selection pages and lengths on
 device. The Ascend host page-table upload transfers only the live segments when
 the device reconstructs the complete graph input.
 
-For 4-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
-(including LCM pools with strided page offsets), `cache_gather` uses tiled
-32-bit vectorized Triton kernels (`_gather_fp4_u32_kernel` and
-`_gather_swa_u32_kernel`) into contiguous BF16 outputs with exact bitwise E2M1
-decoding, falling back to the general byte-strided `_gather_kernel` for FP32,
-V4, unpack (`slots=None`), or unaligned views.
-On Blackwell, the global KV path handles four rows per CTA and converts
-E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
+For 16-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
+(including LCM pools with 16-byte-aligned strided page offsets),
+`cache_gather` uses tiled 32-bit vectorized Triton kernels
+(`_gather_fp4_u32_kernel` and `_gather_swa_u32_kernel`) into 16-byte-aligned
+contiguous BF16 outputs with exact bitwise E2M1 decoding, falling back to the
+general byte-strided `_gather_kernel` for FP32, V4, unpack (`slots=None`), or
+unaligned views. Both vectorized kernels specialize cache and output pointer
+alignment, pass the page stride in 16-byte units, tile eight rows per four-warp
+CTA, mark large output stores `evict_first`, and support programmatic
+dependent launch. On Blackwell, the global KV path converts E2M1 pairs to FP16
+in hardware before scaling and packing the BF16 output.
+
+`dspark_workspace` splits the history copy (`_dspark_workspace_kernel`) from
+current-block normalization, RoPE, and SWA encoding
+(`_dspark_workspace_current_kernel`). The history copy issues 128-bit `uint64`
+vector loads and stores at two warps when the window and output strides are
+16-byte aligned, falling back to BF16 row copies for unaligned views.
+
+`dspark_rows_multi` fuses per-stage DSpark context-window writes into one
+Triton launch (`_dspark_rows_multi_kernel`) across up to four stages per launch
+(chunking larger stage counts). Each token program loads its physical SWA slot,
+position, and RoPE cosine/sine pair once, computes all stage window addresses in
+64-bit integer arithmetic without multiplying `pages * page_rows` in 32-bit,
+and keeps tensor strides, pool page counts, and pointer alignments
+unspecialized so warmup covers serving pool sizes without recompiling.
+
+`dspark_block` accepts an optional contiguous `int32` `rope_positions`
+destination and populates `max(position, 0)` in the same launch that builds the
+draft block's `int64` positions. Draft layers wrap that buffer in
+`PreparedRoPEPositions` and pass it into `selected_attention_fp8`, avoiding
+per-stage `clamp_min(0).to(torch.int32)` launches across draft stages.
 
 ### Sixteen-head Blackwell decode
 

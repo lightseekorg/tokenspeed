@@ -2173,8 +2173,9 @@ class MambaAttnBackend(AttentionBackend):
                     value = inputs.get(name)
                     if value is not None:
                         inputs[name] = value[begin:end]
-                if inputs.get("output_norm") is not None:
-                    inputs["output_norm"] = inputs["output_norm"].rows(begin, end)
+                output_norm = inputs.get("output_norm")
+                if output_norm is not None:
+                    inputs["output_norm"] = output_norm.rows(begin, end)
                 self.forward_metadata = part_metadata
                 output = self.forward_extend(
                     q,
@@ -2187,7 +2188,15 @@ class MambaAttnBackend(AttentionBackend):
                     save_kv_cache=save_kv_cache,
                     **inputs,
                 )
-                outputs.append(output.squeeze(0) if output.ndim == 4 else output)
+                if output.ndim == 4:
+                    output = output.squeeze(0)
+                # With an output norm the extend rows come back normed as
+                # [tokens, Hv * V]; GDN's verify rows are still [tokens, Hv, V]
+                # here (KDA's are already flat). Flatten the heads so the MIXED
+                # output keeps the EXTEND layout a prefill graph captured.
+                if output_norm is not None:
+                    output = output.flatten(1)
+                outputs.append(output)
         finally:
             self.forward_metadata = original_metadata
         output = torch.cat(outputs, dim=0)

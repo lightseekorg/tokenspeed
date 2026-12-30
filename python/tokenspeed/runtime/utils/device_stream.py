@@ -111,12 +111,15 @@ class StreamFork:
         self._active = enable and self.aux_stream is not None
         self._overlap = overlap
         if self._active:
+            assert self.device_module is not None
+            assert self.fork_event is not None
             self._current = self.device_module.current_stream()
             self.fork_event.record(self._current)
         try:
             yield self
         finally:
             if self._active:
+                assert self.join_event is not None
                 self.join_event.wait(self._current)
                 self._active = False
                 self._overlap = True
@@ -127,6 +130,9 @@ class StreamFork:
         if not self._active:
             yield
             return
+        assert self.device_module is not None
+        assert self.fork_event is not None
+        assert self.join_event is not None
         with self.device_module.stream(self.aux_stream):
             self.fork_event.wait(self.aux_stream)
             yield

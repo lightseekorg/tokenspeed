@@ -40,17 +40,23 @@ from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
     format_signatures,
 )
+from tokenspeed_kernel.thirdparty.deepgemm import (
+    cublaslt_gemm_nt_add_inplace,
+    has_cublaslt_gemm_nt,
+)
 
 __all__ = [
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
     "triton_dspark_markov_softmax",
+    "triton_dspark_markov_softmax_inplace",
     "triton_dspark_probs_scatter_and_sample",
 ]
 
@@ -471,6 +477,74 @@ def _dspark_markov_stage1_triton_dot_kernel(
     tl.store(partial_idx_ptr + out_offs, blk_idx, mask=row_mask)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "step",
+        "partial_stride",
+        "base_row_stride",
+        "base_step_stride",
+    ],
+)
+def _dspark_markov_stage1_readonly_kernel(
+    base_ptr,
+    temps_ptr,
+    partial_max_ptr,
+    partial_sum_ptr,
+    partial_idx_ptr,
+    rows,
+    step,
+    vocab_size,
+    base_row_stride,
+    base_step_stride,
+    partial_stride,
+    block_v: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    """Reduce in-place biased FP32 logits without touching workspace probs."""
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    block_id = tl.program_id(0)
+    row = tl.program_id(1).to(tl.int64)
+    if row >= rows:
+        if enable_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+    zero64 = tl.zeros((), dtype=tl.int64)
+    temp = tl.maximum(tl.load(temps_ptr + row).to(tl.float32), 1.0e-20)
+    inv_temp_log2e = _LOG2E / temp
+    offs = block_id * block_v + tl.arange(0, block_v)
+    mask = offs < vocab_size
+    base_row_ptr = (
+        base_ptr
+        + (zero64 + step) * (zero64 + base_step_stride)
+        + row * (zero64 + base_row_stride)
+    )
+    logits = tl.load(
+        base_row_ptr + offs,
+        mask=mask,
+        other=float("-inf"),
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    valid_logits = tl.where(mask, logits, float("-inf"))
+    blk_max = tl.max(valid_logits, axis=0)
+    blk_exp = tl.where(
+        mask & (valid_logits != float("-inf")) & (blk_max != float("-inf")),
+        tl.exp2((valid_logits - blk_max) * inv_temp_log2e),
+        0.0,
+    )
+    blk_sum = tl.sum(blk_exp, axis=0)
+    blk_idx = tl.min(
+        tl.where(mask & (valid_logits == blk_max), offs, vocab_size), axis=0
+    )
+    out_off = row * (zero64 + partial_stride) + block_id
+    tl.store(partial_max_ptr + out_off, blk_max)
+    tl.store(partial_sum_ptr + out_off, blk_sum)
+    tl.store(partial_idx_ptr + out_off, blk_idx)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
 # The vocabulary bound controls the tail mask. Let Triton specialize on
 # its alignment as well as that of the pointers and strides for vector I/O.
 # Keep the two destinations separate so both stores retain that alignment.
@@ -480,12 +554,15 @@ def _dspark_markov_stage1_triton_dot_kernel(
         "num_blocks",
         "partial_stride",
         "write_slots_stride",
+        "src_row_stride",
+        "src_step_stride",
     ],
     do_not_specialize_on_alignment=[
         "write_slots_ptr",
     ],
 )
 def _dspark_markov_stage2_norm_kernel(
+    src_ptr,
     probs_ptr,
     temps_ptr,
     top_ks_ptr,
@@ -501,6 +578,8 @@ def _dspark_markov_stage2_norm_kernel(
     step,
     vocab_size,
     num_blocks,
+    src_row_stride,
+    src_step_stride,
     probs_row_stride,
     partial_stride,
     write_slots_stride,
@@ -510,15 +589,18 @@ def _dspark_markov_stage2_norm_kernel(
     BLOCK_P: tl.constexpr,
     max_top_k: tl.constexpr,
     record_uncut: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
     """Normalize one block of a step's logits into probabilities.
 
-    Reads the logits stage 1 left in ``probs_ptr``. With ``record_uncut``, a
-    row the renorm will skip (greedy, or cutting nothing) writes its
-    probabilities straight into ``draft_probs_ptr[write_slot, step]`` and
-    its block's draw statistics into the ``mass_*`` arrays; every other row
-    overwrites its logits in place.
+    Reads logits from ``src_ptr`` (either ``probs_ptr`` or in-place biased
+    ``base_logits``). With ``record_uncut``, a row the renorm will skip
+    writes its probabilities straight into ``draft_probs_ptr[write_slot,
+    step]`` and its block's draw statistics into ``mass_*``; every other row
+    writes probabilities into ``probs_ptr``.
     """
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -532,7 +614,13 @@ def _dspark_markov_stage2_norm_kernel(
     top_k = tl.load(top_ks_ptr + row)
     offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
     n_mask = offs < vocab_size
-    src = probs_ptr + row * (zero64 + probs_row_stride) + offs
+    src = (
+        src_ptr
+        + (zero64 + step) * (zero64 + src_step_stride)
+        + row * (zero64 + src_row_stride)
+        + offs
+    )
+    dst = probs_ptr + row * (zero64 + probs_row_stride) + offs
 
     if top_k == 1:
         p_idx = tl.load(partial_idx_ptr + p_base, mask=p_mask, other=vocab_size)
@@ -575,7 +663,7 @@ def _dspark_markov_stage2_norm_kernel(
                 + (zero64 + step) * (zero64 + draft_probs_step_stride)
                 + offs
             )
-            tl.store(draft_dst, p_out, mask=n_mask)
+            tl.store(draft_dst, p_out, mask=n_mask, eviction_policy="evict_first")
             _store_block_mass(
                 p_out,
                 offs,
@@ -587,9 +675,11 @@ def _dspark_markov_stage2_norm_kernel(
                 row * (zero64 + partial_stride) + block_id,
             )
         else:
-            tl.store(src, p_out, mask=n_mask, eviction_policy="evict_last")
+            tl.store(dst, p_out, mask=n_mask, eviction_policy="evict_first")
     else:
-        tl.store(src, p_out, mask=n_mask, eviction_policy="evict_last")
+        tl.store(dst, p_out, mask=n_mask, eviction_policy="evict_last")
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(
@@ -837,35 +927,64 @@ def _dspark_select_and_embed_kernel(
             tl.store(dst_base + k_offs, vals, mask=k_mask)
 
 
-@register_kernel(
-    "sampling",
-    "dspark_markov_softmax",
-    name="triton_dspark_markov_softmax",
-    solution="triton",
-    signatures=format_signatures(
-        "base_logits", "dense", {torch.float32, torch.bfloat16, torch.float16}
-    ),
-    priority=Priority.PORTABLE,
-)
-def triton_dspark_markov_softmax(
+def _has_disjoint_step_slices(
+    base_logits: torch.Tensor, rows: int, block: int, vocab_size: int
+) -> bool:
+    """Return whether step slices in ``base_logits`` are pairwise disjoint.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` tensor with unit vocab
+            stride.
+        rows: Active batch rows written in place.
+        block: Total step slices in ``base_logits``.
+        vocab_size: Valid vocabulary columns per slice.
+
+    Returns:
+        True when every ``(row, step)`` slice of width ``vocab_size`` occupies
+        a disjoint memory range and ``stride(0) >= vocab_size``.
+    """
+    row_stride = base_logits.stride(0)
+    step_stride = base_logits.stride(1)
+    if row_stride < vocab_size:
+        return False
+    if block == 1:
+        return True
+    row_major = step_stride >= vocab_size and (
+        rows == 1 or row_stride >= block * step_stride
+    )
+    step_major = step_stride >= rows * row_stride
+    return row_major or step_major
+
+
+def _validate_dspark_markov_softmax_inputs(
     base_logits: torch.Tensor,
     step: int,
     anchor_ids: torch.Tensor,
     embedding: torch.Tensor,
     projection: torch.Tensor,
     slots: torch.Tensor,
-    temperature_pool: torch.Tensor,
-    top_k_pool: torch.Tensor,
-    top_p_pool: torch.Tensor,
-    seed_pool: torch.Tensor,
     workspace: DsparkMarkovSampleWorkspace,
     vocab_size: int,
-    *,
-    prepare_step_inputs: bool,
-    write_slots: torch.Tensor | None = None,
-    draft_probs: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Normalize Markov logits and optionally record rows that skip filtering."""
+    write_slots: torch.Tensor | None,
+    draft_probs: torch.Tensor | None,
+) -> tuple[int, int, int]:
+    """Validate DSpark Markov softmax inputs and return ``(rows, block, rank)``.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` precomputed step logits.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices.
+        workspace: Static batch-sized workspace.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        write_slots: Optional destination slots for direct recording.
+        draft_probs: Optional proposal table for direct recording.
+
+    Returns:
+        Tuple ``(rows, block, rank)`` validated against ``workspace``.
+    """
     if base_logits.ndim != 3 or base_logits.stride(2) != 1:
         raise ValueError("base_logits must be a 3D tensor with contiguous vocab axis")
     rows, block, local_vocab = base_logits.shape
@@ -907,36 +1026,97 @@ def triton_dspark_markov_softmax(
         or workspace.probs.shape[0] < rows
     ):
         raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
-    if rows == 0:
-        return workspace.probs[:0]
-    if slots.shape != (rows,) or anchor_ids.shape != (rows,):
+    if rows > 0 and (slots.shape != (rows,) or anchor_ids.shape != (rows,)):
         raise ValueError("slots and anchor_ids must have shape (rows,)")
+    return rows, block, rank
 
-    num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
-    if prepare_step_inputs:
-        _dspark_markov_init_kernel[(rows,)](
-            anchor_ids,
-            slots,
-            temperature_pool,
-            top_k_pool,
-            top_p_pool,
-            seed_pool,
-            embedding,
-            workspace.markov_embed,
-            workspace.temperatures,
-            workspace.top_ks,
-            workspace.top_ps,
-            workspace.seeds,
-            rows,
-            embedding.shape[0],
-            rank,
-            anchor_ids.stride(0),
-            slots.stride(0),
-            embedding.stride(0),
-            workspace.markov_embed.stride(0),
-            COPY_K=_COPY_K,
+
+def _run_dspark_markov_stage1(
+    base_logits: torch.Tensor,
+    step: int,
+    rows: int,
+    block: int,
+    vocab_size: int,
+    rank: int,
+    num_blocks: int,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    *,
+    mutate_logits: bool,
+    use_pdl: bool,
+    stage_warps: int,
+) -> tuple[torch.Tensor, int, int]:
+    """Run stage-1 bias add and block reductions, returning stage-2 source view.
+
+    Populates ``workspace.partial_*`` in place. When ``mutate_logits`` is True
+    on eligible disjoint CUDA layouts, accumulates bias into ``base_logits`` in
+    place and leaves ``workspace.probs`` untouched; otherwise writes biased
+    logits into ``workspace.probs``.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` precomputed step logits.
+        step: Active block step index.
+        rows: Active row count.
+        block: Block width of ``base_logits``.
+        vocab_size: Valid vocabulary width.
+        rank: Markov embedding rank.
+        num_blocks: Vocabulary tile count for ``workspace.block_size_v``.
+        embedding: Bigram embedding table (used for dtype/device checks).
+        projection: ``[>= vocab_size, rank]`` bigram projection weights.
+        workspace: Static batch-sized workspace.
+        mutate_logits: Allow in-place bias accumulation into ``base_logits``.
+        use_pdl: Whether to launch the readonly stage-1 kernel with PDL.
+        stage_warps: Warp count for aligned stage-1 launches.
+
+    Returns:
+        Tuple ``(src_tensor, src_row_stride, src_step_stride)`` naming the
+        biased FP32 logit buffer stage 2 should read.
+    """
+    pdl_kw = {"launch_pdl": True} if use_pdl else {}
+    base_step = base_logits[:rows, step, :vocab_size]
+    if (
+        mutate_logits
+        and workspace.draw_stats is not None
+        and embedding.dtype == torch.bfloat16
+        and base_logits.dtype == torch.float32
+        and embedding.is_cuda
+        and torch.version.hip is None
+        and vocab_size % 16 == 0
+        and rank % 8 == 0
+        and _has_disjoint_step_slices(base_logits, rows, block, vocab_size)
+        and base_logits.stride(0) % 4 == 0
+        and base_logits.data_ptr() % 16 == 0
+        and base_step.data_ptr() % 16 == 0
+        and workspace.markov_embed.data_ptr() % 16 == 0
+        and workspace.markov_embed.stride(0) % 8 == 0
+        and projection.data_ptr() % 16 == 0
+        and projection.stride(0) % 8 == 0
+        and has_cublaslt_gemm_nt()
+    ):
+        cublaslt_gemm_nt_add_inplace(
+            workspace.markov_embed[:rows],
+            projection[:vocab_size],
+            base_step,
         )
-
+        _dspark_markov_stage1_readonly_kernel[(num_blocks, rows)](
+            base_logits,
+            workspace.temperatures,
+            workspace.partial_max,
+            workspace.partial_sum,
+            workspace.partial_idx,
+            rows,
+            step,
+            vocab_size,
+            base_logits.stride(0),
+            base_logits.stride(1),
+            workspace.partial_max.stride(0),
+            block_v=workspace.block_size_v,
+            enable_pdl=use_pdl,
+            num_warps=stage_warps,
+            **pdl_kw,
+        )
+        return base_logits, base_logits.stride(0), base_logits.stride(1)
     if (
         embedding.dtype in (torch.bfloat16, torch.float16)
         and embedding.is_cuda
@@ -970,7 +1150,7 @@ def triton_dspark_markov_softmax(
             workspace.probs.stride(0),
             workspace.partial_max.stride(0),
             BLOCK_V=workspace.block_size_v,
-            num_warps=4,
+            num_warps=stage_warps,
         )
     else:
         use_ieee_dot = embedding.dtype == torch.float32
@@ -1002,9 +1182,127 @@ def triton_dspark_markov_softmax(
             USE_IEEE_DOT=use_ieee_dot,
             num_warps=4,
         )
+    return workspace.probs, workspace.probs.stride(0), 0
+
+
+def _dspark_markov_softmax_impl(
+    base_logits: torch.Tensor,
+    step: int,
+    anchor_ids: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    slots: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    top_p_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    prepare_step_inputs: bool,
+    mutate_logits: bool,
+    write_slots: torch.Tensor | None = None,
+    draft_probs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Normalize Markov logits and optionally record rows that skip filtering.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` precomputed step logits.
+            When ``mutate_logits`` is True and step slices are disjoint, the
+            CUDA direct-recording path accumulates the Markov bias into
+            ``base_logits[:rows, step, :vocab_size]`` in place.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices selecting sampling metadata.
+        temperature_pool: Pool-indexed FP32 sampling temperatures.
+        top_k_pool: Pool-indexed int32 Top-K cutoffs (``1`` denotes greedy).
+        top_p_pool: Pool-indexed FP32 Top-P cutoffs.
+        seed_pool: Pool-indexed int64 Philox seeds.
+        workspace: Static batch-sized workspace from
+            ``dspark_markov_sample_workspace``.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        prepare_step_inputs: Gather per-row scalars and anchor embeddings
+            before running the step (required on ``step == 0``).
+        mutate_logits: Allow accumulating the bigram bias into
+            ``base_logits[:rows, step, :vocab_size]`` in place to skip writing
+            intermediate logits through ``workspace.probs``.
+        write_slots: Destination slot per row for direct recording.
+        draft_probs: FP32 proposal table for direct recording.
+
+    Returns:
+        FP32 ``workspace.probs[:rows]``. With direct recording only rows
+        requiring filtering are valid here; greedy and unfiltered rows are
+        written directly to ``draft_probs[write_slots, step]``.
+    """
+    rows, block, rank = _validate_dspark_markov_softmax_inputs(
+        base_logits,
+        step,
+        anchor_ids,
+        embedding,
+        projection,
+        slots,
+        workspace,
+        vocab_size,
+        write_slots,
+        draft_probs,
+    )
+    if rows == 0:
+        return workspace.probs[:0]
+
+    num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
+    if prepare_step_inputs:
+        _dspark_markov_init_kernel[(rows,)](
+            anchor_ids,
+            slots,
+            temperature_pool,
+            top_k_pool,
+            top_p_pool,
+            seed_pool,
+            embedding,
+            workspace.markov_embed,
+            workspace.temperatures,
+            workspace.top_ks,
+            workspace.top_ps,
+            workspace.seeds,
+            rows,
+            embedding.shape[0],
+            rank,
+            anchor_ids.stride(0),
+            slots.stride(0),
+            embedding.stride(0),
+            workspace.markov_embed.stride(0),
+            COPY_K=_COPY_K,
+        )
+
+    use_pdl = (
+        workspace.draw_stats is not None
+        and embedding.is_cuda
+        and torch.version.hip is None
+        and pdl_enabled()
+    )
+    pdl_kw = {"launch_pdl": True} if use_pdl else {}
+    stage_warps = 8 if workspace.block_size_v >= 4096 else 4
+    src_ptr, src_row_stride, src_step_stride = _run_dspark_markov_stage1(
+        base_logits,
+        step,
+        rows,
+        block,
+        vocab_size,
+        rank,
+        num_blocks,
+        embedding,
+        projection,
+        workspace,
+        mutate_logits=mutate_logits,
+        use_pdl=use_pdl,
+        stage_warps=stage_warps,
+    )
 
     mass_max, mass_sum, mass_idx = workspace.draw_stats or (None, None, None)
     _dspark_markov_stage2_norm_kernel[(num_blocks, rows)](
+        src_ptr,
         workspace.probs,
         workspace.temperatures,
         workspace.top_ks,
@@ -1020,6 +1318,8 @@ def triton_dspark_markov_softmax(
         step,
         vocab_size,
         num_blocks,
+        src_row_stride,
+        src_step_stride,
         workspace.probs.stride(0),
         workspace.partial_max.stride(0),
         write_slots.stride(0) if write_slots is not None else 0,
@@ -1029,9 +1329,163 @@ def triton_dspark_markov_softmax(
         BLOCK_P=workspace.block_p,
         max_top_k=FUSED_TOPK_TOPP_MAX_K,
         record_uncut=workspace.draw_stats is not None,
-        num_warps=4,
+        enable_pdl=use_pdl,
+        num_warps=stage_warps,
+        **pdl_kw,
     )
     return workspace.probs[:rows]
+
+
+@register_kernel(
+    "sampling",
+    "dspark_markov_softmax",
+    name="triton_dspark_markov_softmax",
+    solution="triton",
+    signatures=format_signatures(
+        "base_logits", "dense", {torch.float32, torch.bfloat16, torch.float16}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_dspark_markov_softmax(
+    base_logits: torch.Tensor,
+    step: int,
+    anchor_ids: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    slots: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    top_p_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    prepare_step_inputs: bool,
+    write_slots: torch.Tensor | None = None,
+    draft_probs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Normalize Markov logits without mutating ``base_logits``.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` read-only step logits.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices selecting sampling metadata.
+        temperature_pool: Pool-indexed FP32 sampling temperatures.
+        top_k_pool: Pool-indexed int32 Top-K cutoffs (``1`` denotes greedy).
+        top_p_pool: Pool-indexed FP32 Top-P cutoffs.
+        seed_pool: Pool-indexed int64 Philox seeds.
+        workspace: Static batch-sized workspace from
+            ``dspark_markov_sample_workspace``.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        prepare_step_inputs: Gather per-row scalars and anchor embeddings
+            before running the step (required on ``step == 0``).
+        write_slots: Destination slot per row for direct recording.
+        draft_probs: FP32 proposal table for direct recording.
+
+    Returns:
+        FP32 ``workspace.probs[:rows]`` populated with normalized probabilities
+        for rows requiring filtering.
+    """
+    return _dspark_markov_softmax_impl(
+        base_logits,
+        step,
+        anchor_ids,
+        embedding,
+        projection,
+        slots,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        workspace,
+        vocab_size,
+        prepare_step_inputs=prepare_step_inputs,
+        mutate_logits=False,
+        write_slots=write_slots,
+        draft_probs=draft_probs,
+    )
+
+
+@register_kernel(
+    "sampling",
+    "dspark_markov_softmax_inplace",
+    name="triton_dspark_markov_softmax_inplace",
+    solution="triton",
+    signatures=format_signatures(
+        "base_logits", "dense", {torch.float32, torch.bfloat16, torch.float16}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_dspark_markov_softmax_inplace(
+    base_logits: torch.Tensor,
+    step: int,
+    anchor_ids: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    slots: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    top_p_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    prepare_step_inputs: bool,
+    write_slots: torch.Tensor | None = None,
+    draft_probs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Normalize Markov logits, accumulating bias into ``base_logits`` in place.
+
+    When direct recording is enabled and step slices in ``base_logits`` are
+    disjoint and aligned, accumulates the bigram bias into
+    ``base_logits[:rows, step, :vocab_size]`` in place to skip writing logits
+    through ``workspace.probs``. Falls back to ``workspace.probs`` otherwise.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` step logits; step slice may
+            be overwritten in place.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices selecting sampling metadata.
+        temperature_pool: Pool-indexed FP32 sampling temperatures.
+        top_k_pool: Pool-indexed int32 Top-K cutoffs (``1`` denotes greedy).
+        top_p_pool: Pool-indexed FP32 Top-P cutoffs.
+        seed_pool: Pool-indexed int64 Philox seeds.
+        workspace: Static batch-sized workspace from
+            ``dspark_markov_sample_workspace``.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        prepare_step_inputs: Gather per-row scalars and anchor embeddings
+            before running the step (required on ``step == 0``).
+        write_slots: Destination slot per row for direct recording.
+        draft_probs: FP32 proposal table for direct recording.
+
+    Returns:
+        FP32 ``workspace.probs[:rows]`` populated with normalized probabilities
+        for rows requiring filtering.
+    """
+    return _dspark_markov_softmax_impl(
+        base_logits,
+        step,
+        anchor_ids,
+        embedding,
+        projection,
+        slots,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        workspace,
+        vocab_size,
+        prepare_step_inputs=prepare_step_inputs,
+        mutate_logits=True,
+        write_slots=write_slots,
+        draft_probs=draft_probs,
+    )
 
 
 @register_kernel(
@@ -1128,7 +1582,7 @@ def triton_dspark_probs_scatter_and_sample(
         write_slots.stride(0),
         mass_sum.stride(0),
         BLOCK_V=workspace.block_size_v,
-        num_warps=4,
+        num_warps=8 if workspace.block_size_v >= 4096 else 4,
         **filters,
     )
 

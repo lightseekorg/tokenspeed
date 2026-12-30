@@ -23,5 +23,9 @@
 SLOT_ORDERS = ("selection", "sorted")
 CANDIDATE_LENS_CPU_FEATURE = "candidate_lens_cpu"
 ROW_STARTS_CPU_FEATURE = "row_starts_cpu"
+# A DSA top-k leaf that picks tied keys in the order of FlashInfer's
+# deterministic top-k and emits each row in ascending position order. Only a
+# caller that requires the feature gets such a leaf.
+FLASHINFER_TIE_ORDER_FEATURE = "flashinfer_tie_order"
 INDEX_K_WORKSPACE_ROWS_FEATURE = "index_k_workspace_rows"
 COMBINE_ORDERS = ("rank", "slot")

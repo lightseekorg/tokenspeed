@@ -31,8 +31,8 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.gpt_oss_config import GptOssConfig
 from tokenspeed.runtime.configs.utils import get_rope_theta
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -369,13 +369,6 @@ class GptOssSparseMoeBlock(nn.Module):
         ]
 
 
-class GptOssConfig(PretrainedConfig):
-    model_type = "gpt_oss"
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-
 def get_attention_sliding_window_size(config):
     return hf_sliding_window_to_window_left(config.sliding_window)
 
@@ -565,7 +558,6 @@ class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
 
         attn_tp_rank = self.mapping.attn.tp_rank
         rank = self.mapping.rank
-        weights = sorted(weights, key=lambda x: x[0])
 
         if weight_name_mapping is None:
             weight_name_mapping = self._get_default_weight_mapping()
@@ -676,7 +668,9 @@ class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
                 if ".experts" in name:
                     yield name, weight
                 else:
-                    normal_weights.append((name, weight))
+                    # Kept past the expert stream, which owns the tensor only
+                    # until the next one is requested.
+                    normal_weights.append((name, weight.clone()))
 
         # Draining the generator is what fills ``normal_weights``.
         mxfp4_loaded_params = self._load_mxfp4_experts_weights(expert_weights())

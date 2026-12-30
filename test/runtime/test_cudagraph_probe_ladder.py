@@ -59,6 +59,7 @@ from tokenspeed.runtime.layers.attention import registry  # noqa: E402
 from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
     AttentionBackend,
 )
+from tokenspeed.runtime.utils.env import envs  # noqa: E402
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
     TorchMemorySaverAdapter,
 )
@@ -153,8 +154,10 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
     graph._decoders = {}
     graph._run_encoder = lambda rows: ("encoded", rows)
     graph.num_warmup = 3
-    graph._capture_bucket = lambda bucket, _wrapper, observer, *, num_warmup: _enter(
-        observer, bucket
+    graph._capture_bucket = (
+        lambda bucket, _wrapper, observer, *, num_warmup, archive: _enter(
+            observer, bucket
+        )
     )
     graph._capture_encoder = lambda bucket, _wrapper, observer: _enter(observer, bucket)
     graph._capture_decoder = lambda statics, _rearm, _wrapper, observer: _enter(
@@ -250,6 +253,32 @@ def test_the_prefill_probe_samples_buckets_with_their_inline_variants() -> None:
     }
     graph.disable = True
     assert graph.capture_ladders(None) == {}
+
+
+@pytest.mark.parametrize(
+    "setting", [envs.TOKENSPEED_PREFILL_GRAPH_LOAD, envs.TOKENSPEED_PREFILL_GRAPH_SAVE]
+)
+def test_recapture_ignores_boot_archive(setting, tmp_path) -> None:
+    graph = _prefill_graph([64, 128], sizes=[1, 2])
+
+    class Executor:
+        token_to_kv_pool = None
+        draft_token_to_kv_pool = draft_model_runner = drafter = None
+
+        def release_graphs(self):
+            graph._captures.clear()
+
+        def set_cache_pool(self, target, draft):
+            graph.token_to_kv_pool = target
+
+        def capture_graphs(self, *, entries, observer, prefill_archive):
+            graph._capture_all_buckets(None, entries, observer, prefill_archive)
+
+    root = tmp_path / "graphs"
+    with setting.override(str(root)):
+        device.recapture_graphs(Executor(), SimpleNamespace(device="cuda"))
+    assert set(graph._captures) == set(graph.capture_plan["prefill"])
+    assert not root.exists()
 
 
 def test_a_bucket_captures_only_the_inline_counts_it_admits() -> None:
@@ -408,7 +437,9 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         order.append("rearm")
 
     if stage == "bucket":
-        graph._capture_bucket(8, wrapper, observer, num_warmup=graph.num_warmup)
+        graph._capture_bucket(
+            8, wrapper, observer, num_warmup=graph.num_warmup, archive=None
+        )
     elif stage == "encoder":
         graph._capture_encoder(8, wrapper, observer)
     else:

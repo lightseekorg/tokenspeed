@@ -699,6 +699,7 @@ class TestPrefillGraphSharedOutputs:
                     None,
                     contextlib.nullcontext(),
                     num_warmup=graph.num_warmup,
+                    archive=None,
                 )
                 for bucket in (16, 8)
             }

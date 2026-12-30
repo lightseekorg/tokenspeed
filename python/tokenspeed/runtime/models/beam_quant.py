@@ -184,21 +184,36 @@ def dequantize_fp8_channel(weight: torch.Tensor, scale: torch.Tensor) -> torch.T
     return _round_to_bf16(weight.double() * scale.double().reshape(-1, 1))
 
 
-def _check_fp8_channel(module: str, weight: torch.Tensor, scale: torch.Tensor):
-    rows = weight.shape[0]
+def _check_fp8_channel_weight(module: str, weight: torch.Tensor) -> None:
     if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2:
         raise TypeError(
             f"{module}.weight: expected an FP8 E4M3 matrix, got {weight.dtype} "
             f"with shape {tuple(weight.shape)}"
         )
-    if scale.dtype not in _CT_SCALE_DTYPES or tuple(scale.shape) != (rows, 1):
+
+
+def _check_fp8_channel_scale(
+    module: str, scale: torch.Tensor, rows: int | None
+) -> None:
+    if (
+        scale.dtype not in _CT_SCALE_DTYPES
+        or scale.ndim != 2
+        or scale.shape[1] != 1
+        or (rows is not None and scale.shape[0] != rows)
+    ):
+        expected_rows = rows if rows is not None else "N"
         raise TypeError(
-            f"{module}.weight_scale: expected BF16, FP16 or FP32 [{rows}, 1], got "
+            f"{module}.weight_scale: expected BF16, FP16 or FP32 [{expected_rows}, 1], got "
             f"{scale.dtype} with shape {tuple(scale.shape)}"
         )
     values = scale.float()
     if not bool(torch.isfinite(values).all()) or not bool((values > 0).all()):
         raise ValueError(f"{module}.weight_scale: scales must be finite and positive")
+
+
+def _check_fp8_channel(module: str, weight: torch.Tensor, scale: torch.Tensor):
+    _check_fp8_channel_weight(module, weight)
+    _check_fp8_channel_scale(module, scale, weight.shape[0])
 
 
 def _check_nvfp4_scalar(name: str, tensor: torch.Tensor) -> float:
@@ -232,18 +247,30 @@ def _module_role(module: str) -> str:
     return module.rpartition(".")[2]
 
 
-def _check_mxfp4(module: str, weight: torch.Tensor, scale: torch.Tensor) -> None:
+def _check_mxfp4_weight(module: str, weight: torch.Tensor) -> None:
     if weight.dtype != torch.uint8 or weight.ndim != 2:
         raise TypeError(f"{module}.weight: expected a packed uint8 MXFP4 matrix")
-    rows, packed_width = weight.shape
-    if (
-        packed_width % 16
-        or scale.dtype != torch.uint8
-        or scale.shape != (rows, packed_width // 16)
+    if weight.shape[1] % 16:
+        raise TypeError(f"{module}.weight_scale: expected uint8 group-32 E8M0 scales")
+
+
+def _check_mxfp4_scale(
+    module: str, scale: torch.Tensor, weight_shape: tuple[int, ...] | None
+) -> None:
+    if scale.dtype != torch.uint8 or scale.ndim != 2:
+        raise TypeError(f"{module}.weight_scale: expected uint8 group-32 E8M0 scales")
+    if weight_shape is not None and scale.shape != (
+        weight_shape[0],
+        weight_shape[1] // 16,
     ):
         raise TypeError(f"{module}.weight_scale: expected uint8 group-32 E8M0 scales")
     if bool((scale == 255).any()):
         raise ValueError(f"{module}.weight_scale: E8M0 scales must be finite")
+
+
+def _check_mxfp4(module: str, weight: torch.Tensor, scale: torch.Tensor) -> None:
+    _check_mxfp4_weight(module, weight)
+    _check_mxfp4_scale(module, scale, tuple(weight.shape))
 
 
 @dataclass
@@ -293,7 +320,9 @@ class BeamQuantPolicy:
         # Each load stands alone: a weight update loads every tensor again.
         self.counts.clear()
         self._input_scales.clear()
-        pending: dict[str, dict[str, torch.Tensor]] = {}
+        # Track only the arrived half's leaf name and shape so large weights
+        # stream directly to their rank-local parameters without buffering.
+        pending: dict[str, tuple[str, tuple[int, ...]]] = {}
         plain: set[str] = set()
         done: set[str] = set()
         for name, tensor in weights:
@@ -350,22 +379,45 @@ class BeamQuantPolicy:
                         f"{name}: {self.fmt} has no "
                         f"{leaf} (activations are quantized per token at run time)"
                     )
-                entry = pending.setdefault(module, {})
-                if leaf in entry or module in done:
+                prior = pending.get(module)
+                if (prior is not None and prior[0] == leaf) or module in done:
                     raise ValueError(f"Duplicate quantized tensor: {name}")
-                entry[leaf] = tensor
-                if len(entry) < 2:
-                    continue
-                del pending[module]
-                done.add(module)
                 if self.fmt == "mxfp4":
-                    _check_mxfp4(module, entry["weight"], entry["weight_scale"])
-                    self.counts["experts kept MXFP4"] += 1
+                    if leaf == "weight":
+                        _check_mxfp4_weight(module, tensor)
+                        if prior is not None and prior[1] != (
+                            tensor.shape[0],
+                            tensor.shape[1] // 16,
+                        ):
+                            raise TypeError(
+                                f"{module}.weight_scale: expected uint8 group-32 E8M0 scales"
+                            )
+                    else:
+                        _check_mxfp4_scale(
+                            module, tensor, prior[1] if prior is not None else None
+                        )
                 else:
-                    _check_fp8_channel(module, entry["weight"], entry["weight_scale"])
-                    self.counts[f"{role} kept FP8"] += 1
-                yield f"{module}.weight", entry["weight"]
-                yield f"{module}.weight_scale", entry["weight_scale"]
+                    if leaf == "weight":
+                        _check_fp8_channel_weight(module, tensor)
+                        if prior is not None and prior[1] != (tensor.shape[0], 1):
+                            raise TypeError(
+                                f"{module}.weight_scale: expected BF16, FP16 or FP32 "
+                                f"[{tensor.shape[0]}, 1], got scale with shape {prior[1]}"
+                            )
+                    else:
+                        _check_fp8_channel_scale(
+                            module, tensor, prior[1][0] if prior is not None else None
+                        )
+                if prior is None:
+                    pending[module] = (leaf, tuple(tensor.shape))
+                else:
+                    del pending[module]
+                    done.add(module)
+                    if self.fmt == "mxfp4":
+                        self.counts["experts kept MXFP4"] += 1
+                    else:
+                        self.counts[f"{role} kept FP8"] += 1
+                yield name, tensor
                 continue
             yield name, tensor
         if pending:
