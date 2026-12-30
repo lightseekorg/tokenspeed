@@ -27,6 +27,7 @@ and scheduler, with a CPU stand-in for the model executor.
 
 from __future__ import annotations
 
+import gc
 import os
 import signal
 import stat
@@ -64,7 +65,7 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
 )
 
 from tokenspeed.runtime.engine import rank_setup  # noqa: E402
-from tokenspeed.runtime.engine import zmq_wire  # noqa: E402
+from tokenspeed.runtime.engine import rust_host, zmq_wire  # noqa: E402
 from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     MsgpackEncoder,
     TokenizedGenerateReqInput,
@@ -1464,7 +1465,11 @@ def _resolved(rid: str, **fields) -> SamplingParams:
 
 
 def _data_plane(
-    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
+    handle: DeviceHandle,
+    *,
+    prefills=True,
+    defer_recurrent_state=False,
+    epd_publisher=None,
 ) -> HostDataPlane:
     """A text-only, aggregated rank's data plane over ``handle``."""
     server_args = ServerArgs(model="x")
@@ -1486,6 +1491,7 @@ def _data_plane(
         epd_publisher=epd_publisher,
         replica_memory_transitions=False,
         starting=False,
+        prefills=prefills,
         defer_recurrent_state=defer_recurrent_state,
     )
 
@@ -1730,6 +1736,46 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert metadata.need_idle_forward
     assert metadata.global_num_decodes == [0, 2]
     assert metadata.all_decode_or_idle
+
+
+@pytest.mark.parametrize(
+    "dp, prefills, collects",
+    [
+        (None, True, True),
+        (([3, 0], [1, 0], [1, 0], [], False), True, True),
+        # Idle ranks: another rank prefills, or all others only decode.
+        (([0, 6], [0, 2], [0, 1], [], True), True, True),
+        (([0, 6], [0, 2], [0, 0], [], True), True, False),
+        # A PD decode node does not wait for a prefill.
+        (([0, 6], [0, 2], [0, 0], [], True), False, True),
+    ],
+)
+def test_every_rank_collects_in_the_round_where_any_rank_prefills(
+    executor, monkeypatch, dp, prefills, collects
+):
+    monkeypatch.setattr(rust_host, "FULL_COLLECTION_INTERVAL", 1)
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        prefills=prefills,
+    )
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    plan = _plan_with_one_request("r1")
+    collections: list[int] = []
+
+    def record(phase: str, info: dict) -> None:
+        if phase == "stop":
+            collections.append(info["generation"])
+
+    # Only the hooks' own collections run while the collector is off.
+    gc.disable()
+    gc.callbacks.append(record)
+    try:
+        plane.execute(plan, dp, None, None, (None, 0), None)
+    finally:
+        gc.callbacks.remove(record)
+        gc.enable()
+
+    assert collections == ([2] if collects else [])
 
 
 def test_frozen_rank_joins_prompt_scoring_for_an_active_peer(executor):

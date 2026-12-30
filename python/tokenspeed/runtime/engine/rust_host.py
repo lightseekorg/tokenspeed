@@ -925,10 +925,12 @@ class HostDataPlane:
         record_cache_observations: bool = False,
         draft_layer_offset: int | None = None,
         *,
+        prefills: bool,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
     ) -> None:
         self._device = handle
+        self._prefills = prefills
         self._defer_recurrent_state = defer_recurrent_state
         self._record_cache_observations = record_cache_observations
         self._draft_layer_offset = draft_layer_offset
@@ -1232,7 +1234,21 @@ class HostDataPlane:
             )
             if idle_forward:
                 self._device.run_idle_forward(dp_metadata)
-        self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
+        if not self._prefills:
+            # No round has a prefill to wait for.
+            collect_when_due = True
+        elif dp_metadata is not None:
+            # With attention DP the ranks' batches differ, so ask for any
+            # rank's prefill: every rank must collect in the same round.
+            collect_when_due = not dp_metadata.all_decode_or_idle
+        else:
+            collect_when_due = (
+                planned is not None and planned.forward_op.num_extends() > 0
+            )
+        self._gc_hooks.note_round(
+            forwarded=results is not None or idle_forward,
+            collect_when_due=collect_when_due,
+        )
         if results is None:
             return None
         if self._signal_emitter is not None:
@@ -2304,6 +2320,8 @@ class HostBootstrap:
                 replica_memory_transitions=replica_memory_transitions,
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
+                # A PD decode node takes its requests over after their prefill.
+                prefills=server_args.disaggregation_mode != "decode",
                 defer_recurrent_state=device.specs.replay_retirement_enabled,
                 draft_layer_offset=(
                     specs.expert_rebalance.num_layers

@@ -74,6 +74,13 @@ def test_verify_outputs_are_carved_from_one_packed_buffer() -> None:
         (backend._accept_index_buf, index),
     ):
         assert view.data_ptr() == region.data_ptr() and view.shape == region.shape
+    # The request ends follow the pack, outside what the broadcast sends.
+    pack = backend._output_pack_buf
+    assert backend.request_ends_buf.shape == (MAX_BS,)
+    assert (
+        backend.request_ends_buf.data_ptr()
+        == pack.data_ptr() + pack.numel() * pack.itemsize
+    )
     # Re-carving for a padded batch keeps the layout and the aliases.
     backend._allocate_verify_outputs(2 * MAX_BS, MAX_N)
     assert backend._output_pack_buf.shape == (4 * MAX_BS * MAX_N + 2 * MAX_BS,)
