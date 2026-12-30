@@ -132,6 +132,27 @@ def _softmax_row_stats_kernel(
     tl.store(stats + 2, inv_temp)
 
 
+def _check_temperatures(
+    op: str, temperature: torch.Tensor, index: torch.Tensor | None, rows: int
+) -> None:
+    """``_row_inv_temperature`` reads ``temperature`` (fp32) and ``index``
+    as contiguous vectors."""
+    if temperature.dtype != torch.float32:
+        raise ValueError(f"{op}: temperature must be fp32")
+    if temperature.dim() != 1 or not temperature.is_contiguous():
+        raise ValueError(
+            f"{op}: temperature must be a contiguous vector, got shape "
+            f"{tuple(temperature.shape)} stride {temperature.stride()}"
+        )
+    if index is not None and (index.dim() != 1 or not index.is_contiguous()):
+        raise ValueError(
+            f"{op}: index must be a contiguous vector, got shape "
+            f"{tuple(index.shape)} stride {index.stride()}"
+        )
+    if index is None and temperature.numel() < rows:
+        raise ValueError(f"{op}: {temperature.numel()} temperatures for {rows} rows")
+
+
 def softmax_rows(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -144,11 +165,11 @@ def softmax_rows(
 
     Args:
         logits: ``[rows, V]`` fp32/fp16/bf16, unit column stride.
-        temperature: fp32 temperatures: ``[rows]`` when ``index`` is None,
-            else indexed by ``index``. ``T == 0`` scales the logits by 0, as
-            the CUDA softmax does.
+        temperature: Contiguous fp32 temperatures: ``[rows]`` when ``index``
+            is None, else indexed by ``index``. ``T == 0`` scales the logits
+            by 0, as the CUDA softmax does.
         out: ``[rows, V]`` fp32, unit column stride.
-        index: ``[rows // rows_per_index]`` int32/int64 entry of
+        index: Contiguous ``[rows // rows_per_index]`` int32/int64 entry of
             ``temperature`` for each run of ``rows_per_index`` rows (pool
             slots of a verify window), or None.
         rows_per_index: Rows sharing one ``index`` entry; 1 without one.
@@ -162,12 +183,9 @@ def softmax_rows(
             f"softmax_rows: logits {tuple(logits.shape)} and out "
             f"{tuple(out.shape)} must match with unit column strides"
         )
-    if out.dtype != torch.float32 or temperature.dtype != torch.float32:
-        raise ValueError("softmax_rows: out and temperature must be fp32")
-    if index is None and temperature.numel() < rows:
-        raise ValueError(
-            f"softmax_rows: {temperature.numel()} temperatures for {rows} rows"
-        )
+    if out.dtype != torch.float32:
+        raise ValueError("softmax_rows: out must be fp32")
+    _check_temperatures("softmax_rows", temperature, index, rows)
     if rows == 0:
         return out
     _softmax_rows_kernel[(rows,)](
@@ -212,12 +230,9 @@ def softmax_row_stats(
             f"softmax_row_stats: logits {tuple(logits.shape)} needs a unit column "
             f"stride and out a contiguous ({rows}, 3), got {tuple(out.shape)}"
         )
-    if out.dtype != torch.float32 or temperature.dtype != torch.float32:
-        raise ValueError("softmax_row_stats: out and temperature must be fp32")
-    if index is None and temperature.numel() < rows:
-        raise ValueError(
-            f"softmax_row_stats: {temperature.numel()} temperatures for {rows} rows"
-        )
+    if out.dtype != torch.float32:
+        raise ValueError("softmax_row_stats: out must be fp32")
+    _check_temperatures("softmax_row_stats", temperature, index, rows)
     if rows == 0:
         return out
     # The reduction of softmax_rows: same block and warps, so the same order.

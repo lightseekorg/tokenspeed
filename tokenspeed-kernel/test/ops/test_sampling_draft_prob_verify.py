@@ -193,6 +193,29 @@ def test_softmax_value_recomputes_softmax_rows_bit_for_bit(
     assert float(want[4].max()) == 1.0
 
 
+@pytest.mark.parametrize("op", ["softmax_rows", "softmax_row_stats"])
+def test_softmax_rejects_strided_temperatures_and_index(op: str, device: str) -> None:
+    """The kernels read ``temperature`` and ``index`` as contiguous vectors:
+    a strided view or a column of either raises instead of reading the wrong
+    entries."""
+    rows, vocab = 4, 64
+    logits = torch.zeros(rows, vocab, device=device)
+    out = torch.empty((rows, vocab if op == "softmax_rows" else 3), device=device)
+    temperatures = torch.ones(2 * rows, device=device)
+    index = torch.zeros(2 * rows, dtype=torch.int32, device=device)
+    fn = getattr(triton_softmax_module, op)
+    for temperature, idx in (
+        (temperatures[::2], None),
+        (temperatures[:rows, None], None),
+        (temperatures, index[::2]),
+        (temperatures, index[:rows, None]),
+    ):
+        with pytest.raises(ValueError, match="contiguous vector"):
+            fn(logits, temperature, out, index=idx, rows_per_index=1)
+    fn(logits, temperatures[:rows], out, index=None, rows_per_index=1)
+    fn(logits, temperatures, out, index=index[:rows], rows_per_index=1)
+
+
 @pytest.mark.parametrize("route", ["no_filter", "top_k", "top_k_top_p"])
 @pytest.mark.parametrize("pad", [64, 128])
 def test_target_probs_match_the_route_distribution(

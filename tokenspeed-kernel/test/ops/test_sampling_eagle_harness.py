@@ -25,6 +25,7 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_draft_depth_update,
+    eagle_harness_logit_rows_available,
     eagle_harness_publish_draft_q,
     eagle_harness_residual_sample,
     eagle_harness_sample_children,
@@ -54,6 +55,12 @@ _DEVICE = "cuda"
 _sampled_trees = pytest.mark.skipif(
     not torch.cuda.is_available() or not eagle_harness_sampled_trees_available(),
     reason="the platform has no sampled-tree kernels",
+)
+
+# Logit rows: the Triton build's verify ops only (the CUDA build reads dense rows).
+_logit_rows = pytest.mark.skipif(
+    not torch.cuda.is_available() or not eagle_harness_logit_rows_available(),
+    reason="the platform's verify ops read dense rows only",
 )
 
 
@@ -1153,7 +1160,7 @@ def _assert_logit_rows_match(dense, logit, target, probas, scratch, overrides, g
     assert torch.equal(scratch.cpu()[sampled].view(torch.int32), want.view(torch.int32))
 
 
-@_sampled_trees
+@_logit_rows
 @pytest.mark.parametrize(
     "vocab,dtype,widths,has_q",
     [
@@ -1218,7 +1225,7 @@ def test_logit_rows_verify_bit_for_bit_as_the_dense_rows(
         assert 0 < accepted < 4 * (sum(live) - bs)
 
 
-@_sampled_trees
+@_logit_rows
 def test_logit_rows_pin_the_vanished_residuals_argmax() -> None:
     """A vanished residual (test_vanished_residual_takes_the_rows_first_argmax
     with q equal to p' at the target's three tokens) pins the row's first
@@ -1253,3 +1260,95 @@ def test_logit_rows_pin_the_vanished_residuals_argmax() -> None:
     dense, _, _, probas, _, overrides = out
     assert (dense[2] == 1).all() and (probas[0::2, 20] == 1.0).all()
     assert (overrides[0][0::2, -1] == 20).all()
+
+
+@_logit_rows
+def test_logit_rows_read_rows_past_int32_offsets() -> None:
+    """Logit rows whose element offsets pass 2**31 (a row stride past 2**31
+    / rows) verify, rewrite and draw exactly what packed logits do: one
+    request rejects at its root, the last one accepts its whole chain and
+    draws its bonus from the last row."""
+    bs, n, vocab = 2, 3, 64
+    rows = bs * n
+    stride = (2**31 // (rows - 1) // 128 + 1) * 128
+    assert (rows - 1) * stride > 2**31
+    storage = torch.empty(
+        (rows - 1) * stride + vocab, dtype=torch.bfloat16, device=_DEVICE
+    )
+    wide = storage.as_strided((rows, vocab), (stride, 1))
+    gen = torch.Generator().manual_seed(9)
+    packed = (torch.randn((rows, vocab), generator=gen) * 3).to(torch.bfloat16)
+    packed = packed.to(_DEVICE)
+    wide.copy_(packed)
+    # A chain of deterministic children (no q): coins of 0 accept them all
+    # (p' > 0), coins just below 1 reject the root's child.
+    tree = (
+        torch.randint(0, vocab, (bs, n), generator=gen, dtype=torch.int32),
+        torch.tensor([[-1, 0, 1]] * bs, dtype=torch.int32),
+    )
+    tree = tuple(t.to(_DEVICE) for t in tree)
+    coins = torch.zeros((bs, n), device=_DEVICE)
+    coins[0] = 1.0 - 2**-24
+    q_tables = (
+        torch.full((1, n), -1, dtype=torch.int32, device=_DEVICE),
+        torch.zeros((1, n), dtype=torch.int32, device=_DEVICE),
+        torch.zeros((1, 1, 1), device=_DEVICE),
+        torch.zeros((1, 1, 1), dtype=torch.int32, device=_DEVICE),
+    )
+    temperature = torch.tensor([0.7, 1.3], device=_DEVICE)
+    final = torch.rand(bs, generator=gen).to(_DEVICE)
+    outs = [
+        _verify_logit_rows(
+            logits, temperature, tree, None, q_tables, coins, final, _no_top_k(rows)
+        )
+        for logits in (packed, wide)
+    ]
+    for out in outs:
+        _assert_logit_rows_match(*out, torch.zeros(bs, dtype=torch.bool))
+    assert outs[1][1][3].tolist() == [0, rows - 1]
+
+    def flat(out):
+        dense, logit, target, probas, scratch, overrides = out
+        return (*dense, *logit, target, probas, scratch, *overrides)
+
+    for i, (want, got) in enumerate(zip(flat(outs[0]), flat(outs[1]))):
+        _assert_bitwise_equal(got, want, f"output {i}")
+
+
+@_logit_rows
+def test_logit_rows_need_logits_row_stats_and_overrides() -> None:
+    """The verify ops reject a partial set of the logit-row arguments rather
+    than verify the dense rows without them."""
+    bs, n, vocab = 1, 2, 16
+    rows, width = bs * n, 1 + n + 1
+
+    def zeros(*shape, dtype=torch.float32):
+        return torch.zeros(shape, dtype=dtype, device=_DEVICE)
+
+    logits, stats = zeros(rows, vocab), zeros(rows, 3)
+    overrides = (zeros(rows, width, dtype=torch.int32), zeros(rows, width))
+    probas, top_ks = zeros(rows, vocab), _no_top_k(rows)
+    argmax, last_row = zeros(rows, dtype=torch.int64), zeros(bs, dtype=torch.int64)
+    predicts, length = zeros(rows, dtype=torch.int32), zeros(bs, dtype=torch.int32)
+    q_tables = (
+        torch.full((1, n), -1, dtype=torch.int32, device=_DEVICE),
+        zeros(1, n, dtype=torch.int32), zeros(1, 1, 1), zeros(1, 1, 1, dtype=torch.int32),
+    )  # fmt: skip
+    for partial in (
+        dict(row_stats=stats),
+        dict(overrides=overrides),
+        dict(logits=logits, row_stats=stats),
+        dict(logits=logits, overrides=overrides),
+    ):
+        with pytest.raises(ValueError, match="logit rows need"):
+            eagle_harness_tree_reject_sample(
+                probas, zeros(bs, n, dtype=torch.int32),
+                torch.tensor([[-1, 0]], dtype=torch.int32, device=_DEVICE), None,
+                *q_tables, zeros(bs, n), top_ks, argmax, zeros(bs, n, dtype=torch.int32),
+                predicts, length, last_row, **partial,
+            )  # fmt: skip
+        with pytest.raises(ValueError, match="logit rows need"):
+            eagle_harness_residual_sample(
+                probas, last_row, zeros(bs), top_ks, argmax, length, predicts, n,
+                **partial,
+            )  # fmt: skip

@@ -76,7 +76,7 @@ class TreeRejectionSampler:
         path: torch.Tensor,
         predict: torch.Tensor,
         accept_length: torch.Tensor,
-        row_stats: torch.Tensor | None = None,
+        row_stats: torch.Tensor | None,
     ) -> None:
         """Verify ``candidates`` (``[bs, N]`` tree tokens) against the target
         ``probs`` (``[bs * N, V]`` fp32 p') of ``logits`` (``[bs * N, V]``),
@@ -87,9 +87,9 @@ class TreeRejectionSampler:
         them.
 
         With ``row_stats`` (``softmax_row_stats`` of ``logits``, fp32 ``[bs
-        * N, 3]``) the target is ``softmax(logits / T)``, recomputed from the
-        logits: ``probs`` is then only ``[>= bs, V]`` fp32 scratch for the
-        bonus rows."""
+        * N, 3]``; None: dense p') the target is ``softmax(logits / T)``,
+        recomputed from the logits: ``probs`` is then only ``[>= bs, V]``
+        fp32 scratch for the bonus rows."""
         bs, n = candidates.shape
         last_row = self.last_row[:bs]
         argmax = sampling_argmax(logits)

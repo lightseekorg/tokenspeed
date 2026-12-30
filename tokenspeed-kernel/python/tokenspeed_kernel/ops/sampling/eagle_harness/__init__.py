@@ -105,14 +105,27 @@ def eagle_harness_sampled_trees_available() -> bool:
 def eagle_harness_logit_rows_available() -> bool:
     """Whether the platform's ``eagle_harness_tree_reject_sample`` and
     ``..._residual_sample`` verify logit rows (``logits``, ``row_stats``,
-    ``overrides``) as well as dense rows: the Triton build does, the CUDA
-    build takes dense rows only."""
+    ``overrides``) as well as dense rows, as their implementations declare
+    (``logit_rows``): the Triton build does, the CUDA build takes dense rows
+    only."""
     if not eagle_harness_sampled_trees_available():
         return False
     return all(
-        getattr(_kernel(op).impl, "logit_rows", False)
+        _kernel(op).impl.logit_rows
         for op in ("eagle_harness_tree_reject_sample", "eagle_harness_residual_sample")
     )
+
+
+def _logit_rows(
+    logits: torch.Tensor | None,
+    row_stats: torch.Tensor | None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None,
+) -> dict:
+    """The logit-row arguments to pass on: none for dense rows (all three
+    None), else all three, for the implementation to check."""
+    if logits is None and row_stats is None and overrides is None:
+        return {}
+    return dict(logits=logits, row_stats=row_stats, overrides=overrides)
 
 
 def eagle_harness_update_node_data(
@@ -310,11 +323,7 @@ def eagle_harness_tree_reject_sample(
     if q_rows is not None and q_rows.dtype != torch.int64:
         raise ValueError("eagle_harness_tree_reject_sample: q_rows must be int64")
     # Logit rows: the Triton build only (eagle_harness_logit_rows_available).
-    logit_rows = (
-        {}
-        if logits is None
-        else dict(logits=logits, row_stats=row_stats, overrides=overrides)
-    )
+    logit_rows = _logit_rows(logits, row_stats, overrides)
     return _kernel("eagle_harness_tree_reject_sample")(
         probas,
         tokens,
@@ -352,11 +361,7 @@ def eagle_harness_residual_sample(
     """Draws each request's bonus token from its last accepted row
     (sampled trees only). With ``logits`` (as ``tree_reject_sample`` took
     them) request ``b`` rebuilds its row in scratch ``probas[b]``."""
-    logit_rows = (
-        {}
-        if logits is None
-        else dict(logits=logits, row_stats=row_stats, overrides=overrides)
-    )
+    logit_rows = _logit_rows(logits, row_stats, overrides)
     return _kernel("eagle_harness_residual_sample")(
         probas,
         last_row,
