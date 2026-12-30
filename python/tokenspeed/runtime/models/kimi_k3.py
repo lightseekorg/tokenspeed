@@ -85,6 +85,7 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 )
 from tokenspeed_kernel.ops.gemm import (
     RouterLogitPartials,
+    gemms_beside_concurrent_work,
     kimi3_mla_qkv_gate_projection,
     kimi3_qkvfab_projection,
     kimi3_router_logit_partials,
@@ -97,6 +98,8 @@ from tokenspeed_kernel.ops.gemm import (
     mv_rmsnorm_gated_sigmoid_supported,
 )
 from tokenspeed_kernel.ops.model.kimi_k3 import (
+    KimiK3KdaFront,
+    KimiK3KdaInputProjection,
     KimiK3MoeTailLayer,
     KimiK3MoeTailShape,
     KimiK3NextMix,
@@ -105,6 +108,7 @@ from tokenspeed_kernel.ops.model.kimi_k3 import (
     kimi_k3_moe_tail_expert_layout,
     kimi_k3_moe_tail_rows,
     pack_kimi_k3_moe_tail_layer,
+    prepare_kimi_k3_kda_front,
     prepare_kimi_k3_moe_tail,
 )
 from tokenspeed_kernel.ops.moe import (
@@ -2058,7 +2062,9 @@ class KimiLinearKDA(nn.Module):
                 return self.o_proj(empty, scale=scales, ctx=ctx, out=projection_out)[0]
             return h
         if self.o_proj.supports_fp8_group128_input:
-            core_out = self._recurrent_core(mixed_qkv, f_a_out, beta, ctx, None)
+            core_out = self._recurrent_core(
+                mixed_qkv, f_a_out, beta, ctx, None, input_projection=None
+            )
             values, scales = quantize_fp8_with_gate(
                 core_out,
                 out_gate,
@@ -2070,7 +2076,9 @@ class KimiLinearKDA(nn.Module):
         if self._o_proj_applies_output_norm(out_gate, projection_out):
             # Decode rows: the o-projection GEMV applies the gated norm itself,
             # bit for bit with the separate norm and mm.
-            core_out = self._recurrent_core(mixed_qkv, f_a_out, beta, ctx, None)
+            core_out = self._recurrent_core(
+                mixed_qkv, f_a_out, beta, ctx, None, input_projection=None
+            )
             if output_reduce is not None:
                 reduced = output_reduce(
                     core_out.contiguous(),
@@ -2094,7 +2102,12 @@ class KimiLinearKDA(nn.Module):
                 projection_out,
             )
         core_out = self._recurrent_core(
-            mixed_qkv, f_a_out, beta, ctx, self._output_norm(out_gate)
+            mixed_qkv,
+            f_a_out,
+            beta,
+            ctx,
+            self._output_norm(out_gate),
+            input_projection=None,
         )
         if projection_out is not None:
             return project_attention_partial(
@@ -2126,7 +2139,12 @@ class KimiLinearKDA(nn.Module):
             projection(hidden_states)
         )
         return self._recurrent_core(
-            mixed_qkv, f_a_out, beta, ctx, self._output_norm(out_gate)
+            mixed_qkv,
+            f_a_out,
+            beta,
+            ctx,
+            self._output_norm(out_gate),
+            input_projection=None,
         )
 
     def o_proj_input_and_norm(
@@ -2137,11 +2155,21 @@ class KimiLinearKDA(nn.Module):
         projection,
     ) -> tuple[torch.Tensor, KdaOutputNorm]:
         """``o_proj_input``'s rows before the gated output norm, and that
-        norm, for a consumer that applies it."""
-        mixed_qkv, out_gate, f_a_out, beta = self._split_qkvfab(
-            projection(hidden_states)
+        norm, for a consumer that applies it.
+
+        ``projection`` computes the merged input projection, as for
+        ``o_proj_input``, or is that projection unlaunched
+        (``KimiK3KdaInputProjection``): the backend's verify then runs it,
+        in one launch with the verify where that launch serves the step.
+        """
+        if isinstance(projection, KimiK3KdaInputProjection):
+            output, input_projection = projection.out, projection
+        else:
+            output, input_projection = projection(hidden_states), None
+        mixed_qkv, out_gate, f_a_out, beta = self._split_qkvfab(output)
+        core = self._recurrent_core(
+            mixed_qkv, f_a_out, beta, ctx, None, input_projection=input_projection
         )
-        core = self._recurrent_core(mixed_qkv, f_a_out, beta, ctx, None)
         return core.contiguous(), self._output_norm(out_gate)
 
     def decode_weights(self) -> tuple[torch.Tensor, ...]:
@@ -2167,11 +2195,15 @@ class KimiLinearKDA(nn.Module):
         beta: torch.Tensor,
         ctx: "ForwardContext",
         output_norm: KdaOutputNorm | None,
+        *,
+        input_projection: KimiK3KdaInputProjection | None,
     ) -> torch.Tensor:
         """Short conv, gates and the delta-rule recurrence: [T, heads * head_dim].
 
         With ``output_norm`` the result is the gated-RMSNormed o-projection
-        input, which the backend's kernels apply where they can.
+        input, which the backend's kernels apply where they can. With
+        ``input_projection``, ``mixed_qkv``, ``f_a_out`` and ``beta`` are views
+        of its output, which the backend writes before it reads them.
         """
         num_tokens = mixed_qkv.shape[0]
         hn, hd = self.local_num_heads, self.head_dim
@@ -2214,6 +2246,11 @@ class KimiLinearKDA(nn.Module):
             layer_id=self.layer_id,
             seq_len=num_tokens,
             output_norm=output_norm,
+            **(
+                {}
+                if input_projection is None
+                else {"input_projection": input_projection}
+            ),
         )
 
         return core_out.reshape(num_tokens, hn * hd)
@@ -4093,9 +4130,14 @@ class KimiLinearMoE(nn.Module):
                     if shared_activated is None:
                         # The TP partial stays live until RS on this same stream.
                         # Intervening routed communication uses the separate EP group.
-                        shared_output = self.shared_experts(
-                            hidden_states, down_out=shared_out
-                        )
+                        with (
+                            gemms_beside_concurrent_work()
+                            if self.moe_alltoall is not None and fork.overlaps
+                            else nullcontext()
+                        ):
+                            shared_output = self.shared_experts(
+                                hidden_states, down_out=shared_out
+                            )
                     else:
                         shared_output = kimi3_shared_down_projection(
                             shared_activated, self.shared_experts.down_proj.weight
@@ -4521,12 +4563,17 @@ class _MoeTailBinding:
             (``_decode_verify_width``), and several requests' where the
             kernel takes them (up to 16 rows) and the next layer mixes its
             input alike. Always holds one request's rows.
+        kda_front: For a KDA layer whose tail applies its gated output norm,
+            the front its verify may run the input projection with
+            (``kimi_k3_kda_front``) where a kernel serves the model; else
+            None.
     """
 
     layer: KimiK3MoeTailLayer
     projection_weight: torch.Tensor | None
     next_layer: "KimiLinearDecoderLayer | None"
     rows: frozenset[int]
+    kda_front: KimiK3KdaFront | None
 
     def serves(self, rows: int, ctx: "ForwardContext") -> bool:
         """Whether this forward runs the tail: a decode step of the tail's
@@ -5299,7 +5346,11 @@ class KimiLinearDecoderLayer(nn.Module):
         path. It also produces the next layer's AttnRes block partials where
         one launch can (``linear_attnres_partials``), as ``forward``'s
         projection does; otherwise they get their own launch first. The tail
-        stores no snapshot, so the blocks they read are final here."""
+        stores no snapshot, so the blocks they read are final here.
+
+        For a layer with a KDA front (``_MoeTailBinding.kda_front``), the
+        partials' projection comes back unlaunched
+        (``KimiK3KdaInputProjection``), for the layer's verify to run."""
         attn = self.self_attn
         packed = self.moe_tail.projection_weight
         partials = self._next_fallback_attnres_partial_args(
@@ -5315,6 +5366,19 @@ class KimiLinearDecoderLayer(nn.Module):
                 h, weight, blocks, weight_a, weight_b, scratch_a, scratch_b, eps=eps
             ):
                 weight = None
+        if weight is not None and self.moe_tail.kda_front is not None:
+            return KimiK3KdaInputProjection(
+                front=self.moe_tail.kda_front,
+                hidden_states=h,
+                weight=weight,
+                blocks=blocks,
+                score_weight_a=weight_a,
+                score_weight_b=weight_b,
+                scratch_a=scratch_a,
+                scratch_b=scratch_b,
+                eps=eps,
+                out=h.new_empty((h.shape[0], weight.shape[0])),
+            )
         if weight is not None:
 
             def projection(x: torch.Tensor) -> torch.Tensor:
@@ -6448,6 +6512,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             process_group_manager,
         )
 
+        device = torch.device("cuda", torch.cuda.current_device())
         tail = prepare_kimi_k3_moe_tail(
             shape,
             rank=mapping.attn.tp_rank,
@@ -6455,7 +6520,10 @@ class KimiLinearForCausalLM(BaseCausalLM):
             cpu_group=process_group_manager.get_process_group(
                 "gloo", mapping.attn.tp_group
             ),
-            device=torch.device("cuda", torch.cuda.current_device()),
+            device=device,
+        )
+        kda_front = self._prepare_kda_front(
+            [layer for _, layer in moe_layers], device=device
         )
         starts_step = True
         for index, layer in moe_layers:
@@ -6495,15 +6563,21 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 },
                 writes_next_mix=next_layer is not None,
             )
+            kda = isinstance(layer.self_attn, KimiLinearKDA)
             layer.moe_tail = _MoeTailBinding(
                 layer=packed,
                 projection_weight=(
-                    None
-                    if isinstance(layer.self_attn, KimiLinearKDA)
-                    else layer.self_attn.pack_input_projection()
+                    None if kda else layer.self_attn.pack_input_projection()
                 ),
                 next_layer=next_layer,
                 rows=frozenset({shape.rows}),
+                # The verify takes the projection unlaunched only on the path
+                # that defers the gated norm to the tail (o_proj_input_and_norm).
+                kda_front=(
+                    kda_front
+                    if kda and kimi_k3_moe_tail_applies_attn_norm(packed)
+                    else None
+                ),
             )
             starts_step = False
         # Several requests' rows run the tail only where every layer's
@@ -6519,7 +6593,25 @@ class KimiLinearForCausalLM(BaseCausalLM):
         }
         for _, layer in moe_layers:
             layer.moe_tail = dataclass_replace(layer.moe_tail, rows=frozenset(rows))
+        fronts = sum(layer.moe_tail.kda_front is not None for _, layer in moe_layers)
+        logger.info(f"K3 KDA front bound to {fronts} layers")
         return True
+
+    def _prepare_kda_front(
+        self, layers: list[KimiLinearDecoderLayer], *, device: torch.device
+    ) -> KimiK3KdaFront | None:
+        """The KDA front that the tail layers' verifies share
+        (``prepare_kimi_k3_kda_front``), or None where no KDA layer has a tail
+        or no kernel serves the model's sizes."""
+        kda = [layer.self_attn for layer in layers]
+        kda = [attn for attn in kda if isinstance(attn, KimiLinearKDA)]
+        if not kda:
+            return None
+        return prepare_kimi_k3_kda_front(
+            hidden_size=self.config.hidden_size,
+            head_dim=kda[0].head_dim,
+            device=device,
+        )
 
     def _moe_tail_next_layer(
         self, layer: KimiLinearDecoderLayer, rows: int

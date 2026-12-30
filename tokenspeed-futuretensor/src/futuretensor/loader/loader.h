@@ -30,6 +30,7 @@
 #include "futuretensor/gpu/nccl.h"
 #include "futuretensor/io/io_backend.h"
 #include "futuretensor/io/io_types.h"
+#include "futuretensor/io/mooncake_backend.h"
 #include "futuretensor/loader/load_entry.h"
 #include "futuretensor/loader/load_outcome.h"
 #include "futuretensor/loader/load_stats.h"
@@ -68,6 +69,7 @@ struct LoaderConfig {
   // Every rank must adopt a window of device_buffer_size or all must start fresh.
   std::optional<TransferWindow> adopted_window{};
   bool keep_window{false};
+  MooncakeReader mooncake_reader{};
 };
 
 struct ReadyEntry {
@@ -101,6 +103,7 @@ class Loader {
 
   // An empty result lets the caller check signals after kNextPatience. kOutOfRange ends iteration.
   Result<std::optional<ReadyEntry>> Next();
+  std::optional<ReadyEntry> TryNextReady();
   // Interrupt cancels a distributed load so peers can exit without draining. Close stops a single rank.
   void Interrupt();
   void Release(std::size_t entry_index);
@@ -138,6 +141,10 @@ class Loader {
   explicit Loader(LoaderConfig config) : config_{std::move(config)} {}
 
   char* DeviceBuffer() const { return static_cast<char*>(device_buffer_); }
+
+  void CountTakenEntry() {
+    taken_tensor_count_.store(taken_tensor_count_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
 
   Result<> Open();
   Result<> OpenFiles();
