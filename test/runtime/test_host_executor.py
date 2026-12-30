@@ -493,9 +493,18 @@ def _load_executor_module_without_triton(*, force_isolated=False):
 
     host_transfer = ModuleType("tokenspeed_kernel.ops.kvcache.host_transfer")
     host_transfer.BlockTransferBatch = _StubBlockTransferBatch
+    host_transfer.DEFAULT_NPU_STAGING_BYTES = 32 * 1024 * 1024
+    host_transfer.DEFAULT_NPU_RING_STAGING_BYTES = 64 * 1024 * 1024
+    host_transfer.DEFAULT_NPU_STAGING_RING_SIZE = 8
     host_transfer.HostTransferWorkspace = Mock
     host_transfer.StagingBuffer = Mock
+
     host_transfer.build_host_transfer_geometry = Mock()
+    host_transfer.staged_layer_chunks = lambda layer_slices: (
+        ((0, len(layer_slices), 0, sum(rows for _, rows in layer_slices)),)
+        if layer_slices
+        else ()
+    )
     host_transfer.transfer_cache_blocks = Mock()
     host_transfer.wait_layer_ready = Mock()
     platform = ModuleType("tokenspeed_kernel.platform")
@@ -633,6 +642,9 @@ class TestGroupAwareWireTest:
         executor.attn_tp_rank = 0
         executor._ready_load_acks = []
         executor._completions = _lanes_module().CompletionQueue()
+        executor._write_staging = None
+        executor._load_staging = None
+        executor._write_poisoned = False
         executor._load_poisoned = False
         executor._unretired_write_event = None
         executor._unretired_load_event = None
@@ -766,6 +778,7 @@ class TestGroupAwareWireTest:
         executor._signal_emitter = None
         executor._ack_lock = threading.Lock()
         executor._load_trackers = [(tracker, 1)]
+        executor._load_staging = None
         executor._load_poisoned = False
         executor.layout = SimpleNamespace(groups=(SimpleNamespace(group_id=0),))
         executor.block_owners = _identity_owners()
@@ -869,6 +882,10 @@ class TestGroupAwareWireTest:
         )
         executor.host_storage = SimpleNamespace(host_buffer="host")
         executor.transfer_backend = "auto"
+        executor._write_staging = None
+        executor._load_staging = None
+        executor._write_poisoned = False
+        executor._load_poisoned = False
         executor._unretired_write_event = None
         executor._unretired_load_event = None
         executor._l2_uses_kernel_transfers = True
@@ -1310,8 +1327,286 @@ class TestGroupAwareWireTest:
                 )
                 workspace.prepare_layer_ready.assert_not_called()
                 assert (events.layer_ready_flags) is None
-                assert (transfer.call_count) == (2)
+                assert (transfer.call_count) == (1 if uses_device_tables else 2)
                 assert all(event is not None for event in events.layer_done_events)
+
+    def test_staged_dma_load_uses_monotonic_progressive_chunks_across_target_and_draft(
+        self,
+    ):
+        num_target = 48
+        num_draft = 6
+        total_layers = num_target + num_draft
+        consumers = tuple((f"layer.{i}",) for i in range(total_layers))
+        layer_slices = tuple((i, 1) for i in range(total_layers))
+        module, executor, _, _, workspace = self._make_load_executor(
+            consumers=consumers,
+            layer_slices=layer_slices,
+            backend="auto",
+            device_rows="bound geometry",
+        )
+        workspace.prepare_backend.return_value = SimpleNamespace(
+            backend="staged_dma",
+            uses_device_tables=True,
+            layer_ready=False,
+        )
+
+        record_log = []
+
+        class _OrderedEvent:
+            def __init__(self):
+                self.record_step = None
+                self.recorded_stream = None
+
+            def record(self, stream):
+                self.record_step = len(record_log)
+                self.recorded_stream = stream
+                record_log.append(self)
+
+        target_events = _LoadEvents(
+            start_event=Mock(),
+            layer_done_events=[_OrderedEvent() for _ in range(num_target)],
+        )
+        draft_events = _LoadEvents(
+            start_event=Mock(),
+            layer_done_events=[_OrderedEvent() for _ in range(num_draft)],
+        )
+        target_tracker = Mock()
+        target_tracker.begin_load.return_value = 0
+        target_tracker.event_sets = [target_events]
+        draft_tracker = Mock()
+        draft_tracker.begin_load.return_value = 0
+        draft_tracker.event_sets = [draft_events]
+        executor._load_trackers = [
+            (target_tracker, num_target),
+            (draft_tracker, num_draft),
+        ]
+
+        transfer_slices = []
+
+        def record_transfer(*args, **kwargs):
+            transfer_slices.append(
+                (
+                    kwargs["geometry_offset"],
+                    kwargs["num_geometry_rows"],
+                    len(record_log),
+                )
+            )
+
+        # Use a test-chosen partition that splits across the target/draft
+        # boundary (layer 48) and inside the draft range so the test exercises
+        # RawPrefix chunk dispatch without duplicating staged_layer_chunks logic.
+        custom_chunks = (
+            (0, 1, 0, 1),
+            (1, 50, 1, 49),
+            (50, 54, 50, 4),
+        )
+        with (
+            patch.object(module, "get_is_capture_mode", return_value=False),
+            patch.object(module.device_module, "stream", return_value=nullcontext()),
+            patch.object(module.device_module, "Event", side_effect=_OrderedEvent),
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.staged_layer_chunks",
+                return_value=custom_chunks,
+            ) as chunk_fn,
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks",
+                side_effect=record_transfer,
+            ),
+        ):
+            executor._start_loading([9], [(0, 1, 1)], prerequisite_stream=object())
+
+        chunk_fn.assert_called_once_with(layer_slices)
+        assert transfer_slices == [
+            (0, 1, 0),
+            (1, 49, 1),
+            (50, 4, 50),
+        ]
+        all_events = target_events.layer_done_events + draft_events.layer_done_events
+        assert len(all_events) == total_layers
+        assert all(ev.recorded_stream is executor.load_stream for ev in all_events)
+        # Events complete strictly in layer order, with draft layers landing last.
+        steps = [ev.record_step for ev in all_events]
+        assert steps == list(range(total_layers))
+        assert executor._unretired_load_event is draft_events.layer_done_events[-1]
+
+    def test_unhealthy_load_staging_ring_poisons_executor_and_blocks_fence_and_empty_load(
+        self,
+    ):
+        executor_module, executor, _, _, _ = self._make_load_executor(
+            consumers=(("target.0",),),
+            layer_slices=((0, 1),),
+            device_rows=object(),
+            load_stream=Mock(),
+        )
+        executor._load_staging = SimpleNamespace(ring_unhealthy=False)
+        load_events = _LoadEvents(
+            start_event=Mock(),
+            layer_done_events=[Mock()],
+            layer_ready_init_event=Mock(),
+        )
+        load_events.set_completion = Mock()
+        tracker = Mock()
+        tracker.begin_load.return_value = 0
+        tracker.event_sets = [load_events]
+        executor._load_trackers = [(tracker, 1)]
+        original_error = RuntimeError("ring producer drain failed")
+        retirement = Mock()
+
+        def fail_and_poison_ring(*args, **kwargs):
+            executor._load_staging.ring_unhealthy = True
+            raise original_error
+
+        with (
+            patch.object(executor_module, "get_is_capture_mode", return_value=False),
+            patch.object(
+                executor_module.device_module,
+                "stream",
+                return_value=nullcontext(),
+            ),
+            patch.object(
+                executor_module.device_module,
+                "Event",
+                return_value=retirement,
+            ),
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks",
+                side_effect=fail_and_poison_ring,
+            ),
+        ):
+            with pytest.raises(RuntimeError) as raised:
+                executor._start_loading([9], [(0, 2, 1)], prerequisite_stream=object())
+
+            assert raised.value is original_error
+            assert executor._load_poisoned
+            assert executor._unretired_load_event is None
+            retirement.record.assert_not_called()
+            load_events.set_completion.assert_not_called()
+            notes = getattr(raised.value, "__notes__", ())
+            assert any("stream ring is unhealthy" in note for note in notes)
+
+            with pytest.raises(RuntimeError, match="poisoned"):
+                executor._start_loading([10], [], prerequisite_stream=object())
+            with pytest.raises(RuntimeError, match="poisoned"):
+                executor.fence_pending_transfers(Mock())
+
+    def test_unhealthy_load_staging_ring_poisons_executor_during_restore(self):
+        executor_module, executor, _, _, _ = self._make_load_executor(
+            consumers=(("target.0",),),
+            layer_slices=((0, 1),),
+            device_rows=object(),
+            load_stream=Mock(),
+        )
+        executor._load_staging = SimpleNamespace(ring_unhealthy=False)
+        executor._restore_l2_lane = Mock()
+        executor._restore_pool_lane = Mock()
+        executor.blob_bytes = 0
+        executor._transfer_timing = Mock(return_value=None)
+        original_error = RuntimeError("restore ring drain failed")
+        tail_event = Mock()
+
+        def fail_restore_and_poison_ring(*args, **kwargs):
+            executor._load_staging.ring_unhealthy = True
+            raise original_error
+
+        executor._prefix.restore = Mock(side_effect=fail_restore_and_poison_ring)
+        rows_by_tier = {
+            executor_module.HostTier.L2: [(0, 2, 1)],
+            executor_module.HostTier.SNAPSHOT_POOL: [],
+        }
+
+        with (
+            patch.object(executor_module, "get_is_capture_mode", return_value=False),
+            patch.object(
+                executor_module.device_module,
+                "Event",
+                return_value=tail_event,
+            ),
+        ):
+            with pytest.raises(RuntimeError) as raised:
+                executor._start_restore(
+                    [SimpleNamespace(op_id=1)],
+                    rows_by_tier,
+                    prerequisite_stream=object(),
+                )
+
+            assert raised.value is original_error
+            assert executor._load_poisoned
+            assert executor._unretired_load_event is None
+            tail_event.record.assert_not_called()
+            notes = getattr(raised.value, "__notes__", ())
+            assert any("stream ring is unhealthy" in note for note in notes)
+
+            with pytest.raises(RuntimeError, match="poisoned"):
+                executor._start_restore(
+                    [SimpleNamespace(op_id=2)],
+                    rows_by_tier,
+                    prerequisite_stream=object(),
+                )
+
+    def test_unhealthy_write_staging_ring_poisons_executor_and_blocks_fence_and_writes(
+        self,
+    ):
+        executor_module = self._executor_module()
+        for pinned in (False, True):
+            executor, _ = self._make_write_executor(executor_module)
+            executor._write_staging = SimpleNamespace(ring_unhealthy=False)
+            executor._write_poisoned = False
+            executor._transfer_timing = Mock(return_value=None)
+            original_error = RuntimeError("write ring drain failed")
+
+            def fail_write_and_poison_ring(*args, **kwargs):
+                executor._write_staging.ring_unhealthy = True
+                raise original_error
+
+            executor._prefix.write_back = Mock(side_effect=fail_write_and_poison_ring)
+            tail_event = Mock()
+            fence_stream = Mock()
+
+            class WriteBackOp:
+                def __init__(self):
+                    self.op_ids = [1]
+                    self.group_ids = [[0]]
+                    self.src_pages = [[2]]
+                    self.dst_pages = [[1]]
+                    self.source_pinned = [pinned]
+                    self.content_hashes = [["h"]]
+                    self.page_offsets = [[0]]
+
+            with (
+                patch.object(
+                    executor_module.Cache, "WriteBackOp", WriteBackOp, create=True
+                ),
+                patch.object(
+                    executor_module.device_module,
+                    "Event",
+                    return_value=tail_event,
+                ),
+            ):
+                with pytest.raises(RuntimeError) as raised:
+                    executor.submit_write_backs(
+                        [WriteBackOp()],
+                        prerequisite_stream=object(),
+                        fence_stream=fence_stream,
+                    )
+
+                assert raised.value is original_error
+                assert executor._write_poisoned
+                assert executor._unretired_write_event is None
+                tail_event.record.assert_not_called()
+                fence_stream.wait_event.assert_not_called()
+                notes = getattr(raised.value, "__notes__", ())
+                assert any("stream ring is unhealthy" in note for note in notes)
+
+                with pytest.raises(RuntimeError, match="poisoned"):
+                    executor.submit_write_backs(
+                        [],
+                        prerequisite_stream=object(),
+                        fence_stream=fence_stream,
+                    )
+                with pytest.raises(RuntimeError, match="poisoned"):
+                    executor._start_snapshot_store([], [], prerequisite_stream=object())
+                with pytest.raises(RuntimeError, match="poisoned"):
+                    executor.fence_pending_transfers(fence_stream)
 
     def test_kernel_init_builds_consumer_ordered_static_geometry_once(self):
         executor_module = self._executor_module()
@@ -1529,7 +1824,9 @@ class TestGroupAwareWireTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "StagingBuffer", side_effect=Mock),
+            patch.object(
+                executor_module, "StagingBuffer", side_effect=Mock
+            ) as staging_cls,
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(HostCacheExecutor, "_warmup_restore_transfers"),
             patch.object(
@@ -1538,6 +1835,7 @@ class TestGroupAwareWireTest:
                 side_effect=_make_unbound_geometry,
             ) as build_geometry,
         ):
+            staging_cls.with_stream_ring.side_effect = lambda **_kw: Mock()
             for io_backend, device_type, expect_bound in (
                 ("direct", "cuda", False),
                 ("direct", "npu", False),
@@ -1587,6 +1885,31 @@ class TestGroupAwareWireTest:
                     )
                     if expect_bound:
                         assert (executor._transfer_geometry) is (bound_geometry)
+                        staging_cls.assert_not_called()
+                        assert staging_cls.with_stream_ring.call_count == 2
+                        write_kwargs = staging_cls.with_stream_ring.call_args_list[
+                            0
+                        ].kwargs
+                        load_kwargs = staging_cls.with_stream_ring.call_args_list[
+                            1
+                        ].kwargs
+                        for staging_kwargs in (write_kwargs, load_kwargs):
+                            assert (
+                                staging_kwargs.get("ring_size")
+                                == executor_module.DEFAULT_NPU_STAGING_RING_SIZE
+                            )
+                            assert (
+                                staging_kwargs.get("default_bytes")
+                                == executor_module.DEFAULT_NPU_RING_STAGING_BYTES
+                            )
+                            assert "stream_factory" in staging_kwargs
+                        assert executor._write_staging is not executor._load_staging
+                        executor._write_staging.acquire_ring.assert_called_once_with(
+                            device
+                        )
+                        executor._load_staging.acquire_ring.assert_called_once_with(
+                            device
+                        )
                     else:
                         assert (executor._transfer_geometry.device_rows) is None
                         executor._transfer_geometry.bind.assert_not_called()
@@ -2889,6 +3212,7 @@ class TestL3FlatKvExecutorTest:
         executor._cache_observations = CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
+        executor._load_staging = None
         executor._load_poisoned = False
         executor._completions = CompletionQueue()
         executor._load_trackers = [(Mock(), 1)]
@@ -2927,6 +3251,7 @@ class TestL3FlatKvExecutorTest:
         executor._cache_observations = CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
+        executor._load_staging = None
         executor._load_poisoned = False
         executor._completions = CompletionQueue()
         executor._load_trackers = [(Mock(), 1)]

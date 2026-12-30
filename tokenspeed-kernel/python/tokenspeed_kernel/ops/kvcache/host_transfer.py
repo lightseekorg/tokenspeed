@@ -47,15 +47,40 @@ from tokenspeed_kernel.ops.kvcache.triton import (
 )
 from tokenspeed_kernel.platform import current_platform
 
-# Default per-stream HBM staging capacity for Ascend NPU staged SDMA transfers.
-# Sized to saturate PCIe/SDMA while staying O(1) with respect to context length.
+# Default HBM staging capacities for Ascend NPU staged SDMA transfers.
+# Direct single-stream StagingBuffer callers default to 32 MiB, while
+# ring-backed StagingBuffers default to 64 MiB (DEFAULT_NPU_RING_STAGING_BYTES)
+# so bursty D2H write-backs and progressive H2D loads fit in fewer SDMA rounds;
+# setting TOKENSPEED_NPU_HOST_STAGING_BYTES overrides both.
+_ENV_NPU_STAGING_BYTES = os.environ.get("TOKENSPEED_NPU_HOST_STAGING_BYTES")
 DEFAULT_NPU_STAGING_BYTES = int(
-    os.environ.get("TOKENSPEED_NPU_HOST_STAGING_BYTES", str(32 * 1024 * 1024))
+    _ENV_NPU_STAGING_BYTES if _ENV_NPU_STAGING_BYTES is not None else 32 * 1024 * 1024
 )
+DEFAULT_NPU_RING_STAGING_BYTES = int(
+    _ENV_NPU_STAGING_BYTES if _ENV_NPU_STAGING_BYTES is not None else 64 * 1024 * 1024
+)
+
+# Ascend NPU streams cap hardware submission queues at 2048 entries. Every
+# staged path (both single-stream and ring-backed transfers) bounds each
+# chunk by descriptor count (blocks * spans <= _STAGED_MAX_CHUNK_DESCRIPTORS);
+# StagingBuffer.with_stream_ring additionally spreads chunks across a private
+# stream ring while preserving strict FIFO order on the shared HBM buffer.
+DEFAULT_NPU_STAGING_RING_SIZE = 8
+_STAGED_MAX_CHUNK_DESCRIPTORS = 1536
 
 
 class StagingBuffer:
-    """Reusable contiguous uint8 Device staging buffer shared by one stream.
+    """Reusable contiguous uint8 Device staging buffer for staged DMA transfers.
+
+    Direct construction creates a single-stream buffer ordered by FIFO
+    submission on the caller stream. Use :meth:`with_stream_ring` to opt into a
+    private multi-stream ring (Ascend NPU only), where staged chunks
+    round-robin across ring streams serialized by inter-stream ``Event`` chains
+    and fenced back onto the caller stream before returning.
+
+    Ring transfers must follow the lifecycle sequence ``acquire_ring`` ->
+    ``begin_ring_transfer`` -> per-chunk ``next_ring_stream`` /
+    ``record_ring_tail`` -> ``fence_ring_tail`` in a ``finally`` block.
 
     The runtime can supply an ``allocator`` callback so the staging tensor lives
     in a memory-saver discard region (for colocated RL sleep/wake) while
@@ -72,10 +97,170 @@ class StagingBuffer:
             raise ValueError("default_bytes must be positive")
         self._allocator: Callable[[int, torch.device], torch.Tensor] | None = allocator
         self._default_bytes: int = int(default_bytes)
+        self._stream_factory: Callable[[], object] | None = None
+        self._ring_size: int = 1
         self._buffer: torch.Tensor | None = None
+        self._ring_device: torch.device | None = None
+        self._ring_streams: tuple[object, ...] = ()
+        self._ring_cursor: int = 0
+        self._ring_tail_event: object | None = None
+        self._ring_tail_stream: object | None = None
+        self._ring_unhealthy: bool = False
+
+    @classmethod
+    def with_stream_ring(
+        cls,
+        *,
+        ring_size: int,
+        allocator: Callable[[int, torch.device], torch.Tensor] | None = None,
+        default_bytes: int = DEFAULT_NPU_RING_STAGING_BYTES,
+        stream_factory: Callable[[], object] | None = None,
+    ) -> StagingBuffer:
+        """Create a staging buffer backed by an explicit private stream ring.
+
+        Args:
+            ring_size: Number of private ring streams (must be ``>= 2``).
+            allocator: Optional ``(nbytes, device) -> Tensor`` callback for the
+                backing HBM staging tensor.
+            default_bytes: Floor capacity in bytes for the staging tensor
+                (defaults to ``DEFAULT_NPU_RING_STAGING_BYTES``, 64 MiB).
+            stream_factory: Optional zero-argument callable invoked lazily
+                ``ring_size`` times inside ``device``'s device context on the
+                first :meth:`acquire_ring` call to create ring streams (e.g.,
+                with load stream priority). Defaults to default-priority
+                device streams when omitted.
+
+        Returns:
+            A :class:`StagingBuffer` configured for multi-stream ring
+            execution. Target device support (Ascend NPU only) is validated on
+            :meth:`acquire_ring`.
+        """
+        if ring_size < 2:
+            raise ValueError("ring_size must be at least 2 for with_stream_ring()")
+        buf = cls(allocator=allocator, default_bytes=default_bytes)
+        buf._ring_size = int(ring_size)
+        buf._stream_factory = stream_factory
+        return buf
+
+    @property
+    def ring_size(self) -> int:
+        """Configured stream ring size (``1`` for single-stream staging)."""
+        return self._ring_size
+
+    @property
+    def ring_tail_event(self) -> object | None:
+        """Last recorded ring completion event, or ``None`` if drained."""
+        return self._ring_tail_event
+
+    @property
+    def ring_unhealthy(self) -> bool:
+        """Whether a ring producer failed to drain during error recovery."""
+        return self._ring_unhealthy
+
+    def ensure_healthy(self) -> None:
+        """Reject further transfers after an undrained producer stream failure."""
+        if self._ring_unhealthy:
+            raise RuntimeError(
+                "StagingBuffer stream ring is unusable after a failed "
+                "producer stream synchronization"
+            )
+
+    def acquire_ring(self, device: torch.device) -> tuple[object, ...]:
+        """Return the private NPU transfer stream ring, creating it if needed."""
+        self.ensure_healthy()
+        if self._ring_size <= 1:
+            return ()
+        if device.type != "npu":
+            raise ValueError(
+                f"StagingBuffer ring_size={self._ring_size} is only supported "
+                f"on npu devices, got {device.type!r}"
+            )
+        if not self._ring_streams or self._ring_device != device:
+            if self._ring_tail_stream is not None:
+                producer = self._ring_tail_stream
+                self._ring_unhealthy = True
+                producer.synchronize()
+                self._ring_tail_event = None
+                self._ring_tail_stream = None
+                self._ring_unhealthy = False
+            device_module = torch.get_device_module(device)
+            with device_module.device(device):
+                if self._stream_factory is not None:
+                    streams = tuple(
+                        self._stream_factory() for _ in range(self._ring_size)
+                    )
+                else:
+                    streams = tuple(
+                        device_module.Stream() for _ in range(self._ring_size)
+                    )
+            for ring_stream in streams:
+                if ring_stream.device != device:
+                    raise ValueError(
+                        f"StagingBuffer ring stream device {ring_stream.device} "
+                        f"does not match target device {device}"
+                    )
+            self._ring_streams = streams
+            self._ring_device = device
+            self._ring_cursor = 0
+            self._ring_tail_event = None
+            self._ring_tail_stream = None
+        return self._ring_streams
+
+    def next_ring_stream(self, device: torch.device) -> object:
+        """Advance and return the next stream in the NPU staging ring."""
+        ring = self.acquire_ring(device)
+        stream = ring[self._ring_cursor]
+        self._ring_cursor = (self._ring_cursor + 1) % len(ring)
+        return stream
+
+    def begin_ring_transfer(
+        self, caller_stream: object, device_module: object
+    ) -> tuple[object, object | None]:
+        """Record caller ordering event and snapshot any prior ring tail."""
+        self.ensure_healthy()
+        commit_event = device_module.Event()
+        commit_event.record(caller_stream)
+        return commit_event, self._ring_tail_event
+
+    def record_ring_tail(self, cur_stream: object, device_module: object) -> object:
+        """Record completion of ``cur_stream`` or drain it synchronously on error."""
+        try:
+            tail = device_module.Event()
+            tail.record(cur_stream)
+        except BaseException:
+            # Clear stale prior tail before draining so outer finally does not
+            # fence an older stream or mask a synchronize failure.
+            self._ring_tail_event = None
+            self._ring_tail_stream = cur_stream
+            self._ring_unhealthy = True
+            cur_stream.synchronize()
+            self._ring_tail_stream = None
+            self._ring_unhealthy = False
+            raise
+        self._ring_tail_event = tail
+        self._ring_tail_stream = cur_stream
+        return tail
+
+    def fence_ring_tail(self, caller_stream: object) -> None:
+        """Order ``caller_stream`` after the last ring chunk, draining on error."""
+        tail = self._ring_tail_event
+        if tail is None:
+            return
+        try:
+            caller_stream.wait_event(tail)
+        except BaseException:
+            producer = self._ring_tail_stream
+            self._ring_unhealthy = True
+            if producer is not None:
+                producer.synchronize()
+            self._ring_tail_event = None
+            self._ring_tail_stream = None
+            self._ring_unhealthy = False
+            raise
 
     def acquire(self, min_bytes: int, device: torch.device) -> torch.Tensor:
         """Return a contiguous uint8 tensor on ``device`` of at least ``min_bytes``."""
+        self.ensure_healthy()
         if min_bytes <= 0:
             raise ValueError("min_bytes must be positive")
         needed = max(self._default_bytes, int(min_bytes))
@@ -84,6 +269,13 @@ class StagingBuffer:
             or self._buffer.device != device
             or self._buffer.numel() < needed
         ):
+            if self._buffer is not None and self._ring_tail_stream is not None:
+                producer = self._ring_tail_stream
+                self._ring_unhealthy = True
+                producer.synchronize()
+                self._ring_tail_event = None
+                self._ring_tail_stream = None
+                self._ring_unhealthy = False
             if self._allocator is not None:
                 buffer = self._allocator(needed, device)
             else:
@@ -100,6 +292,46 @@ class StagingBuffer:
                 )
             self._buffer = buffer
         return self._buffer
+
+
+def staged_layer_chunks(
+    layer_slices: Sequence[tuple[int, int]],
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Partition contiguous ``layer_slices`` into leading 2 layers plus bulk tail.
+
+    Args:
+        layer_slices: Contiguous ``(row_offset, num_rows)`` slice per consumer
+            layer in execution order.
+
+    Returns:
+        Tuple of ``(start_layer, end_layer, row_offset, row_count)`` covering
+        ``0..len(layer_slices)`` in strict layer order: layers ``0..2`` first
+        so forward compute starts promptly with a two-layer overlap window,
+        followed by one coalesced bulk chunk for layers ``2..N`` to avoid
+        per-chunk SDMA descriptor amplification on block-major Host storage.
+    """
+    num_layers = len(layer_slices)
+    if num_layers == 0:
+        return ()
+    expected_offset = 0
+    for index, (slice_offset, slice_rows) in enumerate(layer_slices):
+        if slice_offset != expected_offset:
+            raise ValueError(
+                f"layer slice {index} offset {slice_offset} != {expected_offset}"
+            )
+        if slice_rows < 0:
+            raise ValueError("layer slice row counts must be non-negative")
+        expected_offset += slice_rows
+
+    if num_layers <= 2:
+        return ((0, num_layers, 0, expected_offset),)
+    lead_rows = layer_slices[0][1] + layer_slices[1][1]
+    tail_offset = layer_slices[2][0]
+    tail_rows = expected_offset - lead_rows
+    return (
+        (0, 2, 0, lead_rows),
+        (2, num_layers, tail_offset, tail_rows),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -966,6 +1198,8 @@ class HostTransferWorkspace:
             ``num_groups + 1`` and indexes the flattened host/device tables.
         """
 
+        if self._staging_buffer is not None:
+            self._staging_buffer.ensure_healthy()
         self._invalidate_block_commit()
         if isinstance(transfers, BlockTransferBatch):
             return self._load_columnar_block_transfers(transfers, geometry=geometry)
@@ -1009,6 +1243,8 @@ class HostTransferWorkspace:
         *,
         non_blocking: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._staging_buffer is not None:
+            self._staging_buffer.ensure_healthy()
         self._require_loaded_block_state(num_blocks)
         if num_blocks <= 0:
             raise ValueError("num_blocks must be positive")
@@ -1239,7 +1475,12 @@ def transfer_cache_blocks(
         host_buffer: Contiguous pinned uint8 compact Host allocation.
         geometry: Immutable transfer geometry, Device-bound when using Triton.
         workspace: Current dynamic block mapping; Triton requires it committed.
-        stream: Device stream ordering the asynchronous copies.
+        stream: Device stream ordering the asynchronous copies (or ``None`` to
+            use the target device's current stream). When the workspace's
+            staging buffer was created with :meth:`StagingBuffer.with_stream_ring`,
+            chunks execute on that buffer's private ring streams (serialized
+            across callers sharing the buffer via its ring tail), ordered after
+            ``stream`` on entry and fenced back onto ``stream`` before returning.
         num_blocks: Number of valid dynamic block-pair rows.
         geometry_offset: First static field row for this layer.
         num_geometry_rows: Number of static field rows for this layer.
@@ -1251,7 +1492,8 @@ def transfer_cache_blocks(
             fills the flags after the full range copy.
 
     Returns:
-        None. Completion is observed by recording an event on ``stream``.
+        None. Completion is observed by recording an event on ``stream`` (which
+        already waits on the ring tail when ``with_stream_ring`` is active).
     """
 
     if direction not in ("d2h", "h2d"):
@@ -1492,121 +1734,199 @@ def _transfer_staged_dma(
     max_block_bytes = max(
         group_slice.staged_block_bytes for group_slice in active_slices
     )
-    staging = workspace.staging_buffer().acquire(max_block_bytes, device)
+    staging_buf = workspace.staging_buffer()
+    staging = staging_buf.acquire(max_block_bytes, device)
     staging_bytes = staging.numel()
     stage_direction = 0 if direction == "d2h" else 1
     host_lcm_bytes = geometry.host_lcm_block_bytes
     host_numel = host_buffer.numel()
 
-    for group_slice in active_slices:
-        group_start = int(group_offsets[group_slice.group_index])
-        group_end = int(group_offsets[group_slice.group_index + 1])
-        group_count = group_end - group_start
-        host_ids = host_block_rows[group_start:group_end, 1].tolist()
-        chunk_capacity = max(1, staging_bytes // group_slice.staged_block_bytes)
-        span_base = group_slice.span_base
-        spans = group_slice.spans
-        packing = group_slice.packing
-        host_block_bytes = group_slice.host_block_bytes
-        use_words = (
-            group_slice.word_aligned_geometry
-            and (staging.data_ptr() & 3) == 0
-            and all(
-                (device_buffers[buf_idx].data_ptr() & 3) == 0
-                for buf_idx in group_slice.buffer_indices
+    ring = staging_buf.acquire_ring(device)
+    device_module = torch.get_device_module(device) if ring else None
+    caller_stream = (
+        stream
+        if stream is not None
+        else (device_module.current_stream(device) if ring else None)
+    )
+    chain_event, prev_tail = (
+        staging_buf.begin_ring_transfer(caller_stream, device_module)
+        if ring
+        else (None, None)
+    )
+
+    def _run_chunk(
+        target_stream,
+        *,
+        group_slice,
+        group_start: int,
+        local_start: int,
+        chunk_blocks: int,
+        max_chunks: int,
+        use_words: bool,
+        staging_offsets: list[int],
+        host_offsets: list[int],
+        sizes: list[int],
+    ) -> None:
+        if direction == "d2h":
+            _stage_cache_blocks_triton(
+                workspace._address_table,
+                geometry.device_rows,
+                block_rows_device,
+                staging,
+                stage_direction,
+                geometry_offset=geometry_offset,
+                num_geometry_rows=num_geometry_rows,
+                target_group=group_slice.group_index,
+                chunk_start=group_start + local_start,
+                chunk_blocks=chunk_blocks,
+                span_base=group_slice.span_base,
+                staged_block_bytes=group_slice.staged_block_bytes,
+                work_items=chunk_blocks * max_chunks,
+                use_words=use_words,
+                grid_cap=grid_cap,
             )
-        )
-        max_chunks = (
-            group_slice.max_word_chunks if use_words else group_slice.max_byte_chunks
-        )
+            _copy_staging_host(
+                direction,
+                staging,
+                host_buffer,
+                staging_offsets,
+                host_offsets,
+                sizes,
+                device=device,
+                stream=target_stream,
+            )
+        else:
+            _copy_staging_host(
+                direction,
+                staging,
+                host_buffer,
+                staging_offsets,
+                host_offsets,
+                sizes,
+                device=device,
+                stream=target_stream,
+            )
+            _stage_cache_blocks_triton(
+                workspace._address_table,
+                geometry.device_rows,
+                block_rows_device,
+                staging,
+                stage_direction,
+                geometry_offset=geometry_offset,
+                num_geometry_rows=num_geometry_rows,
+                target_group=group_slice.group_index,
+                chunk_start=group_start + local_start,
+                chunk_blocks=chunk_blocks,
+                span_base=group_slice.span_base,
+                staged_block_bytes=group_slice.staged_block_bytes,
+                work_items=chunk_blocks * max_chunks,
+                use_words=use_words,
+                grid_cap=grid_cap,
+            )
 
-        for local_start in range(0, group_count, chunk_capacity):
-            local_end = min(local_start + chunk_capacity, group_count)
-            chunk_blocks = local_end - local_start
-            staging_offsets: list[int] = []
-            host_offsets: list[int] = []
-            sizes: list[int] = []
-            for local_index in range(chunk_blocks):
-                host_zero_based = int(host_ids[local_start + local_index]) - 1
-                host_parent, host_child = divmod(host_zero_based, packing)
-                host_block_offset = (
-                    host_parent * host_lcm_bytes + host_child * host_block_bytes
+    try:
+        for group_slice in active_slices:
+            group_start = int(group_offsets[group_slice.group_index])
+            group_end = int(group_offsets[group_slice.group_index + 1])
+            group_count = group_end - group_start
+            host_ids = host_block_rows[group_start:group_end, 1].tolist()
+            chunk_capacity = max(1, staging_bytes // group_slice.staged_block_bytes)
+            span_count = max(1, len(group_slice.spans))
+            sq_cap = max(1, _STAGED_MAX_CHUNK_DESCRIPTORS // span_count)
+            chunk_capacity = min(chunk_capacity, sq_cap)
+            if group_slice.packing > 1 and chunk_capacity >= group_slice.packing:
+                chunk_capacity -= chunk_capacity % group_slice.packing
+            span_base = group_slice.span_base
+            spans = group_slice.spans
+            packing = group_slice.packing
+            host_block_bytes = group_slice.host_block_bytes
+            use_words = (
+                group_slice.word_aligned_geometry
+                and (staging.data_ptr() & 3) == 0
+                and all(
+                    (device_buffers[buf_idx].data_ptr() & 3) == 0
+                    for buf_idx in group_slice.buffer_indices
                 )
-                staging_block_offset = local_index * group_slice.staged_block_bytes
-                for span_offset, span_bytes in spans:
-                    target_host_offset = host_block_offset + span_offset
-                    if target_host_offset + span_bytes > host_numel:
-                        raise IndexError(
-                            "staged cache transfer range lies outside Host buffer"
+            )
+            max_chunks = (
+                group_slice.max_word_chunks
+                if use_words
+                else group_slice.max_byte_chunks
+            )
+
+            for local_start in range(0, group_count, chunk_capacity):
+                local_end = min(local_start + chunk_capacity, group_count)
+                chunk_blocks = local_end - local_start
+                staging_offsets: list[int] = []
+                host_offsets: list[int] = []
+                sizes: list[int] = []
+                for local_index in range(chunk_blocks):
+                    host_zero_based = int(host_ids[local_start + local_index]) - 1
+                    host_parent, host_child = divmod(host_zero_based, packing)
+                    host_block_offset = (
+                        host_parent * host_lcm_bytes + host_child * host_block_bytes
+                    )
+                    staging_block_offset = local_index * group_slice.staged_block_bytes
+                    for span_offset, span_bytes in spans:
+                        target_host_offset = host_block_offset + span_offset
+                        if target_host_offset + span_bytes > host_numel:
+                            raise IndexError(
+                                "staged cache transfer range lies outside Host buffer"
+                            )
+                        staging_offset = staging_block_offset + (
+                            span_offset - span_base
                         )
-                    staging_offset = staging_block_offset + (span_offset - span_base)
-                    if (
-                        sizes
-                        and staging_offsets[-1] + sizes[-1] == staging_offset
-                        and host_offsets[-1] + sizes[-1] == target_host_offset
-                    ):
-                        sizes[-1] += span_bytes
-                    else:
-                        staging_offsets.append(staging_offset)
-                        host_offsets.append(target_host_offset)
-                        sizes.append(span_bytes)
+                        if (
+                            sizes
+                            and staging_offsets[-1] + sizes[-1] == staging_offset
+                            and host_offsets[-1] + sizes[-1] == target_host_offset
+                        ):
+                            sizes[-1] += span_bytes
+                        else:
+                            staging_offsets.append(staging_offset)
+                            host_offsets.append(target_host_offset)
+                            sizes.append(span_bytes)
 
-            if direction == "d2h":
-                _stage_cache_blocks_triton(
-                    workspace._address_table,
-                    geometry.device_rows,
-                    block_rows_device,
-                    staging,
-                    stage_direction,
-                    geometry_offset=geometry_offset,
-                    num_geometry_rows=num_geometry_rows,
-                    target_group=group_slice.group_index,
-                    chunk_start=group_start + local_start,
-                    chunk_blocks=chunk_blocks,
-                    span_base=span_base,
-                    staged_block_bytes=group_slice.staged_block_bytes,
-                    work_items=chunk_blocks * max_chunks,
-                    use_words=use_words,
-                    grid_cap=grid_cap,
-                )
-                _copy_staging_host(
-                    direction,
-                    staging,
-                    host_buffer,
-                    staging_offsets,
-                    host_offsets,
-                    sizes,
-                    device=device,
-                    stream=stream,
-                )
-            else:
-                _copy_staging_host(
-                    direction,
-                    staging,
-                    host_buffer,
-                    staging_offsets,
-                    host_offsets,
-                    sizes,
-                    device=device,
-                    stream=stream,
-                )
-                _stage_cache_blocks_triton(
-                    workspace._address_table,
-                    geometry.device_rows,
-                    block_rows_device,
-                    staging,
-                    stage_direction,
-                    geometry_offset=geometry_offset,
-                    num_geometry_rows=num_geometry_rows,
-                    target_group=group_slice.group_index,
-                    chunk_start=group_start + local_start,
-                    chunk_blocks=chunk_blocks,
-                    span_base=span_base,
-                    staged_block_bytes=group_slice.staged_block_bytes,
-                    work_items=chunk_blocks * max_chunks,
-                    use_words=use_words,
-                    grid_cap=grid_cap,
-                )
+                if ring:
+                    cur_stream = staging_buf.next_ring_stream(device)
+                    cur_stream.wait_event(chain_event)
+                    if prev_tail is not None:
+                        cur_stream.wait_event(prev_tail)
+                        prev_tail = None
+                    try:
+                        with device_module.stream(cur_stream):
+                            _run_chunk(
+                                cur_stream,
+                                group_slice=group_slice,
+                                group_start=group_start,
+                                local_start=local_start,
+                                chunk_blocks=chunk_blocks,
+                                max_chunks=max_chunks,
+                                use_words=use_words,
+                                staging_offsets=staging_offsets,
+                                host_offsets=host_offsets,
+                                sizes=sizes,
+                            )
+                    finally:
+                        chain_event = staging_buf.record_ring_tail(
+                            cur_stream, device_module
+                        )
+                else:
+                    _run_chunk(
+                        stream,
+                        group_slice=group_slice,
+                        group_start=group_start,
+                        local_start=local_start,
+                        chunk_blocks=chunk_blocks,
+                        max_chunks=max_chunks,
+                        use_words=use_words,
+                        staging_offsets=staging_offsets,
+                        host_offsets=host_offsets,
+                        sizes=sizes,
+                    )
+    finally:
+        if ring:
+            staging_buf.fence_ring_tail(caller_stream)
 
 
 def _validate_ranges(
