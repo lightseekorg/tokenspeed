@@ -409,6 +409,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 storage.read(&mut self.cache, id, object, &mut plan)?;
                 moved = true;
             }
+            moved |= !queries.is_empty();
             storage.query_misses(queries, &self.requests)?;
             if !plan.discard.is_empty() {
                 self.data_plane.apply_cache(plan)?;
@@ -421,6 +422,15 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             IDLE_WAIT
         } else if moved {
             Duration::ZERO
+        } else if let Some(deadline) = self
+            .storage
+            .as_ref()
+            .and_then(EmbeddingStorage::lookup_deadline)
+        {
+            // Storage cannot wake the frontend channel. Keep the final
+            // busy-wait interval for polling the query and GET across TP.
+            let remaining = Duration::from_micros(deadline.saturating_sub(round.now));
+            BUSY_WAIT.min(remaining.saturating_sub(BUSY_WAIT))
         } else {
             BUSY_WAIT
         };
@@ -1613,7 +1623,7 @@ mod tests {
                 .map(|rank| {
                     scope.spawn(move || {
                         let received = match rank.encode.intake.as_mut() {
-                            Some(intake) => intake.receive(Duration::ZERO),
+                            Some(intake) => intake.receive(rank.encode.wait),
                             None => Vec::new(),
                         };
                         !rank.encode.step(stop, received).unwrap()
@@ -1737,6 +1747,16 @@ mod tests {
         wait_us: u64,
         page_bytes: usize,
     ) -> std::sync::Weak<Vec<u8>> {
+        attach_storage_with_clock(rank, store, wait_us, page_bytes, ts_l3::monotonic_clock())
+    }
+
+    fn attach_storage_with_clock(
+        rank: &mut Rank,
+        store: Box<dyn ts_l3::Store>,
+        wait_us: u64,
+        page_bytes: usize,
+        clock: ts_l3::Clock,
+    ) -> std::sync::Weak<Vec<u8>> {
         use ts_l3::{
             ExecutorConfig, GroupLayout, HostBuffer, HostLayout, Namespace, StoragePressure,
         };
@@ -1773,7 +1793,7 @@ mod tests {
                 recovery_interval: Duration::from_secs(30),
                 clear_cache_drain_timeout: Duration::ZERO,
             },
-            ts_l3::monotonic_clock(),
+            clock,
         );
         let config = StorageConfig {
             widths: (8, 0),
@@ -1824,6 +1844,94 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "encoder did not drain");
         }
+    }
+
+    #[test]
+    fn lone_request_restores_with_a_one_millisecond_lookup_budget() {
+        use ts_l3::{HostBuffer, IoResult, MemoryStore, Range, Store, StoreError};
+
+        struct DelayedStore {
+            inner: Arc<MemoryStore>,
+            query: Mutex<()>,
+            get: Mutex<()>,
+        }
+
+        impl Store for DelayedStore {
+            fn failures_retire(&self) -> bool {
+                self.inner.failures_retire()
+            }
+            fn batch_exists(&self, keys: &[String]) -> Result<Vec<bool>, StoreError> {
+                let _guard = self.query.lock().unwrap();
+                self.inner.batch_exists(keys)
+            }
+            fn batch_get_into(
+                &self,
+                keys: &[String],
+                host: HostBuffer,
+                ranges: &[Range],
+            ) -> Result<IoResult, StoreError> {
+                let _guard = self.get.lock().unwrap();
+                self.inner.batch_get_into(keys, host, ranges)
+            }
+            fn batch_put_from(
+                &self,
+                keys: &[String],
+                host: HostBuffer,
+                ranges: &[Range],
+            ) -> Result<IoResult, StoreError> {
+                self.inner.batch_put_from(keys, host, ranges)
+            }
+            fn remove_by_prefix(&self, prefix: &str) -> bool {
+                self.inner.remove_by_prefix(prefix)
+            }
+            fn close(&self) {}
+        }
+
+        // No more frontend traffic. Charge the full receive timeout to the
+        // storage clock, independently of how quickly the workers run.
+        struct IdleIntake(Arc<Mutex<Duration>>);
+
+        impl Intake for IdleIntake {
+            fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>> {
+                *self.0.lock().unwrap() += wait;
+                Vec::new()
+            }
+        }
+
+        let store = Arc::new(MemoryStore::new());
+        let frames = ts_wire::encode_frames(&shared_image());
+        drain(&mut shared_ranks(&store, frames.clone(), &[0], 5_000_000));
+        assert_eq!(store.keys().len(), 2);
+
+        let mut reader = ranks(2, &[0], vec![vec![frames]]);
+        let delayed = Arc::new(DelayedStore {
+            inner: store,
+            query: Mutex::new(()),
+            get: Mutex::new(()),
+        });
+        let now = Arc::new(Mutex::new(Duration::ZERO));
+        let intake = IdleIntake(now.clone());
+        attach_storage_with_clock(
+            &mut reader[0],
+            Box::new(delayed.clone()),
+            1_000,
+            32,
+            Arc::new(move || now.lock().unwrap().as_secs_f64()),
+        );
+        assert!(run_round(&mut reader, false));
+        reader[0].encode.intake = Some(Box::new(intake));
+
+        // Make the first poll after each submission race ahead of the worker.
+        // Counting submission as progress alone would still lose the hit.
+        for gate in [&delayed.query, &delayed.get] {
+            let hold = gate.lock().unwrap();
+            assert!(run_round(&mut reader, false));
+            assert!(run_round(&mut reader, false));
+            drop(hold);
+            wait_for_io(&mut reader[0]);
+        }
+        drain(&mut reader);
+        assert_eq!(reader[0].log.lock().unwrap().restored, 1);
     }
 
     #[test]
@@ -2146,6 +2254,16 @@ mod tests {
         assert_eq!(rank.log.lock().unwrap().hits, [1, 2, 4]);
     }
 
+    fn wait_for_io(rank: &mut Rank) {
+        let storage = rank.encode.storage.as_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while storage.busy() {
+            assert!(Instant::now() < deadline);
+            storage.poll(vec![]).unwrap();
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn one_operation_credit_follows_the_get_until_dispatch() {
         let store = Arc::new(ts_l3::MemoryStore::new());
@@ -2162,15 +2280,6 @@ mod tests {
             .encode
             .step(false, vec![ts_wire::encode_frames(&next)])
             .unwrap();
-        let wait_for_io = |rank: &mut Rank| {
-            let storage = rank.encode.storage.as_mut().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while storage.busy() {
-                assert!(Instant::now() < deadline);
-                storage.poll(vec![]).unwrap();
-                std::thread::yield_now();
-            }
-        };
         wait_for_io(&mut ranks[0]);
         run_round(&mut ranks, false);
         wait_for_io(&mut ranks[0]);

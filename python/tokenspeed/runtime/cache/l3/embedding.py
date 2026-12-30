@@ -142,10 +142,16 @@ def embedding_l3(
         args.weight_version,
         processor,
         cache.device_bytes,
+        host.page_count,
+        scheduler.max_operations,
         scheduler.max_host_blocks,
         scheduler.max_keys_per_operation,
         scheduler.wait_timeout_us,
         scheduler.ready_timeout_us,
+        tuple(
+            (p.queued_operations, p.queued_bytes, p.oldest_operation_us)
+            for p in (scheduler.pressure_high, scheduler.pressure_low)
+        ),
         widths,
         dtype,
     )

@@ -357,6 +357,9 @@ The store uses the [KV L3 connection and worker settings](../configuration/cache
 Under `async`, the encoder counts whole embeddings and Host pages. It
 rejects the KV-only options `min_prefetch_tokens`, `max_prefetch_tokens`,
 `metadata_entries` and `clear_cache_drain_timeout_ms`.
+Within each TP group, startup checks that ranks agree on L1 capacity,
+L2 page count, operation and page limits, timeouts and both pressure
+thresholds for queue length, queued bytes and oldest operation age.
 `wait_timeout_ms` limits the lookup (default 50 ms).
 `ready_timeout_ms` limits how long a complete read waits for a send slot
 (default 20 ms). Lookups begin once the prefill destinations are ready.

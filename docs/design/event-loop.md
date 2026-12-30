@@ -788,7 +788,11 @@ cancel independently. Every rank reads complete objects into its own L2 pages.
 Concurrent requests for the same key can share an in-flight read. After
 a successful vote every rank uses the shared result, replacing any older
 local copy. The readiness exchange includes the leader clock and each rank's
-result. A failed page or deadline sends all ranks to the tower. If the
+result. Storage completions cannot wake the frontend channel. After
+submitting a query or read, TP0 polls immediately. It skips frontend
+waits during the final millisecond of the earliest pending lookup,
+including while another rank finishes a read.
+A failed page or deadline sends all ranks to the tower. If the
 executor rejects a submitted operation, the loop reports the protocol
 error and stops. Reads reserve pages after batch selection to preserve
 the voted local hits.

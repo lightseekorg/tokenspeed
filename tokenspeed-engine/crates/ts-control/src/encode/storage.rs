@@ -270,6 +270,16 @@ impl EmbeddingStorage {
         !self.jobs.is_empty() || !self.copies.is_empty()
     }
 
+    pub(super) fn lookup_deadline(&self) -> Option<u64> {
+        // A locally loaded GET can still be waiting for another TP rank.
+        // Ready entries wait for a send slot, detached jobs only for retirement.
+        self.lookups
+            .values()
+            .filter(|lookup| !matches!(lookup.phase, Phase::Ready(_) | Phase::Miss))
+            .map(|lookup| lookup.deadline)
+            .min()
+    }
+
     pub(super) fn vote(&self, id: u64) -> Vote {
         // Vote even before the first lookup so no peer starts work for a
         // shared miss that this rank can no longer serve.

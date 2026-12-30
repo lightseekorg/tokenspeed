@@ -554,7 +554,8 @@ def test_encoder_store_reuses_complete_pages_across_replicas(tmp_path, monkeypat
     peers = []
 
     def gather(results, local, *, group):
-        peers.append(local)
+        if not peers:
+            peers.append(local)
         results[:] = [peers[0], local]
 
     with monkeypatch.context() as patch:
@@ -562,6 +563,23 @@ def test_encoder_store_reuses_complete_pages_across_replicas(tmp_path, monkeypat
         patch.setattr(torch.distributed, "get_rank", lambda group: len(peers))
         patch.setattr(torch.distributed, "all_gather_object", gather)
         settings(writer, options, group=object())
+        settings(reader, options, group=object())
+        # Vary each limit independently of the derived defaults.
+        for override in (
+            {"max_operations": 16},
+            {"queue_high_operations": 9},
+            {"queue_low_operations": 3},
+            {"queue_high_bytes": 512 * 1024**2},
+            {"queue_low_bytes": 64 * 1024**2},
+            {"operation_high_age_ms": 600},
+            {"operation_low_age_ms": 200},
+        ):
+            with pytest.raises(ValueError, match="budgets"):
+                settings(reader, {**options, "async": override}, group=object())
+        with pytest.raises(ValueError, match="budgets"):
+            settings(
+                replica(6), {**options, "async": {"max_host_blocks": 2}}, group=object()
+            )
         patch.setattr(args, "weight_version", "v2")
         with pytest.raises(ValueError, match="weight version"):
             settings(reader, options, group=object())
