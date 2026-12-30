@@ -52,6 +52,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from tokenspeed.runtime.layers.logits_processor_output import DeferredLogitsOutput
+
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.forward_context import ForwardContext
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
@@ -120,7 +122,24 @@ class NanGuard:
         """
         logits_output._deferred_nan_audit = None
         logits = logits_output.next_token_logits
-        if logits is None or logits.shape[0] == 0:
+        if logits is None:
+            if isinstance(logits_output, DeferredLogitsOutput):
+                if (
+                    self._supports_deferred_logits_audit
+                    and ctx.num_extends == 0
+                    and ctx.bs > 0
+                    and logits_output.input_token_logprobs is None
+                    and logits_output.next_token_ids is None
+                    and logits_output.vocab_shard is None
+                    and logits_output.can_defer_nan_audit(ctx)
+                ):
+                    logits_output._deferred_nan_audit = (self, ctx)
+                    return
+                logits_output.materialize()
+                logits = logits_output.next_token_logits
+            if logits is None or logits.shape[0] == 0:
+                return
+        elif logits.shape[0] == 0:
             return
         if (
             self._supports_deferred_logits_audit
