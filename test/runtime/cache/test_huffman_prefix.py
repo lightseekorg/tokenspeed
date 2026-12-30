@@ -28,6 +28,11 @@ from pathlib import Path
 import pytest
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=90, suite="runtime-1gpu")
+
 # Two 64-token codec pages per block exercise partial tail returns.
 _BLOCK_TOKENS = 128
 

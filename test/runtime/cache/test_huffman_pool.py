@@ -28,6 +28,11 @@ from pathlib import Path
 import pytest
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=45, suite="runtime-1gpu")
+
 
 def _check_pool(tokens, channels):
     from tokenspeed_kernel.platform import current_platform
