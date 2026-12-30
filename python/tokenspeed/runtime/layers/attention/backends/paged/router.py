@@ -1101,19 +1101,17 @@ class CacheGroupRouter(AttentionBackend):
         decode_seq_lens, request_lens = buffers
         if not decode_seq_lens.is_cuda:
             return None
-        i = self._draft_history_index()
-        page_table = self.stacks.tables[i]
-        decode_locs = self.stacks.decode_locs[i]
-        if page_table.shape[1] == 0:
+        view = self.draft_history_view()
+        if view.table.shape[1] == 0:
             return None
         return DraftStepTargets(
             decode_seq_lens=decode_seq_lens,
             request_lens=request_lens,
             min_seq_len=leaf.spec_num_tokens,
             max_context_len=leaf.max_context_len,
-            decode_locs=decode_locs,
-            page_table=page_table,
-            page_size=int(self.stacks.page_sizes_cpu[i]),
+            decode_locs=self.stacks.decode_locs[self._draft_history_index()],
+            page_table=view.table,
+            page_size=view.page_size,
         )
 
     def finish_fused_draft_step_locations(self, bs: int, num_tokens: int) -> None:

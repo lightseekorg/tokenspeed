@@ -461,11 +461,11 @@ def test_an_fp8_server_keeps_the_drafts_cache_bf16_unless_trtllm_attends(
 
 
 def test_each_request_of_a_block_forward_reads_its_own_length() -> None:
-    """Under block decode the leaf keeps one cache-seqlens entry per block
-    position (``block_decode_expansion`` a request), so the launches' per
-    request lengths are every expansion-th entry: with two requests decoding
-    together, the second reads its own length, not the first request's
-    broadcast copy. One request's length stays a view (no copy on C1)."""
+    """Under block decode the leaf keeps one length per block position
+    (``block_decode_expansion`` a request) and one per request. The launches
+    read the latter: with two requests decoding together, the second reads
+    its own length, not the first request's broadcast copy. Both row counts
+    are views of one buffer (no copy)."""
     spec = MHAConfig(
         backend_name="mha",
         num_attention_heads=8,
@@ -494,10 +494,10 @@ def test_each_request_of_a_block_forward_reads_its_own_length() -> None:
     assert request_seq_lens(leaf, 2).tolist() == [100, 3000]
     one = request_seq_lens(leaf, 1)
     assert one.tolist() == [100]
-    assert one.data_ptr() == leaf.decode_seq_lens_buffer.data_ptr()
     # A captured layer keeps the same views across forwards. Exercise
     # clamping and the update from a smaller preceding batch.
     pair = request_seq_lens(leaf, 2)
+    assert one.data_ptr() == pair.data_ptr()
     leaf.fill_block_decode_seq_lens(1, torch.tensor([44], dtype=torch.int32))
     assert one.tolist() == [44]
     assert pair.tolist() == [44, 3000]

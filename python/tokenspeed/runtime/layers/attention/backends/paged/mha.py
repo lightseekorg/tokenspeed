@@ -492,7 +492,7 @@ class MHAAttnBackend(PagedAttentionBackend):
 
     def block_request_lengths(self, bs: int) -> torch.Tensor:
         """Return contiguous block-end lengths, one per request in this forward."""
-        if self._block_end_lens is None or bs == 1:
+        if self._block_end_lens is None:
             return self.decode_seq_lens_buffer[:bs]
         return self._block_end_lens[:bs]
 

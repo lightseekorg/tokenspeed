@@ -164,5 +164,22 @@ def test_prefill_context_write_does_not_require_decode_window():
     assert writes[0][3] == {"decode_only": False}
 
 
+def test_decode_context_write_takes_the_window_of_this_round():
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    drafter = DFlash.__new__(DFlash)
+    drafter.spec_num_tokens = drafter.draft_query_width = 4
+    window = torch.arange(128, 136)
+    drafter.attn_backend = SimpleNamespace(decode_window_locations=lambda: window)
+    ctx = SimpleNamespace(
+        adaptive_verify_layout=None, bs=2, num_extends=0, input_num_tokens=8
+    )
+    assert drafter._context_cache_locations(ctx) is window
+    # The router still holds a round of two requests.
+    ctx.bs, ctx.input_num_tokens = 1, 4
+    with pytest.raises(RuntimeError, match="8 verify slots for 4 target rows"):
+        drafter._context_cache_locations(ctx)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

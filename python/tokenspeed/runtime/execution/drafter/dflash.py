@@ -1096,8 +1096,13 @@ class DFlash(BaseDrafter):
             # The draft router still holds this round's verify slots. The
             # proposal replaces them on the same stream after the context write.
             window = backend.decode_window_locations()
-            if window.numel() == ctx.input_num_tokens:
-                return window
+            if window.numel() != ctx.input_num_tokens:
+                raise RuntimeError(
+                    f"the draft router holds {window.numel()} verify slots for "
+                    f"{ctx.input_num_tokens} target rows: its decode metadata was "
+                    "not refreshed for this round"
+                )
+            return window
         first = ctx.input_num_tokens - (ctx.bs - ctx.num_extends) * width
         # Extend requests resolve stale non-negative starts; their slots are dropped.
         starts = self.context_starts_buf[: ctx.bs]

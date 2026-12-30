@@ -1109,6 +1109,48 @@ def test_unbound_selector_refuses_to_publish_a_greedy_chain():
         )
 
 
+@pytest.mark.parametrize(
+    "prefill_only, points, ngram, launches",
+    [
+        (False, True, False, ["load"]),
+        (False, True, True, []),
+        (True, True, False, ["publish"]),
+        (True, False, False, []),
+    ],
+)
+def test_input_window_warmup_follows_the_role(
+    monkeypatch, prefill_only, points, ngram, launches
+):
+    """A prefill-only worker publishes proposals but never reads a window."""
+    from tokenspeed.runtime.execution import model_executor
+
+    seen = []
+    publish = model_executor.publish_point_window
+
+    def record_publish(slots, window, future, samples, ready):
+        seen.append("publish")
+        publish(slots, window, future, samples, ready)
+        assert (window.dtype, window.shape) == (torch.int32, (1, N))
+
+    monkeypatch.setattr(model_executor, "publish_point_window", record_publish)
+    monkeypatch.setattr(
+        model_executor, "load_decode_window", lambda *a, **kw: seen.append("load")
+    )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.config = SimpleNamespace(prefill_only=prefill_only)
+    states = executor.runtime_states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cpu")
+    if points:
+        states.init_point_proposals(N)
+    executor.input_buffers = SimpleNamespace(
+        ngram_previous_tokens_buf=torch.zeros(1) if ngram else None
+    )
+    before = states.future_input_map.clone(), states.spec_candidates_ready.clone()
+    executor._warmup_input_windows(torch.full((1,), POOL, dtype=torch.int64))
+    assert seen == launches
+    assert torch.equal(states.future_input_map, before[0])
+    assert torch.equal(states.spec_candidates_ready, before[1])
+
+
 def _executor_config(spec_algo: str | None) -> ModelExecutorConfig:
     """Build a chain-drafting executor config with speculative sampling on."""
     return ModelExecutorConfig(

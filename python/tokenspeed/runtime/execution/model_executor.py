@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.metadata import (
     expand_block_table_rows,
     fuses_admission_rows,
     load_decode_window,
+    publish_point_window,
     stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramNextInputs, commit_ngram_inputs
@@ -1667,6 +1668,30 @@ class ModelExecutor:
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)
 
+    def _warmup_input_windows(self, padding_slots: torch.Tensor) -> None:
+        """Warm the launches that pass drafted windows between forwards."""
+        windows = self.runtime_states.future_input_map
+        if self.config.prefill_only:
+            # Its first completed prompt publishes a proposal outside the
+            # prefill graph, and no decode warmup reaches that launch.
+            if self.runtime_states.point_proposals:
+                publish_point_window(
+                    torch.zeros_like(padding_slots),
+                    torch.zeros_like(windows[:1]),
+                    torch.zeros_like(windows[:1]),
+                    torch.zeros_like(windows[:1, 1:]),
+                    torch.zeros((1,), dtype=torch.bool, device=windows.device),
+                )
+            return
+        if self.input_buffers.ngram_previous_tokens_buf is None:
+            load_decode_window(
+                padding_slots,
+                windows,
+                torch.empty_like(windows[:1]),
+                input_vocab_size=self.runtime_states.input_vocab_size,
+                vocab_size=self.runtime_states.vocab_size,
+            )
+
     def _warmup_runtime_and_scheduler_kernels(self) -> None:
         """Warm the kernels the dummy forwards never reach.
 
@@ -1737,15 +1762,7 @@ class ModelExecutor:
         padding_slots = torch.full(
             (1,), padding_index, dtype=torch.int64, device=device
         )
-        if ib.ngram_previous_tokens_buf is None:
-            windows = self.runtime_states.future_input_map
-            load_decode_window(
-                padding_slots,
-                windows,
-                torch.empty_like(windows[:1]),
-                input_vocab_size=self.runtime_states.input_vocab_size,
-                vocab_size=self.runtime_states.vocab_size,
-            )
+        self._warmup_input_windows(padding_slots)
         decode_widths = {1}
         if self.drafter is not None:
             decode_widths.add(self.drafter.spec_num_tokens)
