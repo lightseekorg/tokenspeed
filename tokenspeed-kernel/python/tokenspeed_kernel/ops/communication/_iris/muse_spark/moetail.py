@@ -694,8 +694,8 @@ def iris_parts_lamport_allgather_muse_moetail(
     and pushes through the Lamport mailbox; reducers wait, update the residual
     and norm, and optionally emit the per-row FP8 E4M3 copy in one launch.
     Grid ``(cdiv(M, BLOCK_M) * (LOCAL_WIDTH // OUTPUTS) + M,)`` with 16 waves;
-    for TP4 ``LOCAL_WIDTH=2048, OUTPUTS=64, BLOCK_M=64``, ``M <= 160`` needs at
-    most ``96 + 160 = 256`` CTAs (all resident simultaneously on 256 CUs).
+    for TP4 ``LOCAL_WIDTH=2048, OUTPUTS=64, BLOCK_M=64``, ``M <= 152`` needs at
+    most ``96 + 152 = 248`` CTAs (all resident simultaneously on 256 CUs).
     """
     NUM_WARPS: gl.constexpr = 16
     COL_TILES: gl.constexpr = LOCAL_WIDTH // OUTPUTS

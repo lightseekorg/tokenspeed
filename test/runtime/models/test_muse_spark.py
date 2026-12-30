@@ -1885,6 +1885,19 @@ def test_layer_boundaries_write_an_fp8_copy_only_where_it_is_read(
     )
 
 
+@pytest.mark.parametrize(
+    "mode", ["post_norm_residual_pre_norm", "post_norm_residual_pre_norm_fp8"]
+)
+def test_an_override_of_either_boundary_form_is_seen(mode) -> None:
+    """The fused MLP boundary gives way to an override of either form."""
+    from tokenspeed_kernel.selection import kernel_override
+
+    assert not module._residual_boundary_overridden()
+    with kernel_override("residual", mode, "chosen"):
+        assert module._residual_boundary_overridden()
+    assert not module._residual_boundary_overridden()
+
+
 def test_weight_update_is_refused_with_dense_fp8_copies(
     bf16_default_dtype, monkeypatch: pytest.MonkeyPatch
 ) -> None:

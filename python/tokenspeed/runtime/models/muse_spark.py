@@ -468,6 +468,15 @@ def _prepare_owned_projections(
     )
 
 
+def _residual_boundary_overridden() -> bool:
+    """Whether an override picks a kernel for the MLP boundary, with or without
+    its FP8 rows. The boundary that projects and gathers must then not run."""
+    return any(
+        resolve_kernel_override("residual", mode, None) is not None
+        for mode in ("post_norm_residual_pre_norm", "post_norm_residual_pre_norm_fp8")
+    )
+
+
 def _gemm_dispatch_required() -> bool:
     """Whether an explicit kernel or numerics policy owns dense projection."""
     return (
@@ -3395,8 +3404,7 @@ class MuseSparkDecoderLayer(nn.Module):
             and projection.replicated
             and not projection.gather_column_view
             and not _gemm_dispatch_required()
-            and resolve_kernel_override("residual", "post_norm_residual_pre_norm", None)
-            is None
+            and not _residual_boundary_overridden()
             and self.iris_state.can_gemv_all_gather_boundary(
                 mlp_input.shape[0],
                 projection.weight,

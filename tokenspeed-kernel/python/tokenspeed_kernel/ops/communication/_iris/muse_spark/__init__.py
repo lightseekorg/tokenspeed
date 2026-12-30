@@ -188,9 +188,10 @@ _MUSE_COLUMN_NORM_PROGRAMS = 256
 # Decode rows whose post-expert tail projects in the gather's senders (column
 # GEMV) at TP8/TP4. Rows match the single-row tail bit for bit within 1-8 rows.
 _MUSE_MOETAIL_MAX_ROWS = 8
-# TP4 post-expert column shard (2048 cols) fits 160 rows in lamport_capacity
-# (80 * 4096 = 327,680 elements) with zero extra heap; senders use 64-row blocks.
-_MUSE_MOETAIL_TP4_MAX_ROWS = 160
+# Most rows of the tail at TP4, where every smaller count that was timed gained
+# over projecting the replicated weight and 160 rows lost. They fit the present
+# Lamport mailbox. The partials' senders take blocks of 64 rows.
+_MUSE_MOETAIL_TP4_MAX_ROWS = 152
 _MUSE_MOETAIL_PARTS_BLOCK_M = 64
 
 
@@ -3566,7 +3567,9 @@ class MuseIrisState:
             return _MoetailProjection.COLUMNS if bucket_fits else None
         fits = (
             rows <= _MUSE_MOETAIL_TP4_MAX_ROWS
-            and rows * local_width <= reduction.lamport_capacity
+            # A sender block is at least one whole mailbox block of rows.
+            and max(rows, _MUSE_MOETAIL_PARTS_BLOCK_M) * local_width
+            <= reduction.lamport_capacity
             and supports_gluon_mm_a16w16_skinny_parts_gfx950(
                 rows, local_width, _MUSE_ROUTE_WIDTH
             )
@@ -3669,7 +3672,7 @@ class MuseIrisState:
         ``_MUSE_MOETAIL_MAX_ROWS`` rows each row matches the replicated
         single-row GEMV; 9-32 rows match the replicated decode GEMM; TP8
         33-64 rows project each rank's column shard via ``gemm.mm``; TP4
-        33-160 rows project each rank's 2,048-column shard via skinny
+        33-152 rows project each rank's 2,048-column shard via skinny
         ``SPLIT_K=8`` partials summed inside the Lamport push. When
         ``write_fp8`` is True (requires ``pre_weight`` and
         ``gemv_all_gather_boundary_writes_fp8(rows)``),

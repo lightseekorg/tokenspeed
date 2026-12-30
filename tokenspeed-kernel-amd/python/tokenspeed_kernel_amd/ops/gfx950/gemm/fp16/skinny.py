@@ -477,7 +477,7 @@ _SKINNY_PARTS_CONFIGS: dict[tuple[int, int], _SkinnyConfig] = {
     # A 4096-wide latent projected to a quarter of an 8192-wide hidden state
     # (Muse TP4 post-expert column shard): 256 programs per row tile
     # (32 N-tiles x 8 K-splits).
-    (2048, 4096): _SkinnyConfig(split_k=8, num_xcds=8, first_m=33, last_m=160),
+    (2048, 4096): _SkinnyConfig(split_k=8, num_xcds=8, first_m=33, last_m=152),
 }
 
 

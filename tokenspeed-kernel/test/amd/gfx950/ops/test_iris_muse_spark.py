@@ -3377,7 +3377,7 @@ def _muse_moetail_worker(rank, world_size, device):
     Up to 8 rows the senders project (column GEMV) and match per-row
     single-row GEMVs; 9-32 rows take a column-shard decode GEMM first and match
     the replicated decode GEMM. Past 32 rows each rank projects its column shard
-    first: TP8 up to 64 rows via ``gemm.mm``, TP4 up to 160 rows via the skinny
+    first: TP8 up to 64 rows via ``gemm.mm``, TP4 up to 152 rows via the skinny
     GEMM's split-K partials, which the senders sum. TP4 also writes the FP8 rows
     past 32 rows. Row counts cover every TP8 power-of-two bucket and odd counts.
     Two layers alternate weights and next norms, one rank lags, row counts
@@ -3404,9 +3404,9 @@ def _muse_moetail_worker(rank, world_size, device):
     counts = (
         (1, 2, 3, 4, 5, 8, 9, 13, 16, 17, 24, 32, 33, 40, 48, 56, 64)
         if world_size == 8
-        else (1, 8, 16, 32, 33, 40, 48, 64, 80, 96, 128, 136, 144, 160)
+        else (1, 2, 4, 8, 9, 16, 32, 33, 40, 48, 64, 80, 96, 128, 136, 144, 152)
     )
-    over = 65 if world_size == 8 else 161
+    over = 65 if world_size == 8 else 153
     assert not state.can_gemv_all_gather_boundary(
         over,
         weights[0],
@@ -3665,6 +3665,13 @@ def _muse_moetail_worker(rank, world_size, device):
         assert [
             rows for rows in counts if state.gemv_all_gather_boundary_writes_fp8(rows)
         ] == [rows for rows in counts if rows > 32]
+        # A mailbox of 40 rows cannot hold the partials senders' 64-row block.
+        capacity = reduction.lamport_capacity
+        reduction.lamport_capacity = 40 * 2048
+        assert not state.gemv_all_gather_boundary_writes_fp8(40)
+        reduction.lamport_capacity = 64 * 2048
+        assert state.gemv_all_gather_boundary_writes_fp8(40)
+        reduction.lamport_capacity = capacity
 
     # Production-equivalent first eager calls across all column-shard widths
     # must trigger zero Triton/Gluon compilations across gather and GEMMs.

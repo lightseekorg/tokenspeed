@@ -357,16 +357,16 @@ wait. Each head owner receives FP8 Q/K/V and writes K and V to its cache.
 
 For TP4 decode post-expert tails (`moetail.py`), each rank projects only its
 2,048-column shard of the replicated `[8192, 4096]` `post_expert_proj` weight
-(16.78 MiB vs 67.11 MiB) and gathers columns through the existing one-shot
-Lamport mailbox (`lamport_capacity = 327,680`, fitting up to 160 rows with no
+(16 MiB vs 64 MiB) and gathers columns through the existing one-shot
+Lamport mailbox (`lamport_capacity = 327,680`, room for 160 rows, so no
 extra heap) fused with `post_norm_residual_pre_norm`: 1-8 rows use
 the fused column GEMV, 9-32 rows use the bitwise column-shard decode GEMM, and
-33-160 rows run `launch_gluon_mm_a16w16_skinny_parts_gfx950` (`SPLIT_K=8`) into
+33-152 rows run `launch_gluon_mm_a16w16_skinny_parts_gfx950` (`SPLIT_K=8`) into
 `iris_parts_lamport_allgather_muse_moetail` (64-row sender blocks, <= 256 CTAs),
 which can also write the next attention input's FP8 rows (`WRITE_FP8=True`,
 bit-exact with `fp8_row_codes`). Short prompt chunks of these row counts take
 the same path.
-At 33-160 rows the column-shard `SPLIT_K=8` GEMM changes summation order
+At 33-152 rows (more were slower) the column-shard `SPLIT_K=8` GEMM changes summation order
 relative to the replicated full-width projection.
 
 ## Heap configuration
