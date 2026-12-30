@@ -841,7 +841,7 @@ def test_qwen_ordinary_decode_reserves_no_verify_window(monkeypatch, retained):
     )
     monkeypatch.setattr(
         "tokenspeed_kernel.ops.attention.gdn.gdn_replay_commit_supported",
-        lambda dtype: True,
+        lambda dtype, *, num_householder, decay_lower_bound: True,
     )
     server_args = ServerArgs(model="unused")
     assert server_args.speculative_algorithm is None
