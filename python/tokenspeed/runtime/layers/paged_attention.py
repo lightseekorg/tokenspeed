@@ -465,6 +465,25 @@ class PagedAttention(nn.Module):
             override=None,
         )
 
+    def prologue_request(
+        self, rows: torch.Tensor, positions: torch.Tensor | None, ctx: ForwardContext
+    ) -> dict[str, object]:
+        """This layer's head steps, cache target and query dtype for ``rows``.
+
+        The keywords ``gqa_prologue`` takes, for a kernel that folds another
+        step into the prologue; pass its query to :meth:`forward` without K
+        and V.
+        """
+        norm, rotary = self._steps(positions)
+        return {
+            "norm": norm,
+            "rotary": rotary,
+            "cache": self._write_target(rows, ctx),
+            "query_dtype": ctx.attn_backend.query_dtype(
+                self, ctx.forward_mode, rows.dtype
+            ),
+        }
+
     def _steps(
         self, positions: torch.Tensor | None
     ) -> tuple[HeadNorm | None, Rotary | None]:
