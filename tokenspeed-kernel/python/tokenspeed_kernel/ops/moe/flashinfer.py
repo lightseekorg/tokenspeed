@@ -2552,7 +2552,7 @@ if platform.is_nvidia:
             )
         if routing is not None:
             x_quant, scales = _quantize_routed_input(
-                w, x, topk_ids, routing, enable_pdl
+                w, x, topk_ids, routing, enable_pdl, None
             )
             x_scale = scales.view(torch.float8_e4m3fn)
         elif precision == "bf16":
@@ -3244,7 +3244,7 @@ if platform.is_nvidia:
             "MXFP8", functools.partial(_quantize_mxfp4_situ_input, w)
         )
 
-    def _quantize_routed_input(w, x, topk_ids, routing, enable_pdl):
+    def _quantize_routed_input(w, x, topk_ids, routing, enable_pdl, route_weights):
         num_experts, local_experts, local_expert_offset = _local_expert_range(w)
         data = x[0] if isinstance(x, tuple) else x
         quantize_routing = select_kernel(
@@ -3260,6 +3260,7 @@ if platform.is_nvidia:
             num_local_experts=local_experts,
             routing=routing,
             enable_pdl=enable_pdl,
+            route_weights=route_weights,
         )
 
     _warmed_swiglu_routes: set[tuple] = set()
@@ -3296,7 +3297,7 @@ if platform.is_nvidia:
                 )
                 if slot is not None:
                     _quantize_routed_input(
-                        w, values[:rows], ids[:rows], slot, enable_pdl
+                        w, values[:rows], ids[:rows], slot, enable_pdl, None
                     )
         _warmed_swiglu_routes.add(key)
 
@@ -3456,16 +3457,30 @@ if platform.is_nvidia:
 
         # Precomputed routes are planned beside the quantize; the expert call runs only its GEMMs.
         routing = None
+        # FP32 weights (as an all-to-all delivers them): the plan rounds them into the BF16 the experts read.
+        route_weights = None
         if use_precomputed_topk and not is_autotuning():
             topk_ids = topk_ids.to(torch.int32).contiguous()
-            topk_weights = topk_weights.to(torch.bfloat16).contiguous()
+            if topk_weights.dtype == torch.float32:
+                route_weights = topk_weights.contiguous()
+                topk_weights = torch.empty_like(route_weights, dtype=torch.bfloat16)
+            else:
+                topk_weights = topk_weights.to(torch.bfloat16).contiguous()
             routing = _mxfp4_routing_slot(
                 w, x, topk_ids, topk_weights, output, do_finalize, ActivationType.Situ
             )
+            if routing is None and route_weights is not None:
+                topk_weights.copy_(route_weights)
+                route_weights = None
         if routing is not None:
             # A prequantized pair only has its routes planned.
             x, x_scale = _quantize_routed_input(
-                w, (x, x_scale) if prequantized else x, topk_ids, routing, enable_pdl
+                w,
+                (x, x_scale) if prequantized else x,
+                topk_ids,
+                routing,
+                enable_pdl,
+                (route_weights, topk_weights) if route_weights is not None else None,
             )
         elif not prequantized:
             x, x_scale = _mxfp8_quantize_situ_rows(x, hidden_padded, enable_pdl)

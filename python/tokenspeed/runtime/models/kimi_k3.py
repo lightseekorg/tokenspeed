@@ -4158,7 +4158,8 @@ class KimiLinearMoE(nn.Module):
                 routed_input, topk_ids, received_weights = self.moe_alltoall.dispatch(
                     routed_input, topk_ids, topk_weights.float(), max_tokens
                 )
-                topk_weights = received_weights.to(self.experts.topk_weights_dtype)
+                # The experts take the transport's FP32 weights; their route plan rounds them.
+                topk_weights = received_weights
             else:
                 prequantized = isinstance(routed_input, tuple)
                 payloads = (

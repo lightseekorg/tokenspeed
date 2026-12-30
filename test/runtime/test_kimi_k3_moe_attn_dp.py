@@ -372,7 +372,11 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             routed = latent.reshape(-1, width)
         torch.testing.assert_close(routed, latent.reshape(-1, width))
         torch.testing.assert_close(routing.topk_ids, ids.reshape(-1, 2))
-        torch.testing.assert_close(routing.topk_weights, weights.reshape(-1, 2))
+        # Through the all-to-all the experts take its FP32 weights.
+        torch.testing.assert_close(
+            routing.topk_weights,
+            weights.reshape(-1, 2).float() if use_alltoall else weights.reshape(-1, 2),
+        )
         return routed * (rank + 1)
 
     def scatter(partial, *, group):
@@ -443,7 +447,6 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             plan={"weight_dtype": "nvfp4" if nvfp4 else "unquant"},
             w13_input_scale_quant=quant_scale,
             input_quantizer=None,
-            topk_weights_dtype=weights_dtype,
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
@@ -627,11 +630,14 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
             assert routed is received_pair
         else:
             torch.testing.assert_close(routed, latent.reshape(-1, width))
-        assert routing.topk_weights.dtype == torch.bfloat16
-        assert torch.equal(
-            routing.topk_weights.view(torch.int16),
-            weights.reshape(-1, 2).view(torch.int16),
-        )
+        if use_alltoall:
+            assert torch.equal(routing.topk_weights, weights.reshape(-1, 2).float())
+        else:
+            assert routing.topk_weights.dtype == torch.bfloat16
+            assert torch.equal(
+                routing.topk_weights.view(torch.int16),
+                weights.reshape(-1, 2).view(torch.int16),
+            )
         return latent.reshape(-1, width)
 
     def scatter(partial, *, group):
@@ -676,7 +682,6 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         experts=SimpleNamespace(
             plan={"weight_dtype": "mxfp4"},
             input_quantizer=MoEInputQuantizer("MXFP8", quantize_input),
-            topk_weights_dtype=torch.bfloat16,
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
@@ -884,7 +889,6 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             experts=SimpleNamespace(
                 plan={"weight_dtype": "unquant"},
                 input_quantizer=None,
-                topk_weights_dtype=torch.float32,
                 prepare_mega_moe_inputs=lambda *args: None,
                 input_buffers=lambda rows, max_rows: (
                     torch.empty(rows, 2),

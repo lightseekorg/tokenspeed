@@ -250,6 +250,37 @@ def test_routing_slot_plans_an_expert_repeated_within_rows(
     _assert_slot_matches(slot, ref)
 
 
+@pytest.mark.parametrize("prequantized", [False, True])
+@pytest.mark.parametrize(("rows", "tile"), [(7, 8), (512, 32), (1024, 32), (2048, 64)])
+def test_route_plan_rounds_fp32_weights_into_the_experts_bf16(rows, tile, prequantized):
+    ids, _ = _routes(rows, 16, 896, seed=rows)
+    ids[0, -1] = -1
+    generator = torch.Generator(device="cuda").manual_seed(rows + 5)
+    weights = torch.randn(rows, 16, device="cuda", generator=generator)
+    # Halfway cases and the smallest subnormals round to nearest even, as a cast does.
+    weights[0, :4] = torch.tensor([1.00390625, 1.01171875, 9.2e-41, -3.0e-39])
+    out = torch.full((rows, 16), float("nan"), dtype=torch.bfloat16, device="cuda")
+    slot = _slot(rows, 16, 896, tile, out)
+    x = _activations(rows, 256, seed=3)
+    if prequantized:
+        x_fp8, x_scale = mxfp8_quantize(x, False, alignment=256)
+        x = (x_fp8.reshape(rows, 256), x_scale.view(torch.uint8).reshape(rows, -1))
+    triton_mxfp8_quantize_routing(
+        x,
+        ids,
+        num_experts=896,
+        local_expert_offset=0,
+        num_local_experts=896,
+        routing=slot,
+        enable_pdl=False,
+        route_weights=(weights, out),
+    )
+    assert torch.equal(
+        out.view(torch.int16), weights.to(torch.bfloat16).view(torch.int16)
+    )
+    _assert_slot_matches(slot, _reference_plan(ids, 896, 0, 896, tile))
+
+
 def _assert_slot_matches(slot, ref):
     total, ctas = ref["total"], ref["ctas"]
     assert int(slot.total_num_padded_tokens[0]) == total
@@ -434,6 +465,30 @@ def test_situ_apply_with_planned_routes_matches_flashinfer_routing(
     monkeypatch.setattr(flashinfer_moe, "mxfp8_quantize", unplanned)
     actual = flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_apply(
         {}, x, w, None, topk_weights=weights, topk_ids=ids, do_finalize=do_finalize
+    )
+    _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
+
+
+@pytest.mark.parametrize(("rows", "repeated"), _APPLY_ROUTES)
+@pytest.mark.parametrize("do_finalize", [True, False])
+def test_situ_apply_takes_fp32_weights_as_their_bf16_rounding(
+    k3_experts, rows, repeated, do_finalize
+):
+    """An all-to-all delivers FP32 weights; the route plan rounds them for the experts."""
+    w = k3_experts
+    x = _activations(rows, w.hidden_size, seed=rows) * 4
+    ids, weights = _k3_routes(w, rows, repeated, seed=rows + 3)
+    expected = flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_apply(
+        {}, x, w, None, topk_weights=weights, topk_ids=ids, do_finalize=do_finalize
+    )
+    actual = flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_apply(
+        {},
+        x,
+        w,
+        None,
+        topk_weights=weights.float(),
+        topk_ids=ids,
+        do_finalize=do_finalize,
     )
     _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
 

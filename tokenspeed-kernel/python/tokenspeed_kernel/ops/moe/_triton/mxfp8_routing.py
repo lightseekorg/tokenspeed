@@ -133,6 +133,8 @@ def _route_plan_block(
     cta_to_expert,
     cta_row_limit,
     live_ctas,
+    weights_in,
+    weights_out,
     TOP_K: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     LOCAL_OFFSET: tl.constexpr,
@@ -147,6 +149,7 @@ def _route_plan_block(
     OWN_ROUTES: tl.constexpr,
     EXPERTS_PER_PROGRAM: tl.constexpr,
     MAX_EXPERT_CTAS: tl.constexpr,
+    CONVERT_WEIGHTS: tl.constexpr,
 ):
     """Write plan program ``block``'s share of the trtllm-gen routing slot.
 
@@ -213,6 +216,10 @@ def _route_plan_block(
         expanded_to_permuted + own, tl.where(own_local, permuted, -1), mask=own_valid
     )
     tl.store(permuted_to_token + permuted, token, mask=own_local)
+    if CONVERT_WEIGHTS:
+        # Every route's weight, local or not, as the experts read them: rounded to nearest even.
+        weight = tl.load(weights_in + own, mask=own_valid)
+        tl.store(weights_out + own, weight.to(tl.bfloat16), mask=own_valid)
 
     global_expert = block * EXPERTS_PER_PROGRAM + tl.arange(0, EXPERTS_PER_PROGRAM)
     local_expert = global_expert - LOCAL_OFFSET
@@ -281,6 +288,8 @@ def _mxfp8_quantize_routing_kernel(
     cta_to_expert,
     cta_row_limit,
     live_ctas,
+    weights_in,
+    weights_out,
     HIDDEN: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
@@ -298,6 +307,7 @@ def _mxfp8_quantize_routing_kernel(
     OWN_ROUTES: tl.constexpr,
     EXPERTS_PER_PROGRAM: tl.constexpr,
     MAX_EXPERT_CTAS: tl.constexpr,
+    CONVERT_WEIGHTS: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -330,6 +340,8 @@ def _mxfp8_quantize_routing_kernel(
             cta_to_expert,
             cta_row_limit,
             live_ctas,
+            weights_in,
+            weights_out,
             TOP_K,
             NUM_EXPERTS,
             LOCAL_OFFSET,
@@ -344,6 +356,7 @@ def _mxfp8_quantize_routing_kernel(
             OWN_ROUTES,
             EXPERTS_PER_PROGRAM,
             MAX_EXPERT_CTAS,
+            CONVERT_WEIGHTS,
         )
     if ENABLE_PDL:
         # Every program, quantize or plan, reaches here after its stores; none returns early.
@@ -359,6 +372,7 @@ def triton_mxfp8_quantize_routing(
     num_local_experts: int,
     routing: object,
     enable_pdl: bool,
+    route_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``x`` to MXFP8 and fill one trtllm-gen routing slot, in one launch.
 
@@ -389,6 +403,10 @@ def triton_mxfp8_quantize_routing(
             the launch waits for its predecessor first and releases the expert
             GEMM only once every program's stores are visible, since the GEMM
             reads the tile metadata before its own wait.
+        route_weights: Optional ``(weights, out)``: contiguous FP32 route
+            weights ``[rows, top_k]``, which the plan programs round into the
+            contiguous BF16 ``out`` of the same shape for the experts. None
+            leaves the weights to the caller.
 
     Returns:
         ``(x_fp8, x_scale)``: FP8 E4M3 ``[rows, hidden]`` and E8M0 scale bytes
@@ -430,6 +448,16 @@ def triton_mxfp8_quantize_routing(
         or routing.expanded_idx_to_permuted_idx.numel() < rows * top_k
     ):
         raise ValueError("the routing slot must hold these routes and every expert")
+    if route_weights is not None and any(
+        w.shape != topk_ids.shape or not w.is_contiguous() or w.dtype != dtype
+        for w, dtype in zip(route_weights, (torch.float32, torch.bfloat16))
+    ):
+        raise ValueError(
+            "route weights take contiguous FP32 weights and a BF16 output shaped like the ids"
+        )
+    weights_in, weights_out = (
+        route_weights if route_weights is not None else (topk_ids, topk_ids)
+    )
     tile = routing.tile_n
     if prequantized:
         x_fp8, x_scale = source, x[1].view(torch.uint8)
@@ -487,6 +515,8 @@ def triton_mxfp8_quantize_routing(
         routing.cta_idx_xy_to_batch_idx,
         routing.cta_idx_xy_to_mn_limit,
         routing.num_non_exiting_ctas,
+        weights_in,
+        weights_out,
         HIDDEN=hidden,
         BLOCK_ROWS=_BLOCK_ROWS,
         BLOCK_COLS=_BLOCK_COLS,
@@ -508,6 +538,7 @@ def triton_mxfp8_quantize_routing(
         MAX_EXPERT_CTAS=triton.next_power_of_2(
             triton.cdiv(route_bucket // top_k, tile)
         ),
+        CONVERT_WEIGHTS=route_weights is not None,
         ENABLE_PDL=use_pdl,
         num_warps=8,
         num_stages=1,
