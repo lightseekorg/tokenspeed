@@ -75,7 +75,26 @@ def ascend_tile_mhc_apply_pre(residual, pre, *, norm_weight, norm_eps):
     return normalized.view_as(mixed)
 
 
-def ascend_tile_mhc_apply_pre_fp8_group32(residual, pre, norm_weight, norm_eps):
+def ascend_tile_mhc_apply_pre_fp8_group32(
+    residual, pre, norm_weight, norm_eps, *, scale_layout: str
+):
+    """Collapse streams with RMSNorm and emit canonical group-32 FP8 codes.
+
+    Args:
+        residual: Residual streams shaped ``[..., hc, H]``.
+        pre: Pre-mix coefficients shaped ``[..., hc]``.
+        norm_weight: RMSNorm weight shaped ``[H]``.
+        norm_eps: Positive RMSNorm epsilon.
+        scale_layout: Must be ``"canonical"``.
+
+    Returns:
+        Tuple of BF16 normalized rows, E4M3 codes, and uint8 UE8M0 scales.
+    """
+    if scale_layout != "canonical":
+        raise ValueError(
+            f"ascend_tile_mhc_apply_pre_fp8_group32 requires canonical scales, "
+            f"got {scale_layout!r}"
+        )
     mixed = _apply_pre(residual, pre)
     rows = mixed.view(-1, mixed.size(-1))
     if not rows.shape[0]:

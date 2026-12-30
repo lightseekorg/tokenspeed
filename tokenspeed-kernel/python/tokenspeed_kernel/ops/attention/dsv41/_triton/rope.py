@@ -545,7 +545,7 @@ def _index_query_rope_quant(
     SCALE: tl.constexpr,
     MAX_POS: tl.constexpr,
     block_heads: tl.constexpr,
-    DENSE_QUERY: tl.constexpr,
+    CONTIGUOUS_HEAD: tl.constexpr,
     DENSE_WEIGHTS: tl.constexpr,
     DENSE_POSITIONS: tl.constexpr,
     DENSE_ROPE: tl.constexpr,
@@ -553,10 +553,12 @@ def _index_query_rope_quant(
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    # Layout specialization restores vector addressing without putting live
-    # counts or arbitrary strides in the compilation key.
-    if DENSE_QUERY:
-        Q0, Q1, Q2 = H * 128, 128, 1
+    # Layout specialization restores vector addressing for both dense queries
+    # and 16-byte-aligned strided joint-query slices without putting arbitrary
+    # strides in the compilation key.
+    if CONTIGUOUS_HEAD:
+        Q0 = tl.multiple_of(Q0, 8)
+        Q1, Q2 = 128, 1
     if DENSE_WEIGHTS:
         W0, W1 = H, 1
     if DENSE_POSITIONS:
@@ -682,7 +684,9 @@ def triton_dsv41_index_query_rope_quant(
             weight_scale,
             cos_sin_cache.shape[0],
             block_heads,
-            query.stride() == (heads * 128, 128, 1),
+            query.stride(1) == 128
+            and query.stride(2) == 1
+            and query.stride(0) % 8 == 0,
             head_weights.stride() == (heads, 1),
             positions.stride(0) == 1,
             cos_sin_cache.stride(0) == 64,
@@ -699,7 +703,7 @@ register_triton_warmup(
     _index_query_rope_quant,
     variants=lambda args: (
         {
-            "DENSE_QUERY": (False, True),
+            "CONTIGUOUS_HEAD": (False, True),
             "DENSE_WEIGHTS": (False, True),
             "num_warps": (2, 4) if _use_query_warp_buckets(args["H"]) else (2,),
         },
