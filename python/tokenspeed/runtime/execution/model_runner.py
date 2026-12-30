@@ -712,6 +712,7 @@ class ModelRunner:
         model_path = str(obj.model_path)
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
+        row_shard_names: set[str] = set()
         try:
             device_module = torch.get_device_module(self.device)
             remappable_peer = (
@@ -792,13 +793,18 @@ class ModelRunner:
                     # Pin Hub loads to their snapshot. Remote shards keep their URI.
                     model_path = folder
                 weights = loader.get_checkpoint_weights(
-                    model_path, None, self.model, self.model_config.mapping
+                    model_path,
+                    None,
+                    self.model,
+                    self.model_config.mapping,
+                    on_row_write=row_shard_names.add,
                 )
 
             def _counted():
                 nonlocal consumed
                 assert weights is not None
                 for name, tensor in weights:
+                    row_shard_names.discard(name)
                     consumed += 1
                     yield name, tensor
 
@@ -851,10 +857,11 @@ class ModelRunner:
             device_module.synchronize(self.gpu_id)
         except Exception as e:  # noqa: BLE001 - surface to the control plane
             logger.exception("update_weights_from_disk failed")
-            if consumed == 0:
+            reached = consumed + len(row_shard_names)
+            if reached == 0:
                 return False, str(e)
             return False, (
-                f"{e} (after {consumed} checkpoint tensors had reached the "
+                f"{e} (after {reached} checkpoint tensors had reached the "
                 "model, so its weights may now mix the old and new "
                 "checkpoints: reload a complete checkpoint or restart the "
                 "engine)"

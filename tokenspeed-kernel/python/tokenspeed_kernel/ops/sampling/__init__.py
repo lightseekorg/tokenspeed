@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.sampling._constants import (
     VOCAB_SHARD_DRAFT_BLOCK,
     VOCAB_SHARD_DRAFT_FIELDS,
 )
+from tokenspeed_kernel.ops.sampling._deferred_target import DeferredTargetProbs
 from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
@@ -59,6 +60,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "DeferredTargetProbs",
     "DraftSampleWorkspace",
     "draft_sample_and_record",
     "draft_sample_workspace",

@@ -23,6 +23,10 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.sampling._deferred_target import (
+    DeferredTargetProbs,
+    materialize_deferred_rows_torch,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -35,12 +39,40 @@ from tokenspeed_kernel.signature import format_signatures
     signatures=format_signatures("probs", "dense", {torch.float32}),
     priority=Priority.PORTABLE,
 )
-def torch_synthetic_targets(probs, lengths, slots, seeds, frontiers):
+def torch_synthetic_targets(
+    probs: torch.Tensor,
+    lengths: torch.Tensor,
+    slots: torch.Tensor,
+    seeds: torch.Tensor,
+    frontiers: torch.Tensor,
+    *,
+    deferred_target: DeferredTargetProbs | None = None,
+) -> torch.Tensor:
+    """Reference synthetic target draw supporting optional deferred rows.
+
+    Args:
+        probs: FP32 ``[rows, width, vocab]`` target probabilities.
+        lengths: ``[rows]`` acceptance lengths in ``[1, width]``.
+        slots: ``[rows]`` request-pool indices in target row order.
+        seeds: Pool-indexed int64 request seeds.
+        frontiers: Pool-indexed accepted input lengths before this forward.
+        deferred_target: Optional per-row deferred softmax descriptors for
+            uncut and greedy target rows.
+
+    Returns:
+        Int64 ``[rows]`` sampled target token IDs.
+    """
     from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import gumbel_noise_torch
 
-    rows, _, vocab = probs.shape
+    rows, width, vocab = probs.shape
     row_ids = torch.arange(rows, device=probs.device)
-    selected = probs[row_ids, lengths.long() - 1]
+    if deferred_target is not None:
+        flat_indices = row_ids * width + (lengths.long() - 1)
+        selected = materialize_deferred_rows_torch(
+            probs, deferred_target, row_indices=flat_indices
+        )
+    else:
+        selected = probs[row_ids, lengths.long() - 1]
     noise = gumbel_noise_torch(
         seeds[slots][:, None],
         (frontiers[slots].long() + lengths)[:, None],

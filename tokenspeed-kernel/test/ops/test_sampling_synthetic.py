@@ -25,8 +25,18 @@ from test.utils import assert_no_triton_compile
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling import (
+    DeferredTargetProbs,
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
+)
+from tokenspeed_kernel.ops.sampling._deferred_target import (
+    DEFERRED_TARGET_MATERIALIZED,
+    DEFERRED_TARGET_UNCUT,
+    materialize_deferred_rows_torch,
+)
+from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
+    triton_large_vocab_softmax,
+    triton_large_vocab_softmax_deferred,
 )
 from tokenspeed_kernel.ops.sampling.triton.synthetic import (
     _synthetic_target_partials,
@@ -283,12 +293,12 @@ def test_synthetic_target_draw_dense_contiguous_law_and_no_recompile():
 
 
 def test_synthetic_target_draw_skips_zero_tiles_and_preserves_law():
-    """All-zero 1024-column tiles write -inf sentinels and never win reduction."""
+    """All-zero tiles write -inf sentinels and never win reduction."""
     rows, width, vocab = 16000, 4, 3077
     probs = torch.zeros(rows, width, vocab, device="cuda", dtype=torch.float32)
     lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
     row = torch.arange(rows, device="cuda")
-    # Support sits entirely inside tile 0 ([0, 1024)), leaving tiles 1..3 all zero.
+    # Support sits inside tile 0, leaving trailing tiles all zero.
     support = torch.tensor([17, 513, 1020], device="cuda")
     target_w = torch.tensor([0.2, 0.3, 0.5], device="cuda")
     probs[row[:, None], (lengths.long() - 1)[:, None], support] = target_w
@@ -300,3 +310,191 @@ def test_synthetic_target_draw_skips_zero_tiles_and_preserves_law():
     assert torch.isin(sampled, support).all().item()
     counts = torch.bincount(sampled, minlength=vocab).float() / rows
     torch.testing.assert_close(counts[support], target_w, atol=0.015, rtol=0.0)
+
+
+def test_synthetic_target_draw_deferred_matches_materialized_and_no_recompile():
+    """Deferred synthetic target draw matches dense probs without recompile."""
+    rows, width, vocab = 24, 5, 4103
+    gen = torch.Generator(device="cuda").manual_seed(73)
+    logits = torch.randn((rows * width, vocab), device="cuda", generator=gen).bfloat16()
+    # Mask trailing half on uncut rows 4..7 to cover deferred zero-tile skips.
+    logits[4 * width : 8 * width, vocab // 2 :] = float("-inf")
+    # Uncut zero-temperature row with a masked -inf token on request 2.
+    logits[2 * width : 3 * width, vocab - 1] = float("-inf")
+    # All-NaN greedy sentinel on request 1.
+    logits[width : 2 * width].fill_(float("nan"))
+
+    top_k_off = 1 << 30
+    top_ks_req = torch.tensor(
+        [1, 1, top_k_off, top_k_off, top_k_off, 32] * 4,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    top_ps_req = torch.tensor(
+        [1.0, 1.0, 1.0, 1.0, 1.0, 0.9] * 4,
+        dtype=torch.float32,
+        device="cuda",
+    )
+    temps = torch.linspace(0.6, 1.4, rows * width, device="cuda", dtype=torch.float32)
+    temps[2 * width : 3 * width] = 0.0
+    top_ks = top_ks_req.repeat_interleave(width)
+    top_ps = top_ps_req.repeat_interleave(width)
+
+    poisoned = torch.full(
+        (rows * width, vocab), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    poisoned, deferred = triton_large_vocab_softmax_deferred(
+        logits,
+        poisoned,
+        temp_arr=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=False,
+    )
+    poisoned_3d = poisoned.view(rows, width, vocab)
+    materialized = materialize_deferred_rows_torch(poisoned_3d, deferred)
+    dense_ref = triton_large_vocab_softmax(
+        logits,
+        torch.empty_like(poisoned),
+        temp_arr=temps,
+        temp_val=0.0,
+        skip_greedy_top_ks=None,
+        verify_top_ks=top_ks,
+        enable_pdl=False,
+    ).view(rows, width, vocab)
+    torch.testing.assert_close(
+        materialized[2], dense_ref[2], rtol=1e-6, atol=1e-7, equal_nan=True
+    )
+    assert materialized[2, :, vocab - 1].eq(0.0).all()
+
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
+    slots = torch.arange(rows, device="cuda", dtype=torch.int64).flip(0)
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 43)
+    frontiers = torch.arange(rows, device="cuda", dtype=torch.int32) * 7
+
+    got = sample_synthetic_targets(
+        poisoned_3d,
+        lengths,
+        slots,
+        seeds,
+        frontiers,
+        deferred_target=deferred,
+    )
+    ref = sample_synthetic_targets(
+        materialized,
+        lengths,
+        slots,
+        seeds,
+        frontiers,
+    )
+    assert torch.equal(got, ref)
+    assert int(got[1].item()) == 2147483647
+
+    with assert_no_triton_compile(_synthetic_target_partials, _synthetic_target_reduce):
+        for batch in (1, 5, 16, rows):
+            for w in (1, 3, width):
+                cur_len = lengths[:batch].clamp(max=w)
+                cur_def = DeferredTargetProbs(
+                    logits=logits.view(rows, width, vocab)[:batch, :w]
+                    .contiguous()
+                    .view(batch * w, vocab),
+                    row_state=deferred.row_state.view(rows, width)[:batch, :w]
+                    .contiguous()
+                    .view(batch * w),
+                    row_stats=deferred.row_stats.view(rows, width, 3)[:batch, :w]
+                    .contiguous()
+                    .view(batch * w, 3),
+                )
+                sub_got = sample_synthetic_targets(
+                    poisoned_3d[:batch, :w],
+                    cur_len,
+                    slots[:batch],
+                    seeds,
+                    frontiers,
+                    deferred_target=cur_def,
+                )
+                sub_ref = sample_synthetic_targets(
+                    materialized[:batch, :w],
+                    cur_len,
+                    slots[:batch],
+                    seeds,
+                    frontiers,
+                )
+                assert torch.equal(sub_got, sub_ref)
+
+    # CUDA graph replay switching row_state between deferred and materialized.
+    g_state = deferred.row_state.clone()
+    g_def = DeferredTargetProbs(
+        logits=deferred.logits, row_state=g_state, row_stats=deferred.row_stats
+    )
+    g_probs = materialized.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_out = sample_synthetic_targets(
+            g_probs,
+            lengths,
+            slots,
+            seeds,
+            frontiers,
+            deferred_target=g_def,
+        )
+    graph.replay()
+    assert torch.equal(g_out, ref)
+    g_state.fill_(DEFERRED_TARGET_MATERIALIZED)
+    graph.replay()
+    assert torch.equal(g_out, ref)
+    g_state.fill_(DEFERRED_TARGET_UNCUT)
+    g_probs.fill_(float("nan"))
+    # Recompute stats for all rows so uncut mode is valid on every row.
+    all_uncut_ks = torch.full_like(top_ks, top_k_off)
+    all_uncut_ps = torch.ones_like(top_ps)
+    _, uncut_def = triton_large_vocab_softmax_deferred(
+        logits,
+        torch.empty_like(poisoned),
+        temp_arr=temps,
+        top_ks=all_uncut_ks,
+        top_ps=all_uncut_ps,
+        enable_pdl=False,
+    )
+    g_def.row_stats.copy_(uncut_def.row_stats)
+    graph.replay()
+    uncut_ref = sample_synthetic_targets(
+        materialize_deferred_rows_torch(g_probs, uncut_def),
+        lengths,
+        slots,
+        seeds,
+        frontiers,
+    )
+    assert torch.equal(g_out, uncut_ref)
+    graph.reset()
+
+
+def test_synthetic_target_draw_deferred_uses_int64_logit_offsets():
+    """Deferred synthetic target draw addresses >2^31-element logit strides."""
+    stride = (1 << 31) + 1024
+    vocab = 7
+    raw = torch.empty(stride + vocab, dtype=torch.bfloat16, device="cuda")
+    logits = raw.as_strided((2, vocab), (stride, 1))
+    logits.fill_(-20.0)
+    logits[:, 5] = 10.0
+    probs = torch.full((2, 1, vocab), float("nan"), dtype=torch.float32, device="cuda")
+    row_state = torch.full(
+        (2,), DEFERRED_TARGET_UNCUT, dtype=torch.int32, device="cuda"
+    )
+    row_stats = torch.tensor(
+        [[10.0, 1.4426950408889634, 1.0], [10.0, 1.4426950408889634, 1.0]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    deferred = DeferredTargetProbs(
+        logits=logits, row_state=row_state, row_stats=row_stats
+    )
+    actual = sample_synthetic_targets(
+        probs,
+        torch.ones(2, device="cuda", dtype=torch.int32),
+        torch.zeros(2, device="cuda", dtype=torch.int64),
+        torch.ones(1, device="cuda", dtype=torch.int64),
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+        deferred_target=deferred,
+    )
+    assert actual.tolist() == [5, 5]

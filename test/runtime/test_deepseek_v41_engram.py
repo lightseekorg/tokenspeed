@@ -640,6 +640,62 @@ def test_cuda_quantized_projection_forward():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_engram_mhc_post_strided_fallback_matches_reference():
+    """Verify strided mhc_post inputs on CUDA fallback match unfused gate."""
+    torch.manual_seed(43)
+    model = _model("cuda:0", None)
+    codes, scales = _weights(72, 32)
+    model.embed.weight_loader(model.embed.weight, codes)
+    model.embed.weight_loader(model.embed.scale, scales)
+    model.wkv.weight.data.copy_(
+        (torch.randn(160, 192, device="cuda:0") * 0.03).bfloat16()
+    )
+    model.q_weight.data.copy_(torch.randn(4, 32, device="cuda:0").bfloat16())
+    model.k_weight.data.copy_(torch.randn(4, 32, device="cuda:0").bfloat16())
+
+    tokens = 6
+    ids = torch.randint(72, (tokens, 6), device="cuda:0")
+    mask = torch.tensor(
+        [True, False, True, True, False, True], dtype=torch.bool, device="cuda:0"
+    )
+    x_wide = torch.randn(tokens, 64, dtype=torch.bfloat16, device="cuda:0")
+    hidden_wide = torch.randn(tokens, 4, 64, dtype=torch.bfloat16, device="cuda:0")
+    post_wide = torch.randn(tokens, 8, dtype=torch.float32, device="cuda:0")
+    comb_wide = torch.randn(tokens, 4, 8, dtype=torch.float32, device="cuda:0")
+
+    x_sliced = x_wide[:, ::2]
+    hidden_sliced = hidden_wide[:, :, ::2]
+    post_sliced = post_wide[:, ::2]
+    comb_sliced = comb_wide[:, :, ::2]
+    assert not post_sliced.is_contiguous()
+
+    unfused_post = (
+        post_sliced.unsqueeze(-1) * x_sliced.float().unsqueeze(1)
+        + torch.einsum("tik,tih->tkh", comb_sliced, hidden_sliced.float())
+    ).to(torch.bfloat16)
+    expected = model(unfused_post, ids, mask, query_shard=None)
+
+    # Strided post_mix alone skips fusion and exercises the mhc_post fallback.
+    actual_post_only = model(
+        hidden_sliced.contiguous(),
+        ids,
+        mask,
+        query_shard=None,
+        mhc_post=(x_sliced.contiguous(), post_sliced, comb_sliced.contiguous()),
+    )
+    torch.testing.assert_close(actual_post_only, expected, rtol=2**-6, atol=2e-3)
+
+    actual_all_strided = model(
+        hidden_sliced,
+        ids,
+        mask,
+        query_shard=None,
+        mhc_post=(x_sliced, post_sliced, comb_sliced),
+    )
+    torch.testing.assert_close(actual_all_strided, expected, rtol=2**-6, atol=2e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("alloc", ["mmap", "cumem"])
 def test_cuda_host_table_feeds_wkv_its_mxfp8_rows(alloc):
     """A shared host table hands wkv quantized rows; the output is the GPU

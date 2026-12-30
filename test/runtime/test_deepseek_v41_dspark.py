@@ -1867,6 +1867,9 @@ def _assert_adaptive_inputs_and_state(adapter):
         assert ctx.global_num_tokens == [5] * 8
         assert ctx.input_num_tokens == 5
         assert ctx.decode_query_indptr.tolist() == [0, 2, 5]
+        assert ctx.decode_live_rows is not None
+        assert ctx.decode_live_rows.data_ptr() == drafter._verify_live_rows.data_ptr()
+        assert ctx.decode_live_rows.tolist() == [True] * 5
         assert ib.input_ids_buf[:5].tolist() == [0, 1, 6, 7, 8]
         assert ib.positions_buf[:5].tolist() == [12, 13, 24, 25, 26]
         torch.testing.assert_close(drafter.verify_candidates().flatten(), original)
@@ -1874,6 +1877,7 @@ def _assert_adaptive_inputs_and_state(adapter):
         torch.testing.assert_close(ib.ngram_hash_ids_buf[:5], original_hashes[rows])
         torch.testing.assert_close(ib.ngram_token_mask_buf[:5], original_mask[rows])
     assert ctx.global_num_tokens == [12] * 8
+    assert ctx.decode_live_rows is None
     torch.testing.assert_close(ib.input_ids_buf[:12], original)
     torch.testing.assert_close(ib.ngram_hash_ids_buf[:12], original_hashes)
     torch.testing.assert_close(ib.ngram_token_mask_buf[:12], original_mask)
@@ -1898,7 +1902,9 @@ def _assert_adaptive_inputs_and_state(adapter):
     with pytest.raises(RuntimeError, match="target failed"):
         with drafter.target_forward_context(ctx):
             assert ctx.decode_query_indptr.tolist() == [0, 3, 5]
+            assert ctx.decode_live_rows is not None
             raise RuntimeError("target failed")
+    assert ctx.decode_live_rows is None
     torch.testing.assert_close(ib.input_ids_buf[:12], original)
     torch.testing.assert_close(ib.ngram_hash_ids_buf[:12], original_hashes)
     torch.testing.assert_close(ib.ngram_token_mask_buf[:12], original_mask)
@@ -1988,6 +1994,7 @@ def test_packed_grammar_mask_gather_uses_published_verify_rows():
     drafter.spec_num_tokens = 4
     drafter._verify_rows = torch.empty(12, dtype=torch.int64)
     drafter._verify_indptr = torch.empty(4, dtype=torch.int64)
+    drafter._verify_live_rows = torch.empty(12, dtype=torch.bool)
     drafter._verify_layout_counts = None
     drafter.prepare_verify_layout((2, 4, 1), num_tokens=9)
 
@@ -1996,6 +2003,7 @@ def test_packed_grammar_mask_gather_uses_published_verify_rows():
     expected_rows = torch.tensor([0, 1, 4, 5, 6, 7, 8, 0, 0])
     torch.testing.assert_close(packed, vocab_mask.index_select(0, expected_rows))
     assert drafter._verify_indptr.tolist() == [0, 2, 6, 7]
+    assert drafter._verify_live_rows[:9].tolist() == [True] * 7 + [False, False]
 
 
 @pytest.mark.parametrize(
@@ -2139,9 +2147,11 @@ def test_verify_graph_token_capacity(bs, capacity):
     drafter.verify_graph_token_step = 16
     drafter._verify_rows = torch.empty(bs * 6, dtype=torch.int64)
     drafter._verify_indptr = torch.empty(bs + 1, dtype=torch.int64)
+    drafter._verify_live_rows = torch.empty(bs * 6, dtype=torch.bool)
     drafter._verify_layout_counts = None
     drafter.prepare_decode_graph_token_capture_layout(bs=bs, query_tokens=capacity)
     assert drafter._verify_indptr[bs].item() == capacity
+    assert drafter._verify_live_rows[:capacity].all()
     assert all(1 <= n <= 6 for n in drafter._verify_layout_counts)
     assert capacity in drafter.decode_graph_query_capacities(bs)
 
@@ -2296,6 +2306,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.verify_graph_token_step = 4
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
     drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
+    drafter._verify_live_rows = torch.empty(24, dtype=torch.bool, device="cuda")
     drafter._verify_layout_counts = None
     drafter._verify_budget_graphs = {}
     drafter._verify_budget_buffers = {}
@@ -2341,6 +2352,12 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
             drafter._verify_rows[:capacity], rows, atol=0, rtol=0
         )
         torch.testing.assert_close(drafter._verify_indptr, indptr, atol=0, rtol=0)
+        assert drafter._verify_live_rows[:capacity].tolist() == [True] * capacity
+    drafter.prepare_verify_budget_layout(
+        scores, batch_size=4, query_capacity=12, actual_bs=2
+    )
+    expected_live = torch.arange(12, device="cuda") < drafter._verify_indptr[2]
+    assert torch.equal(drafter._verify_live_rows[:12], expected_live)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 24
     profile = VerifyCalibration(4, 100, 200, 6, 10.0, ((12, 1.0),), 3)
     drafter.install_verify_calibration((profile,), policy_ms=0.0)
@@ -3250,6 +3267,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     drafter.verify_graph_token_step = 4
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
     drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
+    drafter._verify_live_rows = torch.empty(24, dtype=torch.bool, device="cuda")
     drafter._verify_layout_counts = None
     drafter._verify_budget_graphs = {}
     drafter._verify_budget_buffers = {}
@@ -3302,6 +3320,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
         torch.cuda.set_sync_debug_mode(previous_sync)
     assert selected == 12
     assert drafter._verify_indptr.diff().cpu().tolist() == [6, 2, 2, 2]
+    assert drafter._verify_live_rows[:12].all()
     assert drafter._verify_budget_buffers[4].scores.abs().sum().item() == 0.0
 
     # Padded batch (`actual_bs=3 < padded_bs=4`) leaves trailing slot at 1.
@@ -3326,6 +3345,9 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     counts = drafter._verify_indptr.diff().cpu().tolist()
     assert counts[-1] == 1
     assert sum(counts) == 16
+    expected_live = torch.arange(16, device="cuda") < drafter._verify_indptr[3]
+    assert torch.equal(drafter._verify_live_rows[:16], expected_live)
+    assert not bool(drafter._verify_live_rows[15].item())
 
     # Re-admission and calibration updates invalidate pending/completed state.
     drafter.prepare_request_state([201, 102, 103], [1, 3, 5], num_extends=1)
