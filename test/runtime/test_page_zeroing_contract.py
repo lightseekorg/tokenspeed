@@ -135,6 +135,22 @@ class TestZeroCachePagesContractTest:
             waits = [] if default_idle else [("wait", execution, default)]
         assert (trace) == ([*waits, ("on", stream), ("zero", [4, 5])])
 
+    def test_ascend_waits_even_when_the_default_stream_looks_idle(self):
+        # Its query may miss a stream that holds only an event wait.
+        trace = []
+        fake = self._fake(types.SimpleNamespace(), None, trace, default_idle=True)
+        fake.device = "npu"
+        default, execution = fake.default_stream, fake.execution_stream
+        fake.zero_cache_pages([4], stream=execution)
+        assert trace == [("wait", execution, default), ("on", execution)]
+
+    def test_another_stream_is_rejected(self):
+        trace = []
+        fake = self._fake(types.SimpleNamespace(), None, trace)
+        with pytest.raises(ValueError, match="default or the execution stream"):
+            fake.zero_cache_pages([4], stream=_Stream(trace, idle=True))
+        assert trace == []
+
     def test_pure_attention_pool_ignores_page_reuse_list(self):
         # No zero_pages and not flagged as state-aliasing -> skip, no raise.
         pool = types.SimpleNamespace(requires_page_zeroing=False)
@@ -296,6 +312,66 @@ def test_mha_pool_zeroes_reused_pages_in_every_field():
         view = buffer.view(pages, 16, -1)
         assert torch.equal(view[[2, 5]], torch.zeros_like(view[[2, 5]]))
         assert torch.isnan(view[[0, 1, 3, 4]]).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="orders real GPU streams")
+def test_zeroing_waits_for_a_store_the_default_stream_only_fences():
+    """An event wait alone makes the default stream busy, and zeroing sees it.
+
+    A store reads the pages on its own stream, and the default stream holds
+    nothing but a wait for that store's event. Zeroing on the execution stream
+    has to run after the store.
+    """
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=16,
+        entry_stride_tokens=1,
+        replayable=False,
+    )
+    pool = make_mha_pool_for_groups((group,), device="cuda")
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cuda"
+    executor.device_module = torch.cuda
+    executor.default_stream = torch.cuda.default_stream()
+    executor.execution_stream = torch.cuda.Stream()
+    executor.token_to_kv_pool = pool
+    executor.draft_token_to_kv_pool = None
+    executor._cache_runtime_contract = types.SimpleNamespace(
+        group_specs=(types.SimpleNamespace(group_id="full_attention", shard_count=1),),
+        virtual_block_counts={"full_attention": 32},
+    )
+    executor._cache_kvp_rank = 0
+    pages = {"full_attention": [2, 5]}
+    # Compile the zeroing kernel now, so that the launch below is quick.
+    executor.zero_cache_pages(pages, stream=executor.execution_stream)
+
+    key = pool.get_key_buffer(0)
+    key.fill_(7)
+    stored = torch.zeros_like(key)
+    busy = torch.full((4096, 4096), 1e-4, device="cuda")
+    product = torch.empty_like(busy)
+    torch.cuda.synchronize()
+    assert executor.default_stream.query()
+
+    store_stream = torch.cuda.Stream()
+    with torch.cuda.stream(store_stream):
+        for _ in range(200):
+            torch.mm(busy, busy, out=product)
+        stored.copy_(key)
+    store_done = store_stream.record_event()
+    executor.default_stream.wait_event(store_done)
+    default_idle = executor.default_stream.query()
+    executor.zero_cache_pages(pages, stream=executor.execution_stream)
+    assert not store_done.query(), "the store ended too early to test the order"
+    assert not default_idle
+
+    torch.cuda.synchronize()
+    assert torch.equal(stored, torch.full_like(stored, 7))
+    view = key.view(key.shape[0] // 16, 16, -1)
+    assert torch.equal(view[[2, 5]], torch.zeros_like(view[[2, 5]]))
 
 
 if __name__ == "__main__":

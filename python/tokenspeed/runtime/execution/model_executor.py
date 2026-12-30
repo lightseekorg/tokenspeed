@@ -3094,9 +3094,11 @@ class ModelExecutor:
         """Order the execution stream behind the default stream's pending work.
 
         Skipped when nothing is pending there: a wait costs both queues a
-        barrier. The query sees work that any code put on the stream.
+        barrier. The query sees work that any code put on the stream, a wait
+        for another stream's event included. Ascend is not known to report
+        such a wait as pending, so it always waits.
         """
-        if not self.default_stream.query():
+        if self.device == "npu" or not self.default_stream.query():
             self.execution_stream.wait_stream(self.default_stream)
 
     def zero_cache_pages(
@@ -3115,13 +3117,21 @@ class ModelExecutor:
                 (block copies, cache ops, a remote prefill's fence), which
                 then inherits the order; else ``execution_stream``, so that no
                 second queue has work pending while a forward runs.
+
+        Raises:
+            ValueError: ``stream`` is neither of the two.
         """
         if not pages:
             return None
         if stream == self.execution_stream:
             self._wait_for_default_stream()
-        else:
+        elif stream == self.default_stream:
             stream.wait_stream(self.execution_stream)
+        else:
+            raise ValueError(
+                "pages are zeroed on the default or the execution stream, "
+                f"got {stream}"
+            )
 
         if isinstance(pages, Mapping):
             # Group-keyed requests carry scheduler (virtual) IDs; pools and the

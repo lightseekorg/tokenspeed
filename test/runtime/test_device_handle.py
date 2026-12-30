@@ -2502,6 +2502,7 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
     executor.model_runner = SimpleNamespace(memory_saver_adapter=saver)
     executor.device = "npu"
     executor.device_module = torch.npu
+    executor.default_stream = torch.npu.default_stream()
     executor.copy_cache_pages = arena.copy_blocks
     executor.zero_cache_pages = lambda pages, *, stream: arena.zero_blocks(
         {group: np.asarray(ids, np.int32) for group, ids in pages.items()}

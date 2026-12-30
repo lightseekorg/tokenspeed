@@ -1162,7 +1162,7 @@ the default stream, where the plan's page zeroing runs -- waits on its
 completion event before the zeroing is enqueued — the zeroing, load-backs,
 forwards and RDMA triggers behind it inherit the fence (the forward by
 waiting on the default stream in its prologue, a wait it skips when nothing
-is pending there; that wait is one-way, the
+is pending there, except on Ascend; that wait is one-way, the
 zeroing's and the writeback's own waits are what order the default and write
 streams behind the forwards). A load-back's prerequisite stream is the
 default stream, where its start event is recorded rather than on whatever
