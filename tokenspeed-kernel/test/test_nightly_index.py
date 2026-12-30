@@ -26,7 +26,7 @@ import pytest
 SCRIPT = Path(__file__).parents[2] / ".github/scripts/update-nightly-index.py"
 
 
-@pytest.mark.parametrize("variant", ["cu130", "rocm72"])
+@pytest.mark.parametrize("variant", ["cu134", "rocm72"])
 def test_nightly_index_preserves_history_and_uses_published_digest(
     tmp_path, variant
 ) -> None:
@@ -38,14 +38,14 @@ def test_nightly_index_preserves_history_and_uses_published_digest(
         nightly /= "rocm7.2"
     nightly.mkdir(parents=True)
     root = nightly / "index.html"
-    root.write_text('<!DOCTYPE html>\n<a href="cu130/">cu130</a><br>\n')
+    root.write_text('<!DOCTYPE html>\n<a href="cu134/">cu134</a><br>\n')
     project = nightly / "tokenspeed-kernel" / "index.html"
     project.parent.mkdir()
     history = '<!DOCTYPE html>\n<a href="older.whl">older.whl</a><br>\n'
     project.write_text(history)
     artifact = (
-        "tokenspeed-kernel-wheel-cu130-x64-py3.12"
-        if variant == "cu130"
+        "tokenspeed-kernel-wheel-cu134-x64-py3.12"
+        if variant == "cu134"
         else "tokenspeed-kernel-rocm72-wheel-x64-py3.12"
     )
     wheels = tmp_path / "dist" / artifact
@@ -63,7 +63,7 @@ def test_nightly_index_preserves_history_and_uses_published_digest(
     assert contents.startswith(history)
     assert f'{url}#sha256={"a" * 64}' in contents
     assert 'href="tokenspeed-kernel/"' in root.read_text()
-    assert 'href="cu130/"' in root.read_text()
+    assert 'href="cu134/"' in root.read_text()
     update_index(wheelhouse, release, wheels.parent, "tokenspeed-kernel", variant)
     assert project.read_text() == contents
     if variant == "rocm72":
@@ -80,7 +80,7 @@ def test_nightly_index_preserves_history_and_uses_published_digest(
 def test_explicit_replacement_refreshes_hash_and_download_url(tmp_path) -> None:
     update_index = runpy.run_path(str(SCRIPT))["update_index"]
     wheelhouse = tmp_path / "wheelhouse"
-    wheels = tmp_path / "dist" / "tokenspeed-kernel-wheel-cu130-x64-py3.12"
+    wheels = tmp_path / "dist" / "tokenspeed-kernel-wheel-cu134-x64-py3.12"
     wheels.mkdir(parents=True)
     name = "tokenspeed_kernel-0.1.3.post20260930-cp312-cp312-manylinux_2_28_x86_64.whl"
     (wheels / name).write_bytes(b"corrected wheel")
@@ -90,19 +90,19 @@ def test_explicit_replacement_refreshes_hash_and_download_url(tmp_path) -> None:
             {"name": name, "browser_download_url": url, "digest": f"sha256:{'a' * 64}"}
         ]
     }
-    update_index(wheelhouse, release, wheels.parent, "tokenspeed-kernel", "cu130")
+    update_index(wheelhouse, release, wheels.parent, "tokenspeed-kernel", "cu134")
     index = wheelhouse / "nightly/tokenspeed-kernel/index.html"
     original = index.read_text()
     release["assets"][0]["digest"] = f"sha256:{'b' * 64}"
     with pytest.raises(ValueError, match="replacement required"):
-        update_index(wheelhouse, release, wheels.parent, "tokenspeed-kernel", "cu130")
+        update_index(wheelhouse, release, wheels.parent, "tokenspeed-kernel", "cu134")
     assert index.read_text() == original
     update_index(
-        wheelhouse, release, wheels.parent, "tokenspeed-kernel", "cu130", replace=True
+        wheelhouse, release, wheels.parent, "tokenspeed-kernel", "cu134", replace=True
     )
     updated = index.read_text()
     assert f'?sha256={"b" * 64}#sha256={"b" * 64}' in updated
     assert f'#sha256={"a" * 64}' not in updated
     assert updated.count(f">{name}</a>") == 1
-    update_index(wheelhouse, release, wheels.parent, "tokenspeed-kernel", "cu130")
+    update_index(wheelhouse, release, wheels.parent, "tokenspeed-kernel", "cu134")
     assert index.read_text() == updated

@@ -364,7 +364,7 @@ class CacheArena:
                 # pinned Host allocations either way.
                 nullcontext()
                 if device_pool is None
-                else torch.cuda.use_mem_pool(device_pool)
+                else torch.cuda.use_mem_pool(device_pool, target)
             ):
                 for region in device_regions:
                     with pages_on_node(None):

@@ -47,7 +47,7 @@ source "${SCRIPT_DIR}/install_cuda_deps.sh"
 # ============================================================
 # Configuration
 # ============================================================
-CUDA_VERSION=${CUDA_VERSION:-13.0.1}
+CUDA_VERSION=${CUDA_VERSION:-13.4.2}
 SM=${SM:-sm100}
 BUILD_AND_DOWNLOAD_PARALLEL=${BUILD_AND_DOWNLOAD_PARALLEL:-16}
 

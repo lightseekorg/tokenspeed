@@ -79,7 +79,7 @@ runtime to cu12, and omits the CUDA-13-only CuteDSL KDA AOT package. It adds its
 own version constraints, and each installation step selects its package index
 explicitly. The installer excludes global pip configuration,
 environment-supplied requirements files, and extra package indexes, so pip
-cannot choose native wheels with identical public versions from a cu130 source.
+cannot choose native wheels with identical public versions from a cu134 source.
 The installer process clears environment flags that force reinstallation,
 ignore installed packages, or redirect pip outside the active environment. The
 normal checkout pins remain authoritative, including the `tokenspeed-mla`

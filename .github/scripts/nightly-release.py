@@ -71,7 +71,7 @@ def plan(
         return version
 
     tags = [
-        f"tokenspeed-kernel-nightly-v{kernel[1]}{suffix}-cu130",
+        f"tokenspeed-kernel-nightly-v{kernel[1]}{suffix}-cu134",
         f"tokenspeed-nightly-v{base('python/pyproject.toml')}{suffix}",
     ]
     engine = f"{base('tokenspeed-engine/pyproject.toml')}{suffix}"

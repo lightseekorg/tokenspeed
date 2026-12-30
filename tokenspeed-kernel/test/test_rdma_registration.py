@@ -127,3 +127,48 @@ def test_registrable_pool_buffers_are_charged_once_and_take_rdma_writes() -> Non
     # Dropping the pool returns its buffers to the device.
     returned = torch.cuda.mem_get_info(index)[0] - free_held
     assert returned >= allocated - (64 << 20), returned
+
+
+def test_registrable_pool_is_created_on_the_target_device(monkeypatch) -> None:
+    import sys
+    from contextlib import contextmanager
+    from types import ModuleType, SimpleNamespace
+
+    import tokenspeed_kernel.rdma as rdma
+
+    events: list[str] = []
+    target_device = 1
+
+    class Allocator:
+        @staticmethod
+        def get_allocator(device):
+            assert device == torch.device("cuda", target_device)
+            assert events == ["enter"]
+            return SimpleNamespace(allocator=lambda: "test-allocator")
+
+    @contextmanager
+    def device_context(index):
+        assert index == target_device
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def make_pool(allocator):
+        events.append("pool")
+        return ("pool", allocator)
+
+    mooncake = ModuleType("mooncake")
+    allocator_module = ModuleType("mooncake.allocator")
+    allocator_module.HipGemAllocator = Allocator
+    monkeypatch.setitem(sys.modules, "mooncake", mooncake)
+    monkeypatch.setitem(sys.modules, "mooncake.allocator", allocator_module)
+    monkeypatch.setattr(rdma, "device_registration_charges_memory", lambda *_: True)
+    monkeypatch.setattr(torch.cuda, "device", device_context)
+    monkeypatch.setattr(torch.cuda, "MemPool", make_pool)
+
+    pool = rdma.registrable_device_pool(target_device, [])
+
+    assert pool == ("pool", "test-allocator")
+    assert events == ["enter", "pool", "exit"]

@@ -44,9 +44,13 @@ def run_helper(command: str, *args: str) -> subprocess.CompletedProcess[str]:
     [
         ("12.9", "13.0.1", "", "129"),
         ("13.0", "12.9.1", "", "130"),
+        ("13.2", "13.4.2", "", "132"),
+        ("13.4", "13.4.2", "", "134"),
+        ("13.5", "13.4.2", "", "135"),
         ("", "12.9.1", "", "129"),
-        ("", "13.4.2", "", "130"),
-        ("13.4", "13.4.2", "", "130"),
+        ("", "13.2.1", "", "132"),
+        ("", "13.4.2", "", "134"),
+        ("", "13.5.0", "", "135"),
         ("13.0", "13.4.2", "13.0", "130"),
         ("14.0", "14.2", "14.0", "140"),
     ],
@@ -87,11 +91,11 @@ def test_requirements_leave_index_for_source_builds(tmp_path: Path):
 
 def test_jit_cache_rejects_missing_pin_after_chdir(tmp_path: Path):
     requirements = tmp_path / "cuda.txt"
-    requirements.write_text("torch==2.14.0\n")
+    requirements.write_text("torch==2.16.0\n")
     result = run_helper(
         """
         cd "$1"
-        install_flashinfer_jit_cache cuda.txt 130
+        install_flashinfer_jit_cache cuda.txt 134
         """,
         str(tmp_path),
     )

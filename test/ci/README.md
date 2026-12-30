@@ -643,9 +643,9 @@ Platform dispatch, nightly wheel staging, source builds and final verification
 stay in the job. A preinstalled image never skips those checks.
 
 An image can set `TOKENSPEED_CI_TORCH_CUDA` to its Torch CUDA runtime
-(`major.minor`, e.g. `13.0`). The index must match the imported Torch runtime
+(`major.minor`, e.g. `13.4`). The index must match the imported Torch runtime
 even if nvcc is newer. Leave it unset on existing images to preserve the
-current cu129/cu130 selection.
+current cu129/cu134 selection.
 
 ## Registration-level kernel benchmarks
 
@@ -1064,7 +1064,7 @@ Nodes must not share these directories: the cache is on NFS, and when two nodes
 compile the same kernel at once, one rewrites the files the other is reading,
 which fails with `Stale file handle` or a bus error.
 
-The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.8 by image digest.
+The default Slurm image pins Torch 2.16.0 and FlashInfer 0.7.8.
 CUDA job setup installs FlashInfer 0.7.8 and cuDNN Frontend 1.34.0 from
 the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
 cubin checksum, and JIT-cache version aligned. Blackwell job setup resolves
@@ -1170,8 +1170,7 @@ To test a same-repository branch without opening a PR, leave `pr` blank:
 gh workflow run slurm-dispatch.yml --ref <branch> -f cluster=gb200
 ```
 
-The Slurm wrapper defaults to the digest-pinned Torch 2.14 / CUDA 13.0 runner
-image. The install stage checks the final Torch, TRTLLM, and CuteDSL KDA versions
+The Slurm wrapper defaults to the Torch 2.16 / CUDA 13.4 runner image. The install stage checks the final Torch, TRTLLM, and CuteDSL KDA versions
 against the checkout's requirements and checks Torch's CUDA runtime, so a later
 dependency install cannot silently downgrade the tested stack.
 

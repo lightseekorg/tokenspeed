@@ -755,7 +755,7 @@ class Release:
             tags = (
                 [
                     f"tokenspeed-kernel-v{versions[package]}-{variant}"
-                    for variant in ("cu129", "cu130", "rocm72")
+                    for variant in ("cu129", "cu134", "rocm72")
                 ]
                 if stage == "kernel"
                 else [f"{package}-v{versions[package]}"]
@@ -1113,7 +1113,7 @@ class Release:
                 ref,
                 {
                     "cuda_variant": "all",
-                    "pypi_cuda_variant": "cu130",
+                    "pypi_cuda_variant": "cu134",
                     "publish_github": True,
                     "publish_pypi": True,
                     "prerelease": False,
@@ -1128,7 +1128,7 @@ class Release:
                 {"publish_github": True, "prerelease": False},
                 event="workflow_dispatch",
             )
-            for variant, count in (("cu129", 6), ("cu130", 6), ("rocm72", 3)):
+            for variant, count in (("cu129", 6), ("cu134", 6), ("rocm72", 3)):
                 self.wheelhouse(f"tokenspeed-kernel-v{version}-{variant}", sha, count)
         elif stage == "engine":
             workflow = "release-tokenspeed-engine.yml"
@@ -1233,7 +1233,7 @@ class Release:
             paths = {"index.html"}
             for variant, suffix, count in (
                 ("cu129", "cu129", 6),
-                ("cu130", "cu130", 6),
+                ("cu134", "cu134", 6),
                 ("rocm7.2", "rocm72", 3),
             ):
                 paths.add(f"{variant}/index.html")
@@ -1263,7 +1263,7 @@ class Release:
                     )
                     index_release(root, variant, "tokenspeed-kernel-amd", release)
                     paths.add(f"{variant}/tokenspeed-kernel-amd/index.html")
-            command("git", "add", "index.html", "cu129", "cu130", "rocm7.2", cwd=root)
+            command("git", "add", "index.html", "cu129", "cu134", "rocm7.2", cwd=root)
             if command("git", "diff", "--cached", "--name-only", cwd=root):
                 command("git", "diff", "--cached", "--check", cwd=root)
                 command("git", "diff", "--cached", cwd=root)
@@ -1430,7 +1430,7 @@ class Release:
             self.state["stages"]["tokenspeed"]["sha"],
             1,
         )
-        for variant, count in (("cu129", 6), ("cu130", 6), ("rocm72", 3)):
+        for variant, count in (("cu129", 6), ("cu134", 6), ("rocm72", 3)):
             self.wheelhouse(
                 f"tokenspeed-kernel-v{versions['tokenspeed-kernel']}-{variant}",
                 self.state["stages"]["kernel"]["sha"],
@@ -1453,7 +1453,7 @@ class Release:
             "Stable pip indexes: "
             + ", ".join(
                 f"[{v}](https://lightseek.org/whl/{v}/)"
-                for v in ("cu129", "cu130", "rocm7.2")
+                for v in ("cu129", "cu134", "rocm7.2")
             )
             + ".\n\n"
         )
@@ -1463,7 +1463,7 @@ class Release:
             f"tokenspeed-engine-v{versions['tokenspeed-engine']}",
             *(
                 f"tokenspeed-kernel-v{versions['tokenspeed-kernel']}-{v}"
-                for v in ("cu129", "cu130", "rocm72")
+                for v in ("cu129", "cu134", "rocm72")
             ),
         )
         text += "".join(

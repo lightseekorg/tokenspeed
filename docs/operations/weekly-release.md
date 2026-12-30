@@ -55,7 +55,7 @@ The workflow completes these stages in order:
 2. Create a version PR for `tokenspeed-kernel-amd`, verify its exact metadata diff, merge it,
    and publish its immutable `release/<version>` source to PyPI and the wheelhouse.
 3. Update the kernel's AMD dependency and version in one PR, then publish CUDA
-   12.9/13.0 variant wheels and ROCm 7.2 wheels. CUDA 13.0 supplies PyPI. All
+   12.9/13.4 variant wheels and ROCm 7.2 wheels. CUDA 13.4 supplies PyPI. All
    variants go to the wheelhouse.
 4. Bump `tokenspeed-engine` through a version PR, then publish its immutable
    `release/engine-<version>` source as a stable release to PyPI and the

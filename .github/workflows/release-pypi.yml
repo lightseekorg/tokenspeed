@@ -112,7 +112,7 @@ jobs:
           done
 
           # Verify provenance even after the upstream publication succeeded.
-          source_sha=$(gh release view "tokenspeed-kernel-nightly-v${kernel_version}-cu130" \
+          source_sha=$(gh release view "tokenspeed-kernel-nightly-v${kernel_version}-cu134" \
             --repo lightseekorg/whl --json body --jq .body \
             | grep -oE 'lightseekorg/tokenspeed@[0-9a-f]{40}' | tail -n 1 | cut -d@ -f2 || true)
           if [ -z "$source_sha" ]; then
@@ -312,7 +312,7 @@ jobs:
             replace_args+=(--replace)
           fi
           python .github/scripts/update-nightly-index.py "${replace_args[@]}" \
-            --package tokenspeed --variant cu130 wheelhouse nightly-release.json dist
+            --package tokenspeed --variant cu134 wheelhouse nightly-release.json dist
           cd wheelhouse
           git config user.name lightseek-bot
           git config user.email 243258330+lightseek-bot@users.noreply.github.com

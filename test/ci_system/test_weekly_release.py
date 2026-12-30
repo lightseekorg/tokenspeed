@@ -327,17 +327,17 @@ def test_stable_index_preserves_history_and_rejects_replaced_wheels(
             }
         ]
     }
-    index = tmp_path / "cu130/tokenspeed/index.html"
+    index = tmp_path / "cu134/tokenspeed/index.html"
     index.parent.mkdir(parents=True)
     index.write_text("previous releases\n")
-    release_module.index_release(tmp_path, "cu130", "tokenspeed", release)
+    release_module.index_release(tmp_path, "cu134", "tokenspeed", release)
     contents = index.read_text()
-    release_module.index_release(tmp_path, "cu130", "tokenspeed", release)
+    release_module.index_release(tmp_path, "cu134", "tokenspeed", release)
     assert index.read_text() == contents and contents.startswith("previous releases\n")
     assert not (tmp_path / "nightly").exists()
     release["assets"][0]["digest"] = "sha256:" + "b" * 64
     with pytest.raises(RuntimeError, match="Refusing to replace"):
-        release_module.index_release(tmp_path, "cu130", "tokenspeed", release)
+        release_module.index_release(tmp_path, "cu134", "tokenspeed", release)
 
 
 def test_weekly_schedule_and_failure_resume_contract():
@@ -467,7 +467,7 @@ def test_oversized_generated_notes_publish_bounded_body_with_all_links(
     for package, version in publication_state["versions"].items():
         assert f"https://pypi.org/project/{package}/{version}/" in body[0]
     assert "tokenspeed-kernel-v0.1.4-rocm72" in body[0]
-    assert "https://lightseek.org/whl/cu130/" in body[0]
+    assert "https://lightseek.org/whl/cu134/" in body[0]
     assert "actions/runs/5" in body[0]
     assert body[0].endswith(
         "**Full Changelog**: https://github.com/lightseekorg/tokenspeed/compare/v0.1.3...v0.1.4\n"
@@ -803,7 +803,7 @@ def test_stable_index_retries_after_concurrent_nightly_push(
         == "concurrent nightly"
     )
     assert "tokenspeed-v0.1.4" in real_command(
-        "git", "show", "gh-pages:cu130/tokenspeed/index.html", cwd=bare
+        "git", "show", "gh-pages:cu134/tokenspeed/index.html", cwd=bare
     )
 
 

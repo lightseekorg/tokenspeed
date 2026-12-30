@@ -3,8 +3,8 @@ wheel
 psutil
 numpy
 # torch version needs to pinned here for CUDA builds
-torch==2.14.0
-torchvision==0.29.0
+torch==2.16.0
+torchvision==0.29.2
 apache-tvm-ffi==0.1.13.post3
 tokenspeed-proton==3.9.10.post20261216
 tokenspeed-triton==3.9.10.post20261216

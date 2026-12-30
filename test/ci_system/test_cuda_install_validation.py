@@ -30,17 +30,17 @@ import pytest
 def installed_stack(monkeypatch, tmp_path):
     requirements = tmp_path / "cuda.txt"
     requirements.write_text(
-        "torch==2.14.0\n" "flashinfer-python==0.7.0\n" "nvidia-cudnn-frontend==1.29.0\n"
+        "torch==2.16.0\n" "flashinfer-python==0.7.8\n" "nvidia-cudnn-frontend==1.34.0\n"
     )
     versions = {
-        "flashinfer-python": "0.7.0",
-        "flashinfer-cubin": "0.7.0",
-        "nvidia-cudnn-frontend": "1.29.0",
-        "flashinfer-jit-cache": "0.7.0+cu130",
-        "flashinfer-jit-cache-sm100a": "0.7.0+cu130",
+        "flashinfer-python": "0.7.8",
+        "flashinfer-cubin": "0.7.8",
+        "nvidia-cudnn-frontend": "1.34.0",
+        "flashinfer-jit-cache": "0.7.8+cu134",
+        "flashinfer-jit-cache-sm100a": "0.7.8+cu134",
     }
     torch = SimpleNamespace(
-        __version__="2.14.0+cu130", version=SimpleNamespace(cuda="13.0")
+        __version__="2.16.0+cu134", version=SimpleNamespace(cuda="13.4")
     )
     monkeypatch.setitem(sys.modules, "torch", torch)
 
@@ -53,13 +53,13 @@ def installed_stack(monkeypatch, tmp_path):
     monkeypatch.setattr(
         importlib.metadata,
         "requires",
-        lambda _: ["flashinfer-jit-cache-sm100a==0.7.0+cu130"],
+        lambda _: ["flashinfer-jit-cache-sm100a==0.7.8+cu134"],
     )
     monkeypatch.setenv("CI_RUNNER_LABEL", "gb200-1gpu")
     monkeypatch.setattr(
         sys,
         "argv",
-        ["-", str(requirements), "130", str(Path(__file__).parent)],
+        ["-", str(requirements), "134", str(Path(__file__).parent)],
     )
     installer = Path(__file__).with_name("install_deps.sh").read_text()
     marker = 'python3 - "${CUDA_REQ}" "${CUINDEX}" "${SCRIPT_DIR}" <<\'PY\'\n'
@@ -71,16 +71,16 @@ def test_cuda_install_logs_and_accepts_matching_versions(installed_stack, capsys
     script, _, _ = installed_stack
     exec(script, {})
     output = capsys.readouterr().out
-    assert "Installed torch==2.14.0+cu130" in output
-    assert "Torch CUDA runtime: 13.0" in output
-    assert "Installed flashinfer-python==0.7.0" in output
-    assert "Installed flashinfer-cubin==0.7.0" in output
-    assert "Installed flashinfer-jit-cache==0.7.0+cu130" in output
+    assert "Installed torch==2.16.0+cu134" in output
+    assert "Torch CUDA runtime: 13.4" in output
+    assert "Installed flashinfer-python==0.7.8" in output
+    assert "Installed flashinfer-cubin==0.7.8" in output
+    assert "Installed flashinfer-jit-cache==0.7.8+cu134" in output
 
 
 def test_cuda_install_rejects_torch_downgrade(installed_stack):
     script, torch, _ = installed_stack
-    torch.__version__ = "2.13.0+cu130"
+    torch.__version__ = "2.15.0+cu134"
     with pytest.raises(SystemExit, match="does not satisfy"):
         exec(script, {})
 
@@ -89,7 +89,7 @@ def test_cuda_install_rejects_torch_downgrade(installed_stack):
 def test_cuda_install_rejects_wrong_cuda_runtime(installed_stack, cuda):
     script, torch, _ = installed_stack
     torch.version.cuda = cuda
-    with pytest.raises(SystemExit, match="Expected Torch CUDA 13.0"):
+    with pytest.raises(SystemExit, match="Expected Torch CUDA 13.4"):
         exec(script, {})
 
 

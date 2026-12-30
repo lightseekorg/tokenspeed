@@ -83,7 +83,7 @@ runs:
         values = {
             "WORK_DIR": work_dir,
             "PIP_BREAK_SYSTEM_PACKAGES": "1",
-            "CUDA_VERSION": "13.0.1",
+            "CUDA_VERSION": "13.4.2",
             "TOKENSPEED_B200_RUNNER_LABEL": os.environ["B200_RUNNER_LABEL"],
             "INSTALL_TOKENSPEED_MLA_FROM_SOURCE": os.environ["INSTALL_TOKENSPEED_MLA_FROM_SOURCE"],
             "BASE_REF": os.environ["BASE_REF"],

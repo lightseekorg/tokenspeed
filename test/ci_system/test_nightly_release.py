@@ -107,7 +107,7 @@ def test_kernel_with_anything_but_a_release_candidate_is_refused(project, kernel
     assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("variant", ["cu130", "rocm72"])
+@pytest.mark.parametrize("variant", ["cu134", "rocm72"])
 def test_tokenspeed_index_preserves_kernel_and_history(tmp_path, variant):
     wheelhouse = tmp_path / "wheelhouse"
     nightly = wheelhouse / "nightly"

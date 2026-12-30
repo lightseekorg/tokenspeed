@@ -38,10 +38,17 @@ cuda_wheel_index() {
     case "${torch_cuda}" in
         12.9*) echo 129 ;;
         13.0*) echo 130 ;;
+        13.2*) echo 132 ;;
+        13.4*) echo 134 ;;
+        13.5*) echo 135 ;;
         *)
             case "${toolkit}" in
                 12.9*) echo 129 ;;
-                *)     echo 130 ;;
+                13.0*|13.1*) echo 130 ;;
+                13.2*|13.3*) echo 132 ;;
+                13.4*) echo 134 ;;
+                13.5*) echo 135 ;;
+                *)     echo 134 ;;
             esac
             ;;
     esac

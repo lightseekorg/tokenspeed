@@ -18,15 +18,15 @@ on:
         type: choice
         options:
           - all
-          - cu130
+          - cu134
           - cu129
       pypi_cuda_variant:
         description: "CUDA variant to publish to PyPI."
         required: false
-        default: cu130
+        default: cu134
         type: choice
         options:
-          - cu130
+          - cu134
           - cu129
       prerelease:
         description: "Mark a stable GitHub release as a prerelease. Development versions are always prereleases."
@@ -70,7 +70,7 @@ on:
       pypi_cuda_variant:
         type: string
         required: false
-        default: cu130
+        default: cu134
       prerelease:
         type: boolean
         required: false
@@ -145,7 +145,7 @@ jobs:
               echo "Nightly publication requires main." >&2
               exit 1
             fi
-            CUDA_VARIANT=cu130
+            CUDA_VARIANT=cu134
           elif [ -n "$RELEASE_CANDIDATE" ]; then
             echo "release_candidate applies to nightly builds only." >&2
             exit 1
@@ -179,15 +179,15 @@ jobs:
             tag_name="tokenspeed-kernel-v${version}"
           fi
 
-          cuda_cu130='{"variant":"cu130","package_version":"13-0","torch_index_url":"https://download.pytorch.org/whl/cu130"}'
-          cuda_cu129='{"variant":"cu129","package_version":"12-9","torch_index_url":"https://download.pytorch.org/whl/cu126"}'
+          cuda_cu134='{"variant":"cu134","package_version":"13-4","torch_index_url":"https://download.pytorch.org/whl/cu134","torch_version":"2.16.0","torchvision_version":"0.29.2"}'
+          cuda_cu129='{"variant":"cu129","package_version":"12-9","torch_index_url":"https://download.pytorch.org/whl/cu126","torch_version":"2.14.0","torchvision_version":"0.29.0"}'
 
           case "$CUDA_VARIANT" in
             all)
-              cuda_matrix="[${cuda_cu130},${cuda_cu129}]"
+              cuda_matrix="[${cuda_cu134},${cuda_cu129}]"
               ;;
-            cu130)
-              cuda_matrix="[${cuda_cu130}]"
+            cu134)
+              cuda_matrix="[${cuda_cu134}]"
               ;;
             cu129)
               cuda_matrix="[${cuda_cu129}]"
@@ -249,7 +249,7 @@ jobs:
           FROM quay.io/pypa/manylinux_2_28_${MANYLINUX_ARCH}
 
           ARG MANYLINUX_ARCH
-          ARG CUDA_PKG_VERSION=13-0
+          ARG CUDA_PKG_VERSION=13-4
           ARG CUDA_REPO_ARCH=x86_64
 
           # CUDA 13 uses a self-contained repository to avoid network metadata drift.
@@ -306,7 +306,10 @@ jobs:
           docker run --rm \
             -e PYTHON_TAG=${{ matrix.python.tag }} \
             -e TORCH_INDEX_URL=${{ matrix.cuda.torch_index_url }} \
+            -e TORCH_VERSION=${{ matrix.cuda.torch_version }} \
+            -e TORCHVISION_VERSION=${{ matrix.cuda.torchvision_version }} \
             -e TOKENSPEED_KERNEL_BACKEND=cuda \
+            -e TOKENSPEED_KERNEL_CUDA_VARIANT=${{ matrix.cuda.variant }} \
             -e FLASHINFER_CUDA_ARCH_LIST="9.0a 10.0a 10.3a" \
             -e TOKENSPEED_KERNEL_NIGHTLY=${{ needs.metadata.outputs.nightly }} \
             -e TOKENSPEED_KERNEL_VERSION_DATE=${{ needs.metadata.outputs.version_date }} \
@@ -325,10 +328,22 @@ jobs:
 
               "${PYBIN}/python" -m pip install --upgrade \
                 pip "setuptools<82" wheel build twine packaging "apache-tvm-ffi==0.1.13.post3"
-              "${PYBIN}/python" -m pip install --no-cache-dir "torch==2.14.0" --index-url "${TORCH_INDEX_URL}"
+              "${PYBIN}/python" -m pip install --no-cache-dir \
+                "torch==${TORCH_VERSION}" --index-url "${TORCH_INDEX_URL}"
+              requirements=requirements/cuda.txt
+              if [ "${TOKENSPEED_KERNEL_CUDA_VARIANT}" = "cu129" ]; then
+                # The Cu129 recipe keeps the CUDA 12-compatible Torch 2.14 stack.
+                sed -E \
+                  -e "s/^torch==.*/torch==${TORCH_VERSION}/" \
+                  -e "s/^torchvision==.*/torchvision==${TORCHVISION_VERSION}/" \
+                  -e "s/^nvidia-cutlass-dsl\[cu13\]==/nvidia-cutlass-dsl==/" \
+                  -e "s/^nvidia-cutlass-dsl-libs-cu13==/nvidia-cutlass-dsl-libs-cu12==/" \
+                  requirements/cuda.txt > /tmp/cuda-requirements.txt
+                requirements=/tmp/cuda-requirements.txt
+              fi
               "${PYBIN}/python" -m pip install --no-cache-dir --no-build-isolation \
                 --extra-index-url "${TORCH_INDEX_URL}" \
-                -r requirements/cuda.txt
+                -r "${requirements}"
 
               rm -rf build *.egg-info
               PIP_EXTRA_INDEX_URL="${TORCH_INDEX_URL}" \
@@ -491,10 +506,10 @@ jobs:
 
           case "$CUDA_VARIANT" in
             all)
-              upload_release cu130
+              upload_release cu134
               upload_release cu129
               ;;
-            cu130|cu129)
+            cu134|cu129)
               upload_release "$CUDA_VARIANT"
               ;;
             *)
@@ -521,13 +536,13 @@ jobs:
         run: |
           test "$(gh api user --jq .login)" = lightseek-bot
           test "$(gh repo view lightseekorg/whl --json visibility --jq .visibility)" = PUBLIC
-          gh api "repos/lightseekorg/whl/releases/tags/${TAG_NAME}-cu130" > nightly-release.json
+          gh api "repos/lightseekorg/whl/releases/tags/${TAG_NAME}-cu134" > nightly-release.json
           replace_args=()
           if [ "$REPLACE_NIGHTLY" = "true" ]; then
             replace_args+=(--replace)
           fi
           python .github/scripts/update-nightly-index.py "${replace_args[@]}" \
-            --package tokenspeed-kernel --variant cu130 wheelhouse nightly-release.json dist
+            --package tokenspeed-kernel --variant cu134 wheelhouse nightly-release.json dist
           cd wheelhouse
           git config user.name lightseek-bot
           git config user.email 243258330+lightseek-bot@users.noreply.github.com

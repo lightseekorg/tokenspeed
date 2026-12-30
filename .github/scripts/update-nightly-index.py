@@ -80,7 +80,7 @@ def update_index(
         else:
             raise ValueError(f"Unsupported engine index variant: {variant}")
     else:
-        if variant not in ("cu130", "rocm72"):
+        if variant not in ("cu134", "rocm72"):
             raise ValueError(f"Unsupported nightly variant: {variant}")
         if package == "tokenspeed-kernel-amd" and variant != "rocm72":
             raise ValueError("AMD kernel nightlies require the ROCm index")
@@ -90,8 +90,8 @@ def update_index(
         "tokenspeed-engine": "tokenspeed_engine-*.whl",
         "tokenspeed-kernel-amd": "tokenspeed-kernel-amd-dist/*.whl",
         "tokenspeed-kernel": (
-            "tokenspeed-kernel-wheel-cu130-*/*.whl"
-            if variant == "cu130"
+            "tokenspeed-kernel-wheel-cu134-*/*.whl"
+            if variant == "cu134"
             else "tokenspeed-kernel-rocm72-wheel-*/*.whl"
         ),
     }[package]
@@ -145,7 +145,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--variant",
-        choices=("cu130", "rocm72", "engine-release", "engine-nightly"),
+        choices=("cu134", "rocm72", "engine-release", "engine-nightly"),
         required=True,
     )
     parser.add_argument("--replace", action="store_true")

@@ -742,9 +742,9 @@ def test_autotune_cache_ignores_ephemeral_uv_and_pyc_record_entries(
         [
             "torch/__init__.py,sha256=tttt1111,2048",
             "../../../bin/torchrun,sha256=hostA_shebang,256",
-            "torch-2.14.0+cu130.dist-info/direct_url.json,sha256=torchA_whl_path,128",
-            "torch-2.14.0+cu130.dist-info/uv_cache.json,sha256=torchA_ts,96",
-            "torch-2.14.0+cu130.dist-info/RECORD,,",
+            "torch-2.16.0+cu134.dist-info/direct_url.json,sha256=torchA_whl_path,128",
+            "torch-2.16.0+cu134.dist-info/uv_cache.json,sha256=torchA_ts,96",
+            "torch-2.16.0+cu134.dist-info/RECORD,,",
         ]
     )
     # Host B has identical package code/binaries (in different RECORD order),
@@ -768,9 +768,9 @@ def test_autotune_cache_ignores_ephemeral_uv_and_pyc_record_entries(
             "torch/__init__.py,sha256=tttt1111,2048",
             "../../../bin/torchrun,sha256=hostB_shebang,256",
             "torch/__pycache__/__init__.cpython-312.pyc,,",
-            "torch-2.14.0+cu130.dist-info/direct_url.json,sha256=torchB_whl_path,128",
-            "torch-2.14.0+cu130.dist-info/uv_cache.json,sha256=torchB_ts,96",
-            "torch-2.14.0+cu130.dist-info/RECORD,,",
+            "torch-2.16.0+cu134.dist-info/direct_url.json,sha256=torchB_whl_path,128",
+            "torch-2.16.0+cu134.dist-info/uv_cache.json,sha256=torchB_ts,96",
+            "torch-2.16.0+cu134.dist-info/RECORD,,",
         ]
     )
 
@@ -778,10 +778,10 @@ def test_autotune_cache_ignores_ephemeral_uv_and_pyc_record_entries(
 
     # Host A computes cache path and saves configs.
     tuning._stable_package_record_digest.cache_clear()
-    state["raw_dsl"] = "nvidia-cutlass-dsl==4.8.0:raw_a1;torch==2.14.0+cu130:raw_a2"
+    state["raw_dsl"] = "nvidia-cutlass-dsl==4.8.0:raw_a1;torch==2.16.0+cu134:raw_a2"
     state["dists"] = {
         "nvidia-cutlass-dsl": _FakeDist("4.8.0", host_a_cutlass_record),
-        "torch": _FakeDist("2.14.0+cu130", host_a_torch_record),
+        "torch": _FakeDist("2.16.0+cu134", host_a_torch_record),
     }
     path_a = autotune_cache_path(config)
     assert path_a is not None
@@ -793,10 +793,10 @@ def test_autotune_cache_ignores_ephemeral_uv_and_pyc_record_entries(
 
     # Host B gets the exact same cache path and loads Host A's saved cache.
     tuning._stable_package_record_digest.cache_clear()
-    state["raw_dsl"] = "nvidia-cutlass-dsl==4.8.0:raw_b1;torch==2.14.0+cu130:raw_b2"
+    state["raw_dsl"] = "nvidia-cutlass-dsl==4.8.0:raw_b1;torch==2.16.0+cu134:raw_b2"
     state["dists"] = {
         "nvidia-cutlass-dsl": _FakeDist("4.8.0", host_b_cutlass_record),
-        "torch": _FakeDist("2.14.0+cu130", host_b_torch_record),
+        "torch": _FakeDist("2.16.0+cu134", host_b_torch_record),
     }
     path_b = autotune_cache_path(config)
     assert path_b == path_a

@@ -236,15 +236,23 @@ def _selected_install_requires() -> list[str]:
     )
 
     # The cu129 source recipe supplies CUDA 12 dependencies before building.
-    # Keep all checkout pins, replacing only the CUDA-specific CuTe runtime.
+    # Keep the CUDA 12-compatible Torch 2.14 stack and replace the CUDA 13
+    # CuTe runtime with its CUDA 12 counterpart.
     if (
         backend == "cuda"
         and os.environ.get("TOKENSPEED_KERNEL_CUDA_VARIANT") == "cu129"
     ):
+        cu129_overrides = {
+            "torch==2.16.0": "torch==2.14.0+cu126",
+            "torchvision==0.29.2": "torchvision==0.29.0+cu126",
+            "tokenspeed-deepgemm==2.9.4.post20261230": "tokenspeed-deepgemm==2.9.4.post20261126",
+            "tokenspeed-flashmla==1.0.0.post20261230": "tokenspeed-flashmla==1.0.0.post20260924",
+            "tokenspeed-fast-hadamard-transform==1.1.0.post20261230": "tokenspeed-fast-hadamard-transform==1.1.0.post20260920",
+        }
         requirements = [
-            requirement.replace(
-                "nvidia-cutlass-dsl[cu13]", "nvidia-cutlass-dsl"
-            ).replace("nvidia-cutlass-dsl-libs-cu13", "nvidia-cutlass-dsl-libs-cu12")
+            cu129_overrides.get(requirement, requirement)
+            .replace("nvidia-cutlass-dsl[cu13]", "nvidia-cutlass-dsl")
+            .replace("nvidia-cutlass-dsl-libs-cu13", "nvidia-cutlass-dsl-libs-cu12")
             for requirement in requirements
         ]
 
@@ -932,7 +940,7 @@ class CudaKernelBuilder:
             )
             # The opt-in recipe deliberately rebuilds every time. Other CUDA
             # installs may use mtimes only after matching the actual toolchain:
-            # returning from cu129 to cu130 must not reuse the cu129 binary.
+            # returning from cu129 to cu134 must not reuse the cu129 binary.
             if (
                 os.environ.get("TOKENSPEED_KERNEL_CUDA_VARIANT") != "cu129"
                 and so_path.exists()

@@ -26,7 +26,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ci_user="${USER:-$(id -un)}"
 artifact_root="${TS_CI_ARTIFACT_ROOT:-/mnt/nfs01/${ci_user}/tokenspeed-slurm}"
 cache_dir="${TS_CI_CACHE_DIR:-/mnt/lustre01/${ci_user}/tokenspeed-cache}"
-container_image="${TS_CI_CONTAINER_IMAGE:-ghcr.io/lightseekorg/tokenspeed-runner:cu130-torch-2.14.0-flashinfer-0.7.8@sha256:d33f01c3f9dc44281a2984c8f9990ee44e56361c856a80573e7d7168de79d642}"
+container_image="${TS_CI_CONTAINER_IMAGE:-ghcr.io/lightseekorg/tokenspeed-runner:cu134-torch-2.16.0-flashinfer-0.7.8}"
 
 if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
     config="$1"

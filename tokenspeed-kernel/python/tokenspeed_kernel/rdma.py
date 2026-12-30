@@ -116,8 +116,9 @@ def registrable_device_pool(
     if ib_devices:
         # Read by the allocator at each allocation; an operator's choice wins.
         os.environ.setdefault("MC_HIP_GEM_PIN_NIC", ib_devices[0])
-    allocator = HipGemAllocator.get_allocator(torch.device("cuda", device_index))
-    return torch.cuda.MemPool(allocator.allocator())
+    with torch.cuda.device(device_index):
+        allocator = HipGemAllocator.get_allocator(torch.device("cuda", device_index))
+        return torch.cuda.MemPool(allocator.allocator())
 
 
 def _loaded_library(name: str) -> ctypes.CDLL:
