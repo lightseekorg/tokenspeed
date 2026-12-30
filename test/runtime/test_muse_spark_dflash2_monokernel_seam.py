@@ -669,9 +669,10 @@ def test_const_zero_residual_capture_order_and_immutability():
         pytest.skip("CUDA/ROCm required for graph capture test")
     from types import SimpleNamespace
 
+    from tokenspeed_kernel.workspace import persistent_workspace_region
+
     from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
     from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import LAYER_ROWS
-    from tokenspeed_kernel.workspace import persistent_workspace_region
 
     dev = torch.device("cuda:0")
     hidden = 64
