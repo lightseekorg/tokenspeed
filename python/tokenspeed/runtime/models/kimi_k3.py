@@ -85,6 +85,7 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 )
 from tokenspeed_kernel.ops.gemm import (
     RouterLogitPartials,
+    gemms_beside_concurrent_work,
     kimi3_mla_qkv_gate_projection,
     kimi3_qkvfab_projection,
     kimi3_router_logit_partials,
@@ -4129,9 +4130,14 @@ class KimiLinearMoE(nn.Module):
                     if shared_activated is None:
                         # The TP partial stays live until RS on this same stream.
                         # Intervening routed communication uses the separate EP group.
-                        shared_output = self.shared_experts(
-                            hidden_states, down_out=shared_out
-                        )
+                        with (
+                            gemms_beside_concurrent_work()
+                            if self.moe_alltoall is not None and fork.overlaps
+                            else nullcontext()
+                        ):
+                            shared_output = self.shared_experts(
+                                hidden_states, down_out=shared_out
+                            )
                     else:
                         shared_output = kimi3_shared_down_projection(
                             shared_activated, self.shared_experts.down_proj.weight

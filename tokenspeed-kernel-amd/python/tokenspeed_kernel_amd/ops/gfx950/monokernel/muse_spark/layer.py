@@ -550,7 +550,7 @@ def _launch_metadata(grid, kernel, args):
     # Unpacked as gluon_muse_spark_layer_gfx950 unpacks them.
     w_qkvg, w_o = attn_ops[0], attn_ops[8]
     router_w, w_pool, w13, w13s = moe_ops[0], moe_ops[2], moe_ops[3], moe_ops[4]
-    w2, w2s, w_post = moe_ops[9], moe_ops[10], moe_ops[17]
+    w2, w2s, w_post = moe_ops[9], moe_ops[10], moe_ops[16]
     qkvg_rows, qkv_rows, all_experts = int(QKVG), int(GATE_ROW), int(EXPERTS)
     # The gate rows, and the q | k | v rows when the launch projects them.
     rows_read = qkvg_rows if plan.has_stage("qkvg") else qkvg_rows - qkv_rows
@@ -619,10 +619,10 @@ def gluon_muse_spark_layer_gfx950(
     ``table_stride``: the page-table row stride, passed separately so changing
     request lengths cannot specialize the kernel.
     ``moe_ops``: (router columns, router bias, pooler rows, w13, w13 scales,
-    their 4 strides, w2, w2 scales, their 4 strides, pre-expert gain,
-    post-expert gain, post-expert projection rows, post-FFN gain, FFN gate
-    ``alpha``, ``beta`` (all 8192 columns), next input gain (all 8192
-    columns), residual output, next attention input).
+    their 4 strides, w2, w2 scales, their strides but the scales' middle one
+    (1), pre-expert gain, post-expert gain, post-expert projection rows,
+    post-FFN gain, FFN gate ``alpha``, ``beta`` (all 8192 columns), next
+    input gain (all 8192 columns), residual output, next attention input).
     ``tap``, ``tap_col``, ``tap_row``: with ``TAP``, where the residual
     after the layer also goes, BF16 whole rows on each rank
     (``moe_tail.out_stage``).
@@ -685,7 +685,6 @@ def gluon_muse_spark_layer_gfx950(
         w2s,
         s2_we,
         s2_se,
-        s2_lin,
         s2_nb,
         pre_exp_gain,
         pen_gain,
@@ -863,7 +862,7 @@ def gluon_muse_spark_layer_gfx950(
         if active:
             moe_experts.exr_stage(mb, task, union, "exr")
     loads2 = moe_experts.ex2_issue(
-        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, "ex2"
+        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_nb, "ex2"
     )
     if active2:
         moe_experts.ex2_finish(
@@ -876,7 +875,6 @@ def gluon_muse_spark_layer_gfx950(
             w2s,
             s2_we,
             s2_se,
-            s2_lin,
             s2_nb,
             RANK,
             "ex2",

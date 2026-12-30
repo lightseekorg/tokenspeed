@@ -236,7 +236,13 @@ finalize and the reduction as two launches.
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
 gather can also route the rows: the Lamport gather, RMSNorm and MXFP4 programs
-share one launch with independent per-row top-k programs. Both
+share one launch with independent per-row top-k programs. TP4 decode batches of
+33 to 96 rows fold the router and the pre-expert GEMM in as well
+(`route_and_quantize`): one launch stores both kernels' split-K parts, and the
+next one sums the GEMM's parts into the mailboxes and the router's parts ahead
+of each row's top-k. The launch boundary between them completes the parts, so
+no program waits for one, and the rows keep the separate launches' bits. Past 96
+rows the router is hipBLASLt, which rounds differently. Both
 topologies keep the same global token cutoffs for Lamport, push, pull, and
 owned-row paths. Owned rows use ceil(global rows / world size), with padded
 rows masked; QKVG exchange derives each rank's head widths from the group size.
@@ -279,6 +285,21 @@ and sums all columns. The final BF16 sum preserves the sign of zero through
 the two-shot window (up to 43 rows). Only a full two-shot heap serves larger
 batches on this path. For rows 44 through 64, it converts negative zero to
 positive zero to match the token-owner gather.
+
+At TP4 with EP4, one launch normalizes and sums each token's local routes and
+reduces the sums across the ranks with a Lamport two-shot. It serves the rows
+past the one-shot window, from 44 through 256 in multiples of 4. Other counts
+keep the separate sum and all-reduce. It adds the ranks in the order of the
+collective it replaces, so the result is the same bit for bit: in pairs like
+the plain two-shot, or in rank order like the pull reduce-scatter for owned
+rows, except that a negative zero from the pull becomes zero here. Its
+mailboxes are separate and take at most 12 MiB on each GPU: three stages of
+both phases for 256 rows. Owned-row layers (from 192 rows) run only
+the reduce-scatter phase and ignore `exit_wait`. The launch pushes its sums
+into the peers' mailboxes, so no peer reads its buffers. Every rank owns at
+least one row and returns only after the parts of all three peers have arrived.
+A peer sends its part after its earlier launches, so its reads of the MoE-input
+packet have ended by then.
 
 For TP4 prefill with BF16 exchanges and FP8 attention, Muse can offer a
 return destination when all four ranks own the same number of rows.
