@@ -33,6 +33,8 @@ class LoadFormat(str, enum.Enum):
     AUTO = "auto"
     PT = "pt"
     SAFETENSORS = "safetensors"
+    FUTURETENSOR = "futuretensor"
+    MOONCAKE = "mooncake"
     RUNAI_STREAMER = "runai_streamer"
     NPCACHE = "npcache"
     DUMMY = "dummy"
@@ -58,6 +60,8 @@ class LoadConfig:
             not available.
         "pt" will load the weights in the pytorch bin format.
         "safetensors" will load the weights in the safetensors format.
+        "futuretensor" will load safetensors directly to CUDA via FutureTensor.
+        "mooncake" will load prewarmed safetensors via FutureTensor.
         "runai_streamer" will stream safetensors weights from local storage or
             cloud object stores (``gs://``, ``s3://``) using Run:ai Model
             Streamer.
