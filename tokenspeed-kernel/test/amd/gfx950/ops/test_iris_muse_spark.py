@@ -2915,10 +2915,8 @@ def _muse_moetail_shared_heap_worker(rank, world_size, device):
     all that serving launches at 9 to 64 rows, whether the projection reads the
     gathered routes (EP8) or an ordinary tensor (EP1), with and without a next
     norm, and both give the same outputs."""
-    from unittest.mock import patch
-
     from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
-    from tokenspeed_triton.runtime.jit import JITFunction
+    from utils import assert_no_triton_compile
 
     reserve_iris_heap("other_collectives", 2 << 30)
     state = _muse_state(rank, device, 64, True)
@@ -2943,12 +2941,7 @@ def _muse_moetail_shared_heap_worker(rank, world_size, device):
         for next_norm, eps, offset in ((pre, 1e-6, 1.0), (None, 0.0, 0.0)):
             outputs = []
             # Any Triton or Gluon kernel: the gather, the projection GEMMs.
-            with patch.object(
-                JITFunction,
-                "_do_compile",
-                autospec=True,
-                side_effect=JITFunction._do_compile,
-            ) as compiles:
+            with assert_no_triton_compile():
                 for x in (view, ordinary):
                     outputs.append(
                         state.gemv_all_gather_boundary(
@@ -2965,7 +2958,6 @@ def _muse_moetail_shared_heap_worker(rank, world_size, device):
                             offset,
                         )
                     )
-            assert compiles.call_count == 0, f"rows={rows}"
             for got, want in zip(*outputs, strict=True):
                 assert (got is None) == (want is None)
                 assert got is None or torch.equal(got, want)
@@ -3141,15 +3133,6 @@ def _muse_moetail_worker(rank, world_size, device):
             if pre_bf16 is not None:
                 assert torch.equal(pre_bf16, expected[1])
 
-    from unittest.mock import patch
-
-    from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
-        iris_columns_lamport_allgather_muse_moetail,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
-        gluon_mm_a16w16_medium_gfx950,
-    )
-    from tokenspeed_triton.runtime.jit import JITFunction
     from utils import assert_no_triton_compile
 
     # Mirror production startup (muse_spark.py:4115): attention boundary has
@@ -3170,22 +3153,8 @@ def _muse_moetail_worker(rank, world_size, device):
             advanced = (tiles < rows * 8192 // world_size // 512).int() * 2
             before = reduction.lamport_epochs.clone()
             if phase == 0 and world_size == 8 and rows > 8:
-                with (
-                    assert_no_triton_compile(
-                        iris_columns_lamport_allgather_muse_moetail,
-                        gluon_mm_a16w16_medium_gfx950,
-                    ),
-                    patch.object(
-                        JITFunction,
-                        "_do_compile",
-                        autospec=True,
-                        side_effect=JITFunction._do_compile,
-                    ) as any_compile,
-                ):
+                with assert_no_triton_compile():
                     outputs = step(rows)
-                assert (
-                    any_compile.call_count == 0
-                ), f"Unexpected Triton compile on first eager call at rows={rows}"
             else:
                 outputs = step(rows)
             check(rows, outputs)

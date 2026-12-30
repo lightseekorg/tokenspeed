@@ -24,8 +24,9 @@ import ctypes
 import math
 import re
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import patch
 
@@ -41,6 +42,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import KernelRegistry, register_kernel
 from tokenspeed_kernel.signature import FormatSignature, format_signatures
+from tokenspeed_triton.runtime.jit import JITFunction
 
 SampleRegistration = tuple[dict, Callable]
 
@@ -138,7 +140,10 @@ def cuda_graph_edges(
 
 @contextmanager
 def assert_no_triton_compile(*kernels: Any) -> Iterator[None]:
-    """Fail if any Triton kernel compiles a new specialization in the block.
+    """Fail if a Triton kernel compiles a new specialization in the block.
+
+    Watches the given kernels, or every Triton and Gluon kernel when none is
+    given.
 
     Every ``tl.constexpr`` value is part of the compile-cache key, so a
     per-batch quantity passed as a constexpr recompiles the kernel on every new
@@ -148,19 +153,20 @@ def assert_no_triton_compile(*kernels: Any) -> Iterator[None]:
     serving-path kernel that opts out of those classes (``do_not_specialize``,
     ``do_not_specialize_on_alignment``) warms once and sweeps across them.
     """
-    with ExitStack() as stack:
-        compiles = [
-            stack.enter_context(
-                patch.object(kernel, "_do_compile", wraps=kernel._do_compile)
-            )
-            for kernel in kernels
-        ]
+    compiled: Counter[str] = Counter()
+    do_compile = JITFunction._do_compile
+
+    def record(kernel: JITFunction, *args: Any, **kwargs: Any) -> Any:
+        if not kernels or any(kernel is watched for watched in kernels):
+            compiled[kernel.fn.__name__] += 1
+        return do_compile(kernel, *args, **kwargs)
+
+    with patch.object(JITFunction, "_do_compile", record):
         yield
-    for kernel, compile_calls in zip(kernels, compiles, strict=True):
-        assert compile_calls.call_count == 0, (
-            f"{kernel.fn.__name__} compiled {compile_calls.call_count} new "
-            "specialization(s); a per-batch value is likely passed as tl.constexpr"
-        )
+    assert not compiled, (
+        f"new specializations compiled: {dict(compiled)}; a per-batch value is "
+        "likely passed as tl.constexpr"
+    )
 
 
 @contextmanager
