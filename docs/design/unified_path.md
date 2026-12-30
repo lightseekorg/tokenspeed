@@ -607,13 +607,19 @@ V4.1 can skip activation staging: its packed CuTe mHC join (for decode up to
 `_MHC_SINGLE_WAVE_MAX_ROWS`, including captured decode graphs) and its MegaMHC
 join (for uncaptured forwards and larger captured decode graphs) write the FFN
 input's FP8 codes and scales straight into MegaMoE's buffer
-(`MegaMoEStagingBuffers`), and the fused router writes the routes directly on
-uncaptured forwards without expert placement. Captured decode graphs and prefill
-graph segments still stage routing through the kernel so padded replays mask
-filler rows via `mega_moe_live_requests`; under expert placement the kernel also
-maps and counts the routes. The fused router allocates its per-stream barrier at
-its first uncaptured launch on a stream, inside the persistent workspace region,
-so a capture must follow a warmup on its stream.
+(`MegaMoEStagingBuffers`). The fused router (`deep_gemm_bf16_mega_gate`) writes
+routes directly across unplaced, static-placement, and online-EPLB forwards
+(mapping physical replicas with `expert_dispatch` and recording EPLB loads via
+`record_expert_load`) as well as captured decode graphs that pass a live-row
+`token_mask` (derived from `metadata.request_indices >= 0` for unpacked graphs,
+or from the persistent CSR-bounded `decode_live_rows` /
+`AdaptiveVerifyLayout.live_rows` mask for packed graphs so padded request
+anchors stay masked). Captures without `token_mask` (prefill graph segments and
+small decode batches) keep staging routing through
+`stage_mega_moe_routing_inputs` so padded replays mask filler rows via
+`mega_moe_live_requests`. The fused router allocates its per-stream barrier at
+its first uncaptured launch on a stream, inside the persistent workspace
+region, so a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.

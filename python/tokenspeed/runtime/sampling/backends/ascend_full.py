@@ -22,11 +22,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from typing import TYPE_CHECKING
 
 import msgspec
 import torch
+from tokenspeed_kernel.ops.sampling import chain_verify_coins
 from tokenspeed_kernel.ops.sampling.ascend import (
     SamplingWorkspace,
     chain_speculative_sampling_target_only,
@@ -42,6 +44,10 @@ from tokenspeed_kernel.ops.sampling.triton import gather_and_expand_scalars
 
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.slot_state import aligned_slot_state_bytes
+from tokenspeed.runtime.layers.logits_processor_output import (
+    DeferredLogitsOutput,
+    DeferredVerifyResult,
+)
 from tokenspeed.runtime.sampling.backends.base import (
     SPECULATIVE_ACCEPT_THRESHOLD_ACC,
     SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
@@ -59,6 +65,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+
+# Separate proposal draws from target verify draws when both share request seeds.
+DRAFT_SEED_DOMAIN = 0x4452414654
 
 
 class AscendFullSamplingBackend(FullSamplingBackendBase):
@@ -222,6 +231,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         )
         self._draft_coins: torch.Tensor | None = None
         self._proposal_workspace: SamplingWorkspace | None = None
+        self._has_prefill_step = False
         self._generator_state_bytes = self._capture_gen.get_state().numel()
         self._generator_image_bytes = aligned_slot_state_bytes(
             self._generator_state_bytes
@@ -275,12 +285,29 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             device=self.config.device,
         )
 
+    def set_prefill_chunks(
+        self,
+        prefix_lengths: list[int],
+        input_lengths: list[int],
+        prompt_lengths: list[int],
+    ) -> None:
+        self._has_prefill_step = len(input_lengths) > 0
+        super().set_prefill_chunks(prefix_lengths, input_lengths, prompt_lengths)
+
     def _prepare_step_hook(
         self,
         num_tokens_per_req: int,
         bs: int,
         request_pool_indices: list[int] | None = None,
     ) -> None:
+        has_prefill = self._has_prefill_step
+        self._has_prefill_step = False
+        if self.config.sampling_stream == "per-request":
+            # Pure chain decode draws both verify and proposal coins on device.
+            # Only prefill and single-token steps still consume CPU RNG draws.
+            if has_prefill or num_tokens_per_req == 1:
+                self._prepare_target_coins(num_tokens_per_req, bs, request_pool_indices)
+            return
         self._prepare_target_coins(num_tokens_per_req, bs, request_pool_indices)
         # Only a bound host writer owns proposal draws. A point drafter
         # consumes none, and an external writer may manage its own coins.
@@ -303,6 +330,16 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     ):
         if self.config.max_draft_tokens_per_req not in (1, spec_num_tokens):
             raise ValueError("Ascend proposal and verification widths must match")
+        if (
+            runtime_states is None
+            or runtime_states.draft_probs is None
+            or runtime_states.draft_probs.ndim != 3
+            or runtime_states.draft_probs.shape[1] != spec_num_tokens
+        ):
+            raise ValueError(
+                "Ascend draft sampling requires a 3-D dense table in draft_probs "
+                "matching spec_num_tokens"
+            )
         # A prefill worker verifies only one token but still proposes a full block.
         if self._proposal_workspace is None and spec_num_tokens > 1:
             self._init_proposal_buffers(spec_num_tokens)
@@ -442,6 +479,11 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         logits_output: LogitsProcessorOutput,
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            isinstance(logits_output, DeferredLogitsOutput)
+            and logits_output.next_token_logits is None
+        ):
+            logits_output.materialize()
         # The executor's NanGuard audits and sanitizes these logits before
         # sampling; flush any deferred audit eagerly on the fallback sample path.
         pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
@@ -491,8 +533,126 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         self, info: SamplingBatchInfo, bs: int, width: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return acceptance draws and independent residual or bonus draws."""
+        if self.config.sampling_stream == "per-request" and width > 1:
+            if bs <= 0:
+                empty = self._coins_buf.new_empty((0, width))
+                return empty, empty.new_empty((0,))
+            if info.valid_cache_lengths is None:
+                raise ValueError("Ascend chain verification requires cache frontiers")
+            slots = info.req_pool_indices.long()
+            positions = info.valid_cache_lengths.index_select(0, slots).long().add_(1)
+            if info.extend_lengths is not None:
+                lengths = info.extend_lengths
+                positions[: lengths.numel()].add_(lengths - 1)
+            positions.masked_fill_(slots == 0, 0)
+            # Allocate contiguous rows because _coins_buf is a strided slice of _coins_packed.
+            coins = self._coins_buf.new_empty((bs, width))
+            final = coins.new_empty((bs,))
+            chain_verify_coins(
+                torch.arange(bs, device=slots.device),
+                self._seed_pool.index_select(0, slots),
+                positions,
+                coins=coins,
+                final_coins=final,
+            )
+            return coins, final
         rows = slice(info.batch_row_offset, info.batch_row_offset + bs)
         return self._coins_buf[rows, :width], self._final_coins_buf[rows]
+
+    def _validate_chain_inputs(
+        self, sampling_info: SamplingBatchInfo, width: int
+    ) -> None:
+        if sampling_info.draft_q is None:
+            self._validate_draft_probs(sampling_info.draft_probs, width)
+        if width > 1 and (
+            sampling_info.temperatures is not None
+            or sampling_info.top_ks is not None
+            or sampling_info.top_ps is not None
+            or sampling_info.min_ps is not None
+        ):
+            raise NotImplementedError(
+                "Ascend verify requires pooled sampling parameters, explicit overrides are unsupported"
+            )
+
+    def _try_deferred_verify(
+        self,
+        logits_output: LogitsProcessorOutput,
+        sampling_info: SamplingBatchInfo,
+        candidates: torch.Tensor,
+        *,
+        allow_fused: bool,
+        query_start_loc: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            not isinstance(logits_output, DeferredLogitsOutput)
+            or logits_output.next_token_logits is not None
+        ):
+            self._consume_remote_anchor(sampling_info, candidates)
+            return None
+        defer_remote_anchor = (
+            allow_fused
+            and self._pending_remote_anchor is not None
+            and logits_output.can_consume_remote_anchor_in_deferred_verify(
+                self,
+                sampling_info,
+                candidates,
+                query_start_loc=query_start_loc,
+            )
+        )
+        if not defer_remote_anchor:
+            self._consume_remote_anchor(sampling_info, candidates)
+        if allow_fused:
+            result = logits_output.verify_deferred(
+                self,
+                sampling_info,
+                candidates,
+                query_start_loc=query_start_loc,
+            )
+            if result is not None:
+                if not isinstance(result, DeferredVerifyResult):
+                    raise TypeError(
+                        "verify_deferred must return DeferredVerifyResult or None"
+                    )
+                if logits_output._deferred_nan_audit is not None:
+                    raise RuntimeError(
+                        "verify_deferred returned fused outputs without consuming "
+                        "deferred NaN audit"
+                    )
+                if defer_remote_anchor and not result.remote_anchor_consumed:
+                    raise RuntimeError(
+                        "verify_deferred promised remote-anchor consumption without "
+                        "setting remote_anchor_consumed=True"
+                    )
+                if not defer_remote_anchor and result.remote_anchor_consumed:
+                    raise RuntimeError(
+                        "verify_deferred reported remote_anchor_consumed=True after "
+                        "the host already handled remote-anchor state"
+                    )
+                if result.counts_and_tail_applied and self._tp_pg is not None:
+                    raise RuntimeError(
+                        "verify_deferred cannot skip host count accumulation when "
+                        "TP sync broadcast is enabled"
+                    )
+                predict, accept_length = result.predict, result.accept_length
+                self.maybe_broadcast(predict, accept_length)
+                if not result.counts_and_tail_applied:
+                    width = candidates.shape[1]
+                    tokens = predict.view(-1, width)
+                    valid = self._accepted_prefix_mask(accept_length, width)
+                    # Zero rejected tail columns so OOV checks and count indexing never see stale IDs.
+                    tokens.copy_(torch.where(valid, tokens, 0))
+                    self._accumulate_accepted_prefix(
+                        sampling_info.req_pool_indices,
+                        predict,
+                        accept_length,
+                        width,
+                    )
+                return predict, accept_length
+        if defer_remote_anchor:
+            self._consume_remote_anchor(sampling_info, candidates)
+        if logits_output.next_token_logits is None:
+            logits_output.materialize()
+        return None
 
     def _verify_proposals(
         self,
@@ -590,11 +750,16 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             raise NotImplementedError("Ascend sampling supports chain verify only")
         if sampling_info.draft_q is not None and sampling_info.draft_probs is not None:
             raise ValueError("Expected exactly one draft distribution")
-        if sampling_info.draft_q is None:
-            self._validate_draft_probs(sampling_info.draft_probs, candidates.shape[1])
         effective_bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        self._validate_chain_inputs(sampling_info, num_tokens_per_req)
         vocab_mask = sampling_info.vocab_mask
+        if (
+            isinstance(logits_output, DeferredLogitsOutput)
+            and logits_output.next_token_logits is None
+            and logits_output.logits_layout_plan is not None
+        ):
+            logits_output.materialize()
         logits_layout_plan = logits_output.logits_layout_plan
         dp_sampling = logits_layout_plan is not None
 
@@ -635,8 +800,25 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
                 num_tokens_per_req=num_tokens_per_req,
                 shard=shard,
             )
-            coins = self._coins_buf[shard, :num_tokens_per_req]
-            final_coins = self._final_coins_buf[shard]
+            if self.config.sampling_stream == "per-request" and num_tokens_per_req > 1:
+                extend_lengths = sampling_info.extend_lengths
+                if extend_lengths is not None:
+                    start = shard.start or 0
+                    end = min(
+                        extend_lengths.numel(), shard.stop or extend_lengths.numel()
+                    )
+                    extend_lengths = extend_lengths[start:end] if start < end else None
+                local_info = dataclasses.replace(
+                    sampling_info,
+                    req_pool_indices=pool_indices_local,
+                    extend_lengths=extend_lengths,
+                )
+                coins, final_coins = self._verification_coins(
+                    local_info, local_bs, num_tokens_per_req
+                )
+            else:
+                coins = self._coins_buf[shard, :num_tokens_per_req]
+                final_coins = self._final_coins_buf[shard]
             if (
                 self._predict_local_buf is None
                 or self._accept_index_local_buf is None
@@ -653,14 +835,32 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             local_bs = effective_bs
             candidates_local = candidates
             pool_indices_local = sampling_info.req_pool_indices
-            coins, final_coins = self._verification_coins(
-                sampling_info, local_bs, num_tokens_per_req
-            )
+            coins = final_coins = None
             predict_local = self._predict_buf[: local_bs * num_tokens_per_req]
             accept_index_local = self._accept_index_buf[
                 : local_bs * num_tokens_per_req
             ].view(local_bs, num_tokens_per_req)
             accept_length_local = self._accept_length_buf[:local_bs]
+
+        allow_fused = (
+            num_tokens_per_req > 1
+            and not dp_sampling
+            and not self.config.enable_output_logprobs
+            and vocab_mask is None
+            and logits_output.input_token_logprobs is None
+        )
+        deferred = self._try_deferred_verify(
+            logits_output,
+            sampling_info,
+            candidates,
+            allow_fused=allow_fused,
+        )
+        if deferred is not None:
+            return deferred
+        if not dp_sampling:
+            coins, final_coins = self._verification_coins(
+                sampling_info, local_bs, num_tokens_per_req
+            )
 
         pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
         raw_logits = logits_output.next_token_logits
@@ -674,7 +874,6 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             if candidates_local.dtype == torch.int32
             else candidates_local.to(torch.int32)
         )
-        self._consume_remote_anchor(sampling_info, candidates)
 
         # The fused operator has no input for the proposal distribution.
         can_mega_verify = (
@@ -869,7 +1068,22 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         if sampling_info.draft_q is not None:
             raise ValueError("Packed Ascend verify requires a dense chain verifier")
         recorded = self._validate_draft_probs(sampling_info.draft_probs, width)
-        self._consume_remote_anchor(sampling_info, candidates)
+        self._validate_chain_inputs(sampling_info, width)
+        allow_fused = (
+            width > 1
+            and not self.config.enable_output_logprobs
+            and sampling_info.vocab_mask is None
+            and logits_output.input_token_logprobs is None
+        )
+        deferred = self._try_deferred_verify(
+            logits_output,
+            sampling_info,
+            candidates,
+            allow_fused=allow_fused,
+            query_start_loc=query_start_loc,
+        )
+        if deferred is not None:
+            return deferred
         rows = torch.arange(
             logits_output.next_token_logits.shape[0], device=candidates.device
         )
@@ -925,13 +1139,33 @@ class AscendDraftProposalSampler:
             else vocab_map.to(self._draft_probs.device, torch.long)
         )
         self._sentinel = runtime_states.draft_probs_sentinel
+        self._seq_lens_buf = input_buffers.seq_lens_buf
         self._req_pool_indices_buf = input_buffers.req_pool_indices_buf
         self._state_write_req_pool_indices_buf = (
             input_buffers.state_write_req_pool_indices_buf
         )
 
     def prepare_round(self, accept_lengths, *, num_extends):
-        """The host sampling hook has already drawn this round's coins."""
+        """Key each proposal round by the accepted frontier when per-request."""
+        if self._backend.config.sampling_stream != "per-request":
+            return
+        bs = accept_lengths.numel()
+        if not bs:
+            return
+        slots = self._req_pool_indices_buf[:bs].long()
+        positions = self._states.valid_cache_lengths.index_select(0, slots).long()
+        positions.add_(accept_lengths)
+        if num_extends > 0:
+            positions[:num_extends].copy_(self._seq_lens_buf[:num_extends])
+        seeds = self._backend._seed_pool.index_select(0, slots) ^ DRAFT_SEED_DOMAIN
+        draws = self._backend._draft_coins[:bs]
+        chain_verify_coins(
+            torch.arange(bs, device=slots.device),
+            seeds,
+            positions,
+            coins=draws,
+            final_coins=draws.new_empty((bs,)),
+        )
 
     def propose(self, logits, *, step, bias=None, out=None, next_embedding=None):
         if logits.ndim not in (2, 3):
@@ -969,7 +1203,10 @@ class AscendDraftProposalSampler:
         # Scaling a finite greedy logit by 1e8 can overflow before softmax.
         denom = torch.where(greedy, 1.0, temperature.clamp_min(1e-8))
         q = (scores / denom[None, :, None]).softmax(-1)
-        forced = torch.where(greedy[None, :], scores.argmax(-1).int(), -1)
+        # Keep the native writer on its invalid-row path when softmax is non-finite.
+        peak = q.amax(-1)
+        valid = torch.isfinite(peak) & (peak > 0)
+        forced = torch.where(greedy[None, :] & valid, scores.argmax(-1).int(), -1)
         coins = self._backend._draft_coins[:bs, step : step + steps]
         # The direct writer copies q without remapping and writes adjacent int32 IDs.
         if (
@@ -978,7 +1215,7 @@ class AscendDraftProposalSampler:
             or columns.dtype != torch.int32
             or columns.stride(1) != 1
         ):
-            self._sample_unfused(q, coins, forced, write, columns, step)
+            self._sample_unfused(q, coins, forced, valid, write, columns, step)
         else:
             self._draft_op(
                 q,
@@ -1006,7 +1243,7 @@ class AscendDraftProposalSampler:
         self._states.record_draft_samples(write, ids, step=step)
         return out
 
-    def _sample_unfused(self, q, coins, forced, slots, out, step):
+    def _sample_unfused(self, q, coins, forced, valid, slots, out, step):
         """Sample first when the direct writer cannot store the desired layout."""
         steps, bs, vocab = q.shape
         drawn = sample_from_probs(
@@ -1015,12 +1252,11 @@ class AscendDraftProposalSampler:
             self._backend._proposal_workspace,
         ).view(steps, bs)
         greedy = forced >= 0
-        valid = torch.isfinite(q.amax(-1))
         ids = torch.where(valid, torch.where(greedy, forced, drawn), 0)
         out.copy_(ids.t())
-        one_hot = (
-            torch.arange(q.shape[-1], device=q.device) == forced[..., None]
-        ).float()
+        one_hot = torch.zeros_like(q).scatter_(
+            2, forced.clamp_min(0).long().unsqueeze(-1), 1.0
+        )
         recorded = torch.where(greedy[..., None], one_hot, q)
         if self._vocab_map is not None:
             full = recorded.new_zeros((steps, bs, self._draft_probs.shape[-1]))

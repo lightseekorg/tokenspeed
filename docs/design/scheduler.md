@@ -1396,7 +1396,9 @@ produce a forward.
 <a id="2-retraction-when-admission-fails"></a>
 ## 2. Retraction: when admission fails
 
-`maybeRetractForCapacity` fires when **no prefill made progress** this round
+`maybeRetractForCapacity` (`scheduler/operations/retraction.cpp`, which keeps
+retraction, restore, and readmission isolated from the ordinary forward path in
+`scheduler/operations/forward.cpp`) fires when **no prefill made progress** this round
 (`PlanBuild::NoPrefillProgress()`: nothing was admitted and no resident prefill
 advanced a chunk) and an admission failed for capacity. Decode steps do not
 count as progress — they release no capacity, so a round of pure decode leaves

@@ -21,8 +21,9 @@
 """Grouped BF16 expert-route GEMMs for gfx950 prefill.
 
 An atomic-free stable aligner packs each local expert's routes contiguously,
-in route order, and cuts them into 256-row tiles plus at most one 128-row
-remainder tile; rows past a tile's route count are masked. Each workgroup
+in route order. The standard plan uses 256-row tiles and at most one 128-row
+remainder. The tuned plan uses 128-row tiles and streams small remainders in
+32-row tiles. Both mask rows past the end of each tile. Each large workgroup
 computes one ``BLOCK_M x 256`` output tile of one expert with the eight-wave,
 two-buffer, warp-pipelined MFMA/LDS schedule of the dense prefill GEMM
 (``gemm/fp16/largem.py``), whose activation rows are gathered through the
@@ -41,8 +42,16 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.routes_decode import (
+    decode_config,
+    down_tile,
+    gate_up_swiglu_tile,
+)
 
 __all__ = [
+    "STANDARD_PLAN_WARMUP_TOKENS",
+    "gluon_bf16_moe_routes_medium_stage1_gfx950",
+    "gluon_bf16_moe_routes_medium_stage2_gfx950",
     "gluon_bf16_moe_routes_prefill_stage1_gfx950",
     "gluon_bf16_moe_routes_prefill_stage2_gfx950",
     "gluon_bf16_moe_routes_zero_gfx950",
@@ -50,7 +59,7 @@ __all__ = [
 ]
 
 # Route aligner: per-block expert histograms (count), one prefix sum into the
-# 256- and 128-row tile lists (offsets), and a stable scatter of each route to
+# big and small tile lists (offsets), and a stable scatter of each route to
 # its sorted row (scatter). Batch-varying integers are runtime values.
 _ALIGN_BLOCK_ROUTES = 256
 _RANK_STEP = 64
@@ -110,9 +119,10 @@ def gluon_bf16_moe_routes_offsets_gfx950(
     NUM_EXPERTS: gl.constexpr,
     BLOCK_E: gl.constexpr,
     BIG_ROWS: gl.constexpr,
+    SMALL_TILE_ROWS: gl.constexpr,
+    SMALL_MAX_ROWS: gl.constexpr,
 ):
     """Route-block and expert prefix sums, and both tile lists."""
-    SMALL_ROWS: gl.constexpr = BIG_ROWS // 2
     SCAN_BLOCKS: gl.constexpr = 16
     # A thread holds SCAN_BLOCKS counts of one expert, so the route-block scan
     # stays in registers.
@@ -139,8 +149,11 @@ def gluon_bf16_moe_routes_offsets_gfx950(
     gl.store(expert_row0_ptr + expert, expert_row0, mask=is_expert)
     full_tiles = expert_routes // BIG_ROWS
     rem_rows = expert_routes - full_tiles * BIG_ROWS
-    big_tiles = full_tiles + (rem_rows > SMALL_ROWS).to(gl.int32)
-    small_tiles = ((rem_rows > 0) & (rem_rows <= SMALL_ROWS)).to(gl.int32)
+    big_tiles = full_tiles + (rem_rows > SMALL_MAX_ROWS).to(gl.int32)
+    has_small = (rem_rows > 0) & (rem_rows <= SMALL_MAX_ROWS)
+    small_tiles = gl.where(
+        has_small, (rem_rows + SMALL_TILE_ROWS - 1) // SMALL_TILE_ROWS, 0
+    )
     first_big_tile = _exclusive_cumsum(big_tiles, LE)
     first_small_tile = _exclusive_cumsum(small_tiles, LE)
     gl.store(num_tiles_ptr, gl.sum(big_tiles, axis=0))
@@ -157,14 +170,20 @@ def gluon_bf16_moe_routes_offsets_gfx950(
             gl.minimum(expert_routes - k * BIG_ROWS, BIG_ROWS),
             mask=live,
         )
-    live = is_expert & (small_tiles > 0)
-    gl.store(small_expert_ptr + first_small_tile, expert, mask=live)
-    gl.store(
-        small_row0_ptr + first_small_tile,
-        expert_row0 + full_tiles * BIG_ROWS,
-        mask=live,
-    )
-    gl.store(small_num_rows_ptr + first_small_tile, rem_rows, mask=live)
+    small_base = expert_row0 + full_tiles * BIG_ROWS
+    for k in range(0, gl.max(small_tiles, axis=0)):
+        live = is_expert & (k < small_tiles)
+        gl.store(small_expert_ptr + first_small_tile + k, expert, mask=live)
+        gl.store(
+            small_row0_ptr + first_small_tile + k,
+            small_base + k * SMALL_TILE_ROWS,
+            mask=live,
+        )
+        gl.store(
+            small_num_rows_ptr + first_small_tile + k,
+            gl.minimum(rem_rows - k * SMALL_TILE_ROWS, SMALL_TILE_ROWS),
+            mask=live,
+        )
 
 
 @gluon.jit(launch_metadata=_align_launch_metadata, do_not_specialize=("num_routes",))
@@ -232,16 +251,22 @@ def _align_routes(
     num_experts: int,
     expert_start: int,
     big_rows: int,
+    small_tile_rows: int,
+    small_max_rows: int,
 ) -> _RouteTiles:
-    """Group the local routes of ``topk_ids`` into full and half tiles.
+    """Group the local routes of ``topk_ids`` into big and small tile lists.
 
-    Full tiles hold ``big_rows`` rows and half tiles ``big_rows / 2``.
+    Remainders of ``1..small_max_rows`` rows after ``big_rows`` chunks are cut
+    into ``small_tile_rows``-row tiles; larger remainders take one ``big_rows``
+    tile.
 
     Args:
         topk_ids: Contiguous int32 ``[tokens, top_k]`` global expert ids.
         num_experts: Local expert count.
         expert_start: Global id of local expert 0.
-        big_rows: Rows of a full tile.
+        big_rows: Rows of a big tile.
+        small_tile_rows: Rows of each small tile.
+        small_max_rows: Largest remainder placed into small tiles.
 
     Returns:
         The tile lists; see :class:`_RouteTiles`.
@@ -249,7 +274,18 @@ def _align_routes(
     device = topk_ids.device
     num_routes = topk_ids.numel()
     num_route_blocks = triton.cdiv(num_routes, _ALIGN_BLOCK_ROUTES)
-    max_big_tiles = triton.cdiv(num_routes, big_rows) + num_experts
+    # Each big tile needs at least small_max_rows + 1 routes. Keep a slot
+    # for both GEMMs during warmup even when no big tile can be live.
+    max_big_tiles = max(
+        1,
+        min(
+            triton.cdiv(num_routes, big_rows) + num_experts,
+            num_routes // (small_max_rows + 1),
+        ),
+    )
+    max_small_tiles = min(
+        num_routes, num_experts * triton.cdiv(small_max_rows, small_tile_rows)
+    )
     block_e = triton.next_power_of_2(num_experts)
 
     def ints(*shape):
@@ -263,9 +299,9 @@ def _align_routes(
         ints(max_big_tiles),
         ints(max_big_tiles),
         ints(max_big_tiles),
-        ints(num_experts),
-        ints(num_experts),
-        ints(num_experts),
+        ints(max_small_tiles),
+        ints(max_small_tiles),
+        ints(max_small_tiles),
         ints(2),
     )
     gluon_bf16_moe_routes_count_gfx950[(num_route_blocks,)](
@@ -293,6 +329,8 @@ def _align_routes(
         NUM_EXPERTS=num_experts,
         BLOCK_E=block_e,
         BIG_ROWS=big_rows,
+        SMALL_TILE_ROWS=small_tile_rows,
+        SMALL_MAX_ROWS=small_max_rows,
         num_warps=4,
     )
     gluon_bf16_moe_routes_scatter_gfx950[(num_route_blocks,)](
@@ -312,10 +350,20 @@ def _align_routes(
 
 
 _BLOCK_N = 256
-# Route rows of a full tile; an expert's remainder of at most half this many
-# rows takes one half-height tile.
+# Route rows of a full prefill tile; remainders of at most half take one
+# 128-row tile.
 _BIG_TILE_ROWS = 256
 _NUM_WARPS = 8
+# Local experts, hidden width, intermediate width, top-k -> tuned token limit.
+# Streaming saves work on sparse tiles but rereads weights for busy experts.
+# Keep the grouped GEMMs for shapes without a tuning entry.
+_MEDIUM_TOKEN_LIMITS = {(32, 4096, 4096, 8): 384}
+# Warming this count compiles the standard plan for every shape.
+STANDARD_PLAN_WARMUP_TOKENS = max(_MEDIUM_TOKEN_LIMITS.values()) + 1
+_MEDIUM_BIG_ROWS = 128
+_MEDIUM_SMALL_TILE_ROWS = 32
+_MEDIUM_SMALL_MAX_ROWS = 64
+_MEDIUM_NUM_WARPS = 4
 _ZERO_BLOCK_ROUTES = 16
 NUM_XCDS = gl.constexpr(8)
 GROUP_SIZE_M = gl.constexpr(4)
@@ -649,7 +697,12 @@ def _tile_ids(
     return pid_n, expert, row0, num_rows
 
 
-@gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_tokens",))
+# Each plan passes its own element of the tile counts, so the alignment differs.
+@gluon.jit(
+    launch_metadata=_prefill_launch_metadata,
+    do_not_specialize=("num_tokens",),
+    do_not_specialize_on_alignment=("num_tiles_ptr",),
+)
 def gluon_bf16_moe_routes_prefill_stage1_gfx950(
     x_ptr,
     w13_ptr,
@@ -715,7 +768,11 @@ def gluon_bf16_moe_routes_prefill_stage1_gfx950(
             )
 
 
-@gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_tokens",))
+@gluon.jit(
+    launch_metadata=_prefill_launch_metadata,
+    do_not_specialize=("num_tokens",),
+    do_not_specialize_on_alignment=("num_tiles_ptr",),
+)
 def gluon_bf16_moe_routes_prefill_stage2_gfx950(
     inter_ptr,
     w2_ptr,
@@ -818,6 +875,123 @@ def gluon_bf16_moe_routes_zero_gfx950(
             )
 
 
+@gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_tokens",))
+def gluon_bf16_moe_routes_medium_stage1_gfx950(
+    x_ptr,
+    w13_ptr,
+    inter_ptr,
+    sorted_routes_ptr,
+    tile_expert_ptr,
+    tile_row0_ptr,
+    tile_num_rows_ptr,
+    num_tiles_ptr,
+    num_tokens,
+    HIDDEN: gl.constexpr,
+    INTERMEDIATE: gl.constexpr,
+    TOPK: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """Gate/up GEMM + SwiGLU of one aligned ``BLOCK_M`` route tile."""
+    # Output tiles vary fastest to spread live expert tiles across all XCDs.
+    n_tile = gl.program_id(0)
+    tile_idx = gl.program_id(1)
+    if tile_idx < gl.load(num_tiles_ptr):
+        expert = gl.load(tile_expert_ptr + tile_idx)
+        row0 = gl.load(tile_row0_ptr + tile_idx)
+        num_rows = gl.load(tile_num_rows_ptr + tile_idx)
+        L1: gl.constexpr = gl.SliceLayout(
+            1,
+            gl.BlockedLayout(
+                [1, 1], [BLOCK_M, 64 // BLOCK_M], [1, gl.num_warps()], [1, 0]
+            ),
+        )
+        r = gl.arange(0, BLOCK_M, L1)
+        valid = r < num_rows
+        routes = gl.load(sorted_routes_ptr + row0 + r, mask=valid, other=-1)
+        a_rows = gl.where(valid, routes // TOPK, -1)
+        h = gate_up_swiglu_tile(
+            x_ptr,
+            a_rows,
+            w13_ptr,
+            expert,
+            n_tile,
+            HIDDEN,
+            INTERMEDIATE,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+        ).to(inter_ptr.dtype.element_ty)
+        col = n_tile * (BLOCK_N // 2) + gl.arange(
+            0, BLOCK_N // 2, gl.SliceLayout(0, h.type.layout)
+        )
+        s_routes = gl.convert_layout(routes, gl.SliceLayout(1, h.type.layout))
+        gl.amd.cdna4.buffer_store(
+            h,
+            inter_ptr,
+            s_routes[:, None] * INTERMEDIATE + col[None, :],
+            mask=(s_routes >= 0)[:, None] & (col < INTERMEDIATE)[None, :],
+        )
+
+
+@gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_tokens",))
+def gluon_bf16_moe_routes_medium_stage2_gfx950(
+    inter_ptr,
+    w2_ptr,
+    out_ptr,
+    sorted_routes_ptr,
+    tile_expert_ptr,
+    tile_row0_ptr,
+    tile_num_rows_ptr,
+    num_tiles_ptr,
+    num_tokens,
+    HIDDEN: gl.constexpr,
+    INTERMEDIATE: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """Down GEMM of one aligned ``BLOCK_M`` route tile."""
+    n_tile = gl.program_id(0)
+    tile_idx = gl.program_id(1)
+    if tile_idx < gl.load(num_tiles_ptr):
+        expert = gl.load(tile_expert_ptr + tile_idx)
+        row0 = gl.load(tile_row0_ptr + tile_idx)
+        num_rows = gl.load(tile_num_rows_ptr + tile_idx)
+        L1: gl.constexpr = gl.SliceLayout(
+            1,
+            gl.BlockedLayout(
+                [1, 1], [BLOCK_M, 64 // BLOCK_M], [1, gl.num_warps()], [1, 0]
+            ),
+        )
+        r = gl.arange(0, BLOCK_M, L1)
+        valid = r < num_rows
+        routes = gl.load(sorted_routes_ptr + row0 + r, mask=valid, other=-1)
+        acc = down_tile(
+            inter_ptr,
+            routes,
+            w2_ptr,
+            expert,
+            n_tile,
+            HIDDEN,
+            INTERMEDIATE,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+        ).to(out_ptr.dtype.element_ty)
+        col = n_tile * BLOCK_N + gl.arange(
+            0, BLOCK_N, gl.SliceLayout(0, acc.type.layout)
+        )
+        s_routes = gl.convert_layout(routes, gl.SliceLayout(1, acc.type.layout))
+        gl.amd.cdna4.buffer_store(
+            acc,
+            out_ptr,
+            s_routes[:, None] * HIDDEN + col[None, :],
+            mask=(s_routes >= 0)[:, None] & (col < HIDDEN)[None, :],
+        )
+
+
 def launch_gluon_bf16_moe_routes_prefill_gfx950(
     x: torch.Tensor,
     w13: torch.Tensor,
@@ -829,8 +1003,9 @@ def launch_gluon_bf16_moe_routes_prefill_gfx950(
     """Write unweighted BF16 expert routes into ``output`` with grouped GEMMs.
 
     Args mirror ``launch_gluon_bf16_moe_routes_decode_gfx950``; rows of routes
-    whose expert is not local are zeroed. Each stage runs once over the full
-    256-row tiles and once over the 128-row remainder tiles.
+    whose expert is not local are zeroed. Tuned batches use 32-row streaming
+    tiles for up to 64 remaining routes per expert and 128-row tiles for the
+    rest. The general plan uses 256- and 128-row tiles.
     """
     num_tokens, hidden = x.shape
     num_experts, two_i, _ = w13.shape
@@ -849,7 +1024,108 @@ def launch_gluon_bf16_moe_routes_prefill_gfx950(
         BLOCK_ROUTES=_ZERO_BLOCK_ROUTES,
         num_warps=4,
     )
-    tiles = _align_routes(topk_ids, num_experts, expert_start, _BIG_TILE_ROWS)
+    inter = torch.empty(
+        (num_tokens * top_k, intermediate_size), dtype=x.dtype, device=x.device
+    )
+    # Accumulators stay in VGPRs, as in the dense prefill GEMM.
+    attrs = (("amdgpu-agpr-alloc", "0,0"),)
+    shape = (num_experts, hidden, intermediate_size, top_k)
+    if num_tokens <= _MEDIUM_TOKEN_LIMITS.get(shape, 0):
+        tiles = _align_routes(
+            topk_ids,
+            num_experts,
+            expert_start,
+            _MEDIUM_BIG_ROWS,
+            _MEDIUM_SMALL_TILE_ROWS,
+            _MEDIUM_SMALL_MAX_ROWS,
+        )
+        s1_bn, s1_bk, s2_bn, s2_bk = decode_config(intermediate_size)
+        gluon_bf16_moe_routes_medium_stage1_gfx950[
+            (2 * intermediate_size // s1_bn, tiles.small_expert.shape[0])
+        ](
+            x,
+            w13,
+            inter,
+            tiles.sorted_routes,
+            tiles.small_expert,
+            tiles.small_row0,
+            tiles.small_num_rows,
+            tiles.num_tiles[1:],
+            num_tokens,
+            HIDDEN=hidden,
+            INTERMEDIATE=intermediate_size,
+            TOPK=top_k,
+            BLOCK_M=_MEDIUM_SMALL_TILE_ROWS,
+            BLOCK_N=s1_bn,
+            BLOCK_K=s1_bk,
+            num_warps=_MEDIUM_NUM_WARPS,
+        )
+        gluon_bf16_moe_routes_prefill_stage1_gfx950[
+            (tiles.big_expert.shape[0] * (intermediate_size // 128),)
+        ](
+            x,
+            w13,
+            inter,
+            tiles.sorted_routes,
+            tiles.big_expert,
+            tiles.big_row0,
+            tiles.big_num_rows,
+            tiles.num_tiles[0:],
+            num_tokens,
+            HIDDEN=hidden,
+            INTERMEDIATE=intermediate_size,
+            TOPK=top_k,
+            BLOCK_M=_MEDIUM_BIG_ROWS,
+            num_warps=_NUM_WARPS,
+            llvm_fn_attrs=attrs,
+        )
+        gluon_bf16_moe_routes_medium_stage2_gfx950[
+            (hidden // s2_bn, tiles.small_expert.shape[0])
+        ](
+            inter,
+            w2,
+            output,
+            tiles.sorted_routes,
+            tiles.small_expert,
+            tiles.small_row0,
+            tiles.small_num_rows,
+            tiles.num_tiles[1:],
+            num_tokens,
+            HIDDEN=hidden,
+            INTERMEDIATE=intermediate_size,
+            BLOCK_M=_MEDIUM_SMALL_TILE_ROWS,
+            BLOCK_N=s2_bn,
+            BLOCK_K=s2_bk,
+            num_warps=_MEDIUM_NUM_WARPS,
+        )
+        gluon_bf16_moe_routes_prefill_stage2_gfx950[
+            (tiles.big_expert.shape[0] * (hidden // _BLOCK_N),)
+        ](
+            inter,
+            w2,
+            output,
+            tiles.sorted_routes,
+            tiles.big_expert,
+            tiles.big_row0,
+            tiles.big_num_rows,
+            tiles.num_tiles[0:],
+            num_tokens,
+            HIDDEN=hidden,
+            INTERMEDIATE=intermediate_size,
+            BLOCK_M=_MEDIUM_BIG_ROWS,
+            num_warps=_NUM_WARPS,
+            llvm_fn_attrs=attrs,
+        )
+        return output
+
+    tiles = _align_routes(
+        topk_ids,
+        num_experts,
+        expert_start,
+        _BIG_TILE_ROWS,
+        _BIG_TILE_ROWS // 2,
+        _BIG_TILE_ROWS // 2,
+    )
     tile_lists = (
         (_BIG_TILE_ROWS, tiles.big_expert, tiles.big_row0, tiles.big_num_rows, 0),
         (
@@ -860,11 +1136,6 @@ def launch_gluon_bf16_moe_routes_prefill_gfx950(
             1,
         ),
     )
-    inter = torch.empty(
-        (num_tokens * top_k, intermediate_size), dtype=x.dtype, device=x.device
-    )
-    # Accumulators stay in VGPRs, as in the dense prefill GEMM.
-    attrs = (("amdgpu-agpr-alloc", "0,0"),)
     for block_m, tile_expert, tile_row0, tile_num_rows, list_index in tile_lists:
         gluon_bf16_moe_routes_prefill_stage1_gfx950[
             (tile_expert.shape[0] * (intermediate_size // 128),)

@@ -117,6 +117,7 @@ def select_qsa_sparse_attention_kernel(
 
     from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
         can_use_cute_dsl_fp8_prefill_layout,
+        can_use_cute_dsl_nvfp4_prefill_layout,
     )
     from tokenspeed_kernel.ops.attention.qsa.flashinfer_prims import (
         can_use_primts_fp4_layout,
@@ -188,6 +189,15 @@ def select_qsa_sparse_attention_kernel(
         ),
     }
     if fp4_kv:
+        traits["supported_nvfp4_prefill_layout"] = (
+            max_seqlen_q is None
+            and k_scale is None
+            and v_scale is None
+            and (scale is None or (math.isfinite(scale) and scale > 0))
+            and can_use_cute_dsl_nvfp4_prefill_layout(
+                q, k_cache, v_cache, selected_slots, sparse_metadata
+            )
+        )
         signature = format_signature(
             q=dense_tensor_format(q.dtype),
             k_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
