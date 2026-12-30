@@ -270,6 +270,29 @@ def test_the_warp_split_k_serves_rows_up_to_half_its_output_tile(projection):
     assert kinds == ["warp"] * last + ["split_k"] * (len(WARP_ROWS) - last)
 
 
+def test_kda_rows_past_the_warp_cutoff_take_a_k_split_cluster_split_k():
+    """Bound with a 212-SM GPU's cluster tactics, as the chain binds them there,
+    KDA's rows 9 to 16 run the split-2 cluster split-K and stay exact; on a GPU
+    with fewer SMs the same grid runs in more than one wave."""
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
+        DecodeProjection,
+        split_tactic,
+    )
+
+    weight = _integers(KDA_ROWS, HIDDEN, seed=KDA_ROWS)
+    policies = {b: split_tactic(b, KDA_ROWS, HIDDEN, 212) for b in BATCHES}
+    assert {policies[rows][2] for rows in WARP_ROWS} == {2}
+    projection = DecodeProjection(weight, BATCHES, policies)
+    kinds = [projection.kinds[rows] for rows in WARP_ROWS]
+    assert kinds == ["warp"] * 8 + ["split_k"] * 8
+    for rows in (9, 16):
+        x = _integers(rows, HIDDEN, seed=700 + rows)
+        out = x.new_empty(rows, KDA_ROWS)
+        assert projection.engine(x, out) == "split_k"
+        expected = (x.double() @ weight.double().T).float().bfloat16()
+        assert torch.equal(projection.run(x, out), expected), rows
+
+
 @pytest.mark.parametrize(
     ("sms", "split", "last"), ((212, 2, 8), (152, 1, 16), (148, 1, 16))
 )
