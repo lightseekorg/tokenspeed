@@ -106,6 +106,31 @@ def test_a_failed_capture_leaves_no_gemm_sm_budget(
     torch.multiprocessing.spawn(_failed_capture_leaves_every_sm, nprocs=1)
 
 
+def _rollback_without_the_gemm_package(rank: int) -> None:
+    from tokenspeed.runtime.execution.forward_reload import ForwardReloader
+
+    # A Python-only process that never loaded the GEMM package: its rollback must not import it.
+    sys.modules["tokenspeed_kernel.ops.gemm"] = None
+    reloader = ForwardReloader(group=None, planner_rank=rank, is_planner=True)
+    captures: list[int] = []
+
+    def capture() -> None:
+        captures.append(len(captures))
+        if captures == [0]:
+            raise RuntimeError("capture failed")
+
+    success, message = reloader.reload([], warm=lambda: None, recapture=capture)
+    assert not success and "previous code serves on" in message, message
+    assert captures == [0, 1]
+
+
+def test_a_rollback_runs_without_the_gemm_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
+    torch.multiprocessing.spawn(_rollback_without_the_gemm_package, nprocs=1)
+
+
 class Engine:
     """A headless engine with the forward reload enabled, driven over its wire."""
 

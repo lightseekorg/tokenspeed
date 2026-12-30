@@ -267,10 +267,10 @@ class ForwardReloader:
 
         def revert() -> None:
             report.revert()
-            # A failure inside a GEMM SM budget leaves it set; imported late, so this module loads without native kernels.
-            from tokenspeed_kernel.ops.gemm import release_gemm_sm_budget
-
-            release_gemm_sm_budget()
+            # A failure inside a GEMM SM budget leaves it set; a process without the GEMM package loaded ran none.
+            gemm = sys.modules.get("tokenspeed_kernel.ops.gemm")
+            if gemm is not None:
+                gemm.release_gemm_sm_budget()
             if retire_native is not None:
                 retire_native()
 
