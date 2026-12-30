@@ -3660,6 +3660,10 @@ class MuseIrisState:
                 t.is_contiguous()
                 for t in (hidden_states, projection, router_input, router_weight)
             )
+            and hidden_states.device
+            == projection.device
+            == router_input.device
+            == router_weight.device
             and self.can_all_gather_rmsnorm_mxfp4_quant_topk(
                 local, norm_weight, bias, topk
             )
@@ -3689,6 +3693,16 @@ class MuseIrisState:
         ids, as the router, the GEMM and
         :meth:`all_gather_rmsnorm_mxfp4_quant_topk` do, with their bits.
         """
+        if not self.can_route_and_quantize(
+            hidden_states,
+            projection,
+            router_input,
+            router_weight,
+            norm_weight,
+            bias,
+            topk,
+        ):
+            raise RuntimeError("unsupported Iris router, pre-expert GEMM and gather")
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
             empty_swizzled_cdna4_mxfp4_scale,
         )

@@ -833,6 +833,8 @@ def _muse_tp_owned_forward_worker(
     shard) and must agree with the full-row path within BF16 rounding; without
     it the test drops the copy to check the full-row path.
     """
+    from tokenspeed_kernel.selection import kernel_override
+
     from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
     from tokenspeed.runtime.distributed import process_group_manager as pgm
     from tokenspeed.runtime.distributed.comm_backend.registry import (
@@ -1056,24 +1058,44 @@ def _muse_tp_owned_forward_worker(
             if quantized and rows == 192:
                 # Decode batches route and quantize in two launches; each row
                 # matches the same row of the 192-row batch, too large for them.
-                for small in (8, 16):
+                # At TP4, 33-96 rows also fold the router and this rank's
+                # pre-expert columns into one launch, unless a GEMM override
+                # keeps the separate launches.
+                fold = "iris_router_and_projection_parts"
+                for small, override in (
+                    (8, None),
+                    (16, None),
+                    (48, None),
+                    (48, "torch_mm"),
+                ):
                     rows_in = full[:small].contiguous()
                     router_in = rows_in.float()
-                    assert (
-                        moe._route_and_quantize_inputs(rows_in, router_in, True)
-                        is not None
-                    )
-                    decode, _ = moe(
-                        rows_in,
-                        router_in,
-                        small,
-                        small,
-                        None,
-                        True,
-                        payload="bf16",
-                        exit_wait=True,
-                        decode=True,
-                    )
+                    with (
+                        kernel_override("gemm", "mm", override)
+                        if override is not None
+                        else nullcontext()
+                    ):
+                        assert moe.routes_in_parts() == (override is None)
+                        with _utils.recorded_triton_launches() as launches:
+                            assert (
+                                moe._route_and_quantize_inputs(rows_in, router_in, True)
+                                is not None
+                            )
+                        if override is not None or small < 33:
+                            assert fold not in launches, launches
+                        elif world_size == 4:
+                            assert fold in launches, launches
+                        decode, _ = moe(
+                            rows_in,
+                            router_in,
+                            small,
+                            small,
+                            None,
+                            True,
+                            payload="bf16",
+                            exit_wait=True,
+                            decode=True,
+                        )
                     torch.testing.assert_close(
                         decode, expected_rows[:small], atol=2**-7, rtol=2**-7
                     )

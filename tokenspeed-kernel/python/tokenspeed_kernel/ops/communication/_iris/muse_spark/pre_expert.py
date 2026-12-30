@@ -680,12 +680,24 @@ def _router_config(rows: int, experts: int, hidden: int) -> tuple[int, ...]:
 def supports_parts(rows: int, local_width: int, hidden: int, experts: int) -> bool:
     """Whether both launches take this problem."""
     key = (local_width, hidden)
-    return (
+    if not (
         rows <= MAX_ROWS
         and skinny.supports_gluon_mm_a16w16_skinny_gfx950(rows, *key)
         and skinny._SKINNY_CONFIGS[key].num_xcds == _XCDS
         and (experts, hidden) in _PREFERRED_SPLITK_CONFIGS
         and _router_config(rows, experts, hidden) is not None
+    ):
+        return False
+    block_m, block_n, split_k, _, _ = _router_config(rows, experts, hidden)
+    _, scratch_n, scratch_split_k, _, _ = _router_config(MAX_ROWS, experts, hidden)
+    tiles = experts // block_n
+    return (
+        # The router programs take its column tiles and K slices whole.
+        tiles * block_n == experts
+        and _ROUTER_PROGRAMS % (tiles * split_k) == 0
+        # Its parts, padded to whole row tiles, fit the scratch of MAX_ROWS rows.
+        and split_k * triton.cdiv(rows, block_m) * block_m * experts
+        <= experts // scratch_n * scratch_split_k * scratch_n * MAX_ROWS
     )
 
 

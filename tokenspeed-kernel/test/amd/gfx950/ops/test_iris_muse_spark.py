@@ -2345,6 +2345,13 @@ def _muse_route_and_quantize_worker(rank, world_size, device):
         # No skinny pre-expert GEMM for an eighth of the latent.
         assert fused(64, *inputs(64)) is None
         return
+    # Operands on another device are declined, and route_and_quantize refuses
+    # what can_route_and_quantize declines instead of launching it.
+    activations, router_input = inputs(64)
+    args = (activations, projection, router_input.cpu(), router)
+    assert not state.can_route_and_quantize(*args, norm, bias, topk)
+    with pytest.raises(RuntimeError, match="unsupported Iris router"):
+        state.route_and_quantize(*args, multiplier, norm, 1e-6, 1.0, bias, topk, scale)
     state.warmup_route_and_quantize(
         projection, router, multiplier, norm, 1e-6, 1.0, bias, topk, scale
     )
@@ -2403,6 +2410,117 @@ def _muse_route_and_quantize_worker(rank, world_size, device):
     dist.barrier()
     region = state.reduction.lamport_region.view(torch.int32)
     assert bool((region == -(2**31)).all())
+
+
+def _muse_route_and_quantize_release_worker(rank, world_size, device):
+    """The two-launch router + pre-expert path keeps its cached split-K parts
+    in the state region across eager and graph runs.
+
+    A memory release unmaps only the memory saver's regions, so the router's
+    and the GEMM's per-stream FP32 parts must sit in the region registered
+    with ``set_zeroed_state_region``, never in an ordinary Torch segment
+    (``segment_pool_id == (0, 0)``). ``torch_memory_saver`` has no ROCm build,
+    so private memory pools stand in for the regions, as in
+    test_gemm_scratch_memory_gfx950.py.
+    """
+    import tokenspeed_kernel.workspace as workspace
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import pre_expert
+    from tokenspeed_kernel.ops.gemm import (
+        fp32_router_gemv_plan,
+        fp32_router_gemv_process_weight,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import skinny
+
+    def ordinary_bytes():
+        # Live bytes, not segment sizes: a new buffer can fit in a segment
+        # the communication buffers already hold.
+        torch.cuda.synchronize(device)
+        return sum(
+            segment["allocated_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == device.index
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+
+    state = _muse_state(rank, device, 8192, True)
+    # Communication outlives a release, as in the runtime.
+    communication_bytes = ordinary_bytes()
+    weights_pool = torch.cuda.MemPool()
+    workspace_pool = torch.cuda.MemPool()
+    inputs_pool = torch.cuda.MemPool()
+    # What the executor registers: its CPU-backed workspace region.
+    workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(workspace_pool))
+    rows, hidden, width, experts, topk = 48, 8192, 4096, 256, 8
+    local_width = width // world_size
+    generator = torch.Generator(device=device).manual_seed(11 + rank)
+    with torch.cuda.use_mem_pool(weights_pool):
+        norm = (torch.randn(width, device=device, generator=generator) * 0.1).bfloat16()
+        bias = torch.randn(experts, device=device, generator=generator) * 0.01
+        plan = fp32_router_gemv_plan(
+            hidden_size=hidden,
+            output_size=experts,
+            dtype=torch.float32,
+            solution=None,
+            batch_invariant=False,
+        )
+        router = fp32_router_gemv_process_weight(
+            plan,
+            torch.randn(hidden, experts, device=device, generator=generator) * 0.01,
+        )
+        projection = (
+            torch.randn(local_width, hidden, device=device, generator=generator) * 0.01
+        ).bfloat16()
+    with torch.cuda.use_mem_pool(inputs_pool):
+        activations = torch.randn(
+            rows, hidden, device=device, generator=generator
+        ).bfloat16()
+        router_input = activations.float()
+        graph = torch.cuda.CUDAGraph()
+    args = (activations, projection, router_input, router)
+    assert state.can_route_and_quantize(*args, norm, bias, topk)
+
+    def run():
+        (packed, scales), logits, weights, ids = state.route_and_quantize(
+            *args, 0.0883, norm, 1e-6, 1.0, bias, topk, 2.5
+        )
+        return packed, scales, logits, weights, ids
+
+    def values(outputs):
+        # The scales' padding is never written: compare their logical values.
+        packed, scales, logits, weights, ids = outputs
+        scales = _logical_cdna4_scales(scales, rows, width // 32)
+        return [out.cpu() for out in (packed, scales, logits, weights, ids)]
+
+    def eager():
+        return values(run())
+
+    # The first eager run allocates the cached parts on this stream.
+    expected = eager()
+    torch.cuda.synchronize(device)
+    dist.barrier()
+    with torch.cuda.graph(graph):
+        captured = run()
+    cached = (
+        pre_expert._router_scratch(device, experts, hidden),
+        skinny._partials(device, local_width, hidden),
+    )
+    addresses = [buffer.data_ptr() for buffer in cached]
+    for _ in range(3):
+        dist.barrier()
+        # What a release would leave mapped: only the communication buffers.
+        assert ordinary_bytes() == communication_bytes
+        for got, want in zip(eager(), expected, strict=True):
+            assert torch.equal(got, want)
+        for out in captured:
+            out.zero_()
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        graph.replay()
+        for got, want in zip(values(captured), expected, strict=True):
+            assert torch.equal(got, want)
+        assert [buffer.data_ptr() for buffer in cached] == addresses
+    torch.cuda.synchronize(device)
+    dist.barrier()
 
 
 def _set_routed_order_case(routes, mapping, weights, norm, rank):
@@ -4989,6 +5107,11 @@ _MUSE_REPLAY_CHECKS = (
         id="lamport_gather_mxfp4_topk",
     ),
     pytest.param(_muse_route_and_quantize_worker, "nccl", id="route_and_quantize"),
+    pytest.param(
+        _muse_route_and_quantize_release_worker,
+        "nccl",
+        id="route_and_quantize_release",
+    ),
     pytest.param(_muse_decode_step_lamport_worker, "nccl", id="decode_step_lamport"),
     pytest.param(_muse_moetail_worker, "nccl", id="moetail"),
     pytest.param(
@@ -5047,7 +5170,11 @@ _MUSE_REPLAY_CHECKS = (
 # route scatter returns, and the sliding tail's one TP4 assertion (no tail
 # region) does not depend on its first epoch.
 _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
-_MUSE_TP4_ONLY_CHECKS = {"routed_lamport_small_heap", "routed_lamport_shared_heap"}
+_MUSE_TP4_ONLY_CHECKS = {
+    "routed_lamport_small_heap",
+    "routed_lamport_shared_heap",
+    "route_and_quantize_release",
+}
 
 
 @pytest.mark.parametrize(
@@ -5104,6 +5231,31 @@ def _int8_block16_reference(x):
     scales = blocks.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 127.0
     codes = torch.round(blocks / scales).clamp(-127.0, 127.0).to(torch.int8)
     return codes.reshape(-1), scales.reshape(-1)
+
+
+def test_route_and_quantize_declines_router_configs_it_cannot_tile(monkeypatch):
+    if not current_platform().is_cdna4:
+        pytest.skip("The Muse pre-expert fold requires CDNA4")
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import pre_expert
+
+    shape = (1024, 8192, 256)
+    key = (256, 8192)
+    configs = dict(pre_expert._PREFERRED_SPLITK_CONFIGS[key])
+    assert pre_expert.supports_parts(64, *shape)
+    assert pre_expert.supports_parts(96, *shape)
+    # 16 column tiles times 24 K slices leave some of the 256 router programs
+    # without a tile.
+    monkeypatch.setitem(
+        pre_expert._PREFERRED_SPLITK_CONFIGS, key, {**configs, 64: (16, 16, 24, 4, 1)}
+    )
+    assert not pre_expert.supports_parts(64, *shape)
+    assert pre_expert.supports_parts(96, *shape)
+    # 64-row tiles pad 96 rows to 128, past the 96 rows of the parts scratch.
+    monkeypatch.setitem(
+        pre_expert._PREFERRED_SPLITK_CONFIGS, key, {**configs, 96: (64, 16, 16, 4, 2)}
+    )
+    assert not pre_expert.supports_parts(96, *shape)
+    assert pre_expert.supports_parts(64, *shape)
 
 
 def test_int8_block16_encode_matches_the_reference_bit_for_bit():
