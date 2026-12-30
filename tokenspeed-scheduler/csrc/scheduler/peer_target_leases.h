@@ -67,24 +67,16 @@ public:
     // Releases held Host blocks; retains an in-flight attempt until FinishAttempt.
     bool Retire(const PeerLeaseId& lease);
 
-    bool HasFrozenTargets() const noexcept { return frozen_targets_ > 0; }
+    bool HasFrozenTargets() const noexcept { return !frozen_.empty(); }
     FrozenStats GetFrozenStats() const noexcept;
 
 private:
-    enum class LeaseState {
-        kInFlight,
-        kFrozen,
-    };
-
-    struct LeaseEntry {
-        // Non-empty while frozen; may be cleared early while in flight by Retire.
-        std::vector<CacheBlockRef> blocks;
-        LeaseState state{LeaseState::kInFlight};
-    };
-
-    std::unordered_map<PeerLeaseId, LeaseEntry, PeerLeaseIdHash> leases_;
+    // In-flight entries may have their blocks cleared early by Retire while
+    // retaining the attempt mapping until FinishAttempt; frozen entries always
+    // hold non-empty block refs.
+    std::unordered_map<PeerLeaseId, std::vector<CacheBlockRef>, PeerLeaseIdHash> in_flight_;
+    std::unordered_map<PeerLeaseId, std::vector<CacheBlockRef>, PeerLeaseIdHash> frozen_;
     std::unordered_map<std::string, PeerLeaseId> attempt_by_request_;
-    std::size_t frozen_targets_{0};
     std::uint64_t frozen_landings_{0};
 };
 

@@ -32,9 +32,9 @@ void PeerTargetLeases::TrackAttempt(std::string request_id, PeerLeaseId lease, s
     _assert(std::ranges::all_of(blocks, [](const CacheBlockRef& block) { return static_cast<bool>(block); }),
             "PeerTargetLeases: target lease blocks must be non-null");
     _assert(!attempt_by_request_.contains(request_id), "PeerTargetLeases: request already has an active peer attempt");
-    _assert(!leases_.contains(lease), "PeerTargetLeases: lease is already tracked");
+    _assert(!in_flight_.contains(lease) && !frozen_.contains(lease), "PeerTargetLeases: lease is already tracked");
 
-    leases_.emplace(lease, LeaseEntry{.blocks = std::move(blocks), .state = LeaseState::kInFlight});
+    in_flight_.emplace(lease, std::move(blocks));
     attempt_by_request_.emplace(std::move(request_id), std::move(lease));
 }
 
@@ -44,52 +44,41 @@ PeerTargetLeases::FinishResult PeerTargetLeases::FinishAttempt(const std::string
     if (attempt == attempt_by_request_.end() || attempt->second != lease) {
         return FinishResult::kIgnored;
     }
-    const auto lease_it = leases_.find(lease);
-    _assert(lease_it != leases_.end(), "PeerTargetLeases: active attempt references missing lease");
-    LeaseEntry& entry = lease_it->second;
-    _assert(entry.state == LeaseState::kInFlight, "PeerTargetLeases: active attempt references frozen lease");
+    const auto in_flight_it = in_flight_.find(lease);
+    _assert(in_flight_it != in_flight_.end(), "PeerTargetLeases: active attempt references missing in-flight lease");
 
+    std::vector<CacheBlockRef> blocks = std::move(in_flight_it->second);
+    in_flight_.erase(in_flight_it);
     attempt_by_request_.erase(attempt);
-    if (disposition == AttemptDisposition::kFreeze && !entry.blocks.empty()) {
-        entry.state = LeaseState::kFrozen;
-        ++frozen_targets_;
+    if (disposition == AttemptDisposition::kFreeze && !blocks.empty()) {
+        frozen_.emplace(lease, std::move(blocks));
         ++frozen_landings_;
         return FinishResult::kFrozen;
     }
-    leases_.erase(lease_it);
     return FinishResult::kRetired;
 }
 
 bool PeerTargetLeases::Retire(const PeerLeaseId& lease) {
-    const auto lease_it = leases_.find(lease);
-    if (lease_it == leases_.end()) {
-        return false;
-    }
-    LeaseEntry& entry = lease_it->second;
-    if (entry.state == LeaseState::kFrozen) {
-        _assert(!entry.blocks.empty(), "PeerTargetLeases: frozen lease must hold blocks");
-        _assert(frozen_targets_ > 0, "PeerTargetLeases: frozen target counter underflow");
-        --frozen_targets_;
-        leases_.erase(lease_it);
+    if (const auto frozen_it = frozen_.find(lease); frozen_it != frozen_.end()) {
+        frozen_.erase(frozen_it);
         return true;
     }
-    if (entry.blocks.empty()) {
+    const auto in_flight_it = in_flight_.find(lease);
+    if (in_flight_it == in_flight_.end() || in_flight_it->second.empty()) {
         return false;
     }
     // Keep the in-flight attempt mapping until FinishAttempt completes the landing.
-    entry.blocks.clear();
+    in_flight_it->second.clear();
     return true;
 }
 
 PeerTargetLeases::FrozenStats PeerTargetLeases::GetFrozenStats() const noexcept {
     std::size_t frozen_blocks = 0;
-    for (const auto& item : leases_) {
-        if (item.second.state == LeaseState::kFrozen) {
-            frozen_blocks += item.second.blocks.size();
-        }
+    for (const auto& [lease, blocks] : frozen_) {
+        frozen_blocks += blocks.size();
     }
     return FrozenStats{
-        .frozen_targets = frozen_targets_,
+        .frozen_targets = frozen_.size(),
         .frozen_blocks = frozen_blocks,
         .frozen_landings = frozen_landings_,
     };
