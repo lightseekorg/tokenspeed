@@ -698,6 +698,7 @@ The following table lists the peer prefix sharing flags and their defaults:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--peer-prefix-port` | off | One public peer control port per node, shared by its attention-DP ranks. |
+| `--peer-prefix-preconnect` | off | Warm reader links within one memory domain on KV resume before publishing the restored layout. Cross-engine links remain cold. Decode-only workers and workers without peer sharing or Memory Saver log a warning and skip warmup. |
 | `--peer-prefix-host` | detected | The host others reach the endpoint at. Rank zero is named `host:PORT` and rank `r > 0` is named `host:PORT/r`, and a holder hint must name it exactly so. |
 | `--peer-prefix-answer-timeout-ms` | 50 | How long a request waits for each of the holder's answers (lookup, pin, release). |
 | `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |
@@ -722,7 +723,15 @@ Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
 `--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
-RDMA devices come from `--disaggregation-ib-device`. Replicas read
+RDMA devices come from `--disaggregation-ib-device`.
+
+Each RDMA device registers the whole Host L2 pool and Device cache. If a large
+pool stops startup with
+`peer prefix sharing: registering N bytes at ADDRESS failed (-202)`, back it with
+2 MiB pages as described in
+[RDMA registration of the Host pool fails](../operations/host-memory-troubleshooting.md#rdma-registration-of-the-host-pool-fails).
+
+Replicas read
 each other within one namespace when their configured model and draft revisions,
 cache layout, and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At

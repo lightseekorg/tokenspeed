@@ -52,6 +52,9 @@ def _inputs(rows, rank, device, band):
         scores = torch.randn((rows, TOPK), device=device, generator=generator) * 4
     elif band == "skewed" and rank == 1:
         scores += 100.0
+    elif band == "crowded":
+        # Most scores below zero, the best ones above, as in real decode rows.
+        scores = torch.randn((rows, TOPK), device=device, generator=generator) - 2
     rider = torch.randint(
         0, 256, (rows, RIDER), device=device, dtype=torch.uint8, generator=generator
     )
@@ -170,7 +173,7 @@ def main():
         print(
             f"{'band':>7} {'rows':>5} {'variant':>22} {'max-rank us':>12} {'median-rank us':>15}"
         )
-    for band in ("uniform", "wide", "skewed"):
+    for band in ("uniform", "wide", "skewed", "crowded"):
         for rows in row_counts:
             scores, positions, table, requests, rider = _inputs(
                 rows, rank, device, band
@@ -206,7 +209,9 @@ def main():
                 ("query pull only", gathered, rider),
             ]
             for name, fn, ride in variants:
-                if band != "uniform" and (ride is not None or fn is gathered):
+                if band not in ("uniform", "crowded") and (
+                    ride is not None or fn is gathered
+                ):
                     continue
                 args = (scores, positions, table, requests, ride, *outs[0])
                 if fn is gathered:

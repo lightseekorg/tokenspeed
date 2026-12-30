@@ -63,6 +63,7 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     triton_dsa_prefill_dcp_records,
 )
 from tokenspeed_kernel.ops.attention.dsv41 import (
+    cache_gather,
     compressor_pool,
     dspark_rows,
     dspark_workspace,
@@ -78,12 +79,15 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     verify_layout,
 )
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
+    block_max_from_logits,
     clean_logits_and_block_max,
+    gather_index_pages_with_invalid_flag,
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     block_maxima_with_lengths,
     clean_logits,
     index_k_layernorm_scatter_and_pack_query,
+    mask_invalid_pages,
 )
 from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
@@ -103,6 +107,7 @@ from tokenspeed_kernel.ops.quantization.triton import (
     _quantize_fp8_group32_swizzled,
     triton_rmsnorm_fp8_group32_ue8m0,
 )
+from tokenspeed_kernel.ops.residual import normalized_dot_gate
 from tokenspeed_kernel.ops.residual.triton import (
     mhc_pre_layer_norm_hc4,
     mhc_pre_mix_hc4,
@@ -617,6 +622,85 @@ def _case_dsv41_clean_logits_block_max():
 
     def run(values):
         return clean_logits_and_block_max(values, lengths, table, 3, width, 64, 512)
+
+    return real, run
+
+
+def _case_dsv41_block_max_from_logits():
+    torch.manual_seed(122)
+    rows, width = 8, 1024
+    real = torch.randn(rows, width, dtype=torch.bfloat16, device=DEVICE)
+    lengths = torch.full((rows,), 517, dtype=torch.int32, device=DEVICE)
+
+    def run(values):
+        return block_max_from_logits(values, lengths, width, 512)
+
+    return real, run
+
+
+def _case_dsv41_gather_index_pages():
+    torch.manual_seed(123)
+    real = torch.randint(0, 256, (4, 4352), dtype=torch.uint8, device=DEVICE)
+    pages = torch.tensor([0, 2, -1, 3, 1], dtype=torch.int32, device=DEVICE)
+
+    def run(cache):
+        return tuple(
+            t.reshape(1) if t.ndim == 0 else t
+            for t in gather_index_pages_with_invalid_flag(cache, pages, 64)
+        )
+
+    return real, run
+
+
+def _case_dsv41_mask_invalid_pages():
+    torch.manual_seed(124)
+    rows, width = 8, 1024
+    real = torch.randn(rows, width, dtype=torch.bfloat16, device=DEVICE)
+    lengths = torch.full((rows,), 700, dtype=torch.int32, device=DEVICE)
+    history = torch.arange(16, dtype=torch.int32, device=DEVICE)
+    history[3] = -1
+    starts = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
+    flag = torch.ones((), dtype=torch.int32, device=DEVICE)
+
+    def run(values):
+        return (mask_invalid_pages(values, lengths, history, starts, 16, 64, flag),)
+
+    return real, run
+
+
+def _case_dsv41_cache_gather_global():
+    torch.manual_seed(125)
+    real = torch.randint(0, 256, (4, 64, 288), dtype=torch.uint8, device=DEVICE)
+    slots = torch.tensor([0, 17, 64, 129, -1, 255], dtype=torch.int64, device=DEVICE)
+
+    def run(cache):
+        return (cache_gather(cache, slots, "global", None),)
+
+    return real, run
+
+
+def _case_dsv41_cache_gather_swa():
+    torch.manual_seed(126)
+    real = torch.randint(0, 256, (4, 64, 528), dtype=torch.uint8, device=DEVICE)
+    slots = torch.tensor([0, 17, 64, 129, -1, 255], dtype=torch.int64, device=DEVICE)
+
+    def run(cache):
+        return (cache_gather(cache, slots, "swa", None),)
+
+    return real, run
+
+
+def _case_normalized_dot_gate():
+    torch.manual_seed(127)
+    rows, hc, dim = 16, 4, 512
+    residual = torch.randn(rows, hc, dim, dtype=torch.bfloat16, device=DEVICE)
+    real = torch.randn(rows, (hc + 1) * dim, dtype=torch.bfloat16, device=DEVICE)
+    qw = torch.randn(hc, dim, dtype=torch.bfloat16, device=DEVICE)
+    kw = torch.randn(hc, dim, dtype=torch.bfloat16, device=DEVICE)
+    mask = torch.arange(rows, device=DEVICE) % 3 != 0
+
+    def run(kv):
+        return (normalized_dot_gate(residual, kv, qw, kw, mask, 1e-20),)
 
     return real, run
 
@@ -1584,6 +1668,7 @@ _CASES = {
     "mhc_post_hc4": _case_mhc_post,
     "mhc_pre_mix_hc4": _case_mhc_pre_mix,
     "mhc_pre_layer_norm_hc4": _case_mhc_pre_layer_norm,
+    "normalized_dot_gate": _case_normalized_dot_gate,
     "fp8_group32_ue8m0_quantize_swizzled": _case_quantize_fp8_group32_swizzled,
     "rmsnorm_fp8_group32_ue8m0": _case_rmsnorm_fp8_group32_swizzled,
     "dsv41_rope_quantize_fp8_grouped": _case_rope_quantize_fp8_grouped,
@@ -1603,6 +1688,11 @@ _CASES = {
     "dsv41_rope_pad_query": _case_dsv41_rope_pad_query,
     "dsv41_clean_logits": _case_dsv41_clean_logits,
     "dsv41_clean_logits_block_max": _case_dsv41_clean_logits_block_max,
+    "dsv41_block_max_from_logits": _case_dsv41_block_max_from_logits,
+    "dsv41_gather_index_pages": _case_dsv41_gather_index_pages,
+    "dsv41_mask_invalid_pages": _case_dsv41_mask_invalid_pages,
+    "dsv41_cache_gather_global": _case_dsv41_cache_gather_global,
+    "dsv41_cache_gather_swa": _case_dsv41_cache_gather_swa,
     "dsv41_block_maxima": _case_dsv41_block_maxima,
     "dsv41_verify_layout": _case_dsv41_verify_layout,
     "dsa_mark_forced_initial_local_logits": _case_dsa_mark_forced_initial_local_logits,

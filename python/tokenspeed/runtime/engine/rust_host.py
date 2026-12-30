@@ -168,6 +168,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
     ReasoningGrammar,
     reasoning_grammar,
 )
+from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
 from tokenspeed.runtime.metrics.multiprocess import mark_process_dead
@@ -1681,6 +1682,7 @@ def _peer_sharing_settings(
         incarnation=incarnation[0],
         deployment_id=deployment_id,
         weight_version=str(server_args.weight_version),
+        preconnect=server_args.peer_prefix_preconnect,
         answer_timeout_s=server_args.peer_prefix_answer_timeout_ms / 1000,
         quarantine_s=QUARANTINE_S,
         push_timeout_s=PUSH_TIMEOUT_S,
@@ -2382,6 +2384,19 @@ class HostBootstrap:
         mark_jit_compile_serving()
         freeze_startup_heap()
         self._start_memory_metrics()
+        # One representative per attention DP rank, after all startup requests.
+        if (
+            self.config.engine_metrics
+            and self.config.metrics_prometheus_dir is not None
+            and self._server_args.mapping.pp_rank == 0
+        ):
+            self._device.attach_decode_graph_metrics(
+                DecodeGraphMetrics(
+                    model_name=self.config.metrics_model_name,
+                    app_key=self.config.metrics_app_key,
+                    dp_rank=self.config.dp_rank,
+                )
+            )
 
     def close(self) -> None:
         """Release the device side's caches, once the forward thread and the

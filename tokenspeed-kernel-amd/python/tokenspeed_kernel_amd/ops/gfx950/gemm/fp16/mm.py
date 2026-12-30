@@ -2028,13 +2028,14 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         32: (32, 32, 256, 2, 2, 3, 1, 1),
     },
     # lat_dn; also the released DSpark drafter's MLP gate/up, from its 7-row
-    # block at one request up to 64 rows.
+    # block at one request up to 96 rows.
     (3584, 7168): {
         8: (16, 64, 128, 1, 4, 6, 4, 1),
         16: (16, 32, 256, 1, 4, 3, 2, 1),
         32: (32, 32, 256, 2, 2, 3, 2, 1),
         48: (32, 64, 64, 1, 4, 6, 4, 1, 16),
         64: (32, 64, 128, 2, 2, 4, 4, 1, 32),
+        96: (64, 64, 64, 2, 2, 4, 4, 1, 32),
     },
     # K3.1 TP8 speculative-verify projections. q_b with the indexer wq_b.
     (6400, 1536): {
@@ -2082,6 +2083,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 256, 2, 2, 3, 1, 1),
         48: (64, 32, 128, 4, 1, 4, 1, 8),
+        64: (64, 32, 128, 4, 1, 5, 1, 1),
+        96: (64, 32, 64, 2, 2, 4, 1, 1, 32),
     },
     # the context projection of five target taps,
     (896, 35840): {
@@ -2089,6 +2092,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         16: (16, 32, 512, 1, 4, 3, 7, 8),
         32: (32, 32, 256, 2, 2, 3, 7, 8),
         48: (64, 64, 64, 4, 2, 5, 16, 8),
+        64: (64, 64, 64, 4, 2, 5, 16, 8),
+        96: (64, 64, 64, 2, 4, 4, 16, 8, 32),
         288: (64, 128, 64, 2, 2, 4, 7, 8),
     },
     # one layer's q|k|v,
@@ -2098,6 +2103,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         32: (32, 32, 256, 2, 2, 4, 7, 1),
         48: (64, 32, 128, 4, 2, 6, 8, 1),
         64: (64, 16, 256, 4, 1, 3, 4, 1),
+        96: (64, 32, 128, 2, 2, 4, 8, 1, 32),
         256: (64, 64, 64, 2, 4, 8, 4, 1),
         288: (64, 64, 64, 4, 1, 4, 4, 8),
     },
@@ -2108,6 +2114,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         32: (32, 32, 256, 2, 2, 3, 4, 1),
         48: (32, 64, 64, 1, 4, 6, 8, 1, 16),
         64: (64, 32, 256, 2, 2, 3, 4, 1),
+        96: (64, 64, 64, 2, 2, 5, 8, 1, 32),
         288: (64, 64, 64, 2, 4, 8, 2, 1),
     },
     # The preview DSpark drafter's kv_a rows, stacked for its context write.

@@ -160,6 +160,16 @@ Qwen3.8-Flash-Next decode batches.
   tile the prologue and the store add 16% to the loop, and partial rounds
   of workgroups the rest. hipBLASLt sits at the same place (0.97-1.03x at
   4096-16384 rows of in_proj, QKV, PLE KV and MTP fc).
+- `launch_gluon_mm_a16w16_prefill_wait_rows_gfx950` runs the prefill tile
+  over activation rows that land while it runs (a gather's rows, for
+  instance). The rows split into equal source ranges, each tiled by 256 rows
+  from its first row; a tile is read only once its int32 ready counter
+  reaches the call's target (wrapping counts). Persistent programs, a
+  multiple of eight that the caller sizes to leave the producer CUs (each
+  program holds a whole CU), take tile `c` of every source before tile
+  `c + 1`, `GROUP_SIZE_M` row tiles at a time over all column tiles, each
+  round's consecutive work on one XCD. Every tile reduces K as the full
+  GEMM's does, so the bits match it.
 - The decode kernel takes contiguous inputs with `2 <= M <= 512` and writes BF16
   or FP32 (the MoE router). It runs only `(N, K)` and M buckets
   (`4, 8, 16, 32, 64, 128, 256, 512`) with a config: a measured one in
@@ -507,6 +517,13 @@ partials in split order, scales, writes the tile and resets the counter. A
 tile's programs can run on different XCDs, so partials are stored and loaded
 at system scope, which bypasses the per-XCD L2. Weight loads are
 non-temporal.
+
+For the 8192-wide router over 256 experts, the split-K plan with a
+256-element K chunk loads in groups of 16 lanes. Each lane reads four
+adjacent FP32 values. A wave reads four rows of each operand per load.
+This layout also applies when the router shares a launch with the BF16
+projection. It leaves the K splits and the order of the MFMA operations
+unchanged.
 
 ### gfx950 FP32 router with a decode GEMM
 
@@ -2399,6 +2416,22 @@ kept candidate in candidate order.
 - Registers: 118 VGPRs for 32 candidates per lane, two 8-warp programs per
   CU. 64 per lane on 8 warps took 217 VGPRs and ran up to 14% slower.
 
+### gfx950 KVP decode owned-page candidates
+
+`gluon_dsa_row_bounded_candidates_gfx950` in `dsa/sparse_mla.py` selects
+each row's top-k over the scores of the pages its KVP rank owns, compacted
+from column 0, and returns them as `gather_index_candidates` would from the
+selection's offsets: logical positions (the page's logical index times the
+page size, plus the column within the page) and their scores, `-1` and
+`-inf` where empty. `_select_compact_candidates` takes it when it is asked
+for the scores of an exact top-k of a power-of-two width below the row
+width, in selection order. The one-workgroup radix selection
+(`_dsa_oneblock_manual_radix_topk_kernel` with `CANDIDATE_PAGE`) writes its
+offsets as usual, then, at each of its exits, rereads them and rewrites
+them in place as positions beside their scores, which saves the separate
+gather launch. The order within a row and the choice among scores tied at
+the cutoff are the radix selection's.
+
 ### gfx950 KVP decode top-k gather-merge
 
 `gluon_dsa_topk_gather_merge_gfx950` in `dsa/topk_gather_merge.py` gives
@@ -2408,7 +2441,10 @@ rank's score plane and selecting from it with
 `gluon_dsa_select_owned_from_gathered_gfx950`. Ranks exchange only the
 scores near the cut through mailboxes in the Iris symmetric heap, which
 `IrisTopkGatherMerge` in `tokenspeed-kernel` owns. K3.1's KVP decode takes it
-from 48 rows.
+at every row count where the ranks' packets together hold 2048 keys
+(`packets_cover_topk`: eight ranks). Fewer ranks' packets send every long
+row to the whole-row round below, which costs more than the gather, so
+they keep the gathered selection.
 
 #### Contract
 
@@ -2433,11 +2469,22 @@ from 48 rows.
 
 #### Algorithm
 
-One 8-warp program per row. A rank's cut is the smallest key it does not
-push, chosen by one histogram pass over log-spaced distances past its best
-key so that at most a block of keys (24 lines of 16 words, less a 4-word
-header) lies ahead of it. It pushes one packet of one word per lane to every
-rank: the header (cut, live count plus one, best key and an arrival word),
+One 8-warp program per row. Both searches below bucket scores linearly
+over their range, 2048 buckets from the largest live score to the smallest
+finite one (+inf joins the first bucket). Key digits would crowd every score
+near zero into a few buckets; a linear spread splits the scores near any
+one key finely whatever their sign.
+
+A rank's cut is the smallest key it does not push, so that at most a block
+of keys (24 lines of 16 words, less a 4-word header) lies ahead of it: one
+histogram pass over its spread scores finds the bucket of the
+block-plus-first key, and every key in the buckets ahead of it goes. A few
+outlying scores stretch the range and crowd the rest into few buckets, so
+when that bucket leaves the block more than 32 keys short, a second pass
+splits it by the spread's fraction into 2048 parts and the parts ahead of
+that key's go too; packets then rarely miss the k-th key and take the
+whole-row round below. A rank pushes one packet of one word per lane to
+every rank: the header (cut, live count plus one and two arrival words),
 then its keys ahead of the cut in candidate order. A mailbox word carries
 data as its own ready signal (no key is zero), so receivers poll the data
 itself.
@@ -2446,10 +2493,16 @@ Below the lowest cut every rank's keys have arrived. When at least 2048 keys
 lie there, every rank finds the k-th key, the count above it and the ties
 before its own from the packets alone; otherwise every rank pushes and reads
 whole rows. All ranks decide from the same pushed words, so they take the
-same path. The k-th key comes from its log-spaced bucket, then its offset
-inside that bucket in up to two passes (a full radix select when the bucket
-spans more than 22 bits), each pass counting into its own zeroed LDS
-histogram.
+same path. A histogram pass over the spread scores finds the k-th key's
+bucket, which usually holds a few keys: they are listed in LDS with their
+tie counts (one, and whether their rank lies before or through this one)
+packed in one word, and each listed key counts the listed keys below and
+equal to it, 32 at a time; the one whose counts straddle the remaining
+rank is the k-th. A bucket longer than 512 keys takes radix passes over
+the keys' distances past its smallest instead. Each pass counts into its
+own zeroed LDS histogram. A rank's candidates then keep every live one
+below the k-th key and, only when this rank's ties straddle the quota, a
+scan picks its first ties in candidate order.
 
 A rider has no empty value, so a rank pushes it first and its packet after
 every subgroup's stores complete; a receiver that sees the packet reads the
@@ -3446,6 +3499,17 @@ the partials by LSE.
   cache pointers are not specialized, so one binary serves startup's small
   probe arena and the full arena sized after it, whichever side of 2 GB
   each falls on; the kernels state the alignment instead.
+- With an optional `owner_heads` destination, a TP4 sender can store
+  BF16 heads directly into its columns on each token owner. This requires
+  causal, unsplit FP8 E4M3 queries and KV with 32 query heads, 4 KV heads,
+  head dim 64, equal row shards, no sinks and no LSE. Each shard must
+  hold at least one query block so a store crosses at most one boundary.
+  This applies to the eight-wave full-attention tile and the single-buffered
+  four-wave 2,048-key sliding window. Other schedules return local heads
+  for the ordinary exchange. The sliding grid interleaves complete pairs
+  of query blocks across row shards and leaves the tail in place.
+  Both grids split a store crossing a shard boundary and drain write-through
+  stores before the caller joins the senders.
 
 #### Algorithm
 
@@ -4160,6 +4224,55 @@ by xor butterfly, written as repeated half folds of a reshaped vector, with
 libdevice `exp` and round-to-nearest division. The draft top-k repeats an
 argmax that breaks ties toward the lower slot.
 
+### DSpark Markov walk step
+
+`tokenspeed_kernel.ops.sampling.draft_markov_shard_keys` runs one greedy step
+of a DSpark Markov walk over a vocabulary shard. On gfx950 BF16 logits with a
+Markov rank that is a multiple of 32 select
+`gluon_draft_markov_shard_keys_gfx950`; the portable solution runs the
+unfused steps (embedding gather or pick, the bias GEMM, the shard keys).
+
+#### Contract
+
+- Inputs: the step's `[B, V]` BF16 base logits of the shard (any row stride,
+  unit column stride), the previous tokens as an int32/int64 `[B]` anchor
+  column in any stride or as int64 `[R, B]` keys of every shard (rows
+  contiguous; `R = 1` after the group's word MAX), the contiguous BF16
+  `[VOCAB, RANK]` Markov table, the contiguous BF16 `[P, RANK]` projection
+  rows of the shard's first `P <= V` columns (later columns take no bias) and
+  the shard's global start id.
+- Program 0 records the previous tokens (`max(anchor, 0)`, or the decoded
+  token of the largest key, 0 for a row without one). The bias is the FP32
+  MFMA sum of `table[clamp(token)] @ projection.T`, rounded to BF16, added to
+  the logits in FP32 and rounded to BF16 again, as the unfused hipBLASLt GEMM
+  and add round. Only the bias's summation order differs from that path.
+- Output: one int64 key a row, `ordered32(value) << 32 | (INT32_MAX - id)`
+  over the row's largest non-NaN value (signed zeros tie, lowest id wins),
+  with its top bit flipped so that int64 MAX (`try_word_max`, an all-reduce
+  MAX) picks the greedy draw over shards. A row without a non-NaN value keys
+  below every value's key and decodes to token 0. `keys_out` may alias the
+  previous keys.
+- Row counts, strides and the shard start are runtime arguments; launches
+  take 64 rows at most (larger batches launch per 64 rows), and the row
+  bucket (16, 32, 64), the previous-token form and the model dimensions are
+  compile-time. The anchor and token pointers do not specialize on
+  alignment. The `[B]` uint64 key workspace and the int32 arrival counter
+  start and end at zero.
+
+#### Algorithm
+
+Every load issues before the first wait: the previous keys (the one dependent
+round trip, since they pick the embedding rows), the step's logits tile, then
+the shard's projection rows. A program takes 64 shard columns (320 programs
+over a 20480-column shard), and its four waves split the rank: a batched
+`16x16x32` MFMA whose batch dimension is the wave, as in the decode GEMV, then
+one LDS sum. Each program raises its rows' keys with device-scope
+`atomic_max`, waits for its raises (`s_waitcnt vmcnt(0)` and a barrier) and
+arrives on one relaxed counter; the last arriver exchanges the keys back to
+zero and writes them out. Device-scope atomics are performed at the memory
+side, so the arrival needs no acquire/release: an `acq_rel` arrival would
+write back and invalidate L2 in every program.
+
 ## MoE
 
 ### Packed FP8 routed experts on gfx950
@@ -4489,6 +4602,15 @@ Expert tiles support 16, 32, 64 and 128 rows. Sparse route counts select smaller
 tiles to limit per-expert padding, while dense routes retain larger tiles to
 amortize weight loads. This does not change activation precision or routing.
 
+Both stages stream routed-expert weights with non-temporal loads (`.cg`)
+when `tokens * top_k <= global_experts * min(block_m, 32)`. EP ranks count
+routes before the sort drops nonlocal experts. Denser launches keep the
+default policy so later row tiles can reuse weights from L2. On MI355X,
+streaming reduced the DeepSeek-V4.1 Flash TP4 decode step at 24 requests
+from 12.89 to 12.65 ms. With Kimi K3 TP8 at 3,072 tokens, streaming on
+64-row tiles slowed the MoE by 9.86%. Capping the threshold at 32 routes
+per expert brought it back to 661.58 us versus 661.70 us at baseline.
+
 Over N16 weights a 64-row stage-1 tile runs four waves across 256 interleaved
 gate/up weight columns (128 outputs), two waves per SIMD; narrower tiles load
 weights two K tiles ahead. Stage 1's SiTU builds both `tanh` factors and the
@@ -4784,6 +4906,77 @@ launch for both decode stages, combining inside the down GEMM, folding the
 prep into the GEMM stages, and staging weights through LDS. The block stages
 remain limited by L2 traffic from weight re-reads and by dependency waits,
 not by MFMA throughput.
+
+### RDNA4 dynamic-MXFP4 (A4W4) experts
+
+`gluon_mxfp4_moe_gfx120x` runs the routed experts of dynamic-MXFP4 checkpoints
+(`internal_activation_dtype="mxfp4"`, for example Quark MXFP4) on gfx1201, from
+one token to long prefills.
+
+#### Contract
+
+- BF16 `x [M, H]`, `H` a multiple of 512 up to 8192, precomputed top-k ids
+  (int32 or int64) and weights, and packed E2M1 banks in checkpoint order with
+  one UE8M0 scale per 32 values: `w13 [E, 2I, H/2]` (gate rows first) and
+  `w2 [E, H, I/2]`, `I` 128, 256 or 512. SiLU or standard SwiGLU; no clamp, bias
+  or EP.
+- For finite inputs, numerics follow the portable experts bit for bit up to
+  FP32 accumulation order: activations are quantized as `mxfp4_quantize` does,
+  and gate, up, SiLU and their product are rounded to BF16 before the
+  intermediate is requantized. The portable combine sums the BF16 route rows.
+- Expert ids outside `[0, E)` contribute zero. Plans that need a deferred
+  finalize select the portable experts.
+- Row and route counts are runtime arguments of the kernel.
+
+#### Algorithm
+
+The portable routing lists every expert's routes, and the dense decode GEMM's
+quantizer writes the activations as int8 at twice their value. Then one launch
+computes all route rows. A program takes a block of up to 32 routes of one
+expert, which it finds from the experts' route counts, and runs the whole
+expert, so it reads the weights once and keeps the intermediate in shared
+memory. A wave computes 32 gate and 32 up columns and later 32 output columns
+at a time.
+
+Weights are expanded to int8 as well, with two `v_perm_b32` lookups for four
+values, and multiplied with `v_wmma_i32_16x16x16_iu8`. A 32-value group is exact
+in int32; it is scaled and added in FP32. The portable experts use the BF16
+WMMA, which is slower and needs twice the registers for its operands.
+
+Three things keep the program from waiting for memory:
+
+- Each wave loads eight groups of a weight row, one 128-byte cache line, at a
+  time. Loading group by group rereads most lines from memory, because the other
+  programs evict them in between.
+- Blocks of up to 16 routes, the usual size in decode, load the next line while
+  they multiply the current one. Their run time is mostly the time to read the
+  weights. Larger blocks spend the registers on 32 rows instead.
+- The activations of a block are copied to shared memory, up to 32 KiB at a
+  time, so that no wave reads them again or holds their addresses.
+
+The program takes at most 192 registers per wave, which lets two programs of 16
+waves (`I` 512) run on each workgroup processor. At `I` 128 and 256 shared
+memory sets the limit, 24 waves.
+
+#### Small batches
+
+With `H` 2048 and up to half a route per expert (16 rows at top-8 for 256
+experts) few routes share an expert, so the op runs each route on its own
+instead of grouping them: quantizer, gate/up projection, requantization
+(`gluon_mxfp4_moe_decode_swiglu_quantize_gfx120x`) and down projection. A
+program of `gluon_mxfp4_moe_decode_gfx120x` reads its route's expert id and
+reduces its rows with the dense decode GEMM's integer E2M1 dot and
+`v_ldexp_f32`. A wave holds one gate/up row, two groups to a lane; the 512-,
+256- and 128-wide down reductions split it into two, four and eight rows. Every
+route adds two idle programs to a projection: a launch of exactly 2048 waves,
+which one token at `I` 128 would need, takes about 10 us longer on the R9700
+than a slightly larger one.
+
+A route reads its expert's whole bank, so the cost grows with the route count,
+while the grouped experts read a bank once per block of routes. With the routes
+of real prompts on 256 experts the two break even at 0.7 to 0.9 routes per
+expert, with random routes on 32 to 256 experts at 1.3 or more. At the limit
+running each route on its own is at least 1.1x faster.
 
 ### gfx950 slot-sum MoE finalize
 
@@ -5188,13 +5381,78 @@ one-request buffer regions; a wider launch uses its own regions past them,
 so one-request launches keep their layout. A reduction across ranks adds the
 eight ranks' words in rank order, so every rank computes the same sums. One
 group of workgroups projects the attention output while another reduces it
-slice by slice, mixes the residual blocks and normalizes. The router, latent
-and shared-expert projections then read the tagged rows. Every workgroup
-takes routed gate/up tasks over the sorted union of the rows' experts, then
-down tasks, and the shared-expert and latent up projections add into the
-exchanged layer output. Each task issues its weight loads before it waits on
-its inputs. The kernel is modified from sgl-amd-mono (Apache License 2.0);
+slice by slice, mixes the residual blocks and normalizes; the completed
+blocks' partials of the mix go out before the attention output's reduction
+arrives. The router, latent and shared-expert projections then read the
+tagged rows. Every workgroup takes routed gate/up tasks over the sorted union
+of the rows' experts, then down tasks, and the shared-expert and latent up
+projections add into the exchanged layer output. Each task issues its weight
+loads before it waits on its inputs, and a gate/up task past the union reads
+nothing. The kernel is modified from sgl-amd-mono (Apache License 2.0);
 see `THIRDPARTYNOTICES`.
+
+### gfx950 Kimi-K3 KDA front
+
+`gfx950/kimi_k3/kda_front/` runs a Kimi-K3 (and K3.1) KDA layer's merged
+input projection, the next layer's two AttnRes block partials, and the
+layer's retained speculative verify as one persistent launch.
+`tokenspeed_kernel/ops/model/kimi_k3/` registers it as the `kimi_k3` family's
+`kda_front`, `kda_front_prepare` and `kda_front_serves` ops; its README
+describes the API.
+
+The launch uses the decode monokernels' plan, mailbox and trace building
+blocks (`gfx950/monokernel/`) and keeps their deadlock and tag rules: one
+workgroup per compute unit, all resident, a wait only on flags that an earlier
+stage raises, and each workgroup's own launch count as the tag. It is not a
+decode monokernel: it needs no server flag, and the layer's other launches
+stay as they are.
+
+#### Contract
+
+- Scope: one KDA layer of hidden size 7168 and head dimension 128, at 5 to 16
+  verify rows (the decode GEMV's MFMA tile; at 1 to 4 rows the partials
+  launch sums the projection in a different order), where the split verify
+  plan serves the step (fewer than four requests, windows of four to eight
+  tokens, record capacity at most 32 past the window, no raw gate, a ring in
+  the projection's dtype) and one wave of workgroups covers the projection's
+  tiles, none wider than the decode GEMV's widest MFMA tile. The launch picks
+  its own value splits: the plan's, halved while their verify tasks would take
+  more than half the projection's workgroups or leave its tiles too wide (two
+  requests take four splits, three take two). Each split then verifies more
+  value rows; the splits shape the launch, not the arithmetic.
+  `kda_front_serves` checks these per step; elsewhere the caller runs the
+  projection on its own and then the regular verify. The caller hands over
+  only a projection the partials launch takes.
+- Numerics: the projection, both partials, the verify's output, its records
+  and its ring rows equal the partials GEMV launch
+  (`linear_attnres_partials`) followed by the gfx950 retained verify
+  (`kda_fused_paged_verify`, gate projected inside, no output norm), bit for
+  bit. The launch also writes the output-gate columns for the next launch
+  (the MoE tail's gated norm); no verify task waits on them.
+- Buffers: `kda_front_prepare` allocates one rank's flag pairs and one launch
+  count per workgroup, zeroed, under the persistent workspace region. Every
+  KDA layer's launch shares them, and launches run one after another on one
+  stream.
+- A wait that outlasts the monokernels' production poll bound stops the
+  launch with a GPU trap.
+
+#### Algorithm
+
+Workgroups `[0, rows)` compute one row's two AttnRes partials each, with the
+partials launch's device function. The others each project one tile of the
+columns the verify reads (q, k, v, then f_a, beta and padding), with the
+decode GEMV's MFMA chain and K order, store it past the caches and raise its
+flag. The verify tasks, one per (request, head, value split), run on the first
+projection workgroups: each issues its own loads (gate weights, records,
+state, ring rows) before its projection tile, replays the accepted records,
+then waits for the flags of the tiles that hold its columns and reads them
+past the caches. Those workgroups take a few columns less than an even split.
+A head's value splits run on the workgroups of one or two XCDs, so they share
+those loads through the XCD's L2. The workgroups that host no verify task
+then project the output-gate columns. At twelve rows or more, those
+workgroups load the activation rows as whole cache lines and move them to the
+MFMA operand layout through LDS: a workgroup's load rate, not HBM, bounds the
+tiles, and each tile reads all of the activation rows.
 
 ## Residual
 
@@ -5506,6 +5764,39 @@ cross-lane traffic. Three four-wave programs share a CU, so one program's
 epilogue overlaps the others' loads; each XCD owns a contiguous range of
 hidden tiles and reads its weight slice once. Row offsets step the base
 pointers in 64-bit once per tile.
+
+### RDNA4 Qwen4 hyper-connection mix
+
+`triton_hyperconnection_mix_gfx120x` serves `gated_residual_mix` for
+Qwen4-35B-A3B (HC4, H2048, R256) on gfx1201 at every row count.
+
+#### Contract
+
+- Contiguous BF16 `normalized [rows, 4 * H]`, fused down/inject weight
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; padding rows of the fused
+  weight are never read. Returns the BF16 mixed `[rows, H]` and the inject
+  logits `[rows, 4]` (or `None`).
+- Both projections accumulate in FP32 and round to BF16 where the
+  GEMM-plus-epilogue path does, so only the summation order differs. The split
+  sums are added in order: results are deterministic, and a row does not depend
+  on the rest of the batch.
+- The row count is a runtime argument: no row count recompiles a kernel. No
+  workspace outlives the call.
+
+#### Algorithm
+
+Up to about 64 rows the cost is reading the two 4 MB weights, which are cold
+at every call. The down projection has only 260 columns, too few tiles to read
+its weight at full rate, so each tile is split into four K slices whose FP32
+sums a second launch adds before the BF16 rounding, the scale, the SiLU and
+the inject logits. The up projection computes 32 hidden columns of every
+branch per program and stores the mean of the gated branches, so the
+`[rows, 4 * H]` gate never reaches memory.
+
+All launches use 32-row tiles at every row count. Against the
+GEMM-plus-epilogue path on cold weights a call takes about 24 us instead of 65
+to 70 us up to 64 rows, 46 instead of 88 us at 256 and 260 instead of 333 us
+at 2048.
 
 ### gfx1250 mHC mixes projection
 
