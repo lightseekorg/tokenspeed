@@ -57,7 +57,7 @@ import json
 import math
 import os
 import sys
-import time
+import uuid
 
 import torch
 from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
@@ -485,8 +485,10 @@ def round_batch_sizes(args: argparse.Namespace, ladder: list[int]) -> list[int]:
     return sorted(bs for bs in sizes if args.start_bs <= bs <= args.max_bs)
 
 
-def _run_samples(sample_dir: str, since: float) -> list[str]:
-    """The round sample files of engines started at ``since`` or later."""
+def _run_samples(sample_dir: str, sweep: str) -> list[str]:
+    """The round sample files of the engine that ran sweep ``sweep``
+    (``TOKENSPEED_EAGLE_HARNESS_SWEEP_ID``): round passes splitting a run
+    across GPUs (``--round-batch-sizes``) share its sample directory."""
     paths = []
     names = sorted(os.listdir(sample_dir)) if os.path.isdir(sample_dir) else []
     for name in names:
@@ -496,7 +498,7 @@ def _run_samples(sample_dir: str, since: float) -> list[str]:
         with open(path) as f:
             line = f.readline()
         header = json.loads(line) if line.strip() else {}
-        if header.get("t") == "h" and header.get("time", 0.0) >= since:
+        if header.get("t") == "h" and header.get("sweep") == sweep:
             paths.append(path)
     return paths
 
@@ -540,13 +542,16 @@ def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> str:
     # the batch's trees (and their verify widths) differ as a served batch's.
     reps = -(-max(contexts) // max(len(input_ids), 1)) + 1
     tokens = input_ids * reps
-    since = time.time()
+    sweep = uuid.uuid4().hex
     engine = WireDriver(
         argv,
         num_engines=1,
         routing="round_robin",
         startup_timeout_s=3600,
-        env={"TOKENSPEED_EAGLE_HARNESS_W_POLICY": "sweep"},
+        env={
+            "TOKENSPEED_EAGLE_HARNESS_W_POLICY": "sweep",
+            "TOKENSPEED_EAGLE_HARNESS_SWEEP_ID": sweep,
+        },
     )
     try:
         for batch_size, context in runs:
@@ -556,15 +561,28 @@ def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> str:
                 "ignore_eos": True,
             }
             starts = [i % len(input_ids) for i in range(batch_size)]
-            engine.generate(
+            completions = engine.generate(
                 [generate_request(tokens[s : s + context], params) for s in starts]
             )
+            short = [
+                c
+                for c in completions
+                if c.finish_reason == "abort" or len(c.output_ids) != new_tokens
+            ]
+            if short:
+                raise SystemExit(
+                    f"--pass round: batch {batch_size}, context {context}: "
+                    f"{len(short)} of {batch_size} requests finished "
+                    f"{short[0].finish_reason!r} after {len(short[0].output_ids)} "
+                    f"of {new_tokens} tokens ({short[0].finish_details}); the "
+                    "round costs are unchanged"
+                )
             print(
                 f"[measure] rounds: batch {batch_size}, context {context}", flush=True
             )
     finally:
         engine.shutdown()
-    paths = _run_samples(sample_dir, since)
+    paths = _run_samples(sample_dir, sweep)
     if not paths:
         raise SystemExit(
             f"--pass round: the engine wrote no round samples to {sample_dir}; "

@@ -669,6 +669,7 @@ class EagleHarness(Eagle4):
             "model": args.model,
             "draft_model": args.speculative_draft_model_path,
             "tree": [tree.topk, tree.num_steps, tree.num_nodes],
+            "compute_intensity": self.harness.compute_intensity,
             "platform": f"{platform.vendor}:{platform.arch}",
             "tp_size": self.draft_model_runner.mapping.attn.tp_size,
             "dtype": str(self.draft_model_runner.model_config.dtype),
@@ -720,7 +721,11 @@ class EagleHarness(Eagle4):
             )
         if mode == "sweep" and self.draft_model_runner.mapping.rank == 0:
             round_caps.timer = RoundTimer(
-                f"{self.harness.data_path}/{ROUND_SAMPLES_DIR}", {"config": config}
+                f"{self.harness.data_path}/{ROUND_SAMPLES_DIR}",
+                {
+                    "config": config,
+                    "sweep": envs.TOKENSPEED_EAGLE_HARNESS_SWEEP_ID.get(),
+                },
             )
         logger.info(
             f"EAGLE-Harness {mode} verify caps {caps}" + (" and W=0" if w0 else "")

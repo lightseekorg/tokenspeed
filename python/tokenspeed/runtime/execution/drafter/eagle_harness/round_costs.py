@@ -50,8 +50,8 @@ controller; the controller then measures those rounds as they ran.
             "samples": rounds fitted}
 
 ``config``: what the measuring server ran (window, models, draft shape,
-platform, TP, dtypes, backends, decode graphs; the sweep's :class:`RoundTimer`
-header holds it). A file merges only rounds of its own config, and a server
+compute intensity, platform, TP, dtypes, backends, decode graphs; the sweep's
+:class:`RoundTimer` header holds it). A file merges only rounds of its own config, and a server
 of another config reads none of it. ``caps``: the measured rounds' depth and
 verify widths per verify cap, the controller's priors.
 
@@ -309,7 +309,8 @@ def write_round_costs(cost_dir: str, fitted: dict) -> str:
     new lines, keeps the old ones its new rounds dropped, and the merged keys
     are checked against their neighbours); a file of another config is
     replaced. Writers read, merge and write one at a time (an exclusive lock
-    on ``round_costs.json.lock``): each keeps the keys the others added.
+    on ``round_costs.json.lock``): round passes splitting a run across GPUs
+    (``--round-batch-sizes``) each keep the keys the others added.
 
     Raises:
         ValueError: ``fitted`` prices no decode graph.
@@ -572,7 +573,8 @@ class RoundTimer:
     forward's start, from CUDA events read back once the next forward has
     started (``Event.query``, never a synchronization). Writes JSON lines to
     ``<directory>/samples_<pid>.jsonl``: a header (``"t": "h"``, the time and
-    the server's ``config``) and a round (``"r"``) per timed forward.
+    ``header``: the server's ``config``, the ``sweep`` id) and a round
+    (``"r"``) per timed forward.
     :meth:`close` (or leaving a ``with`` block) closes the file."""
 
     def __init__(self, directory: str, header: dict) -> None:

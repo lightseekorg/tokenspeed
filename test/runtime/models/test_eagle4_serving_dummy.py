@@ -402,8 +402,15 @@ def check_verify_caps_keep_greedy_tokens(
     requests of different lengths make prefills join running batches and
     finishing requests leave batches below their graph's size; every fourth
     request samples (top-k 4), which puts the rounds on the sampled verify.
-    Each greedy request serves plain decoding's tokens. ``extra_args`` go to
-    both engines; ``vocab`` is the checkpoints' vocabulary size."""
+    Each greedy request serves plain decoding's tokens. Where the rounds
+    chain on the device or the policy kernels do not read a verify cap
+    (CUDA), the server runs without caps: the full window, untimed.
+    ``extra_args`` go to both engines; ``vocab`` is the checkpoints'
+    vocabulary size."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
+        eagle_harness_device_chain_available,
+        eagle_harness_policy_verify_cap_supported,
+    )
     from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
         ROUND_SAMPLES_DIR,
     )
@@ -446,6 +453,12 @@ def check_verify_caps_keep_greedy_tokens(
         for record in map(json.loads, path.read_text().splitlines())
         if record["t"] == "r"
     ]
+    if (
+        eagle_harness_device_chain_available()
+        or not eagle_harness_policy_verify_cap_supported()
+    ):
+        assert not rounds, rounds[:8]
+        return
     assert {1, 8, 16} <= {r["vw"] for r in rounds}, rounds[:8]
     assert {0, 8, 16} <= {r["cap"] for r in rounds}, rounds[:8]
     # Graph rounds of fewer requests than the graph holds, and a W=0 round's

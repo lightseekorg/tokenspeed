@@ -372,6 +372,9 @@ class Envs:
     # eagle_harness/online_w.py), or "sweep" (every cap in turn, timed:
     # measure_run's round pass). Either verifies a batch packed at narrower widths.
     TOKENSPEED_EAGLE_HARNESS_W_POLICY = EnvStr("")
+    # The sweep's id in its round samples' header: measure_run's round pass sets
+    # it and fits its own engine's samples alone.
+    TOKENSPEED_EAGLE_HARNESS_SWEEP_ID = EnvStr("")
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports

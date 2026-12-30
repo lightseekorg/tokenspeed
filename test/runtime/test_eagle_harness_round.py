@@ -2073,6 +2073,7 @@ _ROUND_COSTS_CONFIG = {
     "model": "test/target",
     "draft_model": "test/draft",
     "tree": [K, STEPS, NODES],
+    "compute_intensity": "high_intensity",
     "tp_size": 1,
     "dtype": str(torch.bfloat16),
     "kv_cache_dtype": "auto",

@@ -37,6 +37,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     MeasureRecord,
     load_cost_data,
     load_records,
+    max_batch_size,
     process_cache,
     process_model,
     process_query,
@@ -306,11 +307,13 @@ def test_measure_run_round_pass_serves_at_exec_mode_0() -> None:
     assert measure_run.round_batch_sizes(args, ladder) == [1, 2, 4, 8, 16]
 
     # The server's default capture size: the graphs it captures, past the
-    # cost data's batch sizes and none between them.
-    args.max_cudagraph_capture_size, args.max_bs = None, 256
+    # cost data's batch sizes and none between them, up to the platform's
+    # tree batch cap.
+    args.max_cudagraph_capture_size = None
+    args.max_bs = max_batch_size(args.compute_intensity)
     served = prepare_server_args(measure_run.engine_argv(args, 4096, exec_mode=0))
     ladder = decode_graph_ladder(served)
-    assert ladder[-1] == served.max_cudagraph_capture_size
+    assert ladder[-1] == min(served.max_cudagraph_capture_size, args.max_bs)
     assert measure_run.round_batch_sizes(args, ladder) == ladder
     args.round_batch_sizes = f"1,3,4,{ladder[-1]},{ladder[-1] + 8}"
     assert measure_run.round_batch_sizes(args, ladder) == [1, 4, ladder[-1]]
