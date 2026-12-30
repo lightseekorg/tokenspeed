@@ -426,7 +426,9 @@ class Kimi3LatentProjection(ReplicatedLinear):
 
     def publishes_to_mailbox(self, num_tokens: int) -> bool:
         """Whether ``forward`` publishes the latent through the one-hop mailbox at this width."""
-        return self.multicast_down is not None and self.multicast_down.handles(num_tokens)
+        return self.multicast_down is not None and self.multicast_down.handles(
+            num_tokens
+        )
 
     def gathers_columns(self, num_tokens: int) -> bool:
         """Whether ``forward`` projects this rank's columns and all-gathers them at this width."""

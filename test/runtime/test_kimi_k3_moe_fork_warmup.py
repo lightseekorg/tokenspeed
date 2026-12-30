@@ -38,7 +38,6 @@ import torch
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
-
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.models import kimi_k3
