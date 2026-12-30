@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import sys
 from pathlib import Path
@@ -228,19 +229,20 @@ def test_matches_glob_segment_and_double_star_semantics() -> None:
     assert not checker.matches_glob("cache/prefix_extra/a.h", "cache/prefix/**")
 
 
+def _production_rule(
+    name: str,
+    *,
+    allowlist: frozenset[tuple[str, str]] = frozenset(),
+) -> object:
+    matches = [r for r in checker.FORBIDDEN_INCLUDE_RULES if r.name == name]
+    assert len(matches) == 1, f"expected one production rule named {name!r}"
+    return dataclasses.replace(matches[0], allowlist=allowlist)
+
+
 def _make_tier_rule(
     allowlist: frozenset[tuple[str, str]] = frozenset(),
 ) -> object:
-    return checker.ForbiddenIncludeRule(
-        name="tier-headers-no-coordinator",
-        source_globs=("cache/tier/**/*.h", "cache/tier/**/*.hpp"),
-        forbidden_target_globs=(
-            "cache/coordinator/cache_coordinator.h",
-            "cache/coordinator/storage_queries.h",
-        ),
-        allowlist=allowlist,
-        guidance=("Headers under cache/tier/ must not include coordinator headers."),
-    )
+    return _production_rule("tier-headers-no-coordinator", allowlist=allowlist)
 
 
 def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targets(
@@ -474,14 +476,7 @@ def test_prefix_rule_blocks_direct_and_transitive_gds_headers(tmp_path: Path) ->
         '#include "cache/prefix/prefix_mutation.h"\n',
     )
 
-    prefix_rules = (
-        checker.ForbiddenIncludeRule(
-            name="prefix-no-gds",
-            source_globs=("cache/prefix/**",),
-            forbidden_target_globs=("**/gds_*",),
-            guidance="Files under cache/prefix/ must not include gds_* headers.",
-        ),
-    )
+    prefix_rules = (_production_rule("prefix-no-gds"),)
     findings = checker.scan_csrc(tmp_path, forbidden_rules=prefix_rules)
     assert [(f.rule, f.rel_path, f.target, f.line) for f in findings] == [
         (
