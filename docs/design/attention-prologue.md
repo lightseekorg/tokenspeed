@@ -710,8 +710,9 @@ At a global KV source with an index stream, fused decode starts the
 compressor and cache write as soon as the hidden states are ready. The
 caller stream projects QKV, normalizes the query latent and computes the
 joint main and index queries. The index stream waits for that result before
-using its slice. The existing checkpoint lets the caller write the sliding
-window while selection runs. Attention reads both caches after the join.
+using its slice. The caller writes the sliding window without waiting for
+the global KV write. Only a joint query produced on the index stream needs
+a checkpoint. Attention reads both caches after the streams join.
 Layers that reuse another layer's global KV have no write to move forward.
 
 The native epilogue requires eight query heads per output group. Unsupported

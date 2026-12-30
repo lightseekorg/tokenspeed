@@ -3454,6 +3454,7 @@ class DeepseekV41Attention(nn.Module):
                     for tensor in (index_q_input, index_q_scale):
                         tensor.record_stream(self.stream_fork.aux_stream)
             joint_main_q = None
+            wait_for_joint_q = False
             with (
                 contextlib.nullcontext(early_fork)
                 if start_early
@@ -3635,10 +3636,10 @@ class DeepseekV41Attention(nn.Module):
                                     ),
                                     dim=-1,
                                 )
-                                if overlap:
-                                    if kv_stream is None:
-                                        joint_main_q.record_stream(consumer)
+                                if overlap and kv_stream is None:
+                                    joint_main_q.record_stream(consumer)
                                     fork.record_checkpoint()
+                                    wait_for_joint_q = True
                                 weights = (
                                     joint_index_weights
                                     if joint_index_weights is not None
@@ -3718,7 +3719,7 @@ class DeepseekV41Attention(nn.Module):
                             index_q = index_weights = None
                 out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
                 if joint_main_q is not None:
-                    if overlap:
+                    if wait_for_joint_q:
                         fork.join_checkpoint()
                     q = joint_main_q
                 elif q_input.shape[0]:

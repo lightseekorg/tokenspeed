@@ -335,18 +335,24 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm, layer_
             pool.index_k(layer_id).clone(),
         )
 
-    def decode():
-        backend.cache_pool.arena.buffer.zero_()
-        # A nonzero position makes an extra query rotation observable.
+    # A nonzero position makes an extra query rotation observable.
+    req_pool_indices = torch.tensor([0], device="cuda", dtype=torch.int64)
+    seq_lens = torch.tensor([70], device="cuda", dtype=torch.int32)
+
+    def refresh(*, for_graph_replay: bool):
         backend.refresh_decode_metadata(
             1,
             1,
-            torch.tensor([0], device="cuda"),
-            torch.tensor([70], device="cuda"),
+            req_pool_indices,
+            seq_lens,
             forward_mode=mode,
             block_tables=tables,
-            for_graph_replay=False,
+            for_graph_replay=for_graph_replay,
         )
+
+    def decode():
+        backend.cache_pool.arena.buffer.zero_()
+        refresh(for_graph_replay=False)
         positions = backend.query_metadata(mode).positions
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             output = attn(positions, hidden, ctx, reduce_output=True)
@@ -370,11 +376,7 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm, layer_
         _assert_bitwise(result, reference)
 
     backend.init_forward_metadata_capture_cuda_graph(
-        1,
-        torch.tensor([0], device="cuda", dtype=torch.int64),
-        torch.tensor([70], device="cuda", dtype=torch.int32),
-        mode,
-        block_tables=tables,
+        1, req_pool_indices, seq_lens, mode, block_tables=tables
     )
     positions = backend.query_metadata(mode).positions
     graph = torch.cuda.CUDAGraph()
@@ -384,13 +386,15 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm, layer_
     for _ in range(2):
         hidden.normal_()
         backend.cache_pool.arena.buffer.zero_()
-        backend.begin_indexer_stage()
+        refresh(for_graph_replay=False)
         expected = attn(positions, hidden, ctx, reduce_output=True)
         reference_cache = read_cache()
         backend.cache_pool.arena.buffer.zero_()
+        refresh(for_graph_replay=True)
         graph.replay()
         _assert_bitwise(captured, expected)
         for result, reference in zip(read_cache(), reference_cache, strict=True):
+            assert reference.count_nonzero() > 0
             _assert_bitwise(result, reference)
 
 
