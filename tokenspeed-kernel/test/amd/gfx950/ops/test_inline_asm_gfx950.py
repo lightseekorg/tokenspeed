@@ -942,31 +942,65 @@ def _draft_context(rows):
     )  # fmt: skip
 
 
-def _glm5_attn(rows, chain):
-    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
-        attn_layer,
-        attn_words,
-        dims,
-    )
+def _glm5_ffn(rows, trace=False):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace as t
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import dims, ffn_layer
 
     d = dims.GLM53_TP8
-    plan = attn_layer.attn_plan(d, rows, chain)
-    x, bf16 = _meta(torch.bfloat16, rows, d.hidden), _meta(torch.bfloat16)
-    fp8, f32 = _meta(torch.float8_e4m3fn), _meta(_F32)
-    cache, i32, i64 = _meta(torch.float8_e4m3fn, 1 << 20, 576), _meta(_I32), _meta(_I64)
-    words = _meta(_I64, attn_words.buffer_words(plan))
-    kernel, compiled = attn_layer.gluon_glm5_attn_gfx950, []
+    compiled = []
+
+    def compile_offline(fn, *args, **options):
+        _offline_warmup(fn, compiled)(*args, grid=(1,), **options)
+
+    bank = _zeros(64, dtype=torch.uint8)
+    events = _zeros(dims.GRID, int(t.EVENTS), dims.NUM_WARPS, dtype=_I64)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ffn_layer, "compile_ahead", compile_offline)
+        ffn_layer.compile_gluon_glm5_ffn_gfx950(
+            ffn_layer.ffn_plan(d, rows),
+            wbuf=_zeros(ffn_layer.word_table(d).words, dtype=_I64),
+            counts=_zeros(dims.GRID, dtype=_I32), bases=_zeros(d.world, dtype=_I64),
+            rank=5, a=_zeros(rows, d.hidden), out=_zeros(rows, d.hidden),
+            norm=_zeros(d.hidden), gate=_zeros(256, d.hidden),
+            bias=_zeros(256, dtype=_F32), expert_ops=(bank,) * 8,
+            trace_buf=events if trace else None,
+            stuck_buf=_zeros(4096, dtype=_I64) if trace else None,
+        )  # fmt: skip
+    (kernel,) = compiled
+    return kernel
+
+
+def _glm5_layer(rows, chain):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
+        attn_words,
+        dims,
+        layer,
+    )
+
+    def meta(dtype, *shape):
+        return torch.empty(shape or (16,), dtype=dtype, device="meta")
+
+    d = dims.GLM53_TP8
+    plan = layer.layer_plan(d, rows, chain)
+    x, bf16 = meta(torch.bfloat16, rows, d.hidden), meta(torch.bfloat16)
+    cache, fp8 = meta(torch.float8_e4m3fn, 1 << 20, 576), meta(torch.float8_e4m3fn)
+    f32, i32, i64 = meta(_F32), meta(_I32), meta(_I64)
+    kernel, compiled = layer.gluon_glm5_layer_gfx950, []
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(kernel, "warmup", _offline_warmup(kernel, compiled))
-        attn_layer.compile_gluon_glm5_attn_gfx950(
+        layer.compile_gluon_glm5_layer_gfx950(
             plan,
             (
-                words, _meta(_I64, attn_layer.peer_table(d).words), i32, i64,
+                meta(_I64, attn_words.buffer_words(plan)),
+                meta(_I64, layer.word_table(d).words), i32, i64,
+            ),
+            (
                 (x, bf16, fp8, f32, bf16, bf16, fp8, f32, bf16, cache, i64, i32, f32),
                 (cache, i32, i32, i64, bf16, fp8),
                 (x, fp8, f32, x),
             ),
-            None, rank=5, softmax_scale=0.0625, input_eps=1e-5, latent_eps=1e-6,
+            (bf16, bf16, f32, (meta(torch.uint8),) * 8),
+            None, None, rank=5, softmax_scale=0.0625, input_eps=1e-5, latent_eps=1e-6,
         )  # fmt: skip
     (kernel,) = compiled
     return kernel
@@ -1020,8 +1054,10 @@ VARIANTS = {
     "muse_draft_head-rows14": lambda: _draft_head(2),
     "muse_draft_context-rows8": lambda: _draft_context(8),
     "muse_draft_context-rows16": lambda: _draft_context(16),
-    # The attention of a GLM-5.3 layer.
-    "glm5_attn-rows12": lambda: _glm5_attn(12, 6),
+    # The GLM-5.3 FFN half.
+    "glm5_ffn-rows12": lambda: _glm5_ffn(12),
+    # The whole GLM-5.3 layer: the attention's stages and the FFN's.
+    "glm5_layer-rows12": lambda: _glm5_layer(12, 6),
 }
 
 

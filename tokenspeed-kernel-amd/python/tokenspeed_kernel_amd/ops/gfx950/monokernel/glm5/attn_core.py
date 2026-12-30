@@ -339,14 +339,17 @@ def _take_new_keys(mb, local, request, ops, lds):
 
 
 @gluon.jit
-def core_stage(mb, local, task, ops, lds, SCALE: gl.constexpr, STAGE: gl.constexpr):
-    """Split ``task % SPLITS`` of row ``task / SPLITS``."""
+def core_stage(mb, local, task, ops, query, lds, SCALE: gl.constexpr, STAGE: gl.constexpr):  # fmt: skip
+    """Split ``task % SPLITS`` of row ``task / SPLITS``. ``query``: E4M3 ``[R,
+    heads, 576]`` of an earlier launch, which also added the rows' keys to the
+    cache, or None: both come from this launch."""
     P: gl.constexpr = mb.plan
     HEADS: gl.constexpr = schedule.dims(P).heads
     NW: gl.constexpr = gl.num_warps()
     row = task // SPLITS
     split = task % SPLITS
-    _take_new_keys(mb, local, row // schedule.chain(P), ops, lds)
+    if query is None:
+        _take_new_keys(mb, local, row // schedule.chain(P), ops, lds)
 
     mfma_s: gl.constexpr = cdna4.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[1, NW]
@@ -379,11 +382,19 @@ def core_stage(mb, local, task, ops, lds, SCALE: gl.constexpr, STAGE: gl.constex
     hr = gl.arange(0, HP, gl.SliceLayout(1, rl))[:, None]
     wr = gl.arange(0, PE // 8, gl.SliceLayout(0, rl))[None, :]
     HQ: gl.constexpr = KV_DIM // 8
-    at = (
-        local.at(P, "qry", row, h * HQ + w),
-        local.at(P, "qry", row, hr * HQ + LATENT // 8 + wr),
-    )
-    got = local.poll(mb, at, words.everyone())
+    if query is None:
+        at = (
+            local.at(P, "qry", row, h * HQ + w),
+            local.at(P, "qry", row, hr * HQ + LATENT // 8 + wr),
+        )
+        got = local.poll(mb, at, words.everyone())
+    else:
+        q_row = attn_proj.as_words(query) + row * (HEADS * HQ)
+        got = (
+            cdna4.buffer_load(q_row, h * HQ + w, mask=h < HEADS),
+            cdna4.buffer_load(q_row, hr * HQ + LATENT // 8 + wr, mask=hr < HEADS),
+        )
+        _extern.wait_vmem()
     mb.stamp(STAGE, trace.READY)
     lds.qry.slice(0, HP, dim=0).store(attn_words.unpack_e4m3(got[0]))
     lds.qpe.slice(0, HP, dim=0).slice(0, PE, dim=1).store(

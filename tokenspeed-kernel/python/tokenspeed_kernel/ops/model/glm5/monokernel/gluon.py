@@ -37,11 +37,15 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     # The package defines its dataclasses before it imports this module.
     from tokenspeed_kernel.ops.model.glm5.monokernel import (
         Glm5AttentionInputs,
+        Glm5CoreInputs,
         Glm5IndexFrontInputs,
         Glm5IndexFrontOutputs,
         Glm5IndexSelectInputs,
         Glm5LaunchSizes,
         Glm5LaunchState,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
+        n16_mxfp4_shape,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import attn_core as _core
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import attn_layer as _attn
@@ -49,12 +53,14 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         attn_words as _attn_words,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import dims as _dims
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import ffn_layer as _ffn
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import index_front as _front
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import index_proj as _index
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
         index_select as _index_select,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import index_topk as _topk
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import layer as _layer
 
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),
@@ -72,6 +78,22 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # Of these, the rows of the launches that also select, where the
         # selection serves the requests.
         "index_select": {4: (4, 6, 8), 8: (4, 6, 8, 12)},
+        "ffn": {4: (4, 6, 8), 8: (1, 2, 4, 6, 8, 12)},
+        # Of these, the rows of the launches that join two parts.
+        "layer": {4: (4, 6, 8), 8: (4, 6, 8, 12)},
+        "layer_back": {4: (4, 6, 8), 8: (4, 6, 8, 12)},
+    }
+    # The model constants that the FFN kernel bakes in.
+    _FFN_CONSTANTS = {
+        "norm_eps": _dims.RMS_EPS,
+        "routed_scale": _dims.ROUTED_SCALE,
+        "top_k": _dims.TOP_K,
+        # One expert group: the plain top 8 of the biased sigmoid scores.
+        "n_group": 1,
+        "topk_group": 1,
+        "norm_topk_prob": True,
+        "scoring_func": "sigmoid",
+        "swiglu_limit": None,
     }
 
     def _require(ok: bool, what: str) -> None:
@@ -166,7 +188,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
 
     def _core_operands(
         w: dict[str, torch.Tensor],
-        inputs: Glm5AttentionInputs,
+        inputs: Glm5AttentionInputs | Glm5CoreInputs,
         rows: int,
     ) -> tuple[torch.Tensor, ...]:
         """The fields of the kernel's CoreOps, in order."""
@@ -585,3 +607,319 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     ) -> None:
         args, options = _index_select_call(weights, state, inputs, x, out)
         _index_select.compile_gluon_glm5_index_select_gfx950(*args, **options)
+
+    @dataclass(frozen=True)
+    class _FfnWeights:
+        dims: Any
+        norm: torch.Tensor  # BF16 [H]
+        gate: torch.Tensor  # BF16 [E, H]
+        bias: torch.Tensor  # FP32 [E]
+        # The fields of the kernel's ExpertOps, in order: the routed N16
+        # banks, then the shared expert.
+        experts: tuple[torch.Tensor, ...]
+
+    @register_kernel(
+        "monokernel",
+        "glm5_ffn_prepare",
+        name="gluon_glm5_ffn_prepare_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_ffn_prepare_gfx950(
+        norm: torch.Tensor,
+        gate: torch.Tensor,
+        bias: torch.Tensor,
+        experts: torch.nn.Module,
+        constants: dict[str, Any],
+        world: int,
+    ) -> tuple[_FfnWeights, tuple[int, ...], Glm5LaunchSizes]:
+        for name, value in _FFN_CONSTANTS.items():
+            _require(constants[name] == value, f"model constant {name}")
+        H = norm.shape[0]
+        _require(
+            norm.dtype == torch.bfloat16
+            and gate.dtype == torch.bfloat16
+            and gate.shape == (_dims.EXPERTS, H)
+            and bias.dtype == torch.float32
+            and bias.shape == (_dims.EXPERTS,),
+            "FFN norm or router",
+        )
+        routed = (
+            experts.w13_weight,
+            experts.w13_weight_scale,
+            experts.w2_weight,
+            experts.w2_weight_scale,
+        )
+        try:
+            num_experts, hidden, inter = n16_mxfp4_shape(*routed)
+        except ValueError:
+            _require(False, "routed experts (not the gfx950 A4W4 N16 banks)")
+        _require(num_experts == _dims.EXPERTS and hidden == H, "routed expert shapes")
+        fused = experts._moe_backend_state
+        _require(fused is not None, "MoE without the shared expert in its launch")
+        shared = (fused.w13, fused.w13_scale, fused.w2, fused.w2_scale)
+        _require(
+            shared[0].shape == (2 * inter, H // 2)
+            and shared[2].shape == (H, inter // 2),
+            "shared expert shapes",
+        )
+        for tensor in (norm, gate, bias, *shared):
+            _require(tensor.is_contiguous(), "FFN weight (not contiguous)")
+        dims = _dims_of("ffn", world)
+        _require(
+            (dims.hidden, dims.inter) == (H, inter),
+            f"dimensions (H {H}, expert width {inter} a rank, TP {world})",
+        )
+        weights = _FfnWeights(dims, norm, gate, bias, (*routed, *shared))
+        sizes = Glm5LaunchSizes(
+            heap_words=_ffn.word_table(dims).words,
+            local_words=0,
+            counts=_dims.GRID,
+        )
+        return weights, _ROWS["ffn"].get(world, ()), sizes
+
+    def _ffn_operands(
+        weights: _FfnWeights,
+        state: Glm5LaunchState,
+        a: torch.Tensor,
+        out: torch.Tensor,
+    ) -> tuple[Any, ...]:
+        """The arguments that the launch and its compile-only entry share."""
+        for rows in (a, out):
+            _require(
+                rows.dtype == torch.bfloat16 and rows.is_contiguous(),
+                "FFN rows (not contiguous BF16)",
+            )
+        return (
+            _ffn.ffn_plan(weights.dims, a.shape[0]),
+            state.heap_words,
+            state.counts,
+            state.bases,
+            state.rank,
+            a,
+            out,
+            weights.norm,
+            weights.gate,
+            weights.bias,
+            weights.experts,
+            None,
+            None,
+        )
+
+    @register_kernel(
+        "monokernel",
+        "glm5_ffn_decode",
+        name="gluon_glm5_ffn_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_ffn_gfx950(
+        weights: _FfnWeights,
+        state: Glm5LaunchState,
+        a: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        _ffn.launch_gluon_glm5_ffn_gfx950(*_ffn_operands(weights, state, a, out))
+
+    @register_kernel(
+        "monokernel",
+        "glm5_ffn_compile",
+        name="gluon_glm5_ffn_compile_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_ffn_compile_gfx950(
+        weights: _FfnWeights, state: Glm5LaunchState, rows: int
+    ) -> None:
+        a = torch.empty(
+            rows,
+            weights.dims.hidden,
+            dtype=torch.bfloat16,
+            device=state.counts.device,
+        )
+        _ffn.compile_gluon_glm5_ffn_gfx950(*_ffn_operands(weights, state, a, a))
+
+    @dataclass(frozen=True)
+    class _LayerWeights:
+        """A layer's packed attention and FFN, for a launch that joins them."""
+
+        attention: _AttentionWeights
+        ffn: _FfnWeights
+
+        @property
+        def ffn_operands(self) -> tuple[Any, ...]:
+            return self.ffn.norm, self.ffn.gate, self.ffn.bias, self.ffn.experts
+
+    def _prepare_layer(
+        part: str, make_plan: Any, attention: _AttentionWeights, ffn: _FfnWeights
+    ) -> tuple[_LayerWeights, tuple[int, ...], Glm5LaunchSizes]:
+        dims = attention.dims
+        _require(ffn.dims == dims, f"attention and FFN of different {part} groups")
+        rows = _ROWS[part].get(dims.world, ())
+        # The buffers are the same for every row count.
+        sizes = Glm5LaunchSizes(
+            heap_words=_layer.word_table(dims).words,
+            local_words=_attn_words.buffer_words(make_plan(dims, 1, 1)),
+            counts=_dims.GRID,
+        )
+        return _LayerWeights(attention, ffn), rows, sizes
+
+    @register_kernel(
+        "monokernel",
+        "glm5_layer_prepare",
+        name="gluon_glm5_layer_prepare_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_layer_prepare_gfx950(
+        attention: _AttentionWeights, ffn: _FfnWeights
+    ) -> tuple[_LayerWeights, tuple[int, ...], Glm5LaunchSizes]:
+        return _prepare_layer("layer", _layer.layer_plan, attention, ffn)
+
+    def _layer_call(
+        weights: _LayerWeights,
+        state: Glm5LaunchState,
+        inputs: Glm5AttentionInputs,
+        x: torch.Tensor,
+        out: torch.Tensor,
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """The arguments that the launch and its compile-only entry share."""
+        w = weights.attention
+        return (
+            _layer.layer_plan(w.dims, x.shape[0], w.tokens_per_request),
+            _state_operands(state),
+            _attention_operands(w, inputs, x, out),
+            weights.ffn_operands,
+            None,
+            None,
+        ), dict(
+            rank=state.rank,
+            softmax_scale=w.softmax_scale,
+            input_eps=w.input_eps,
+            latent_eps=w.latent_eps,
+        )
+
+    @register_kernel(
+        "monokernel",
+        "glm5_layer_decode",
+        name="gluon_glm5_layer_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_layer_gfx950(
+        weights: _LayerWeights,
+        state: Glm5LaunchState,
+        inputs: Glm5AttentionInputs,
+        x: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        args, options = _layer_call(weights, state, inputs, x, out)
+        _layer.launch_gluon_glm5_layer_gfx950(*args, **options)
+
+    @register_kernel(
+        "monokernel",
+        "glm5_layer_compile",
+        name="gluon_glm5_layer_compile_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_layer_compile_gfx950(
+        weights: _LayerWeights,
+        state: Glm5LaunchState,
+        inputs: Glm5AttentionInputs,
+        x: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        args, options = _layer_call(weights, state, inputs, x, out)
+        _layer.compile_gluon_glm5_layer_gfx950(*args, **options)
+
+    @register_kernel(
+        "monokernel",
+        "glm5_layer_back_prepare",
+        name="gluon_glm5_layer_back_prepare_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_layer_back_prepare_gfx950(
+        attention: _AttentionWeights, ffn: _FfnWeights
+    ) -> tuple[_LayerWeights, tuple[int, ...], Glm5LaunchSizes]:
+        return _prepare_layer("layer_back", _layer.layer_back_plan, attention, ffn)
+
+    def _layer_back_call(
+        weights: _LayerWeights,
+        state: Glm5LaunchState,
+        inputs: Glm5CoreInputs,
+        x: torch.Tensor,
+        out: torch.Tensor,
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """The arguments that the launch and its compile-only entry share."""
+        w, R = weights.attention, x.shape[0]
+        query_shape = (R, w.dims.attn // 256, _CACHE_DIM)
+        _require_tensors(
+            "attention",
+            (("query", inputs.query, torch.float8_e4m3fn, query_shape),),
+        )
+        return (
+            _layer.layer_back_plan(w.dims, R, w.tokens_per_request),
+            _state_operands(state),
+            (
+                inputs.query,
+                _core_operands(w.weights, inputs, R),
+                _out_operands(w, x, out),
+            ),
+            weights.ffn_operands,
+            None,
+            None,
+        ), dict(rank=state.rank, softmax_scale=w.softmax_scale)
+
+    @register_kernel(
+        "monokernel",
+        "glm5_layer_back_decode",
+        name="gluon_glm5_layer_back_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_layer_back_gfx950(
+        weights: _LayerWeights,
+        state: Glm5LaunchState,
+        inputs: Glm5CoreInputs,
+        x: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        args, options = _layer_back_call(weights, state, inputs, x, out)
+        _layer.launch_gluon_glm5_layer_back_gfx950(*args, **options)
+
+    @register_kernel(
+        "monokernel",
+        "glm5_layer_back_compile",
+        name="gluon_glm5_layer_back_compile_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_layer_back_compile_gfx950(
+        weights: _LayerWeights,
+        state: Glm5LaunchState,
+        inputs: Glm5CoreInputs,
+        x: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        args, options = _layer_back_call(weights, state, inputs, x, out)
+        _layer.compile_gluon_glm5_layer_back_gfx950(*args, **options)

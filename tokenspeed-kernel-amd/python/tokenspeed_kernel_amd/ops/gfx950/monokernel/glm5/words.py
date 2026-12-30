@@ -48,6 +48,7 @@ rows.
 The payload whose complement is 0 (all ones) is stored as ``ONES``: as four
 BF16 values it is four NaNs, and they read back as NaNs. A payload that is
 not floating point must never be all ones: another value would arrive.
+(``ffn_input`` flips code bits for that.)
 """
 
 from __future__ import annotations

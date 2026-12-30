@@ -28,9 +28,9 @@ Stages in plan order (each module's docstring has the math):
   merge of its splits with w_vc.
 * ``attn_out.py``: o: o_proj, its all-reduce and the residual add.
 
-A layer that selects its own slots has the selection between abs and core. The
-stages up to abs are part of launches of their own there (``index_front.py``,
-``index_select.py``), which leave the absorbed query in a tensor.
+A layer that selects its own slots has the selection between abs and core. Its
+stages from the core on are a launch of their own
+(:func:`gluon_glm5_attn_back_gfx950`), on the absorbed query of an earlier one.
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage
 
 ORDER = ("code", "rms", "qa", "kvn", "qb", "abs", "core", "merge", "o")
+BACK = ("code", "core", "merge", "o")  # the stages after a layer's selection
 # CTAs that first read the launch's code into the L2s (code_warm.py).
 CODE_TASKS = 64
 # First CTA of the abs stage: its tasks with weights end at the grid's last.
@@ -158,6 +159,16 @@ def attn_plan(d: dims.Dims, rows: int, chain: int) -> Plan:
     return _plan(d, rows, chain, every, regions(d))
 
 
+@functools.cache
+def back_plan(d: dims.Dims, rows: int, chain: int) -> Plan:
+    """The plan of :func:`gluon_glm5_attn_back_gfx950`."""
+    base = placement(d, rows)
+    # Only the core comes before the merge here, so the merge starts after it.
+    base["merge"] = (base["core"] + rows * int(attn_core.SPLITS)) % dims.GRID
+    every = stages(d, rows, base, fitting_qb_tasks(d, rows))
+    return _plan(d, rows, chain, *cut(every, regions(d), BACK))
+
+
 def _plan(d, rows, chain, of, words_of_row) -> Plan:
     if not 1 <= rows <= dims.MAX_ROWS:
         raise ValueError(f"a launch serves 1 to {dims.MAX_ROWS} rows, got {rows}")
@@ -235,8 +246,9 @@ def attention_stages(mb, local, qa_in, pops, iops, cops, oops, query, first, str
         pops, iops, cops, oops: The operands, or None where the plan has no
             stage that takes them. ``iops`` are those of an indexer layer's
             index stages (``index_proj.py``).
-        query: None when the plan has both abs and core. Without core, the
-            absorbed query E4M3 ``[R, heads, 576]``, which abs writes.
+        query: None when the plan has both abs and core. With one of them,
+            the absorbed query E4M3 ``[R, heads, 576]``, which abs writes or
+            core reads. Such a core takes the rows' new keys from the cache.
         first, stride, code_offset, code_quads, SCALE, INPUT_EPS, LATENT_EPS,
             KV_WIDE: As for :func:`gluon_glm5_attn_gfx950`.
 
@@ -376,7 +388,7 @@ def attention_stages(mb, local, qa_in, pops, iops, cops, oops, query, first, str
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "core"):
         if core:
-            attn_core.core_stage(mb, local, t_core, cops, lds, SCALE, "core")
+            attn_core.core_stage(mb, local, t_core, cops, query, lds, SCALE, "core")
         gl.amd.hint.sched_barrier()
     if SHARED and schedule.has_stage(PLAN, "o"):
         if late:
@@ -411,8 +423,9 @@ def launch_metadata(grid, kernel, args):
 
 
 @gluon.jit
-def _launch(local_words, wbuf, counts, bases, first, stride, pops, cops, oops, trace_buf, code_offset, code_quads, PLAN: gl.constexpr, RANK: gl.constexpr, SCALE: gl.constexpr, INPUT_EPS: gl.constexpr, LATENT_EPS: gl.constexpr, KV_WIDE: gl.constexpr,):  # fmt: skip
-    """The body of :func:`gluon_glm5_attn_gfx950`."""
+def _launch(local_words, wbuf, counts, bases, first, stride, pops, cops, oops, query, trace_buf, code_offset, code_quads, PLAN: gl.constexpr, RANK: gl.constexpr, SCALE: gl.constexpr, INPUT_EPS: gl.constexpr, LATENT_EPS: gl.constexpr, KV_WIDE: gl.constexpr,):  # fmt: skip
+    """The body of this module's kernels. ``query``: as for
+    :func:`attention_stages`."""
     W: gl.constexpr = schedule.world(PLAN)
     # The launch's count comes after the first rows and weights: only the
     # stores of their product need it. Every wave loads the count, and uses it
@@ -426,7 +439,7 @@ def _launch(local_words, wbuf, counts, bases, first, stride, pops, cops, oops, t
     mb = mailbox.Mailbox(wbuf, tag.tag_of(count), PLAN, table, peers)
     local = attn_words.Local(local_words, copy)
     o_ws = attention_stages(
-        mb, local, qa_in, pops, None, cops, oops, None, first, stride, code_offset,
+        mb, local, qa_in, pops, None, cops, oops, query, first, stride, code_offset,
         code_quads, SCALE, INPUT_EPS, LATENT_EPS, KV_WIDE,
     )  # fmt: skip
     if schedule.has_stage(PLAN, "o"):
@@ -497,9 +510,45 @@ def gluon_glm5_attn_gfx950(
     cops = attn_core.CoreOps(*core_ops, kv_slots)
     oops = attn_out.OutOps(*out_ops)
     _launch(
-        local_words, wbuf, counts, bases, first, stride, pops, cops, oops,
+        local_words, wbuf, counts, bases, first, stride, pops, cops, oops, None,
         trace_buf, code_offset, code_quads, PLAN, RANK, SCALE, INPUT_EPS, LATENT_EPS,
         KV_WIDE,
+    )  # fmt: skip
+
+
+@gluon.jit(
+    launch_metadata=launch_metadata,
+    do_not_specialize=("first", "stride", "kv_slots", "code_offset", "code_quads"),
+)
+def gluon_glm5_attn_back_gfx950(
+    local_words,
+    wbuf,
+    counts,
+    bases,
+    first,
+    stride,
+    query,
+    core_ops,
+    out_ops,
+    kv_slots,
+    trace_buf,
+    code_offset,
+    code_quads,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+    SCALE: gl.constexpr,
+    KV_WIDE: gl.constexpr,
+):
+    """One rank's attention launch from the core on (``back_plan``). An
+    earlier launch has left the absorbed ``query``, E4M3 ``[R, heads, 576]``,
+    and has added the rows' keys to the cache. The other arguments are those
+    of :func:`gluon_glm5_attn_gfx950`; the words and the counters are this
+    launch's own."""
+    cops = attn_core.CoreOps(*core_ops, kv_slots)
+    oops = attn_out.OutOps(*out_ops)
+    _launch(
+        local_words, wbuf, counts, bases, first, stride, None, cops, oops, query,
+        trace_buf, code_offset, code_quads, PLAN, RANK, SCALE, None, None, KV_WIDE,
     )  # fmt: skip
 
 
@@ -521,6 +570,20 @@ def _call(plan, operands, trace_buf, options):
         **_constants(plan, kv_slots, options),
     )
     return _with_code(gluon_glm5_attn_gfx950, plan, args, kwargs)
+
+
+def _back_call(plan, operands, trace_buf, options):
+    """:func:`_call` of the launch from the core on."""
+    local_words, wbuf, counts, bases, query, core_ops, out_ops = operands
+    table = peer_table(plan.dims)
+    kv_slots = core_ops[0].shape[0]
+    core_ops = attn_core.CoreTensors(*core_ops)
+    args = (
+        local_words, wbuf, counts, bases, table.offset("apart"),
+        table.copy_words("apart"), query, core_ops, out_ops, kv_slots, trace_buf,
+    )  # fmt: skip
+    kwargs = _constants(plan, kv_slots, options)
+    return _with_code(gluon_glm5_attn_back_gfx950, plan, args, kwargs)
 
 
 def _constants(plan, kv_slots, options):
@@ -597,15 +660,57 @@ def launch_gluon_glm5_attn_gfx950(
     gluon_glm5_attn_gfx950[(plan.grid,)](*args, **kwargs)
 
 
+def compile_gluon_glm5_attn_back_gfx950(
+    plan: Plan,
+    operands: tuple,
+    trace_buf: torch.Tensor | None,
+    *,
+    rank: int,
+    softmax_scale: float,
+):
+    """:func:`compile_gluon_glm5_attn_gfx950` for the launch from the core
+    on."""
+    options = dict(rank=rank, softmax_scale=softmax_scale)
+    return _back_call(plan, operands, trace_buf, options)[0]
+
+
+def launch_gluon_glm5_attn_back_gfx950(
+    plan: Plan,
+    operands: tuple,
+    trace_buf: torch.Tensor | None,
+    *,
+    rank: int,
+    softmax_scale: float,
+) -> None:
+    """Run one attention launch from the core on.
+
+    Args:
+        plan: :func:`back_plan` of the row count.
+        operands: ``(local_words, wbuf, counts, bases, query, core_ops,
+            out_ops)`` of the kernel.
+        trace_buf: None, or the kernel's trace buffer.
+        rank: This rank in the group.
+        softmax_scale: The attention layer's scale.
+    """
+    options = dict(rank=rank, softmax_scale=softmax_scale)
+    _, args, kwargs = _back_call(plan, operands, trace_buf, options)
+    gluon_glm5_attn_back_gfx950[(plan.grid,)](*args, **kwargs)
+
+
 __all__ = [
+    "BACK",
     "ORDER",
     "attention_stages",
     "attn_plan",
+    "back_plan",
+    "compile_gluon_glm5_attn_back_gfx950",
     "compile_gluon_glm5_attn_gfx950",
     "cut",
     "first_loads",
     "fitting_qb_tasks",
+    "gluon_glm5_attn_back_gfx950",
     "gluon_glm5_attn_gfx950",
+    "launch_gluon_glm5_attn_back_gfx950",
     "launch_gluon_glm5_attn_gfx950",
     "launch_metadata",
     "peer_table",

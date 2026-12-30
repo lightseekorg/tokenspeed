@@ -373,6 +373,28 @@ def test_whole_launch_on_every_rank(d):
     _on_every_rank(d, _whole_launches)
 
 
+def _launches_from_the_core_on(launcher, layer) -> None:
+    whole = []
+    for seed, rows in enumerate((6, 12, 6)):
+        batch = _batch_of(rows, 60 + seed, launcher.device)
+        whole.append((batch, launcher.run(layer, batch)))
+    # Back to back, with other row counts and other rows each time.
+    outs = [torch.full_like(result.out, 3) for _, result in whole]
+    for (batch, result), out in zip(whole, outs, strict=True):
+        query = result.query.contiguous()
+        launcher.launch_back(layer, batch, query, result.cache, out)
+    torch.cuda.synchronize()
+    for (_, result), out in zip(whole, outs, strict=True):
+        assert torch.equal(bits(out), bits(result.out))
+
+
+@every_group
+def test_launches_from_the_core_on_equal_whole_ones(d):
+    """The launch after a layer's selection, on the query and the cache that
+    the whole launch left, gives every bit of its output."""
+    _on_every_rank(d, _launches_from_the_core_on)
+
+
 def _replayed_launches(launcher, layer) -> None:
     """A graph a row count, each of three launches that take the rows of the
     one before. The replays change the row count and the copy of the words that
