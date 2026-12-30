@@ -45,7 +45,6 @@ from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.selection import NoKernelFoundError
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (
     gluon_mm_fp8_skinny_gfx950,
-    warm_gluon_mm_fp8_skinny_gfx950,
 )
 from utils import assert_no_triton_compile
 
@@ -156,6 +155,8 @@ def test_matches_projection_then_prologue(
     ):
         assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(gate, want_gate)
+    # The gate outlives the call: it must not keep Q, K and V storage alive.
+    assert gate.untyped_storage().nbytes() == gate.numel() * gate.element_size()
     written = (got_cache.v_cache.view(torch.uint8) != 0).view(3200, -1).any(-1).sum()
     assert int(written) == live
 
@@ -194,9 +195,8 @@ def test_every_row_count_takes_the_warmed_binaries_and_dense_rows_only() -> None
     # Slices that start at odd elements: the rows of one long vector.
     positions = torch.arange(300, device="cuda")
     slots = torch.arange(300, device="cuda", dtype=torch.int32)
-    # As startup does: the GEMM's binaries at load, then one compile-only
-    # call for the RoPE and the NoPE layers, which writes nothing.
-    warm_gluon_mm_fp8_skinny_gfx950(*weight.shape, weight.device)
+    # As startup does: one compile-only call for the RoPE and the NoPE layers,
+    # which compiles the GEMM's binaries too and writes nothing.
     for rotary in (positions[:128], None):
         cache = run(128, rotary, slots[:128], compile_only=True)
         assert not bool(cache.k_cache.view(torch.uint8).any())

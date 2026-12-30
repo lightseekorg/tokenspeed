@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol, cast
@@ -1474,48 +1475,32 @@ class MuseSparkAttention(nn.Module):
             or resolve_kernel_override("attention", "gqa_prologue", None) is not None
         ):
             return None
-        if rows > projection.max_rows and is_warming_up():
-            # A startup decode past the window (the only decode of an eager
-            # startup) compiles the window's prologue without running it.
+        serves = projection.applies(rows)
+        if rows == 0 or not (serves or is_warming_up()):
+            return None
+        request = self.attn.prologue_request(normalized, positions, ctx)
+        if not serves:
+            # A startup decode outside the window may be the only one before
+            # serving, so it compiles the window's binaries without running
+            # them. Nothing reads the stand-in rows, slots or positions.
             rows = projection.max_rows
-            # Nothing runs, so the FP8 rows need no values.
-            stand_in = (
+            normalized_fp8 = (
                 normalized.new_empty(
                     (rows, normalized.shape[1]), dtype=torch.float8_e4m3fn
                 ),
                 normalized.new_empty((rows,), dtype=torch.float32),
             )
-            self._fp8_projection_prologue_at(
-                normalized[:rows],
-                stand_in,
-                positions[:rows],
-                ctx,
-                compile_only=True,
-            )
-            return None
-        if not projection.applies(rows):
-            return None
-        return self._fp8_projection_prologue_at(
-            normalized, normalized_fp8, positions, ctx, compile_only=False
-        )
-
-    def _fp8_projection_prologue_at(
-        self,
-        normalized: torch.Tensor,
-        normalized_fp8: tuple[torch.Tensor, torch.Tensor] | None,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-        *,
-        compile_only: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        projection = self.qkv_proj.dense_fp8
-        request = self.attn.prologue_request(normalized, positions, ctx)
+            cache, rotary = request["cache"], request["rotary"]
+            request["cache"] = replace(cache, slots=cache.slots.new_empty(rows))
+            if rotary is not None:
+                request["rotary"] = replace(
+                    rotary,
+                    positions=rotary.positions.new_empty(
+                        (*rotary.positions.shape[:-1], rows)
+                    ),
+                )
         if not fp8_projection_prologue_folds(
-            normalized.shape[0],
-            projection.weight,
-            **request,
-            solution=None,
-            override=None,
+            rows, projection.weight, **request, solution=None, override=None
         ):
             return None
         codes, scales = (
@@ -1523,7 +1508,7 @@ class MuseSparkAttention(nn.Module):
             if normalized_fp8 is not None
             else _quantize_rows_fp8(normalized)
         )
-        return fp8_projection_prologue(
+        prepared = fp8_projection_prologue(
             codes,
             scales,
             projection.weight,
@@ -1531,8 +1516,9 @@ class MuseSparkAttention(nn.Module):
             **request,
             solution=None,
             override=None,
-            compile_only=compile_only,
+            compile_only=not serves,
         )
+        return prepared if serves else None
 
     def _project_owned_heads(
         self, heads: torch.Tensor, gate: torch.Tensor | None, rows: int

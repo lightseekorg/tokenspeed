@@ -1844,48 +1844,109 @@ def test_attention_folds_the_fp8_qkv_into_the_prologue(
 @pytest.mark.skipif(
     not current_platform().is_cdna4, reason="the merged FP8 prologue is gfx950-only"
 )
-def test_startup_decode_past_the_fp8_window_compiles_the_merged_prologue(
-    bf16_default_dtype, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("startup", [32, module._DENSE_FP8_MAX_ROWS + 32])
+@pytest.mark.parametrize("with_rope", [False, True])
+def test_startup_decode_outside_the_fp8_window_compiles_the_merged_prologue(
+    bf16_default_dtype, monkeypatch: pytest.MonkeyPatch, startup: int, with_rope: bool
 ) -> None:
-    """An eager startup decodes only at the largest batch. Past the FP8 window
-    it compiles the merged prologue's binaries for the window's row counts
-    without running them, so serving 33 to 128 rows compiles nothing."""
+    """An eager startup may decode only below or only above the FP8 window.
+    It compiles the merged prologue's binaries for the window's row counts
+    without running them, so serving 33 to 128 rows compiles nothing. The
+    attention backend resolves the write slots, one per row it is asked for."""
     from tokenspeed_kernel.ops.attention.prologue.gluon import fp8_parts_prologue
     from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+    from tokenspeed.runtime.layers.paged_attention import PagedAttention
+    from tokenspeed.runtime.layers.rotary_embedding import get_rope
 
     helpers = _kernel_test_utils()
     monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_small_m", "qkv")
     monkeypatch.setitem(module.global_server_args_dict, "numerics", "auto")
-    startup = module._DENSE_FP8_MAX_ROWS + 32
     attention = _fp8_qkv_attention(monkeypatch, startup)
-    # An eps no other test uses: the binaries are this test's own.
-    request = _head_request(startup, 1e-6)
-    attention.attn.prologue_request.side_effect = lambda rows, positions, ctx: {
-        **request,
-        "cache": replace(request["cache"], slots=request["cache"].slots[: len(rows)]),
-    }
-    normalized = torch.randn(startup, 8192, device="cuda").bfloat16()
-    positions = torch.arange(startup, device="cuda")
+    # An eps no other case uses: the binaries are this case's own.
+    most = max(startup, module._DENSE_FP8_MAX_ROWS)
+    request = _head_request(most, 1e-6 * (startup + with_rope))
+    cache = request["cache"]
+    with torch.device("cuda"):
+        rope = get_rope(
+            64,
+            rotary_dim=64,
+            max_position=4096,
+            base=10000,
+            is_neox_style=False,
+            rope_scaling=None,
+            dtype=torch.float32,
+            partial_rotary_factor=1.0,
+        )
+    attention.attn = PagedAttention(
+        32,
+        64,
+        64**-0.5,
+        num_kv_heads=4,
+        layer_id=0,
+        rotary_emb=rope if with_rope else None,
+        qk_norm=request["norm"],
+    )
+    attention.attn.bind_cache_group("full")
+    queries = []
+
+    def attend(q, k, v, positions, ctx, **kwargs):
+        queries.append((q.dtype, k is None))
+        return torch.zeros(q.shape[0], attention.q_size, device="cuda")
+
+    monkeypatch.setattr(attention.attn, "forward", attend)
+    config = _mha_attn_config(
+        kv_heads=4,
+        head_dim=64,
+        kv_dtype=torch.float8_e4m3fn,
+        layer_types=None,
+        windows=None,
+        draft=False,
+    )
+    backend = CacheGroupRouter(
+        lambda group_id, granularity: pytest.fail("no pool is bound"),
+        is_draft=False,
+        spec_num_tokens=1,
+        device="cuda",
+        consumed_group_ids=None,
+    )
+    backend.leaves[attention.attn.group_id] = MHAAttnBackend(
+        config, config.components[0], kernel_page_size=64
+    )
+    normalized = torch.randn(most, 8192, device="cuda").bfloat16()
+    positions = torch.arange(most, device="cuda")
 
     def decode(rows: int) -> None:
-        attention.attn.return_value = torch.zeros(rows, attention.q_size, device="cuda")
-        attention(
-            positions[:rows],
-            normalized[:rows],
-            None,
-            _forward_context("DECODE", rows),
-            None,
-            None,
+        # The decode round's slots, which the router reads from a bound pool.
+        monkeypatch.setattr(
+            backend, "write_locations", lambda layer, mode: cache.slots[:rows]
         )
+        ctx = replace(
+            _forward_context("DECODE", rows),
+            attn_backend=backend,
+            token_to_kv_pool=SimpleNamespace(
+                dtype=torch.float8_e4m3fn,
+                kv_write_target=lambda layer_id, slots, owned: replace(
+                    cache, slots=slots
+                ),
+            ),
+        )
+        attention(positions[:rows], normalized[:rows], None, ctx, None, None)
 
     with kernel_warmup(enabled=True):
         decode(startup)
-    # Nothing ran: the startup rows took the BF16 projection.
-    assert not bool(request["cache"].k_cache.view(torch.uint8).any())
+    # The startup rows took the BF16 projection and the separate prologue.
+    assert queries == [(torch.bfloat16, False)]
+    assert not bool(cache.k_cache.view(torch.uint8).any())
     with helpers.assert_no_triton_compile(fp8_parts_prologue):
         for rows in (33, 64, 65, 128):
             decode(rows)
-    assert bool(request["cache"].k_cache.view(torch.uint8).any())
+    assert queries[1:] == [(torch.float8_e4m3fn, True)] * 4
+    assert bool(cache.k_cache.view(torch.uint8).any())
 
 
 @requires_gpu

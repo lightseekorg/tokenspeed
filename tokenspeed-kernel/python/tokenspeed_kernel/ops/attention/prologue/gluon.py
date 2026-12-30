@@ -439,12 +439,13 @@ def gluon_fp8_projection_prologue_gfx950(
     kv_heads = cache.k_cache.shape[-2]
     q_heads = (columns // 64 - 2 * kv_heads) // 2
     query = torch.empty((rows, q_heads * 64), dtype=query_dtype, device=codes.device)
-    projected = torch.empty((rows, columns), dtype=torch.bfloat16, device=codes.device)
-    widths = (q_heads * 64, kv_heads * 64, kv_heads * 64, q_heads * 64)
-    q, k, v, gate = projected.split(widths, -1)
-    # The prologue reads the parts, not these rows, but its request is the same.
-    check_gqa_request(q, k, v, norm, rotary, cache)
+    gate = torch.empty((rows, q_heads * 64), dtype=torch.bfloat16, device=codes.device)
+    # The prologue reads the parts, not BF16 Q, K and V rows. The checks read
+    # metadata only, so the gate's storage stands in for all three.
+    kv = gate[:, : kv_heads * 64]
+    check_gqa_request(gate, kv, kv, norm, rotary, cache)
     if compile_only:
+        skinny.warm_gluon_mm_fp8_skinny_gfx950(columns, hidden, codes.device)
         # Nothing runs. The parts pointer is not specialized: any FP32 tensor.
         parts = torch.empty(1, dtype=torch.float32, device=codes.device)
         split_k = skinny.gluon_mm_fp8_skinny_split_k_gfx950(columns, hidden)
