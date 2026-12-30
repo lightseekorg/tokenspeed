@@ -36,6 +36,7 @@ from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any
 
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
@@ -56,6 +57,7 @@ from tokenspeed_kernel.selection import KernelPlan
 from torch import nn
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_PREFILL_QUERY_TILE,
 )
@@ -88,6 +90,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
 from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.cuda_stream import graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -157,6 +160,26 @@ def _fp8_window(window: torch.Tensor) -> torch.Tensor:
     )
 
 
+@dataclass(frozen=True)
+class _PendingWorkspaceHistory:
+    """In-flight auxiliary-stream history copy awaiting stream join.
+
+    Attributes:
+        buffer: Preallocated ``[batch, history + block, head_dim]`` BF16
+            workspace whose history prefix is populated on ``aux_stream``.
+        event: Stream event recorded after history copy finishes on
+            ``aux_stream``.
+        device_module: Accelerator module owning ``event`` and the streams.
+        keep_alive: Main-stream tensors read by ``aux_stream``, retained
+            until after the main stream waits on ``event``.
+    """
+
+    buffer: torch.Tensor
+    event: Any
+    device_module: Any
+    keep_alive: tuple[torch.Tensor, ...]
+
+
 class _WindowAttention:
     """Borrow one stage's LCM window pages for one forward; no state survives.
 
@@ -176,6 +199,8 @@ class _WindowAttention:
         request_indices,
         fp8_window=None,
         draft_core=None,
+        *,
+        pending_history: _PendingWorkspaceHistory | None = None,
     ):
         self.meta = SimpleNamespace(
             positions=positions, request_indices=request_indices
@@ -187,12 +212,26 @@ class _WindowAttention:
         self.fp8_window = fp8_window
         self.draft_core = draft_core
         self.cache_pool = SimpleNamespace(swa=lambda layer_id: fp8_window)
+        self._pending_history: _PendingWorkspaceHistory | None = pending_history
 
     def decode_swa_slots(self, positions, request_indices, forward_mode):
         return self.draft_core[0]
 
     def decode_core_inputs(self, layer_id, positions, request_indices, forward_mode):
         return (*self.draft_core[1:], None, None, None)
+
+    def join_pending_history(self) -> None:
+        """Order the current stream after any unconsumed history copy."""
+        self._consume_pending_history()
+
+    def _consume_pending_history(self) -> torch.Tensor | None:
+        """Join an in-flight history copy once and return its workspace."""
+        pending = self._pending_history
+        if pending is None:
+            return None
+        self._pending_history = None
+        pending.device_module.current_stream().wait_event(pending.event)
+        return pending.buffer
 
     def query_metadata(self, mode):
         return self.meta
@@ -242,6 +281,7 @@ class _WindowAttention:
         the target writes its own SWA rows.
         """
         batch, block = self.history_slots.shape[0], self.block_size
+        workspace = self._consume_pending_history()
         if self.fp8_window is not None:
             history = dsv41.cache_gather(
                 self.fp8_window, self.history_slots, "swa", None
@@ -258,6 +298,17 @@ class _WindowAttention:
             )
             return torch.cat((history, rows.view(batch, block, -1)), dim=1)
         if swa.device.type in ("cuda", "npu") and swa.shape[-1] == 512:
+            if workspace is not None:
+                return dsv41.dspark_workspace_current(
+                    swa,
+                    swa_norm_weight,
+                    swa_norm_eps if swa_norm_weight is not None else None,
+                    positions if swa_rope_cache is not None else None,
+                    swa_rope_cache,
+                    workspace,
+                    self.selection.page.shape[1],
+                    block,
+                )
             return dsv41.dspark_workspace(
                 swa,
                 swa_norm_weight,
@@ -271,7 +322,11 @@ class _WindowAttention:
             )
         if swa_norm_weight is not None:
             raise ValueError("A deferred SWA norm requires 512-wide CUDA rows")
-        history = self.window[self.selection.page, self.selection.row]
+        history = (
+            workspace[:, : self.selection.page.shape[1]]
+            if workspace is not None
+            else self.window[self.selection.page, self.selection.row]
+        )
         if swa_rope_cache is not None:
             swa = rope_inplace(swa.clone(), positions, swa_rope_cache, None)
         rows = _quantized_kv(swa)
@@ -406,16 +461,28 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         head: torch.Tensor,
         fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Compute public FP32 base logits from the local vocabulary shard.
+        """Compute local-shard base logits from the shared BF16 LM head.
 
-        ``head`` is the target's BF16 shard shared with the draft. BF16
-        products are exact in FP32, so accumulating them in FP32 reproduces
-        the reference's FP32 head GEMM up to summation order without keeping
-        an FP32 copy of the head. With ``fp8`` (an E4M3 copy of ``head`` and
-        its row scales) up to ``MV_FP8_WEIGHT_MAX_M`` rows read the copy
-        instead (``mv_fp8_weight``, FP32 sums and output): half the bytes.
+        Non-CDNA5 CUDA paths emit BF16 logits outside ``BITWISE_ENVELOPES``
+        to halve base-logit memory bandwidth while keeping FP32 tensor-core
+        accumulation inside the GEMM and Markov softmax kernels. Bitwise
+        envelopes, Ascend, CDNA5, the CPU reference and the decode monokernel
+        (its block walk reads FP32) keep FP32 outputs. With ``fp8`` (an E4M3
+        copy of ``head`` and its row scales) up to ``MV_FP8_WEIGHT_MAX_M``
+        rows read the copy instead (``mv_fp8_weight``, FP32 sums and output):
+        half the bytes.
+
+        Args:
+            hidden_states: Draft hidden activations ``[..., hidden_size]``.
+            head: Rank-2 vocabulary shard weight matching
+                ``hidden_states.dtype``.
+            fp8: Optional E4M3 copy of ``head`` and its FP32 row scales.
+
+        Returns:
+            Base logits tensor ``[..., local_vocab]`` in BF16 (CUDA outside
+            ``BITWISE_ENVELOPES`` and the decode monokernel, with BF16
+            inputs) or FP32 otherwise.
         """
-
         if head.ndim != 2 or head.dtype != hidden_states.dtype:
             raise ValueError(
                 "DSpark base logits need a rank-2 head in the hidden dtype; got "
@@ -431,8 +498,16 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             mv_fp8_weight(flat, fp8[0], fp8[1], logits)
         elif flat.is_cuda:
             # dsv4_linear_fp32's NVIDIA kernels are router GEMMs sized for
-            # expert counts, not a vocabulary shard.
-            logits = torch.mm(flat, head.T, out_dtype=torch.float32)
+            # expert counts, not a vocabulary shard. Keep FP32 under bitwise
+            # envelopes; otherwise emit BF16 to halve logits memory traffic.
+            if (
+                global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+                or flat.dtype != torch.bfloat16
+                or self.config.decode_monokernel
+            ):
+                logits = torch.mm(flat, head.T, out_dtype=torch.float32)
+            else:
+                logits = torch.mm(flat, head.T)
         else:
             logits = flat.float() @ head.float().T
         return logits.view(*hidden_states.shape[:-1], head.shape[0])
@@ -533,6 +608,21 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             bias=False,
             device=self.norm.weight.device,
             dtype=torch.float32,
+        )
+        self._workspace_device_module: Any | None = (
+            torch.get_device_module(self.aux_stream.device)
+            if self.aux_stream is not None
+            else None
+        )
+        self._workspace_fork_event: Any | None = (
+            self._workspace_device_module.Event()
+            if self._workspace_device_module is not None
+            else None
+        )
+        self._workspace_join_event: Any | None = (
+            self._workspace_device_module.Event()
+            if self._workspace_device_module is not None
+            else None
         )
 
     @torch.no_grad()
@@ -775,6 +865,72 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 window, slots, self._main_kv(layer.attn, stage_kv, positions)
             )
 
+    def _start_workspace_history(
+        self,
+        window: torch.Tensor,
+        selection: _WindowSelection,
+        block_size: int,
+    ) -> _PendingWorkspaceHistory | None:
+        """Fork one stage's history copy onto ``aux_stream`` when eligible.
+
+        History rows depend only on ``window`` (already written by
+        ``write_context_kv``) and ``selection.page``/``selection.row`` (from
+        ``dspark_block``), so the copy can overlap with the stage's mHC and
+        QKV projections on the main stream and join before attention.
+
+        Args:
+            window: Stage context window ``[pages, page_rows, head_dim]``.
+            selection: Shared draft-block history addressing.
+            block_size: Current-block row count per request.
+
+        Returns:
+            Pending history handle when launched on ``aux_stream``, or
+            ``None`` when inline workspace assembly should be used instead.
+        """
+        aux_stream = self.aux_stream
+        device_module = self._workspace_device_module
+        fork_event = self._workspace_fork_event
+        join_event = self._workspace_join_event
+        batch, history = selection.page.shape
+        if (
+            aux_stream is None
+            or device_module is None
+            or fork_event is None
+            or join_event is None
+            or batch == 0
+            or history == 0
+            or window.device != aux_stream.device
+            or window.shape[-1] != 512
+            or window.dtype != torch.bfloat16
+            or not graph_branches_overlap()
+        ):
+            return None
+        workspace = torch.empty(
+            (batch, history + block_size, window.shape[-1]),
+            dtype=window.dtype,
+            device=window.device,
+        )
+        main_stream = device_module.current_stream()
+        fork_event.record(main_stream)
+        # Keep_alive holds every main-stream operand until forward_backbone
+        # joins join_event (including on error), so neither eager nor captured
+        # runs need record_stream (matching _share_hc_residual's eager policy).
+        with device_module.stream(aux_stream):
+            aux_stream.wait_event(fork_event)
+            dsv41.dspark_workspace_history(
+                window,
+                selection.page,
+                selection.row,
+                workspace,
+            )
+            join_event.record(aux_stream)
+        return _PendingWorkspaceHistory(
+            buffer=workspace,
+            event=join_event,
+            device_module=device_module,
+            keep_alive=(window, selection.page, selection.row, workspace),
+        )
+
     def forward_backbone(
         self,
         bonus_token_ids,
@@ -785,7 +941,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         *,
         confidence_hidden_out: torch.Tensor | None = None,
     ):
-        """Return normalized [batch, proposals, hidden] for a fixed DSpark block.
+        """Return normalized [batch, proposals, hidden] for a DSpark block.
 
         ``history_slots`` addresses positions ``start_pos-127..start_pos`` in
         every stage's window; the anchor row at ``start_pos`` was written as a
@@ -894,25 +1050,34 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 request_indices,
                 _fp8_window(window) if fp8 else None,
                 draft_core,
-            )
-            h, pre_mix, pending_post, _, _ = layer(
-                h,
-                pre_mix,
-                positions,
-                image_mask=None,
-                ctx=replace(ctx, attn_backend=backend),
-                pending_post=pending_post,
-                allow_ffn_reduce_fusion=stage + 1 < len(self.layers) or join_last,
-                capture_input=False,
-                # The draft has no Engram layers.
-                engram_prefetch=None,
-                **({"gate_rows": gate_rows} if gate_rows is not None else {}),
-                **(
-                    {"live_token_mask": live_token_mask}
-                    if live_token_mask is not None
-                    else {}
+                # An FP8 record window has no BF16 history rows to copy ahead.
+                pending_history=(
+                    None
+                    if fp8
+                    else self._start_workspace_history(window, selection, block_size)
                 ),
             )
+            try:
+                h, pre_mix, pending_post, _, _ = layer(
+                    h,
+                    pre_mix,
+                    positions,
+                    image_mask=None,
+                    ctx=replace(ctx, attn_backend=backend),
+                    pending_post=pending_post,
+                    allow_ffn_reduce_fusion=stage + 1 < len(self.layers) or join_last,
+                    capture_input=False,
+                    # The draft has no Engram layers.
+                    engram_prefetch=None,
+                    **({"gate_rows": gate_rows} if gate_rows is not None else {}),
+                    **(
+                        {"live_token_mask": live_token_mask}
+                        if live_token_mask is not None
+                        else {}
+                    ),
+                )
+            finally:
+                backend.join_pending_history()
         if draft_core is not None:
             monokernel.finish_step()
         if isinstance(pending_post, V41HCJoined):
