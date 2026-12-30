@@ -200,5 +200,251 @@ def test_ratchet_tracks_each_include_edge(tmp_path: Path, capsys) -> None:
     assert checker.main(args) == 0
 
 
+def test_matches_glob_segment_and_double_star_semantics() -> None:
+    assert checker.matches_glob("cache/tier/disk_manager.h", "cache/tier/*.h")
+    assert not checker.matches_glob("cache/tier/disk_manager.cpp", "cache/tier/*.h")
+    assert not checker.matches_glob("cache/tier/sub/disk_manager.h", "cache/tier/*.h")
+
+    assert checker.matches_glob("gds_root.h", "**/gds_*")
+    assert checker.matches_glob("cache/core/gds_helper.h", "**/gds_*")
+    assert checker.matches_glob("cache/coordinator/gds_tiered.h", "**/gds_*")
+    assert not checker.matches_glob("cache/coordinator/not_gds.h", "**/gds_*")
+    assert not checker.matches_glob("cache/gds_dir/helper.h", "**/gds_*")
+
+    assert checker.matches_glob("cache/prefix/boundary_tree.h", "cache/prefix/**")
+    assert checker.matches_glob("cache/prefix/sub/helper.h", "cache/prefix/**")
+    assert not checker.matches_glob("cache/prefix_extra/a.h", "cache/prefix/**")
+
+
+def test_forbidden_include_rules_definitions_are_consistent() -> None:
+    names = [rule.name for rule in checker.FORBIDDEN_INCLUDE_RULES]
+    assert len(names) == len(set(names))
+    for rule in checker.FORBIDDEN_INCLUDE_RULES:
+        assert rule.name
+        assert rule.source_globs
+        assert rule.forbidden_target_globs
+        assert rule.guidance
+        for allowed_path in rule.allowlist:
+            assert any(
+                checker.matches_glob(allowed_path, pat) for pat in rule.source_globs
+            ), f"Allowlist entry {allowed_path} does not match {rule.source_globs}"
+            assert (
+                checker.DEFAULT_CSRC_ROOT / allowed_path
+            ).is_file(), f"Allowlist entry {allowed_path} does not exist under csrc"
+
+
+def test_tier_header_rule_blocks_coordinator_headers_and_respects_allowlist(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path, "cache/coordinator/cache_coordinator.h", "#pragma once\n")
+    _write(tmp_path, "cache/coordinator/storage_queries.h", "#pragma once\n")
+    _write(tmp_path, "cache/coordinator/warm_host_block.h", "#pragma once\n")
+
+    # Disallowed tier headers (direct, relative, and .hpp).
+    _write(
+        tmp_path,
+        "cache/tier/disk_manager.h",
+        '#include "cache/coordinator/cache_coordinator.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/tier/peer_host_landings.h",
+        '#include "../coordinator/storage_queries.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/tier/custom_tier.hpp",
+        '#include "cache/coordinator/cache_coordinator.h"\n',
+    )
+
+    # Allowed cases: allowlisted header, .cpp files, narrow coordinator header,
+    # and commented-out includes.
+    _write(
+        tmp_path,
+        "cache/tier/shared_l2_pool.h",
+        '#include "cache/coordinator/cache_coordinator.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/tier/disk_manager.cpp",
+        '#include "cache/coordinator/cache_coordinator.h"\n'
+        '#include "cache/coordinator/storage_queries.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/tier/clean_tier.h",
+        '// #include "cache/coordinator/cache_coordinator.h"\n'
+        '/* #include "cache/coordinator/storage_queries.h" */\n'
+        '#include "cache/coordinator/warm_host_block.h"\n',
+    )
+
+    findings = checker.scan_csrc(tmp_path)
+    assert [(f.rule, f.rel_path, f.target, f.line) for f in findings] == [
+        (
+            "forbidden-include:tier-headers-no-coordinator",
+            "cache/tier/custom_tier.hpp",
+            "cache/coordinator/cache_coordinator.h",
+            1,
+        ),
+        (
+            "forbidden-include:tier-headers-no-coordinator",
+            "cache/tier/disk_manager.h",
+            "cache/coordinator/cache_coordinator.h",
+            1,
+        ),
+        (
+            "forbidden-include:tier-headers-no-coordinator",
+            "cache/tier/peer_host_landings.h",
+            "cache/coordinator/storage_queries.h",
+            1,
+        ),
+    ]
+
+
+def test_prefix_rule_blocks_any_gds_header(tmp_path: Path) -> None:
+    _write(tmp_path, "gds_root.h", "#pragma once\n")
+    _write(tmp_path, "cache/core/cache_types.h", "#pragma once\n")
+    _write(tmp_path, "cache/core/gds_helper.h", "#pragma once\n")
+    _write(tmp_path, "cache/prefix/gds_local.h", "#pragma once\n")
+    _write(tmp_path, "cache/prefix/prefix_mutation.h", "#pragma once\n")
+    _write(tmp_path, "cache/coordinator/gds_rank_worker.h", "#pragma once\n")
+
+    # Layer-allowed destinations that still violate prefix-no-gds.
+    _write(
+        tmp_path,
+        "cache/prefix/boundary_tree.h",
+        '#include "cache/core/gds_helper.h"\n'
+        '#include "gds_local.h"\n'
+        '#include "gds_root.h"\n',
+    )
+    # Also violates layer DAG and prefix-no-gds simultaneously.
+    _write(
+        tmp_path,
+        "cache/prefix/prefix_matcher.h",
+        '#include "cache/coordinator/gds_rank_worker.h"\n',
+    )
+    # Clean prefix file.
+    _write(
+        tmp_path,
+        "cache/prefix/checkpoint_tree.h",
+        '#include "cache/core/cache_types.h"\n'
+        '#include "cache/prefix/prefix_mutation.h"\n',
+    )
+
+    findings = checker.scan_csrc(tmp_path)
+    assert [(f.rule, f.rel_path, f.target, f.line) for f in findings] == [
+        (
+            "forbidden-include:prefix-no-gds",
+            "cache/prefix/boundary_tree.h",
+            "cache/core/gds_helper.h",
+            1,
+        ),
+        (
+            "forbidden-include:prefix-no-gds",
+            "cache/prefix/boundary_tree.h",
+            "cache/prefix/gds_local.h",
+            2,
+        ),
+        (
+            "forbidden-include:prefix-no-gds",
+            "cache/prefix/boundary_tree.h",
+            "gds_root.h",
+            3,
+        ),
+        (
+            "layer-include",
+            "cache/prefix/prefix_matcher.h",
+            "cache/coordinator/gds_rank_worker.h",
+            1,
+        ),
+        (
+            "forbidden-include:prefix-no-gds",
+            "cache/prefix/prefix_matcher.h",
+            "cache/coordinator/gds_rank_worker.h",
+            1,
+        ),
+    ]
+
+
+def test_forbidden_include_cannot_be_baselined_and_reports_diagnostic(
+    tmp_path: Path, capsys
+) -> None:
+    _write(tmp_path, "cache/coordinator/cache_coordinator.h", "#pragma once\n")
+    _write(
+        tmp_path,
+        "cache/tier/disk_manager.h",
+        '#include "cache/coordinator/cache_coordinator.h"\n',
+    )
+    baseline = tmp_path / "baseline.json"
+    args = ["--csrc-root", str(tmp_path), "--baseline", str(baseline)]
+
+    assert checker.main([*args, "--update-baseline"]) == 1
+    assert not baseline.exists()
+    err = capsys.readouterr().err
+    assert "[forbidden-include:tier-headers-no-coordinator]" in err
+    assert "cache/tier/disk_manager.h:1" in err
+    assert 'code: #include "cache/coordinator/cache_coordinator.h"' in err
+    assert "fix:" in err
+
+    # Even a manual baseline entry cannot silence a forbidden-include rule.
+    baseline.write_text(
+        '{"forbidden-include:tier-headers-no-coordinator|'
+        'cache/tier/disk_manager.h|cache/coordinator/cache_coordinator.h": 1}\n',
+        encoding="utf-8",
+    )
+    assert checker.main(args) == 1
+    assert "[forbidden-include:tier-headers-no-coordinator]" in capsys.readouterr().err
+
+
+def test_custom_forbidden_include_rule_extensibility(tmp_path: Path) -> None:
+    _write(tmp_path, "cache/eviction/lru/lru_evictor.h", "#pragma once\n")
+    _write(tmp_path, "cache/eviction/gds/gds_tiered.h", "#pragma once\n")
+    _write(
+        tmp_path,
+        "cache/eviction/eviction_facade.h",
+        '#include "cache/eviction/lru/lru_evictor.h"\n'
+        '#include "cache/eviction/gds/gds_tiered.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/eviction/eviction_facade.cpp",
+        '#include "cache/eviction/lru/lru_evictor.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/eviction/lru/lru_helper.h",
+        '#include "cache/eviction/lru/lru_evictor.h"\n',
+    )
+
+    custom_rules = (
+        checker.ForbiddenIncludeRule(
+            name="eviction-facade-no-policy-headers",
+            source_globs=("cache/eviction/*.h", "cache/eviction/*.hpp"),
+            forbidden_target_globs=("cache/eviction/lru/**", "cache/eviction/gds/**"),
+            guidance="Eviction facade headers must not include lru/ or gds/ headers.",
+        ),
+    )
+
+    forbidden = [
+        f
+        for f in checker.scan_csrc(tmp_path, forbidden_rules=custom_rules)
+        if f.rule.startswith("forbidden-include:")
+    ]
+    assert [(f.rule, f.rel_path, f.target, f.line) for f in forbidden] == [
+        (
+            "forbidden-include:eviction-facade-no-policy-headers",
+            "cache/eviction/eviction_facade.h",
+            "cache/eviction/lru/lru_evictor.h",
+            1,
+        ),
+        (
+            "forbidden-include:eviction-facade-no-policy-headers",
+            "cache/eviction/eviction_facade.h",
+            "cache/eviction/gds/gds_tiered.h",
+            2,
+        ),
+    ]
+
+
 def test_repository_csrc_passes_checked_in_baseline() -> None:
     assert checker.main([]) == 0

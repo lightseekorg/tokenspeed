@@ -18,11 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Check direct, quoted includes between scheduler C++ layers.
+"""Check direct, quoted includes in scheduler C++ sources.
 
-Resolve includes relative to the including file first, then to csrc. The
-baseline counts existing violations by source and target. When removing a
-dependency, run with --update-baseline and review the removed entries.
+Enforces the cross-layer include DAG plus declarative file-level
+forbidden-include rules. Resolve includes relative to the including file first,
+then to csrc. The baseline counts existing layer violations by source and
+target; unregistered layers and forbidden-include rules cannot be baselined.
+When removing a baselined dependency, run with --update-baseline and review the
+removed entries.
 """
 
 from __future__ import annotations
@@ -32,7 +35,9 @@ import json
 import re
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 SCHEDULER_ROOT = Path(__file__).resolve().parents[1]
@@ -112,6 +117,92 @@ ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 
 
+def matches_glob(rel_path: str, pattern: str) -> bool:
+    """Match a csrc-relative POSIX path against a segment-aware glob pattern.
+
+    ``*`` and ``?`` match within a single path segment (never across ``/``),
+    while ``**`` matches zero or more complete path segments.
+    """
+    path_parts = rel_path.split("/")
+    pat_parts = pattern.split("/")
+
+    def _match(pi: int, qi: int) -> bool:
+        while qi < len(pat_parts):
+            if pat_parts[qi] == "**":
+                while qi + 1 < len(pat_parts) and pat_parts[qi + 1] == "**":
+                    qi += 1
+                if qi == len(pat_parts) - 1:
+                    return True
+                return any(
+                    _match(next_pi, qi + 1)
+                    for next_pi in range(pi, len(path_parts) + 1)
+                )
+            if pi >= len(path_parts) or not fnmatchcase(path_parts[pi], pat_parts[qi]):
+                return False
+            pi += 1
+            qi += 1
+        return pi == len(path_parts)
+
+    return _match(0, 0)
+
+
+@dataclass(frozen=True)
+class ForbiddenIncludeRule:
+    """Declarative file-level ban on direct quoted includes.
+
+    Patterns use csrc-relative POSIX paths matched via :func:`matches_glob`.
+    ``allowlist`` names exact csrc-relative source paths exempt from the rule.
+    """
+
+    name: str
+    source_globs: tuple[str, ...]
+    forbidden_target_globs: tuple[str, ...]
+    guidance: str
+    allowlist: frozenset[str] = frozenset()
+
+    def matches(self, rel_path: str, include_rel: str) -> bool:
+        if rel_path in self.allowlist:
+            return False
+        if not any(matches_glob(rel_path, pat) for pat in self.source_globs):
+            return False
+        return any(
+            matches_glob(include_rel, pat) for pat in self.forbidden_target_globs
+        )
+
+
+# Declarative file-level bans for boundaries finer than the directory layer DAG.
+# Add new rules once main satisfies them; violations cannot be baselined.
+FORBIDDEN_INCLUDE_RULES: tuple[ForbiddenIncludeRule, ...] = (
+    ForbiddenIncludeRule(
+        name="tier-headers-no-coordinator",
+        source_globs=("cache/tier/*.h", "cache/tier/*.hpp"),
+        forbidden_target_globs=(
+            "cache/coordinator/cache_coordinator.h",
+            "cache/coordinator/storage_queries.h",
+        ),
+        # shared_l2_pool.h owns CacheCoordinator by value.
+        allowlist=frozenset({"cache/tier/shared_l2_pool.h"}),
+        guidance=(
+            "Headers under cache/tier/ must not include "
+            "cache/coordinator/cache_coordinator.h or "
+            "cache/coordinator/storage_queries.h. Forward-declare "
+            "CacheCoordinator or include narrow coordinator value headers "
+            "instead, and keep full includes in the .cpp file."
+        ),
+    ),
+    ForbiddenIncludeRule(
+        name="prefix-no-gds",
+        source_globs=("cache/prefix/**",),
+        forbidden_target_globs=("**/gds_*",),
+        guidance=(
+            "Files under cache/prefix/ must remain policy-neutral and must not "
+            "include any gds_* header. Route prefix mutations through neutral "
+            "interfaces such as cache/prefix/prefix_mutation.h."
+        ),
+    ),
+)
+
+
 @dataclass(frozen=True)
 class Finding:
     rel_path: str
@@ -124,6 +215,12 @@ class Finding:
     @property
     def baseline_key(self) -> str:
         return f"{self.rule}|{self.rel_path}|{self.target}"
+
+
+def is_non_baselineable(finding: Finding) -> bool:
+    return finding.rule == "unregistered-layer" or finding.rule.startswith(
+        "forbidden-include:"
+    )
 
 
 def classify_layer(rel_path: str) -> str:
@@ -207,7 +304,10 @@ def resolve_quote_include(
     return None
 
 
-def scan_csrc(csrc_root: Path) -> list[Finding]:
+def scan_csrc(
+    csrc_root: Path,
+    forbidden_rules: Sequence[ForbiddenIncludeRule] = FORBIDDEN_INCLUDE_RULES,
+) -> list[Finding]:
     """Scan all C++ sources under ``csrc_root`` and return deterministic findings."""
     findings: list[Finding] = []
     files = sorted(
@@ -236,17 +336,17 @@ def scan_csrc(csrc_root: Path) -> list[Finding]:
                     rule="unregistered-layer",
                 )
             )
-        else:
-            for lineno, (raw_line, code_line) in enumerate(
-                zip(raw_lines, code_lines), start=1
-            ):
-                inc_match = INCLUDE_RE.match(code_line)
-                if inc_match is None:
-                    continue
-                include_rel = resolve_quote_include(inc_match.group(1), path, csrc_root)
-                if include_rel is None:
-                    continue
-                snippet = raw_line.strip()
+        for lineno, (raw_line, code_line) in enumerate(
+            zip(raw_lines, code_lines), start=1
+        ):
+            inc_match = INCLUDE_RE.match(code_line)
+            if inc_match is None:
+                continue
+            include_rel = resolve_quote_include(inc_match.group(1), path, csrc_root)
+            if include_rel is None:
+                continue
+            snippet = raw_line.strip()
+            if allowed is not None:
                 dst_layer = classify_layer(include_rel)
                 if dst_layer != src_layer and dst_layer not in allowed:
                     allowed_list = ", ".join(sorted(allowed)) or "(none)"
@@ -263,6 +363,18 @@ def scan_csrc(csrc_root: Path) -> list[Finding]:
                                 "cache/core/ or core/, or invert control via "
                                 "an explicit interface."
                             ),
+                        )
+                    )
+            for rule in forbidden_rules:
+                if rule.matches(rel_path, include_rel):
+                    findings.append(
+                        Finding(
+                            rel_path=rel_path,
+                            line=lineno,
+                            target=include_rel,
+                            snippet=snippet,
+                            guidance=rule.guidance,
+                            rule=f"forbidden-include:{rule.name}",
                         )
                     )
 
@@ -337,18 +449,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     findings = scan_csrc(args.csrc_root)
-    unregistered = [f for f in findings if f.rule == "unregistered-layer"]
-    edge_findings = [f for f in findings if f.rule != "unregistered-layer"]
+    hard_failures = [f for f in findings if is_non_baselineable(f)]
+    edge_findings = [f for f in findings if not is_non_baselineable(f)]
 
-    if unregistered:
+    if hard_failures:
         print(
             "tokenspeed-scheduler C++ architecture check failed "
-            "(unregistered layers cannot be baselined):",
+            "(these rules cannot be baselined):",
             file=sys.stderr,
         )
-        for finding in unregistered:
+        for finding in hard_failures:
+            code_line = (
+                f"\n    code: {finding.snippet}"
+                if finding.rule != "unregistered-layer" and finding.snippet
+                else ""
+            )
             print(
-                f"  [unregistered-layer] {finding.rel_path}:{finding.line}\n"
+                f"  [{finding.rule}] {finding.rel_path}:{finding.line}"
+                f"{code_line}\n"
                 f"    fix:  {finding.guidance}",
                 file=sys.stderr,
             )
@@ -387,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
             allowed = baseline.get(finding.baseline_key, 0)
             actual = actual_counts[finding.baseline_key]
             print(
-                f"  [layer-include] {finding.rel_path}:{finding.line} "
+                f"  [{finding.rule}] {finding.rel_path}:{finding.line} "
                 f"(count {actual} > baseline {allowed})\n"
                 f"    code: {finding.snippet}\n"
                 f"    fix:  {finding.guidance}",
