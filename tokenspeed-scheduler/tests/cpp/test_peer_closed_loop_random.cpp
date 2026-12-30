@@ -1622,6 +1622,9 @@ struct PeerDualLoop {
                 ", unplanned_wb=" + std::to_string(reader.scheduler->HasUnplannedWriteBacks() ? 1 : 0) + ")");
         }
         answered_offers.clear();
+        // Check invariants before ClearCache erases CheckpointTree nodes so any
+        // leaked recovery metadata holds are caught on the drained state.
+        CheckBothOracles();
         if (!reader.scheduler->CanClearCache() || !reader.scheduler->ClearCache()) {
             throw std::logic_error("Finality recovery setup failed: drained Reader refused ClearCache");
         }
