@@ -135,23 +135,23 @@ def test_muse_column_route_capacity_and_heap(
 )
 def test_muse_routed_twoshot_reserved_for_whole_local_experts_only() -> None:
     """Sharded experts (nonzero owned route rows) finish their routes in the
-    owned-row sum, so they reserve no routed two-shot mailbox; the MLP
-    boundary keeps its own."""
+    owned-row sum, so the heap holds no routed two-shot mailbox for them."""
     from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
 
-    def rows(owned_rows: int) -> int:
-        return MuseIrisState._routed_twoshot_max_rows(
+    def heap(owned_rows: int) -> int:
+        return MuseIrisState.heap_bytes(
             172 * 8192,
             world_size=8,
             enable_lamport=True,
             owned_route_max_rows=owned_rows,
+            intermediate_gather_max_rows=0,
+            int8_payloads=False,
         )
 
-    assert rows(0) == 64
-    assert rows(64) == 0
-    assert (
-        MuseIrisState._twoshot_boundary_max_rows(
-            172 * 8192, world_size=8, enable_lamport=True
-        )
-        > 0
-    )
+    # One owned row adds its route staging, the scatter counters (768 bytes,
+    # allocated as 1024) and a column mailbox; it takes away the routed
+    # mailbox: 3 stages of 2 shots from 8 ranks, 64 / 8 rows of 4096 BF16.
+    staging = 8 * 4096 * 2
+    column_mailbox = 3 * (15 * 2048 + 8 * 8 * 8) * 4
+    routed_mailbox = 3 * 2 * 8 * (64 // 8) * 4096 * 2
+    assert heap(1) - heap(0) == staging + 1024 + column_mailbox - routed_mailbox

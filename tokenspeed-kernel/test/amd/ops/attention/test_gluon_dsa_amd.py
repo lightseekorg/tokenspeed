@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import pytest
@@ -1343,16 +1344,12 @@ def test_dsa_decode_topk_selects_largest_values_on_ragged_rows(
 
     check(length_sets[0])
     compile_kernels = (
-        (
-            dsa_topk_backend._dsa_oneblock_manual_radix_topk_kernel,
-            dsa_topk_backend._dsa_multi_cta_histogram_kernel,
-            dsa_topk_backend._dsa_multi_cta_select_kernel,
-            dsa_topk_backend._dsa_sampled_multi_cta_topk_kernel,
-        )
-        if is_cdna4()
-        else ()
+        dsa_topk_backend._dsa_oneblock_manual_radix_topk_kernel,
+        dsa_topk_backend._dsa_multi_cta_histogram_kernel,
+        dsa_topk_backend._dsa_multi_cta_select_kernel,
+        dsa_topk_backend._dsa_sampled_multi_cta_topk_kernel,
     )
-    with assert_no_triton_compile(*compile_kernels):
+    with assert_no_triton_compile(*compile_kernels) if is_cdna4() else nullcontext():
         check(length_sets[1])
 
 
@@ -2861,14 +2858,10 @@ def test_dsa_decode_glm53_flash_graph_tracks_live_lengths(
     # Revisit a long row after short/empty rows to exercise shared-buffer reuse
     # and online-softmax state under the same captured launch.
     compile_kernels = (
-        (
-            gfx950_dsa_backend._dsa_dense_mfma_kv_kernel,
-            gfx950_dsa_backend._dsa_dense_mfma_reduce_kernel,
-        )
-        if is_cdna4()
-        else ()
+        gfx950_dsa_backend._dsa_dense_mfma_kv_kernel,
+        gfx950_dsa_backend._dsa_dense_mfma_reduce_kernel,
     )
-    with assert_no_triton_compile(*compile_kernels):
+    with assert_no_triton_compile(*compile_kernels) if is_cdna4() else nullcontext():
         for visible in (0, 1, 13, 63, 64, 65, 449, 526, 1961, 2048, 2051, 0, 65, 2051):
             topk_slots.fill_(-1)
             topk_lens.fill_(visible)

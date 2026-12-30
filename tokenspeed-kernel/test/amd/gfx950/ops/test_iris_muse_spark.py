@@ -4705,6 +4705,8 @@ def _muse_tp_column_routes_worker(rank, world_size, device):
         assert not state.can_reduce_column_routed_rmsnorm_sum(8)
         return
     assert state.column_routes_max_rows == 64
+    # Sharded experts never reach the routed two-shot, so it has no mailbox.
+    assert state.routed_twoshot_region is None
     assert not state.can_reduce_column_routed_rmsnorm_sum(65)
     assert state.route_scatter_min_rows == 44
     state.column_routes_epochs.fill_(2)
