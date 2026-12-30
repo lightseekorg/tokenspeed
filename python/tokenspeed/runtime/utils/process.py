@@ -40,9 +40,8 @@ _process_shutdown_started = False
 
 _PR_SET_PDEATHSIG = 1
 
-if sys.platform.startswith("linux"):
-    # Bound once so a post-fork child (a ``preexec_fn``) only calls prctl.
-    _libc = ctypes.CDLL(None, use_errno=True)
+# Bind libc before fork so the Linux child only calls prctl in preexec_fn.
+_libc = ctypes.CDLL(None, use_errno=True) if sys.platform.startswith("linux") else None
 
 
 def begin_process_shutdown() -> bool:
@@ -116,7 +115,7 @@ def set_parent_death_signal(parent_pid: int) -> None:
     *thread* this process was started from, so start the process from a
     thread that lives as long as the parent needs it.
     """
-    if not sys.platform.startswith("linux"):
+    if _libc is None:
         return
     if _libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
         errno = ctypes.get_errno()

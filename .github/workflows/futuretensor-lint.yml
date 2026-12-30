@@ -1,0 +1,57 @@
+name: FutureTensor lint
+
+on:
+  pull_request:
+    paths:
+      - "tokenspeed-futuretensor/**"
+  push:
+    branches: [main]
+    paths:
+      - "tokenspeed-futuretensor/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: futuretensor-lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tokenspeed-futuretensor
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: tokenspeed-futuretensor
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install lint tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 clang-tidy-18 ninja-build
+          python -m pip install -r requirements-lint.txt nanobind==3.1.0
+
+      - name: Check C++ and Python formatting
+        run: |
+          git ls-files -z -- '*.cc' '*.h' | xargs -0 clang-format --dry-run --Werror
+          git ls-files -z -- '*.py' | xargs -0 yapf --diff
+
+      - name: Run cpplint
+        run: git ls-files -z -- '*.cc' '*.h' | xargs -0 cpplint
+
+      - name: Run clang-tidy
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=Release \
+            -DFUTURETENSOR_BUILD_PYTHON=ON -DFUTURETENSOR_BUILD_TESTS=ON -DFUTURETENSOR_BUILD_BENCHMARKS=ON
+          git ls-files -z -- '*.cc' | xargs -0 -n1 -P2 clang-tidy-18 -p build \
+            --warnings-as-errors='*' --header-filter='.*/tokenspeed-futuretensor/(src|tests|benchmarks)/.*'

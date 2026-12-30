@@ -596,8 +596,7 @@ class ForwardStepRunner:
             }
 
         self.graphs: dict[tuple[str, int], CapturedDecodeGraph] = {}
-        # The padded batch the last call replayed a decode graph at (None: eager).
-        self.last_graph_bs: int | None = None
+        self.last_graph_key: tuple[str, int] | None = None
         self._reported_query_graphs: set[tuple[str, int, int | None]] = set()
         self._decode_query_tokens: int | None = None
         # TOKENSPEED_GRAPH_DEBUG=1: capture-time tensor-identity snapshots,
@@ -654,6 +653,11 @@ class ForwardStepRunner:
             self.draft_overlap = DecodeGraphOverlap()
         if self.drafter is not None:
             self.drafter.decode_overlap = self.draft_overlap
+
+    @property
+    def last_graph_bs(self) -> int | None:
+        """Padded batch size of the last decode replay, or None after eager."""
+        return self.last_graph_key[1] if self.last_graph_key is not None else None
 
     def _draft_overlap_ineligibility(self) -> str | None:
         """This runner's first unmet draft-overlap condition (stream and state ownership)."""
@@ -1930,6 +1934,14 @@ class ForwardStepRunner:
                         )
                     else:
                         graph.replay()
+                # Match the process-wide guard on the enclosing forward range.
+                if bs and getattr(
+                    torch.autograd.profiler, "_is_profiler_enabled", False
+                ):
+                    with torch.profiler.record_function(
+                        f"tokenspeed.decode_graph.v1:padded_bs={padded_bs},variant={graph_key[0]}"
+                    ):
+                        pass
             finally:
                 # Even after a failed replay: later eager forwards must not
                 # skip live rows, in MegaMoE or in the expert load counters.
@@ -1976,5 +1988,5 @@ class ForwardStepRunner:
                 ),
             )
 
-        self.last_graph_bs = padded_bs if use_graph else None
+        self.last_graph_key = graph_key if use_graph else None
         return result

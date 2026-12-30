@@ -414,7 +414,6 @@ def test_loop_missing_index_key_stops_readers(loop_pool, target):
             page_table=slots[None],
             q_len_per_req=1,
             decode_start=0,
-            num_tokens=1,
             num_decode_tokens=1,
             topk=1,
         )
@@ -682,7 +681,9 @@ def test_repeat_attention_reads_history_for_each_row(
             candidate_lens_cpu=lengths[:num_prefill],
             dcp_index=None,
         )
-    decode = GlmDsaDecodeTopK(slots + 4, 3 - lengths) if decode_width else None
+    decode = (
+        GlmDsaDecodeTopK(slots + 4, 3 - lengths, row_start=0) if decode_width else None
+    )
     num_extends, num_decodes = int(bool(num_prefill)), int(bool(decode_width))
     bs = num_extends + num_decodes
     ctx = ForwardContext(

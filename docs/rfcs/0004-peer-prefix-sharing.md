@@ -461,6 +461,18 @@ generation within its original answer deadline. A queued positive offer stays
 bound to its original generation. A cold prefix or an unavailable holder falls
 back to local prefill.
 
+With `--peer-prefix-preconnect` and Memory Saver, KV resume warms the
+reader sessions inside the same memory domain before discovery reopens.
+Decode-only ranks participate in the agreement but skip buffer registration
+and rotation. A prefill reader reaching a decode holder in another engine
+still establishes its session on demand. Each rank reads a separate 4 KiB
+pinned host buffer from one other rank per step, in a rotation over the
+memory domain. A domain of N ranks needs N − 1 steps and two 4 KiB buffers
+per rank. The buffers belong to the registration and never contain model or
+cache data. A failed verification keeps discovery closed. The option moves
+connection setup into resume and is off by default. Workers without a
+remappable peer cache skip this optional step.
+
 Readers must obtain a grant under the current generation before submitting a
 READ. Mooncake can retain remote descriptors keyed by transport address. A
 reader that has submitted work to an address fences off a different holder
@@ -529,7 +541,9 @@ contributes consumption.
 
 `tokenspeed:peer_stage_seconds_count` counts visits by stage and outcome.
 Active stages include `lookup_to_ready` (lookup start through ready or fallback)
-and `admission` (positive lookup reply through fetch dispatch). The proposed
+and `admission` (foreground observation of a positive lookup reply
+through fetch dispatch, which can be the same observation when the worker
+completes both steps during a single wait window). The proposed
 `hard_pin` duration and `tokenspeed:peer_hard_pin_remaining_seconds` series
 have no samples from registered offers. `lookup`, `landing`, and `ready_hold`
 are reserved for finer per-hop breakdown.

@@ -34,6 +34,9 @@ try:
     from tokenspeed_kernel_amd.ops.gfx950.sampling.argmax import (
         launch_gluon_argmax_gfx950 as _argmax_gfx950_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.sampling.draft_markov import (
+        launch_gluon_draft_markov_shard_keys_gfx950 as _draft_markov_shard_keys_gfx950_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.sampling.eagle4_candidate import (
         launch_gluon_eagle4_candidate_tail_gfx950 as _eagle4_candidate_tail_gfx950_impl,
     )
@@ -49,6 +52,7 @@ except ImportError as exc:
     _IMPORT_ERROR_MESSAGE = str(exc)
     _argmax_gfx950_impl = None
     _argmax_gfx1250_impl = None
+    _draft_markov_shard_keys_gfx950_impl = None
     _eagle4_candidate_tail_gfx950_impl = None
     _eagle4_shard_topk_gfx950_impl = None
 else:
@@ -155,6 +159,40 @@ if _IMPORT_ERROR_MESSAGE is None:
             topk_tokens,
         )
 
+    @register_kernel(
+        "sampling",
+        "draft_markov_shard_keys",
+        name="gluon_draft_markov_shard_keys_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=format_signatures("logits", "dense", {torch.bfloat16}),
+        # The MFMA tile takes the rank in 32-wide steps.
+        traits={"rank_multiple_of_32": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_draft_markov_shard_keys_gfx950(
+        logits: torch.Tensor,
+        previous: torch.Tensor,
+        embedding: torch.Tensor,
+        projection: torch.Tensor,
+        workspace,
+        *,
+        vocab_start: int,
+        tokens_out: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        return _draft_markov_shard_keys_gfx950_impl(
+            logits,
+            previous,
+            embedding,
+            projection,
+            vocab_start,
+            workspace.keys,
+            workspace.arrivals,
+            tokens_out,
+            out,
+        )
+
 else:
 
     def gluon_argmax_gfx950(
@@ -197,10 +235,27 @@ else:
             f"{_IMPORT_ERROR_MESSAGE}"
         )
 
+    def gluon_draft_markov_shard_keys_gfx950(
+        logits: torch.Tensor,
+        previous: torch.Tensor,
+        embedding: torch.Tensor,
+        projection: torch.Tensor,
+        workspace,
+        *,
+        vocab_start: int,
+        tokens_out: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        raise ImportError(
+            "gluon_draft_markov_shard_keys_gfx950 requires tokenspeed-kernel-amd: "
+            f"{_IMPORT_ERROR_MESSAGE}"
+        )
+
 
 __all__ = [
     "gluon_argmax_gfx950",
     "gluon_argmax_gfx1250",
+    "gluon_draft_markov_shard_keys_gfx950",
     "gluon_eagle4_candidate_tail_gfx950",
     "gluon_eagle4_shard_topk_gfx950",
 ]

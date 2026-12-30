@@ -17,9 +17,14 @@ from lib.moe.rocm.comm.barrier import (
     wait_tensor_signal,
     wave_barrier,
 )
-from lib.moe.rocm.fused_moe import ClearMat
+from lib.moe.rocm.fused_moe import ClearMat, FusedMoESolutionId
 from lib.moe.rocm.mega_moe.scheduler import MegaMoETwoStageScheduler, Work
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
+from lib.moe.rocm.mega_moe_config_selector import (
+    MegaMoEConfigSelector,
+    MegaMoEStage1M64W4Config,
+    MegaMoEStage1M64W8Config,
+)
 from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
@@ -631,6 +636,31 @@ def _combine(
     Kernel.Run(out, num_tokens, output_row_stride, base, rank, sm_id, tid)
 
 
+@g.constexpr_function
+def _config(solution_id):
+    return MegaMoEConfigSelector(FusedMoESolutionId.FromRepr(solution_id))
+
+
+@g.constexpr_function
+def stage1_kernel(solution_id, external, m64, w8):
+    config = _config(solution_id)
+    if w8:
+        config = MegaMoEStage1M64W8Config(config)
+    elif m64:
+        config = MegaMoEStage1M64W4Config(config)
+    return MegaMoETwoStageCommComputeKernel(config, external)
+
+
+@g.constexpr_function
+def stage2_kernel(solution_id, external):
+    return MegaMoETwoStageCommComputeKernel(_config(solution_id), external)
+
+
+@g.constexpr_function
+def combine_kernel(solution_id, reduce_routes):
+    return MegaMoECombineKernel(_config(solution_id), reduce_routes)
+
+
 def raw_lds_attrs(Kernel):
     """LLVM function attributes reserving a stage's LDS from address 0.
 
@@ -655,30 +685,35 @@ def MegaMoEStage1(
     input_topk_ids,
     input_topk_weights,
     live_rows,
-    Kernel: l.constexpr,
+    SOLUTION_ID: l.constexpr,
+    SOURCES: l.constexpr,
+    EXTERNAL: l.constexpr,
+    M64: l.constexpr,
+    W8: l.constexpr,
 ):
     """Dispatch inputs, apply W13 and activation, and publish MXFP4 intermediates.
 
-    Weights, scales and optional bias must match Kernel's packed expert layout.
+    Weights, scales and optional bias must match the solution's expert layout.
     The three input pointers supply packed local tokens, expert IDs and routing
     weights when external inputs are enabled; otherwise inputs reside in base.
     The caller supplies initialized symmetric workspace in base and launches
-    Kernel.kNumSMs CTAs on every rank, including ranks with num_tokens == 0.
+    stage.kNumSMs CTAs on every rank, including ranks with num_tokens == 0.
     Results remain in the workspace; stage two must follow on the same stream.
     Only the first num_tokens * live // padded rows are dispatched, with
     (live, padded) the int32 pair at live_rows.
     """
+    stage: l.constexpr = stage1_kernel(SOLUTION_ID, EXTERNAL, M64, W8)
     tid = l.arange(
-        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+        0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
     storage = l.allocate_shared_memory(
         l.uint32,
-        [(Kernel.kShmWords + 3) // 4, 4],
+        [(stage.kShmWords + 3) // 4, 4],
         l.SwizzledSharedLayout(1, 1, 1, [0]),
     )
     shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
     _stage1(
-        Kernel,
+        stage,
         w13,
         scales_w13,
         _live_rows(num_tokens, live_rows),
@@ -696,25 +731,35 @@ def MegaMoEStage1(
 
 
 @g.jit
-def MegaMoEStage2(w2, scales_w2, w2_bias, base, rank, Kernel: l.constexpr):
+def MegaMoEStage2(
+    w2,
+    scales_w2,
+    w2_bias,
+    base,
+    rank,
+    SOLUTION_ID: l.constexpr,
+    SOURCES: l.constexpr,
+    EXTERNAL: l.constexpr,
+):
     """Project stage-one intermediates through W2 and return weighted routes.
 
-    Weights, scales and optional bias must match Kernel's packed expert layout.
-    Launch Kernel.kStage2GridBlocks CTAs after stage one on the same stream,
+    Weights, scales and optional bias must match the solution's expert layout.
+    Launch stage.kStage2GridBlocks CTAs after stage one on the same stream,
     with the same symmetric workspace and rank. Every rank participates,
     including empty ranks. Results go to source-rank workspace slots for combine.
     """
+    stage: l.constexpr = stage2_kernel(SOLUTION_ID, EXTERNAL)
     tid = l.arange(
-        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+        0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
     storage = l.allocate_shared_memory(
         l.uint32,
-        [(Kernel.kShmWords + 3) // 4, 4],
+        [(stage.kShmWords + 3) // 4, 4],
         l.SwizzledSharedLayout(1, 1, 1, [0]),
     )
     shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
     _stage2(
-        Kernel,
+        stage,
         w2,
         scales_w2,
         w2_bias,
@@ -729,23 +774,32 @@ def MegaMoEStage2(w2, scales_w2, w2_bias, base, rank, Kernel: l.constexpr):
 
 @g.jit
 def MegaMoECombine(
-    out, num_tokens, output_row_stride, base, rank, live_rows, Kernel: l.constexpr
+    out,
+    num_tokens,
+    output_row_stride,
+    base,
+    rank,
+    live_rows,
+    SOLUTION_ID: l.constexpr,
+    SOURCES: l.constexpr,
+    REDUCE_ROUTES: l.constexpr,
 ):
     """Sum peer contributions in FP32 into num_tokens rank-local BF16 rows.
 
     Only the rows stage one dispatched (num_tokens * live // padded, with
     (live, padded) the int32 pair at live_rows) are written.
 
-    Launch Kernel.kNumSMs CTAs after stage two on the same stream and workspace.
+    Launch stage.kNumSMs CTAs after stage two on the same stream and workspace.
     All ranks join the completion handshake, including ranks with no tokens.
     Writes out in place with output_row_stride measured in BF16 elements.
     Empty ranks write no output. There is no returned value.
     """
+    stage: l.constexpr = combine_kernel(SOLUTION_ID, REDUCE_ROUTES)
     tid = l.arange(
-        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+        0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
     _combine(
-        Kernel,
+        stage,
         out,
         _live_rows(num_tokens, live_rows),
         output_row_stride,

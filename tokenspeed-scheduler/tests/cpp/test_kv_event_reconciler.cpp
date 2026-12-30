@@ -82,11 +82,12 @@ void PublishPages(CacheCoordinator& coordinator, KvEventReconciler* reconciler, 
     for (BlockTable& table : tables) {
         demands.push_back(GroupDemand{.table = &table, .extent = DenseGrowth{num_tokens}});
     }
-    const auto admitted =
+    const AdmissionOutcome outcome =
         coordinator.Admit(coordinator.Prober().ProbePrefix(std::span<const std::string>{}), demands, RequestProgress{},
                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                           /*session_id=*/{}, /*cache_group_id=*/{});
-    ASSERT_TRUE(admitted.has_value());
+    const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admitted, nullptr);
     const CompletedPages completed{
         .tokens = request.TokenSlice(0, num_tokens),
         .prefix_hashes = hashes,

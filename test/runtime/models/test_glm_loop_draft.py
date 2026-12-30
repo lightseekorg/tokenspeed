@@ -120,7 +120,9 @@ def test_draft_attention_launches(draft, monkeypatch):
     def score(result, ctx):
         assert result.query == "index query" and result.weights is head_weights
         rows = ctx.input_num_tokens
-        return GlmDsaDecodeTopK(torch.arange(rows)[:, None], torch.ones(rows))
+        return GlmDsaDecodeTopK(
+            torch.arange(rows)[:, None], torch.ones(rows), row_start=0
+        )
 
     def core(query, ctx, output, *, topk_indices, topk_lens):
         assert torch.equal(topk_indices[:, 0], share.decode.topk_indices[:, 0])
@@ -156,7 +158,7 @@ def test_draft_attention_launches(draft, monkeypatch):
 
     assert run(4, object()).tolist() == [[6.0]]
     assert share.decode.topk_indices.shape == (4, 1)
-    share.decode = GlmDsaDecodeTopK(torch.tensor([[2]]), torch.ones(1))
+    share.decode = GlmDsaDecodeTopK(torch.tensor([[2]]), torch.ones(1), row_start=0)
     for _ in range(2):
         assert run(1, None).tolist() == [[2.0]]
     share.decode = None
@@ -595,6 +597,8 @@ def test_draft_attention_matches_the_regular_block(
     for module in (attn, regular_attn):
         module.w_kc, module.w_vc = (plane.transpose(1, 2) for plane in planes)
         module.indexer.set_wk_weights_proj_loaded()
+        # As startup reserves it, for every decode row a round can carry.
+        module.reserve_decode_topk_workspace(256, device)
     layer.self_attn = attn
     attn.front_weights = mk._front_weights(layer, device)
     _, attn.front_launches = mk._prepare_draft_launches(device)

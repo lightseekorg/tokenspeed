@@ -1,0 +1,34 @@
+[build-system]
+requires = [
+    "scikit-build-core>=0.11.0",
+    "nanobind>=2.4.0",
+    "cmake>=3.28",
+    "ninja>=1.11",
+]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "futuretensor"
+version = "1.0.1"
+description = "FutureTensor is a fast distributed safetensors loader for SSD, NFS, memory, and RDMA."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "psutil",
+    "torch",
+]
+
+[project.optional-dependencies]
+test = [
+    "safetensors",
+    "numpy",
+]
+
+[tool.scikit-build]
+build-dir = "build/{wheel_tag}"
+cmake.build-type = "Release"
+cmake.args = ["-DFUTURETENSOR_BUILD_PYTHON=ON"]
+wheel.packages = ["python/futuretensor"]
+wheel.py-api = "cp312"

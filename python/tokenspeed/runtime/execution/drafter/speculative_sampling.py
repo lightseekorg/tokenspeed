@@ -30,7 +30,9 @@ with ``p`` for a higher acceptance rate (top-k / top-p / penalties are the
 verifier's business and stay out of ``q``).
 
 Greedy requests (``top_k == 1``) keep the canonical lowest-index argmax and
-record a one-hot ``q``, so their verify stays exactly greedy. Everything here
+record a one-hot ``q``, so their verify stays exactly greedy.
+``--speculative-greedy-drafts`` drafts every request this way; the verifier
+keeps the request's own top-k, so a sampled target stays sampled. Everything here
 is tensor-only (``torch.where`` over rows, pool-indexed gathers), so the
 captured decode graph records one path for every request mix.
 
@@ -77,6 +79,33 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 
 
+def fill_proposal_round_offsets(
+    round_offsets: torch.Tensor,
+    accept_lengths: torch.Tensor,
+    *,
+    num_extends: int,
+    seq_lens_buf: torch.Tensor,
+    req_pool_indices_buf: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    spec_num_tokens: int,
+) -> None:
+    """Populate per-request Philox draft offset bases for the current round.
+
+    Leading extend rows anchor at ``seq_lens_buf`` (chunk end including cached
+    prefix); trailing decode rows anchor at ``valid_cache_lengths + accept_lengths``.
+    Shared between :class:`DraftProposalSampler` and ``DFlash2``'s canonical
+    sparse walk so dense and sparse proposal streams stay bit-identical.
+    """
+    bs = accept_lengths.numel()
+    offsets = round_offsets[:bs]
+    offsets[:num_extends].copy_(seq_lens_buf[:num_extends])
+    if num_extends < bs:
+        decode_slots = req_pool_indices_buf[num_extends:bs]
+        offsets[num_extends:].copy_(valid_cache_lengths[decode_slots])
+        offsets[num_extends:].add_(accept_lengths[num_extends:])
+    offsets.mul_(spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
+
+
 class DraftProposalSampler:
     """Sample one draft step from ``q`` and record ``q`` for verify."""
 
@@ -115,6 +144,12 @@ class DraftProposalSampler:
         self._runtime_states = runtime_states
         self._vocab_map: torch.Tensor | None = None
         self._pools = pools
+        # A top-k of 1 gives every row the greedy proposal: the argmax with a one-hot q.
+        self._draft_top_k = (
+            torch.ones_like(pools.top_k)
+            if global_server_args_dict["speculative_greedy_drafts"]
+            else pools.top_k
+        )
         self._draft_probs = runtime_states.draft_probs
         self._sentinel = runtime_states.draft_probs_sentinel
         self._valid_cache_lengths = runtime_states.valid_cache_lengths
@@ -220,13 +255,15 @@ class DraftProposalSampler:
             return
         seq_lens = self._seq_lens_buf
         assert seq_lens is not None
-        bs = accept_lengths.numel()
-        offsets = round_offsets[:bs]
-        offsets[:num_extends].copy_(seq_lens[:num_extends])
-        decode_slots = self._req_pool_indices_buf[num_extends:bs]
-        offsets[num_extends:].copy_(self._valid_cache_lengths[decode_slots])
-        offsets[num_extends:].add_(accept_lengths[num_extends:])
-        offsets.mul_(self._spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
+        fill_proposal_round_offsets(
+            round_offsets,
+            accept_lengths,
+            num_extends=num_extends,
+            seq_lens_buf=seq_lens,
+            req_pool_indices_buf=self._req_pool_indices_buf,
+            valid_cache_lengths=self._valid_cache_lengths,
+            spec_num_tokens=self._spec_num_tokens,
+        )
 
     def _refresh_offsets(self, step: int, bs: int) -> None:
         """This step's Philox offset per slot: its round's position and the salted step."""
@@ -293,7 +330,7 @@ class DraftProposalSampler:
             self._req_pool_indices_buf[:bs],
             self._state_write_req_pool_indices_buf[:bs],
             self._pools.temperature,
-            self._pools.top_k,
+            self._draft_top_k,
             self._pools.seed,
             self._valid_cache_lengths,
             self._round_offsets,
@@ -372,7 +409,7 @@ class DraftProposalSampler:
             slots,
             self._state_write_req_pool_indices_buf[:bs],
             self._pools.temperature,
-            self._pools.top_k,
+            self._draft_top_k,
             self._draft_probs[:, step],
             tokens,
             logit_scale=shard.logit_scale,

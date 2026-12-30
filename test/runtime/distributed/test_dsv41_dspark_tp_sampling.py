@@ -78,6 +78,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
         block_size=width - 1,
         target_layer_ids=[0],
         hidden_size=64,
+        aux_stream=None,
         markov_projection=projection,
         markov_embedding=embedding,
         markov_head=DSparkVanillaMarkov(embedding, projection),
@@ -225,21 +226,29 @@ def _check_verifier(drafter, verifier, ctx):
     check(*run(), filtered=False)
     eager = tokens.clone()
     graphs = {}
+    stream = torch.cuda.Stream()
     try:
         for variant in verifier.cuda_graph_capture_variants(width):
             verifier.prepare_capture_variant(rows, width, variant)
-            run()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                run()
+            torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, stream=stream):
                 result = run()
             graphs[variant] = graph, result
         for order, filtered in (([3, 4], True), ([2, 1], False)):
             _prepare_requests(drafter, verifier, order, filtered=filtered)
+            stream.wait_stream(torch.cuda.current_stream())
             graph, result = graphs[verifier.cuda_graph_replay_variant(width)]
-            graph.replay()
+            with torch.cuda.stream(stream):
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
             check(*result, filtered=filtered)
         assert torch.equal(tokens, eager.flip(0))
     finally:
+        stream.synchronize()
         for graph, _ in graphs.values():
             graph.reset()
 
@@ -253,6 +262,10 @@ def test_distributed_markov_proposals_and_verification(world_size):
 
 @torch.no_grad()
 def _check_drafting_after_resume(rank, world_size, device, group):
+    from functools import partial
+
+    from tokenspeed_kernel.workspace import register_workspace_region
+
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
@@ -263,8 +276,14 @@ def _check_drafting_after_resume(rank, world_size, device, group):
         drafter, verifier, ctx = _build_drafter(
             rank, world_size, device, group, backend, memory_saver=True
         )
-        _prepare_requests(drafter, verifier, [1, 2], filtered=False)
-        _check_release_cycles(drafter, ctx, barrier)
+        register_workspace_region(
+            partial(drafter.memory_saver_adapter.named_region, "workspace")
+        )
+        try:
+            _prepare_requests(drafter, verifier, [1, 2], filtered=False)
+            _check_release_cycles(drafter, ctx, barrier)
+        finally:
+            register_workspace_region(None)
 
 
 def _check_release_cycles(drafter, ctx, barrier):

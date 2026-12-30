@@ -558,7 +558,6 @@ class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
 
         attn_tp_rank = self.mapping.attn.tp_rank
         rank = self.mapping.rank
-        weights = sorted(weights, key=lambda x: x[0])
 
         if weight_name_mapping is None:
             weight_name_mapping = self._get_default_weight_mapping()
