@@ -405,6 +405,59 @@ def test_explicit_prefill_scheduling_policy_controls_real_scheduler_plan(
     assert forward.input_lengths == input_lengths
 
 
+@pytest.mark.parametrize(
+    "policy,held_rounds",
+    [("short-prefill-first", 49), ("short-prefill-first-early", 48)],
+)
+def test_early_prefill_advances_a_pair_only_when_selected(policy, held_rounds):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--prefill-scheduling-policy",
+            policy,
+            "--short-prefill-aging",
+            "none",
+            "--prefill-decode-interval",
+            "49",
+            "--max-consecutive-prefill-rounds",
+            "1",
+            "--prefill-interval-min-decoding",
+            "1",
+        ]
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    cfg.cache_groups = [ts.CacheGroupConfig("full", 16, 64, ts.AttnKind.Full)]
+    scheduler = ts.Scheduler(cfg)
+
+    def request(name, tokens):
+        spec = ts.RequestSpec()
+        spec.request_id = name
+        spec.tokens = tokens
+        spec.max_new_tokens = 128
+        return spec
+
+    def advance():
+        (batch,) = scheduler.next_execution_plan().forward
+        event = ts.ExecutionEvent()
+        for name in batch.request_ids:
+            result = ts.ForwardEvent.ExtendResult()
+            result.request_id = name
+            result.tokens = [7]
+            event.add_event(result)
+        scheduler.advance(event)
+        return batch.request_ids
+
+    scheduler.submit_requests([request("resident", [1])])
+    assert advance() == ["resident"]
+    scheduler.submit_requests([request("longer", [2, 3]), request("shorter", [4])])
+    for _ in range(held_rounds):
+        assert advance() == ["resident"]
+    assert advance() == ["shorter", "longer"]
+
+
 @pytest.mark.parametrize("policy", ["fifo", "short-prefill-first"])
 def test_config_builder_refuses_conflicting_prefill_selectors(policy):
     args = ServerArgs(model="x", max_num_seqs=8, prefill_scheduling_policy=policy)

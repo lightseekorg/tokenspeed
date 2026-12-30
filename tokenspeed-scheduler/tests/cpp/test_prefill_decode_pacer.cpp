@@ -39,14 +39,25 @@ constexpr PrefillDecodePacer::RoundState State(std::int32_t ready_decoding_count
 constexpr PrefillDecodePacer::RoundOutcome PrefillOnly(bool decodes_waiting) {
     return PrefillDecodePacer::RoundOutcome{
         .pushed_prefill = true,
+        .early_prefill = false,
         .pushed_decode = false,
         .decodes_waiting = decodes_waiting,
+    };
+}
+
+constexpr PrefillDecodePacer::RoundOutcome EarlyPrefill() {
+    return PrefillDecodePacer::RoundOutcome{
+        .pushed_prefill = true,
+        .early_prefill = true,
+        .pushed_decode = false,
+        .decodes_waiting = true,
     };
 }
 
 constexpr PrefillDecodePacer::RoundOutcome DecodeOnly() {
     return PrefillDecodePacer::RoundOutcome{
         .pushed_prefill = false,
+        .early_prefill = false,
         .pushed_decode = true,
         .decodes_waiting = true,
     };
@@ -55,6 +66,7 @@ constexpr PrefillDecodePacer::RoundOutcome DecodeOnly() {
 constexpr PrefillDecodePacer::RoundOutcome MixedRound(bool decodes_waiting) {
     return PrefillDecodePacer::RoundOutcome{
         .pushed_prefill = true,
+        .early_prefill = false,
         .pushed_decode = true,
         .decodes_waiting = decodes_waiting,
     };
@@ -63,6 +75,7 @@ constexpr PrefillDecodePacer::RoundOutcome MixedRound(bool decodes_waiting) {
 constexpr PrefillDecodePacer::RoundOutcome IdleRound(bool decodes_waiting) {
     return PrefillDecodePacer::RoundOutcome{
         .pushed_prefill = false,
+        .early_prefill = false,
         .pushed_decode = false,
         .decodes_waiting = decodes_waiting,
     };
@@ -475,6 +488,42 @@ TEST(PrefillDecodePacerTest, RejectsInvalidConfigAndRuntimePreconditions) {
     EXPECT_THROW(valid.IsPrefillOverdue(-1), std::runtime_error);
     EXPECT_THROW(valid.OwesDecodeRound(State(/*ready_decoding_count=*/-1, /*has_overdue_prefill=*/false)),
                  std::runtime_error);
+}
+
+TEST(PrefillDecodePacerTest, EarlyPrefillRunsOncePerRegularPrefillAndCreditsServedDecodes) {
+    PrefillDecodePacer pacer{PrefillDecodePacer::Config{
+        .prefill_decode_interval = 96,
+        .prefill_decode_min_interval = 0,
+        .max_consecutive_prefill_rounds = 1,
+        .prefill_interval_min_decoding = 2,
+    }};
+    const auto busy = State(/*ready_decoding_count=*/2, /*has_overdue_prefill=*/false);
+    EXPECT_FALSE(pacer.AllowsEarlyPrefill(busy));
+
+    pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
+    // No decode of the interval has run yet.
+    EXPECT_FALSE(pacer.AllowsEarlyPrefill(busy));
+    for (int i = 0; i < 48; ++i) {
+        pacer.RecordRound(DecodeOnly());
+        EXPECT_TRUE(pacer.AllowsEarlyPrefill(busy));
+    }
+    EXPECT_EQ(pacer.DecodeRoundsServed(), 48);
+    EXPECT_FALSE(pacer.AllowsEarlyPrefill(State(/*ready_decoding_count=*/1, /*has_overdue_prefill=*/false)));
+
+    // 48 served rounds credit 3, so 93 are owed, and no second early batch runs.
+    pacer.RecordRound(EarlyPrefill());
+    for (int i = 0; i < 93; ++i) {
+        EXPECT_TRUE(pacer.OwesDecodeRound(busy));
+        EXPECT_FALSE(pacer.AllowsEarlyPrefill(busy));
+        pacer.RecordRound(DecodeOnly());
+    }
+    EXPECT_FALSE(pacer.OwesDecodeRound(busy));
+
+    // A regular prefill restores the full interval and allows one more.
+    pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
+    EXPECT_EQ(pacer.DecodeRoundsServed(), 0);
+    pacer.RecordRound(DecodeOnly());
+    EXPECT_TRUE(pacer.AllowsEarlyPrefill(busy));
 }
 
 }  // namespace

@@ -70,9 +70,18 @@ bool PrefillDecodePacer::OwesDecodeRound(const RoundState& state) const {
            (prefill_deferral_rounds_left_ > 0 && !(prefillSuspensionAllowed() && state.has_overdue_prefill));
 }
 
+bool PrefillDecodePacer::AllowsEarlyPrefill(const RoundState& state) const {
+    return !last_prefill_was_early_ && DecodeRoundsServed() > 0 &&
+           intervalDecodingThresholdMet(state.ready_decoding_count) && OwesDecodeRound(state);
+}
+
 void PrefillDecodePacer::RecordRound(const RoundOutcome& outcome) noexcept {
     if (outcome.pushed_prefill) {
-        prefill_deferral_rounds_left_ = config_.prefill_decode_interval;
+        // Credit one of every 16 decode rounds already served, so an early
+        // batch does not restart the entire wait for a queued long prompt.
+        const std::int32_t credit = outcome.early_prefill ? DecodeRoundsServed() / 16 : 0;
+        prefill_deferral_rounds_left_ = config_.prefill_decode_interval - credit;
+        last_prefill_was_early_ = outcome.early_prefill;
         prefill_min_rounds_left_ = config_.prefill_decode_min_interval;
     } else if (outcome.pushed_decode) {
         prefill_deferral_rounds_left_ = std::max(prefill_deferral_rounds_left_ - 1, 0);

@@ -212,8 +212,9 @@ def make_config(
             compatibility. New callers should select "short-prefill-first"
             with prefill_scheduling_policy; existing callers should migrate.
             With no explicit selection, False preserves submission order.
-        prefill_scheduling_policy: Explicit "fifo" or "short-prefill-first"
-            selection. None preserves enable_short_prefill_first and does not
+        prefill_scheduling_policy: Explicit "fifo", "short-prefill-first" or
+            "short-prefill-first-early" selection.
+            None preserves enable_short_prefill_first and does not
             require a scheduler wheel that supports the explicit selector.
             Cannot be combined with enable_short_prefill_first=True.
         max_batch_size: Per-rank batch slots -- the most requests this rank
@@ -473,7 +474,18 @@ def make_config(
     if prefill_interval_min_decoding:
         # Set only when on, for the same reason.
         cfg.prefill_interval_min_decoding = prefill_interval_min_decoding
-    if prefill_scheduling_policy is not None:
+    if prefill_scheduling_policy == "short-prefill-first-early":
+        # Only an early prefill needs the new native scheduler binding.
+        try:
+            cfg.prefill_scheduling_policy = (
+                SchedulerConfig.PrefillSchedulingPolicy.ShortPrefillFirstEarly
+            )
+        except AttributeError as exc:
+            raise RuntimeError(
+                "short-prefill-first-early requires a tokenspeed-engine build "
+                "with ShortPrefillFirstEarly scheduler support"
+            ) from exc
+    elif prefill_scheduling_policy is not None:
         # Resolve only an explicit selection: older wheels keep their default
         # and legacy flag behavior, but must reject an unsupported new choice.
         policies = {

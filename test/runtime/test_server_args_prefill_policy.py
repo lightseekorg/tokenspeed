@@ -48,7 +48,9 @@ def test_omitted_prefill_scheduling_policy_keeps_the_legacy_selector(enabled):
     assert args.enable_short_prefill_first is enabled
 
 
-@pytest.mark.parametrize("policy", ["fifo", "short-prefill-first"])
+@pytest.mark.parametrize(
+    "policy", ["fifo", "short-prefill-first", "short-prefill-first-early"]
+)
 def test_prefill_scheduling_policy_and_legacy_flag_are_rejected_together(policy):
     with pytest.raises(
         ValueError, match="--prefill-scheduling-policy.*--enable-short-prefill-first"
@@ -68,6 +70,35 @@ def test_prefill_scheduling_policy_and_legacy_flag_are_rejected_together(policy)
         ServerArgs(
             model="x", prefill_scheduling_policy=policy, enable_short_prefill_first=True
         )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"disaggregation_mode": "prefill"},
+        {"enable_mixed_batch": True},
+        {"short_prefill_aging": "bypass"},
+        {"short_prefill_aging": "wait-rounds"},
+        {"max_consecutive_prefill_rounds": 0},
+        {"max_consecutive_prefill_rounds": 2},
+        {"prefill_decode_interval": 48},
+        {"prefill_decode_min_interval": 1},
+        {"prefill_interval_min_decoding": 0},
+        {"prefill_chunk_yield_tokens": 16},
+    ],
+)
+def test_early_prefill_refuses_incompatible_scheduling_options(override):
+    settings = dict(
+        prefill_scheduling_policy="short-prefill-first-early",
+        short_prefill_aging="none",
+        prefill_decode_interval=49,
+        prefill_interval_min_decoding=1,
+        max_consecutive_prefill_rounds=1,
+    )
+    with pytest.raises(
+        ValueError, match="short-prefill-first-early|prefill-chunk-yield-tokens"
+    ):
+        ServerArgs(model="x", **(settings | override))
 
 
 @pytest.mark.parametrize(

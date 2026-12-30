@@ -46,6 +46,8 @@ public:
 
     struct RoundOutcome {
         bool pushed_prefill;
+        // The prefill is an early batch, run while decode rounds were owed.
+        bool early_prefill;
         bool pushed_decode;
         // Only affects pacing when ReadsReadyDecodingCount() is true (callers
         // may pass false otherwise).
@@ -79,6 +81,15 @@ public:
     // True when this round owes decodes ahead of local prefill.
     bool OwesDecodeRound(const RoundState& state) const;
 
+    // True when an early batch may run in a round that owes decodes: the last
+    // prefill was a regular one, and a decode round has run since.
+    bool AllowsEarlyPrefill(const RoundState& state) const;
+
+    // Decode rounds of the current interval that have already run.
+    std::int32_t DecodeRoundsServed() const noexcept {
+        return config_.prefill_decode_interval - prefill_deferral_rounds_left_;
+    }
+
     // Advances pacing counters from the completed round's outcome.
     void RecordRound(const RoundOutcome& outcome) noexcept;
 
@@ -96,6 +107,8 @@ private:
     std::int32_t consecutive_prefill_rounds_{0};
     // True once a run hits the cap, blocking overdue suspension until the debt clears.
     bool prefill_interval_held_{false};
+    // Only a regular prefill can enable another early batch.
+    bool last_prefill_was_early_{false};
 };
 
 }  // namespace tokenspeed

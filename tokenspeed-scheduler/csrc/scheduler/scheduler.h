@@ -1125,6 +1125,7 @@ private:
         .max_consecutive_prefill_rounds = config_.max_consecutive_prefill_rounds,
         .prefill_interval_min_decoding = config_.prefill_interval_min_decoding,
     }};
+    EarlyPrefillSearch early_prefill_search_;
 
     // Consecutive stalled rounds (trackStalledRounds); 0 after any round
     // that schedules work, leaves work in flight or aborts a request (the

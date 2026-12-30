@@ -58,7 +58,7 @@ struct CheckpointConfig {
     CheckpointRetentionHints retention;
 };
 
-enum class PrefillSchedulingPolicyKind : std::uint8_t { kFifo, kShortPrefillFirst };
+enum class PrefillSchedulingPolicyKind : std::uint8_t { kFifo, kShortPrefillFirst, kShortPrefillFirstEarly };
 
 struct SchedulerConfig {
     CheckpointConfig ResolveCheckpoints() const;
@@ -205,6 +205,8 @@ struct SchedulerConfig {
     // Device residency events require at least one continuous Full/history group.
     bool enable_kv_cache_events{false};
     bool enable_mixed_prefill_decode{false};
+    // Early short prefills count held decode rounds on every mirrored rank.
+    static constexpr std::int32_t kEarlyPrefillRounds = 48;
     // Fused role only: decode rounds owed after a local prefill round
     // (docs/design/scheduler.md §3.3). 0 is off.
     std::int32_t prefill_decode_interval{0};

@@ -1768,6 +1768,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     // suspension, the ones whose chunk runs restart their held-back count below.
     std::vector<Request*> waiting_prefill;
     bool interval_owes_decodes = false;
+    bool early_prefill_allowed = false;
     if (pacer_.Enabled()) {
         bool has_overdue_prefill = false;
         if (pacer_.ReadsReadyDecodingCount() || pacer_.ResetsDeferredRoundsOnPrefill()) {
@@ -1787,10 +1788,26 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
                        pacer_.IsPrefillOverdue(request->PrefillDeferredRounds());
             });
         }
-        interval_owes_decodes = pacer_.OwesDecodeRound(PrefillDecodePacer::RoundState{
+        const PrefillDecodePacer::RoundState state{
             .ready_decoding_count = CheckedInt32(ready_decoding_count),
             .has_overdue_prefill = has_overdue_prefill,
-        });
+        };
+        interval_owes_decodes = pacer_.OwesDecodeRound(state);
+        early_prefill_allowed = pacer_.AllowsEarlyPrefill(state);
+    }
+    bool early_prefill = false;
+    if (config_.prefill_scheduling_policy == PrefillSchedulingPolicyKind::kShortPrefillFirstEarly &&
+        early_prefill_allowed && !new_prompts_sealed && build.options.allow_prefill) {
+        // Optional work must never make a waiting prompt a retraction blocker.
+        AdmissionFeedback optional_feedback;
+        PrefillContext context{*this,      optional_feedback,  build,
+                               candidates, new_prompts_sealed, config_.decode_input_tokens};
+        const auto budget_before = build.token_budget;
+        early_prefill = early_prefill_search_.TrySchedule(context);
+        if (early_prefill) {
+            spdlog::debug("[Scheduler] early prefill: {} requests, {} input tokens, {} decodes served",
+                          build.prefilled.size(), budget_before - build.token_budget, pacer_.DecodeRoundsServed());
+        }
     }
     if (config_.enable_mixed_prefill_decode) {
         // The decode batch's prefill reserve exists to protect a prefill that
@@ -1802,12 +1819,12 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
             });
         build.pending_prefill_reserve = has_local_prefill ? MinPrefillChunkTokens(coordinator_) : 0;
         scheduleDecodeBatch(feedback, build, candidates);
-    } else if (interval_owes_decodes) {
+    } else if (interval_owes_decodes && !early_prefill) {
         scheduleDecodeBatch(feedback, build, candidates);
     }
 
     const bool prefill_phases_skipped = interval_owes_decodes && build.pushed_decode;
-    if (build.options.allow_prefill && !prefill_phases_skipped) {
+    if (build.options.allow_prefill && !prefill_phases_skipped && !early_prefill) {
         // Resident chunks are held back with the fresh prompts: a chunk that
         // keeps extending every round would keep the whole attention-DP group
         // out of its decode path for exactly as long, which is what batching
@@ -1847,6 +1864,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     if (pacer_.Enabled()) {
         pacer_.RecordRound(PrefillDecodePacer::RoundOutcome{
             .pushed_prefill = build.pushed_prefill,
+            .early_prefill = early_prefill,
             .pushed_decode = build.pushed_decode,
             .decodes_waiting = ready_decoding_count > 0,
         });
