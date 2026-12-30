@@ -1423,3 +1423,107 @@ def test_mamba_slot_state_tables_slot_state_is_complete_and_invalidates_on_impor
     )
     st2 = backend.prepare_incremental_decode_tables(op2, [77])
     assert st2["linear_attention"].slot_table[3].tolist() == [0, 15]
+
+
+def test_qwen4_exp_ple_slot_state_is_complete_and_invalidates_on_import():
+    """Verify Qwen4ExpPLEBackend slot tables pass completeness and invalidate on import."""
+    from test.runtime.test_qwen4_exp_ple_backend import _make_backend
+
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        QWEN4_EXP_PLE_CACHE_GROUP,
+    )
+
+    backend = _make_backend(1, False, "cpu")
+    backend.init_cuda_graph_state(MAX_BS, incremental_slot_count=POOL_ROWS)
+
+    discovered = _per_slot_tensors(backend, {POOL_ROWS})
+    assert "_slot_state_tables" in discovered
+    _assert_slot_state_complete(backend, exporter=backend, slot_domains={POOL_ROWS})
+    assert backend.slot_state_bytes() == 0
+
+    op1 = _V41SlotOp(
+        slots=[3],
+        windows={QWEN4_EXP_PLE_CACHE_GROUP: (np.array([[10, 11]], dtype=np.int32), 2)},
+        spans={QWEN4_EXP_PLE_CACHE_GROUP: np.array([[0, 2]], dtype=np.int32)},
+    )
+    st1 = backend.prepare_incremental_decode_tables(op1, [77])
+    assert st1[QWEN4_EXP_PLE_CACHE_GROUP].slot_table[3].tolist() == [10, 11]
+
+    # Retraction restore into the same slot with the same admission_id must
+    # invalidate cached host mirrors so restored PLE state blocks re-upload.
+    empty_image = torch.empty((0,), dtype=torch.uint8)
+    backend.import_slot_state(3, empty_image, None, admission_id=77)
+    op2 = _V41SlotOp(
+        slots=[3],
+        windows={QWEN4_EXP_PLE_CACHE_GROUP: (np.array([[0, 15]], dtype=np.int32), 2)},
+        spans={QWEN4_EXP_PLE_CACHE_GROUP: np.array([[0, 2]], dtype=np.int32)},
+    )
+    st2 = backend.prepare_incremental_decode_tables(op2, [77])
+    assert st2[QWEN4_EXP_PLE_CACHE_GROUP].slot_table[3].tolist() == [0, 15]
+
+
+def test_qsa_indexer_slot_state_is_complete_and_invalidates_on_import():
+    """Verify QSAIndexerBackend slot tables pass completeness and invalidate on import."""
+    from test.runtime.test_qsa_backend import _qsa_config, _qsa_pool, _root_with_indexer
+
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        QWEN4_EXP_QSA_CACHE_GROUP,
+        QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+    )
+
+    pool = _qsa_pool(device="cpu", layer_offset=0)
+    root, indexer = _root_with_indexer(
+        _qsa_config(max_bs=MAX_BS, is_draft=False, device="cpu"), pool
+    )
+    root.init_cuda_graph_state(MAX_BS, incremental_slot_count=POOL_ROWS)
+
+    discovered = _per_slot_tensors(indexer, {POOL_ROWS})
+    assert "_slot_block_tables" in discovered
+    for owner in root.slot_state_exporters():
+        _assert_slot_state_complete(owner, exporter=owner, slot_domains={POOL_ROWS})
+    assert indexer.slot_state_bytes() == 0
+
+    op1 = _V41SlotOp(
+        slots=[3],
+        windows={
+            QWEN4_EXP_QSA_CACHE_GROUP: (np.array([[10, 11, 12]], dtype=np.int32), 3),
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP: (
+                np.array([[20, 21, 22]], dtype=np.int32),
+                3,
+            ),
+        },
+        spans={
+            QWEN4_EXP_QSA_CACHE_GROUP: np.array([[0, 3]], dtype=np.int32),
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP: np.array([[0, 3]], dtype=np.int32),
+        },
+    )
+    st1 = indexer.prepare_incremental_decode_tables(op1, [77])
+    assert st1[QWEN4_EXP_QSA_CACHE_GROUP].slot_table[3, :3].tolist() == [10, 11, 12]
+    assert st1[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].slot_table[3, :3].tolist() == [
+        20,
+        21,
+        22,
+    ]
+
+    # Retraction restore into the same slot with the same admission_id must
+    # invalidate mirrors while preserving dirty bounds so shrunk tails clear.
+    empty_image = torch.empty((0,), dtype=torch.uint8)
+    indexer.import_slot_state(3, empty_image, None, admission_id=77)
+    op2 = _V41SlotOp(
+        slots=[3],
+        windows={
+            QWEN4_EXP_QSA_CACHE_GROUP: (np.array([[10, 99]], dtype=np.int32), 2),
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP: (np.array([[0, 88]], dtype=np.int32), 2),
+        },
+        spans={
+            QWEN4_EXP_QSA_CACHE_GROUP: np.array([[0, 2]], dtype=np.int32),
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP: np.array([[1, 2]], dtype=np.int32),
+        },
+    )
+    st2 = indexer.prepare_incremental_decode_tables(op2, [77])
+    assert st2[QWEN4_EXP_QSA_CACHE_GROUP].slot_table[3, :3].tolist() == [10, 99, 0]
+    assert st2[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].slot_table[3, :3].tolist() == [
+        0,
+        88,
+        0,
+    ]

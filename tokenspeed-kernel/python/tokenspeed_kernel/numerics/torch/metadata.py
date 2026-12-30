@@ -119,11 +119,12 @@ def torch_prepare_decode_tables(
     atom_pages_per_block: tuple[int, ...],
     pages: tuple[int, ...],
     page_sizes: tuple[int, ...],
-    targets: tuple[tuple[torch.Tensor, torch.Tensor, int] | None, ...],
+    targets: tuple[tuple[torch.Tensor, torch.Tensor | None, int] | None, ...],
     *,
     source_row_indices: tuple[torch.Tensor | None, ...] | None = None,
     source_row_pages: tuple[torch.Tensor | None, ...] | None = None,
     source_columns: tuple[int | None, ...] | None = None,
+    target_repeats: tuple[int, ...] | None = None,
 ) -> None:
     """Torch implementation of ``prepare_decode_tables``' in-place contract."""
     bs = lengths.numel()
@@ -167,15 +168,28 @@ def torch_prepare_decode_tables(
         locations[g, : bs * tokens_per_req].copy_(slots.flatten())
     copies = [(g, target) for g, target in enumerate(targets) if target is not None]
     if copies:
+        repeats_seq = (
+            tuple(int(r) for r in target_repeats)
+            if target_repeats is not None
+            else (1,) * len(sources)
+        )
         floored = {
-            floor: lengths if floor <= 1 else lengths.clamp_min(floor)
+            floor: lengths if floor < 1 else lengths.clamp_min(floor)
             for floor in {target[2] for _, target in copies}
         }
-        torch._foreach_copy_(
-            [buf for _, target in copies for buf in target[:2]],
-            [
-                src
-                for g, target in copies
-                for src in (floored[target[2]], tables[g, :bs, : pages[g]])
-            ],
-        )
+        dst_bufs: list[torch.Tensor] = []
+        src_bufs: list[torch.Tensor] = []
+        for g, target in copies:
+            repeat = repeats_seq[g]
+            len_src = floored[target[2]]
+            if repeat > 1:
+                len_src = len_src.repeat_interleave(repeat)
+            dst_bufs.append(target[0])
+            src_bufs.append(len_src)
+            if target[1] is not None:
+                tbl_src = tables[g, :bs, : pages[g]]
+                if repeat > 1:
+                    tbl_src = tbl_src.repeat_interleave(repeat, dim=0)
+                dst_bufs.append(target[1])
+                src_bufs.append(tbl_src)
+        torch._foreach_copy_(dst_bufs, src_bufs)

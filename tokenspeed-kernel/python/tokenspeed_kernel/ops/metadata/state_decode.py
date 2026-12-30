@@ -148,6 +148,7 @@ def update_slot_state_tables(
         "slot_group_stride",
         "slot_row_stride",
         "req_stride",
+        "seq_lens_stride",
         "state_in_group_stride",
         "state_out_group_stride",
     ],
@@ -156,6 +157,7 @@ def update_slot_state_tables(
         "req_pool_indices_ptr",
         "actual_bs_ptr",
         "stopped_ptr",
+        "seq_lens_ptr",
         "state_in_ptr",
         "state_out_ptr",
         "query_start_loc_ptr",
@@ -166,6 +168,7 @@ def _refresh_state_decode_metadata_kernel(
     req_pool_indices_ptr,
     actual_bs_ptr,
     stopped_ptr,
+    seq_lens_ptr,
     state_in_ptr,
     state_out_ptr,
     query_start_loc_ptr,
@@ -177,6 +180,7 @@ def _refresh_state_decode_metadata_kernel(
     slot_group_stride,
     slot_row_stride,
     req_stride,
+    seq_lens_stride,
     state_in_group_stride,
     state_out_group_stride,
     BLOCK: tl.constexpr,
@@ -221,7 +225,15 @@ def _refresh_state_decode_metadata_kernel(
         )
         s0 = tl.load(src_base, mask=active, other=0)
         s1 = tl.load(src_base + 1, mask=active, other=0)
-        s_in = tl.where(active, tl.where(s0 > 0, s0, s1), pad_slot_id)
+        resolved_in = tl.where(s0 > 0, s0, s1)
+        if seq_lens_ptr is not None:
+            seq_len = tl.load(
+                seq_lens_ptr + r * tl.cast(seq_lens_stride, tl.int64),
+                mask=active,
+                other=0,
+            )
+            resolved_in = tl.where(seq_len > 1, resolved_in, 0)
+        s_in = tl.where(active, resolved_in, pad_slot_id)
         s_out = tl.where(active, s1, pad_slot_id)
         tl.store(
             state_in_ptr + g * tl.cast(state_in_group_stride, tl.int64) + r,
@@ -247,6 +259,7 @@ def _torch_refresh_state_decode_metadata(
     actual_bs_dev: torch.Tensor | None,
     actual_bs: int | None,
     stopped: torch.Tensor | None,
+    seq_lens: torch.Tensor | None,
     query_start_loc: torch.Tensor | None,
     tokens_per_req: int,
     pad_slot_id: int,
@@ -283,6 +296,9 @@ def _torch_refresh_state_decode_metadata(
     s0 = gathered[:, :, 0]
     s1 = gathered[:, :, 1]
     s_in = torch.where(s0 > 0, s0, s1)
+    if seq_lens is not None:
+        has_history = (seq_lens[active_rows] > 1).unsqueeze(0)
+        s_in = torch.where(has_history, s_in, torch.zeros_like(s_in))
     state_in_table[:, active_rows] = s_in
     state_out_table[:, active_rows] = s1
 
@@ -299,6 +315,7 @@ def refresh_state_decode_metadata(
     actual_bs_dev: torch.Tensor | None = None,
     actual_bs: int | None = None,
     stopped: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
 ) -> None:
     """Refresh state_in/state_out tables and query_start_loc in one launch.
@@ -307,7 +324,9 @@ def refresh_state_decode_metadata(
     using ``req_pool_indices[:padded_bs]`` and masks rows ``>= actual_bs`` or
     marked ``stopped[slot]`` to ``pad_slot_id``. Applies the ``PrepTape`` /
     verify rule: ``state_in = s0 if s0 > 0 else s1``, ``state_out = s1``.
-    When ``query_start_loc`` is supplied, writes
+    When ``seq_lens`` is supplied, active rows with ``seq_len <= 1`` write
+    ``state_in = 0`` (no prior history, matching ``compute_state_block_indices``
+    for PLE EOS semantics). When ``query_start_loc`` is supplied, writes
     ``min(r, actual_bs) * tokens_per_req`` for ``r in [0, padded_bs]`` in the
     same launch.
 
@@ -329,6 +348,9 @@ def refresh_state_decode_metadata(
             ``actual_bs_dev``.
         stopped: Optional ``[>= num_slots]`` bool/byte stop flag vector on the
             same device.
+        seq_lens: Optional ``[>= padded_bs]`` (or ``>= actual_bs``) int32/int64
+            post-step sequence lengths; active rows with ``seq_len <= 1``
+            receive ``state_in = 0``.
         query_start_loc: Optional ``[>= padded_bs + 1]`` int32 destination with
             unit stride.
     """
@@ -395,6 +417,16 @@ def refresh_state_decode_metadata(
             raise ValueError(
                 f"stopped must be contiguous 1-D bool/byte of at least {slot_tables.shape[1]} entries on {device}"
             )
+    if seq_lens is not None:
+        if (
+            seq_lens.ndim != 1
+            or seq_lens.dtype not in (torch.int32, torch.int64)
+            or seq_lens.shape[0] < min_req_rows
+            or seq_lens.device != device
+        ):
+            raise ValueError(
+                f"seq_lens must be 1-D int32/int64 of at least {min_req_rows} entries on {device}"
+            )
     if query_start_loc is not None:
         if (
             query_start_loc.ndim != 1
@@ -418,6 +450,7 @@ def refresh_state_decode_metadata(
             actual_bs_dev=actual_bs_dev,
             actual_bs=actual_bs,
             stopped=stopped,
+            seq_lens=seq_lens,
             query_start_loc=query_start_loc,
             tokens_per_req=tokens_per_req,
             pad_slot_id=pad_slot_id,
@@ -434,6 +467,7 @@ def refresh_state_decode_metadata(
         req_pool_indices,
         actual_bs_dev,
         stopped,
+        seq_lens,
         state_in_table,
         state_out_table,
         query_start_loc,
@@ -445,6 +479,7 @@ def refresh_state_decode_metadata(
         slot_tables.stride(0),
         slot_tables.stride(1),
         req_pool_indices.stride(0),
+        seq_lens.stride(0) if seq_lens is not None else 1,
         state_in_table.stride(0),
         state_out_table.stride(0),
         BLOCK=_REFRESH_BLOCK,

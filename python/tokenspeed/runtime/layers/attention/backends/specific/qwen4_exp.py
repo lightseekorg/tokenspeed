@@ -22,11 +22,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import torch
 
-from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.backends.base import (
+    AttentionBackend,
+    GraphStateCommit,
+)
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
@@ -57,6 +63,51 @@ def qwen4_exp_backend(attn_backend: AttentionBackend) -> Qwen4ExpBackend:
     return attn_backend
 
 
+class _Qwen4ExpGraphStateCommit:
+    """In-graph composite verify commit overlapping GDN + PLE + QSA with draft."""
+
+    def __init__(
+        self,
+        backend: Qwen4ExpBackend,
+        child_commits: tuple[GraphStateCommit, ...],
+    ) -> None:
+        self._backend = backend
+        self._child_commits = child_commits
+
+    def prepare_replay(self) -> None:
+        for commit in self._child_commits:
+            commit.prepare_replay()
+
+    @contextmanager
+    def during_draft(self, accepted_lengths: torch.Tensor):
+        commit_stream = self._backend._commit_stream
+        ready_event = self._backend._commit_ready_event
+        done_event = self._backend._commit_done_event
+        if (
+            commit_stream is not None
+            and ready_event is not None
+            and done_event is not None
+            and accepted_lengths.is_cuda
+        ):
+            main_stream = torch.cuda.current_stream(accepted_lengths.device)
+            ready_event.record(main_stream)
+            commit_stream.wait_event(ready_event)
+            with torch.cuda.stream(commit_stream), ExitStack() as stack:
+                for commit in self._child_commits:
+                    stack.enter_context(commit.during_draft(accepted_lengths))
+            done_event.record(commit_stream)
+            try:
+                yield
+            finally:
+                main_stream.wait_event(done_event)
+            return
+
+        with ExitStack() as stack:
+            for commit in self._child_commits:
+                stack.enter_context(commit.during_draft(accepted_lengths))
+            yield
+
+
 class Qwen4ExpBackend(AttentionBackend):
     """Broadcast cache lifecycle calls; model layers retain their compute order."""
 
@@ -75,6 +126,11 @@ class Qwen4ExpBackend(AttentionBackend):
         self.ple_backend = ple_backend
         self.indexer_backend = indexer_backend
         self._logical_qsa_prefill_plan: QSABf16ScratchPlan | None = None
+        self._cached_child_slot_tables: tuple[object, ...] | None = None
+        self._cached_merged_slot_tables: Mapping[str, object] = MappingProxyType({})
+        self._commit_stream: torch.cuda.Stream | None = None
+        self._commit_ready_event: torch.cuda.Event | None = None
+        self._commit_done_event: torch.cuda.Event | None = None
 
     @classmethod
     def from_cache_view(
@@ -239,7 +295,14 @@ class Qwen4ExpBackend(AttentionBackend):
         plan = self._logical_qsa_prefill_plan
         return plan is not None and plan.supports_rows(rows)
 
+    def _publish_cache_pool(self, cache_pool: CachePool) -> None:
+        super()._publish_cache_pool(cache_pool)
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
+
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
         for backend in self.child_backends():
             backend.init_cuda_graph_state(max_bs, **kwargs)
 
@@ -254,6 +317,60 @@ class Qwen4ExpBackend(AttentionBackend):
     def refresh_decode_metadata(self, *args, **kwargs) -> None:
         for backend in self.child_backends():
             backend.refresh_decode_metadata(*args, **kwargs)
+
+    def supports_in_graph_decode_refresh(self) -> bool:
+        return all(
+            backend.supports_in_graph_decode_refresh()
+            for backend in self.child_backends()
+        )
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        for backend in self.child_backends():
+            backend.refresh_decode_metadata_in_graph(
+                padded_bs=padded_bs,
+                actual_bs_dev=actual_bs_dev,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                stopped=stopped,
+            )
+
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> Mapping[str, object]:
+        children = self.child_backends()
+        parts = tuple(
+            backend.prepare_incremental_decode_tables(forward_op, admission_ids)
+            for backend in children
+        )
+        cache_key = tuple(id(part) for part in parts)
+        if (
+            self._cached_child_slot_tables is not None
+            and cache_key == self._cached_child_slot_tables[0]
+            and all(
+                a is b
+                for a, b in zip(parts, self._cached_child_slot_tables[1], strict=True)
+            )
+        ):
+            return self._cached_merged_slot_tables
+        merged: dict[str, object] = {}
+        for part in parts:
+            merged.update(part)
+        if all(isinstance(part, MappingProxyType) for part in parts) and merged:
+            proxy = MappingProxyType(merged)
+            self._cached_child_slot_tables = (cache_key, parts)
+            self._cached_merged_slot_tables = proxy
+            return proxy
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
+        return merged
 
     def arm_async_decode_prep(self) -> None:
         for backend in self.child_backends():
@@ -389,6 +506,34 @@ class Qwen4ExpBackend(AttentionBackend):
         self.attention_backend.fill_block_decode_seq_lens(bs, block_seq_lens)
         if self.indexer_backend is not None:
             self.indexer_backend.fill_block_decode_seq_lens(bs, block_seq_lens)
+
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Bind an intra-graph composite verify commit across GDN, PLE, and QSA."""
+        if self.is_draft or self.spec_num_tokens <= 1:
+            return None
+        commits: list[GraphStateCommit] = []
+        if self.has_linear_attn:
+            attn_commit = self.attention_backend.prepare_graph_state_commit(bs)
+            if attn_commit is None:
+                return None
+            commits.append(attn_commit)
+        if self.ple_backend is not None and self.ple_backend._conv_field_ids:
+            ple_commit = self.ple_backend.prepare_graph_state_commit(bs)
+            if ple_commit is None:
+                return None
+            commits.append(ple_commit)
+        if self.indexer_backend is not None:
+            qsa_commit = self.indexer_backend.prepare_graph_state_commit(bs)
+            if qsa_commit is None:
+                return None
+            commits.append(qsa_commit)
+        if not commits:
+            return None
+        if torch.device(self.device).type == "cuda" and self._commit_stream is None:
+            self._commit_stream = torch.cuda.Stream(device=self.device)
+            self._commit_ready_event = torch.cuda.Event()
+            self._commit_done_event = torch.cuda.Event()
+        return _Qwen4ExpGraphStateCommit(self, tuple(commits))
 
     def commit_state_after_acceptance(
         self,

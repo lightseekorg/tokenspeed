@@ -29,6 +29,7 @@ forwards dispatch per layer id.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import torch
@@ -69,6 +70,10 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = set(full_attn_layers)
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
+        self._cached_child_slot_tables: (
+            tuple[Mapping[str, object], Mapping[str, object]] | None
+        ) = None
+        self._cached_merged_slot_tables: Mapping[str, object] = MappingProxyType({})
         self._init_pool_binding()
 
     # The MLA full-attention sub-backend owns the spec-decode token width and
@@ -272,9 +277,16 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_backend.init_forward_metadata(*args, **kwargs)
         self.linear_attn_backend.init_forward_metadata(*args, **kwargs)
 
+    def _publish_cache_pool(self, cache_pool) -> None:
+        super()._publish_cache_pool(cache_pool)
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
+
     def init_cuda_graph_state(self, max_bs: int, **kwargs):
         # Both children are runner-facing nodes whose init_cuda_graph_state
         # absorbs the runner extras (cache_group_specs, ...) through **kwargs.
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
         self.full_attn_backend.init_cuda_graph_state(max_bs, **kwargs)
         self.linear_attn_backend.init_cuda_graph_state(max_bs, **kwargs)
 
@@ -353,18 +365,35 @@ class HybridLinearAttnBackend(AttentionBackend):
         )
 
     def prepare_incremental_decode_tables(self, forward_op, admission_ids):
-        result = dict(
-            self.full_attn_backend.prepare_incremental_decode_tables(
+        full_tables = self.full_attn_backend.prepare_incremental_decode_tables(
+            forward_op, admission_ids
+        )
+        linear_tables = (
+            self.linear_attn_backend.prepare_incremental_decode_tables(
                 forward_op, admission_ids
             )
+            if isinstance(self.linear_attn_backend, AttentionBackend)
+            else MappingProxyType({})
         )
-        if isinstance(self.linear_attn_backend, AttentionBackend):
-            result.update(
-                self.linear_attn_backend.prepare_incremental_decode_tables(
-                    forward_op, admission_ids
-                )
-            )
-        return result
+        cached = self._cached_child_slot_tables
+        if (
+            cached is not None
+            and full_tables is cached[0]
+            and linear_tables is cached[1]
+        ):
+            return self._cached_merged_slot_tables
+        merged = dict(full_tables)
+        merged.update(linear_tables)
+        if isinstance(full_tables, MappingProxyType) and isinstance(
+            linear_tables, MappingProxyType
+        ):
+            proxy = MappingProxyType(merged)
+            self._cached_child_slot_tables = (full_tables, linear_tables)
+            self._cached_merged_slot_tables = proxy
+            return proxy
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
+        return merged
 
     def arm_async_decode_prep(self) -> None:
         self.linear_attn_backend.arm_async_decode_prep()

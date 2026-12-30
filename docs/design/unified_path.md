@@ -100,12 +100,13 @@ anywhere. `init_forward_metadata_replay_cuda_graph` no longer exists.
 
 When a backend declares `supports_in_graph_decode_refresh() == True` (CUDA
 `CacheGroupRouter` with persistent slot-indexed block tables and copy-only
-paged leaves, CUDA `MambaAttnBackend`/`GdnAttnBackend` with persistent
-slot-indexed state tables and initialized graph tables, or composites such as
-`HybridLinearAttnBackend` delegating to such children) and the configuration
-has no distinct draft backend, adaptive verify, `DecodeGraphOverlap`, draft
-tree, Engram, request-token history, eager grammar, or
-`TOKENSPEED_VALIDATE_PAGE_IDS`:
+paged leaves, CUDA `MambaAttnBackend`/`GdnAttnBackend` or `Qwen4ExpPLEBackend`
+with persistent slot-indexed state tables and initialized graph tables,
+`QSAIndexerBackend` with persistent slot-indexed compressed/recent block tables,
+or composites such as `HybridLinearAttnBackend` and `Qwen4ExpBackend`
+delegating to such children) and the configuration has no distinct draft
+backend, adaptive verify, `DecodeGraphOverlap`, draft tree, Engram,
+request-token history, eager grammar, or `TOKENSPEED_VALIDATE_PAGE_IDS`:
 
 * Pure-decode input preparation (`fused_decode_input_prep_padded`),
   slot-indexed metadata refresh (`refresh_decode_metadata_in_graph`), and
@@ -117,6 +118,14 @@ tree, Engram, request-token history, eager grammar, or
   `fused_decode_input_prep_padded` computes `mrope_positions_buf[0..2, t] =
   pos[t] + delta[row]` for live rows and zeros padded/tail rows in the same
   single in-graph launch.
+* `prepare_decode_tables` supports length-only leaf targets `(leaf_lengths,
+  None, floor)` (used by `QSAIndexerBackend` to clamp its decode lengths in the
+  same launch as its page tables and write locations) and per-target row
+  repetition (`target_repeats`) so target-verify decode leaves can expand rows
+  inside the same single kernel. `refresh_state_decode_metadata` accepts
+  optional `seq_lens` so `Qwen4ExpPLEBackend` maps `seq_len <= 1` rows to
+  `s_in = 0` (preserving EOS-token substitution) on single-token decode while
+  keeping checkpoint-rotation indexing on speculative verify.
 * `ForwardStepRunner` owns a persistent 2-element int32 device control pair
   `_decode_step_ctrl` (`[actual_bs, padded_bs]`) allocated in
   `named_region("runtime_states")` so memory release/resume preserves its
@@ -130,12 +139,23 @@ tree, Engram, request-token history, eager grammar, or
   `execution_slots`, `padded_bs`) is unchanged with no fresh execution slots,
   no `decode_input_ids` override, and no intervening non-steady transition,
   `ModelExecutor` and `InputBuffers` elide the `_stage_row_slots` H2D copy,
-  `CacheGroupRouter.prepare_incremental_decode_tables` detects zero-delta
-  tables via contiguous buffer comparison without per-row allocations, and the
-  executor reuses the validated all-slot `BatchBlockTables` view. Any step
-  that cannot run in-graph refresh (such as a `decode_input_ids` handoff
-  override or a dense fallback group) runs eager decode with pre-forward
-  refresh so a captured in-graph-refresh graph never reads stale control state.
+  each slot-table owner (`CacheGroupRouter`, `MambaAttnBackend`,
+  `Qwen4ExpPLEBackend`, `QSAIndexerBackend`) detects zero-delta tables via
+  contiguous buffer comparison returning a cached `MappingProxyType`,
+  composites (`HybridLinearAttnBackend`, `Qwen4ExpBackend`) cache their merged
+  view by child identity, and the executor reuses the validated all-slot
+  `BatchBlockTables` view. Any step that cannot run in-graph refresh (such as a
+  `decode_input_ids` handoff override or a dense fallback group) runs eager
+  decode with pre-forward refresh so a captured in-graph-refresh graph never
+  reads stale control state.
+* For composite verified-state commits (`Qwen4ExpBackend`),
+  `prepare_graph_state_commit(bs)` returns a composite `GraphStateCommit` that
+  dispatches GDN, PLE, and QSA verified-state commits on a private auxiliary
+  `_commit_stream` bracketed by non-external CUDA events inside the decode
+  graph, overlapping state publication with `drafter.run(...)` on the main
+  stream without dynamic allocations. All persistent slot-table and verify
+  commit scratch buffers reside in `named_region("attention_state")` so CUDA
+  memory release preserves zero ordinary allocator occupancy.
 
 Its extend inputs are one required, keyword-only bundle on every node —
 runner-facing (`backends/base.py`: router, V4.1, Mamba/KDA, composites)

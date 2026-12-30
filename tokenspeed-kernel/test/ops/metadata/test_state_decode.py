@@ -548,3 +548,166 @@ def test_state_decode_offsets_beyond_int32() -> None:
     assert write_stack.cpu().tolist() == [[11, -1], [21, -1]]
     assert steps.cpu().tolist() == [2, 0]
     assert reads.cpu().tolist() == [[11, 12], [21, 22]]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("actual_bs", [0, 1, 3, 6])
+@pytest.mark.parametrize("use_dev_bs", [False, True])
+@pytest.mark.parametrize("with_stopped", [False, True])
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+def test_refresh_state_decode_metadata_seq_lens_eos_semantics(
+    device: str,
+    actual_bs: int,
+    use_dev_bs: bool,
+    with_stopped: bool,
+    idx_dtype: torch.dtype,
+) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    num_groups = 1
+    num_slots = 16
+    padded_bs = 6
+    slot_tables = torch.full(
+        (num_groups, num_slots, 2), -1, dtype=torch.int32, device=device
+    )
+    entries = {
+        2: (10, 11),
+        5: (0, 22),
+        9: (33, 34),
+        11: (0, 44),
+        13: (50, 51),
+        15: (0, 66),
+    }
+    for s, (s0, s1) in entries.items():
+        slot_tables[0, s, 0] = s0
+        slot_tables[0, s, 1] = s1
+
+    req_slots = torch.tensor([2, 5, 9, 11, 13, 15], dtype=idx_dtype, device=device)
+    # Mix of seq_len == 0, 1 (EOS -> s_in = 0) and > 1 (normal checkpoint/in-place).
+    seq_lens = torch.tensor([1, 5, 0, 1, 7, 2], dtype=torch.int32, device=device)
+    stopped = None
+    if with_stopped:
+        stopped = torch.zeros((num_slots,), dtype=torch.bool, device=device)
+        stopped[5] = True
+        stopped[13] = True
+
+    state_in = torch.full(
+        (num_groups, padded_bs), -99, dtype=torch.int32, device=device
+    )
+    state_out = torch.full(
+        (num_groups, padded_bs), -99, dtype=torch.int32, device=device
+    )
+    actual_bs_dev = (
+        torch.tensor([actual_bs], dtype=torch.int32, device=device)
+        if use_dev_bs
+        else None
+    )
+
+    refresh_state_decode_metadata(
+        slot_tables,
+        req_slots,
+        state_in,
+        state_out,
+        padded_bs=padded_bs,
+        actual_bs_dev=actual_bs_dev,
+        actual_bs=None if use_dev_bs else actual_bs,
+        stopped=stopped,
+        seq_lens=seq_lens,
+        query_start_loc=None,
+        tokens_per_req=1,
+        pad_slot_id=-1,
+    )
+
+    expected_in = torch.full((num_groups, padded_bs), -1, dtype=torch.int32)
+    expected_out = torch.full((num_groups, padded_bs), -1, dtype=torch.int32)
+    req_cpu = req_slots.cpu().tolist()
+    seq_cpu = seq_lens.cpu().tolist()
+    stopped_cpu = stopped.cpu().tolist() if stopped is not None else None
+    st_cpu = slot_tables.cpu()
+    for r in range(actual_bs):
+        s = req_cpu[r]
+        if stopped_cpu is not None and stopped_cpu[s]:
+            continue
+        s0 = int(st_cpu[0, s, 0])
+        s1 = int(st_cpu[0, s, 1])
+        expected_in[0, r] = 0 if seq_cpu[r] <= 1 else (s0 if s0 > 0 else s1)
+        expected_out[0, r] = s1
+
+    torch.testing.assert_close(state_in.cpu(), expected_in, atol=0, rtol=0)
+    torch.testing.assert_close(state_out.cpu(), expected_out, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_refresh_state_decode_metadata_seq_lens_no_recompile_and_graph_replay() -> None:
+    from utils import assert_no_triton_compile
+
+    st0 = torch.full((1, 16, 2), -1, dtype=torch.int32, device="cuda")
+    st0[0, 3] = torch.tensor([10, 11], dtype=torch.int32, device="cuda")
+    st0[0, 7] = torch.tensor([0, 22], dtype=torch.int32, device="cuda")
+    req0 = torch.tensor([3, 7, 0, 0], dtype=torch.int64, device="cuda")
+    seq0 = torch.tensor([1, 5, 1, 1], dtype=torch.int32, device="cuda")
+    abs_dev = torch.tensor([2], dtype=torch.int32, device="cuda")
+    stopped0 = torch.zeros((16,), dtype=torch.bool, device="cuda")
+    sin0 = torch.empty((1, 4), dtype=torch.int32, device="cuda")
+    sout0 = torch.empty((1, 4), dtype=torch.int32, device="cuda")
+
+    # Warm once without seq_lens and once with seq_lens; varying shapes must not recompile.
+    refresh_state_decode_metadata(
+        st0,
+        req0[:1],
+        sin0[:, :1],
+        sout0[:, :1],
+        padded_bs=1,
+        actual_bs_dev=abs_dev,
+        stopped=stopped0,
+        seq_lens=seq0[:1],
+        query_start_loc=None,
+        tokens_per_req=1,
+        pad_slot_id=-1,
+    )
+    with assert_no_triton_compile(_refresh_state_decode_metadata_kernel):
+        for pbs, live in ((4, 2), (8, 0), (19, 13)):
+            req = torch.arange(pbs, dtype=torch.int64, device="cuda") % 16
+            seq = torch.arange(pbs, dtype=torch.int32, device="cuda") % 3
+            sin = torch.empty((1, pbs), dtype=torch.int32, device="cuda")
+            sout = torch.empty((1, pbs), dtype=torch.int32, device="cuda")
+            abs_dev.fill_(live)
+            refresh_state_decode_metadata(
+                st0,
+                req,
+                sin,
+                sout,
+                padded_bs=pbs,
+                actual_bs_dev=abs_dev,
+                stopped=stopped0,
+                seq_lens=seq,
+                query_start_loc=None,
+                tokens_per_req=1,
+                pad_slot_id=-1,
+            )
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        refresh_state_decode_metadata(
+            st0,
+            req0,
+            sin0,
+            sout0,
+            padded_bs=4,
+            actual_bs_dev=abs_dev,
+            stopped=stopped0,
+            seq_lens=seq0,
+            query_start_loc=None,
+            tokens_per_req=1,
+            pad_slot_id=-1,
+        )
+    abs_dev.fill_(2)
+    seq0.copy_(torch.tensor([1, 5, 1, 1], dtype=torch.int32, device="cuda"))
+    graph.replay()
+    assert sin0[0].cpu().tolist() == [0, 22, -1, -1]
+    assert sout0[0].cpu().tolist() == [11, 22, -1, -1]
+    seq0[0] = 2
+    graph.replay()
+    assert sin0[0].cpu().tolist() == [10, 22, -1, -1]
+    assert sout0[0].cpu().tolist() == [11, 22, -1, -1]
+    graph.reset()

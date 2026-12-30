@@ -491,8 +491,9 @@ class GroupTableStacks:
         seq_lens: torch.Tensor,
         tokens_per_req: int,
         *,
-        targets: Mapping[str, tuple[torch.Tensor, torch.Tensor, int]],
+        targets: Mapping[str, tuple[torch.Tensor, torch.Tensor | None, int]],
         req_pool_indices: torch.Tensor | None = None,
+        target_repeats: tuple[int, ...] | None = None,
     ) -> None:
         """Refresh tables, write slots and disjoint leaf buffers in place.
 
@@ -593,6 +594,10 @@ class GroupTableStacks:
             source_row_indices = tuple(row_indices_list) if any_slot else None
             source_row_pages = tuple(row_pages_list) if any_slot else None
             source_columns = tuple(columns_list) if any_slot else None
+        if target_repeats is not None and len(target_repeats) != len(self.group_ids):
+            raise RuntimeError(
+                f"expected {len(self.group_ids)} target_repeats, got {len(target_repeats)}"
+            )
         prepare_decode_tables(
             sources,
             self.tables,
@@ -608,6 +613,7 @@ class GroupTableStacks:
             source_row_indices=source_row_indices,
             source_row_pages=source_row_pages,
             source_columns=source_columns,
+            target_repeats=target_repeats,
         )
 
     def fill_decode_from_slot_tables(
@@ -619,8 +625,9 @@ class GroupTableStacks:
         seq_lens: torch.Tensor,
         tokens_per_req: int,
         *,
-        targets: Mapping[str, tuple[torch.Tensor, torch.Tensor, int]],
+        targets: Mapping[str, tuple[torch.Tensor, torch.Tensor | None, int]],
         max_columns: int,
+        target_repeats: tuple[int, ...] | None = None,
     ) -> None:
         """Refresh tables, decode write slots, and copy-only leaf buffers in-graph.
 
@@ -639,6 +646,10 @@ class GroupTableStacks:
             raise RuntimeError(
                 f"expected {num_groups} slot tables, got {len(slot_tables)}"
             )
+        if target_repeats is not None and len(target_repeats) != num_groups:
+            raise RuntimeError(
+                f"expected {num_groups} target_repeats, got {len(target_repeats)}"
+            )
         row_indices = req_pool_indices[:bs]
         prepare_decode_tables(
             slot_tables,
@@ -655,6 +666,7 @@ class GroupTableStacks:
             targets=tuple(targets.get(gid) for gid in self.group_ids),
             source_row_indices=(row_indices,) * num_groups,
             source_columns=(max_columns,) * num_groups,
+            target_repeats=target_repeats,
         )
 
     def _fill_torch(

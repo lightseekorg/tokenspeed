@@ -103,7 +103,9 @@ def _decode_tables_kernel(
     PAGES: tl.constexpr,
     PAGE_SIZES: tl.constexpr,
     FLOORS: tl.constexpr,
-    COPIES: tl.constexpr,
+    COPIES_TABLES: tl.constexpr,
+    COPIES_LENGTHS: tl.constexpr,
+    REPEATS: tl.constexpr,
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -137,7 +139,9 @@ def _decode_tables_kernel(
                         other=0,
                     ).to(tl.int32),
                 )
-            source = group_buffers.source + src_row * group_buffers.source_stride[0]
+            source = group_buffers.source + src_row * tl.cast(
+                group_buffers.source_stride[0], tl.int64
+            )
             raw_col = col // RATIOS[g]
             raw = tl.load(
                 source + raw_col.to(tl.int64) * group_buffers.source_stride[1],
@@ -146,28 +150,35 @@ def _decode_tables_kernel(
             ).to(tl.int64)
             page = tl.where(raw > 0, raw * ATOM_PAGES[g] + col % RATIOS[g], 0)
             tl.store(
-                tables + g * group_stride.to(tl.int64) + row * table_stride + col,
+                tables
+                + g * tl.cast(group_stride, tl.int64)
+                + row * tl.cast(table_stride, tl.int64)
+                + col.to(tl.int64),
                 page,
                 col < CAPACITY,
             )
-            if COPIES[g]:
-                tl.store(
-                    group_buffers.leaf_table
-                    + row * group_buffers.leaf_strides[0]
-                    + col.to(tl.int64) * group_buffers.leaf_strides[1],
-                    page,
-                    col < PAGES[g],
-                )
+            if COPIES_TABLES[g]:
+                leaf_row_stride = tl.cast(group_buffers.leaf_strides[0], tl.int64)
+                leaf_col_stride = tl.cast(group_buffers.leaf_strides[1], tl.int64)
+                for e in tl.static_range(REPEATS[g]):
+                    tl.store(
+                        group_buffers.leaf_table
+                        + (row * REPEATS[g] + e) * leaf_row_stride
+                        + col.to(tl.int64) * leaf_col_stride,
+                        page,
+                        col < PAGES[g],
+                    )
             if tile == 0:
                 length = tl.load(lengths + row).to(tl.int64)
-                if COPIES[g]:
-                    # A floor <= 1 means an unmodified copy in the router contract.
-                    value = tl.maximum(length, FLOORS[g]) if FLOORS[g] > 1 else length
-                    tl.store(
-                        group_buffers.leaf_lengths
-                        + row * group_buffers.leaf_strides[2],
-                        value,
-                    )
+                if COPIES_LENGTHS[g]:
+                    value = tl.maximum(length, FLOORS[g]) if FLOORS[g] >= 1 else length
+                    leaf_len_stride = tl.cast(group_buffers.leaf_strides[2], tl.int64)
+                    for e in tl.static_range(REPEATS[g]):
+                        tl.store(
+                            group_buffers.leaf_lengths
+                            + (row * REPEATS[g] + e) * leaf_len_stride,
+                            value,
+                        )
                 for start in range(0, tokens_per_req, BLOCK):
                     step = start + tl.arange(0, BLOCK)
                     pos = tl.maximum(length - tokens_per_req + step, 0)
@@ -344,11 +355,12 @@ def prepare_decode_tables(
     atom_pages_per_block: tuple[int, ...],
     pages: tuple[int, ...],
     page_sizes: tuple[int, ...],
-    targets: tuple[tuple[torch.Tensor, torch.Tensor, int] | None, ...],
+    targets: tuple[tuple[torch.Tensor, torch.Tensor | None, int] | None, ...],
     source_row_indices: tuple[torch.Tensor | None, ...] | None = None,
     source_row_pages: tuple[torch.Tensor | None, ...] | None = None,
     source_columns: tuple[int | None, ...] | None = None,
     actual_bs_dev: torch.Tensor | None = None,
+    target_repeats: tuple[int, ...] | None = None,
 ) -> None:
     """Fill existing decode buffers; return None.
 
@@ -363,9 +375,13 @@ def prepare_decode_tables(
     logical subpages; ``atom_pages_per_block`` gives their physical spacing,
     including FlatKV padding. Both, ``pages`` and ``page_sizes`` are
     model-static geometry. Each target is None or a disjoint
-    (length buffer, page table, length floor) tuple owned by its leaf. Destinations
-    must not alias live sources or each other. Length floors <= 1 preserve the input.
-    Optional ``source_row_indices`` gathers each live batch row ``r`` from
+    (length buffer, optional page table, length floor) tuple owned by its leaf;
+    passing ``None`` for the page table copies only the clamped lengths.
+    Destinations must not alias live sources or each other. Positive floors
+    clamp lengths from below; floors <= 0 preserve the input. Optional
+    ``target_repeats`` repeats each request's leaf length and table rows
+    ``target_repeats[g]`` times (model-static, default 1). Optional
+    ``source_row_indices`` gathers each live batch row ``r`` from
     ``sources[g][source_row_indices[g][r]]``; optional ``source_row_pages`` and
     ``source_columns`` clamp valid source columns per row and per group.
     CUDA/ROCm and Ascend int32 page tables use the kernel registry.
@@ -386,6 +402,13 @@ def prepare_decode_tables(
         raise ValueError("source_row_pages must match sources length")
     if source_columns is not None and len(source_columns) != len(sources):
         raise ValueError("source_columns must match sources length")
+    if target_repeats is not None:
+        if len(target_repeats) != len(sources):
+            raise ValueError("target_repeats must match sources length")
+        if any(int(r) < 1 for r in target_repeats):
+            raise ValueError("target_repeats entries must be positive")
+    has_repeats = target_repeats is not None and any(int(r) > 1 for r in target_repeats)
+    has_length_only = any(t is not None and t[1] is None for t in targets)
     has_slot_args = (
         (
             source_row_indices is not None
@@ -406,6 +429,8 @@ def prepare_decode_tables(
 
         if (
             has_slot_args
+            or has_repeats
+            or has_length_only
             or actual_bs_dev is not None
             or tables.device.type != "npu"
             or tables.dtype != torch.int32
@@ -417,12 +442,14 @@ def prepare_decode_tables(
             "prepare_decode_tables",
             format_signature(tables=dense_tensor_format(tables.dtype)),
         )
-    if has_slot_args or actual_bs_dev is not None:
+    if has_slot_args or has_repeats or actual_bs_dev is not None:
         extra: dict[str, object] = {}
         if has_slot_args:
             extra["source_row_indices"] = source_row_indices
             extra["source_row_pages"] = source_row_pages
             extra["source_columns"] = source_columns
+        if has_repeats:
+            extra["target_repeats"] = tuple(int(r) for r in target_repeats)
         if actual_bs_dev is not None and tables.is_cuda:
             extra["actual_bs_dev"] = actual_bs_dev
             eff_actual_bs = actual_bs
@@ -486,6 +513,7 @@ def triton_prepare_decode_tables(
     source_row_pages=None,
     source_columns=None,
     actual_bs_dev=None,
+    target_repeats=None,
 ):
     """Portable implementation of :func:`prepare_decode_tables`."""
     if lengths.numel() == 0:
@@ -498,6 +526,11 @@ def triton_prepare_decode_tables(
     )
     columns_seq = (
         source_columns if source_columns is not None else (None,) * len(sources)
+    )
+    repeats_seq = (
+        tuple(int(r) for r in target_repeats)
+        if target_repeats is not None
+        else (1,) * len(sources)
     )
     slot_mask = 0
     pages_mask = 0
@@ -523,10 +556,16 @@ def triton_prepare_decode_tables(
             row_indices_stride=r_idx.stride(0) if r_idx is not None else 1,
             row_pages=r_pages if r_pages is not None else lengths,
             row_pages_stride=r_pages.stride(0) if r_pages is not None else 1,
-            leaf_table=target[1] if target is not None else tables,
+            leaf_table=(
+                target[1] if target is not None and target[1] is not None else tables
+            ),
             leaf_lengths=target[0] if target is not None else lengths,
             leaf_strides=(
-                (target[1].stride(0), target[1].stride(1), target[0].stride(0))
+                (
+                    target[1].stride(0) if target[1] is not None else 0,
+                    target[1].stride(1) if target[1] is not None else 0,
+                    target[0].stride(0),
+                )
                 if target is not None
                 else (0, 0, 0)
             ),
@@ -557,8 +596,10 @@ def triton_prepare_decode_tables(
         ATOM_PAGES=atom_pages_per_block,
         PAGES=pages,
         PAGE_SIZES=page_sizes,
-        FLOORS=tuple(t[2] if t is not None else 1 for t in targets),
-        COPIES=tuple(t is not None for t in targets),
+        FLOORS=tuple(t[2] if t is not None else 0 for t in targets),
+        COPIES_TABLES=tuple(t is not None and t[1] is not None for t in targets),
+        COPIES_LENGTHS=tuple(t is not None for t in targets),
+        REPEATS=repeats_seq,
         CAPACITY=tables.shape[2],
         BLOCK=256,
     )
