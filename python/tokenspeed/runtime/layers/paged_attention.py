@@ -371,15 +371,11 @@ class PagedAttention(nn.Module):
             The prepared query, and the key/value rows unless the forward
             decodes (decode attention reads the cache).
         """
-        norm, rotary = self._steps(positions)
         return gqa_prologue(
             q,
             k,
             v,
-            norm=norm,
-            rotary=rotary,
-            cache=self._write_target(q, ctx),
-            query_dtype=ctx.attn_backend.query_dtype(self, ctx.forward_mode, q.dtype),
+            **self.prologue_request(q, positions, ctx),
             return_kv=not ctx.forward_mode.is_decode(),
             solution=None,
             override=None,

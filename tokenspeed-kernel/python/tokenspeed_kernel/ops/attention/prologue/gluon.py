@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     RopeStyle,
     Rotary,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -85,36 +86,23 @@ def _projected(
     SPLIT_K: gl.constexpr,
     BLOCK_T: gl.constexpr,
 ):
-    """``BLOCK_T`` rows of 64 projected columns, rounded to BF16.
-
-    The parts are summed in split order, then scaled.
-    """
+    """``BLOCK_T`` rows of 64 projected columns, rounded to BF16."""
     layout: gl.constexpr = _layout(BLOCK_T)
-    offs_m = gl.arange(0, BLOCK_T, gl.SliceLayout(1, layout))
-    offs_n = gl.arange(0, 64, gl.SliceLayout(0, layout))
-    row_mask = (row + offs_m) < M
-    offsets = offs_m[:, None] * N + offs_n[None, :]
-    base = gl.multiple_of(part_ptr + row * N + column, 16)
-    total = cdna4.buffer_load(
-        ptr=base, offsets=offsets, mask=row_mask[:, None], other=0.0
+    projected = skinny.sum_scaled_parts(
+        part_ptr,
+        a_scale_ptr,
+        b_scale_ptr,
+        row,
+        column,
+        M,
+        N,
+        PARTIAL_M,
+        SPLIT_K,
+        BLOCK_T,
+        64,
+        layout,
     )
-    for s in gl.static_range(1, SPLIT_K):
-        total += cdna4.buffer_load(
-            ptr=gl.multiple_of(base + s * (PARTIAL_M * N), 16),
-            offsets=offsets,
-            mask=row_mask[:, None],
-            other=0.0,
-        )
-    a_scale = cdna4.buffer_load(
-        ptr=gl.multiple_of(a_scale_ptr + row, 16),
-        offsets=offs_m,
-        mask=row_mask,
-        other=0.0,
-    )
-    b_scale = cdna4.buffer_load(
-        ptr=gl.multiple_of(b_scale_ptr + column, 16), offsets=offs_n
-    )
-    return (total * a_scale[:, None] * b_scale[None, :]).to(gl.bfloat16)
+    return projected.to(gl.bfloat16)
 
 
 @gluon.jit
@@ -444,8 +432,9 @@ def gluon_fp8_projection_prologue_gfx950(
     # metadata only, so the gate's storage stands in for all three.
     kv = gate[:, : kv_heads * 64]
     check_gqa_request(gate, kv, kv, norm, rotary, cache)
-    if compile_only:
+    if compile_only or is_warming_up():
         skinny.warm_gluon_mm_fp8_skinny_gfx950(columns, hidden, codes.device)
+    if compile_only:
         # Nothing runs. The parts pointer is not specialized: any FP32 tensor.
         parts = torch.empty(1, dtype=torch.float32, device=codes.device)
         split_k = skinny.gluon_mm_fp8_skinny_split_k_gfx950(columns, hidden)

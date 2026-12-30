@@ -81,13 +81,17 @@ from tokenspeed_kernel.selection import (
     spec_matches_shape_traits,
     spec_matches_traits,
 )
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    FormatSignature,
+    dense_tensor_format,
+    format_signature,
+)
 
 
 @lru_cache(maxsize=4096)
 def _select(
     mode: str,
-    dtype: torch.dtype,
+    signature: FormatSignature,
     traits: tuple[tuple[str, object], ...],
     features: frozenset[str],
     solution: str | None,
@@ -96,11 +100,10 @@ def _select(
     """Select the kernel for a request, once per distinct request; an override
     may name only a kernel this platform runs whose traits cover the request,
     since solutions drop inputs their traits exclude."""
-    role = "q" if mode == "gqa_prologue" else "query"
     kernel = select_kernel(
         "attention",
         mode,
-        format_signature(**{role: dense_tensor_format(dtype)}),
+        signature,
         features=features,
         traits=dict(traits),
         solution=solution,
@@ -113,7 +116,7 @@ def _select(
         and spec_matches_traits(spec, dict(traits))
         and spec_matches_shape_traits(spec, dict(traits))
     ):
-        raise ValueError(
+        raise NoKernelFoundError(
             f"{kernel.name} does not serve attention.{mode} with {dict(traits)}"
         )
     return kernel
@@ -200,7 +203,12 @@ def gqa_prologue(
         else frozenset()
     )
     kernel = _select(
-        "gqa_prologue", q.dtype, tuple(traits.items()), features, solution, override
+        "gqa_prologue",
+        format_signature(q=dense_tensor_format(q.dtype)),
+        tuple(traits.items()),
+        features,
+        solution,
+        override,
     )
     shape_params = {
         "num_tokens": num_tokens,
@@ -247,7 +255,8 @@ def _select_projection_prologue(
     if (
         weight.ndim != 2
         or not weight.is_contiguous()
-        or weight.shape[0] <= kv_columns
+        # K/V heads are at most as many as query heads.
+        or not 0 < 2 * kv_columns <= weight.shape[0]
         or (weight.shape[0] - kv_columns) % (2 * cache.head_dim)
     ):
         raise NoKernelFoundError(
@@ -271,31 +280,17 @@ def _select_projection_prologue(
         "rope_style": "none" if rotary is None else rotary.style.value,
         "rope_table_below_2gb": rotary is None or rotary.cos_sin_cache.nbytes < 2**31,
     }
-    kernel = select_kernel(
-        "attention",
+    return _select(
         "fp8_projection_prologue",
         format_signature(
             rows=dense_tensor_format(rows_dtype),
             weight=dense_tensor_format(weight.dtype),
         ),
-        traits=traits,
-        solution=solution,
-        override=override,
+        tuple(traits.items()),
+        frozenset(),
+        solution,
+        override,
     )
-    # An override skips the trait checks; the kernels drop inputs their
-    # traits exclude, such as a norm weight offset.
-    spec = KernelRegistry.get().get_by_name(kernel.name)
-    if not (
-        (spec.family, spec.mode) == ("attention", "fp8_projection_prologue")
-        and spec.capability.satisfied_by(current_platform())
-        and spec_matches_traits(spec, traits)
-        and spec_matches_shape_traits(spec, traits)
-    ):
-        raise NoKernelFoundError(
-            f"{kernel.name} does not serve attention.fp8_projection_prologue "
-            f"with {traits}"
-        )
-    return kernel
 
 
 def fp8_projection_prologue_folds(
@@ -496,7 +491,7 @@ def _select_mla(
         }
     return _select(
         "mla_prologue",
-        query_dtype,
+        format_signature(query=dense_tensor_format(query_dtype)),
         tuple(traits.items()),
         frozenset(),
         solution,

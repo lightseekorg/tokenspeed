@@ -322,6 +322,55 @@ def gluon_mm_fp8_skinny_gfx950(
     )
 
 
+@gluon.jit
+def sum_scaled_parts(
+    partial_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    row,
+    column,
+    M,
+    N: gl.constexpr,
+    PARTIAL_M: gl.constexpr,
+    SPLIT_K: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    layout: gl.constexpr,
+):
+    """The FP32 tile ``[BLOCK_M, BLOCK_N]`` of C at ``(row, column)``.
+
+    Sums the ``[SPLIT_K, PARTIAL_M, N]`` partials in split order, then scales
+    the sum by ``a_scale[row] * b_scale[column]``. Rows past ``M`` are zero.
+    Every kernel that reads the partials calls this, so that all of them round
+    alike.
+    """
+    offs_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, layout))
+    offs_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, layout))
+    row_mask = (row + offs_m) < M
+    mask = row_mask[:, None]
+    offsets = offs_m[:, None] * N + offs_n[None, :]
+    base = gl.multiple_of(partial_ptr + row * N + column, _POINTER_ALIGN_BYTES)
+    total = cdna4.buffer_load(ptr=base, offsets=offsets, mask=mask, other=0.0)
+    for s in gl.static_range(1, SPLIT_K):
+        total += cdna4.buffer_load(
+            ptr=gl.multiple_of(base + s * (PARTIAL_M * N), _POINTER_ALIGN_BYTES),
+            offsets=offsets,
+            mask=mask,
+            other=0.0,
+        )
+    # The scales apply after the split sum: one rounding order for every M.
+    a_scale = cdna4.buffer_load(
+        ptr=gl.multiple_of(a_scale_ptr + row, _POINTER_ALIGN_BYTES),
+        offsets=offs_m,
+        mask=row_mask,
+        other=0.0,
+    )
+    b_scale = cdna4.buffer_load(
+        ptr=gl.multiple_of(b_scale_ptr + column, _POINTER_ALIGN_BYTES), offsets=offs_n
+    )
+    return total * a_scale[:, None] * b_scale[None, :]
+
+
 @gluon.jit(
     launch_metadata=_reduce_launch_metadata,
     do_not_specialize=("M", "partial_ptr", "a_scale_ptr", "b_scale_ptr", "c_ptr"),
@@ -351,34 +400,25 @@ def gluon_mm_fp8_skinny_reduce_gfx950(
     layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
     offs_m = gl.arange(0, REDUCE_M, gl.SliceLayout(1, layout))
     offs_n = gl.arange(0, REDUCE_N, gl.SliceLayout(0, layout))
-    row_mask = (row + offs_m) < M
-    mask = row_mask[:, None]
-    offsets = offs_m[:, None] * N + offs_n[None, :]
-    base = gl.multiple_of(partial_ptr + row * N + column, _POINTER_ALIGN_BYTES)
-    total = cdna4.buffer_load(ptr=base, offsets=offsets, mask=mask, other=0.0)
-    for s in gl.static_range(1, SPLIT_K):
-        total += cdna4.buffer_load(
-            ptr=gl.multiple_of(base + s * (PARTIAL_M * N), _POINTER_ALIGN_BYTES),
-            offsets=offsets,
-            mask=mask,
-            other=0.0,
-        )
-    # The scales apply after the split sum: one rounding order for every M.
-    a_scale = cdna4.buffer_load(
-        ptr=gl.multiple_of(a_scale_ptr + row, _POINTER_ALIGN_BYTES),
-        offsets=offs_m,
-        mask=row_mask,
-        other=0.0,
+    total = sum_scaled_parts(
+        partial_ptr,
+        a_scale_ptr,
+        b_scale_ptr,
+        row,
+        column,
+        M,
+        N,
+        PARTIAL_M,
+        SPLIT_K,
+        REDUCE_M,
+        REDUCE_N,
+        layout,
     )
-    b_scale = cdna4.buffer_load(
-        ptr=gl.multiple_of(b_scale_ptr + column, _POINTER_ALIGN_BYTES), offsets=offs_n
-    )
-    total = total * a_scale[:, None] * b_scale[None, :]
     cdna4.buffer_store(
         ptr=gl.multiple_of(c_ptr + row.to(gl.int64) * N + column, _POINTER_ALIGN_BYTES),
         offsets=offs_m[:, None] * N + offs_n[None, :],
         stored_value=total.to(c_ptr.dtype.element_ty),
-        mask=mask,
+        mask=((row + offs_m) < M)[:, None],
     )
 
 

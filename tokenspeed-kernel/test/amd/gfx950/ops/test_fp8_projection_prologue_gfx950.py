@@ -42,7 +42,9 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     Rotary,
 )
 from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.selection import NoKernelFoundError
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8 import skinny
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (
     gluon_mm_fp8_skinny_gfx950,
 )
@@ -161,7 +163,13 @@ def test_matches_projection_then_prologue(
     assert int(written) == live
 
 
-def test_every_row_count_takes_the_warmed_binaries_and_dense_rows_only() -> None:
+@pytest.mark.parametrize("startup_compile_only", [True, False])
+def test_every_row_count_takes_the_warmed_binaries_and_dense_rows_only(
+    startup_compile_only: bool,
+) -> None:
+    # No other case uses this eps: the prologue's binaries are this case's own.
+    eps = 1e-6 if startup_compile_only else 2e-6
+
     def run(
         rows: int,
         positions: torch.Tensor | None,
@@ -173,8 +181,7 @@ def test_every_row_count_takes_the_warmed_binaries_and_dense_rows_only() -> None
             torch.ones(64, device="cuda"),
             torch.ones(64, device="cuda"),
             weight_offset=0.0,
-            # No other test uses this eps: the binaries are this test's own.
-            eps=1e-6,
+            eps=eps,
             round_before_rope=False,
             batch_invariant=False,
         )
@@ -195,11 +202,16 @@ def test_every_row_count_takes_the_warmed_binaries_and_dense_rows_only() -> None
     # Slices that start at odd elements: the rows of one long vector.
     positions = torch.arange(300, device="cuda")
     slots = torch.arange(300, device="cuda", dtype=torch.int32)
-    # As startup does: one compile-only call for the RoPE and the NoPE layers,
-    # which compiles the GEMM's binaries too and writes nothing.
-    for rotary in (positions[:128], None):
-        cache = run(128, rotary, slots[:128], compile_only=True)
-        assert not bool(cache.k_cache.view(torch.uint8).any())
+    # Other tests run the same GEMM, so its binaries start over too.
+    gluon_mm_fp8_skinny_gfx950.device_caches.clear()
+    skinny._warmed.clear()
+    # As startup does: one call for the RoPE and the NoPE layers compiles the
+    # GEMM's binaries too. A compile-only call writes nothing.
+    with kernel_warmup(enabled=True):
+        for rotary in (positions[:128], None):
+            cache = run(128, rotary, slots[:128], compile_only=startup_compile_only)
+            wrote = bool(cache.k_cache.view(torch.uint8).any())
+            assert wrote is not startup_compile_only
     with assert_no_triton_compile(fp8_parts_prologue, gluon_mm_fp8_skinny_gfx950):
         for rows in range(33, 129):
             run(rows, positions[rows % 5 :][:rows], slots[rows % 3 :][: rows - 1])
@@ -250,6 +262,8 @@ def test_refuses_other_problems() -> None:
     assert not folds(query=torch.bfloat16)
     # More K/V rows than the weight has: no whole query heads.
     assert not folds(heads=40)
+    # Whole query heads, but fewer than K/V heads.
+    assert not folds(heads=30)
     assert not folds(weight=torch.empty(K, 2 * Q + 2 * KV, dtype=FP8).t())
     # A forced kernel still serves only its traits: it ignores a norm offset.
     assert not folds(offset=1.0, override=forced)

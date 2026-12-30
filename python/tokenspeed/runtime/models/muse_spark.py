@@ -1325,6 +1325,7 @@ class MuseSparkAttention(nn.Module):
                 return self._project_owned_heads(output, owner_gate, owned_global_rows)
             gated = False
         else:
+            fused = None
             if gathered:
                 owned = self.owned_projections
                 qkv_gate = owned.gather_mm(
@@ -1337,6 +1338,9 @@ class MuseSparkAttention(nn.Module):
                     payload=_collective_payload(ctx.forward_mode),
                     gate=not heads_to_owners,
                 )
+                if is_warming_up():
+                    # Smaller decodes own no rows and take the merged launch.
+                    self._fp8_projection_prologue(qkv_gate, None, positions, ctx)
                 if heads_to_owners:
                     q, k, v = qkv_gate.split(
                         (self.q_size, self.kv_size, self.kv_size), dim=-1
@@ -1366,32 +1370,19 @@ class MuseSparkAttention(nn.Module):
                 fused = self._fp8_projection_prologue(
                     normalized, normalized_fp8, positions, ctx
                 )
-                if fused is not None:
-                    query, output_gate = fused
-                    # K/V are in the cache and the query is prepared.
-                    output = self.attn(
-                        query,
-                        None,
-                        None,
-                        positions,
-                        ctx,
-                        rmsnorm_output_gate=RMSNormOutputGate(
-                            output_gate, self.rms_norm_eps
-                        ),
+                if fused is None:
+                    qkv_gate = (
+                        self.qkv_proj.forward_rows(normalized, normalized_fp8)
+                        if _fp8_projections(ctx.forward_mode)
+                        else self.qkv_proj(normalized)[0]
                     )
-                    if heads_to_owners:
-                        return self._project_owned_heads(
-                            output, None, heads_to_owners_rows
-                        )
-                    return self._project(output)
-                qkv_gate = (
-                    self.qkv_proj.forward_rows(normalized, normalized_fp8)
-                    if _fp8_projections(ctx.forward_mode)
-                    else self.qkv_proj(normalized)[0]
+            if fused is not None:
+                # K/V are in the cache and the query is prepared.
+                (q, output_gate), k, v = fused, None, None
+            else:
+                q, k, v, output_gate = qkv_gate.split(
+                    (self.q_size, self.kv_size, self.kv_size, self.q_size), dim=-1
                 )
-            q, k, v, output_gate = qkv_gate.split(
-                (self.q_size, self.kv_size, self.kv_size, self.q_size), dim=-1
-            )
             # Attention gates its own output (in the decode kernel's store
             # where it can); a single row keeps it for the output GEMV below.
             gated = q.shape[0] > 1
@@ -1486,7 +1477,7 @@ class MuseSparkAttention(nn.Module):
             rows = projection.max_rows
             normalized_fp8 = (
                 normalized.new_empty(
-                    (rows, normalized.shape[1]), dtype=torch.float8_e4m3fn
+                    (rows, self.hidden_size), dtype=torch.float8_e4m3fn
                 ),
                 normalized.new_empty((rows,), dtype=torch.float32),
             )

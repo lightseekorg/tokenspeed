@@ -1844,7 +1844,10 @@ def test_attention_folds_the_fp8_qkv_into_the_prologue(
 @pytest.mark.skipif(
     not current_platform().is_cdna4, reason="the merged FP8 prologue is gfx950-only"
 )
-@pytest.mark.parametrize("startup", [32, module._DENSE_FP8_MAX_ROWS + 32])
+@pytest.mark.parametrize(
+    "startup",
+    [32, module._DENSE_FP8_MAX_ROWS + 32, module.MUSE_OWNED_QKVG_MIN_TOKENS],
+)
 @pytest.mark.parametrize("with_rope", [False, True])
 def test_startup_decode_outside_the_fp8_window_compiles_the_merged_prologue(
     bf16_default_dtype, monkeypatch: pytest.MonkeyPatch, startup: int, with_rope: bool
@@ -1852,6 +1855,7 @@ def test_startup_decode_outside_the_fp8_window_compiles_the_merged_prologue(
     """An eager startup may decode only below or only above the FP8 window.
     It compiles the merged prologue's binaries for the window's row counts
     without running them, so serving 33 to 128 rows compiles nothing. The
+    largest startup decodes owned rows, which its collectives project. The
     attention backend resolves the write slots, one per row it is asked for."""
     from tokenspeed_kernel.ops.attention.prologue.gluon import fp8_parts_prologue
     from tokenspeed_kernel.ops.tuning import kernel_warmup
@@ -1919,8 +1923,17 @@ def test_startup_decode_outside_the_fp8_window_compiles_the_merged_prologue(
     )
     normalized = torch.randn(most, 8192, device="cuda").bfloat16()
     positions = torch.arange(most, device="cuda")
+    # Stands in for the owned-row projection and its exchange.
+    attention.qkv_proj.project_owned_rows = lambda rows, global_rows: rows
+    attention.iris_state = SimpleNamespace(
+        all_to_all_transpose_qkvg=lambda projected, global_rows, payload, gate: (
+            projected.new_zeros((global_rows, 2 * attention.q_size + 512))
+        )
+    )
 
     def decode(rows: int) -> None:
+        owned = rows if rows >= module.MUSE_OWNED_QKVG_MIN_TOKENS else None
+        local = rows if owned is None else rows // 4
         # The decode round's slots, which the router reads from a bound pool.
         monkeypatch.setattr(
             backend, "write_locations", lambda layer, mode: cache.slots[:rows]
@@ -1935,7 +1948,7 @@ def test_startup_decode_outside_the_fp8_window_compiles_the_merged_prologue(
                 ),
             ),
         )
-        attention(positions[:rows], normalized[:rows], None, ctx, None, None)
+        attention(positions[:rows], normalized[:local], None, ctx, owned, None)
 
     with kernel_warmup(enabled=True):
         decode(startup)

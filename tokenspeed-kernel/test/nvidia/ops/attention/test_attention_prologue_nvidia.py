@@ -68,7 +68,10 @@ from tokenspeed_kernel.platform import (  # noqa: E402
     PlatformInfo,
     current_platform,
 )
-from tokenspeed_kernel.selection import select_kernel  # noqa: E402
+from tokenspeed_kernel.selection import (  # noqa: E402
+    NoKernelFoundError,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import (  # noqa: E402
     dense_tensor_format,
     format_signature,
@@ -336,7 +339,7 @@ def test_an_override_this_platform_cannot_run_raises(monkeypatch):
     q, k, v = split(qkv(tokens, hq, hkv, dim, seed=15), hq, hkv, dim)
     k_cache, v_cache = gqa_cache(256, hkv, dim, BF16)
     try:
-        with pytest.raises(ValueError, match="does not serve"):
+        with pytest.raises(NoKernelFoundError, match="does not serve"):
             gqa_prologue(
                 q,
                 k,
