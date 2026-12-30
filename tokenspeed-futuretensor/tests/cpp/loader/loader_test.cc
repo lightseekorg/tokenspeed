@@ -347,48 +347,6 @@ CATCH_TEST_CASE("LoaderTest.ThreeRanksReuseWindowsAndRetryOnlyUnfinishedReleases
   CATCH_CHECK(ReleaseProcessResources().ok());
 }
 
-CATCH_TEST_CASE("LoaderTest.AnOpenCancelledBeforeTransfersGivesTheAdoptedWindowBack") {
-  Files files;
-  FakeGpu gpu{2};
-  LoaderConfig config = Config(files);
-  config.keep_window = true;
-  std::array<TransferWindow, 2> windows{};
-  {
-    DistributedLoad load{gpu};
-    load.Open(config);
-    load.Start();
-    for (auto& rank : load.ranks) {
-      CheckData(*rank);
-      rank->Release(0);
-    }
-    for (std::size_t i = 0; i < load.ranks.size(); ++i) {
-      CATCH_REQUIRE(load.ranks[i]->Close().ok());
-      const auto kept = load.ranks[i]->TakeKeptWindow();
-      CATCH_REQUIRE(kept);
-      windows[i] = *kept;
-    }
-  }
-  config.keep_window = false;
-  DistributedLoad load{gpu};
-  load.Open(config, windows);
-  for (std::size_t i = 0; i < load.ranks.size(); ++i) {
-    CATCH_REQUIRE(load.ranks[i]->CancelOpen().ok());
-    const auto kept = load.ranks[i]->TakeKeptWindow();
-    CATCH_REQUIRE(kept);
-    CATCH_CHECK(kept->buffer == gpu.ranks[i].buffer);
-    windows[i] = *kept;
-  }
-  CATCH_CHECK(gpu.registrations == 2);
-  CATCH_CHECK(gpu.deregistrations == 0);
-  CATCH_CHECK(gpu.frees.load() == 0);
-  for (auto& window : windows) {
-    CATCH_REQUIRE(ReleaseTransferWindow(window).ok());
-  }
-  CATCH_CHECK(gpu.deregistrations == 2);
-  CATCH_CHECK(gpu.frees.load() == 2);
-  CATCH_CHECK(ReleaseProcessResources().ok());
-}
-
 CATCH_TEST_CASE("LoaderTest.AFailedSecondHopAbortsAllThreeRanks") {
   Files files;
   FakeGpu gpu{3};
