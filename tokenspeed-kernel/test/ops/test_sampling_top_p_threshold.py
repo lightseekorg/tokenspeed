@@ -192,23 +192,24 @@ def test_signed_zeros_tie_by_token_id_on_both_paths(device) -> None:
     assert torch.equal(kept[1], ids < 64)
 
 
-@pytest.mark.parametrize("rows", [3, 200, topp_threshold._HIST_PROGRAMS + 40])
+@pytest.mark.parametrize("rare", [2, 160, topp_threshold._HIST_PROGRAMS + 32])
 def test_a_rare_row_keeps_its_nucleus_however_many_share_the_launches(
-    rows, device
+    rare, device
 ) -> None:
     """A few rare rows split their blocks over many programs; with more rare
     rows than programs, a program takes several. Either way a row keeps the
     nucleus it keeps alone."""
-    vocab = 8192
+    # The candidates resolve every fifth row, from the first on.
+    rows, vocab = rare + rare // 4 + 1, 8192
     generator = torch.Generator().manual_seed(11)
     logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
-    # The candidates resolve every fifth row.
     top_p = torch.full((rows,), 0.9, device=device)
     top_p[::5] = 1.0e-3
     temperature = torch.ones(rows, device=device)
     thresholds = _Thresholds(rows, vocab, device)
     kept = thresholds.kept(logits, temperature, top_p)
     flat = top_p == 0.9
+    assert int(flat.sum()) == rare
     assert thresholds.rare_rows() == flat.nonzero().flatten().tolist()
     want = _reference_kept(logits[flat], 1.0, 0.9)
     assert int((kept[flat] != want).sum(-1).max()) <= 2
