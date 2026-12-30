@@ -1074,6 +1074,9 @@ class MambaAttnBackend(AttentionBackend):
         gdn_replay_commit(
             payload,
             parameters,
+            # A narrower verify replays on the window's kernel: no compile
+            # while serving.
+            verify_window=int(self.speculative_num_draft_tokens),
             rows_aligned=self._verify_copy_tables_get()["ssm_rows_aligned"],
             num_householder=self._num_householder,
             decay_lower_bound=self._decay_lower_bound,

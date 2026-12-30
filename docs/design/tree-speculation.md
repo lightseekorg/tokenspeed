@@ -188,7 +188,9 @@ declares the width where it picks the graph's rows (`tree_verify_query_width`);
 an eager verify of another width than declared is refused (one request's
 narrower rows, which sit where the window's do, need none), as is a batch's
 narrower or a one-row verify on a backend that does not declare it (Mamba2;
-GDN declares both).
+GDN declares both). The replay picks its kernel from the window, not the width
+(`gdn_replay_commit(verify_window=...)`), so a narrower commit runs the kernel
+the window's commit compiled, with no compile while serving.
 
 KV compaction covers the attention layers only (`history_group_by_layer`, read
 by the router from its bound pool) and moves each physical region once per
@@ -343,7 +345,8 @@ workspace), so nothing here is a cache group for the C++ scheduler to own.
   verify against the padded window.
 * `test/runtime/test_gdn_narrow_verify.py` — a batch's narrow and one-row GDN
   verify and commit, eager and from graphs captured at each width, against the
-  full window's; an undeclared width refused.
+  full window's; an undeclared width refused; a BF16 state's narrower commits
+  on the window's replay kernel, with no compile.
 * `tokenspeed-kernel/test/amd/gfx950/ops/attention/test_gluon_mha_tree_decode_gfx950.py`
   — the Gluon tree decode against fp32: verify and lane rows, one and two
   mask words, sliding, padding requests, NaN in unseen window slots, BF16 and

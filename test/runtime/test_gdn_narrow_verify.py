@@ -23,8 +23,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -40,7 +42,7 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from test.runtime.test_gdn_state_paging import _ContractPool
+from test.runtime.test_gdn_state_paging import _ContractPool, _mamba_config_pair
 from test.runtime.test_qwen35_gdn_replay import (
     BATCH,
     DEVICE,
@@ -54,6 +56,7 @@ from test.runtime.test_qwen35_gdn_replay import (
     _tree_verify_inputs,
 )
 
+import tokenspeed_kernel.ops.attention.gdn.triton as gdn_triton
 from tokenspeed_kernel.ops.attention.gdn import (
     gdn_replay_commit_supported,
     gdn_tree_verify_needs_node_states,
@@ -424,3 +427,80 @@ def test_a_verify_of_another_width_than_declared_is_refused(rows, declared, erro
     with pytest.raises(RuntimeError, match=error):
         _verify_requests(backend, pool, inputs, rows, nodes, declared=declared)
     assert torch.equal(pool.get_component(0, "recurrent_state"), recurrent)
+
+
+def _kernel_test_utils():
+    """tokenspeed-kernel's test helpers (``assert_no_triton_compile``,
+    ``recorded_triton_launches``)."""
+    helper = Path(__file__).resolve().parents[2] / "tokenspeed-kernel/test/utils.py"
+    spec = importlib.util.spec_from_file_location("kernel_test_utils", helper)
+    utils = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(utils)
+    return utils
+
+
+@pytest.mark.parametrize(("nodes", "widths"), [(16, (8, 4, 2)), (32, (16, 8, 2))])
+def test_a_bf16_states_narrower_commits_replay_on_the_windows_kernel(nodes, widths):
+    """A BF16 state's commits of a batch's narrower verifies launch the replay
+    kernel the window's commit launched and compile nothing: the replay picks
+    its kernel from the window, not the width. (On NVIDIA, aligned BF16 rows
+    of up to 8 tokens have a pipelined replay kernel, which the commit of a
+    window past 8 never compiles.) The geometry is one that kernel covers
+    (128-wide keys and values); the verify forward is left out, since the
+    commit alone picks the kernel."""
+    if not gdn_replay_commit_supported(
+        torch.bfloat16, num_householder=1, decay_lower_bound=None
+    ):
+        pytest.skip("GDN ReplaySSM kernel unavailable on this platform")
+    utils = _kernel_test_utils()
+    heads, head_dim = 2, 128
+    conv = torch.zeros(8, 3 * heads * head_dim, 3, dtype=torch.bfloat16, device=DEVICE)
+    recurrent = torch.zeros(
+        8, heads, head_dim, head_dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    pool = _ContractPool({0: ("linear_attention", conv, recurrent)})
+    backend = GdnAttnBackend(
+        *_mamba_config_pair(
+            torch,
+            heads=heads,
+            head_dim=head_dim,
+            spec_tokens=nodes,
+            device=DEVICE,
+            replay_ssm=True,
+            draft_tree=True,
+        ),
+        writes_state_checkpoints_in_forward=False,
+        defer_recurrent_state=False,
+    )
+    backend.set_kv_pool(pool)
+    backend.init_cuda_graph_state(BATCH)
+    backend.bind_tree_verify(_tree_verify_inputs([list(range(-1, nodes - 1))] * BATCH))
+    backend.preallocate_verify_workspace(BATCH, nodes)
+    # Zero rows stand in for a verify forward's payload.
+    backend._gdn_replay.payload.zero_()
+    backend._gdn_replay.parameters.zero_()
+
+    def commit(width):
+        """Commit each request's chain verified ``width`` rows wide, all
+        accepted; the replay kernels it launched."""
+        _refresh(backend, nodes)
+        if width != nodes:
+            backend.set_verify_query_width(width)
+        path = torch.full((BATCH, nodes), -1, dtype=torch.int32, device=DEVICE)
+        path[:, :width] = torch.arange(width, dtype=torch.int32, device=DEVICE)
+        with utils.recorded_triton_launches() as names:
+            backend.commit_verified_state(
+                torch.full((BATCH,), width, dtype=torch.int32, device=DEVICE),
+                accepted_path=path,
+            )
+        torch.cuda.synchronize()
+        return [name for name in names if "replay_commit" in name]
+
+    window_kernels = commit(nodes)
+    assert window_kernels
+    # Read from the module: another test may reload it, replacing its kernels.
+    with utils.assert_no_triton_compile(
+        gdn_triton._gdn_replay_commit_kernel, gdn_triton._gdn_replay_commit_ring_kernel
+    ):
+        for width in widths:
+            assert commit(width) == window_kernels, width
