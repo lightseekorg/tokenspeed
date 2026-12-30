@@ -795,6 +795,49 @@ def test_chain_verify_vocab_exceeds_tile_grid() -> None:
     assert predicts.tolist() == [1, vocab - 2]
 
 
+@pytest.mark.parametrize("vocab", [1 << 27, (1 << 20) + 1])
+def test_chain_sparse_q_large_vocab(vocab: int) -> None:
+    """A full Q62 CDF would take 256 KiB. The odd size ends in a one-token tile."""
+    if torch.cuda.mem_get_info()[0] < 2 * vocab * 4 + (1 << 30):
+        pytest.skip("requires space for two large vocabulary rows")
+    probs = torch.zeros((1, 2, vocab), dtype=torch.float32, device="cuda")
+    probs[0, 0, 1] = 0.25
+    probs[0, 0, 9] = 0.375
+    probs[0, 0, -3] = 0.125
+    probs[0, 0, -1] = 0.25
+    probs[0, 1, -2] = 1.0
+    predicts = torch.empty(2, dtype=torch.int32, device="cuda")
+    accepted = torch.empty(1, dtype=torch.int32, device="cuda")
+
+    # Reject ID 1. The residual has mass 0.75, with 0.375 in the first tile.
+    # The last case accepts the draft and draws from the bonus row instead.
+    for coin, final_coin, count, token in (
+        (0.75, 0.25, 0, 9),
+        (0.75, 0.5, 0, vocab - 3),  # Exact boundary triggers the FP64 rescan.
+        (0.75, 0.625, 0, vocab - 3),
+        (0.75, 0.875, 0, vocab - 1),
+        (0.0, 0.5, 1, vocab - 2),
+    ):
+        chain_speculative_sampling_sparse_q(
+            predicts=predicts,
+            accept_index=torch.full((1, 2), -1, dtype=torch.int32, device="cuda"),
+            accept_token_num=accepted,
+            candidates=torch.tensor([[0, 1]], dtype=torch.int32, device="cuda"),
+            uniform_samples=torch.full((1, 2), coin, device="cuda"),
+            uniform_samples_for_final_sampling=torch.full(
+                (1,), final_coin, device="cuda"
+            ),
+            target_probs=probs,
+            draft_q=torch.ones((1, 1, 1), device="cuda"),
+            draft_q_ids=torch.ones((1, 1, 1), dtype=torch.int32, device="cuda"),
+            draft_q_slot=torch.tensor([[-1, 0]], dtype=torch.int32, device="cuda"),
+            draft_q_pos=torch.zeros((1, 2), dtype=torch.int32, device="cuda"),
+            deterministic=True,
+        )
+        assert accepted.item() == count
+        assert predicts[count].item() == token
+
+
 def test_chain_verify_tiled_triton_uses_int64_pool_offsets() -> None:
     """Slot offsets exceeding 2^31 FP32 elements address the far end safely."""
     vocab, num_draft, bs = 32768, 4, 2

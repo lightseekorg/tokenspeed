@@ -248,6 +248,80 @@ __global__ void __launch_bounds__(BLOCK_THREADS) SparseChainVerifySumsKernel(Spa
   }
 }
 
+struct SparseTileDraw {
+  int64_t cutoff;
+  int64_t prefix;
+  uint32_t tile;
+};
+
+template <uint32_t BLOCK_THREADS, typename Storage>
+__device__ __forceinline__ SparseTileDraw SelectSparseTile(
+    const int64_t* partial, uint32_t num_tiles, float coin, Storage& work, void* scratch) {
+  const uint32_t tx = threadIdx.x;
+  if (num_tiles > BLOCK_THREADS) {
+    // Q62 addition is exact in any reduction order. Reduce the full row first,
+    // then scan one tile per thread at a time, carrying the preceding mass.
+    auto& draw = *static_cast<SparseTileDraw*>(scratch);
+    int64_t local = 0;
+    for (uint32_t i = tx; i < num_tiles; i += BLOCK_THREADS) local += partial[i];
+    const int64_t total =
+        sampling::BlockReduce<int64_t, BLOCK_THREADS, sampling::REDUCE_ALGO>(work.block_prim.reduce)
+            .Sum(local);
+    if (tx == 0) {
+      draw = {sampling::ChainDrawCutoff(coin, total), 0, num_tiles};
+    }
+    __syncthreads();
+
+    int64_t running = 0;
+    for (uint32_t base = 0; base < num_tiles; base += BLOCK_THREADS) {
+      const uint32_t tile = base + tx;
+      const int64_t mass = tile < num_tiles ? partial[tile] : 0;
+      int64_t before, chunk_mass;
+      sampling::BlockScan<int64_t, BLOCK_THREADS, sampling::SCAN_ALGO>(work.block_prim.scan)
+          .ExclusiveSum(mass, before, chunk_mass);
+      __syncthreads();
+      before += running;
+      running += chunk_mass;
+      if (running > draw.cutoff) {
+        if (before <= draw.cutoff && draw.cutoff < before + mass) {
+          draw.prefix = before;
+          draw.tile = tile;
+        }
+        __syncthreads();
+        break;
+      }
+    }
+    return draw;
+  }
+
+  auto* cdf = static_cast<int64_t*>(scratch);
+  auto& u = cdf[num_tiles];
+
+  if (tx < num_tiles) cdf[tx] = partial[tx];
+  __syncthreads();
+  if (tx == 0) {
+    int64_t total = 0;
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+      total += cdf[i];
+      cdf[i] = total;
+    }
+    u = sampling::ChainDrawCutoff(coin, total);
+  }
+  __syncthreads();
+
+  uint32_t lo = 0;
+  uint32_t hi = num_tiles;
+  while (lo < hi) {
+    const uint32_t mid = (lo + hi) >> 1;
+    if (cdf[mid] > u) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return {u, lo > 0 ? cdf[lo - 1] : 0, lo};
+}
+
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, bool DETERMINISTIC>
 __global__ void __launch_bounds__(BLOCK_THREADS) SparseChainVerifyDrawKernel(SparseChainInputs a) {
   constexpr uint32_t TILE_SIZE = BLOCK_THREADS * VEC_SIZE;
@@ -268,45 +342,19 @@ __global__ void __launch_bounds__(BLOCK_THREADS) SparseChainVerifyDrawKernel(Spa
   auto* work = reinterpret_cast<Fixed*>(smem);
   const size_t map_off = round_up(sizeof(Fixed), static_cast<size_t>(16));
   auto* map = reinterpret_cast<float*>(smem + map_off);
-  auto* cdf = reinterpret_cast<int64_t*>(map + TILE_SIZE);
-  auto& u = cdf[a.num_tiles];
-
-  // Integer tile sums are independent of the order in which the CTAs reduce.
-  for (uint32_t i = tx; i < a.num_tiles; i += BLOCK_THREADS) {
-    cdf[i] = a.partial[static_cast<uint64_t>(b) * a.num_tiles + i];
-  }
-  __syncthreads();
-  if (tx == 0) {
-    int64_t total = 0;
-    for (uint32_t i = 0; i < a.num_tiles; ++i) {
-      total += cdf[i];
-      cdf[i] = total;
-    }
-    u = sampling::ChainDrawCutoff(coin, total);
-    work->sampled_id = static_cast<int32_t>(a.vocab_size);
-  }
-  __syncthreads();
-
-  uint32_t lo = 0;
-  uint32_t hi = a.num_tiles;
-  while (lo < hi) {
-    const uint32_t mid = (lo + hi) >> 1;
-    if (cdf[mid] > u) {
-      hi = mid;
-    } else {
-      lo = mid + 1;
-    }
-  }
+  if (tx == 0) work->sampled_id = static_cast<int32_t>(a.vocab_size);
+  const auto* partial = a.partial + static_cast<uint64_t>(b) * a.num_tiles;
+  auto draw = SelectSparseTile<BLOCK_THREADS>(partial, a.num_tiles, coin, *work, map + TILE_SIZE);
   auto load_residual = [&](uint32_t tile) {
     vec_t<float, VEC_SIZE> v;
     sparse_subtract_tile<BLOCK_THREADS, VEC_SIZE>(a, b, pool_idx, r, tile, map, v);
     return v;
   };
-  if (lo < a.num_tiles) {
-    int64_t prefix = lo > 0 ? cdf[lo - 1] : 0;
+  if (draw.tile < a.num_tiles) {
     sampling::DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, sampling::SCAN_ALGO,
                                      sampling::REDUCE_ALGO, DETERMINISTIC, false>(
-        lo, a.vocab_size, PositiveProb{}, u, load_residual(lo), prefix, work);
+        draw.tile, a.vocab_size, PositiveProb{}, draw.cutoff, load_residual(draw.tile),
+        draw.prefix, work);
   }
   int sampled = work->sampled_id;
   if (sampled == a.vocab_size) {
@@ -364,8 +412,10 @@ cudaError_t LaunchSparseChainVerify(const SparseChainInputs& inputs, bool enable
       sampling::SamplingTempStorage<BLOCK_THREADS, sampling::SCAN_ALGO, sampling::REDUCE_ALGO, int64_t>;
   const size_t map_off = round_up(sizeof(Tmp), static_cast<size_t>(16));
   const size_t cdf_off = round_up(map_off + TILE_SIZE * sizeof(float), static_cast<size_t>(16));
-  // One entry per tile plus the shared draw cutoff.
-  const size_t draw_smem = cdf_off + (static_cast<size_t>(inputs.num_tiles) + 1) * sizeof(int64_t);
+  const size_t tile_scratch = inputs.num_tiles > BLOCK_THREADS
+                                  ? sizeof(SparseTileDraw)
+                                  : (inputs.num_tiles + 1) * sizeof(int64_t);
+  const size_t draw_smem = cdf_off + tile_scratch;
 
   auto sums_kernel = SparseChainVerifySumsKernel<BLOCK_THREADS, VEC_SIZE>;
   auto draw_kernel = SparseChainVerifyDrawKernel<BLOCK_THREADS, VEC_SIZE, DETERMINISTIC>;

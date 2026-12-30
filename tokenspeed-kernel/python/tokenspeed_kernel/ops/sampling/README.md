@@ -124,6 +124,10 @@ tile masses, the scaled draw and the inclusive CDF. On SM103, where FP64
 throughput is low, they first accumulate normalized weights in signed 64-bit
 integers with 62 fractional bits (Q62). The sparse CUDA chain kernel uses
 Q62 on all architectures so it can sum tiles independently of reduction order.
+When the tile count exceeds the block's thread count, the sparse draw
+reduces the row total and scans the existing tile masses in chunks. Only the
+cutoff, winning tile and preceding mass need to survive the scan, so shared
+memory stays bounded as the vocabulary grows.
 
 Truncation loses less than one unit per weight. If the integer mass vanishes
 or the draw is within a vocabulary's worth of units of a bin boundary, these
