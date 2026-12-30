@@ -1640,12 +1640,12 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
     }
     VictimChoice newest_choice{.victim = newest};
     for (Request* request : ranked) {
-        const std::optional<ImageShortfall> shortfall = imageShortfall(*request);
-        if (!shortfall) {
+        const std::optional<ImageShortfall> image_shortfall = imageShortfall(*request);
+        if (!image_shortfall) {
             return VictimChoice{.victim = request};
         }
         if (request == newest) {
-            newest_choice.shortfall = shortfall;
+            newest_choice.shortfall = image_shortfall;
         }
     }
     return newest_choice;

@@ -1856,10 +1856,10 @@ INSTANTIATE_TEST_SUITE_P(ClosedLoopRandomTest, RetractionAbortPressureClosedLoop
                          ::testing::Values(RoleSeedRange{Role::kFused, SeedRange{0, 8}},
                                            RoleSeedRange{Role::kFused, SeedRange{8, 16}},
                                            RoleSeedRange{Role::kD, SeedRange{0, 8}}),
-                         [](const ::testing::TestParamInfo<RoleSeedRange>& info) {
-                             const std::string role = info.param.role == Role::kD ? "Decode" : "Fused";
-                             return role + "Seeds" + std::to_string(info.param.seeds.begin) + "To" +
-                                    std::to_string(info.param.seeds.end - 1);
+                         [](const ::testing::TestParamInfo<RoleSeedRange>& param_info) {
+                             const std::string role = param_info.param.role == Role::kD ? "Decode" : "Fused";
+                             return role + "Seeds" + std::to_string(param_info.param.seeds.begin) + "To" +
+                                    std::to_string(param_info.param.seeds.end - 1);
                          });
 
 }  // namespace tokenspeed::test

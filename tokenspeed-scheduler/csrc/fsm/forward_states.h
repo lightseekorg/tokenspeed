@@ -294,10 +294,10 @@ inline PrefillInfo MakePrefillInfo(const ForwardResources& resources, TokenConta
 }
 
 struct Prefilling {
-    Prefilling(ForwardResources resources, TokenContainer::Window window,
+    Prefilling(ForwardResources initial_resources, TokenContainer::Window initial_window,
                std::int32_t reserve_num_tokens_in_next_schedule_event)
-        : resources{std::move(resources)},
-          window{window},
+        : resources{std::move(initial_resources)},
+          window{initial_window},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event} {}
 
     PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
@@ -324,10 +324,10 @@ private:
 };
 
 struct PrefillDone : RestoreMarker {
-    PrefillDone(ForwardResources resources, TokenContainer::Window window,
+    PrefillDone(ForwardResources initial_resources, TokenContainer::Window initial_window,
                 std::int32_t reserve_num_tokens_in_next_schedule_event)
-        : resources{std::move(resources)},
-          window{window},
+        : resources{std::move(initial_resources)},
+          window{initial_window},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event} {}
 
     PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
@@ -345,8 +345,8 @@ private:
 };
 
 struct Decoding : RestoreMarker {
-    Decoding(ForwardResources resources, std::int32_t reserve_num_tokens_in_next_schedule_event)
-        : resources{std::move(resources)},
+    Decoding(ForwardResources initial_resources, std::int32_t reserve_num_tokens_in_next_schedule_event)
+        : resources{std::move(initial_resources)},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event} {}
 
     std::int32_t ReserveNumTokensInNextScheduleEvent() const {
@@ -462,8 +462,8 @@ struct Restoring {
 // retraction victim. Cancellation with queued forwards uses the same state
 // to retain their resources, but releases them without publishing a frontier.
 struct Finishing {
-    Finishing(ForwardResources resources, bool publish_completed_pages)
-        : resources{std::move(resources)}, publish_completed_pages{publish_completed_pages} {}
+    Finishing(ForwardResources initial_resources, bool should_publish_completed_pages)
+        : resources{std::move(initial_resources)}, publish_completed_pages{should_publish_completed_pages} {}
 
     void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
 

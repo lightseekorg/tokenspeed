@@ -170,5 +170,5 @@ INSTANTIATE_TEST_SUITE_P(Cases, PdReplayableLandingTestSuite,
                                            LandingCase{"v41_aligned_hit", true, true, false, 256, 320, 1},
                                            LandingCase{"v41_spec_width4", true, true, false, 257, 260, 4},
                                            LandingCase{"v41_window_past_hit", true, true, false, 256, 512, 1}),
-                         [](const ::testing::TestParamInfo<LandingCase>& info) { return info.param.name; });
+                         [](const ::testing::TestParamInfo<LandingCase>& param_info) { return param_info.param.name; });
 }  // namespace tokenspeed::test

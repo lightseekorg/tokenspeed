@@ -234,6 +234,7 @@ class HeaderSelfContainmentCheckerTest(unittest.TestCase):
                                 "-Wextra",
                                 "-Wnon-virtual-dtor",
                                 "-Woverloaded-virtual",
+                                "-Wshadow",
                                 "-Werror",
                                 f"-I{csrc}",
                                 "-c",
@@ -314,6 +315,18 @@ class HeaderSelfContainmentCheckerTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("FAIL bad_overloaded_virtual.h", stderr)
             bad_overload.unlink()
+
+            # Shadowing declaration in a header must fail under -Wshadow -Werror.
+            bad_shadow = _write(
+                csrc,
+                "bad_shadow.h",
+                "#pragma once\n"
+                "inline int BadShadow(int value) { int value_copy = value; { int value = 1; value_copy += value; } return value_copy; }\n",
+            )
+            rc, _, stderr = run_main(str(bad_shadow))
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL bad_shadow.h", stderr)
+            bad_shadow.unlink()
 
 
 if __name__ == "__main__":

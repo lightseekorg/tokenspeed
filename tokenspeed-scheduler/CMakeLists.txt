@@ -138,6 +138,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_PYTHON)
         OPTIONAL_COMPONENTS Development.SABIModule REQUIRED)
     nanobind_add_module(tokenspeed_scheduler_ext
         STABLE_ABI
+        NB_SUPPRESS_WARNINGS
         bindings/python_module.cpp
     )
 
@@ -399,7 +400,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wno-missing-field-initializers
         -Wnon-virtual-dtor
         -Woverloaded-virtual
+        -Wshadow
     )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Match GCC's -Wshadow coverage (constructor parameters and uncaptured
+        # lambda locals) so Clang builds catch the same regressions locally.
+        list(APPEND tokenspeed_scheduler_warning_flags -Wshadow-all)
+    endif()
     if(TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS)
         list(APPEND tokenspeed_scheduler_warning_flags -Werror)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

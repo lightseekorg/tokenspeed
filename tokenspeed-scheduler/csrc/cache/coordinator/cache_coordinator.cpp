@@ -576,12 +576,13 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
     };
     const auto refresh_route = [](Node& node) {
         auto& routes = node.routes;
-        const bool ram = routes.endpoint_ram || routes.ram_children > 0;
-        const bool disk = routes.endpoint_disk || routes.disk_children > 0;
-        if (ram == routes.ram_route && disk == routes.disk_route) return false;
-        if (node.parent) node.parent->routes.ChangeChildRoutes(routes.ram_route, routes.disk_route, ram, disk);
-        routes.ram_route = ram;
-        routes.disk_route = disk;
+        const bool has_ram_route = routes.endpoint_ram || routes.ram_children > 0;
+        const bool has_disk_route = routes.endpoint_disk || routes.disk_children > 0;
+        if (has_ram_route == routes.ram_route && has_disk_route == routes.disk_route) return false;
+        if (node.parent)
+            node.parent->routes.ChangeChildRoutes(routes.ram_route, routes.disk_route, has_ram_route, has_disk_route);
+        routes.ram_route = has_ram_route;
+        routes.disk_route = has_disk_route;
         return true;
     };
 

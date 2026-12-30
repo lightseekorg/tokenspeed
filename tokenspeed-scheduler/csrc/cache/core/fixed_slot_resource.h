@@ -76,12 +76,12 @@ SlotShape SlotShape::ListNodeOf() {
         SlotShape node{0, 0};
 
     private:
-        void* do_allocate(std::size_t bytes, std::size_t alignment) override {
-            node = SlotShape{bytes, alignment};
-            return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+        void* do_allocate(std::size_t num_bytes, std::size_t align) override {
+            node = SlotShape{num_bytes, align};
+            return std::pmr::new_delete_resource()->allocate(num_bytes, align);
         }
-        void do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) noexcept override {
-            std::pmr::new_delete_resource()->deallocate(pointer, bytes, alignment);
+        void do_deallocate(void* pointer, std::size_t num_bytes, std::size_t align) noexcept override {
+            std::pmr::new_delete_resource()->deallocate(pointer, num_bytes, align);
         }
         bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
     };

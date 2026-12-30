@@ -400,7 +400,9 @@ protected:
 };
 
 INSTANTIATE_TEST_SUITE_P(Groups, PeerSchedulerTest, ::testing::ValuesIn(kPeerCacheScenarios),
-                         [](const ::testing::TestParamInfo<PeerCacheScenario>& info) { return info.param.name; });
+                         [](const ::testing::TestParamInfo<PeerCacheScenario>& param_info) {
+                             return param_info.param.name;
+                         });
 
 TEST_P(PeerSchedulerTest, RenewedPinRequiresExactCheckpointAndEveryOriginalBlock) {
     const auto tokens = MakeAlignedTokens(8, kP);
@@ -1398,7 +1400,9 @@ protected:
 };
 
 INSTANTIATE_TEST_SUITE_P(Groups, PeerHostLandingTest, ::testing::ValuesIn(kPeerCacheScenarios),
-                         [](const ::testing::TestParamInfo<PeerCacheScenario>& info) { return info.param.name; });
+                         [](const ::testing::TestParamInfo<PeerCacheScenario>& param_info) {
+                             return param_info.param.name;
+                         });
 
 TEST_P(PeerHostLandingTest, ALandingIntoHostIsAdmittedAsAHostHit) {
     const std::vector<std::int32_t> tokens = MakeAlignedTokens(8, kP);
@@ -2627,7 +2631,7 @@ TEST(AsyncWarmLanding, ReopensForAnEvictedStateEvenWithCompleteHistory) {
     const auto fetch = reader.ReservePeerHost(lookup.lease, 4 * kP, retry);
     ASSERT_TRUE(fetch);
     ASSERT_TRUE(CacheCoordinatorTestAccess::DeviceLocationOf(coord, 2, checkpoint));
-    ASSERT_TRUE(std::ranges::none_of(fetch->destinations, [](const PeerPage& page) { return page.group_id == 2; }));
+    ASSERT_TRUE(std::ranges::none_of(fetch->destinations, [](const PeerPage& dest) { return dest.group_id == 2; }));
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coord, 2, *loc));
     Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = fetch->end_tokens});
     ASSERT_TRUE(PrefillRows(Plan(reader)).empty());

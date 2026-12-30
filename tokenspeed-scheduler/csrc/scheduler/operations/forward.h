@@ -161,8 +161,8 @@ public:
 
 private:
     struct Data {
-        Data(std::size_t columns, std::vector<std::int32_t> spans, std::vector<std::int32_t> windows)
-            : columns(columns), spans(std::move(spans)), windows(std::move(windows)) {}
+        Data(std::size_t num_columns, std::vector<std::int32_t> span_rows, std::vector<std::int32_t> window_rows)
+            : columns(num_columns), spans(std::move(span_rows)), windows(std::move(window_rows)) {}
 
         std::size_t columns;
         std::vector<std::int32_t> spans;

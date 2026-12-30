@@ -417,8 +417,9 @@ bool CacheEvictor::EvictCachedBlock(std::uint32_t group_id, CacheBlockLocation l
             if (!store_.GroupIsState(i)) {
                 return;
             }
-            if (const std::optional<CacheBlockLocation> location = store_.LocationOf(store_.DevicePool(), i, key)) {
-                EvictCachedBlockAlone(store_.Groups()[i].Id(), *location, reason, write_back_segment);
+            if (const std::optional<CacheBlockLocation> state_location =
+                    store_.LocationOf(store_.DevicePool(), i, key)) {
+                EvictCachedBlockAlone(store_.Groups()[i].Id(), *state_location, reason, write_back_segment);
             }
         });
     }

@@ -1131,8 +1131,9 @@ TEST_P(DiskTierDeepKvEventsTest, DisableDiskWithdrawsADeepHybridRoute) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Hybrid, DiskTierDeepKvEventsTest,
-                         ::testing::Values(AttnKind::kSlidingWindow, AttnKind::kState),
-                         [](const auto& info) { return info.param == AttnKind::kState ? "FullState" : "FullSwa"; });
+                         ::testing::Values(AttnKind::kSlidingWindow, AttnKind::kState), [](const auto& param_info) {
+                             return param_info.param == AttnKind::kState ? "FullState" : "FullSwa";
+                         });
 
 class DiskTierWideKvEventsTest : public DiskTierKvEventsTest {
 protected:

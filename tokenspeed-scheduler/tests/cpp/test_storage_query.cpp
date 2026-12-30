@@ -42,7 +42,7 @@ namespace tokenspeed::test {
 namespace {
 
 struct QueryPrompt {
-    QueryPrompt(std::int32_t size, std::int32_t grain) : grain{grain}, tokens(size) {
+    QueryPrompt(std::int32_t size, std::int32_t page_grain) : grain{page_grain}, tokens(size) {
         std::iota(tokens.begin(), tokens.end(), 1);
         std::vector<std::span<const std::int32_t>> pages;
         for (std::int32_t start = 0; start + grain <= size; start += grain) {

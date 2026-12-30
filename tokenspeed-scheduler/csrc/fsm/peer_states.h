@@ -42,8 +42,8 @@ struct PeerHostGrant {
     bool lookup_answered{false};
 };
 struct PeerLooking {
-    PeerLooking(AdmissionResources admission, PeerLeaseId lease, std::int64_t deadline_us)
-        : admission{std::move(admission)}, lease{std::move(lease)}, deadline_us{deadline_us} {}
+    PeerLooking(AdmissionResources initial_admission, PeerLeaseId initial_lease, std::int64_t initial_deadline_us)
+        : admission{std::move(initial_admission)}, lease{std::move(initial_lease)}, deadline_us{initial_deadline_us} {}
 
     AdmissionResources admission;
     PeerLeaseId lease;

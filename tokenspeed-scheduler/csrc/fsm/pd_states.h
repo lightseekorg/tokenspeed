@@ -65,10 +65,10 @@ struct RemotePrefilling : public Prefilling {
 // depend on how the caller dispatches (holds_alternative vs derived_from vs
 // an overload set).
 struct PrefillAwaitingResult {
-    PrefillAwaitingResult(ForwardResources resources, TokenContainer::Window window,
+    PrefillAwaitingResult(ForwardResources initial_resources, TokenContainer::Window initial_window,
                           std::int32_t reserve_num_tokens_in_next_schedule_event)
-        : resources{std::move(resources)},
-          window{window},
+        : resources{std::move(initial_resources)},
+          window{initial_window},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event} {}
 
     PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
@@ -88,10 +88,10 @@ private:
 // state, and is never scheduled; pd::DestinationReadyEvent moves it to
 // PrefillDone, whose remote decode sends the KV.
 struct PrefillAwaitingDestination {
-    PrefillAwaitingDestination(ForwardResources resources, TokenContainer::Window window,
+    PrefillAwaitingDestination(ForwardResources initial_resources, TokenContainer::Window initial_window,
                                std::int32_t reserve_num_tokens_in_next_schedule_event)
-        : resources{std::move(resources)},
-          window{window},
+        : resources{std::move(initial_resources)},
+          window{initial_window},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event} {}
 
     PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
@@ -113,7 +113,7 @@ private:
 // stopped (TransferStoppedEvent). Nothing is scheduled or published here, and
 // it is no retraction victim.
 struct PdTransferring {
-    explicit PdTransferring(ForwardResources resources) : resources{std::move(resources)} {}
+    explicit PdTransferring(ForwardResources initial_resources) : resources{std::move(initial_resources)} {}
 
     ForwardResources resources;
     // A transport stop may arrive before the last local forward result.
