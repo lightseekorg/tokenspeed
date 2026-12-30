@@ -84,6 +84,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
     gluon_route_supported,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+    _CONCENTRATED_WIDE_ROWS,
+    _LOCAL_ROUTE_MAP_ROWS,
     _ROUTE_TILE_MAX_M,
     _RouteTileConfig,
     _select_direct_stage1_prefetch_tiles,
@@ -116,6 +118,9 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
     gluon_mxfp4_moe_stage2_reduce_kernel,
+)
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale import (
+    can_gather_scale_words,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
     MXFP4_BLOCK,
@@ -427,6 +432,7 @@ def _situ_package_prefill(
         data.new_empty((rows, 0), dtype=torch.bfloat16),
         w13_weight,
         w2_weight,
+        prefer_wide=False,
         w13_mx_scale=w13_mx_scale,
         w2_mx_scale=w2_mx_scale,
         top_k=int(topk_ids.shape[1]),
@@ -2147,7 +2153,7 @@ def _package_fused_scale_routes(activation_format: str, routes: int) -> bool:
 
 
 def _package_single_chunk_sort(routes: int) -> bool:
-    """Whether a sorted-scale call sorts its routes as one chunk.
+    """Whether the staged sort runs as one chunk.
 
     The one-program histogram stays faster than the chunked sort through
     3072 routes.
@@ -2186,7 +2192,7 @@ def _package_prefill_row_representatives(
 ) -> tuple[int, ...]:
     """One row count per distinct package prefill compile variant.
 
-    Tiles, sorting mode, the BF16 sorted-scale quantize with its one-chunk
+    Tiles, weight cache policy, sorting mode, BF16 quantization with its one-chunk
     sort and histogram tile, and the stage-2 reduction follow the row count,
     and Triton keys runtime integers on divisibility by 16; any row count in
     ``[min_rows, max_rows]`` reuses one of the returned rows' binaries.
@@ -2326,6 +2332,7 @@ def _maybe_gluon_package_mxfp4_prefill(
     swiglu_beta: float,
     do_finalize: bool,
     x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
+    prefer_wide: bool,
     situ_linear_beta: float | None = None,
     expert_start: int = 0,
     global_num_experts: int | None = None,
@@ -2363,9 +2370,8 @@ def _maybe_gluon_package_mxfp4_prefill(
             "package prefill activation_format must be e2m1 or e4m3, "
             f"got {activation_format}"
         )
-    if (
-        x_quantized is not None or isinstance(hidden_states, tuple)
-    ) and activation_format != "e2m1":
+    prequantized = x_quantized is not None or isinstance(hidden_states, tuple)
+    if prequantized and activation_format != "e2m1":
         raise ValueError("prequantized package input must use the E2M1 format")
     operands = _package_prefill_operands(
         w13_weight, w2_weight, w13_mx_scale, w2_mx_scale
@@ -2499,6 +2505,19 @@ def _maybe_gluon_package_mxfp4_prefill(
         out_addend is not None and out is not None and do_finalize and not force_reduce
     )
     zero_out = fuse_scale and do_finalize and not force_reduce and not accumulate
+    # Scatter already knows which input slots this rank owns.
+    local_route_map = None
+    shape = (hidden_dim, inter_dim, n_experts, global_num_experts, top_k)
+    if (
+        not do_finalize
+        and config.wide_tiles
+        and b_layout == B_LAYOUT_GDOT128.value
+        and prequantized
+        and (prefer_wide or n_tokens in _LOCAL_ROUTE_MAP_ROWS.get(shape, ()))
+    ):
+        local_route_map = torch.empty(
+            n_tokens * top_k, device=device, dtype=torch.int32
+        )
     destination = out
     routes, q_inter, stage2_scale, out = _package_prefill_gate_up(
         hidden_states,
@@ -2519,6 +2538,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         intermediate_scale=None,
         output_k=_package_stage2_k(package_w2_scale),
         deterministic_order=False,
+        local_route_map=local_route_map,
         out=out,
         fuse_scale=fuse_scale,
         zero_out=zero_out,
@@ -2544,16 +2564,18 @@ def _maybe_gluon_package_mxfp4_prefill(
         activation_format=activation_format,
         logical_k=inter_dim,
         out_initialized=zero_out or accumulate,
+        weight_nt=config.weight_nt,
     )
     if out_addend is not None and not accumulate:
         out.add_(out_addend(None))
     if not do_finalize:
-        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
-            gluon_local_route_map,
-        )
+        if local_route_map is None:
+            from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
+                gluon_local_route_map,
+            )
 
-        expanded_idx = gluon_local_route_map(topk_ids, expert_start, n_experts)
-        return stage2_out, None, expanded_idx
+            local_route_map = gluon_local_route_map(topk_ids, expert_start, n_experts)
+        return stage2_out, None, local_route_map
     return out
 
 
@@ -2607,6 +2629,7 @@ def _package_prefill_gate_up(
     intermediate_scale: torch.Tensor | None,
     output_k: int,
     deterministic_order: bool,
+    local_route_map: torch.Tensor | None,
     out: torch.Tensor | None,
     fuse_scale: bool,
     zero_out: bool,
@@ -2617,7 +2640,8 @@ def _package_prefill_gate_up(
     ``fuse_scale`` (``_package_fuses_activation_scale``) one launch quantizes
     the tokens into sorted-route scales, and the sort runs as one chunk where
     ``_package_single_chunk_sort`` selects it; with ``zero_out`` that launch
-    also zeroes ``out``.
+    also zeroes ``out``. For prequantized inputs, ``local_route_map``
+    asks the scatter to record each owned route's original input slot.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
         gluon_moe_sorting,
@@ -2656,8 +2680,10 @@ def _package_prefill_gate_up(
             deterministic_order=deterministic_order,
             expert_start=expert_start,
             out=out,
-            single_chunk=fuse_scale and _package_single_chunk_sort(n_tokens * top_k),
+            single_chunk=(fuse_scale or local_route_map is not None)
+            and _package_single_chunk_sort(n_tokens * top_k),
             route_rank=route_rank,
+            local_route_map=local_route_map,
         )
     )
 
@@ -2736,6 +2762,7 @@ def _package_prefill_gate_up(
         a1_scale=stage1_scale,
         block_m=sort_block_m,
         num_warps=config.stage1_num_warps,
+        weight_nt=config.weight_nt,
         wide_tile=_stage1_wide_tile(
             config.wide_tiles,
             sort_block_m,
@@ -2789,6 +2816,7 @@ def _package_prefill_down(
     activation_format: str,
     logical_k: int,
     out_initialized: bool,
+    weight_nt: bool | None = None,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
 
@@ -2828,6 +2856,7 @@ def _package_prefill_down(
         input_sorted=True,
         a_format=activation_format,
         out_initialized=out_initialized,
+        weight_nt=weight_nt,
         wide_tile=_stage2_wide_tile(
             routes.wide_tiles,
             routes.block_m,
@@ -2992,6 +3021,7 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
         intermediate_scale=intermediate_scale,
         output_k=inter_dim,
         deterministic_order=True,
+        local_route_map=None,
         out=None,
         fuse_scale=False,
         zero_out=False,
@@ -3110,6 +3140,7 @@ def gluon_mxfp_dynamic_mxfp4_fused_moe(
         router_logits,
         w13_weight,
         w2_weight,
+        prefer_wide=False,
         w13_mx_scale=w13_mx_scale,
         w2_mx_scale=w2_mx_scale,
         top_k=top_k,
@@ -3291,13 +3322,110 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     and adds onto the rows it leaves there; other paths add the tensor
     ``out_addend(None)`` returns to their output.
     """
+    return _apply_precomputed_mxfp4(
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        w13_weight,
+        w2_weight,
+        assume_concentrated_routes=False,
+        w13_mx_scale=w13_mx_scale,
+        w2_mx_scale=w2_mx_scale,
+        expert_start=expert_start,
+        global_num_experts=global_num_experts,
+        do_finalize=do_finalize,
+        x_quantized=x_quantized,
+        w13_bias=w13_bias,
+        w2_bias=w2_bias,
+        out_dtype=out_dtype,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_limit=swiglu_limit,
+        swiglu_beta=swiglu_beta,
+        out=out,
+        deferred_out=deferred_out,
+        out_addend=out_addend,
+    )
+
+
+def _matches_ep4_package(weight: torch.Tensor, scale: torch.Tensor, n: int) -> bool:
+    """Require both load-time aliases to describe the current route-tile operands."""
+    aliases = _package_prefill_weights(weight, required=False)
+    if aliases is None:
+        return False
+    packed, scales = aliases
+    # Only inspect storage on materialized operands. Tensor subclasses may
+    # model devices without real storage (e.g. FakeTensor).
+    if any(
+        type(t) not in (torch.Tensor, torch.nn.Parameter) or t.is_meta
+        for t in (weight, scale, packed, scales)
+    ):
+        return False
+    # Undo preprocess.attach_prefill_aliases with views. is_set_to checks
+    # storage, offset, shape and strides without reading device data.
+    return (
+        _extract_gluon_raw_w(weight) is weight
+        and weight.shape == (64, 2048, n)
+        and weight.dtype == torch.uint8
+        and getattr(weight, "is_shuffled_for_gluon_dot", False)
+        and getattr(weight, "gluon_dot_block_k_pk", None) == 128
+        and getattr(weight, "gluon_dot_block_n", None) == 128
+        and getattr(weight, "original_k_pk", 2048) == 2048
+        and getattr(weight, "original_n", n) == n
+        and packed.shape == (64, n, 2048)
+        and packed.dtype == getattr(torch, "float4_e2m1fn_x2", torch.uint8)
+        and packed.is_contiguous()
+        and packed.view(torch.uint8).view_as(weight).is_set_to(weight)
+        and scale.dtype == scales.dtype == torch.uint8
+        and scales.shape == (64, n, 128)
+        and scales.is_contiguous()
+        and scales.data_ptr() % 4 == 0
+        and scales.view(64, n // 32, 4096).mT.is_set_to(scale)
+    )
+
+
+def _has_ep4_gdot128_aliases(
+    w13_weight: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w2_scale: torch.Tensor,
+) -> bool:
+    """Warm the same schedule that the live weight and scale views select."""
+    return _matches_ep4_package(w13_weight, w13_scale, 8192) and _matches_ep4_package(
+        w2_weight, w2_scale, 4096
+    )
+
+
+def _apply_precomputed_mxfp4(
+    hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    *,
+    assume_concentrated_routes: bool,
+    w13_mx_scale: torch.Tensor,
+    w2_mx_scale: torch.Tensor,
+    expert_start: int,
+    global_num_experts: int,
+    do_finalize: bool,
+    x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
+    w13_bias: Optional[torch.Tensor],
+    w2_bias: Optional[torch.Tensor],
+    out_dtype: torch.dtype,
+    swiglu_alpha: float,
+    swiglu_limit: float,
+    swiglu_beta: float,
+    out: torch.Tensor | None,
+    deferred_out: torch.Tensor | None,
+    out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None,
+) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
     if do_finalize and deferred_out is not None:
         raise ValueError("deferred_out requires do_finalize=False")
     if out_addend is not None and not do_finalize:
         raise ValueError("out_addend requires do_finalize=True")
     if not do_finalize and out is not None:
         raise ValueError("deferred routes take deferred_out, not out")
-    rows, hidden_dim, device, _ = _mxfp4_input_metadata(hidden_states)
+    rows, hidden_dim, device, input_dtype = _mxfp4_input_metadata(hidden_states)
     if isinstance(hidden_states, tuple):
         _resolve_mxfp4_activation(hidden_states, x_quantized)
     if topk_ids.ndim != 2:
@@ -3364,6 +3492,21 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             torch.empty((0,), dtype=torch.int32, device=device),
         )
 
+    shape = (hidden_dim, w13_raw.shape[2] // 2, num_experts, global_num_experts, top_k)
+    packed_input = hidden_states if isinstance(hidden_states, tuple) else x_quantized
+    prefer_wide = (
+        assume_concentrated_routes
+        and not do_finalize
+        and packed_input is not None
+        and topk_ids.is_contiguous()
+        and input_dtype == out_dtype == torch.bfloat16
+        and w13_bias is None
+        and w2_bias is None
+        and (swiglu_alpha, swiglu_limit, swiglu_beta) == (1.0, 0.0, 0.0)
+        and n_tokens in _CONCENTRATED_WIDE_ROWS.get(shape, ())
+        and can_gather_scale_words(packed_input[1])
+        and _has_ep4_gdot128_aliases(w13_weight, w13_mx_scale, w2_weight, w2_mx_scale)
+    )
     direct_max_m = _DECODE_MAX_M if do_finalize else _DEFERRED_DIRECT_DECODE_MAX_M
     direct_out = _maybe_precomputed_mxfp4_direct_mfma_decode(
         hidden_states,
@@ -3376,7 +3519,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         w2_bias=w2_bias,
         out_dtype=out_dtype,
         max_m=direct_max_m,
-        route_tile_max_m=0 if do_finalize else _ROUTE_TILE_MAX_M,
+        route_tile_max_m=0 if do_finalize or prefer_wide else _ROUTE_TILE_MAX_M,
         precomputed_topk_weights=topk_weights,
         precomputed_topk_ids=topk_ids,
         swiglu_alpha=swiglu_alpha,
@@ -3398,6 +3541,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         topk_weights,
         w13_weight,
         w2_weight,
+        prefer_wide=prefer_wide,
         w13_mx_scale=w13_mx_scale,
         w2_mx_scale=w2_mx_scale,
         top_k=int(top_k),

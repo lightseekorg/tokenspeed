@@ -78,6 +78,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
         block_size=width - 1,
         target_layer_ids=[0],
         hidden_size=64,
+        aux_stream=None,
         markov_projection=projection,
         markov_embedding=embedding,
         markov_head=DSparkVanillaMarkov(embedding, projection),

@@ -1,0 +1,103 @@
+name: FutureTensor build
+
+on:
+  pull_request:
+    paths:
+      - "tokenspeed-futuretensor/**"
+      - ".github/scripts/futuretensor-release.py"
+      - ".github/workflows/futuretensor-build.yml"
+      - ".github/workflows/release-tokenspeed-futuretensor.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tokenspeed-futuretensor/**"
+      - ".github/scripts/futuretensor-release.py"
+      - ".github/workflows/futuretensor-build.yml"
+      - ".github/workflows/release-tokenspeed-futuretensor.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: futuretensor-build-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-wheel:
+    name: Build wheels (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build wheels
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        env:
+          CIBW_BUILD: "cp311-manylinux_* cp312-manylinux_*"
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_BEFORE_ALL: dnf install -y gcc-toolset-13 ninja-build
+          CIBW_ENVIRONMENT: >-
+            CC=/opt/rh/gcc-toolset-13/root/usr/bin/gcc
+            CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++
+        with:
+          package-dir: tokenspeed-futuretensor
+          output-dir: dist/futuretensor
+
+      - name: Build compatibility-name wheels
+        run: |
+          python .github/scripts/futuretensor-release.py alias \
+            --package-dir tokenspeed-futuretensor \
+            --source-dir dist/futuretensor \
+            --target-dir dist/tokenspeed-futuretensor
+
+      - name: Check wheels
+        run: |
+          python -m pip install --upgrade twine abi3audit
+          python -m twine check dist/futuretensor/*.whl dist/tokenspeed-futuretensor/*.whl
+          abi3audit --strict \
+            dist/futuretensor/*-cp312-abi3-*.whl dist/tokenspeed-futuretensor/*-cp312-abi3-*.whl
+
+  build-sdist:
+    name: Build source distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build source distributions
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build --sdist --outdir dist/futuretensor tokenspeed-futuretensor
+          python .github/scripts/futuretensor-release.py alias \
+            --package-dir tokenspeed-futuretensor \
+            --source-dir dist/futuretensor \
+            --target-dir dist/tokenspeed-futuretensor
+          python -m twine check dist/futuretensor/*.tar.gz dist/tokenspeed-futuretensor/*.tar.gz

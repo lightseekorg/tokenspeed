@@ -88,9 +88,23 @@ batches spanning more than `2**31` elements never wrap.
 ## Engram gate
 
 `normalized_dot_gate` uses a shared Triton kernel on NVIDIA, AMD and Ascend.
-Each program computes one normalized query–key dot product in FP32, applies
-the signed square root and sigmoid, and adds the gated value to its BF16
-residual stream. A false token mask sets the gate to zero.
+Each program owns one token row (with `int64` row base offsets) and runs a
+two-pass tiled sweep over the hidden dimension (`block_d` up to 1,024 with
+eight warps for wide rows) to avoid register spills: pass one accumulates the
+normalized query–key dot product, signed square root, and sigmoid gate in FP32
+per stream while streaming keys with `evict_first`, and pass two loads the
+shared value once across all four streams (`hc=4`) and writes the gated update
+with `evict_first`.
+
+A false token mask exits early without loading keys, weights, or values. An
+optional `out` buffer must either alias `residual` at the exact same address
+for an in-place update (skipping the residual copy on masked rows as well) or
+be memory-disjoint from all inputs; `DeepseekV41Model._run_layer` uses the
+in-place path when finishing an unreduced `V41HCPost` produces an exclusively
+owned HC buffer. Tiling the FP32 variance and dot-product sums across
+`block_d` changes the FP32 reduction order relative to a single full-width
+reduction while preserving tight FP32/BF16 accuracy. Startup warmup
+precompiles both out-of-place and in-place specializations.
 
 On Ascend 950, a V4.1 layer with Engram materializes the four-stream BF16
 residual with TileKernels mHC post before the lookup and gate. After the gate,
@@ -184,3 +198,31 @@ versus 22.8&nbsp;microseconds at 1,152 rows and 465.6&nbsp;microseconds versus
 views with a non-unit hidden stride select `torch_mhc_stream_mean` on GPUs and
 NPUs, while tensors on any other device are averaged with `residual.mean(dim=1)`
 without going through kernel selection.
+
+## Blackwell CuTe DSL mHC boundary
+
+On SM100/SM103/SM107, `prepare_mhc_decode_weight` packs a four-stream (`hc=4`)
+mHC mixer and warms the CuTe DSL `MhcBoundaryKernel`
+(`thirdparty/cute_dsl/mhc_boundary.py`) for `try_mhc_decode_boundary` (BF16
+output) and `try_mhc_decode_boundary_quantize_fp8` (group-32 FP8 output).
+Unlike the canonical-weight `try_mhc_shifted_post_pre_norm` and
+`try_mhc_shifted_post_pre_norm_quantize_fp8` entry points, these wrappers
+require the packed `int32` mixer and select only kernels declaring the
+`packed_decode_boundary` feature.
+
+The wrappers accept any positive row count: batches up to 336 rows run in a
+single wave of 16-CTA clusters, while larger batches launch a multi-wave grid
+with one cluster per tile to avoid persistent-loop register spills.
+`try_mhc_decode_boundary_quantize_fp8` supports coalesced group-32 FP8
+quantization (`quantize_mode="packed"`), direct MegaMoE routed/shared UTCCP
+scale staging (`quantize_mode="mega_moe"` with `y_fp8_out`, `y_routed_sf_out`,
+`y_shared_sf_out`, and `shared_sf_block_m`), and `store_y_bf16=False` when
+downstream FP8 consumers do not read the BF16 normalized input.
+
+The DeepSeek V4.1 model applies its own decode cutoffs on top of the kernel's
+multi-wave support: it uses single-wave packed CuTe up to 336 rows for FP8
+attention and FFN and up to 16 rows for BF16 attention. Above 336 rows, FFN
+boundaries switch to DeepGEMM's `MegaMHC`; FP8 attention with stream overlap
+uses local HC for 337–384 rows and switches to `MegaMHC` from 385 rows. Global
+row offsets are widened to `int64`, and the CuTe compile cache keys only on
+static shape, output-mode, and layout invariants.

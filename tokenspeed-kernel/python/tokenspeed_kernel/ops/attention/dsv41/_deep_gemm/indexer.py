@@ -28,8 +28,13 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexGeometry, IndexMetadata
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._deep_gemm_workspace import (
+    DeepGemmStreamWorkspace,
+)
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+_sparse_workspace = DeepGemmStreamWorkspace("paged sparse MQA")
 
 
 def _cache_row_bytes(cache_2d: torch.Tensor, page_size: int) -> int:
@@ -173,13 +178,165 @@ def clean_logits_and_block_max(
 
 
 @triton.jit(
+    do_not_specialize=["x_stride", "len_stride", "capacity", "s_stride"],
+    do_not_specialize_on_alignment=["len_ptr"],
+)
+def _block_max_from_logits(
+    x_ptr,
+    len_ptr,
+    s_ptr,
+    e_ptr,
+    x_stride,
+    len_stride,
+    capacity,
+    s_stride,
+    blocks: tl.constexpr,
+    aligned_16b: tl.constexpr,
+    vec_align: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    end = tl.minimum(
+        tl.maximum(tl.load(len_ptr + row * len_stride.to(tl.int64)).to(tl.int64), 0),
+        capacity.to(tl.int64),
+    )
+    block = tile * blocks + tl.arange(0, blocks).to(tl.int64)
+    tile_start = tile * (blocks * 8)
+    x_row_stride = tl.multiple_of(x_stride, vec_align) if aligned_16b else x_stride
+    s_row_stride = tl.multiple_of(s_stride, vec_align) if aligned_16b else s_stride
+    x_row = x_ptr + row * x_row_stride
+    s_row = s_ptr + row * s_row_stride
+    if tile_start + blocks * 8 <= end:
+        raw_flat = tl.arange(0, blocks * 8)
+        flat = (
+            tl.max_contiguous(tl.multiple_of(raw_flat, vec_align), blocks * 8)
+            if aligned_16b
+            else raw_flat
+        )
+        values = tl.load(x_row + tile_start + flat)
+        maxima = tl.max(
+            tl.reshape(values, (blocks, 8)),
+            axis=1,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
+        maxima = tl.where(
+            (end > 0) & (block == (end - 1) // 8) & (maxima > -float("inf")),
+            float("inf"),
+            maxima,
+        ).to(tl.float32)
+    elif tile_start < end:
+        raw_flat = tl.arange(0, blocks * 8)
+        flat = (
+            tl.max_contiguous(tl.multiple_of(raw_flat, vec_align), blocks * 8)
+            if aligned_16b
+            else raw_flat
+        )
+        pos = tile_start + flat.to(tl.int64)
+        values = tl.load(x_row + pos, mask=pos < end, other=-float("inf"))
+        maxima = tl.max(
+            tl.reshape(values, (blocks, 8)),
+            axis=1,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
+        maxima = tl.where(
+            (end > 0) & (block == (end - 1) // 8) & (maxima > -float("inf")),
+            float("inf"),
+            maxima,
+        ).to(tl.float32)
+    else:
+        maxima = tl.full((blocks,), -float("inf"), tl.float32)
+    tl.store(s_row + block, maxima, mask=block < s_stride)
+    if tile == 0:
+        tl.store(e_ptr + row, ((end + 7) // 8).to(tl.int32))
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def block_max_from_logits(
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    capacity: int,
+    input_alignment: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute aligned 8-row block maxima and block ends read-only from logits.
+
+    Assumes live invalid pages inside ``[0, lengths[row])`` have already been
+    masked to ``-inf`` in ``values`` (e.g. via ``mask_invalid_table_pages``),
+    so no full cleaned copy of ``values`` is allocated or written.
+
+    Args:
+        values: FP32/BF16 score tensor ``[rows, >= capacity]`` with unit column
+            stride.
+        lengths: Integer ``[rows]`` visible token lengths.
+        capacity: Maximum history width in tokens.
+        input_alignment: Native selector input row alignment in bytes.
+
+    Returns:
+        Tuple ``(blocks, ends)`` where ``blocks`` is contiguous ``[rows,
+        stride]`` in ``values.dtype`` (fully initialized, including alignment
+        tails, with newest live block pinned to ``+inf`` when ``> -inf``) and
+        ``ends`` is contiguous int32 ``ceil(clamp(lengths, 0, capacity) / 8)``.
+    """
+    if (
+        values.ndim != 2
+        or values.shape[0] != lengths.numel()
+        or values.shape[1] < capacity
+        or values.stride(1) != 1
+        or values.dtype not in (torch.float32, torch.bfloat16)
+    ):
+        raise RuntimeError("DeepGEMM returned incompatible score geometry")
+    elem_bytes = values.element_size()
+    alignment = input_alignment // elem_bytes
+    stride = triton.cdiv(triton.cdiv(capacity, 8), alignment) * alignment
+    blocks = torch.empty(
+        (values.shape[0], stride), device=values.device, dtype=values.dtype
+    )
+    ends = torch.empty(values.shape[0], device=values.device, dtype=torch.int32)
+    if values.shape[0] and capacity:
+        tile_blocks = 128
+        tiles = triton.cdiv(stride, tile_blocks)
+        vec_align = max(1, 16 // elem_bytes)
+        aligned_16b = (
+            (values.stride(0) * elem_bytes) % 16 == 0
+            and values.data_ptr() % 16 == 0
+            and (stride * elem_bytes) % 16 == 0
+            and blocks.data_ptr() % 16 == 0
+        )
+        enable_pdl = pdl_enabled()
+        kernel_launcher(_block_max_from_logits, (values.shape[0], tiles))(
+            values,
+            lengths,
+            blocks,
+            ends,
+            values.stride(0),
+            lengths.stride(0),
+            capacity,
+            stride,
+            blocks=tile_blocks,
+            aligned_16b=aligned_16b,
+            vec_align=vec_align,
+            enable_pdl=enable_pdl,
+            num_warps=4,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    elif values.shape[0]:
+        ends.zero_()
+    return blocks, ends
+
+
+@triton.jit(
     do_not_specialize=["C0", "T0", "N", "NP"],
+    do_not_specialize_on_alignment=["FLAG"],
 )
 def _gather_index_pages(
     C,
     T,
     V,
     F,
+    FLAG,
     C0,
     T0,
     N,
@@ -190,8 +347,11 @@ def _gather_index_pages(
     CB: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
-    page = tl.load(T + (row // P) * T0, row < N, other=-1).to(tl.int64)
-    valid = (row < N) & (page >= 0) & (page < NP)
+    in_bounds = row < N
+    page = tl.load(T + (row // P) * T0, in_bounds, other=-1).to(tl.int64)
+    valid = in_bounds & (page >= 0) & (page < NP)
+    if tl.max((in_bounds & (valid == 0)).to(tl.int32), axis=0) > 0:
+        tl.atomic_or(FLAG, 1)
     offset = row % P
     d = tl.arange(0, 64)
     byte = offset[:, None] * 64 + d[None, :]
@@ -200,7 +360,7 @@ def _gather_index_pages(
         valid[:, None],
         other=0,
     )
-    tl.store(V + row[:, None] * 64 + d[None, :], data, (row < N)[:, None])
+    tl.store(V + row[:, None] * 64 + d[None, :], data, in_bounds[:, None])
     b = tl.arange(0, 4)
     byte = P * 64 + offset[:, None] * 4 + b[None, :]
     sf = tl.load(
@@ -209,26 +369,32 @@ def _gather_index_pages(
         other=127,
     ).to(tl.uint32)
     word = tl.sum(sf << (b[None, :] * 8), 1)
-    tl.store(F + row, word.to(tl.int32), row < N)
+    tl.store(F + row, word.to(tl.int32), in_bounds)
 
 
 @triton.jit(
     do_not_specialize=["cache_stride_vec", "table_stride", "num_pages"],
-    do_not_specialize_on_alignment=["table_ptr"],
+    do_not_specialize_on_alignment=["table_ptr", "invalid_flag_ptr"],
 )
 def _gather_index_pages_i32(
     cache_ptr,
     table_ptr,
     data_ptr,
     scales_ptr,
+    invalid_flag_ptr,
     cache_stride_vec,
     table_stride,
     num_pages,
     page_size: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     logical_page = tl.program_id(0).to(tl.int64)
     physical_page = tl.load(table_ptr + logical_page * table_stride).to(tl.int64)
     valid = (physical_page >= 0) & (physical_page < num_pages)
+    if (physical_page < 0) | (physical_page >= num_pages):
+        tl.atomic_or(invalid_flag_ptr, 1)
     # Clamp invalid page IDs to 0 before scaling so INT64_MAX cannot overflow.
     safe_page = tl.where(valid, physical_page, 0)
     cache_i32 = cache_ptr.to(tl.pointer_type(tl.int32))
@@ -248,23 +414,35 @@ def _gather_index_pages_i32(
     )
     dst_scales_base = scales_ptr + logical_page * page_size
     tl.store(dst_scales_base + scale_offs, scales)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
-def gather_index_pages(
+def gather_index_pages_with_invalid_flag(
     cache: torch.Tensor, pages: torch.Tensor, page_size: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather validated FP4 pages into uint8 [rows,64] and int32 [rows] scales.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather FP4 index pages and report whether any gathered page is invalid.
 
-    The caller supplies uint8 [pages,4352] cache with contiguous page bytes
-    or a strided [pages,64,68] field and an integer [logical_pages] table on
-    the same device. page_size is 64.
-    Page zero is valid. Invalid pages yield zero payload and 127 scale bytes.
-    Each call reads current cache bytes, including padded or strided pages.
+    Page zero is valid. Invalid pages (outside ``[0, cache.shape[0])``) yield
+    zero payload, 127 scale bytes, and set ``has_invalid`` to 1 without an
+    extra table pass.
+
+    Args:
+        cache: Uint8 ``[pages, 4352]`` or strided ``[pages, 64, 68]`` cache.
+        pages: Integer ``[logical_pages]`` table on ``cache.device``.
+        page_size: Tokens per page (64).
+
+    Returns:
+        Tuple ``(data, scales, has_invalid)`` where ``data`` is uint8
+        ``[rows, 64]``, ``scales`` is int32 ``[rows]``, and ``has_invalid`` is
+        a 0D int32 tensor on ``cache.device`` (1 if any entry in ``pages`` is
+        out of range, else 0).
     """
     num_logical_pages = pages.numel()
     count = num_logical_pages * page_size
     data = torch.empty((count, 64), dtype=torch.uint8, device=cache.device)
     scales = torch.empty((count,), dtype=torch.int32, device=cache.device)
+    has_invalid = torch.zeros((), dtype=torch.int32, device=cache.device)
     if count:
         row_stride = cache.stride(1) if cache.ndim == 3 else 68
         byte_stride = cache.stride(-1)
@@ -279,16 +457,20 @@ def gather_index_pages(
             and (page_size & (page_size - 1)) == 0
         )
         if vector_aligned:
+            enable_pdl = pdl_enabled()
             _gather_index_pages_i32[(num_logical_pages,)](
                 cache,
                 pages,
                 data,
                 scales,
+                has_invalid,
                 cache.stride(0) // 16,
                 pages.stride(0),
                 cache.shape[0],
                 page_size=page_size,
+                enable_pdl=enable_pdl,
                 num_warps=2,
+                **({"launch_pdl": True} if enable_pdl else {}),
             )
         else:
             _gather_index_pages[(triton.cdiv(count, 32),)](
@@ -296,6 +478,7 @@ def gather_index_pages(
                 pages,
                 data,
                 scales,
+                has_invalid,
                 cache.stride(0),
                 pages.stride(0),
                 count,
@@ -306,6 +489,21 @@ def gather_index_pages(
                 byte_stride,
                 num_warps=4,
             )
+    return data, scales, has_invalid
+
+
+def gather_index_pages(
+    cache: torch.Tensor, pages: torch.Tensor, page_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather validated FP4 pages into uint8 [rows,64] and int32 [rows] scales.
+
+    The caller supplies uint8 [pages,4352] cache with contiguous page bytes
+    or a strided [pages,64,68] field and an integer [logical_pages] table on
+    the same device. page_size is 64.
+    Page zero is valid. Invalid pages yield zero payload and 127 scale bytes.
+    Each call reads current cache bytes, including padded or strided pages.
+    """
+    data, scales, _ = gather_index_pages_with_invalid_flag(cache, pages, page_size)
     return data, scales
 
 
@@ -388,6 +586,16 @@ def _mask_candidate_logits(
     tl.store(SCORES + row * S0 + i, score, i < WIDTH)
 
 
+def _sparse_metadata(api, context, table, requests, candidates):
+    # DeepGEMM retains scheduling counters on the first call on each stream.
+    return _sparse_workspace.launch(
+        context.device,
+        lambda: api.get_paged_sparse_mqa_logits_metadata(
+            context, table, requests, 64, candidates, torch.int8, 8
+        ),
+    )
+
+
 @lru_cache(maxsize=32)
 def _warmup_sparse_mqa(api, blocks, device, enable_pdl):
     """Compile sparse metadata/scoring before capture; retain no GPU tensors."""
@@ -403,9 +611,7 @@ def _warmup_sparse_mqa(api, blocks, device, enable_pdl):
     requests = torch.arange(32, dtype=torch.int32, device=device)
     candidates = torch.zeros((32, blocks), dtype=torch.int32, device=device)
     weights = torch.zeros((32, 32), dtype=torch.bfloat16, device=device)
-    metadata = api.get_paged_sparse_mqa_logits_metadata(
-        context, table, requests, 64, candidates, torch.int8, 8
-    )
+    metadata = _sparse_metadata(api, context, table, requests, candidates)
     api.fp8_fp4_paged_sparse_mqa_logits(
         (q, scales),
         cache.as_strided((1, 64, 1, 68), (4608, 68, 68, 1)),
@@ -588,9 +794,7 @@ def _sparse_geometry(
             # A one-row broadcast slice is "contiguous" to Torch despite its zero
             # row stride. Native metadata also uses that stride as its page bound.
             table = table.clone(memory_format=torch.contiguous_format)
-        schedule = api.get_paged_sparse_mqa_logits_metadata(
-            context, table, requests, 64, sparse, torch.int8, 8
-        )
+        schedule = _sparse_metadata(api, context, table, requests, sparse)
         if index_metadata is not None:
             # Retain results and source views to keep pointer-based keys valid.
             # The schedule embeds the page mapping, so build scratch can expire.
@@ -614,4 +818,8 @@ _NORMALIZE_BLOCKS = tuple(1 << bit for bit in range(12))
 register_triton_warmup(
     _normalize_candidate_blocks,
     variants=({"BLOCK": _NORMALIZE_BLOCKS},),
+)
+register_triton_warmup(
+    _block_max_from_logits,
+    variants=({"aligned_16b": (False, True)},),
 )

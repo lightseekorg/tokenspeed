@@ -33,10 +33,10 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.sampling.draft import (
     DraftGreedyWorkspace,
-    draft_greedy_pick,
-    draft_greedy_shard_keys,
     draft_greedy_step,
     draft_greedy_workspace,
+    draft_markov_pick,
+    draft_markov_shard_keys,
     prepare_draft_anchor,
 )
 
@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.sampling.triton import dspark_markov_shard_logits
 from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import all_gather_single
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -237,33 +238,49 @@ class DSpark(DFlash):
         anchors: torch.Tensor,
         next_tokens: torch.Tensor,
     ) -> None:
-        """Greedy steps over this rank's shard: one key per row, then every rank's best."""
+        """Greedy steps over this rank's shard: one key per row, then every rank's best.
+
+        Each step records the tokens of the step before (the anchors first),
+        adds their Markov bias to its shard logits and keys each row; the
+        group's MAX of the keys is the step's draw.
+        """
         start = int(self.lm_head.shard_indices.org_vocab_start_index)
         columns = int(block_logits.shape[-1])
         rows = int(next_tokens.shape[0])
+        table = self.markov_head.markov_w1.weight
+        weight = self.markov_head.markov_w2.weight
+        # Added vocabulary columns past the Markov head take no bias.
+        projection = weight[start : min(start + columns, weight.shape[0])]
+        previous = anchors
+        for k in range(1, self.spec_num_tokens):
+            keys = draft_markov_shard_keys(
+                block_logits[k - 1],
+                previous,
+                table,
+                projection,
+                self._greedy_workspace,
+                vocab_start=start,
+                tokens_out=next_tokens[:, k - 1],
+                out=self._greedy_keys[:rows],
+            )
+            previous = self._exchange_greedy_keys(keys)
+        draft_markov_pick(previous, out=next_tokens[:, -1])
+
+    def _exchange_greedy_keys(self, keys: torch.Tensor) -> torch.Tensor:
+        """Every rank's greedy keys of a step, as ``[R, rows]`` key rows.
+
+        The group's word MAX reduces them in place (one row) where the backend
+        prepared one; otherwise every rank's keys are gathered.
+        """
+        processor = self.logits_processor
+        rows = keys.shape[0]
+        if get_global_backend().try_word_max(keys, processor.tp_group):
+            return keys.view(1, rows)
         # The one-hop exchange moves 16-byte units: odd row counts send a spare key.
         width = rows + rows % 2
-        processor = self.logits_processor
-        keys = self._greedy_keys[:width]
         gathered = self._greedy_gathered_keys[: processor.tp_size * width]
-        table = self.markov_head.markov_w1.weight
-        latent = prepare_draft_anchor(table, anchors, next_tokens[:, 0])
-        for k in range(1, self.spec_num_tokens):
-            bias = self._project_step_bias(latent, start, columns)
-            draft_greedy_shard_keys(
-                block_logits[k - 1],
-                self._greedy_workspace,
-                bias=bias,
-                vocab_start=start,
-                out=keys[:rows],
-            )
-            all_gather_single(gathered, keys, processor.tp_group)
-            last = k == self.spec_num_tokens - 1
-            draft_greedy_pick(
-                gathered.view(processor.tp_size, width)[:, :rows],
-                out=next_tokens[:, k],
-                next_embedding=None if last else (table, latent),
-            )
+        all_gather_single(gathered, self._greedy_keys[:width], processor.tp_group)
+        return gathered.view(processor.tp_size, width)[:, :rows]
 
     def _sampled_shard_walk(
         self, block_logits: torch.Tensor, next_tokens: torch.Tensor
@@ -321,9 +338,11 @@ class DSpark(DFlash):
         if self._greedy_keys is not None:
             # The gathered walk's projection, so the shard has its dtype and columns.
             logits = self.logits_processor._project_logits(flat, head, None)
-        else:
-            weight = head.weight
-            logits = torch.matmul(flat.to(weight.dtype), weight[:num_org].T)
+            # Each greedy step reads its position's rows in place, a position
+            # apart: no transposed copy of the block.
+            return logits.view(rows, positions, num_org).transpose(0, 1)
+        weight = head.weight
+        logits = torch.matmul(flat.to(weight.dtype), weight[:num_org].T)
         return logits.view(rows, positions, num_org).transpose(0, 1).contiguous()
 
     def _make_step_bias_fn(self, prev_tokens: torch.Tensor):

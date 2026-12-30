@@ -1100,6 +1100,32 @@ def test_column_split_down_matches_the_full_projection_columns() -> None:
     )
 
 
+def test_ep_weight_cache_uses_global_route_density() -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import tuning
+
+    # Muse Spark EP4 keeps the same wide tile on both sides of 32 routes
+    # per expert. Only the cache policy should split the warmup families.
+    def config(rows):
+        return tuning._select_grouped_moe_config(
+            rows,
+            hidden_dim=4096,
+            inter_dim=4096,
+            stage2_k=4096,
+            num_local_experts=64,
+            num_experts=256,
+            top_k=8,
+            activation_format="e2m1",
+            do_finalize=False,
+            precomputed_routes=True,
+            swiglu_args=(1.0, 0.0, 0.0),
+            situ_linear_beta=None,
+        )
+
+    assert config(1024).weight_nt
+    assert not config(1025).weight_nt
+    assert config(1024).block_m == config(1025).block_m == 64
+
+
 def test_warmup_covers_every_row_count_in_its_range() -> None:
     g = torch.Generator(device="cuda").manual_seed(9)
     w = _experts(
@@ -1110,7 +1136,7 @@ def test_warmup_covers_every_row_count_in_its_range() -> None:
         _codes(g, EXPERTS, HIDDEN // SLICES, INTER // 2),
         _scales(g, EXPERTS, HIDDEN // SLICES, INTER // 32),
     )
-    warmup_moe_sorted_prefill(w, weight, 192, 1100)
+    warmup_moe_sorted_prefill(w, weight, 33, 1100)
     kernels = (
         moe_sorting._moe_sorting_stage1_kernel,
         moe_sorting._moe_sorting_stage2_kernel,
@@ -1121,7 +1147,25 @@ def test_warmup_covers_every_row_count_in_its_range() -> None:
         prefill_stage2.gluon_mxfp4_moe_stage2_1x2_kernel,
     )
     with assert_no_triton_compile(*kernels):
-        for rows in (192, 199, 256, 257, 300, 511, 512, 640, 1023, 1024, 1025, 1100):
+        # Cross the cache boundary at 32 experts * 32 rows / top-8.
+        for rows in (
+            33,
+            100,
+            128,
+            129,
+            192,
+            199,
+            256,
+            257,
+            300,
+            511,
+            512,
+            640,
+            1023,
+            1024,
+            1025,
+            1100,
+        ):
             routes, data, scales = _gate_up(w, rows, seed=rows)
             moe_sorted_down(
                 data,
