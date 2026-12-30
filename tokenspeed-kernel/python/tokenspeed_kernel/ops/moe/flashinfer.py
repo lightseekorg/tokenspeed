@@ -3457,19 +3457,21 @@ if platform.is_nvidia:
 
         # Precomputed routes are planned beside the quantize; the expert call runs only its GEMMs.
         routing = None
-        # FP32 weights (as an all-to-all delivers them): the plan rounds them into the BF16 the experts read.
+        # FP32 weights, as an all-to-all delivers them, which the route plan rounds into the experts' BF16.
         route_weights = None
-        if use_precomputed_topk and not is_autotuning():
+        if use_precomputed_topk:
             topk_ids = topk_ids.to(torch.int32).contiguous()
             if topk_weights.dtype == torch.float32:
                 route_weights = topk_weights.contiguous()
                 topk_weights = torch.empty_like(route_weights, dtype=torch.bfloat16)
             else:
                 topk_weights = topk_weights.to(torch.bfloat16).contiguous()
-            routing = _mxfp4_routing_slot(
-                w, x, topk_ids, topk_weights, output, do_finalize, ActivationType.Situ
-            )
+            if not is_autotuning():
+                routing = _mxfp4_routing_slot(
+                    w, x, topk_ids, topk_weights, output, do_finalize, ActivationType.Situ
+                )
             if routing is None and route_weights is not None:
+                # No plan launch (past its capacity, no routing tile, or autotuning): a cast rounds them.
                 topk_weights.copy_(route_weights)
                 route_weights = None
         if routing is not None:

@@ -372,7 +372,7 @@ def triton_mxfp8_quantize_routing(
     num_local_experts: int,
     routing: object,
     enable_pdl: bool,
-    route_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    route_weights: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``x`` to MXFP8 and fill one trtllm-gen routing slot, in one launch.
 
@@ -403,10 +403,10 @@ def triton_mxfp8_quantize_routing(
             the launch waits for its predecessor first and releases the expert
             GEMM only once every program's stores are visible, since the GEMM
             reads the tile metadata before its own wait.
-        route_weights: Optional ``(weights, out)``: contiguous FP32 route
-            weights ``[rows, top_k]``, which the plan programs round into the
-            contiguous BF16 ``out`` of the same shape for the experts. None
-            leaves the weights to the caller.
+        route_weights: ``(weights, out)``: contiguous FP32 route weights
+            ``[rows, top_k]``, which the plan programs round to nearest even
+            into the contiguous BF16 ``out`` of the same shape for the experts;
+            or None when the slot already holds the experts' weights.
 
     Returns:
         ``(x_fp8, x_scale)``: FP8 E4M3 ``[rows, hidden]`` and E8M0 scale bytes
@@ -455,6 +455,7 @@ def triton_mxfp8_quantize_routing(
         raise ValueError(
             "route weights take contiguous FP32 weights and a BF16 output shaped like the ids"
         )
+    # Without CONVERT_WEIGHTS the kernel never reads these, so the ids stand in.
     weights_in, weights_out = (
         route_weights if route_weights is not None else (topk_ids, topk_ids)
     )
