@@ -42,6 +42,7 @@ pub(crate) enum CacheWait {
     Execute = 1,
     DataParallel = 2,
     Complete = 3,
+    Idle = 4,
 }
 
 type Point = [i64; 3];

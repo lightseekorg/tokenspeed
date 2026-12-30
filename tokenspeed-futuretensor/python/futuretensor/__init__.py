@@ -2,5 +2,6 @@
 
 from futuretensor._runtime.loading import Backend
 from futuretensor._runtime.loading import safe_open
+from futuretensor._runtime.mooncake import MooncakeBackend
 
-__all__ = ["Backend", "safe_open"]
+__all__ = ["Backend", "MooncakeBackend", "safe_open"]

@@ -38,6 +38,7 @@ __all__ = [
     "gvr_decode_topk",
     "gvr_index_candidates",
     "gvr_prefill_topk",
+    "gvr_row_decode_topk",
     "has_gvr_topk",
     "warmup_gvr_prefill_topk",
 ]
@@ -50,6 +51,7 @@ _GVR_TOPK_ARCHS = frozenset(
     {ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7)}
 )
 _gvr_host = None
+gvr_workspace = None
 if current_platform().is_nvidia and current_platform().arch_version in _GVR_TOPK_ARCHS:
     from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
         gvr_topk_decode_self_sampling_host as _gvr_host,
@@ -155,6 +157,91 @@ def gvr_decode_topk(
         out,
         workspace=workspace,
         sorting="ascending" if deterministic else None,
+        **plan_args,
+    )
+    return out
+
+
+def gvr_row_decode_topk(
+    logits: torch.Tensor,
+    row_lengths: torch.Tensor,
+    *,
+    max_seq_len: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Select exact per-row top-k decode scores with self-sampling GVR.
+
+    Each row carries its own valid column count in ``row_lengths``
+    (``next_n=1``). Unlike ``gvr_decode_topk``, kernel warmup precompiles the
+    shared prefill fallback plans and the current batch shape without sweeping
+    every smaller row count down to 1. CUDA graph capture compiles each
+    captured batch's decode plan on its pre-capture eager pass, and any
+    uncaptured serving batch selects through the warmed prefill plans without
+    compiling.
+
+    Args:
+        logits: FP32 or BF16 ``[rows, columns]`` scores with unit column
+            stride, a row stride divisible by 4 (FP32) or 8 (BF16), and a
+            16-byte aligned base. Row ``r`` selects from columns
+            ``[0, row_lengths[r])``.
+        row_lengths: Contiguous int32 ``[rows]`` per-row valid counts.
+        max_seq_len: Capture-stable upper bound of every row's valid count;
+            it selects the GVR launch plan.
+        out: Contiguous, 16-byte aligned int32 ``[rows, topk]`` output.
+
+    Returns:
+        ``out``: each row's selected column indices. A row of at most ``topk``
+        valid columns receives ``0 .. n - 1`` followed by ``-1``.
+
+    Raises:
+        RuntimeError: Under CUDA graph capture, when no eager call has
+            allocated the device's workspace or compiled this batch's decode
+            plan; run one eager call before capture.
+    """
+    if logits.shape[0] == 0:
+        return out
+    workspace = gvr_workspace(logits.device)
+    pdl = pdl_enabled()
+    plan_args = dict(
+        next_n=1,
+        compress_ratio=1,
+        max_seq_len=max_seq_len,
+        deterministic=False,
+        pdl=pdl,
+    )
+    if not _gvr_host.varlen_ready(logits, out, **plan_args):
+        if is_serving():
+            row_ends = row_lengths.clamp(0, logits.shape[1])
+            return gvr_prefill_topk(
+                logits,
+                torch.zeros_like(row_ends),
+                row_ends,
+                max_row_keys=min(max_seq_len, logits.shape[1]),
+                out=out,
+                deterministic=False,
+            )
+        if not torch.cuda.is_current_stream_capturing():
+            warmup_gvr_prefill_topk(
+                out.shape[1],
+                logits.dtype,
+                logits.device,
+                pdl=pdl,
+                deterministic=False,
+            )
+    if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+        warmup_gvr_prefill_topk(
+            out.shape[1],
+            logits.dtype,
+            logits.device,
+            pdl=pdl,
+            deterministic=False,
+        )
+    _gvr_host.run_varlen(
+        logits,
+        row_lengths,
+        out,
+        workspace=workspace,
+        sorting=None,
         **plan_args,
     )
     return out

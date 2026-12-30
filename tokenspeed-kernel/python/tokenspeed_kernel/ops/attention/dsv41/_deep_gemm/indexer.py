@@ -28,8 +28,13 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexGeometry, IndexMetadata
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._deep_gemm_workspace import (
+    DeepGemmStreamWorkspace,
+)
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+_sparse_workspace = DeepGemmStreamWorkspace("paged sparse MQA")
 
 
 def _cache_row_bytes(cache_2d: torch.Tensor, page_size: int) -> int:
@@ -581,6 +586,16 @@ def _mask_candidate_logits(
     tl.store(SCORES + row * S0 + i, score, i < WIDTH)
 
 
+def _sparse_metadata(api, context, table, requests, candidates):
+    # DeepGEMM retains scheduling counters on the first call on each stream.
+    return _sparse_workspace.launch(
+        context.device,
+        lambda: api.get_paged_sparse_mqa_logits_metadata(
+            context, table, requests, 64, candidates, torch.int8, 8
+        ),
+    )
+
+
 @lru_cache(maxsize=32)
 def _warmup_sparse_mqa(api, blocks, device, enable_pdl):
     """Compile sparse metadata/scoring before capture; retain no GPU tensors."""
@@ -596,9 +611,7 @@ def _warmup_sparse_mqa(api, blocks, device, enable_pdl):
     requests = torch.arange(32, dtype=torch.int32, device=device)
     candidates = torch.zeros((32, blocks), dtype=torch.int32, device=device)
     weights = torch.zeros((32, 32), dtype=torch.bfloat16, device=device)
-    metadata = api.get_paged_sparse_mqa_logits_metadata(
-        context, table, requests, 64, candidates, torch.int8, 8
-    )
+    metadata = _sparse_metadata(api, context, table, requests, candidates)
     api.fp8_fp4_paged_sparse_mqa_logits(
         (q, scales),
         cache.as_strided((1, 64, 1, 68), (4608, 68, 68, 1)),
@@ -781,9 +794,7 @@ def _sparse_geometry(
             # A one-row broadcast slice is "contiguous" to Torch despite its zero
             # row stride. Native metadata also uses that stride as its page bound.
             table = table.clone(memory_format=torch.contiguous_format)
-        schedule = api.get_paged_sparse_mqa_logits_metadata(
-            context, table, requests, 64, sparse, torch.int8, 8
-        )
+        schedule = _sparse_metadata(api, context, table, requests, sparse)
         if index_metadata is not None:
             # Retain results and source views to keep pointer-based keys valid.
             # The schedule embeds the page mapping, so build scratch can expire.

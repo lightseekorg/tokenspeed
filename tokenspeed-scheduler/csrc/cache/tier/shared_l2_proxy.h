@@ -23,11 +23,13 @@
 #include <cstdint>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
 #include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_types.h"
 #include "cache/tier/shared_l2.h"
 
 namespace tokenspeed {
+
+class CacheCoordinator;
 
 // A rank's proxy of a shared L2 pool: the Host entries that stand for the
 // pool pages its lookups pinned, and the operations that tell the owner what
