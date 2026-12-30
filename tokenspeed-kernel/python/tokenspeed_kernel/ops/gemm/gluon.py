@@ -1952,10 +1952,12 @@ if platform.is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
+            "m_min": frozenset({1}),
             "m_max": frozenset({_BF16_DECODE_MAX_ROWS}),
             "k_align": frozenset({_BF16_DECODE_BLOCK_K}),
             "b_layout": frozenset({"NK"}),
             "a_contiguous": frozenset({True}),
+            "a_rank": frozenset({2}),
             "b_contiguous": frozenset({True}),
             "out_contiguous": frozenset({True}),
             "out_dtype": frozenset({torch.bfloat16}),
