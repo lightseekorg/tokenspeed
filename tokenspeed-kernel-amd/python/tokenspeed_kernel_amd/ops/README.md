@@ -1900,9 +1900,9 @@ of four 1.18 times). A program takes
 row), and walks the union of their selections in 128-key tiles:
 
 1. `gluon_dsa_prefill_union_build_gfx950` builds each group's union once per
-   launch. First the entries whose slot falls in a one-in-eight hash sample
-   set the slot's bit in an 8 KB LDS sketch; those that find it set count
-   the group's repeated slots (false repeats stay under 1/64), and one
+   launch. First the entries at every eighth slot of a KV block, the sample,
+   set their slot's hashed bit in an 8 KB LDS sketch; those that find it set
+   count the group's repeated slots (false repeats stay under 1/64), and one
    reduction chooses:
    - More than one sampled entry in 16 repeats a slot: every live entry
      joins an LDS hash table (`slot << 4 | bits` words, at most a quarter
@@ -1919,16 +1919,25 @@ row), and walks the union of their selections in 128-key tiles:
      deduplicating costs the build 3-8 ps an entry, so below about 1/16
      repeated entries it costs more than it saves.
 
-   The count does not depend on the order of the atomic updates, and the
-   union's order not on the slot values or the build's timing, so pools of
-   any size reproduce the same bits. An entry's first probe is its slot's
-   Fibonacci hash, which spreads a run of consecutive slots evenly over the
-   table; each later probe is a fresh word, murmur3's finalizer of the slot
-   plus the probe number in golden-ratio steps. Double hashing (a fixed odd
-   stride on from the first word) took hundreds of probes on strided slot
-   sets (arithmetic progressions, every 64th slot): their first words fall
-   on a lattice that the strides keep landing on. Sixteen waves of a
-   program at 8 waves a SIMD (`waves_per_eu`) let two programs share a CU;
+   The count does not depend on the order of the atomic updates, and the order
+   of either list not on the slot values or the build's timing. The sample holds
+   the same keys in any blocks of the pool, so a prompt's sums round the same
+   way wherever its blocks lie, with one exception: two slots may share a bit of
+   the sketch, and which do follows the blocks. In a group whose repeats are
+   just below the limit, about 4% of the sampled entries or more, these false
+   repeats can take the count over it in some blocks and not in others.
+   Neighbouring rows of one prompt repeat far more: with the unions above, 45%
+   of a pair's entries and 70% of a group of four's. One case in that range is
+   known: a group of the last row of a prompt of 225 to about 350 tokens and the
+   first three rows of the next prompt.
+
+   An entry's first probe is its slot's Fibonacci hash, which spreads a run of
+   consecutive slots evenly over the table; each later probe is a fresh word,
+   murmur3's finalizer of the slot plus the probe number in golden-ratio steps.
+   Double hashing (a fixed odd stride on from the first word) took hundreds of
+   probes on strided slot sets (arithmetic progressions, every 64th slot): their
+   first words fall on a lattice that the strides keep landing on. Sixteen waves
+   of a program at 8 waves a SIMD (`waves_per_eu`) let two programs share a CU;
    the 4-row build otherwise took registers for one.
 2. The attention gathers each tile's 128 rows from the pool into LDS once
    for all `ROWS` rows (asynchronous buffer copies; the tile's entries reach
