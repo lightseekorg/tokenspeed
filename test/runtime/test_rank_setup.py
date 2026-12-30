@@ -800,6 +800,24 @@ def test_checkpoint_retention_leaf_distance_is_passed_when_given(flags, leaf_dis
     assert cfg.checkpoint_retention_leaf_distance == leaf_distance
 
 
+def test_short_reply_retention_requires_explicit_limits_and_in_forward_checkpoints():
+    flags = ["--model", "x", "--max-num-seqs", "8"]
+    option = "--checkpoint-retention-short-reply"
+    limits = [str(2**31 - 1), "16", "5"]
+    with pytest.raises(ValueError, match="--enable-state-checkpoint-in-forward"):
+        prepare_server_args([*flags, option, *limits])
+
+    flags.append("--enable-state-checkpoint-in-forward")
+    with pytest.raises(ValueError, match="int32"):
+        prepare_server_args([*flags, option, str(2**31), "16", "5"])
+
+    specs = _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    default = _config(prepare_server_args(flags), specs)
+    assert default.checkpoint_retention_short_reply is None
+    cfg = _config(prepare_server_args([*flags, option, *limits]), specs)
+    assert cfg.checkpoint_retention_short_reply == [2**31 - 1, 16, 5]
+
+
 @pytest.mark.parametrize(
     "flags, enabled",
     [([], False), (["--enable-state-checkpoint-in-forward"], True)],

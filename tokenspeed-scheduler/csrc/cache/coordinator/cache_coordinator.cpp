@@ -1688,6 +1688,30 @@ std::vector<CacheBlockRef> CacheCoordinator::RetainInputCheckpoint(std::span<con
     return blocks;
 }
 
+std::vector<CacheKey> CacheCoordinator::UnsharedStateKeys(std::span<const CacheBlockRef> retained,
+                                                          const ContentHash& checkpoint,
+                                                          std::uint64_t access_epoch) const {
+    if (retained.empty() || LatestStateAccessEpoch(checkpoint) != access_epoch) return {};
+    const auto state_groups = NumStateGroups();
+    const BlockPool* host = store_.HostPool();
+    std::vector<CacheKey> keys;
+    keys.reserve(state_groups);
+    for (const CacheBlockRef& block : retained) {
+        const auto group = block->OwnerPool().BoundGroup(block->Location().lcm_block_id);
+        _assert(group.has_value(), "a retained checkpoint block belongs to a group");
+        if (!GroupIsState(*group)) continue;
+        const auto& index = store_.Groups()[*group].Index();
+        const CacheKey key{.group_id = *group, .content_hash = checkpoint};
+        if (!index.CanDemoteAfterRelease(store_.DevicePool(), key, block, access_epoch) ||
+            (host && !index.CanDemoteAfterRelease(*host, key, block, access_epoch))) {
+            return {};
+        }
+        keys.push_back(key);
+        if (keys.size() == state_groups) return keys;
+    }
+    return {};
+}
+
 void CacheCoordinator::RefreshRetainedCheckpoint(std::span<CacheBlockRef> blocks, std::uint64_t request_access_epoch) {
     if (blocks.empty()) {
         return;

@@ -1133,6 +1133,20 @@ public:
         return changed;
     }
 
+    // Would releasing this request's hold leave the key unshared on this tier?
+    // The held block must still be the indexed one. A peer copy may be absent.
+    // A tier-local touch can be newer than the boundary's access epoch.
+    bool CanDemoteAfterRelease(const BlockPool& pool, const CacheKey& key, const CacheBlockRef& hold,
+                               std::uint64_t access_epoch) const {
+        const bool held_here = hold.IsOwnedBy(pool);
+        const auto* entries = findCacheEntries(pool);
+        if (!entries) return !held_here;
+        const auto entry = findEntry(*entries, key);
+        if (entry == entries->entries.end()) return !held_here;
+        if (held_here && entry->block_ref != hold) return false;
+        return entry->max_access_epoch <= access_epoch && !entry->HasOtherHolds(held_here ? 1 : 0);
+    }
+
     // Dates key's entry back to `epoch`, never forward, marks it demoted
     // (CachedBlockMetadata::demoted) and forgets its acquisition
     // (CacheCoordinator::DemoteEntries); an entry a session's demotion dated
@@ -1151,7 +1165,7 @@ public:
         const auto cleaning_holds =
             entry_it->cleaning_registration ? entry_it->cleaning_registration.use_count() - 1 : 0;
         if (entry_it->demoted || entry_it->last_access_epoch < epoch ||
-            entry_it->block_ref.use_count() > std::uint64_t{1} + write_back_holds + cleaning_holds) {
+            entry_it->HasOtherHolds(std::uint64_t{write_back_holds} + cleaning_holds)) {
             return false;
         }
         markDemoted(*cache_index, entry_it, epoch);
@@ -1494,6 +1508,9 @@ private:
         ~CacheEntry() {
             if (ranked_device_member) boundary.node().DetachDeviceMember(block_ref);
         }
+
+        // The index owns one reference in addition to the caller's known holds.
+        bool HasOtherHolds(std::uint64_t known_holds) const { return block_ref.use_count() > 1 + known_holds; }
 
         // The entry's key in by_key, fixed for its lifetime.
         const CacheKey key;

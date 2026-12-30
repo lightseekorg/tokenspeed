@@ -61,12 +61,12 @@ void validateGroupCapacityInputs(const SchedulerConfig& config, const CacheGroup
 
 CheckpointConfig SchedulerConfig::ResolveCheckpoints() const {
     const bool produces = state_checkpoint_in_forward && role != Role::kD && !disable_prefix_cache;
+    const bool demote = demote_superseded_state_checkpoints && role != Role::kD && prefix_cache_evict_policy == "lru";
     return {
         .production = {.in_forward = produces},
         .publication = {.filter_covered_endpoints = produces,
                         .drop_short_prompt_end = drop_short_prompt_end_checkpoints},
-        .retention = {.demote_superseded = demote_superseded_state_checkpoints && role != Role::kD &&
-                                           prefix_cache_evict_policy == "lru"},
+        .retention = {.demote_superseded = demote, .short_reply = checkpoint_retention_short_reply},
     };
 }
 
@@ -203,6 +203,18 @@ void SchedulerConfig::Validate() const {
     if (demote_superseded_state_checkpoints && !state_checkpoint_in_forward && role != Role::kD) {
         throw std::invalid_argument(
             "Scheduler: demote_superseded_state_checkpoints requires state_checkpoint_in_forward");
+    }
+    if (checkpoint_retention_short_reply) {
+        if (role != Role::kFused || !ResolveCheckpoints().retention.demote_superseded) {
+            throw std::invalid_argument(
+                "Scheduler: checkpoint_retention_short_reply requires fused LRU with superseded checkpoint demotion");
+        }
+        const auto [min_resume, max_extension, max_reply] = *checkpoint_retention_short_reply;
+        if (min_resume <= 0 || max_extension <= 0 || max_reply < CheckpointRetentionHints::kMinReplyTokens) {
+            throw std::invalid_argument(
+                "Scheduler: checkpoint_retention_short_reply requires positive resume and extension limits and "
+                "a reply limit of at least 2 tokens");
+        }
     }
     if (short_prefill_aging != ShortPrefillAging::kBypass && !enable_short_prefill_first &&
         prefill_scheduling_policy != PrefillSchedulingPolicyKind::kShortPrefillFirst) {

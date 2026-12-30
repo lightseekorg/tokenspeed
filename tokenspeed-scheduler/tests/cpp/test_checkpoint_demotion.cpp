@@ -84,6 +84,9 @@ TEST(CheckpointDemotionIndexTest, DemoteDatesBackNeverForwardSkipsHeldEntriesAnd
     }
     CacheBlockRef held = pool.AcquireBlock(0);
     index.Register(pool, held, Key("held"), 40, -1, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
+    EXPECT_TRUE(index.CanDemoteAfterRelease(pool, Key("held"), held, 40));
+    EXPECT_FALSE(index.CanDemoteAfterRelease(pool, Key("a"), held, 40)) << "the hold belongs to another key";
+    EXPECT_FALSE(index.CanDemoteAfterRelease(pool, Key("held"), held, 39)) << "a newer touch protects it";
     EXPECT_FALSE(index.Demote(pool, Key("held"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0))
         << "a request holds it";
 
@@ -1211,6 +1214,87 @@ TEST_F(CheckpointDemotionSuite, AFusedFinishDemotesTheCheckpointTwoTurnsBack) {
         EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 1u : 0u);
         EXPECT_EQ(ProbeResume("a-next", ANext()), 28);
         EXPECT_EQ(ProbeResume("a-fork", AFork()), 20) << "demoted, not evicted";
+    }
+}
+
+// The contender forces out one of A's checkpoints. A fork that only
+// shares 21 tokens cannot use the new checkpoint at 24.
+TEST_F(CheckpointDemotionSuite, AShortReplyKeepsTheResumedPrefixUnderPressure) {
+    role_ = Role::kFused;
+    device_pages_ = 20;
+    config_ = WithHostPackingFromDevice(MakeConfig());
+    using Limits = CheckpointRetentionHints::ShortReplyLimits;
+    const auto fork_after = [&](std::optional<Limits> limits, std::int32_t reply_tokens) {
+        config_.checkpoint_retention_short_reply = limits;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        EXPECT_EQ(Turn("a1", MakeTokens(22)), 0);
+        EXPECT_EQ(Prefill("a2", TurnTwo()), 20);
+        for (std::int32_t i = 1; i < reply_tokens; ++i) {
+            AckWriteBacks(PlanOnce());
+            SendForwardDone("a2", {901});
+        }
+        SendFinish("a2");
+        Turn("contender", MakeTokens(8, 9000));
+        return ProbeResume("fork", AFork());
+    };
+    EXPECT_EQ(fork_after(std::nullopt, 2), 0);
+    EXPECT_EQ(fork_after(Limits{20, 4, 2}, 2), 20);
+    EXPECT_EQ(fork_after(Limits{21, 4, 2}, 2), 0);
+    EXPECT_EQ(fork_after(Limits{20, 3, 2}, 2), 0);
+    EXPECT_EQ(fork_after(Limits{20, 4, 2}, 3), 0);
+}
+
+TEST_F(CheckpointDemotionSuite, AShortReplyDemotesOnlyUnsharedStateAcrossBothTiers) {
+    role_ = Role::kFused;
+    group_ids_ = {"full", "state0", "state1"};
+    window_tokens_ = 2 * kP;
+    host_pages_ = 65;
+    write_policy_ = SchedulerConfig::HostWritePolicy::kWriteBack;
+    Request prompt({.request_id = "a2", .tokens = TurnTwo()}, kP, /*awaits_bootstrap=*/false);
+    const auto hashes = prompt.PromptPrefixHashes();
+    const auto prior = Key(hashes[20 / kP - 1], 1);
+    const auto latest = Key(hashes.back(), 1);
+    const auto sibling = Key(hashes.back(), 2);
+    config_ = WithHostPackingFromDevice(MakeConfig());
+    config_.checkpoint_retention_short_reply = {20, 4, 2};
+    enum Scenario { kEligible, kDeviceReader, kHostReader, kNewerHost, kMissingWindow };
+    for (const auto scenario : {kEligible, kDeviceReader, kHostReader, kNewerHost, kMissingWindow}) {
+        SCOPED_TRACE(scenario);
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        ASSERT_EQ(Turn("a1", MakeTokens(22)), 0);
+        ASSERT_EQ(Prefill("a2", TurnTwo()), 20);
+        const auto decode = PlanOnce();
+        ASSERT_NE(FindForwardBatch(decode), nullptr);
+        SendForwardDone("a2", {901});
+        auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
+        const auto& device = SchedulerTestAccess::Pool(*scheduler_);
+        auto& host = *CacheCoordinatorTestAccess::Store(cache).HostPool();
+        const auto& states = cache.GroupPrefixIndex(1);
+        const auto& siblings = cache.GroupPrefixIndex(2);
+        const auto before = siblings.Inspect(device, sibling);
+        ASSERT_TRUE(before);
+        // A reader or a newer access in just the second State group protects all copies.
+        auto reader = host.AcquireBlock(2);
+        cache.Host().CacheHostBlock(reader, sibling, before->metadata);
+        if (scenario != kHostReader) reader.reset();
+        if (scenario == kDeviceReader) reader = siblings.Find(device, sibling);
+        if (scenario == kNewerHost) cache.Host().TouchHostKeys(std::span{&sibling, 1});
+        if (scenario == kMissingWindow) {
+            // Only the old window needs [12, 16).
+            const auto page = CacheCoordinatorTestAccess::DeviceLocationOf(cache, 3, Key(hashes[16 / kP - 1], 3));
+            ASSERT_TRUE(page);
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 3, *page));
+        }
+        SendFinish("a2");
+
+        const bool demote = scenario == kEligible;
+        EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 3u : 0u);
+        EXPECT_EQ(states.Inspect(device, latest).value().metadata.demoted, demote);
+        EXPECT_EQ(siblings.Inspect(host, sibling).value().metadata.demoted, demote);
+        const auto refreshed = states.Inspect(device, demote ? prior : latest);
+        ASSERT_TRUE(refreshed);
+        EXPECT_GT(refreshed->metadata.eviction.last_access_epoch, before->metadata.max_access_epoch);
+        EXPECT_EQ(ProbeResume("same", TurnTwo()), 24);
     }
 }
 

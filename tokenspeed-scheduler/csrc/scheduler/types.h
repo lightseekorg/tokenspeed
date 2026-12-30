@@ -22,6 +22,7 @@
 #include "cache/coordinator/eviction_policy.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -50,7 +51,20 @@ struct CheckpointPublicationRules {
     bool drop_short_prompt_end;
 };
 struct CheckpointRetentionHints {
+    static constexpr std::int32_t kMinReplyTokens = 2;
+    // Minimum resume depth, maximum checkpoint advance and maximum reply length, in tokens.
+    using ShortReplyLimits = std::array<std::int32_t, 3>;
+
     bool demote_superseded;
+    std::optional<ShortReplyLimits> short_reply;
+
+    bool PreferResumedCheckpoint(std::int32_t resume_tokens, std::int32_t extension_tokens,
+                                 std::int32_t reply_tokens) const {
+        if (!short_reply) return false;
+        const auto [min_resume, max_extension, max_reply] = *short_reply;
+        return resume_tokens >= min_resume && extension_tokens <= max_extension && reply_tokens >= kMinReplyTokens &&
+               reply_tokens <= max_reply;
+    }
 };
 struct CheckpointConfig {
     CheckpointProductionConfig production;
@@ -342,6 +356,8 @@ struct SchedulerConfig {
     // D role: maximum Submitted prompts admitted remotely into plan.remote_prefill
     // in one scheduling round (default 1; positive, > 1 for D role only).
     std::int32_t max_remote_admissions_per_round{1};
+    // Fused LRU only. Unset keeps the published checkpoint recent.
+    std::optional<CheckpointRetentionHints::ShortReplyLimits> checkpoint_retention_short_reply;
 
     // The single validation entry point for a scheduler configuration: every
     // scheduler scalar, every group's own invariants, and the cross-checks

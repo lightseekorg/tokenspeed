@@ -363,6 +363,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("prefix_cache_gds_disk_block_costs", &tokenspeed::SchedulerConfig::prefix_cache_gds_disk_block_costs)
         .def_rw("checkpoint_retention_requests", &tokenspeed::SchedulerConfig::checkpoint_retention_requests)
         .def_rw("checkpoint_retention_leaf_distance", &tokenspeed::SchedulerConfig::checkpoint_retention_leaf_distance)
+        .def_rw("checkpoint_retention_short_reply", &tokenspeed::SchedulerConfig::checkpoint_retention_short_reply)
         // P role: the most tokens a prefill chunk that cannot finish gives up
         // for whole prompts behind it (0 is off, at most half of
         // max_scheduled_tokens), and the most rounds one prompt gives way

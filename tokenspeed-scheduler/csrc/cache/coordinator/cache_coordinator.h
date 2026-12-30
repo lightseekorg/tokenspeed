@@ -188,6 +188,10 @@ public:
     // an empty hold; replayable groups need no cached window.
     std::vector<CacheBlockRef> RetainInputCheckpoint(std::span<const std::string> prefix_hashes,
                                                      std::int32_t boundary_tokens) const;
+    // State keys only, or none if another owner or a later access protects
+    // any group on either tier. Leave the request's original holds intact.
+    std::vector<CacheKey> UnsharedStateKeys(std::span<const CacheBlockRef> retained, const ContentHash& checkpoint,
+                                            std::uint64_t access_epoch) const;
     // A finishing producer makes its retained input available to the next
     // turn now. Refresh its recency without recording a prefix-cache hit or
     // changing the finishing request's session ownership.

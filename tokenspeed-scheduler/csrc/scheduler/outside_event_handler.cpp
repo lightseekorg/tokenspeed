@@ -195,8 +195,7 @@ void Scheduler::publishCompletedPages(Request& request) {
         coordinator_.MarkSupersededStateInput(ContentHash{*progress.resumed_tail_hash}, progress.access_epoch);
     }
     if (checkpoint_lineage_) {
-        demoteSupersededCheckpoint(progress);
-        recordCheckpointPublication(progress);
+        finishStateCheckpoint(progress, request.GeneratedTokens());
     }
     coordinator_.RefreshRetainedCheckpoint(progress.retained_input_checkpoint, progress.access_epoch);
     if (!config_.StreamsDeviceCacheToHost()) {
@@ -368,16 +367,10 @@ bool Scheduler::finishCheckpointIsDead(const Request& request, const fsm::CacheP
 }
 
 void Scheduler::demoteSupersededCheckpoint(const fsm::CacheProgress& progress) {
-    // GDS owns logical retention on both tiers, including pending stores.
-    if (!checkpoints_.retention.demote_superseded) return;
     const std::int32_t page = coordinator_.PrefixGranularity();
     const std::int32_t checkpoint = progress.published_state_checkpoint_tokens;
     const std::int32_t resumed = progress.resume_tokens;
     const std::span<const std::string> chain(progress.prefix_hashes);
-    if (checkpoint <= resumed || checkpoint / page > static_cast<std::int32_t>(chain.size()) || resumed <= 0 ||
-        resumed % page != 0) {
-        return;  // no checkpoint past a page boundary the request resumed from
-    }
     // R's publication, when R is a recorded in-forward checkpoint, names
     // where R's request resumed. The chain hash at R fixes every page before
     // it, so that boundary lies on this request's chain too.
@@ -407,24 +400,42 @@ void Scheduler::demoteSupersededCheckpoint(const fsm::CacheProgress& progress) {
     const std::array<std::int32_t, 2> kept_boundaries{resumed, checkpoint};
     const std::vector<CacheKey> keys =
         coordinator_.BoundaryCheckpointKeys(chain.first(static_cast<std::size_t>(superseded / page)), kept_boundaries);
-    std::int32_t demoted = coordinator_.DemoteEntries(keys);
-    // Under the write-back policy an eviction may still be carrying one of
-    // them to the Host: it lands demoted as well.
-    demoted += tier_transfers_.DemoteInFlightEvictions(keys);
-    demoted_checkpoint_entries_ += static_cast<std::uint64_t>(demoted);
+    demoteCheckpointEntries(keys);
 }
 
-void Scheduler::recordCheckpointPublication(const fsm::CacheProgress& progress) {
+void Scheduler::demoteCheckpointEntries(std::span<const CacheKey> keys) {
+    demoted_checkpoint_entries_ += static_cast<std::uint64_t>(coordinator_.DemoteEntries(keys));
+    // Under the write-back policy an eviction may still be carrying one of
+    // them to the Host: it lands demoted as well.
+    demoted_checkpoint_entries_ += static_cast<std::uint64_t>(tier_transfers_.DemoteInFlightEvictions(keys));
+}
+
+void Scheduler::finishStateCheckpoint(fsm::CacheProgress& progress, std::int32_t generated_tokens) {
     const std::int32_t page = coordinator_.PrefixGranularity();
     const std::int32_t checkpoint = progress.published_state_checkpoint_tokens;
-    const std::int32_t resumed = progress.resume_tokens;
-    if (checkpoint <= resumed || checkpoint / page > static_cast<std::int32_t>(progress.prefix_hashes.size())) {
+    const auto pages = static_cast<std::size_t>(checkpoint / page);
+    if (checkpoint <= progress.resume_tokens || checkpoint % page != 0 || pages > progress.prefix_hashes.size()) {
         return;  // no in-forward checkpoint past the point it resumed from
     }
-    checkpoint_lineage_->RecordPublication(
-        ContentHash{progress.prefix_hashes[static_cast<std::size_t>(checkpoint / page) - 1]},
-        CheckpointLineage::Publication{.resumed_tokens = resumed % page == 0 ? resumed : 0,
-                                       .access_epoch = progress.access_epoch});
+    const std::int32_t resumed = progress.resume_tokens % page == 0 ? progress.resume_tokens : 0;
+    if (resumed > 0) demoteSupersededCheckpoint(progress);
+    const ContentHash published{progress.prefix_hashes[pages - 1]};
+    checkpoint_lineage_->RecordPublication(published,
+                                           {.resumed_tokens = resumed, .access_epoch = progress.access_epoch});
+
+    if (!checkpoints_.retention.PreferResumedCheckpoint(resumed, checkpoint - resumed, generated_tokens) ||
+        checkpoint_lineage_->Resumes(published) != 0) {
+        return;
+    }
+    // A re-render may fork before the new checkpoint. Prefer the previous
+    // hit only while all its dependencies survive. Keep both windows intact.
+    const auto keys =
+        coordinator_.UnsharedStateKeys(progress.retained_input_checkpoint, published, progress.access_epoch);
+    if (keys.empty()) return;
+    auto previous = coordinator_.RetainInputCheckpoint(progress.prefix_hashes, resumed);
+    if (previous.empty()) return;
+    progress.retained_input_checkpoint = std::move(previous);
+    demoteCheckpointEntries(keys);
 }
 
 void Scheduler::handleEvent(const forward::UpdateReserveNumTokens& event) {
