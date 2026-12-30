@@ -36,6 +36,8 @@ import torch
 from tokenspeed_engine.scheduler import (
     AttnKind,
     CacheGroupConfig,
+    ExecutionEvent,
+    ForwardEvent,
     RequestSpec,
     Scheduler,
     SchedulerConfig,
@@ -320,6 +322,61 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert ib.all_extends_mid_chunk is False
     assert list(op.execution_slot_fresh) == [True, False]
     assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
+
+
+def _commit(scheduler: Scheduler, results: dict[str, list[int]]) -> None:
+    """Commit one forward's kept tokens per request; an empty list finishes it."""
+    event = ExecutionEvent()
+    for rid, tokens in results.items():
+        if tokens:
+            result = ForwardEvent.ExtendResult()
+            result.request_id = rid
+            result.tokens = tokens
+        else:
+            result = ForwardEvent.Finish()
+            result.request_id = rid
+        event.add_event(result)
+    scheduler.advance(event)
+
+
+def test_mean_context_len_reads_the_plans_lengths(buffers):
+    """The host's mean context length of a batch (EAGLE-Harness online
+    verify caps read it), from the plan alone: an extend row's tokens
+    through its chunk, and a decode row's committed tokens, which leave out
+    the forward in flight. A replaced batch reads its own rows on its first
+    decode; 0 when no drafter reads it."""
+    ib, runtime = buffers
+    scheduler = _scheduler(token_budget=32, mixed=False)
+
+    def stage():
+        op = scheduler.next_execution_plan().forward[0]
+        _fill(ib, runtime, op)
+        return op, ib.mean_context_len
+
+    _submit(scheduler, "a", list(range(10)))
+    _submit(scheduler, "b", list(range(100, 108)))
+    _, mean = stage()
+    assert mean == 0
+    ib.reads_mean_context_len = True
+    # Planned before the prefill's tokens land: the prompts alone.
+    first, mean = stage()
+    assert (list(first.decode_context_lens), mean) == ([10, 8], 9)
+    _commit(scheduler, {"a": [1], "b": [2]})
+    second, mean = stage()
+    assert (list(second.decode_context_lens), mean) == ([11, 9], 10)
+    # A verify that keeps two tokens per request.
+    _commit(scheduler, {"a": [3, 4], "b": [5, 6]})
+    _, mean = stage()
+    assert mean == (13 + 11) // 2
+    # A full batch replacement: the new batch's first decode reads its own
+    # short rows, not the old batch's.
+    _commit(scheduler, {"a": [], "b": []})
+    _submit(scheduler, "c", list(range(20, 23)))
+    _submit(scheduler, "d", list(range(30, 35)))
+    prefill, mean = stage()
+    assert (prefill.num_extends(), mean) == (2, (3 + 5) // 2)
+    decode, mean = stage()
+    assert (list(decode.decode_context_lens), mean) == ([3, 5], 4)
 
 
 def test_tokens_and_extend_facts_land_intact(buffers):

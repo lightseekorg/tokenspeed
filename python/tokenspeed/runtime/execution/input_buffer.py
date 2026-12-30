@@ -48,6 +48,8 @@ from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 
 
@@ -71,6 +73,8 @@ class InputBuffers:
         reads_state_checkpoints: bool = False,
     ):
         self.device = device
+        # Whether a drafter reads mean_context_len (the executor sets it).
+        self.reads_mean_context_len = False
         # Whether the scheduler may give extend rows in-forward State
         # checkpoints (--enable-state-checkpoint-in-forward), so the batch
         # carries extend_state_checkpoint_lens (a scheduler build without the
@@ -82,6 +86,9 @@ class InputBuffers:
         self.all_extends_mid_chunk = False
         # The last staged batch's request pool rows, on the host.
         self.req_pool_indices_host: tuple[int, ...] = ()
+        # The last staged batch's mean context length, on the host
+        # (_mean_context_len; 0 when no drafter reads it).
+        self.mean_context_len = 0
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
@@ -484,6 +491,23 @@ class InputBuffers:
         )
         return decode_ids
 
+    @staticmethod
+    def _mean_context_len(
+        extend_prefix_lens: Sequence[int],
+        input_lengths: Sequence[int],
+        decode_context_lens: Sequence[int],
+    ) -> int:
+        """A batch's mean context length, from its plan alone: each extend
+        row's tokens through its chunk, and each decode row's committed
+        tokens (``ForwardBatch.decode_context_lens``), which leave out what
+        the forwards in flight accept. A performance hint, never a bound."""
+        if not input_lengths:
+            return 0
+        extends = sum(extend_prefix_lens) + sum(
+            input_lengths[: len(extend_prefix_lens)]
+        )
+        return (extends + sum(decode_context_lens)) // len(input_lengths)
+
     def stage_input_buffers(
         self,
         forward_op,
@@ -562,6 +586,10 @@ class InputBuffers:
                 for i in range(num_extends)
             )
         )
+        if self.reads_mean_context_len:
+            self.mean_context_len = self._mean_context_len(
+                extend_prefix_lens, input_lengths, forward_op.decode_context_lens
+            )
 
         if num_extends > 0:
             # Fresh bulk pinned per step (see _bulk_pinned: persistent staging races overlap scheduling).

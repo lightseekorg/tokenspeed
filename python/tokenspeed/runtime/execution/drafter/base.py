@@ -137,6 +137,14 @@ class BaseDrafter:
     # One verify and one draft projection per graph, with separate logits processors.
     supports_block_vocab_projection = False
 
+    @property
+    def reads_mean_context_len(self) -> bool:
+        """Whether the drafter reads the batch's mean context length on the
+        host (``InputBuffers.mean_context_len``), which the input buffers
+        compute only for a drafter that does (EAGLE-Harness verify caps).
+        ``ModelExecutor._check_mean_context_reader`` states where it may."""
+        return False
+
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
     supports_sparse_draft_q = False

@@ -322,6 +322,7 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
     decode.input_length = 1;
     decode.prefill_length = 6;
     decode.decode_input_id = 99;
+    decode.context_len = 7;
     decode.block_tables.emplace("full", ForwardBlockTable{full.allocator, decode_row, 0});
     PrefillOperation prefill;
     prefill.request_id = "p";
@@ -351,6 +352,7 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
               (std::vector<std::int32_t>{full.allocator.BlockTablePageIds(decode_row)[0], -1}));
     EXPECT_EQ(batch.input_ids, (std::vector<std::int32_t>{7, 8}));
     EXPECT_EQ(batch.decode_input_ids, (std::vector<std::int32_t>{99}));
+    EXPECT_EQ(batch.decode_context_lens, (std::vector<std::int32_t>{7}));
 }
 
 ForwardBatch BuildBatchAfterSourcesGoOutOfScope() {
