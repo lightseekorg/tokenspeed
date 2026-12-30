@@ -2454,7 +2454,7 @@ class MuseIrisState:
         the attention (8192) and expert (4096) reduce-scatters, the routed-sum
         one with its write-through producer, the expert TP route
         reduce-scatter, the BF16 and MXFP4 MoE-input gathers, the row gather
-        with and without a write-through source, and on CDNA4 both exit-wait
+        with and without a write-through source, and at TP4 on CDNA4 both exit-wait
         variants of the two fused launches (norm, quantization and top-k with
         the MoE-input gather; MLP boundary with the row gather).
         """
@@ -2506,7 +2506,7 @@ class MuseIrisState:
                 exit_wait=False,
                 compile_only=True,
             )
-        if current_platform().is_cdna4:
+        if current_platform().is_cdna4 and self.world_size == 4:
             fused_in = torch.empty(
                 (local_rows, 4096), dtype=torch.bfloat16, device=device
             )
@@ -2553,7 +2553,7 @@ class MuseIrisState:
                 exit_wait=False,
                 compile_only=True,
             )
-        if current_platform().is_cdna4:
+        if current_platform().is_cdna4 and self.world_size == 4:
             # The served branch is the experts' output in the producer: Triton
             # keys on whether a tensor's storage fits a 2 GiB buffer, and the
             # Iris heap may not.

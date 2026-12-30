@@ -5306,6 +5306,8 @@ def _muse_owned_mlp_boundary_allgather_worker(
                 check(case, outputs, full_s, full_b)
             state.reduce_scatter_owned_rows(prod, payload="bf16", exit_wait=True)
 
+    # Compile for the plain tensors before the capture.
+    run_fused(cases[0], exit_wait=True)
     state.row_gather_flags.fill_(2**32 - 2)
     torch.cuda.synchronize()
     dist.barrier()
