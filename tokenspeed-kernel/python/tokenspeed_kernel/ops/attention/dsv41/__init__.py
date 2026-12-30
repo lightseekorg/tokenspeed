@@ -155,6 +155,8 @@ __all__ = [
     "dspark_anchors",
     "dspark_block",
     "dspark_workspace",
+    "dspark_workspace_current",
+    "dspark_workspace_history",
     "history_pack",
 ]
 
@@ -2087,6 +2089,75 @@ def dspark_rows_multi(
     """
     _kernel("dspark_rows_multi", values)(
         values, norm_weights, norm_eps, positions, cos_sin_cache, windows, slots
+    )
+
+
+def dspark_workspace_history(
+    window: torch.Tensor,
+    page: torch.Tensor,
+    row: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Copy DSpark history rows into the prefix of a preallocated workspace.
+
+    Writes ``out[:, :history_width, :]`` in place without touching trailing
+    current-block columns so callers can overlap the history gather on an
+    auxiliary stream with stage projections on the main stream.
+
+    Args:
+        window: BF16 ``[pages, page_rows, 512]`` history field with unit column
+            stride. Page and row strides may include other fields or padding.
+        page: Integer ``[batch, history_width]`` valid history page addresses.
+        row: Integer history row addresses shaped like ``page``.
+        out: Caller-owned BF16 ``[batch, >= history_width, 512]`` workspace
+            with contiguous rows written in place.
+
+    Returns:
+        ``out``, with its history prefix populated.
+    """
+    return _kernel("dspark_workspace_history", window)(window, page, row, out)
+
+
+def dspark_workspace_current(
+    values: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    positions: torch.Tensor | None,
+    cos_sin_cache: torch.Tensor | None,
+    out: torch.Tensor,
+    history: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Encode current DSpark block rows into the suffix of ``out``.
+
+    Writes ``out[:, history : history + block_size, :]`` in place, leaving the
+    leading history columns untouched.
+
+    Args:
+        values: BF16 ``[batch * block_size, 512]`` current rows with unit
+            column stride.
+        norm_weight: Optional BF16 RMSNorm weight applied before RoPE.
+        norm_eps: RMSNorm epsilon, present exactly with ``norm_weight``.
+        positions: Integer current-row positions, given exactly with a RoPE
+            table; negative positions use position zero.
+        cos_sin_cache: Optional FP32 interleaved-tail RoPE table.
+        out: Caller-owned BF16 ``[batch, >= history + block_size, 512]``
+            workspace with contiguous rows written in place.
+        history: Non-negative leading history column count in ``out``.
+        block_size: Positive number of current rows per request.
+
+    Returns:
+        ``out``, with its current-block suffix populated.
+    """
+    return _kernel("dspark_workspace_current", values)(
+        values,
+        norm_weight,
+        norm_eps,
+        positions,
+        cos_sin_cache,
+        out,
+        history,
+        block_size,
     )
 
 
