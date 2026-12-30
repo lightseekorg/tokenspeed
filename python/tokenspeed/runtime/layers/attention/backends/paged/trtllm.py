@@ -335,14 +335,25 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
     def decode_buffer_targets(
         self, bs: int
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if self.block_decode_active:
+        if self.seq_lens_buf is None or self.page_table_buf is None:
             return None
-        return self.seq_lens_buf[:bs], self.page_table_buf[:bs]
+        entries = bs * self.decode_buffer_repeat
+        return self.seq_lens_buf[:entries], self.page_table_buf[:entries]
+
+    @property
+    def decode_buffer_repeat(self) -> int:
+        return self.block_decode_expansion
+
+    @property
+    def decode_seq_lens_floor(self) -> int:
+        return self.spec_num_tokens if self.block_decode_active else 1
 
     def publish_decode_metadata(
         self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
     ) -> None:
         self.forward_decode_metadata = self._decode_views(bs)
+        if self.block_decode_active:
+            return
         # Pure verify (and the draft's multi-token step 1) reads the prefill
         # slot. An extend/mixed draft refresh only seeds later decode steps and
         # must preserve the ragged prefill metadata built immediately before it.

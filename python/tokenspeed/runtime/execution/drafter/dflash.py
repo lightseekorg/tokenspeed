@@ -219,6 +219,22 @@ class DFlash(BaseDrafter):
     _full_verify_qlens: torch.Tensor | None = None
     _adaptive_graph_bs: int | None = None
 
+    @property
+    def supports_in_graph_decode_refresh(self) -> bool:
+        # Exact-type opt-in for DFlash and DFlash2 only; subclasses such as
+        # DFlash2Domino, DSpark, and Inkling2DSpark keep their own paths.
+        from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+
+        return type(self) in (DFlash, DFlash2)
+
+    @property
+    def supports_concurrent_state_commit(self) -> bool:
+        # Exact-type opt-in: DFlash/DFlash2 taps already wrote draft context KV
+        # during the target forward, so run() is disjoint from target state commit.
+        from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+
+        return type(self) in (DFlash, DFlash2)
+
     def __init__(
         self,
         spec_num_tokens: int,
@@ -1818,10 +1834,12 @@ class DFlash(BaseDrafter):
             )
 
         is_capturing = is_current_stream_capturing(block_positions.device)
+        in_graph_refresh = base_ctx is not None and base_ctx.in_graph_decode_refresh
         metadata_num_extends = self._block_num_extends(bs)
-        if not is_capturing:
+        if not is_capturing and not in_graph_refresh:
             # Same unified refresh the wrapper's decode path uses; a captured
-            # graph instead re-derives the block-end seq_lens in-graph.
+            # graph (or an eager decode whose metadata was refreshed in-graph)
+            # instead re-derives the block-end seq_lens in place.
             self.attn_backend.refresh_decode_metadata(
                 bs,
                 bs,

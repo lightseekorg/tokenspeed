@@ -120,6 +120,10 @@ class BaseDrafter:
     # and the scratch used to publish it.
     supports_concurrent_state_commit = False
 
+    # Opt in only when pure-decode steps can run draft metadata refresh inside
+    # _forward_step (and captured decode graphs) from persistent slot tables.
+    supports_in_graph_decode_refresh = False
+
     # Whether this drafter threads a request-token-history view into every
     # draft forward. A draft model whose config requires the history must be
     # served by a drafter that declares this, or fail at startup instead of

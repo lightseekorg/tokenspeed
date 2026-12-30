@@ -147,6 +147,10 @@ from tokenspeed.runtime.layers.attention.backends.remote_cache import (
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
 from tokenspeed.runtime.layers.attention.dsa_recovery import observe_forward_requests
+from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+    cache_field_layer_id,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     validate_scheduler_config,
     validate_state_checkpoint_in_forward,
@@ -197,7 +201,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.graph_archive import GraphArchive
 
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
-    from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
@@ -325,6 +328,25 @@ def _cache_arena_attr(pool, name: str, default):
     Every production pool is a view onto an arena; test doubles need not be.
     """
     return getattr(getattr(pool, "arena", None), name, default)
+
+
+def _cache_pool_group_ids(
+    pool,
+    published_group_ids: tuple[str, ...],
+) -> frozenset[str]:
+    """Published cache group IDs whose planned fields belong to ``pool``."""
+    if not isinstance(pool, CachePool):
+        return frozenset(published_group_ids)
+    published = set(published_group_ids)
+    first_layer = pool._field_layer_offset
+    end_layer = first_layer + pool.layer_num
+    groups = {
+        str(field.group_id)
+        for field in pool.arena.plan.fields
+        if field.group_id in published
+        and first_layer <= cache_field_layer_id(field.field_id) < end_layer
+    }
+    return frozenset(groups) if groups else frozenset(published_group_ids)
 
 
 def _autotune_cache_key(
@@ -760,8 +782,13 @@ class ModelExecutor:
     _steady_decode_key: tuple | None = None
     _published_group_ids: tuple[str, ...] = ()
     _state_group_ids_cached: tuple[str, ...] = ()
+    _target_group_ids: frozenset[str] = frozenset()
+    _draft_group_ids: frozenset[str] = frozenset()
     _cached_slot_tables_src: Mapping[str, object] | None = None
     _cached_slot_block_tables: BatchBlockTables | None = None
+    _cached_merged_target_slots_src: Mapping[str, object] | None = None
+    _cached_merged_draft_slots_src: Mapping[str, object] | None = None
+    _cached_merged_slot_tables: Mapping[str, object] | None = None
 
     def __init__(
         self,
@@ -1066,8 +1093,21 @@ class ModelExecutor:
             for spec in self._cache_runtime_contract.group_specs
             if spec.attn_kind == "state"
         )
+        self._target_group_ids: frozenset[str] = _cache_pool_group_ids(
+            self.token_to_kv_pool, self._published_group_ids
+        )
+        self._draft_group_ids: frozenset[str] = (
+            _cache_pool_group_ids(
+                self.draft_token_to_kv_pool, self._published_group_ids
+            )
+            if self.draft_attn_backend not in (None, self.attn_backend)
+            else frozenset()
+        )
         self._cached_slot_tables_src: Mapping[str, object] | None = None
         self._cached_slot_block_tables: BatchBlockTables | None = None
+        self._cached_merged_target_slots_src: Mapping[str, object] | None = None
+        self._cached_merged_draft_slots_src: Mapping[str, object] | None = None
+        self._cached_merged_slot_tables: Mapping[str, object] | None = None
 
         self._graph_support = graph_support
         self.device_module = torch.get_device_module(self.device)
@@ -1230,6 +1270,9 @@ class ModelExecutor:
         if drop_slot_table_cache:
             self._cached_slot_tables_src = None
             self._cached_slot_block_tables = None
+            self._cached_merged_target_slots_src = None
+            self._cached_merged_draft_slots_src = None
+            self._cached_merged_slot_tables = None
 
     def forget_served_inputs(self) -> None:
         """Return what dummy forwards read to its startup state; call only while no request holds a slot."""
@@ -1308,6 +1351,14 @@ class ModelExecutor:
             for spec in self._cache_runtime_contract.group_specs
             if spec.attn_kind == "state"
         )
+        self._target_group_ids = _cache_pool_group_ids(
+            token_to_kv_pool, self._published_group_ids
+        )
+        self._draft_group_ids = (
+            _cache_pool_group_ids(draft_token_to_kv_pool, self._published_group_ids)
+            if self.draft_attn_backend not in (None, self.attn_backend)
+            else frozenset()
+        )
         self._invalidate_steady_decode_state(drop_slot_table_cache=True)
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         if self.drafter is not None:
@@ -1372,11 +1423,15 @@ class ModelExecutor:
             and not self.config.prefill_only
             and not self._validate_page_ids
             and not self.config.enable_adaptive_verify
-            and self.draft_attn_backend is None
+            and (self.drafter is None or self.drafter.supports_in_graph_decode_refresh)
             and self.tree_spec is None
             and not self.runtime_states.has_request_token_history
             and self.forward_step.draft_overlap is None
             and self.attn_backend.supports_in_graph_decode_refresh()
+            and (
+                self.draft_attn_backend in (None, self.attn_backend)
+                or self.draft_attn_backend.supports_in_graph_decode_refresh()
+            )
         )
         self.forward_step.in_graph_decode_refresh_enabled = (
             self._in_graph_decode_refresh_enabled
@@ -2423,14 +2478,61 @@ class ModelExecutor:
     def _incremental_decode_slot_tables(
         self, forward_op, admission_ids: tuple[int, ...] | None
     ):
-        if self.draft_attn_backend not in (None, self.attn_backend):
-            return None
-        return (
-            self.attn_backend.prepare_incremental_decode_tables(
-                forward_op, admission_ids
-            )
-            or None
+        target_slots = self.attn_backend.prepare_incremental_decode_tables(
+            forward_op, admission_ids
         )
+        if self.draft_attn_backend in (None, self.attn_backend):
+            return target_slots or None
+        draft_slots = self.draft_attn_backend.prepare_incremental_decode_tables(
+            forward_op, admission_ids
+        )
+        if not target_slots and not draft_slots:
+            return None
+        if (
+            self._cached_merged_slot_tables is not None
+            and target_slots is self._cached_merged_target_slots_src
+            and draft_slots is self._cached_merged_draft_slots_src
+        ):
+            return self._cached_merged_slot_tables
+        has_group_sets = bool(self._target_group_ids or self._draft_group_ids)
+        target_groups = (
+            self._target_group_ids
+            if has_group_sets
+            else frozenset(self._published_group_ids)
+        )
+        draft_groups = (
+            self._draft_group_ids
+            if has_group_sets
+            else frozenset(self._published_group_ids)
+        )
+        merged: dict[str, object] = {}
+        for gid in self._published_group_ids:
+            need_target = gid in target_groups
+            need_draft = gid in draft_groups
+            if not need_target and not need_draft:
+                continue
+            in_target = target_slots is not None and gid in target_slots
+            in_draft = draft_slots is not None and gid in draft_slots
+            if need_target and not in_target:
+                continue
+            if need_draft and not in_draft:
+                continue
+            merged[gid] = target_slots[gid] if in_target else draft_slots[gid]
+        if not merged:
+            return None
+        if (
+            isinstance(target_slots, MappingProxyType)
+            and isinstance(draft_slots, MappingProxyType)
+            and all(
+                st.row_slots is None and st.row_pages is None for st in merged.values()
+            )
+        ):
+            proxy = MappingProxyType(merged)
+            self._cached_merged_target_slots_src = target_slots
+            self._cached_merged_draft_slots_src = draft_slots
+            self._cached_merged_slot_tables = proxy
+            return proxy
+        return merged
 
     @nvtx_range("sampling", color="yellow")
     def _run_sampling(
@@ -2750,6 +2852,7 @@ class ModelExecutor:
             and ctx.num_extends == 0
             and ctx.bs > 0
         ):
+            ctx.in_graph_decode_refresh = True
             ib = self.input_buffers
             width = self.runtime_states.future_input_map.shape[1]
             padded_tokens = ctx.bs * width
@@ -2785,6 +2888,14 @@ class ModelExecutor:
                 seq_lens=ib.seq_lens_buf[: ctx.bs],
                 stopped=self.runtime_states.stopped,
             )
+            if self.draft_attn_backend not in (None, self.attn_backend):
+                self.draft_attn_backend.refresh_decode_metadata_in_graph(
+                    padded_bs=ctx.bs,
+                    actual_bs_dev=actual_bs_dev,
+                    req_pool_indices=ib.req_pool_indices_buf[: ctx.bs],
+                    seq_lens=ib.seq_lens_buf[: ctx.bs],
+                    stopped=self.runtime_states.stopped,
+                )
 
         # Gather and clamp pure-decode inputs inside the forward (shared by
         # eager and captured decode) ahead of capturable grammar and embedding.

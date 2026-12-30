@@ -56,11 +56,13 @@ from tokenspeed.runtime.execution.graph_ptr_guard import (
     snapshot_graph_metadata,
     verify_graph_metadata,
 )
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.memory_delta import (
     MemoryDeltaObserver,
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import ForwardLogprobs
+from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     BatchBlockTables,
 )
@@ -77,16 +79,15 @@ from tokenspeed.runtime.utils import (
     get_available_gpu_memory,
     get_colorful_logger,
 )
+from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.layers.attention.backends.base import (
-        AttentionBackend,
         GraphStateCommit,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -453,6 +454,13 @@ class ForwardStepRunner:
         )
     """
 
+    # Class-level defaults for __new__-constructed unit-test stubs; __init__
+    # declares and initializes every instance field explicitly.
+    in_graph_decode_refresh_enabled: bool = False
+    in_graph_decode_refresh_active: bool = False
+    _published_group_ids: frozenset[str] = frozenset()
+    _last_validated_block_tables: BatchBlockTables | None = None
+
     def __init__(
         self,
         forward_func: Callable,
@@ -539,6 +547,9 @@ class ForwardStepRunner:
         )
         # Backends alias their cache_seqlens buffer. Draft backend aliases
         # the drafter-owned draft_seq_lens to keep InputBuffers read-only.
+        incremental_slot_count = (
+            config.max_req_pool_size + 1 if not config.prefill_only else 0
+        )
         with self.memory_saver_adapter.named_region("attention_state"):
             attn_backend.init_cuda_graph_state(
                 self.max_decode_bs,
@@ -549,14 +560,9 @@ class ForwardStepRunner:
                 max_tokens_per_req=self.max_tokens_per_req,
                 overlap_schedule_depth=self.overlap_schedule_depth,
                 max_extend_tokens=config.prefill_graph_max_tokens,
-                incremental_slot_count=(
-                    config.max_req_pool_size + 1
-                    if not config.prefill_only
-                    and draft_attn_backend in (None, attn_backend)
-                    else 0
-                ),
+                incremental_slot_count=incremental_slot_count,
             )
-            if draft_attn_backend is not None:
+            if draft_attn_backend not in (None, attn_backend):
                 draft_attn_backend.init_cuda_graph_state(
                     self.max_decode_bs,
                     cache_group_specs=tuple(
@@ -568,6 +574,7 @@ class ForwardStepRunner:
                     max_tokens_per_req=self.max_tokens_per_req,
                     overlap_schedule_depth=self.overlap_schedule_depth,
                     max_extend_tokens=config.prefill_graph_max_tokens,
+                    incremental_slot_count=incremental_slot_count,
                 )
 
         # One placeholder table set serves capture, the idle replay and any
@@ -661,14 +668,59 @@ class ForwardStepRunner:
             else self.device_module.Stream()
         )
         self.draft_overlap: DecodeGraphOverlap | None = None
-        if resolve_draft_overlap(
-            os.environ.get(DRAFT_GRAPH_OVERLAP_ENV),
+        overlap_setting = os.environ.get(DRAFT_GRAPH_OVERLAP_ENV)
+        if overlap_setting is None and self._can_use_full_in_graph_decode_zero_gap():
+            if self.global_rank == 0:
+                logger.info(
+                    "In-graph decode refresh and state commit cover the decode "
+                    "step; decode graphs run without draft graph overlap"
+                )
+        elif resolve_draft_overlap(
+            overlap_setting,
             self._draft_overlap_ineligibility,
             log=self.global_rank == 0,
         ):
             self.draft_overlap = DecodeGraphOverlap()
         if self.drafter is not None:
             self.drafter.decode_overlap = self.draft_overlap
+
+    def _can_use_full_in_graph_decode_zero_gap(self) -> bool:
+        """Whether full in-graph decode refresh and state commit cover this
+        speculative runner's decode step, superseding auto-enabled draft overlap."""
+        if (
+            self.disable
+            or self.drafter is None
+            or not self.drafter.supports_in_graph_decode_refresh
+            or not self.drafter.supports_concurrent_state_commit
+            or self.config.enable_adaptive_verify
+            or self.config.spec_draft_tree
+            or envs.TOKENSPEED_VALIDATE_PAGE_IDS.get()
+            or not isinstance(self.attn_backend, AttentionBackend)
+            or (
+                self.draft_attn_backend not in (None, self.attn_backend)
+                and not isinstance(self.draft_attn_backend, AttentionBackend)
+            )
+            or not isinstance(self.input_buffers, InputBuffers)
+            or self.input_buffers.ngram_previous_tokens_buf is not None
+            or (
+                self.config.grammar_backend != "none"
+                and self.capturable_grammar is None
+            )
+            or (
+                self.runtime_states is not None
+                and self.runtime_states.has_request_token_history
+            )
+            or self.attn_backend.replay_retirement_enabled()
+        ):
+            return False
+        if not self.attn_backend.supports_in_graph_decode_refresh():
+            return False
+        if (
+            self.draft_attn_backend not in (None, self.attn_backend)
+            and not self.draft_attn_backend.supports_in_graph_decode_refresh()
+        ):
+            return False
+        return True
 
     @property
     def last_graph_bs(self) -> int | None:
@@ -1136,7 +1188,8 @@ class ForwardStepRunner:
             _is_cuda_graph_phase = False
             self.in_graph_decode_refresh_active = False
             self.reset_decode_step_ctrl()
-            self.input_buffers.invalidate_steady_row_slots()
+            if isinstance(self.input_buffers, InputBuffers):
+                self.input_buffers.invalidate_steady_row_slots()
             if self.drafter is not None:
                 self.drafter.set_decode_graph_query_extent(None)
             if self.capturable_grammar is not None:

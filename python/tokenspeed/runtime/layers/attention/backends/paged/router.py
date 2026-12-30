@@ -814,6 +814,16 @@ class CacheGroupRouter(AttentionBackend):
                 self._fill_decode_stacks(
                     1, 0, {}, dummy_lens, req_pool_indices=dummy_slots
                 )
+                # Warm the 1-column dense shape used by short extend/draft
+                # metadata refreshes (source_stride=(1, 1), columns=1) so the
+                # first live short prefill never triggers a Triton JIT compile.
+                dense_one_col = {
+                    gid: torch.zeros((1, 1), dtype=torch.int32, device=self.device)
+                    for gid in self.group_ids
+                }
+                self._fill_decode_stacks(
+                    1, 1, dense_one_col, dummy_lens, req_pool_indices=dummy_slots
+                )
                 if self.supports_in_graph_decode_refresh():
                     dummy_actual_bs = torch.zeros(
                         (1,), dtype=torch.int32, device=self.device
@@ -1300,6 +1310,7 @@ class CacheGroupRouter(AttentionBackend):
         self._verify_layout = None
         self.sparse_topk.clear()
         targets = {}
+        repeats = tuple(self.leaves[gid].decode_buffer_repeat for gid in self.group_ids)
         for gid, leaf in self.leaves.items():
             pair = leaf.decode_buffer_targets(padded_bs)
             if pair is None:
@@ -1307,6 +1318,9 @@ class CacheGroupRouter(AttentionBackend):
                     f"leaf {gid!r} does not support copy-only in-graph decode refresh"
                 )
             targets[gid] = (*pair, leaf.decode_seq_lens_floor)
+        repeat_kwargs = (
+            {"target_repeats": repeats} if any(r != 1 for r in repeats) else {}
+        )
         self.stacks.fill_decode_from_slot_tables(
             padded_bs,
             actual_bs_dev,
@@ -1316,6 +1330,7 @@ class CacheGroupRouter(AttentionBackend):
             self._decode_tokens_per_req,
             targets=targets,
             max_columns=self._slot_block_tables.shape[2],
+            **repeat_kwargs,
         )
         self._decode_request_offset = 0
         self._publish_decode_locations(padded_bs, self._decode_tokens_per_req)
@@ -1391,6 +1406,13 @@ class CacheGroupRouter(AttentionBackend):
         targets = {
             gid: leaf.decode_buffer_targets(bs) for gid, leaf in self.leaves.items()
         }
+        repeats = tuple(
+            self.leaves[gid].decode_buffer_repeat if targets[gid] is not None else 1
+            for gid in self.group_ids
+        )
+        repeat_kwargs = (
+            {"target_repeats": repeats} if any(r != 1 for r in repeats) else {}
+        )
         self.stacks.fill_decode(
             bs,
             actual_bs,
@@ -1403,6 +1425,7 @@ class CacheGroupRouter(AttentionBackend):
                 if pair is not None
             },
             req_pool_indices=req_pool_indices,
+            **repeat_kwargs,
         )
         return targets
 

@@ -429,6 +429,16 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         return None
 
     @property
+    def decode_buffer_repeat(self) -> int:
+        """Row replication factor when copying into :meth:`decode_buffer_targets`.
+
+        Plain decode and causal block drafts keep one row per request (1).
+        Non-causal block drafts replicate each request's page-table row and
+        length across its ``block_decode_expansion`` positions.
+        """
+        return 1
+
+    @property
     def decode_seq_lens_floor(self) -> int:
         """The minimum the router clamps ``seq_lens`` to before copying them
         into :meth:`decode_buffer_targets`. Decode ``seq_lens`` are at least

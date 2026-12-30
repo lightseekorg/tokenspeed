@@ -233,6 +233,8 @@ class ForwardContext:
 
     # Bound only on the target forward that records a decode graph.
     graph_state_commit: GraphStateCommit | None = None
+    # True when this pure-decode forward refreshed target/draft metadata in-graph.
+    in_graph_decode_refresh: bool = False
 
     # --- spec-decode draft (drafter-attached collaborators, per forward) ---
     # Set on the draft forwards that narrow verify-shaped rows to the
