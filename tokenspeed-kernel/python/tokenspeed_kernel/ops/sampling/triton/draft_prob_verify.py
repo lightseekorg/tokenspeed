@@ -100,9 +100,10 @@ def _target_probs_top_k_kernel(
     probs = weights / tl.maximum(tl.sum(weights, axis=0), 1.0e-20)
     cumulative_before = tl.cumsum(probs) - probs
     keep = (rank_offsets < top_k) & (cumulative_before < top_p)
-    kept_weights = tl.where(keep, tl.exp(scaled_logits - max_logit), 0.0)
-    lse = max_logit + tl.log(tl.sum(kept_weights, axis=0))
-    kept_p = tl.where(keep, tl.exp(scaled_logits - lse), 0.0)
+    # At low temperatures adding log(sum) to max_logit can round away the
+    # entire normalization term in FP32. Stay in the shifted domain.
+    kept_weights = tl.where(keep, weights, 0.0)
+    kept_p = kept_weights / tl.maximum(tl.sum(kept_weights, axis=0), 1.0e-20)
 
     out_row = out_ptr + row.to(tl.int64) * out_row_stride
     tl.store(out_row + top_ids, kept_p, mask=keep)

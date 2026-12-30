@@ -324,6 +324,43 @@ def test_chain_rule_matches_the_reference_given_the_kernel_coins(device: str) ->
     assert deep > 0
 
 
+def test_chain_rule_normalizes_top_k_at_low_temperature(device: str) -> None:
+    # The scaled maximum is 2**26. Adding log(5) rounds back to that maximum
+    # in FP32, leaving five unit weights that overflow a signed Q62 scan.
+    n, pad = 2, 64
+    logits = torch.zeros(n, _BLOCK, device=device)
+    logits[:, :5] = 128.0
+    req = torch.zeros(1, dtype=torch.int32, device=device)
+    p = target_probs_from_pools(
+        logits,
+        req,
+        torch.tensor([2.0**-19], device=device),
+        torch.tensor([5], dtype=torch.int32, device=device),
+        torch.ones(1, device=device),
+        torch.empty(n, pad, dtype=torch.int32, device=device),
+        torch.empty(n, pad, device=device),
+        torch.empty_like(logits),
+        top_k_filter=True,
+        block_size=_BLOCK,
+        top_k_pad=pad,
+        num_tokens_per_req=n,
+    )
+    expected = torch.zeros_like(p)
+    expected[:, :5] = 0.2
+    torch.testing.assert_close(p, expected, rtol=1e-6, atol=0)
+
+    # Reject token 6 outside the support. The lane-1 draw of 0.5 selects ID 2.
+    q = torch.zeros(1, n, _BLOCK, device=device)
+    q[0, 0, 6] = 1.0
+    candidates = torch.tensor([[0, 6]], dtype=torch.int32, device=device)
+    seed = torch.tensor([20261112], device=device)
+    offsets = torch.tensor([3191729], device=device)
+    assert _coins(seed, offsets, torch.ones_like(req)).item() == 0.5
+    predicts, _, accepted = _run_chain(p, q, candidates, req, seed, offsets, device)
+    assert accepted.item() == 0
+    assert predicts[0].item() == 2
+
+
 def test_chain_rule_resolves_small_tail_probabilities(device: str) -> None:
     """Verify exact tail offsets and crossing-tile recovery on the shared path."""
     case = chain_tail_draws(device, fixed_coin=True, crossing_ids=(4, 5, 8))

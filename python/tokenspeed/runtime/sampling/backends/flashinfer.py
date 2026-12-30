@@ -536,9 +536,8 @@ class FlashInferSamplingBackend(SamplingBackend):
         top_ps: torch.Tensor,
     ) -> torch.Tensor:
         """Build the target law for a fixed-width verify window."""
-        # Materialized standard chain rejection has no target fallback on empty
-        # residual mass; preserve out-of-place FP32 renormalization here. The
-        # deferred chain path below adds that target fallback on uncut rows.
+        # Materialized standard chain and bitwise verification retain the second
+        # FP32 normalization. Skipping it can move a draw across a CDF boundary.
         synthetic = self.config.synthetic_acceptance_length is not None
         if (
             (synthetic or self._block_verify)

@@ -987,22 +987,41 @@ def test_chain_verify_empty_residual_uses_target_mode(backend: str) -> None:
     assert predicts[:, step].tolist() == [0, low, high, vocab - 1]
 
 
-@pytest.mark.parametrize("backend", ["cuda", "tiled"])
+@pytest.mark.parametrize("backend", ["cuda", "sparse", "tiled"])
 def test_chain_verify_resolves_small_tail_probabilities(backend: str) -> None:
     """Resolve tiny weights both within the head tile and in distant tiles."""
     case = chain_tail_draws(
         "cuda",
         fixed_coin=False,
-        crossing_ids=(4, 8, 12) if backend == "cuda" else (4, 5, 8),
+        crossing_ids=(4, 5, 8) if backend == "tiled" else (4, 8, 12),
     )
     bs, width = case.candidates.shape
     predicts = torch.full_like(case.candidates, -1)
     accepted = torch.empty(bs, dtype=torch.int32, device="cuda")
-    verify = (
-        flashinfer_chain_verify
-        if backend == "cuda"
-        else chain_speculative_sampling_target_only
-    )
+    if backend == "sparse":
+        verify = chain_speculative_sampling_sparse_q
+        # The fixture has at most six nonzero weights per draft row.
+        q, ids = case.draft[:, :-1].topk(6)
+        slots = torch.arange(-1, width - 1, device="cuda", dtype=torch.int32)
+        slots = slots.expand(q.shape[0], -1).contiguous()
+        proposal = dict(
+            draft_q=q,
+            draft_q_ids=ids.int(),
+            draft_q_slot=slots,
+            draft_q_pos=torch.full_like(slots, -1),
+            deterministic=True,
+        )
+    else:
+        verify = (
+            flashinfer_chain_verify
+            if backend == "cuda"
+            else chain_speculative_sampling_target_only
+        )
+        proposal = dict(
+            draft_probs=case.draft,
+            use_draft_prob=True,
+            reject_draft_prob_threshold=1.0,
+        )
     with recorded_triton_launches() as launched:
         verify(
             predicts=predicts.view(-1),
@@ -1012,10 +1031,8 @@ def test_chain_verify_resolves_small_tail_probabilities(backend: str) -> None:
             uniform_samples=torch.full((bs, width), 0.5, device="cuda"),
             uniform_samples_for_final_sampling=case.coins,
             target_probs=case.target,
-            draft_probs=case.draft,
-            use_draft_prob=True,
-            reject_draft_prob_threshold=1.0,
             draft_pool_indices=case.slots,
+            **proposal,
         )
     if backend == "tiled":
         assert "_triton_chain_verify_sample" in launched
@@ -1830,8 +1847,7 @@ def test_block_speculative_sampling_sparse_q_scan_rounding_never_emits_zero_prob
     assert accept_num.tolist() == [0]
     assert predicts[0].item() == 136
 
-    # The sparse chain and dense chain verifiers must apply the same last-valid
-    # fallback instead of emitting zero-probability token 255.
+    # The higher-precision chain verifiers must also select token 136.
     predicts.fill_(-1)
     accept_index.fill_(-1)
     accept_num.fill_(-1)
@@ -1881,34 +1897,51 @@ def test_block_speculative_sampling_sparse_q_scan_rounding_never_emits_zero_prob
     assert predicts[0].item() == 136
 
 
-def test_chain_speculative_sampling_empty_residual_falls_back_to_target() -> None:
-    """When FP32 q slightly exceeds a one-hot target and rejects, sample from target."""
-    bs, width, vocab, top_k, pool = 1, 4, 163840, 3, 2
-    slots = torch.tensor([1], dtype=torch.int32, device="cuda")
-    ids = torch.tensor([[0, 128, 132]], dtype=torch.int32, device="cuda")
-    # Inject a slightly >1.0 fp32 probability directly so the fallback test does
-    # not depend on softmax rounding producing an unnormalized row.
-    probs = torch.tensor(
-        [[1.0 + (2.0**-23), 0.0, 0.0]], dtype=torch.float32, device="cuda"
-    )
-
+@pytest.mark.parametrize("vocab", [64, 163840])
+def test_chain_sparse_q_matches_dense_at_cdf_boundaries(vocab: int) -> None:
+    """Resolve small weights and distinguish rounded rejections from absent proposals."""
+    bs, width, top_k = 5, 4, 58
+    pool = bs + 1
+    slots = torch.arange(1, pool, dtype=torch.int32, device="cuda")
+    candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
+    candidates[0, 1] = 6
     draft_q = torch.zeros((pool, width - 1, top_k), dtype=torch.float32, device="cuda")
-    draft_q_ids = torch.zeros(
-        (pool, width - 1, top_k), dtype=torch.int32, device="cuda"
+    draft_q_ids = (
+        torch.arange(top_k, dtype=torch.int32, device="cuda")
+        .expand_as(draft_q)
+        .contiguous()
     )
     draft_q_slot = torch.full((pool, width), -1, dtype=torch.int32, device="cuda")
-    draft_q_pos = torch.zeros((pool, width), dtype=torch.int32, device="cuda")
-    draft_q[1, 0] = probs[0]
-    draft_q_ids[1, 0] = ids[0]
-    draft_q_slot[1, 1] = 0
-    candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
-
+    draft_q_slot[1:, 1] = 0
+    draft_q_pos = torch.zeros_like(draft_q_slot)
     target_probs = torch.zeros((bs, width, vocab), dtype=torch.float32, device="cuda")
-    target_probs[0, :, 0] = 1.0
-    coins = torch.full(
-        (bs, width), 1.0 - (2.0**-24), dtype=torch.float32, device="cuda"
+
+    # The draw is exactly 0.5. In FP32 the increment at ID 1 disappears.
+    target_probs[0, 0, :4] = torch.tensor(
+        [0.5, 2.0**-26, 0.5 - 2.0**-25, 2.0**-26], device="cuda"
     )
-    u_final = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+    draft_q[1, 0, 6] = 1.0
+    draft_q_pos[1, 1] = 6
+    # A rejected proposal with zero residual picks the lowest tied maximum,
+    # not a fresh draw from the target (which would give ID 29).
+    x = float(torch.tensor(1.0 / top_k, dtype=torch.float32))
+    target_probs[1, 0, :top_k] = x
+    draft_q[2, 0, :] = x
+    draft_q[2, 0, 0] = 1.0 - (top_k - 1) * x
+    # A slightly over-normalized one-hot proposal also has zero residual.
+    target_probs[2, 0, 0] = 1.0
+    draft_q[3, 0, 0] = 1.0 + 2.0**-23
+    # No proposal at the candidate ID: keep the padding sentinel.
+    target_probs[3, 0, 1] = draft_q[4, 0, 1] = 1.0
+    # ID 3 straddles the draw by 128 Q62 ticks on each side. At vocab=64
+    # a truncation-only guard accepts it, while the dense FP64 scan rounds
+    # its upper endpoint to 0.5. Match the dense backend on each architecture.
+    half = [0.5 - 2.0**-25, 2.0**-25 - 2.0**-49, 2.0**-49 - 2.0**-55]
+    target_probs[4, 0, :7] = torch.tensor([*half, 2.0**-54, *half], device="cuda")
+    candidates[4, 1] = 7
+    draft_q[5, 0, 7] = 1.0
+    coins = torch.full((bs, width), 1.0 - 2.0**-24, device="cuda")
+    u_final = torch.full((bs,), 0.5, device="cuda")
 
     p_sp = torch.full((bs * width,), -1, dtype=torch.int32, device="cuda")
     ai_sp = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
@@ -1929,14 +1962,12 @@ def test_chain_speculative_sampling_empty_residual_falls_back_to_target() -> Non
         enable_pdl=False,
         draft_pool_indices=slots,
     )
-    assert at_sp.tolist() == [0]
-    assert p_sp[0].item() == 0
 
     dense_draft = torch.full(
         (pool, width, vocab), 2.0, dtype=torch.float32, device="cuda"
     )
-    dense_draft[1, 0].zero_()
-    dense_draft[1, 0].scatter_(0, ids[0].long(), probs[0])
+    dense_draft[:, 0].zero_()
+    dense_draft[:, 0].scatter_(1, draft_q_ids[:, 0].long(), draft_q[:, 0])
     p_dn = torch.full((bs * width,), -1, dtype=torch.int32, device="cuda")
     ai_dn = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
     at_dn = torch.full((bs,), -1, dtype=torch.int32, device="cuda")
@@ -1957,8 +1988,11 @@ def test_chain_speculative_sampling_empty_residual_falls_back_to_target() -> Non
         reject_draft_prob_threshold=1.5,
         draft_pool_indices=slots,
     )
-    assert at_dn.tolist() == [0]
-    assert p_dn[0].item() == 0
+    assert at_dn.tolist() == [0] * bs
+    assert p_dn.view(bs, width)[:4, 0].tolist() == [1, 0, 0, vocab - 1]
+    assert torch.equal(at_sp, at_dn)
+    assert torch.equal(ai_sp, ai_dn)
+    assert torch.equal(p_sp, p_dn)
 
 
 def test_dflash2_sample_path_canonical_and_no_recompile() -> None:

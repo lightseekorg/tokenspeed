@@ -607,6 +607,11 @@ __device__ __forceinline__ AccumT SamplingMass(float x) {
   }
 }
 
+// The high half gives floor(coin * total) without rounding a 62-bit sum.
+__device__ __forceinline__ int64_t ChainDrawCutoff(float coin, int64_t total) {
+  return coin >= 1 ? total : __umul64hi(__float2ull_rz(coin * 0x1p64f), total);
+}
+
 template <uint32_t VEC_SIZE, uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, bool DETERMINISTIC, bool TRACK_LAST_VALID,
           typename Predicate, typename AccumT>
@@ -649,7 +654,14 @@ __device__ __forceinline__ void DeviceSamplingFromProb(
       if constexpr (std::is_same_v<AccumT, int64_t>) {
         // Only accept a bin if every possible unrounded draw lies inside it.
         // A miss asks the caller to rescan just this row with FP64.
-        greater_than_u[j] = end - prob_greater_than_threshold[j] <= u - d && end > u + d;
+        int64_t margin = d;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+        // Sparse tiles reduce independently. Also cover the dense FP64 reduction
+        // order: for mass < 2 each addition costs at most 2^-52 (1024 ticks).
+        // Allow d additions each for the prefix and total, plus scaling and truncation.
+        margin *= 4096;
+#endif
+        greater_than_u[j] = end - prob_greater_than_threshold[j] <= u - margin && end > u + margin;
       } else {
         greater_than_u[j] = (end > u) && valid[j];
       }
@@ -2210,8 +2222,7 @@ __device__ __forceinline__ int DrawChainToken(
   if (total == 0) return d;
   AccumT u;
   if constexpr (fixed) {
-    // The high half gives floor(coin * total) without rounding a 62-bit sum.
-    u = coin >= 1 ? total : __umul64hi(__float2ull_rz(coin * 0x1p64f), total);
+    u = ChainDrawCutoff(coin, total);
   } else {
     u = coin * total;
   }

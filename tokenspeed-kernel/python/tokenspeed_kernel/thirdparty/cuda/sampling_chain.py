@@ -191,7 +191,7 @@ def chain_speculative_sampling_sparse_q(
     if bs == 0:
         return
     num_tiles = _sparse_verify_num_tiles(target_probs.shape[2])
-    scratch = target_probs.new_empty((bs, num_tiles))
+    scratch = target_probs.new_empty((bs, num_tiles), dtype=torch.int64)
     enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
     _load_sampling_chain_module().chain_speculative_sampling_sparse_q(
         predicts,
