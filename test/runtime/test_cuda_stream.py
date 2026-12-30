@@ -103,6 +103,28 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
     assert calls == expected
 
 
+@pytest.mark.parametrize("aux", [None, "aux"])
+@pytest.mark.parametrize("enable", [False, True])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_branches_overlap_main_only_inside_an_enabled_overlapping_scope(
+    monkeypatch, aux, enable, overlap
+):
+    class Event:
+        def record(self, stream):
+            pass
+
+        def wait(self, stream):
+            pass
+
+    monkeypatch.setattr(cuda_stream.torch.cuda, "Event", Event)
+    monkeypatch.setattr(cuda_stream.torch.cuda, "current_stream", lambda: "main")
+    fork = cuda_stream.StreamFork(aux)
+    assert not fork.overlaps
+    with fork.scope(enable=enable, overlap=overlap):
+        assert fork.overlaps == (aux is not None and enable and overlap)
+    assert not fork.overlaps
+
+
 @pytest.mark.parametrize("fork_in_hip_graph", [False, True])
 @pytest.mark.parametrize(
     "hip, capturing",

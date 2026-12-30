@@ -38,9 +38,9 @@ The tile height (`block_m`) is 16 routes, except on EP4 from 56 rows,
 where popular experts benefit from 32-route tiles. At capacity 64, EP4
 uses separate specializations for 17-55 and 56-64 rows. Stage 1 also
 specializes on capacity, while stage 2 shares one specialization across
-56-128 rows. At 129-256 rows, EP4 stage 1 uses ordinary gate and up weight
-loads for experts spanning multiple groups and streams the rest. The GEMMs
-run a fixed grid over the device-side group count.
+56-128 rows. For EP4 route tiles at 129-256 rows, stage 1 uses ordinary
+gate and up weight loads for experts spanning multiple groups and streams
+the rest. The GEMMs run a fixed grid over the device-side group count.
 `fused/tuning.py:_ROUTE_TILE_CONFIGS` sets which shapes and rows take this path
 and each GEMM's tile widths, waves, and how many K tiles' loads it keeps in
 flight ahead of the MFMA (`PREFETCH_TILES`); the direct decode stage 1 takes
@@ -65,6 +65,21 @@ deterministic (each expert's routes in top-k order), so expert TP ranks holding
 different intermediate slices produce row-aligned outputs whose bytes and scale
 panels concatenate along K into the full intermediate; a down weight split by
 output columns then yields complete route values without a cross-rank sum.
+
+At 192–256 rows, Muse Spark's TP4/EP4 plan uses the wide tiles for
+prequantized E2M1 input, 4096 hidden and intermediate columns, and eight
+routes per token across 256 experts. Both projections use the existing
+weight cache policy. The scatter writes the local route map. Both
+GDOT128 aliases must match the current weights and scales. If an activation
+scale panel starts at a byte offset that is not divisible by four, the
+plan keeps route tiles. Generic plans retain route tiles because more
+uniform routing can favor smaller tiles.
+
+At 257–288 rows, the deferred EP4 path for prequantized E2M1 input
+(4096 hidden and intermediate columns, 64 of 256 experts per rank, top-8)
+uses one histogram and prefix scan before scattering the routes. The
+scatter also writes each local route's original slot and −1 for nonlocal
+routes. The two wide GEMMs keep their existing tiles and reduction order.
 
 For the staged package's second GEMM, TP uses direct BF16 atomic accumulation
 through 2048 tokens with E2M1 activations (64 with E4M3), and scratch-plus-FP32

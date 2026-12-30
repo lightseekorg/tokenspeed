@@ -1685,6 +1685,24 @@ def plan_dsa_index_candidates(
     )
 
 
+def _check_folded_query_kernel(
+    q: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    kernel: SelectedKernel,
+    spec: KernelSpec,
+) -> None:
+    # Any other kernel would requantize the already quantized queries.
+    if (
+        q.dtype == torch.float8_e4m3fn
+        and q_scales is None
+        and "folded_query_weights" not in spec.features
+    ):
+        raise ValueError(
+            f"{kernel.name} does not take FP8 queries with scales folded into "
+            "the weights; pass their per-head scales"
+        )
+
+
 def _check_index_candidate_pages(
     pages: DSAIndexCandidatePages, *, rows: int, columns: int
 ) -> None:
@@ -1764,9 +1782,13 @@ def dsa_index_candidates(
     rows) receives the scores, -inf for every invalid (-1) offset and NaN
     score. The offsets then come back as their own contiguous matrix.
     ``q_scales`` are FP32 per-head scales for FP8 queries, or int32 UE8M0
-    scale words for mxfp4 (uint8) ones. ``index_k_format`` names the plane's
-    format; None reads ``fp8_scaled`` or ``bf16`` off its dtype, so an
-    ``mxfp4`` plane must be named.
+    scale words for mxfp4 (uint8) ones. FP8 queries without scales carry them
+    folded into ``weights`` with ``softmax_scale`` 1, as
+    ``quantize_index_query_weights`` and the decode front write them; a
+    kernel taking them declares ``folded_query_weights``
+    (:func:`dsa_decode_index_candidates_take_folded_fp8`). ``index_k_format``
+    names the plane's format; None reads ``fp8_scaled`` or ``bf16`` off its
+    dtype, so an ``mxfp4`` plane must be named.
     The caller validates that topk is a positive power of two during setup.
     """
     if scores_out is not None and (
@@ -1793,8 +1815,13 @@ def dsa_index_candidates(
             raise ValueError(
                 "FP8 or mxfp4 candidate queries require matching per-head scales"
             )
-    elif q.dtype in scale_dtypes:
-        raise ValueError("quantized candidate queries require explicit per-head scales")
+    elif q.dtype == torch.uint8 or (
+        q.dtype == torch.float8_e4m3fn and softmax_scale != 1.0
+    ):
+        raise ValueError(
+            "quantized candidate queries require explicit per-head scales, or FP8 "
+            "ones scales folded into the weights with softmax_scale 1"
+        )
     query_requests = query_requests.contiguous()
     causal_lens = causal_lens.contiguous()
     if initial_tokens < 0 or local_tokens < 0 or initial_tokens + local_tokens > topk:
@@ -1865,8 +1892,10 @@ def dsa_index_candidates(
             solution=solution,
             index_k_format=index_k_format,
         )
+        _check_folded_query_kernel(q, q_scales, kernel, spec)
     else:
         kernel, spec = binding.kernel, binding.spec
+        _check_folded_query_kernel(q, q_scales, kernel, spec)
         if decode:
             if initial_tokens or local_tokens:
                 raise ValueError(
@@ -1883,8 +1912,8 @@ def dsa_index_candidates(
             if index_k_format == "mxfp4":
                 if q.dtype != torch.uint8:
                     raise ValueError("MXFP4 candidates require packed queries")
-            elif q_scales is not None:
-                raise ValueError("FP8 decode candidates require unquantized queries")
+            elif q_scales is not None and q.dtype != torch.float8_e4m3fn:
+                raise ValueError("FP8 decode candidates take scales with E4M3 queries")
             with kernel_scope(
                 "attention", binding.mode, q.dtype, kernel_name=kernel.name
             ):
@@ -2273,6 +2302,58 @@ def _candidate_geometry(
         logits_dtype=logits_dtype,
         **_index_k_plane_traits(index_k_cache, head_dim, index_k_format),
     )
+
+
+def dsa_decode_index_candidates_take_folded_fp8(
+    index_k_cache: torch.Tensor,
+    *,
+    index_heads: int,
+    head_dim: int,
+    page_size: int,
+    topk: int,
+    query_group_size: int,
+    logits_dtype: torch.dtype,
+    index_k_format: str,
+) -> bool:
+    """Whether the KVP decode candidates over this plane take FP8 E4M3 index
+    queries whose scales are folded into the head weights (``softmax_scale``
+    1, no ``q_scales``), as the decode front writes them.
+
+    Args:
+        index_k_cache: The rank's Index-K plane.
+        index_heads: Index query heads.
+        head_dim: Index query head width.
+        page_size: Index-K page size.
+        topk: Candidates a row keeps.
+        query_group_size: Consecutive rows of one request.
+        logits_dtype: Score dtype.
+        index_k_format: The plane's format.
+
+    Returns:
+        True when the decode selection for such queries picks a kernel
+        declaring ``folded_query_weights``.
+    """
+    traits = dict(
+        requests=1,
+        index_heads=index_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        topk=topk,
+        query_group_size=query_group_size,
+        logits_dtype=logits_dtype,
+        **_index_k_plane_traits(index_k_cache, head_dim, index_k_format),
+    )
+    try:
+        kernel = select_kernel(
+            "attention",
+            "dsa_decode_index_candidates",
+            format_signature(q=dense_tensor_format(torch.float8_e4m3fn)),
+            traits=traits,
+        )
+        spec = _check_logits_dtype(kernel, logits_dtype)
+    except NoKernelFoundError:
+        return False
+    return "folded_query_weights" in spec.features
 
 
 def plan_dsa_decode_index_candidates(
@@ -3303,6 +3384,7 @@ __all__ = [
     "dsa_quantize_index_query_mxfp4",
     "plan_dsa_index_candidates",
     "plan_dsa_decode_index_candidates",
+    "dsa_decode_index_candidates_take_folded_fp8",
     "plan_dsa_topk",
     "select_dsa_prefill_topk_for_rows",
 ]

@@ -64,6 +64,7 @@ def _gumbel_sample_pool_stage1_kernel(
     temperature_pool_ptr,
     seed_pool_ptr,
     offsets_pool_ptr,
+    row_max_ptr,
     local_ids_ptr,
     local_scores_ptr,
     logits_row_stride: tl.constexpr,
@@ -71,6 +72,7 @@ def _gumbel_sample_pool_stage1_kernel(
     vocab_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_TOKENS_PER_REQ: tl.constexpr,
+    HAS_ROW_MAX: tl.constexpr,
 ):
     row = tl.program_id(0)
     req_row = row // NUM_TOKENS_PER_REQ
@@ -85,6 +87,10 @@ def _gumbel_sample_pool_stage1_kernel(
         mask=mask,
         other=float("-inf"),
     ).to(tl.float32)
+    if HAS_ROW_MAX:
+        row_max = tl.load(row_max_ptr + row).to(tl.float32)
+        finite_max = (row_max > float("-inf")) & (row_max < float("inf"))
+        logits = logits - tl.where(finite_max, row_max, 0.0)
     temperature = tl.maximum(
         tl.load(temperature_pool_ptr + pool_idx).to(tl.float32), 1.0e-20
     )
@@ -277,8 +283,14 @@ def gumbel_sample_from_pools(
     out: torch.Tensor,
     *,
     num_tokens_per_req: int = 1,
+    row_max: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Sample token ids from logits with Gumbel-Max and pool-indexed scalars."""
+    """Sample token ids from logits with Gumbel-Max and pool-indexed scalars.
+
+    When ``row_max`` (contiguous ``[>= rows]`` fp32) is supplied, finite row
+    maxima are subtracted from ``logits`` before temperature scaling and adding
+    Gumbel noise, preventing FP32 mantissa swamping at very low temperatures.
+    """
     rows, vocab_size, num_blocks = _check_gumbel_pool_inputs(
         logits,
         req_pool_indices,
@@ -292,6 +304,18 @@ def gumbel_sample_from_pools(
         block_size=_GUMBEL_BLOCK_SIZE,
         num_tokens_per_req=num_tokens_per_req,
     )
+    if row_max is not None:
+        if (
+            row_max.device.type != "cuda"
+            or row_max.ndim != 1
+            or row_max.shape[0] < rows
+            or row_max.dtype != torch.float32
+            or not row_max.is_contiguous()
+        ):
+            raise ValueError(
+                "row_max must be a contiguous CUDA fp32 [>= rows] tensor, "
+                f"got {row_max.dtype} {tuple(row_max.shape)} on {row_max.device}"
+            )
     if rows == 0:
         return out[:0]
 
@@ -301,6 +325,7 @@ def gumbel_sample_from_pools(
         temperature_pool,
         seed_pool,
         offsets_pool,
+        row_max if row_max is not None else temperature_pool,
         local_ids,
         local_scores,
         logits_row_stride=logits.stride(0),
@@ -308,6 +333,7 @@ def gumbel_sample_from_pools(
         vocab_size=vocab_size,
         BLOCK_SIZE=_GUMBEL_BLOCK_SIZE,
         NUM_TOKENS_PER_REQ=num_tokens_per_req,
+        HAS_ROW_MAX=row_max is not None,
         num_warps=4,
     )
     _gumbel_sample_stage2_kernel[(rows,)](

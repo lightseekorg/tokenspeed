@@ -27,11 +27,17 @@
 #include <span>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/recovery_metadata.h"
+#include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_types.h"
+#include "cache/prefix/prefix_index.h"
 #include "cache/tier/disk.h"
 #include "cache/tier/storage_lease.h"
 
 namespace tokenspeed {
+
+class CacheCoordinator;
+struct PromptPrefix;
 
 // The Disk tier's transfers (docs/rfcs/0006-disk-tier.md): a request's
 // prefetch, which reads the Disk part of its prefix into Host before its
@@ -156,7 +162,7 @@ private:
         bool detached{false};
         bool completed{false};
         bool quarantined{false};
-        CacheCoordinator::RecoveryMetadata recovery_metadata;
+        RecoveryMetadata recovery_metadata;
     };
 
     struct CleaningWakeState {
