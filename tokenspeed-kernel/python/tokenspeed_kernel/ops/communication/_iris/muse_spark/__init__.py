@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     iris_arch_policy,
 )
 from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
+from tokenspeed_kernel.ops.communication._iris.muse_spark import pre_expert
 from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
     iris_fused_lamport_allgather_rmsnorm_mxfp4_topk,
     iris_pack_moe_inputs,
@@ -3628,6 +3629,166 @@ class MuseIrisState:
             num_warps=1,
         )
         return (packed, scales), topk_weights, topk_ids
+
+    def can_route_and_quantize(
+        self,
+        hidden_states: torch.Tensor,
+        projection: torch.Tensor,
+        router_input: torch.Tensor,
+        router_weight: torch.Tensor,
+        norm_weight: torch.Tensor,
+        bias: torch.Tensor,
+        topk: int,
+    ) -> bool:
+        """Check :meth:`route_and_quantize`: the pre-expert GEMM and the router as parts."""
+        if hidden_states.ndim != 2 or projection.ndim != 2 or router_weight.ndim != 2:
+            return False
+        rows, hidden = hidden_states.shape
+        # The gather's checks look at the shard's shape, dtype and device only.
+        local = projection.new_empty((rows, projection.shape[0]))
+        return (
+            current_platform().is_cdna4
+            and pre_expert.supports_parts(
+                rows, projection.shape[0], hidden, router_weight.shape[0]
+            )
+            and hidden_states.dtype == projection.dtype == torch.bfloat16
+            and router_input.dtype == router_weight.dtype == torch.float32
+            and projection.shape[1] == router_weight.shape[1] == hidden
+            and router_input.shape == hidden_states.shape
+            and router_weight.shape[0] == bias.shape[0]
+            and all(
+                t.is_contiguous()
+                for t in (hidden_states, projection, router_input, router_weight)
+            )
+            and hidden_states.device
+            == projection.device
+            == router_input.device
+            == router_weight.device
+            and self.can_all_gather_rmsnorm_mxfp4_quant_topk(
+                local, norm_weight, bias, topk
+            )
+        )
+
+    def route_and_quantize(
+        self,
+        hidden_states: torch.Tensor,
+        projection: torch.Tensor,
+        router_input: torch.Tensor,
+        router_weight: torch.Tensor,
+        multiplier: float,
+        norm_weight: torch.Tensor,
+        eps: float,
+        weight_offset: float,
+        bias: torch.Tensor,
+        topk: int,
+        routed_scaling_factor: float,
+    ) -> tuple[
+        tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
+        """Project, gather and quantize the expert inputs and route the rows in two launches.
+
+        ``hidden_states @ projection.T`` is this rank's shard of the expert
+        inputs, ``router_input @ router_weight.T * multiplier`` the FP32 logits.
+        Returns the MXFP4 rows and scales, the logits, and the top-k weights and
+        ids, as the router, the GEMM and
+        :meth:`all_gather_rmsnorm_mxfp4_quant_topk` do, with their bits.
+        """
+        if not self.can_route_and_quantize(
+            hidden_states,
+            projection,
+            router_input,
+            router_weight,
+            norm_weight,
+            bias,
+            topk,
+        ):
+            raise RuntimeError("unsupported Iris router, pre-expert GEMM and gather")
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
+            empty_swizzled_cdna4_mxfp4_scale,
+        )
+
+        rows, hidden = hidden_states.shape
+        local_width = projection.shape[0]
+        total_width = local_width * self.world_size
+        device = hidden_states.device
+        packed = torch.empty((rows, total_width // 2), dtype=torch.uint8, device=device)
+        scales = empty_swizzled_cdna4_mxfp4_scale(
+            rows, total_width // 32, device=device
+        )
+        logits = torch.empty(
+            (rows, router_weight.shape[0]), dtype=torch.float32, device=device
+        )
+        topk_weights = torch.empty((rows, topk), dtype=torch.float32, device=device)
+        topk_ids = torch.empty((rows, topk), dtype=torch.int32, device=device)
+        gemm_parts, router_parts = pre_expert.launch_parts(
+            hidden_states, projection, router_input, router_weight
+        )
+        pre_expert.launch_gather_parts(
+            gemm_parts,
+            router_parts,
+            norm_weight,
+            (packed, scales, logits, topk_weights, topk_ids),
+            bias,
+            (
+                self.reduction.lamport_region,
+                self.reduction.lamport_epochs,
+                self.reduction.lamport_peer_addresses[: self.world_size],
+            ),
+            hidden=hidden,
+            local_width=local_width,
+            rank=self.all_reduce.rank_in_group,
+            eps=eps,
+            weight_offset=weight_offset,
+            multiplier=multiplier,
+            routed_scaling_factor=routed_scaling_factor,
+            max_elements=self.reduction.lamport_capacity,
+            signal_store=self._arch.peer_signal_store,
+            wait_stores=self._arch.wait_stores,
+        )
+        return (packed, scales), logits, topk_weights, topk_ids
+
+    def warmup_route_and_quantize(
+        self,
+        projection: torch.Tensor,
+        router_weight: torch.Tensor,
+        multiplier: float,
+        norm_weight: torch.Tensor,
+        eps: float,
+        weight_offset: float,
+        bias: torch.Tensor,
+        topk: int,
+        routed_scaling_factor: float,
+    ) -> None:
+        """Compile :meth:`route_and_quantize` for every row count it serves.
+
+        Decode capture may not reach every row bucket. Every rank must call it:
+        the launches exchange rows.
+        """
+        for rows in pre_expert.ROW_BUCKETS:
+            hidden_states = projection.new_zeros((rows, projection.shape[1]))
+            router_input = router_weight.new_zeros((rows, projection.shape[1]))
+            if self.can_route_and_quantize(
+                hidden_states,
+                projection,
+                router_input,
+                router_weight,
+                norm_weight,
+                bias,
+                topk,
+            ):
+                self.route_and_quantize(
+                    hidden_states,
+                    projection,
+                    router_input,
+                    router_weight,
+                    multiplier,
+                    norm_weight,
+                    eps,
+                    weight_offset,
+                    bias,
+                    topk,
+                    routed_scaling_factor,
+                )
 
     def all_gather_rmsnorm_mxfp4_quant(
         self,

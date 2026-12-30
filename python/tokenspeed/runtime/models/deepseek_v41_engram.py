@@ -1644,6 +1644,7 @@ class DeepseekV41Engram(nn.Module):
         query_shard: QueryShardPlan | None,
         prefetched: tuple[torch.Tensor, torch.Tensor] | None = None,
         out: torch.Tensor | None = None,
+        mhc_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Inject Engram into [..., 4, hidden_size] with the same shape/dtype.
 
@@ -1657,6 +1658,10 @@ class DeepseekV41Engram(nn.Module):
                 ``serves_mxfp8_rows(hash_ids)`` holds, or None to gather here.
             out: Optional contiguous output buffer matching ``hidden_states``;
                 may alias ``hidden_states`` when the caller owns it exclusively.
+            mhc_post: Optional ``(x_prev, post_mix, comb_mix)`` tuple of an
+                unfinished mHC post-mapping on ``hidden_states``; fused with
+                Engram gating on CUDA without materializing the post-mapped
+                residual streams. Mutually exclusive with ``out``.
 
         Returns:
             Updated hidden states with the same shape and dtype as
@@ -1671,6 +1676,24 @@ class DeepseekV41Engram(nn.Module):
             raise ValueError("Engram hidden states, hashes and mask shapes disagree")
         if token_mask.dtype != torch.bool:
             raise TypeError("Engram token mask must be bool")
+        if mhc_post is not None and out is not None:
+            raise ValueError("Engram mhc_post cannot be combined with out")
+        if mhc_post is not None:
+            x_prev, post_mix, comb_mix = mhc_post
+            if (
+                x_prev.shape != (*shape, self.dim)
+                or post_mix.shape
+                not in ((*shape, self.hc_mult), (*shape, self.hc_mult, 1))
+                or comb_mix.shape != (*shape, self.hc_mult, self.hc_mult)
+                or x_prev.dtype != hidden_states.dtype
+                or post_mix.dtype != torch.float32
+                or comb_mix.dtype != torch.float32
+                or any(
+                    t.device != hidden_states.device
+                    for t in (x_prev, post_mix, comb_mix)
+                )
+            ):
+                raise ValueError("Engram mhc_post operands disagree with hidden_states")
         if out is not None and (
             out.shape != hidden_states.shape
             or out.dtype != hidden_states.dtype
@@ -1711,6 +1734,52 @@ class DeepseekV41Engram(nn.Module):
             if hidden_states.numel() == 0:
                 return hidden_states if out is None else out
             kv, _ = self.wkv(embeddings, block_scale=None, output_dtype=None)
+        if mhc_post is not None:
+            x_prev, post_mix, comb_mix = mhc_post
+            if (
+                hidden_states.device.type == "cuda"
+                and self.hc_mult == 4
+                and hidden_states.dtype == torch.bfloat16
+                and x_prev.is_contiguous()
+                and hidden_states.is_contiguous()
+                and post_mix.is_contiguous()
+                and comb_mix.is_contiguous()
+            ):
+                from tokenspeed_kernel.ops.residual import (
+                    mhc_post_normalized_dot_gate,
+                )
+
+                return mhc_post_normalized_dot_gate(
+                    x_prev,
+                    hidden_states,
+                    post_mix,
+                    comb_mix,
+                    kv,
+                    self.q_weight,
+                    self.k_weight,
+                    token_mask,
+                    self.eps,
+                )
+            if hidden_states.device.type in ("cuda", "npu"):
+                from tokenspeed_kernel.ops.residual import mhc_post as mhc_post_op
+
+                hidden_states = mhc_post_op(
+                    x_prev.contiguous(),
+                    hidden_states.contiguous(),
+                    post_mix.contiguous(),
+                    comb_mix.contiguous(),
+                )
+                out = hidden_states
+            else:
+                hidden_states = (
+                    post_mix.reshape(*shape, self.hc_mult, 1).float()
+                    * x_prev.float().unsqueeze(-2)
+                    + torch.einsum(
+                        "...ik,...ih->...kh",
+                        comb_mix.float(),
+                        hidden_states.float(),
+                    )
+                ).to(hidden_states.dtype)
         if hidden_states.device.type in ("cuda", "npu"):
             from tokenspeed_kernel.ops.residual import normalized_dot_gate
 

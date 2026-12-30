@@ -74,7 +74,7 @@ class Qwen4ExpBackend(AttentionBackend):
         self.attention_backend = attention_backend
         self.ple_backend = ple_backend
         self.indexer_backend = indexer_backend
-        self.uses_logical_qsa_prefill = False
+        self._logical_qsa_prefill_plan: QSABf16ScratchPlan | None = None
 
     @classmethod
     def from_cache_view(
@@ -231,8 +231,13 @@ class Qwen4ExpBackend(AttentionBackend):
                 f"found {len(leaves)}"
             )
         allocated = leaves[0].preallocate_bf16_scratch(plan)
-        self.uses_logical_qsa_prefill = plan.reads_fp8_cache
+        self._logical_qsa_prefill_plan = plan if plan.reads_fp8_cache else None
         return allocated
+
+    def uses_logical_qsa_prefill(self, rows: int) -> bool:
+        """Whether direct prefill can consume logical blocks for this row count."""
+        plan = self._logical_qsa_prefill_plan
+        return plan is not None and plan.supports_rows(rows)
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         for backend in self.child_backends():

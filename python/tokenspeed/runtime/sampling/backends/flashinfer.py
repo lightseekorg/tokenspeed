@@ -43,6 +43,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     block_speculative_sampling_sparse_q,
     chain_speculative_sampling_sparse_q,
     chain_speculative_sampling_target_only,
+    deferred_chain_verify_supports,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_available as _FUSED_TOPK_TOPP_AVAILABLE,
@@ -55,12 +56,14 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     sparse_speculative_sampling_available as _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE,
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
+    DeferredTargetProbs,
     softmax,
     softmax_batch_invariant,
     top_k_renorm_prob,
     top_k_top_p_sampling_from_probs,
     top_p_renorm_prob,
     try_verify_softmax,
+    try_verify_softmax_deferred,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
     gather_and_expand_scalars,
@@ -585,8 +588,9 @@ class FlashInferSamplingBackend(SamplingBackend):
         top_ps: torch.Tensor,
     ) -> torch.Tensor:
         """Build the target law for a fixed-width verify window."""
-        # Standard chain rejection draws from max(p - q, 0) without a
-        # target fallback. Preserve its original FP32 renormalization.
+        # Materialized standard chain rejection has no target fallback on empty
+        # residual mass; preserve out-of-place FP32 renormalization here. The
+        # deferred chain path below adds that target fallback on uncut rows.
         synthetic = self.config.synthetic_acceptance_length is not None
         if (
             (synthetic or self._block_verify)
@@ -600,6 +604,55 @@ class FlashInferSamplingBackend(SamplingBackend):
                 return fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
         probs = self._verify_softmax(logits, temperature=temperatures)
         return self._filter_target_probs(logits, probs, top_ks, top_ps)
+
+    def _native_verify_probabilities_for_chain(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        *,
+        can_defer: bool,
+    ) -> tuple[torch.Tensor, DeferredTargetProbs | None]:
+        """Build dense filtered target rows and optional deferred descriptors.
+
+        When ``can_defer`` is True on large vocabularies outside bitwise
+        envelopes with fused Top-K/Top-P enabled, greedy and uncut rows skip
+        materializing FP32 probability rows in softmax pass 2 and are
+        evaluated on demand by downstream tiled verification and synthetic
+        target kernels. Filtered rows are materialized and renormalized in
+        place inside the same single CUDA graph.
+
+        Args:
+            logits: ``[bs * n, vocab]`` verify target logits.
+            temperatures: ``[bs * n]`` FP32 per-row temperatures.
+            top_ks: ``[bs * n]`` int32 per-row top-k limits.
+            top_ps: ``[bs * n]`` FP32 per-row top-p thresholds.
+            can_defer: Whether all downstream consumers accept deferred
+                descriptors for uncut and greedy rows.
+
+        Returns:
+            ``(probs, deferred_target)`` where ``deferred_target`` is ``None``
+            when every row of ``probs`` is materialized.
+        """
+        if (
+            can_defer
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+            and self._uses_fused_filter(logits)
+        ):
+            deferred_result = try_verify_softmax_deferred(
+                logits, temperatures, top_ks, top_ps
+            )
+            if deferred_result is not None:
+                probs, deferred_target = deferred_result
+                probs = fused_topk_topp_renorm(
+                    probs, top_ks, top_ps, in_place_skip=True
+                )
+                return probs, deferred_target
+        return (
+            self._native_verify_probabilities(logits, temperatures, top_ks, top_ps),
+            None,
+        )
 
     def _sample_per_request(
         self,
@@ -1298,6 +1351,8 @@ class FlashInferSamplingBackend(SamplingBackend):
                 n=n,
             )
 
+            # Both chain and block verification read the RuntimeStates proposal
+            # pool directly via pool_indices.
             use_draft_prob = n > 1
             if (self._block_verify or synthetic) and not use_draft_prob:
                 raise RuntimeError(
@@ -1309,9 +1364,12 @@ class FlashInferSamplingBackend(SamplingBackend):
                 and self._can_use_fused_small_k_verify(n)
                 and use_draft_prob
                 and not dp_sampling
+                and raw_draft_q is None
                 and raw_draft_probs is not None
                 and fused_small_k_supports(logits, num_draft=n)
             )
+            target_probs: torch.Tensor | None = None
+            deferred_target = None
             if use_fused_small_k_verify:
                 assert raw_draft_probs is not None
                 fused_small_k_chain_verify(
@@ -1336,12 +1394,48 @@ class FlashInferSamplingBackend(SamplingBackend):
                 )
                 self._fused_small_k_verify_warmed_dtypes.add(logits.dtype)
             else:
-                target_probs = self._native_verify_probabilities(
-                    logits, temperatures, top_ks, top_ps
-                ).reshape(bs, n, -1)
+                use_chain_draft_pool = (
+                    use_draft_prob
+                    and raw_draft_q is None
+                    and not (self._block_verify and not synthetic)
+                )
+                draft_pool_indices = (
+                    self._req_pool_indices_for_kernels(pool_indices, bs)
+                    if use_chain_draft_pool
+                    else None
+                )
+                can_defer = (
+                    use_chain_draft_pool
+                    and not self.config.enable_output_logprobs
+                    and deferred_chain_verify_supports(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        logits=logits,
+                        draft_probs=raw_draft_probs,
+                        threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+                        threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+                        use_draft_prob=use_draft_prob,
+                        reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                        draft_pool_indices=draft_pool_indices,
+                    )
+                )
+                target_probs, deferred_target = (
+                    self._native_verify_probabilities_for_chain(
+                        logits,
+                        temperatures,
+                        top_ks,
+                        top_ps,
+                        can_defer=can_defer,
+                    )
+                )
+                target_probs = target_probs.reshape(bs, n, -1)
 
                 if self.config.enable_output_logprobs and n > 1:
-                    # The verifier writes the prefix and bonus; seed the unscored tail.
+                    # The verifier writes prefix and bonus; seed the unscored tail.
                     predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
                 # Synthetic acceptance mirrors vLLM's rejection_sample_method
                 # "synthetic": the standard draft-probability chain rule below runs
@@ -1413,12 +1507,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                         threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
                         deterministic=per_request_stream or not dp_sampling,
                         use_draft_prob=use_draft_prob,
-                        draft_pool_indices=(
-                            self._req_pool_indices_for_kernels(pool_indices, bs)
-                            if use_draft_prob
-                            else None
-                        ),
+                        draft_pool_indices=draft_pool_indices,
                         reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+                        deferred_target=deferred_target,
                     )
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
                 canonical_greedy_verify(
@@ -1438,6 +1529,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                         pool_indices,
                         self._seed_pool,
                         sampling_info.valid_cache_lengths,
+                        deferred_target=deferred_target,
                     ),
                     synthetic_lengths,
                     predict,

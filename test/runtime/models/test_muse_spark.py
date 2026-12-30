@@ -857,6 +857,7 @@ def test_muse_spark_moe_matches_torch_reference(bf16_default_dtype) -> None:
         project=True,
         payload="bf16",
         exit_wait=True,
+        decode=True,
     )
     assert sentinel is None
 
@@ -3337,6 +3338,27 @@ def test_router_with_mm_warmup_refuses_an_unprepared_weight() -> None:
     columns = torch.zeros(64, 256, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="not prepared"):
         router.warm_with_mm(columns, 128)
+
+
+@requires_gpu
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the split-K router GEMV is gfx950-only"
+)
+@pytest.mark.parametrize(("solution", "parts"), [(None, True), ("triton", False)])
+def test_router_parts_stand_in_only_for_the_split_k_router(
+    monkeypatch: pytest.MonkeyPatch, solution: str | None, parts: bool
+) -> None:
+    """route_and_quantize adds the split-K router's parts on its prepared
+    weight, so another router keeps its own launch, and so does a router whose
+    weight is not prepared yet."""
+    monkeypatch.setitem(module.global_server_args_dict, "numerics", "auto")
+    with torch.device("cuda"):
+        router = module.MuseSparkRouter(
+            hidden_size=8192, num_experts=256, multiplier=1.0, solution=solution
+        )
+    assert not router.supports_split_k_parts()
+    router.process_weights_after_loading(router)
+    assert router.supports_split_k_parts() == parts
 
 
 if __name__ == "__main__":
