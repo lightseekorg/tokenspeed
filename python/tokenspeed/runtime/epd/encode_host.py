@@ -490,8 +490,7 @@ class EncodeDataPlane:
                 failure = self._run_tower(misses)
             self._publish(misses, from_cache=False, failure=failure)
         self._observe("encoded", [])
-        # No decode runs here that a collection could interrupt.
-        self._gc_hooks.note_round(forwarded=True, collect_when_due=True)
+        self._gc_hooks.note_round(forwarded=True)
 
     def _run_tower(
         self, misses: list[tuple[int, int, MultimodalDataItem]]
