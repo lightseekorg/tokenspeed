@@ -245,7 +245,13 @@ finalize and the reduction as two launches.
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
 gather can also route the rows: the Lamport gather, RMSNorm and MXFP4 programs
-share one launch with independent per-row top-k programs. Both
+share one launch with independent per-row top-k programs. TP4 decode batches of
+33 to 96 rows fold the router and the pre-expert GEMM in as well
+(`route_and_quantize`): one launch stores both kernels' split-K parts, and the
+next one sums the GEMM's parts into the mailboxes and the router's parts ahead
+of each row's top-k. The launch boundary between them completes the parts, so
+no program waits for one, and the rows keep the separate launches' bits. Past 96
+rows the router is hipBLASLt, which rounds differently. Both
 topologies keep the same global token cutoffs for Lamport, push, pull, and
 owned-row paths. Owned rows use ceil(global rows / world size), with padded
 rows masked; QKVG exchange derives each rank's head widths from the group size.
