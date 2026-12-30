@@ -706,6 +706,7 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
         _record_draft_final_cache_step=lambda num_extends: None,
         _gather_decode_ids_in_forward=False,
         _update_runtime_state_in_forward=False,
+        _wait_d2h_done=lambda: None,
     )
     ctx = SimpleNamespace(
         forward_mode=ForwardMode.MIXED,
@@ -715,6 +716,7 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
         adaptive_verify_layout=None,
         decode_query_indptr=None,
         graph_state_commit=None,
+        input_logprob_rows=None,
     )
     forward(executor, 4, ctx, None)
     assert states.future_input_map.tolist() == [

@@ -865,15 +865,17 @@ class ModelExecutor:
             # Per row of a forward (sized like InputBuffers.max_bs), whether
             # the device ended its request, and with a complete decode state:
             # the control plane's word for publishing a request's state.
-            self.request_ends = torch.zeros(
-                max_bs, dtype=torch.int32, device=self.device
+            # Carved from the sampler's packed int32 slab (already inside
+            # named_region("runtime_states")) alongside predict, accept_length,
+            # and nan_flags so all four ship in one contiguous D2H.
+            self.request_ends = self.sampling_backend.request_ends_view(max_bs)
+            # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
+            self.nan_guard = NanGuard.create(
+                config.enable_nan_detection,
+                max_bs,
+                self.device,
+                flags=self.sampling_backend.nan_flags_view(max_bs),
             )
-        # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
-        self.nan_guard = NanGuard.create(
-            config.enable_nan_detection,
-            max_bs,
-            self.device,
-        )
         self.dspark_context_producer = select_dspark_context_producer(
             spec_algo=config.spec_algo,
             pp_size=config.pp_size,
@@ -1065,6 +1067,22 @@ class ModelExecutor:
         # themselves.
         self.default_stream = self.device_module.default_stream(self.device)
         self.execution_stream = self.device_module.Stream()
+        # Dedicated D2H stream on NVIDIA CUDA so output copies run off
+        # execution_stream overlapped with the next step's target forward.
+        # _d2h_done_event is waited in-graph right before nan_guard.clear_flags
+        # and sampling to prevent WAR races on the shared output slab without
+        # stalling between steps.
+        self._d2h_stream: torch.Stream | None = None
+        self._outputs_ready_event: object | None = None
+        self._d2h_done_event: object | None = None
+        if torch.device(self.device).type == "cuda" and current_platform().is_nvidia:
+            self._d2h_stream = self.device_module.Stream()
+            self._outputs_ready_event = self.device_module.Event()
+            self._d2h_done_event = self.device_module.Event(external=True)
+            # Materialize the lazy CUDA event handle in the completed state so
+            # graph capture records an ExternalEventWait node and the first
+            # replay (or startup profiling) never blocks.
+            self._d2h_done_event.record(self._d2h_stream)
         # Throttles the mm_timing line inside execute_forward_op; the
         # per-round batch lines have their own counter on the control plane.
         self.log_step = 0
@@ -1196,6 +1214,8 @@ class ModelExecutor:
         collection is what actually drops them; without it empty_cache returns
         0.34 GB less on Qwen3-8B.
         """
+        if self._d2h_stream is not None:
+            self._d2h_stream.synchronize()
         self.forward_step.release_graphs()
         self.prefill_graph.release_graphs()
         if self.drafter is not None:
@@ -2622,6 +2642,13 @@ class ModelExecutor:
             f"{dp_sampling!s} min_bs={runtime.min_bs:d}",
         )
 
+    def _wait_d2h_done(self) -> None:
+        """Fence output-slab writes behind the prior step's side-stream D2H."""
+        if self._d2h_done_event is not None:
+            self.device_module.current_stream(self.device).wait_event(
+                self._d2h_done_event
+            )
+
     @maybe_inference_mode()
     def _forward_step(
         self,
@@ -2714,6 +2741,15 @@ class ModelExecutor:
                 )
             return output_tokens, accept_lengths, None, None
 
+        # Wait for the previous step's side-stream D2H to finish reading the
+        # packed output slab before clearing nan_flags or writing new outputs.
+        # On prompt-logprob prefills (ctx.input_logprob_rows is not None),
+        # execute_forward_op already waited and cleared flags before
+        # audit_input_logprob_targets so target audit bits are preserved.
+        if ctx.input_logprob_rows is None:
+            self._wait_d2h_done()
+            self.nan_guard.clear_flags()
+
         # Flag NaN per request and sanitize in place, before any sampling kernel.
         self.nan_guard.audit_logits(logits_output, ctx)
         if logits_output.input_token_logprobs is not None:
@@ -2776,6 +2812,13 @@ class ModelExecutor:
         # corruption and DP-sharded steps that audit_logits cannot attribute.
         self.nan_guard.merge_oov(output_tokens, ctx, self.runtime_states.vocab_size)
 
+        # Defensive clamp into the valid vocab range right after merge_oov has
+        # audited raw sampled ids, and ahead of grammar/drafter so
+        # DecodeGraphOverlap's record_prefix() releases finalized tokens.
+        # In-place so output_tokens keeps aliasing _output_slab_buf for the
+        # single-D2H fast path.
+        output_tokens.clamp_(0, self.runtime_states.vocab_size - 1)
+
         # Fork sampler-output D2H onto the grammar side stream so the
         # next step's host node can advance the matcher.
         if self.capturable_grammar is not None:
@@ -2832,12 +2875,6 @@ class ModelExecutor:
 
         if self.capturable_grammar is not None:
             self.capturable_grammar.join_post_sampler()
-
-        # Defensive clamp into the valid vocab range after merge_oov has
-        # audited raw sampled ids and after drafter/grammar have consumed them.
-        # In-place so output_tokens keeps aliasing _output_pack_buf for
-        # get_packed_output_d2h's single-D2H fast path.
-        output_tokens.clamp_(0, self.runtime_states.vocab_size - 1)
 
         if self._update_runtime_state_in_forward:
             self._update_runtime_state(
@@ -3505,8 +3542,10 @@ class ModelExecutor:
             self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
             bs = len(forward_op.request_ids)
-            # Outside the graph: in-graph sites only OR into the flag buffer.
-            self.nan_guard.reset(bs)
+            # Pin the live batch size on host; clear_flags() runs in-graph
+            # right before audit_logits (or ahead of _input_logprob_rows on
+            # prompt-logprob prefills).
+            self.nan_guard.set_batch_size(bs)
             if packed_extend:
                 slots = forward_op.request_pool_indices
                 changed = self.runtime_states.changed_stop_rows(
@@ -3732,6 +3771,10 @@ class ModelExecutor:
             if total_tokens == 0:
                 settle()
                 # Fully prefix-cached prefill: no tokens to process.
+                self._wait_d2h_done()
+                self.nan_guard.clear_flags()
+                if bs > 0:
+                    self.request_ends[:bs].zero_()
                 output_tokens = torch.zeros(0, dtype=torch.int32, device=self.device)
                 output_lengths = torch.zeros(bs, dtype=torch.int32, device=self.device)
                 output_logprobs = None
@@ -3809,6 +3852,14 @@ class ModelExecutor:
                         rank=self.config.query_shard_rank,
                         device=self.device,
                     )
+                if input_logprob_plan is not None:
+                    # Prompt-logprob target auditing writes nan_guard.flags
+                    # ahead of _forward_step, so fence and clear before staging.
+                    self._wait_d2h_done()
+                    self.nan_guard.clear_flags()
+                input_logprob_rows = self._input_logprob_rows(
+                    input_logprob_plan, num_extends, total_tokens, query_shard
+                )
                 ctx = ForwardContext(
                     attn_backend=self.attn_backend,
                     token_to_kv_pool=self.token_to_kv_pool,
@@ -3823,9 +3874,7 @@ class ModelExecutor:
                         else CaptureHiddenMode.NULL
                     ),
                     gather_ids=gather_ids,
-                    input_logprob_rows=self._input_logprob_rows(
-                        input_logprob_plan, num_extends, total_tokens, query_shard
-                    ),
+                    input_logprob_rows=input_logprob_rows,
                     sampled_top_k=sampled_top_k if num_extends > 0 else 0,
                     decode_input_ids=decode_input_ids,
                     output_layout=output_layout,
@@ -3957,7 +4006,9 @@ class ModelExecutor:
                 bootstrap_draft_probs = None
                 spec_candidate_tokens = None
 
-                # The candidate-vs-target compare reads the window as a chain.
+                # The candidate-vs-target compare reads input_ids_buf, which
+                # the next step overwrites ahead of _wait_d2h_done(); keep this
+                # diagnostic copy on execution_stream before outputs_ready.
                 if (
                     LOG_SPEC_ACCEPT_LENGTHS
                     and self.config.spec_algo is not None
@@ -3968,43 +4019,76 @@ class ModelExecutor:
                         : bs * self.config.spec_num_tokens
                     ].to("cpu", non_blocking=True)
 
-                # Output tokens were clamped in-place inside _forward_step
-                # (after merge_oov), preserving _output_pack_buf aliasing for
-                # get_packed_output_d2h's single-D2H fast path.
-                packed = self.sampling_backend.get_packed_output_d2h(
-                    output_tokens, output_lengths
-                )
-                if packed is not None:
-                    output_tokens, output_lengths = packed
-                else:
-                    output_tokens = output_tokens.to("cpu", non_blocking=True)
-                    output_lengths = output_lengths.to("cpu", non_blocking=True)
+                # Merge invalid-draft bits on execution_stream before the packed
+                # D2H so enabled guards ship them inside the single slab copy.
+                if invalid_drafts is not None:
+                    self.nan_guard.merge_invalid_drafts(invalid_drafts, num_extends)
 
-                if output_logprobs is not None:
-                    output_logprobs = output_logprobs.to("cpu", non_blocking=True)
-                if output_cumulative_probs is not None:
-                    output_cumulative_probs = output_cumulative_probs.to(
-                        "cpu", non_blocking=True
-                    )
-                if forward_logprobs is not None:
-                    forward_logprobs = forward_logprobs.to_host()
-                else:
-                    forward_logprobs = ForwardLogprobs()
-
-                output_nan_flags = (
-                    self.nan_guard.flags_cpu
-                    if invalid_drafts is None
-                    else self.nan_guard.flags_with_invalid_drafts(
-                        invalid_drafts, num_extends
-                    )
-                )
-                # Every row as the stop conditions and the commit left it.
-                output_request_ends = self.request_ends[:bs].to(
-                    "cpu", non_blocking=True
-                )
-
+                request_ends_dev = self.request_ends[:bs]
+                nan_flags_dev = self.nan_guard.flags_device_view(bs)
                 copy_event = self.device_module.Event()
-                copy_event.record()
+                d2h_stream = self._d2h_stream
+                if d2h_stream is not None:
+                    self._outputs_ready_event.record(self.execution_stream)
+                    d2h_stream.wait_event(self._outputs_ready_event)
+                    d2h_ctx = self.device_module.stream(d2h_stream)
+                else:
+                    d2h_ctx = contextlib.nullcontext()
+
+                with d2h_ctx:
+                    # Output tokens were clamped in-place inside _forward_step
+                    # (after merge_oov), preserving _output_slab_buf aliasing
+                    # for the single-D2H fast path.
+                    ring_event = (
+                        copy_event if torch.device(self.device).type != "cpu" else None
+                    )
+                    packed = self.sampling_backend.copy_packed_step_outputs_d2h(
+                        output_tokens,
+                        output_lengths,
+                        request_ends_dev,
+                        nan_flags_dev,
+                        done_event=ring_event,
+                    )
+                    if packed is not None:
+                        (
+                            output_tokens,
+                            output_lengths,
+                            output_request_ends,
+                            output_nan_flags,
+                        ) = packed
+                    else:
+                        output_tokens = output_tokens.to("cpu", non_blocking=True)
+                        output_lengths = output_lengths.to("cpu", non_blocking=True)
+                        output_request_ends = request_ends_dev.to(
+                            "cpu", non_blocking=True
+                        )
+                        output_nan_flags = (
+                            nan_flags_dev.to("cpu", non_blocking=True)
+                            if nan_flags_dev is not None
+                            else None
+                        )
+
+                    if invalid_drafts is not None and nan_flags_dev is None:
+                        output_nan_flags = self.nan_guard.flags_with_invalid_drafts(
+                            invalid_drafts, num_extends
+                        )
+
+                    if output_logprobs is not None:
+                        output_logprobs = output_logprobs.to("cpu", non_blocking=True)
+                    if output_cumulative_probs is not None:
+                        output_cumulative_probs = output_cumulative_probs.to(
+                            "cpu", non_blocking=True
+                        )
+                    if forward_logprobs is not None:
+                        forward_logprobs = forward_logprobs.to_host()
+                    else:
+                        forward_logprobs = ForwardLogprobs()
+
+                    if d2h_stream is not None:
+                        copy_event.record(d2h_stream)
+                        self._d2h_done_event.record(d2h_stream)
+                    else:
+                        copy_event.record()
                 if timing_enabled:
                     output_d2h_ms = (time.perf_counter() - output_d2h_start) * 1000.0
 
@@ -4045,7 +4129,14 @@ class ModelExecutor:
                                 "cpu", non_blocking=True
                             ),
                         )
-                copy_event.record()
+                if d2h_stream is not None:
+                    # Keep the ring slot's own d2h completion event intact and
+                    # return one copy_event covering both streams.
+                    self.execution_stream.wait_event(self._d2h_done_event)
+                    copy_event = self.device_module.Event()
+                    copy_event.record(self.execution_stream)
+                else:
+                    copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
 

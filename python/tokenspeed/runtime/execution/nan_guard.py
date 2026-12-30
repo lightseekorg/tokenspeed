@@ -29,8 +29,11 @@ CPU where the output processor terminates the flagged requests with
 Design constraints (all hold by construction):
 
 - **Graph-safe / no sync.** Fixed-shape device ops on a persistent flag
-  buffer; flags OR in-graph and are zeroed once per step outside it, so
-  multi-cycle decode graphs accumulate correctly.
+  buffer (aliased into the sampler's packed output slab when owned by the
+  executor); flags are cleared in-graph right before ``audit_logits`` on
+  ordinary forwards (or outside the graph before
+  ``audit_input_logprob_targets`` on prompt-logprob prefills) and ORed by
+  each audit site.
 - **Near-zero cost.** Detection is one fused ``amax`` reduction over the
   logits (NaN propagates through ``amax``; no ``[rows, vocab]`` mask) plus
   ops on ``[bs]``-sized vectors; sanitize is one ``nan_to_num_``.
@@ -69,23 +72,60 @@ class NanGuard:
 
     Lifecycle per ``execute_forward_op``::
 
-        guard.reset(bs)                    # outside the graph
-        guard.audit_input_logprob_targets(...)         # prefill with prompt logprobs
-        ... per forward cycle (in-graph):
+        guard.set_batch_size(bs)                       # host-only pin
+        # On prompt-logprob prefills, clear before target audit:
+        guard.clear_flags()
+        guard.audit_input_logprob_targets(...)
+        ... inside _forward_step (in-graph on decode):
+            guard.clear_flags()                        # when no prompt logprobs
             guard.audit_logits(logits_output, ctx)     # pre-sampling
             guard.audit_input_logprobs(...)            # prefill with prompt logprobs
             guard.merge_oov(tokens, ctx, vocab_size)   # OOV backstop
-        flags = guard.flags_cpu            # with the output D2H batch
+        flags = guard.flags_device_view(bs)            # packed D2H with outputs
     """
 
-    def __init__(self, max_bs: int, device: torch.device | str) -> None:
-        self.flags = torch.zeros((max_bs,), dtype=torch.int32, device=device)
-        self._bs = 0
-        self._supports_deferred_logits_audit = False
+    def __init__(
+        self,
+        max_bs: int,
+        device: torch.device | str,
+        *,
+        flags: torch.Tensor | None = None,
+    ) -> None:
+        if flags is None:
+            self.flags: torch.Tensor | None = torch.zeros(
+                (max_bs,), dtype=torch.int32, device=device
+            )
+        else:
+            expected_device = torch.device(device)
+            if (
+                flags.shape != (max_bs,)
+                or flags.dtype != torch.int32
+                or not flags.is_contiguous()
+                or flags.device.type != expected_device.type
+                or (
+                    expected_device.index is not None
+                    and flags.device.index != expected_device.index
+                )
+            ):
+                raise ValueError(
+                    f"NanGuard flags view must be contiguous int32[{max_bs}] on "
+                    f"{expected_device}, got {flags.dtype}{tuple(flags.shape)} on "
+                    f"{flags.device}"
+                )
+            self.flags = flags
+        self._bs: int = 0
+        self._supports_deferred_logits_audit: bool = False
 
     @classmethod
-    def create(cls, enabled: bool, max_bs: int, device) -> NanGuard:
-        return cls(max_bs, device) if enabled else _DISABLED
+    def create(
+        cls,
+        enabled: bool,
+        max_bs: int,
+        device,
+        *,
+        flags: torch.Tensor | None = None,
+    ) -> NanGuard:
+        return cls(max_bs, device, flags=flags) if enabled else _DISABLED
 
     def enable_deferred_logits_audit(self, enabled: bool = True) -> None:
         """Allow eligible decode logits audits to defer into the sampling kernel."""
@@ -101,8 +141,16 @@ class NanGuard:
             logits_output._deferred_nan_audit = None
         return pending
 
+    def set_batch_size(self, bs: int) -> None:
+        """Pin this step's live batch size on the host without launching device work."""
+        self._bs = bs
+
+    def clear_flags(self) -> None:
+        """Zero the persistent flag buffer on the active stream (graph-safe)."""
+        self.flags.zero_()
+
     def reset(self, bs: int) -> None:
-        """Zero the flags and pin this step's batch size; call outside the graph."""
+        """Zero the flags and pin this step's batch size."""
         self._bs = bs
         self.flags.zero_()
 
@@ -276,6 +324,15 @@ class NanGuard:
         hits.index_add_(0, slots, rows.to(torch.int32))
         self.flags[:num_extends] |= (hits > 0).to(torch.int32)
 
+    def flags_device_view(self, bs: int) -> torch.Tensor | None:
+        """Device slice of this step's flags for packed D2H, or None if disabled."""
+        return self.flags[:bs]
+
+    def merge_invalid_drafts(self, invalid: torch.Tensor, num_extends: int) -> None:
+        """OR bit-1 invalid-proposal markers into the device flag slice in place."""
+        flags = self.flags[: self._bs]
+        flags[num_extends:] |= invalid.to(torch.int32) << 1
+
     @property
     def flags_cpu(self) -> torch.Tensor | None:
         """Async D2H of this step's flags (order with the copy event)."""
@@ -285,9 +342,8 @@ class NanGuard:
         self, invalid: torch.Tensor, num_extends: int
     ) -> torch.Tensor:
         """Bit one marks invalid proposals in the existing result flag vector."""
-        flags = self.flags[: self._bs]
-        flags[num_extends:] |= invalid.to(torch.int32) << 1
-        return flags.to("cpu", non_blocking=True)
+        self.merge_invalid_drafts(invalid, num_extends)
+        return self.flags[: self._bs].to("cpu", non_blocking=True)
 
     def _or_per_request(self, rows: torch.Tensor, ctx: ForwardContext) -> None:
         """OR a per-row bool vector into per-request flags.
@@ -318,13 +374,27 @@ class _DisabledNanGuard(NanGuard):
         return flags.to("cpu", non_blocking=True)
 
     def __init__(self) -> None:  # no buffer
-        pass
+        self.flags: torch.Tensor | None = None
+        self._bs: int = 0
+        self._supports_deferred_logits_audit: bool = False
 
     def enable_deferred_logits_audit(self, enabled: bool = True) -> None:
         pass
 
+    def set_batch_size(self, bs: int) -> None:
+        pass
+
+    def clear_flags(self) -> None:
+        pass
+
     def reset(self, bs: int) -> None:
         pass
+
+    def merge_invalid_drafts(self, invalid: torch.Tensor, num_extends: int) -> None:
+        pass
+
+    def flags_device_view(self, bs: int) -> None:
+        return None
 
     def audit_logits(self, logits_output, ctx) -> None:
         pass

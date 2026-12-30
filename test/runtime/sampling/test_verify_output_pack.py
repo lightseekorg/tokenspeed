@@ -136,3 +136,133 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     # accept_index is an offset table into the flat predict rows.
     assert index[: bs * n].view(bs, n).tolist() == [[0, 1, 2], [3, 4, -1]]
     assert len(sent) == 1 and sent[0].data_ptr() == backend._output_pack_buf.data_ptr()
+
+
+def test_output_slab_packs_request_ends_and_nan_flags_outside_broadcast(
+    monkeypatch,
+) -> None:
+    backend = _backend("cpu")
+    verify_words = base.verify_outputs_words(MAX_BS, MAX_N)
+    assert backend._output_slab_buf.shape == (verify_words + 2 * MAX_BS,)
+    assert backend._output_pack_buf.data_ptr() == backend._output_slab_buf.data_ptr()
+    assert backend._output_pack_buf.numel() == verify_words
+
+    ends = backend.request_ends_view(MAX_BS)
+    flags = backend.nan_flags_view(MAX_BS)
+    assert ends.data_ptr() == backend._output_slab_buf[verify_words:].data_ptr()
+    assert (
+        flags.data_ptr() == backend._output_slab_buf[verify_words + MAX_BS :].data_ptr()
+    )
+
+    sent = []
+    monkeypatch.setattr(
+        base.dist,
+        "broadcast",
+        lambda tensor, src, group: sent.append((tensor.data_ptr(), tensor.numel())),
+    )
+    backend._tp_pg = SimpleNamespace()
+    backend._tp_src_global_rank = 0
+    backend.broadcast_verify_outputs()
+    # Broadcast sends ONLY the verify triple (not request_ends / nan_flags).
+    assert sent == [(backend._output_pack_buf.data_ptr(), verify_words)]
+
+    with pytest.raises(ValueError, match="out of range"):
+        backend.request_ends_view(MAX_BS + 1)
+    with pytest.raises(ValueError, match="out of range"):
+        backend.nan_flags_view(MAX_BS + 1)
+
+
+def test_copy_packed_step_outputs_d2h_ring_reuse_and_retention() -> None:
+    backend = _backend("cpu")
+    bs, n = 2, 3
+    tokens_dev = backend._predict_buf[: bs * n]
+    lengths_dev = backend._accept_length_buf[:bs]
+    ends_dev = backend.request_ends_view(MAX_BS)[:bs]
+    flags_dev = backend.nan_flags_view(MAX_BS)[:bs]
+
+    # Single packed copy with nan_flags enabled and disabled.
+    tokens_dev.copy_(torch.tensor([10, 11, 12, 20, 21, 22], dtype=torch.int32))
+    lengths_dev.copy_(torch.tensor([3, 1], dtype=torch.int32))
+    ends_dev.copy_(torch.tensor([0, 1], dtype=torch.int32))
+    flags_dev.copy_(torch.tensor([1, 2], dtype=torch.int32))
+
+    res_with_nan = backend.copy_packed_step_outputs_d2h(
+        tokens_dev, lengths_dev, ends_dev, flags_dev
+    )
+    assert res_with_nan is not None
+    t_cpu, l_cpu, e_cpu, f_cpu = res_with_nan
+    assert t_cpu.tolist() == [10, 11, 12, 20, 21, 22]
+    assert l_cpu.tolist() == [3, 1]
+    assert e_cpu.tolist() == [0, 1]
+    assert f_cpu is not None and f_cpu.tolist() == [1, 2]
+
+    res_no_nan = backend.copy_packed_step_outputs_d2h(
+        tokens_dev, lengths_dev, ends_dev, None
+    )
+    assert res_no_nan is not None
+    assert res_no_nan[0].tolist() == [10, 11, 12, 20, 21, 22]
+    assert res_no_nan[1].tolist() == [3, 1]
+    assert res_no_nan[2].tolist() == [0, 1]
+    assert res_no_nan[3] is None
+
+    # Release references so ring slots become free; cycling past ring size must
+    # reuse existing ring slot storage instead of allocating fresh buffers.
+    del res_with_nan, res_no_nan, t_cpu, l_cpu, e_cpu, f_cpu
+    ring_ptrs = {slot.buf.data_ptr() for slot in backend._d2h_ring}
+    seen_ptrs = set()
+    for step in range(base._D2H_RING_SLOTS * 3):
+        tokens_dev.fill_(step)
+        packed = backend.copy_packed_step_outputs_d2h(
+            tokens_dev, lengths_dev, ends_dev, flags_dev
+        )
+        assert packed is not None
+        assert packed[0].data_ptr() in ring_ptrs
+        seen_ptrs.add(packed[0].data_ptr())
+        assert packed[0].tolist() == [step] * (bs * n)
+        del packed
+    assert seen_ptrs == ring_ptrs
+
+    # Retaining more live results than ring slots must never overwrite live
+    # buffers: overflow falls back to fresh host allocations.
+    retained = []
+    for step in range(base._D2H_RING_SLOTS + 4):
+        tokens_dev.fill_(100 + step)
+        lengths_dev.fill_(step % n + 1)
+        ends_dev.fill_(step % 2)
+        flags_dev.fill_(step % 4)
+        packed = backend.copy_packed_step_outputs_d2h(
+            tokens_dev, lengths_dev, ends_dev, flags_dev
+        )
+        assert packed is not None
+        retained.append((step, packed))
+    for step, (t_c, l_c, e_c, f_c) in retained:
+        assert t_c.tolist() == [100 + step] * (bs * n)
+        assert l_c.tolist() == [step % n + 1] * bs
+        assert e_c.tolist() == [step % 2] * bs
+        assert f_c is not None and f_c.tolist() == [step % 4] * bs
+
+    # Non-aliasing tensors cleanly return None for fallback.
+    assert (
+        backend.copy_packed_step_outputs_d2h(
+            tokens_dev.clone(), lengths_dev, ends_dev, flags_dev
+        )
+        is None
+    )
+    assert (
+        backend.copy_packed_step_outputs_d2h(
+            tokens_dev, lengths_dev, ends_dev.clone(), flags_dev
+        )
+        is None
+    )
+    assert (
+        backend.copy_packed_step_outputs_d2h(
+            tokens_dev, lengths_dev, ends_dev, flags_dev.clone()
+        )
+        is None
+    )
+    assert (
+        backend.copy_packed_step_outputs_d2h(
+            tokens_dev[:0], lengths_dev[:0], ends_dev[:0], None
+        )
+        is None
+    )
