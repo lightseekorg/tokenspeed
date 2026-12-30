@@ -594,3 +594,438 @@ def test_packed_output_slab_nan_guard_d2h_stream_memory_saver_zero_occupancy():
     )
     with torch_memory_saver.configure_subprocess():
         subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@torch.inference_mode()
+def test_cuda_pinned_ring_lease_survives_numpy_view_with_async_dma():
+    """On CUDA, _PinnedLease preserves is_pinned() for async DMA and keeps the
+    ring slot busy while only a result_buffer() NumPy view remains alive."""
+    from tokenspeed.runtime.engine.result_buffers import result_buffer
+
+    device = torch.device("cuda")
+    backend = _make_greedy_backend(4, 2, 32, 8)
+    tokens_dev = backend._predict_buf[:4]
+    lengths_dev = backend._accept_length_buf[:2]
+    ends_dev = backend.request_ends_view(4)[:2]
+    flags_dev = backend.nan_flags_view(4)[:2]
+    tokens_dev.copy_(torch.tensor([11, 12, 13, 14], dtype=torch.int32, device=device))
+    lengths_dev.copy_(torch.tensor([2, 1], dtype=torch.int32, device=device))
+    ends_dev.copy_(torch.tensor([1, 0], dtype=torch.int32, device=device))
+    flags_dev.copy_(torch.tensor([0, 1], dtype=torch.int32, device=device))
+
+    d2h_stream = torch.cuda.Stream()
+    ev = torch.cuda.Event()
+    d2h_stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(d2h_stream):
+        packed = backend.copy_packed_step_outputs_d2h(
+            tokens_dev, lengths_dev, ends_dev, flags_dev, done_event=ev
+        )
+        assert packed is not None
+        assert packed[0].is_pinned()
+        ev.record(d2h_stream)
+    ev.synchronize()
+
+    slot = backend._d2h_ring[0]
+    arr = result_buffer(packed[0])
+    del packed
+    gc.collect()
+    assert not slot.is_free()
+    assert arr.tolist() == [11, 12, 13, 14]
+
+    del arr
+    gc.collect()
+    assert slot.is_free()
+
+
+@torch.inference_mode()
+def test_d2h_stream_record_stream_protects_non_slab_and_logprob_tensors():
+    """Ephemeral non-slab outputs and logprobs copied on _d2h_stream must stay
+    protected via record_stream() while execution_stream immediately allocates
+    and overwrites matching blocks on subsequent steps."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+    from tokenspeed.runtime.execution.types import ForwardLogprobs, StopCriteria
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+
+    device = torch.device("cuda")
+    max_bs, bs = 4, 4
+    backend = _make_greedy_backend(max_bs, 1, 64, 8)
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cuda"
+    executor.device_module = torch.cuda
+    executor.default_stream = torch.cuda.default_stream(device)
+    executor.execution_stream = torch.cuda.Stream()
+    executor._d2h_stream = torch.cuda.Stream()
+    executor._outputs_ready_event = torch.cuda.Event()
+    executor._d2h_done_event = torch.cuda.Event(external=True)
+    executor._d2h_done_event.record(executor._d2h_stream)
+    executor._d2h_stream.synchronize()
+    executor.log_step = 0
+    executor._prev_decode_bs = 0
+    executor._gather_decode_ids_in_forward = False
+    executor._update_runtime_state_in_forward = True
+    executor._active_multimodal_context = None
+    executor._active_positions_override = None
+    executor.config = SimpleNamespace(
+        enable_adaptive_verify=False,
+        output_length=1,
+        query_shard_size=1,
+        query_shard_rank=0,
+        overlap_schedule_depth=0,
+        spec_algo=None,
+        spec_num_tokens=1,
+        grammar_backend="none",
+        pp_size=1,
+    )
+    executor.drafter = None
+    executor.dspark_context_producer = None
+    executor.tree_spec = None
+    executor.grammar_runtime = None
+    executor.request_ends = backend.request_ends_view(max_bs)
+    executor.nan_guard = NanGuard.create(False, max_bs, device)
+    executor.sampling_backend = backend
+    executor.token_to_kv_pool = None
+    executor.memory_saver_adapter = SimpleNamespace(
+        named_region=lambda _name: nullcontext()
+    )
+    executor._cache_runtime_contract = SimpleNamespace(
+        group_specs=(SimpleNamespace(group_id="kv", attn_kind="full"),),
+        virtual_block_counts={"kv": 8},
+    )
+    executor._validate_page_ids = False
+
+    class _Backend(CachePoolBinding):
+        skips_incomplete_prefill_outputs = False
+
+    executor.attn_backend = _Backend()
+    executor.draft_attn_backend = None
+    executor.model_runner = SimpleNamespace(
+        mapping=SimpleNamespace(requires_forward_coordination=False)
+    )
+    executor.mm_runtime = SimpleNamespace(build_positions_override=lambda **k: None)
+    executor.runtime_states = SimpleNamespace(
+        valid_cache_lengths=torch.ones(8, dtype=torch.int32, device=device),
+        draft_probs=None,
+        future_draft_q=None,
+        vocab_size=64,
+        bind_stop_criteria=lambda *_a: None,
+        seed_request_token_history=lambda *_a: None,
+    )
+    req_idx = torch.arange(1, bs + 1, dtype=torch.int64, device=device)
+    executor.input_buffers = SimpleNamespace(
+        req_pool_indices_buf=req_idx,
+        state_write_req_pool_indices_buf=req_idx,
+        input_lengths_buf=torch.ones(bs, dtype=torch.int32, device=device),
+        input_ids_buf=torch.zeros(16, dtype=torch.int32, device=device),
+        extend_prefix_lens_buf=torch.zeros(bs, dtype=torch.int32, device=device),
+        extend_prefix_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        extend_seq_lens_buf=torch.zeros(bs, dtype=torch.int32, device=device),
+        extend_seq_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        extend_replay_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        extend_prompt_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        extend_state_checkpoint_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        fill_input_buffers=lambda *a, **k: None,
+        fresh_execution_slots=lambda: torch.empty(0, dtype=torch.int64, device=device),
+        load_round_inputs=lambda *a, **k: torch.tensor(
+            [step_box[0] % 2 == 0, False, True, False],
+            dtype=torch.bool,
+            device=device,
+        ),
+        isolate_invalid_drafts=lambda *a, **k: None,
+    )
+    executor._reset_valid_cache_length = lambda _op: None
+    executor._state_group_ids = lambda: ()
+    executor._input_logprob_rows = lambda *a: None
+    executor._log_dp_sampling_route = lambda *a: None
+    executor._update_runtime_state = lambda **k: None
+    executor.complete_pending_drafting = lambda: None
+
+    step_box = [0]
+
+    class _ForwardStep:
+        draft_overlap = None
+        last_graph_bs = None
+        decode_padding_slot = 0
+
+        def decode_padded_bs(self, n, _dp):
+            return n
+
+        def __call__(self, *, bs, settle, **_kwargs):
+            settle()
+            val = step_box[0]
+            # Deliberately return fresh ephemeral non-slab tensors + logprobs
+            # (simulating mixed batch / prompt logprobs) and delay d2h_stream
+            # before allocating & clobbering same-sized tensors on execution_stream.
+            toks = torch.full((bs,), val + 10, dtype=torch.int32, device=device)
+            lens = torch.full((bs,), 1, dtype=torch.int32, device=device)
+            lps = torch.full(
+                (bs,), float(val) + 0.25, dtype=torch.float32, device=device
+            )
+            cprobs = torch.full(
+                (bs,), float(val) + 0.5, dtype=torch.float32, device=device
+            )
+            in_lp = torch.full(
+                (bs,), -float(val) - 0.125, dtype=torch.float32, device=device
+            )
+            executor.request_ends[:bs].fill_(val % 2)
+            # Stall d2h_stream slightly so execution_stream races ahead to allocate
+            # and poison freed blocks if record_stream() were missing.
+            with torch.cuda.stream(executor._d2h_stream):
+                torch.cuda._sleep(80_000)
+            return toks, lens, lps, cprobs, ForwardLogprobs(input_token_logprobs=in_lp)
+
+    executor.forward_step = _ForwardStep()
+
+    forward_op = SimpleNamespace(
+        request_ids=[f"r{i}" for i in range(bs)],
+        request_pool_indices=list(range(1, bs + 1)),
+        input_lengths=[1] * bs,
+        extend_prefix_lens=[],
+        prefill_lengths=[1] * bs,
+        num_extends=lambda: 0,
+        block_tables={"kv": [[1]] * bs},
+        slot_tables={},
+        compact_windows={},
+        block_table_array=lambda gid: torch.ones((bs, 1), dtype=torch.int32).numpy(),
+    )
+
+    from tokenspeed.runtime.execution import model_executor as me_mod
+
+    orig_build = me_mod.build_managed_cache_metadata
+    me_mod.build_managed_cache_metadata = lambda *a, **k: SimpleNamespace(
+        tables=lambda **_: {
+            "kv": torch.ones((bs, 1), dtype=torch.int32, device=device)
+        },
+        tables_cpu=lambda **_: {},
+    )
+    try:
+        pending = []
+        for step in range(32):
+            step_box[0] = step
+            res = executor.execute_forward_op(
+                forward_op,
+                sampling_params_list=[],
+                ngram_inputs=None,
+                request_history_seeds=None,
+                input_logprob_plan=None,
+                sampled_top_k=0,
+                stop_criteria=[StopCriteria((), 100)] * bs,
+                admission_ids=list(range(1, bs + 1)),
+            )
+            # Immediately allocate and poison same-sized CUDA blocks on
+            # execution_stream to catch any missing record_stream() UAF.
+            with torch.cuda.stream(executor.execution_stream):
+                for _ in range(8):
+                    poison_i32 = torch.full(
+                        (bs,), -999, dtype=torch.int32, device=device
+                    )
+                    poison_f32 = torch.full(
+                        (bs,), -777.0, dtype=torch.float32, device=device
+                    )
+                    del poison_i32, poison_f32
+            pending.append((step, res))
+
+        for step, res in pending:
+            res.sync()
+            assert res.output_tokens.tolist() == [step + 10] * bs
+            assert res.output_lengths.tolist() == [1] * bs
+            assert res.output_request_ends.tolist() == [step % 2] * bs
+            assert res.output_logprobs.tolist() == [float(step) + 0.25] * bs
+            assert (
+                res.output_token_cumulative_probs.tolist() == [float(step) + 0.5] * bs
+            )
+            assert res.input_token_logprobs.tolist() == [-float(step) - 0.125] * bs
+            expected_inv = [2 if step % 2 == 0 else 0, 0, 2, 0]
+            assert res.output_nan_flags.tolist() == expected_inv
+    finally:
+        me_mod.build_managed_cache_metadata = orig_build
+        executor._d2h_stream.synchronize()
+        executor.execution_stream.synchronize()
+
+
+@torch.inference_mode()
+def test_d2h_stream_records_events_on_exception():
+    """If an exception occurs inside the d2h_stream block after packed DMA is
+    enqueued, finally: must still record copy_event and _d2h_done_event so the
+    ring slot event does not remain unrecorded (.query() == True)."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution import model_executor as me_mod
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+    from tokenspeed.runtime.execution.types import StopCriteria
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+
+    device = torch.device("cuda")
+    max_bs, bs = 4, 2
+    backend = _make_greedy_backend(max_bs, 1, 64, 8)
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cuda"
+    executor.device_module = torch.cuda
+    executor.default_stream = torch.cuda.default_stream(device)
+    executor.execution_stream = torch.cuda.Stream()
+    executor._d2h_stream = torch.cuda.Stream()
+    executor._outputs_ready_event = torch.cuda.Event()
+    executor._d2h_done_event = torch.cuda.Event(external=True)
+    executor._d2h_done_event.record(executor._d2h_stream)
+    executor._d2h_stream.synchronize()
+    executor.log_step = 0
+    executor._prev_decode_bs = 0
+    executor._gather_decode_ids_in_forward = False
+    executor._update_runtime_state_in_forward = True
+    executor._active_multimodal_context = None
+    executor._active_positions_override = None
+    executor.config = SimpleNamespace(
+        enable_adaptive_verify=False,
+        output_length=1,
+        query_shard_size=1,
+        query_shard_rank=0,
+        overlap_schedule_depth=0,
+        spec_algo=None,
+        spec_num_tokens=1,
+        grammar_backend="none",
+        pp_size=1,
+    )
+    executor.drafter = None
+    executor.dspark_context_producer = None
+    executor.tree_spec = None
+    executor.grammar_runtime = None
+    executor.request_ends = backend.request_ends_view(max_bs)
+    executor.nan_guard = NanGuard.create(
+        True, max_bs, device, flags=backend.nan_flags_view(max_bs)
+    )
+    executor.sampling_backend = backend
+    executor.token_to_kv_pool = None
+    executor.memory_saver_adapter = SimpleNamespace(
+        named_region=lambda _name: nullcontext()
+    )
+    executor._cache_runtime_contract = SimpleNamespace(
+        group_specs=(SimpleNamespace(group_id="kv", attn_kind="full"),),
+        virtual_block_counts={"kv": 8},
+    )
+    executor._validate_page_ids = False
+
+    class _Backend(CachePoolBinding):
+        skips_incomplete_prefill_outputs = False
+
+    executor.attn_backend = _Backend()
+    executor.draft_attn_backend = None
+    executor.model_runner = SimpleNamespace(
+        mapping=SimpleNamespace(requires_forward_coordination=False)
+    )
+    executor.mm_runtime = SimpleNamespace(build_positions_override=lambda **k: None)
+    executor.runtime_states = SimpleNamespace(
+        valid_cache_lengths=torch.ones(8, dtype=torch.int32, device=device),
+        draft_probs=None,
+        future_draft_q=None,
+        vocab_size=64,
+        bind_stop_criteria=lambda *_a: None,
+        seed_request_token_history=lambda *_a: None,
+    )
+    req_idx = torch.arange(1, bs + 1, dtype=torch.int64, device=device)
+    executor.input_buffers = SimpleNamespace(
+        req_pool_indices_buf=req_idx,
+        state_write_req_pool_indices_buf=req_idx,
+        input_lengths_buf=torch.ones(bs, dtype=torch.int32, device=device),
+        input_ids_buf=torch.zeros(16, dtype=torch.int32, device=device),
+        extend_prefix_lens_buf=torch.zeros(bs, dtype=torch.int32, device=device),
+        extend_prefix_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        extend_seq_lens_buf=torch.zeros(bs, dtype=torch.int32, device=device),
+        extend_seq_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        extend_replay_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        extend_prompt_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        extend_state_checkpoint_lens_cpu=torch.zeros(bs, dtype=torch.int32),
+        fill_input_buffers=lambda *a, **k: None,
+        fresh_execution_slots=lambda: torch.empty(0, dtype=torch.int64, device=device),
+        load_round_inputs=lambda *a, **k: None,
+    )
+    executor._reset_valid_cache_length = lambda _op: None
+    executor._state_group_ids = lambda: ()
+    executor._input_logprob_rows = lambda *a: None
+    executor._log_dp_sampling_route = lambda *a: None
+    executor._update_runtime_state = lambda **k: None
+    executor.complete_pending_drafting = lambda: None
+
+    class _BoomLogprobs:
+        input_token_logprobs = None
+        input_top_logprobs_val = None
+        input_top_logprobs_idx = None
+        output_top_logprobs_val = None
+        output_top_logprobs_idx = None
+        full_vocab_topk = None
+        full_vocab_logprobs = None
+
+        def to_host(self):
+            raise RuntimeError("boom in forward_logprobs.to_host")
+
+    class _ForwardStep:
+        draft_overlap = None
+        last_graph_bs = None
+        decode_padding_slot = 0
+
+        def decode_padded_bs(self, n, _dp):
+            return n
+
+        def __call__(self, *, bs, settle, **_kwargs):
+            settle()
+            # Keep d2h_stream busy long enough that a recorded event has
+            # query() == False immediately after exception unwind.
+            with torch.cuda.stream(executor._d2h_stream):
+                torch.cuda._sleep(20_000_000)
+            return (
+                backend._predict_buf[:bs],
+                backend._accept_length_buf[:bs],
+                None,
+                None,
+                _BoomLogprobs(),
+            )
+
+    executor.forward_step = _ForwardStep()
+    forward_op = SimpleNamespace(
+        request_ids=["r0", "r1"],
+        request_pool_indices=[1, 2],
+        input_lengths=[1, 1],
+        extend_prefix_lens=[],
+        prefill_lengths=[1, 1],
+        num_extends=lambda: 0,
+    )
+
+    orig_build = me_mod.build_managed_cache_metadata
+    me_mod.build_managed_cache_metadata = lambda *a, **k: SimpleNamespace(
+        tables=lambda **_: {
+            "kv": torch.ones((bs, 1), dtype=torch.int32, device=device)
+        },
+        tables_cpu=lambda **_: {},
+    )
+    try:
+        with pytest.raises(RuntimeError, match="boom in forward_logprobs.to_host"):
+            executor.execute_forward_op(
+                forward_op,
+                sampling_params_list=[],
+                ngram_inputs=None,
+                request_history_seeds=None,
+                input_logprob_plan=None,
+                sampled_top_k=0,
+                stop_criteria=[StopCriteria((), 100)] * bs,
+                admission_ids=[1, 2],
+            )
+        slot = backend._d2h_ring[0]
+        assert slot.done_event is not None
+        # Both copy_event (slot.done_event) and _d2h_done_event were recorded on
+        # d2h_stream by finally:, so their underlying CUDA events are created
+        # and still pending while the sleep executes.
+        assert slot.done_event.cuda_event != 0
+        assert not slot.done_event.query()
+        assert not executor._d2h_done_event.query()
+        executor._d2h_stream.synchronize()
+        assert slot.done_event.query()
+        assert executor._d2h_done_event.query()
+        assert slot.is_free()
+    finally:
+        me_mod.build_managed_cache_metadata = orig_build
+        executor._d2h_stream.synchronize()
+        executor.execution_stream.synchronize()

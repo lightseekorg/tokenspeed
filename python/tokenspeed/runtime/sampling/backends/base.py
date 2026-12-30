@@ -27,6 +27,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.sampling import (
@@ -66,24 +67,40 @@ SPECULATIVE_ACCEPT_THRESHOLD_ACC = 1.0
 _D2H_RING_SLOTS = 8
 
 
-class _PinnedOutputSlot:
-    """One reusable host slab slot fenced by consumer lifetime and D2H event."""
+class _PinnedLease(np.ndarray):
+    """Weak-referenceable ndarray view tied to a pinned host slab's StorageImpl.
 
-    __slots__ = ("buf", "done_event", "refs")
+    ``torch.from_numpy(lease)`` attaches ``lease`` to the underlying C++
+    ``StorageImpl`` deleter, so ``weakref.ref(lease)`` stays alive across every
+    derived ``torch.Tensor`` slice, sub-slice, and ``.numpy()`` view until all
+    consumers drop them.
+    """
+
+
+class _PinnedOutputSlot:
+    """One reusable host slab slot fenced by StorageImpl lifetime and D2H event."""
+
+    __slots__ = ("buf", "np_buf", "done_event", "lease_ref")
 
     def __init__(self, buf: torch.Tensor) -> None:
         self.buf: torch.Tensor = buf
+        self.np_buf: np.ndarray = buf.numpy()
         self.done_event: object | None = None
-        self.refs: tuple[weakref.ref[torch.Tensor], ...] = ()
+        self.lease_ref: weakref.ref[_PinnedLease] | None = None
 
     def is_free(self) -> bool:
-        for ref in self.refs:
-            if ref() is not None:
-                return False
+        ref = self.lease_ref
+        if ref is not None and ref() is not None:
+            return False
         event = self.done_event
         if event is not None and not event.query():
             return False
         return True
+
+    def acquire(self, size: int) -> torch.Tensor:
+        lease = self.np_buf[:size].view(_PinnedLease)
+        self.lease_ref = weakref.ref(lease)
+        return torch.from_numpy(lease)
 
 
 def verify_outputs_words(max_rows: int, max_n: int) -> int:
@@ -536,7 +553,7 @@ class SamplingBackend(ABC):
                 slot = ring[idx]
                 if slot.buf.numel() >= size and slot.is_free():
                     self._d2h_ring_cursor = (idx + 1) % ring_len
-                    return slot.buf[:size], slot
+                    return slot.acquire(size), slot
         return (
             torch.empty(size, dtype=torch.int32, pin_memory=self._d2h_pin_memory),
             None,
@@ -1153,7 +1170,6 @@ class SamplingBackend(ABC):
                 done_event = torch.get_device_module(output_tokens.device).Event()
                 done_event.record()
             slot.done_event = done_event
-            slot.refs = (weakref.ref(tokens_cpu), weakref.ref(lengths_cpu))
         return tokens_cpu, lengths_cpu
 
     def copy_packed_step_outputs_d2h(
@@ -1220,22 +1236,10 @@ class SamplingBackend(ABC):
         ends_cpu = cpu_pack[self._request_ends_offset : self._request_ends_offset + bs]
         if nan_flags is not None:
             nan_cpu = cpu_pack[self._nan_flags_offset : self._nan_flags_offset + bs]
-            refs: tuple[weakref.ref[torch.Tensor], ...] = (
-                weakref.ref(tokens_cpu),
-                weakref.ref(lengths_cpu),
-                weakref.ref(ends_cpu),
-                weakref.ref(nan_cpu),
-            )
         else:
             nan_cpu = None
-            refs = (
-                weakref.ref(tokens_cpu),
-                weakref.ref(lengths_cpu),
-                weakref.ref(ends_cpu),
-            )
         if slot is not None:
             slot.done_event = done_event
-            slot.refs = refs
         return tokens_cpu, lengths_cpu, ends_cpu, nan_cpu
 
     @abstractmethod

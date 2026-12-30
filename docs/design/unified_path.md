@@ -3601,12 +3601,15 @@ for `broadcast_verify_outputs`, so TP sync never broadcasts `request_ends` or
 `nan_flags`. `ModelExecutor.request_ends` and `NanGuard.flags` alias the slab's
 tail views so all per-step int32 outputs ship in one contiguous D2H transfer
 (`copy_packed_step_outputs_d2h`) into an 8-slot pinned host ring fenced by both
-the D2H completion event (`event.query()`) and consumer `weakref`s, falling back
+the D2H completion event (`event.query()`) and a `StorageImpl`-bound lease
+`weakref` (surviving derived tensor slices and `.numpy()` views), falling back
 to a fresh host allocation if all ring slots are still live.
 
 On NVIDIA CUDA, `ModelExecutor` runs output D2H copies on a dedicated
 `_d2h_stream` ordered behind `execution_stream` via `_outputs_ready_event`,
-keeping D2H transfers off `execution_stream`. To prevent write-after-read races
+keeping D2H transfers off `execution_stream` (non-slab device tensors read by
+`_d2h_stream` call `record_stream(_d2h_stream)` so caching-allocator blocks
+cannot be reused early). To prevent write-after-read races
 across overlapped steps without stalling between graphs, `_d2h_stream` records
 an external CUDA event (`_d2h_done_event`, materialized in the completed state
 at initialization) after each step's D2H, and `_forward_step` waits on it inside

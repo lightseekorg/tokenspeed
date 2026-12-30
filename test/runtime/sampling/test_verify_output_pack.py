@@ -266,3 +266,55 @@ def test_copy_packed_step_outputs_d2h_ring_reuse_and_retention() -> None:
         )
         is None
     )
+
+
+def test_pinned_ring_lease_survives_numpy_views_and_slices() -> None:
+    """Dropping the returned torch.Tensors while a result_buffer() NumPy view or
+    sub-slice is still alive must keep the ring slot pinned until all views drop."""
+    import gc
+
+    backend = _backend("cpu")
+    bs, n = 2, 3
+    tokens_dev = backend._predict_buf[: bs * n]
+    lengths_dev = backend._accept_length_buf[:bs]
+    ends_dev = backend.request_ends_view(MAX_BS)[:bs]
+    flags_dev = backend.nan_flags_view(MAX_BS)[:bs]
+
+    tokens_dev.copy_(torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int32))
+    lengths_dev.copy_(torch.tensor([3, 2], dtype=torch.int32))
+    ends_dev.copy_(torch.tensor([0, 1], dtype=torch.int32))
+    flags_dev.copy_(torch.tensor([0, 1], dtype=torch.int32))
+
+    packed = backend.copy_packed_step_outputs_d2h(
+        tokens_dev, lengths_dev, ends_dev, flags_dev
+    )
+    assert packed is not None
+    slot = backend._d2h_ring[0]
+    assert not slot.is_free()
+
+    tokens_cpu, lengths_cpu, ends_cpu, nan_cpu = packed
+    arr = tokens_cpu.numpy()
+    sub_slice = lengths_cpu[:1]
+    del packed, tokens_cpu, lengths_cpu, ends_cpu, nan_cpu
+    gc.collect()
+    assert not slot.is_free(), "ring slot recycled while NumPy view & slice were alive"
+
+    del sub_slice
+    gc.collect()
+    assert not slot.is_free(), "ring slot recycled while NumPy view was alive"
+    assert arr.tolist() == [1, 2, 3, 4, 5, 6]
+
+    # Subsequent calls must skip slot 0 while arr is alive so arr stays intact.
+    for step in range(base._D2H_RING_SLOTS + 2):
+        tokens_dev.fill_(50 + step)
+        other = backend.copy_packed_step_outputs_d2h(
+            tokens_dev, lengths_dev, ends_dev, flags_dev
+        )
+        assert other is not None
+        assert other[0].data_ptr() != slot.buf.data_ptr()
+        del other
+    assert arr.tolist() == [1, 2, 3, 4, 5, 6]
+
+    del arr
+    gc.collect()
+    assert slot.is_free(), "ring slot must become free once all views drop"

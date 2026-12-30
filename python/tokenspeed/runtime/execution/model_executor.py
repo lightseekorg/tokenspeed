@@ -215,6 +215,12 @@ def _last_packed_token_rows(input_lengths: torch.Tensor) -> torch.Tensor:
     return torch.cumsum(input_lengths, dim=0, dtype=torch.int32).sub_(1)
 
 
+def _record_stream_if_device(tensor: torch.Tensor | None, stream) -> None:
+    """Keep a non-slab device tensor alive until ``stream`` finishes reading it."""
+    if tensor is not None and tensor.device.type != "cpu":
+        tensor.record_stream(stream)
+
+
 def _sampling_info_for_requests(
     sampling_info: SamplingBatchInfo,
     requests: slice,
@@ -4036,59 +4042,88 @@ class ModelExecutor:
                     d2h_ctx = contextlib.nullcontext()
 
                 with d2h_ctx:
-                    # Output tokens were clamped in-place inside _forward_step
-                    # (after merge_oov), preserving _output_slab_buf aliasing
-                    # for the single-D2H fast path.
-                    ring_event = (
-                        copy_event if torch.device(self.device).type != "cpu" else None
-                    )
-                    packed = self.sampling_backend.copy_packed_step_outputs_d2h(
-                        output_tokens,
-                        output_lengths,
-                        request_ends_dev,
-                        nan_flags_dev,
-                        done_event=ring_event,
-                    )
-                    if packed is not None:
-                        (
-                            output_tokens,
-                            output_lengths,
-                            output_request_ends,
-                            output_nan_flags,
-                        ) = packed
-                    else:
-                        output_tokens = output_tokens.to("cpu", non_blocking=True)
-                        output_lengths = output_lengths.to("cpu", non_blocking=True)
-                        output_request_ends = request_ends_dev.to(
-                            "cpu", non_blocking=True
-                        )
-                        output_nan_flags = (
-                            nan_flags_dev.to("cpu", non_blocking=True)
-                            if nan_flags_dev is not None
+                    try:
+                        # Output tokens were clamped in-place inside _forward_step
+                        # (after merge_oov), preserving _output_slab_buf aliasing
+                        # for the single-D2H fast path.
+                        ring_event = (
+                            copy_event
+                            if torch.device(self.device).type != "cpu"
                             else None
                         )
-
-                    if invalid_drafts is not None and nan_flags_dev is None:
-                        output_nan_flags = self.nan_guard.flags_with_invalid_drafts(
-                            invalid_drafts, num_extends
+                        packed = self.sampling_backend.copy_packed_step_outputs_d2h(
+                            output_tokens,
+                            output_lengths,
+                            request_ends_dev,
+                            nan_flags_dev,
+                            done_event=ring_event,
                         )
+                        if packed is not None:
+                            (
+                                output_tokens,
+                                output_lengths,
+                                output_request_ends,
+                                output_nan_flags,
+                            ) = packed
+                        else:
+                            if d2h_stream is not None:
+                                _record_stream_if_device(output_tokens, d2h_stream)
+                                _record_stream_if_device(output_lengths, d2h_stream)
+                                _record_stream_if_device(request_ends_dev, d2h_stream)
+                                _record_stream_if_device(nan_flags_dev, d2h_stream)
+                            output_tokens = output_tokens.to("cpu", non_blocking=True)
+                            output_lengths = output_lengths.to("cpu", non_blocking=True)
+                            output_request_ends = request_ends_dev.to(
+                                "cpu", non_blocking=True
+                            )
+                            output_nan_flags = (
+                                nan_flags_dev.to("cpu", non_blocking=True)
+                                if nan_flags_dev is not None
+                                else None
+                            )
 
-                    if output_logprobs is not None:
-                        output_logprobs = output_logprobs.to("cpu", non_blocking=True)
-                    if output_cumulative_probs is not None:
-                        output_cumulative_probs = output_cumulative_probs.to(
-                            "cpu", non_blocking=True
-                        )
-                    if forward_logprobs is not None:
-                        forward_logprobs = forward_logprobs.to_host()
-                    else:
-                        forward_logprobs = ForwardLogprobs()
+                        if invalid_drafts is not None and nan_flags_dev is None:
+                            if d2h_stream is not None:
+                                _record_stream_if_device(invalid_drafts, d2h_stream)
+                            output_nan_flags = self.nan_guard.flags_with_invalid_drafts(
+                                invalid_drafts, num_extends
+                            )
 
-                    if d2h_stream is not None:
-                        copy_event.record(d2h_stream)
-                        self._d2h_done_event.record(d2h_stream)
-                    else:
-                        copy_event.record()
+                        if output_logprobs is not None:
+                            if d2h_stream is not None:
+                                _record_stream_if_device(output_logprobs, d2h_stream)
+                            output_logprobs = output_logprobs.to(
+                                "cpu", non_blocking=True
+                            )
+                        if output_cumulative_probs is not None:
+                            if d2h_stream is not None:
+                                _record_stream_if_device(
+                                    output_cumulative_probs, d2h_stream
+                                )
+                            output_cumulative_probs = output_cumulative_probs.to(
+                                "cpu", non_blocking=True
+                            )
+                        if forward_logprobs is not None:
+                            if d2h_stream is not None:
+                                for tensor in (
+                                    forward_logprobs.input_token_logprobs,
+                                    forward_logprobs.input_top_logprobs_val,
+                                    forward_logprobs.input_top_logprobs_idx,
+                                    forward_logprobs.output_top_logprobs_val,
+                                    forward_logprobs.output_top_logprobs_idx,
+                                    forward_logprobs.full_vocab_topk,
+                                    forward_logprobs.full_vocab_logprobs,
+                                ):
+                                    _record_stream_if_device(tensor, d2h_stream)
+                            forward_logprobs = forward_logprobs.to_host()
+                        else:
+                            forward_logprobs = ForwardLogprobs()
+                    finally:
+                        if d2h_stream is not None:
+                            copy_event.record(d2h_stream)
+                            self._d2h_done_event.record(d2h_stream)
+                        else:
+                            copy_event.record()
                 if timing_enabled:
                     output_d2h_ms = (time.perf_counter() - output_d2h_start) * 1000.0
 
