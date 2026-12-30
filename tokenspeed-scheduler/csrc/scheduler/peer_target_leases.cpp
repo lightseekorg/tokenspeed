@@ -28,7 +28,6 @@
 namespace tokenspeed {
 
 void PeerTargetLeases::TrackAttempt(std::string request_id, PeerLeaseId lease, std::vector<CacheBlockRef> blocks) {
-    _assert(!request_id.empty(), "PeerTargetLeases: request_id must not be empty");
     _assert(!blocks.empty(), "PeerTargetLeases: target lease must hold at least one block");
     _assert(std::ranges::all_of(blocks, [](const CacheBlockRef& block) { return static_cast<bool>(block); }),
             "PeerTargetLeases: target lease blocks must be non-null");

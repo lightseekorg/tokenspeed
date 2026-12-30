@@ -298,12 +298,31 @@ TEST_F(PeerTargetLeasesTest, DestructorReleasesActiveAndFrozenBlockRefs) {
     EXPECT_EQ(pool_.NumOccupiedSlots(), 0);
 }
 
+TEST_F(PeerTargetLeasesTest, EmptyRequestIdTracksCompletesAndReleasesBlocks) {
+    PeerTargetLeases leases;
+    const PeerLeaseId lease_1 = MakeLease(31);
+    const PeerLeaseId lease_2 = MakeLease(32);
+
+    leases.TrackAttempt("", lease_1, Acquire(2));
+    EXPECT_EQ(pool_.NumOccupiedSlots(), 2);
+    EXPECT_THROW(leases.TrackAttempt("", lease_2, Acquire(1)), std::runtime_error);
+    EXPECT_EQ(leases.FinishAttempt("", lease_1, Disposition::kRetire), Result::kRetired);
+    EXPECT_EQ(pool_.NumOccupiedSlots(), 0);
+
+    leases.TrackAttempt("", lease_2, Acquire(3));
+    EXPECT_EQ(leases.FinishAttempt("", lease_2, Disposition::kFreeze), Result::kFrozen);
+    EXPECT_TRUE(leases.HasFrozenTargets());
+    EXPECT_EQ(pool_.NumOccupiedSlots(), 3);
+    EXPECT_TRUE(leases.Retire(lease_2));
+    EXPECT_FALSE(leases.HasFrozenTargets());
+    EXPECT_EQ(pool_.NumOccupiedSlots(), 0);
+}
+
 TEST_F(PeerTargetLeasesTest, EnforcesPreconditionsWithoutCorruptingExistingState) {
     PeerTargetLeases leases;
     const PeerLeaseId lease_1 = MakeLease(1);
     const PeerLeaseId lease_2 = MakeLease(2);
 
-    EXPECT_THROW(leases.TrackAttempt("", lease_1, Acquire(1)), std::runtime_error);
     EXPECT_THROW(leases.TrackAttempt("r1", lease_1, {}), std::runtime_error);
     {
         std::vector<CacheBlockRef> with_null = Acquire(1);
