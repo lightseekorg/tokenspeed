@@ -38,6 +38,7 @@ from tokenspeed_kernel.thirdparty.cuda.attn_res import owned_row_share  # noqa: 
 
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.prefill_graph import PrefillRowTiles  # noqa: E402
 from tokenspeed.runtime.execution.query_shard import scatter_count  # noqa: E402
 from tokenspeed.runtime.models import kimi_k3, kimi_k3_comm  # noqa: E402
 
@@ -604,15 +605,27 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     assert all(rejected_stream is None for rejected_stream in rejected)
 
 
+def _iris_sharded_state():
+    # The Iris package imports tokenspeed-iris, which only ROCm installs.
+    module = pytest.importorskip(
+        "tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded"
+    )
+    return module.IrisAllReduceShardedState
+
+
 def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
-    """The prefill row tile is the Iris MoE tail's KDA projection tile, capped
-    at the rows that tail was prepared for; without it any row count serves."""
+    """Prefill pads to the rows the Iris MoE tail projects the next KDA input
+    for beside its gather, up to the rows that tail was prepared for; without
+    it any row count serves."""
     group = ("tp",)
     attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=2, tp_group=group)
     moe = SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group)
+    state = _iris_sharded_state()
     tail = SimpleNamespace(
         sharded=SimpleNamespace(
-            NEXT_PROJECTION_ROW_TILE=4096,
+            NEXT_PROJECTION_ROW_TILE=state.NEXT_PROJECTION_ROW_TILE,
+            NEXT_PROJECTION_WHOLE_TILE=state.NEXT_PROJECTION_WHOLE_TILE,
+            NEXT_PROJECTION_PARTIAL_MIN_ROWS=state.NEXT_PROJECTION_PARTIAL_MIN_ROWS,
             output=torch.empty((16384, 7168), device="meta"),
         )
     )
@@ -627,13 +640,63 @@ def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
             SimpleNamespace(mapping=mapping, iris_states=states)
         )
 
-    assert row_tile({group: tail}) == (4096, 16384)
+    tiles = row_tile({group: tail})
+    assert tiles == PrefillRowTiles(
+        tile=256, tile_from_rows=4096, coarse_tile=2048, max_rows=16384
+    )
+    # Every padded row count is one the tail projects beside its gather, and
+    # the 256-row tiles start where the row-sharded MoE inputs do.
+    assert tiles.tile_from_rows == kimi_k3._IRIS_MOE_ROW_INPUT_MIN_TOKENS
+    for rows in range(1, 16385, 7):
+        assert state.projects_next_rows(tiles.padded_rows(rows))
     # No Iris state (off gfx950), or one without the row-sharded MoE tail.
     assert row_tile({}) is None
     assert row_tile({group: SimpleNamespace(sharded=None)}) is None
     # A MoE that refuses owned rows never takes the row-sharded tail.
     assert row_tile({group: tail}, attn={"dp_size": 2}) is None
     assert row_tile({group: tail}, moe={"ep_size": 8}) is None
+
+
+def test_kda_layer_hands_its_projection_to_the_tail_for_the_rows_it_takes():
+    """The MoE tail projects the next KDA layer's input beside its gather for
+    whole 2048-row tiles, and from 4096 rows for whole 256-row tiles unless a
+    graph is captured; other rows leave it to the layer."""
+    weight = torch.empty((6288, 7168), device="meta")
+    attention = mock.Mock(spec=kimi_k3.KimiLinearKDA)
+    attention.precomputable_projection_weight.return_value = weight
+    norm = SimpleNamespace(weight=torch.ones(_HIDDEN), variance_epsilon=1e-6)
+    layer = SimpleNamespace(
+        self_attn=attention,
+        k3_comm=SimpleNamespace(
+            iris_state=SimpleNamespace(sharded=_iris_sharded_state())
+        ),
+        self_attention_res_proj=SimpleNamespace(weight=torch.ones(1, _HIDDEN)),
+        self_attention_res_norm=norm,
+        input_layernorm=norm,
+        prev_valid_blocks=2,
+        is_block_write_layer=False,
+        block_write_idx=1,
+    )
+
+    def next_weight(rows):
+        spec = kimi_k3.KimiLinearDecoderLayer.pre_attention_mix(
+            layer, torch.zeros((4, rows, _HIDDEN)), rows
+        )
+        assert not spec.gather_next_projection
+        return spec.next_weight
+
+    for rows in (2048, 4096, 4352, 6144, 8192):
+        assert next_weight(rows) is weight
+    # Partial 2048-row tiles below 4096 rows, or not whole 256-row tiles.
+    for rows in (1792, 2304, 3072, 4104, 8200):
+        assert next_weight(rows) is None
+    # A captured gather runs on the calling stream, with nothing beside it to
+    # pay for partial tiles.
+    with mock.patch("torch.cuda.is_current_stream_capturing", return_value=True):
+        for rows in (2048, 4096, 8192):
+            assert next_weight(rows) is weight
+        for rows in (4352, 5120, 7680):
+            assert next_weight(rows) is None
 
 
 @pytest.mark.parametrize("moe_ep_size", (1, 2))

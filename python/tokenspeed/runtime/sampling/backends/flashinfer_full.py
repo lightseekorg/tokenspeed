@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling.cuda import (
+    chain_speculative_sampling_sparse_q,
     chain_speculative_sampling_target_only,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
@@ -31,6 +32,9 @@ from tokenspeed_kernel.ops.sampling.cuda import (
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_renorm,
+)
+from tokenspeed_kernel.ops.sampling.cuda import (
+    sparse_speculative_sampling_available as _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE,
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     min_p_sampling_from_probs,
@@ -65,7 +69,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
-    from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
 
 
 class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
@@ -106,6 +110,14 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
     supports_packed_verify_filters = False
 
     _SUPPORTS_DP_VERIFY = False
+
+    def reads_sparse_draft_q(self) -> bool:
+        """CUDA ``flashinfer_full`` chain verify reads sparse ``DraftTreeQ`` rows."""
+        return (
+            not self._dspark_sampling
+            and not self._block_verify
+            and _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE
+        )
 
     def __init__(self, config: SamplingBackendConfig) -> None:
 
@@ -394,9 +406,23 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
 
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
-        raw_draft_probs = self._validate_draft_probs(
-            sampling_info.draft_probs, num_tokens_per_req
-        )
+        raw_draft_probs: torch.Tensor | None = None
+        raw_draft_q: DraftTreeQ | None = None
+        if num_tokens_per_req > 1:
+            if (
+                sampling_info.draft_probs is not None
+                and sampling_info.draft_q is not None
+            ):
+                raise RuntimeError(
+                    "verify received both dense draft_probs and sparse draft_q"
+                )
+            if sampling_info.draft_q is not None:
+                raw_draft_q = sampling_info.draft_q
+                self._validate_draft_q(raw_draft_q, num_tokens_per_req)
+            else:
+                raw_draft_probs = self._validate_draft_probs(
+                    sampling_info.draft_probs, num_tokens_per_req
+                )
         per_request_stream = self.config.sampling_stream == "per-request"
         has_draft_candidates = num_tokens_per_req > 1
         if per_request_stream and not has_draft_candidates:
@@ -468,26 +494,47 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         if raw_logits is not None and num_tokens_per_req > 1:
             # The verifier writes the prefix and bonus; seed the unscored tail.
             predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
-        chain_speculative_sampling_target_only(
-            predicts=predict,
-            accept_index=accept_index,
-            accept_token_num=accept_length,
-            candidates=candidates.to(torch.int32),
-            uniform_samples=coins,
-            uniform_samples_for_final_sampling=coins_for_final_sampling,
-            target_probs=target_probs,
-            draft_probs=raw_draft_probs,
-            threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
-            threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
-            deterministic=True,
-            use_draft_prob=use_draft_prob,
-            draft_pool_indices=(
-                self._req_pool_indices_for_kernels(sampling_info.req_pool_indices, bs)
-                if use_draft_prob
-                else None
-            ),
-            reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
-        )
+        if raw_draft_q is not None:
+            chain_speculative_sampling_sparse_q(
+                predicts=predict,
+                accept_index=accept_index,
+                accept_token_num=accept_length,
+                candidates=candidates.to(torch.int32),
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_q=raw_draft_q.q,
+                draft_q_ids=raw_draft_q.q_ids,
+                draft_q_slot=raw_draft_q.slot,
+                draft_q_pos=raw_draft_q.pos,
+                deterministic=True,
+                draft_pool_indices=self._req_pool_indices_for_kernels(
+                    sampling_info.req_pool_indices, bs
+                ),
+            )
+        else:
+            chain_speculative_sampling_target_only(
+                predicts=predict,
+                accept_index=accept_index,
+                accept_token_num=accept_length,
+                candidates=candidates.to(torch.int32),
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=raw_draft_probs,
+                threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+                threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+                deterministic=True,
+                use_draft_prob=use_draft_prob,
+                draft_pool_indices=(
+                    self._req_pool_indices_for_kernels(
+                        sampling_info.req_pool_indices, bs
+                    )
+                    if use_draft_prob
+                    else None
+                ),
+                reject_draft_prob_threshold=DRAFT_REJECT_THRESHOLD,
+            )
         if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
             canonical_greedy_verify(
                 logits=logits,

@@ -109,12 +109,17 @@ def _kda_decay(raw_gate, dt_bias, a_value, HAS_LOWER_BOUND: gl.constexpr, LOWER_
 
 @gluon.jit
 def _kda_recurrent_step(running, key, query, value, beta, key_query):
-    """Apply one delta-rule update and return the updated state and output."""
+    """Apply one delta-rule update and return the updated state and output.
+
+    The update and the output round as explicit FMAs. Left to the compiler,
+    the contraction can differ between a kernel's unrolled tokens and between
+    the kernels that share this step.
+    """
     prediction = gl.sum(running * key[None, :], axis=1)
     prior_output = gl.sum(running * query[None, :], axis=1)
     delta = beta * (value - prediction)
-    running += delta[:, None] * key[None, :]
-    return running, prior_output + delta * key_query, delta
+    running = gl.fma(delta[:, None], key[None, :], running)
+    return running, gl.fma(delta, key_query, prior_output), delta
 
 
 @gluon.jit

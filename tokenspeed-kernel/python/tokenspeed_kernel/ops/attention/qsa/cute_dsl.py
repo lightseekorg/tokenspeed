@@ -747,6 +747,23 @@ def cute_dsl_blackwell_qsa_sparse_attention(
     )
 
 
+def can_use_cute_dsl_qsa_byte_union_geometry(
+    *, head_dim: int, page_size: int, block_size: int, block_topk: int
+) -> bool:
+    """Return whether the union builder supports this static query layout.
+
+    head_dim counts elements, page_size and block_size count tokens and
+    block_topk counts selected blocks per query.
+    """
+    return (
+        head_dim == _HEAD_DIM
+        and block_size == 4
+        and page_size > 0
+        and page_size % block_size == 0
+        and 0 <= block_topk <= 512
+    )
+
+
 def can_use_cute_dsl_qsa_byte_union(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -799,9 +816,12 @@ def _can_use_byte_union(
         or q.dtype != torch.bfloat16
         or v.shape != k.shape
         or v.dtype != k.dtype
-        or metadata.block_size != 4
-        or metadata.page_size % 4
-        or metadata.selected_blocks.shape[1] > 512
+        or not can_use_cute_dsl_qsa_byte_union_geometry(
+            head_dim=q.shape[2],
+            page_size=metadata.page_size,
+            block_size=metadata.block_size,
+            block_topk=metadata.selected_blocks.shape[1],
+        )
     ):
         return False
     if any(

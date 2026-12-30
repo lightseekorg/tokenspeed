@@ -1,0 +1,35 @@
+name: FutureTensor release pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional stable FutureTensor version; otherwise increment the patch.'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: weekly-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Bump FutureTensor version
+    uses: ./.github/workflows/weekly-release-stage.yml
+    with:
+      stage: futuretensor-version
+      previous: ''
+      version: ${{ inputs.version || '' }}
+    secrets: inherit
+
+  publish:
+    name: Publish FutureTensor
+    needs: version
+    uses: ./.github/workflows/weekly-release-stage.yml
+    with:
+      stage: futuretensor-publish
+      previous: futuretensor-version
+    secrets: inherit
