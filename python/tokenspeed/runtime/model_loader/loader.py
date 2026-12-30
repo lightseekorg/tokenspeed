@@ -58,6 +58,7 @@ from tokenspeed.runtime.model_loader.utils import (
 )
 from tokenspeed.runtime.model_loader.weight_utils import (
     SAFE_WEIGHTS_INDEX_NAME,
+    CheckpointRowShard,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     filter_duplicate_safetensors_files,
@@ -252,6 +253,23 @@ class CheckpointFileSelection(Protocol):
 
 
 @runtime_checkable
+class CheckpointRowSelection(Protocol):
+    """A model that loads selected checkpoint matrices as row shards.
+
+    Keys are on-disk checkpoint tensor names, including any prefix aliases
+    (such as ``model.``) that a checkpoint may use. Under FutureTensor formats,
+    the loader streams rows in ``[shard.start, shard.end)``, passes each part
+    to ``shard.copy_rows(part, local_start)`` with ``local_start`` relative to
+    ``shard.start``, and yields ``(name, shard.parameter)`` once every row has
+    been written. The model's ``load_weights`` must recognize that parameter by
+    identity and must also define ``checkpoint_weight_name_filter`` excluding
+    these tables so non-row loaders skip them.
+    """
+
+    def checkpoint_row_shards(self) -> dict[str, CheckpointRowShard]: ...
+
+
+@runtime_checkable
 class CheckpointShapeProvider(Protocol):
     """A loader retaining canonical shapes from its selected checkpoint files."""
 
@@ -413,6 +431,7 @@ def _futuretensor_local_limits(
     *,
     load_format: LoadFormat,
     selected_names: set[str] | None,
+    row_ranges: dict[str, tuple[int, int]],
     local_ranks: int,
 ) -> tuple[Any, int, int]:
     """Choose backend, host staging, and I/O depth when local ranks load without a group."""
@@ -439,6 +458,14 @@ def _futuretensor_local_limits(
                 if size <= 0:
                     continue
                 span = (data_start + begin) % page_size + size
+                if name in row_ranges:
+                    # FutureTensor splits tables at whole rows before staging.
+                    from futuretensor._runtime.loading import ROW_RANGE_PART_SIZE
+
+                    row_bytes = size // meta["shape"][0]
+                    span = min(
+                        span, max(ROW_RANGE_PART_SIZE, row_bytes) + page_size - 1
+                    )
                 largest_span = max(largest_span, span)
                 total_staging += -(-span // page_size) * page_size
         except (OSError, ValueError, LookupError, TypeError, struct.error):
@@ -511,7 +538,11 @@ def futuretensor_weights_iterator(
     process_group: torch.distributed.ProcessGroup | None,
     local_world_size: int,
     on_shapes: Callable[[dict[str, tuple[int, ...]]], None] | None,
+    row_shards: dict[str, CheckpointRowShard],
+    on_row_write: Callable[[str], None] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
+    if row_shards and weight_name_filter is None:
+        raise ValueError("futuretensor row_shards requires a weight_name_filter")
     if not files:
         if on_shapes is not None:
             on_shapes({})
@@ -524,6 +555,7 @@ def futuretensor_weights_iterator(
     )
     from futuretensor import safe_open
 
+    row_ranges = {}
     tensor_filter: list[str] | None = None
     selected_names: set[str] | None = None
     if weight_name_filter is not None:
@@ -536,6 +568,14 @@ def futuretensor_weights_iterator(
             file_shapes = safetensors_tensor_shapes([path])
             all_shapes.update(file_shapes)
             matched = [name for name in file_shapes if weight_name_filter(name)]
+            for name in file_shapes.keys() & row_shards.keys():
+                shard = row_shards[name]
+                if file_shapes[name] != (shard.global_rows, shard.parameter.shape[1]):
+                    raise ValueError(
+                        f"Unexpected checkpoint shape for {name}: {file_shapes[name]}"
+                    )
+                row_ranges[name] = (shard.start, shard.end)
+                matched.append(name)
             if matched:
                 matched_files.append(path)
                 selected_names.update(matched)
@@ -554,6 +594,7 @@ def futuretensor_weights_iterator(
             files,
             load_format=load_format,
             selected_names=selected_names,
+            row_ranges=row_ranges,
             local_ranks=local_world_size,
         )
 
@@ -563,6 +604,7 @@ def futuretensor_weights_iterator(
 
         backend = MooncakeBackend.for_checkpoint(directory)
 
+    part: torch.Tensor | None = None
     try:
         with backend as reader:
             try:
@@ -572,6 +614,7 @@ def futuretensor_weights_iterator(
                     process_group=process_group,
                     backend=selected_backend if reader is None else reader,
                     tensor_filter=tensor_filter,
+                    row_ranges=row_ranges,
                     staging_buffer_size=staging_buffer_size,
                     io_depth=io_depth,
                 )
@@ -582,8 +625,43 @@ def futuretensor_weights_iterator(
             with stream as weights:
                 if on_shapes is not None and weight_name_filter is None:
                     on_shapes(weights.checkpoint_shapes())
-                yield from weights.tensors()
+                if not row_ranges:
+                    yield from weights.tensors()
+                    return
+                received = {name: [] for name in row_ranges}
+                for name, first, part in weights.parts():
+                    if name not in row_ranges:
+                        yield name, part
+                        part = None
+                        continue
+                    shard = row_shards[name]
+                    stop = first + part.shape[0]
+                    if not shard.start <= first < stop <= shard.end:
+                        raise ValueError(
+                            f"Invalid checkpoint rows for {name}: [{first}, {stop})"
+                        )
+                    shard.copy_rows(part, first - shard.start)
+                    part = None
+                    if on_row_write is not None:
+                        on_row_write(name)
+                    received[name].append((first, stop))
+
+                # Parts can arrive out of order. Report each completed parameter
+                # once, including shards with no rows on this rank.
+                for name, spans in received.items():
+                    shard = row_shards[name]
+                    cursor = shard.start
+                    for first, stop in sorted(spans):
+                        if first != cursor:
+                            raise ValueError(
+                                f"Missing or overlapping checkpoint rows for {name}"
+                            )
+                        cursor = stop
+                    if cursor != shard.end:
+                        raise ValueError(f"Incomplete checkpoint rows for {name}")
+                    yield name, shard.parameter
     finally:
+        part = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -612,6 +690,11 @@ class DefaultModelLoader(BaseModelLoader):
 
         primary: bool = False
         """Whether this source is the model's primary checkpoint."""
+
+        row_shards: dict[str, CheckpointRowShard] = dataclasses.field(
+            default_factory=dict
+        )
+        """Per-tensor row shards streamed into local parameters by FutureTensor."""
 
     def __init__(self, load_config: LoadConfig) -> None:
         super().__init__(load_config)
@@ -787,6 +870,7 @@ class DefaultModelLoader(BaseModelLoader):
         *,
         prefetch_run_dir: str | None = None,
         capture_shapes: bool = False,
+        on_row_write: Callable[[str], None] | None = None,
     ) -> _PreparedWeights:
         """Prepare the weight stream and its selected metadata files based on the load format.
 
@@ -827,7 +911,8 @@ class DefaultModelLoader(BaseModelLoader):
                 hf_weights_files,
                 hf_folder,
                 index_file,
-                lambda name: weight_name_filter(source.prefix + name),
+                lambda name: name in source.row_shards
+                or weight_name_filter(source.prefix + name),
             )
         shapes_reader: Callable[[], dict[str, tuple[int, ...]]] | None = None
         if self.load_config.load_format in _FUTURETENSOR_FORMATS:
@@ -874,6 +959,12 @@ class DefaultModelLoader(BaseModelLoader):
                 process_group=group,
                 local_world_size=max(len(node_local_ranks), 1),
                 on_shapes=on_shapes,
+                row_shards=source.row_shards,
+                on_row_write=(
+                    (lambda name: on_row_write(source.prefix + name))
+                    if on_row_write is not None
+                    else None
+                ),
             )
         elif self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -920,6 +1011,8 @@ class DefaultModelLoader(BaseModelLoader):
         revision: str | None,
         model: nn.Module,
         mapping: Mapping,
+        *,
+        on_row_write: Callable[[str], None] | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Stream the checkpoint at ``model_path`` the way ``load_model`` does.
 
@@ -927,9 +1020,17 @@ class DefaultModelLoader(BaseModelLoader):
         through here too, so a reloaded model binds the new checkpoint
         directory and picks its load group exactly as at startup. Reloads
         always prefetch without consulting the startup claim directory.
+        When ``on_row_write`` is provided, it is called with each tensor name
+        as row parts are copied into ``CheckpointRowSelection`` shards before
+        the completed parameter is yielded.
         """
         for prepared in self._get_checkpoint_sources(
-            model_path, revision, model, mapping, capture_shapes=False
+            model_path,
+            revision,
+            model,
+            mapping,
+            capture_shapes=False,
+            on_row_write=on_row_write,
         ):
             try:
                 yield from prepared.weights
@@ -945,6 +1046,7 @@ class DefaultModelLoader(BaseModelLoader):
         *,
         prefetch_run_dir: str | None = None,
         capture_shapes: bool = False,
+        on_row_write: Callable[[str], None] | None = None,
     ) -> Generator[_PreparedWeights, None, None]:
         self.checkpoint_sources.clear()
         if (
@@ -987,12 +1089,24 @@ class DefaultModelLoader(BaseModelLoader):
         if checkpoint_load_group is None:
             checkpoint_load_group = self.load_config.checkpoint_load_group
 
+        row_shards: dict[str, CheckpointRowShard] = {}
+        if self.load_config.load_format in _FUTURETENSOR_FORMATS and isinstance(
+            model, CheckpointRowSelection
+        ):
+            row_shards = model.checkpoint_row_shards()
+            if row_shards and weight_name_filter is None:
+                raise ValueError(
+                    f"{type(model).__name__} declares checkpoint_row_shards() "
+                    "without checkpoint_weight_name_filter"
+                )
+
         primary_weights = DefaultModelLoader.Source(
             model_path,
             revision,
             weight_files=weight_files,
             primary=True,
             prefix="",
+            row_shards=row_shards,
             fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", False),
         )
         yield self._get_weights_iterator(
@@ -1002,6 +1116,7 @@ class DefaultModelLoader(BaseModelLoader):
             mapping,
             prefetch_run_dir=prefetch_run_dir,
             capture_shapes=capture_shapes,
+            on_row_write=on_row_write,
         )
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
@@ -1014,6 +1129,7 @@ class DefaultModelLoader(BaseModelLoader):
                 mapping,
                 prefetch_run_dir=prefetch_run_dir,
                 capture_shapes=capture_shapes,
+                on_row_write=on_row_write,
             )
 
     def download_model(self, model_config: ModelConfig) -> None:
@@ -1536,8 +1652,9 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
         *,
         prefetch_run_dir: str | None = None,
         capture_shapes: bool = False,
+        on_row_write: Callable[[str], None] | None = None,
     ) -> _PreparedWeights:
-        del mapping, prefetch_run_dir, capture_shapes
+        del mapping, prefetch_run_dir, capture_shapes, on_row_write
         hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
             source.model_or_path,
             source.revision,

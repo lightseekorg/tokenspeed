@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.sampling import (
+    DeferredTargetProbs,
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
 )
@@ -848,23 +849,35 @@ class SamplingBackend(ABC):
         slots: torch.Tensor,
         seeds: torch.Tensor,
         frontiers: torch.Tensor,
+        *,
+        deferred_target: DeferredTargetProbs | None = None,
     ) -> torch.Tensor:
         """Draw each row's correction/bonus token from the target distribution.
 
         Args:
             target_probs: ``[bs, N, V]`` verify target probabilities (after
-                temperature / top-k / top-p).
+                temperature / top-k / top-p; filtered rows only when
+                ``deferred_target`` is provided).
             lengths: ``[bs]`` synthetic lengths in ``[1, N]``; the token lands
                 at verify position ``length - 1``.
             slots: ``[bs]`` request slots in target row order.
             seeds: Pool-indexed int64 request seeds.
             frontiers: Pool-indexed accepted input lengths before forward.
+            deferred_target: Optional deferred target descriptors for uncut
+                and greedy rows.
 
         Returns:
             ``[bs]`` int64 token ids. Position-keyed Gumbel-max sampling:
             greedy rows return their argmax; zero-probability tokens cannot win.
         """
-        return sample_synthetic_targets(target_probs, lengths, slots, seeds, frontiers)
+        return sample_synthetic_targets(
+            target_probs,
+            lengths,
+            slots,
+            seeds,
+            frontiers,
+            deferred_target=deferred_target,
+        )
 
     def write_synthetic_outputs(
         self,
