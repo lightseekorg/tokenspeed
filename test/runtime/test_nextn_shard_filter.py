@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import tempfile
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +46,7 @@ from tokenspeed.runtime.configs.load_config import LoadConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.model_loader.loader import DefaultModelLoader
 from tokenspeed.runtime.model_loader.weight_utils import (
+    CheckpointRowShard,
     filter_duplicate_safetensors_files,
     filter_safetensors_files_by_weight_names,
 )
@@ -626,6 +628,211 @@ class TestFutureTensorLoader:
         )
         assert not ok and "rejected tensor" in message
         assert events.index("close") < events.index("agree:before post-load")
+
+    def test_futuretensor_row_shards_require_weight_name_filter(self, tmp_path):
+        from safetensors.torch import save_file
+
+        save_file(
+            {"embed.weight": torch.zeros((4, 2))},
+            tmp_path / "model.safetensors",
+        )
+
+        class _RowShardedWithoutFilter(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Parameter(torch.zeros((4, 2)))
+
+            def checkpoint_row_shards(self):
+                return {
+                    "embed.weight": CheckpointRowShard(
+                        self.embed,
+                        4,
+                        0,
+                        4,
+                        lambda rows, offset: self.embed.data[
+                            offset : offset + rows.shape[0]
+                        ].copy_(rows),
+                    )
+                }
+
+        loader = DefaultModelLoader(LoadConfig(load_format="futuretensor"))
+        with pytest.raises(ValueError, match="checkpoint_weight_name_filter"):
+            list(
+                loader.get_checkpoint_weights(
+                    str(tmp_path), None, _RowShardedWithoutFilter(), Mapping(rank=0)
+                )
+            )
+
+    def test_futuretensor_row_parts_release_before_next_part_and_empty_cache(
+        self, tmp_path, monkeypatch
+    ):
+        ft = pytest.importorskip("futuretensor")
+        from safetensors.torch import save_file
+
+        save_file(
+            {"embed.weight": torch.arange(8, dtype=torch.float32).reshape(4, 2)},
+            tmp_path / "model.safetensors",
+        )
+
+        class _RowShardedModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Parameter(torch.zeros((4, 2)))
+
+            def checkpoint_weight_name_filter(self, _name: str) -> bool:
+                return False
+
+            def checkpoint_row_shards(self):
+                return {
+                    "embed.weight": CheckpointRowShard(
+                        self.embed,
+                        4,
+                        0,
+                        4,
+                        lambda rows, offset: self.embed.data[
+                            offset : offset + rows.shape[0]
+                        ].copy_(rows),
+                    )
+                }
+
+        refs: list[weakref.ReferenceType[torch.Tensor]] = []
+        empty_cache_calls = 0
+
+        class _PartStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+            def parts(self):
+                part = torch.full((2, 2), 3.0)
+                refs.append(weakref.ref(part))
+                yield "embed.weight", 0, part
+                part = None
+                assert refs[0]() is None
+                part = torch.full((2, 2), 5.0)
+                refs.append(weakref.ref(part))
+                yield "embed.weight", 2, part
+                part = None
+
+        def check_empty_cache():
+            nonlocal empty_cache_calls
+            empty_cache_calls += 1
+            assert all(ref() is None for ref in refs)
+
+        monkeypatch.setattr(ft, "safe_open", lambda *args, **kwargs: _PartStream())
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "empty_cache", check_empty_cache)
+
+        model = _RowShardedModel()
+        loader = DefaultModelLoader(LoadConfig(load_format="futuretensor"))
+        loaded = dict(
+            loader.get_checkpoint_weights(str(tmp_path), None, model, Mapping(rank=0))
+        )
+        assert loaded["embed.weight"] is model.embed
+        assert torch.equal(model.embed[:2], torch.full((2, 2), 3.0))
+        assert torch.equal(model.embed[2:], torch.full((2, 2), 5.0))
+        assert empty_cache_calls == 1
+
+    def test_disk_reload_reports_partial_update_after_row_part_write(
+        self, tmp_path, monkeypatch
+    ):
+        ft = pytest.importorskip("futuretensor")
+        from safetensors.torch import save_file
+
+        from tokenspeed.runtime.engine.io_struct import UpdateWeightFromDiskReqInput
+        from tokenspeed.runtime.execution.model_runner import ModelRunner
+
+        save_file(
+            {
+                "embed.weight": torch.zeros((4, 2)),
+                "other.weight": torch.ones(2),
+            },
+            tmp_path / "model.safetensors",
+        )
+
+        class _PartialRowStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+            def parts(self):
+                yield "embed.weight", 0, torch.full((2, 2), 9.0)
+                raise RuntimeError("shard read failed")
+
+        class _RowShardedModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Parameter(torch.zeros((4, 2)))
+
+            def checkpoint_weight_name_filter(self, name: str) -> bool:
+                return name != "embed.weight"
+
+            def checkpoint_row_shards(self):
+                return {
+                    "embed.weight": CheckpointRowShard(
+                        self.embed,
+                        4,
+                        0,
+                        4,
+                        lambda rows, offset: self.embed.data[
+                            offset : offset + rows.shape[0]
+                        ].copy_(rows),
+                    )
+                }
+
+            def load_weights(self, weights):
+                for _ in weights:
+                    pass
+
+        monkeypatch.setattr(
+            ft, "safe_open", lambda *args, **kwargs: _PartialRowStream()
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            torch,
+            "get_device_module",
+            lambda _dev: SimpleNamespace(synchronize=lambda _gpu: None),
+        )
+
+        model = _RowShardedModel()
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.model = model
+        runner.device = "cuda"
+        runner.gpu_id = 0
+        runner.checkpoint_load_group = None
+        runner.mapping = Mapping(rank=0)
+        runner.model_config = SimpleNamespace(
+            model_path=str(tmp_path), mapping=runner.mapping, revision=None
+        )
+        runner.server_args = SimpleNamespace(
+            enable_memory_saver=False,
+            kvstore_storage_backend=None,
+            weight_memory_policy=None,
+            peer_prefix_port=None,
+            model_update_config=None,
+            load_format="futuretensor",
+            download_dir=None,
+            model_loader_extra_config={},
+            ext_yaml=None,
+            weight_loader_prefetch_checkpoints=False,
+            weight_loader_prefetch_num_threads=1,
+        )
+        runner._disk_reload_shapes = {}
+
+        ok, message = runner.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(
+                model_path=str(tmp_path), load_format="futuretensor"
+            )
+        )
+        assert not ok
+        assert "shard read failed" in message
+        assert "may now mix the old and new checkpoints" in message
+        assert torch.equal(model.embed[:2], torch.full((2, 2), 9.0))
 
 
 class TestNextNModelFilters:
