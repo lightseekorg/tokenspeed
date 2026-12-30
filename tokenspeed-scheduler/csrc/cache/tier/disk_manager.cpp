@@ -358,12 +358,12 @@ void DiskTransferManager::StartCleaning() {
         return;
     }
 
-    std::unordered_set<CacheKey, CacheKeyHash> writing;
+    std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
     for (const auto& [id, ticket] : operations_) {
-        if (ticket.kind == DiskOpKind::kWrite) writing.insert(ticket.keys.begin(), ticket.keys.end());
+        if (ticket.kind == DiskOpKind::kWrite) in_flight_writes.insert(ticket.keys.begin(), ticket.keys.end());
     }
 
-    CleaningTicketBuilder builder{coordinator_, config_, credits, writing, reserve.counted_disk_clean_parents};
+    CleaningTicketBuilder builder{coordinator_, config_, credits, in_flight_writes, reserve.counted_disk_clean_parents};
     const CleaningCandidateQuery query{
         .min_clean_tokens = config_.min_clean_tokens,
         .require_reuse_for_cleaning = config_.require_reuse_for_cleaning,
@@ -371,7 +371,7 @@ void DiskTransferManager::StartCleaning() {
         .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
         .repair_scan_resume_epoch = repair_scan_resume_epoch_,
     };
-    const CleaningScanResult scan = coordinator_.VisitHostCleaningBranches(query, writing, builder);
+    const CleaningScanResult scan = coordinator_.VisitHostCleaningBranches(query, builder);
     repair_scan_resume_epoch_ = scan.next_repair_scan_resume_epoch;
 
     CleaningTicketBuilder::Result built = builder.Finish();

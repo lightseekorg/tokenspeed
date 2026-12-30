@@ -72,12 +72,12 @@ bool AdmitsEntry(const CacheStore& store, const CleaningCandidateQuery& query,
 }
 
 void VisitGdsCleaningBranches(const CacheStore& store, GdsRankWorker* ranker, const CleaningCandidateQuery& query,
-                              const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys,
                               CleaningBranchSink& sink) {
     _assert(query.max_blocks_hint > 0 && query.max_branches_hint > 0,
             "GDS cleaning query requires positive collection bounds");
     const BlockPool& host_pool = *store.HostPool();
     const BlockPool* disk_pool = store.DiskPool();
+    const auto& in_flight_writes = sink.InFlightWrites();
     // Collect ranked GDS candidates before feeding `sink` so the planner
     // finishes before Disk evictions mutate residency, bounded by write credits
     // and the per-tick placement-failure budget.
@@ -107,7 +107,7 @@ void VisitGdsCleaningBranches(const CacheStore& store, GdsRankWorker* ranker, co
         }
         // A queued write is not a published prerequisite (its ACK may fail);
         // retry overlapping closures after the in-flight write settles.
-        if (std::ranges::any_of(candidate.keys, [&](const CacheKey& key) { return excluded_keys.contains(key); })) {
+        if (std::ranges::any_of(candidate.keys, [&](const CacheKey& key) { return in_flight_writes.contains(key); })) {
             return true;
         }
 
@@ -133,7 +133,7 @@ void VisitGdsCleaningBranches(const CacheStore& store, GdsRankWorker* ranker, co
                 branch.disk_deps.push_back(PlannedCleaningBranch::Row{.boundary_tokens = boundary_tokens, .key = key});
                 continue;
             }
-            if (!IsDirtyHostKey(store, key, excluded_keys)) continue;
+            if (!IsDirtyHostKey(store, key, in_flight_writes)) continue;
             branch.rows.push_back(PlannedCleaningBranch::Row{.boundary_tokens = boundary_tokens, .key = key});
             planned_keys.insert(key);
         }
@@ -186,13 +186,13 @@ struct NodeGroupKeyHash {
 class LruCleaningPlanner {
 public:
     LruCleaningPlanner(const CacheStore& store, const CleaningCandidateQuery& query, const CheckpointAging& host_aging,
-                       const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys, CleaningBranchSink& sink)
+                       CleaningBranchSink& sink)
         : store_{store},
           host_pool_{*store.HostPool()},
           disk_pool_{store.DiskPool()},
           query_{query},
           host_aging_{host_aging},
-          excluded_keys_{excluded_keys},
+          in_flight_writes_{sink.InFlightWrites()},
           sink_{sink},
           page_{store.PrefixGranularity()} {
         for (const std::size_t g : store_.RoutingHistoryGroups()) {
@@ -220,6 +220,7 @@ public:
 
 private:
     enum class HdStatus : std::uint8_t { kDisk, kHostDirty, kBad };
+    enum class RepairTip : std::uint8_t { kNone, kHistoryOnly, kWithState };
 
     // Per-full-page memoized summary (O(|V|) total across one scan) matching
     // `recovery_route.h` without re-walking ancestor chains for rejected tips.
@@ -268,7 +269,7 @@ private:
             index.Contains(*disk_pool_, key)) {
             return HdStatus::kDisk;
         }
-        if ((hint_node != nullptr && !hint_node->OnHost()) || excluded_keys_.contains(key) ||
+        if ((hint_node != nullptr && !hint_node->OnHost()) || in_flight_writes_.contains(key) ||
             store_.PendingHostKeys().contains(key) || store_.HasReservedHostKey(key)) {
             return HdStatus::kBad;
         }
@@ -646,21 +647,21 @@ private:
         return branch;
     }
 
-    // Returns whether `n` qualifies as a repair tip, and if so whether Disk/Device
+    // Returns whether `n` qualifies as a repair tip, and whether Disk/Device
     // State entries should be included in `disk_deps` so placement pins them.
-    std::optional<bool> repairTipIncludeState(const BoundaryTree::Node& n) const {
+    RepairTip qualifyRepairTip(const BoundaryTree::Node& n) const {
         if (disk_pool_ == nullptr || n.boundary_tokens <= 0 || n.boundary_tokens < query_.min_clean_tokens) {
-            return std::nullopt;
+            return RepairTip::kNone;
         }
         if (n.tail_tokens > 0 && !store_.Boundaries().Tails().Contains(n.hash)) {
-            return std::nullopt;
+            return RepairTip::kNone;
         }
         if (store_.NumStateGroups() > 0) {
             if (n.StateEntries(BoundaryTree::kDisk) == store_.NumStateGroups()) {
-                return true;
+                return RepairTip::kWithState;
             }
             if (n.StateEntries(BoundaryTree::kDisk) == 0 && n.StateEntries(BoundaryTree::kDevice) == 0) {
-                return std::nullopt;
+                return RepairTip::kNone;
             }
             const bool disk_checkpoint = n.StateEntries(BoundaryTree::kDisk) > 0;
             for (std::size_t sg = 0; sg < store_.Groups().size(); ++sg) {
@@ -670,15 +671,15 @@ private:
                 const auto dev_entry = store_.Groups()[sg].Index().Inspect(store_.DevicePool(), skey);
                 if (!dev_entry || !MetadataIsCleanable(dev_entry->metadata) ||
                     dev_entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
-                    return std::nullopt;
+                    return RepairTip::kNone;
                 }
                 if (!disk_checkpoint && !AdmitsEntry(store_, query_, dev_entry->metadata, skey, n)) {
-                    return std::nullopt;
+                    return RepairTip::kNone;
                 }
             }
-            return true;
+            return RepairTip::kWithState;
         }
-        if (!n.OnDisk()) return std::nullopt;
+        if (!n.OnDisk()) return RepairTip::kNone;
         bool all_on_disk = true;
         store_.ForEachBoundaryKey(CacheKey{.content_hash = n.hash}, n.tail_tokens,
                                   [&](std::size_t g, const CacheKey& key) {
@@ -687,7 +688,7 @@ private:
                                           all_on_disk = false;
                                       }
                                   });
-        return all_on_disk ? std::optional<bool>{false} : std::nullopt;
+        return all_on_disk ? RepairTip::kHistoryOnly : RepairTip::kNone;
     }
 
     // Memoizes empty subtrees and prunes exhausted repair subtrees so shared
@@ -707,7 +708,7 @@ private:
             bool has_tip{false};
         };
         std::vector<Frame> stack;
-        stack.push_back(Frame{start, start->first_child, repairTipIncludeState(*start).has_value()});
+        stack.push_back(Frame{start, start->first_child, qualifyRepairTip(*start) != RepairTip::kNone});
         while (!stack.empty()) {
             Frame& top = stack.back();
             if (const BoundaryTree::Node* child = top.next_child) {
@@ -716,7 +717,7 @@ private:
                     top.has_tip = top.has_tip || it->second;
                     continue;
                 }
-                stack.push_back(Frame{child, child->first_child, repairTipIncludeState(*child).has_value()});
+                stack.push_back(Frame{child, child->first_child, qualifyRepairTip(*child) != RepairTip::kNone});
                 continue;
             }
             const bool found = top.has_tip;
@@ -773,11 +774,11 @@ private:
             }
             visited_in_search.push_back(n);
             if (!visited_tips_.contains(n) && !failed_repair_tips_.contains(n)) {
-                const std::optional<bool> include_state = repairTipIncludeState(*n);
-                if (!include_state) {
+                const RepairTip tip_kind = qualifyRepairTip(*n);
+                if (tip_kind == RepairTip::kNone) {
                     failed_repair_tips_.insert(n);
                 } else {
-                    auto branch = resolveBranch(*n, *include_state);
+                    auto branch = resolveBranch(*n, tip_kind == RepairTip::kWithState);
                     if (!branch) {
                         failed_repair_tips_.insert(n);
                     } else if (std::ranges::any_of(branch->rows,
@@ -888,7 +889,7 @@ private:
                         }
                         if (on_disk) continue;
                         any_dirty = true;
-                        if (sentry->pinned || excluded_keys_.contains(skey) ||
+                        if (sentry->pinned || in_flight_writes_.contains(skey) ||
                             store_.PendingHostKeys().contains(skey) || store_.HasReservedHostKey(skey) ||
                             !MetadataIsCleanable(sentry->metadata) ||
                             sentry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
@@ -1011,7 +1012,7 @@ private:
             const BoundaryTree::Node* node = index.BoundaryOf(host_pool_, candidate->location);
             if (node == nullptr || !subtreeHasRepairTip(node)) continue;
             const auto key = index.KeyOf(host_pool_, candidate->location);
-            if (!key || sink_.IsChosen(*key) || excluded_keys_.contains(*key)) continue;
+            if (!key || sink_.IsChosen(*key) || in_flight_writes_.contains(*key)) continue;
             if (node->OnDisk() && disk_pool_ != nullptr && index.Contains(*disk_pool_, *key)) continue;
             if (!IsHostEntryCleanable(store_, *key)) continue;
             if (!checked_history.insert(makeDedupKey(node, *key)).second) continue;
@@ -1118,21 +1119,22 @@ private:
                 }
             }
             if (!handled_as_host_tip && keep_scanning) {
-                store_.ForEachBoundaryKey(
-                    CacheKey{.content_hash = node->hash}, node->tail_tokens, [&](std::size_t, const CacheKey& bkey) {
-                        if (!keep_scanning || sink_.IsChosen(bkey) || !IsDirtyHostKey(store_, bkey, excluded_keys_)) {
-                            return;
-                        }
-                        if (!checked_nodes.insert(makeDedupKey(node, bkey)).second) return;
-                        while (keep_scanning) {
-                            auto branch = findResolvableRepairBranch(node, bkey);
-                            if (!branch) break;
-                            const CleaningFeedStatus status = sink_.FeedBranch(*branch);
-                            placed |= status.placed;
-                            keep_scanning = status.keep_scanning;
-                            if (placed) break;
-                        }
-                    });
+                store_.ForEachBoundaryKey(CacheKey{.content_hash = node->hash}, node->tail_tokens,
+                                          [&](std::size_t, const CacheKey& bkey) {
+                                              if (!keep_scanning || sink_.IsChosen(bkey) ||
+                                                  !IsDirtyHostKey(store_, bkey, in_flight_writes_)) {
+                                                  return;
+                                              }
+                                              if (!checked_nodes.insert(makeDedupKey(node, bkey)).second) return;
+                                              while (keep_scanning) {
+                                                  auto branch = findResolvableRepairBranch(node, bkey);
+                                                  if (!branch) break;
+                                                  const CleaningFeedStatus status = sink_.FeedBranch(*branch);
+                                                  placed |= status.placed;
+                                                  keep_scanning = status.keep_scanning;
+                                                  if (placed) break;
+                                              }
+                                          });
             }
         }
 
@@ -1169,7 +1171,7 @@ private:
             const auto& index = store_.Groups()[candidate->group_id].Index();
             const BoundaryTree::Node* node = index.BoundaryOf(host_pool_, candidate->location);
             const auto key = index.KeyOf(host_pool_, candidate->location);
-            if (!key || sink_.IsChosen(*key) || excluded_keys_.contains(*key)) continue;
+            if (!key || sink_.IsChosen(*key) || in_flight_writes_.contains(*key)) continue;
             if (node == nullptr) {
                 node = store_.Boundaries().Find(key->content_hash);
                 if (node == nullptr) continue;
@@ -1220,7 +1222,7 @@ private:
     const BlockPool* disk_pool_{nullptr};
     const CleaningCandidateQuery& query_;
     const CheckpointAging& host_aging_;
-    const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys_;
+    const std::unordered_set<CacheKey, CacheKeyHash>& in_flight_writes_;
     CleaningBranchSink& sink_;
     std::int32_t page_{0};
     std::int32_t expected_closed_blocks_{0};
@@ -1236,7 +1238,7 @@ private:
 }  // namespace
 
 bool IsHostEntryCleanable(const CacheStore& store, const CacheKey& key) {
-    if (store.HostPool() == nullptr) return false;
+    _assert(store.HostPool() != nullptr, "host cleanable check requires a Host pool");
     _assert(key.group_id < store.Groups().size(), "host cleanable key group id out of range");
     const auto entry = store.Groups()[key.group_id].Index().Inspect(*store.HostPool(), key);
     return entry && MetadataIsCleanable(entry->metadata);
@@ -1251,8 +1253,8 @@ bool IsDeviceEntryCleanable(const CacheStore& store, const CacheKey& key) {
 }
 
 bool IsDirtyHostKey(const CacheStore& store, const CacheKey& key,
-                    const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys) {
-    if (store.HostPool() == nullptr || excluded_keys.contains(key)) return false;
+                    const std::unordered_set<CacheKey, CacheKeyHash>& in_flight_writes) {
+    if (store.HostPool() == nullptr || in_flight_writes.contains(key)) return false;
     _assert(key.group_id < store.Groups().size(), "dirty host key group id out of range");
     const auto& index = store.Groups()[key.group_id].Index();
     if (store.DiskPool() != nullptr && index.Contains(*store.DiskPool(), key)) return false;
@@ -1262,16 +1264,13 @@ bool IsDirtyHostKey(const CacheStore& store, const CacheKey& key,
 
 CleaningScanResult VisitHostCleaningBranches(const CacheStore& store, GdsRankWorker* gds_ranker,
                                              const CleaningCandidateQuery& query, const CheckpointAging& host_aging,
-                                             const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys,
                                              CleaningBranchSink& sink) {
-    if (store.HostPool() == nullptr) {
-        return CleaningScanResult{.next_repair_scan_resume_epoch = query.repair_scan_resume_epoch};
-    }
+    _assert(store.HostPool() != nullptr, "Host cleaning requires a Host pool");
     if (store.UsesGds()) {
-        VisitGdsCleaningBranches(store, gds_ranker, query, excluded_keys, sink);
+        VisitGdsCleaningBranches(store, gds_ranker, query, sink);
         return CleaningScanResult{.next_repair_scan_resume_epoch = query.repair_scan_resume_epoch};
     }
-    LruCleaningPlanner planner{store, query, host_aging, excluded_keys, sink};
+    LruCleaningPlanner planner{store, query, host_aging, sink};
     return planner.Run();
 }
 

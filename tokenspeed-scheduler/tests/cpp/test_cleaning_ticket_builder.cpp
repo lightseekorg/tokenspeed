@@ -168,9 +168,9 @@ TEST(CleaningTicketBuilderTest, DeduplicatesIntraBranchAndSharedPrefixKeys) {
     ASSERT_EQ(keys_b.size(), 2u);
 
     const DiskConfig config = DefaultDiskConfig();
-    const std::unordered_set<CacheKey, CacheKeyHash> writing;
+    const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
     const std::unordered_set<std::int32_t> clean_parents;
-    CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, writing, clean_parents};
+    CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, in_flight_writes, clean_parents};
 
     // Branch 1 repeats keys_a[0] inside its own row list.
     PlannedCleaningBranch b1{};
@@ -225,9 +225,9 @@ TEST(CleaningTicketBuilderTest, TruncatesAtCreditBoundAndTrimsPostTruncationDeps
     fix.CopyToDisk(dep_keys);
 
     const DiskConfig config = DefaultDiskConfig();
-    const std::unordered_set<CacheKey, CacheKeyHash> writing;
+    const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
     const std::unordered_set<std::int32_t> clean_parents;
-    CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/2, writing, clean_parents};
+    CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/2, in_flight_writes, clean_parents};
 
     PlannedCleaningBranch branch = MakeLinearBranch(keys);
     // Attach one Disk prerequisite within the kept prefix (boundary 4) and one
@@ -272,10 +272,10 @@ TEST(CleaningTicketBuilderTest, RetriesFailedPlacementsUpToBudgetAndClearsRecove
     }
 
     const DiskConfig config = DefaultDiskConfig();
-    const std::unordered_set<CacheKey, CacheKeyHash> writing;
+    const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
     const std::unordered_set<std::int32_t> clean_parents;
     {
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/2, writing, clean_parents};
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/2, in_flight_writes, clean_parents};
         for (std::size_t attempt = 0; attempt < CleaningTicketBuilder::kMaxPlacementAttempts; ++attempt) {
             PlannedCleaningBranch branch{};
             branch.rows.push_back({.boundary_tokens = kGrain, .key = dirty_keys[attempt]});
@@ -294,7 +294,7 @@ TEST(CleaningTicketBuilderTest, RetriesFailedPlacementsUpToBudgetAndClearsRecove
     // branch places it.
     pins.clear();
     {
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, writing, clean_parents};
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, in_flight_writes, clean_parents};
         PlannedCleaningBranch missing_dep{};
         missing_dep.rows.push_back({.boundary_tokens = kGrain, .key = dirty_keys[0]});
         missing_dep.disk_deps.push_back({.boundary_tokens = kGrain, .key = dirty_keys[3]});  // Not on Disk.
@@ -328,8 +328,8 @@ TEST(CleaningTicketBuilderTest, ReserveDeclineCapRespectsCleanParentsAndStopsAft
         const std::unordered_set<std::int32_t> clean_parents{host_loc->lcm_block_id};
 
         const DiskConfig config = DefaultDiskConfig();
-        const std::unordered_set<CacheKey, CacheKeyHash> writing;
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, writing, clean_parents};
+        const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, in_flight_writes, clean_parents};
         const PlannedCleaningBranch branch = MakeLinearBranch(dirty_keys);
 
         for (std::size_t decline = 0; decline < CleaningTicketBuilder::kMaxReserveDeclines; ++decline) {
@@ -357,8 +357,8 @@ TEST(CleaningTicketBuilderTest, ReserveDeclineCapRespectsCleanParentsAndStopsAft
         const std::unordered_set<std::int32_t> clean_parents{host_loc->lcm_block_id};
 
         const DiskConfig config = DefaultDiskConfig();
-        const std::unordered_set<CacheKey, CacheKeyHash> writing;
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, writing, clean_parents};
+        const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, in_flight_writes, clean_parents};
 
         const CleaningFeedStatus first = builder.FeedBranch(MakeLinearBranch(dirty_a));
         EXPECT_TRUE(first.placed);
@@ -385,10 +385,10 @@ TEST(CleaningTicketBuilderTest, PinsDiskPrerequisitesAndReleasesAllResourcesOnDi
     const std::int32_t free_disk_before = fix.disk.NumEmptyLcmBlocks();
 
     const DiskConfig config = DefaultDiskConfig();
-    const std::unordered_set<CacheKey, CacheKeyHash> writing;
+    const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
     const std::unordered_set<std::int32_t> clean_parents;
     {
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, writing, clean_parents};
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/4, in_flight_writes, clean_parents};
         PlannedCleaningBranch branch{};
         branch.tip_hash = keys[1].content_hash;
         branch.tip_boundary_tokens = 2 * kGrain;
@@ -411,13 +411,13 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesGdsCandidatesWithGatesAndExclusions)
     fix.coordinator.ConfigureEviction(
         PrefixCacheEvictionConfig::Gds(PrefillCost{1, 0}, std::vector<double>(fix.coordinator.NumGroups(), 0.01)));
     const std::vector<CacheKey> short_keys = fix.PublishHostOnly(TestPrompt(1, 10));
-    const std::vector<CacheKey> excluded_keys_vec = fix.PublishHostOnly(TestPrompt(3, 11));
+    const std::vector<CacheKey> in_flight_keys = fix.PublishHostOnly(TestPrompt(3, 11));
     const std::vector<CacheKey> eligible_keys = fix.PublishHostOnly(TestPrompt(3, 12));
 
     const DiskConfig config = DefaultDiskConfig();
-    std::unordered_set<CacheKey, CacheKeyHash> writing{excluded_keys_vec.begin(), excluded_keys_vec.end()};
+    const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes{in_flight_keys.begin(), in_flight_keys.end()};
     const std::unordered_set<std::int32_t> clean_parents;
-    CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, writing, clean_parents};
+    CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, in_flight_writes, clean_parents};
     const CleaningCandidateQuery query{
         .min_clean_tokens = 3 * kGrain,
         .require_reuse_for_cleaning = false,
@@ -425,7 +425,7 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesGdsCandidatesWithGatesAndExclusions)
         .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
         .repair_scan_resume_epoch = std::nullopt,
     };
-    const CleaningScanResult scan = fix.coordinator.VisitHostCleaningBranches(query, writing, builder);
+    const CleaningScanResult scan = fix.coordinator.VisitHostCleaningBranches(query, builder);
     EXPECT_FALSE(scan.next_repair_scan_resume_epoch.has_value());
 
     CleaningTicketBuilder::Result built = builder.Finish();
@@ -438,7 +438,7 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesGdsCandidatesWithGatesAndExclusions)
     for (const CacheKey& key : short_keys) {
         EXPECT_EQ(std::ranges::find(built.ticket->keys, key), built.ticket->keys.end());
     }
-    for (const CacheKey& key : excluded_keys_vec) {
+    for (const CacheKey& key : in_flight_keys) {
         EXPECT_EQ(std::ranges::find(built.ticket->keys, key), built.ticket->keys.end());
     }
 }
@@ -452,14 +452,14 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesLruRepairAndResetsResumeCursorAfterF
     fix.CopyToDisk(std::span{keys}.last(1));
 
     const DiskConfig config = DefaultDiskConfig();
-    const std::unordered_set<CacheKey, CacheKeyHash> writing;
+    const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
     const std::unordered_set<std::int32_t> clean_parents;
 
     // First verify that with all keys excluded, a full fallback scan resets an
     // existing resume cursor back to nullopt when the budget is not exhausted.
     {
-        std::unordered_set<CacheKey, CacheKeyHash> all_writing{keys.begin(), keys.end()};
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, all_writing, clean_parents};
+        const std::unordered_set<CacheKey, CacheKeyHash> all_in_flight{keys.begin(), keys.end()};
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, all_in_flight, clean_parents};
         const CleaningCandidateQuery query{
             .min_clean_tokens = 3 * kGrain,
             .require_reuse_for_cleaning = false,
@@ -467,7 +467,7 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesLruRepairAndResetsResumeCursorAfterF
             .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
             .repair_scan_resume_epoch = 1,
         };
-        const CleaningScanResult scan = fix.coordinator.VisitHostCleaningBranches(query, all_writing, builder);
+        const CleaningScanResult scan = fix.coordinator.VisitHostCleaningBranches(query, builder);
         EXPECT_FALSE(scan.next_repair_scan_resume_epoch.has_value());
         EXPECT_FALSE(builder.Finish().ticket.has_value());
     }
@@ -475,7 +475,7 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesLruRepairAndResetsResumeCursorAfterF
     // Now run without exclusions: the LRU facade repairs keys[0] and keys[1]
     // and pins the Disk tip keys[2] as a required dependency.
     {
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, writing, clean_parents};
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, in_flight_writes, clean_parents};
         const CleaningCandidateQuery query{
             .min_clean_tokens = 3 * kGrain,
             .require_reuse_for_cleaning = false,
@@ -483,7 +483,7 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesLruRepairAndResetsResumeCursorAfterF
             .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
             .repair_scan_resume_epoch = std::nullopt,
         };
-        fix.coordinator.VisitHostCleaningBranches(query, writing, builder);
+        fix.coordinator.VisitHostCleaningBranches(query, builder);
         CleaningTicketBuilder::Result built = builder.Finish();
         ASSERT_TRUE(built.ticket.has_value());
         ASSERT_EQ(built.ticket->keys.size(), 2u);
@@ -509,8 +509,8 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesHybridLruCheckpointsAndRepairsDiskSt
     // Primary hybrid ranking selects the older checkpoint (A) first and orders
     // KV history rows strictly ahead of the State checkpoint row.
     {
-        const std::unordered_set<CacheKey, CacheKeyHash> writing;
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/3, writing, clean_parents};
+        const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes;
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/3, in_flight_writes, clean_parents};
         const CleaningCandidateQuery query{
             .min_clean_tokens = 2 * kGrain,
             .require_reuse_for_cleaning = false,
@@ -518,7 +518,7 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesHybridLruCheckpointsAndRepairsDiskSt
             .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
             .repair_scan_resume_epoch = std::nullopt,
         };
-        fix.coordinator.VisitHostCleaningBranches(query, writing, builder);
+        fix.coordinator.VisitHostCleaningBranches(query, builder);
         CleaningTicketBuilder::Result built = builder.Finish();
         ASSERT_TRUE(built.ticket.has_value());
         ASSERT_EQ(built.ticket->keys.size(), 3u);
@@ -538,8 +538,8 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesHybridLruCheckpointsAndRepairsDiskSt
     const CacheKey& state_b = *state_it;
     fix.CopyToDisk(std::span{&state_b, 1});
     {
-        const std::unordered_set<CacheKey, CacheKeyHash> writing{keys_a.begin(), keys_a.end()};
-        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, writing, clean_parents};
+        const std::unordered_set<CacheKey, CacheKeyHash> in_flight_writes{keys_a.begin(), keys_a.end()};
+        CleaningTicketBuilder builder{fix.coordinator, config, /*credits=*/8, in_flight_writes, clean_parents};
         const CleaningCandidateQuery query{
             .min_clean_tokens = 2 * kGrain,
             .require_reuse_for_cleaning = false,
@@ -547,7 +547,7 @@ TEST(CleaningTicketBuilderTest, FacadeRoutesHybridLruCheckpointsAndRepairsDiskSt
             .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
             .repair_scan_resume_epoch = std::nullopt,
         };
-        fix.coordinator.VisitHostCleaningBranches(query, writing, builder);
+        fix.coordinator.VisitHostCleaningBranches(query, builder);
         CleaningTicketBuilder::Result built = builder.Finish();
         ASSERT_TRUE(built.ticket.has_value());
         ASSERT_EQ(built.ticket->keys.size(), 2u);

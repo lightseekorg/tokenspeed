@@ -56,6 +56,7 @@ public:
 
     CleaningFeedStatus FeedBranch(const PlannedCleaningBranch& branch) override;
     bool IsChosen(const CacheKey& key) const override { return chosen_.contains(key); }
+    const std::unordered_set<CacheKey, CacheKeyHash>& InFlightWrites() const override { return in_flight_writes_; }
 
     // Finalizes the transaction, returning the built ticket (when non-empty)
     // and the credit-capped count of skipped dirty keys.

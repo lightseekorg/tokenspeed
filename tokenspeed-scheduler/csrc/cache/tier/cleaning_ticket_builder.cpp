@@ -21,6 +21,7 @@
 #include "cache/tier/cleaning_ticket_builder.h"
 
 #include <algorithm>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -89,7 +90,16 @@ CleaningTicketBuilder::PlaceOutcome CleaningTicketBuilder::tryPlaceBranch(const 
     bool credit_truncated = false;
     const std::size_t remaining = credits_ - ticket_.keys.size();
 
-    for (const auto& [boundary_tokens, key] : branch.rows) {
+    for (std::size_t i = 0; i < branch.rows.size(); ++i) {
+        const auto& [boundary_tokens, key] = branch.rows[i];
+        if (i > 0) {
+            const auto& prev = branch.rows[i - 1];
+            _assert((std::tuple{prev.boundary_tokens, store.GroupIsState(prev.key.group_id), prev.key.group_id,
+                                prev.key.page_offset} <=
+                     std::tuple{boundary_tokens, store.GroupIsState(key.group_id), key.group_id, key.page_offset}),
+                    "PlannedCleaningBranch::rows must be ordered by (boundary_tokens, is_state, group_id, "
+                    "page_offset)");
+        }
         if (chosen_.contains(key)) {
             shared_deps.push_back(PlannedCleaningBranch::Row{.boundary_tokens = boundary_tokens, .key = key});
             continue;

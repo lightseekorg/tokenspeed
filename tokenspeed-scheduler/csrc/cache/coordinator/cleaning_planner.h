@@ -31,17 +31,16 @@ class CacheStore;
 class GdsRankWorker;
 struct CheckpointAging;
 
-// Single source of truth for Host/Device cleanability and dirty Host keys.
+// Shared Host/Device cleanability and dirty-key predicates for cleaning.
 bool IsHostEntryCleanable(const CacheStore& store, const CacheKey& key);
 bool IsDeviceEntryCleanable(const CacheStore& store, const CacheKey& key);
 bool IsDirtyHostKey(const CacheStore& store, const CacheKey& key,
-                    const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys);
+                    const std::unordered_set<CacheKey, CacheKeyHash>& in_flight_writes);
 
 // Visits dirty Host cleaning branches in the active policy's order (GDS score
 // or LRU segment/checkpoint order), feeding each candidate to `sink`.
 CleaningScanResult VisitHostCleaningBranches(const CacheStore& store, GdsRankWorker* gds_ranker,
                                              const CleaningCandidateQuery& query, const CheckpointAging& host_aging,
-                                             const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys,
                                              CleaningBranchSink& sink);
 
 }  // namespace tokenspeed

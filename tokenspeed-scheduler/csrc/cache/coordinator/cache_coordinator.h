@@ -130,11 +130,9 @@ public:
     GdsEvictionStats LatestGdsStats() const { return evictor_.LatestGdsStats(); }
     // Policy-neutral Host cleaning branch query (delegates to cleaning_planner
     // with Host checkpoint aging so tier managers stay off eviction internals).
-    CleaningScanResult VisitHostCleaningBranches(const CleaningCandidateQuery& query,
-                                                 const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys,
-                                                 CleaningBranchSink& sink) const {
-        return tokenspeed::VisitHostCleaningBranches(
-            store_, evictor_.GdsRanker(), query, history_.CheckpointAgingFor(CacheTier::kHost), excluded_keys, sink);
+    CleaningScanResult VisitHostCleaningBranches(const CleaningCandidateQuery& query, CleaningBranchSink& sink) {
+        return tokenspeed::VisitHostCleaningBranches(store_, evictor_.GdsRanker(), query,
+                                                     history_.CheckpointAgingFor(CacheTier::kHost), sink);
     }
     CacheEvictor::PlanningRoundGuard BeginPlanningRound(bool flush_on_end) noexcept {
         return evictor_.BeginPlanningRound(flush_on_end);

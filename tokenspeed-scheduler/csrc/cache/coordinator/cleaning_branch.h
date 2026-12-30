@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/core/cache_types.h"
@@ -46,7 +47,13 @@ struct PlannedCleaningBranch {
     // tip whose prerequisites must stay pinned and validated through ACK.
     bool is_repair{false};
     bool tip_has_existing_state{false};
+    // Must be ordered by (boundary_tokens, is_state, group_id, page_offset)
+    // ascending: sinks may commit only a prefix (credit truncation or prefix
+    // Disk allocation) and trim prerequisites by the largest kept boundary.
     std::vector<Row> rows;
+    // Pre-existing Disk and Device prerequisites for this branch; each row's
+    // `boundary_tokens` is the boundary requiring it so sinks retain only
+    // prerequisites covered by the committed prefix (or repair tip).
     std::vector<Row> disk_deps;
     std::vector<Row> device_deps;
 };
@@ -65,19 +72,19 @@ struct CleaningScanResult {
 };
 
 struct CleaningFeedStatus {
-    bool keep_scanning{true};
-    bool placed{false};
+    bool keep_scanning;
+    bool placed;
 };
 
 class CleaningBranchSink {
 public:
     virtual ~CleaningBranchSink() = default;
     // Attempt to place `branch`; `placed` reports whether this call placed rows.
-    // Implementations may mutate Disk residency only (no Host entries or
-    // BoundaryTree nodes), which is why VisitHostCleaningBranches is `const`
-    // while scans may evict Disk entries through the sink.
+    // Host residency and BoundaryTree structure remain unchanged across calls;
+    // sinks may pin Host cleaning sources and evict Disk entries.
     virtual CleaningFeedStatus FeedBranch(const PlannedCleaningBranch& branch) = 0;
     virtual bool IsChosen(const CacheKey& key) const = 0;
+    virtual const std::unordered_set<CacheKey, CacheKeyHash>& InFlightWrites() const = 0;
 };
 
 }  // namespace tokenspeed
