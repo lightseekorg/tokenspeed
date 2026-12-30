@@ -395,6 +395,24 @@ class DFlash(BaseDrafter):
             c.token_limit + self.spec_num_tokens for c in stop_criteria
         )
 
+    @override
+    def replay_decode_graph(self, graph, *, bs, graph_bs):
+        live = (
+            self._adaptive_verify.controller.live
+            if self._adaptive_verify is not None
+            else None
+        )
+        clock = (
+            live.timer
+            if live is not None and live.eligible and bs == graph_bs == live.bs
+            else None
+        )
+        marks = clock.start() if clock is not None else None
+        super().replay_decode_graph(graph, bs=bs, graph_bs=graph_bs)
+        if marks:
+            layout = self._adaptive_layout
+            clock.end(marks, live.full if layout is None else layout.query_capacity)
+
     def observe_round_outcomes(self, ctx, *, output_lengths, request_ends):
         if self._adaptive_verify is None or ctx.num_extends:
             return
@@ -525,6 +543,13 @@ class DFlash(BaseDrafter):
             for sp in sampling_params_list
         )
 
+    @override
+    def packed_verify_moe_counts(self, capacity: int, counts: list[int]) -> list[int]:
+        # prefix_lengths assigns one anchor to each active request, then
+        # fills the budget with live proposals before any padded request.
+        # Scheduler counts already include all W candidate rows.
+        return [min(capacity, count) for count in counts]
+
     def _verify_selection(self, ctx, actual_bs, padded_bs):
         provider = self._adaptive_verify.provider
         provider.prepare_requests(actual_bs)
@@ -623,36 +648,57 @@ class DFlash(BaseDrafter):
             raise ValueError("DFlash capture extent has no matching CSR layout")
         ctx.adaptive_verify_layout = layout
         ctx.decode_query_indptr = layout.query_start_loc
-        snapshots = []
         original_global_tokens = ctx.global_num_tokens
+        original_collective = getattr(ctx, "collective_global_num_tokens", None)
         ib = self.input_buffers
         original = ctx.bs * self.spec_num_tokens
+        # Borrow packed views only for the target call. Captured kernels keep
+        # their device addresses. The original candidate slab is never modified.
+        saved = {}
         try:
-            for view in (
-                ib.input_ids_buf[:original],
-                ib.positions_buf[:original],
-                ib.mrope_positions_buf[:, :original].transpose(0, 1),
-                *ib.ngram_model_kwargs(original).values(),
-            ):
-                saved = view.clone()
-                snapshots.append((view, saved))
-                view[:extent].copy_(saved.index_select(0, layout.source_rows))
-            ctx.adaptive_verify_candidates = snapshots[0][1].view(
+            ctx.adaptive_verify_candidates = ib.input_ids_buf[:original].view(
                 ctx.bs, self.spec_num_tokens
             )
-            ctx.adaptive_verify_positions = ib.positions_buf[:extent].clone()
-            offsets = ib.input_start_offsets_buf[: ctx.bs + 1]
-            snapshots.append((offsets, offsets.clone()))
-            offsets.copy_(layout.query_start_loc)
+            names = ["input_ids_buf", "positions_buf", "mrope_positions_buf"]
+            if ib.ngram_model_kwargs(original):
+                names.extend(("ngram_hash_ids_buf", "ngram_token_mask_buf"))
+            packed_views = None
+            if (
+                self.spec_num_tokens == 8
+                and 0 < ctx.bs <= 8
+                and 0 < extent < original
+                and ib.input_ids_buf.is_cuda
+                and torch.version.hip is None
+            ):
+                from tokenspeed_kernel.ops.sampling.triton.w8_layout import pack_inputs
 
+                packed_views = pack_inputs(ib, layout)
+            for name in names:
+                saved[name] = buf = getattr(ib, name)
+                if packed_views is not None and name in packed_views:
+                    setattr(ib, name, packed_views[name])
+                else:
+                    dim = 1 if name == "mrope_positions_buf" else 0
+                    setattr(ib, name, buf.index_select(dim, layout.source_rows))
+            ctx.adaptive_verify_positions = ib.positions_buf
+            saved["input_start_offsets_buf"] = ib.input_start_offsets_buf
+            ib.input_start_offsets_buf = (
+                packed_views["input_start_offsets_buf"]
+                if packed_views is not None
+                else layout.query_start_loc.to(ib.input_start_offsets_buf.dtype)
+            )
             ctx.input_num_tokens = extent
             if ctx.global_num_tokens is not None:
                 ctx.global_num_tokens = [extent] * len(ctx.global_num_tokens)
+            if original_collective is not None:
+                ctx.collective_global_num_tokens = [extent] * len(original_collective)
             yield
         finally:
+            if original_collective is not None:
+                ctx.collective_global_num_tokens = original_collective
             ctx.global_num_tokens = original_global_tokens
-            for view, saved in snapshots:
-                view.copy_(saved)
+            for name, buf in saved.items():
+                setattr(ib, name, buf)
 
     @override
     def require_full_draft_logits(self) -> None:
@@ -1833,6 +1879,7 @@ class DFlash(BaseDrafter):
             )
         else:
             self.attn_backend.fill_block_decode_seq_lens(bs, seq_lens_after)
+
         # The block's write window (draft_query_width slots per request at
         # prefix..prefix+width-1). Published AFTER the refresh: the refresh
         # republishes the verify-shaped window, and the draft model's

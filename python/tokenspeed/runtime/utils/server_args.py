@@ -1380,11 +1380,24 @@ class ServerArgs:
             if (
                 self.sampling_backend == "flashinfer"
                 and self.numerics in BITWISE_ENVELOPES
+                and not (
+                    self.numerics == "rl-bitwise"
+                    and self.speculative_rejection_sample_method == "standard"
+                    and os.environ.get("TOKENSPEED_EXPERIMENTAL_NATIVE_RS") == "1"
+                )
             ):
                 raise ValueError(
                     "adaptive DFlash with --sampling-backend flashinfer does not "
                     f"support --numerics {self.numerics}: packed and native verification "
                     "use different random streams"
+                )
+            if (
+                self.sampling_backend == "flashinfer"
+                and self.numerics in BITWISE_ENVELOPES
+            ):
+                logger.warning(
+                    "Experimental adaptive verification uses native sampling. "
+                    "Tokens and logprobs are not invariant across batch configurations."
                 )
             if self.linear_attn_history_capacity is not None:
                 raise ValueError(

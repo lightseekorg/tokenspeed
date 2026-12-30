@@ -631,7 +631,12 @@ class DSABackend(PagedAttentionBackend):
         # KVP schedules its own candidate tiles. KPool scores pooled keys.
         self.indexer_config: DSADecodeTopKConfig | None = None
         self.indexer_kernel_plan: KernelPlan | None = None
-        if len(self.kvp_group) <= 1 and self.kpool_runtime is None and self.index_topk:
+        if (
+            len(self.kvp_group) <= 1
+            and self.kpool_runtime is None
+            and self.index_topk
+            and spec.uses_builtin_decode_indexer
+        ):
             mxfp4 = self.index_k_format == "mxfp4"
             geometry = dict(
                 page_size=self.kernel_page_size,

@@ -1905,8 +1905,13 @@ class ForwardStepRunner:
             for rows in self.moe_source_rows:
                 live = ctx.global_num_tokens
                 if packed:
-                    # The packed query layout may have several rows per request.
-                    live = [query_tokens] * self.world_size
+                    if live is None:
+                        if rows.mapping.attn.has_dp:
+                            raise ValueError(
+                                "Packed MoE needs DP scheduler token counts"
+                            )
+                        live = [bs * self.max_tokens_per_req] * self.world_size
+                    live = self.drafter.packed_verify_moe_counts(query_tokens, live)
                 elif live is None:
                     if rows.mapping.attn.has_dp:
                         raise ValueError(

@@ -502,6 +502,10 @@ class BaseDrafter:
 
     publishes_verify_rows_in_graph = False
 
+    def packed_verify_moe_counts(self, capacity: int, counts: list[int]) -> list[int]:
+        """Keep every physical row unless the allocator guarantees a live prefix."""
+        return [capacity] * len(counts)
+
     def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
         """Mark live target rows for ``bs`` requests in the packed graph."""
         raise ValueError(f"{type(self).__name__} does not support packed verification")

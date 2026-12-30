@@ -192,3 +192,46 @@ pressure, and dispatch latency on native hot paths when
 stream drift, and uniform-layout equivalence against the native kernels is
 enforced by parity tests in
 `tokenspeed-kernel/test/ops/test_packed_triton_parity.py`.
+
+## Experimental CUDA partial feedback
+
+With DFlash and `--enable-adaptive-verify`, CUDA can exchange N-2 scores for
+individual requests. Use the same settings on every rank. The following
+configuration targets single-node DP8 with attention TP1, a TP8 vocabulary
+head and a draft window of eight.
+
+```sh
+export TOKENSPEED_VERIFY_PARTIAL_FEEDBACK=1
+export TOKENSPEED_VERIFY_AVERAGE_FEEDBACK=1
+export TOKENSPEED_VERIFY_OVERLAP=1
+export TOKENSPEED_VERIFY_PROTECT_FIRST_DRAFT=1
+export TOKENSPEED_VERIFY_CUDA_WIDTHS=4,6,8
+export TOKENSPEED_VERIFY_CUDA_CAPACITIES=6:24,32,48
+export TOKENSPEED_VERIFY_LIVE_POLICY=4
+export TOKENSPEED_VERIFY_STAGGERED_PROFILE=1
+export TOKENSPEED_VERIFY_FEEDBACK_GRAPH=1
+export TOKENSPEED_VERIFY_EARLY_NATIVE=1
+export TOKENSPEED_VERIFY_CACHE_FORCE_MASK=1
+export TOKENSPEED_VERIFY_BULK_KNOWN_ENCODE=1
+```
+
+Widths specify graph capacities per request. The override above gives a
+batch of six 24, 32 and 48 total query rows. The actual per-request prefix
+lengths depend on the current proposals. The CPU estimates missing rows
+using the mean capacity and peer survival curve. Without mean feedback,
+missing requests keep the full window. With no usable peer observations,
+verification stays at full width.
+
+For fully occupied batches of size 2 through 12, level 4 starts from the
+measured cost table and updates the executed tier in its original context
+bucket using a weight of 0.05 for each new graph timing. The leader carries
+the sample in the next feedback packet. Full-width observations calibrate
+the predicted loss of accepted tokens. The policy also accounts for exposed
+host time. It never forces an exploratory tier during serving.
+
+FlashInfer packed and native rejection sampling use different random
+streams. With `--numerics rl-bitwise` the combination remains disabled by
+default. Only for experiments accepting batch-dependent tokens and
+logprobs, standard rejection sampling allows an explicit opt-in with
+`TOKENSPEED_EXPERIMENTAL_NATIVE_RS=1`. Do not use it for runs requiring
+bitwise replay.

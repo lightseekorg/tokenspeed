@@ -54,6 +54,7 @@ class VerifyBudgetPacket:
     context_bounds: tuple[int, int] | None
     policy_ms: float = 0.0
     force_full_width: tuple[bool, ...] | None = None
+    live: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class VerifyBudgetBatch:
     costs: np.ndarray
     ready: bool
     force_full_width: np.ndarray | None = None
+    live: np.ndarray | None = None
 
 
 class VerifyBudgetTransport(ABC):
@@ -93,12 +95,22 @@ class VerifyBudgetTransport(ABC):
             self.timed
             and os.environ.get("TOKENSPEED_VERIFY_PARTIAL_FEEDBACK", "0") == "1"
         )
+        self.live_fields = 0
+        if self.partial_feedback and int(
+            os.environ.get("TOKENSPEED_VERIFY_LIVE_POLICY", "0")
+        ):
+            from tokenspeed.runtime.execution.drafter.verify_live import FIELDS
+
+            self.live_fields = FIELDS
         if self.timed:
             flags = [None] * dist.get_world_size(group)
-            dist.all_gather_object(flags, self.partial_feedback, group=group)
-            if any(flag != self.partial_feedback for flag in flags):
+            signature = self.partial_feedback, self.live_fields
+            if self.live_fields:
+                signature += ("multi-bs-bucket-ema-v2",)
+            dist.all_gather_object(flags, signature, group=group)
+            if any(flag != signature for flag in flags):
                 raise ValueError("partial feedback wire contracts disagree")
-        size = 6 + max_bs * draft_width
+        size = 6 + max_bs * draft_width + self.live_fields
         if self.timed:
             size += 3 + (max_bs if self.partial_feedback else 0)
         self.packet = torch.empty(size, dtype=torch.float32, device="cpu")
@@ -199,7 +211,19 @@ class VerifyBudgetTransport(ABC):
                 np.not_equal(self.force_view, 0, out=self.force_scratch)
                 force = self.force_scratch
         return (
-            VerifyBudgetBatch(sizes, bounds, self.score_view, costs, ready, force),
+            VerifyBudgetBatch(
+                sizes,
+                bounds,
+                self.score_view,
+                costs,
+                ready,
+                force,
+                (
+                    self.peers_view[:, -6 - self.live_fields : -6]
+                    if self.live_fields
+                    else None
+                ),
+            ),
             variant,
         )
 
@@ -245,6 +269,8 @@ class VerifyBudgetTransport(ABC):
                 packet.scores, dtype=np.float32
             ).ravel()
         if self.timed:
+            if self.live_fields:
+                self.packet_view[-6 - self.live_fields : -6] = packet.live or 0.0
             self.packet_view[-4] = packet.policy_ms
         self.packet_view[-3:] = control
         # Malformed local feedback stays NaN. Every rank must reach the collective.
@@ -496,6 +522,8 @@ class AdaptiveVerifyController:
         costs: VerifyCostTable,
     ):
         self.policy = policy
+        self.live = None
+        self.by_bs = {}
         self.feedback = feedback
         self.costs = costs
         self.pending: list[tuple[tuple[FeedbackSnapshot, ...], VerifyFeedbackCopy]] = []
@@ -511,6 +539,19 @@ class AdaptiveVerifyController:
             scores, contexts = copy.read()
             if contexts and all(length > 0 for length in contexts):
                 self.feedback.publish(snapshot, scores, context_lengths=contexts)
+                if (
+                    len(snapshot) in self.by_bs
+                    and getattr(copy, "commits", None) is not None
+                    and all(
+                        (cur := self.feedback.slots.get(s.slot)) is not None
+                        and cur.epoch == s.epoch
+                        and 0 <= cur.generation - s.generation <= 2
+                        for s in snapshot
+                    )
+                ):
+                    self.by_bs[len(snapshot)].observe(
+                        copy.scores.numpy(), copy.commits.numpy()
+                    )
 
     def prepare_requests(
         self, request_ids: Sequence[object], slots: Sequence[int], *, num_extends: int
@@ -530,9 +571,13 @@ class AdaptiveVerifyController:
         self.safe_context_uppers = ()
         self.online_policy_ms = 0.0
         self.policy_samples.clear()
+        for live in self.by_bs.values():
+            live.reset()
 
     def can_pack(self, *, graph_bs: int, replay_variant: str) -> bool:
         """Whether any measured context could beat native, even at equal reward."""
+        if graph_bs in self.by_bs and replay_variant == "default":
+            return self.policy.enabled and graph_bs >= self.policy.min_batch_size
         overhead = self.costs.policy_ms(replay_variant)
         if (
             overhead is None
@@ -596,6 +641,21 @@ class AdaptiveVerifyController:
         # Three rounds are the minimum for a median to reject one outlier.
         if len(self.policy_samples) >= 3:
             overhead = max(overhead, median(self.policy_samples))
+        if (
+            self.live is not None
+            and graph_bs == self.live.bs
+            and replay_variant == "default"
+            and isinstance(packets, VerifyBudgetBatch)
+            and packets.live is not None
+            and packets.force_full_width is not None
+            and (packets.sizes == graph_bs).all()
+            and self.policy.enabled
+            and self.policy.min_batch_size <= graph_bs
+        ):
+            q, reason = self.live.select(
+                packets, profile, overhead, self.policy.min_gain
+            )
+            return VerifyDecision(q, reason, bounds)
         if isinstance(packets, VerifyBudgetBatch):
             selected = (
                 self.policy.select_partial
@@ -629,6 +689,10 @@ class AdaptiveVerifyController:
             and packets.force_full_width is not None
             and packets.force_full_width.any()
         ):
+            if self.policy.average_feedback:
+                if packets.force_full_width.sum() == packets.sizes.sum():
+                    reason = "no_peer_feedback"
+                return VerifyDecision(selected, reason, bounds)
             anchors = (
                 np.full(len(packets.sizes), graph_bs)
                 if self.policy.reserve_padding_anchors

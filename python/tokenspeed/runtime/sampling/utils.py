@@ -161,6 +161,25 @@ def gather_packed_token_logprobs(
     """Score emitted IDs on their packed target rows, retaining fixed output shape."""
     if logits.shape[0] == 0:
         return logits.new_zeros(tokens.shape, dtype=torch.float32)
+    if (
+        scores is None
+        and logits.is_cuda
+        and tokens.numel() > logits.shape[0]
+        and accept_index.shape[1] == 8
+        and 0 < accept_index.shape[0] <= 12
+        and query_start_loc.shape == (accept_index.shape[0] + 1,)
+        and logprob_order in BLOCKWISE_LOGPROB_ORDERS
+        and accept_index.is_contiguous()
+        and query_start_loc.is_contiguous()
+        and torch.version.hip is None
+    ):
+        from tokenspeed_kernel.ops.sampling.triton.w8_rows import logprob_rows
+
+        rows = logprob_rows(accept_index, query_start_loc, logits.shape[0])
+        vocab_block, form = BLOCKWISE_LOGPROB_ORDERS[logprob_order]
+        return blockwise_logprobs(
+            logits, tokens, vocab_block=vocab_block, form=form, prediction_rows=rows
+        )
     rows = packed_accepted_path_rows(accept_index, query_start_loc)
     # A trailing inactive request's anchor is the exclusive end of the logits.
     return gather_token_logprobs(

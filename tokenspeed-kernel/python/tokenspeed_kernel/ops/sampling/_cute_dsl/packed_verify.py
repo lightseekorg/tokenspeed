@@ -195,6 +195,22 @@ def draw(
         if tid == 0:
             tile_masses[tile] = tile_mass
     cute.arch.sync_threads()
+    return _draw_cdf(p, q, residual, coin, sums, ids, tile_masses, vocab, mass)
+
+
+@cute.jit
+def _draw_cdf(
+    p: cute.Tensor,
+    q: cute.Tensor,
+    residual: Boolean,
+    coin: Float32,
+    sums: cute.Tensor,
+    ids: cute.Tensor,
+    tile_masses: cute.Tensor,
+    vocab: cutlass.Constexpr,
+    mass: Float32,
+):
+    tid = cute.arch.thread_idx()[0]
     threshold = coin * mass
     sampled = Int32(vocab)
     cumulative = Float32(0)
@@ -285,7 +301,8 @@ class SampleProbs:
 
 
 class PackedVerify:
-    def __init__(self, vocab, width):
+    def __init__(self, vocab, width, split=False):
+        self.split = split
         self.vocab = vocab
         self.width = width
 
@@ -302,6 +319,7 @@ class PackedVerify:
         seeds: cute.Tensor,
         positions: cute.Tensor,
         draft_pool_indices: cute.Tensor,
+        work: cute.Tensor,
         reject_threshold: Float32,
         stream: cuda.CUstream,
     ):
@@ -316,6 +334,7 @@ class PackedVerify:
             seeds,
             positions,
             draft_pool_indices,
+            work,
             reject_threshold,
         ).launch(
             grid=(candidates.shape[0], 1, 1),
@@ -323,6 +342,36 @@ class PackedVerify:
             stream=stream,
             use_pdl=False,
         )
+        if cutlass.const_expr(self.split):
+            # One CTA per 1024-token tile. Keep the same local prefix reduction
+            # and fold tile masses in the original FP32 order in the last CTA.
+            self.masses(
+                accept_length,
+                target_probs,
+                draft_probs,
+                query_start_loc,
+                draft_pool_indices,
+                work,
+            ).launch(
+                grid=(cute.ceil_div(self.vocab, _TILE), candidates.shape[0], 1),
+                block=(_THREADS, 1, 1),
+                stream=stream,
+                use_pdl=False,
+            )
+            self.finish(
+                predicts,
+                accept_length,
+                target_probs,
+                draft_probs,
+                query_start_loc,
+                draft_pool_indices,
+                work,
+            ).launch(
+                grid=(candidates.shape[0], 1, 1),
+                block=(_THREADS, 1, 1),
+                stream=stream,
+                use_pdl=False,
+            )
 
     @cute.kernel
     def verify(
@@ -337,6 +386,7 @@ class PackedVerify:
         seeds: cute.Tensor,
         positions: cute.Tensor,
         draft_pool_indices: cute.Tensor,
+        work: cute.Tensor,
         reject_threshold: Float32,
     ):
         b = Int64(cute.arch.block_idx()[0])
@@ -417,14 +467,82 @@ class PackedVerify:
             if rejected:
                 tag = Uint32(RNG_TAG_REJECT)
             coin = uniform(seed, encoded, tag)
-            token = draw(
-                p_row, q_row, residual, coin, sums, ids, tile_masses, self.vocab
-            )
+            if cutlass.const_expr(self.split):
+                if tid == 0:
+                    work[b, 0] = coin
+                    work[b, 1] = Float32(residual)
+            else:
+                token = draw(
+                    p_row, q_row, residual, coin, sums, ids, tile_masses, self.vocab
+                )
+                if tid == 0:
+                    predicts[output_base + step] = token
             if tid == 0:
-                predicts[output_base + step] = token
                 accept_length[b] = step + 1
             for col in range(tid, step + 1, _THREADS):
                 accept_index[b, col] = Int32(output_base + col)
+
+    @cute.jit
+    def draw_rows(self, b, step, target, draft, starts, slots):
+        p = cute.make_tensor(
+            target.iterator
+            + (Int64(starts[b]) + Int64(step)) * Int64(target.stride[0]),
+            cute.make_layout(self.vocab),
+        )
+        q = cute.make_tensor(
+            draft.iterator
+            + Int64(slots[b]) * Int64(draft.stride[0])
+            + Int64(step) * Int64(draft.stride[1]),
+            cute.make_layout(self.vocab),
+        )
+        return p, q
+
+    @cute.kernel
+    def masses(self, lengths, target, draft, starts, slots, work):
+        tile = cute.arch.block_idx()[0]
+        b = Int64(cute.arch.block_idx()[1])
+        tid = cute.arch.thread_idx()[0]
+        sums = utils.SmemAllocator().allocate_tensor(
+            Float32, cute.make_layout(8), byte_alignment=16
+        )
+        step = lengths[b] - 1
+        if step >= 0:
+            p, q = self.draw_rows(b, step, target, draft, starts, slots)
+            residual = work[b, 1] != Float32(0)
+            partial = Float32(0)
+            for item in cutlass.range_constexpr(_ITEMS):
+                token = tile * _TILE + tid * _ITEMS + item
+                if token < self.vocab:
+                    partial += probability(p, q, token, residual)
+            _, tile_mass = block_prefix(partial, sums)
+            if tid == 0:
+                work[b, 2 + tile] = tile_mass
+
+    @cute.kernel
+    def finish(self, predicts, lengths, target, draft, starts, slots, work):
+        b = Int64(cute.arch.block_idx()[0])
+        tid = cute.arch.thread_idx()[0]
+        smem = utils.SmemAllocator()
+        sums = smem.allocate_tensor(Float32, cute.make_layout(8), byte_alignment=16)
+        ids = smem.allocate_tensor(Int32, cute.make_layout(8), byte_alignment=16)
+        ntiles = cute.ceil_div(self.vocab, _TILE)
+        masses = smem.allocate_tensor(
+            Float32, cute.make_layout(ntiles), byte_alignment=16
+        )
+        step = lengths[b] - 1
+        if step >= 0:
+            p, q = self.draw_rows(b, step, target, draft, starts, slots)
+            coin = work[b, 0]
+            residual = work[b, 1] != Float32(0)
+            for tile in range(tid, ntiles, _THREADS):
+                masses[tile] = work[b, 2 + tile]
+            cute.arch.sync_threads()
+            mass = Float32(0)
+            for tile in range(ntiles):
+                mass += masses[tile]
+            token = _draw_cdf(p, q, residual, coin, sums, ids, masses, self.vocab, mass)
+            if tid == 0:
+                predicts[b * Int64(self.width) + step] = token
 
 
 _compile_kernel = TraceCompiler(__name__, packed_verify.__name__)
@@ -446,6 +564,14 @@ def _launch(mode, vocab, width, tensors, device, scalar):
     from cutlass.cute.runtime import from_dlpack
 
     # All extents and non-unit strides are runtime values, even for one row.
+    if mode == "split":
+        # Per-invocation workspace is safe across streams and graph replays.
+        work = tensors[4].new_empty(
+            (tensors[3].shape[0], 2 + (vocab + _TILE - 1) // _TILE)
+        )
+        tensors += (work,)
+    elif mode == "verify":
+        tensors += (tensors[4],)  # Unused argument on the single-CTA path.
     args = tuple(
         from_dlpack(
             _GraphSafeDLPack(tensor.detach()), assumed_align=tensor.element_size()
@@ -461,7 +587,9 @@ def _launch(mode, vocab, width, tensors, device, scalar):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("warm packed sampling before CUDA graph capture")
             factory = (
-                SampleProbs(vocab) if mode == "sample" else PackedVerify(vocab, width)
+                SampleProbs(vocab)
+                if mode == "sample"
+                else PackedVerify(vocab, width, mode == "split")
             )
             compiled = _compile_kernel(factory, *args, stream, options="")
             _COMPILED[key] = compiled
@@ -514,8 +642,14 @@ def cute_dsl_verify_packed_chain(
     draft_pool_indices,
     reject_draft_prob_threshold,
 ):
+    split = (
+        candidates.shape[1] == 8
+        and 0 < candidates.shape[0] <= 12
+        and 16384 <= target_probs.shape[1] <= 262144
+        and target_probs.shape[0] < candidates.numel()
+    )
     _launch(
-        "verify",
+        "split" if split else "verify",
         target_probs.shape[1],
         candidates.shape[1],
         (

@@ -56,6 +56,7 @@ class VerifyBudgetPolicy:
     # Kept optional solely so unmodified GPU/DSpark callers retain
     # unconstrained top-M ranking; Ascend factory callers pass it explicitly.
     protect_first_draft: bool = field(default=False, kw_only=True)
+    average_feedback: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -293,6 +294,49 @@ class VerifyBudgetPolicy:
         prefix = np.concatenate(
             (np.zeros((len(sizes), 1)), np.cumsum(ordered, axis=1)), axis=1
         )
+        if self.average_feedback:
+            # Average prefix survival over known live rows across all ranks.
+            # Position j contributes only if all proposals through j survive.
+            count = int(known.sum())
+            if not count:
+                return full
+            marginal = gains.sum(axis=(0, 1)) / count
+            bonus = np.concatenate(([0.0], np.cumsum(marginal))) * int(unknown.sum())
+            base = int(sizes.sum())
+            native = base + prefix[:, -1].sum() + bonus[-1]
+            best_q = full
+            best_rate = native / native_step_ms * (1 + self.min_gain)
+            ranks = np.arange(len(sizes))
+            for q in sorted(adaptive_step_ms, reverse=True):
+                cost = adaptive_step_ms[q]
+                if not (
+                    graph_batch_size <= q < full and math.isfinite(cost) and cost > 0
+                ):
+                    continue
+                width, remainder = divmod(q, graph_batch_size)
+                # Reserve the mean width for missing rows on this rank.
+                # Interpolate between adjacent prefixes for fractional budgets.
+                room = q - anchors - unknown * (width - 1)
+                if remainder:
+                    room, frac = np.divmod(
+                        room * graph_batch_size - unknown * remainder,
+                        graph_batch_size,
+                    )
+                if np.any(room < 0):
+                    continue
+                indices = np.minimum(room, ordered.shape[1]).astype(np.intp)
+                reward = base + prefix[ranks, indices].sum() + bonus[width - 1]
+                if remainder:
+                    upper = np.minimum(indices + 1, ordered.shape[1])
+                    delta = prefix[ranks, upper] - prefix[ranks, indices]
+                    reward += (
+                        frac @ delta + remainder * (bonus[width] - bonus[width - 1])
+                    ) / graph_batch_size
+                rate = reward / (cost + policy_ms)
+                if rate > best_rate:
+                    best_q, best_rate = q, rate
+            return best_q
+
         # Every unknown row has identical full width in both graphs. Use only
         # its guaranteed anchor reward=1, a conservative bound on the ratio.
         base = int(sizes.sum())

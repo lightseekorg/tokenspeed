@@ -321,6 +321,11 @@ def dsa_padded_prefill_replay(
 @dataclass(kw_only=True)
 class DSAConfig(MLAConfig):
     is_dsa: ClassVar[bool] = True
+
+    @property
+    def uses_builtin_decode_indexer(self) -> bool:
+        return True
+
     index_topk: int
     index_head_dim: int
     index_n_heads: int

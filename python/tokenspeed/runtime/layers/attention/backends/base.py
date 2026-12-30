@@ -615,6 +615,12 @@ class AttentionBackend(CachePoolBinding, ABC):
     supports_packed_verify = False
     # ACLGraph backends with device-resident lengths can opt out.
     requires_npu_graph_update = True
+    # A model can compact FFN/head rows while keeping both attention leaves
+    # on the original causal window and committing only accepted prefixes.
+    fixed_verify_attention = False
+
+    def seed_verify_profile(self, block_tables, prefix_length: int) -> None:
+        """Initialize backend-specific state in zeroed startup profiling pages."""
 
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:

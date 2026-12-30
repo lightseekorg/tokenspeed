@@ -1356,6 +1356,15 @@ class AutoBackend(CommBackend):
 
         device = torch.device("cuda", torch.cuda.current_device())
         sms = torch.cuda.get_device_properties(device).multi_processor_count
+        # Small TP8 vocabulary exchanges on a single Hopper NVLink domain. Keep the grid
+        # constant across all rows, as chunk flag addressing uses gridDim.x.
+        small_head = (
+            world_size == 8
+            and channels == 163840
+            and 8 <= max_rows <= 96
+            and sms == 132
+            and torch.cuda.get_device_capability(device) == (9, 0)
+        )
         state = TokenSpeedA2ALamportState(
             pg_manager.get_device_process_group(group),
             max_rows,
@@ -1364,12 +1373,14 @@ class AutoBackend(CommBackend):
             min(128, sms),
         )
         # Use the projection backend's chunk transition for large exchanges.
-        chunk_threshold_bytes = 8 * 2**20 + 1
+        chunk_threshold_bytes = 2**21 if small_head else 8 * 2**20 + 1
         if (
             max_rows * channels * 2 >= chunk_threshold_bytes
             and channels % (8 * world_size) == 0
         ):
-            state.prepare_chunk_exchange(chunk_threshold_bytes)
+            state.prepare_chunk_exchange(
+                chunk_threshold_bytes, chunk_blocks=48 if small_head else None
+            )
         self._shard_exchanges[(group, channels)] = state
         return True
 
