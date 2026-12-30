@@ -2879,6 +2879,19 @@ def test_weight_update_is_refused_while_output_projections_are_gathered() -> Non
         MuseSparkForConditionalGeneration.begin_weight_update(owner)
 
 
+def test_weight_update_is_refused_with_decode_monokernels() -> None:
+    """The launches and their captured graphs read weights packed after
+    loading: an update would leave them on the old weights."""
+    layer = SimpleNamespace(
+        mlp=SimpleNamespace(down_columns=None),
+        self_attn=SimpleNamespace(owned_output_proj=None),
+    )
+    config = SimpleNamespace(decode_monokernel=True)
+    owner = SimpleNamespace(model=SimpleNamespace(layers=[layer], config=config))
+    with pytest.raises(RuntimeError, match="--decode-monokernel"):
+        MuseSparkForConditionalGeneration.begin_weight_update(owner)
+
+
 def test_owned_row_flags_are_validated_in_server_args() -> None:
     from tokenspeed.runtime.utils.server_args import ServerArgs
 

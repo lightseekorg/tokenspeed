@@ -156,6 +156,9 @@ boundaries. Banned tokens become negative infinity before NaN handling.
 Prompt scoring, full logits, NaN auditing and unsupported shapes keep
 the regular projection and reduction.
 
+Muse Spark refuses live weight updates with the switch on. Its launches,
+and the graphs that captured them, read weights packed once after loading.
+
 **Deadlock freedom comes from the plan.** Each stage reads only regions that
 an earlier stage writes, and the plan checks this when it is constructed.
 Every CTA runs its tasks in plan order, and all CTAs are resident at once. One

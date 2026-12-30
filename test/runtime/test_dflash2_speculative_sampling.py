@@ -25,6 +25,7 @@ drafter, keeps the step drafters' dense q and shared sampler."""
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ from tokenspeed_kernel.ops.sampling.triton.common import (  # noqa: E402
     TOP_K_DISABLED,
 )
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from transformers import PretrainedConfig  # noqa: E402
 
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter  # noqa: E402
 from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (  # noqa: E402
@@ -65,6 +67,10 @@ from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessor  # noqa: E402
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+from tokenspeed.runtime.models import muse_spark_dflash2_monokernel  # noqa: E402
+from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import (  # noqa: E402
+    DFlash2MonokernelState,
+)
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackendConfig,
     SpeculativeSamplingPools,
@@ -880,8 +886,6 @@ def test_the_dense_walk_replays_in_a_cuda_graph(monkeypatch):
 def _dflash2(states: RuntimeStates) -> DFlash2:
     """A DFlash2 with the fields bind_sampling_backend reads, as its
     constructor leaves them (no draft model here)."""
-    from transformers import PretrainedConfig
-
     drafter = DFlash2.__new__(DFlash2)
     drafter.model = _HeadlessDraftModel()
     drafter.logits_processor = LogitsProcessor(
@@ -941,6 +945,54 @@ def test_greedy_dflash2_keeps_dense_rows_for_adaptive_verify():
     assert not states.point_proposals
     assert states.draft_probs.shape == (POOL + 1, N, VOCAB)
     assert drafter.draft_sampler is not None
+
+
+@pytest.mark.parametrize(
+    "config, adaptive, served",
+    [
+        ({}, False, True),
+        ({"enable_nan_detection": True}, False, False),
+        ({"enable_output_cumulative_probs": True}, False, False),
+        ({"enable_output_logprobs": True}, False, False),
+        ({}, True, False),
+    ],
+    ids=["greedy", "nan-detection", "cumulative-probs", "logprobs", "adaptive"],
+)
+def test_the_target_head_monokernel_binds_only_where_the_ids_suffice(
+    monkeypatch, config, adaptive, served
+):
+    """The head returns ids, not logits: the target's processor gets it only
+    when the verifier and the drafter read nothing else, and a binding that
+    reads more takes an earlier head away."""
+    drafter, _ = _greedy_dflash2("cpu", adaptive=adaptive)
+    state = DFlash2MonokernelState.__new__(DFlash2MonokernelState)
+    state.packed_head, state.bases, state.cpu_group = object(), None, None
+    state.target_scratch, state.target_pairs = torch.zeros(4), 4
+    monkeypatch.setattr(
+        muse_spark_dflash2_monokernel,
+        "prepare_muse_spark_target_head",
+        lambda **_: SimpleNamespace(scratch_pairs=4),
+    )
+    drafter.model.monokernel_state = state
+    processor = drafter.logits_processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=VOCAB),
+        do_argmax=True,
+        dp_lm_head_tp=False,
+        tp_rank=0,
+        tp_size=8,
+        tp_group=tuple(range(8)),
+        attn_tp_size=8,
+    )
+    processor.final_logit_softcapping = 30.0
+    processor.decode_argmax = "the head of an earlier binding"
+    backend = GreedySamplingBackend(
+        dataclasses.replace(_sampling_config("cpu"), **config)
+    )
+    drafter.bind_sampling_backend(backend)
+    if served:
+        assert sorted(processor.decode_argmax.heads) == [8, 16]
+    else:
+        assert processor.decode_argmax is None
 
 
 def _tied_lattice() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

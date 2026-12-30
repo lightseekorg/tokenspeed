@@ -201,37 +201,8 @@ class DFlash2(DFlash):
                 candidates.
         """
         super().bind_sampling_backend(sampling_backend)
-        # With grammar enabled, only the sharded greedy verifier can
-        # postpone the head until the executor has joined the mask stream.
-        processor = self.logits_processor
-        head = None
-        if (
-            self.model.monokernel_state is not None
-            and processor.can_fuse_decode_head()
-            and sampling_backend.reads_only_argmax()
-            and not sampling_backend.config.enable_nan_detection
-            and not sampling_backend.config.enable_output_cumulative_probs
-            and not self.requires_full_target_logits
-            and self.runtime_states.point_proposals
-        ):
-            head = self.model.monokernel_state.target_argmax(
-                scale=1.0 if processor.logit_scale is None else processor.logit_scale,
-                softcap=processor.final_logit_softcapping,
-            )
         if self.model.monokernel_state is not None:
-            processor.decode_argmax = head
-            if head is not None:
-                when = (
-                    "at verification after the mask"
-                    if processor.sampled_logits_vocab_sharded
-                    else "during target forward"
-                )
-                logger.info(
-                    f"DFlash2 greedy target head enabled {when} for decode rows "
-                    f"{sorted(head.heads)}. Prefill and other shapes use the regular projection."
-                )
-            else:
-                logger.info("DFlash2 uses the regular target projection")
+            self._bind_target_head(sampling_backend)
         self._walk_positions = None
         self._point_rows = None
         self._canonical_sparse_q = False
@@ -296,6 +267,40 @@ class DFlash2(DFlash):
         )
         self._draft_q = self.runtime_states.future_draft_q
         self.runtime_states.init_draft_sample_ids(self.spec_num_tokens)
+
+    def _bind_target_head(self, sampling_backend: SamplingBackend) -> None:
+        """Give the target's logits processor the greedy head monokernel, or
+        take it away where the verifier reads more than each row's argmax."""
+        processor = self.logits_processor
+        config = sampling_backend.config
+        head = None
+        # With grammar enabled, only the sharded greedy verifier can
+        # postpone the head until the executor has joined the mask stream.
+        if (
+            processor.can_fuse_decode_head()
+            and sampling_backend.reads_only_argmax()
+            and not config.enable_nan_detection
+            and not config.enable_output_cumulative_probs
+            and not self.requires_full_target_logits
+            and self.runtime_states.point_proposals
+        ):
+            head = self.model.monokernel_state.target_argmax(
+                scale=1.0 if processor.logit_scale is None else processor.logit_scale,
+                softcap=processor.final_logit_softcapping,
+            )
+        processor.decode_argmax = head
+        if head is None:
+            logger.info("DFlash2 uses the regular target projection")
+            return
+        when = (
+            "at verification after the mask"
+            if processor.sampled_logits_vocab_sharded
+            else "during target forward"
+        )
+        logger.info(
+            f"DFlash2 greedy target head enabled {when} for decode rows "
+            f"{sorted(head.heads)}. Prefill and other shapes use the regular projection."
+        )
 
     def _bind_point_walk(self) -> None:
         """Best-edge walk for the greedy backend, whose q nothing reads.
@@ -383,9 +388,6 @@ class DFlash2(DFlash):
     def on_target_weights_updated(self) -> None:
         super().on_target_weights_updated()
         self.model.copy_target_head_fp8(self.target_model)
-        # The packed copy belongs to the previous target weights.
-        if self.model.monokernel_state is not None:
-            self.logits_processor.decode_argmax = None
 
     @override
     def wire_target(self, target_model) -> None:

@@ -60,22 +60,25 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import HIDDEN, WORLD
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.draft_head import (
+    BLOCKS,
+    CODE_TASKS,
+    GID_BITS,
+    ID_BITS,
+    SHARD,
+    VOCAB,
     DraftHeadWeights,
+    _lmh_tiles,
+    _ordered,
+    _x_round,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage
 
 cdna4 = gl.amd.cdna4
 
-VOCAB = 202048
-SHARD = gl.constexpr(VOCAB // WORLD)  # 25256 vocabulary rows per rank
-BLOCKS = gl.constexpr(triton.cdiv(SHARD, 16))  # 1579 16-row blocks
 LMH_TASKS = gl.constexpr(256)
 BIG_TASKS = gl.constexpr(int(BLOCKS) % int(LMH_TASKS))  # 43 tasks x 7 blocks
 SMALL_BLOCKS = gl.constexpr(int(BLOCKS) // int(LMH_TASKS))  # 213 tasks x 6 blocks
-LMH_KS = gl.constexpr(256)
-ID_BITS = gl.constexpr(15)  # 25256 < 2^15
-GID_BITS = gl.constexpr(18)  # 202048 < 2^18
-CODE_TASKS = 64
+LMH_KS = gl.constexpr(256)  # K values of one weight load round
 WAVES = 8
 SUPPORTED_ROWS = (8, 16)
 
@@ -142,49 +145,16 @@ def share_draft_head(
     )
 
 
-@gluon.jit
-def _ordered(value_bf16_bits):
-    """A BF16 value's bits as an unsigned 16-bit key in ascending value order."""
-    b = value_bf16_bits & 0xFFFF
-    return gl.where((b & 0x8000) != 0, (~b) & 0xFFFF, b | 0x8000)
+def _launch_metadata(grid, kernel, args):
+    """Report the launch's rows and the LM-head shard it reads to Proton."""
+    rows = args["PLAN"].plan.rows
+    return {"name": f"{kernel.name} (rows={rows})", "bytes": args["lmh_w"].nbytes}
 
 
-@gluon.jit
-def _lmh_tiles(w, nb0, last, kit0, NW: gl.constexpr):
-    bl: gl.constexpr = bf16.b_layout(1, NW)
-    s = gl.arange(0, 1, gl.SliceLayout(1, gl.SliceLayout(2, bl)))
-    k = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(2, bl)))
-    n = gl.arange(0, 16 * NW, gl.SliceLayout(0, gl.SliceLayout(1, bl)))
-    block = nb0 + gl.minimum(n // 16, last)
-    lane = ((k // 8) * 128 + k % 8)[None, :, None] + ((n % 16) * 8)[None, None, :]
-    KI: gl.constexpr = HIDDEN // 32
-    rel = ((block - nb0)[None, None, :] * KI + (kit0 + s)[:, None, None]) * 512 + lane
-    base = w + nb0.to(gl.int64) * (KI * 512)
-    tiles = ()
-    for i in gl.static_range(LMH_KS // 32):
-        tiles += (cdna4.buffer_load(base, rel + i * 512, cache=".cg"),)
-    return tiles
-
-
-@gluon.jit
-def _x_round(x, words, kr, R: gl.constexpr):
-    RP: gl.constexpr = triton.next_power_of_2(R)
-    KP: gl.constexpr = LMH_KS // 32
-    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    p = gl.arange(0, RP * KP * 16, lanes)
-    row = gl.minimum(p // (KP * 16), R - 1)
-    at = p % (KP * 16)
-    words_ptr = x.to(gl.pointer_type(gl.int32), bitcast=True)
-    got = gl.load(words_ptr + row * (HIDDEN // 2) + kr * (LMH_KS // 2) + at)
-    gl.barrier()
-    words.store(gl.reshape(got, [RP, KP, 16]))
-    gl.barrier()
-    return words.reinterpret(
-        gl.bfloat16, [RP, KP, 32], mx._padded_rows([RP, KP, 32], KP * 32, 16)
-    )
-
-
-@gluon.jit(do_not_specialize=("code_offset", "code_quads", "mask_stride"))
+@gluon.jit(
+    launch_metadata=_launch_metadata,
+    do_not_specialize=("code_offset", "code_quads", "mask_stride"),
+)
 def gluon_muse_spark_target_head_gfx950(
     scratch,
     step,
@@ -237,13 +207,13 @@ def gluon_muse_spark_target_head_gfx950(
         words = gl.allocate_shared_memory(
             gl.int32, [RP, KP, 16], mx._padded_rows([RP, KP, 16], KP * 16, 8)
         )
-        tiles = _lmh_tiles(lmh_w, nb0, last, 0, NW)
+        tiles = _lmh_tiles(lmh_w, nb0, last, 0, NW, LMH_KS)
         al: gl.constexpr = bf16.a_layout(1, NW)
         acc = gl.zeros([1, 16, 16 * NW], gl.float32, bf16.mfma_layout(1, NW))
         for kr in gl.static_range(HIDDEN // LMH_KS):
             if kr + 1 < HIDDEN // LMH_KS:
-                nxt = _lmh_tiles(lmh_w, nb0, last, (kr + 1) * KP, NW)
-            xs = _x_round(x, words, kr, R)
+                nxt = _lmh_tiles(lmh_w, nb0, last, (kr + 1) * KP, NW, LMH_KS)
+            xs = _x_round(x, words, kr, R, LMH_KS)
             for i in gl.static_range(KP):
                 a = bf16._a_tile(xs, i, 0, RP, 1, al)
                 acc = cdna4.mfma(a, tiles[i], acc)

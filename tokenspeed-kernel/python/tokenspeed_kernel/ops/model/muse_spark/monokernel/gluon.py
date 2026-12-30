@@ -57,13 +57,16 @@ try:
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
         draft_layer as _muse_spark_draft_layer,
     )
-    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
-        target_head as _muse_spark_target_head,
-    )
 except ImportError:
     _muse_spark_draft_context = None
     _muse_spark_draft_head = None
     _muse_spark_draft_layer = None
+
+try:
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
+        target_head as _muse_spark_target_head,
+    )
+except ImportError:
     _muse_spark_target_head = None
 
 

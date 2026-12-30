@@ -4602,6 +4602,14 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 "with --owned-attention-output all-to-all's gathered output "
                 "projections"
             )
+        if self.model.config.decode_monokernel:
+            # Captured graphs hold the addresses of the launches' packed
+            # copies, the draft's tiled LM head among them.
+            raise RuntimeError(
+                f"{type(self).__name__}: live weight updates are not supported "
+                "with --decode-monokernel, whose launches read weights packed "
+                "once after loading"
+            )
         if global_server_args_dict["dense_fp8_small_m"] != "none":
             # Its FP8 weight copies are made once, after loading.
             raise RuntimeError("live weight updates do not support --dense-fp8-small-m")
