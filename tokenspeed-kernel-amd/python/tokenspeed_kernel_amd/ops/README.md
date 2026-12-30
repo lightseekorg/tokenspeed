@@ -3537,11 +3537,11 @@ launch is not a multiple of eight take each head's last blocks.
 
 For these head counts, blocks run in reverse order within each request. For
 ragged full attention on the 8-wave tile, longer contexts come first
-for batches of up to 16 requests. To bound the cost per workgroup, larger
-batches keep the original launch order. Each participating lane counts the
-blocks of requests with shorter cache lengths and breaks ties by request
-index. A workgroup still computes the same rows in the same order over KV
-pages. Only the assignment of blocks to workgroups changes.
+for batches of up to 16 requests. Requests with equal context lengths
+keep their reverse request order. Larger batches keep the original launch
+order to bound the cost per workgroup. Each query block keeps its KV head
+and visits the same pages in the same order. Only its workgroup assignment
+changes.
 
 ### gfx950 MLA extend
 

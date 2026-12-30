@@ -1371,8 +1371,9 @@ def _remap_extend_program(
     few work-groups are not placed by head.
     Blocks run in reverse order so later queries within a request go first.
     For eligible ragged batches, _order_by_cache_length also reorders the
-    request ranges by context length. Each work-group computes the same
-    (block, head) wherever it runs, so the output bits do not change.
+    request ranges by decreasing context length. Ties retain reverse request
+    order. Each query block keeps its KV head and visits the same pages in
+    the same order. Only its workgroup assignment changes.
     """
     per_head: gl.constexpr = _NUM_XCDS // N_KV_HEADS
     blocks_per_req = gl.num_programs(0)
