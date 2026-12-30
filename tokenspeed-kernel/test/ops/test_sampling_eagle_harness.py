@@ -1264,14 +1264,14 @@ def test_logit_rows_pin_the_vanished_residuals_argmax() -> None:
 
 @_logit_rows
 def test_logit_rows_read_rows_past_int32_offsets() -> None:
-    """Logit rows whose element offsets pass 2**31 (a row stride past 2**31
-    / rows) verify, rewrite and draw exactly what packed logits do: one
-    request rejects at its root, the last one accepts its whole chain and
-    draws its bonus from the last row."""
+    """Logit rows whose element offsets pass 2**31 (the last two rows, so
+    the last node with a child too) verify, rewrite and draw exactly what
+    packed logits do: one request rejects at its root, the last one accepts
+    its whole chain and draws its bonus from the last row."""
     bs, n, vocab = 2, 3, 64
     rows = bs * n
-    stride = (2**31 // (rows - 1) // 128 + 1) * 128
-    assert (rows - 1) * stride > 2**31
+    stride = (2**31 // (rows - 2) // 128 + 1) * 128
+    assert (rows - 2) * stride > 2**31
     storage = torch.empty(
         (rows - 1) * stride + vocab, dtype=torch.bfloat16, device=_DEVICE
     )
