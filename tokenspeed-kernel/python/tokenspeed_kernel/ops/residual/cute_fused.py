@@ -344,19 +344,24 @@ def _streaming_tiles(
 
     groups = _SM107_HC_STREAM_GROUPS
     pipes, _, _ = _local_pipeline_parameters(n, hc_count, hidden_size, lowrank, groups)
-    resident_rows = _one_round_rows(projection_rows, split_k, m, n, groups, pipes)
-    if rows <= resident_rows:
+    if rows <= _one_round_rows(projection_rows, split_k, m, n, groups, pipes):
         return _SM107_HC_STREAM_TILES
 
-    # Both widths need 48 CTAs per tile for this projection. Widen only
-    # when the fifth N64 tile would start a second round (257–320 rows).
+    # With injection, N96 beat split-K at 288 and 320 rows with four
+    # resident workers. Require one round for the entire tuned range.
+    tuned_max_rows = 320
     if (
-        tiles == 5
-        and resident_rows == 4 * n
-        and (hc_count, hidden_size, lowrank) == (4, 2560, 320)
+        (hc_count, hidden_size, lowrank) == (4, 2560, 320)
         and projection_rows == lowrank + hc_count
+        and 257 <= rows <= tuned_max_rows
     ):
-        return split_k, m, 96, stages
+        n = 96
+        pipes, _, _ = _local_pipeline_parameters(
+            n, hc_count, hidden_size, lowrank, groups
+        )
+        resident_rows = _one_round_rows(projection_rows, split_k, m, n, groups, pipes)
+        if resident_rows >= tuned_max_rows:
+            return split_k, m, n, stages
     return None
 
 

@@ -40,10 +40,17 @@ Shared GPU tests compare the kernels with the CPU equations.
 
 On SM107 the fused CuTe mixer covers up to 448 token rows for
 (4, 2560, 320) and 576 for (4, 2048, 256). Both use split-K 16 at 17–64
-rows and stream larger batches when the token tiles fit one resident
+rows and stream larger batches when the 64-row tiles fit one resident
 round. At width 2048, rows 65–96 keep the faster generic 16-row tile.
-For (4, 2560, 320) with injection, if exactly four 64-row tiles fit
-in one round, rows 257–320 use 96-row tiles to stay in that round.
+
+For (4, 2560, 320) with injection, 96-row tiles beat split-K at 288 and
+320 rows in all five paired decode runs on a 212-CTA stream. Use them
+for 257–320 rows when 64-row tiles need a second round and 96-row tiles
+cover the whole range in one. The measurements used four resident workers
+and a five-tile split-K grid. Three workers cover only 288 rows, and at
+321 rows split-K needs six tiles. Without injection, 64-row tiles already
+cover 320 rows on that stream.
+
 Beyond the automatic limits, eager and graph execution both use
 GEMM/Triton with or without injection.
 Diagnostic overrides support up to 1,024 rows.
