@@ -2414,14 +2414,14 @@ def _muse_route_and_quantize_worker(rank, world_size, device):
 
 def _muse_route_and_quantize_release_worker(rank, world_size, device):
     """The two-launch router + pre-expert path keeps its cached split-K parts
-    in the state region across eager and graph runs.
+    across weight releases, eager and under graph replay.
 
-    A memory release unmaps only the memory saver's regions, so the router's
-    and the GEMM's per-stream FP32 parts must sit in the region registered
-    with ``set_zeroed_state_region``, never in an ordinary Torch segment
-    (``segment_pool_id == (0, 0)``). ``torch_memory_saver`` has no ROCm build,
-    so private memory pools stand in for the regions, as in
-    test_gemm_scratch_memory_gfx950.py.
+    A release pauses only the memory saver's regions, so the router's and the
+    GEMM's per-stream FP32 parts must sit in the region registered with
+    ``set_zeroed_state_region`` (the runtime's CPU-backed kernel state, paused
+    with the weights), never in an ordinary Torch segment
+    (``segment_pool_id == (0, 0)``), and the launches after a resume must
+    reuse them.
     """
     import tokenspeed_kernel.workspace as workspace
     from tokenspeed_kernel.ops.communication._iris.muse_spark import pre_expert
@@ -2430,6 +2430,7 @@ def _muse_route_and_quantize_release_worker(rank, world_size, device):
         fp32_router_gemv_process_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import skinny
+    from torch_memory_saver import TorchMemorySaver
 
     def ordinary_bytes():
         # Live bytes, not segment sizes: a new buffer can fit in a segment
@@ -2442,18 +2443,19 @@ def _muse_route_and_quantize_release_worker(rank, world_size, device):
             and tuple(segment["segment_pool_id"]) == (0, 0)
         )
 
+    saver = TorchMemorySaver()
+
+    def region():
+        return saver.region(tag="weights", enable_cpu_backup=True)
+
     state = _muse_state(rank, device, 8192, True)
     # Communication outlives a release, as in the runtime.
     communication_bytes = ordinary_bytes()
-    weights_pool = torch.cuda.MemPool()
-    workspace_pool = torch.cuda.MemPool()
-    inputs_pool = torch.cuda.MemPool()
-    # What the executor registers: its CPU-backed workspace region.
-    workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(workspace_pool))
+    workspace.set_zeroed_state_region(region)
     rows, hidden, width, experts, topk = 48, 8192, 4096, 256, 8
     local_width = width // world_size
     generator = torch.Generator(device=device).manual_seed(11 + rank)
-    with torch.cuda.use_mem_pool(weights_pool):
+    with region():
         norm = (torch.randn(width, device=device, generator=generator) * 0.1).bfloat16()
         bias = torch.randn(experts, device=device, generator=generator) * 0.01
         plan = fp32_router_gemv_plan(
@@ -2470,12 +2472,10 @@ def _muse_route_and_quantize_release_worker(rank, world_size, device):
         projection = (
             torch.randn(local_width, hidden, device=device, generator=generator) * 0.01
         ).bfloat16()
-    with torch.cuda.use_mem_pool(inputs_pool):
         activations = torch.randn(
             rows, hidden, device=device, generator=generator
         ).bfloat16()
         router_input = activations.float()
-        graph = torch.cuda.CUDAGraph()
     args = (activations, projection, router_input, router)
     assert state.can_route_and_quantize(*args, norm, bias, topk)
 
@@ -2491,26 +2491,34 @@ def _muse_route_and_quantize_release_worker(rank, world_size, device):
         scales = _logical_cdna4_scales(scales, rows, width // 32)
         return [out.cpu() for out in (packed, scales, logits, weights, ids)]
 
-    def eager():
-        return values(run())
+    def cached():
+        # This stream's cache entries, looked up again each time.
+        return [
+            pre_expert._router_scratch(device, experts, hidden),
+            skinny._partials(device, local_width, hidden),
+        ]
 
-    # The first eager run allocates the cached parts on this stream.
-    expected = eager()
+    # The first eager run allocates the cached parts on this stream. Holding
+    # them keeps a replacement from reusing their addresses.
+    expected = values(run())
+    first = cached()
     torch.cuda.synchronize(device)
     dist.barrier()
+    graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = run()
-    cached = (
-        pre_expert._router_scratch(device, experts, hidden),
-        skinny._partials(device, local_width, hidden),
-    )
-    addresses = [buffer.data_ptr() for buffer in cached]
     for _ in range(3):
+        torch.cuda.synchronize(device)
         dist.barrier()
-        # What a release would leave mapped: only the communication buffers.
+        saver.pause(tag="weights")
+        # What a release leaves mapped: only the communication buffers.
         assert ordinary_bytes() == communication_bytes
-        for got, want in zip(eager(), expected, strict=True):
+        saver.resume(tag="weights")
+        for got, want in zip(values(run()), expected, strict=True):
             assert torch.equal(got, want)
+        assert [buffer.data_ptr() for buffer in cached()] == [
+            buffer.data_ptr() for buffer in first
+        ]
         for out in captured:
             out.zero_()
         torch.cuda.synchronize(device)
@@ -2518,7 +2526,6 @@ def _muse_route_and_quantize_release_worker(rank, world_size, device):
         graph.replay()
         for got, want in zip(values(captured), expected, strict=True):
             assert torch.equal(got, want)
-        assert [buffer.data_ptr() for buffer in cached] == addresses
     torch.cuda.synchronize(device)
     dist.barrier()
 
@@ -5107,11 +5114,6 @@ _MUSE_REPLAY_CHECKS = (
         id="lamport_gather_mxfp4_topk",
     ),
     pytest.param(_muse_route_and_quantize_worker, "nccl", id="route_and_quantize"),
-    pytest.param(
-        _muse_route_and_quantize_release_worker,
-        "nccl",
-        id="route_and_quantize_release",
-    ),
     pytest.param(_muse_decode_step_lamport_worker, "nccl", id="decode_step_lamport"),
     pytest.param(_muse_moetail_worker, "nccl", id="moetail"),
     pytest.param(
@@ -5170,11 +5172,7 @@ _MUSE_REPLAY_CHECKS = (
 # route scatter returns, and the sliding tail's one TP4 assertion (no tail
 # region) does not depend on its first epoch.
 _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
-_MUSE_TP4_ONLY_CHECKS = {
-    "routed_lamport_small_heap",
-    "routed_lamport_shared_heap",
-    "route_and_quantize_release",
-}
+_MUSE_TP4_ONLY_CHECKS = {"routed_lamport_small_heap", "routed_lamport_shared_heap"}
 
 
 @pytest.mark.parametrize(
@@ -5196,6 +5194,19 @@ def test_muse_collective_replay(check, backend, world_size):
         (world_size, get_open_port(), check, backend),
         world_size,
     )
+
+
+def test_muse_tp4_route_and_quantize_release():
+    skip_if_unsupported(4, "Muse route and quantize release")
+    if not current_platform().is_cdna4:
+        pytest.skip("Muse collectives require CDNA4")
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        spawn_and_collect(
+            _communication_worker,
+            (4, get_open_port(), _muse_route_and_quantize_release_worker, "nccl"),
+            4,
+        )
 
 
 def _int8_block16_payloads(seed):
