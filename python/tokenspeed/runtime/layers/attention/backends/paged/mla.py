@@ -701,6 +701,35 @@ class MLAMetadataBackend(PagedMLABackend):
             self._refresh_dcp_metadata(bs)
         self.forward_decode_metadata = metadata
 
+    def decode_buffer_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            type(self).refresh_decode_metadata
+            is not MLAMetadataBackend.refresh_decode_metadata
+            or self.block_decode_active
+            or self._dcp_active
+            or len(self.kvp_group) > 1
+            or self.tree_verify is not None
+            or self.seq_lens_buf is None
+            or self.page_table_buf is None
+            or self.page_table_buf.shape[1] < self.max_num_pages
+        ):
+            return None
+        return self.seq_lens_buf[:bs], self.page_table_buf[:bs, : self.max_num_pages]
+
+    @property
+    def decode_seq_lens_floor(self) -> int:
+        return self.spec_num_tokens if self._dcp_causal_block else self.verify_floor
+
+    def publish_decode_metadata(
+        self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
+    ) -> None:
+        del seq_lens
+        metadata = self._decode_views(bs)
+        metadata.num_extends = num_extends
+        self.forward_decode_metadata = metadata
+
     # ------------------------------------------------------------------
     # Forward
     # ------------------------------------------------------------------

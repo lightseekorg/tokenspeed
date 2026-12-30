@@ -1556,6 +1556,32 @@ class DSABackend(PagedAttentionBackend):
             self.forward_decode_metadata, seq_lens, bs, num_extends=num_extends
         )
 
+    def decode_buffer_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            type(self).refresh_decode_metadata is not DSABackend.refresh_decode_metadata
+            or self.block_decode_active
+            or len(self.kvp_group) > 1
+            or self.tree_verify is not None
+        ):
+            return None
+        return self._dense_backend.decode_buffer_targets(bs)
+
+    @property
+    def decode_seq_lens_floor(self) -> int:
+        return self._dense_backend.decode_seq_lens_floor
+
+    def publish_decode_metadata(
+        self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
+    ) -> None:
+        self._dense_backend.publish_decode_metadata(
+            bs, seq_lens, num_extends=num_extends
+        )
+        self._publish_k_row_indexer_rows(
+            self.forward_decode_metadata, seq_lens, bs, num_extends=num_extends
+        )
+
     def _publish_k_row_indexer_rows(
         self,
         metadata,

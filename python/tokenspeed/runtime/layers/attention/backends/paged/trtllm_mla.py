@@ -388,6 +388,34 @@ class TRTLLMMLABackend(PagedMLABackend):
         self.page_table_buf[:bs, :num_pages].copy_(page_table[:bs, :num_pages])
         self.forward_decode_metadata = metadata
 
+    def decode_buffer_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            type(self).refresh_decode_metadata
+            is not TRTLLMMLABackend.refresh_decode_metadata
+            or self.block_decode_active
+            or self.tree_verify is not None
+            or self.seq_lens_buf is None
+            or self.page_table_buf is None
+            or self.page_table_buf.shape[1] < self.max_num_pages
+        ):
+            return None
+        return self.seq_lens_buf[:bs], self.page_table_buf[:bs, : self.max_num_pages]
+
+    @property
+    def decode_seq_lens_floor(self) -> int:
+        return self.verify_floor
+
+    def publish_decode_metadata(
+        self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
+    ) -> None:
+        del seq_lens
+        metadata = self._decode_views(bs)
+        metadata.num_extends = num_extends
+        self._refresh_tree_prefix(bs, self.seq_lens_buf)
+        self.forward_decode_metadata = metadata
+
     @property
     def block_decode_expansion(self) -> int:
         """One entry per request even under block decode: ``forward_decode``
