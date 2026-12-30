@@ -227,6 +227,7 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     "Glm53FlashForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
     "GlmLoopForConditionalGeneration",
+    "GlmMoeDsaForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",

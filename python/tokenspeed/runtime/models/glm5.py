@@ -138,6 +138,11 @@ from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3ForCausalLM,
     DeepseekV3Model,
 )
+from tokenspeed.runtime.models.glm5_monokernel import (
+    Glm5Monokernel,
+    Glm5MonokernelLayer,
+    launched_attention_layers,
+)
 from tokenspeed.runtime.utils import add_prefix, set_weight_attrs
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
@@ -3157,8 +3162,30 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
         capture_layer_input(self.comm_manager, hidden_states, ctx, aux_hidden_states)
 
 
+class GlmMoeDsaMonokernelDecoderLayer(Glm5MonokernelLayer, GlmMoeDsaDecoderLayer):
+    """A layer whose small decode steps run its parts as monokernel launches
+    (``--decode-monokernel``)."""
+
+
 class GlmMoeDsaModel(DeepseekV3Model):
     layer_cls = GlmMoeDsaDecoderLayer
+    # The layer class with --decode-monokernel.
+    monokernel_layer_cls = GlmMoeDsaMonokernelDecoderLayer
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        mapping: Mapping,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        if config.decode_monokernel:
+            # Set before the base constructor, whose resolve_layers() reads it.
+            self.layer_cls = self.monokernel_layer_cls
+        super().__init__(config, mapping, quant_config, prefix)
+
+    def _decode_monokernel(self) -> bool:
+        return self.config.decode_monokernel
 
 
 def pad_fused_qkv_a_proj_weight_for_fp8_blockscale(attn) -> None:
@@ -3283,6 +3310,8 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
             encoder_only=encoder_only,
         )
         self._init_indexer_pairing_state()
+        # The packed decode launches (--decode-monokernel), set after loading.
+        self.monokernel: Glm5Monokernel | None = None
 
     def _init_indexer_pairing_state(self) -> None:
         """Declare the indexer pairing caches (also for subclasses that skip
@@ -3371,6 +3400,37 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
         loaded |= super().load_weights(base_weights())
         self._pad_fused_qkv_a_proj_for_fp8_blockscale()
         return loaded
+
+    def post_quant_warmup(self) -> None:
+        """Pack the decode launches (``--decode-monokernel``) once the loaded
+        state is final."""
+        if not self.config.decode_monokernel:
+            return
+        if self.monokernel is None:
+            self.monokernel = self.build_monokernel()
+        self.monokernel.pack()
+
+    def build_monokernel(self) -> Glm5Monokernel:
+        """The decode launches of this model's layers."""
+        return Glm5Monokernel(
+            self.config,
+            dict(enumerate(self.model.layers)),
+            attention_layers=launched_attention_layers(self.config),
+            mapping=self.mapping,
+            tokens_per_request=self.config.decode_tokens_per_request,
+        )
+
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """Allocate the decode launches' words on the Iris heap, where packing
+        reserved them, and their state. The first step of a row count compiles
+        its launches."""
+        del max_num_tokens
+        if not self.config.decode_monokernel or not self.monokernel.launches():
+            return False
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.monokernel.prepare_communication(device)
+        self.monokernel.prepare_launches(device)
+        return True
 
     def _pad_fused_qkv_a_proj_for_fp8_blockscale(self) -> None:
         """Pad each decoder layer's fused QKV-A projection to a 128-multiple.

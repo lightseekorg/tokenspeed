@@ -20,7 +20,7 @@
 
 """``--decode-monokernel`` at launch: a model without decode monokernels fails
 startup instead of serving without them, and a model with them reads the
-switch from its config; GLM-5.3-Flash's launches also learn from it how many
+switch from its config; the GLM-5.3 launches also learn from it how many
 tokens a request each decode step carries. CPU only."""
 
 from __future__ import annotations
@@ -208,3 +208,59 @@ def test_glm53_flash_verify_launches_take_the_draft_tokens(tmp_path) -> None:
     tokens = model_config(args).hf_text_config.decode_tokens_per_request
     assert tokens == 6
     assert served_rows(tokens) == (6, 12)
+
+
+@pytest.mark.parametrize(
+    "speculation, tokens",
+    [
+        ({}, 1),
+        (
+            {
+                "speculative_algorithm": "MTP",
+                "draft_model_path_use_base": True,
+                "speculative_num_steps": 3,
+                "speculative_num_draft_tokens": 4,
+                "speculative_eagle_topk": 1,
+            },
+            4,
+        ),
+    ],
+)
+def test_the_switch_and_the_step_reach_the_glm53_config(
+    tmp_path, speculation, tokens
+) -> None:
+    """GLM-5.3's launches serve steps of whole requests: ModelConfig hands
+    them the switch and a decode step's rows a request, which without
+    speculation is one row whatever the draft token count says."""
+    config = {
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "model_type": "glm_moe_dsa",
+        "torch_dtype": "bfloat16",
+        "vocab_size": 128,
+        "hidden_size": 128,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "first_k_dense_replace": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "n_routed_experts": 8,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "num_nextn_predict_layers": 1,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 32,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 16,
+        "v_head_dim": 32,
+        "index_topk": 64,
+        "index_head_dim": 32,
+        "index_n_heads": 2,
+        "max_position_embeddings": 2048,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    for switch in (False, True):
+        args = server_args(tmp_path, decode_monokernel=switch, **speculation)
+        text_config = model_config(args).hf_text_config
+        assert text_config.decode_monokernel is switch
+        assert text_config.decode_tokens_per_request == (tokens if switch else 1)
