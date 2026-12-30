@@ -719,6 +719,33 @@ def test_online_scales_a_wider_cap_with_the_running_one() -> None:
     assert ctrl.estimate(16, band) == pytest.approx(al * 3.0 / 2.0 * 4.0 / 3.0)
 
 
+@pytest.mark.parametrize(
+    "settled, bs, risen, risen_bs, switches, cur",
+    [
+        # One request: 8 wins.
+        ({4: 1.5, 8: 1.65, 16: 1.7}, 1, {4: 3.5, 8: 4.5, 16: 4.6}, 1, 1, 8),
+        # Two requests: 8, then 16.
+        ({4: 1.5, 8: 1.65, 16: 1.7}, 2, {4: 3.5, 8: 4.5, 16: 6.0}, 2, 2, 16),
+        # A full batch draining to one request: its band's probe finds 16.
+        ({4: 2.5, 8: 2.7, 16: 2.8}, 32, {4: 2.5, 8: 3.1, 16: 3.8}, 1, 1, 16),
+    ],
+)
+def test_online_switches_up_once_on_a_risen_acceptance(
+    settled, bs, risen, risen_bs, switches, cur
+) -> None:
+    """Settled on 4, the acceptance rises where a wider cap wins: one switch
+    per cap passed, none back. The wider caps' own EMAs aged while 4 ran,
+    and a few requests' rounds move them slowly: a switch up carries the
+    estimate that won it into them, or they would price the new cap below 4
+    once ``dwell`` passed (a switch back, and up again)."""
+    ctrl = _controller()
+    _feed(ctrl, settled, 200, bs=bs)
+    assert ctrl.cur == 4
+    before = ctrl.switches
+    _feed(ctrl, risen, 200, bs=risen_bs)
+    assert ctrl.switches - before == switches and ctrl.cur == cur
+
+
 def test_online_keeps_a_wider_caps_gain_per_size_band() -> None:
     """A batch draining to a few requests gains more from a wider cap than
     the full batch did: each size band (1, 2-3, 4-7, ...) keeps its own

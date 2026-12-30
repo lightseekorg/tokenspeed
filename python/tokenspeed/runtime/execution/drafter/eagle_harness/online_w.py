@@ -350,6 +350,8 @@ class OnlineVerifyWidth:
                 self._end_probe()
             return
         if cap != self.cur:
+            if cap > self.cur > 0 and self.al[self.cur] is not None:
+                self._carry_up(cap, size_band(bs))
             self.cur = cap
             self.switches += 1
             self._since_switch = 0
@@ -360,6 +362,17 @@ class OnlineVerifyWidth:
         else:
             self._since_switch += 1
             self._check_drift()
+
+    def _carry_up(self, cap: int, band: int) -> None:
+        """A switch up to ``cap``: each cap above the running one, up to
+        ``cap``, takes the estimate that won the switch (the running cap's
+        EMA times the band's gains) as its EMAs. Their own aged while the
+        narrower cap ran, and a few requests' rounds would not catch them up
+        within ``dwell``: the new cap would price below the old one, switch
+        back, and up again."""
+        for c in self.caps:
+            if self.cur < c <= cap:
+                self.al[c] = self._slow[c] = self.estimate(c, band)
 
     def _end_probe(self) -> None:
         """A probe's rounds were committed: the next probe doubles its
