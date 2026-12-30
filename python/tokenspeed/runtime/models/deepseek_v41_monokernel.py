@@ -1012,12 +1012,12 @@ class DeepseekV41Monokernel:
         shard = self.model.markov_projection.shard_indices
         if (
             self.walk is None
-            or logits.dtype != torch.float32
             or not 0 < logits.shape[0] <= self.walk.max_requests
             or shard.num_added_elements != 0
         ):
             return False
-        self._walk(logits, anchors, out)
+        # The walk reads FP32 logits; the BF16 head GEMM emits BF16.
+        self._walk(logits.float(), anchors, out)
         return True
 
     def draft_context(

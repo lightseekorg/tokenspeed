@@ -466,11 +466,10 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         Non-CDNA5 CUDA paths emit BF16 logits outside ``BITWISE_ENVELOPES``
         to halve base-logit memory bandwidth while keeping FP32 tensor-core
         accumulation inside the GEMM and Markov softmax kernels. Bitwise
-        envelopes, Ascend, CDNA5, the CPU reference and the decode monokernel
-        (its block walk reads FP32) keep FP32 outputs. With ``fp8`` (an E4M3
-        copy of ``head`` and its row scales) up to ``MV_FP8_WEIGHT_MAX_M``
-        rows read the copy instead (``mv_fp8_weight``, FP32 sums and output):
-        half the bytes.
+        envelopes, Ascend, CDNA5 and the CPU reference keep FP32 outputs.
+        With ``fp8`` (an E4M3 copy of ``head`` and its row scales) up to
+        ``MV_FP8_WEIGHT_MAX_M`` rows read the copy instead (``mv_fp8_weight``,
+        FP32 sums and output): half the bytes.
 
         Args:
             hidden_states: Draft hidden activations ``[..., hidden_size]``.
@@ -480,8 +479,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
 
         Returns:
             Base logits tensor ``[..., local_vocab]`` in BF16 (CUDA outside
-            ``BITWISE_ENVELOPES`` and the decode monokernel, with BF16
-            inputs) or FP32 otherwise.
+            ``BITWISE_ENVELOPES`` with BF16 inputs, unless ``fp8`` serves the
+            rows) or FP32 otherwise.
         """
         if head.ndim != 2 or head.dtype != hidden_states.dtype:
             raise ValueError(
@@ -503,7 +502,6 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             if (
                 global_server_args_dict["numerics"] in BITWISE_ENVELOPES
                 or flat.dtype != torch.bfloat16
-                or self.config.decode_monokernel
             ):
                 logits = torch.mm(flat, head.T, out_dtype=torch.float32)
             else:
@@ -985,7 +983,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 cache_pool.dspark_kv(0).shape[1],
                 self.config.hc_mult,
                 block_size,
-                reads=reads,
+                # The monokernel's cache reads, when its launches run the block.
+                **({"reads": reads} if reads is not None else {}),
                 rope_positions=rope_positions,
             )
         )
