@@ -55,6 +55,15 @@ behind, and reads it. ``pad_verify_rows`` pads the target's outputs back to
 did not draft (another request's round ran since, or its slot was reset:
 ``on_slots_reset``), batches without round caps, chains, attention DP and
 vocabulary-sharded logits verify the full window.
+
+Round caps may also make a round W=0 (cap 0): it drafts no depth, and its
+settle writes each request's root alone as its tree (``_write_root_tree``).
+Where the target's attention verifies a root alone exactly
+(``root_verify_decode_supported``) and the caps opt in (``RootVerifyCaps``,
+``use_round_caps(..., root_verify=True)``), the next forward verifies the
+roots one row per request, on a one-row decode graph; its draft step keeps
+the draft's K/V and drops its outputs, so that round is W=0 too, and the
+first round that drafts again verifies the roots at the next width.
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 

@@ -110,6 +110,8 @@ class TreeSpec:
         # Whether the target's attention verifies a batch's leading rows per
         # request packed (``packed_tree_verify_supported``), once bound.
         self.packed_tree_verify_supported = False
+        # And a request's root alone, one row each (``root_verify_decode_supported``).
+        self.root_verify_supported = False
 
     @property
     def num_nodes(self) -> int:
