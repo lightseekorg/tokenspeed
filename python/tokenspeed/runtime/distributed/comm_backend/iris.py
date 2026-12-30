@@ -50,9 +50,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
 
 _DEFAULT_PRODUCER_DIRECT_MAX_BYTES = 1024 * 1024
-# Fewer decode rows keep the gathered owned top-k: the gather-merge's
-# whole-row round, which skewed rows take, costs more than it saves there.
-_TOPK_MERGE_MIN_ROWS = 48
 
 
 class IrisBackend(CommBackend):
@@ -167,11 +164,7 @@ class IrisBackend(CommBackend):
         self, rows: int, topk: int, group: Group, rider_bytes: int
     ) -> bool:
         state = self._topk_merges.get(group)
-        return (
-            state is not None
-            and rows >= _TOPK_MERGE_MIN_ROWS
-            and state.serves(rows, topk, rider_bytes)
-        )
+        return state is not None and state.serves(rows, topk, rider_bytes)
 
     def gather_owned_topk(
         self,

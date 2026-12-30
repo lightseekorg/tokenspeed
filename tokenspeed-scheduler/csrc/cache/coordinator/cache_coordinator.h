@@ -43,7 +43,9 @@
 #include "cache/coordinator/cache_store.h"
 #include "cache/coordinator/disk_cache.h"
 #include "cache/coordinator/host_cache.h"
+#include "cache/coordinator/pinned_store_sources.h"
 #include "cache/coordinator/prefix_prober.h"
+#include "cache/coordinator/recovery_metadata.h"
 #include "cache/coordinator/storage_queries.h"
 #include "cache/coordinator/group_geometry.h"
 #include "cache/coordinator/session_registry.h"
@@ -120,10 +122,7 @@ public:
     // Maintenance grants no pages and leaves request shortfall reporting alone.
     void ConfigureEvictionWatermark(std::span<const std::int64_t> reference, double watermark, double fraction);
     void ReclaimDeviceCapacity();
-    struct RecoveryMetadata {
-        BoundaryTree::Hold boundary;
-        CheckpointTree::MetadataHold checkpoint;
-    };
+    using RecoveryMetadata = tokenspeed::RecoveryMetadata;
     RecoveryMetadata TrackRecoveryMetadata(const PromptPrefix& prompt, std::int32_t boundary_tokens);
     GdsEvictionStats GdsStats() const { return evictor_.GdsStats(); }
     GdsEvictionStats LatestGdsStats() const { return evictor_.LatestGdsStats(); }
@@ -438,7 +437,7 @@ public:
     // completion. progress.completed_pages must be present.
     void CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
                               std::uint64_t access_epoch);
-    using PinnedStoreSources = std::unordered_map<CacheKey, CacheBlockRef, CacheKeyHash>;
+    using PinnedStoreSources = tokenspeed::PinnedStoreSources;
     // Pin the finishing request's Device blocks after its GPU work completes
     // and before cache deduplication can replace them. Start at the earlier
     // of first_new_prefix_page and first_store_page so locally cached pages

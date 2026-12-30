@@ -51,6 +51,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
     _head_tile_for_geometry,
     _prefetch_private_kv_payload,
     _ScratchArena,
+    copy_gmem_to_smem_u32,
     copy_gmem_to_smem_u128,
     copy_gmem_to_smem_u128_zfill,
     cpy_dice,
@@ -71,6 +72,10 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
     warp_threads,
     warpgroup_threads,
     warpgroup_warps,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.nvfp4 import (
+    HEAD_BYTES,
+    produce_nvfp4,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.conversion import convert_e4m3_bf16
 
@@ -113,6 +118,12 @@ def _cp_async_16_addr(smem_addr, gmem_addr, *, loc=None, ip=None):
 
 class MixedInputFusedMultiHeadAttentionDecode:
     queries_per_input_row = 1
+    inline_nvfp4 = False
+
+    @classmethod
+    def separate_kv_producers(cls, head_tile: int) -> bool:
+        """The 48-column union fits four FP8 slots even for 97 selected tiles."""
+        return cls.queries_per_input_row > 1 and head_tile == 48
 
     def __init__(
         self,
@@ -160,6 +171,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         self.heads_per_query = original_heads_per_kv
         self.input_heads_per_kv = original_heads_per_kv * self.queries_per_input_row
         self.byte_union = self.queries_per_input_row > 1
+        self.separate_kv = self.separate_kv_producers(head_tile)
         self.caller_allocates_scratch = caller_allocates_scratch
         self.reuse_work = reuse_work
         self.device_sm_count = device_sm_count
@@ -669,8 +681,8 @@ class MixedInputFusedMultiHeadAttentionDecode:
     @cute.jit
     def _issue_fp8_ring_item(
         self,
-        k_address: cutlass.Int64,
-        v_address: cutlass.Int64,
+        even_address: cutlass.Int64,
+        odd_address: cutlass.Int64,
         staged_slots: cute.Tensor,
         item: cutlass.Int32,
         dim_offset: cutlass.Int32,
@@ -678,17 +690,18 @@ class MixedInputFusedMultiHeadAttentionDecode:
         smem_stage: cutlass.Int32,
         warpgroup_tidx: cutlass.Int32,
     ):
-        """Gather a 16 KB item from the K0,V0,K1,V1,... prefix stream.
+        """Gather one 16 KiB item from a pair of alternating sources.
 
-        Even items gather keys and odd items gather values. Both read the
+        The two items cover either K and V at the same D offset, or
+        both D halves of a single operand. Both read the
         CTA's staged slot ids, so no global id load precedes the copies.
         Four lanes gather one row in two coalesced 64-byte halves. Each
         lane loads one slot id and broadcasts it to its four copying lanes.
         The second destination toggles bit 6 of the SW128 layout.
         """
-        is_value = item % 2
+        odd = item % 2
         tile = item // 2
-        base = k_address + cutlass.Int64(is_value) * (v_address - k_address)
+        base = even_address + cutlass.Int64(odd) * (odd_address - even_address)
         lane = warpgroup_tidx % 32
         index_row = (warpgroup_tidx // 32) * 8 + lane % 8 + (lane // 8) * 32
         raw_slot = staged_slots[tile * 128 + index_row]
@@ -1634,13 +1647,16 @@ class MixedInputFusedMultiHeadAttentionDecode:
         mma_tile_k = 128
         mma_tile_mnk = (mma_tile_m, mma_tile_n, mma_tile_k)
         bf16_kv = k_iter.dtype is cutlass.BFloat16
+        # Inline NVFP4 expands into BF16 shared operands. It uses the byte
+        # union's staged IDs and MMA retirement order, like the FP8 path.
+        shared_kv = bf16_kv or self.inline_nvfp4
         dual_cta_bf16 = bf16_kv and self.bf16_smem_slots == 1
         if cutlass.const_expr(self.query_group > 1):
             assert self.kv_splits == 1 and self.bf16_async_ready
         self.kv_ring_stages = 1 if cutlass.const_expr(dual_cta_bf16) else 2
         kv_mma_source = (
             tcgen05.OperandSource.SMEM
-            if cutlass.const_expr(bf16_kv)
+            if cutlass.const_expr(shared_kv)
             else tcgen05.OperandSource.TMEM
         )
         tiled_mma_kq = sm100_utils.make_trivial_tiled_mma(
@@ -1658,7 +1674,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             mma_dtype,
             (
                 OperandMajorMode.MN
-                if cutlass.const_expr(bf16_kv)
+                if cutlass.const_expr(shared_kv)
                 else OperandMajorMode.K
             ),  # V
             OperandMajorMode.MN,  # P
@@ -1678,7 +1694,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             # K0/K1/V0/V1 consume four consecutive conversion stages. The last
             # K and V retirements also signal S-ready and the single P stage free.
             assert self.q_stages == 2 and self.cvt_stages == 4 and self.sp_stages == 1
-        if cutlass.const_expr(not bf16_kv):
+        if cutlass.const_expr(not shared_kv):
             tmem_alloc_cols += self.cvt_stages * cvt_stage_cols
         self.tmem_alloc_cols = 2 ** math.ceil(
             math.log2(tmem_alloc_cols)
@@ -1704,11 +1720,17 @@ class MixedInputFusedMultiHeadAttentionDecode:
             if cutlass.const_expr(self.overlap_private_tail):
                 smem_alloc_bits += self.head_tile * 264 * acc_dtype.width
         smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
-        kv_smem_dtype = k_iter.dtype
+        kv_smem_dtype = mma_dtype if self.inline_nvfp4 else k_iter.dtype
         self.kv_stages = (smem_capacity * 8 - smem_alloc_bits) // (
             mma_tile_m * mma_tile_k * kv_smem_dtype.width
         )
-        self.kv_stages = min(self.kv_stages, self.fp8_gather_ring * _CONVERT_WARPGROUPS)
+        if cutlass.const_expr(self.inline_nvfp4):
+            assert self.kv_stages >= self.cvt_stages
+            self.kv_stages = self.cvt_stages
+        else:
+            self.kv_stages = min(
+                self.kv_stages, self.fp8_gather_ring * _CONVERT_WARPGROUPS
+            )
         if cutlass.const_expr(bf16_kv):
             self.kv_stages = self.bf16_smem_slots * _CONVERT_WARPGROUPS
         assert self.kv_stages >= self.kv_ring_stages * _CONVERT_WARPGROUPS
@@ -2615,9 +2637,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     else:
                         cute.autovec_copy(tSsM, tSrM)
 
-                    if cutlass.const_expr(tAsK.element_type is not cutlass.BFloat16):
-                        # Capture this tile's maxima in every warp before a faster
-                        # warp can raise the shared maxima for the next tile.
+                    # Byte unions release S before reducing maxima, even when
+                    # packed KV is staged as BF16. Every warp must read this
+                    # tile's maxima before another warp can raise them.
+                    if cutlass.const_expr(
+                        self.byte_union or tAsK.element_type is not cutlass.BFloat16
+                    ):
                         softmax_nbar.arrive_and_wait()
 
                     # Compute online softmax
@@ -2975,8 +3000,9 @@ class MixedInputFusedMultiHeadAttentionDecode:
         head_offset = (coord_hr % head_tiles) * self.head_tile
         q_head_offset = kv_head_idx * heads_per_kv + head_offset
         reduction_heads = min(heads_per_kv, self.head_tile)
-        k_iter = k_iter + kv_head_idx * head_dim
-        v_iter = v_iter + kv_head_idx * head_dim
+        head_stride = HEAD_BYTES if self.inline_nvfp4 else head_dim
+        k_iter = k_iter + kv_head_idx * head_stride
+        v_iter = v_iter + kv_head_idx * head_stride
         tidx, _, _ = cute.arch.thread_idx()
         lane_idx = cute.arch.lane_idx()
         warp_idx = cute.arch.make_warp_uniform(tidx // warp_threads)
@@ -2988,7 +3014,8 @@ class MixedInputFusedMultiHeadAttentionDecode:
         mcast_layout = cute.make_layout((1, 1, 1, 1))  # vmnk
         mma_dtype = q_dtype
         acc_dtype = o_dtype
-        kv_smem_dtype = k_dtype
+        shared_kv = k_dtype is cutlass.BFloat16 or self.inline_nvfp4
+        kv_smem_dtype = mma_dtype if self.inline_nvfp4 else k_dtype
         blk_tile_s, blk_tile_h, blk_tile_d = blk_tile_shd
         mma_tile_m, mma_tile_n, mma_tile_k = mma_tile_mnk
         tiles_dm, tiles_sk = cute.ceil_div(
@@ -3068,7 +3095,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         tAtK_cvt_shape = tiled_mma_kq.partition_shape_A(
             (mma_tile_m, mma_tile_k, self.cvt_stages)
         )  # (MMA, #MMA_M, #MMA_K, cvt_stages)
-        if cutlass.const_expr(k_dtype is cutlass.BFloat16):
+        if cutlass.const_expr(shared_kv):
             tAtK_cvt_fragment = thrblk_mma_kq.make_fragment_A(tAsK)
         else:
             tAtK_cvt_fragment = thrblk_mma_kq.make_fragment_A(tAtK_cvt_shape)
@@ -3118,7 +3145,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         tAtV_cvt_shape = tiled_mma_vp.partition_shape_A(
             (mma_tile_m, mma_tile_k, self.cvt_stages)
         )  # (MMA, #MMA_M, #MMA_K, cvt_stages)
-        if cutlass.const_expr(v_dtype is cutlass.BFloat16):
+        if cutlass.const_expr(shared_kv):
             tAtV_cvt_fragment = thrblk_mma_vp.make_fragment_A(tAsV)
         else:
             tAtV_cvt_fragment = thrblk_mma_vp.make_fragment_A(tAtV_cvt_shape)
@@ -3313,14 +3340,16 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         cutlass.Int64(selected_slots.layout.stride[0]) // 4
                     )
                     if live_tiles > 0:
+                        # Stage reader masks and slot IDs in the same async copy group.
                         for chunk in cutlass.range_constexpr(
                             cute.ceil_div(reader_word_count, self.threads_per_cta)
                         ):
                             mask_word = tidx + chunk * self.threads_per_cta
                             if mask_word < live_tiles * 32:
-                                reader_words[mask_word] = prefix_shared[
-                                    mask_base + mask_word
-                                ]
+                                copy_gmem_to_smem_u32(
+                                    reader_words.iterator + mask_word,
+                                    prefix_shared.iterator + mask_base + mask_word,
+                                )
                         # Each lane copies four consecutive physical slot IDs.
                         slot_base = (
                             selected_slots.iterator
@@ -3394,7 +3423,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     cutlass.Int32, 16, tmem_ptr_smem_ptr
                 )
                 tmem_offset = 0
-                if cutlass.const_expr(k_dtype is not cutlass.BFloat16):
+                if cutlass.const_expr(not shared_kv):
                     tAtK_cvt = cute.make_tensor(
                         cute.recast_ptr(tmem_ptr + tmem_offset, dtype=mma_dtype),
                         tAtK_cvt_fragment.layout,
@@ -3404,7 +3433,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         tAtV_cvt_fragment.layout,
                     )
                     tmem_offset += tcgen05.find_tmem_tensor_col_offset(tAtK_cvt)
-                if cutlass.const_expr(k_dtype is cutlass.BFloat16):
+                if cutlass.const_expr(shared_kv):
                     tAtK_cvt = tAtK_cvt_fragment
                     tAtV_cvt = tAtV_cvt_fragment
                 tCtS = cute.make_tensor(
@@ -3481,7 +3510,18 @@ class MixedInputFusedMultiHeadAttentionDecode:
                             )
                     else:
                         if warpgroup_idx in self.cvt_warpgroup_ids:
-                            if cutlass.const_expr(k_dtype is cutlass.BFloat16):
+                            if cutlass.const_expr(self.inline_nvfp4):
+                                produce_nvfp4(
+                                    k_iter,
+                                    v_iter,
+                                    staged_slots,
+                                    prefix_iters,
+                                    sKV_vector_address,
+                                    cvt_producer,
+                                    warpgroup_idx % _CONVERT_WARPGROUPS,
+                                    warpgroup_tidx,
+                                )
+                            elif cutlass.const_expr(k_dtype is cutlass.BFloat16):
                                 if cutlass.const_expr(
                                     self.input_heads_per_kv == 12
                                     and self.problem_shape[2] == 2
@@ -4299,7 +4339,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                 assert tiles_dk % _CONVERT_WARPGROUPS == 0
                                 assert (tiles_dm * tiles_sk) % _CONVERT_WARPGROUPS == 0
                                 convert_phase = warpgroup_idx % _CONVERT_WARPGROUPS
-                                for _ in cutlass.range(convert_phase):
+                                # TMEM stage order is K_lo, K_hi, V_lo, V_hi.
+                                # Each producer owns a pair (K or V) or a fixed D half.
+                                first_stage = convert_phase
+                                if cutlass.const_expr(self.separate_kv):
+                                    first_stage = convert_phase * 2
+                                for _ in cutlass.range(first_stage):
                                     cvt_producer.advance()
                                 cvt_load_nbar = pipeline.NamedBarrier(
                                     barrier_id=4 + convert_phase,
@@ -4369,19 +4414,30 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                 # proxy. The wait and warpgroup barrier publish
                                 # copies and protect ring reuse; no async-proxy
                                 # shared fence is needed after the register load.
-                                # K0,V0,K1,V1,... over this row's prefix tiles.
                                 num_items = prefix_iters * 2
-                                k_address = k_iter.toint()
-                                v_address = v_iter.toint()
+                                even_address = k_iter.toint()
+                                odd_address = v_iter.toint()
+                                dim_offset = convert_phase * mma_tile_k
+                                if cutlass.const_expr(self.separate_kv):
+                                    # Let K refill independently of the preceding PV.
+                                    # Both items use one operand and alternate D halves.
+                                    even_address += cutlass.Int64(convert_phase) * (
+                                        odd_address - even_address
+                                    )
+                                    odd_address = even_address
                                 # Prologue: `depth` items (or empty groups) in flight.
                                 for first in cutlass.range_constexpr(depth):
                                     if cutlass.Int32(first) < num_items:
                                         self._issue_fp8_ring_item(
-                                            k_address,
-                                            v_address,
+                                            even_address,
+                                            odd_address,
                                             staged_slots,
                                             cutlass.Int32(first),
-                                            convert_phase * mma_tile_k,
+                                            (
+                                                (first % 2) * mma_tile_k
+                                                if cutlass.const_expr(self.separate_kv)
+                                                else dim_offset
+                                            ),
                                             sKV_vector_address,
                                             cutlass.Int32(
                                                 (first % ring) * _CONVERT_WARPGROUPS
@@ -4392,131 +4448,129 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                     else:
                                         cute.arch.cp_async_commit_group()
                                 for s in cutlass.range(prefix_iters):
-                                    # Convert K_s, then V_s, publishing each complete TMEM item.
-                                    item = 2 * s
-                                    # `depth` groups are pending: items item..item+depth-1.
-                                    cute.arch.cp_async_wait_group(depth - 1)
-                                    # All threads' copies of `item` are complete, and every
-                                    # thread finished reading item-1, whose ring slot the
-                                    # refill below may reuse (ring == depth + 1).
-                                    cvt_load_nbar.arrive_and_wait()
-                                    refill = item + depth
-                                    if refill < num_items:
-                                        self._issue_fp8_ring_item(
-                                            k_address,
-                                            v_address,
-                                            staged_slots,
-                                            refill,
-                                            convert_phase * mma_tile_k,
-                                            sKV_vector_address,
-                                            (refill % ring) * _CONVERT_WARPGROUPS
-                                            + convert_phase,
-                                            warpgroup_tidx,
-                                        )
-                                    else:
-                                        cute.arch.cp_async_commit_group()
-                                    k_smem_stage = (
-                                        item % ring
-                                    ) * _CONVERT_WARPGROUPS + convert_phase
+                                    for part in cutlass.range_constexpr(2):
+                                        item = 2 * s + part
+                                        # `depth` groups are pending: items item..item+depth-1.
+                                        cute.arch.cp_async_wait_group(depth - 1)
+                                        # All threads' copies of `item` are complete, and every
+                                        # thread finished reading item-1, whose ring slot the
+                                        # refill below may reuse (ring == depth + 1).
+                                        cvt_load_nbar.arrive_and_wait()
+                                        refill = item + depth
+                                        if refill < num_items:
+                                            self._issue_fp8_ring_item(
+                                                even_address,
+                                                odd_address,
+                                                staged_slots,
+                                                refill,
+                                                (
+                                                    (refill % 2) * mma_tile_k
+                                                    if cutlass.const_expr(
+                                                        self.separate_kv
+                                                    )
+                                                    else dim_offset
+                                                ),
+                                                sKV_vector_address,
+                                                (refill % ring) * _CONVERT_WARPGROUPS
+                                                + convert_phase,
+                                                warpgroup_tidx,
+                                            )
+                                        else:
+                                            cute.arch.cp_async_commit_group()
+                                        smem_stage = (
+                                            item % ring
+                                        ) * _CONVERT_WARPGROUPS + convert_phase
 
-                                    cvt_handle = cvt_producer.acquire_and_advance()
-                                    for chunk in cutlass.range_constexpr(2):
-                                        tKrK = cute.make_rmem_tensor(
-                                            (tKrK_shape[0], 1, 1), kv_smem_dtype
+                                        cvt_handle = cvt_producer.acquire_and_advance()
+                                        is_key = (
+                                            convert_phase == 0
+                                            if cutlass.const_expr(self.separate_kv)
+                                            else part == 0
                                         )
-                                        tKrK_cvt = cute.make_rmem_tensor(
-                                            (tKrK_cvt_shape[0], 1, 1), mma_dtype
-                                        )
-                                        cute.copy(
-                                            thr_load_k,
-                                            tKsK[None, chunk, None, None, k_smem_stage],
-                                            tKrK,
-                                        )
-                                        convert_e4m3_bf16(
-                                            tKrK,
-                                            tKrK_cvt,
-                                            native=target_version(min_version="13.2"),
-                                        )
-                                        cute.copy(
-                                            thr_store_k,
-                                            tKrK_cvt,
-                                            tKtK_cvt[
-                                                None,
-                                                chunk,
-                                                None,
-                                                None,
-                                                cvt_handle.index,
-                                            ],
-                                        )
-                                    cute.arch.fence_view_async_tmem_store()
-                                    cvt_handle.commit()
+                                        if is_key:
+                                            for chunk in cutlass.range_constexpr(2):
+                                                tKrK = cute.make_rmem_tensor(
+                                                    (tKrK_shape[0], 1, 1), kv_smem_dtype
+                                                )
+                                                tKrK_cvt = cute.make_rmem_tensor(
+                                                    (tKrK_cvt_shape[0], 1, 1), mma_dtype
+                                                )
+                                                cute.copy(
+                                                    thr_load_k,
+                                                    tKsK[
+                                                        None,
+                                                        chunk,
+                                                        None,
+                                                        None,
+                                                        smem_stage,
+                                                    ],
+                                                    tKrK,
+                                                )
+                                                convert_e4m3_bf16(
+                                                    tKrK,
+                                                    tKrK_cvt,
+                                                    native=target_version(
+                                                        min_version="13.2"
+                                                    ),
+                                                )
+                                                cute.copy(
+                                                    thr_store_k,
+                                                    tKrK_cvt,
+                                                    tKtK_cvt[
+                                                        None,
+                                                        chunk,
+                                                        None,
+                                                        None,
+                                                        cvt_handle.index,
+                                                    ],
+                                                )
+                                        else:
+                                            for chunk in cutlass.range_constexpr(2):
+                                                tVrV = cute.make_rmem_tensor(
+                                                    (tVrV_shape[0], 1, 1), kv_smem_dtype
+                                                )
+                                                tVrV_cvt = cute.make_rmem_tensor(
+                                                    (tVrV_cvt_shape[0], 1, 1), mma_dtype
+                                                )
+                                                cute.copy(
+                                                    thr_load_v,
+                                                    tVsV[
+                                                        None,
+                                                        chunk,
+                                                        None,
+                                                        None,
+                                                        smem_stage,
+                                                    ],
+                                                    tVrV,
+                                                )
+                                                convert_e4m3_bf16(
+                                                    tVrV,
+                                                    tVrV_cvt,
+                                                    native=target_version(
+                                                        min_version="13.2"
+                                                    ),
+                                                )
+                                                cute.copy(
+                                                    thr_store_v,
+                                                    tVrV_cvt,
+                                                    tVtV_cvt[
+                                                        None,
+                                                        chunk,
+                                                        None,
+                                                        None,
+                                                        cvt_handle.index,
+                                                    ],
+                                                )
+                                        cute.arch.fence_view_async_tmem_store()
+                                        cvt_handle.commit()
 
-                                    # Advance again for multiple warpgroups
-                                    for _ in cutlass.range_constexpr(
-                                        _CONVERT_WARPGROUPS - 1
-                                    ):
-                                        cvt_producer.advance()
-
-                                    # Convert and scale V_s
-                                    item = 2 * s + 1
-                                    cute.arch.cp_async_wait_group(depth - 1)
-                                    cvt_load_nbar.arrive_and_wait()
-                                    refill = item + depth
-                                    if refill < num_items:
-                                        self._issue_fp8_ring_item(
-                                            k_address,
-                                            v_address,
-                                            staged_slots,
-                                            refill,
-                                            convert_phase * mma_tile_k,
-                                            sKV_vector_address,
-                                            (refill % ring) * _CONVERT_WARPGROUPS
-                                            + convert_phase,
-                                            warpgroup_tidx,
-                                        )
-                                    else:
-                                        cute.arch.cp_async_commit_group()
-                                    v_smem_stage = (
-                                        item % ring
-                                    ) * _CONVERT_WARPGROUPS + convert_phase
-
-                                    cvt_handle = cvt_producer.acquire_and_advance()
-                                    for chunk in cutlass.range_constexpr(2):
-                                        tVrV = cute.make_rmem_tensor(
-                                            (tVrV_shape[0], 1, 1), kv_smem_dtype
-                                        )
-                                        tVrV_cvt = cute.make_rmem_tensor(
-                                            (tVrV_cvt_shape[0], 1, 1), mma_dtype
-                                        )
-                                        cute.copy(
-                                            thr_load_v,
-                                            tVsV[None, chunk, None, None, v_smem_stage],
-                                            tVrV,
-                                        )
-                                        convert_e4m3_bf16(
-                                            tVrV,
-                                            tVrV_cvt,
-                                            native=target_version(min_version="13.2"),
-                                        )
-                                        cute.copy(
-                                            thr_store_v,
-                                            tVrV_cvt,
-                                            tVtV_cvt[
-                                                None,
-                                                chunk,
-                                                None,
-                                                None,
-                                                cvt_handle.index,
-                                            ],
-                                        )
-                                    cute.arch.fence_view_async_tmem_store()
-                                    cvt_handle.commit()
-
-                                    # Advance again for multiple warpgroups
-                                    for _ in cutlass.range_constexpr(
-                                        _CONVERT_WARPGROUPS - 1
-                                    ):
-                                        cvt_producer.advance()
+                                        # Skip the stages owned by the other producer.
+                                        if cutlass.const_expr(self.separate_kv):
+                                            if cutlass.const_expr(part == 1):
+                                                cvt_producer.advance()
+                                                cvt_producer.advance()
+                                        else:
+                                            cvt_producer.advance()
                                 # Only empty groups can remain; retire them before the
                                 # epilogue reuses the KV stages.
                                 cute.arch.cp_async_wait_group(0)
@@ -5486,11 +5540,14 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     mQuery = cute.make_tensor(
                         q_source, cute.make_layout((head_dim, num_q_heads, num_rows))
                     )
-                kv_layout = cute.make_layout(
-                    (head_dim, cache_slots), stride=(1, num_kv_heads * head_dim)
-                )
-                mKey = cute.make_tensor(k_iter, kv_layout)
-                mValue = cute.make_tensor(v_iter, kv_layout)
+                # Byte unions already include the causal tail. Only separate
+                # tail reduction needs views of the original cache rows.
+                if cutlass.const_expr(not self.byte_union):
+                    kv_layout = cute.make_layout(
+                        (head_dim, cache_slots), stride=(1, num_kv_heads * head_dim)
+                    )
+                    mKey = cute.make_tensor(k_iter, kv_layout)
+                    mValue = cute.make_tensor(v_iter, kv_layout)
                 merge_groups = self.threads_per_cta // blk_tile_d
                 merge_group = tidx // blk_tile_d
                 merge_tidx = tidx % blk_tile_d
@@ -6085,3 +6142,9 @@ class ByteUnionPrefill(MixedInputFusedMultiHeadAttentionDecode):
             min_blocks_per_mp=1,
             use_pdl=self.enable_pdl,
         )
+
+
+class Nvfp4ByteUnionPrefill(ByteUnionPrefill):
+    """Six-query prefill with inline E2M1 values and one E4M3 scale per 16 channels."""
+
+    inline_nvfp4 = True

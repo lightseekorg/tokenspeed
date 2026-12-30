@@ -491,10 +491,13 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             IrisTopkGatherMerge,
         )
 
+        kvp_size = self.mapping.attn.kvp_size
         if (
             max_rows <= 0
             or not self.owned_decode_topk
-            or not IrisTopkGatherMerge.supported(self.mapping.attn.kvp_size)
+            or not IrisTopkGatherMerge.supported(kvp_size)
+            # Groups whose packets cannot hold the top-k keep the gather: no mailbox.
+            or not IrisTopkGatherMerge.packets_cover_topk(kvp_size, self.index_topk)
         ):
             return 0, 0
         rows = IrisTopkGatherMerge.max_rows_for(max_rows, self.index_topk)
@@ -912,8 +915,8 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             or is_breakable_capture_active()
         ):
             return False
-        # With KVP the front writes local keys and the candidate scorer
-        # quantizes its own query. Replicated decode consumes the write.
+        # With KVP the front writes local keys, and the candidate scorer
+        # takes or requantizes its query. Replicated decode consumes the write.
         if (
             not self.index_query_mxfp4
             and ctx.attn_backend.cache_placement(self.attn_mqa) is None

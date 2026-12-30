@@ -25,6 +25,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.moe import validate_record_expert_load_inputs
+from tokenspeed_kernel.platform import pdl_enabled
 
 _BLOCK_M = 32
 _BLOCK_K = 8
@@ -62,7 +63,11 @@ def _record_expert_load_kernel(
     block_m: tl.constexpr,
     block_k: tl.constexpr,
     has_recording_enabled: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ) -> None:
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     if has_recording_enabled:
         if not tl.load(recording_enabled_ptr).to(tl.int1):
             return
@@ -121,6 +126,7 @@ def triton_record_expert_load(
         return
 
     grid = (triton.cdiv(rows, _BLOCK_M), triton.cdiv(top_k, _BLOCK_K))
+    enable_pdl = pdl_enabled()
     _record_expert_load_kernel[grid](
         topk_ids,
         live_rows,
@@ -136,5 +142,7 @@ def triton_record_expert_load(
         block_m=_BLOCK_M,
         block_k=_BLOCK_K,
         has_recording_enabled=recording_enabled is not None,
+        enable_pdl=enable_pdl,
         num_warps=4,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )

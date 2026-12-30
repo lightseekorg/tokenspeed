@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.gemm import (
     mv_fp8_weight,
     warmup_fp8_projection,
 )
+from tokenspeed_kernel.ops.moe import MEGA_GATE_MIN_TOKENS
 from tokenspeed_kernel.ops.quantization import (
     plan_rmsnorm_quantize_fp8_group32,
     rmsnorm_quantize_fp8_group32,
@@ -835,12 +836,34 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         selection = _WindowSelection(
             page, row, indices, dsv41.PreparedRoPEPositions(rope_positions)
         )
+        rows = batch * block_size
         gate_rows = None
+        live_token_mask = None
         if self.random_decode_gate:
             # Short windows have trailing padding. A live window contains its
             # anchor, whereas a filler request has no valid slot at all.
             valid = (history_slots >= 0).any(dim=1).repeat_interleave(block_size)
             gate_rows = self._make_gate_rows(valid, random=True)
+        elif (
+            rows >= MEGA_GATE_MIN_TOKENS
+            and bonus_token_ids.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+            and self.layers
+            and self.layers[0]._admits_mega_moe_fp8_staging(
+                rows,
+                decode_hc=ctx.forward_mode.is_decode(),
+                is_cuda=bonus_token_ids.is_cuda,
+                device=bonus_token_ids.device,
+            )
+            and self.layers[0].ffn.gate.weight.device == bonus_token_ids.device
+            and self.layers[0].ffn._fused_router_kwargs(None) is not None
+        ):
+            live_token_mask = (
+                (history_slots >= 0)
+                .any(dim=1)
+                .repeat_interleave(block_size)
+                .contiguous()
+            )
         h = None
         if self.config.decode_monokernel and self.monokernel is not None:
             # Every row read from its owner's shard, repeated a stream.
@@ -884,6 +907,11 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 # The draft has no Engram layers.
                 engram_prefetch=None,
                 **({"gate_rows": gate_rows} if gate_rows is not None else {}),
+                **(
+                    {"live_token_mask": live_token_mask}
+                    if live_token_mask is not None
+                    else {}
+                ),
             )
         if draft_core is not None:
             monokernel.finish_step()

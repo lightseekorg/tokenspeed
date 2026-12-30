@@ -1150,6 +1150,9 @@ if platform.is_amd:
         launch_gluon_bf16_moe_routes_decode_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.routes_prefill import (
+        STANDARD_PLAN_WARMUP_TOKENS as _BF16_ROUTES_STANDARD_PLAN_WARMUP_TOKENS,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.routes_prefill import (
         launch_gluon_bf16_moe_routes_prefill_gfx950,
     )
 
@@ -1209,6 +1212,10 @@ if platform.is_amd:
                 output.view(num_tokens * top_k, x.shape[1]),
             )
         return output.view(num_tokens, top_k, x.shape[1])
+
+    gluon_bf16_moe_routes_gfx950._tokenspeed_warmup_token_counts = (  # type: ignore[attr-defined]
+        _BF16_ROUTES_STANDARD_PLAN_WARMUP_TOKENS,
+    )
 
     @register_kernel(
         "moe",
@@ -1834,6 +1841,11 @@ if platform.is_amd:
 
 
 _ROUTE_DIRECT_DECODE_MAX_TOKENS = 16
+# The route-direct RDNA4 experts read an expert bank per route, the grouped ones
+# a bank per block of routes that share an expert. On banks of 32 to 256 experts
+# with hidden 2048, route-direct is at least 1.1x faster at this limit, and the
+# two break even at 0.7 or more routes per expert.
+_GFX120X_ROUTE_DIRECT_MAX_ROUTES_PER_EXPERT = 0.5
 _GFX1250_DECODE_MAX_AVERAGE_BPE = 16
 _warmed_a4w4_ep_families: set[tuple] = set()
 
@@ -1873,12 +1885,14 @@ def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
 if platform.is_amd:
     from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx120x.moe import mxfp4 as _rdna4_moe
+    from tokenspeed_kernel_amd.ops.gfx120x.moe import mxfp4_decode as _rdna4_decode
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4 import (
         preshuffle_mxfp4_weight as _preshuffle_dense_mxfp4_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
         A8W4_SORT_BLOCK_SIZE,
         A8W4_SORTED_DECODE_ROWS,
+        _apply_precomputed_mxfp4,
         gluon_mxfp4_fp8_precomputed_situ,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
@@ -2048,24 +2062,32 @@ if platform.is_amd:
             or activation == "situ"
             or expert_start != 0
             or not do_finalize
+            or w.w13_weight.shape[1] // 2 not in _rdna4_moe.INTERMEDIATE_SIZES
         ):
             raise ValueError(
                 "RDNA4 MXFP4 experts require BF16 input, dynamic MXFP4 with SiLU "
-                "or SwiGLU, an immediate rank-order combine and one local bank"
+                "or SwiGLU, an immediate rank-order combine and one local bank of "
+                "a registered intermediate size"
             )
         if x.shape[0] == 0:
             return torch.empty_like(x)
-        expert_route_ids, expert_counts = _routing(ids, experts, 0)
-        routes = _rdna4_moe.launch_gluon_mxfp4_moe_gfx120x(
-            x,
-            w.w13_weight,
-            w.w13_weight_scale,
-            w.w2_weight,
-            w.w2_weight_scale,
-            expert_route_ids,
-            expert_counts,
-            ids.shape[1],
-        )
+        banks = (w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale)
+        max_direct = _GFX120X_ROUTE_DIRECT_MAX_ROUTES_PER_EXPERT * experts
+        has_direct = x.shape[1] == _rdna4_decode.HIDDEN
+        if (
+            has_direct
+            and is_warming_up()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Startup runs a large batch only; compile the small ones' kernels too.
+            _rdna4_decode.launch_gluon_mxfp4_moe_decode_gfx120x(x[:1], *banks, ids[:1])
+        if has_direct and ids.numel() <= max_direct:
+            routes = _rdna4_decode.launch_gluon_mxfp4_moe_decode_gfx120x(x, *banks, ids)
+        else:
+            expert_route_ids, expert_counts = _routing(ids, experts, 0)
+            routes = _rdna4_moe.launch_gluon_mxfp4_moe_gfx120x(
+                x, *banks, expert_route_ids, expert_counts, ids.shape[1]
+            )
         output = torch.empty_like(x)
         # Routes with ids outside the bank have no output row: skip them here.
         _combine(routes, weights, output, ids, experts)
@@ -2269,7 +2291,7 @@ if platform.is_amd:
             canonical route outputs, no bias, and the local route map.
         """
 
-        del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
+        del router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
         if do_finalize and deferred_out is not None:
             raise ValueError("deferred_out requires do_finalize=False")
@@ -2281,7 +2303,7 @@ if platform.is_amd:
         swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
         w13_precision_config = w.w13_precision_config
         w2_precision_config = w.w2_precision_config
-        return gluon_mxfp_precomputed_mxfp4_fused_moe(
+        return _apply_precomputed_mxfp4(
             x,
             topk_weights,
             topk_ids,
@@ -2301,6 +2323,8 @@ if platform.is_amd:
             swiglu_beta=swiglu_beta,
             out=out,
             deferred_out=deferred_out,
+            out_addend=None,
+            assume_concentrated_routes=plan.get("routing_profile") == "muse_spark",
         )
 
     def _warmup_a4w4_ep_deferred(plan: dict, w: torch.nn.Module) -> None:
@@ -2308,6 +2332,7 @@ if platform.is_amd:
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
             _extract_gluon_raw_s,
             _extract_gluon_raw_w,
+            _has_ep4_gdot128_aliases,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
             _LOCAL_ROUTE_MAP_ROWS,
@@ -2347,6 +2372,10 @@ if platform.is_amd:
                 tensor.dtype,
                 tuple(tensor.shape),
                 tensor.stride(),
+                # Equal strides can select different scale loads on offset
+                # views. Cover word alignment and Triton pointer specialization.
+                tensor.data_ptr() % 4 == 0,
+                tensor.data_ptr() % 16 == 0,
                 getattr(tensor, "is_shuffled_for_gluon_dot", False),
                 getattr(tensor, "gluon_dot_block_k_pk", None),
                 getattr(tensor, "gluon_dot_block_n", None),
@@ -2360,6 +2389,13 @@ if platform.is_amd:
             w.ep_rank * w.num_local_experts,
             w.num_experts,
             w.top_k,
+            plan.get("routing_profile") == "muse_spark"
+            and _has_ep4_gdot128_aliases(
+                w.w13_weight_triton_tensor,
+                w.w13_precision_config.b_mx_scale,
+                w.w2_weight_triton_tensor,
+                w.w2_precision_config.b_mx_scale,
+            ),
             _swiglu_args(w),
             w.w2_precision_config.out_dtype,
         )

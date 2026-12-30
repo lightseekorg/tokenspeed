@@ -27,18 +27,26 @@ from test.utils import assert_no_triton_compile
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling._deferred_target import (
+    DEFERRED_TARGET_MATERIALIZED,
+    DEFERRED_TARGET_UNCUT,
+    materialize_deferred_rows_torch,
+)
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
     softmax_batch_invariant,
     sparse_softmax_batch_invariant,
     try_verify_softmax,
+    try_verify_softmax_deferred,
 )
 from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     _triton_softmax_pass1,
     _triton_softmax_pass2,
+    _triton_softmax_pass2_deferred,
     _triton_sparse_softmax_pass1,
     _triton_sparse_softmax_pass2,
     triton_large_vocab_softmax,
+    triton_large_vocab_softmax_deferred,
     triton_sparse_large_vocab_softmax,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -739,3 +747,219 @@ def test_cuda_sparse_softmax_tiles_large_batch_within_persistent_workspace(
             temperature=temps[sl].contiguous(),
         )
         assert torch.equal(got[sl].view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_deferred_verify_softmax_matches_materialized_across_row_modes(
+    dtype: torch.dtype, enable_pdl: bool, device: str
+) -> None:
+    """Deferred softmax skips uncut/greedy stores and matches dense verify."""
+    vocab = 65539
+    rows = 11
+    gen = torch.Generator(device=device).manual_seed(113)
+    logits = torch.randn((rows, vocab), device=device, generator=gen).to(dtype)
+    # Row 0: greedy tie across tiles.
+    logits[0].fill_(float("-inf"))
+    logits[0, [11, 8192, vocab - 1]] = 5
+    # Row 1: greedy all-NaN (winner == vocab, all zeros).
+    logits[1].fill_(float("nan"))
+    # Row 2: greedy -0.0 vs +0.0 tie.
+    logits[2].fill_(float("-inf"))
+    logits[2, 17] = -0.0
+    logits[2, 8200] = 0.0
+    # Row 3: uncut normal.
+    # Row 4: uncut grammar-masked final partial tile.
+    logits[4, 8 * 8192 :] = float("-inf")
+    # Row 5: uncut NaN inside an otherwise -inf final partial tile.
+    logits[5, 8 * 8192 :] = float("-inf")
+    logits[5, vocab - 1] = float("nan")
+    # Row 6: uncut all -inf.
+    logits[6].fill_(float("-inf"))
+    # Row 7: uncut zero-temperature finite (uniform).
+    # Row 8: uncut zero-temperature with one -inf (uniform on finite, 0 masked).
+    logits[8, vocab - 1] = float("-inf")
+    # Row 9: filtered top-k=50.
+    # Row 10: filtered top-p=0.95.
+
+    top_k_off = 1 << 30
+    top_ks = torch.tensor(
+        [
+            1,
+            1,
+            1,
+            top_k_off,
+            top_k_off,
+            top_k_off,
+            top_k_off,
+            top_k_off,
+            top_k_off,
+            50,
+            top_k_off,
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    top_ps = torch.tensor(
+        [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.95],
+        dtype=torch.float32,
+        device=device,
+    )
+    temps = torch.tensor(
+        [1.0, 1.0, 1.0, 0.8, 1.1, 0.9, 1.0, 0.0, 0.0, 0.7, 1.2],
+        dtype=torch.float32,
+        device=device,
+    )
+
+    sentinel = 7.0
+    out = torch.full((rows, vocab), sentinel, dtype=torch.float32, device=device)
+    actual_out, deferred = triton_large_vocab_softmax_deferred(
+        logits,
+        out,
+        temp_arr=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=enable_pdl,
+    )
+    assert actual_out.data_ptr() == out.data_ptr()
+    # Deferred rows (0..8) must never be written to out.
+    assert (out[:9] == sentinel).all()
+    assert deferred.row_state.tolist() == [
+        11,
+        vocab,
+        17,
+        DEFERRED_TARGET_UNCUT,
+        DEFERRED_TARGET_UNCUT,
+        DEFERRED_TARGET_UNCUT,
+        DEFERRED_TARGET_UNCUT,
+        DEFERRED_TARGET_UNCUT,
+        DEFERRED_TARGET_UNCUT,
+        DEFERRED_TARGET_MATERIALIZED,
+        DEFERRED_TARGET_MATERIALIZED,
+    ]
+
+    dense_ref = triton_large_vocab_softmax(
+        logits,
+        torch.empty_like(out),
+        temp_arr=temps,
+        temp_val=0.0,
+        skip_greedy_top_ks=None,
+        verify_top_ks=top_ks,
+        enable_pdl=enable_pdl,
+    )
+    assert torch.equal(out[9:], dense_ref[9:])
+    reconstructed = materialize_deferred_rows_torch(out, deferred)
+    torch.testing.assert_close(
+        reconstructed, dense_ref, rtol=1e-6, atol=1e-7, equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("vocab", [65536, 129280])
+def test_deferred_verify_softmax_reuses_compilation_and_graph_replay(
+    vocab: int, device: str
+) -> None:
+    """Deferred softmax compiles once across row counts and filter switches."""
+    selected = select_kernel(
+        "sampling",
+        "large_vocab_softmax_deferred",
+        format_signature(logits=dense_tensor_format(torch.bfloat16)),
+    )
+    assert selected.name == "triton_large_vocab_softmax_deferred"
+    assert selected.impl is triton_large_vocab_softmax_deferred
+
+    max_rows = 129
+    logits = torch.randn((max_rows, vocab), dtype=torch.bfloat16, device=device)
+    temps = torch.linspace(0.6, 1.4, max_rows, device=device)
+    top_k_off = 1 << 30
+    top_ks = torch.full((max_rows,), top_k_off, dtype=torch.int32, device=device)
+    top_ps = torch.ones((max_rows,), dtype=torch.float32, device=device)
+    assert (
+        try_verify_softmax_deferred(logits[:4], temps[:4], top_ks[:4], top_ps[:4])
+        is not None
+    )
+    assert (
+        try_verify_softmax_deferred(
+            logits[:4, :65535].contiguous(), temps[:4], top_ks[:4], top_ps[:4]
+        )
+        is None
+    )
+
+    with assert_no_triton_compile(
+        _triton_softmax_pass1, _triton_softmax_pass2_deferred
+    ):
+        for rows in (1, 16, 48, 128, max_rows):
+            res = try_verify_softmax_deferred(
+                logits[:rows], temps[:rows], top_ks[:rows], top_ps[:rows]
+            )
+            assert res is not None
+            out, deferred = res
+            reconstructed = materialize_deferred_rows_torch(out, deferred)
+            expected = try_verify_softmax(logits[:rows], temps[:rows], top_ks[:rows])
+            assert expected is not None
+            torch.testing.assert_close(reconstructed, expected, rtol=1e-6, atol=1e-7)
+
+        # Replay one captured graph across open, mixed, greedy, and filtered.
+        g_rows = 8
+        g_logits = logits[:g_rows].clone()
+        g_temps = temps[:g_rows].clone()
+        g_ks = top_ks[:g_rows].clone()
+        g_ps = top_ps[:g_rows].clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_res = try_verify_softmax_deferred(g_logits, g_temps, g_ks, g_ps)
+            assert g_res is not None
+            g_out, g_deferred = g_res
+        for mode in ("open", "mixed", "greedy", "top_p", "top_k", "open"):
+            g_ks.fill_(top_k_off)
+            g_ps.fill_(1.0)
+            if mode == "mixed":
+                g_ks[0] = 1
+                g_ks[2:4] = 32
+                g_ps[4:6] = 0.9
+            elif mode == "greedy":
+                g_ks.fill_(1)
+            elif mode == "top_p":
+                g_ps.fill_(0.95)
+            elif mode == "top_k":
+                g_ks.fill_(64)
+            graph.replay()
+            got = materialize_deferred_rows_torch(g_out, g_deferred)
+            ref = try_verify_softmax(g_logits, g_temps, g_ks)
+            assert ref is not None
+            torch.testing.assert_close(got, ref, rtol=1e-6, atol=1e-7)
+        graph.reset()
+
+
+def test_deferred_verify_softmax_uses_int64_row_offsets(device: str) -> None:
+    """Deferred softmax addresses row strides above 2^31 without int32 wrap."""
+    stride = (1 << 31) + 2048
+    vocab = 32768
+    raw = torch.empty(stride + vocab, dtype=torch.bfloat16, device=device)
+    logits = raw.as_strided((2, vocab), (stride, 1))
+    logits[0].fill_(0.0)
+    logits[1].fill_(-20.0)
+    logits[1, vocab - 3] = 10.0
+    out_raw = torch.empty(stride + vocab, dtype=torch.float32, device=device)
+    out = out_raw.as_strided((2, vocab), (stride, 1))
+    temps = torch.ones((2,), dtype=torch.float32, device=device)
+    # Row 0 filtered (writes out[0]); Row 1 uncut deferred.
+    top_ks = torch.tensor([50, 1 << 30], dtype=torch.int32, device=device)
+    top_ps = torch.ones((2,), dtype=torch.float32, device=device)
+    out[1].fill_(9.0)
+    _, deferred = triton_large_vocab_softmax_deferred(
+        logits,
+        out,
+        temp_arr=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=False,
+    )
+    assert (out[1] == 9.0).all()
+    assert deferred.row_state.tolist() == [
+        DEFERRED_TARGET_MATERIALIZED,
+        DEFERRED_TARGET_UNCUT,
+    ]
+    reconstructed = materialize_deferred_rows_torch(out, deferred)
+    assert reconstructed[1, vocab - 3].item() == pytest.approx(1.0, abs=1e-5)
+    assert reconstructed[1, 0].item() < 1e-6
+    assert out[0, 0].item() == pytest.approx(1.0 / vocab, rel=1e-4)

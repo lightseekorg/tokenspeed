@@ -182,6 +182,19 @@ def test_beam_mxfp4_refuses_unpacked_selected_experts():
         list(policy.adapt([("model.layers.1.mlp.experts.0.gate_proj.weight", weight)]))
 
 
+def test_beam_mxfp4_streams_weights_before_scales_arrive():
+    policy = beam_quant_policy(mxfp4_config())
+    name = "model.layers.1.mlp.experts.0.gate_proj.weight"
+    weight = torch.zeros((64, 64), dtype=torch.uint8)
+    scale = torch.full((64, 4), 120, dtype=torch.uint8)
+    stream = policy.adapt([(name, weight), (f"{name}_scale", scale)])
+    first_name, first_tensor = next(stream)
+    assert first_name == name and first_tensor is weight
+    second_name, second_tensor = next(stream)
+    assert second_name == f"{name}_scale" and second_tensor is scale
+    assert list(stream) == []
+
+
 @pytest.mark.parametrize("backend", ["flashinfer_trtllm", "gluon"])
 def test_beam_mxfp4_refuses_unqualified_backends(server, amd_platform, backend):
     from tokenspeed_kernel.selection import NoKernelFoundError

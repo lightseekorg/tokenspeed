@@ -109,4 +109,72 @@ bool PdTransferInFlight(Role role, const Request& request) {
     return false;
 }
 
+ScopedPeerRetainedInputRelease::ScopedPeerRetainedInputRelease(const CacheCoordinator& coordinator,
+                                                               std::span<const std::unique_ptr<Request>> requests,
+                                                               const Request* exclude)
+    : coordinator_{coordinator} {
+    for (const std::unique_ptr<Request>& candidate : requests) {
+        if (candidate.get() == exclude || !candidate->HoldsPages()) {
+            continue;
+        }
+        std::vector<CacheBlockRef>& hold = candidate->CacheProgressRef().retained_input_checkpoint;
+        if (hold.empty()) {
+            continue;
+        }
+        std::vector<CacheKey> device_keys;
+        std::size_t host_count = 0;
+        for (const CacheBlockRef& block : hold) {
+            if (!coordinator_.IsDeviceBlock(block)) {
+                if (block) {
+                    ++host_count;
+                }
+                continue;
+            }
+            std::optional<CacheKey> key = coordinator_.DeviceCacheKeyOf(block);
+            _assert(key.has_value(), "a retained input-checkpoint Device block is indexed");
+            device_keys.push_back(std::move(*key));
+        }
+        if (device_keys.empty()) {
+            continue;  // Host-only holds cannot free Device capacity.
+        }
+        // Reserve full restoration capacity before clearing `hold` so
+        // ~ScopedPeerRetainedInputRelease restores without allocating.
+        std::vector<CacheBlockRef> blocks;
+        blocks.reserve(device_keys.size() + host_count);
+        for (CacheBlockRef& block : hold) {
+            if (block && !coordinator_.IsDeviceBlock(block)) {
+                blocks.push_back(std::move(block));
+            }
+        }
+        hold.clear();
+        any_released_ = true;
+        entries_.push_back(Entry{
+            .request = candidate.get(),
+            .device_keys = std::move(device_keys),
+            .blocks = std::move(blocks),
+        });
+    }
+}
+
+ScopedPeerRetainedInputRelease::~ScopedPeerRetainedInputRelease() noexcept {
+    for (Entry& entry : entries_) {
+        bool all_survived = true;
+        for (const CacheKey& key : entry.device_keys) {
+            CacheBlockRef ref = coordinator_.AcquireDeviceCachedBlock(key);
+            if (!ref) {
+                all_survived = false;
+                break;
+            }
+            // `entry.blocks` was reserved to `device_keys.size() + host_count`
+            // during construction, so pushing cannot allocate.
+            entry.blocks.push_back(std::move(ref));
+        }
+        if (all_survived) {
+            entry.request->CacheProgressRef().retained_input_checkpoint = std::move(entry.blocks);
+        } else {
+            entry.blocks.clear();
+        }
+    }
+}
+
 }  // namespace tokenspeed

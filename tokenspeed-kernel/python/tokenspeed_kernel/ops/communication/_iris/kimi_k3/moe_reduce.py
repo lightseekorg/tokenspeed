@@ -305,6 +305,7 @@ def _k3moe_shared_rs_program(
         WORLD_SIZE,
         MAX_SHARD_ELEMENTS,
         layout,
+        TP4_RANK_ORDER=False,
     )
     gl.amd.cdna4.buffer_store(reduced, output_ptr + first + RANK * BLOCK, lane)
 

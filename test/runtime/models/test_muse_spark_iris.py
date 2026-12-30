@@ -25,6 +25,7 @@ import importlib.util
 import os
 import sys
 import traceback
+from contextlib import nullcontext
 from functools import partial
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
@@ -63,7 +64,8 @@ def _kernel_test_utils():
     return utils
 
 
-assert_no_triton_compile = _kernel_test_utils().assert_no_triton_compile
+_utils = _kernel_test_utils()
+assert_no_triton_compile = _utils.assert_no_triton_compile
 
 
 def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
@@ -135,6 +137,42 @@ def _muse_boundary_norms(device):
     with torch.no_grad():
         pre_norm.weight.copy_(torch.randn(8192, device=device, generator=generator) / 8)
     return post_norm, pre_norm
+
+
+def test_cached_fp8_exchange_warmup(monkeypatch):
+    pytest.importorskip("iris")
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
+
+    from tokenspeed.runtime.models import muse_spark
+
+    # Exercise the real ownership limits without allocating a symmetric heap.
+    state = MuseIrisState.__new__(MuseIrisState)
+    state.world_size = 4
+    state.row_boundary_supported = True
+    state.owned_route_max_rows = 8192
+    state.all_reduce = SimpleNamespace(
+        producer_direct_max_numel=16384 * 8192,
+        producer_pull=SimpleNamespace(scratch=torch.empty(4096, 8192, device="meta")),
+    )
+    layer = SimpleNamespace(self_attn=SimpleNamespace(owned_output_proj=object()))
+    owner = SimpleNamespace(
+        model=SimpleNamespace(iris_state=state, layers=[layer]),
+        mapping=SimpleNamespace(moe=SimpleNamespace(tp_size=1)),
+    )
+    warm = muse_spark.MuseSparkForConditionalGeneration.extra_extend_warmup_rows
+    args = muse_spark.global_server_args_dict
+    monkeypatch.setitem(args, "prefill_collective_payload", "bf16")
+    fp8 = torch.float8_e4m3fn
+    assert warm(owner, 8192, fp8) == ()
+    assert warm(owner, 8224, fp8) == (8192,)
+    assert warm(owner, 16384, fp8) == ()
+    assert warm(owner, 16448, fp8) == (8192,)
+    assert warm(owner, 8224, torch.bfloat16) == ()
+
+    owner.mapping.moe.tp_size = 4
+    assert warm(owner, 16384, fp8) == (8192,)
+    monkeypatch.setitem(args, "prefill_collective_payload", "int8-block16")
+    assert warm(owner, 8224, fp8) == ()
 
 
 def _prepare_muse_backend(
@@ -816,7 +854,13 @@ def _muse_tp_routes_worker(rank, world_size, device):
 
 
 def _muse_tp_owned_forward_worker(
-    rank, world_size, device, *, quantized: bool, down_columns: bool
+    rank,
+    world_size,
+    device,
+    *,
+    quantized: bool,
+    down_columns: bool,
+    expert_ep_size: int,
 ):
     """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
 
@@ -825,6 +869,8 @@ def _muse_tp_owned_forward_worker(
     shard) and must agree with the full-row path within BF16 rounding; without
     it the test drops the copy to check the full-row path.
     """
+    from tokenspeed_kernel.selection import kernel_override
+
     from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
     from tokenspeed.runtime.distributed import process_group_manager as pgm
     from tokenspeed.runtime.distributed.comm_backend.registry import (
@@ -842,8 +888,8 @@ def _muse_tp_owned_forward_worker(
         world_size=world_size,
         attn_tp_size=world_size,
         dense_tp_size=world_size,
-        moe_tp_size=world_size,
-        moe_ep_size=1,
+        moe_tp_size=world_size // expert_ep_size,
+        moe_ep_size=expert_ep_size,
         vision_tp_size=world_size,
         linear_attn_tp_size=world_size,
         nprocs_per_node=world_size,
@@ -898,7 +944,7 @@ def _muse_tp_owned_forward_worker(
     )
     with torch.device(device):
         moe = MuseSparkMoE(config, mapping, quant_config, 0, "model.layers.0.mlp", None)
-    assert (moe.down_columns is not None) == quantized
+    assert (moe.down_columns is not None) == (quantized and expert_ep_size == 1)
     if not down_columns:
         moe.down_columns = None
     torch.manual_seed(117)
@@ -936,7 +982,11 @@ def _muse_tp_owned_forward_worker(
     capacity = 24576 if down_columns else 8192
     global_server_args_dict["chunked_prefill_size"] = capacity
     _, state = _prepare_muse_backend(
-        world_size, None, moe, expert_tp_size=world_size, max_num_tokens=capacity
+        world_size,
+        None,
+        moe,
+        expert_tp_size=world_size // expert_ep_size,
+        max_num_tokens=capacity,
     )
     sizes = (192, 193, 1029)
     if down_columns:
@@ -976,6 +1026,7 @@ def _muse_tp_owned_forward_worker(
                 project=True,
                 payload="bf16",
                 exit_wait=True,
+                decode=True,
             )
             expected_rows = expected_rows.clone()
             expected = expected_rows[first : first + valid]
@@ -990,6 +1041,7 @@ def _muse_tp_owned_forward_worker(
                     project=True,
                     payload="bf16",
                     exit_wait=exit_wait,
+                    decode=True,
                 )
                 return result
 
@@ -1011,7 +1063,18 @@ def _muse_tp_owned_forward_worker(
             exit_free = run_owned(exit_wait=False).clone()
             # The waiting run's first collective also closes whatever source
             # the exit-free run left open.
-            actual = run_owned(exit_wait=True).clone()
+            record = expert_ep_size == 4 and rows == 192 and step == 0
+            with (
+                _utils.recorded_triton_launches() if record else nullcontext()
+            ) as launches:
+                actual = run_owned(exit_wait=True)
+            if launches is not None:
+                for stage in (1, 2):
+                    wide = f"gluon_mxfp4_moe_stage{stage}_e2m1_wide_gfx950"
+                    direct = f"gluon_mxfp4_moe_stage{stage}_route_tiles_gfx950"
+                    assert launches.count(wide) == 1, launches
+                    assert direct not in launches, launches
+            actual = actual.clone()
             repeat = run_owned(exit_wait=True)
             if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
                 # Only waits differ, so a run that repeats its bits keeps them.
@@ -1031,22 +1094,44 @@ def _muse_tp_owned_forward_worker(
             if quantized and rows == 192:
                 # Decode batches route and quantize in two launches; each row
                 # matches the same row of the 192-row batch, too large for them.
-                for small in (8, 16):
+                # At TP4, 33-96 rows also fold the router and this rank's
+                # pre-expert columns into one launch, unless a GEMM override
+                # keeps the separate launches.
+                fold = "iris_router_and_projection_parts"
+                for small, override in (
+                    (8, None),
+                    (16, None),
+                    (48, None),
+                    (48, "torch_mm"),
+                ):
                     rows_in = full[:small].contiguous()
                     router_in = rows_in.float()
-                    assert (
-                        moe._route_and_quantize_inputs(rows_in, router_in) is not None
-                    )
-                    decode, _ = moe(
-                        rows_in,
-                        router_in,
-                        small,
-                        small,
-                        None,
-                        True,
-                        payload="bf16",
-                        exit_wait=True,
-                    )
+                    with (
+                        kernel_override("gemm", "mm", override)
+                        if override is not None
+                        else nullcontext()
+                    ):
+                        assert moe.routes_in_parts() == (override is None)
+                        with _utils.recorded_triton_launches() as launches:
+                            assert (
+                                moe._route_and_quantize_inputs(rows_in, router_in, True)
+                                is not None
+                            )
+                        if override is not None or small < 33:
+                            assert fold not in launches, launches
+                        elif world_size == 4:
+                            assert fold in launches, launches
+                        decode, _ = moe(
+                            rows_in,
+                            router_in,
+                            small,
+                            small,
+                            None,
+                            True,
+                            payload="bf16",
+                            exit_wait=True,
+                            decode=True,
+                        )
                     torch.testing.assert_close(
                         decode, expected_rows[:small], atol=2**-7, rtol=2**-7
                     )
@@ -2007,7 +2092,12 @@ def test_muse_tp8_column_routes_release():
         ),
         pytest.param(_muse_tp_routes_worker, "nccl", id="tp_routes"),
         pytest.param(
-            partial(_muse_tp_owned_forward_worker, quantized=False, down_columns=False),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=False,
+                down_columns=False,
+                expert_ep_size=1,
+            ),
             "nccl",
             id="tp_owned_forward",
         ),
@@ -2035,8 +2125,28 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
                 _muse_tp_owned_forward_worker,
                 quantized=True,
                 down_columns=down_columns,
+                expert_ep_size=1,
             ),
             "nccl",
         ),
         8,
+    )
+
+
+def test_muse_ep4_owned_a4w4_forward():
+    _skip_if_unsupported(4, "Muse EP4 A4W4 owned forward")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            4,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=4,
+            ),
+            "nccl",
+        ),
+        4,
     )
