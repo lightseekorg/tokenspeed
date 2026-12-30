@@ -3180,6 +3180,83 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryWarmBaseCacheClearAndTailDisplacem
     }
 }
 
+TEST(PeerLandingReuseMissTest, ColdStartFallbackReportsLandingAdmissionFallback) {
+    // 1 Full + 3 State groups with prefix granularity 4 on a 1-State-block
+    // reader pool (9 usable Device blocks, matching MaxSingleRequestTokens >=
+    // 16). The holder warms an aligned 12-token prefix; claiming that landed
+    // 12-token Host prefix + 3 State checkpoints would need 4 KV + 6 State =
+    // 10 > 9 usable blocks. Lone cold-start fallback admits r-cold at prefix 0
+    // (4 KV + 3 live State = 7 <= 9) with no load-back and records
+    // landing_admission_fallback.
+    constexpr std::int32_t kColdP = 4;
+    auto make_cfg = [&](const std::string& name, std::int32_t device_pages) {
+        SchedulerConfig cfg{};
+        cfg.prefix_granularity = kColdP;
+        cfg.device_allocator.total_pages = device_pages;
+        cfg.host_allocator.total_pages = 20;
+        cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+        cfg.max_scheduled_tokens = 16;
+        cfg.max_batch_size = 1;
+        cfg.max_resident_requests = 1;
+        cfg.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "full_attention",
+            .block_granularity = kColdP,
+            .total_pages = device_pages,
+            .attn_kind = AttnKind::kFull,
+        });
+        for (int i = 0; i < 3; ++i) {
+            cfg.cache_groups.push_back(CacheGroupConfig{
+                .group_id = "state" + std::to_string(i),
+                .block_granularity = 0,
+                .total_pages = device_pages,
+                .attn_kind = AttnKind::kState,
+            });
+        }
+        cfg.peer_config = PeerConfig{.name = name,
+                                     .incarnation = 7,
+                                     .max_leases = 8,
+                                     .lookup_timeout_us = kLookupTimeoutUs,
+                                     .min_fetch_tokens = kColdP,
+                                     .landing_tier = PeerLandingTier::kHost,
+                                     .max_host_landing_bytes = 24,
+                                     .host_ready_timeout_us = 1000,
+                                     .host_block_bytes = std::vector<std::int64_t>(cfg.cache_groups.size(), 1),
+                                     .host_rank_count = 1};
+        SetTestSnapshotPool(cfg);
+        return WithNoStoreHold(WithHostPackingFromDevice(cfg));
+    };
+
+    Scheduler holder{make_cfg("holder", /*device_pages=*/32)};
+    const std::vector<std::int32_t> prefix = MakeAlignedTokens(3, kColdP, 200);
+    WarmOnHolder(holder, prefix);
+
+    Scheduler reader{make_cfg("reader", /*device_pages=*/10)};
+    ASSERT_GE(reader.MaxSingleRequestTokens(), 16);
+    Send(reader, cache::PeerTick{.now_us = 1});
+
+    std::vector<std::int32_t> prompt = prefix;
+    prompt.push_back(777);
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "r-cold", .peer_holder = "holder", .tokens = prompt, .max_new_tokens = 3}});
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
+    ASSERT_EQ(ans.num_tokens, static_cast<std::int32_t>(prefix.size()));
+    Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
+    const ExecutionPlan p_land = Plan(reader);
+    ASSERT_EQ(p_land.peer_fetches.size(), 1u);
+    Send(reader, cache::PeerFetchDone{.request_id = "r-cold", .num_tokens = p_land.peer_fetches[0].end_tokens});
+
+    const ExecutionPlan admitted = Plan(reader);
+    EXPECT_TRUE(admitted.aborts.empty());
+    EXPECT_TRUE(CacheOpIds<LoadBackBatch>(admitted).empty()) << "cold-start fallback must not emit a Host load-back";
+    ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r-cold", 0}}));
+    ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
+    EXPECT_EQ(admitted.peer_local_choices[0],
+              (std::pair<std::string, std::string>{"r-cold", "landing_admission_fallback"}));
+}
+
 TEST(PeerSchedulerTest, PreparePrefetchAdvancesLandingsAndLookupsWithoutDeviceWork) {
     Scheduler holder{PeerConfigFor("holder")};
     const std::vector<std::int32_t> prefix = MakeAlignedTokens(6, kP);

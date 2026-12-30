@@ -80,7 +80,7 @@ def _make_drafter(mapping):
     drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
     drafter._verify_layout_counts = None
     drafter._verify_layouts = {}
-    drafter._verify_live_rows = None
+    drafter._verify_live_rows = torch.empty(24, dtype=torch.bool, device="cuda")
     drafter._verify_budget_graphs = {}
     drafter._verify_budget_buffers = {}
     drafter._verify_budget_counts = {}
@@ -237,6 +237,11 @@ def test_dp_budget_agreement_and_native_fallback():
         assert drafter.prepare_decode_graph_token_layout(
             ctx, actual_bs=actual_bs, padded_bs=4
         ) == (12 if peer_bs == 0 else 24)
+        if peer_bs == 0:
+            expected_live = (
+                torch.arange(12, device="cuda") < drafter._verify_indptr[actual_bs]
+            )
+            assert torch.equal(drafter._verify_live_rows[:12], expected_live)
     # Equal graph padding and batches below the local threshold stay native.
     for actual_bs, padded_bs in ((3, 4), (2, 2)):
         ctx.global_bs = [actual_bs] * world
@@ -595,6 +600,9 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
         counts = drafter._verify_indptr[: padded + 1].diff().cpu().tolist()
         assert counts[-1] == 1
         assert sum(counts) == 12
+        expected_live = torch.arange(12, device="cuda") < drafter._verify_indptr[actual]
+        assert torch.equal(drafter._verify_live_rows[:12], expected_live)
+        assert not bool(drafter._verify_live_rows[11].item())
     torch.distributed.barrier()
     gc_was_enabled = gc.isenabled()
     try:
@@ -678,6 +686,8 @@ def test_local_graph_device_budget_runs_independently_per_rank():
             ctx, actual_bs=4, padded_bs=4
         )
     assert selected == preferred
+    expected_live = torch.arange(selected, device="cuda") < drafter._verify_indptr[4]
+    assert torch.equal(drafter._verify_live_rows[:selected], expected_live)
     gathered = [None] * world
     torch.distributed.all_gather_object(gathered, selected)
     assert gathered == [12 if peer % 2 == 0 else 8 for peer in range(world)]

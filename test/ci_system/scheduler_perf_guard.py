@@ -58,6 +58,7 @@ GDS_RECOVERY = "tokenspeed_scheduler_gds_benchmark"
 GDS_INTERVALS = "tokenspeed_scheduler_gds_intervals_benchmark"
 HYBRID_POLICY = "tokenspeed_scheduler_hybrid_policy_benchmark"
 HYBRID_CHAIN_EVICTION = "tokenspeed_scheduler_hybrid_chain_eviction_benchmark"
+HYBRID_HOST_SEGMENTS = "tokenspeed_scheduler_hybrid_host_segments_benchmark"
 FORWARD_BATCH = "tokenspeed_scheduler_forward_batch_benchmark"
 BLOCK_POOL = "tokenspeed_scheduler_block_pool_benchmark"
 GROUP_ALLOCATOR = "tokenspeed_scheduler_group_allocator_benchmark"
@@ -97,6 +98,8 @@ HYBRID_POLICY_FUNCTIONS = ("tokenspeed::benchmark::RunHybridPolicyStep(",)
 HYBRID_CHAIN_EVICTION_FUNCTIONS = (
     "tokenspeed::benchmark::RunHybridChainEvictionStep(",
 )
+HYBRID_HOST_SEGMENTS_FUNCTIONS = ("tokenspeed::benchmark::RunHybridHostSegmentsStep(",)
+HOST_SEGMENTS_ACQUIRE_FUNCTION = "tokenspeed::HostCache::AcquireHostSegments("
 FORWARD_BATCH_FUNCTIONS = ("tokenspeed::benchmark::BuildForwardBatchStep(",)
 BLOCK_POOL_ACQUIRE_FUNCTION = "tokenspeed::benchmark::RunBlockPoolAcquireStep("
 BLOCK_POOL_RELEASE_FUNCTION = "tokenspeed::benchmark::RunBlockPoolReleaseStep("
@@ -135,6 +138,10 @@ HYBRID_POLICY_METRICS: tuple[tuple[str, str | None], ...] = (
 HYBRID_CHAIN_EVICTION_METRICS: tuple[tuple[str, str | None], ...] = (
     ("step", None),
     ("admit", ADMIT_FUNCTION),
+)
+HYBRID_HOST_SEGMENTS_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("acquire", HOST_SEGMENTS_ACQUIRE_FUNCTION),
 )
 FORWARD_BATCH_METRICS: tuple[tuple[str, str | None], ...] = (("build", None),)
 BLOCK_POOL_METRICS: tuple[tuple[str, str | None], ...] = (
@@ -252,6 +259,9 @@ class InstructionCase:
             ]
         if self.binary == HYBRID_CHAIN_EVICTION:
             # MODE CHAIN_PAGES EVICT_PAGES WARMUPS REPEATS.
+            return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
+        if self.binary == HYBRID_HOST_SEGMENTS:
+            # MODE NUM_SESSIONS BLOCKS_PER_SESSION SEGMENTS_PER_STEP WARMUPS REPEATS.
             return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
         if self.binary in (FORWARD_BATCH, BLOCK_POOL, GROUP_ALLOCATOR):
             # Fixed workload args followed by sample/repeat count.
@@ -534,6 +544,42 @@ INSTRUCTION_CASES = (
         HYBRID_CHAIN_EVICTION_METRICS,
     ),
     InstructionCase(
+        "hybrid_host_segments_lru_256",
+        HYBRID_HOST_SEGMENTS,
+        ("lru", "256", "4", "1"),
+        2,
+        12,
+        HYBRID_HOST_SEGMENTS_FUNCTIONS,
+        HYBRID_HOST_SEGMENTS_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_host_segments_lru_2048",
+        HYBRID_HOST_SEGMENTS,
+        ("lru", "2048", "4", "1"),
+        2,
+        12,
+        HYBRID_HOST_SEGMENTS_FUNCTIONS,
+        HYBRID_HOST_SEGMENTS_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_host_segments_aged_tail_first_256",
+        HYBRID_HOST_SEGMENTS,
+        ("lru_tail_first_aged", "256", "4", "1"),
+        2,
+        8,
+        HYBRID_HOST_SEGMENTS_FUNCTIONS,
+        HYBRID_HOST_SEGMENTS_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_host_segments_aged_tail_first_1024",
+        HYBRID_HOST_SEGMENTS,
+        ("lru_tail_first_aged", "1024", "4", "1"),
+        2,
+        8,
+        HYBRID_HOST_SEGMENTS_FUNCTIONS,
+        HYBRID_HOST_SEGMENTS_METRICS,
+    ),
+    InstructionCase(
         "forward_batch_4k",
         FORWARD_BATCH,
         ("64", "4096"),
@@ -746,6 +792,22 @@ SCALING_CHECKS = (
         "hybrid_chain_eviction_lru_150k",
         1.50,
         "write-back LRU eviction of a fixed Hybrid suffix must not scale per evicted page with chain depth",
+    ),
+    ScalingCheck(
+        "hybrid_host_segments_lru_vs_sessions",
+        "acquire",
+        "hybrid_host_segments_lru_256",
+        "hybrid_host_segments_lru_2048",
+        1.35,
+        "write-back LRU Host segment placement must not scan all resident Host State entries as Host L2 grows 8x",
+    ),
+    ScalingCheck(
+        "hybrid_host_segments_aged_tail_first_vs_sessions",
+        "acquire",
+        "hybrid_host_segments_aged_tail_first_256",
+        "hybrid_host_segments_aged_tail_first_1024",
+        1.35,
+        "tail-first Host segment placement with nonzero retention must not drain aged aligned checkpoints as Host L2 grows 4x",
     ),
     ScalingCheck(
         "forward_batch_vs_released_prefix",

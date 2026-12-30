@@ -56,9 +56,11 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
 class CPUProvider:
     def __init__(self):
         self.capacity = None
+        self.actual_bs = None
 
-    def allocate(self, packet, *, graph_bs, query_capacity):
+    def allocate(self, packet, *, graph_bs, query_capacity, actual_bs):
         self.capacity = query_capacity
+        self.actual_bs = actual_bs
 
 
 @dataclass
@@ -186,6 +188,7 @@ def dspark_class():
 def host_drafter(dspark_class):
     d = dspark_class.__new__(dspark_class)
     d.device = "cpu"
+    d._verify_live_rows = None
     d.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     return d
 
@@ -368,6 +371,7 @@ def test_local_padded_budget_uses_current_policy(dspark_class):
         d.adaptive_verify.feedback.prepare(ids, ids, num_extends=0)
     assert d.prepare_decode_graph_token_layout(ctx, actual_bs=3, padded_bs=4) == 12
     assert allocation.capacity == 12
+    assert allocation.actual_bs == 3
     # The next decision reads the current controller policy.
     d.adaptive_verify.policy = VerifyBudgetPolicy(
         True, 4, 6, 0.02, reserve_padding_anchors=True
@@ -519,6 +523,8 @@ def test_dspark_refcount_teardown_without_gc(dspark_class, pending, release):
                 free_device_slots=deque(),
             )
         }
+        d._verify_indptr = torch.tensor([0, 2, 4], dtype=torch.int64)
+        d._verify_live_rows = torch.empty(4, dtype=torch.bool)
         d._verify_budget_graphs = {(2, 4): CPUCapturedGraph()}
         # Exercise the real upload and replay path, substituting only the GPU handle.
         d.prepare_verify_budget_layout(
@@ -528,6 +534,7 @@ def test_dspark_refcount_teardown_without_gc(dspark_class, pending, release):
         )
         assert d._verify_budget_graphs[(2, 4)].replays == 1
         assert d._verify_budget_buffers[2].scores.tolist() == [[3, 4, 5], [6, 7, 8]]
+        assert d._verify_live_rows.tolist() == [True, True, True, True]
         if pending:
             d.adaptive_verify.enqueue(
                 (),
