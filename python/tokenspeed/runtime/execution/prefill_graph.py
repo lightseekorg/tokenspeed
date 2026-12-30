@@ -1452,6 +1452,28 @@ class PrefillGraph:
             out[str(spec.group_id)] = first_block[:, None].expand(bs, cols).contiguous()
         return out
 
+    def max_dummy_requests(self) -> int:
+        """Most requests one dummy batch can hold: the request buffers' rows,
+        or fewer when the bound arena has no block of its own for each of them
+        in every group (:meth:`_dummy_group_tables`)."""
+        requests = self.input_buffers.max_bs
+        arena = self.token_to_kv_pool.arena
+        if not arena.cache_group_specs:
+            return requests
+        contract = arena.runtime_contract
+        packing = []
+        for spec in arena.cache_group_specs:
+            group_id = spec.group_id
+            if group_id in contract.independent_group_ids:
+                requests = min(requests, contract.virtual_block_counts[group_id] - 1)
+            else:
+                packing.append(contract.virtual_packing[group_id])
+        while (
+            sum(-(-requests // blocks) for blocks in packing) > contract.num_lcm_blocks
+        ):
+            requests -= 1
+        return requests
+
     def make_dummy_batch(self, num_tokens: int, bs: int) -> ForwardContext:
         """Populate the static buffers + attention metadata for a dummy extend
         forward of ``num_tokens`` tokens over ``bs`` positive-length requests,

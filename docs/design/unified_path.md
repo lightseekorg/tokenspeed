@@ -841,8 +841,12 @@ drafts after a verify. A draft whose steps share one selection has none for the
 step after a prompt and selects again there, at one row a request, so the
 executor also drafts after dummy prompts at each request count of the decode
 graphs and at one request more: a kernel can have a variant for counts between
-two graph sizes only. A mixed batch runs its decode rows eagerly at their own
-request count, on slices from its first decode row, so those kernels do not
+two graph sizes only. The bound cache limits these counts: each dummy prompt
+takes a block of its own, and the probe arena, or a pool under a small
+`--max-total-tokens`, can hold fewer prompts than the largest graph. Where
+startup warms up again on the serving pool (AMD), that pass runs the counts the
+probe arena could not hold. A mixed batch runs its decode rows eagerly at their
+own request count, on slices from its first decode row, so those kernels do not
 specialize on the alignment of sliced pointers and compile every request-count
 plan under `kernel_warmup`.
 

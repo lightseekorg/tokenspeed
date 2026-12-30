@@ -1668,9 +1668,11 @@ class ModelExecutor:
         """Draft after dummy prompts of one token, at each request count of the
         decode graphs and at one request more. A served round has as many
         requests as prompts end. Kernels compile for ranges of that count, and a
-        range can lie between two graph sizes, such as 5 to 7.
+        range can lie between two graph sizes, such as 5 to 7. The bound cache
+        limits the counts: a probe arena, or a pool under a small token limit,
+        can hold fewer requests than the largest graph.
         """
-        most = self.input_buffers.max_bs
+        most = self.prefill_graph.max_dummy_requests()
         counts = {
             min(count, most)
             for bs in self.forward_step.capture_bs

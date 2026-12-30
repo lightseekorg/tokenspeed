@@ -633,8 +633,8 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
 def test_startup_drafts_after_prompts_at_and_above_every_graph_size(monkeypatch):
     """A drafter whose rounds after a prompt run steps of their own gets one
     such round for each request count of the decode graphs and for one request
-    more, over one target forward. None of them tunes: fewer requests than
-    ranks can leave a peer without rows."""
+    more, up to the requests the cache holds, over one target forward. None of
+    them tunes: fewer requests than ranks can leave a peer without rows."""
     events = []
 
     def forward(**kwargs):
@@ -653,6 +653,7 @@ def test_startup_drafts_after_prompts_at_and_above_every_graph_size(monkeypatch)
         make_dummy_batch=lambda n, bs: _DummyBatch(bs=bs, query_shard=None)
     )
     prefill_graph.make_dummy_draft_batch = dummy_prompts
+    prefill_graph.max_dummy_requests = lambda: 6
     forward_step = _ForwardStepDouble(
         warmup_decode_path=lambda **_: events.append("decode"), max_decode_bs=8
     )
@@ -687,13 +688,13 @@ def test_startup_drafts_after_prompts_at_and_above_every_graph_size(monkeypatch)
     executor.draft_attn_backend = "draft backend"
     ModelExecutor.autotune(executor, keep_loaded_tactics=True)
     expected = ["decode"]
-    for bs in (8, 5, 4, 2, 1):
+    for bs in (6, 5, 4, 2, 1):
         expected.append(("prompts", bs))
-        if bs == 8:
+        if bs == 6:
             expected.append(("target", bs))
         expected.append(("draft_after_prompts", bs, list(range(bs))))
     assert events[events.index("decode") :] == [*expected, ("runtime_kernels",)]
-    assert input_buffers.shifted_prefill_ids_buf[:9].tolist() == [1] * 8 + [-1]
+    assert input_buffers.shifted_prefill_ids_buf[:7].tolist() == [1] * 6 + [-1]
 
 
 def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
