@@ -340,3 +340,19 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
         NUM_WARPS,
         False,
     )
+
+
+@gluon.jit
+def iris_join_owner_heads(
+    flags, heaps, RANK: gl.constexpr, NUM_WARPS: gl.constexpr, WAIT_VMEM: gl.constexpr
+):
+    """Publish the attention stores with both epochs of the heads exchange."""
+    gl.static_assert(len(heaps) == 4)
+    program = gl.program_id(0)
+    epoch = gl.atomic_add(flags + program * 4 + RANK, 1, sem="relaxed", scope="gpu") + 1
+    _iris_rendezvous(flags, heaps, program, epoch, RANK, NUM_WARPS, True)
+    WAIT_VMEM()
+    gl.barrier()
+    _iris_rendezvous(
+        flags + gl.num_programs(0) * 4, heaps, program, epoch, RANK, NUM_WARPS, False
+    )

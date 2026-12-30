@@ -6,8 +6,10 @@
 #include <absl/time/time.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -182,6 +184,34 @@ struct DistributedLoad {
   std::vector<int> aborts;
   std::vector<std::unique_ptr<Loader>> ranks;
 };
+
+CATCH_TEST_CASE("LoaderTest.TwoRanksShareOneMooncakeRead") {
+  Files files;
+  FakeGpu gpu{2};
+  std::atomic<std::size_t> bytes{0};
+  DistributedLoad load{gpu};
+  LoaderConfig config = Config(files);
+  config.backend = Backend::kMooncake;
+  config.mooncake_reader = [&](char* staging, std::span<const ReadRequest> requests) {
+    for (const ReadRequest& request : requests) {
+      std::memcpy(staging + request.staging_offset, &"_warm"[request.file_offset], request.readable_size);
+      bytes += request.readable_size;
+    }
+    return OkStatus();
+  };
+  load.Open(std::move(config));
+  load.Start();
+  for (auto& rank : load.ranks) {
+    CheckData(*rank, "warm");
+    rank->Release(0);
+    rank->RequestClose();
+  }
+  for (auto& rank : load.ranks) {
+    CATCH_REQUIRE(rank->Close().ok());
+  }
+  CATCH_CHECK(bytes.load() == 5);
+  CATCH_CHECK(load.Totals().at("put_bytes") == 4);
+}
 
 CATCH_TEST_CASE("LoaderTest.TwoRanksShareOneReadAndFinishTogether") {
   Files files;

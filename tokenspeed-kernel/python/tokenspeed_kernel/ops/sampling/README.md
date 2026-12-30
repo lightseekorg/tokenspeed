@@ -335,6 +335,26 @@ valid ID and remains zero. The alternative `skip_greedy_top_ks` mode still
 leaves greedy outputs untouched. Both read the current limits on device
 during graph replay.
 
+`tokenspeed_kernel.ops.sampling.flashinfer.sparse_softmax_batch_invariant`
+mirrors `softmax_batch_invariant` over sparse `[rows, K]` candidate scores
+without materializing `[rows, vocab_size]` buffers: vocabularies of at least
+24,576 tokens dispatch through `("sampling", "sparse_large_vocab_softmax")` to
+`triton_sparse_large_vocab_softmax` (matching `triton_large_vocab_softmax`
+0-ULP across 8,192-token tiles with zero persistent workspace), and smaller
+vocabularies use the vendored CUDA `SparseOnlineSoftmax` kernel (matching
+`OnlineSoftmaxFusedKernel` 0-ULP). At zero or underflowed inverse temperature,
+both tiers collapse finite logits to `0.0` (exact uniform mass regardless of
+magnitude) while keeping masked `-inf` lanes at `0.0` and propagating `+inf`/`NaN`.
+
+On NVIDIA CUDA, `chain_speculative_sampling_sparse_q` (two-stage tiled chain
+verify) and `block_speculative_sampling_sparse_q` (three-stage tiled Sun et al.
+block verify for `N <= 32`) in `tokenspeed_kernel.ops.sampling.cuda` read
+sparse `DraftTreeQ` tables directly with 64-bit pool addressing and `slot == -1`
+sentinel semantics. `dflash2_sample_path_canonical` in
+`tokenspeed_kernel.ops.sampling.triton` stages DFlash2 walks through a
+preallocated `CanonicalSparseWalkWorkspace` and normalizes them with
+`sparse_softmax_batch_invariant` (or centered `torch.softmax` off NVIDIA).
+
 ## Vocabulary-parallel top-k
 
 `VocabParallelTopK` and ordinary sampling share the `vocab_shard_topk` entry.
@@ -347,6 +367,12 @@ while `k <= 2048` matches the validated GVR envelope. Hopper (SM 9.0) and
 other architectures use the portable Triton implementation. GVR's underlying
 prefill engine also has SM90 plans, but its vocabulary adapter has not been
 validated on Hopper and is registered for SM 10.0, 10.3 and 10.7.
+
+By default a NaN ranks above every number, as in `torch.topk`. With
+`skip_nan`, `vocab_shard_topk` and `vocab_topk_merge` select as `argmax`
+documents: NaNs left after the mask are no candidates, -0.0 ties with +0.0,
+and a slot without a candidate gets value NaN and id -1. Only the Triton
+kernels have this mode.
 
 Candidate buffers and selection sizes derive from `k`. Each tile selects a
 power-of-two candidate count, at least four for GVR's output alignment and

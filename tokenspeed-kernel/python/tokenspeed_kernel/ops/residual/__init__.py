@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
 from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
+    try_mhc_decode_boundary_quantize_fp8,
 )
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -1051,6 +1052,7 @@ def try_mhc_shifted_post_pre_norm(
             "residual",
             "mhc_shifted_post_pre_norm",
             format_signature(residual=dense_tensor_format(residual.dtype)),
+            features=frozenset({"canonical_mhc_boundary"}),
             traits=None,
             override=None,
             solution=None,
@@ -1205,7 +1207,11 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
             "residual",
             "mhc_shifted_post_pre_norm_quantize_fp8",
             format_signature(residual=dense_tensor_format(residual.dtype)),
-            features={"routed_fp8_output"} if routed_out is not None else frozenset(),
+            features=(
+                frozenset({"canonical_mhc_boundary", "routed_fp8_output"})
+                if routed_out is not None
+                else frozenset({"canonical_mhc_boundary"})
+            ),
             traits=None,
             override=None,
             solution=None,
@@ -1379,6 +1385,7 @@ def _try_prepared_mhc_shifted_post_pre_norm(
                 residual=dense_tensor_format(residual.dtype),
                 weight=dense_tensor_format(weight.dtype),
             ),
+            features=frozenset({"canonical_mhc_boundary"}),
             traits={
                 "buffer_offsets_fit_int32": residual.numel() < 2**31,
                 "hc_mult": 4,
@@ -1795,6 +1802,7 @@ __all__ = [
     "set_gated_residual_workspace_region",
     "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
+    "try_mhc_decode_boundary_quantize_fp8",
     "try_mhc_pre_quantize_fp8",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
