@@ -1252,6 +1252,7 @@ class ModelExecutor:
             self.execution_stream
         )
         self.input_buffers.reset_row_slots()
+        self.input_buffers.reset_mrope_position_deltas()
 
     def release_graphs(self) -> None:
         """Drop the captured graphs and unfreeze the workspace they pinned.
@@ -1358,15 +1359,17 @@ class ModelExecutor:
             not self.attn_backend.replay_retirement_enabled()
             and self.forward_step.draft_overlap is None
         )
-        # Run uniform decode input prep and slot-indexed metadata refresh
-        # inside _forward_step (and therefore inside captured decode graphs)
-        # whenever the backend and configuration support it.
+        # Run uniform decode input prep (including M-RoPE decode positions) and
+        # slot-indexed metadata refresh inside _forward_step (and therefore
+        # inside captured decode graphs) whenever the backend and configuration
+        # support it. Evaluated after ForwardStepRunner.__init__ completes
+        # attn_backend.init_cuda_graph_state(...) (on both startup and
+        # set_cache_pool rebinds) so paged and recurrent state tables are ready.
         self._in_graph_decode_refresh_enabled = (
             self._gather_decode_ids_in_forward
             and not self.config.prefill_only
             and not self._validate_page_ids
             and not self.config.enable_adaptive_verify
-            and not self.config.model_is_mrope
             and self.draft_attn_backend is None
             and self.tree_spec is None
             and not self.runtime_states.has_request_token_history
@@ -2758,6 +2761,9 @@ class ModelExecutor:
                 input_lengths=ib.input_lengths_buf,
                 input_ids=ib.input_ids_buf,
                 mrope_positions=ib.mrope_positions_buf,
+                mrope_position_deltas=(
+                    ib.mrope_position_deltas_buf if self.config.model_is_mrope else None
+                ),
                 actual_bs=0,
                 actual_bs_dev=actual_bs_dev,
                 padded_bs=ctx.bs,
@@ -3854,6 +3860,7 @@ class ModelExecutor:
                                     self.input_buffers.stage_steady_decode_noop(
                                         req_pool_indices_host=req_slots_tuple,
                                         execution_slots_host=exec_slots_tuple,
+                                        in_graph_mrope=self.config.model_is_mrope,
                                     )
                                 )
                         else:
@@ -3875,6 +3882,9 @@ class ModelExecutor:
                         defer_decode_input_gather=self._gather_decode_ids_in_forward,
                         defer_decode_input_prep=in_graph_decode_refresh,
                         skip_row_slots_upload=steady_state_decode,
+                        in_graph_mrope=(
+                            in_graph_decode_refresh and self.config.model_is_mrope
+                        ),
                     )
                 else:
                     decode_input_ids = self.input_buffers.fill_input_buffers(
@@ -3958,13 +3968,22 @@ class ModelExecutor:
                     )
                 # M-RoPE positions copy the tree's depth positions loaded above.
                 mrope_start = time.perf_counter() if timing_enabled else 0.0
-                self._active_positions_override = (
-                    self.mm_runtime.build_positions_override(
-                        forward_op=forward_op,
-                        multimodal_context=multimodal_context,
-                        total_tokens=total_tokens,
+                if in_graph_decode_refresh and self.config.model_is_mrope:
+                    self._active_positions_override = (
+                        self.mm_runtime.stage_decode_positions_in_graph(
+                            batch_size=bs,
+                            multimodal_context=multimodal_context,
+                            total_tokens=total_tokens,
+                        )
                     )
-                )
+                else:
+                    self._active_positions_override = (
+                        self.mm_runtime.build_positions_override(
+                            forward_op=forward_op,
+                            multimodal_context=multimodal_context,
+                            total_tokens=total_tokens,
+                        )
+                    )
                 if self._active_positions_override is not None:
                     self.input_buffers.mark_mrope_dirty(total_tokens)
                 if timing_enabled:

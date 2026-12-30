@@ -100,16 +100,23 @@ anywhere. `init_forward_metadata_replay_cuda_graph` no longer exists.
 
 When a backend declares `supports_in_graph_decode_refresh() == True` (CUDA
 `CacheGroupRouter` with persistent slot-indexed block tables and copy-only
-paged leaves, or composites delegating to such children) and the configuration
+paged leaves, CUDA `MambaAttnBackend`/`GdnAttnBackend` with persistent
+slot-indexed state tables and initialized graph tables, or composites such as
+`HybridLinearAttnBackend` delegating to such children) and the configuration
 has no distinct draft backend, adaptive verify, `DecodeGraphOverlap`, draft
-tree, M-RoPE, Engram, request-token history, eager grammar, or
+tree, Engram, request-token history, eager grammar, or
 `TOKENSPEED_VALIDATE_PAGE_IDS`:
 
 * Pure-decode input preparation (`fused_decode_input_prep_padded`),
   slot-indexed metadata refresh (`refresh_decode_metadata_in_graph`), and
   decode input-ID gather (`gather_decode_input_ids`) run in that order inside
   `_forward_step`'s prologue across graph capture, graph replay, and eager
-  decode.
+  decode. For M-RoPE models (`model_is_mrope`), `MultimodalRuntime` stages
+  per-request decode deltas into `mrope_position_deltas_buf` only when deltas
+  change (zero H2D on unchanged multimodal or all-zero text-only decode), and
+  `fused_decode_input_prep_padded` computes `mrope_positions_buf[0..2, t] =
+  pos[t] + delta[row]` for live rows and zeros padded/tail rows in the same
+  single in-graph launch.
 * `ForwardStepRunner` owns a persistent 2-element int32 device control pair
   `_decode_step_ctrl` (`[actual_bs, padded_bs]`) allocated in
   `named_region("runtime_states")` so memory release/resume preserves its

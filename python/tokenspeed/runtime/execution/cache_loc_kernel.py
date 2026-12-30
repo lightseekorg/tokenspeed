@@ -244,6 +244,7 @@ def fused_decode_input_prep(
         "input_lengths_out_ptr",
         "input_ids_ptr",
         "mrope_positions_ptr",
+        "mrope_position_deltas_ptr",
         "actual_bs_ptr",
     ],
 )
@@ -256,6 +257,7 @@ def fused_decode_input_prep_padded_kernel(
     input_lengths_out_ptr,  # [max_num_tokens] int32
     input_ids_ptr,  # [max_num_tokens] int32
     mrope_positions_ptr,  # [3, max_num_tokens] int64
+    mrope_position_deltas_ptr,  # [max_bs] int64 or None
     actual_bs_ptr,  # [1] int32 device scalar (unread when use_actual_bs_ptr == 0)
     actual_bs,
     use_actual_bs_ptr,
@@ -278,6 +280,9 @@ def fused_decode_input_prep_padded_kernel(
     ``_pad_graph_inputs`` (2 fills) with one launch. When ``use_actual_bs_ptr``
     is non-zero, reads the live batch size from ``actual_bs_ptr`` so one
     captured graph serves any ``actual_bs <= padded_bs`` (including idle 0).
+    When ``mrope_positions_ptr`` and ``mrope_position_deltas_ptr`` are both
+    provided, writes ``mrope_positions[0..2, t] = pos[t] + delta[row]`` for
+    live tokens and zeros padded/tail rows in the same launch.
     """
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -337,7 +342,8 @@ def fused_decode_input_prep_padded_kernel(
     tok_live = offs < live_tokens
     tok_row = offs // width_i64
     tok_col = offs - tok_row * width_i64
-    t_pool = tl.load(req_pool_indices_ptr + tok_row, mask=tok_live, other=0).to(
+    safe_tok_row = tl.where(tok_live, tok_row, 0)
+    t_pool = tl.load(req_pool_indices_ptr + safe_tok_row, mask=tok_live, other=0).to(
         tl.int64
     )
     t_start = tl.load(valid_cache_lengths_ptr + t_pool, mask=tok_live, other=0).to(
@@ -349,12 +355,26 @@ def fused_decode_input_prep_padded_kernel(
     clear_id_mask = (offs >= ids_clear_start_i64) & in_tok
     tl.store(input_ids_ptr + offs, 1, mask=clear_id_mask)
 
-    if clear_mrope_i64 > live_tokens:
-        mrope_mask = (offs >= live_tokens) & (offs < clear_mrope_i64)
+    if mrope_positions_ptr is not None and mrope_position_deltas_ptr is not None:
+        mrope_delta = tl.load(
+            mrope_position_deltas_ptr + safe_tok_row, mask=tok_live, other=0
+        ).to(tl.int64)
+        mrope_val = tl.where(tok_live, pos_val + mrope_delta, 0)
+        mrope_end = tl.maximum(clear_tokens_i64, clear_mrope_i64)
+        mrope_mask = offs < mrope_end
         stride_i64 = tl.cast(mrope_row_stride, tl.int64)
-        tl.store(mrope_positions_ptr + offs, 0, mask=mrope_mask)
-        tl.store(mrope_positions_ptr + stride_i64 + offs, 0, mask=mrope_mask)
-        tl.store(mrope_positions_ptr + 2 * stride_i64 + offs, 0, mask=mrope_mask)
+        tl.store(mrope_positions_ptr + offs, mrope_val, mask=mrope_mask)
+        tl.store(mrope_positions_ptr + stride_i64 + offs, mrope_val, mask=mrope_mask)
+        tl.store(
+            mrope_positions_ptr + 2 * stride_i64 + offs, mrope_val, mask=mrope_mask
+        )
+    elif mrope_positions_ptr is not None:
+        if clear_mrope_i64 > live_tokens:
+            mrope_mask = (offs >= live_tokens) & (offs < clear_mrope_i64)
+            stride_i64 = tl.cast(mrope_row_stride, tl.int64)
+            tl.store(mrope_positions_ptr + offs, 0, mask=mrope_mask)
+            tl.store(mrope_positions_ptr + stride_i64 + offs, 0, mask=mrope_mask)
+            tl.store(mrope_positions_ptr + 2 * stride_i64 + offs, 0, mask=mrope_mask)
 
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -381,12 +401,16 @@ def fused_decode_input_prep_padded(
     req_pool_padding_slot: int,
     state_write_padding_slot: int,
     actual_bs_dev: torch.Tensor | None = None,
+    mrope_position_deltas: torch.Tensor | None = None,
 ) -> None:
     """One launch for uniform decode input prep, padding scrub, and graph padding.
 
     When ``actual_bs_dev`` is supplied (a 1-element int32 device tensor), the
     kernel reads the live batch size from device memory instead of scalar
-    ``actual_bs``.
+    ``actual_bs``. When ``mrope_position_deltas`` is supplied (a 1D int64
+    device tensor of per-request deltas), the kernel populates all three rows
+    of ``mrope_positions`` with ``pos + delta`` for live rows and zeros padded
+    and tail rows in the same launch.
     """
     max_elems = max(clear_bs, clear_tokens, clear_input_lengths, clear_mrope_tokens)
     if max_elems == 0 or uniform_input_length <= 0:
@@ -405,6 +429,25 @@ def fused_decode_input_prep_padded(
     else:
         actual_bs_ptr = seq_lens
         use_actual_bs_ptr = 0
+    if mrope_position_deltas is not None:
+        if (
+            mrope_position_deltas.ndim != 1
+            or mrope_position_deltas.dtype != torch.int64
+            or not mrope_position_deltas.is_contiguous()
+            or mrope_position_deltas.device != req_pool_indices.device
+        ):
+            raise ValueError(
+                "mrope_position_deltas must be a contiguous 1D int64 tensor "
+                "on req_pool_indices' device"
+            )
+        if (
+            mrope_positions.ndim != 2
+            or mrope_positions.shape[0] != 3
+            or mrope_positions.stride(1) != 1
+        ):
+            raise ValueError(
+                "mrope_positions must have shape (3, N) with contiguous rows"
+            )
     BLOCK_SIZE = 128
     grid = (triton.cdiv(max_elems, BLOCK_SIZE),)
     use_pdl = pdl_enabled() and req_pool_indices.is_cuda
@@ -418,6 +461,7 @@ def fused_decode_input_prep_padded(
         input_lengths,
         input_ids,
         mrope_positions,
+        mrope_position_deltas,
         actual_bs_ptr,
         actual_bs,
         use_actual_bs_ptr,

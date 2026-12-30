@@ -571,6 +571,331 @@ def test_steady_state_row_slots_elision_and_invalidation():
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_fused_decode_input_prep_padded_mrope_parity_and_no_compile():
+    """In-graph M-RoPE decode prep matches eager MultimodalRuntime for text-only
+    (delta=0) and multimodal (non-zero positive/negative deltas) across dynamic
+    actual_bs, zeroes padded/tail rows, elides steady-state H2D, and triggers
+    zero Triton recompilations."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.multimodal_runtime import MultimodalRuntime
+
+    kernel_test_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "tokenspeed-kernel",
+        "test",
+    )
+    if kernel_test_dir not in sys.path:
+        sys.path.insert(0, kernel_test_dir)
+    from utils import assert_no_triton_compile
+
+    padded_bs = 8
+    max_bs = 16
+    num_slots = 32
+    pad_slot = num_slots - 1
+    width = 2
+    max_tokens = max_bs * width
+
+    ib = InputBuffers(
+        max_bs=max_bs,
+        max_num_tokens=max_tokens,
+        state_write_padding_pool_index=pad_slot,
+        device="cuda",
+    )
+    ref_ib = InputBuffers(
+        max_bs=max_bs,
+        max_num_tokens=max_tokens,
+        state_write_padding_pool_index=pad_slot,
+        device="cuda",
+    )
+    states = RuntimeStates(
+        req_pool_size=pad_slot,
+        input_vocab_size=256,
+        vocab_size=128,
+        output_length=width,
+        device="cuda",
+    )
+    mm_runtime = MultimodalRuntime(
+        model_is_mrope=True,
+        input_buffers=ib,
+        device="cuda",
+        draft_uses_mrope=False,
+    )
+    ref_mm_runtime = MultimodalRuntime(
+        model_is_mrope=True,
+        input_buffers=ref_ib,
+        device="cuda",
+        draft_uses_mrope=False,
+    )
+    actual_bs_dev = torch.zeros((1,), dtype=torch.int32, device="cuda")
+
+    for s in range(1, pad_slot):
+        states.valid_cache_lengths[s] = 100 + s * 3
+
+    ib.warmup_kernels(states.valid_cache_lengths)
+
+    def in_graph_prep():
+        fused_decode_input_prep_padded(
+            req_pool_indices=ib.req_pool_indices_buf,
+            valid_cache_lengths=states.valid_cache_lengths,
+            positions=ib.positions_buf,
+            seq_lens=ib.seq_lens_buf,
+            state_write_req_pool_indices=ib.state_write_req_pool_indices_buf,
+            input_lengths=ib.input_lengths_buf,
+            input_ids=ib.input_ids_buf,
+            mrope_positions=ib.mrope_positions_buf,
+            mrope_position_deltas=ib.mrope_position_deltas_buf,
+            actual_bs=0,
+            actual_bs_dev=actual_bs_dev,
+            padded_bs=padded_bs,
+            clear_bs=ib.max_bs,
+            clear_tokens=ib.max_num_tokens,
+            clear_input_lengths=ib.max_num_tokens,
+            clear_mrope_tokens=0,
+            input_ids_clear_start=padded_bs * width,
+            uniform_input_length=width,
+            req_pool_padding_slot=0,
+            state_write_padding_slot=pad_slot,
+        )
+
+    cap_stream = torch.cuda.Stream()
+    cap_stream.wait_stream(torch.cuda.current_stream())
+    with assert_no_triton_compile(fused_decode_input_prep_padded_kernel):
+        with torch.cuda.stream(cap_stream):
+            actual_bs_dev.zero_()
+            in_graph_prep()
+        cap_stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(cap_stream):
+            with torch.cuda.graph(graph, stream=cap_stream):
+                in_graph_prep()
+        cap_stream.synchronize()
+
+    class _MMContext:
+        def __init__(self, mm_inputs):
+            self.mm_inputs = mm_inputs
+
+        def has_inputs(self) -> bool:
+            return any(x is not None for x in self.mm_inputs)
+
+    class _DecodeOp:
+        def __init__(self, slots, exec_slots):
+            self.request_ids = [f"r{i}" for i in range(len(slots))]
+            self.request_pool_indices = list(slots)
+            self.execution_slots = list(exec_slots)
+            self.execution_slot_fresh = [False] * len(slots)
+            self.input_lengths = [width] * len(slots)
+            self.decode_input_ids = None
+            self.extend_prefix_lens = []
+            self.prefill_lengths = [width] * len(slots)
+
+        def num_extends(self) -> int:
+            return 0
+
+    def _mm_item(delta: int):
+        return SimpleNamespace(
+            mrope_position_delta_scalar=delta,
+            mrope_position_delta=torch.tensor([delta], dtype=torch.int64),
+            mrope_positions=None,
+        )
+
+    # Dirty mrope_positions_buf as if a long prefill ran earlier; in_graph_mrope
+    # must still allow steady-state elision and scrub the entire tail in-graph.
+    ib.mrope_positions_buf.fill_(777)
+    ib.mark_mrope_dirty(max_tokens)
+
+    # Seed steady row-slots key and verify stage_steady_decode_noop accepts
+    # dirty mrope when in_graph_mrope=True, while rejecting when False.
+    init_op = _DecodeOp([3, 7, 11], [1, 2, 3])
+    ib.fill_input_buffers(
+        init_op,
+        states,
+        3 * width,
+        padded_bs=padded_bs,
+        defer_decode_input_gather=True,
+        defer_decode_input_prep=True,
+        in_graph_mrope=True,
+    )
+    assert not ib.stage_steady_decode_noop(
+        req_pool_indices_host=(3, 7, 11),
+        execution_slots_host=(1, 2, 3),
+        in_graph_mrope=False,
+    )
+    assert ib.stage_steady_decode_noop(
+        req_pool_indices_host=(3, 7, 11),
+        execution_slots_host=(1, 2, 3),
+        in_graph_mrope=True,
+    )
+
+    # Sequence covering:
+    # 0. text-only decode (delta=0, expect 0 H2D)
+    # 1. multimodal decode with negative, zero, positive deltas
+    # 2. steady-state multimodal decode with identical deltas (expect 0 H2D)
+    # 3. multimodal decode with changed batch size & deltas
+    # 4. transition back to text-only decode (clears deltas once)
+    # 5. subsequent text-only decode at different bs (expect 0 H2D & 0 zero_)
+    # 6. idle replay (actual_bs=0, all mrope rows zeroed)
+    scenarios = [
+        ("text_0", [3, 7, 11], None, True),
+        ("mm_first", [3, 7, 11, 15], [-23, 0, 17, -5], False),
+        ("mm_steady", [3, 7, 11, 15], [-23, 0, 17, -5], True),
+        ("mm_changed", [5, 19], [41, -12], False),
+        ("text_reset", [5, 19], None, False),
+        ("text_steady_new_bs", [2, 4, 6, 8, 10], None, True),
+        ("idle", [], None, True),
+    ]
+
+    with assert_no_triton_compile(fused_decode_input_prep_padded_kernel):
+        for name, slots, deltas, expect_zero_staging in scenarios:
+            actual_bs = len(slots)
+            total_tokens = actual_bs * width
+            mm_ctx = (
+                _MMContext([_mm_item(d) for d in deltas])
+                if deltas is not None
+                else None
+            )
+            if actual_bs > 0:
+                ib.req_pool_indices_buf[:actual_bs] = torch.tensor(
+                    slots, dtype=torch.int64, device="cuda"
+                )
+            actual_bs_dev.fill_(actual_bs)
+
+            if expect_zero_staging:
+                with (
+                    patch.object(
+                        torch.Tensor,
+                        "copy_",
+                        side_effect=AssertionError(f"{name}: unexpected delta copy_"),
+                    ),
+                    patch.object(
+                        torch.Tensor,
+                        "zero_",
+                        side_effect=AssertionError(f"{name}: unexpected delta zero_"),
+                    ),
+                ):
+                    view = mm_runtime.stage_decode_positions_in_graph(
+                        batch_size=actual_bs,
+                        multimodal_context=mm_ctx,
+                        total_tokens=total_tokens,
+                    )
+            else:
+                view = mm_runtime.stage_decode_positions_in_graph(
+                    batch_size=actual_bs,
+                    multimodal_context=mm_ctx,
+                    total_tokens=total_tokens,
+                )
+
+            if total_tokens > 0:
+                assert view is not None
+                assert view.data_ptr() == ib.mrope_positions_buf.data_ptr()
+                assert view.shape == (3, total_tokens)
+            else:
+                assert view is None
+
+            graph.replay()
+            torch.cuda.synchronize()
+
+            # Eager reference via MultimodalRuntime.build_positions_override.
+            ref_ib.mrope_positions_buf.zero_()
+            if actual_bs > 0:
+                ref_op = _DecodeOp(slots, list(range(actual_bs)))
+                ref_ib.req_pool_indices_buf[:actual_bs] = torch.tensor(
+                    slots, dtype=torch.int64, device="cuda"
+                )
+                fused_decode_input_prep_padded(
+                    req_pool_indices=ref_ib.req_pool_indices_buf,
+                    valid_cache_lengths=states.valid_cache_lengths,
+                    positions=ref_ib.positions_buf,
+                    seq_lens=ref_ib.seq_lens_buf,
+                    state_write_req_pool_indices=ref_ib.state_write_req_pool_indices_buf,
+                    input_lengths=ref_ib.input_lengths_buf,
+                    input_ids=ref_ib.input_ids_buf,
+                    mrope_positions=ref_ib.mrope_positions_buf,
+                    actual_bs=actual_bs,
+                    padded_bs=padded_bs,
+                    clear_bs=ref_ib.max_bs,
+                    clear_tokens=ref_ib.max_num_tokens,
+                    clear_input_lengths=ref_ib.max_num_tokens,
+                    clear_mrope_tokens=ref_ib.max_num_tokens,
+                    input_ids_clear_start=total_tokens,
+                    uniform_input_length=width,
+                    req_pool_padding_slot=0,
+                    state_write_padding_slot=pad_slot,
+                )
+                ref_mm_runtime.build_positions_override(
+                    forward_op=ref_op,
+                    multimodal_context=mm_ctx,
+                    total_tokens=total_tokens,
+                )
+
+            torch.testing.assert_close(
+                ib.mrope_positions_buf,
+                ref_ib.mrope_positions_buf,
+                atol=0,
+                rtol=0,
+                msg=f"M-RoPE mismatch on scenario {name}",
+            )
+            # Padded and tail tokens must be identically zero across all 3 rows.
+            assert torch.all(ib.mrope_positions_buf[:, total_tokens:] == 0)
+
+    graph.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_fused_decode_input_prep_padded_mrope_int64_offsets():
+    """Verify 64-bit pointer arithmetic when row 2 of mrope_positions exceeds 2^31 elements."""
+    if torch.cuda.mem_get_info()[0] < 18 * (1 << 30):
+        pytest.skip("needs 18 GiB free addressable device memory")
+    # 2 * stride = (1 << 31) + 32 > INT32_MAX in int64 elements.
+    stride = (1 << 30) + 16
+    storage = torch.empty(2 * stride + 8, dtype=torch.int64, device="cuda")
+    mrope_positions = storage.as_strided((3, 8), (stride, 1))
+    mrope_positions.fill_(-1)
+
+    req_pool = torch.tensor([2, 5, 0, 0], dtype=torch.int64, device="cuda")
+    valid_cache = torch.tensor(
+        [0, 0, 40, 0, 0, 75, 0], dtype=torch.int32, device="cuda"
+    )
+    positions = torch.zeros((8,), dtype=torch.int64, device="cuda")
+    seq_lens = torch.zeros((4,), dtype=torch.int32, device="cuda")
+    state_write = torch.zeros((4,), dtype=torch.int64, device="cuda")
+    input_lengths = torch.zeros((8,), dtype=torch.int32, device="cuda")
+    input_ids = torch.zeros((8,), dtype=torch.int32, device="cuda")
+    deltas = torch.tensor([-11, 23, 0, 0], dtype=torch.int64, device="cuda")
+    actual_bs_dev = torch.tensor([2], dtype=torch.int32, device="cuda")
+
+    fused_decode_input_prep_padded(
+        req_pool_indices=req_pool,
+        valid_cache_lengths=valid_cache,
+        positions=positions,
+        seq_lens=seq_lens,
+        state_write_req_pool_indices=state_write,
+        input_lengths=input_lengths,
+        input_ids=input_ids,
+        mrope_positions=mrope_positions,
+        mrope_position_deltas=deltas,
+        actual_bs=0,
+        actual_bs_dev=actual_bs_dev,
+        padded_bs=4,
+        clear_bs=4,
+        clear_tokens=8,
+        clear_input_lengths=8,
+        clear_mrope_tokens=0,
+        input_ids_clear_start=8,
+        uniform_input_length=2,
+        req_pool_padding_slot=0,
+        state_write_padding_slot=6,
+    )
+    torch.cuda.synchronize()
+
+    expected = [29, 30, 98, 99, 0, 0, 0, 0]
+    for dim in range(3):
+        assert mrope_positions[dim].tolist() == expected
+
+
 @torch.inference_mode()
 def _check_decode_step_ctrl_and_in_graph_refresh_release() -> None:
     """Verify _decode_step_ctrl + router slot tables + captured in-graph refresh

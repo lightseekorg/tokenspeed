@@ -170,6 +170,45 @@ class MultimodalRuntime:
         )
         return self.input_buffers.mrope_positions_buf[:, :total_tokens]
 
+    def stage_decode_positions_in_graph(
+        self,
+        *,
+        batch_size: int,
+        multimodal_context,
+        total_tokens: int,
+    ) -> torch.Tensor | None:
+        """Stage per-request M-RoPE decode deltas for in-graph position prep.
+
+        ``fused_decode_input_prep_padded`` computes ``mrope_positions_buf`` in
+        the graph from ``positions + mrope_position_deltas_buf`` for live rows
+        and zeros padded rows. Unchanged deltas (including steady text-only
+        decode with all-zero deltas) perform zero H2D copies and launch zero
+        kernels on the host path.
+        """
+        if not self.model_is_mrope:
+            return None
+        if total_tokens == 0 or batch_size == 0:
+            self.input_buffers.stage_mrope_position_deltas(())
+            return None
+        mm_inputs = (
+            multimodal_context.mm_inputs
+            if multimodal_context is not None and multimodal_context.has_inputs()
+            else None
+        )
+        if not mm_inputs:
+            deltas: tuple[int, ...] = ()
+        else:
+            deltas = tuple(
+                (
+                    self._mrope_delta_scalar(mm_inputs[i])
+                    if i < len(mm_inputs) and mm_inputs[i] is not None
+                    else 0
+                )
+                for i in range(batch_size)
+            )
+        self.input_buffers.stage_mrope_position_deltas(deltas)
+        return self.input_buffers.mrope_positions_buf[:, :total_tokens]
+
     def build_positions_override(
         self,
         forward_op,
@@ -186,6 +225,7 @@ class MultimodalRuntime:
         if total_tokens == 0:
             if self.draft_uses_mrope:
                 self.input_buffers.mrope_position_deltas_buf.zero_()
+                self.input_buffers.invalidate_mrope_position_deltas()
             return None
 
         num_extends = forward_op.num_extends()
@@ -212,6 +252,7 @@ class MultimodalRuntime:
                     host_to_device(deltas, dtype=torch.int64, device=self.device)
                 )
             draft_deltas[len(mm_inputs) :].zero_()
+            self.input_buffers.invalidate_mrope_position_deltas()
         if not mm_inputs:
             mrope_positions = self.input_buffers.mrope_positions_buf[:, :total_tokens]
             mrope_positions.copy_(

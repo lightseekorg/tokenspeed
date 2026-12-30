@@ -1038,6 +1038,223 @@ def test_in_graph_uniform_replay_ignores_stale_packed_verify_flag() -> None:
     assert torch.all(ssm[22] == 6.0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_hybrid_gdn_mha_executor_in_graph_decode_refresh_after_build_and_rebind() -> (
+    None
+):
+    """HybridLinearAttnBackend (GDN + MHA) with model_is_mrope=True enables
+    _in_graph_decode_refresh_enabled after _build_graph_owners and preserves it
+    across set_cache_pool rebinds."""
+    from test.runtime.test_router_slot_tables import FULL, _StubLeaf
+
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import (
+        ModelExecutor,
+        ModelExecutorConfig,
+    )
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
+        CacheRuntimeContract,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+        CacheGroupSpec,
+    )
+
+    class _HybridPool:
+        def __init__(self, state_pool, paged_spec, state_spec):
+            self._state_pool = state_pool
+            self.state_group_by_layer = state_pool.state_group_by_layer
+            self.paged_group_ids = (paged_spec.group_id,)
+            specs = (paged_spec, state_spec)
+            paged_packing = 64 // paged_spec.rows_per_page
+            page_counts = {
+                paged_spec.group_id: 63 * paged_packing + 1,
+                state_spec.group_id: 64,
+            }
+            contract = CacheRuntimeContract(
+                group_specs=specs,
+                prefix_granularity=64,
+                num_lcm_blocks=63,
+                token_capacity=63 * 64,
+                group_page_counts=page_counts,
+                group_packing={
+                    paged_spec.group_id: paged_packing,
+                    state_spec.group_id: 1,
+                },
+            )
+            self.arena = SimpleNamespace(
+                cache_group_specs=specs,
+                cache_group_page_counts=page_counts,
+                runtime_contract=contract,
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    enable=False, device="cuda"
+                ),
+                offload=None,
+            )
+
+        def get_component(self, layer_id: int, component: str):
+            return self._state_pool.get_component(layer_id, component)
+
+        def atom_pages_per_block(self, gid: str, page_size: int, *, write_slot_dtype):
+            del gid, write_slot_dtype
+            return 64 // page_size
+
+    def _make_hybrid_pool():
+        state_pool = _make_state_pool("cuda", num_groups=1, ssm_dtype=torch.float32)
+        paged_spec = CacheGroupSpec(
+            group_id=FULL,
+            attn_kind="full_history",
+            rows_per_page=8,
+            entry_stride_tokens=1,
+            sliding_window_tokens=None,
+            shard_count=1,
+            replayable=False,
+        )
+        state_spec = CacheGroupSpec(
+            group_id=STATE_G0,
+            attn_kind="state",
+            rows_per_page=None,
+            entry_stride_tokens=None,
+            sliding_window_tokens=None,
+            shard_count=1,
+            replayable=False,
+        )
+        return _HybridPool(state_pool, paged_spec, state_spec)
+
+    pool1 = _make_hybrid_pool()
+    router = CacheGroupRouter(
+        lambda gid, gran: _StubLeaf(
+            kernel_page_size=4, max_num_pages=64, device="cuda"
+        ),
+        is_draft=False,
+        spec_num_tokens=1,
+        device="cuda",
+        consumed_group_ids=frozenset({FULL}),
+    )
+    config, spec = _mamba_config_pair(
+        torch, heads=4, head_dim=128, spec_tokens=1, max_bs=8, device="cuda"
+    )
+    linear = replace(
+        config.component(LinearAttnConfig), layer_ids=(0,), history_capacity=None
+    )
+    config = replace(config, is_draft=False, components=(spec, linear))
+    gdn = GdnAttnBackend(
+        config,
+        spec,
+        writes_state_checkpoints_in_forward=False,
+        defer_recurrent_state=False,
+    )
+    hybrid = HybridLinearAttnBackend(router, gdn, full_attn_layers=[1])
+    hybrid.set_cache_pool(pool1)
+    # Before init_cuda_graph_state, slot tables and state_in_tables are empty.
+    assert hybrid.supports_in_graph_decode_refresh() is False
+
+    # Construct a real ModelExecutorConfig and drive _build_graph_owners()
+    # + set_cache_pool() with model_is_mrope=True.
+    exec_config = ModelExecutorConfig(
+        max_req_pool_size=15,
+        output_length=1,
+        enforce_eager=False,
+        acl_graph_memory_policy="default",
+        enable_dp_local_cuda_graph=False,
+        prefix_granularity=64,
+        max_num_seqs=8,
+        chunked_prefill_size=16,
+        vocab_size=128,
+        input_vocab_size=128,
+        context_len=128,
+        physical_context_len=128,
+        device="cuda",
+        gpu_id=0,
+        global_rank=0,
+        cudagraph_capture_sizes=[1, 8],
+        disable_cuda_graph_padding=False,
+        spec_topk=1,
+        max_cudagraph_capture_size=8,
+        model_is_mrope=True,
+        autotune_cache_key=None,
+        prefill_only=False,
+        decode_only_attention=False,
+        prefill_graph_capture_batch_sizes=None,
+        input_logprob_chunk_tokens=16,
+        full_vocab_top_k=0,
+        enable_adaptive_verify=False,
+        query_shard_size=1,
+        query_shard_rank=0,
+        enable_memory_saver=False,
+        disable_prefill_graph=True,
+        overlap_schedule_depth=1,
+        grammar_backend="none",
+    )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cuda"
+    executor.config = exec_config
+    executor.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cuda"
+    )
+    executor.attn_backend = hybrid
+    executor.token_to_kv_pool = pool1
+    executor.draft_attn_backend = None
+    executor.draft_token_to_kv_pool = None
+    executor.drafter = None
+    executor.dspark_context_producer = None
+    executor.tree_spec = None
+    executor.grammar_runtime = None
+    executor.sampling_backend = None
+    executor.model_runner = SimpleNamespace(
+        model=SimpleNamespace(),
+        model_config=SimpleNamespace(requires_request_token_history=False),
+    )
+    executor._draft_model_runner = None
+    executor.input_buffers = InputBuffers(
+        max_bs=8,
+        max_num_tokens=16,
+        state_write_padding_pool_index=15,
+        device="cuda",
+    )
+    executor.runtime_states = RuntimeStates(
+        req_pool_size=15,
+        input_vocab_size=128,
+        vocab_size=128,
+        output_length=1,
+        device="cuda",
+    )
+    executor._graph_support = SimpleNamespace(decode_graph=True, prefill_graph=False)
+    executor._capture_stream = torch.cuda.Stream()
+    executor._gather_decode_ids_in_forward = True
+    executor._validate_page_ids = False
+    executor._in_graph_decode_refresh_enabled = False
+    executor._update_runtime_state_in_forward = False
+    executor._batch_state_epoch = 0
+    executor._steady_decode_key = None
+    executor._cached_slot_tables_src = None
+    executor._cached_slot_block_tables = None
+    executor._cache_runtime_contract = pool1.arena.runtime_contract
+    executor._published_group_ids = (FULL, STATE_G0)
+    executor._state_group_ids_cached = (STATE_G0,)
+
+    executor._build_graph_owners()
+    assert hybrid.supports_in_graph_decode_refresh() is True
+    assert executor._in_graph_decode_refresh_enabled is True
+    assert executor.forward_step.in_graph_decode_refresh_enabled is True
+
+    # Pool rebind resets slot tables until set_cache_pool rebuilds graph owners.
+    pool2 = _make_hybrid_pool()
+    hybrid.set_cache_pool(pool2)
+    assert hybrid.supports_in_graph_decode_refresh() is False
+    with (
+        patch("tokenspeed.runtime.execution.model_executor.validate_scheduler_config"),
+        patch("tokenspeed.runtime.execution.model_executor.bind_cache_groups"),
+    ):
+        executor.set_cache_pool(pool2, None)
+    assert hybrid.supports_in_graph_decode_refresh() is True
+    assert executor._in_graph_decode_refresh_enabled is True
+    assert executor.forward_step.in_graph_decode_refresh_enabled is True
+
+
 # ----------------------------------------------------------------------
 # VMM Memory-Saver 2-Cycle Pause / Resume Zero-Occupancy Test
 # ----------------------------------------------------------------------

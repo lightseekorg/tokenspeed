@@ -97,6 +97,9 @@ class InputBuffers:
         self._ngram_active_tokens = 0
         self._verify_masks_dirty = False
         self._dirty_mrope_tokens: int = 0
+        # Host shadow of mrope_position_deltas_buf: () means the full buffer is
+        # all zeros; a non-empty tuple holds the staged prefix; None means dirty.
+        self._mrope_deltas_state: tuple[int, ...] | None = ()
         self._padded_decode_state: tuple[int, int, int] | None = None
         self._steady_row_slots_key: tuple[tuple[int, ...], tuple[int, ...]] | None = (
             None
@@ -469,11 +472,12 @@ class InputBuffers:
         *,
         req_pool_indices_host: tuple[int, ...],
         execution_slots_host: tuple[int, ...],
+        in_graph_mrope: bool = False,
     ) -> bool:
         """Skip row-slot H2D and pre-graph prep when steady decode runs in-graph."""
         if (
             not self.positions_buf.is_cuda
-            or self._dirty_mrope_tokens != 0
+            or (self._dirty_mrope_tokens != 0 and not in_graph_mrope)
             or self._steady_row_slots_key
             != (req_pool_indices_host, execution_slots_host)
         ):
@@ -494,6 +498,39 @@ class InputBuffers:
         """Record that M-RoPE positions were written up to ``total_tokens``."""
         if total_tokens > self._dirty_mrope_tokens:
             self._dirty_mrope_tokens = total_tokens
+
+    def stage_mrope_position_deltas(self, deltas: tuple[int, ...]) -> None:
+        """Upload per-request M-RoPE decode deltas into ``mrope_position_deltas_buf`` only on change.
+
+        Steady-state decode with unchanged deltas (including all-zero text-only
+        decode across any batch size) performs zero H2D copies and launches zero
+        kernels.
+        """
+        desired: tuple[int, ...] = deltas if any(deltas) else ()
+        if self._mrope_deltas_state == desired:
+            return
+        if not desired:
+            self.mrope_position_deltas_buf.zero_()
+            self._mrope_deltas_state = ()
+            return
+        if len(desired) > self.max_bs:
+            raise ValueError(
+                f"mrope_position_deltas length {len(desired)} exceeds max_bs={self.max_bs}"
+            )
+        is_cuda = self.mrope_position_deltas_buf.is_cuda
+        staged = torch.tensor(desired, dtype=torch.int64, pin_memory=is_cuda)
+        self.mrope_position_deltas_buf[: len(desired)].copy_(
+            staged, non_blocking=is_cuda
+        )
+        self._mrope_deltas_state = desired
+
+    def invalidate_mrope_position_deltas(self) -> None:
+        """Mark ``mrope_position_deltas_buf`` host shadow unknown after direct writes."""
+        self._mrope_deltas_state = None
+
+    def reset_mrope_position_deltas(self) -> None:
+        """Restore ``mrope_position_deltas_buf`` to all zeros if not already clean."""
+        self.stage_mrope_position_deltas(())
 
     def fresh_execution_slots(self) -> torch.Tensor:
         """Device execution slots of the last filled forward's fresh rows (empty if none)."""
@@ -533,6 +570,7 @@ class InputBuffers:
         defer_decode_input_gather: bool = False,
         defer_decode_input_prep: bool = False,
         skip_row_slots_upload: bool = False,
+        in_graph_mrope: bool = False,
     ):
         decode_ids, _ = self.stage_input_buffers(
             forward_op,
@@ -545,6 +583,7 @@ class InputBuffers:
             defer_decode_input_gather=defer_decode_input_gather,
             defer_decode_input_prep=defer_decode_input_prep,
             skip_row_slots_upload=skip_row_slots_upload,
+            in_graph_mrope=in_graph_mrope,
         )
         return decode_ids
 
@@ -562,6 +601,7 @@ class InputBuffers:
         defer_decode_input_gather: bool = False,
         defer_decode_input_prep: bool = False,
         skip_row_slots_upload: bool = False,
+        in_graph_mrope: bool = False,
     ):
         """The inputs the batch fixes on its own; a pending draft round reads
         and writes none of them (see ``load_round_inputs``). When supplied,
@@ -745,7 +785,9 @@ class InputBuffers:
         elif num_extends == 0 and batch_size > 0:
             width = total_tokens // batch_size
             if uniform_pure_decode and self.positions_buf.is_cuda:
-                if defer_decode_input_prep and self._dirty_mrope_tokens == 0:
+                if defer_decode_input_prep and (
+                    self._dirty_mrope_tokens == 0 or in_graph_mrope
+                ):
                     self._padded_decode_state = None
                     return decode_input_ids, None
                 eff_padded_bs = max(batch_size, padded_bs or batch_size)
@@ -1054,6 +1096,7 @@ class InputBuffers:
         if device.type == "cuda":
             input_ids_scratch = torch.ones((1,), dtype=torch.int32, device=device)
             mrope_scratch = torch.zeros((3, 1), dtype=torch.int64, device=device)
+            mrope_deltas_scratch = torch.zeros((1,), dtype=torch.int64, device=device)
             actual_bs_scratch = torch.ones((1,), dtype=torch.int32, device=device)
             fused_decode_input_prep_padded(
                 req_pool_indices=req_pool_scratch,
@@ -1084,6 +1127,28 @@ class InputBuffers:
                 input_lengths=input_lengths_scratch,
                 input_ids=input_ids_scratch,
                 mrope_positions=mrope_scratch,
+                actual_bs=0,
+                actual_bs_dev=actual_bs_scratch,
+                padded_bs=1,
+                clear_bs=1,
+                clear_tokens=1,
+                clear_input_lengths=1,
+                clear_mrope_tokens=0,
+                input_ids_clear_start=1,
+                uniform_input_length=1,
+                req_pool_padding_slot=0,
+                state_write_padding_slot=self.state_write_padding_pool_index,
+            )
+            fused_decode_input_prep_padded(
+                req_pool_indices=req_pool_scratch,
+                valid_cache_lengths=valid_cache_lengths,
+                positions=positions_scratch,
+                seq_lens=seq_lens_scratch,
+                state_write_req_pool_indices=state_write_scratch,
+                input_lengths=input_lengths_scratch,
+                input_ids=input_ids_scratch,
+                mrope_positions=mrope_scratch,
+                mrope_position_deltas=mrope_deltas_scratch,
                 actual_bs=0,
                 actual_bs_dev=actual_bs_scratch,
                 padded_bs=1,
@@ -1387,6 +1452,7 @@ class InputBuffers:
             self.positions_buf[:total_tokens].fill_(0)
             self.mrope_positions_buf[:, :total_tokens].zero_()
         self.mrope_position_deltas_buf.zero_()
+        self._mrope_deltas_state = ()
         self.reset_row_slots()
         if batch_size > 0:
             self.force_single_token_verify_buf[:batch_size].zero_()
