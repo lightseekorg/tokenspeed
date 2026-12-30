@@ -29,6 +29,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.conv import dflash2_grouped_conv
+from tokenspeed_kernel.ops.gemm import mv_fp8_weight_supported
 from torch import nn
 
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -63,12 +64,14 @@ from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import (
     DFlash2MonokernelState,
     enable_draft_monokernels,
 )
-from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         LamportResidualRMSNorm,
     )
+
+logger = get_colorful_logger(__name__)
 
 
 def _dflash2_config_value(config: Any, key: str, default: Any = None) -> Any:
@@ -508,7 +511,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         dtype = self.fc.weight.dtype
         self.quant_config = quant_config
         # The target head shard's weight-only FP8 copy (weight, scale) for the
-        # candidate GEMM, made in configure_target under fp8_weight_only.
+        # candidate GEMM, made in configure_target under fp8_weight_only where
+        # drafting reads it.
         self.fp8_head: tuple[torch.Tensor, torch.Tensor] | None = None
         self.input_embedding_scale = float(
             _dflash2_config_value(config, "input_embedding_scale", 1.0)
@@ -600,8 +604,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         target's head shard (``DFlash2MonokernelState.pack_head``; the
         drafter enables its launch when wired). Under ``fp8_weight_only``
         the draft's candidate GEMM reads an FP8 copy of the target's
-        (16-bit) head shard: the head is the largest weight a draft step
-        streams.
+        (16-bit) head shard where that is faster: the head is the largest
+        weight a draft step streams.
         """
         super().configure_target(target_model, target_config)
         if self.monokernel_state is not None:
@@ -614,7 +618,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.copy_target_head_fp8(target_model)
 
     def copy_target_head_fp8(self, target_model: nn.Module) -> None:
-        """Copy the target's 16-bit head shard to FP8 under ``fp8_weight_only``.
+        """Copy the target's 16-bit head shard to FP8 under ``fp8_weight_only``,
+        unless drafting would never read the copy.
 
         A live target weight update re-runs this; the copy is written in
         place, so captured CUDA graphs and the candidate top-k keep their
@@ -631,9 +636,29 @@ class DFlash2DraftModel(DFlashDraftModel):
                 "fp8_weight_only drafting needs the target's 16-bit LM head, "
                 f"got {head.weight.dtype} with {type(head.quant_method).__name__}"
             )
-        q, scale = quantize_fp8_weight_rows(head.weight[: int(shard.num_org_elements)])
+        rows = head.weight[: int(shard.num_org_elements)]
+        if self.fp8_head is None and not self._reads_fp8_head(target_model, rows):
+            logger.info(
+                "The draft keeps the target's 16-bit LM head: no dedicated FP8 "
+                "GEMV serves its shape here"
+            )
+            return
+        q, scale = quantize_fp8_weight_rows(rows)
         existing = self.fp8_head if self.fp8_head is not None else (None, None)
         self.fp8_head = (bind_or_copy(existing[0], q), bind_or_copy(existing[1], scale))
+
+    @staticmethod
+    def _reads_fp8_head(target_model: nn.Module, rows: torch.Tensor) -> bool:
+        """Whether drafting projects through an FP8 copy of the head ``rows``.
+
+        It does where a dedicated FP8 GEMV serves their shape. DFlash2 also
+        projects every row of a head shared across attention DP through it.
+        """
+        language_model = getattr(target_model, "language_model", target_model)
+        if language_model.logits_processor.dp_lm_head_tp:
+            return True
+        copy = torch.empty(rows.shape, dtype=torch.float8_e4m3fn, device="meta")
+        return mv_fp8_weight_supported(rows.new_empty((1, rows.shape[1])), copy)
 
     def final_norm(
         self,

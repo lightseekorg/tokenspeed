@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel.ops.gemm import mv_fp8_weight
+from tokenspeed_kernel.ops.gemm import mv_fp8_weight, mv_fp8_weight_supported
 from tokenspeed_kernel.ops.sampling import (
     vocab_shard_topk,
     vocab_shard_topk_supports,
@@ -66,7 +66,8 @@ class VocabParallelTopK:
         dp_sampling_enabled: The owning processor samples per DP rank.
         fp8_weight: ``(weight, scale)``, a weight-only FP8 copy of this
             rank's head rows (``mv_fp8_weight``) to project through instead
-            of ``lm_head``, or None to use ``lm_head`` itself.
+            of ``lm_head`` where ``mv_fp8_weight_supported`` holds for the
+            rows, or None to use ``lm_head`` itself.
     """
 
     def __init__(
@@ -186,7 +187,11 @@ class VocabParallelTopK:
         Returns:
             This rank's ``[rows, shard_padded]`` logits.
         """
-        if self.fp8_weight is not None:
+        if self.fp8_weight is not None and mv_fp8_weight_supported(
+            hidden_states, self.fp8_weight[0]
+        ):
+            # Rows no dedicated FP8 GEMV serves in one launch keep the 16-bit
+            # head, which measured faster than the chunked FP8 projection.
             weight, scale = self.fp8_weight
             return mv_fp8_weight(hidden_states, weight, scale)
         head = self.lm_head
