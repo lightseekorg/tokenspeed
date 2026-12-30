@@ -1101,6 +1101,150 @@ def _muse_owned_packet_worker(rank, world_size, device):
     torch.cuda.synchronize()
 
 
+def _muse_owned_fused_rmsnorm_mxfp4_topk_worker(rank, world_size, device):
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+        iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs,
+    )
+    from tokenspeed_kernel.ops.moe import moe_topk
+    from tokenspeed_kernel.ops.quantization import rmsnorm_mxfp4_quant
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
+        swizzle_cdna4_mxfp4_scale,
+    )
+    from utils import assert_no_triton_compile
+
+    state = _muse_state(rank, device, 8192, True)
+    norm_weight = torch.linspace(-0.25, 0.25, 4096, device=device).bfloat16()
+    bias = torch.linspace(-0.1, 0.1, 256, device=device, dtype=torch.float32)
+    scale = 2.5
+
+    def make_inputs(rows):
+        local_rows = (rows + world_size - 1) // world_size
+        first = rank * local_rows
+        valid_rows = min(local_rows, max(0, rows - first))
+        local = torch.empty((local_rows, 4096), device=device, dtype=torch.bfloat16)
+        logits = torch.empty((local_rows, 256), device=device, dtype=torch.float32)
+        return rows, first, valid_rows, local, logits
+
+    if world_size != 4:
+        # Both fusions are timed at TP4 only; TP8 keeps the separate kernels.
+        local_rows = 192 // world_size
+        assert not state.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+            torch.empty((local_rows, 4096), device=device, dtype=torch.bfloat16),
+            norm_weight,
+            bias,
+            256,
+            8,
+            192,
+        )
+        assert not state.can_fuse_owned_mlp_boundary_all_gather(
+            torch.empty((local_rows, 8192), device=device, dtype=torch.float32),
+            torch.empty((local_rows, 8192), device=device, dtype=torch.bfloat16),
+            torch.ones(8192, device=device, dtype=torch.bfloat16),
+            torch.ones(8192, device=device),
+            torch.ones(8192, device=device),
+            torch.ones(8192, device=device, dtype=torch.bfloat16),
+            192,
+        )
+        return
+    inputs = [make_inputs(rows) for rows in (192, 193, 128 * world_size)]
+    for rows, local_rows in ((128 * world_size + 1, 129), (192, 47)):
+        # Above 128 rows a rank, and a local input of another row count.
+        assert not state.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+            torch.empty((local_rows, 4096), device=device, dtype=torch.bfloat16),
+            norm_weight,
+            bias,
+            256,
+            8,
+            rows,
+        )
+
+    def update(item, step):
+        rows, first, valid_rows, local, logits = item
+        gen = torch.Generator(device=device).manual_seed(7000 + rows * 17 + step)
+        full = (
+            torch.randn((rows, 4096), generator=gen, device=device) * 0.5
+        ).bfloat16()
+        full_logits = torch.randn((rows, 256), generator=gen, device=device)
+        local.fill_(float("nan"))
+        logits.fill_(float("nan"))
+        local[:valid_rows].copy_(full[first : first + valid_rows])
+        logits[:valid_rows].copy_(full_logits[first : first + valid_rows])
+        return full, full_logits
+
+    def one(item):
+        rows, _, valid_rows, local, logits = item
+        return state.gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+            local,
+            norm_weight,
+            1e-6,
+            1.0,
+            logits,
+            bias,
+            8,
+            scale,
+            rows,
+            valid_rows,
+            exit_wait=True,
+        )
+
+    for item in inputs:
+        update(item, 0)
+        one(item)
+    state.warmup_owned_exit_free()
+    state.row_gather_flags.fill_(2**32 - 2)
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [one(item) for item in inputs]
+    for step in range(4):
+        expected = [update(item, step) for item in inputs]
+        if rank == step % world_size:
+            torch.cuda._sleep(10000)
+        graph.replay()
+        for item, result, reference in zip(inputs, outputs, expected):
+            rows = item[0]
+            (actual_packed, actual_scales), actual_ids, actual_weights = result
+            full, full_logits = reference
+            expected_packed, expected_scales = rmsnorm_mxfp4_quant(
+                full, norm_weight, 1e-6, 1.0
+            )
+            valid_scale_mask = swizzle_cdna4_mxfp4_scale(
+                torch.ones((rows, 128), device=device, dtype=torch.uint8)
+            )[0].bool()
+            torch.testing.assert_close(actual_packed, expected_packed, atol=0, rtol=0)
+            torch.testing.assert_close(
+                actual_scales[valid_scale_mask],
+                expected_scales[valid_scale_mask],
+                atol=0,
+                rtol=0,
+            )
+            ref_weights, ref_ids = moe_topk(
+                router_logits=full_logits,
+                top_k=8,
+                score_function="sigmoid",
+                selection_method="topk",
+                renormalize=True,
+                routed_scaling_factor=scale,
+                correction_bias=bias,
+                hash_indices_table=None,
+                input_ids=None,
+                logical_to_physical_map=None,
+                topk_indices_dtype=torch.int32,
+                topk_weights_dtype=torch.float32,
+                override=None,
+                solution=None,
+                bias_space="score",
+            )
+            assert torch.equal(actual_ids, ref_ids)
+            assert torch.equal(actual_weights, ref_weights)
+    with assert_no_triton_compile(iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs):
+        item = make_inputs(257)
+        update(item, 7)
+        one(item)
+    torch.cuda.synchronize()
+
+
 def _compile_gfx950(fn, types, constexprs, num_warps, unspecialized=(), options=None):
     """Compile a Gluon kernel for gfx950 without launching it.
 
@@ -5153,6 +5297,11 @@ _MUSE_REPLAY_CHECKS = (
     pytest.param(_muse_collective_policy_worker, "nccl", id="collective_policy"),
     pytest.param(_muse_pull_warmup_worker, "nccl", id="pull_warmup"),
     pytest.param(_muse_owned_packet_worker, "gloo", id="owned_packets"),
+    pytest.param(
+        _muse_owned_fused_rmsnorm_mxfp4_topk_worker,
+        "gloo",
+        id="owned_fused_rmsnorm_mxfp4_topk",
+    ),
     pytest.param(_muse_routed_lamport_worker, "nccl", id="routed_lamport"),
     pytest.param(_muse_lamport_gather_mxfp4_worker, "nccl", id="lamport_gather_mxfp4"),
     pytest.param(
@@ -5329,3 +5478,601 @@ def test_int8_block16_encode_indexes_past_2_31_elements():
         scales[-256:].cpu().view(torch.int32), want_scales.view(torch.int32)
     )
     assert bool((want_codes != 0).any())
+
+
+def _muse_owned_mlp_boundary_allgather_worker(
+    rank: int, world_size: int, device: torch.device
+) -> None:
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+        iris_fused_owned_mlp_boundary_allgather_rows,
+    )
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+    from tokenspeed_kernel.ops.residual import post_norm_residual_pre_norm_bf16
+    from utils import assert_no_triton_compile
+
+    # Triton keys a tensor on whether its storage fits a 2 GiB buffer. Other
+    # collectives can take the shared heap, and with it the producer, past that.
+    reserve_iris_heap("other_collectives", 2 << 30)
+    state = _muse_state(rank, device, 1024, True)
+    assert state.all_reduce.producer.data.untyped_storage().nbytes() > 2**31 - 1
+    width = 8192
+    gen = torch.Generator(device="cpu").manual_seed(9001)
+    post_w = (torch.randn(width, generator=gen) * 0.2).to(device, torch.bfloat16)
+    pre_w = (torch.randn(width, generator=gen) * 0.2).to(device, torch.bfloat16)
+    alpha = (torch.randn(width, generator=gen) * 0.2 + 0.5).to(device, torch.float32)
+    beta = (torch.randn(width, generator=gen) * 0.2 + 0.5).to(device, torch.float32)
+
+    over_rows = 64 * world_size + 1
+    over_local = (over_rows + world_size - 1) // world_size
+    assert not state.can_fuse_owned_mlp_boundary_all_gather(
+        torch.empty((over_local, width), dtype=torch.float32, device=device),
+        torch.empty((over_local, width), dtype=torch.bfloat16, device=device),
+        post_w,
+        alpha,
+        beta,
+        pre_w,
+        over_rows,
+    )
+
+    state.warmup_owned_exit_free()
+
+    def make_case(rows: int):
+        local_rows = (rows + world_size - 1) // world_size
+        stream = torch.empty((local_rows, width), dtype=torch.float32, device=device)
+        branch = torch.empty((local_rows, width), dtype=torch.bfloat16, device=device)
+        return rows, local_rows, stream, branch
+
+    cases = [make_case(r) for r in (192, 193, 208, 224, 240, 248, 64 * world_size)]
+
+    def fill(case, step: int):
+        rows, local_rows, stream, branch = case
+        g = torch.Generator(device="cpu").manual_seed(12000 + rows * 17 + step * 97)
+        full_s = (torch.randn((world_size * local_rows, width), generator=g) * 0.3).to(
+            device, torch.float32
+        )
+        full_b = (torch.randn((world_size * local_rows, width), generator=g) * 0.3).to(
+            device, torch.bfloat16
+        )
+        first = rank * local_rows
+        stream.copy_(full_s[first : first + local_rows])
+        branch.copy_(full_b[first : first + local_rows])
+        return full_s, full_b
+
+    def run_fused(case, exit_wait: bool):
+        rows, _, stream, branch = case
+        return state.fuse_owned_mlp_boundary_all_gather(
+            stream,
+            branch,
+            post_w,
+            1e-6,
+            1.0,
+            alpha,
+            beta,
+            pre_w,
+            1e-6,
+            1.0,
+            rows,
+            exit_wait=exit_wait,
+        )
+
+    def check(case, outputs, full_s, full_b):
+        rows, local_rows, _, _ = case
+        act_s, act_full = outputs
+        ref_s_all, ref_pre_all = post_norm_residual_pre_norm_bf16(
+            full_s,
+            full_b,
+            post_w,
+            1e-6,
+            1.0,
+            alpha,
+            beta,
+            pre_w,
+            1e-6,
+            1.0,
+            False,
+            None,
+            1,
+        )
+        first = rank * local_rows
+        assert torch.equal(
+            act_s.view(torch.int32),
+            ref_s_all[first : first + local_rows].view(torch.int32),
+        )
+        assert torch.equal(
+            act_full.view(torch.int16), ref_pre_all[:rows].view(torch.int16)
+        )
+
+    prod = state.all_reduce.producer.data[: cases[0][0] * width].view(
+        cases[0][0], width
+    )
+    prod.zero_()
+    with assert_no_triton_compile(iris_fused_owned_mlp_boundary_allgather_rows):
+        for case in cases:
+            full_s, full_b = fill(case, 0)
+            rows, local_rows, stream, branch = case
+            # The owned experts leave the branch in the producer, whose storage
+            # is past 2 GiB: the served form, checked bit for bit.
+            served = state.acquire_owned_post_expert_output(rows, width)
+            served.copy_(branch)
+            for exit_wait in (True, False):
+                outputs = run_fused((rows, local_rows, stream, served), exit_wait)
+                check(case, outputs, full_s, full_b)
+            state.reduce_scatter_owned_rows(prod, payload="bf16", exit_wait=True)
+
+    # Compile for the plain tensors before the capture.
+    run_fused(cases[0], exit_wait=True)
+    state.row_gather_flags.fill_(2**32 - 2)
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_outputs = [run_fused(case, exit_wait=True) for case in cases]
+    for step in range(4):
+        refs = [fill(case, step + 1) for case in cases]
+        if rank == step % world_size:
+            torch.cuda._sleep(10000)
+        graph.replay()
+        for case, outputs, (full_s, full_b) in zip(
+            cases, graph_outputs, refs, strict=True
+        ):
+            check(case, outputs, full_s, full_b)
+    torch.cuda.synchronize()
+
+
+# Both owned-row fusions serve TP4 only; the TP8 gate is checked with the
+# fused MoE input gather.
+@pytest.mark.parametrize("world_size", [4])
+def test_muse_owned_mlp_boundary_allgather_replay(world_size: int) -> None:
+    """Fused owned-row MLP boundary + all-gather matches unfused bit-for-bit under graph replay."""
+    skip_if_unsupported(world_size, "Muse fused owned MLP boundary all-gather")
+    spawn_and_collect(
+        _communication_worker,
+        (
+            world_size,
+            get_open_port(),
+            _muse_owned_mlp_boundary_allgather_worker,
+            "nccl",
+        ),
+        world_size,
+    )
+
+
+def _muse_owned_layer_fusions_worker(
+    rank: int, world_size: int, device: torch.device
+) -> None:
+    """Both owned-row fusions on one MuseIrisState, against the separate kernels.
+
+    Covers:
+    - Decode rows 192 to 256 without exit waits in graph replay: fused MoE input
+      gather, reduce-scatter, fused MLP boundary and row gather, reduce-scatter,
+      then a final layer without a next input norm and its waiting gather.
+    - Short prefills with exit waits: both fused up to 64 rows a rank, only the
+      MoE input gather up to 128 rows a rank, and neither above that.
+    - No compilation after warmup_owned_exit_free() at any row count.
+    - The exact valid_rows check, epoch wrap and rank skew.
+    """
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+        iris_fused_owned_mlp_boundary_allgather_rows,
+        iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs,
+    )
+    from tokenspeed_kernel.ops.moe import moe_topk
+    from tokenspeed_kernel.ops.quantization import rmsnorm_mxfp4_quant
+    from tokenspeed_kernel.ops.residual import post_norm_residual_pre_norm_bf16
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
+        swizzle_cdna4_mxfp4_scale,
+    )
+    from utils import assert_no_triton_compile
+
+    # Size producer half > 640 * 8192 so all fallback and exit_wait=False
+    # buffer regions match serving's non-overlapping layout.
+    state = _muse_state(rank, device, 2048, True)
+    width = 8192
+    inter = 4096
+    experts = 256
+    topk = 8
+
+    gen = torch.Generator(device="cpu").manual_seed(9002)
+    moe_norm_w = (torch.randn(inter, generator=gen) * 0.2).to(device, torch.bfloat16)
+    bias = (torch.randn(experts, generator=gen) * 0.1).to(device, torch.float32)
+    post_w = (torch.randn(width, generator=gen) * 0.2).to(device, torch.bfloat16)
+    pre_w = (torch.randn(width, generator=gen) * 0.2).to(device, torch.bfloat16)
+    alpha = (torch.randn(width, generator=gen) * 0.2 + 0.5).to(device, torch.float32)
+    beta = (torch.randn(width, generator=gen) * 0.2 + 0.5).to(device, torch.float32)
+
+    # 1. The final layer has no next input norm, so its boundary does not fuse.
+    #    The fused gather keeps gather_owned_moe_inputs' exact valid_rows check.
+    assert not state.can_fuse_owned_mlp_boundary_all_gather(
+        torch.empty((52, width), dtype=torch.float32, device=device),
+        torch.empty((52, width), dtype=torch.bfloat16, device=device),
+        post_w,
+        alpha,
+        beta,
+        None,
+        208,
+    )
+    bad_rows = 208
+    bad_local = (bad_rows + world_size - 1) // world_size
+    bad_in = torch.empty((bad_local, inter), dtype=torch.bfloat16, device=device)
+    bad_logits = torch.empty((bad_local, experts), dtype=torch.float32, device=device)
+    with pytest.raises(AssertionError):
+        state.gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+            bad_in,
+            moe_norm_w,
+            1e-6,
+            1.0,
+            bad_logits,
+            bias,
+            topk,
+            1.0,
+            bad_rows,
+            bad_local - 1,
+            exit_wait=True,
+        )
+
+    # 2. Startup warmup compiles both exit-wait variants of both kernels.
+    state.warmup_owned_exit_free()
+
+    def make_inputs(rows: int):
+        local_rows = (rows + world_size - 1) // world_size
+        valid_rows = min(local_rows, max(0, rows - rank * local_rows))
+        return {
+            "rows": rows,
+            "local_rows": local_rows,
+            "valid_rows": valid_rows,
+            "moe_in": torch.empty(
+                (local_rows, inter), dtype=torch.bfloat16, device=device
+            ),
+            "logits": torch.empty(
+                (local_rows, experts), dtype=torch.float32, device=device
+            ),
+            "stream": torch.empty(
+                (local_rows, width), dtype=torch.float32, device=device
+            ),
+            "branch": torch.empty(
+                (local_rows, width), dtype=torch.bfloat16, device=device
+            ),
+            "moe_rs": torch.zeros((rows, inter), dtype=torch.bfloat16, device=device),
+            "attn_rs": torch.zeros((rows, width), dtype=torch.bfloat16, device=device),
+        }
+
+    def fill_inputs(item: dict, step: int):
+        rows = item["rows"]
+        local_rows = item["local_rows"]
+        first = rank * local_rows
+        g = torch.Generator(device="cpu").manual_seed(58000 + rows * 31 + step * 131)
+        full_moe = (
+            torch.randn((world_size * local_rows, inter), generator=g) * 0.25
+        ).to(device, torch.bfloat16)
+        full_logits = (
+            torch.randn((world_size * local_rows, experts), generator=g) * 0.5
+        ).to(device, torch.float32)
+        full_s = (torch.randn((world_size * local_rows, width), generator=g) * 0.25).to(
+            device, torch.float32
+        )
+        full_b = (torch.randn((world_size * local_rows, width), generator=g) * 0.25).to(
+            device, torch.bfloat16
+        )
+        item["moe_in"].copy_(full_moe[first : first + local_rows])
+        item["logits"].copy_(full_logits[first : first + local_rows])
+        item["stream"].copy_(full_s[first : first + local_rows])
+        item["branch"].copy_(full_b[first : first + local_rows])
+        return full_moe, full_logits, full_s, full_b
+
+    def ref_gather(full_moe, full_logits, rows: int):
+        q_p, q_s = rmsnorm_mxfp4_quant(full_moe[:rows], moe_norm_w, 1e-6, 1.0)
+        w, ids = moe_topk(
+            router_logits=full_logits[:rows],
+            top_k=topk,
+            score_function="sigmoid",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            correction_bias=bias,
+            hash_indices_table=None,
+            input_ids=None,
+            logical_to_physical_map=None,
+            topk_indices_dtype=torch.int32,
+            topk_weights_dtype=torch.float32,
+            override=None,
+            solution=None,
+            bias_space="score",
+        )
+        valid_s = (
+            swizzle_cdna4_mxfp4_scale(
+                torch.ones((rows, inter // 32), device=device, dtype=torch.uint8)
+            )
+            .reshape_as(q_s)
+            .bool()
+        )
+        return q_p, q_s, valid_s, ids, w
+
+    def ref_boundary(full_s, full_b, rows: int, local_rows: int):
+        first = rank * local_rows
+        ref_s, ref_pre = post_norm_residual_pre_norm_bf16(
+            full_s,
+            full_b,
+            post_w,
+            1e-6,
+            1.0,
+            alpha,
+            beta,
+            pre_w,
+            1e-6,
+            1.0,
+            False,
+            None,
+            1,
+        )
+        return ref_s[first : first + local_rows], ref_pre[:rows]
+
+    def check_gather(out, ref):
+        (act_p, act_s), act_ids, act_w = out
+        ref_p, ref_s, valid_s, ref_ids, ref_w = ref
+        assert torch.equal(act_p, ref_p)
+        assert torch.equal(act_s[valid_s], ref_s[valid_s])
+        assert torch.equal(act_ids, ref_ids)
+        assert torch.equal(act_w.view(torch.int32), ref_w.view(torch.int32))
+
+    def check_boundary(out, ref):
+        act_s, act_full = out
+        ref_s, ref_pre = ref
+        assert torch.equal(act_s.view(torch.int32), ref_s.view(torch.int32))
+        assert torch.equal(act_full.view(torch.int16), ref_pre.view(torch.int16))
+
+    # 3. Short prefills (exit_wait=True) across the row limits of both fusions.
+    prefill_cases = [
+        make_inputs(r) for r in (208, 248, 192, 193, 256, 257, 384, 512, 513, 640)
+    ]
+    with (
+        assert_no_triton_compile(iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs),
+        assert_no_triton_compile(iris_fused_owned_mlp_boundary_allgather_rows),
+    ):
+        for item in prefill_cases:
+            rows = item["rows"]
+            full_moe, full_logits, full_s, full_b = fill_inputs(item, 0)
+            fuse_gather = state.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+                item["moe_in"], moe_norm_w, bias, experts, topk, rows
+            )
+            fuse_boundary = state.can_fuse_owned_mlp_boundary_all_gather(
+                item["stream"], item["branch"], post_w, alpha, beta, pre_w, rows
+            )
+            assert fuse_gather == (rows <= 128 * world_size), rows
+            assert fuse_boundary == (rows <= 64 * world_size), rows
+
+            if fuse_gather:
+                gathered = state.gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+                    item["moe_in"],
+                    moe_norm_w,
+                    1e-6,
+                    1.0,
+                    item["logits"],
+                    bias,
+                    topk,
+                    1.0,
+                    rows,
+                    item["valid_rows"],
+                    exit_wait=True,
+                )
+            else:
+                q_loc = rmsnorm_mxfp4_quant(item["moe_in"], moe_norm_w, 1e-6, 1.0)
+                w_loc, ids_loc = moe_topk(
+                    router_logits=item["logits"],
+                    top_k=topk,
+                    score_function="sigmoid",
+                    selection_method="topk",
+                    renormalize=True,
+                    routed_scaling_factor=1.0,
+                    correction_bias=bias,
+                    hash_indices_table=None,
+                    input_ids=None,
+                    logical_to_physical_map=None,
+                    topk_indices_dtype=torch.int32,
+                    topk_weights_dtype=torch.float32,
+                    override=None,
+                    solution=None,
+                    bias_space="score",
+                )
+                gathered = state.gather_owned_moe_inputs(
+                    q_loc, ids_loc, w_loc, rows, item["valid_rows"], exit_wait=True
+                )
+            check_gather(gathered, ref_gather(full_moe, full_logits, rows))
+
+            if fuse_boundary:
+                boundary = state.fuse_owned_mlp_boundary_all_gather(
+                    item["stream"],
+                    item["branch"],
+                    post_w,
+                    1e-6,
+                    1.0,
+                    alpha,
+                    beta,
+                    pre_w,
+                    1e-6,
+                    1.0,
+                    rows,
+                    exit_wait=True,
+                )
+            else:
+                hs_loc, pre_loc = post_norm_residual_pre_norm_bf16(
+                    item["stream"],
+                    item["branch"],
+                    post_w,
+                    1e-6,
+                    1.0,
+                    alpha,
+                    beta,
+                    pre_w,
+                    1e-6,
+                    1.0,
+                    False,
+                    None,
+                    1,
+                )
+                boundary = (
+                    hs_loc,
+                    state.all_gather_owned_rows(pre_loc, rows, False, exit_wait=True),
+                )
+            check_boundary(
+                boundary, ref_boundary(full_s, full_b, rows, item["local_rows"])
+            )
+
+    # 4. Decode without exit waits in graph replay, on the same state: one layer
+    #    with both fusions, then a final layer with a waiting stream gather.
+    decode_cases = [make_inputs(r) for r in (208, 248, 192, 224, 240, 256)]
+
+    def run_combined_step(item: dict):
+        rows = item["rows"]
+        gather_a = state.gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+            item["moe_in"],
+            moe_norm_w,
+            1e-6,
+            1.0,
+            item["logits"],
+            bias,
+            topk,
+            1.0,
+            rows,
+            item["valid_rows"],
+            exit_wait=False,
+        )
+        state.reduce_scatter_owned_rows(item["moe_rs"], payload="bf16", exit_wait=False)
+        boundary_a = state.fuse_owned_mlp_boundary_all_gather(
+            item["stream"],
+            item["branch"],
+            post_w,
+            1e-6,
+            1.0,
+            alpha,
+            beta,
+            pre_w,
+            1e-6,
+            1.0,
+            rows,
+            exit_wait=False,
+        )
+        state.reduce_scatter_owned_rows(
+            item["attn_rs"], payload="bf16", exit_wait=False
+        )
+        # Final layer: no next input norm, then the waiting stream gather.
+        gather_b = state.gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+            item["moe_in"],
+            moe_norm_w,
+            1e-6,
+            1.0,
+            item["logits"],
+            bias,
+            topk,
+            1.0,
+            rows,
+            item["valid_rows"],
+            exit_wait=False,
+        )
+        state.reduce_scatter_owned_rows(item["moe_rs"], payload="bf16", exit_wait=False)
+        final_stream, _ = post_norm_residual_pre_norm_bf16(
+            boundary_a[0],
+            item["branch"],
+            post_w,
+            1e-6,
+            1.0,
+            alpha,
+            beta,
+            None,
+            1e-6,
+            1.0,
+            False,
+            None,
+            1,
+        )
+        final_gathered = state.all_gather_owned_stream_bf16(final_stream, rows)
+        return gather_a, boundary_a, gather_b, final_stream, final_gathered
+
+    with (
+        assert_no_triton_compile(iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs),
+        assert_no_triton_compile(iris_fused_owned_mlp_boundary_allgather_rows),
+    ):
+        # Compile the final layer's separate kernels before the capture.
+        fill_inputs(decode_cases[0], 0)
+        run_combined_step(decode_cases[0])
+        state.row_gather_flags.fill_(2**32 - 2)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graphs = []
+        outputs = []
+        for item in decode_cases:
+            fill_inputs(item, 0)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out = run_combined_step(item)
+            graphs.append(g)
+            outputs.append(out)
+
+        for step in range(4):
+            for item, g, out in zip(decode_cases, graphs, outputs, strict=True):
+                full_moe, full_logits, full_s, full_b = fill_inputs(item, step + 1)
+                if rank == step % world_size:
+                    torch.cuda._sleep(10000)
+                g.replay()
+                gather_a, boundary_a, gather_b, final_stream, final_gathered = out
+                rows = item["rows"]
+                local_rows = item["local_rows"]
+                want_gather = ref_gather(full_moe, full_logits, rows)
+                want_boundary = ref_boundary(full_s, full_b, rows, local_rows)
+                check_gather(gather_a, want_gather)
+                check_boundary(boundary_a, want_boundary)
+                check_gather(gather_b, want_gather)
+                ref_s_all, _ = post_norm_residual_pre_norm_bf16(
+                    full_s,
+                    full_b,
+                    post_w,
+                    1e-6,
+                    1.0,
+                    alpha,
+                    beta,
+                    pre_w,
+                    1e-6,
+                    1.0,
+                    False,
+                    None,
+                    1,
+                )
+                ref_final_all, _ = post_norm_residual_pre_norm_bf16(
+                    ref_s_all,
+                    full_b,
+                    post_w,
+                    1e-6,
+                    1.0,
+                    alpha,
+                    beta,
+                    None,
+                    1e-6,
+                    1.0,
+                    False,
+                    None,
+                    1,
+                )
+                first = rank * local_rows
+                assert torch.equal(
+                    final_stream.view(torch.int32),
+                    ref_final_all[first : first + local_rows].view(torch.int32),
+                )
+                assert torch.equal(
+                    final_gathered.view(torch.int16),
+                    ref_final_all[:rows].to(torch.bfloat16).view(torch.int16),
+                )
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("world_size", [4])
+def test_muse_owned_layer_fusions_graph_replay(world_size: int) -> None:
+    """Both owned-row fusions match the separate kernels bit for bit in one layer order."""
+    skip_if_unsupported(world_size, "Muse owned-row layer fusions")
+    spawn_and_collect(
+        _communication_worker,
+        (
+            world_size,
+            get_open_port(),
+            _muse_owned_layer_fusions_worker,
+            "nccl",
+        ),
+        world_size,
+    )
