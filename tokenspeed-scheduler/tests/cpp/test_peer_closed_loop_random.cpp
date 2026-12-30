@@ -1576,20 +1576,31 @@ struct PeerDualLoop {
         RelayLookups(/*draining=*/true);
         ProcessAsyncReserves(/*draining=*/true);
         answered_offers.clear();
-        for (int step = 0;
-             step < kMaxDrainRounds &&
-             (!holder.live.empty() || !holder.stopping.empty() || !holder.pending.empty() || !holder.acks.empty() ||
-              holder.scheduler->StoragePending() || holder.scheduler->HasUnplannedWriteBacks());
-             ++step) {
+        const auto holder_needs_drain = [&] {
+            return !holder.live.empty() || !holder.stopping.empty() || !holder.pending.empty() ||
+                   !holder.acks.empty() || holder.scheduler->StoragePending() ||
+                   holder.scheduler->HasUnplannedWriteBacks();
+        };
+        for (int step = 0; step < kMaxDrainRounds && holder_needs_drain(); ++step) {
             ++round;
             StepHolder(/*draining=*/true);
         }
-        for (int step = 0;
-             step < kMaxDrainRounds &&
-             (!reader.live.empty() || !reader.stopping.empty() || !reader.pending.empty() || !reader.acks.empty() ||
-              !pending_lookups.empty() || !pending_async_reserves.empty() || !active_targets.empty() ||
-              reader.scheduler->StoragePending() || reader.scheduler->HasUnplannedWriteBacks());
-             ++step) {
+        if (holder_needs_drain()) {
+            throw std::logic_error(
+                "Finality recovery setup failed: Holder did not drain within " + std::to_string(kMaxDrainRounds) +
+                " rounds (live=" + std::to_string(holder.live.size()) +
+                ", stopping=" + std::to_string(holder.stopping.size()) +
+                ", pending=" + std::to_string(holder.pending.size()) + ", acks=" + std::to_string(holder.acks.size()) +
+                ", storage_pending=" + std::to_string(holder.scheduler->StoragePending() ? 1 : 0) +
+                ", unplanned_wb=" + std::to_string(holder.scheduler->HasUnplannedWriteBacks() ? 1 : 0) + ")");
+        }
+        const auto reader_needs_drain = [&] {
+            return !reader.live.empty() || !reader.stopping.empty() || !reader.pending.empty() ||
+                   !reader.acks.empty() || !pending_lookups.empty() || !pending_async_reserves.empty() ||
+                   !active_targets.empty() || reader.scheduler->StoragePending() ||
+                   reader.scheduler->HasUnplannedWriteBacks();
+        };
+        for (int step = 0; step < kMaxDrainRounds && reader_needs_drain(); ++step) {
             ++round;
             RelayLookups(/*draining=*/true);
             ProcessAsyncReserves(/*draining=*/true);
@@ -1598,7 +1609,22 @@ struct PeerDualLoop {
             VerifyIsolation();
             VerifyIntegrity();
         }
+        if (reader_needs_drain()) {
+            throw std::logic_error(
+                "Finality recovery setup failed: Reader did not drain within " + std::to_string(kMaxDrainRounds) +
+                " rounds (live=" + std::to_string(reader.live.size()) +
+                ", stopping=" + std::to_string(reader.stopping.size()) +
+                ", pending=" + std::to_string(reader.pending.size()) + ", acks=" + std::to_string(reader.acks.size()) +
+                ", pending_lookups=" + std::to_string(pending_lookups.size()) +
+                ", pending_async_reserves=" + std::to_string(pending_async_reserves.size()) +
+                ", active_targets=" + std::to_string(active_targets.size()) +
+                ", storage_pending=" + std::to_string(reader.scheduler->StoragePending() ? 1 : 0) +
+                ", unplanned_wb=" + std::to_string(reader.scheduler->HasUnplannedWriteBacks() ? 1 : 0) + ")");
+        }
         answered_offers.clear();
+        if (!reader.scheduler->CanClearCache() || !reader.scheduler->ClearCache()) {
+            throw std::logic_error("Finality recovery setup failed: drained Reader refused ClearCache");
+        }
         // Warm a fresh disjoint prefix on Holder (no random aborts or flushes).
         const std::vector<std::int32_t> probe_prefix = MakeAlignedTokens(3, kP, 500000 + round * 20);
         const std::string warm_id = holder.SubmitPrompt(probe_prefix, /*max_new=*/1, /*peer_holder=*/"");
