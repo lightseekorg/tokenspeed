@@ -29,6 +29,7 @@ from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_fp8_groups,
     unpack_ue8m0_words,
 )
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     ScaleFormat,
@@ -567,7 +568,19 @@ def torch_grouped_bf16_projection(
         out = x.new_empty((x.shape[0], weight.shape[0], weight.shape[1]))
     # Token-major rows flatten as a view; out= rejects inputs that need grad.
     with torch.no_grad():
-        torch.bmm(x.transpose(0, 1), weight.transpose(1, 2), out=out.transpose(0, 1))
+        a, b = x.transpose(0, 1), weight.transpose(1, 2)
+        grouped_out = out.transpose(0, 1)
+        if (
+            not grouped_out.is_contiguous()
+            and x.is_cuda
+            and (torch.version.hip or "").startswith("7.2.")
+            and current_platform().is_cdna4
+        ):
+            # On gfx950 with HIP 7.2, hipBLASLt can corrupt interleaved batch
+            # rows. Write a dense batch and copy it into the token-major view.
+            grouped_out.copy_(torch.bmm(a, b))
+        else:
+            torch.bmm(a, b, out=grouped_out)
     return out
 
 
