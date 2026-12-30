@@ -128,6 +128,7 @@ def _wire_batches():
         group_ids=[store_groups],
         src_pages=[[d for d, _ in sharded_tail] + [d for d, _ in replicated_tail]],
         dst_pages=[[h for _, h in sharded_tail] + [h for _, h in replicated_tail]],
+        source_pinned=[False],
     )
     sharded_l2 = _equal_residue_rows(WORLD, l2_bound, count=5, seed=9)
     restore_rows = (

@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -165,10 +164,17 @@ class _Pool:
 class _SlotState:
     """A slot-state owner that records the executor's calls."""
 
-    def __init__(self, nbytes=32):
+    token_derived_slot_state: tuple[str, ...] = ()
+    constant_slot_state: tuple[str, ...] = ()
+
+    def __init__(self, nbytes: int = 32):
         self.nbytes = nbytes
         self.exports: list = []
         self.imports: list = []
+
+    def slot_state_rows(self, slot):
+        del slot
+        return ()
 
     def slot_state_bytes(self):
         return self.nbytes
@@ -178,6 +184,13 @@ class _SlotState:
 
     def import_slot_state(self, slot, src, stream, *, admission_id):
         self.imports.append((slot, src, stream, admission_id))
+
+
+class _FakeGeometry(str):
+    """Named geometry stand-in implementing ``batch_uses_kernel_transfer``."""
+
+    def batch_uses_kernel_transfer(self, transfers, *, backend: str) -> bool:
+        return bool(transfers) and backend != "dma"
 
 
 class _WriteBackOp:
@@ -212,7 +225,7 @@ def _transfer(group, source, destination, key=""):
     )
 
 
-def _snapshot_op(op_id, slot, transfers, *, pool_index=1):
+def _snapshot_op(op_id, slot, transfers, *, pool_index=1, source_pinned=False):
     return SnapshotOp(
         op_id=op_id,
         request_id=f"r{op_id}",
@@ -220,6 +233,7 @@ def _snapshot_op(op_id, slot, transfers, *, pool_index=1):
         snapshot_slot=slot,
         transfers=tuple(transfers),
         admission_id=op_id,
+        source_pinned=source_pinned,
     )
 
 
@@ -258,6 +272,7 @@ def _build(
     snapshot_host_gb=3 / 1000,  # 3 pool LCM blocks of 1 MB
     max_retracted=4,
     slot_state=None,
+    io_backend="direct",
 ):
     """A two-tier executor over fakes: mocked storage, geometry, streams, lanes.
 
@@ -268,7 +283,14 @@ def _build(
         slot_state = _SlotState()
     write_stream = Mock(name="write_stream")
     load_stream = Mock(name="load_stream")
-    lane_names = ("ordered", "pinned", "snapshot", "restore_l2", "restore_pool")
+    lane_names = (
+        "ordered",
+        "pinned",
+        "snapshot",
+        "pinned_snapshot",
+        "restore_l2",
+        "restore_pool",
+    )
     if l2_tier:
         lane_names += ("load",)
     lanes = {name: Mock(name=f"{name}_lane") for name in lane_names}
@@ -298,7 +320,9 @@ def _build(
         ]
     )
     geometries = iter(
-        ["l2-geometry", "pool-geometry"] if l2_tier else ["pool-geometry"]
+        [_FakeGeometry("l2-geometry"), _FakeGeometry("pool-geometry")]
+        if l2_tier
+        else [_FakeGeometry("pool-geometry")]
     )
     tracker = Mock()
     tracker.event_sets = [object()]
@@ -332,6 +356,7 @@ def _build(
             executor_module, "HostTransferLane", side_effect=list(lanes.values())
         ),
         patch.object(executor_module, "LayerwiseLoadTracker", return_value=tracker),
+        patch.object(HostCacheExecutor, "_warmup_restore_transfers"),
     ):
         executor = HostCacheExecutor(
             _Pool(layout, shard_counts),
@@ -351,7 +376,7 @@ def _build(
                 else NO_POOL
             ),
             slot_state_exporters=(slot_state,) if slot_state is not None else None,
-            io_backend="direct",
+            io_backend=io_backend,
             huffman_config=None,
             attn_tp_rank=0,
             kvp_rank=rank,
@@ -814,24 +839,33 @@ def test_restore_reads_both_tiers_imports_the_slot_and_acks_once():
         ],
         pool_index=4,
     )
-    finish = Mock()
+    slot_done, finish = Mock(name="slot_done"), Mock(name="finish")
     finish.query.return_value = False
     order = Mock()
     order.attach_mock(executor.load_stream.wait_stream, "wait")
+    order.attach_mock(slot_done.record, "slot_record")
     order.attach_mock(lanes["restore_l2"].start_h2d, "l2")
     order.attach_mock(lanes["restore_pool"].start_h2d, "pool")
-    order.attach_mock(finish.record, "record")
+    order.attach_mock(finish.record, "finish_record")
     tracker = executor._load_trackers[0][0]
     with (
         patch.object(executor_module, "get_is_capture_mode", return_value=False),
-        patch.object(executor_module.device_module, "Event", return_value=finish),
+        patch.object(
+            executor_module.device_module, "Event", side_effect=[slot_done, finish]
+        ),
     ):
         executor.submit_load_backs(
             [op],
             prerequisite_stream="default-stream",
         )
 
-    assert [c[0] for c in order.mock_calls] == ["wait", "l2", "pool", "record"]
+    assert [c[0] for c in order.mock_calls] == [
+        "wait",
+        "slot_record",
+        "l2",
+        "pool",
+        "finish_record",
+    ]
     executor.load_stream.wait_stream.assert_called_once_with("default-stream")
     lanes["restore_l2"].start_h2d.assert_called_once_with(
         [(0, 6, 9), (0, 8, 10)],
@@ -855,7 +889,12 @@ def test_restore_reads_both_tiers_imports_the_slot_and_acks_once():
         (4, slot_state.imports[0][1], executor.load_stream, 9)
     ]
     assert slot_state.imports[0][1].data_ptr() == executor.blob_arena[3].data_ptr()
+    slot_done.record.assert_called_once_with(executor.load_stream)
     finish.record.assert_called_once_with(executor.load_stream)
+    # Cooperative forward fences only the pre-DMA slot-state event, never the DMA tail.
+    coop_stream = Mock(name="coop_stream")
+    executor.fence_pending_transfers(coop_stream)
+    coop_stream.wait_event.assert_called_once_with(slot_done)
     # A restore arms no layerwise fence: the round's load trackers see no load.
     tracker.begin_load.assert_not_called()
     tracker.set_consumers.assert_called_once_with(-1)
@@ -1132,6 +1171,9 @@ def test_completion_queue_releases_in_order_and_drops_on_reset():
 class _CudaSlotState:
     """A two-row owner whose slot state lives on the device."""
 
+    token_derived_slot_state: tuple[str, ...] = ()
+    constant_slot_state: tuple[str, ...] = ()
+
     def __init__(self, rows: int, width: int):
         self.table = torch.zeros((rows, width), dtype=torch.int32, device="cuda")
         self.flag = torch.zeros(rows, dtype=torch.bool, device="cuda")
@@ -1332,44 +1374,185 @@ def _round_trip_two_ranks(io_backend, executors):
 
 def test_multi_op_l2_writeback_and_loadback_preserve_owned_rows():
     """Verify multi-op L2 batches keep this rank's rows in op order per lane."""
-    layout = _layout(8, [("full", 4), ("state", 1)])
-    executor, _, lanes = _build(layout=layout, shard_counts=[2, 1], rank=0)
-
-    wb_op = _WriteBackOp(
+    executor, _, lanes = _build(
+        layout=_layout(8, [("full", 4), ("state", 1)]), shard_counts=[2, 1], rank=0
+    )
+    finish = Mock()
+    finish.query.return_value = True
+    lanes["ordered"].start_d2h.return_value = lanes["pinned"].start_d2h.return_value = (
+        finish
+    )
+    wb = _WriteBackOp(
         [101, 102, 103],
         [[0, 1, 0], [0, 0], [1]],
         [[1, 2, 2], [3, 4], [5]],
         [[3, 2, 4], [5, 6], [6]],
         [False, True, False],
     )
-    finish = Mock()
-    finish.query.return_value = True
-    lanes["ordered"].start_d2h.return_value = finish
-    lanes["pinned"].start_d2h.return_value = finish
+    lb = _LoadBackOp([201, 202], [[0, 1], [0, 0]], [[3, 2], [4, 5]], [[1, 2], [2, 3]])
+    loaded = []
     with (
         patch.object(executor_module.Cache, "WriteBackOp", _WriteBackOp, create=True),
         patch.object(executor_module.Cache, "LoadBackOp", _LoadBackOp, create=True),
         patch.object(executor_module.device_module, "Event", return_value=finish),
-    ):
-        executor.submit_write_backs(
-            [wb_op], prerequisite_stream="s", fence_stream=Mock()
-        )
-        ordered_batch = lanes["ordered"].start_d2h.call_args.args[0]
-        pinned_batch = lanes["pinned"].start_d2h.call_args.args[0]
-        assert ordered_batch == [(0, 1, 2), (1, 2, 2), (1, 5, 6)]
-        assert pinned_batch == [(0, 2, 3)]
-
-        lb_op = _LoadBackOp(
-            [201, 202], [[0, 1], [0, 0]], [[3, 2], [4, 5]], [[1, 2], [2, 3]]
-        )
-        loaded = []
-        with patch.object(
+        patch.object(
             executor,
             "_start_loading",
-            side_effect=lambda op_ids, transfers, **kw: loaded.append(
-                (op_ids, transfers)
-            )
-            or 0,
-        ):
-            executor.submit_load_backs([lb_op], prerequisite_stream="s")
-        assert loaded == [([201, 202], [(0, 1, 2), (0, 2, 3), (1, 2, 2)])]
+            side_effect=lambda ids, rows, **kw: loaded.append((ids, rows)) or 0,
+        ),
+    ):
+        executor.submit_write_backs([wb], prerequisite_stream="s", fence_stream=Mock())
+        executor.submit_load_backs([lb], prerequisite_stream="s")
+    assert lanes["ordered"].start_d2h.call_args.args[0] == [
+        (0, 1, 2),
+        (1, 2, 2),
+        (1, 5, 6),
+    ]
+    assert lanes["pinned"].start_d2h.call_args.args[0] == [(0, 2, 3)]
+    assert loaded == [([201, 202], [(0, 1, 2), (0, 2, 3), (1, 2, 2)])]
+
+
+@pytest.mark.parametrize("io_backend", ["kernel", "direct"])
+def test_source_pinned_snapshot_op_orders_slot_state_before_dma_and_fences_cleanly(
+    io_backend,
+):
+    """Pinned SnapshotOp exports slot state before DMA and fences via fence_pending_transfers."""
+    slot_state = _SlotState()
+    executor, _, lanes = _build(
+        layout=_layout(8, [("full", 4)]),
+        shard_counts=[1],
+        slot_state=slot_state,
+        io_backend=io_backend,
+    )
+    pinned_op = _snapshot_op(
+        51, 1, [_transfer(0, 2, 3)], pool_index=2, source_pinned=True
+    )
+    fence_stream, coop_stream = Mock(name="fence_stream"), Mock(name="coop_stream")
+    events, order = [], []
+
+    def _new_event():
+        ev = Mock(name=f"ev{len(events)}")
+        ev.query.return_value = True
+        ev.record.side_effect = lambda _s, idx=len(events): order.append(f"ev{idx}")
+        events.append(ev)
+        return ev
+
+    orig_export = slot_state.export_slot_state
+    slot_state.export_slot_state = lambda *a, **kw: (
+        order.append("export"),
+        orig_export(*a, **kw),
+    )
+    lanes["pinned_snapshot"].start_d2h.side_effect = lambda *_a, **_kw: order.append(
+        "dma"
+    )
+    with patch.object(executor_module.device_module, "Event", side_effect=_new_event):
+        executor.submit_write_backs(
+            [pinned_op], prerequisite_stream="exec", fence_stream=fence_stream
+        )
+    lanes["snapshot"].start_d2h.assert_not_called()
+    assert lanes["pinned_snapshot"].start_d2h.call_args.args[0] == [(0, 2, 3)]
+    fence_stream.wait_event.assert_not_called()
+    assert [op_id for _, op_id in _acks(executor.poll_results())] == [51]
+
+    executor.fence_pending_transfers(coop_stream)
+    expected_order = (
+        ["export", "ev0", "dma", "ev1"]
+        if io_backend == "direct"
+        else ["export", "dma", "ev0"]
+    )
+    assert order == expected_order
+    coop_stream.wait_event.assert_called_once_with(events[0])
+
+    coop_stream.reset_mock()
+    events.clear()
+    failing = _snapshot_op(
+        52, 1, [_transfer(0, 2, 3)], pool_index=2, source_pinned=True
+    )
+    with (
+        patch.object(
+            slot_state, "export_slot_state", side_effect=RuntimeError("export boom")
+        ),
+        patch.object(executor_module.device_module, "Event", side_effect=_new_event),
+        pytest.raises(RuntimeError, match="export boom"),
+    ):
+        executor.submit_write_backs(
+            [failing], prerequisite_stream="exec", fence_stream=fence_stream
+        )
+    fence_stream.wait_event.assert_not_called()
+    executor.fence_pending_transfers(coop_stream)
+    coop_stream.wait_event.assert_called_once_with(events[0])
+
+
+@pytest.mark.parametrize(
+    ("io_backend", "with_snapshot_kv"),
+    [("direct", False), ("direct", True), ("kernel", False)],
+)
+def test_proactive_pinned_snapshot_fences_slot_state_before_pinned_l2_dma(
+    io_backend, with_snapshot_kv
+):
+    """Pinned slot-state exports and their cooperative fence precede pinned L2 KV."""
+    slot_state = _SlotState()
+    executor, _, lanes = _build(
+        layout=_layout(8, [("full", 4)]),
+        shard_counts=[1],
+        slot_state=slot_state,
+        io_backend=io_backend,
+    )
+    pinned_l2 = _WriteBackOp([61], [[0]], [[1]], [[5]], [True])
+    pinned_snap = _snapshot_op(
+        62,
+        1,
+        [_transfer(0, 2, 3)] if with_snapshot_kv else [],
+        pool_index=2,
+        source_pinned=True,
+    )
+    fence_stream, coop_stream = Mock(name="fence_stream"), Mock(name="coop_stream")
+    events, order = [], []
+
+    def _new_event():
+        ev = Mock(name=f"ev{len(events)}")
+        ev.query.return_value = True
+        ev.record.side_effect = lambda _s, idx=len(events): order.append(f"ev{idx}")
+        events.append(ev)
+        return ev
+
+    l2_finish = Mock(name="l2_finish")
+    l2_finish.query.return_value = True
+    orig_export = slot_state.export_slot_state
+    slot_state.export_slot_state = lambda *a, **kw: (
+        order.append("export"),
+        orig_export(*a, **kw),
+    )
+    lanes["pinned_snapshot"].start_d2h.side_effect = lambda *_a, **_kw: order.append(
+        "snap_kv"
+    )
+    lanes["pinned"].start_d2h.side_effect = lambda *_a, **_kw: (
+        order.append("l2_kv"),
+        l2_finish,
+    )[1]
+
+    with (
+        patch.object(executor_module.Cache, "WriteBackOp", _WriteBackOp, create=True),
+        patch.object(executor_module.device_module, "Event", side_effect=_new_event),
+    ):
+        executor.submit_write_backs(
+            [pinned_l2, pinned_snap],
+            prerequisite_stream="exec",
+            fence_stream=fence_stream,
+        )
+
+    fence_stream.wait_event.assert_not_called()
+    assert _acks(executor.poll_results()) == [
+        ("SnapshotDoneEvent", 62),
+        ("WriteBackDoneEvent", 61),
+    ]
+    executor.fence_pending_transfers(coop_stream)
+    if io_backend == "direct" and not with_snapshot_kv:
+        assert order == ["export", "ev0", "l2_kv"]
+        coop_stream.wait_event.assert_called_once_with(events[0])
+    elif io_backend == "direct" and with_snapshot_kv:
+        assert order == ["export", "ev0", "snap_kv", "ev1", "l2_kv"]
+        coop_stream.wait_event.assert_called_once_with(events[0])
+    else:
+        assert order == ["export", "ev0", "l2_kv"]
+        coop_stream.wait_event.assert_called_once_with(l2_finish)

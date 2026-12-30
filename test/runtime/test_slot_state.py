@@ -1245,3 +1245,33 @@ def test_deepseek_v41_slot_tables_slot_state_is_complete_and_invalidates_on_impo
     st2 = backend.prepare_incremental_decode_tables(op2, [77])
     assert st2[R1].slot_table[3, :3].tolist() == [10, 99, 12]
     assert st2[R2].slot_table[3, :2].tolist() == [20, 88]
+
+
+def test_dspark_export_slot_state_fresh_admission_packs_on_cpu_without_gpu_kernel(
+    monkeypatch,
+) -> None:
+    """Adaptive DSpark fresh-admission export fills +inf on CPU without touching
+    the transfer stream or mutating the slot's existing confidence row."""
+    drafter = _v41_confidence_drafter(monkeypatch)
+    assert drafter.confidence_scores is not None
+    width = drafter.confidence_scores.shape[1]
+    row_values = torch.arange(1, width + 1, dtype=torch.float32)
+    drafter.confidence_scores[1].copy_(row_values)
+    drafter._confidence_admission_ids[1] = 20
+
+    layout = SlotStateLayout([drafter])
+
+    # Passing a sentinel stream verifies fresh-admission export never enters
+    # device_module.stream(stream) (which would fail on a non-stream object).
+    fresh_img = torch.zeros(layout.nbytes, dtype=torch.uint8)
+    drafter.export_slot_state(1, fresh_img, object(), admission_id=99)
+    decoded_fresh = fresh_img[: drafter.confidence_scores[1].nbytes].view(torch.float32)
+    assert torch.isposinf(decoded_fresh).all()
+    assert torch.equal(drafter.confidence_scores[1], row_values)
+
+    matched_img = torch.zeros(layout.nbytes, dtype=torch.uint8)
+    drafter.export_slot_state(1, matched_img, None, admission_id=20)
+    decoded_matched = matched_img[: drafter.confidence_scores[1].nbytes].view(
+        torch.float32
+    )
+    assert torch.equal(decoded_matched, row_values)

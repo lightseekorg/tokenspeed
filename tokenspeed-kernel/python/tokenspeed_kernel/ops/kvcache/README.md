@@ -51,20 +51,27 @@ it to rounding only.
 the row count. A prefill writes as many rows as it commits, so under kernel
 warmup (`warm_variants`) one write compiles every shape.
 
-## Range clearing
+## Range clearing and copying
 
-`kvcache.zero_byte_ranges` dispatches by physical placement. Device allocations
-use the original Triton helper; pinned host allocations use
-`cute_dsl_zero_host_byte_ranges` on the execution device's current stream. CPU
-arenas clear synchronously. Host callers retain backing storage until stream
-completion, including before a CPU read. Offsets are relative to the tensor view;
-the CuTe kernel uses int64 byte addressing and a bounded grid that strides each
-range, preserving unaligned tails and neighboring bytes. Range counts, lengths,
-and pointers are dynamic arguments and do not trigger new compilations.
+`kvcache.zero_byte_ranges` and `kvcache.copy_byte_ranges` dispatch by physical
+placement. Device allocations clear via Triton (`copy_byte_ranges` requires host
+storage); pinned host allocations dispatch through the kernel registry
+(`zero_host_byte_ranges` / `copy_host_byte_ranges`, implemented on NVIDIA SM90+
+by `cute_dsl_zero_host_byte_ranges` and `cute_dsl_copy_host_byte_ranges`) on
+the execution device's current stream; CPU execution runs synchronously.
+`kvcache.supports_host_byte_ops(device)` queries the registry for GPU-driven
+host range support without vendor branching in runtime callers. Host callers
+retain backing storage until stream completion, including before a CPU read.
+Offsets are relative to the tensor view; `copy_byte_ranges` validates once at
+the boundary that all destinations are mutually disjoint and disjoint from all
+sources within a wave. The CuTe kernels share a 64-bit strided-CTA launcher
+with 16-byte `Uint128` vectorization when aligned and 1-byte `Uint8` fallback
+otherwise, preserving neighboring bytes and avoiding recompilation across range
+counts, lengths, and pointers.
 
-This scheduler/lifecycle operation consumes a CPU range list outside CUDA graph
-capture. Capturing it fails explicitly rather than retaining a temporary pinned
-metadata pointer in a graph. Model forward graph replay is unchanged.
+These scheduler/lifecycle operations consume CPU range lists outside CUDA graph
+capture. Capturing them fails explicitly rather than retaining temporary pinned
+metadata pointers in a graph. Model forward graph replay is unchanged.
 
 ## Sparse KV offloading
 
@@ -201,6 +208,31 @@ so moving a slice within a request-index buffer does not compile another kernel.
 a slot resolves to its page at the field's page stride, then its row at the
 row stride. K and V keep separate pointers and strides so sibling fields
 and padding remain untouched.
+
+## Host cache transfer backends (`hybrid` and NVIDIA CUDA DMA)
+
+`host_transfer.transfer_cache_blocks` supports `backend="hybrid"` in addition
+to `"auto"` (mapped-Host Triton on GPU, staged SDMA on Ascend NPU) and `"dma"`:
+
+* `build_host_transfer_geometry` precomputes `hybrid_dma_group_ids` for cache
+  groups whose largest field payload is at least `HYBRID_DMA_FIELD_BYTES_THRESHOLD`
+  (256 KiB). Under `backend="hybrid"`, `resolve_backend` routes large-slab-only
+  batches to `"dma"`, small-field-only batches (or geometries with no DMA
+  groups) to `"auto"` (preserving `layer_ready=True` on NVIDIA), and mixed
+  batches to `"hybrid"` where Copy Engine DMA handles large slabs while
+  mapped-Host Triton (with DMA groups emptied in the committed group-offset
+  table, reusing `geometry.device_rows`) or NPU staged SDMA handles small
+  fields. Mixed `hybrid` uses per-layer completion events and rejects
+  `layer_ready_flags`.
+* Adjacent DMA ranges on the same buffer are coalesced without crossing live
+  `host_chunk_boundaries` (the `host_buffer`-relative interior boundaries of
+  active `cudaHostRegister` chunks, queried at transfer time so sleep/wake
+  re-registration stays consistent; when omitted, coalescing stays within each
+  Host LCM block).
+* On NVIDIA GPUs, `thirdparty/cuda/memcpy.py` dispatches coalesced DMA spans
+  through `cuda.bindings.runtime` (`cudaMemcpyBatchAsync` on CUDA 12.8+ with
+  cached attributes and automatic downgrade to `cudaMemcpyAsync` on older
+  drivers).
 
 ## Ascend NPU host cache transfers
 

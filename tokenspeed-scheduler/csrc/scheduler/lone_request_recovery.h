@@ -50,6 +50,7 @@
 
 namespace tokenspeed {
 
+class PendingHostCopies;
 class StagedCacheProgress;
 
 // What the scheduler does for a request no other one holds pages beside
@@ -103,14 +104,16 @@ public:
 
     // A first chunk whose last Admit just failed with `prefix` and `demands`:
     // LoneRequestAdmission::Admit, then the compaction and its retry.
-    std::optional<AdmissionOutcome> AdmitFirstChunk(ExecutionPlan& plan, const Request& request, PrefixProbe prefix,
+    std::optional<AdmissionOutcome> AdmitFirstChunk(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                    const Request& request, PrefixProbe prefix,
                                                     std::span<const GroupDemand> demands,
                                                     std::optional<CopyInPoint> copy_in_point);
     // A later chunk or a decode whose ordinary admission just failed:
     // LoneRequestAdmission::Admit, then the compaction and its retry, and when nothing
     // admits, the completed pages published first (committing `staged`).
-    std::optional<AdmissionOutcome> AdmitStep(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,
-                                              std::span<const GroupDemand> demands, const RequestProgress& progress,
+    std::optional<AdmissionOutcome> AdmitStep(ExecutionPlan& plan, PendingHostCopies& host_copies, Request& request,
+                                              StagedCacheProgress& staged, std::span<const GroupDemand> demands,
+                                              const RequestProgress& progress,
                                               std::optional<CopyInPoint> copy_in_point);
     // A restore whose CacheCoordinator::Restore just failed:
     // LoneRequestAdmission::Restore.
@@ -123,19 +126,21 @@ private:
     bool alone(const Request& request) const;
     bool hasPendingSharedL2Stores() const;
     // Records an admission's pages on the plan when it succeeded; returns the outcome.
-    AdmissionOutcome record(ExecutionPlan& plan, AdmissionOutcome outcome);
+    AdmissionOutcome record(ExecutionPlan& plan, PendingHostCopies& host_copies, std::span<const GroupDemand> demands,
+                            AdmissionOutcome outcome);
     // The compaction for the admission `retry` repeats: gathers the request's
     // blocks, records the moves on the plan, marks the plan and retries once.
     template <typename Retry>
-    std::optional<AdmissionOutcome> compactAndRetry(ExecutionPlan& plan, const Request& request, PrefixProbe&& prefix,
+    std::optional<AdmissionOutcome> compactAndRetry(ExecutionPlan& plan, PendingHostCopies& host_copies,
+                                                    const Request& request, PrefixProbe&& prefix,
                                                     std::span<const GroupDemand> demands,
                                                     const RequestProgress& progress,
                                                     std::span<std::vector<CacheBlockRef>> copy_in_blocks,
                                                     std::optional<CopyInPoint> copy_in_point, const Retry& retry);
     // Publishes the request's completed pages ahead of a step that does not
     // fit, so the next plan's compaction can move them, and commits `staged`.
-    void publishCompletedPagesFirst(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,
-                                    const RequestProgress& progress);
+    void publishCompletedPagesFirst(ExecutionPlan& plan, PendingHostCopies& host_copies, Request& request,
+                                    StagedCacheProgress& staged, const RequestProgress& progress);
 
     CacheCoordinator& coordinator_;
     const TierTransferManager& tier_transfers_;

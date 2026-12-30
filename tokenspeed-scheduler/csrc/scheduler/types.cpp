@@ -143,6 +143,9 @@ void SchedulerConfig::Validate() const {
     if (retraction_parent_reserve < 0) {
         throw std::invalid_argument("Scheduler: retraction_parent_reserve must be >= 0");
     }
+    if (host_affinity_threshold_pages < 1) {
+        throw std::invalid_argument("Scheduler: host_affinity_threshold_pages must be >= 1");
+    }
     if (retraction_parent_reserve > 0) {
         if (!HasHostPool()) {
             throw std::invalid_argument("Scheduler: retraction_parent_reserve requires a Host pool");
@@ -488,6 +491,19 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: debug_force_retraction_max_per_request (--debug-force-retraction-max-per-request) "
             "must be positive and requires a nonzero --debug-force-retraction-interval");
+    }
+    if (async_retract_device_headroom_parents < 0) {
+        throw std::invalid_argument("Scheduler: async_retract_device_headroom_parents must be >= 0");
+    }
+    if (async_retract_device_headroom_parents > 0) {
+        if (!HasRetractionSnapshots()) {
+            throw std::invalid_argument(
+                "Scheduler: async_retract_device_headroom_parents requires retraction snapshots to be enabled");
+        }
+        if (async_retract_device_headroom_parents >= device_allocator.NumUsableBlocks()) {
+            throw std::invalid_argument(
+                "Scheduler: async_retract_device_headroom_parents must be less than usable Device LCM blocks");
+        }
     }
     if (prefill_decode_interval < 0) {
         throw std::invalid_argument("Scheduler: prefill_decode_interval (--prefill-decode-interval) must be >= 0");

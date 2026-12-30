@@ -84,6 +84,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     ForwardMode,
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.slot_state import pack_slot_rows
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_SWA_GROUP_ID,
     V41_WINDOW_SIZE,
@@ -476,12 +477,17 @@ class DeepseekV41DSpark(BaseDrafter):
             self.confidence_scores is not None
             and self._confidence_admission_ids[slot] != admission_id
         ):
-            from tokenspeed.runtime.execution.slot_state import pack_slot_rows
-
+            # A remote admission can be retracted before its first forward.
+            # Fill the host image directly on CPU so the export never races
+            # the transfer stream or leaves an unfenced GPU temporary in flight.
             pack_slot_rows(
-                [torch.full_like(self.confidence_scores[slot], float("inf"))],
+                [
+                    torch.full_like(
+                        self.confidence_scores[slot], float("inf"), device="cpu"
+                    )
+                ],
                 out,
-                stream,
+                None,
             )
         else:
             super().export_slot_state(slot, out, stream, admission_id=admission_id)

@@ -798,6 +798,7 @@ class DeviceHandle:
             for group_id, pairs in execution_plan.pages_to_copy_arrays().items()
             if len(pairs)
         }
+        compacted_slots = tuple(execution_plan.host_compacted_request_slots)
         # The plan lists every group, empty or not; only groups with pages
         # are work, so an idle round launches no zeroing.
         pages = {
@@ -819,6 +820,7 @@ class DeviceHandle:
         if (
             cache_ops
             or copies
+            or compacted_slots
             or pages
             or folds
             or fence is not None
@@ -907,12 +909,11 @@ class DeviceHandle:
                 self._state_commits.push(committed, done)
         if pages:
             executor.zero_cache_pages(pages)
+        restore_slots = [
+            int(op.request_pool_index) for op in cache_ops if isinstance(op, RestoreOp)
+        ]
         offload_reset_slots = sorted(
-            {
-                int(op.request_pool_index)
-                for op in cache_ops
-                if isinstance(op, RestoreOp) and int(op.request_pool_index) > 0
-            }
+            {int(slot) for slot in (*compacted_slots, *restore_slots) if int(slot) > 0}
         )
         if (
             offload_reset_slots
@@ -2100,8 +2101,7 @@ def _capture_serving_graphs(
     device_module.empty_cache()
     after = device_module.memory_reserved() - device_module.memory_allocated()
     logger.info(
-        f"post-capture allocator cache: {before / 2**30:.2f} -> "
-        f"{after / 2**30:.2f} GiB"
+        f"post-capture allocator cache: {before / 2**30:.2f} -> {after / 2**30:.2f} GiB"
     )
     # Tuning and capture draw from the generator; this is the state startup leaves.
     set_random_seed(48)
@@ -2408,11 +2408,13 @@ def _retraction_pool_request(
         if (
             server_args.debug_force_retraction_interval != 0
             or server_args._retraction_snapshot_max_requests_explicit
+            or server_args.async_retract_device_headroom_parents > 0
         ):
             raise ValueError(
                 "This model recipe resolved coupled KV offloading (no independent "
-                "Host groups); --retraction-snapshot-max-requests and "
-                "--debug-force-retraction-interval are unsupported without "
+                "Host groups); --retraction-snapshot-max-requests, "
+                "--debug-force-retraction-interval and "
+                "--async-retract-device-headroom-parents are unsupported without "
                 "independent Host groups."
             )
         return RetractionPoolRequest(
@@ -2466,6 +2468,9 @@ def _retraction_pool_request(
                 model, contract.group_specs, max_context_len
             )
         else:
+            # With L2 off on unified HostPool, every Device-primary group's full
+            # single-request pages must fit in the retraction reserve (CapacityModel
+            # skips primary_tier=Host groups automatically).
             has_device_primary = any(
                 spec.group_id not in independent_ids for spec in contract.group_specs
             )

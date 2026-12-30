@@ -88,8 +88,50 @@ PairedBlocks acquireCopyIns(BlockPool& pool, std::uint32_t group_id, const Group
     return paired;
 }
 
-void evictPlannedHostVictims(CacheStore& store, CacheEvictor& evictor, std::span<const VictimSet> host_victims,
-                             const char* error_message) {
+// Reserves enough empty HostPool parents for group `group_index`'s remaining
+// unrestricted growth and any later Host-primary groups in the same operation
+// so Request-Affinity dedicated parents never starve them.
+std::int32_t spareEmptyHostParents(const CacheStore& store, std::size_t group_index,
+                                   std::int64_t self_unrestricted_blocks,
+                                   std::span<const BlockPlacementDemand> host_demands) {
+    const BlockPool& host_pool = *store.HostPool();
+    const std::uint32_t self_id = store.Groups()[group_index].Id();
+    const auto self_free = host_pool.FreeSlotsByBucket(self_id);
+    const std::vector<std::int64_t> zero_by_bucket(self_free.size(), 0);
+    std::int64_t required =
+        ParentsNeededForBuckets(zero_by_bucket, self_free, self_unrestricted_blocks, host_pool.Packing(self_id));
+    for (std::size_t j = group_index + 1; j < store.Groups().size(); ++j) {
+        if (!store.IsHostPrimary(j)) {
+            continue;
+        }
+        const std::uint32_t id = store.Groups()[j].Id();
+        required += ParentsNeededForBuckets(host_demands[j].blocks_by_bucket, host_pool.FreeSlotsByBucket(id),
+                                            host_demands[j].any_bucket_blocks, host_pool.Packing(id));
+    }
+    const std::int64_t effective_empty = host_pool.NumEffectiveEmptyLcmBlocks();
+    return CheckedInt32(std::max<std::int64_t>(0, effective_empty - required));
+}
+
+void acquireGroupBlocks(CacheStore& store, std::size_t group_index, BlockTable& table, const AcquirePlan& acquire_plan,
+                        PairedBlocks&& paired, std::span<const BlockPlacementDemand> host_demands,
+                        const char* failure_message) {
+    BlockPool& primary_pool = store.PrimaryPool(group_index);
+    GroupAllocator& allocator = store.Groups()[group_index].Allocator();
+    bool acquired = false;
+    if (store.IsHostPrimary(group_index)) [[unlikely]] {
+        const std::int64_t self_unrestricted =
+            std::max<std::int64_t>(0, acquire_plan.num_blocks - static_cast<std::int64_t>(paired.blocks.size()));
+        const std::int32_t spare = spareEmptyHostParents(store, group_index, self_unrestricted, host_demands);
+        acquired = allocator.AcquireWithAffinity(primary_pool, table, acquire_plan, paired.first_slot,
+                                                 std::move(paired.blocks), store.HostAffinityThresholdPages(), spare);
+    } else {
+        acquired = allocator.Acquire(primary_pool, table, acquire_plan, paired.first_slot, std::move(paired.blocks));
+    }
+    FatalCheck(acquired, failure_message);
+}
+
+void evictPlannedHostVictims(const CacheStore& store, CacheEvictor& evictor, std::span<const VictimSet> host_victims,
+                             const char* pinned_message) {
     if (host_victims.empty()) [[likely]] {
         return;
     }
@@ -100,7 +142,7 @@ void evictPlannedHostVictims(CacheStore& store, CacheEvictor& evictor, std::span
             if (store.Groups()[member.group_id].Index().Contains(*host_pool, member.location)) {
                 FatalCheck(evictor.EvictHostCachedBlock(member.group_id, member.location,
                                                         &CacheEvictor::HostEvictionStats::lru),
-                           error_message);
+                           pinned_message);
             }
         }
     }
@@ -154,7 +196,8 @@ AdmissionPlanOutcome planAdmissionWith(
     return AdmissionPlan{.prefix = std::move(prefix),
                          .member_resource = std::move(member_resource),
                          .eviction = std::move(decisions->eviction),
-                         .copy_ins = std::move(decisions->copy_ins)};
+                         .copy_ins = std::move(decisions->copy_ins),
+                         .host_block_demands = std::move(decisions->host_block_demands)};
 }
 
 AdmissionOutcome CacheCoordinator::Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
@@ -263,7 +306,11 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         .state_prefix_cached = state_prefix_cached,
         .access_epoch = access_epoch,
         .new_page_ids = std::vector<std::vector<std::int32_t>>(store_.Groups().size()),
+        .host_new_block_slots =
+            std::vector<std::vector<std::int32_t>>(store_.HasHostPrimaryGroups() ? store_.Groups().size() : 0),
         .pages_to_copy = std::vector<std::vector<std::pair<std::int32_t, std::int32_t>>>(store_.Groups().size()),
+        .host_copies =
+            std::vector<std::vector<HostBlockCopy>>(store_.HasHostPrimaryGroups() ? store_.Groups().size() : 0),
         .state_checkpoint_blocks = std::vector<CacheBlockRef>(store_.Groups().size()),
         .copy_in_blocks = std::vector<std::vector<CacheBlockRef>>(copy_in_point ? store_.Groups().size() : 0),
         .session_access = std::move(session_access),
@@ -318,6 +365,20 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         return landed_tokens > 0 &&
                static_cast<std::int64_t>(slot + 1) * store_.Geometry()[i].BlockGranularity() <= landed_tokens;
     };
+    const auto record_copy = [&](std::size_t i, std::int32_t slot, const CacheBlockRef& source,
+                                 const CacheBlockRef& destination) {
+        const GroupAllocator& allocator = store_.Groups()[i].Allocator();
+        const std::int32_t src_page = allocator.ResolveCacheBlockId(*source);
+        const std::int32_t dst_page = allocator.ResolveCacheBlockId(*destination);
+        if (store_.IsHostPrimary(i)) {
+            result.host_copies[i].push_back(HostBlockCopy{.source_page = src_page,
+                                                          .destination_page = dst_page,
+                                                          .source_generation = source->Generation(),
+                                                          .table_slot = slot});
+        } else {
+            result.pages_to_copy[i].emplace_back(src_page, dst_page);
+        }
+    };
     // Gives a hitter's table a private block in `slot`: a copy of the shared
     // block there (copy-on-write), or a fresh one where the slot was a hole,
     // zeroed unless the peer's landing fills it.
@@ -326,11 +387,14 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         GroupAllocator& allocator = store_.Groups()[i].Allocator();
         const CacheBlockRef replaced = allocator.SwapInFreshBlock(store_.PrimaryPool(i), table, slot, available_tokens,
                                                                   /*destination=*/std::nullopt);
-        const std::int32_t destination = allocator.ResolveCacheBlockId(*table.Blocks()[static_cast<std::size_t>(slot)]);
+        const CacheBlockRef& destination = table.Blocks()[static_cast<std::size_t>(slot)];
         if (replaced) {
-            result.pages_to_copy[i].emplace_back(allocator.ResolveCacheBlockId(*replaced), destination);
+            record_copy(i, slot, replaced, destination);
         } else if (!landed_whole(i, slot)) {
-            result.new_page_ids[i].push_back(destination);
+            result.new_page_ids[i].push_back(allocator.ResolveCacheBlockId(*destination));
+            if (store_.IsHostPrimary(i)) {
+                result.host_new_block_slots[i].push_back(slot);
+            }
         }
     };
     // Phase A: Evict planned HostPool victims before Device write-back or
@@ -367,20 +431,20 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
             paired = acquireCopyIns(primary_pool, store_.Groups()[i].Id(), store_.Groups()[i].Allocator(), table,
                                     plan.copy_ins[i], slots.first, result.copy_in_blocks[i]);
         }
+        const AcquirePlan acquire_plan = store_.Geometry()[i].PlanAcquire(table, demand);
         const std::int32_t first_new_block = table.NumBlocks();
-        const bool acquired =
-            store_.Groups()[i].Allocator().Acquire(primary_pool, table, store_.Geometry()[i].PlanAcquire(table, demand),
-                                                   paired.first_slot, std::move(paired.blocks));
-        FatalCheck(acquired, "admission plan no longer fits the block pool");
+        acquireGroupBlocks(store_, i, table, acquire_plan, std::move(paired), plan.host_block_demands,
+                           "admission plan no longer fits the block pool");
         _assert(demand.landed_tokens == 0 || std::holds_alternative<DenseGrowth>(demand.extent),
                 "a remote landing's extent is a dense growth");
         const std::span<const CacheBlockRef> blocks = table.Blocks();
         for (std::int32_t block = first_new_block; block < table.NumBlocks(); ++block) {
-            if (!blocks[static_cast<std::size_t>(block)] || landed_whole(i, block)) {
+            const CacheBlockRef& ref = blocks[static_cast<std::size_t>(block)];
+            if (!ref || landed_whole(i, block)) {
                 continue;
             }
-            result.new_page_ids[i].push_back(
-                store_.Groups()[i].Allocator().ResolveCacheBlockId(*blocks[static_cast<std::size_t>(block)]));
+            result.new_page_ids[i].push_back(store_.Groups()[i].Allocator().ResolveCacheBlockId(*ref));
+            result.host_new_block_slots[i].push_back(block);
         }
     }
 
@@ -488,9 +552,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
                 }
                 const CacheBlockRef published =
                     allocator.SwapInBlock(table, slot, std::move(held[static_cast<std::size_t>(slot - slots.first)]));
-                result.pages_to_copy[i].emplace_back(
-                    allocator.ResolveCacheBlockId(*published),
-                    allocator.ResolveCacheBlockId(*table.Blocks()[static_cast<std::size_t>(slot)]));
+                record_copy(i, slot, published, table.Blocks()[static_cast<std::size_t>(slot)]);
             }
             held.clear();  // the unused ones go back
         }
@@ -580,22 +642,21 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
             paired = acquireCopyIns(primary_pool, store_.Groups()[i].Id(), store_.Groups()[i].Allocator(),
                                     *demand.table, plan.copy_ins[i], slots.first, result.copy_in_blocks[i]);
         }
+        const AcquirePlan acquire_plan = store_.Geometry()[i].PlanAcquire(*demand.table, demand);
         const std::int32_t first_new_block = demand.table->NumBlocks();
-        const bool acquired = store_.Groups()[i].Allocator().Acquire(
-            primary_pool, *demand.table, store_.Geometry()[i].PlanAcquire(*demand.table, demand), paired.first_slot,
-            std::move(paired.blocks));
-        FatalCheck(acquired, "admission plan no longer fits the block pool");
+        acquireGroupBlocks(store_, i, *demand.table, acquire_plan, std::move(paired), plan.host_block_demands,
+                           "admission plan no longer fits the block pool");
         // Only a dense table's slots are block-aligned to the prompt the way
         // landed_whole assumes.
         _assert(demand.landed_tokens == 0 || std::holds_alternative<DenseGrowth>(demand.extent),
                 "a remote landing's extent is a dense growth");
         const std::span<const CacheBlockRef> blocks = demand.table->Blocks();
         for (std::int32_t block = first_new_block; block < demand.table->NumBlocks(); ++block) {
-            if (!blocks[static_cast<std::size_t>(block)] || landed_whole(i, block)) {
+            const CacheBlockRef& ref = blocks[static_cast<std::size_t>(block)];
+            if (!ref || landed_whole(i, block)) {
                 continue;
             }
-            result.new_page_ids[i].push_back(
-                store_.Groups()[i].Allocator().ResolveCacheBlockId(*blocks[static_cast<std::size_t>(block)]));
+            result.new_page_ids[i].push_back(store_.Groups()[i].Allocator().ResolveCacheBlockId(*ref));
         }
     }
     return result;
@@ -773,7 +834,11 @@ AdmissionOutcome CacheCoordinator::restore(const RetractionImage& image, std::sp
     AdmissionResult result{
         .access_epoch = request_access_epoch,
         .new_page_ids = std::vector<std::vector<std::int32_t>>(store_.Groups().size()),
+        .host_new_block_slots =
+            std::vector<std::vector<std::int32_t>>(store_.HasHostPrimaryGroups() ? store_.Groups().size() : 0),
         .pages_to_copy = std::vector<std::vector<std::pair<std::int32_t, std::int32_t>>>(store_.Groups().size()),
+        .host_copies =
+            std::vector<std::vector<HostBlockCopy>>(store_.HasHostPrimaryGroups() ? store_.Groups().size() : 0),
         .copy_in_blocks = std::vector<std::vector<CacheBlockRef>>(copy_in_point ? store_.Groups().size() : 0),
     };
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
@@ -787,8 +852,12 @@ AdmissionOutcome CacheCoordinator::restore(const RetractionImage& image, std::sp
             for (const ImageSlot& slot : shape.slots) {
                 const CacheBlockRef& destination = table.Blocks()[static_cast<std::size_t>(slot.slot_index)];
                 if (destination != slot.block) {
-                    result.pages_to_copy[i].emplace_back(allocator.ResolveCacheBlockId(*slot.block),
-                                                         allocator.ResolveCacheBlockId(*destination));
+                    result.host_copies[i].push_back(HostBlockCopy{
+                        .source_page = allocator.ResolveCacheBlockId(*slot.block),
+                        .destination_page = allocator.ResolveCacheBlockId(*destination),
+                        .source_generation = slot.block->Generation(),
+                        .table_slot = slot.slot_index,
+                    });
                 }
             }
         } else {
@@ -831,15 +900,19 @@ AdmissionOutcome CacheCoordinator::restore(const RetractionImage& image, std::sp
             paired = acquireCopyIns(primary_pool, store_.Groups()[i].Id(), allocator, table, plan.copy_ins[i],
                                     slots.first, result.copy_in_blocks[i]);
         }
+        const AcquirePlan acquire_plan = store_.Geometry()[i].PlanAcquire(table, demands[i]);
         // Only the reserve appended beyond the imaged shape is fresh, unfilled
         // memory for the plan to zero.
         const std::int32_t first_new_block = table.NumBlocks();
-        FatalCheck(allocator.Acquire(primary_pool, table, store_.Geometry()[i].PlanAcquire(table, demands[i]),
-                                     paired.first_slot, std::move(paired.blocks)),
-                   "restore plan no longer fits the block pool");
+        acquireGroupBlocks(store_, i, table, acquire_plan, std::move(paired), plan.host_block_demands,
+                           "restore plan no longer fits the block pool");
         const std::span<const CacheBlockRef> blocks = table.Blocks();
         for (std::int32_t block = first_new_block; block < table.NumBlocks(); ++block) {
-            result.new_page_ids[i].push_back(allocator.ResolveCacheBlockId(*blocks[static_cast<std::size_t>(block)]));
+            const CacheBlockRef& ref = blocks[static_cast<std::size_t>(block)];
+            result.new_page_ids[i].push_back(allocator.ResolveCacheBlockId(*ref));
+            if (store_.IsHostPrimary(i)) {
+                result.host_new_block_slots[i].push_back(block);
+            }
         }
     }
     return result;

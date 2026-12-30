@@ -903,6 +903,7 @@ class TestGroupAwareWireTest:
             device_rows=object(),
             layer_slices=((0, 2), (2, 1)),
             num_field_rows=3,
+            batch_uses_kernel_transfer=lambda *_args, **_kwargs: True,
         )
         executor._prefix = executor_module.RawPrefix(
             executor.layout,
@@ -1400,6 +1401,7 @@ class TestGroupAwareWireTest:
             host_lcm_block_bytes=24,
             num_host_lcm_blocks=3,
             host_buffer="host",
+            host_chunk_boundaries=(),
         )
         unbound_geometry = Mock()
         bound_geometry = object()
@@ -1482,6 +1484,7 @@ class TestGroupAwareWireTest:
             num_host_lcm_blocks=3,
             num_device_lcm_blocks=11,
             num_device_buffers=2,
+            host_chunk_boundaries=(),
         )
         unbound_geometry.bind.assert_called_once_with(device, non_blocking=False)
         assert (executor._transfer_geometry) is (bound_geometry)
@@ -1514,6 +1517,7 @@ class TestGroupAwareWireTest:
             host_lcm_block_bytes=64,
             num_host_lcm_blocks=2,
             host_buffer="host",
+            host_chunk_boundaries=(),
         )
         tracker = Mock()
         tracker.event_sets = [object()]
@@ -1915,6 +1919,7 @@ class TestHostMemoryShareTest:
             host_lcm_block_bytes=host_lcm_block_bytes,
             num_host_lcm_blocks=0,
             host_buffer="host",
+            host_chunk_boundaries=(),
         )
         tracker = Mock()
         tracker.event_sets = [object()]
@@ -2891,7 +2896,6 @@ class TestCompactHostParentTest:
 
 
 class TestL3FlatKvExecutorTest:
-
     def test_load_with_every_row_owned_elsewhere_acks_without_h2d(self):
         try:
             from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
@@ -3122,6 +3126,7 @@ class TestCompactLayoutRoundTripTest:
             request_pool_index=1,
             snapshot_slot=1,
             transfers=transfers,
+            source_pinned=False,
         )
         executor.submit_write_backs(
             [snap], prerequisite_stream=stream, fence_stream=stream
@@ -3893,6 +3898,7 @@ class TestCompactLayoutRoundTripTest:
                 request_pool_index=1,
                 snapshot_slot=1,
                 transfers=(CacheTransfer(0, 1, 1, "", 0),),
+                source_pinned=False,
             )
             executor.submit_write_backs(
                 [snap],

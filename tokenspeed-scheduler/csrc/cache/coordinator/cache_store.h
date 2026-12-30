@@ -143,16 +143,16 @@ public:
     CacheTier PrimaryTier(std::size_t group_index) const noexcept { return groups_[group_index].Spec().primary_tier; }
     bool IsHostPrimary(std::size_t group_index) const noexcept { return PrimaryTier(group_index) == CacheTier::kHost; }
     bool HasHostPrimaryGroups() const noexcept { return metadata_.has_host_primary_groups; }
-    BlockPool& PrimaryPool(std::size_t group_index) {
+    BlockPool& PrimaryPool(std::size_t group_index) noexcept {
         if (IsHostPrimary(group_index)) {
-            _assert(host_pool_ != nullptr, "Host-primary group requires a Host BlockPool");
+            FatalCheck(host_pool_ != nullptr, "Host-primary group requires a Host pool");
             return *host_pool_;
         }
         return pool_;
     }
-    const BlockPool& PrimaryPool(std::size_t group_index) const {
+    const BlockPool& PrimaryPool(std::size_t group_index) const noexcept {
         if (IsHostPrimary(group_index)) {
-            _assert(host_pool_ != nullptr, "Host-primary group requires a Host BlockPool");
+            FatalCheck(host_pool_ != nullptr, "Host-primary group requires a Host pool");
             return *host_pool_;
         }
         return pool_;
@@ -168,6 +168,12 @@ public:
     bool UsesUnifiedHostSnapshotPool() const noexcept {
         return snapshot_pool_ != nullptr && snapshot_pool_ == host_pool_;
     }
+    static constexpr std::int32_t kDefaultHostAffinityThresholdPages = 32;
+    void SetHostAffinityThresholdPages(std::int32_t threshold) {
+        _assert(threshold >= 1, "host_affinity_threshold_pages must be >= 1");
+        host_affinity_threshold_pages_ = threshold;
+    }
+    std::int32_t HostAffinityThresholdPages() const noexcept { return host_affinity_threshold_pages_; }
     // The Device parents request tables hold. Admit and Restore bind every
     // Device-primary table they fill to it.
     ActiveParents& ActiveParentGauge() { return active_parents_; }
@@ -176,9 +182,9 @@ public:
     const ActiveParents* HostActiveParentGauge() const noexcept {
         return host_active_parents_ ? &*host_active_parents_ : nullptr;
     }
-    ActiveParents& ActiveParentGaugeForGroup(std::size_t group_index) {
+    ActiveParents& ActiveParentGaugeForGroup(std::size_t group_index) noexcept {
         if (IsHostPrimary(group_index)) {
-            _assert(host_active_parents_.has_value(), "Host-primary group requires a Host ActiveParents gauge");
+            FatalCheck(host_active_parents_.has_value(), "Host-primary group requires a Host active-parent gauge");
             return *host_active_parents_;
         }
         return active_parents_;
@@ -475,6 +481,7 @@ private:
     std::optional<ActiveParents> host_active_parents_;
     CacheMutationSink mutation_sink_;
     std::int32_t disk_cleaning_min_tokens_{0};
+    std::int32_t host_affinity_threshold_pages_{kDefaultHostAffinityThresholdPages};
     std::uint64_t qualifying_host_inserts_{0};
     std::uint64_t repair_host_inserts_{0};
 };

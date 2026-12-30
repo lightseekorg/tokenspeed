@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -236,6 +237,22 @@ struct SnapshotRetractEvent : InvalidTransitionHandler<SnapshotRetractEvent> {
           blob_slot_{std::move(blob_slot)},
           image_stores_{std::move(image_stores)} {}
 
+    // Source-pinned async retraction: the caller already moved the victim's
+    // ReqPoolIndex into TierTransferManager and passes the captured slot
+    // identity explicitly.
+    SnapshotRetractEvent(CacheCoordinator* coordinator, std::int64_t epoch, bool resumes_generation,
+                         RetractionImage image, std::vector<std::int32_t> kv_event_tails,
+                         std::shared_ptr<SnapshotSlotIndex> blob_slot, std::vector<StoreWait> image_stores,
+                         std::int32_t previous_slot, std::uint64_t previous_slot_generation)
+        : coordinator_{coordinator},
+          epoch_{epoch},
+          resumes_generation_{resumes_generation},
+          image_{std::move(image)},
+          kv_event_tails_{std::move(kv_event_tails)},
+          blob_slot_{std::move(blob_slot)},
+          image_stores_{std::move(image_stores)},
+          captured_slot_{std::pair{previous_slot, previous_slot_generation}} {}
+
     Retracted operator()(Prefilling&& state);
     Retracted operator()(PrefillDone&& state);
     Retracted operator()(Decoding&& state);
@@ -251,6 +268,7 @@ private:
     std::vector<std::int32_t> kv_event_tails_;
     std::shared_ptr<SnapshotSlotIndex> blob_slot_;
     std::vector<StoreWait> image_stores_;
+    std::optional<std::pair<std::int32_t, std::uint64_t>> captured_slot_;
 };
 
 // The restore was admitted: fresh Device pages for the whole image (the

@@ -1428,9 +1428,11 @@ public:
     }
 
     // Counts occupied LCM parents of `pool` belonging to this index whose every
-    // occupied child is an unpinned entry of this index. Requires
-    // TrackHostParentAvailability(pool).
-    std::int32_t CountFullyEvictableParents(const BlockPool& pool) const {
+    // occupied child is an unpinned entry of this index, excluding any parent
+    // in `excluded_parents` (e.g., parents holding a blocked admission's
+    // protected prefix hits). Requires TrackHostParentAvailability(pool).
+    std::int32_t CountFullyEvictableParents(const BlockPool& pool,
+                                            const std::unordered_set<std::int32_t>* excluded_parents = nullptr) const {
         const CacheEntries* cache_index = findCacheEntries(pool);
         if (cache_index == nullptr || cache_index->entries.empty() ||
             cache_index->pinned_entries == static_cast<std::int32_t>(cache_index->entries.size())) {
@@ -1440,6 +1442,9 @@ public:
                 "CountFullyEvictableParents requires TrackHostParentAvailability");
         std::int32_t evictable = 0;
         for (const std::int32_t parent_id : cache_index->cached_parents) {
+            if (excluded_parents != nullptr && excluded_parents->contains(parent_id)) {
+                continue;
+            }
             const auto idx = static_cast<std::size_t>(parent_id);
             if (cache_index->pinned_by_parent[idx] == 0 &&
                 cache_index->cached_by_parent[idx] == pool.OccupiedCount(parent_id)) {

@@ -222,9 +222,13 @@ enum class HostTier : std::uint8_t { kL2, kSnapshotPool };
 // The tail leg of a retraction image, DEVICE -> snapshot pool: the data slots
 // that no published prefix entry covers, plus the request's slot-state blob
 // (exported from request_pool_index into snapshot_slot of the runtime's blob
-// arena). The Device sources are re-granted in the same round, so the runtime
-// orders this copy on the forward thread's stream ahead of the plan's page
-// reuse, exactly like a stream-ordered write-back; the two ride one fence.
+// arena). When `source_pinned` is false, the Device sources and victim slot
+// may be re-granted in the same round, so the runtime orders this copy on the
+// forward thread's stream ahead of the plan's page reuse, exactly like a
+// stream-ordered write-back. When `source_pinned` is true, the scheduler holds
+// the Device sources and victim's request-pool slot pinned until
+// CompleteSnapshotStore(op_id), so the runtime may run the D2H copy and
+// slot-state export asynchronously off the forward critical path.
 // `transfers` may be empty: the blob row is always there, so the op still
 // completes a copy and is acknowledged.
 struct SnapshotStoreOperation {
@@ -233,6 +237,8 @@ struct SnapshotStoreOperation {
     std::int32_t request_pool_index{-1};
     std::int32_t snapshot_slot{-1};
     std::vector<CacheTransfer> transfers;
+    // False is the safe reading: the runtime orders the copy ahead of reuse.
+    bool source_pinned{false};
 };
 
 // Immutable scheduler context for the operation. committed_tokens includes
@@ -279,10 +285,16 @@ struct SnapshotStoreBatch {
     std::vector<std::vector<std::uint32_t>> group_ids;
     std::vector<std::vector<std::int32_t>> src_pages;
     std::vector<std::vector<std::int32_t>> dst_pages;
+    // Per op: whether the scheduler keeps the Device sources and victim's
+    // request-pool slot pinned until CompleteSnapshotStore(op_id). Unpinned
+    // ops must be stream-ordered ahead of the plan's page reuse; pinned ops
+    // may ride an asynchronous copy stream.
+    std::vector<bool> source_pinned;
 
     explicit SnapshotStoreBatch(const std::vector<SnapshotStoreOperation>& ops) {
         internal_transfer::CheckTransferRows(ops, /*empty_error=*/nullptr,
                                              "duplicate snapshot store transfer within one plan");
+        source_pinned.reserve(ops.size());
         for (const SnapshotStoreOperation& op : ops) {
             _assert(op.request_pool_index >= 0 && op.snapshot_slot >= 0,
                     "snapshot store op must name the victim's request slot and its blob slot");
@@ -291,6 +303,7 @@ struct SnapshotStoreBatch {
             request_ids.push_back(op.request_id);
             request_pool_indices.push_back(op.request_pool_index);
             snapshot_slots.push_back(op.snapshot_slot);
+            source_pinned.push_back(op.source_pinned);
         }
     }
 

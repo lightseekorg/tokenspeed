@@ -76,6 +76,18 @@ nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<1>> ReadonlyTokenView(const 
     return {Int32ViewData(tokens), {tokens.size()}, owner};
 }
 
+template <typename Pair>
+nb::dict PairsMapToNumpyDict(const std::map<std::string, std::vector<Pair>>& entries, nb::handle owner) {
+    static_assert(sizeof(Pair) == 2 * sizeof(std::int32_t), "a pair entry must be two contiguous int32 values");
+    nb::dict out;
+    for (const auto& [gid, values] : entries) {
+        const auto* data = values.empty() ? nullptr : reinterpret_cast<const std::int32_t*>(values.data());
+        out[nb::str(gid.c_str())] =
+            nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {values.size(), 2}, owner);
+    }
+    return out;
+}
+
 template <typename Op, typename Cls>
 void BindForwardCommonFields(Cls& cls) {
     cls.def_prop_ro(
@@ -368,6 +380,9 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("host_group_packing", &tokenspeed::SchedulerConfig::host_group_packing)
         .def_rw("snapshot_group_packing", &tokenspeed::SchedulerConfig::snapshot_group_packing)
         .def_rw("retraction_parent_reserve", &tokenspeed::SchedulerConfig::retraction_parent_reserve)
+        .def_rw("async_retract_device_headroom_parents",
+                &tokenspeed::SchedulerConfig::async_retract_device_headroom_parents)
+        .def_rw("host_affinity_threshold_pages", &tokenspeed::SchedulerConfig::host_affinity_threshold_pages)
         .def_rw("disable_l2_cache", &tokenspeed::SchedulerConfig::disable_l2_cache)
         .def_rw("host_write_policy", &tokenspeed::SchedulerConfig::host_write_policy)
         .def_rw("host_store_hold_max_plans", &tokenspeed::SchedulerConfig::host_store_hold_max_plans)
@@ -957,7 +972,9 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
 
     // A retraction image's tail leg: DEVICE -> snapshot pool rows (possibly
     // none) plus the slot-state blob of request_pool_indices[i], exported
-    // into snapshot_slots[i]. Stream-ordered like an unpinned write-back.
+    // into snapshot_slots[i]. Unpinned ops are stream-ordered like an unpinned
+    // write-back; source-pinned ops keep Device sources and request_pool_index
+    // alive until SnapshotDone so the runtime can execute them asynchronously.
     nb::class_<tokenspeed::SnapshotStoreBatch>(cache, "SnapshotOp")
         .def_ro("op_ids", &tokenspeed::SnapshotStoreBatch::op_ids)
         .def_ro("request_ids", &tokenspeed::SnapshotStoreBatch::request_ids)
@@ -965,7 +982,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("snapshot_slots", &tokenspeed::SnapshotStoreBatch::snapshot_slots)
         .def_ro("group_ids", &tokenspeed::SnapshotStoreBatch::group_ids)
         .def_ro("src_pages", &tokenspeed::SnapshotStoreBatch::src_pages)
-        .def_ro("dst_pages", &tokenspeed::SnapshotStoreBatch::dst_pages);
+        .def_ro("dst_pages", &tokenspeed::SnapshotStoreBatch::dst_pages)
+        .def_ro("source_pinned", &tokenspeed::SnapshotStoreBatch::source_pinned);
 
     // The way back: Host -> DEVICE rows, each naming its source tier
     // (HostTier as an integer: 0 = L2, 1 = snapshot pool; L2 rows carry their
@@ -1075,29 +1093,18 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                  }
                  return out;
              })
-        // Device -> Device whole-block copies per cache group, (source,
-        // destination) virtual block ids. The runtime runs them on the forward
-        // thread's default stream after the execution stream's in-flight
-        // forwards and before this plan's zeroing; destinations are never in
-        // pages_to_zero. No ACK.
+        // Whole-block copies per cache group (Device -> Device for Device-primary
+        // groups, Host -> Host for Host-primary groups), as (source, destination)
+        // virtual block ids. Destinations are never in pages_to_zero. No ACK.
         .def_ro("pages_to_copy", &tokenspeed::ExecutionPlan::pages_to_copy)
         .def("pages_to_copy_arrays",
              [](nb::handle self) {
                  // Zero-copy (n, 2) int32 views of pages_to_copy, one per cache
                  // group (empty groups included): column 0 the source, column 1
-                 // the destination. std::pair<int32, int32> is two contiguous
-                 // int32s, which the static_assert below holds the layout to.
-                 static_assert(sizeof(std::pair<std::int32_t, std::int32_t>) == 2 * sizeof(std::int32_t),
-                               "a copy pair must be two contiguous int32 values");
-                 auto& plan = nb::cast<tokenspeed::ExecutionPlan&>(self);
-                 nb::dict out;
-                 for (auto& [gid, pairs] : plan.pages_to_copy) {
-                     const auto* data = pairs.empty() ? nullptr : reinterpret_cast<const std::int32_t*>(pairs.data());
-                     out[nb::str(gid.c_str())] =
-                         nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {pairs.size(), 2}, self);
-                 }
-                 return out;
+                 // the destination.
+                 return PairsMapToNumpyDict(nb::cast<const tokenspeed::ExecutionPlan&>(self).pages_to_copy, self);
              })
+        .def_ro("host_compacted_request_slots", &tokenspeed::ExecutionPlan::host_compacted_request_slots)
         // The live State blocks of this plan's retraction victims, per
         // deferred-decode-state group (tokenspeed::StateFold): the runtime
         // folds each victim's accepted decode records, kept in its execution
@@ -1107,14 +1114,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("state_folds_arrays", [](nb::handle self) {
             // Zero-copy (n, 2) int32 views of state_folds, one per listed
             // group: column 0 the page id, column 1 the execution slot.
-            auto& plan = nb::cast<tokenspeed::ExecutionPlan&>(self);
-            nb::dict out;
-            for (auto& [gid, folds] : plan.state_folds) {
-                const auto* data = folds.empty() ? nullptr : reinterpret_cast<const std::int32_t*>(folds.data());
-                out[nb::str(gid.c_str())] =
-                    nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {folds.size(), 2}, self);
-            }
-            return out;
+            return PairsMapToNumpyDict(nb::cast<const tokenspeed::ExecutionPlan&>(self).state_folds, self);
         });
 
     nb::class_<tokenspeed::Scheduler>(m, "Scheduler")

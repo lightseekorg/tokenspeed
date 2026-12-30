@@ -128,6 +128,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     if (config_.retraction_parent_reserve > 0) {
         host_pool_.SetRetractionParentReserve(config_.retraction_parent_reserve);
     }
+    coordinator_.SetHostAffinityThresholdPages(config_.host_affinity_threshold_pages);
     coordinator_.ConfigureEviction(config_.ResolveEvictionConfig());
     if (!prefill_policy_) throw std::invalid_argument("Scheduler: prefill policy must not be null");
     // config_.Validate() already ran; the body only derives state from it.
@@ -832,6 +833,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     lone_requests_.StartPlan();
     const std::size_t num_live_requests = candidates.size();
     ExecutionPlan plan;
+    PendingHostCopies pending_host_copies{coordinator_.Store().HasHostPrimaryGroups() ? cache_group_ids_.size() : 0};
     for (const std::string& group_id : cache_group_ids_) {
         plan.pages_to_zero[group_id];
         plan.pages_to_copy[group_id];
@@ -843,8 +845,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     bool builds_work = false;
     bool builds_extends = false;
     if (forward_allowed_) {
-        built =
-            buildForwardOperations(plan, std::move(candidates), write_back_operations, options, has_prefilling_request);
+        built = buildForwardOperations(plan, pending_host_copies, std::move(candidates), write_back_operations, options,
+                                       has_prefilling_request);
         has_forward = !built.forward.empty();
         builds_work = has_forward || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
         builds_extends = std::ranges::any_of(built.forward, [](const ForwardOperation& operation) {
@@ -955,6 +957,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     if (!built.snapshot_restores.empty()) {
         plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
     }
+    // Flush surviving Host-primary block copies and zeroes (dead destinations
+    // were marked automatically by CacheBlockReleaseObserver when released).
+    const bool has_host_copies = pending_host_copies.Flush(plan, cache_group_ids_);
     // Landings into Host and L3/Disk I/O start before admission, in this plan
     // whether or not it forwards.
     const bool has_storage_work = collectPrefetchOperations(plan, /*include_background_io=*/true);
@@ -965,7 +970,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     trackStalledRounds(num_live_requests,
                        /*plan_is_empty=*/!builds_work && !has_tier_transfers && built.snapshot_stores.empty() &&
                            !has_storage_work && built.snapshot_restores.empty() && plan.aborts.empty() &&
-                           !has_shared_l2_work);
+                           !has_shared_l2_work && !has_host_copies);
     // The no-progress abort (docs/design/scheduler.md §1.4, §2), decided on
     // the diagnostic's own count: at the kNoProgressAbortPlans-th consecutive
     // stalled plan, unless lone-request compaction moved or published
@@ -980,7 +985,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // an abort: the next request stuck alone is judged on a streak of its
     // own.
     if (config_.role == Role::kFused && stalled_rounds_ >= kNoProgressAbortPlans && !lone_requests_.ActedInPlan() &&
-        built.blocked_alone != nullptr) {
+        !has_host_copies && built.blocked_alone != nullptr) {
         Request& stuck = *built.blocked_alone;
         const bool restore = stuck.Is<fsm::Retracted>();
         const std::string detail = fmt::format(
@@ -1042,10 +1047,11 @@ bool Scheduler::collectPrefetchOperations(ExecutionPlan& plan, bool include_back
     std::vector<StorageOperation> storage_operations;
     if (storage_transfers_) {
         if (include_background_io) {
-            if (storage_allowed_)
+            if (storage_allowed_) {
                 storage_transfers_->StartBackups();
-            else
+            } else {
                 storage_transfers_->DropBackups();
+            }
             storage_transfers_->UpdateRetainedCapacityWarning();
         }
         storage_operations = storage_transfers_->TakeCommands();
@@ -1055,10 +1061,11 @@ bool Scheduler::collectPrefetchOperations(ExecutionPlan& plan, bool include_back
         if (include_background_io) {
             // Cleaning copies dirty Host entries to Disk ahead of need; it runs
             // after the build, whose write-backs and evictions it then sees.
-            if (storage_allowed_)
+            if (storage_allowed_) {
                 disk_transfers_->StartCleaning();
-            else
+            } else {
                 disk_transfers_->DropCleaning();
+            }
         }
         disk_operations = disk_transfers_->TakeCommands();
         if (include_background_io) {

@@ -987,22 +987,21 @@ rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& 
     return out;
 }
 
+bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan) {
+    return plan.HasPagesToCopy();
+}
+
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
     // The commit fence is acknowledged from the device, behind the commit, and
     // a retraction whose image was refused may leave its state folds as the
     // plan's only device work. Completed prefill remote decodes publish on the
     // control thread off the forward queue, so they need no device execution.
-    if (plan.remote_prefill.has_value() || plan.state_commit_fence.has_value() ||
-        !plan.state_folds.empty()) {
+    if (plan.remote_prefill.has_value() || plan.state_commit_fence.has_value() || !plan.state_folds.empty() ||
+        !plan.host_compacted_request_slots.empty() || plan_has_pages_to_copy(plan)) {
         return true;
     }
     for (const auto& [group_id, pages] : plan.pages_to_zero) {
         if (!pages.empty()) {
-            return true;
-        }
-    }
-    for (const auto& [group_id, pairs] : plan.pages_to_copy) {
-        if (!pairs.empty()) {
             return true;
         }
     }
@@ -1019,15 +1018,6 @@ bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
         if (cache == nullptr || (!std::holds_alternative<tokenspeed::StorageOperation>(*cache) &&
                                  !std::holds_alternative<tokenspeed::DiskOperation>(*cache) &&
                                  !std::holds_alternative<tokenspeed::SharedL2Operation>(*cache))) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan) {
-    for (const auto& [group_id, pairs] : plan.pages_to_copy) {
-        if (!pairs.empty()) {
             return true;
         }
     }

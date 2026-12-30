@@ -890,6 +890,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                             snapshot_slot=1,
                             transfers=(CacheTransfer(0, z, 1, "", 0),),
                             admission_id=1,
+                            source_pinned=False,
                         ),
                         _WriteBackOp(2, z, 2),
                     ],

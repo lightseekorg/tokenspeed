@@ -542,6 +542,8 @@ def scheduler_config_from_args(
         num_snapshot_pages=specs.num_snapshot_pages,
         host_group_packing=specs.host_group_packing,
         retraction_parent_reserve=specs.retraction_parent_reserve,
+        async_retract_device_headroom_parents=server_args.async_retract_device_headroom_parents,
+        host_affinity_threshold_pages=server_args.host_affinity_threshold_pages,
         max_retracted_requests=specs.max_retracted_requests,
         storage_config=storage_config,
         num_disk_pages=num_disk_pages,

@@ -138,6 +138,11 @@ logger = get_colorful_logger(__name__)
 device_module = get_device_module()
 
 _HOST_MEM_HEADROOM_BYTES = 10 * (1024**3)
+_IO_TO_TRANSFER_BACKEND: dict[str, str] = {
+    "direct": "dma",
+    "kernel": "auto",
+    "hybrid": "hybrid",
+}
 
 
 def release_checkpoint_file_cache(
@@ -526,8 +531,9 @@ class HostCacheExecutor:
                 cache groups, in blob order (``ModelExecutor.
                 slot_state_exporters``); laid out once here into the arena
                 row. May be None only without a pool.
-            io_backend: ``"direct"`` (DMA ranges) or ``"kernel"`` (mapped-Host
-                Triton copies).
+            io_backend: ``"direct"`` (DMA ranges), ``"kernel"`` (mapped-Host
+                Triton copies), or ``"hybrid"`` (large-slab DMA + small-field
+                Triton/Staged-DMA).
             block_alignment: Every Host block's size, in both pools, is a
                 multiple of this (``cache/disk.py``'s
                 ``host_block_alignment``).
@@ -548,8 +554,10 @@ class HostCacheExecutor:
         """
         self._cache_observations = CompletedObservations(cache_observation_capacity)
         self._next_copy_batch_id: int = 0
-        if io_backend not in ("direct", "kernel"):
-            raise ValueError(f"unsupported KVStore IO backend {io_backend!r}")
+        try:
+            transfer_backend = _IO_TO_TRANSFER_BACKEND[io_backend]
+        except KeyError:
+            raise ValueError(f"unsupported KVStore IO backend {io_backend!r}") from None
         if not l2_tier and snapshot_pool.disabled and host_storage is None:
             raise ValueError(
                 "a Host cache executor needs the L2 tier, a snapshot pool or both"
@@ -590,7 +598,7 @@ class HostCacheExecutor:
             else frozenset()
         )
         self.attn_tp_rank = attn_tp_rank
-        self.transfer_backend = "dma" if io_backend == "direct" else "auto"
+        self.transfer_backend = transfer_backend
         self._memory_saver_adapter = device_pool.arena.memory_saver_adapter
         target_layout = device_pool.cache_transfer_layout()
         draft_layout = (
@@ -1070,7 +1078,7 @@ class HostCacheExecutor:
         # sleep frees it without CPU backup.
         self._write_staging: StagingBuffer | None = None
         self._load_staging: StagingBuffer | None = None
-        if device.type == "npu" and io_backend == "kernel":
+        if device.type == "npu" and io_backend in ("kernel", "hybrid"):
 
             def _allocate_npu_staging(
                 nbytes: int, target_device: torch.device
@@ -1099,6 +1107,9 @@ class HostCacheExecutor:
             self._memory_saver_adapter, **write_lane_kwargs
         )
         self._snapshot_write_lane = HostTransferLane(
+            self._memory_saver_adapter, **write_lane_kwargs
+        )
+        self._pinned_snapshot_write_lane = HostTransferLane(
             self._memory_saver_adapter, **write_lane_kwargs
         )
         self._restore_l2_lane = HostTransferLane(
@@ -1162,7 +1173,10 @@ class HostCacheExecutor:
             (
                 False,
                 self.snapshot_storage,
-                (self._snapshot_write_lane,),
+                (
+                    self._snapshot_write_lane,
+                    self._pinned_snapshot_write_lane,
+                ),
                 (self._restore_pool_lane,),
             ),
         ):
@@ -1217,7 +1231,7 @@ class HostCacheExecutor:
                 or unified_retract_active
                 or device.type == "npu"
             )
-            and io_backend == "kernel"
+            and io_backend in ("kernel", "hybrid")
         ):
             self._warmup_restore_transfers()
             if self._prefix is not None:
@@ -1279,16 +1293,21 @@ class HostCacheExecutor:
                     and self._load_lanes
                     and geometry.layer_slices
                 ):
-                    warmed_layer_ready = True
-                    self._warmup_l2_layer_ready(group_index, storage, geometry)
+                    warmed_layer_ready = self._warmup_l2_layer_ready(
+                        group_index, storage, geometry
+                    )
 
-    def _warmup_l2_layer_ready(self, group_index: int, storage, geometry) -> None:
+    def _warmup_l2_layer_ready(self, group_index: int, storage, geometry) -> bool:
         """Warm the L2 layer-ready H2D kernel and layer spin waiter at init."""
         workspace = self._load_lanes[0].workspace
         device = self.layout.buffers[0].device
-        num_blocks, _ = workspace.load_block_transfers(
-            [(group_index, 1, 1)], geometry=geometry
+        sample = [(group_index, 1, 1)]
+        effective_backend = (
+            geometry.resolve_backend(sample, backend=self.transfer_backend)
+            if self.transfer_backend == "hybrid"
+            else self.transfer_backend
         )
+        num_blocks, _ = workspace.load_block_transfers(sample, geometry=geometry)
         with (
             device_module.stream(self.load_stream),
             self._memory_saver_adapter.named_region("cache_transfer"),
@@ -1296,39 +1315,82 @@ class HostCacheExecutor:
             mode = workspace.prepare_backend(
                 self.layout.buffers,
                 storage.host_buffer,
-                backend=self.transfer_backend,
+                backend=effective_backend,
             )
-            if mode.layer_ready:
-                if mode.uses_device_tables:
-                    workspace.commit_block_transfers(
-                        num_blocks, device, non_blocking=False
-                    )
-                flags = workspace.prepare_layer_ready(
-                    len(geometry.layer_slices), device
-                )
-                transfer_cache_blocks(
-                    "h2d",
-                    self.layout.buffers,
-                    storage.host_buffer,
-                    geometry,
-                    workspace,
-                    self.load_stream,
-                    num_blocks=num_blocks,
-                    geometry_offset=0,
-                    num_geometry_rows=geometry.num_field_rows,
-                    backend=self.transfer_backend,
-                    layer_ready_flags=flags,
-                    grid_cap=None,
-                )
-                self.load_stream.synchronize()
-                # transfer_cache_blocks released every layer slot to 1, so this
-                # returns after one load.
-                wait_layer_ready(flags, 0)
-                if flags.numel() > 1:
-                    # Warm the non-16-byte-aligned slice class (4-byte offset)
-                    # used by multi-tracker consumer views.
-                    wait_layer_ready(flags[1:], 0)
-                device_module.current_stream().synchronize()
+            if not mode.layer_ready:
+                return False
+            if mode.uses_device_tables:
+                workspace.commit_block_transfers(num_blocks, device, non_blocking=False)
+            flags = workspace.prepare_layer_ready(len(geometry.layer_slices), device)
+            transfer_cache_blocks(
+                "h2d",
+                self.layout.buffers,
+                storage.host_buffer,
+                geometry,
+                workspace,
+                self.load_stream,
+                num_blocks=num_blocks,
+                geometry_offset=0,
+                num_geometry_rows=geometry.num_field_rows,
+                backend=effective_backend,
+                layer_ready_flags=flags,
+                grid_cap=None,
+            )
+            self.load_stream.synchronize()
+            # transfer_cache_blocks released every layer slot to 1, so this
+            # returns after one load.
+            wait_layer_ready(flags, 0)
+            if flags.numel() > 1:
+                # Warm the non-16-byte-aligned slice class (4-byte offset)
+                # used by multi-tracker consumer views.
+                wait_layer_ready(flags[1:], 0)
+            device_module.current_stream().synchronize()
+            return True
+
+    def _batch_uses_kernel_transfer(
+        self,
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
+        *,
+        is_l2: bool,
+    ) -> bool:
+        """Whether copying ``transfers`` launches any SM kernel."""
+        if not transfers:
+            return False
+        if is_l2 and self._prefix is not None and self._prefix.requires_kernel:
+            return True
+        uses_kernels = (
+            self._l2_uses_kernel_transfers
+            if is_l2
+            else self._snapshot_uses_kernel_transfers
+        )
+        if not uses_kernels:
+            return False
+        geometry = self._transfer_geometry if is_l2 else self._snapshot_geometry
+        if geometry is None:
+            return False
+        return bool(
+            geometry.batch_uses_kernel_transfer(
+                transfers, backend=self.transfer_backend
+            )
+        )
+
+    def _submit_pinned_write(
+        self, *, uses_kernel: bool, start: Callable[[], Any]
+    ) -> None:
+        """Submit a pinned D2H write and track its event if it launches kernels."""
+        try:
+            finish = start()
+        except BaseException:
+            # Pinned sources stay valid, so zeroing needs no immediate fence,
+            # but any partially enqueued D2H kernel must still be fenced before
+            # the next cooperative all-SM forward.
+            if uses_kernel:
+                tail = device_module.Event()
+                tail.record(self.write_stream)
+                self._unretired_write_event = tail
+            raise
+        if finish is not None and uses_kernel:
+            self._unretired_write_event = finish
 
     def submit_write_backs(
         self, cache_ops: Sequence, *, prerequisite_stream, fence_stream
@@ -1338,18 +1400,20 @@ class HostCacheExecutor:
         Must run BEFORE the plan's Device-to-Device copies and page zeroing.
         Every copy is ordered behind ``prerequisite_stream`` -- here the
         stream the forwards wrote the source pages on -- so it reads their
-        final bytes. The scheduler marks each L2 op ``source_pinned``: a
-        pinned op's sources stay cached and unevictable until the ACK, so its
-        copy rides the write stream without fencing the plan's zeroing or
-        ordinary forwards (cooperative all-SM forwards fence pending kernel-IO
-        writes later via ``fence_pending_transfers``); an unpinned op's
-        sources may already be granted to another request in this very plan,
-        so it goes first and ``fence_stream`` waits on its completion -- the
-        plan's copies, zeroing, load-backs, restores and forwards are ordered
-        behind that wait. A retraction image's snapshot leg (``SnapshotOp``:
-        tail pages into the pool, then the victim's slot state into the
-        arena) follows the stream-ordered L2 rows on the same stream, so the
-        one fence covers both legs.
+        final bytes. The scheduler marks each L2 op and ``SnapshotOp``
+        ``source_pinned``: a pinned op's sources stay cached and unevictable
+        until the ACK, so its copy rides the write stream without fencing the
+        plan's zeroing or ordinary forwards (cooperative all-SM forwards fence
+        pending kernel-IO writes later via ``fence_pending_transfers``); an
+        unpinned op's sources may already be granted to another request in this
+        very plan, so it goes first and ``fence_stream`` waits on its
+        completion -- the plan's copies, zeroing, load-backs, restores and
+        forwards are ordered behind that wait. Unpinned ``SnapshotOp`` entries
+        follow the stream-ordered L2 rows on the same stream, so the one fence
+        covers both legs; pinned ``SnapshotOp`` entries run after that fence
+        ahead of pinned L2 write-backs so slot-state exports and their
+        cooperative-forward fence precede both pinned KV payloads with zero
+        ``fence_stream`` stall.
 
         Args:
             cache_ops: The round's cache ops as ``scheduler_utils.
@@ -1368,8 +1432,10 @@ class HostCacheExecutor:
         ordered_transfers = _BlockTransferAccumulator(num_groups)
         pinned_op_ids: list[int] = []
         pinned_transfers = _BlockTransferAccumulator(num_groups)
-        snapshot_ops: list[SnapshotOp] = []
-        snapshot_transfers: list[tuple[int, int, int]] = []
+        ordered_snapshot_ops: list[SnapshotOp] = []
+        ordered_snapshot_transfers: list[tuple[int, int, int]] = []
+        pinned_snapshot_ops: list[SnapshotOp] = []
+        pinned_snapshot_transfers: list[tuple[int, int, int]] = []
         # The whole plan is validated and translated before the first launch:
         # a bad op must not leave the ordered rows in flight without the
         # fence that follows them.
@@ -1383,9 +1449,17 @@ class HostCacheExecutor:
                     pinned_transfers=pinned_transfers,
                 )
             elif isinstance(operation, SnapshotOp):
-                snapshot_ops.append(operation)
-                self._append_snapshot_store(operation, transfers=snapshot_transfers)
-        self._check_distinct(snapshot_ops)
+                if operation.source_pinned:
+                    pinned_snapshot_ops.append(operation)
+                    self._append_snapshot_store(
+                        operation, transfers=pinned_snapshot_transfers
+                    )
+                else:
+                    ordered_snapshot_ops.append(operation)
+                    self._append_snapshot_store(
+                        operation, transfers=ordered_snapshot_transfers
+                    )
+        self._check_distinct(ordered_snapshot_ops + pinned_snapshot_ops)
         ordered_batch = ordered_transfers.build() if ordered_op_ids else ()
         fence = None
         try:
@@ -1395,12 +1469,13 @@ class HostCacheExecutor:
                 lane=self._ordered_write_lane,
                 prerequisite_stream=prerequisite_stream,
             )
-            if snapshot_ops:
+            if ordered_snapshot_ops:
                 # Recorded after the ordered L2 rows on the same stream, so
                 # waiting on it waits on both legs.
                 fence = self._start_snapshot_store(
-                    snapshot_ops,
-                    snapshot_transfers,
+                    ordered_snapshot_ops,
+                    ordered_snapshot_transfers,
+                    lane=self._snapshot_write_lane,
                     prerequisite_stream=prerequisite_stream,
                 )
         except BaseException:
@@ -1417,28 +1492,26 @@ class HostCacheExecutor:
             fence_stream.wait_event(fence)
             self._unretired_write_event = None
         pinned_batch = pinned_transfers.build() if pinned_op_ids else ()
-        try:
-            pinned_finish = self._start_writing(
+        if pinned_snapshot_ops:
+            # Enqueue pinned snapshot stores before pinned L2 write-backs so
+            # slot-state exports (and their cooperative-forward fence) precede
+            # both pinned KV payloads on write_stream; later pinned L2 kernel
+            # transfers extend the cooperative fence in _submit_pinned_write.
+            self._start_snapshot_store(
+                pinned_snapshot_ops,
+                pinned_snapshot_transfers,
+                lane=self._pinned_snapshot_write_lane,
+                prerequisite_stream=prerequisite_stream,
+            )
+        self._submit_pinned_write(
+            uses_kernel=self._batch_uses_kernel_transfer(pinned_batch, is_l2=True),
+            start=lambda: self._start_writing(
                 pinned_op_ids,
                 pinned_batch,
                 lane=self._pinned_write_lane,
                 prerequisite_stream=prerequisite_stream,
-            )
-        except BaseException:
-            # Pinned sources stay valid, so zeroing needs no immediate fence,
-            # but any partially enqueued D2H kernel must still be fenced before
-            # the next cooperative all-SM forward.
-            if pinned_batch and self._l2_uses_kernel_transfers:
-                tail = device_module.Event()
-                tail.record(self.write_stream)
-                self._unretired_write_event = tail
-            raise
-        if (
-            pinned_finish is not None
-            and pinned_batch
-            and self._l2_uses_kernel_transfers
-        ):
-            self._unretired_write_event = pinned_finish
+            ),
+        )
 
     def fence_pending_transfers(self, fence_stream) -> None:
         """Order ``fence_stream`` behind any unfenced kernel-IO write or load.
@@ -1950,48 +2023,76 @@ class HostCacheExecutor:
         ops: Sequence[SnapshotOp],
         transfers: Sequence[tuple[int, int, int]],
         *,
+        lane: HostTransferLane,
         prerequisite_stream,
     ):
         """Image the ops' tail rows and slot state on the write stream.
 
-        Returns the completion event the caller fences the default stream on.
-        The slot-state exporters' tensors live on the execution stream the
-        pages were written on, so the one wait covers the rows and the
-        exports; the victim's req-pool slot is reused only behind the fence,
-        so the export reads its bytes. The ops were validated at collection.
+        Returns the completion event recorded after the store and exports. For
+        unpinned ops the caller fences ``fence_stream`` on it; for
+        ``source_pinned`` ops the scheduler retains the victim's Device pages
+        and request-pool slot until ``SnapshotDoneEvent`` lands. On pinned ops,
+        tiny slot-state exports run before large KV-page DMA copies so the
+        cooperative-forward fence retires any slot-state GPU kernel without
+        stalling behind Copy Engine DMA payloads.
         """
+        is_pinned = lane is self._pinned_snapshot_write_lane
         if self.attn_tp_rank == 0:
             logger.info(
                 f"[snapshot] store started: operations={len(ops):d} blocks="
-                f"{len(transfers):d}",
+                f"{len(transfers):d} pinned={is_pinned!s}",
             )
         transfer_timing = self._transfer_timing(
             "snapshot_store", len(ops), (), transfers
         )
         self.write_stream.wait_stream(prerequisite_stream)
-        if transfers:
-            self._snapshot_write_lane.start_d2h(
-                transfers,
-                device_buffers=self.layout.buffers,
-                host_buffer=self.snapshot_storage.host_buffer,
-                geometry=self._snapshot_geometry,
-                stream=self.write_stream,
-                prerequisite_stream=None,
-                backend=self.transfer_backend,
-            )
-        # Reading the victim's slot here is safe although the scheduler freed
-        # it in this plan: the victim is quiescent (chooseVictim takes no
-        # request with a forward in flight) and the FIFO submits every forward
-        # of this plan behind the fence recorded below.
-        for op in ops:
-            self._slot_state.export(
-                int(op.request_pool_index),
-                self.blob_arena[int(op.snapshot_slot)],
-                self.write_stream,
-                admission_id=op.admission_id,
-            )
-        finish = device_module.Event()
-        finish.record(self.write_stream)
+        transfers_use_kernel = is_pinned and self._batch_uses_kernel_transfer(
+            transfers, is_l2=False
+        )
+        has_slot_state = bool(
+            self._slot_state is not None and self._slot_state.segments
+        )
+        slot_fence_recorded = False
+
+        def _export_slot_state() -> None:
+            for op in ops:
+                self._slot_state.export(
+                    int(op.request_pool_index),
+                    self.blob_arena[int(op.snapshot_slot)],
+                    self.write_stream,
+                    admission_id=op.admission_id,
+                )
+
+        try:
+            if is_pinned:
+                _export_slot_state()
+                if has_slot_state and transfers and not transfers_use_kernel:
+                    slot_state_done = device_module.Event()
+                    slot_state_done.record(self.write_stream)
+                    self._unretired_write_event = slot_state_done
+                    slot_fence_recorded = True
+            if transfers:
+                lane.start_d2h(
+                    transfers,
+                    device_buffers=self.layout.buffers,
+                    host_buffer=self.snapshot_storage.host_buffer,
+                    geometry=self._snapshot_geometry,
+                    stream=self.write_stream,
+                    prerequisite_stream=None,
+                    backend=self.transfer_backend,
+                )
+            if not is_pinned:
+                _export_slot_state()
+            finish = device_module.Event()
+            finish.record(self.write_stream)
+        except BaseException:
+            if is_pinned and (
+                transfers_use_kernel or (has_slot_state and not slot_fence_recorded)
+            ):
+                tail = device_module.Event()
+                tail.record(self.write_stream)
+                self._unretired_write_event = tail
+            raise
         if self._use_host_signal_poller():
             from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_WRITE
 
@@ -2010,6 +2111,8 @@ class HostCacheExecutor:
                     transfer_timing=transfer_timing,
                 ),
             )
+        if is_pinned and (transfers_use_kernel or (has_slot_state and not transfers)):
+            self._unretired_write_event = finish
         return finish
 
     def _start_restore(
@@ -2020,17 +2123,13 @@ class HostCacheExecutor:
         prerequisite_stream,
         observations: ObservationBatch = ObservationBatch(),
     ) -> None:
-        """Copy both tiers' rows and the slot state into the restored requests.
+        """Copy slot state and both tiers' rows into the restored requests.
 
-        One event after the L2-tier rows, the pool-tier rows and the imports,
-        so the scheduler sees one ``RestoreDone`` per op; the layerwise
-        tracker is not armed. A row overwrites its whole destination block,
-        so the scheduler lists no restore destination for zeroing; the copies
-        still order behind the stream the caller names, which carries the
-        plan's store fence, the forwards in flight and its zeroing of other
-        pages. The ops were
-        validated at collection; an op with no rows restores its slot state
-        alone.
+        Tiny slot-state imports run before large KV-page copies (disjoint
+        buffers) so cooperative forwards fence any slot-state GPU kernel without
+        stalling behind pure Copy Engine DMA transfers. One final event after
+        all copies publishes ``RestoreDone`` per op; the layerwise tracker is
+        not armed.
         """
         if get_is_capture_mode():
             raise RuntimeError("a snapshot restore must run outside graph capture")
@@ -2041,18 +2140,31 @@ class HostCacheExecutor:
                 f"[snapshot] restore started: operations={len(ops):d} "
                 f"l2_blocks={len(l2_rows):d} pool_blocks={len(pool_rows):d}",
             )
-        # Behind the plan's zeroing, store fence and forwards in flight on the
-        # stream the caller named.
-        may_launch_kernel = (
-            (bool(l2_rows) and self._l2_uses_kernel_transfers)
-            or (bool(pool_rows) and self._snapshot_uses_kernel_transfers)
-            or self.blob_bytes > 0
+        has_transfers = bool(l2_rows or pool_rows)
+        transfers_use_kernel = self._batch_uses_kernel_transfer(
+            l2_rows, is_l2=True
+        ) or self._batch_uses_kernel_transfer(pool_rows, is_l2=False)
+        has_slot_state = bool(
+            self._slot_state is not None and self._slot_state.segments
         )
         transfer_timing = self._transfer_timing(
             "snapshot_restore", len(ops), l2_rows, pool_rows
         )
         self.load_stream.wait_stream(prerequisite_stream)
+        slot_fence_recorded = False
         try:
+            for op in ops:
+                self._slot_state.import_(
+                    int(op.request_pool_index),
+                    self.blob_arena[int(op.snapshot_slot)],
+                    self.load_stream,
+                    admission_id=op.admission_id,
+                )
+            if has_slot_state and has_transfers and not transfers_use_kernel:
+                slot_state_done = device_module.Event()
+                slot_state_done.record(self.load_stream)
+                self._unretired_load_event = slot_state_done
+                slot_fence_recorded = True
             if l2_rows:
                 # The joint ACK fences the entire image. No layer is consumed early.
                 assert self._prefix is not None
@@ -2067,17 +2179,10 @@ class HostCacheExecutor:
                     prerequisite_stream=None,
                     backend=self.transfer_backend,
                 )
-            for op in ops:
-                self._slot_state.import_(
-                    int(op.request_pool_index),
-                    self.blob_arena[int(op.snapshot_slot)],
-                    self.load_stream,
-                    admission_id=op.admission_id,
-                )
             finish = device_module.Event()
             finish.record(self.load_stream)
         except BaseException:
-            if may_launch_kernel:
+            if transfers_use_kernel or (has_slot_state and not slot_fence_recorded):
                 tail = device_module.Event()
                 tail.record(self.load_stream)
                 self._unretired_load_event = tail
@@ -2101,7 +2206,7 @@ class HostCacheExecutor:
                     transfer_timing=transfer_timing,
                 ),
             )
-        if may_launch_kernel:
+        if transfers_use_kernel or (has_slot_state and not has_transfers):
             self._unretired_load_event = finish
 
     def _start_writing(

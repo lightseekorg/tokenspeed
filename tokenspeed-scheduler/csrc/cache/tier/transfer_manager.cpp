@@ -249,9 +249,9 @@ void TierTransferManager::CompleteSharedL2Write(const cache::SharedL2WriteDone& 
 }
 
 bool TierTransferManager::HasPinnedStoresInFlight() const {
-    return !shared_l2_writes_.empty() || std::ranges::any_of(write_backs_, [](const auto& entry) {
-        return entry.second.guard == StoreSourceGuard::kPinnedUntilAck;
-    });
+    const auto is_pinned = [](const auto& entry) { return entry.second.guard == StoreSourceGuard::kPinnedUntilAck; };
+    return !shared_l2_writes_.empty() || std::ranges::any_of(write_backs_, is_pinned) ||
+           std::ranges::any_of(snapshot_stores_, is_pinned);
 }
 
 LoadBackOperation TierTransferManager::StartPrefixLoad(std::vector<BlockTransfer> block_transfers) {
@@ -674,8 +674,26 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
 std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartRetractionStores(
     const std::string& request_id, std::int32_t request_pool_index, std::shared_ptr<SnapshotSlotIndex> blob_slot,
     std::span<const BlockTable> tables, std::int32_t num_tokens, RetractionImageSplit split) {
+    return startRetractionStores(request_id, request_pool_index, ReqPoolIndex{}, std::move(blob_slot), tables,
+                                 num_tokens, std::move(split), StoreSourceGuard::kStreamOrdered);
+}
+
+std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartPinnedRetractionStores(
+    const std::string& request_id, ReqPoolIndex pinned_req_pool_index, std::shared_ptr<SnapshotSlotIndex> blob_slot,
+    std::span<const BlockTable> tables, std::int32_t num_tokens, RetractionImageSplit split) {
+    FatalCheck(pinned_req_pool_index.valid(), "source-pinned retraction requires a valid request pool slot");
+    const std::int32_t slot_id = pinned_req_pool_index.slot_;
+    return startRetractionStores(request_id, slot_id, std::move(pinned_req_pool_index), std::move(blob_slot), tables,
+                                 num_tokens, std::move(split), StoreSourceGuard::kPinnedUntilAck);
+}
+
+std::optional<TierTransferManager::RetractionStores> TierTransferManager::startRetractionStores(
+    const std::string& request_id, std::int32_t request_pool_index, ReqPoolIndex pinned_req_pool_index,
+    std::shared_ptr<SnapshotSlotIndex> blob_slot, std::span<const BlockTable> tables, std::int32_t num_tokens,
+    RetractionImageSplit split, StoreSourceGuard source_guard) {
     _assert(blob_slot != nullptr && blob_slot->valid(), "a retraction image needs its blob slot");
     _assert(!split.shortfall, "a retraction takes only an image its split holds");
+    const bool pin_sources = source_guard == StoreSourceGuard::kPinnedUntilAck;
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kRetraction)];
     // The split's Host slots: Host entries, or the blocks of stores in flight.
     for (const std::vector<ImageSlot>& slots : split.host_slots) {
@@ -691,13 +709,33 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
     std::vector<StoreWait> image_stores = std::move(split.host_slot_stores);
 
     // The L2 leg + tail leg. When unified HostPool backs both L2 boundaries and
-    // private snapshot blocks, acquire both atomically from one prepared pool state.
+    // private snapshot blocks, plan, evict, and acquire both atomically so L2
+    // acquisition cannot steal a parent needed by the private tail.
+    const std::size_t num_host_rows =
+        split.num_host_boundaries == 0 ? 0 : split.boundaries[split.num_host_boundaries - 1].past_end_row;
     std::vector<StoreTicket> tickets;
     std::vector<BlockTransfer> host_store_pairs;
+    const auto append_host_store = [&](std::size_t i, CacheBlockRef host_block) {
+        ImageSlot& slot = split.slots[i];
+        CacheBlockRef device_block = std::move(slot.block);
+        host_store_pairs.push_back(BlockTransfer{
+            .group_id = split.group_ids[i],
+            .source = device_block,
+            .destination = host_block,
+            .key = slot.key,
+        });
+        // The ticket's Host pin is dropped at the ACK, which publishes the
+        // entry; the image's own pin on the same block outlives it. Under
+        // kPinnedUntilAck the ticket also pins the Device source until the ACK
+        // so the runtime may copy off the forward stream.
+        tickets.push_back(StoreTicket{
+            slot.key,
+            pin_sources ? std::move(device_block) : CacheBlockRef{},
+            std::move(host_block),
+        });
+    };
     std::optional<CacheCoordinator::ImageTaken> taken;
     if (coordinator_.UsesUnifiedHostSnapshotPool()) {
-        const std::size_t num_host_rows =
-            split.num_host_boundaries == 0 ? 0 : split.boundaries[split.num_host_boundaries - 1].past_end_row;
         std::optional<CacheCoordinator::UnifiedImageTaken> unified = coordinator_.TakeUnifiedHostImage(
             tables, num_tokens, host_slots, std::span<const std::uint32_t>{split.group_ids}.first(num_host_rows),
             std::span<const std::int32_t>{split.buckets}.first(num_host_rows),
@@ -713,45 +751,33 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
                 ++stats.snapshot_fallback;
                 continue;
             }
-            CacheBlockRef& host_block = unified->l2_blocks[i];
-            ImageSlot& slot = split.slots[i];
-            host_store_pairs.push_back(BlockTransfer{
-                .group_id = split.group_ids[i],
-                .source = std::move(slot.block),
-                .destination = host_block,
-                .key = slot.key,
-            });
-            tickets.push_back(StoreTicket{slot.key, CacheBlockRef{}, std::move(host_block)});
+            append_host_store(i, std::move(unified->l2_blocks[i]));
         }
         taken = std::move(unified->image);
     } else {
+        // Separate Host L2 + SnapshotPool path: the L2 leg takes its rows by
+        // plan, then the tail leg takes every other data slot from SnapshotPool.
         if (!split.slots.empty()) {
-            const std::size_t num_host_rows =
-                split.num_host_boundaries == 0 ? 0 : split.boundaries[split.num_host_boundaries - 1].past_end_row;
-            HostCache::HostAllocationBatch host_blocks =
-                coordinator_.Host().AcquireHostBoundaries(split.group_ids, split.buckets, split.boundaries);
-            _assert(host_blocks.stats.allocated == num_host_rows,
-                    "the Host places the rows of the boundaries the split counted");
+            HostCache::HostAllocationBatch host_blocks;
+            if (num_host_rows > 0) {
+                host_blocks = coordinator_.Host().AcquireHostBoundaries(
+                    std::span<const std::uint32_t>{split.group_ids}.first(num_host_rows),
+                    std::span<const std::int32_t>{split.buckets}.first(num_host_rows),
+                    std::span<const HostCache::HostSegmentRows>{split.boundaries}.first(split.num_host_boundaries));
+                _assert(host_blocks.stats.allocated == num_host_rows,
+                        "the Host places the rows of the boundaries the split counted");
+            }
             host_store_pairs.reserve(num_host_rows);
             tickets.reserve(num_host_rows);
             for (std::size_t i = 0; i < split.slots.size(); ++i) {
-                CacheBlockRef& host_block = host_blocks.blocks[i];
-                if (!host_block) {
+                if (i >= num_host_rows || !host_blocks.blocks[i]) {
                     ++stats.snapshot_fallback;
                     continue;  // a boundary past the ones the Host holds: this slot rides the snapshot pool instead
                 }
-                ImageSlot& slot = split.slots[i];
-                host_store_pairs.push_back(BlockTransfer{
-                    .group_id = split.group_ids[i],
-                    .source = slot.block,
-                    .destination = host_block,
-                    .key = slot.key,
-                });
-                // The ticket's Host pin is dropped at the ACK, which publishes the
-                // entry; the image's own pin on the same block outlives it.
-                tickets.push_back(StoreTicket{slot.key, CacheBlockRef{}, host_block});
-                slot.block = std::move(host_block);
-                host_slots[split.group_ids[i]].push_back(std::move(slot));
+                CacheBlockRef& host_block = host_blocks.blocks[i];
+                append_host_store(i, host_block);
+                split.slots[i].block = std::move(host_block);
+                host_slots[split.group_ids[i]].push_back(std::move(split.slots[i]));
             }
             for (std::vector<ImageSlot>& slots : host_slots) {
                 std::ranges::sort(slots, {}, &ImageSlot::slot_index);
@@ -775,24 +801,29 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
             transfers[i].page_offset = host_store_pairs[i].key.page_offset;
             ++stats.blocks[transfers[i].group_id];
         }
-        const auto [record, inserted] =
-            write_backs_.emplace(op_id, InFlightWriteBack{.guard = StoreSourceGuard::kStreamOrdered,
-                                                          .tickets = std::move(tickets),
-                                                          .publishes_at_ack = true});
+        const auto [record, inserted] = write_backs_.emplace(
+            op_id, InFlightWriteBack{.guard = source_guard, .tickets = std::move(tickets), .publishes_at_ack = true});
         _assert(inserted, "duplicate store op id");
         image_stores.push_back(StoreWait{.op_id = op_id, .in_flight = record->second.in_flight});
         ++stats.ops;
         stores.host_store = WriteBackOperation{
             .op_id = op_id,
             .transfers = std::move(transfers),
-            .source_pinned = false,
+            .source_pinned = pin_sources,
         };
     }
     {
         const std::uint32_t op_id = nextOpId();
+        std::vector<CacheBlockRef> sources;
         std::vector<CacheBlockRef> destinations;
+        if (pin_sources) {
+            sources.reserve(taken->store_pairs.size());
+        }
         destinations.reserve(taken->store_pairs.size());
         for (const BlockTransfer& pair : taken->store_pairs) {
+            if (pin_sources) {
+                sources.push_back(pair.source);
+            }
             destinations.push_back(pair.destination);
         }
         stores.snapshot_store = SnapshotStoreOperation{
@@ -801,9 +832,14 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
             .request_pool_index = request_pool_index,
             .snapshot_slot = blob_slot->slot_,
             .transfers = resolveTransfers(taken->store_pairs),
+            .source_pinned = pin_sources,
         };
         const auto [record, inserted] = snapshot_stores_.emplace(
-            op_id, InFlightSnapshotStore{.destinations = std::move(destinations), .blob_slot = std::move(blob_slot)});
+            op_id, InFlightSnapshotStore{.guard = source_guard,
+                                         .sources = std::move(sources),
+                                         .destinations = std::move(destinations),
+                                         .blob_slot = std::move(blob_slot),
+                                         .pinned_req_pool_index = std::move(pinned_req_pool_index)});
         _assert(inserted, "duplicate snapshot store op id");
         image_stores.push_back(StoreWait{.op_id = op_id, .in_flight = record->second.in_flight});
     }

@@ -722,6 +722,51 @@ class HostCacheStorage:
             return ()
         return self._registered_backing.registration_chunks
 
+    def host_chunk_boundaries(self) -> tuple[int, ...]:
+        """Return live sorted interior ``host_buffer``-relative registration boundaries."""
+        chunks = self.cuda_registration_chunks()
+        if not chunks:
+            return ()
+        host_base = self.host_buffer.data_ptr()
+        host_len = self.host_buffer_bytes
+        return tuple(
+            sorted(
+                {
+                    end_rel
+                    for addr, size in chunks
+                    if 0 < (end_rel := addr + size - host_base) < host_len
+                }
+            )
+        )
+
+    def warmup_host_byte_ops(self, device: str | torch.device) -> None:
+        """Warm GPU host byte-range zero/copy kernels on the reserved null parent."""
+        if not (self.has_null_parent and self._full_buffer.is_pinned()):
+            return
+        from tokenspeed_kernel.ops.kvcache import (
+            copy_byte_ranges,
+            supports_host_byte_ops,
+            zero_byte_ranges,
+        )
+
+        if not supports_host_byte_ops(device):
+            return
+        full_buf = self._full_buffer
+        parent_bytes = self.host_lcm_block_bytes
+        needs_byte_variant = self.host_buffer.data_ptr() % 16 != 0 or any(
+            b % 16 != 0 for b in self.host_cache_block_bytes
+        )
+        if parent_bytes >= 32 and full_buf.data_ptr() % 16 == 0:
+            copy_byte_ranges(full_buf, [(0, 16, 16)], device=device)
+            if needs_byte_variant:
+                copy_byte_ranges(full_buf, [(0, 1, 1)], device=device)
+        elif parent_bytes >= 2:
+            copy_byte_ranges(full_buf, [(0, 1, 1)], device=device)
+        if parent_bytes > 0:
+            zero_byte_ranges(full_buf, [(0, parent_bytes)], device=device)
+            if needs_byte_variant:
+                zero_byte_ranges(full_buf, [(0, 1)], device=device)
+
     def release_physical_pages(self, *, synchronized: bool = False) -> bool:
         """Unpin and return Host pages while keeping tensor virtual addresses."""
         if self._registered_backing is None:
@@ -836,6 +881,13 @@ class HostCacheStorage:
             waves.append(ready)
             pending = next_pending
         return waves, pending
+
+    def copy_byte_range_waves(
+        self, block_pairs_by_group: Mapping[str, Sequence[tuple[int, int]] | Any]
+    ) -> tuple[list[list[tuple[int, int, int]]], bool]:
+        """Plan wave-safe ``(src_offset, dst_offset, size)`` ranges for async copy."""
+        waves, remaining = self._plan_copy_waves(block_pairs_by_group)
+        return waves, bool(remaining)
 
     def copy_blocks(
         self, block_pairs_by_group: Mapping[str, Sequence[tuple[int, int]] | Any]

@@ -141,7 +141,12 @@ class RawPrefix:
         host = self._storage.host_buffer
         device = buffers[0].device
         num_blocks, _ = workspace.load_block_transfers(rows, geometry=geometry)
-        mode = workspace.prepare_backend(buffers, host, backend=self._backend)
+        effective_backend = (
+            geometry.resolve_backend(rows, backend=self._backend)
+            if self._backend == "hybrid"
+            else self._backend
+        )
+        mode = workspace.prepare_backend(buffers, host, backend=effective_backend)
         if mode.uses_device_tables:
             workspace.commit_block_transfers(num_blocks, device, non_blocking=True)
         flags = (
@@ -161,7 +166,7 @@ class RawPrefix:
                 num_blocks=num_blocks,
                 geometry_offset=offset,
                 num_geometry_rows=count,
-                backend=self._backend,
+                backend=effective_backend,
                 grid_cap=None,
                 layer_ready_flags=flags,
             )

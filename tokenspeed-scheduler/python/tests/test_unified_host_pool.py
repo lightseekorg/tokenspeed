@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from tokenspeed_scheduler import (
     AttnKind,
@@ -172,6 +173,9 @@ def _make_config(
     max_batch_size: int = 8,
     max_scheduled_tokens: int = 4096,
     prefix_granularity: int = 64,
+    disable_prefix_cache: bool = False,
+    host_affinity_threshold_pages: int | None = None,
+    async_retract_device_headroom_parents: int = 0,
     force_retract_interval: int | None = None,
     enable_kv_cache_events: bool = False,
 ) -> SchedulerConfig:
@@ -192,7 +196,14 @@ def _make_config(
     ):
         cfg.host_store_hold_max_plans = 0
         cfg.host_store_hold_max_blocks = 0
+    cfg.disable_prefix_cache = disable_prefix_cache
     cfg.retraction_parent_reserve = retraction_parent_reserve
+    if host_affinity_threshold_pages is not None:
+        cfg.host_affinity_threshold_pages = host_affinity_threshold_pages
+    if async_retract_device_headroom_parents:
+        cfg.async_retract_device_headroom_parents = (
+            async_retract_device_headroom_parents
+        )
     if force_retract_interval is not None:
         cfg.debug_force_retraction_interval = force_retract_interval
         cfg.debug_force_retraction_max_per_request = 1
@@ -321,11 +332,36 @@ def test_legacy_l1_mapped_host_pool_rejected_with_migration_message():
 
 
 def test_scheduler_config_validation_for_unified_host_pool():
+    default_cfg = SchedulerConfig()
+    assert default_cfg.host_affinity_threshold_pages == 32
+    assert default_cfg.async_retract_device_headroom_parents == 0
+
     for bad_reserve in (-1, 4):
         with pytest.raises(ValueError, match="retraction_parent_reserve"):
             Scheduler(
                 _make_hybrid_config(
                     num_host_pages=5, retraction_parent_reserve=bad_reserve
+                )
+            )
+
+    for bad_threshold in (0, -4):
+        with pytest.raises(ValueError, match="host_affinity_threshold_pages"):
+            Scheduler(
+                _make_hybrid_config(
+                    num_host_pages=9,
+                    dsa_packing=16,
+                    host_affinity_threshold_pages=bad_threshold,
+                )
+            )
+
+    for max_ret, headroom in ((2, -1), (0, 1), (2, 6)):
+        with pytest.raises(ValueError, match="async_retract_device_headroom_parents"):
+            Scheduler(
+                _make_hybrid_config(
+                    num_device_pages=7,
+                    num_host_pages=9,
+                    max_retracted_requests=max_ret,
+                    async_retract_device_headroom_parents=headroom,
                 )
             )
 
@@ -621,4 +657,101 @@ def test_kv_events_hybrid_and_pure_host_primary_publishability():
             for e in events_p
         )
         >= 4
+    )
+
+
+def test_host_compact_exposes_pages_to_copy_arrays_and_slots():
+    sched = Scheduler(
+        _make_hybrid_config(
+            num_device_pages=7,
+            num_host_pages=5,
+            dsa_packing=6,
+            include_device_full=True,
+            disable_prefix_cache=True,
+            max_retracted_requests=4,
+            max_batch_size=8,
+            host_affinity_threshold_pages=1,
+        )
+    )
+    for idx in range(4):
+        base = (idx + 1) * 10000
+        plan = _run_prompt(
+            sched,
+            f"surv-{idx}",
+            list(range(base, base + 64)),
+            max_new_tokens=None,
+            finish=False,
+        )
+        empty_arr = plan.pages_to_copy_arrays()["dsa_host"]
+        assert empty_arr.dtype == np.int32 and empty_arr.shape == (0, 2)
+    assert sched.host_pool_free_blocks() == 0 and sched.active_lcm_blocks() == 6
+
+    saw_compact = saw_snapshot = False
+    for _ in range(120):
+        plan = sched.next_execution_plan()
+        _, _, sn, _ = _ack_cache_ops(sched, plan)
+        assert not plan.aborts
+        host_copies = plan.pages_to_copy.get("dsa_host", [])
+        if host_copies:
+            saw_compact = True
+            assert len(plan.host_compacted_request_slots) > 0
+            assert {s for s, _ in host_copies}.isdisjoint({d for _, d in host_copies})
+            arr = plan.pages_to_copy_arrays()["dsa_host"]
+            assert arr.dtype == np.int32 and arr.shape == (len(host_copies), 2)
+            assert [tuple(row) for row in arr.tolist()] == list(host_copies)
+        if sn:
+            saw_snapshot = True
+            break
+        if plan.forward and plan.forward[0].request_ids:
+            _complete_forward(sched, plan)
+    assert saw_compact and saw_snapshot
+
+
+def test_proactive_async_retraction_source_pinned_bindings():
+    sched = Scheduler(
+        _make_hybrid_config(
+            num_device_pages=9,
+            num_host_pages=17,
+            dsa_packing=8,
+            include_device_full=True,
+            disable_l2_cache=False,
+            write_policy=SchedulerConfig.HostWritePolicy.WriteBack,
+            max_retracted_requests=4,
+            retraction_parent_reserve=2,
+            max_batch_size=4,
+            async_retract_device_headroom_parents=2,
+        )
+    )
+    _run_prompt(sched, "r1", list(range(1, 251)), max_new_tokens=None, finish=False)
+    p2 = sched.next_execution_plan()
+    _ack_cache_ops(sched, p2)
+    _complete_forward(sched, p2)
+    _run_prompt(sched, "r2", list(range(5000, 5760)), max_new_tokens=None, finish=False)
+    assert sched.available_lcm_blocks() <= 2 and sched.allocated_request_slots() == 2
+
+    p4 = sched.next_execution_plan()
+    assert not p4.aborts and list(p4.forward[0].request_ids) == ["r1"]
+    snaps = [op for op in p4.cache if isinstance(op, Cache.SnapshotOp)]
+    wbs = [op for op in p4.cache if isinstance(op, Cache.WriteBackOp)]
+    assert (
+        len(snaps) == 1
+        and list(snaps[0].request_ids) == ["r2"]
+        and list(snaps[0].source_pinned) == [True]
+    )
+    assert len(wbs) == 1 and list(wbs[0].source_pinned) == [True]
+    assert sched.allocated_request_slots() == 2 and sched.available_lcm_blocks() <= 2
+
+    _ack_cache_ops(sched, p4)
+    assert sched.allocated_request_slots() == 1 and sched.available_lcm_blocks() > 2
+    _complete_forward(sched, p4, finish_ids={"r1"})
+    _, _, _, rests = _ack_cache_ops(sched, sched.next_execution_plan())
+    assert len(rests) == 1 and list(rests[0].request_ids) == ["r2"]
+    p6 = sched.next_execution_plan()
+    _ack_cache_ops(sched, p6)
+    _complete_forward(sched, p6, finish_ids={"r2"})
+    _ack_cache_ops(sched, sched.next_execution_plan())
+    assert (
+        sched.clear_cache()
+        and sched.allocated_request_slots() == 0
+        and sched.empty_lcm_blocks() == 8
     )

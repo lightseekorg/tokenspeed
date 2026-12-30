@@ -109,6 +109,7 @@ def _plan(*, pages_to_zero=(), cache=(), remote_decode=None, remote_prefill=None
     return SimpleNamespace(
         pages_to_zero={"kv": list(pages_to_zero), "state": []},
         pages_to_copy_arrays=dict,
+        host_compacted_request_slots=(),
         state_folds_arrays=dict,
         cache=list(cache),
         remote_decode=remote_decode,
