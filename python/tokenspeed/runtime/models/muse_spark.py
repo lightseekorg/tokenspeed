@@ -4035,7 +4035,8 @@ def _prepare_expert_return(
             mlp.expert_quant_kind == "mxfp4"
             and norm.weight is not None
             and can_split is not None
-            and can_split(experts.plan, experts)
+            and experts._weights_processed
+            and can_split(experts)
         ):
             split = iris.split_routed_sum(
                 scores,

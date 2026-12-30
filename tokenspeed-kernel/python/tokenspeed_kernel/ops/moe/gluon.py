@@ -2332,19 +2332,13 @@ if platform.is_amd:
             split=routing_prepared,
         )
 
-    def _can_split_expert_return(plan: dict, w: torch.nn.Module) -> bool:
+    def _can_split_expert_return(w: torch.nn.Module) -> bool:
         """Only the deferred A4W4 plan consumes a split as prepared routing."""
-        return (
-            w.peer_weights is None
-            and w._weights_processed
-            and w.supports_prequantized_input
-            and plan.get("prepare_routing") is None
-            and _has_ep4_gdot128_aliases(
-                w.w13_weight_triton_tensor,
-                w.w13_precision_config.b_mx_scale,
-                w.w2_weight_triton_tensor,
-                w.w2_precision_config.b_mx_scale,
-            )
+        return w.peer_weights is None and _has_ep4_gdot128_aliases(
+            w.w13_weight_triton_tensor,
+            w.w13_precision_config.b_mx_scale,
+            w.w2_weight_triton_tensor,
+            w.w2_precision_config.b_mx_scale,
         )
 
     def _warmup_a4w4_ep_deferred(plan: dict, w: torch.nn.Module) -> None:
