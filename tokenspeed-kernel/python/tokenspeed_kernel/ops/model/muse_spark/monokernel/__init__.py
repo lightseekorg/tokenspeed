@@ -151,7 +151,8 @@ def muse_spark_front_decode(
         layer: The packed layer (:func:`prepare_muse_spark_front`).
         h: This rank's FP32 columns ``[rows, 1024]`` of the residual that
             enters the layer.
-        a: BF16 attention input ``[rows, 8192]``; not read with ``proj_in``.
+        a: BF16 attention input ``[rows, 8192]``. The output gate reads it with
+            ``proj_in`` too.
         pooled_out: BF16 ``[rows, 4096]``, the normalized expert input.
         topk_ids_out: int32 ``[rows, 8]``, the routes' expert ids.
         topk_weights_out: FP32 ``[rows, 8]``, the routes' weights.

@@ -715,7 +715,14 @@ def test_layer_matches_the_regular_path_math(full, rows):
         )
 
 
-def _front_worker(rank: int, init_method: str, full: bool, rows: int) -> None:
+def _front_worker(
+    rank: int,
+    init_method: str,
+    length: int,
+    full: bool,
+    rows: int,
+    kv_dtype: torch.dtype,
+) -> None:
     """One request of ``rows`` rows through a sliding layer's launch that
     projects the next layer's q | k | v, then through the front launch of a
     boundary layer (``full``: its attention) with and without that
@@ -732,7 +739,7 @@ def _front_worker(rank: int, init_method: str, full: bool, rows: int) -> None:
         dev = torch.device(f"cuda:{rank}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, dev)
-        length, end = 3000, 3000 + rows - 1
+        end = length + rows - 1
         plan = layer.layer_plan(
             full=full,
             rows=rows,
@@ -759,7 +766,7 @@ def _front_worker(rank: int, init_method: str, full: bool, rows: int) -> None:
         own = slice(rank * OWNED, (rank + 1) * OWNED)
         proj = torch.zeros(rows, int(PROJ_WORDS), dtype=torch.int32, device=dev)
         table, cos_sin = sh["table"][None].to(dev), ref.rope_table(end + 1).to(dev)
-        fresh = [w["k_cache"].to(dev), w["v_cache"].to(dev)]
+        fresh = [w[k].to(kv_dtype).to(dev) for k in ("k_cache", "v_cache")]
 
         def positions(shift: int) -> dict[str, torch.Tensor]:
             pos = torch.arange(length - 1 + shift, end + shift)
@@ -811,9 +818,7 @@ def _front_worker(rank: int, init_method: str, full: bool, rows: int) -> None:
         ):
             out = dict(
                 h_mid_out=torch.full((rows, HIDDEN), float("nan"), device=dev),
-                pooled_out=torch.zeros(
-                    rows, POOLED, dtype=torch.bfloat16, device=dev
-                ),
+                pooled_out=torch.zeros(rows, POOLED, dtype=torch.bfloat16, device=dev),
                 topk_ids_out=torch.full((rows, 8), -1, dtype=torch.int32, device=dev),
                 topk_weights_out=torch.zeros(rows, 8, device=dev),
             )
@@ -871,15 +876,21 @@ def _front_worker(rank: int, init_method: str, full: bool, rows: int) -> None:
             full,
             FULL_MODEL,
             end,
-            kv_dtype=torch.bfloat16,
+            kv_dtype=kv_dtype,
             long_splits=full and rows == 8,
         )
         err = (got["h_mid_out"] - hp).abs()
         bound = 2**-7 * hp.abs() + 2**-6 * gated1.amax(-1, keepdim=True)
         assert torch.all(err <= bound), float(err.max())
-        assert torch.equal(got["topk_ids_out"].long(), ids.long())
+        # Two scores one rounding apart may come in either order.
+        ids, order = ids.long().sort(-1)
+        got_ids, got_order = got["topk_ids_out"].long().sort(-1)
+        assert torch.equal(got_ids, ids)
         torch.testing.assert_close(
-            got["topk_weights_out"], route_weights.float(), rtol=2**-6, atol=0
+            got["topk_weights_out"].gather(-1, got_order),
+            route_weights.float().gather(-1, order),
+            rtol=2**-6,
+            atol=0,
         )
         p = pooled.float()
         expert_input = (
@@ -908,35 +919,59 @@ def _front_worker(rank: int, init_method: str, full: bool, rows: int) -> None:
             assert torch.equal(mine, theirs)
             assert not torch.equal(mine, before)
 
-        # A front that takes the projection of the launch before gives the
-        # bits of one that projects its own rows. It reads no attention input.
-        before = dataclasses.replace(packed, full=False)
-        h, a = launch_layer(3, before, h_in, a_in, [c.clone() for c in fresh], proj)
-        handed, own_caches = [c.clone() for c in fresh], [c.clone() for c in fresh]
-        unread = torch.full_like(a, float("nan"))
-        got = launch_front(4, h, unread, handed, proj)
-        want = launch_front(5, h, a, own_caches, None)
-        for name, value in want.items():
-            assert torch.equal(got[name], value), name
-        for mine, theirs in zip(handed, own_caches):
-            assert torch.equal(mine, theirs)
-
         # One binary serves every layer index, step and length.
         with assert_no_triton_compile(front.gluon_muse_spark_front_gfx950):
-            launch_front(20, h, a, own_caches, None, step=4, shift=-1)
-            launch_front(37, h, a, own_caches, None, step=5, shift=-70)
+            launch_front(19, h_in, a_in, caches, None, step=4, shift=-1)
+            launch_front(36, h_in, a_in, caches, None, step=5, shift=-70)
+
+        # A front that takes the projection of the launch before gives the
+        # bits of one that projects its own rows. (A launch of one row
+        # projects no next layer.)
+        if rows > 1:
+            before = dataclasses.replace(packed, full=False)
+            h, a = launch_layer(3, before, h_in, a_in, [c.clone() for c in fresh], proj)
+            handed = [c.clone() for c in fresh]
+            own_caches = [c.clone() for c in fresh]
+            got = launch_front(4, h, a, handed, proj)
+            want = launch_front(5, h, a, own_caches, None)
+            for name, value in want.items():
+                assert torch.equal(got[name], value), name
+            for mine, theirs in zip(handed, own_caches):
+                assert torch.equal(mine, theirs)
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 5, 8])
-@pytest.mark.parametrize("full", [False, True])
-def test_front_matches_the_regular_path_math(full, rows):
+# Every row count of a sliding and a full layer. Then the FP8 cache that is
+# served, with keys enough for each way a full launch divides one long
+# request's attention.
+@pytest.mark.parametrize(
+    "full, rows, length, kv_dtype",
+    [
+        (full, rows, 3000, torch.bfloat16)
+        for full in (False, True)
+        for rows in range(1, 9)
+    ]
+    + [
+        (full, rows, length, torch.float8_e4m3fn)
+        for full, rows, length in (
+            (False, 1, 3000),
+            (False, 8, 3000),
+            (True, 8, 3000),
+            (True, 8, int(attention.LONG_KEYS) + 1),
+            (True, 8, int(attention.LONG_SPLIT_KEYS) + 1),
+        )
+    ],
+)
+def test_front_matches_the_regular_path_math(full, rows, length, kv_dtype):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
         mp.spawn(
-            _front_worker, args=(init_method, full, rows), nprocs=WORLD, join=True
+            _front_worker,
+            args=(init_method, length, full, rows, kv_dtype),
+            nprocs=WORLD,
+            join=True,
         )
 
 

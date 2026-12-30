@@ -51,7 +51,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     attention,
     attn_tail,
-    layer as layer_mod,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import layer as layer_mod
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     moe_experts,
     moe_pool,
     moe_route,
@@ -366,8 +368,8 @@ def gluon_muse_spark_front_gfx950(
             )
 
     if attention.has_paired_splits(PLAN, SPLITS):
-        FP8: gl.constexpr = k_cache.dtype.element_ty.primitive_bitwidth == 8
-        task, half, active = attention.attn_wide_task(PLAN, length, FP8)
+        FP8: gl.constexpr = attention.is_fp8(k_cache.dtype.element_ty)
+        task, half, active = attention.attn_task(PLAN, length, FP8)
         if active:
             attention.attn_stage(
                 mb,
