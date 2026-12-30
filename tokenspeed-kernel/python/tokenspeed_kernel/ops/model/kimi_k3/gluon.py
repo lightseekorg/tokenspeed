@@ -46,6 +46,10 @@ except ImportError:
 
 
 if _moe_tail is not None:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.decode import (
+        kda_retained_verify_fuses_output_norm_gfx950 as _verify_fuses_attn_norm,
+    )
+
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),
         max_arch_version=ArchVersion(9, 5),
@@ -152,6 +156,18 @@ if _moe_tail is not None:
         # The row counts a launch takes: the shape's and its multiples up
         # to MAX_ROWS, several requests' decode steps in one launch.
         rows: frozenset[int]
+
+    def _verify_leaves_attn_norm(width: int, rows: frozenset[int]) -> bool:
+        """Whether the KDA verify of ``width`` tokens a request leaves the
+        gated output norm to a launch of its own at every row count in
+        ``rows``. Only then does the tail take the norm over, saving that
+        launch; where the verify applies the norm inline at some count, the
+        layer keeps it there. The verify applies it inline only when it
+        projects the gate itself (no raw gate given)."""
+        return not any(
+            _verify_fuses_attn_norm(count // width, count, width, False)
+            for count in rows
+        )
 
     @register_kernel(
         "kimi_k3",
@@ -266,12 +282,14 @@ if _moe_tail is not None:
         slot = _SLOT_BASE + layer_index
         if not _SLOT_BASE <= slot < 2 * _SLOT_BASE:
             raise ValueError(f"layer {layer_index} has no tail slot")
+        rows = frozenset(range(shape.rows, _moe_tail.MAX_ROWS + 1, shape.rows))
         return weights, _LayerOptions(
             build=build,
             slot=slot,
             starts_step=starts_step,
-            applies_attn_norm=_moe_tail.gated_norm_rows(shape.rows),
-            rows=frozenset(range(shape.rows, _moe_tail.MAX_ROWS + 1, shape.rows)),
+            applies_attn_norm=_moe_tail.gated_norm_rows(shape.rows)
+            and _verify_leaves_attn_norm(shape.rows, rows),
+            rows=rows,
         )
 
     def _check_rows(tensor: torch.Tensor, rows: int, width: int, what: str) -> None:
