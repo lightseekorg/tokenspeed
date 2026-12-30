@@ -1268,7 +1268,7 @@ def test_logit_rows_read_rows_past_int32_offsets() -> None:
     the last node with a child too) verify, rewrite and draw exactly what
     packed logits do: one request rejects at its root, the last one accepts
     its whole chain and draws its bonus from the last row."""
-    bs, n, vocab = 2, 3, 64
+    bs, n, nc, vocab = 2, 3, 8, 64
     rows = bs * n
     stride = (2**31 // (rows - 2) // 128 + 1) * 128
     assert (rows - 2) * stride > 2**31
@@ -1280,32 +1280,40 @@ def test_logit_rows_read_rows_past_int32_offsets() -> None:
     packed = (torch.randn((rows, vocab), generator=gen) * 3).to(torch.bfloat16)
     packed = packed.to(_DEVICE)
     wide.copy_(packed)
-    # A chain of deterministic children (no q): coins of 0 accept them all
-    # (p' > 0), coins just below 1 reject the root's child.
-    tree = (
-        torch.randint(0, vocab, (bs, n), generator=gen, dtype=torch.int32),
-        torch.tensor([[-1, 0, 1]] * bs, dtype=torch.int32),
-    )
+    # Two chains. Request 0's children are deterministic (no q) and coins
+    # just below 1 reject the root's. Request 1's are drawn from q, so each
+    # of its rows' candidate values lands in the overrides (every row past
+    # 2**31 reaches a compared output), and coins of 0 accept them all (p' > 0).
+    ids = torch.stack([torch.randperm(vocab, generator=gen)[:nc] for _ in range(2)])
+    ids = ids.to(torch.int32)
+    q = torch.softmax(torch.randn((2, nc), generator=gen), -1)
+    tokens = torch.randint(0, vocab, (bs, n), generator=gen, dtype=torch.int32)
+    tokens[1, 1:] = ids[[0, 1], [2, 5]]
+    tree = (tokens, torch.tensor([[-1, 0, 1]] * bs, dtype=torch.int32))
     tree = tuple(t.to(_DEVICE) for t in tree)
+    q_tables = (
+        torch.tensor([[-1, -1, -1], [-1, 0, 1]], dtype=torch.int32),
+        torch.tensor([[0, 0, 0], [0, 2, 5]], dtype=torch.int32),
+        q.repeat(bs, 1, 1),
+        ids.repeat(bs, 1, 1),
+    )
+    q_tables = tuple(t.to(_DEVICE) for t in q_tables)
+    q_rows = torch.arange(bs, device=_DEVICE)
     coins = torch.zeros((bs, n), device=_DEVICE)
     coins[0] = 1.0 - 2**-24
-    q_tables = (
-        torch.full((1, n), -1, dtype=torch.int32, device=_DEVICE),
-        torch.zeros((1, n), dtype=torch.int32, device=_DEVICE),
-        torch.zeros((1, 1, 1), device=_DEVICE),
-        torch.zeros((1, 1, 1), dtype=torch.int32, device=_DEVICE),
-    )
     temperature = torch.tensor([0.7, 1.3], device=_DEVICE)
     final = torch.rand(bs, generator=gen).to(_DEVICE)
     outs = [
         _verify_logit_rows(
-            logits, temperature, tree, None, q_tables, coins, final, _no_top_k(rows)
+            logits, temperature, tree, q_rows, q_tables, coins, final, _no_top_k(rows)
         )
         for logits in (packed, wide)
     ]
     for out in outs:
         _assert_logit_rows_match(*out, torch.zeros(bs, dtype=torch.bool))
     assert outs[1][1][3].tolist() == [0, rows - 1]
+    # Rows 3 and 4 wrote their candidates (their values are compared below).
+    assert torch.equal(outs[1][5][0][3:5, :nc].cpu(), ids)
 
     def flat(out):
         dense, logit, target, probas, scratch, overrides = out
