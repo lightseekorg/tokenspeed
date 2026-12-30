@@ -467,6 +467,12 @@ class MHAAttnBackend(PagedAttentionBackend):
             return 1
         return super().block_decode_expansion
 
+    def fused_block_length_buffers(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Use the same two destinations as fill_block_decode_seq_lens."""
+        return self.decode_seq_lens_buffer, self._block_end_lens
+
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         """Publish both the request lengths and the per-position MHA lengths."""
         if self._block_end_lens is None:

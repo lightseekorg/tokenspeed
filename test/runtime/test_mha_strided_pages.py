@@ -299,7 +299,7 @@ def test_context_write_uses_draft_router_before_proposal_publication(device):
                 (1, 4), dtype=torch.int64, device=device
             )
 
-        def _draft_native(self, current_tokens, *, prepared, base_ctx):
+        def _draft_native(self, current_tokens, *, prepared, fused_metadata, base_ctx):
             # Stop at the first draft embedding lookup.
             return current_tokens
 

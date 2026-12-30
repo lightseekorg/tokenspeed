@@ -79,6 +79,7 @@ from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
     prepare_muse_spark_draft_head,
     prepare_muse_spark_draft_layer,
 )
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.attention.configs.mha import mha_kv_cache_dtype
@@ -846,6 +847,12 @@ def enable_draft_monokernels(model: torch.nn.Module) -> None:
         layer.monokernel_state = state
     model.layers[-1].last = True
     model.monokernel_state = state
+    with persistent_workspace_region():
+        model._const_zero_residual = torch.zeros(
+            (LAYER_ROWS, int(model.config.hidden_size)),
+            dtype=model.norm.weight.dtype,
+            device=model.norm.weight.device,
+        )
     logger.info(
         f"Decode monokernel: {len(fused)} of {len(model.layers)} {name} layers, and the "
         "context write"

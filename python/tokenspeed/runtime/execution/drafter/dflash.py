@@ -1810,6 +1810,7 @@ class DFlash(BaseDrafter):
         self,
         current_tokens: torch.Tensor,
         prepared: bool = False,
+        fused_metadata: bool = False,
         *,
         base_ctx: ForwardContext | None = None,
     ) -> torch.Tensor:
@@ -1833,29 +1834,34 @@ class DFlash(BaseDrafter):
 
         is_capturing = is_current_stream_capturing(block_positions.device)
         metadata_num_extends = self._block_num_extends(bs)
-        if not is_capturing:
-            # Same unified refresh the wrapper's decode path uses; a captured
-            # graph instead re-derives the block-end seq_lens in-graph.
-            self.attn_backend.refresh_decode_metadata(
-                bs,
-                bs,
-                req_pool_indices,
-                seq_lens_after,
-                forward_mode=ForwardMode.DECODE,
-                block_tables=self.round_block_tables,
-                num_extends=metadata_num_extends,
+        if fused_metadata:
+            self.attn_backend.finish_fused_draft_step_locations(
+                bs, self.draft_query_width
             )
         else:
-            self.attn_backend.fill_block_decode_seq_lens(bs, seq_lens_after)
-        # The block's write window (draft_query_width slots per request at
-        # prefix..prefix+width-1). Published AFTER the refresh: the refresh
-        # republishes the verify-shaped window, and the draft model's
-        # write_locations fetch must see the block window instead. In-graph:
-        # one fused launch over the router's address-stable location stack.
-        self.attn_backend.publish_draft_step_locations(
-            cache_start=prefix_lens,
-            num_tokens=self.draft_query_width,
-        )
+            if not is_capturing:
+                # Same unified refresh the wrapper's decode path uses; a captured
+                # graph instead re-derives the block-end seq_lens in-graph.
+                self.attn_backend.refresh_decode_metadata(
+                    bs,
+                    bs,
+                    req_pool_indices,
+                    seq_lens_after,
+                    forward_mode=ForwardMode.DECODE,
+                    block_tables=self.round_block_tables,
+                    num_extends=metadata_num_extends,
+                )
+            else:
+                self.attn_backend.fill_block_decode_seq_lens(bs, seq_lens_after)
+            # The block's write window (draft_query_width slots per request at
+            # prefix..prefix+width-1). Published AFTER the refresh: the refresh
+            # republishes the verify-shaped window, and the draft model's
+            # write_locations fetch must see the block window instead. In-graph:
+            # one fused launch over the router's address-stable location stack.
+            self.attn_backend.publish_draft_step_locations(
+                cache_start=prefix_lens,
+                num_tokens=self.draft_query_width,
+            )
 
         ctx = self._block_context(bs, metadata_num_extends)
 
@@ -2204,6 +2210,31 @@ class DFlash(BaseDrafter):
                 self._write_context_from_target(base_ctx, logits_output, accept_lengths)
             history = self.attn_backend.draft_history_view()
             max_draft_prefix = history.max_tokens - self.draft_query_width
+            fused_targets = (
+                self.attn_backend.draft_single_group_step_targets(
+                    self.draft_query_width
+                )
+                if is_current_stream_capturing(self.device)
+                else None
+            )
+            if fused_targets is not None:
+                (
+                    decode_seq_lens,
+                    request_lens,
+                    min_seq_len,
+                    max_context_len,
+                    decode_locs,
+                    page_table,
+                    page_size,
+                ) = fused_targets
+            else:
+                decode_seq_lens = None
+                request_lens = None
+                min_seq_len = 0
+                max_context_len = 0
+                decode_locs = None
+                page_table = None
+                page_size = 1
             dflash_prepare_decode(
                 output_tokens=output_tokens,
                 accept_lengths=accept_lengths[:bs],
@@ -2216,8 +2247,20 @@ class DFlash(BaseDrafter):
                 verify_width=self.spec_num_tokens,
                 draft_query_width=self.draft_query_width,
                 max_draft_prefix=max_draft_prefix,
+                decode_seq_lens=decode_seq_lens,
+                request_lens=request_lens,
+                min_seq_len=min_seq_len,
+                max_context_len=max_context_len,
+                decode_locs=decode_locs,
+                page_table=page_table,
+                page_size=page_size,
             )
-            return self._draft_native(current_tokens, prepared=True, base_ctx=base_ctx)
+            return self._draft_native(
+                current_tokens,
+                prepared=True,
+                fused_metadata=fused_targets is not None,
+                base_ctx=base_ctx,
+            )
 
         if not self._context_written:
             self._update_native_cache_from_target(

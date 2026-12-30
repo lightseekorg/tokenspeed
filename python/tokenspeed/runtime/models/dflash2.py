@@ -526,6 +526,9 @@ class DFlash2DraftModel(DFlashDraftModel):
         # set when enable_draft_monokernels packs them after loading. None
         # runs every forward on the regular code.
         self.monokernel_state: DFlash2MonokernelState | None = None
+        # Read-only pre-zeroed residual for monokernel layer 0 (which writes
+        # residual_out to a fresh tensor without mutating its residual input).
+        self._const_zero_residual: torch.Tensor | None = None
 
     def _build_candidate_selector(
         self, dtype: torch.dtype, prefix: str
@@ -563,6 +566,27 @@ class DFlash2DraftModel(DFlashDraftModel):
         for conv in convs:
             conv.block_size = block_size
         self.block_size = block_size
+
+    def _zeroed_residual(
+        self, template: torch.Tensor, ctx: ForwardContext | None = None
+    ) -> torch.Tensor:
+        if (
+            ctx is not None
+            and self.monokernel_state is not None
+            and self.layers
+            and self.layers[0].launch_chain(template.shape[0], ctx) is not None
+        ):
+            rows, width = template.shape
+            buf = self._const_zero_residual
+            if (
+                buf is not None
+                and buf.shape[0] >= rows
+                and buf.shape[1] == width
+                and buf.dtype == template.dtype
+                and buf.device == template.device
+            ):
+                return buf[:rows]
+        return super()._zeroed_residual(template, ctx)
 
     def run_decoder(
         self,

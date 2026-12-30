@@ -1082,6 +1082,50 @@ class CacheGroupRouter(AttentionBackend):
         for leaf in self.leaves.values():
             leaf.fill_block_decode_seq_lens(bs, block_seq_lens)
 
+    def draft_single_group_step_targets(
+        self, draft_query_width: int
+    ) -> (
+        tuple[
+            torch.Tensor, torch.Tensor | None, int, int, torch.Tensor, torch.Tensor, int
+        ]
+        | None
+    ):
+        """Return fused write targets for a single-group captured DFLASH step,
+        or ``None`` when the router has multiple groups or a non-matching
+        expansion."""
+        if len(self.leaves) != 1:
+            return None
+        leaf = next(iter(self.leaves.values()))
+        if leaf.block_decode_expansion != draft_query_width:
+            return None
+        buffers = leaf.fused_block_length_buffers()
+        if buffers is None:
+            return None
+        decode_seq_lens, request_lens = buffers
+        if not decode_seq_lens.is_cuda:
+            return None
+        i = self._draft_history_index()
+        page_table = self.stacks.tables[i]
+        decode_locs = self.stacks.decode_locs[i]
+        if page_table.shape[1] == 0:
+            return None
+        return (
+            decode_seq_lens,
+            request_lens,
+            leaf.spec_num_tokens,
+            leaf.max_context_len,
+            decode_locs,
+            page_table,
+            int(self.stacks.page_sizes_cpu[i]),
+        )
+
+    def finish_fused_draft_step_locations(self, bs: int, num_tokens: int) -> None:
+        """Complete router bookkeeping after a fused kernel wrote
+        ``stacks.decode_locs`` directly."""
+        self.sparse_topk.write_slots.clear()
+        self._decode_request_offset = 0
+        self._publish_decode_locations(bs, num_tokens)
+
     @contextmanager
     def override_num_extends(self, num_extends: int):
         with ExitStack() as stack:

@@ -218,6 +218,69 @@ def test_dflash_prepare_writes_the_block_end_lengths() -> None:
     )
 
 
+@requires_cuda
+def test_dflash_prepare_decode_fused_step_targets() -> None:
+    """Fused decode_seq_lens and decode_locs match separate clamp/broadcast and
+    page-table slot resolution, including overflow and unmapped page holes."""
+    verify, width, page_size = 8, 8, 16
+    output_tokens = torch.arange(4 * verify, dtype=torch.int32, device="cuda").view(
+        4, verify
+    )
+    accept_lengths = torch.tensor([1, 4, 8, 2], dtype=torch.int32, device="cuda")
+    slots = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device="cuda")
+    # Req 0: normal; Req 1: crosses page boundary into unmapped hole (0);
+    # Req 2: overflows max_num_pages=4 (pos >= 64); Req 3: clamped to max_context_len.
+    valid = torch.tensor([2, 12, 56, 70], dtype=torch.int32, device="cuda")
+    page_table = torch.tensor(
+        [
+            [5, 6, 7, 8],
+            [10, 0, 12, 13],
+            [20, 21, 22, 23],
+            [30, 31, 32, 33],
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    prefix = torch.empty(4, dtype=torch.int32, device="cuda")
+    block_end = torch.empty(4, dtype=torch.int32, device="cuda")
+    block_ids = torch.full((4, width), -1, dtype=torch.int32, device="cuda")
+    positions = torch.empty(4, width, dtype=torch.int64, device="cuda")
+    decode_seq_lens = torch.full((4 * width,), -1, dtype=torch.int32, device="cuda")
+    decode_locs = torch.full((4 * width,), -1, dtype=torch.int64, device="cuda")
+
+    dflash_prepare_decode(
+        output_tokens.view(-1),
+        accept_lengths,
+        slots,
+        valid,
+        prefix,
+        block_end,
+        block_ids,
+        positions,
+        verify_width=verify,
+        draft_query_width=width,
+        max_draft_prefix=96,
+        decode_seq_lens=decode_seq_lens,
+        min_seq_len=verify,
+        max_context_len=76,
+        decode_locs=decode_locs,
+        page_table=page_table,
+        page_size=page_size,
+    )
+
+    exp_seq_lens = block_end.clamp(verify, 76).unsqueeze(1).expand(4, width).reshape(-1)
+    assert torch.equal(decode_seq_lens, exp_seq_lens)
+
+    pos = positions.clamp_min(0)
+    page_idx = pos // page_size
+    overflow = page_idx >= page_table.shape[1]
+    pages = page_table.long().gather(1, page_idx.clamp_max(page_table.shape[1] - 1))
+    exp_locs = torch.where(
+        overflow | (pages <= 0), 0, pages * page_size + pos % page_size
+    ).reshape(-1)
+    assert torch.equal(decode_locs, exp_locs)
+
+
 # --------------------------------------------------------------------------
 # Page-table width stays a runtime argument
 # --------------------------------------------------------------------------

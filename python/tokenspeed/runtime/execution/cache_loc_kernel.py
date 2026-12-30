@@ -196,7 +196,15 @@ def fused_decode_input_prep(
     )
 
 
-@triton.jit(do_not_specialize=["max_draft_prefix"])
+@triton.jit(
+    do_not_specialize=[
+        "max_draft_prefix",
+        "min_seq_len",
+        "max_context_len",
+        "page_table_stride",
+        "max_num_pages",
+    ]
+)
 def dflash_prepare_decode_kernel(
     output_tokens_ptr,
     accept_lengths_ptr,
@@ -206,9 +214,18 @@ def dflash_prepare_decode_kernel(
     block_end_lens_ptr,
     block_ids_ptr,
     block_positions_ptr,
+    decode_seq_lens_ptr,
+    request_lens_ptr,
+    decode_locs_ptr,
+    page_table_ptr,
     verify_width: tl.constexpr,
     draft_query_width: tl.constexpr,
     max_draft_prefix,
+    min_seq_len,
+    max_context_len,
+    page_table_stride,
+    max_num_pages,
+    page_size: tl.constexpr,
     block_ids_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -218,8 +235,9 @@ def dflash_prepare_decode_kernel(
     old_len = tl.load(valid_cache_lengths_ptr + pool_idx)
     prefix_len = old_len + accept_len
     prefix_len = tl.minimum(prefix_len, max_draft_prefix)
+    block_end_len = prefix_len + draft_query_width
     tl.store(draft_seq_lens_ptr + req_idx, prefix_len)
-    tl.store(block_end_lens_ptr + req_idx, prefix_len + draft_query_width)
+    tl.store(block_end_lens_ptr + req_idx, block_end_len)
 
     safe_accept = tl.minimum(tl.maximum(accept_len, 1), verify_width)
     current_token = tl.load(
@@ -235,6 +253,34 @@ def dflash_prepare_decode_kernel(
         positions,
         mask=mask,
     )
+    if decode_seq_lens_ptr is not None:
+        clamped_end = tl.minimum(
+            tl.maximum(block_end_len, min_seq_len), max_context_len
+        )
+        if request_lens_ptr is not None:
+            tl.store(request_lens_ptr + req_idx, clamped_end)
+        tl.store(
+            decode_seq_lens_ptr + req_idx * draft_query_width + offsets,
+            clamped_end,
+            mask=mask,
+        )
+    if decode_locs_ptr is not None:
+        pos = tl.maximum(positions.to(tl.int64), 0)
+        page_idx = pos // page_size
+        overflow = page_idx >= max_num_pages
+        safe_page_idx = tl.where(overflow, 0, page_idx)
+        page = tl.load(
+            page_table_ptr + req_idx * page_table_stride + safe_page_idx,
+            mask=mask,
+            other=0,
+        ).to(tl.int64)
+        loc = page * page_size + pos % page_size
+        loc = tl.where(overflow | (page <= 0), 0, loc)
+        tl.store(
+            decode_locs_ptr + req_idx * draft_query_width + offsets,
+            loc,
+            mask=mask,
+        )
 
 
 def dflash_prepare_decode(
@@ -249,16 +295,35 @@ def dflash_prepare_decode(
     verify_width: int,
     draft_query_width: int,
     max_draft_prefix: int,
+    *,
+    decode_seq_lens: torch.Tensor | None = None,
+    request_lens: torch.Tensor | None = None,
+    min_seq_len: int = 0,
+    max_context_len: int = 0,
+    decode_locs: torch.Tensor | None = None,
+    page_table: torch.Tensor | None = None,
+    page_size: int = 1,
 ) -> None:
     """Advance the DFLASH block anchor in one launch: the committed prefix
     length (clamped to the draft table's capacity), the block-end length
     (prefix plus ``draft_query_width``), the anchor token, and the
-    block's positions. Write locations are NOT computed here — the drafter
-    publishes the block window through the draft router
-    (``publish_draft_step_locations``), the single slot-math owner."""
+    block's positions. When the optional captured single-group draft targets
+    are supplied, also writes the expanded ``decode_seq_lens``, the optional
+    contiguous per-request ``request_lens`` and the draft step's ``decode_locs``
+    in the same launch. Both attention views use the clamped end."""
+    if request_lens is not None and decode_seq_lens is None:
+        raise ValueError("request_lens requires decode_seq_lens")
     batch_size = req_pool_indices.shape[0]
     if batch_size == 0:
         return
+    if decode_locs is not None:
+        if page_table is None:
+            raise ValueError("decode_locs requires page_table")
+        page_table_stride = page_table.stride(0)
+        max_num_pages = page_table.shape[1]
+    else:
+        page_table_stride = 0
+        max_num_pages = 0
     BLOCK_SIZE = triton.next_power_of_2(draft_query_width)
     grid = (batch_size,)
     dflash_prepare_decode_kernel[grid](
@@ -270,9 +335,18 @@ def dflash_prepare_decode(
         block_end_lens,
         block_ids,
         block_positions,
+        decode_seq_lens,
+        request_lens,
+        decode_locs,
+        page_table,
         verify_width=verify_width,
         draft_query_width=draft_query_width,
         max_draft_prefix=max_draft_prefix,
+        min_seq_len=min_seq_len,
+        max_context_len=max_context_len,
+        page_table_stride=page_table_stride,
+        max_num_pages=max_num_pages,
+        page_size=page_size,
         block_ids_stride=block_ids.stride(0),
         BLOCK_SIZE=BLOCK_SIZE,
     )

@@ -504,3 +504,199 @@ def test_each_request_of_a_block_forward_reads_its_own_length() -> None:
         pair.repeat_interleave(BLOCK_ROWS),
         leaf.decode_seq_lens_buffer[: 2 * BLOCK_ROWS],
     )
+
+
+def _draft_length_router(device: str):
+    from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+    spec = MHAConfig(
+        backend_name="mha",
+        num_attention_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        attn_tp_size=1,
+    )
+    config = AttnConfig(
+        device=device,
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="none",
+        context_len=8192,
+        max_bs=4,
+        max_resident_requests=4,
+        speculative_num_draft_tokens=BLOCK_ROWS,
+        is_draft=True,
+        draft_block_decode=True,
+        components=(spec,),
+    )
+    router = CacheGroupRouter(
+        lambda gid, grain: mha.MHAAttnBackend(config, spec, kernel_page_size=grain),
+        is_draft=True,
+        spec_num_tokens=BLOCK_ROWS,
+        device=device,
+        consumed_group_ids=None,
+    )
+    router.set_cache_pool(
+        make_mha_pool_for_groups(
+            (CacheGroupSpec("full", "full_history", 64, 1, replayable=False),),
+            device=device,
+        )
+    )
+    router.init_cuda_graph_state(4)
+    return router
+
+
+def test_hybrid_draft_keeps_the_separate_block_update() -> None:
+    from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
+        HybridLinearAttnBackend,
+    )
+
+    router = _draft_length_router("cpu")
+    hybrid = HybridLinearAttnBackend(router, None, [0])
+    assert hybrid.draft_single_group_step_targets(BLOCK_ROWS) is None
+    leaf = router.leaves["full"]
+    captured = request_seq_lens(leaf, 2)
+    hybrid.fill_block_decode_seq_lens(2, torch.tensor([7, 4096], dtype=torch.int32))
+    assert captured.tolist() == [BLOCK_ROWS, 4096]
+
+
+def test_draft_length_targets_reach_the_captured_views() -> None:
+    leaf = _draft_length_router("cpu").leaves["full"]
+    single = request_seq_lens(leaf, 1)
+    pair = request_seq_lens(leaf, 2)
+    entries, requests = leaf.fused_block_length_buffers()
+    for ends in ([42, 125], [51, 302]):
+        requests[:2].copy_(torch.tensor(ends))
+        entries[: 2 * BLOCK_ROWS].view(2, BLOCK_ROWS).copy_(requests[:2, None])
+        assert single.tolist() == ends[:1]
+        assert pair.tolist() == ends
+
+
+@pytest.mark.parametrize("bs", [1, 2])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires graph replay")
+def test_captured_draft_lengths_match_separate_broadcast(bs: int) -> None:
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    class PrepareOnly(DFlash):
+        """Run through the real captured preparation without loading model weights."""
+
+        def __init__(self, router):
+            self.attn_backend = router
+            self.device = torch.device("cuda")
+            self.spec_num_tokens = self.draft_query_width = BLOCK_ROWS
+            self.target_model = torch.nn.Identity()
+            self.draft_sampler = None
+            self._context_written = True
+            self.input_buffers = InputBuffers(2, 16, 0, device="cuda")
+            self.input_buffers.req_pool_indices_buf[:2].copy_(
+                torch.tensor([1, 0], device="cuda")
+            )
+            self.runtime_states = RuntimeStates(2, 128, 128, 8, device="cuda")
+            self.draft_seq_lens_buf = torch.zeros(2, dtype=torch.int32, device="cuda")
+            self.draft_block_end_lens_buf = torch.zeros_like(self.draft_seq_lens_buf)
+            self.block_ids_buf = torch.zeros(
+                (2, BLOCK_ROWS), dtype=torch.int32, device="cuda"
+            )
+            self.block_positions_buf = torch.zeros_like(
+                self.block_ids_buf, dtype=torch.int64
+            )
+
+        def _draft_native(self, current_tokens, *, prepared, fused_metadata, base_ctx):
+            assert prepared and fused_metadata
+            return current_tokens
+
+    router = _draft_length_router("cuda")
+    leaf = router.leaves["full"]
+    reference = _draft_length_router("cuda").leaves["full"]
+    router.draft_history_view().table.fill_(1)
+    drafter = PrepareOnly(router)
+    ctx = _ctx(ForwardMode.DECODE, bs, bs * BLOCK_ROWS)
+    ctx.attn_backend = router
+    accepted = torch.ones(bs, dtype=torch.int32, device="cuda")
+    tokens = torch.arange(bs * BLOCK_ROWS, dtype=torch.int32, device="cuda")
+    lengths = request_seq_lens(leaf, bs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        drafter.run(ctx, None, tokens, accepted)
+    for cached, counts in (([91, 3000], [2, 7]), ([8190, 48], [8, 1])):
+        drafter.runtime_states.valid_cache_lengths[:2].copy_(
+            torch.tensor(cached, device="cuda")
+        )
+        accepted.copy_(torch.tensor(counts[:bs], device="cuda"))
+        graph.replay()
+        ends = drafter.draft_block_end_lens_buf[:bs]
+        reference.fill_block_decode_seq_lens(bs, ends)
+        assert torch.equal(lengths, request_seq_lens(reference, bs))
+        assert torch.equal(
+            leaf.decode_seq_lens_buffer[: bs * BLOCK_ROWS],
+            reference.decode_seq_lens_buffer[: bs * BLOCK_ROWS],
+        )
+
+
+def test_const_zero_residual_capture_order_and_immutability():
+    """Pre-allocated _const_zero_residual stays all-zero and address-stable
+    when capturing 1-request then 2-request graphs and replaying 1-request first."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/ROCm required for graph capture test")
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
+    from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import LAYER_ROWS
+    from tokenspeed_kernel.workspace import persistent_workspace_region
+
+    dev = torch.device("cuda:0")
+    hidden = 64
+    model = object.__new__(DFlash2DraftModel)
+    model.monokernel_state = object()
+    model.layers = [
+        SimpleNamespace(launch_chain=lambda rows, ctx: 8 if rows in (8, 16) else None)
+    ]
+    model._residual_buffer = None
+    with persistent_workspace_region():
+        model._const_zero_residual = torch.zeros(
+            (LAYER_ROWS, hidden), dtype=torch.bfloat16, device=dev
+        )
+    orig_ptr = model._const_zero_residual.data_ptr()
+    ctx = object()
+
+    x1 = torch.randn((8, hidden), dtype=torch.bfloat16, device=dev)
+    x2 = torch.randn((16, hidden), dtype=torch.bfloat16, device=dev)
+    out1 = torch.empty_like(x1)
+    out2 = torch.empty_like(x2)
+
+    # Capture 1-request graph FIRST, then 2-request graph SECOND.
+    g1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g1):
+        r1 = model._zeroed_residual(x1, ctx)
+        out1.copy_(r1 + x1)
+
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2):
+        r2 = model._zeroed_residual(x2, ctx)
+        out2.copy_(r2 + x2)
+
+    # Replay 1-request graph FIRST, then 2-request graph SECOND.
+    out1.zero_()
+    out2.zero_()
+    g1.replay()
+    g2.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(out1, x1)
+    assert torch.equal(out2, x2)
+    assert model._const_zero_residual.data_ptr() == orig_ptr
+    assert int(torch.count_nonzero(model._const_zero_residual).item()) == 0
+
+    # Rows larger than pre-allocated buffer fall back to base _zeroed_residual.
+    x_big = torch.randn((LAYER_ROWS + 8, hidden), dtype=torch.bfloat16, device=dev)
+    r_big = model._zeroed_residual(x_big, ctx)
+    assert r_big.shape == x_big.shape
+    assert r_big.data_ptr() != orig_ptr
+    assert int(torch.count_nonzero(r_big).item()) == 0

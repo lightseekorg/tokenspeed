@@ -951,6 +951,20 @@ class AttentionBackend(CachePoolBinding, ABC):
     def update_draft_forward_metadata(self, frontier: torch.Tensor) -> None:
         """Vanilla MTP re-anchors the draft requests to the committed frontier."""
 
+    def draft_single_group_step_targets(
+        self, draft_query_width: int
+    ) -> (
+        tuple[
+            torch.Tensor, torch.Tensor | None, int, int, torch.Tensor, torch.Tensor, int
+        ]
+        | None
+    ):
+        """Fused draft length and write-location targets, if supported.
+
+        Composite backends retain their normal block metadata updates.
+        """
+        return None
+
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         """DFLASH: broadcast block-end lengths to each request's materialized
         decode entries."""

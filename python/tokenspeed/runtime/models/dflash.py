@@ -811,8 +811,11 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         """Borrow the static residual slice matching ``template`` for fused zeroing."""
         return self._acquire_residual_buffer(template)
 
-    def _zeroed_residual(self, template: torch.Tensor) -> torch.Tensor:
+    def _zeroed_residual(
+        self, template: torch.Tensor, ctx: ForwardContext | None = None
+    ) -> torch.Tensor:
         """The residual stream the layers accumulate into, cleared in place."""
+        del ctx
         residual = self._acquire_residual_buffer(template)
         residual.zero_()
         return residual
@@ -838,7 +841,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             # decoder and its residual stream use BF16.
             hidden_states = input_embeds.to(self.norm.weight.dtype)
             if residual is None:
-                residual = self._zeroed_residual(hidden_states)
+                residual = self._zeroed_residual(hidden_states, ctx)
             elif (
                 residual.shape != hidden_states.shape
                 or residual.dtype != hidden_states.dtype
