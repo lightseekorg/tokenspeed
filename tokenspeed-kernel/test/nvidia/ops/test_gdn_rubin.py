@@ -45,10 +45,12 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_mtp,
     gdn_decode_step,
     gdn_decode_supports,
+    warmup_gdn_prefill_checkpoints,
 )
 from tokenspeed_kernel.ops.attention.gdn.flashinfer import (
     is_rubin_decode_available as is_available,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import NoKernelFoundError
 from utils import assert_no_cute_compile
@@ -346,18 +348,21 @@ def test_prefill_varlen_checkpoints_and_graph(pdl, monkeypatch):
             decay_lower_bound=None,
         )
 
-    call()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        call()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        captured = call()
-    for split in (67, 128, 0, tokens):
+    def capture():
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            call()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = call()
+        return graph, captured
+
+    def check_replay(graph, captured, split):
         bounds[1] = split
-        checkpoint_offsets[1] = split // 64
+        spec.cu_starts[1] = split // spec.every_n_tokens
+        checkpoints = spec.states
         v.add_(0.01)
         initial.mul_(0.9)
         before = initial.clone()
@@ -372,12 +377,19 @@ def test_prefill_varlen_checkpoints_and_graph(pdl, monkeypatch):
         torch.testing.assert_close(captured.out, eager_out, atol=0, rtol=0)
         torch.testing.assert_close(captured.final_state, eager_state, atol=0, rtol=0)
         torch.testing.assert_close(checkpoints, eager_checkpoints, atol=0, rtol=0)
+        if split in (0, v.shape[1]):
+            empty = 0 if split == 0 else 1
+            torch.testing.assert_close(
+                captured.final_state[empty], before[empty], atol=0, rtol=0
+            )
+
+    call()
+    graph, captured = capture()
+    for split in (67, 128, 0, tokens):
+        check_replay(graph, captured, split)
         ckpt_start = 0
         for seq, (start, end) in enumerate(((0, split), (split, tokens))):
             if start == end:
-                torch.testing.assert_close(
-                    captured.final_state[seq], before[seq], atol=0, rtol=0
-                )
                 continue
             # Prefill's public contract normalizes into BF16 before the scan.
             ref_out, ref_states = torch_gdn_recurrence(
@@ -430,30 +442,42 @@ def test_prefill_varlen_checkpoints_and_graph(pdl, monkeypatch):
             torch.testing.assert_close(indices, expected_indices, atol=0, rtol=0)
         return result
 
+    # The ordinary dummy extend has no checkpoints. Use the same startup
+    # helper and int32 boundaries as the runtime before crossing the budget.
+    with kernel_warmup(enabled=True):
+        warmup_gdn_prefill_checkpoints(
+            q.dtype,
+            device=q.device,
+            max_tokens=4096,
+            head_dim=dim,
+            value_head_dim=dim,
+            num_q_heads=heads,
+            num_v_heads=value_heads,
+            qk_l2norm=True,
+            num_householder=1,
+            decay_lower_bound=None,
+        )
+
     # At 4096 tokens two physical rows meet the copy budget exactly.
     # A third empty row keeps the same input on the dense path.
     indices = torch.arange(4096, device=q.device) % tokens
     q, k, v, g, beta = (x.index_select(1, indices) for x in (q, k, v, g, beta))
     initial = torch.cat((initial, initial[:1]))
     before = initial.clone()
-    bounds = bounds.new_tensor([0, 4096, 4096, 4096])
+    bounds = bounds.new_tensor([0, 4096, 4096, 4096], dtype=torch.int32)
     reference = initial.new_empty((16, value_heads, dim, dim))
     spec = GdnStateCheckpoints(256, reference, bounds // 256)
     dense = checked_call(expected_indices=None)
 
-    for rows, interval in ((2, 256), (1, 512)):
-        initial = initial[:rows]
-        bounds = bounds[: rows + 1]
+    for rows, interval in ((1, 512), (2, 256)):
+        initial = before[:rows].clone()
+        bounds = bounds.new_tensor([0] + [4096] * rows)
         stride = interval // 256
         expected = reference[stride - 1 :: stride]
         spec = GdnStateCheckpoints(
             interval, torch.empty_like(expected), bounds // interval
         )
-        if pdl and rows == 2:
-            call()  # Warm the indexed specialization once.
-        identity = (
-            torch.arange(rows, device=q.device, dtype=torch.int32) if pdl else None
-        )
+        identity = torch.arange(rows, device=q.device, dtype=torch.int32)
         actual = checked_call(identity)
         assert actual.final_state.dtype == torch.float32
         assert actual.final_state.is_contiguous()
@@ -465,3 +489,9 @@ def test_prefill_varlen_checkpoints_and_graph(pdl, monkeypatch):
         torch.testing.assert_close(spec.states, expected, atol=0, rtol=0)
         if rows == 2:
             torch.testing.assert_close(actual.final_state[1], before[1], atol=0, rtol=0)
+
+            # Replay at the threshold. The newly empty row must keep its current input.
+            with assert_no_cute_compile():
+                graph, captured = capture()
+                for split in (2048, 4096, 0):
+                    check_replay(graph, captured, split)

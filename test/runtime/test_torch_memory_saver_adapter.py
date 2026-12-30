@@ -1901,6 +1901,7 @@ def _check_gdn_prefill_state_pages_on_cuda():
     from tokenspeed_kernel.ops.attention.gdn import (
         GdnStateCheckpoints,
         gdn_chunk_prefill,
+        warmup_gdn_prefill_checkpoints,
     )
     from tokenspeed_kernel.ops.attention.gdn.triton import prepare_prefill_state_inputs
 
@@ -1910,6 +1911,19 @@ def _check_gdn_prefill_state_pages_on_cuda():
     # On Rubin 4224 tokens fit the indexed copy budget for up to two rows
     # and split into three equal sequences aligned to 64-token checkpoints.
     tokens = 4224 if rubin else 192
+    if rubin:
+        warmup_gdn_prefill_checkpoints(
+            torch.bfloat16,
+            device="cuda",
+            max_tokens=tokens,
+            head_dim=dim,
+            value_head_dim=dim,
+            num_q_heads=heads,
+            num_v_heads=heads,
+            qk_l2norm=True,
+            num_householder=1,
+            decay_lower_bound=None,
+        )
     with saver.region(tag="kv_cache"):
         conv = torch.zeros(4, 3 * heads * dim, 3, device="cuda", dtype=torch.bfloat16)
         states = torch.zeros(4, heads, dim, dim, device="cuda", dtype=torch.bfloat16)

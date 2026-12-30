@@ -39,9 +39,11 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_retained_replay_supported,
     gdn_tree_verify_needs_node_states,
     gdn_verify_fuses_output_norm,
+    warmup_gdn_prefill_checkpoints,
 )
 from tokenspeed_kernel.ops.attention.gdn.triton import pack_gdn_projection
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
+from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
@@ -230,6 +232,22 @@ class GdnAttnBackend(CapacityPrefillBackend):
             trait="strided_qkv",
             traits=decode_traits,
             solution=None,
+        )
+
+    def warmup_prefill_kernels(self) -> None:
+        super().warmup_prefill_kernels()
+        # Dummy extends carry no checkpoint positions. Small prefill graphs
+        # can miss variants used by longer eager extends, too.
+        if self._state_checkpoint_interval is None or self._prefill_uses_state_pages:
+            return
+        assert self._ssm_state_dtype is not None
+        if self._prefill_state_dtype(self._ssm_state_dtype) != torch.float32:
+            return
+        warmup_gdn_prefill_checkpoints(
+            self.dtype,
+            device=self.device,
+            max_tokens=get_autotune_max_num_tokens(),
+            **self._scan_geometry,
         )
 
     def _resolve_verify_traits(self, verify_tokens: int) -> VerifyKernelTraits:
