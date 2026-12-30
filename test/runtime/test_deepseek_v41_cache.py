@@ -2404,6 +2404,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         nprocs_per_node=1,
         world_cpu_group=None,
         block_alignment=1,
+        unified_snapshot_storage=False,
     )
     device_executor = _ReplayDeviceExecutor(
         device="cuda",

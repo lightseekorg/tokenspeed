@@ -1900,6 +1900,7 @@ class HostBootstrap:
                     if mapping.world_size > 1
                     else None
                 ),
+                retraction_parent_reserve=device.specs.retraction_parent_reserve,
             )
             if l3 is not None:
                 # The executor addresses the Host pool by pointer, and native
@@ -1924,6 +1925,7 @@ class HostBootstrap:
                     num_host_blocks=host_block_capacity(
                         device.host_cache.storage,
                         device.host_cache.ownership.shard_counts,
+                        retraction_parent_reserve=device.specs.retraction_parent_reserve,
                     ),
                 )
                 # The executor addresses the Host pool by pointer as well.

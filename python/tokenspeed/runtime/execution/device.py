@@ -176,6 +176,7 @@ from tokenspeed.runtime.cache.transfer.lanes import CompletionQueue
 from tokenspeed.runtime.cache.transfer.observations import (
     cache_observation_capacity_from_env,
 )
+from tokenspeed.runtime.cache.transfer.ops import RestoreOp
 from tokenspeed.runtime.distributed.comm_backend.registry import (
     CommLifecycleOwner,
     comm_lifecycle_owners,
@@ -198,6 +199,7 @@ from tokenspeed.runtime.execution.types import (
     PlannedForward,
 )
 from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
+from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.moe.expert_location import (
     ExpertLoadSnapshot,
     get_global_expert_location_metadata,
@@ -417,6 +419,7 @@ class DeviceSpecs:
     expert_rebalance: ExpertRebalanceSpecs | None
     cache_observation_capacity: int = 0
     draft_expert_rebalance: ExpertRebalanceSpecs | None = None
+    retraction_parent_reserve: int = 0
 
 
 def speculative_widths(
@@ -583,6 +586,27 @@ class DeviceHandle:
         # landings may be read (``PeerOutbox.reads_ready``); None without.
         self._peer_outbox = peer_outbox
         self._fence_l2_transfers_before_forward = fence_l2_transfers_before_forward
+        self._last_restored_host_regions: set[str] = set()
+
+    def _host_cache_executor(self):
+        from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+
+        return self._l2 if isinstance(self._l2, HostCacheExecutor) else None
+
+    def _arena(self):
+        pool = getattr(self._executor, "token_to_kv_pool", None)
+        return None if pool is None else pool.arena
+
+    def _preserves_unified_host_on_kv_pause(self) -> bool:
+        """Whether Host L2 owns the unified Host pool's sleep lifecycle."""
+        host_l2 = self._host_cache_executor()
+        arena = self._arena()
+        return (
+            host_l2 is not None
+            and host_l2.l2_tier_enabled
+            and isinstance(arena, CacheArena)
+            and arena.unified_host_storage is not None
+        )
 
     def attach_decode_graph_metrics(self, metrics: DecodeGraphMetrics) -> None:
         """Publish zero counts and open the counter file before serving."""
@@ -776,6 +800,7 @@ class DeviceHandle:
             raise RuntimeError("Device cache operations require a Host cache executor")
 
         executor = self._executor
+        l2 = self._l2
         copies = {
             group_id: pairs
             for group_id, pairs in execution_plan.pages_to_copy_arrays().items()
@@ -813,7 +838,6 @@ class DeviceHandle:
             self.settle()
         if retirement_id is not None:
             self.retire_replay(retirement_id, retirement_slots)
-        l2 = self._l2
         if folds:
             # The victims' last forwards ran on the execution stream, and the
             # stores, the copies, the zeroing and this plan's forward all
@@ -821,7 +845,35 @@ class DeviceHandle:
             executor.attn_backend.fold_deferred_state(
                 folds, stream=executor.execution_stream
             )
+        arena = self._arena()
         if l2 is not None and cache_ops:
+            # Host-primary block copies must read their Host sources before
+            # stream-ordered L2/snapshot write-backs can overwrite an evicted
+            # Host parent in the unified pool; Device copies wait behind the
+            # write-backs so D2H reads evicted Device sources first.
+            host_l2 = self._host_cache_executor()
+            host_primary_ids = (
+                host_l2.host_primary_group_ids
+                if host_l2 is not None
+                else (
+                    arena._unified_host_group_ids
+                    if isinstance(arena, CacheArena)
+                    else frozenset()
+                )
+            )
+            if host_primary_ids and copies:
+                host_copies = {
+                    gid: pairs
+                    for gid, pairs in copies.items()
+                    if gid in host_primary_ids
+                }
+                if host_copies:
+                    executor.copy_cache_pages(host_copies)
+                    copies = {
+                        gid: pairs
+                        for gid, pairs in copies.items()
+                        if gid not in host_primary_ids
+                    }
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
             # default stream the zeroing runs on, before the zeroing is
@@ -863,6 +915,32 @@ class DeviceHandle:
                 self._state_commits.push(committed, done)
         if pages:
             executor.zero_cache_pages(pages)
+        offload_reset_slots = sorted(
+            {
+                int(op.request_pool_index)
+                for op in cache_ops
+                if isinstance(op, RestoreOp) and int(op.request_pool_index) > 0
+            }
+        )
+        if (
+            offload_reset_slots
+            and isinstance(arena, CacheArena)
+            and arena.offload is not None
+        ):
+            reset_device = torch.device(executor.device)
+            if reset_device.type == "cuda":
+                with executor.device_module.stream(executor.execution_stream):
+                    reset_slot_tensor = torch.tensor(
+                        offload_reset_slots, dtype=torch.int64, pin_memory=True
+                    ).to(reset_device, non_blocking=True)
+            else:
+                reset_slot_tensor = torch.tensor(
+                    offload_reset_slots, dtype=torch.int64, device=reset_device
+                )
+            arena.offload.reset_requests(
+                reset_slot_tensor,
+                stream=executor.execution_stream,
+            )
         if l2 is not None:
             if cache_ops:
                 # A load's or restore's destination may be a block that a
@@ -1198,11 +1276,17 @@ class DeviceHandle:
             if hasattr(attn_backend, "prepare_kv_release"):
                 attn_backend.prepare_kv_release()
         self._release_attention_forward_caches()
+        host_l2 = self._host_cache_executor()
+        if host_l2 is not None:
+            host_l2.write_stream.synchronize()
+            host_l2.load_stream.synchronize()
         self._executor.device_module.synchronize()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
+        # Preserve Host L2 across KV-only pauses; full sleep with
+        # release_host_cache_on_sleep releases unified_host_storage via HostCacheSleep.
         release_host = getattr(arena, "release_host_storage", None)
-        if release_host is not None:
+        if release_host is not None and not self._preserves_unified_host_on_kv_pause():
             release_host(synchronized=True)
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
@@ -1237,11 +1321,17 @@ class DeviceHandle:
         arena = getattr(pool, "arena", None) if pool is not None else None
         restore_host = getattr(arena, "restore_host_storage", None)
         if restore_host is not None:
-            return set(restore_host() or ())
+            restored = set(restore_host() or ())
+            self._last_restored_host_regions = set(restored)
+            return restored
+        self._last_restored_host_regions = set()
         return set()
 
     def rollback_kv_resume_host(self) -> None:
         """Release Host KV restored in before_kv_resume if GPU remap fails."""
+        if not self._last_restored_host_regions:
+            return
+        self._last_restored_host_regions = set()
         pool = getattr(self._executor, "token_to_kv_pool", None)
         arena = getattr(pool, "arena", None) if pool is not None else None
         release_host = getattr(arena, "release_host_storage", None)
@@ -1279,6 +1369,22 @@ class DeviceHandle:
 
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
+        if (
+            self._kv_transfer is not None
+            and self._host_cache_sleep is not None
+            and self._weight_memory is not None
+            and not self._weight_memory.kv_released
+        ):
+            arena = self._arena()
+            storage = (
+                arena.unified_host_storage if isinstance(arena, CacheArena) else None
+            )
+            backing = storage._registered_backing if storage is not None else None
+            if backing is not None and self._host_cache_sleep.tracks(backing):
+                raise RuntimeError(
+                    "Release KV before releasing weights when unified HostPool "
+                    "is registered with PD transfer"
+                )
         self.synchronize()
         # A weights-only sleep skips prepare_kv_release.
         self._release_attention_forward_caches()
@@ -1325,9 +1431,13 @@ class DeviceHandle:
         *,
         freshly_restored_host_regions: AbstractSet[str] = frozenset(),
     ) -> None:
-        if freshly_restored_host_regions:
+        skip_host = set(freshly_restored_host_regions)
+        if self._preserves_unified_host_on_kv_pause():
+            # Already zeroed on restore if released in weights sleep; keep live L2 entries otherwise.
+            skip_host.add("unified_host_storage")
+        if skip_host:
             self._executor.token_to_kv_pool.clear_kv_buffers(
-                freshly_restored_host_regions=freshly_restored_host_regions
+                freshly_restored_host_regions=frozenset(skip_host)
             )
         else:
             self._executor.token_to_kv_pool.clear_kv_buffers()
@@ -1343,6 +1453,7 @@ class DeviceHandle:
         The target and draft share an arena. Restore its contents before
         registering the new physical pages with the PD transfer engine.
         """
+        self._last_restored_host_regions = set()
         self.settle()
         self._restore_kv_contents(
             freshly_restored_host_regions=freshly_restored_host_regions
@@ -2183,6 +2294,95 @@ def probe_arena_floor(
     )
 
 
+def _use_unified_snapshot_storage(
+    *,
+    unified_host_storage,
+    enable_kvstore: bool,
+    snapshot_pool: RetractionPoolRequest,
+    huffman_config,
+    shared_l2_config,
+    release_snapshot_on_sleep: bool,
+    release_host_cache_on_sleep: bool,
+    prefix_cache_evict_policy: str,
+    evict_host_tail_checkpoints_first: bool,
+) -> bool:
+    """Whether retraction snapshots share the unified HostPool instead of a separate pool."""
+    if (
+        snapshot_pool.disabled
+        or huffman_config is not None
+        or shared_l2_config is not None
+        or (release_snapshot_on_sleep and not release_host_cache_on_sleep)
+        or prefix_cache_evict_policy == "gds"
+        or evict_host_tail_checkpoints_first
+    ):
+        return False
+    if unified_host_storage is not None:
+        return True
+    return enable_kvstore and snapshot_pool.host_gb == 0 and snapshot_pool.ratio is None
+
+
+def _compute_retraction_parent_reserve(
+    *,
+    host_cache_executor,
+    snapshot_pool: RetractionPoolRequest,
+    l2_tier: bool,
+) -> int:
+    """Compute HostPool parents reserved strictly for retraction snapshots."""
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+
+    if (
+        not isinstance(host_cache_executor, HostCacheExecutor)
+        or not host_cache_executor.unified_snapshot_storage
+        or snapshot_pool.disabled
+        or host_cache_executor.host_storage is None
+    ):
+        return 0
+    host_storage = host_cache_executor.host_storage
+    host_primary_ids = host_cache_executor.host_primary_group_ids.union(
+        host_storage.host_primary_group_ids
+    )
+    layout = host_cache_executor.layout
+    if layout.groups:
+        if all(
+            group.group_id in host_primary_ids or group.host_primary
+            for group in layout.groups
+        ):
+            return 0
+    elif host_storage.group_ids and all(
+        gid in host_primary_ids for gid in host_storage.group_ids
+    ):
+        return 0
+    num_parents = int(host_storage.num_host_lcm_blocks)
+    if num_parents <= 1:
+        return 0
+    needed = max(1, int(snapshot_pool.tail_lcm_blocks_per_request or 1))
+    if not l2_tier:
+        return min(needed, max(1, num_parents // 2), num_parents - 1)
+    return min(needed, num_parents - 1)
+
+
+def _warn_if_unified_host_kvstore_sizing_ignored(
+    server_args, *, unified_host_storage
+) -> None:
+    """Warn if non-default --kvstore-size/--kvstore-ratio are ignored under unified HostPool."""
+    if unified_host_storage is None:
+        return
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    size_ignored = (
+        server_args.kvstore_size > 0
+        and server_args._kv_offload_host_gb_source != "kvstore_size"
+    )
+    ratio_ignored = server_args.kvstore_ratio != ServerArgs.kvstore_ratio
+    if size_ignored or ratio_ignored:
+        logger.warning(
+            "Unified Host pool is active (sized from kv_offload_config['host_gb']); "
+            "ignoring --kvstore-size=%s and --kvstore-ratio=%s.",
+            server_args.kvstore_size,
+            server_args.kvstore_ratio,
+        )
+
+
 def _retraction_pool_request(
     server_args,
     contract,
@@ -2193,6 +2393,7 @@ def _retraction_pool_request(
     max_context_len: int,
     decode_input_tokens: int,
     overlap_schedule_depth: int,
+    has_unified_host_storage: bool,
 ) -> RetractionPoolRequest:
     """The snapshot pool's knobs plus the tail unit a derived size counts in.
 
@@ -2201,19 +2402,66 @@ def _retraction_pool_request(
     an image's tail is counted the way the scheduler will later claim it.
     Skipped (0) when the knobs settle the size without it.
     """
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
+        CacheRuntimeContract,
+    )
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge import (
         SchedulerLimits,
         capacity_model,
         scheduler_role,
     )
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    independent_ids = (
+        frozenset(contract.independent_group_ids)
+        if isinstance(contract, CacheRuntimeContract)
+        else frozenset()
+    )
+    if (
+        isinstance(server_args, ServerArgs)
+        and server_args.kv_offload_config is not None
+        and not independent_ids
+    ):
+        if (
+            server_args.debug_force_retraction_interval != 0
+            or server_args._retraction_snapshot_max_requests_explicit
+        ):
+            raise ValueError(
+                "This model recipe resolved coupled KV offloading (no independent "
+                "Host groups); --retraction-snapshot-max-requests and "
+                "--debug-force-retraction-interval are unsupported without "
+                "independent Host groups."
+            )
+        return RetractionPoolRequest(
+            host_gb=0.0,
+            ratio=0.0,
+            max_retracted_requests=0,
+            tail_lcm_blocks_per_request=0,
+        )
 
     tail_lcm_blocks = 0
-    needs_tail = (
-        server_args.enable_kvstore
-        and server_args.retraction_snapshot_host_gb == 0
-        and server_args.retraction_snapshot_ratio is None
+    snapshots_disabled = (
+        server_args.retraction_snapshot_host_gb == 0
+        and server_args.retraction_snapshot_ratio == 0
     )
-    if needs_tail:
+    needs_l2_tail = (
+        server_args.enable_kvstore
+        and not snapshots_disabled
+        and (
+            (has_unified_host_storage and bool(host_group_packing))
+            or (
+                server_args.retraction_snapshot_host_gb == 0
+                and server_args.retraction_snapshot_ratio is None
+            )
+        )
+    )
+    needs_unified_no_l2_reserve = (
+        has_unified_host_storage
+        and not server_args.enable_kvstore
+        and not snapshots_disabled
+        and bool(host_group_packing)
+    )
+    if needs_l2_tail or needs_unified_no_l2_reserve:
         model = capacity_model(
             contract.group_specs,
             prefix_granularity=contract.prefix_granularity,
@@ -2228,10 +2476,32 @@ def _retraction_pool_request(
                 overlap_schedule_depth=overlap_schedule_depth,
                 disable_prefix_cache=not server_args.enable_prefix_caching,
             ),
+            independent_group_ids=tuple(independent_ids),
         )
-        tail_lcm_blocks = tail_lcm_blocks_per_request(
-            model, contract.group_specs, max_context_len
-        )
+        if needs_l2_tail:
+            tail_lcm_blocks = tail_lcm_blocks_per_request(
+                model, contract.group_specs, max_context_len
+            )
+        else:
+            has_device_primary = any(
+                spec.group_id not in independent_ids for spec in contract.group_specs
+            )
+            if has_device_primary:
+                worst_case = model.single_request_group_pages(max_context_len)
+                tail_lcm_blocks = int(
+                    model.lcm_blocks_needed_for(
+                        [
+                            (
+                                max(1, int(p))
+                                if spec.group_id not in independent_ids
+                                else 0
+                            )
+                            for spec, p in zip(
+                                contract.group_specs, worst_case, strict=True
+                            )
+                        ]
+                    )
+                )
     return RetractionPoolRequest(
         host_gb=server_args.retraction_snapshot_host_gb,
         ratio=server_args.retraction_snapshot_ratio,
@@ -2642,6 +2912,32 @@ def build_device_side(
             for hook in hooks:
                 hook(context)
 
+    if (
+        server_args.kvstore_release_checkpoint_cache
+        and server_args.shared_l2_config is None
+    ):
+        from tokenspeed.runtime.cache.l2.executor import (
+            release_checkpoint_file_cache,
+        )
+
+        # Drop checkpoint safetensors page cache once after loading models and
+        # before the serving arena or HostCacheExecutor pins large Host pools.
+        configs = (
+            [model_config]
+            if draft_model_config is None
+            else [model_config, draft_model_config]
+        )
+        release_cpu_group = (
+            pg_manager.get_process_group("gloo", server_args.mapping.world_group)
+            if server_args.mapping.world_size > 1
+            else None
+        )
+        release_checkpoint_file_cache(
+            [config.model_path for config in configs],
+            node_leader=(global_rank % server_args.mapping.nprocs_per_node == 0),
+            cpu_group=release_cpu_group,
+        )
+
     post_profile_bytes = recv_pool_bytes(server_args, model_config.is_multimodal_active)
     if post_profile_bytes:
         logger.info(
@@ -2778,6 +3074,13 @@ def build_device_side(
                 startup_resident_bytes=sum(startup_memory.samples.get("startup", ())),
             )
         _warm_rebound_draft(executor, server_args, has_draft=draft is not None)
+        if current_platform().is_nvidia:
+            serving_arena = views.token_to_kv_pool.arena
+            if (
+                isinstance(serving_arena, CacheArena)
+                and serving_arena.unified_host_storage is not None
+            ):
+                executor.warm_unified_host_zero_kernel()
         if current_platform().is_amd:
             # Kernels warmed above read the probe's small KV arena. On AMD,
             # Triton keys a compilation on whether each tensor's storage fits
@@ -2811,7 +3114,45 @@ def build_device_side(
     host_plan = None
     huffman_config = None
     host_tail_packing = {}
-    contract = views.token_to_kv_pool.arena.runtime_contract
+    arena = views.token_to_kv_pool.arena
+    contract = arena.runtime_contract
+    unified_host_storage = (
+        arena.unified_host_storage if isinstance(arena, CacheArena) else None
+    )
+    if unified_host_storage is not None:
+        unsupported_unified = [
+            flag
+            for flag, active in (
+                ("--shared-l2-config", server_args.shared_l2_config is not None),
+                (
+                    "--peer-prefix-port",
+                    server_args.peer_prefix_port is not None or peer_outbox is not None,
+                ),
+                (
+                    "--kvstore-storage-backend",
+                    server_args.kvstore_storage_backend is not None,
+                ),
+                ("--disk-tier-paths", server_args.disk_tier_paths is not None),
+                (
+                    "--kvstore-huffman-config",
+                    server_args.kvstore_huffman_config is not None,
+                ),
+                (
+                    "--prefix-cache-evict-policy gds",
+                    server_args.prefix_cache_evict_policy == "gds",
+                ),
+                (
+                    "--kvstore-evict-tail-checkpoints-first",
+                    bool(server_args.kvstore_evict_tail_checkpoints_first),
+                ),
+            )
+            if active
+        ]
+        if unsupported_unified:
+            raise ValueError(
+                "Unified HostPool cannot be combined with "
+                f"{', '.join(unsupported_unified)}"
+            )
     if server_args.enable_kvstore or peer_outbox is not None:
         from tokenspeed.runtime.cache.transfer.layout import (
             combine_cache_transfer_layouts,
@@ -2826,6 +3167,16 @@ def build_device_side(
             ),
             group_ids=tuple(spec.group_id for spec in contract.group_specs),
         )
+    if unified_host_storage is not None:
+        shards = {spec.group_id: spec.shard_count for spec in contract.group_specs}
+        host_tail_packing = {
+            group_id: packing * shards[group_id]
+            for group_id, packing in zip(
+                unified_host_storage.group_ids,
+                unified_host_storage.group_packing,
+                strict=True,
+            )
+        }
     if server_args.enable_kvstore:
         from tokenspeed.runtime.cache.host_storage import HostCachePlan
 
@@ -2833,13 +3184,19 @@ def build_device_side(
             layout,
             group_specs=contract.group_specs,
             block_alignment=host_block_alignment(server_args),
+            host_primary_group_ids=(
+                unified_host_storage.host_primary_group_ids
+                if unified_host_storage is not None
+                else ()
+            ),
         )
-        host_tail_packing = {
-            group.group_id: packing
-            for group, packing in zip(
-                layout.groups, host_plan.virtual_packing, strict=True
-            )
-        }
+        if unified_host_storage is None:
+            host_tail_packing = {
+                group.group_id: packing
+                for group, packing in zip(
+                    layout.groups, host_plan.virtual_packing, strict=True
+                )
+            }
         if server_args.kvstore_huffman_config is not None:
             from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
 
@@ -2855,9 +3212,14 @@ def build_device_side(
         max_context_len=model_config.context_len + server_args.spec_context_pad,
         decode_input_tokens=decode_input_tokens,
         overlap_schedule_depth=overlap_schedule_depth,
+        has_unified_host_storage=unified_host_storage is not None,
     )
     shared_l2_client_config = None
-    if server_args.has_host_tier or not snapshot_pool.disabled:
+    if (
+        server_args.has_host_tier
+        or not snapshot_pool.disabled
+        or unified_host_storage is not None
+    ):
         from tokenspeed.runtime.distributed.process_group_manager import (
             process_group_manager as pg_manager,
         )
@@ -2906,24 +3268,27 @@ def build_device_side(
                 "record on a shared L2 rank: the engine host runs its loads"
             )
             cache_observation_capacity = 0
-    elif server_args.enable_kvstore or not snapshot_pool.disabled:
+    elif (
+        server_args.enable_kvstore
+        or not snapshot_pool.disabled
+        or unified_host_storage is not None
+    ):
         from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
 
-        if server_args.kvstore_release_checkpoint_cache:
-            from tokenspeed.runtime.cache.l2.executor import (
-                release_checkpoint_file_cache,
-            )
-
-            configs = (
-                [model_config]
-                if draft_model_config is None
-                else [model_config, draft_model_config]
-            )
-            release_checkpoint_file_cache(
-                [config.model_path for config in configs],
-                node_leader=(global_rank % server_args.mapping.nprocs_per_node == 0),
-                cpu_group=cpu_group,
-            )
+        _warn_if_unified_host_kvstore_sizing_ignored(
+            server_args, unified_host_storage=unified_host_storage
+        )
+        use_unified_snapshots = _use_unified_snapshot_storage(
+            unified_host_storage=unified_host_storage,
+            enable_kvstore=server_args.enable_kvstore,
+            snapshot_pool=snapshot_pool,
+            huffman_config=huffman_config,
+            shared_l2_config=server_args.shared_l2_config,
+            release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
+            release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+            prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+            evict_host_tail_checkpoints_first=server_args.kvstore_evict_tail_checkpoints_first,
+        )
         host_cache_executor = HostCacheExecutor(
             views.token_to_kv_pool,
             draft_pool=views.draft_token_to_kv_pool,
@@ -2949,6 +3314,9 @@ def build_device_side(
             world_cpu_group=cpu_group,
             host_plan=host_plan,
             huffman_config=huffman_config,
+            host_storage=unified_host_storage,
+            unified_snapshot_storage=use_unified_snapshots,
+            host_primary_group_ids=tuple(contract.independent_group_ids),
         )
         host_tails = host_cache_executor.host_tails
     elif attn_tp_rank == 0:
@@ -2989,12 +3357,17 @@ def build_device_side(
         from tokenspeed.runtime.cache.host_storage import HostCacheResources
 
         assert host_cache_executor.block_owners is not None
+        arena = views.token_to_kv_pool.arena
         host_cache = HostCacheResources(
             storage=host_cache_executor.host_storage,
             ownership=host_cache_executor.block_owners,
             host_tails=host_tails,
             groups=host_cache_executor.layout.groups,
-            memory_plan=views.token_to_kv_pool.arena.plan,
+            memory_plan=(
+                arena.pd_memory_plan()
+                if unified_host_storage is not None
+                else arena.plan
+            ),
             attention_backend_name=attention.attention_backend_name,
             draft_attention_backend_name=attention.draft_attention_backend_name,
             checkpoint_granularities=checkpoint_granularities,
@@ -3101,7 +3474,11 @@ def build_device_side(
                     for group in layout.groups
                     for field in group.fields
                 },
-                device_regions=arena.registration_regions(),
+                device_regions=(
+                    arena.device_registration_regions()
+                    if host_cache is not None and isinstance(arena, CacheArena)
+                    else arena.registration_regions()
+                ),
                 host_storage=host_cache.storage if host_cache is not None else None,
                 transfer_contract=transfer_contract,
                 semantic_id=digest,
@@ -3190,6 +3567,11 @@ def build_device_side(
             if host_cache_executor is not None
             else 0
         ),
+        retraction_parent_reserve=_compute_retraction_parent_reserve(
+            host_cache_executor=host_cache_executor,
+            snapshot_pool=snapshot_pool,
+            l2_tier=server_args.enable_kvstore,
+        ),
         expert_rebalance=(
             target.expert_location_updater.specs
             if target.expert_location_updater is not None
@@ -3237,8 +3619,11 @@ def build_device_side(
             host_cache_executor=host_cache_executor,
             host_cache_sleep=(
                 host_cache_executor.sleep_buffers
-                if server_args.release_host_cache_on_sleep
-                or server_args.release_snapshot_on_sleep
+                if host_cache_executor is not None
+                and (
+                    server_args.release_host_cache_on_sleep
+                    or server_args.release_snapshot_on_sleep
+                )
                 else None
             ),
             kv_transfer=kv_transfer,

@@ -402,12 +402,42 @@ public:
         host.disk_common_by_parent.assign(parent_slots, 0);
         host.disk_common_parent_pos.assign(parent_slots, CacheEntries::kNoParentPos);
         host.disk_common_parents.clear();
-        host.pinned_by_parent.assign(parent_slots, 0);
+        const bool init_pinned = host.pinned_by_parent.empty();
+        if (init_pinned) {
+            host.pinned_by_parent.assign(parent_slots, 0);
+        }
         for (auto it = host.entries.begin(); it != host.entries.end(); ++it) {
-            const auto lcm_id = static_cast<std::size_t>(it->block_ref->Location().lcm_block_id);
-            it->pin_binding.Bind(it->block_ref, &host.pinned_entries, it->boundary.HostPinnedCounter(),
-                                 &host.pinned_by_parent[lcm_id]);
+            if (init_pinned) {
+                const auto lcm_id = static_cast<std::size_t>(it->block_ref->Location().lcm_block_id);
+                it->pin_binding.Bind(it->block_ref, &host.pinned_entries, it->boundary.HostPinnedCounter(),
+                                     &host.pinned_by_parent[lcm_id]);
+            }
             linkDiskCommonEntry(host, it);
+        }
+    }
+
+    // Maintain per-parent cached and pinned entry counts on `host_pool` plus a
+    // compact list of parents holding >= 1 indexed entry, so
+    // CountFullyEvictableParents inspects only occupied cached parents instead
+    // of scanning the whole Host pool.
+    void TrackHostParentAvailability(const BlockPool& host_pool) {
+        CacheEntries& host = cacheEntries(host_pool);
+        _assert(host.cached_by_parent.empty(), "host parent availability is configured once");
+        const auto parent_slots = static_cast<std::size_t>(host_pool.NumLcmBlocks()) + 1;
+        host.cached_by_parent.assign(parent_slots, 0);
+        host.cached_parent_pos.assign(parent_slots, CacheEntries::kNoParentPos);
+        host.cached_parents.clear();
+        const bool init_pinned = host.pinned_by_parent.empty();
+        if (init_pinned) {
+            host.pinned_by_parent.assign(parent_slots, 0);
+        }
+        for (auto it = host.entries.begin(); it != host.entries.end(); ++it) {
+            const std::int32_t lcm_id = it->block_ref->Location().lcm_block_id;
+            incCachedParent(host, lcm_id);
+            if (init_pinned) {
+                it->pin_binding.Bind(it->block_ref, &host.pinned_entries, it->boundary.HostPinnedCounter(),
+                                     &host.pinned_by_parent[static_cast<std::size_t>(lcm_id)]);
+            }
         }
     }
 
@@ -439,7 +469,6 @@ public:
     // The coordinator tracks the Device tier of each group it caches, before
     // anything is registered there.
     void TrackParentEntries(const BlockPool& pool) {
-        _assert(!pool.IsL1MappedHostGroup(group_id_), "L1 mapped host groups do not track LCM parent entries");
         CacheEntries& cache_index = cacheEntries(pool);
         _assert(cache_index.parent_entries.empty() && cache_index.entries.empty(),
                 "an index tier tracks its parents once, before anything is registered");
@@ -499,6 +528,9 @@ public:
         entry.session = std::move(session);
         cache_index.by_location.Set(entry_it->block_ref->Location(), entry_it);
         countInParent(cache_index, entry_it->block_ref->Location(), entry.last_access_epoch);
+        if (!cache_index.cached_by_parent.empty()) {
+            incCachedParent(cache_index, entry_it->block_ref->Location().lcm_block_id);
+        }
         entry.available_order.Insert(cache_index.available_order, evictionOrder(entry), entry_it);
         if (cache_index.boundary_tree != nullptr) {
             // The tree keys its nodes by content hash alone.
@@ -859,7 +891,8 @@ public:
         return cache_index == nullptr ? std::span<const std::int32_t>{} : cache_index->disk_common_parents;
     }
 
-    // O(1) pinned entry count within a specific Host LCM parent (tracked when TrackDiskCommonEntries is active).
+    // O(1) pinned entry count within a specific Host LCM parent (tracked when
+    // TrackHostParentAvailability or TrackDiskCommonEntries is active).
     std::int32_t PinnedInParent(const BlockPool& host_pool, std::int32_t lcm_id) const {
         const CacheEntries* cache_index = findCacheEntries(host_pool);
         if (cache_index == nullptr || lcm_id < 0 ||
@@ -1335,6 +1368,10 @@ public:
             decDiskCommonParent(*cache_index, from.lcm_block_id);
             incDiskCommonParent(*cache_index, to->Location().lcm_block_id);
         }
+        if (!cache_index->cached_by_parent.empty() && to->Location().lcm_block_id != from.lcm_block_id) {
+            decCachedParent(*cache_index, from.lcm_block_id);
+            incCachedParent(*cache_index, to->Location().lcm_block_id);
+        }
         entry_it->block_ref = to;
         std::int32_t* parent_pinned_counter = nullptr;
         if (!cache_index->pinned_by_parent.empty()) {
@@ -1354,6 +1391,16 @@ public:
         if (entry_it->available_order.Suspended()) {
             entry_it->unique_observer.Observe(entry_it->block_ref, restoreAvailable, &*entry_it);
         }
+    }
+
+    // True when `location` is an unpinned entry of this index.
+    bool LocationIsEvictable(const BlockPool& pool, CacheBlockLocation location) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return false;
+        }
+        const ConstCacheEntryIterator entry_it = findEntry(*cache_index, location);
+        return entry_it != cache_index->entries.end() && entry_it->block_ref.unique();
     }
 
     // True when every occupied child of the LCM parent is an unpinned entry of
@@ -1378,6 +1425,28 @@ public:
             }
         }
         return true;
+    }
+
+    // Counts occupied LCM parents of `pool` belonging to this index whose every
+    // occupied child is an unpinned entry of this index. Requires
+    // TrackHostParentAvailability(pool).
+    std::int32_t CountFullyEvictableParents(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr || cache_index->entries.empty() ||
+            cache_index->pinned_entries == static_cast<std::int32_t>(cache_index->entries.size())) {
+            return 0;
+        }
+        _assert(!cache_index->cached_by_parent.empty() && !cache_index->pinned_by_parent.empty(),
+                "CountFullyEvictableParents requires TrackHostParentAvailability");
+        std::int32_t evictable = 0;
+        for (const std::int32_t parent_id : cache_index->cached_parents) {
+            const auto idx = static_cast<std::size_t>(parent_id);
+            if (cache_index->pinned_by_parent[idx] == 0 &&
+                cache_index->cached_by_parent[idx] == pool.OccupiedCount(parent_id)) {
+                ++evictable;
+            }
+        }
+        return evictable;
     }
 
     // Pins the probed hits: marks them acquired at access_epoch and returns
@@ -1586,6 +1655,11 @@ private:
         std::vector<std::int32_t> disk_common_by_parent;
         std::vector<std::int32_t> disk_common_parents;
         std::vector<std::uint32_t> disk_common_parent_pos;
+        // Per-LCM-parent count and compact active list of indexed entries on Host
+        // (TrackHostParentAvailability).
+        std::vector<std::int32_t> cached_by_parent;
+        std::vector<std::int32_t> cached_parents;
+        std::vector<std::uint32_t> cached_parent_pos;
         // TrackBoundaries: the tree each entry holds a node of, and what an
         // entry of this tier stands for there.
         BoundaryTree* boundary_tree{nullptr};
@@ -1639,6 +1713,29 @@ private:
                 host.disk_common_parent_pos[static_cast<std::size_t>(last_lcm)] = pos;
                 host.disk_common_parents.pop_back();
                 host.disk_common_parent_pos[idx] = CacheEntries::kNoParentPos;
+            }
+        }
+    }
+
+    static void incCachedParent(CacheEntries& cache_index, std::int32_t lcm_id) {
+        const auto idx = static_cast<std::size_t>(lcm_id);
+        if (cache_index.cached_by_parent[idx]++ == 0) {
+            cache_index.cached_parent_pos[idx] = static_cast<std::uint32_t>(cache_index.cached_parents.size());
+            cache_index.cached_parents.push_back(lcm_id);
+        }
+    }
+
+    static void decCachedParent(CacheEntries& cache_index, std::int32_t lcm_id) {
+        const auto idx = static_cast<std::size_t>(lcm_id);
+        FatalCheck(cache_index.cached_by_parent[idx] > 0, "cached parent count underflowed");
+        if (--cache_index.cached_by_parent[idx] == 0) {
+            const std::uint32_t pos = cache_index.cached_parent_pos[idx];
+            if (pos != CacheEntries::kNoParentPos) {
+                const std::int32_t last_lcm = cache_index.cached_parents.back();
+                cache_index.cached_parents[pos] = last_lcm;
+                cache_index.cached_parent_pos[static_cast<std::size_t>(last_lcm)] = pos;
+                cache_index.cached_parents.pop_back();
+                cache_index.cached_parent_pos[idx] = CacheEntries::kNoParentPos;
             }
         }
     }
@@ -1822,8 +1919,7 @@ private:
         if (CacheEntries* cache_index = findCacheEntries(pool)) {
             return *cache_index;
         }
-        const BlockPool::LocationParentRange parents = pool.LocationParents(group_id_);
-        auto entries = std::make_unique<CacheEntries>(pool.LocationSlotCount(group_id_), parents.count, parents.first);
+        auto entries = std::make_unique<CacheEntries>(pool.Packing(group_id_), pool.NumLcmBlocks(), /*first_parent=*/1);
         return *cache_entries_by_pool_.emplace_back(&pool, std::move(entries)).second;
     }
     CacheEntries* findCacheEntries(const BlockPool& pool) {
@@ -1903,6 +1999,9 @@ private:
         const CacheBlockLocation location = entry_it->block_ref->Location();
         cache_index.by_location.Erase(location);
         uncountInParent(cache_index, location, entry_it->last_access_epoch);
+        if (!cache_index.cached_by_parent.empty()) {
+            decCachedParent(cache_index, location.lcm_block_id);
+        }
         cache_index.entries.erase(entry_it);
         ++cache_index.membership;
     }

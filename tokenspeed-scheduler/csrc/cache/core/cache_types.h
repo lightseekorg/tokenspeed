@@ -33,6 +33,7 @@
 #include <variant>
 #include <vector>
 
+#include "cache/core/active_parents.h"
 #include "cache/core/block_table.h"
 #include "cache/core/cache_config.h"
 #include "cache/core/content_hash.h"
@@ -46,11 +47,6 @@ namespace tokenspeed {
 // boundary of a non-closed group behind the rest. The declaration order
 // ranks the kinds: a block republished at a later point keeps the higher one.
 enum class CacheBoundaryKind { kChunk, kEndpoint };
-
-// The tiers a prefix cache entry lives on: Device L1, Host L2 and the local
-// SSD (docs/rfcs/0006-disk-tier.md), which feeds only Host.
-enum class CacheTier { kDevice, kHost, kDisk };
-inline constexpr std::size_t kNumCacheTiers = 3;
 
 // Peer prefix sharing pairs holder pages and reader destinations by
 // (group_id, slot). A State group's checkpoint fills the reader's live slot, 1.
@@ -137,9 +133,8 @@ struct CacheGroupSpec {
     // token count and must be produced by prefill. 1 preserves arbitrary
     // natural checkpoints, including decode endpoints. No row span.
     std::int32_t checkpoint_granularity{1};
-    // Usable blocks of the L1 mapped host pool excluding null block 0, or 0
-    // for shared LCM placement.
-    std::int32_t l1_mapped_host_blocks{0};
+    // Tier that owns this group's live blocks (kDevice or kHost).
+    CacheTier primary_tier{CacheTier::kDevice};
 };
 
 // How a group's table grows in one admission. The two shapes use different
@@ -427,12 +422,15 @@ struct ImageTable {
     std::vector<ImageSlot> slots;  // ascending slot_index
 };
 
-// A retracted request's KV image: one ImageTable per cache group. The
-// references are what keeps the Host blocks for the request -- a snapshot
-// block's only owner, a Host L2 entry's pin -- and dropping the image
-// releases both.
+// A retracted request's KV image: one ImageTable per cache group. Dropping
+// the image releases its private snapshot blocks, Host L2 pins, and any
+// primary_tier=Host pages retained in place.
 struct RetractionImage {
     std::vector<ImageTable> tables;
+    // Keep retained primary_tier=Host parents active across retraction without
+    // adding another block owner. Shared parents count once, including during
+    // restore.
+    std::vector<ParentRef> retained_host_pages;
 
     // Re-points every L2 slot whose key one of `published` names to the block
     // now canonical for it. A slot pinned on a store ticket's block follows

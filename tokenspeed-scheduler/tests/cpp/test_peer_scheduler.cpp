@@ -2483,7 +2483,7 @@ TEST(PeerSchedulerLeaseSafetyTest, FailedPeerWriteBackAdmissionRemembersAndReuse
                     /*cache_group_id=*/{});
     const auto* shortfall = std::get_if<AdmissionShortfall>(&failed);
     ASSERT_NE(shortfall, nullptr);
-    EXPECT_EQ(*shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    EXPECT_EQ(*shortfall, (AdmissionShortfall{.device = true, .host = false}));
     EXPECT_TRUE(tree.IsDeviceSubtreePinned(root_a))
         << "failed peer-mode admission must still remember discovered subtree pins";
     EXPECT_FALSE(tree.IsDeviceSubtreePinned(root_b))

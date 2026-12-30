@@ -43,10 +43,19 @@ sliding-window group), a state group's input block when nothing published it
 (an ordinary chunk end's output), and the slot-state blob go to the
 request-private pool. For more information, see
 [Retraction image](../design/cache-concepts.md#retraction-image-two-host-tiers-one-executor-one-ownership-translation).
-The two buffers are separate allocations of one Host cache executor, and both
-count against its Host-memory headroom check. The pool is independent of the
-KVStore: with `--disable-kvstore` there is no L2 leg and the pool holds whole
-images; with L2 it holds the unpublished blocks plus the slot-state blob.
+The Host cache executor owns the pinned Host storage for both roles. With an
+explicit `--retraction-snapshot-host-gb` or positive
+`--retraction-snapshot-ratio` (or with `--disable-kvstore` without independent
+Host offload groups, or with Huffman/shared-L2/asymmetric sleep release), the
+executor allocates a separate snapshot buffer alongside Host L2, and both count
+against its Host-memory headroom check. With default snapshot sizing alongside
+Host KVStore (or with unified Host offload `independent_host_groups=true`),
+retraction snapshots share the unified Host pool directly instead of pinning a
+second buffer, reserving up to one image tail (`retraction_parent_reserve`) from
+ordinary Host L2 writes and L3/Disk credit capacity. The pool remains available
+with `--disable-kvstore`: without independent Host groups the separate pool
+holds whole images; with independent Host groups snapshots share the unified
+Host pool.
 
 ### Pool sizing
 
@@ -62,8 +71,8 @@ matching rule applies:
 | `--retraction-snapshot-host-gb G` (G > 0) | `G` GB, whole LCM blocks | Rank-local resident capacity C (B+E on decode; B on fused) |
 | `--retraction-snapshot-ratio R` (R > 0) | `R` &times; this rank's Device LCM blocks | Same |
 | `--retraction-snapshot-ratio 0` | **No pool**: a capacity block aborts its victim | `0` (an explicit cap is refused) |
-| Neither, `--disable-kvstore` | 0.1 &times; this rank's Device LCM blocks (whole images) | C |
-| Neither, Host KVStore on | Request cap &times; one image tail | C |
+| Neither, `--disable-kvstore` (no independent Host offload) | 0.1 &times; this rank's Device LCM blocks (separate pool, whole images) | C |
+| Neither, Host KVStore on (or `independent_host_groups=true`) | Shares unified Host pool (`retraction_parent_reserve` up to one image tail protected from L2/L3/Disk; falls back to a separate `C` &times; one tail pool with Huffman or mismatched sleep release) | C |
 
 The default snapshot request cap is the rank-local resident capacity C:
 B+E on decode and B on fused. B is `--max-num-seqs` divided by the attention-DP
@@ -76,12 +85,15 @@ admissions can create demand for more than C simultaneous images; C is a
 default budget, not a guarantee that all such requests can be suspended. If
 your workload needs more, raise the explicit cap and provide enough Host space.
 
-A larger cap allocates more slot-state rows. With Host KVStore enabled and
-neither snapshot size nor ratio specified, it also increases the derived
-tail pool. Without Host KVStore, the default snapshot KV pool remains 0.1
-of the Device KV block count; raising the row cap does not increase that
-ratio. Explicit snapshot sizes and ratios remain unchanged. In every case,
-both image rows and Host storage must fit.
+A larger cap allocates more slot-state rows. When a separate derived snapshot
+pool is used alongside Host KVStore (e.g., with Huffman compression or
+`--release-snapshot-on-sleep` without `--release-host-cache-on-sleep`), it also
+increases that derived tail pool; when snapshots share the unified Host pool,
+only the slot-state arena grows while `retraction_parent_reserve` stays bounded
+by one image tail. Without Host KVStore and without independent Host groups, the
+default snapshot KV pool remains 0.1 of the Device KV block count; raising the
+row cap does not increase that ratio. Explicit snapshot sizes and ratios remain
+unchanged. In every case, both image rows and Host storage must fit.
 
 One image tail, per cache group, is one block for a group that publishes
 to Host L2 (a state group's unpublished input block; a history group's

@@ -213,6 +213,7 @@ class TestL3FlatKvRoundTripTest:
                     nprocs_per_node=1,
                     world_cpu_group=None,
                     block_alignment=1,
+                    unified_snapshot_storage=False,
                 )
                 stack.callback(executor.shutdown)
                 ownership = BlockOwnerTranslation.for_host_pool(
@@ -376,6 +377,7 @@ class TestL3FlatKvRoundTripTest:
             nprocs_per_node=1,
             world_cpu_group=None,
             block_alignment=1,
+            unified_snapshot_storage=False,
         )
 
     @staticmethod

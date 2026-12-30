@@ -929,6 +929,7 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
         nprocs_per_node=1,
         world_cpu_group=None,
         block_alignment=1,
+        unified_snapshot_storage=False,
     )
     config = ts.SchedulerConfig()
     config.prefix_granularity = _P

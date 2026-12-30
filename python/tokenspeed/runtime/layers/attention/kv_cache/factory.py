@@ -46,6 +46,13 @@ def create_cache_arena(
     enable_memory_saver: bool,
     backup_device_kv: bool | None = None,
     device_pool: torch.cuda.MemPool | None = None,
+    unified_host_storage=None,
+    host_block_alignment: int = 1,
+    host_register_chunk_bytes: int = 0,
+    host_register_serialize: bool = False,
+    host_headroom_bytes: int | None = None,
+    nprocs_per_node: int = 1,
+    world_cpu_group=None,
 ) -> CacheArena:
     """Allocate the one arena every compute view of this spec shares.
 
@@ -54,6 +61,34 @@ def create_cache_arena(
     with RDMA NICs passes ``pd.host_peer.cache_arena_pool``'s choice.
     """
     return CacheArena(
+        spec.memory_plan,
+        device,
+        cache_group_specs=spec.cache_group_specs,
+        token_capacity=spec.token_capacity,
+        enable_memory_saver=enable_memory_saver,
+        backup_device_kv=backup_device_kv,
+        storage_plan=spec.storage_plan,
+        device_pool=device_pool,
+        unified_host_storage=unified_host_storage,
+        host_block_alignment=host_block_alignment,
+        host_register_chunk_bytes=host_register_chunk_bytes,
+        host_register_serialize=host_register_serialize,
+        host_headroom_bytes=host_headroom_bytes,
+        nprocs_per_node=nprocs_per_node,
+        world_cpu_group=world_cpu_group,
+    )
+
+
+def create_probe_cache_arena(
+    spec: CachePoolSpec,
+    *,
+    device: str,
+    enable_memory_saver: bool,
+    backup_device_kv: bool | None = None,
+    device_pool: torch.cuda.MemPool | None = None,
+) -> CacheArena:
+    """Allocate a startup probe arena without unified Host storage."""
+    return CacheArena.for_probe(
         spec.memory_plan,
         device,
         cache_group_specs=spec.cache_group_specs,

@@ -615,6 +615,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         enable_prefix_caching=False,
         enable_memory_saver=False,
         enable_kvstore=False,
+        kvstore_release_checkpoint_cache=False,
         # Read where the Host cache executor is built: no Host tier and no
         # shared L2 pool here.
         has_host_tier=False,

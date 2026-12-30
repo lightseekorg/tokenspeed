@@ -338,31 +338,55 @@ def _check_offload_memory_saver_release_resume(independent: bool) -> None:
         enable_memory_saver=True,
         storage_plan=storage,
     )
-    # With enable_memory_saver=True, both coupled and independent Host regions
-    # use explicit registration so sleep can release physical Host RAM too.
-    assert arena._registered_host_regions
+    # With enable_memory_saver=True, coupled offload registers its Host region
+    # directly while independent offload pins its unified HostCacheStorage.
+    if independent:
+        assert arena.unified_host_storage is not None
+        assert arena.unified_host_storage.host_buffer.is_pinned()
+    else:
+        assert arena._registered_host_regions
     saver = arena.memory_saver_adapter
     state = arena.offload.fields[offload_field]
     host = arena.field(offload_field)
+
+    def host_row_slice(start_row: int, count: int) -> torch.Tensor:
+        if independent:
+            page, offset = divmod(start_row, 8)
+            return host[page, offset : offset + count]
+        return host[start_row : start_row + count]
+
+    def host_row(row: int) -> torch.Tensor:
+        if independent:
+            page, offset = divmod(row, 8)
+            return host[page, offset]
+        return host[row]
 
     device_tensors = [
         arena.regions[r.region_id] for r in storage.regions if r.placement == "device"
     ] + [buf for buf in state.device_buffers if buf.numel() > 0]
     device_addresses = [t.data_ptr() for t in device_tensors]
-    host_addresses = {
-        r.region_id: arena.regions[r.region_id].data_ptr()
-        for r in storage.regions
-        if r.placement == "host"
-    }
+    unified_host_ptr = (
+        arena.unified_host_storage.host_buffer.data_ptr() if independent else None
+    )
+    host_addresses = (
+        {}
+        if independent
+        else {
+            r.region_id: arena.regions[r.region_id].data_ptr()
+            for r in storage.regions
+            if r.placement == "host"
+        }
+    )
 
     def run_decode_step(seed: int) -> None:
         rng = torch.Generator().manual_seed(seed)
         # Pick history rows past shared parent capacity when independent=True.
-        hist_row = (memory_plan.group("full_attention").page_count - 2) * 8
+        page_count = arena.runtime_contract.group_page_counts["full_attention"]
+        hist_row = (page_count - 2) * 8
         write_rows = (hist_row + 4, hist_row + 5)
         hist_vals = torch.randn(4, 1, 32, dtype=torch.bfloat16, generator=rng)
-        host[hist_row : hist_row + 4].copy_(hist_vals)
-        rejected_before = host[write_rows[1]].clone()
+        host_row_slice(hist_row, 4).copy_(hist_vals)
+        rejected_before = host_row(write_rows[1]).clone()
         new_vals = torch.randn(2, 1, 32, dtype=torch.bfloat16, generator=rng)
 
         rids = torch.tensor([1], dtype=torch.int32, device="cuda")
@@ -390,8 +414,8 @@ def _check_offload_memory_saver_release_resume(independent: bool) -> None:
         assert torch.equal(state.device[mapped[1, 3].long()].cpu(), new_vals[1])
         arena.offload.commit(accepted)
         arena.offload.synchronize()
-        assert torch.equal(host[write_rows[0]], new_vals[0])
-        assert torch.equal(host[write_rows[1]], rejected_before)
+        assert torch.equal(host_row(write_rows[0]), new_vals[0])
+        assert torch.equal(host_row(write_rows[1]), rejected_before)
 
     run_decode_step(11)
 
@@ -418,8 +442,14 @@ def _check_offload_memory_saver_release_resume(independent: bool) -> None:
                 _cuda_address_mapped(addr) for addr in device_addresses
             ), f"cycle {cycle}: kv_cache offload buffer remained mapped"
             assert not host.is_pinned()
-            for region_id, expected_ptr in host_addresses.items():
-                assert arena.regions[region_id].data_ptr() == expected_ptr
+            if independent:
+                assert (
+                    arena.unified_host_storage.host_buffer.data_ptr()
+                    == unified_host_ptr
+                )
+            else:
+                for region_id, expected_ptr in host_addresses.items():
+                    assert arena.regions[region_id].data_ptr() == expected_ptr
         finally:
             saver.resume(tag="kv_cache")
 
@@ -434,8 +464,11 @@ def _check_offload_memory_saver_release_resume(independent: bool) -> None:
         torch.cuda.synchronize()
 
         assert host.is_pinned()
-        for region_id, expected_ptr in host_addresses.items():
-            assert arena.regions[region_id].data_ptr() == expected_ptr
+        if independent:
+            assert arena.unified_host_storage.host_buffer.data_ptr() == unified_host_ptr
+        else:
+            for region_id, expected_ptr in host_addresses.items():
+                assert arena.regions[region_id].data_ptr() == expected_ptr
         assert host.eq(0).all()
         assert state.device.eq(0).all()
         for name in _INVALID_INDEX_FIELDS:
@@ -587,20 +620,43 @@ def _check_offload_cudagraph_replay_across_sleep_wake(
         enable_memory_saver=True,
         storage_plan=storage,
     )
-    assert arena._registered_host_regions
+    if independent:
+        assert arena.unified_host_storage is not None
+        assert arena.unified_host_storage.host_buffer.is_pinned()
+    else:
+        assert arena._registered_host_regions
     saver = arena.memory_saver_adapter
     state = arena.offload.fields[offload_field]
     host = arena.field(offload_field)
+
+    def host_row_slice(start_row: int, count: int) -> torch.Tensor:
+        if independent:
+            page, offset = divmod(start_row, 8)
+            return host[page, offset : offset + count]
+        return host[start_row : start_row + count]
+
+    def host_row(row: int) -> torch.Tensor:
+        if independent:
+            page, offset = divmod(row, 8)
+            return host[page, offset]
+        return host[row]
 
     device_tensors = [
         arena.regions[r.region_id] for r in storage.regions if r.placement == "device"
     ] + [buf for buf in state.device_buffers if buf.numel() > 0]
     device_addresses = [t.data_ptr() for t in device_tensors]
-    host_addresses = {
-        r.region_id: arena.regions[r.region_id].data_ptr()
-        for r in storage.regions
-        if r.placement == "host"
-    }
+    unified_host_ptr = (
+        arena.unified_host_storage.host_buffer.data_ptr() if independent else None
+    )
+    host_addresses = (
+        {}
+        if independent
+        else {
+            r.region_id: arena.regions[r.region_id].data_ptr()
+            for r in storage.regions
+            if r.placement == "host"
+        }
+    )
 
     with saver.region(tag="cuda_graph", enable_cpu_backup=True):
         static_rids = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -632,13 +688,12 @@ def _check_offload_cudagraph_replay_across_sleep_wake(
 
     def prepare_inputs(seed: int, page_offset_from_end: int):
         rng = torch.Generator().manual_seed(seed)
-        hist_row = (
-            memory_plan.group("full_attention").page_count - page_offset_from_end
-        ) * 8
+        page_count = arena.runtime_contract.group_page_counts["full_attention"]
+        hist_row = (page_count - page_offset_from_end) * 8
         write_rows = (hist_row + 4, hist_row + 5)
         hist_vals = torch.randn(4, 1, 32, dtype=torch.bfloat16, generator=rng)
-        host[hist_row : hist_row + 4].copy_(hist_vals)
-        rejected_before = host[write_rows[1]].clone()
+        host_row_slice(hist_row, 4).copy_(hist_vals)
+        rejected_before = host_row(write_rows[1]).clone()
         new_vals = torch.randn(2, 1, 32, dtype=torch.bfloat16, generator=rng)
 
         static_rids.copy_(torch.tensor([1], dtype=torch.int32))
@@ -703,8 +758,8 @@ def _check_offload_cudagraph_replay_across_sleep_wake(
         assert torch.equal(static_out_hist0.cpu(), hist_vals[:3])
         assert torch.equal(static_out_hist1.cpu(), hist_vals[3])
         assert torch.equal(static_out_new1.cpu(), new_vals[1])
-        assert torch.equal(host[write_rows[0]], new_vals[0])
-        assert torch.equal(host[write_rows[1]], rejected_before)
+        assert torch.equal(host_row(write_rows[0]), new_vals[0])
+        assert torch.equal(host_row(write_rows[1]), rejected_before)
 
     replay_and_verify(seed=11, page_offset_from_end=2)
 
@@ -729,8 +784,14 @@ def _check_offload_cudagraph_replay_across_sleep_wake(
             assert ordinary_bytes == 0
             assert not any(_cuda_address_mapped(addr) for addr in device_addresses)
             assert not host.is_pinned()
-            for region_id, expected_ptr in host_addresses.items():
-                assert arena.regions[region_id].data_ptr() == expected_ptr
+            if independent:
+                assert (
+                    arena.unified_host_storage.host_buffer.data_ptr()
+                    == unified_host_ptr
+                )
+            else:
+                for region_id, expected_ptr in host_addresses.items():
+                    assert arena.regions[region_id].data_ptr() == expected_ptr
         finally:
             if pause_graph_pool:
                 saver.resume(tag="cuda_graph")
@@ -745,6 +806,11 @@ def _check_offload_cudagraph_replay_across_sleep_wake(
         arena.clear(freshly_restored_host_regions=restored_host)
         torch.cuda.synchronize()
         assert host.is_pinned()
+        if independent:
+            assert arena.unified_host_storage.host_buffer.data_ptr() == unified_host_ptr
+        else:
+            for region_id, expected_ptr in host_addresses.items():
+                assert arena.regions[region_id].data_ptr() == expected_ptr
         assert host.eq(0).all()
         replay_and_verify(seed=101 + cycle * 37, page_offset_from_end=3 + cycle)
 

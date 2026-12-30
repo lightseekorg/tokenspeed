@@ -306,6 +306,7 @@ def host_cache(request, io_backend):
         nprocs_per_node=1,
         world_cpu_group=None,
         block_alignment=1,
+        unified_snapshot_storage=False,
     )
     # A model executor without a model: the fields the handle reads.
     model_executor = ModelExecutor.__new__(ModelExecutor)

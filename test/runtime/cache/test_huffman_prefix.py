@@ -246,6 +246,7 @@ def _exercise(
         kvp_rank=0,
         nprocs_per_node=1,
         world_cpu_group=None,
+        unified_snapshot_storage=False,
         cache_observation_capacity=32,
         huffman_config=config,
     )

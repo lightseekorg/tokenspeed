@@ -1437,7 +1437,7 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
                        /*session_id=*/{}, /*cache_group_id=*/{});
         const auto* failed_shortfall = std::get_if<AdmissionShortfall>(&failed_outcome);
         ASSERT_NE(failed_shortfall, nullptr);
-        EXPECT_EQ(*failed_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+        EXPECT_EQ(*failed_shortfall, (AdmissionShortfall{.device = true, .host = false}));
         const HostCacheStats before = scheduler_->GetHostCacheStats();
         const std::optional<AdmissionResult> compacted =
             lone.Compact(PrefixProbe{initial_probe}, demands, RequestProgress{}, /*copy_in_blocks=*/{},
@@ -2425,7 +2425,7 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
     ASSERT_TRUE(outcome.has_value());
     const auto* shortfall = std::get_if<AdmissionShortfall>(&*outcome);
     ASSERT_NE(shortfall, nullptr);
-    EXPECT_EQ(*shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    EXPECT_EQ(*shortfall, (AdmissionShortfall{.device = true, .host = false}));
     EXPECT_TRUE(recovery.ActedInPlan());
     EXPECT_EQ(recovery.Compactions(), 0u);
     for (const std::string& hash : progress.completed_pages->prefix_hashes) {

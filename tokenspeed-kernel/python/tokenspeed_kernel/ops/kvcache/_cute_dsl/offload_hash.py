@@ -473,9 +473,25 @@ class HashResolve:
                 lru[r * self.h + j] = order[b * self.h + source]
 
 
+@cute.jit
+def _host_page_and_row(
+    g: Int64,
+    page_tokens: cutlass.Constexpr,
+    page_shift: Int32,
+    page_mask: Int32,
+):
+    if cutlass.const_expr((page_tokens & (page_tokens - 1)) == 0):
+        return g >> Int64(page_shift), g & Int64(page_mask)
+    else:
+        return g // Int64(page_tokens), g % Int64(page_tokens)
+
+
 class CopyRows:
-    def __init__(self, row_units, writeback, bypass_16b):
-        self.row, self.writeback, self.bypass_16b = row_units, writeback, bypass_16b
+    def __init__(self, row_units, writeback, bypass_16b, page_tokens):
+        self.row = row_units
+        self.writeback = writeback
+        self.bypass_16b = bypass_16b
+        self.page_tokens = page_tokens
 
     @cute.jit
     def __call__(
@@ -485,20 +501,32 @@ class CopyRows:
         src: cute.Pointer,
         dst: cute.Pointer,
         n: Int32,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride: Int64,
         stream: cuda.CUstream,
     ):
         src_t = cute.make_tensor(src, cute.make_layout(_MAX_I64))
         dst_t = cute.make_tensor(dst, cute.make_layout(_MAX_I64))
         if cutlass.const_expr(self.bypass_16b):
-            self.copy_rows_16b(host_arg, dev_arg, src_t, dst_t).launch(
-                grid=(n, 1, 1), block=(128, 1, 1), stream=stream
-            )
+            self.copy_rows_16b(
+                host_arg,
+                dev_arg,
+                src_t,
+                dst_t,
+                page_shift,
+                page_mask,
+                host_page_stride,
+            ).launch(grid=(n, 1, 1), block=(128, 1, 1), stream=stream)
         else:
             host_t = cute.make_tensor(host_arg, cute.make_layout(_MAX_I64))
             dev_t = cute.make_tensor(dev_arg, cute.make_layout(_MAX_I64))
-            self.copy_rows((host_t, dev_t, src_t, dst_t)).launch(
-                grid=(n, 1, 1), block=(128, 1, 1), stream=stream
-            )
+            self.copy_rows(
+                (host_t, dev_t, src_t, dst_t),
+                page_shift,
+                page_mask,
+                host_page_stride,
+            ).launch(grid=(n, 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def copy_rows_16b(
@@ -507,13 +535,21 @@ class CopyRows:
         dev_base: Int64,
         src: cute.Tensor,
         dst: cute.Tensor,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride_bytes: Int64,
     ):
         row = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
         g, d = Int64(src[row]), Int64(dst[row])
         if (g > 0) and (d >= 0):
             row_bytes = Int64(self.row) * 16
-            h_row = host_base + g * row_bytes
+            page_id, row_in_page = _host_page_and_row(
+                g, self.page_tokens, page_shift, page_mask
+            )
+            h_row = (
+                host_base + page_id * host_page_stride_bytes + row_in_page * row_bytes
+            )
             d_row = dev_base + d * row_bytes
             for col in range(tid, self.row, 128):
                 off = Int64(col) * 16
@@ -523,15 +559,26 @@ class CopyRows:
                     _copy_h2d_16b(h_row + off, d_row + off)
 
     @cute.kernel
-    def copy_rows(self, args: tuple):
+    def copy_rows(
+        self,
+        args: tuple,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride_units: Int64,
+    ):
         host, device, src, dst = args
         row = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
-        g, d = src[row], dst[row]
+        g, d = Int64(src[row]), Int64(dst[row])
         if (g > 0) and (d >= 0):
+            page_id, row_in_page = _host_page_and_row(
+                g, self.page_tokens, page_shift, page_mask
+            )
+            h_base = page_id * host_page_stride_units + row_in_page * Int64(self.row)
+            d_base = d * Int64(self.row)
             for col in range(tid, self.row, 128):
-                h = Int64(g) * self.row + col
-                v = Int64(d) * self.row + col
+                h = h_base + col
+                v = d_base + col
                 if cutlass.const_expr(self.writeback):
                     host[h] = device[v]
                 else:
@@ -546,8 +593,11 @@ _PERSISTENT_WARPS_PER_REQ = _PERSISTENT_CTAS_PER_REQ * _WARPS_PER_CTA
 class CopyRowsCompacted:
     """Persistent-grid Host->GPU copy over compacted per-request miss lists."""
 
-    def __init__(self, row_units, width, bypass_16b):
-        self.row, self.width, self.bypass_16b = row_units, width, bypass_16b
+    def __init__(self, row_units, width, bypass_16b, page_tokens):
+        self.row = row_units
+        self.width = width
+        self.bypass_16b = bypass_16b
+        self.page_tokens = page_tokens
 
     @cute.jit
     def __call__(
@@ -558,13 +608,23 @@ class CopyRowsCompacted:
         dst: cute.Pointer,
         counts: cute.Pointer,
         batch: Int32,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride: Int64,
         stream: cuda.CUstream,
     ):
         meta = tuple(
             cute.make_tensor(p, cute.make_layout(_MAX_I64)) for p in (src, dst, counts)
         )
         if cutlass.const_expr(self.bypass_16b):
-            self.copy_rows_compacted_16b(host_arg, dev_arg, meta).launch(
+            self.copy_rows_compacted_16b(
+                host_arg,
+                dev_arg,
+                meta,
+                page_shift,
+                page_mask,
+                host_page_stride,
+            ).launch(
                 grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
                 block=(_WARPS_PER_CTA * 32, 1, 1),
                 stream=stream,
@@ -572,14 +632,27 @@ class CopyRowsCompacted:
         else:
             host_t = cute.make_tensor(host_arg, cute.make_layout(_MAX_I64))
             dev_t = cute.make_tensor(dev_arg, cute.make_layout(_MAX_I64))
-            self.copy_rows_compacted((host_t, dev_t, *meta)).launch(
+            self.copy_rows_compacted(
+                (host_t, dev_t, *meta),
+                page_shift,
+                page_mask,
+                host_page_stride,
+            ).launch(
                 grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
                 block=(_WARPS_PER_CTA * 32, 1, 1),
                 stream=stream,
             )
 
     @cute.kernel
-    def copy_rows_compacted_16b(self, host_base: Int64, dev_base: Int64, meta: tuple):
+    def copy_rows_compacted_16b(
+        self,
+        host_base: Int64,
+        dev_base: Int64,
+        meta: tuple,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride_bytes: Int64,
+    ):
         src, dst, counts = meta
         b = Int64(cute.arch.block_idx()[0])
         cnt = Int32(counts[b])
@@ -593,14 +666,27 @@ class CopyRowsCompacted:
             for k in range(cta * _WARPS_PER_CTA + warp, cnt, _PERSISTENT_WARPS_PER_REQ):
                 g, d = Int64(src[base + k]), Int64(dst[base + k])
                 if (g > 0) and (d >= 0):
-                    h_row = host_base + g * row_bytes
+                    page_id, row_in_page = _host_page_and_row(
+                        g, self.page_tokens, page_shift, page_mask
+                    )
+                    h_row = (
+                        host_base
+                        + page_id * host_page_stride_bytes
+                        + row_in_page * row_bytes
+                    )
                     d_row = dev_base + d * row_bytes
                     for col in range(lane, self.row, 32):
                         off = Int64(col) * 16
                         _copy_h2d_16b(h_row + off, d_row + off)
 
     @cute.kernel
-    def copy_rows_compacted(self, args: tuple):
+    def copy_rows_compacted(
+        self,
+        args: tuple,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride_units: Int64,
+    ):
         host, device, src, dst, counts = args
         b = Int64(cute.arch.block_idx()[0])
         cnt = Int32(counts[b])
@@ -613,8 +699,15 @@ class CopyRowsCompacted:
             for k in range(cta * _WARPS_PER_CTA + warp, cnt, _PERSISTENT_WARPS_PER_REQ):
                 g, d = Int64(src[base + k]), Int64(dst[base + k])
                 if (g > 0) and (d >= 0):
+                    page_id, row_in_page = _host_page_and_row(
+                        g, self.page_tokens, page_shift, page_mask
+                    )
+                    h_base = page_id * host_page_stride_units + row_in_page * Int64(
+                        self.row
+                    )
+                    d_base = d * Int64(self.row)
                     for col in range(lane, self.row, 32):
-                        device[d * self.row + col] = host[g * self.row + col]
+                        device[d_base + col] = host[h_base + col]
 
 
 class RowMetadata:
@@ -701,8 +794,10 @@ class RowMetadata:
 class SeedRows:
     """Persistent-grid seed copy with immediate early exit for seeded requests."""
 
-    def __init__(self, row_units, bypass_16b):
-        self.row, self.bypass_16b = row_units, bypass_16b
+    def __init__(self, row_units, bypass_16b, page_tokens):
+        self.row = row_units
+        self.bypass_16b = bypass_16b
+        self.page_tokens = page_tokens
 
     @cute.jit
     def __call__(
@@ -712,11 +807,22 @@ class SeedRows:
         meta_ptrs: tuple,
         batch: Int32,
         width: Int32,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride: Int64,
         stream: cuda.CUstream,
     ):
         meta = tuple(cute.make_tensor(p, cute.make_layout(_MAX_I64)) for p in meta_ptrs)
         if cutlass.const_expr(self.bypass_16b):
-            self.seed_rows_16b(host_arg, dev_arg, meta, width).launch(
+            self.seed_rows_16b(
+                host_arg,
+                dev_arg,
+                meta,
+                width,
+                page_shift,
+                page_mask,
+                host_page_stride,
+            ).launch(
                 grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
                 block=(_WARPS_PER_CTA * 32, 1, 1),
                 stream=stream,
@@ -724,7 +830,13 @@ class SeedRows:
         else:
             host_t = cute.make_tensor(host_arg, cute.make_layout(_MAX_I64))
             dev_t = cute.make_tensor(dev_arg, cute.make_layout(_MAX_I64))
-            self.seed_rows((host_t, dev_t, *meta), width).launch(
+            self.seed_rows(
+                (host_t, dev_t, *meta),
+                width,
+                page_shift,
+                page_mask,
+                host_page_stride,
+            ).launch(
                 grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
                 block=(_WARPS_PER_CTA * 32, 1, 1),
                 stream=stream,
@@ -732,7 +844,14 @@ class SeedRows:
 
     @cute.kernel
     def seed_rows_16b(
-        self, host_base: Int64, dev_base: Int64, meta: tuple, width: Int32
+        self,
+        host_base: Int64,
+        dev_base: Int64,
+        meta: tuple,
+        width: Int32,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride_bytes: Int64,
     ):
         keys, seeded, rids, full, hot = meta
         b = Int64(cute.arch.block_idx()[0])
@@ -749,7 +868,14 @@ class SeedRows:
             ):
                 g, d = Int64(full[base + s]), Int64(hot[base + s])
                 if (g > 0) and (d >= 0):
-                    h_row = host_base + g * row_bytes
+                    page_id, row_in_page = _host_page_and_row(
+                        g, self.page_tokens, page_shift, page_mask
+                    )
+                    h_row = (
+                        host_base
+                        + page_id * host_page_stride_bytes
+                        + row_in_page * row_bytes
+                    )
                     d_row = dev_base + d * row_bytes
                     for col in range(lane, self.row, 32):
                         off = Int64(col) * 16
@@ -758,7 +884,14 @@ class SeedRows:
                         keys[d] = g
 
     @cute.kernel
-    def seed_rows(self, arrays: tuple, width: Int32):
+    def seed_rows(
+        self,
+        arrays: tuple,
+        width: Int32,
+        page_shift: Int32,
+        page_mask: Int32,
+        host_page_stride_units: Int64,
+    ):
         host, device, keys, seeded, rids, full, hot = arrays
         b = Int64(cute.arch.block_idx()[0])
         r = Int64(rids[b])
@@ -773,7 +906,14 @@ class SeedRows:
             ):
                 g, d = Int64(full[base + s]), Int64(hot[base + s])
                 if (g > 0) and (d >= 0):
+                    page_id, row_in_page = _host_page_and_row(
+                        g, self.page_tokens, page_shift, page_mask
+                    )
+                    h_base = page_id * host_page_stride_units + row_in_page * Int64(
+                        self.row
+                    )
+                    d_base = d * Int64(self.row)
                     for col in range(lane, self.row, 32):
-                        device[d * self.row + col] = host[g * self.row + col]
+                        device[d_base + col] = host[h_base + col]
                     if lane == 0:
                         keys[d] = g

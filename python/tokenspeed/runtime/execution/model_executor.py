@@ -139,6 +139,7 @@ from tokenspeed.runtime.layers.attention.backends.remote_cache import (
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
 from tokenspeed.runtime.layers.attention.dsa_recovery import observe_forward_requests
+from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     validate_scheduler_config,
     validate_state_checkpoint_in_forward,
@@ -188,7 +189,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.graph_archive import GraphArchive
 
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
-    from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
@@ -1686,22 +1686,36 @@ class ModelExecutor:
             page_counts = _cache_arena_attr(pool, "cache_group_page_counts", None)
             if not page_counts:
                 continue
+            from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+            unified_storage = (
+                arena.unified_host_storage if isinstance(arena, CacheArena) else None
+            )
+            host_primary_ids = (
+                frozenset(unified_storage.host_primary_group_ids)
+                if unified_storage is not None
+                else frozenset()
+            )
             # Local page 0 is every group's null page and never holds a live
-            # block: copy page 1 onto it, then zero it again.
+            # block: copy page 1 onto it, then zero it again. Host-primary
+            # groups live in unified_host_storage and are warmed on Parent 0.
             copy_pairs = {
                 spec.group_id: np.array([[1, 0]], dtype=np.int32)
                 for spec in arena.cache_group_specs
-                if page_counts.get(spec.group_id, 0) >= 2
+                if spec.group_id not in host_primary_ids
+                and page_counts.get(spec.group_id, 0) >= 2
             }
             if copy_pairs:
                 arena.copy_blocks(copy_pairs)
             zero_pages = {
                 spec.group_id: np.array([0], dtype=np.int32)
                 for spec in arena.cache_group_specs
-                if page_counts.get(spec.group_id, 0) >= 1
+                if spec.group_id not in host_primary_ids
+                and page_counts.get(spec.group_id, 0) >= 1
             }
             if zero_pages:
                 arena.zero_blocks(zero_pages)
+        ModelExecutor.warm_unified_host_zero_kernel(self)
 
         ib = self.input_buffers
         device = torch.device(self.device)
@@ -1772,6 +1786,43 @@ class ModelExecutor:
                 0,
                 padding_index,
             )
+
+    def warm_unified_host_zero_kernel(self) -> None:
+        """Warm the CuTeDSL Host byte-zero kernel on unified HostPool Parent 0."""
+        if torch.device(self.device).type == "cpu":
+            return
+        from tokenspeed.runtime.layers.attention.kv_cache.arena import (
+            CacheArena,
+            can_use_cute_host_byte_ops,
+        )
+
+        if not can_use_cute_host_byte_ops(self.device):
+            return
+        from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
+
+        seen_arenas: set[int] = set()
+        for pool in (self.token_to_kv_pool, self.draft_token_to_kv_pool):
+            if pool is None:
+                continue
+            arena = pool.arena
+            if id(arena) in seen_arenas or not isinstance(arena, CacheArena):
+                continue
+            seen_arenas.add(id(arena))
+            unified_storage = arena.unified_host_storage
+            if (
+                unified_storage is None
+                or not unified_storage.has_null_parent
+                or not unified_storage._full_buffer.is_pinned()
+            ):
+                continue
+            full_buf = unified_storage._full_buffer
+            parent_bytes = unified_storage.host_lcm_block_bytes
+            if parent_bytes > 0:
+                zero_byte_ranges(full_buf, [(0, parent_bytes)], device=self.device)
+                if unified_storage.host_buffer.data_ptr() % 16 != 0 or any(
+                    b % 16 != 0 for b in unified_storage.host_cache_block_bytes
+                ):
+                    zero_byte_ranges(full_buf, [(0, 1)], device=self.device)
 
     def _warmup_prefill_index_topk(self) -> None:
         """Warm the target's sparse prefill index top-k once, on its first
@@ -3117,7 +3168,10 @@ class ModelExecutor:
             zero_new_blocks = getattr(pool, "zero_new_blocks", None)
             zero_pages = getattr(pool, "zero_pages", None)
             if isinstance(pool_pages, Mapping) and callable(zero_new_blocks):
-                zero_new_blocks(pool_pages)
+                if isinstance(pool, CachePool):
+                    zero_new_blocks(pool_pages, sync_l2_streams=False)
+                else:
+                    zero_new_blocks(pool_pages)
                 return "zero_new_blocks"
             if callable(zero_pages):
                 page_ids = (

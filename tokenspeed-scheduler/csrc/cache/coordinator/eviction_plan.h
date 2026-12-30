@@ -32,19 +32,14 @@ namespace tokenspeed {
 // Planning never changes the pool. Callers supply the blocks that must leave together.
 class CacheEvictionPlan {
 public:
-    CacheEvictionPlan(const BlockPool& pool, const std::vector<CacheGroup>& groups) : shadow_{pool, groups} {}
+    CacheEvictionPlan(const BlockPool& pool, const std::vector<CacheGroup>& groups, bool allow_reserved_parents = false)
+        : shadow_{pool, groups, allow_reserved_parents} {}
 
     // A demand per group: blocks in named buckets, blocks in any bucket, and
     // same-bucket pairs whose bucket the fit chooses (ShadowOccupancy::Fits).
     bool Fits(std::span<const BlockPlacementDemand> block_demands) const { return shadow_.Fits(block_demands); }
     std::int64_t ParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
         return shadow_.ParentShortfall(block_demands);
-    }
-    std::int64_t SharedParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
-        return shadow_.SharedParentShortfall(block_demands);
-    }
-    std::int64_t L1MappedHostGroupShortfall(std::uint32_t group_id, const BlockPlacementDemand& demand) const {
-        return shadow_.L1MappedHostGroupShortfall(group_id, demand);
     }
 
     void Remove(std::uint32_t group_id, CacheBlockLocation location) {
@@ -53,6 +48,8 @@ public:
     }
     void Restore(std::uint32_t group_id, CacheBlockLocation location) { shadow_.Restore(group_id, location); }
     std::size_t TouchedParents() const { return shadow_.TouchedParents(); }
+    bool ReserveDepleted() const noexcept { return shadow_.ReserveDepleted(); }
+    std::int32_t RemainingOccupied(std::int32_t lcm_block_id) const { return shadow_.RemainingOccupied(lcm_block_id); }
     std::span<const std::int64_t> HolesByBucket(std::size_t group_index) const {
         return shadow_.HolesByBucket(group_index);
     }

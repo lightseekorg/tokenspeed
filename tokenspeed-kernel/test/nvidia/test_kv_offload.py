@@ -664,3 +664,435 @@ def test_hash_resolve_prefers_ring_over_ordinary_slot(monkeypatch, mode):
     assert count.item() == 0
     assert out_2d[:, 0].eq(stride + hot + 1).all()
     assert out_2d[:, 1].eq(stride + 5).all()
+
+
+@pytest.mark.parametrize(
+    "dtype,row_shape,page_tokens,layers",
+    [
+        # 16B-aligned paged AoS geometry and unaligned fallback geometry.
+        (torch.bfloat16, (1, 576), 128, 6),
+        (torch.uint8, (1, 17), 16, 3),
+    ],
+)
+def test_strided_paged_host_copy_seed_materialize_and_graph(
+    dtype, row_shape, page_tokens, layers
+):
+    """3D+ strided paged host views must match 2D flat semantics without recompiling."""
+    num_pages = 12
+    row_elems = 1
+    for dim in row_shape:
+        row_elems *= dim
+    page_elems = page_tokens * row_elems
+    block_elems = layers * page_elems
+
+    raw_backing = (
+        torch.arange(num_pages * block_elems, dtype=torch.int32)
+        .remainder(251)
+        .to(dtype)
+        .view(num_pages, layers, page_tokens, *row_shape)
+        .pin_memory()
+    )
+    raw_backing[0].zero_()
+    # Middle layer lets adjacent layers act as writeback canaries.
+    target_layer = layers // 2
+    host_strided = raw_backing[:, target_layer]
+    assert host_strided.is_pinned()
+    assert not host_strided.is_contiguous()
+    assert host_strided.shape == (num_pages, page_tokens, *row_shape)
+    assert host_strided.stride(0) == block_elems
+
+    neighbor_before = {
+        layer: raw_backing[:, layer].clone()
+        for layer in range(layers)
+        if layer != target_layer
+    }
+
+    flat_ref = host_strided.contiguous().view(num_pages * page_tokens, *row_shape)
+    flat_host = flat_ref.clone().pin_memory()
+
+    hot, queries, topk, r = 64, 2, 16, 3
+    stride = hot + 8
+    width = queries * topk
+    device = torch.zeros((r * stride, *row_shape), dtype=dtype, device="cuda")
+    keys = torch.full((r * stride,), -1, dtype=torch.int64, device="cuda")
+    rids = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    current = torch.zeros(2 * queries, dtype=torch.int64, device="cuda")
+    miss = torch.empty(2 * width, dtype=torch.int64, device="cuda")
+    dst = torch.empty(2 * width, dtype=torch.int64, device="cuda")
+    output = torch.empty(2 * width, dtype=torch.int32, device="cuda")
+    dest = torch.empty(2 * width, dtype=torch.int64, device="cuda")
+    lru = torch.arange(hot, dtype=torch.int32, device="cuda").repeat(r)
+    order = torch.empty(r * hot, dtype=torch.int32, device="cuda")
+    free = torch.empty(r, dtype=torch.int32, device="cuda")
+    count = torch.empty(r, dtype=torch.int32, device="cuda")
+    slots, shared = offload.hash_geometry(queries, topk)
+    hash_keys = torch.empty(
+        0 if shared else r * slots, dtype=torch.int64, device="cuda"
+    )
+    hash_owners = torch.empty(
+        0 if shared else r * slots, dtype=torch.int32, device="cuda"
+    )
+    seeded = torch.zeros(r, dtype=torch.int32, device="cuda")
+
+    copy_full = torch.tensor(
+        [
+            1 * page_tokens + 0,
+            1 * page_tokens + page_tokens - 1,
+            5 * page_tokens + 3,
+            10 * page_tokens + (page_tokens // 2),
+        ],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    copy_hot = torch.tensor([2, 7, 13, 19], dtype=torch.int64, device="cuda")
+    seed_hist = (
+        torch.arange(
+            2 * page_tokens, 2 * page_tokens + 24, dtype=torch.int64, device="cuda"
+        )
+        .view(1, 24)
+        .expand(2, 24)
+        .contiguous()
+    )
+    seed_hot = rids.to(torch.int64)[:, None] * stride + torch.arange(
+        24, dtype=torch.int64, device="cuda"
+    )
+    sel_ids = torch.tensor(
+        [
+            [
+                (1 + ((q * topk + i) % (num_pages - 1))) * page_tokens
+                + ((i * 7 + q * 3) % page_tokens)
+                for i in range(topk)
+            ]
+            for q in range(2 * queries)
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+
+    def run_all(h_tensor):
+        offload.reset_lru(lru, None, hot=hot)
+        offload.copy_rows(h_tensor, device, copy_full, copy_hot, writeback=False)
+        offload.copy_rows(h_tensor, device, copy_full, copy_hot, writeback=True)
+        seeded.zero_()
+        offload.seed_rows(h_tensor, device, keys, seeded, rids, seed_hist, seed_hot)
+        offload.materialize(
+            sel_ids,
+            rids,
+            keys,
+            current,
+            miss,
+            dst,
+            output,
+            h_tensor,
+            device,
+            lru,
+            order,
+            free,
+            count,
+            dest,
+            hash_keys,
+            hash_owners,
+            hot=hot,
+            stride=stride,
+            queries=queries,
+        )
+
+    run_all(flat_host)
+    torch.cuda.synchronize()
+
+    # Switching from 2D flat host to 3D strided host must not recompile.
+    with patch.object(cute, "compile", wraps=cute.compile) as compile_call:
+        device.zero_()
+        keys.fill_(-1)
+        offload.reset_lru(lru, None, hot=hot)
+        offload.copy_rows(host_strided, device, copy_full, copy_hot, writeback=False)
+        torch.cuda.synchronize()
+        assert torch.equal(device[copy_hot].cpu(), flat_ref[copy_full.cpu()])
+
+        updated = (
+            torch.arange(copy_full.numel() * row_elems, dtype=torch.int32)
+            .add(77)
+            .remainder(251)
+            .to(dtype)
+            .view(copy_full.numel(), *row_shape)
+            .cuda()
+        )
+        device[copy_hot] = updated
+        offload.copy_rows(host_strided, device, copy_full, copy_hot, writeback=True)
+        torch.cuda.synchronize()
+        for idx, g in enumerate(copy_full.tolist()):
+            p, tok = divmod(g, page_tokens)
+            assert torch.equal(host_strided[p, tok], updated[idx].cpu())
+            flat_ref[g] = updated[idx].cpu()
+        for layer, expected in neighbor_before.items():
+            assert torch.equal(raw_backing[:, layer], expected)
+
+        device.zero_()
+        keys.fill_(-1)
+        seeded.zero_()
+        offload.seed_rows(host_strided, device, keys, seeded, rids, seed_hist, seed_hot)
+        torch.cuda.synchronize()
+        assert torch.equal(
+            device[seed_hot.flatten()].cpu(), flat_ref[seed_hist.flatten().cpu()]
+        )
+        assert torch.equal(keys[seed_hot], seed_hist)
+
+        def step_materialize():
+            offload.materialize(
+                sel_ids,
+                rids,
+                keys,
+                current,
+                miss,
+                dst,
+                output,
+                host_strided,
+                device,
+                lru,
+                order,
+                free,
+                count,
+                dest,
+                hash_keys,
+                hash_owners,
+                hot=hot,
+                stride=stride,
+                queries=queries,
+            )
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step_materialize()
+
+        keys.fill_(-1)
+        device.zero_()
+        offload.reset_lru(lru, None, hot=hot)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(
+            device[output.long()].cpu(),
+            flat_ref[sel_ids.flatten().cpu().long()],
+        )
+        mapped = output.clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert count[:2].eq(0).all()
+        assert torch.equal(output, mapped)
+
+    assert compile_call.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "dtype,row_shape,layers",
+    [
+        # Contiguous single-field and strided multi-field, both 16B and unaligned.
+        (torch.bfloat16, (1, 576), 1),
+        (torch.bfloat16, (1, 576), 3),
+        (torch.uint8, (1, 17), 1),
+        (torch.uint8, (1, 17), 3),
+    ],
+)
+def test_non_power_of_two_paged_host_copy_seed_materialize_and_graph(
+    dtype, row_shape, layers
+):
+    """Non-power-of-two page_tokens=96 works bit-exactly for contiguous and strided Host."""
+    page_tokens = 96
+    num_pages = 5
+    row_elems = 1
+    for dim in row_shape:
+        row_elems *= dim
+    page_elems = page_tokens * row_elems
+    block_elems = layers * page_elems
+
+    raw_backing = (
+        torch.arange(num_pages * block_elems, dtype=torch.int32)
+        .add(11)
+        .remainder(251)
+        .to(dtype)
+        .view(num_pages, layers, page_tokens, *row_shape)
+        .pin_memory()
+    )
+    target_layer = layers // 2
+    host_paged = raw_backing[:, target_layer]
+    assert host_paged.is_pinned()
+    assert host_paged.shape == (num_pages, page_tokens, *row_shape)
+    assert host_paged.stride(0) == block_elems
+    assert host_paged.is_contiguous() == (layers == 1)
+
+    neighbor_before = {
+        layer: raw_backing[:, layer].clone()
+        for layer in range(layers)
+        if layer != target_layer
+    }
+    flat_ref = host_paged.contiguous().view(num_pages * page_tokens, *row_shape)
+    flat_host = flat_ref.clone().pin_memory()
+
+    hot, queries, topk, r = 64, 2, 16, 3
+    stride = hot + 8
+    width = queries * topk
+    device = torch.zeros((r * stride, *row_shape), dtype=dtype, device="cuda")
+    keys = torch.full((r * stride,), -1, dtype=torch.int64, device="cuda")
+    rids = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    current = torch.zeros(2 * queries, dtype=torch.int64, device="cuda")
+    miss = torch.empty(2 * width, dtype=torch.int64, device="cuda")
+    dst = torch.empty(2 * width, dtype=torch.int64, device="cuda")
+    output = torch.empty(2 * width, dtype=torch.int32, device="cuda")
+    dest = torch.empty(2 * width, dtype=torch.int64, device="cuda")
+    lru = torch.arange(hot, dtype=torch.int32, device="cuda").repeat(r)
+    order = torch.empty(r * hot, dtype=torch.int32, device="cuda")
+    free = torch.empty(r, dtype=torch.int32, device="cuda")
+    count = torch.empty(r, dtype=torch.int32, device="cuda")
+    slots, shared = offload.hash_geometry(queries, topk)
+    hash_keys = torch.empty(
+        0 if shared else r * slots, dtype=torch.int64, device="cuda"
+    )
+    hash_owners = torch.empty(
+        0 if shared else r * slots, dtype=torch.int32, device="cuda"
+    )
+    seeded = torch.zeros(r, dtype=torch.int32, device="cuda")
+
+    # Exercise exact page boundaries around 96, 192, 288, and 384.
+    boundary_rows = [95, 96, 191, 192, 287, 288]
+    copy_full = torch.tensor(boundary_rows, dtype=torch.int64, device="cuda")
+    copy_hot = torch.tensor([2, 7, 13, 19, 25, 31], dtype=torch.int64, device="cuda")
+    seed_hist = (
+        torch.tensor(
+            boundary_rows + list(range(97, 115)), dtype=torch.int64, device="cuda"
+        )
+        .view(1, 24)
+        .expand(2, 24)
+        .contiguous()
+    )
+    seed_hot = rids.to(torch.int64)[:, None] * stride + torch.arange(
+        24, dtype=torch.int64, device="cuda"
+    )
+    sel_ids = torch.tensor(
+        [
+            [
+                (
+                    boundary_rows[i % len(boundary_rows)]
+                    if i < len(boundary_rows)
+                    else 96 + q * 48 + i
+                )
+                for i in range(topk)
+            ]
+            for q in range(2 * queries)
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+
+    def run_all(h_tensor):
+        offload.reset_lru(lru, None, hot=hot)
+        offload.copy_rows(h_tensor, device, copy_full, copy_hot, writeback=False)
+        offload.copy_rows(h_tensor, device, copy_full, copy_hot, writeback=True)
+        seeded.zero_()
+        offload.seed_rows(h_tensor, device, keys, seeded, rids, seed_hist, seed_hot)
+        offload.materialize(
+            sel_ids,
+            rids,
+            keys,
+            current,
+            miss,
+            dst,
+            output,
+            h_tensor,
+            device,
+            lru,
+            order,
+            free,
+            count,
+            dest,
+            hash_keys,
+            hash_owners,
+            hot=hot,
+            stride=stride,
+            queries=queries,
+        )
+
+    # Warm flat kernels first so contiguous page_tokens=96 proves zero recompiles.
+    run_all(flat_host)
+    torch.cuda.synchronize()
+
+    with patch.object(cute, "compile", wraps=cute.compile) as compile_call:
+        device.zero_()
+        keys.fill_(-1)
+        offload.reset_lru(lru, None, hot=hot)
+        offload.copy_rows(host_paged, device, copy_full, copy_hot, writeback=False)
+        torch.cuda.synchronize()
+        assert torch.equal(device[copy_hot].cpu(), flat_ref[copy_full.cpu()])
+
+        updated = (
+            torch.arange(copy_full.numel() * row_elems, dtype=torch.int32)
+            .add(91)
+            .remainder(251)
+            .to(dtype)
+            .view(copy_full.numel(), *row_shape)
+            .cuda()
+        )
+        device[copy_hot] = updated
+        offload.copy_rows(host_paged, device, copy_full, copy_hot, writeback=True)
+        torch.cuda.synchronize()
+        for idx, g in enumerate(copy_full.tolist()):
+            p, tok = divmod(g, page_tokens)
+            assert torch.equal(host_paged[p, tok], updated[idx].cpu())
+            flat_ref[g] = updated[idx].cpu()
+        for layer, expected in neighbor_before.items():
+            assert torch.equal(raw_backing[:, layer], expected)
+
+        device.zero_()
+        keys.fill_(-1)
+        seeded.zero_()
+        offload.seed_rows(host_paged, device, keys, seeded, rids, seed_hist, seed_hot)
+        torch.cuda.synchronize()
+        assert torch.equal(
+            device[seed_hot.flatten()].cpu(), flat_ref[seed_hist.flatten().cpu()]
+        )
+        assert torch.equal(keys[seed_hot], seed_hist)
+
+        def step_materialize():
+            offload.materialize(
+                sel_ids,
+                rids,
+                keys,
+                current,
+                miss,
+                dst,
+                output,
+                host_paged,
+                device,
+                lru,
+                order,
+                free,
+                count,
+                dest,
+                hash_keys,
+                hash_owners,
+                hot=hot,
+                stride=stride,
+                queries=queries,
+            )
+
+        step_materialize()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step_materialize()
+
+        keys.fill_(-1)
+        device.zero_()
+        offload.reset_lru(lru, None, hot=hot)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(
+            device[output.long()].cpu(),
+            flat_ref[sel_ids.flatten().cpu().long()],
+        )
+        mapped = output.clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert count[:2].eq(0).all()
+        assert torch.equal(output, mapped)
+
+    if layers == 1:
+        assert compile_call.call_count == 0

@@ -31,6 +31,7 @@ import torch
 from tokenspeed_engine.scheduler import (
     Cache,
     CacheGroupConfig,
+    CacheTier,
     DiskConfig,
     SchedulerConfig,
     SharedL2Config,
@@ -202,6 +203,7 @@ def make_config(
     kv_cache_proactive_eviction_watermark: float | None = None,
     kv_cache_proactive_eviction_fraction: float | None = None,
     shared_l2_config: SharedL2Config | None = None,
+    retraction_parent_reserve: int = 0,
 ) -> SchedulerConfig:
     """Build the C++ scheduler's configuration.
 
@@ -371,7 +373,20 @@ def make_config(
             "num_snapshot_pages must include the null page (1 = no pool); "
             f"got {num_snapshot_pages}."
         )
-    if (num_snapshot_pages > 1) != (max_retracted_requests > 0):
+    has_host_primary = bool(
+        cache_groups and any(g.primary_tier == CacheTier.Host for g in cache_groups)
+    )
+    has_host_cache = (not disable_l2_cache) and num_host_pages > 1
+    has_host_pool = has_host_cache or (has_host_primary and num_host_pages > 1)
+    uses_unified_host_snapshots = (
+        num_snapshot_pages == 1
+        and max_retracted_requests > 0
+        and shared_l2_config is None
+        and ((has_host_primary and has_host_pool) or has_host_cache)
+    )
+    if not uses_unified_host_snapshots and (num_snapshot_pages > 1) != (
+        max_retracted_requests > 0
+    ):
         raise ValueError(
             "a retraction snapshot pool and its slot-state rows go together; got "
             f"num_snapshot_pages={num_snapshot_pages}, "
@@ -396,6 +411,7 @@ def make_config(
     cfg.num_host_pages = num_host_pages
     cfg.num_snapshot_pages = num_snapshot_pages
     cfg.host_group_packing = list(host_group_packing)
+    cfg.retraction_parent_reserve = retraction_parent_reserve
     cfg.max_retracted_requests = max_retracted_requests
     cfg.debug_force_retraction_interval = debug_force_retraction_interval
     cfg.debug_force_retraction_max_per_request = debug_force_retraction_max_per_request
@@ -501,7 +517,11 @@ def pool_to_cache_groups(pool: Any) -> list:
             spec,
             total_pages=counts[spec.group_id],
             cache_blocks_per_lcm_block=packing[spec.group_id],
-            l1_mapped_host_pool=spec.group_id in contract.independent_group_ids,
+            primary_tier=(
+                CacheTier.Host
+                if spec.group_id in contract.independent_group_ids
+                else CacheTier.Device
+            ),
         )
         for spec in contract.group_specs
     ]

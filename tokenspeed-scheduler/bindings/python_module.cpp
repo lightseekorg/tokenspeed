@@ -239,6 +239,11 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("SlidingWindow", tokenspeed::AttnKind::kSlidingWindow)
         .value("State", tokenspeed::AttnKind::kState);
 
+    nb::enum_<tokenspeed::CacheTier>(m, "CacheTier")
+        .value("Device", tokenspeed::CacheTier::kDevice)
+        .value("Host", tokenspeed::CacheTier::kHost)
+        .value("Disk", tokenspeed::CacheTier::kDisk);
+
     nb::enum_<tokenspeed::CacheTransferPolicy>(m, "CacheTransferPolicy")
         .value("Unspecified", tokenspeed::CacheTransferPolicy::Unspecified)
         .value("FullSuffix", tokenspeed::CacheTransferPolicy::FullSuffix)
@@ -252,7 +257,21 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                std::int32_t total_pages, tokenspeed::AttnKind attn_kind,
                std::optional<std::int32_t> sliding_window_tokens, std::int32_t cache_blocks_per_lcm_block,
                tokenspeed::CacheTransferPolicy transfer_policy, std::int32_t shard_count, bool replayable,
-               std::int32_t checkpoint_granularity, std::int32_t sink_tokens, bool l1_mapped_host_pool) {
+               std::int32_t checkpoint_granularity, std::int32_t sink_tokens, std::optional<bool> l1_mapped_host_pool,
+               std::optional<tokenspeed::CacheTier> primary_tier) {
+                const tokenspeed::CacheTier resolved_tier = primary_tier.value_or(tokenspeed::CacheTier::kDevice);
+                if (l1_mapped_host_pool.has_value()) {
+                    if (*l1_mapped_host_pool) {
+                        throw std::invalid_argument(
+                            "CacheGroupConfig: l1_mapped_host_pool was removed; configure "
+                            "primary_tier=CacheTier.Host with SchedulerConfig.num_host_pages and "
+                            "host_group_packing");
+                    }
+                    if (resolved_tier != tokenspeed::CacheTier::kDevice) {
+                        throw std::invalid_argument(
+                            "CacheGroupConfig: l1_mapped_host_pool=False conflicts with non-Device primary_tier");
+                    }
+                }
                 new (self) tokenspeed::CacheGroupConfig{
                     .group_id = std::move(group_id),
                     .block_granularity = block_granularity,
@@ -265,14 +284,14 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                     .transfer_policy = transfer_policy,
                     .shard_count = shard_count,
                     .checkpoint_granularity = checkpoint_granularity,
-                    .l1_mapped_host_pool = l1_mapped_host_pool,
+                    .primary_tier = resolved_tier,
                 };
             },
             nb::arg("group_id"), nb::arg("block_granularity"), nb::arg("total_pages"), nb::arg("attn_kind"),
             nb::arg("sliding_window_tokens") = std::nullopt, nb::arg("cache_blocks_per_lcm_block") = 1,
             nb::arg("transfer_policy") = tokenspeed::CacheTransferPolicy::Unspecified, nb::arg("shard_count") = 1,
             nb::arg("replayable") = false, nb::arg("checkpoint_granularity") = 1, nb::arg("sink_tokens") = 0,
-            nb::arg("l1_mapped_host_pool") = false)
+            nb::arg("l1_mapped_host_pool") = std::nullopt, nb::kw_only(), nb::arg("primary_tier") = std::nullopt)
         .def_rw("group_id", &tokenspeed::CacheGroupConfig::group_id)
         .def_rw("block_granularity", &tokenspeed::CacheGroupConfig::block_granularity)
         .def_rw("total_pages", &tokenspeed::CacheGroupConfig::total_pages)
@@ -285,7 +304,19 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("checkpoint_granularity", &tokenspeed::CacheGroupConfig::checkpoint_granularity)
         .def_rw("deferred_decode_state", &tokenspeed::CacheGroupConfig::deferred_decode_state)
         .def_rw("transfer_policy", &tokenspeed::CacheGroupConfig::transfer_policy)
-        .def_rw("l1_mapped_host_pool", &tokenspeed::CacheGroupConfig::l1_mapped_host_pool)
+        .def_rw("primary_tier", &tokenspeed::CacheGroupConfig::primary_tier)
+        .def_prop_rw(
+            "l1_mapped_host_pool",
+            [](const tokenspeed::CacheGroupConfig&) -> bool {
+                throw std::invalid_argument(
+                    "CacheGroupConfig: l1_mapped_host_pool was removed; inspect primary_tier == CacheTier.Host");
+            },
+            [](tokenspeed::CacheGroupConfig&, bool) {
+                throw std::invalid_argument(
+                    "CacheGroupConfig: l1_mapped_host_pool was removed; configure "
+                    "primary_tier=CacheTier.Host with SchedulerConfig.num_host_pages and "
+                    "host_group_packing");
+            })
         .def("validate", &tokenspeed::CacheGroupConfig::Validate);
 
     scheduler_config.def(nb::init<>())
@@ -336,6 +367,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             nb::arg("group"), nb::arg("parts"), nb::arg("tail_slots_per_parent"))
         .def_rw("host_group_packing", &tokenspeed::SchedulerConfig::host_group_packing)
         .def_rw("snapshot_group_packing", &tokenspeed::SchedulerConfig::snapshot_group_packing)
+        .def_rw("retraction_parent_reserve", &tokenspeed::SchedulerConfig::retraction_parent_reserve)
         .def_rw("disable_l2_cache", &tokenspeed::SchedulerConfig::disable_l2_cache)
         .def_rw("host_write_policy", &tokenspeed::SchedulerConfig::host_write_policy)
         .def_rw("host_store_hold_max_plans", &tokenspeed::SchedulerConfig::host_store_hold_max_plans)
@@ -1201,10 +1233,18 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("can_clear_cache", &tokenspeed::Scheduler::CanClearCache)
         .def("host_pool_cached_blocks", &tokenspeed::Scheduler::HostPoolCachedBlocks)
         .def("host_pool_free_blocks", &tokenspeed::Scheduler::HostPoolFreeBlocks,
-             "Empty Host L2 pool parents; a parent with any occupied slot counts as used.")
+             "Empty Host pool parents; a parent with any occupied slot counts as used.")
+        .def("host_pool_effective_free_blocks", &tokenspeed::Scheduler::HostPoolEffectiveFreeBlocks,
+             "Empty Host pool parents available to normal admissions (excluding retraction_parent_reserve).")
+        .def("host_pool_active_blocks", &tokenspeed::Scheduler::HostPoolActiveBlocks,
+             "Distinct Host pool parents held by live primary_tier=Host request tables and retracted images.")
+        .def("host_pool_available_blocks", &tokenspeed::Scheduler::HostPoolAvailableBlocks,
+             "Empty plus fully evictable Host pool parents (excluding retraction_parent_reserve).")
+        .def("host_pool_retraction_reserve", &tokenspeed::Scheduler::HostPoolRetractionReserve,
+             "Empty Host pool parents reserved strictly for Retraction snapshots.")
         .def_prop_ro("host_tails", &tokenspeed::Scheduler::HostTails)
         .def("host_pool_total_blocks", &tokenspeed::Scheduler::HostPoolTotalBlocks,
-             "Host L2 pool parents (0 without a Host pool).")
+             "Host pool parents (0 without a Host pool).")
         .def("host_cache_stats", &tokenspeed::Scheduler::GetHostCacheStats,
              "Host L2 counters and the Device evictions they are read against, cumulative since start. "
              "Accounting only, for tests and inspection: no scheduling decision reads them, the runtime "

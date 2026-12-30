@@ -488,6 +488,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             nprocs_per_node=1,
             world_cpu_group=None,
             block_alignment=1,
+            unified_snapshot_storage=False,
         )
         # A model executor without a model (none is loaded here): the fields
         # its page copy and page zeroing read, and no drafter for the handle
@@ -830,6 +831,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             nprocs_per_node=1,
             world_cpu_group=None,
             block_alignment=1,
+            unified_snapshot_storage=False,
         )
         # A model executor without a model, as above; the plans here copy and
         # zero no page.
@@ -1057,6 +1059,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             nprocs_per_node=1,
             world_cpu_group=None,
             block_alignment=1,
+            unified_snapshot_storage=False,
         )
         # A model executor without a model, as above.
         model_executor = ModelExecutor.__new__(ModelExecutor)

@@ -37,11 +37,83 @@ def _ptr(tensor, dtype):
     )
 
 
-def _copy_word(host, device):
+def _is_contiguous_strides(shape: tuple[int, ...], strides: tuple[int, ...]) -> bool:
+    expected = 1
+    for dim, stride in zip(reversed(shape), reversed(strides), strict=True):
+        if dim != 1 and stride != expected:
+            return False
+        expected *= dim
+    return True
+
+
+def _host_row_layout(host, device) -> tuple[int, int, int, int, int]:
+    """Return ``(row_bytes, page_tokens, page_shift, page_mask, host_page_stride_bytes)``.
+
+    Accepts either:
+    - 2D+ flat contiguous ``host`` with shape ``(num_rows, *device.shape[1:])``
+      (``page_tokens=1, page_shift=0, page_mask=0, host_page_stride_bytes=row_bytes``), or
+    - 3D+ paged strided ``host`` with shape
+      ``(num_pages, page_tokens, *device.shape[1:])`` where ``page_tokens > 0``,
+      intra-page rows are contiguous, and pages are separated by constant
+      ``host_page_stride_bytes = host.stride(0) * host.element_size()``.
+      Contiguous paged tensors collapse to the flat fast path with
+      ``page_tokens=1``.
+    """
+    if host.dtype != device.dtype:
+        raise ValueError(
+            f"host dtype {host.dtype} must match device dtype {device.dtype}"
+        )
+    row_shape = tuple(device.shape[1:])
+    row_elems = device.shape[1:].numel()
+    elem_size = device.element_size()
+    row_bytes = row_elems * elem_size
+
+    if tuple(host.shape[1:]) == row_shape:
+        if not host.is_contiguous():
+            raise ValueError("flat host tensor must be contiguous")
+        return row_bytes, 1, 0, 0, row_bytes
+
+    if host.ndim == device.ndim + 1 and tuple(host.shape[2:]) == row_shape:
+        page_tokens = int(host.shape[1])
+        if page_tokens <= 0:
+            raise ValueError(
+                f"paged host tensor requires positive page_tokens, got {page_tokens}"
+            )
+        page_elems = page_tokens * row_elems
+        if host.stride(0) < page_elems or not _is_contiguous_strides(
+            (page_tokens, *row_shape), tuple(host.stride()[1:])
+        ):
+            raise ValueError(
+                "paged host tensor requires contiguous intra-page rows and "
+                "non-overlapping page stride"
+            )
+        if host.stride(0) == page_elems:
+            return row_bytes, 1, 0, 0, row_bytes
+        host_page_stride_bytes = int(host.stride(0)) * elem_size
+        if (page_tokens & (page_tokens - 1)) == 0:
+            page_shift = page_tokens.bit_length() - 1
+            page_mask = page_tokens - 1
+            # Every power-of-two page_tokens shares the single shift/mask kernel
+            # with 2D flat tensors (page_tokens=1) so switching never recompiles.
+            return (
+                row_bytes,
+                1,
+                page_shift,
+                page_mask,
+                host_page_stride_bytes,
+            )
+        return row_bytes, page_tokens, 0, 0, host_page_stride_bytes
+
+    raise ValueError(
+        f"host shape {tuple(host.shape)} is incompatible with device row shape {row_shape}"
+    )
+
+
+def _copy_word(host, device, host_page_stride_bytes: int):
     import cutlass
 
     row_bytes = device.shape[1:].numel() * device.element_size()
-    alignment = row_bytes | host.data_ptr() | device.data_ptr()
+    alignment = row_bytes | host.data_ptr() | device.data_ptr() | host_page_stride_bytes
     if alignment % 16 == 0:
         return 16, cutlass.Uint128
     if alignment % 4 == 0:
@@ -104,6 +176,15 @@ def cute_dsl_zero_host_byte_ranges(backing, ranges, *, device):
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.zero import ZeroHostByteRanges
 
+    use_vec16 = backing.data_ptr() % 16 == 0 and all(
+        (offset | size) % 16 == 0 for offset, size in ranges
+    )
+    word_bytes = 16 if use_vec16 else 1
+    dtype = cutlass.Uint128 if use_vec16 else cutlass.Uint8
+    scaled_ranges = (
+        [(offset // 16, size // 16) for offset, size in ranges] if use_vec16 else ranges
+    )
+
     with torch.cuda.device(execution_device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
@@ -111,21 +192,21 @@ def cute_dsl_zero_host_byte_ranges(backing, ranges, *, device):
             )
         execution_device = torch.device("cuda", torch.cuda.current_device())
         table = (
-            torch.tensor(ranges, dtype=torch.int64)
+            torch.tensor(scaled_ranges, dtype=torch.int64)
             .pin_memory()
             .to(execution_device, non_blocking=True)
         )
         tiles = min(
-            max(32, (1024 + len(ranges) - 1) // len(ranges)),
-            (max(size for _, size in ranges) + 255) // 256,
+            max(1, (1024 + len(scaled_ranges) - 1) // len(scaled_ranges)),
+            (max(size for _, size in scaled_ranges) + 255) // 256,
         )
         _launch(
-            ("zero_host_byte_ranges",),
-            ZeroHostByteRanges,
+            ("zero_host_byte_ranges", word_bytes),
+            lambda: ZeroHostByteRanges(word_bytes),
             (
-                _ptr(backing, cutlass.Uint8),
+                _ptr(backing, dtype),
                 _ptr(table, cutlass.Int64),
-                cutlass.Int32(len(ranges)),
+                cutlass.Int32(len(scaled_ranges)),
                 cutlass.Int32(tiles),
             ),
             execution_device,
@@ -235,9 +316,18 @@ def cute_dsl_offload_copy_rows(host, device, full_ids, hot_ids, *, writeback):
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import CopyRows
 
-    row_bytes = device.shape[1:].numel() * device.element_size()
-    word, dtype = _copy_word(host, device)
+    (
+        row_bytes,
+        page_tokens,
+        page_shift,
+        page_mask,
+        host_page_stride_bytes,
+    ) = _host_row_layout(host, device)
+    word, dtype = _copy_word(host, device, host_page_stride_bytes)
     bypass_16b = word == 16
+    host_page_stride = (
+        host_page_stride_bytes if bypass_16b else host_page_stride_bytes // word
+    )
     args = (
         cutlass.Int64(host.data_ptr()) if bypass_16b else _ptr(host, dtype),
         cutlass.Int64(device.data_ptr()) if bypass_16b else _ptr(device, dtype),
@@ -246,11 +336,22 @@ def cute_dsl_offload_copy_rows(host, device, full_ids, hot_ids, *, writeback):
         ),
         _ptr(hot_ids, cutlass.Int64 if hot_ids.dtype == torch.int64 else cutlass.Int32),
         cutlass.Int32(full_ids.numel()),
+        cutlass.Int32(page_shift),
+        cutlass.Int32(page_mask),
+        cutlass.Int64(host_page_stride),
     )
     if full_ids.numel():
         _launch(
-            ("copy", row_bytes, word, writeback, full_ids.dtype, hot_ids.dtype),
-            lambda: CopyRows(row_bytes // word, writeback, bypass_16b),
+            (
+                "copy",
+                row_bytes,
+                word,
+                writeback,
+                page_tokens,
+                full_ids.dtype,
+                hot_ids.dtype,
+            ),
+            lambda: CopyRows(row_bytes // word, writeback, bypass_16b, page_tokens),
             args,
             device.device,
         )
@@ -266,9 +367,18 @@ def cute_dsl_offload_copy_rows_compacted(
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import CopyRowsCompacted
 
-    row_bytes = device.shape[1:].numel() * device.element_size()
-    word, dtype = _copy_word(host, device)
+    (
+        row_bytes,
+        page_tokens,
+        page_shift,
+        page_mask,
+        host_page_stride_bytes,
+    ) = _host_row_layout(host, device)
+    word, dtype = _copy_word(host, device, host_page_stride_bytes)
     bypass_16b = word == 16
+    host_page_stride = (
+        host_page_stride_bytes if bypass_16b else host_page_stride_bytes // word
+    )
     miss_arrays = (miss_ids, miss_dst, miss_counts)
     args = (
         cutlass.Int64(host.data_ptr()) if bypass_16b else _ptr(host, dtype),
@@ -278,10 +388,20 @@ def cute_dsl_offload_copy_rows_compacted(
             for t in miss_arrays
         ),
         cutlass.Int32(batch),
+        cutlass.Int32(page_shift),
+        cutlass.Int32(page_mask),
+        cutlass.Int64(host_page_stride),
     )
     _launch(
-        ("copy_compacted", row_bytes, word, width, *(t.dtype for t in miss_arrays)),
-        lambda: CopyRowsCompacted(row_bytes // word, width, bypass_16b),
+        (
+            "copy_compacted",
+            row_bytes,
+            word,
+            width,
+            page_tokens,
+            *(t.dtype for t in miss_arrays),
+        ),
+        lambda: CopyRowsCompacted(row_bytes // word, width, bypass_16b, page_tokens),
         args,
         device.device,
     )
@@ -345,9 +465,18 @@ def seed_rows(host, device, keys, seeded, rids, history_rows, hot_rows):
 
     history_rows = history_rows.contiguous()
     hot_rows = hot_rows.contiguous()
-    row_bytes = device.shape[1:].numel() * device.element_size()
-    word, dtype = _copy_word(host, device)
+    (
+        row_bytes,
+        page_tokens,
+        page_shift,
+        page_mask,
+        host_page_stride_bytes,
+    ) = _host_row_layout(host, device)
+    word, dtype = _copy_word(host, device, host_page_stride_bytes)
     bypass_16b = word == 16
+    host_page_stride = (
+        host_page_stride_bytes if bypass_16b else host_page_stride_bytes // word
+    )
     meta_ptrs = tuple(
         _ptr(t, cutlass.Int64 if t.dtype == torch.int64 else cutlass.Int32)
         for t in (keys, seeded, rids, history_rows, hot_rows)
@@ -358,6 +487,9 @@ def seed_rows(host, device, keys, seeded, rids, history_rows, hot_rows):
         meta_ptrs,
         cutlass.Int32(rids.numel()),
         cutlass.Int32(history_rows.shape[1]),
+        cutlass.Int32(page_shift),
+        cutlass.Int32(page_mask),
+        cutlass.Int64(host_page_stride),
     )
     if rids.numel() and history_rows.shape[1]:
         _launch(
@@ -365,9 +497,10 @@ def seed_rows(host, device, keys, seeded, rids, history_rows, hot_rows):
                 "seed",
                 row_bytes,
                 word,
+                page_tokens,
                 *(t.dtype for t in (keys, seeded, rids, history_rows, hot_rows)),
             ),
-            lambda: SeedRows(row_bytes // word, bypass_16b),
+            lambda: SeedRows(row_bytes // word, bypass_16b, page_tokens),
             args,
             device.device,
         )

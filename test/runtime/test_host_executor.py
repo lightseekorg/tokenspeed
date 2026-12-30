@@ -171,6 +171,7 @@ def _external_l2_rank(rank, rendezvous):
             kvp_rank=0,
             nprocs_per_node=2,
             world_cpu_group=dist.group.WORLD,
+            unified_snapshot_storage=False,
         )
 
     dist.init_process_group(
@@ -325,6 +326,7 @@ def test_external_l2_ordinary_memory_budget(
             kvp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
+            unified_snapshot_storage=False,
         )
         request.addfinalizer(executor.shutdown)
     if not refused:
@@ -407,6 +409,11 @@ def _registration_limit_rank(rank, rendezvous):
         for node, free, expected in (
             (0, 2, 1),  # Both ranks split a single NUMA node's spare GiB.
             (rank, 2, 3),  # Each rank has its own spare GiB.
+            (
+                0 if rank == 0 else None,
+                2,
+                3,
+            ),  # Mixed NUMA/unbound ranks join all_gather without deadlock.
             (rank, 4 if rank == 0 else 1, 0),
         ):
             with (
@@ -438,6 +445,8 @@ def _registration_limit_rank(rank, rendezvous):
                     ),
                     is_nvidia=True,
                     host_register_chunk_bytes=gib,
+                    release_host_cache_on_sleep=False,
+                    release_snapshot_on_sleep=False,
                     world_cpu_group=torch.distributed.group.WORLD,
                 )
             if expected:
@@ -767,7 +776,9 @@ class TestGroupAwareWireTest:
         executor._ack_lock = threading.Lock()
         executor._load_trackers = [(tracker, 1)]
         executor._load_poisoned = False
-        executor.layout = SimpleNamespace(groups=(SimpleNamespace(group_id=0),))
+        executor.layout = SimpleNamespace(
+            groups=(SimpleNamespace(group_id=0, host_primary=False),)
+        )
         executor.block_owners = _identity_owners()
 
         executor.submit_load_backs([], prerequisite_stream=object())
@@ -865,7 +876,7 @@ class TestGroupAwareWireTest:
         # One cache group, matching _identity_owners().
         executor.layout = SimpleNamespace(
             buffers=(SimpleNamespace(device=device),),
-            groups=(SimpleNamespace(group_id=0),),
+            groups=(SimpleNamespace(group_id=0, host_primary=False),),
         )
         executor.host_storage = SimpleNamespace(host_buffer="host")
         executor.transfer_backend = "auto"
@@ -1351,11 +1362,13 @@ class TestGroupAwareWireTest:
                     group_id="state",
                     cache_blocks_per_lcm_block=4,
                     fields=(fields["target.2.state"],),
+                    host_primary=False,
                 ),
                 SimpleNamespace(
                     group_id="full",
                     cache_blocks_per_lcm_block=8,
                     fields=(fields["target.0.k"], fields["draft.0.k"]),
+                    host_primary=False,
                 ),
             ),
             # Target layers precede draft layers, and empty layers are retained.
@@ -1453,6 +1466,7 @@ class TestGroupAwareWireTest:
                 nprocs_per_node=1,
                 world_cpu_group=None,
                 block_alignment=1,
+                unified_snapshot_storage=False,
             )
 
         build_geometry.assert_called_once_with(
@@ -1560,6 +1574,7 @@ class TestGroupAwareWireTest:
                                 group_id="group",
                                 cache_blocks_per_lcm_block=1,
                                 fields=(field,),
+                                host_primary=False,
                             ),
                         ),
                         consumers=(("field",),),
@@ -1584,6 +1599,7 @@ class TestGroupAwareWireTest:
                         nprocs_per_node=1,
                         world_cpu_group=None,
                         block_alignment=1,
+                        unified_snapshot_storage=False,
                     )
                     if expect_bound:
                         assert (executor._transfer_geometry) is (bound_geometry)
@@ -1873,7 +1889,10 @@ class TestHostMemoryShareTest:
             buffers=(SimpleNamespace(device=SimpleNamespace(type="cuda")),),
             groups=(
                 SimpleNamespace(
-                    group_id="group", cache_blocks_per_lcm_block=1, fields=(field,)
+                    group_id="group",
+                    cache_blocks_per_lcm_block=1,
+                    fields=(field,),
+                    host_primary=False,
                 ),
             ),
             consumers=(("field",),),
@@ -1954,6 +1973,7 @@ class TestHostMemoryShareTest:
                 nprocs_per_node=nprocs_per_node,
                 world_cpu_group=world_cpu_group,
                 block_alignment=block_alignment,
+                unified_snapshot_storage=False,
             )
         return executor, logger
 
@@ -2812,6 +2832,7 @@ class TestCompactHostParentTest:
                 nprocs_per_node=1,
                 world_cpu_group=None,
                 block_alignment=block_alignment,
+                unified_snapshot_storage=False,
             )
 
         parent = 9 * 3_407_872
@@ -3017,6 +3038,7 @@ class TestCompactLayoutRoundTripTest:
                 nprocs_per_node=1,
                 world_cpu_group=None,
                 block_alignment=1,
+                unified_snapshot_storage=False,
             )
         self.executor_cleanup.callback(executor.shutdown)
         return executor, pool, draft_pool

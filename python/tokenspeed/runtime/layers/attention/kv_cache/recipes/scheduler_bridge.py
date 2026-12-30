@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from tokenspeed_engine.scheduler import (
     AttnKind,
     CacheGroupConfig,
+    CacheTier,
     CacheTransferPolicy,
     CapacityModel,
     SchedulerConfig,
@@ -74,7 +75,7 @@ def cache_group_config(
     *,
     total_pages: int,
     cache_blocks_per_lcm_block: int,
-    l1_mapped_host_pool: bool = False,
+    primary_tier: CacheTier = CacheTier.Device,
 ) -> CacheGroupConfig:
     """One spec as the scheduler reads it.
 
@@ -85,7 +86,8 @@ def cache_group_config(
             being sized; the parent calculation needs no page bound.
         cache_blocks_per_lcm_block: Virtual packing (physical packing times
             ``spec.shard_count``).
-        l1_mapped_host_pool: Give this group its own L1 mapped Host page pool.
+        primary_tier: Primary storage tier for this cache group (``Device`` or
+            ``Host``).
 
     Raises:
         ValueError: A kind or transfer policy the scheduler has no enum for.
@@ -125,8 +127,8 @@ def cache_group_config(
     # Always stated, False included: a group silently left cached when its
     # recipe declared it replayable would change what the prefix hit means.
     kwargs["replayable"] = bool(spec.replayable)
-    if l1_mapped_host_pool:
-        kwargs["l1_mapped_host_pool"] = True
+    if primary_tier != CacheTier.Device:
+        kwargs["primary_tier"] = primary_tier
     config = CacheGroupConfig(**kwargs)
     if spec.sink_tokens:
         try:
@@ -194,7 +196,11 @@ def capacity_model(
             spec,
             total_pages=0,
             cache_blocks_per_lcm_block=virtual_packing[spec.group_id],
-            l1_mapped_host_pool=spec.group_id in independent_group_ids,
+            primary_tier=(
+                CacheTier.Host
+                if spec.group_id in independent_group_ids
+                else CacheTier.Device
+            ),
         )
         for spec in specs
     ]
