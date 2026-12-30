@@ -1780,6 +1780,21 @@ def test_input_only_tokens_survive_prefill_decode_and_ngram_preparation(buffers)
     assert ib.input_ids_buf[0].item() == 100
     runtime.init_draft_probs(spec_num_tokens=2, reject_threshold=2.0)
     assert runtime.draft_probs.shape == (6, 2, 64)
+    runtime.warmup_admission_kernels(ib.state_write_padding_pool_index)
+    op = _op(states, ["a"], [2], [1], [], [], [100])
+    _fill(ib, runtime, op, _ngram_inputs(op, states, 3))
+    assert ib.input_ids_buf[0].item() == 100
+
+
+def test_chain_handoff_rejects_mismatched_draws_after_reallocation(buffers):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    runtime.init_draft_probs(spec_num_tokens=2, reject_threshold=2.0)
+    runtime.warmup_admission_kernels(ib.state_write_padding_pool_index)
+    slots = torch.tensor([2], device=ib.device)
+    with pytest.raises(ValueError, match="matching proposal and decode widths"):
+        ib._prepare_decode_handoff(runtime, slots, [5], 0)
 
 
 @pytest.mark.parametrize("mixed", [False, True])

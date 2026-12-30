@@ -213,7 +213,11 @@ class RuntimeStates:
         self.draft_sample_ids = torch.full(
             (pool_size, spec_num_tokens - 1), -1, dtype=torch.int32, device=self.device
         )
-        if self.context_only_prefill:
+        # A caller can allocate proposal storage independently of its decode
+        # window. Only matching windows have a draw for every candidate.
+        if self.context_only_prefill or spec_num_tokens != self.future_input_map.size(
+            1
+        ):
             self.draft_handoff = None
             return
         self.draft_handoff = prepare_draft_handoff(
@@ -241,13 +245,20 @@ class RuntimeStates:
     @property
     def uses_explicit_chain_handoff(self) -> bool:
         """Context-only prefill must check local rows even without an anchor."""
-        return self.draft_sample_ids is not None and not self.context_only_prefill
+        return (
+            self.draft_sample_ids is not None
+            and not self.context_only_prefill
+            and self.future_input_map.size(1) > 1
+        )
 
     def consume_draft_handoff(
         self, slots: torch.Tensor, anchors: list[int]
     ) -> torch.Tensor:
         """Consume the handed-off rows of a chain and return per-row failures."""
-        assert self.draft_handoff is not None
+        if self.draft_handoff is None:
+            raise ValueError(
+                "A chain handoff requires matching proposal and decode widths"
+            )
         return self.draft_handoff(slots, anchors)
 
     def context_bootstrap_rows(self, slots: torch.Tensor) -> torch.Tensor:
@@ -642,12 +653,15 @@ class RuntimeStates:
         The reset takes int64 lengths, as a served reset's packet supplies them.
         """
         reset = fuses_admission_rows(self.device)
-        if not reset and not self.uses_explicit_chain_handoff:
+        warm_handoff = (
+            self.uses_explicit_chain_handoff and self.draft_handoff is not None
+        )
+        if not reset and not warm_handoff:
             return
         rows, lengths = torch.tensor(
             [[padding_index], [0]], dtype=torch.int64, device=self.device
         ).unbind()
-        if self.uses_explicit_chain_handoff:
+        if warm_handoff:
             # A local anchor warms the configured representation without consuming it.
             self.consume_draft_handoff(rows, [-1])
         if not reset:

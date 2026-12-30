@@ -933,7 +933,10 @@ class InputBuffers:
 
         ready = runtime_states.spec_candidates_ready.index_select(0, slots)
         invalid = None
-        if runtime_states.draft_sample_ids is None:
+        if (
+            not runtime_states.context_only_prefill
+            or runtime_states.draft_sample_ids is None
+        ):
             assert ids is not None
             force_single = (ids != -1) & ~ready
         else:
