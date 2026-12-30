@@ -57,6 +57,21 @@ different intermediate slices produce row-aligned outputs whose bytes and scale
 panels concatenate along K into the full intermediate; a down weight split by
 output columns then yields complete route values without a cross-rank sum.
 
+At 192–256 rows, Muse Spark's TP4/EP4 plan uses the wide tiles for
+prequantized E2M1 input, 4096 hidden and intermediate columns, and eight
+routes per token across 256 experts. Both projections use the existing
+weight cache policy. The scatter writes the local route map. Both
+GDOT128 aliases must match the current weights and scales. If an activation
+scale panel starts at a byte offset that is not divisible by four, the
+plan keeps route tiles. Generic plans retain route tiles because more
+uniform routing can favor smaller tiles.
+
+At 257–288 rows, the deferred EP4 path for prequantized E2M1 input
+(4096 hidden and intermediate columns, 64 of 256 experts per rank, top-8)
+uses one histogram and prefix scan before scattering the routes. The
+scatter also writes each local route's original slot and −1 for nonlocal
+routes. The two wide GEMMs keep their existing tiles and reduction order.
+
 For the staged package's second GEMM, TP uses direct BF16 atomic accumulation
 through 2048 tokens with E2M1 activations (64 with E4M3), and scratch-plus-FP32
 reduction at larger sizes. E2M1 atomics use adjacent column pairs per lane and

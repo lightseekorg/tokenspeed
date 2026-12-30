@@ -81,6 +81,21 @@ PreparedPrefixKeys PrefixProber::PreparePrefixKeys(std::span<const std::string> 
     return std::make_shared<const std::vector<std::vector<CacheKey>>>(buildGroupKeys(content_hashes));
 }
 
+bool PrefixProber::CoversHistoryPages(const PrefixProbe& probe, std::int32_t boundary) const {
+    const auto pages = boundary / store_.PrefixGranularity();
+    const auto first_missing = [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
+        const auto full = pages * store_.BlocksPerBoundary(static_cast<std::int32_t>(group));
+        const auto& index = store_.Groups()[group].Index();
+        const auto* pool = tier == CacheTier::kDevice ? &store_.DevicePool() : store_.HostPool();
+        for (auto block = first; block < std::min(end, full); ++block) {
+            if (!pool || !index.Contains(*pool, (*probe.group_keys)[group][block])) return block;
+        }
+        return end;
+    };
+    return ResolveRecoveryRanges(store_, boundary, /*allow_host=*/true, /*include_state=*/false, first_missing)
+        .has_value();
+}
+
 PrefixProbe PrefixProber::ProbePromptPrefix(const PromptPrefix& prompt) const {
     ProfileSpan profile_span{"PrefixProber::ProbePromptPrefix"};
     return probePrefixWithOrder(prompt, store_.MatchOrder(), /*claim_partial=*/true);

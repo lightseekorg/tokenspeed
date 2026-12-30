@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.gemm.types import RouterLogitPartials
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -212,3 +213,44 @@ def torch_mv_fp8_weight(
         part = x32 @ weight[start:stop].float().T
         out[:, start:stop].copy_(part * scale[start:stop])
     return out
+
+
+# ===-----------------------------------------------------------------------===#
+# Router logit partials: one cuBLAS batched GEMM over K slices (NVIDIA)
+# ===-----------------------------------------------------------------------===#
+
+
+@register_kernel(
+    "gemm",
+    "router_logit_partials",
+    name="torch_router_logit_partials",
+    solution="torch",
+    # As the router's cuBLAS FP32-out projection, which these partials replace.
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 0), vendors=frozenset({"nvidia"})
+    ),
+    signatures=format_signatures("hidden_states", "dense", {torch.bfloat16}),
+    traits={},
+    priority=Priority.PORTABLE,
+)
+def torch_router_logit_partials(
+    hidden_states: torch.Tensor, weight: torch.Tensor, *, slices: int
+) -> RouterLogitPartials:
+    """FP32 router logits of each of ``slices`` consecutive K slices.
+
+    The slices are strided views, so the batched GEMM reads the activations
+    and weight in place and writes only the ``[slices, M, N]`` partials.
+
+    Args:
+        hidden_states: Contiguous BF16 ``[M, K]`` activations.
+        weight: Contiguous BF16 ``[N, K]`` router weight.
+        slices: K slices, dividing ``K``.
+
+    Returns:
+        The partials; their slice-order sum is the FP32 logits.
+    """
+    (num_tokens, hidden_size), num_experts = hidden_states.shape, weight.shape[0]
+    width = hidden_size // slices
+    rows = hidden_states.view(num_tokens, slices, width).transpose(0, 1)
+    columns = weight.view(num_experts, slices, width).permute(1, 2, 0)
+    return RouterLogitPartials(torch.bmm(rows, columns, out_dtype=torch.float32))

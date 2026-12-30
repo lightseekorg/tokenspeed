@@ -64,6 +64,12 @@ from tokenspeed_kernel.ops.attention.kda import (
     resolve_kda_batched_retained_materialize,
     resolve_kda_batched_retained_prepare,
 )
+from tokenspeed_kernel.ops.model.kimi_k3 import (
+    KimiK3KdaInputProjection,
+    kimi_k3_kda_front,
+    kimi_k3_kda_front_serves,
+    kimi_k3_kda_project,
+)
 from tokenspeed_kernel.platform import current_platform
 from typing_extensions import override
 
@@ -983,6 +989,153 @@ class KdaAttnBackend(CapacityPrefillBackend):
         blocker = "the fused KDA verify kernel follows a chain; no draft trees yet"
         return TreeSupport(verify_blocker=blocker, draft_blocker=blocker)
 
+    def _verify_splits_producers(
+        self,
+        *,
+        g_raw: torch.Tensor | None,
+        bias: torch.Tensor | None,
+        num_heads: int,
+        head_dim: int,
+        draft_token_num: int,
+        batch_size: int,
+    ) -> bool:
+        """Whether the retained verify takes its convolution and gate from
+        separate producer launches."""
+        # Preserve main's small-batch fused producers within the retained path.
+        return self._verify_split_producers and not (
+            g_raw is None
+            and bias is None
+            and self._verify_fused_producers(
+                self.dtype,
+                recurrent_layout=self.kda_recurrent_layout,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                draft_token_num=draft_token_num,
+                batch_size=batch_size,
+            )
+        )
+
+    def _retained_verify_inputs(
+        self, layer_id: int, batch_size: int, state_in_blocks: torch.Tensor
+    ) -> tuple[
+        KdaQkvRing, torch.Tensor, KdaRetainedHistory, torch.Tensor, torch.Tensor
+    ]:
+        """The retained verify's per-step operands for ``layer_id``: the
+        pre-convolution ring, the live state pages, the records, the query
+        boundaries and the state pages it reads."""
+        qkv_ring = self._qkv_ring_rows(layer_id, batch_size)
+        live_indices = self.forward_metadata.state_out_blocks_by_group[
+            self._state_group_for(layer_id)
+        ]
+        history = self._retained_history(layer_id, live_indices)
+        query_start_loc = self.forward_metadata.query_start_loc[: batch_size + 1]
+        read_indices = state_in_blocks[:batch_size]
+        return qkv_ring, live_indices, history, query_start_loc, read_indices
+
+    @override
+    def forward_decode(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer,
+        token_to_kv_pool,
+        bs: int,
+        save_kv_cache: bool = True,
+        *,
+        input_projection: KimiK3KdaInputProjection | None = None,
+        **kwargs,
+    ):
+        """The shared decode step. With ``input_projection``, ``mixed_qkv``,
+        ``f_a_out`` and ``beta_raw`` are views of its output, not yet written:
+        a retained verify that one launch serves together with the projection
+        runs both (``kimi_k3_kda_front``), and every other step runs the
+        projection first."""
+        if input_projection is not None:
+            output = self._verify_with_input_projection(input_projection, bs, kwargs)
+            if output is not None:
+                return output
+            kimi_k3_kda_project(input_projection)
+        return super().forward_decode(
+            q,
+            k,
+            v,
+            layer,
+            token_to_kv_pool,
+            bs,
+            save_kv_cache=save_kv_cache,
+            **kwargs,
+        )
+
+    def _verify_with_input_projection(
+        self, projection: KimiK3KdaInputProjection, bs: int, kwargs: dict
+    ) -> torch.Tensor | None:
+        """The output of a retained verify step, from one launch that also runs
+        its input projection; None where that launch does not serve the step,
+        which then runs ``_verify`` (``forward_decode``)."""
+        seq_len = kwargs["seq_len"]
+        head_dim = kwargs["head_v_dim"]
+        heads = kwargs["value_dim"] // kwargs["attention_tp_size"] // head_dim
+        draft_token_num = seq_len // bs
+        lower_bound = self._layer_decay_lower_bound(kwargs)
+        # Every condition is a correctness requirement: the launch reproduces
+        # only the fused retained verify (``_verify``) over the projection.
+        if (
+            # It leaves the state to the post-forward commit.
+            not self.deferred_state_commit
+            # It reads one window of equal width a request.
+            or self.forward_metadata.packed_verify
+            # Its convolution has no bias, it derives the decay gate from f_a,
+            # it returns the output before the gated norm, and it reads V-major
+            # state.
+            or kwargs["bias"] is not None
+            or kwargs.get("g_raw") is not None
+            or kwargs.get("output_norm") is not None
+            or self.kda_recurrent_layout != "v_major"
+            # It runs the convolution and gate producers inside the verify.
+            or self._verify_splits_producers(
+                g_raw=None,
+                bias=None,
+                num_heads=heads,
+                head_dim=head_dim,
+                draft_token_num=draft_token_num,
+                batch_size=bs,
+            )
+            # The kernel's own bounds: rows, the verify's plan and the shapes.
+            or not kimi_k3_kda_front_serves(
+                projection,
+                batch_size=bs,
+                draft_token_num=draft_token_num,
+                num_heads=heads,
+                head_dim=head_dim,
+                history_capacity=self._retained_capacity,
+                lower_bound=lower_bound,
+                ring_dtype=self._qkv_ring.dtype,
+            )
+        ):
+            return None
+        layer_id = kwargs["layer_id"]
+        state_in_blocks, _, _, ssm_comp = self.layer_state(layer_id)
+        qkv_ring, _, history, query_start_loc, read_indices = (
+            self._retained_verify_inputs(layer_id, bs, state_in_blocks)
+        )
+        return kimi_k3_kda_front(
+            projection,
+            conv_weights=kwargs["conv_weights"],
+            f_b_weight=kwargs["f_b_weight"],
+            A_log=kwargs["A_log"],
+            dt_bias=kwargs["dt_bias"],
+            state_pool=ssm_comp,
+            read_indices=read_indices,
+            num_heads=heads,
+            head_dim=head_dim,
+            draft_token_num=draft_token_num,
+            lower_bound=lower_bound,
+            retained_records=KdaRetainedRecords(
+                history=history, qkv_ring=qkv_ring, query_start_loc=query_start_loc
+            ),
+        )
+
     @override
     def _verify(
         self,
@@ -1009,28 +1162,19 @@ class KdaAttnBackend(CapacityPrefillBackend):
         output_norm: KdaOutputNorm | None,
     ) -> torch.Tensor:
         """Run retained verify (fused or split producers) reading/writing the slot's pre-convolution ring."""
-        qkv_ring = self._qkv_ring_rows(layer_id, batch_size)
         rows = batch_size * draft_token_num
         heads = value_dim // attn_tp_size // head_v_dim
-        # Preserve main's small-batch fused producers within the retained path.
-        split = self._verify_split_producers and not (
-            g_raw is None
-            and bias is None
-            and self._verify_fused_producers(
-                self.dtype,
-                recurrent_layout=self.kda_recurrent_layout,
-                num_heads=heads,
-                head_dim=head_v_dim,
-                draft_token_num=draft_token_num,
-                batch_size=batch_size,
-            )
+        split = self._verify_splits_producers(
+            g_raw=g_raw,
+            bias=bias,
+            num_heads=heads,
+            head_dim=head_v_dim,
+            draft_token_num=draft_token_num,
+            batch_size=batch_size,
         )
-        live_indices = self.forward_metadata.state_out_blocks_by_group[
-            self._state_group_for(layer_id)
-        ]
-        history = self._retained_history(layer_id, live_indices)
-        query_start_loc = self.forward_metadata.query_start_loc[: batch_size + 1]
-        read_indices = state_in_blocks[:batch_size]
+        qkv_ring, live_indices, history, query_start_loc, read_indices = (
+            self._retained_verify_inputs(layer_id, batch_size, state_in_blocks)
+        )
         split_producers = {}
         if split:
             verify_rows = mixed_qkv[:rows]

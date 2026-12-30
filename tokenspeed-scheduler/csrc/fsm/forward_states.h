@@ -180,9 +180,10 @@ struct AdmissionResources {
     // The Ready hold a peer Host landing extended: the landing's hold took
     // `storage_hold`, and the prefix below it stays held for as long.
     std::optional<StorageReadyHold> storage_base_hold;
-    // The request has asked its peer holder once (or has none to ask), and
-    // what the holder answered.
+    // A normal lookup can reopen once if a Device dependency of a live
+    // Host landing disappeared before admission.
     bool peer_prepared{false};
+    bool peer_repair_attempted{false};
     // Deadline on `peer_now_us_` until which `preparePeer` defers querying the
     // peer holder while local Disk read credits are transiently busy.
     std::optional<std::int64_t> peer_disk_wait_deadline_us{std::nullopt};

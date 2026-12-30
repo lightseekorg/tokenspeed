@@ -143,6 +143,29 @@ Where the endpoint lives depends on the launch mode:
   same way. Scrape every node — the multiprocess directory is node-local, so
   no single endpoint covers the whole cluster.
 
+### Decode graph replays
+
+With `--enable-metrics` and the Prometheus reporter, each attention DP rank
+counts successful host forwards that replay a target decode graph. The counter
+excludes startup, capture, idle padding and eager forwards. It does not wait
+for GPU completion. Captured graphs start at zero when serving begins.
+Recapturing the same `padded_bs` and `variant` continues the same series.
+
+For the replay distribution over five minutes, filter to the desired model
+and sum the per-series increases. Divide each count by their sum for its
+share of graph replays.
+
+```promql
+sum by (padded_bs, variant) (
+  increase(tokenspeed:decode_graph_replays_total{model_name="my-model"}[5m])
+)
+```
+
+To inspect one request, include CPU activity in a profile and find its
+`tokenspeed.forward.v1` range by request ID. A nested marker such as
+`tokenspeed.decode_graph.v1:padded_bs=96,variant=default` identifies the graph
+after the host replay call returns. Use GPU activity for kernel timings.
+
 ## Request metrics
 
 The engine exports the scheduler's view of a request: the queue wait

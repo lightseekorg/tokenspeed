@@ -33,6 +33,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include "cache/coordinator/cache_coordinator.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "utils.h"
