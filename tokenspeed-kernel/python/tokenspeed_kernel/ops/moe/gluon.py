@@ -1150,6 +1150,9 @@ if platform.is_amd:
         launch_gluon_bf16_moe_routes_decode_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.routes_prefill import (
+        STANDARD_PLAN_WARMUP_TOKENS as _BF16_ROUTES_STANDARD_PLAN_WARMUP_TOKENS,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.routes_prefill import (
         launch_gluon_bf16_moe_routes_prefill_gfx950,
     )
 
@@ -1209,6 +1212,10 @@ if platform.is_amd:
                 output.view(num_tokens * top_k, x.shape[1]),
             )
         return output.view(num_tokens, top_k, x.shape[1])
+
+    gluon_bf16_moe_routes_gfx950._tokenspeed_warmup_token_counts = (  # type: ignore[attr-defined]
+        _BF16_ROUTES_STANDARD_PLAN_WARMUP_TOKENS,
+    )
 
     @register_kernel(
         "moe",
@@ -2365,6 +2372,10 @@ if platform.is_amd:
                 tensor.dtype,
                 tuple(tensor.shape),
                 tensor.stride(),
+                # Equal strides can select different scale loads on offset
+                # views. Cover word alignment and Triton pointer specialization.
+                tensor.data_ptr() % 4 == 0,
+                tensor.data_ptr() % 16 == 0,
                 getattr(tensor, "is_shuffled_for_gluon_dot", False),
                 getattr(tensor, "gluon_dot_block_k_pk", None),
                 getattr(tensor, "gluon_dot_block_n", None),

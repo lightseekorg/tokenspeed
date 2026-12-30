@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Optional, Union
 
 import torch
+from tokenspeed_kernel.ops.sampling._deferred_target import DeferredTargetProbs
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import error_fn
 from tokenspeed_kernel.selection import select_kernel
@@ -299,7 +300,56 @@ def try_verify_softmax(
     )
 
 
+def try_verify_softmax_deferred(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+) -> tuple[torch.Tensor, DeferredTargetProbs] | None:
+    """Return filtered-only target probabilities plus deferred descriptors.
+
+    Greedy rows (``top_k == 1``) and uncut stochastic rows (``top_k > 128``
+    and ``top_p >= 1.0``) skip writing full FP32 probability rows in pass 2;
+    only filtered rows are written into the returned probability tensor for
+    in-place Top-K/Top-P renormalization.
+
+    Args:
+        logits: Contiguous 2D CUDA verify logits of shape ``[rows, vocab]``.
+        temperatures: Contiguous 1D FP32 per-row temperatures ``[rows]``.
+        top_ks: Contiguous 1D int32 per-row top-k limits ``[rows]``.
+        top_ps: Contiguous 1D FP32 per-row top-p thresholds ``[rows]``.
+
+    Returns:
+        ``(probs, deferred)`` where ``probs`` holds materialized FP32 softmax
+        rows for filtered rows only and ``deferred`` carries per-row
+        descriptors for uncut and greedy rows, or ``None`` when the regular
+        materialized path is required.
+    """
+    if (
+        not logits.is_cuda
+        or logits.ndim != 2
+        or not logits.is_contiguous()
+        or logits.shape[1] < _IN_PLACE_VERIFY_MIN_VOCAB
+        or logits.dtype not in _SUPPORTED_SOFTMAX_DTYPES
+    ):
+        return None
+    kernel = select_kernel(
+        "sampling",
+        "large_vocab_softmax_deferred",
+        _LARGE_VOCAB_SOFTMAX_SIGNATURES[logits.dtype],
+    )
+    return kernel(
+        logits,
+        torch.empty_like(logits, dtype=torch.float32),
+        temp_arr=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=pdl_enabled(),
+    )
+
+
 __all__ = [
+    "DeferredTargetProbs",
     "min_p_sampling_from_probs",
     "softmax",
     "softmax_batch_invariant",
@@ -310,4 +360,5 @@ __all__ = [
     "top_p_renorm_prob",
     "top_p_renorm_probs",
     "try_verify_softmax",
+    "try_verify_softmax_deferred",
 ]
