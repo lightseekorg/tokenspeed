@@ -165,9 +165,6 @@ class BaseTransformerModel(AuxCaptureModelMixin, nn.Module):
 
         if not ctx.forward_mode.is_idle():
 
-            if residual is None:
-                raise RuntimeError("residual is required for non-idle forward mode.")
-
             hidden_states, final_residual = layer.comm_manager.final_norm(
                 hidden_states, residual, ctx, self.norm
             )

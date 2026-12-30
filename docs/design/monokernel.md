@@ -172,6 +172,11 @@ not depend on the CTA that draws it: every CTA derives it from the same
 published inputs with the same arithmetic (GLM-5.3-Flash's experts group the
 routes into units this way, each CTA building the same table).
 
+Two stages may also take turns on a CTA: GLM-5.3 runs the down projection of
+the first experts between the up projections of later ones. The rule then
+holds for the turns instead of the stages: every CTA runs the same list of
+turns in the same order, and a turn waits only for results of earlier ones.
+
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as
 one single-copy-atomic 64-bit access that no non-coherent cache serves. The
@@ -249,8 +254,7 @@ order: they land before this rank sends the part that lets its peers finish
 the launch. The copy follows from a count of the launches that each CTA keeps
 in device memory, so no host value enters it. The launches that share a buffer
 therefore share its counters and its regions: a launch with other regions,
-such as an index front without its selection, has a buffer and counters of its
-own.
+such as one half of a joined launch, has a buffer and counters of its own.
 
 **What a launch writes reaches its readers as words.** Plain cached loads merge
 the reads of a value that many CTAs need, but no cache is coherent within a

@@ -33,10 +33,11 @@ the row counts change between steps, with regular steps in between.
 Each launch must match the regular kernels run from the same rows, including
 the rows it writes into the latent cache and the index keys, and must leave
 the rest of them alone; an index front must also lead the selection to the
-regular one's slots; the steps with launches must match the steps without.
-After repeated ``weights`` release cycles, ordinary Torch allocator segments
-hold only what the communication preparation holds, and the resumed steps,
-eager and from a CUDA graph, repeat their first outputs bit for bit
+regular one's slots; the launch of a whole layer must equal the launches of its
+two parts; the steps with launches must match the steps without. After repeated
+``weights`` release cycles, ordinary Torch allocator segments hold only what
+the communication preparation holds, and the resumed steps, eager and from a
+CUDA graph, repeat their first outputs bit for bit
 (``docs/design/event-loop.md``).
 
 On four ranks the launches serve fewer row counts, and the regular kernels run
@@ -67,8 +68,10 @@ HIDDEN, EXPERTS, TOP_K, INDEX_TOPK = 6144, 256, 8, 2048
 PAGE = 64
 # Cache pages of the served deployment: 2.2 GB of latents a layer.
 PAGES = 60_000
-# The launches of the layers below: an attention launch and an index front, whose
-# attention ends with regular kernels, each before a dense MLP and before a MoE.
+# The launches of the layers below: a dense MLP after an attention launch and
+# after an index front, whose attention ends with regular kernels, whole MoE
+# layers, the second over its input rows, a MoE layer from its core on, and
+# launches after regular parts and after launches.
 INDEXER_TYPES = ("full", "shared", "shared", "shared", "full", "shared")
 DENSE_LAYERS = 2
 # Row counts of one test's steps, by the rows a request: launched ones, one
@@ -79,6 +82,9 @@ STEPS = {
     4: (4, 8, 12, 16, 4),
     6: (12, 6, 12, 18, 6),
 }
+# The rows of the launches that join two parts, by the rows a request, instead of
+# the kernel's own: the parts launch one by one at the others (8).
+JOINED_ROWS = {4: (4, 12)}
 # First written position of each request: more and fewer keys than the
 # selection takes, and windows across a page boundary (64 k - 1).
 STARTS = (
@@ -204,6 +210,9 @@ def _count_compiles() -> dict[str, Mock]:
         "attention": gluon._attn.gluon_glm5_attn_gfx950,
         "index_front": gluon._front.gluon_glm5_index_front_gfx950,
         "index_select": gluon._index_select.gluon_glm5_index_select_gfx950,
+        "ffn": gluon._ffn.gluon_glm5_ffn_gfx950,
+        "layer": gluon._layer.gluon_glm5_layer_gfx950,
+        "layer_back": gluon._layer.gluon_glm5_layer_back_gfx950,
     }
     return {
         part: patch.object(kernel, "_do_compile", wraps=kernel._do_compile).start()
@@ -499,6 +508,18 @@ def _order_selections(layers) -> None:
             layer.self_attn._compute_decode_topk_indices = ordered(layer.self_attn)
 
 
+def _routes_apart(layer, x: torch.Tensor) -> torch.Tensor:
+    """``[rows]``: whether no rounding of the router decides the row's
+    experts: the eighth and ninth keys are further apart than the roundings
+    of two BF16 scores and logits near 1. On the CPU: a double product on the
+    GPU keeps a BLAS workspace in an ordinary segment."""
+    gate = layer.mlp.gate
+    logits = x.double().cpu() @ gate.weight.double().cpu().T
+    keys = torch.sigmoid(logits) + gate.e_score_correction_bias.double().cpu()
+    top = keys.topk(TOP_K + 1, dim=1).values
+    return top[:, -2] - top[:, -1] > 2**-7
+
+
 def _relative_error(got, want, base) -> torch.Tensor:
     """``[rows]``: the error of ``got`` over what ``want`` adds to
     ``base``."""
@@ -516,10 +537,16 @@ class _CheckedLaunches:
             "attention": self.check_attention,
             "index_front": partial(self.check_front, "index_front"),
             "index_select": partial(self.check_front, "index_select"),
+            "ffn": self.check_ffn,
+            "layer": self.check_layer,
+            "layer_back": self.check_layer_back,
         }
         # The unchecked launches, by part.
         self.run = {p.sample.part: p.run for p in monokernel.launches()}
         self.checked: list[tuple[str, int]] = []
+        self.apart = 0
+        # The context of the step that runs, set by the step.
+        self.ctx = None
 
     def __enter__(self) -> "_CheckedLaunches":
         for part in self.monokernel.launches():
@@ -539,6 +566,12 @@ class _CheckedLaunches:
                 stack.enter_context(patch.object(layer, name, None))
             rows, residual = layer.attend(positions, x, ctx, None, None)
         return layer.comm_manager.post_attn_reduce_norm(rows, residual, ctx)[1]
+
+    def _regular_ffn(self, layer, a, ctx) -> torch.Tensor:
+        """The complete rows after the layer's MoE by the regular kernels."""
+        x = layer.post_attention_layernorm(a)
+        part = layer.mlp(x, *layer.comm_manager.get_num_tokens(ctx))
+        return layer.comm_manager.post_mlp_comm(part, a, ctx)[0] + a
 
     def _same_on_all_ranks(self, out: torch.Tensor) -> None:
         gathered = [torch.empty_like(out) for _ in range(dist.get_world_size())]
@@ -637,6 +670,62 @@ class _CheckedLaunches:
         self.checked.append((part, layer_id))
         return out
 
+    def check_ffn(self, layer_id, a) -> torch.Tensor:
+        layer = self.model.layers[layer_id]
+        out = self.run["ffn"](layer_id, a)
+        want = self._regular_ffn(layer, a, self.ctx)
+        x = layer.post_attention_layernorm(a)
+        error, apart = _relative_error(out, want, a), _routes_apart(layer, x)
+        # Each path rounds the sum with the residual, here over three times the
+        # MoE part, to BF16 once, and the regular router rounds its weights.
+        assert (error[apart] < 0.015).all(), (len(a), layer_id, error)
+        self._same_on_all_ranks(out)
+        self.apart += int(apart.sum())
+        self.checked.append(("ffn", layer_id))
+        return out
+
+    def _check_joined(self, part: str, layer_id: int, out, a, x) -> None:
+        """``out`` of a launch that joins ``part``'s two halves, with ``a`` the
+        complete rows between them by other kernels, from the rows ``x``."""
+        want = self._regular_ffn(self.model.layers[layer_id], a, self.ctx)
+        # MXFP4 inputs turn the rounding of ``a`` into other 4-bit codes, and near
+        # ties into other experts: see the bound of the whole step.
+        error = _relative_error(out, want, x)
+        assert (error < 0.5).all(), (part, len(x), layer_id, error)
+        self._same_on_all_ranks(out)
+        self.checked.append((part, layer_id))
+
+    def check_layer(self, layer_id, attn, x, positions, ctx) -> torch.Tensor:
+        layer, plane = self.model.layers[layer_id], self.cache.planes[layer_id]
+        slots, x = self.cache.write_slots(positions), x.clone()
+        rest = self.cache.rest(layer_id, slots)
+        plane[slots] = 0x7F  # NaN codes, as for an index front
+        out = self.run["layer"](layer_id, attn, x, positions, ctx)
+        got = plane[slots].clone()
+        assert (got != 0x7F).all()
+        assert torch.equal(self.cache.rest(layer_id, slots), rest)
+        if "ffn" in self.run:
+            a = self.run["attention"](layer_id, attn, x, positions, ctx)
+            assert torch.equal(plane[slots], got), (len(x), layer_id)
+            two = self.run["ffn"](layer_id, a)
+            assert torch.equal(out, two), (len(x), layer_id)
+        a = self._regular_attention(layer, positions, x, ctx)
+        self._check_joined("layer", layer_id, out, a, x)
+        return out
+
+    def check_layer_back(self, layer_id, attn, front, x, ctx) -> torch.Tensor:
+        layer, x = self.model.layers[layer_id], x.clone()
+        cached = self.cache.planes[layer_id].view(torch.int32).sum()
+        out = self.run["layer_back"](layer_id, attn, front, x, ctx)
+        assert self.cache.planes[layer_id].view(torch.int32).sum() == cached
+        # The regular core over the same query, keys and slots. The kernel's own test
+        # (test_glm5_layer_gfx950.py) compares this launch bit for bit with the
+        # launches of its two halves.
+        rows = attn.core_from_front(front, ctx)
+        a = layer.comm_manager.post_attn_reduce_norm(rows, x, ctx)[1]
+        self._check_joined("layer_back", layer_id, out, a, x)
+        return out
+
 
 def _start_rank(
     path: str, rank: int, world: int, tokens_per_request: int, requests: int, device
@@ -674,6 +763,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     from tokenspeed.runtime.models.glm5_monokernel import (
         Glm5Monokernel,
         launched_attention_layers,
+        launched_ffn_layers,
         launched_front_layers,
     )
 
@@ -692,9 +782,16 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         dict(enumerate(model.layers)),
         attention_layers=launched_attention_layers(config),
         front_layers=launched_front_layers(config),
+        ffn_layers=launched_ffn_layers(config),
         mapping=mapping,
         tokens_per_request=tokens_per_request,
     )
+    if tokens_per_request in JOINED_ROWS:
+        for part in ("layer", "layer_back"):
+            gluon._ROWS[part] = {
+                ranks: tuple(r for r in JOINED_ROWS[tokens_per_request] if r in rows)
+                for ranks, rows in gluon._ROWS[part].items()
+            }
     monokernel.pack()
     # As at startup: the launches' words create the heap, then the ordinary
     # all-reduces join it.
@@ -729,8 +826,8 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
 
     @torch.no_grad()
     def step(rows: int) -> torch.Tensor:
-        ctx, positions = cache.context(rows, idle=False)
-        return model(None, positions, ctx, input_embeds=embeds[:rows])[0]
+        checks.ctx, positions = cache.context(rows, idle=False)
+        return model(None, positions, checks.ctx, input_embeds=embeds[:rows])[0]
 
     # The regular steps first: they also make every lazy workspace, which the
     # regular kernels keep per stream.
@@ -744,6 +841,10 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     communication_bytes = _ordinary_bytes(device)
     monokernel.prepare_launches(device)
     compiles = _count_compiles()
+    if monokernel.ffn is not None:
+        # The checks also launch the FFN alone at the joined rows.
+        with saver.named_region("runtime_states"):
+            monokernel.ffn.out = monokernel.ffn.outputs(max(served), HIDDEN, device)
     # A server's first launches run in the idle steps that warm its graphs up.
     for rows in served:
         ctx, positions = cache.context(rows, idle=True)
@@ -758,8 +859,16 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         }
         selects = monokernel.select is not None and rows in monokernel.select.rows
         index = "index_select" if selects else "index_front"
-        parts = ["attention" if kind == "shared" else index for kind in INDEXER_TYPES]
-        return [(part, layer) for layer, part in enumerate(parts) if part in kinds]
+        order = []
+        for layer, kind in enumerate(INDEXER_TYPES):
+            shares, moe = kind == "shared", layer >= DENSE_LAYERS
+            joined = "layer" if shares else "layer_back"
+            if not (moe and joined in kinds):
+                parts = ("attention" if shares else index, *(("ffn",) if moe else ()))
+            else:
+                parts = (joined,) if shares else (index, joined)
+            order += [(part, layer) for part in parts if part in kinds]
+        return order
 
     first = {}
     with checks:
@@ -779,6 +888,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
                 first[rows], regular[rows], torch.zeros_like(regular[rows])
             )
             assert (error < 0.5).all(), (rows, error)
+    assert checks.apart or monokernel.ffn is None
 
     graph = torch.cuda.CUDAGraph()
     stream.wait_stream(torch.cuda.current_stream())
@@ -804,6 +914,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         *(part.out for part in launches if part not in index_parts),
         *(rows for part in index_parts for rows in vars(part.out).values()),
         *(layer.self_attn.w_kc for layer in model.layers),
+        *(layer.mlp.experts.w13_weight for layer in model.layers[DENSE_LAYERS:]),
     )
     addresses = [t.data_ptr() for t in retained]
     for cycle in range(2):
@@ -834,13 +945,13 @@ def _check_dummy_load(
         device_config=DeviceConfig("cuda"),
     )
     parts = {part.sample.part for part in model.monokernel.launches()}
-    assert parts == {"attention", "index_select"}
+    assert parts == {"attention", "index_select", "layer", "layer_back"}
     # The joined launch keeps the slots in the order that it selected them.
     global_server_args_dict["dsa_slot_order"] = "sorted"
     ordered = model.build_monokernel()
     ordered.pack()
     parts = {part.sample.part for part in ordered.launches()}
-    assert parts == {"attention", "index_front"}
+    assert parts == {"attention", "index_front", "layer", "layer_back"}
 
 
 def _worker(rank: int, path: str, world: int, tokens_per_request: int, check) -> None:
