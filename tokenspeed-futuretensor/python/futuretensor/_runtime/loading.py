@@ -270,7 +270,7 @@ class safe_open:  # pylint: disable=invalid-name
                  device_buffer_size: Optional[int] = None,
                  keep_transfer_window: bool = False):
         self._native_loader = None
-        self._transport = None
+        self._transport = self._reader = None
         self._closed = self._iteration_started = False
         self._borrowed_stream = None
         self._keep_transfer_window = bool(keep_transfer_window)
@@ -500,8 +500,12 @@ class safe_open:  # pylint: disable=invalid-name
     def _open(self):
         """Start loading. A rank that fails says so in each collective, so that all ranks leave it and fail."""
         try:
+            error = _failure_of(self._connect)
             if self._process_group is not None:
-                self._adopted_window = self._claim_kept_window()
+                # The kept window leaves the cache only once every rank's control channel and reader are ready.
+                self._adopted_window = self._claim_kept_window(error)
+            elif error is not None:
+                raise error
             self._raise_if_any_rank_failed(_failure_of(self._create_native_loader), "Fail to init distributed loader")
             if self._transport is None:
                 return
@@ -526,11 +530,26 @@ class safe_open:  # pylint: disable=invalid-name
                         open_error.add_note(f"Fail to close the transport: {error}")
             raise
 
-    def _claim_kept_window(self):
-        """Agree on the kept window across ranks; return it if it has the device buffer size, else release it."""
+    def _connect(self):
+        """Set up this rank's control channel and Store reader, which the native loader takes."""
+        if self._world_size > 1:
+            self._transport = ControlChannel(self._process_group, self._device)
+        if isinstance(self.backend, MooncakeBackend):
+            self._reader = self.backend.reader(self._paths, self._mooncake_records)
+        if self._transport is not None or self._reader is not None:
+            _open_distributed_loaders.add(self)
+
+    def _claim_kept_window(self, error):
+        """Agree on every rank's setup and kept window; take it at the device buffer size, else release it."""
         kept = _kept_transfer_windows.get(self._communicator_address)
-        record = struct.pack("!q", 0 if kept is None else kept.size)
-        if len(set(collect_records(record, self._process_group, self._device))) > 1:
+        words = struct.Struct("!qq")
+        record = words.pack(int(error is None), 0 if kept is None else kept.size)
+        ready, sizes = zip(*map(words.unpack, collect_records(record, self._process_group, self._device)))
+        if error is not None:
+            raise error
+        if not all(ready):
+            raise RuntimeError("Fail to init distributed loader on another rank")
+        if len(set(sizes)) > 1:
             raise ValueError("Kept transfer window sizes differ across ranks")
         if kept is None:
             return None
@@ -538,19 +557,11 @@ class safe_open:  # pylint: disable=invalid-name
         if kept.size == self.device_buffer_size:
             return kept
         # Every rank holds a window of this size, so all of them release it together.
-        kept.release()
+        self._raise_if_any_rank_failed(_failure_of(kept.release), "Fail to release the kept transfer window")
         return None
 
     def _create_native_loader(self):
-        communicator = 0
-        if self._world_size > 1:
-            self._transport = ControlChannel(self._process_group, self._device)
-            communicator = self._transport.communicator
-        reader = None
-        if isinstance(self.backend, MooncakeBackend):
-            reader = self.backend.reader(self._paths, self._mooncake_records)
-        if self._transport is not None or reader is not None:
-            _open_distributed_loaders.add(self)
+        communicator = 0 if self._transport is None else self._transport.communicator
         self._native_loader = _C.Loader(self._plan,
                                         self._device.index,
                                         self._rank,
@@ -564,8 +575,8 @@ class safe_open:  # pylint: disable=invalid-name
                                         self.backend.value,
                                         adopted_window=self._adopted_window,
                                         keep_window=self._keep_transfer_window and self._world_size > 1,
-                                        mooncake_reader=reader)
-        self._adopted_window = None
+                                        mooncake_reader=self._reader)
+        self._adopted_window = self._reader = None
 
     def __enter__(self) -> "safe_open":
         if self._native_loader is None:
