@@ -627,6 +627,14 @@ exact conversion) instead of materializing an fp32 copy of the `[rows, vocab]`
 tensor first; because both paths go through the one function, whatever
 rounding the kernel applies is applied to both.
 
+A request can also name its own token ids per prompt position
+(`token_ids_logprob_rows`, `torch` order only). In a forward with such ids
+each chunk of the prompt loop computes that log-softmax once and hands the
+tensor to `gather_token_logprobs_torch` and `top_token_logprobs` in place of
+their own; the prompt logprob, the top-k and the named ids are all read from
+it, so the value at a position's actual next token is its prompt logprob bit
+for bit.
+
 Under TP with a vocabulary-parallel LM head, the triton sampler's top-k
 routes keep the sampled rows as each rank's vocabulary shard
 (`SampledVocabShard`): every rank selects its shard's candidates and gathers
