@@ -322,10 +322,49 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.linear_attn_backend.refresh_decode_metadata(*args, **kwargs)
         self.full_attn_backend.refresh_decode_metadata(*args, **kwargs)
 
-    def prepare_incremental_decode_tables(self, forward_op, admission_ids):
-        return self.full_attn_backend.prepare_incremental_decode_tables(
-            forward_op, admission_ids
+    def supports_in_graph_decode_refresh(self) -> bool:
+        return (
+            self.full_attn_backend.supports_in_graph_decode_refresh()
+            and self.linear_attn_backend.supports_in_graph_decode_refresh()
         )
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        self.linear_attn_backend.refresh_decode_metadata_in_graph(
+            padded_bs=padded_bs,
+            actual_bs_dev=actual_bs_dev,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            stopped=stopped,
+        )
+        self.full_attn_backend.refresh_decode_metadata_in_graph(
+            padded_bs=padded_bs,
+            actual_bs_dev=actual_bs_dev,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            stopped=stopped,
+        )
+
+    def prepare_incremental_decode_tables(self, forward_op, admission_ids):
+        result = dict(
+            self.full_attn_backend.prepare_incremental_decode_tables(
+                forward_op, admission_ids
+            )
+        )
+        if isinstance(self.linear_attn_backend, AttentionBackend):
+            result.update(
+                self.linear_attn_backend.prepare_incremental_decode_tables(
+                    forward_op, admission_ids
+                )
+            )
+        return result
 
     def arm_async_decode_prep(self) -> None:
         self.linear_attn_backend.arm_async_decode_prep()
