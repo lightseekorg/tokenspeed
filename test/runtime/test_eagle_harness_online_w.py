@@ -350,6 +350,28 @@ def test_fit_round_costs_reads_f1_off_w0_rounds() -> None:
     assert "0" not in entry["caps"] and entry["caps"]["16"]["mix"] == {"16": 1.0}
 
 
+def test_fit_round_costs_reads_a_falling_line_as_flat() -> None:
+    """A round costs no less at a longer context: rounds whose verify falls
+    with the context (noise over a short span) fit the median, flat, not a
+    line that prices a long context below zero. The depths' rising line
+    stands."""
+    records = [{"t": "h", "time": 0.0, "config": _CONFIG}]
+    for i in range(29):
+        ctx = 500 + 25 * i
+        for cap in _CAPS:
+            r = _round(8, ctx, cap, 3, cap=cap, vcap=cap)
+            # F_w falling by 0.5 ms per 1000 tokens of context.
+            records.append({**r, "cycle": r["cycle"] - 1.5 * ctx / 1000.0})
+    fitted = fit_round_costs(records)
+    entry = fitted["graph"]["8"]
+    for width in _CAPS:
+        # The median round's, at context 850.
+        assert entry["verify"][str(width)] == pytest.approx([_f(width, 0) - 0.425, 0])
+    assert entry["depth"] == pytest.approx([0.5, 0.1])
+    costs = RoundCosts({"version": 1, **fitted})
+    assert costs.verify(8, 32000, 16) == pytest.approx(_f(16, 0) - 0.425)
+
+
 def test_write_round_costs_merges_its_configs_rounds_and_loads(tmp_path) -> None:
     """The file merges rounds of its own config alone, a server of another
     config reads none of it (naming what differs), and a fit or a file
@@ -625,6 +647,22 @@ def test_online_bounds_a_wider_caps_estimate_by_the_cap() -> None:
     # No round ran 4 and no measured round prices its depth: unpriced.
     assert ctrl.rate(8, 0, 4, 10) is None
     assert ctrl.plan(8, 0, 10) == 8
+
+
+def test_online_leaves_a_cost_below_zero_unpriced() -> None:
+    """A cost file whose window line falls (not one the fit writes) prices a
+    long context's verify of 16 below zero: 16 is unpriced there rather than
+    the cheapest, and the settled 4 holds."""
+    fitted = fit_round_costs(_records())
+    fitted["graph"]["8"]["verify"]["16"] = [14.0, -0.1]
+    ctrl = _controller(RoundCosts({"version": 1, **fitted}), dwell=2)
+    al = {4: 2.5, 8: 2.5, 16: 2.5}
+    _feed(ctrl, al, 60)
+    assert ctrl.cur == 4
+    switches = ctrl.switches
+    _feed(ctrl, al, 60, ctx=200_000)
+    assert ctrl.rate(8, 200_000, 16, 10) is None
+    assert ctrl.cur == 4 and ctrl.switches == switches
 
 
 def test_online_prices_each_size_bands_verify_graph_widths() -> None:

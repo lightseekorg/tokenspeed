@@ -271,8 +271,9 @@ class OnlineVerifyWidth:
 
     def rate(self, key: int, ctx: float, cap: int, bs: int) -> float | None:
         """Accepted tokens per millisecond at ``cap`` for ``bs`` requests on
-        decode graph ``key`` at mean context ``ctx`` (None: unpriced); cap 0
-        (W=0) accepts one token in ``F_1``."""
+        decode graph ``key`` at mean context ``ctx`` (None: unpriced, or a
+        cost no round has: a verify of 0 ms or less, a depth below 0 ms);
+        cap 0 (W=0) accepts one token in ``F_1``."""
         costs = self.costs
         if cap == 0:
             ms = costs.verify(key, ctx, 1)
@@ -281,7 +282,7 @@ class OnlineVerifyWidth:
         al = self.estimate(cap, band)
         dep = costs.depth(key, ctx)
         depth = self._depth(key, cap)
-        if al is None or dep is None or depth is None:
+        if al is None or dep is None or dep < 0 or depth is None:
             return None
         verify = 0.0
         for width, share in self._mix(key, cap, band).items():
@@ -290,8 +291,8 @@ class OnlineVerifyWidth:
                 # A width the measured rounds ran too rarely to fit at any
                 # key: priced as the cap's graph, the widest its verify runs.
                 ms = costs.verify(key, ctx, cap)
-                if ms is None:
-                    return None
+            if ms is None or ms <= 0:
+                return None
             verify += share * ms
         cycle = verify + depth * dep
         return None if cycle <= 0 else al / cycle

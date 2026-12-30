@@ -98,20 +98,24 @@ def _line(xs: list[float], ys: list[float]) -> tuple[float, float]:
     """``(a, b)`` of ``y = a + b * x / 1000`` by least squares, refitted
     three times without the points beyond four scaled MADs of the median
     residual (slow rounds are one-sided: they pull the line up, off the clean
-    rounds); the median (``b = 0``) when ``x`` spans under 500."""
+    rounds); the median (``b = 0``) when ``x`` spans under 500 or the slope
+    falls (a round costs no less at a longer context: a falling slope is
+    noise, and extrapolated it prices long contexts below zero)."""
     x = [v / 1000.0 for v in xs]
     keep = list(range(len(ys)))
     a = b = 0.0
     for _ in range(3):
         kx = [x[i] for i in keep]
         ky = [ys[i] for i in keep]
-        if max(kx) - min(kx) < 0.5:
-            a, b = statistics.median(ky), 0.0
-        else:
+        flat = max(kx) - min(kx) < 0.5
+        if not flat:
             mx, my = statistics.fmean(kx), statistics.fmean(ky)
             sxx = sum((v - mx) ** 2 for v in kx)
             b = sum((u - mx) * (v - my) for u, v in zip(kx, ky)) / sxx
             a = my - b * mx
+            flat = b < 0
+        if flat:
+            a, b = statistics.median(ky), 0.0
         res = [ys[i] - (a + b * x[i]) for i in range(len(ys))]
         kres = [res[i] for i in keep]
         med = statistics.median(kres)
