@@ -25,10 +25,11 @@
 // together; on the Host and the Disk an entry with its State siblings --
 // together with the write-back records Device evictions leave for the plan's
 // drain (the segments, the keys on their way to the Host), the eviction
-// counters of all tiers, and the GDS rank worker lifecycle (configuration,
-// planning-round synchronization, statistics, and shutdown). Choosing victims
-// stays with the planners (DeviceEvictionPlanner, Host placement, GDS
-// planners). It works on the CacheStore it is given.
+// counters of all tiers, the policy-neutral Host cleaning branch query, and
+// the GDS rank worker lifecycle (configuration, planning-round synchronization,
+// statistics, and shutdown). Choosing victims stays with the planners
+// (DeviceEvictionPlanner, Host placement, GDS planners). It works on the
+// CacheStore it is given.
 
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_store.h"
+#include "cache/coordinator/cleaning_branch.h"
 #include "cache/coordinator/planned_eviction.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
@@ -279,6 +281,12 @@ public:
     GdsRankWorker* GdsRanker() const noexcept;
     GdsEvictionStats GdsStats() const;
     GdsEvictionStats LatestGdsStats() const;
+    // Yields dirty Host cleaning branches in the active policy's order (GDS
+    // score or LRU segment/checkpoint order) to `sink` without exposing
+    // policy-specific planners outside the coordinator.
+    CleaningScanResult VisitHostCleaningBranches(const CleaningCandidateQuery& query, const CheckpointAging& host_aging,
+                                                 const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys,
+                                                 CleaningBranchSink& sink) const;
 
     class PlanningRoundGuard {
     public:

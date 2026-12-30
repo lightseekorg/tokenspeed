@@ -77,6 +77,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/publication_preview.cpp
     csrc/cache/coordinator/gds_tiered.cpp
     csrc/cache/coordinator/cache_evictor.cpp
+    csrc/cache/coordinator/cleaning_planner.cpp
     csrc/cache/coordinator/admission_history.cpp
     csrc/cache/coordinator/host_cache.cpp
     csrc/cache/coordinator/disk_cache.cpp
@@ -91,6 +92,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/tier/storage_manager.cpp
     csrc/cache/tier/shared_l2_pool.cpp
     csrc/cache/tier/shared_l2_proxy.cpp
+    csrc/cache/tier/cleaning_ticket_builder.cpp
     csrc/cache/tier/disk_manager.cpp
     csrc/cache/tier/peer_exports.cpp
     csrc/cache/tier/peer_host_landings.cpp
@@ -195,6 +197,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_peer_exports.cpp
         tests/cpp/test_peer_scheduler.cpp
         tests/cpp/test_storage_query.cpp
+        tests/cpp/test_cleaning_ticket_builder.cpp
         tests/cpp/test_disk_tier.cpp
         tests/cpp/test_state_checkpoints.cpp
         tests/cpp/test_joint_match_invariants.cpp

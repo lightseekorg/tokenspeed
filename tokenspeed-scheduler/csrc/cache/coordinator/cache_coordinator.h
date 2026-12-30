@@ -41,6 +41,7 @@
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/cache_evictor.h"
 #include "cache/coordinator/cache_store.h"
+#include "cache/coordinator/cleaning_branch.h"
 #include "cache/coordinator/disk_cache.h"
 #include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/pinned_store_sources.h"
@@ -126,6 +127,14 @@ public:
     RecoveryMetadata TrackRecoveryMetadata(const PromptPrefix& prompt, std::int32_t boundary_tokens);
     GdsEvictionStats GdsStats() const { return evictor_.GdsStats(); }
     GdsEvictionStats LatestGdsStats() const { return evictor_.LatestGdsStats(); }
+    // Policy-neutral Host cleaning branch query (delegates to CacheEvictor with
+    // Host checkpoint aging so tier managers stay off eviction internals).
+    CleaningScanResult VisitHostCleaningBranches(const CleaningCandidateQuery& query,
+                                                 const std::unordered_set<CacheKey, CacheKeyHash>& excluded_keys,
+                                                 CleaningBranchSink& sink) const {
+        return evictor_.VisitHostCleaningBranches(query, history_.CheckpointAgingFor(CacheTier::kHost), excluded_keys,
+                                                  sink);
+    }
     CacheEvictor::PlanningRoundGuard BeginPlanningRound(bool flush_on_end) noexcept {
         return evictor_.BeginPlanningRound(flush_on_end);
     }
