@@ -327,7 +327,10 @@ class MuseIrisState:
                 torch.bfloat16,
             )
         routed_ts_rows = MuseIrisState._routed_twoshot_max_rows(
-            max_numel, world_size=world_size, enable_lamport=enable_lamport
+            max_numel,
+            world_size=world_size,
+            enable_lamport=enable_lamport,
+            owned_route_max_rows=owned_route_max_rows,
         )
         if routed_ts_rows:
             size += allocation_bytes(
@@ -338,9 +341,17 @@ class MuseIrisState:
 
     @staticmethod
     def _routed_twoshot_max_rows(
-        max_numel: int, *, world_size: int, enable_lamport: bool
+        max_numel: int,
+        *,
+        world_size: int,
+        enable_lamport: bool,
+        owned_route_max_rows: int,
     ) -> int:
         """Most rows the fused TP4/TP8 routed Lamport two-shot serves, or 0."""
+        # Sharded experts finish their routes in the owned-row sum and never
+        # reach this reduction, which only sums whole local experts.
+        if owned_route_max_rows:
+            return 0
         if not (
             current_platform().is_cdna4 and world_size in (4, 8) and enable_lamport
         ):
@@ -821,7 +832,10 @@ class MuseIrisState:
                 device=peers.device,
             )
         self.routed_twoshot_max_rows = self._routed_twoshot_max_rows(
-            capacity, world_size=self.world_size, enable_lamport=enable_lamport
+            capacity,
+            world_size=self.world_size,
+            enable_lamport=enable_lamport,
+            owned_route_max_rows=owned_route_max_rows,
         )
         self.routed_twoshot_region: torch.Tensor | None = None
         self.routed_twoshot_peers: tuple[int, ...] | None = None
