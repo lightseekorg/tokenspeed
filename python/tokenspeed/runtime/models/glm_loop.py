@@ -934,7 +934,7 @@ class GlmLoopModelNextN(GlmMoeDsaModelNextN):
                 GlmLoopMonokernelDraftDecoderLayer,
             )
 
-            self.decoder_cls = GlmLoopMonokernelDraftDecoderLayer
+            self.monokernel_decoder_cls = GlmLoopMonokernelDraftDecoderLayer
         super().__init__(config, mapping, quant_config)
 
     def decoder_positions(self, positions, ctx):

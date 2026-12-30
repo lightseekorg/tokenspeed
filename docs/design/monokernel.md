@@ -115,7 +115,8 @@ the number of a launch, which each CTA counts on the device, selects its copy of
 the words. Only the kinds that some layer runs get state and binaries. A part
 without a launch on so many ranks, or at a step's row count, keeps the regular
 code; the kernels' table of row counts decides that before a layer is packed.
-The model's kernel README names the parts and the joined launches.
+The model's kernel README names the parts, the joined launches and the launches
+of the MTP draft. A draft whose steps no launch serves keeps the regular code.
 
 **Same caches, same layouts.** A monokernel reads and writes the KV cache,
 the recurrent state pages, and the other per-request caches exactly as the
@@ -243,20 +244,21 @@ count. The rules for the stages that write, read and zero them are in one
 place, "Zero-sentinel words" in the monokernel package's `README.md`, with
 what the plan checks and what a stage's author must make sure of.
 
-**With two copies, no stage has to zero the words.** The hand-offs of a
-GLM-5.3 launch are zero-sentinel words of 64 bits in regions of two copies. (Not
-those inside the index selection, which their one reader zeroes after the read.)
-A launch writes and reads one copy and zeroes the other, which the launch
-before it used. Nothing waits for these zeros: the last launch has ended on
-this rank, and no writer of the next one has started, since a rank can be one
-launch ahead of another but not two. Only the zeros of a peer region have an
-order: they land before this rank sends the part that lets its peers finish
-the launch. One region needs none: the only reader of the ranks' parts of an
-FFN's result zeroes the copy that it has just read, which a peer writes again two
-launches later. The copy follows from a count of the launches that each CTA keeps
-in device memory, so no host value enters it. The launches that share a buffer
-therefore share its counters and its regions: a launch with other regions,
-such as one half of a joined launch, has a buffer and counters of its own.
+**With two copies, no stage has to zero the words.** The hand-offs of a GLM-5.3
+launch are zero-sentinel words of 64 bits in regions of two copies. (Not those
+inside the index selection, which their one reader zeroes after the read, nor
+those of the draft's head, which are tagged.) A launch writes and reads one copy
+and zeroes the other, which the launch before it used. Nothing waits for these
+zeros: the last launch has ended on this rank, and no writer of the next one has
+started, since a rank can be one launch ahead of another but not two. Only the
+zeros of a peer region have an order: they land before this rank sends the part
+that lets its peers finish the launch. One region needs none: the only reader of
+the ranks' parts of an FFN's result zeroes the copy that it has just read, which
+a peer writes again two launches later. The copy follows from a count of the
+launches that each CTA keeps in device memory, so no host value enters it. The
+launches that share a buffer therefore share its counters and its regions: a
+launch with other regions, such as one half of a joined launch, has a buffer and
+counters of its own.
 
 **What a launch writes reaches its readers as words.** Plain cached loads merge
 the reads of a value that many CTAs need, but no cache is coherent within a
@@ -303,8 +305,9 @@ first step of a row count, as regular kernels compile between two launches of
 that step, and again once the cache has another size, as the startup warms up
 on a small cache before the served one and the binary depends on the size.
 Those steps are the warm-up steps of the decode graphs, so only the row counts
-of the graphs launch: another count would compile while serving. A worker that
-only prefills has no such graphs, and nothing launches there. With
+of the graphs launch: a draft round after a prompt has one row for each prompt
+that ended, and another count would compile while serving. A worker that only
+prefills has no such graphs, and nothing launches there. With
 `--enforce-eager` there are no graphs either: every row count that a kernel
 serves then launches, and compiles at its first step. Given a stuck-poll record
 buffer, a poll that gives up first writes what it waited for (the tag, the

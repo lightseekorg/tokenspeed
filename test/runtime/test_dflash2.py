@@ -1229,8 +1229,9 @@ def test_a_draft_takes_the_decode_monokernels_only_for_a_target_they_serve(
     switch: bool,
 ) -> None:
     """Under --decode-monokernel a DFlash2 draft of a Muse Spark target and the
-    MTP draft of a Qwen3.8 target get the switch; a Qwen3.8 target's DFlash2
-    draft and a Muse Spark target's other drafts keep their regular layers."""
+    MTP drafts of a Qwen3.8 and a GLM-5.3 target get the switch; a Qwen3.8
+    target's DFlash2 draft and a Muse Spark target's other drafts keep their
+    regular layers."""
     from tokenspeed.runtime.utils.server_args import draft_takes_decode_monokernel
 
     muse, dflash2 = ["MuseSparkForConditionalGeneration"], ["DFlash2DraftModel"]
@@ -1238,6 +1239,9 @@ def test_a_draft_takes_the_decode_monokernels_only_for_a_target_they_serve(
     for qwen in (["Qwen4ExpForCausalLM"], ["Qwen4ExpForConditionalGeneration"]):
         assert draft_takes_decode_monokernel(switch, qwen, mtp) is switch
         assert not draft_takes_decode_monokernel(switch, qwen, dflash2)
+    glm, glm_mtp = ["GlmMoeDsaForCausalLM"], ["GlmMoeDsaForCausalLMNextN"]
+    assert draft_takes_decode_monokernel(switch, glm, glm_mtp) is switch
+    assert not draft_takes_decode_monokernel(switch, glm, mtp)
     assert draft_takes_decode_monokernel(switch, muse, dflash2) is switch
     assert not draft_takes_decode_monokernel(switch, muse, mtp)
     assert not draft_takes_decode_monokernel(switch, [], dflash2)
