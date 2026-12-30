@@ -64,6 +64,16 @@ Where the target's attention verifies a root alone exactly
 roots one row per request, on a one-row decode graph; its draft step keeps
 the draft's K/V and drops its outputs, so that round is W=0 too, and the
 first round that drafts again verifies the roots at the next width.
+
+The online verify caps (``OnlineRoundCaps``, an opt-in policy:
+``TOKENSPEED_EAGLE_HARNESS_W_POLICY=online``) are the round caps serving
+injects (``EagleHarness._use_online_caps``): each decode round's cap is the
+one ``online_w`` prices fastest, in accepted tokens per millisecond of the
+round costs measure_run's round pass fitted (``round_costs``), W=0 included
+where the target verifies a root alone. They learn from the rounds they cap
+(``RoundCapsFeedback``): each verify's width, each round's depth and, a
+round late, each verify's delivered tokens. ``sweep`` runs every cap in turn
+for that pass, timing the rounds.
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 

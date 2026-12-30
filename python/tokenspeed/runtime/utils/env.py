@@ -366,6 +366,12 @@ class Envs:
     TOKENSPEED_VALIDATE_PAGE_IDS = EnvBool(False)
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off).
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
+    # EAGLE-Harness tree rounds' verify width policy: "" (off: a batch verifies the
+    # full window), "online" (per-round verify caps chosen while serving from the
+    # accepted lengths and the cost directory's round_costs.json,
+    # eagle_harness/online_w.py), or "sweep" (every cap in turn, timed:
+    # measure_run's round pass). Either verifies a batch packed at narrower widths.
+    TOKENSPEED_EAGLE_HARNESS_W_POLICY = EnvStr("")
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports

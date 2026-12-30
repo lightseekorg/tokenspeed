@@ -272,5 +272,49 @@ def test_attention_samples_cover_the_context_grid(
         assert all(r.time_intervals > 0 and r.measure_count == 2 for r in records)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_measure_run_round_pass_serves_at_exec_mode_0() -> None:
+    """The round pass (``--pass round``) times served rounds: its engine runs
+    exec mode 0 with serving's sampling backend and capture size, at the
+    decode graphs' batches that engine captures within --start-bs and
+    --max-bs (or the ones of them --round-batch-sizes names); the cost
+    data's engine verifies greedily."""
+    import argparse
+
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+        decode_graph_ladder,
+    )
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+    args = argparse.Namespace(
+        model="test/model", draft_model="test/draft", run_dir="/run", tp_size=1,
+        attention_backend="mha", kv_cache_dtype="auto",
+        compute_intensity="high_intensity", topk=4, num_steps=12,
+        num_draft_tokens=16, start_bs=1, max_bs=32, mamba_ssm_dtype="float32",
+        gpu_memory_utilization=0.85, sampling_backend="triton",
+        max_cudagraph_capture_size=16, round_batch_sizes="",
+    )  # fmt: skip
+    served = prepare_server_args(measure_run.engine_argv(args, 4096, exec_mode=0))
+    assert served.speculative_exec_mode == 0
+    assert served.sampling_backend == "triton"
+    assert served.max_cudagraph_capture_size == 16
+    measured = prepare_server_args(measure_run.engine_argv(args, 4096, exec_mode=2))
+    assert measured.speculative_exec_mode == 2
+    assert measured.sampling_backend == "greedy"
+    ladder = decode_graph_ladder(served)
+    assert measure_run.round_batch_sizes(args, ladder) == [1, 2, 4, 8, 16]
+
+    # The server's default capture size: the graphs it captures, past the
+    # cost data's batch sizes and none between them.
+    args.max_cudagraph_capture_size, args.max_bs = None, 256
+    served = prepare_server_args(measure_run.engine_argv(args, 4096, exec_mode=0))
+    ladder = decode_graph_ladder(served)
+    assert ladder[-1] == served.max_cudagraph_capture_size
+    assert measure_run.round_batch_sizes(args, ladder) == ladder
+    args.round_batch_sizes = f"1,3,4,{ladder[-1]},{ladder[-1] + 8}"
+    assert measure_run.round_batch_sizes(args, ladder) == [1, 4, ladder[-1]]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

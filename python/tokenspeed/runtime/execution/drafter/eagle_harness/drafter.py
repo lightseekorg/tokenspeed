@@ -59,6 +59,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_write_verify_tree,
 )
 from tokenspeed_kernel.ops.sampling.triton import logprob_topk
+from tokenspeed_kernel.platform import current_platform
 from typing_extensions import override
 
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -75,6 +76,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     chain_table_width,
     check_chain_cost_domain,
     check_cost_tp_size,
+    decode_graph_ladder,
     first_rank_value,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import load_cost_data
@@ -90,6 +92,20 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     CostMeasurement,
     MeasurePolicy,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.online_caps import (
+    OnlineRoundCaps,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.online_w import (
+    AcceptCounts,
+    OnlineVerifyWidth,
+    SweepVerifyWidth,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
+    ROUND_COSTS_FILE,
+    ROUND_SAMPLES_DIR,
+    RoundTimer,
+    load_round_costs,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
     RoundStats,
@@ -118,7 +134,13 @@ from tokenspeed.runtime.utils.host_sync import allow_host_sync
 if TYPE_CHECKING:
     from tokenspeed.runtime.models.llama_eagle4 import Eagle4LogitsOutput
 
-__all__ = ["Eagle4", "EagleHarness", "RootVerifyCaps", "RoundCaps"]
+__all__ = [
+    "Eagle4",
+    "EagleHarness",
+    "RootVerifyCaps",
+    "RoundCaps",
+    "RoundCapsFeedback",
+]
 
 # Depth-0 weight of the root, above every child's path probability.
 _ROOT_SCORE = 1.001
@@ -192,6 +214,41 @@ class RootVerifyCaps(RoundCaps, Protocol):
         ...
 
 
+class RoundCapsFeedback(Protocol):
+    """What round caps learn from the rounds they cap
+    (``EagleHarness.use_round_caps`` with ``feedback``), in serving order:
+    per decode graph forward ``verify_laid_out``, then per forward
+    ``verified``, the round's ``depth_launched`` per host-launched depth and
+    ``round_finalized`` (in the next forward). The trees a verify reads are
+    those of the round ``round_cap`` (or ``book_w0_round``) last capped."""
+
+    def verify_laid_out(self, *, width: int, bs: int, clean: bool) -> None:
+        """A decode graph forwards ``width`` rows per request of ``bs``
+        requests, before its verify; ``clean``: they verify the last round's
+        trees alone."""
+        ...
+
+    def verified(self, path: torch.Tensor | None, lengths: torch.Tensor) -> None:
+        """A forward's verify committed, on its stream: its accepted path
+        (``[bs, window]`` node indices within each tree, root first, ``-1``
+        past it; None: not a clean decode verify of the last round's trees)
+        and the tokens each request delivered (0 once it finished)."""
+        ...
+
+    def depth_launched(self) -> None:
+        """A host-launched round queued a depth, on the round stream."""
+        ...
+
+    def round_finalized(self, depth: int) -> None:
+        """The pending round queued its verify tree write after ``depth``
+        depths (none for a W=0 round's roots), on the round stream."""
+        ...
+
+    def summary(self) -> str:
+        """A line the round stats append to theirs."""
+        ...
+
+
 class Eagle4(Eagle):
     """The EAGLE drafter over EAGLE-4's candidate head, whose logits columns
     are each row's candidate tokens, drafting trees on ``Eagle4TreeLanes``."""
@@ -253,7 +310,9 @@ class EagleHarness(Eagle4):
     ``complete_round`` writes each request's root alone as its verify tree.
     Under root-verifying caps the next forward verifies those roots one row
     each, and its ``draft`` step keeps the draft cache current and drops its
-    outputs.
+    outputs. Under the online verify width policy the round caps are
+    ``OnlineRoundCaps`` (``_use_online_caps``), which learn from the rounds
+    they cap (``RoundCapsFeedback``).
     """
 
     def __init__(self, *args, harness: EagleHarnessConfig, **kwargs) -> None:
@@ -288,6 +347,11 @@ class EagleHarness(Eagle4):
         # W=0 rounds' roots verify one row each.
         self._round_caps: RoundCaps | None = None
         self._root_verify = False
+        # What the round caps learn from their rounds (None: nothing).
+        self._round_feedback: RoundCapsFeedback | None = None
+        # The forward's decode graph verifies the last round's trees alone
+        # (prepare_decode_graph_token_layout), until finish_round.
+        self._verify_clean = False
         # The next forward's inputs are a W=0 round's root-only trees.
         self._skip_inputs = False
         # The forward verifies one row per request: its draft step drops its
@@ -351,6 +415,7 @@ class EagleHarness(Eagle4):
         # Children come from draft_topk; the head's argmax would go unread.
         logits_processor.do_argmax = False
         self.policy = self._make_policy(config.num_nodes, topk, depth)
+        self._use_online_caps(max_bs)
         # Without device-side graph launch (ROCm), the host launches each depth
         # once its decision lands, as in an eager round.
         if (
@@ -573,12 +638,107 @@ class EagleHarness(Eagle4):
             file_group=file_group,
         )
 
-    def use_round_caps(self, caps: RoundCaps, *, root_verify: bool = False) -> bool:
+    def _use_online_caps(self, max_bs: int) -> None:
+        """Under the online (or sweep) verify width policy
+        (``TOKENSPEED_EAGLE_HARNESS_W_POLICY``), take ``OnlineRoundCaps`` as
+        the round caps, W=0 included where the target verifies a root alone.
+        Online needs the round costs measured for this configuration; without
+        them (or where ``use_round_caps`` refuses) it warns and rounds keep
+        the full window. Runs inside bind_tree, whose buffers persist across
+        a memory-saver release.
+
+        Raises:
+            ValueError: An unknown TOKENSPEED_EAGLE_HARNESS_W_POLICY.
+        """
+        mode = envs.TOKENSPEED_EAGLE_HARNESS_W_POLICY.get()
+        if mode not in ("", "online", "sweep"):
+            raise ValueError(
+                f"TOKENSPEED_EAGLE_HARNESS_W_POLICY={mode!r}: expected unset (off), "
+                "online or sweep"
+            )
+        if not mode or not isinstance(self.policy, DevicePolicy):
+            return
+        # Every batch's verify widths are one request's (past W=0's one row).
+        caps = [w for w in self.decode_graph_query_capacities(1) if w > 1]
+        args, tree = self.draft_model_runner.server_args, self.tree_spec.config
+        platform = current_platform()
+        # What the round costs depend on: the sweep records it, online checks it.
+        config = {
+            "window": self.spec_num_tokens,
+            "widths": caps,
+            "model": args.model,
+            "draft_model": args.speculative_draft_model_path,
+            "tree": [tree.topk, tree.num_steps, tree.num_nodes],
+            "platform": f"{platform.vendor}:{platform.arch}",
+            "tp_size": self.draft_model_runner.mapping.attn.tp_size,
+            "dtype": str(self.draft_model_runner.model_config.dtype),
+            "kv_cache_dtype": str(args.kv_cache_dtype),
+            "mamba_ssm_dtype": str(args.mamba_ssm_dtype),
+            "attention_backend": str(args.attention_backend),
+            "sampling_backend": str(args.sampling_backend),
+            "graphs": decode_graph_ladder(args),
+        }
+        w0 = self.tree_spec.root_verify_supported
+        if mode == "sweep":
+            width = SweepVerifyWidth(caps=caps, w0=w0)
+        else:
+            cost_dir = f"{self.harness.data_path}/cost"
+            try:
+                costs = first_rank_value(
+                    lambda: load_round_costs(cost_dir, config), self.policy.file_group
+                )
+            except ValueError as e:
+                missing = str(e)
+            else:
+                missing = (
+                    None
+                    if costs is not None
+                    else (
+                        f"no {cost_dir}/{ROUND_COSTS_FILE} (python -m tokenspeed."
+                        "runtime.execution.drafter.eagle_harness.measure_run "
+                        "--pass round)"
+                    )
+                )
+            if missing is not None:
+                logger.warning(
+                    f"EAGLE-Harness online verify caps: {missing}; running "
+                    "without them"
+                )
+                return
+            width = OnlineVerifyWidth(costs, caps=caps, w0=w0)
+        round_caps = OnlineRoundCaps(
+            width, AcceptCounts(caps, self.spec_num_tokens, max_bs, self.device)
+        )
+        if not self.use_round_caps(round_caps, root_verify=w0, feedback=round_caps):
+            return
+        if not w0:
+            logger.warning(
+                "EAGLE-Harness W=0 rounds verify each request's root alone, which "
+                "this target's attention backend does not decode over the "
+                "committed prefix alone (--attention-backend mha does); running "
+                "without them"
+            )
+        if mode == "sweep" and self.draft_model_runner.mapping.rank == 0:
+            round_caps.timer = RoundTimer(
+                f"{self.harness.data_path}/{ROUND_SAMPLES_DIR}", {"config": config}
+            )
+        logger.info(
+            f"EAGLE-Harness {mode} verify caps {caps}" + (" and W=0" if w0 else "")
+        )
+
+    def use_round_caps(
+        self,
+        caps: RoundCaps,
+        *,
+        root_verify: bool = False,
+        feedback: RoundCapsFeedback | None = None,
+    ) -> bool:
         """Cap each later tree round's verify at ``caps``' and let a batch
         verify packed at the narrower widths too. Returns whether it took
         them; where it cannot, it logs why and rounds keep the full window.
         With ``root_verify`` (``caps`` a ``RootVerifyCaps``) the decode graphs
         whose rounds may be W=0 also capture a one-row verify per request.
+        ``feedback`` learns from the rounds they cap.
 
         Raises:
             RuntimeError: The decode graphs, which capture the widths, are
@@ -607,6 +767,7 @@ class EagleHarness(Eagle4):
             return False
         self._round_caps = caps
         self._root_verify = root_verify
+        self._round_feedback = feedback
         # The executor copies reads_mean_context_len once, after bind_tree.
         self.input_buffers.reads_mean_context_len = True
         return True
@@ -791,6 +952,28 @@ class EagleHarness(Eagle4):
         stream.wait_event(self._target_done)
         self._launched_rows = graph_bs
 
+    @override
+    def observe_round_outcomes(
+        self,
+        ctx: ForwardContext,
+        *,
+        output_lengths: torch.Tensor,
+        request_ends: torch.Tensor,
+    ) -> None:
+        """The round caps' feedback learns each clean decode verify's
+        accepted path (a one-row verify, W=0's roots, verified no tree):
+        ``output_lengths`` are the tokens each request delivered after the
+        stop conditions (0 once it finished, so it leaves the round's
+        requests)."""
+        feedback = self._round_feedback
+        if feedback is None:
+            return
+        bs = ctx.bs
+        path = None
+        if ctx.num_extends == 0 and self._verify_clean and not self._kv_only_round:
+            path = self._sampling_backend.accepted_path(bs, self.spec_num_tokens)
+        feedback.verified(path, output_lengths[:bs])
+
     @maybe_inference_mode()
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Start drafting the depths the policy decides, on the round stream:
@@ -808,6 +991,7 @@ class EagleHarness(Eagle4):
         bs = ctx.bs
         launched, self._launched_rows = self._launched_rows, None
         kv_only, self._kv_only_round = self._kv_only_round, False
+        self._verify_clean = False
         if bs == 0 or self.input_buffers.all_extends_mid_chunk:
             return
         skip = False
@@ -904,6 +1088,8 @@ class EagleHarness(Eagle4):
                 )
                 line = self._round_stats.record(bs, width, num_extends > 0)
                 if line is not None:
+                    if self._round_feedback is not None:
+                        line = f"{line}; {self._round_feedback.summary()}"
                     logger.info(line)
         state = self._round
         if bs != self._live_rows:
@@ -975,6 +1161,10 @@ class EagleHarness(Eagle4):
                 else:
                     self._write_verify_tree(pending.bs, pending.sampled)
             self._finalize_done.record()
+            if self._round_feedback is not None:
+                self._round_feedback.round_finalized(
+                    0 if pending.skip else pending.depth
+                )
         pending.stream.wait_stream(self._round_stream)
 
     # --- Verify width ---
@@ -1055,6 +1245,7 @@ class EagleHarness(Eagle4):
         verify one row each while the next round stays W=0 (``next_round_w0``)."""
         capacities = self.decode_graph_query_capacities(padded_bs)
         self._kv_only_round = False
+        self._verify_clean = False
         if len(capacities) == 1:
             return capacities[0]
         # An idle replay (no request) reads no tree, and no round may have
@@ -1072,6 +1263,8 @@ class EagleHarness(Eagle4):
                 # The next round drafts, from this forward's draft step,
                 # which a one-row verify drops.
                 rows = capacities[1]
+            # The last round's trees alone: its cap's accepted lengths.
+            self._verify_clean = True
             if self._round_stats is not None:
                 self._round_stats.record_verify(verify_num, rows // padded_bs)
         else:
@@ -1079,6 +1272,10 @@ class EagleHarness(Eagle4):
         width = rows // padded_bs
         self._kv_only_round = width == 1
         self._verify_query_width = width
+        if self._round_feedback is not None and actual_bs > 0:
+            self._round_feedback.verify_laid_out(
+                width=width, bs=actual_bs, clean=self._verify_clean
+            )
         # One request's rows sit where the window's do: its commit reads them
         # as the full window's. One row is the backends' root verify
         # (root_verify_decode_supported), which reads its width.
@@ -1275,6 +1472,8 @@ class EagleHarness(Eagle4):
             with self.attn_backend.override_num_extends(0):
                 self._draft_depth(pending.bs, lanes, depth, decide=True, chain=False)
         self._depth_done[depth].record()
+        if self._round_feedback is not None:
+            self._round_feedback.depth_launched()
 
     def _start_lanes(self, rows: int) -> None:
         """Depth 1's lane positions and slots (the accepted frontier) and lane
