@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.embedding.triton import (
     MLARopeSetKVBufferLaunch,
     launch_mla_rope_set_kv_buffer,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -104,6 +105,9 @@ if current_platform().is_amd:
         launch_gluon_bmm_a16w16_heads_gfx950 as _heads_bmm_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        compile_gluon_grouped_mm_a16w16_decode_gfx950 as _grouped_decode_compile,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         gluon_grouped_mm_a16w16_decode_num_counters_gfx950 as _grouped_decode_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
@@ -111,6 +115,9 @@ if current_platform().is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_grouped_mm_a16w16_decode_gfx950 as _supports_grouped_decode,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        supports_gluon_grouped_mm_a16w16_decode_weight_gfx950 as _supports_grouped_decode_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.decode import (
         launch_gluon_mla_decode_gfx1250 as _mla_decode_gfx1250_impl,
@@ -610,13 +617,30 @@ if current_platform().is_amd:
         batch, heads, latent = attention.shape
         value = weight.shape[2]
         out_view = out.view(batch, heads, value)
-        if (
-            _supports_grouped_decode(batch, heads, value, latent)
-            and attention.stride(2) == 1
+        gate_view = None if gate is None else gate.view(batch, heads, value)
+        aligned = (
+            attention.stride(2) == 1
             and attention.stride(0) % 8 == 0
             and attention.stride(1) % 8 == 0
             and attention.data_ptr() % 16 == 0
+        )
+        if (
+            is_warming_up()
+            and not torch.cuda.is_current_stream_capturing()
+            and aligned
+            and _supports_grouped_decode_weight(heads, value, latent)
         ):
+            # Every row bucket's binary, whatever rows the startup forward
+            # has: a prefill's value projection may take any row count while
+            # serving (a short chunk, a mixed batch's extend rows).
+            _grouped_decode_compile(
+                attention,
+                weight.transpose(1, 2),
+                False,
+                out=out_view,
+                gate=gate_view,
+            )
+        if _supports_grouped_decode(batch, heads, value, latent) and aligned:
             counters = zeroed_state(
                 _grouped_decode_counters(batch, heads, value, latent),
                 dtype=torch.int32,
@@ -628,7 +652,7 @@ if current_platform().is_amd:
                 counters,
                 False,
                 out=out_view,
-                gate=None if gate is None else gate.view(batch, heads, value),
+                gate=gate_view,
             )
             return out
         torch.bmm(attention.transpose(0, 1), weight, out=out_view.transpose(0, 1))

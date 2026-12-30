@@ -558,7 +558,6 @@ class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
 
         attn_tp_rank = self.mapping.attn.tp_rank
         rank = self.mapping.rank
-        weights = sorted(weights, key=lambda x: x[0])
 
         if weight_name_mapping is None:
             weight_name_mapping = self._get_default_weight_mapping()
@@ -669,7 +668,9 @@ class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
                 if ".experts" in name:
                     yield name, weight
                 else:
-                    normal_weights.append((name, weight))
+                    # Kept past the expert stream, which owns the tensor only
+                    # until the next one is requested.
+                    normal_weights.append((name, weight.clone()))
 
         # Draining the generator is what fills ``normal_weights``.
         mxfp4_loaded_params = self._load_mxfp4_experts_weights(expert_weights())

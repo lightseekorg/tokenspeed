@@ -370,17 +370,37 @@ class EncoderReplayState(Protocol):
     def encoder_replay_view(self) -> NarrowedRowState: ...
 
 
+class PrefillRowTiles(NamedTuple):
+    """Row counts an inner model's prefill fast paths take whole: multiples of
+    ``tile`` from ``tile_from_rows`` rows, multiples of ``coarse_tile`` (a
+    multiple of ``tile``) below that, up to ``max_rows``, which the model's
+    prepared buffers hold."""
+
+    tile: int
+    tile_from_rows: int
+    coarse_tile: int
+    max_rows: int
+
+    def padded_rows(self, rows: int) -> int:
+        """The fewest rows, at least ``rows``, that the fast paths take whole
+        (ignoring ``max_rows``)."""
+        fine = -(-rows // self.tile) * self.tile
+        if fine >= self.tile_from_rows:
+            return fine
+        return -(-rows // self.coarse_tile) * self.coarse_tile
+
+
 @runtime_checkable
 class RowTiledPrefillModel(Protocol):
     """An inner model whose prefill fast paths take only whole row tiles."""
 
-    def prefill_row_tile(self) -> tuple[int, int] | None:
-        """``(tile, max_rows)``, or None where no fast path needs whole tiles.
+    def prefill_row_tile(self) -> PrefillRowTiles | None:
+        """The row counts the fast paths take whole, or None where no fast path
+        needs whole tiles.
 
         Under ``--enable-eager-prefill-padding``, an eager pure extend then runs
-        padded to the next multiple of ``tile`` rows, at most ``max_rows``,
-        which the model's prepared buffers hold; None refuses the flag. Asked
-        once, after the model's communication runtime is prepared.
+        padded to the fewest such rows; None refuses the flag. Asked once, after
+        the model's communication runtime is prepared.
         """
         ...
 
@@ -583,7 +603,7 @@ class PrefillGraph:
         self._narrowing: NarrowingPrefillModel | None = narrowing_prefill_model(model)
         # An eager pure extend runs padded to the inner model's row tile
         # (eager_padded_rows), graphs on or off.
-        self._eager_row_tile: tuple[int, int] | None = (
+        self._eager_row_tile: PrefillRowTiles | None = (
             self.inner_model.prefill_row_tile()
             if config.enable_eager_prefill_padding
             and isinstance(self.inner_model, RowTiledPrefillModel)
@@ -602,9 +622,11 @@ class PrefillGraph:
                 "MoE tail on gfx950), without PP, attention DP or mrope"
             )
         if self._eager_row_tile is not None:
-            tile, max_rows = self._eager_row_tile
+            tiles = self._eager_row_tile
             logger.info(
-                f"Eager extends pad to multiples of {tile:d} rows up to {max_rows:d}"
+                f"Eager extends pad to multiples of {tiles.tile:d} rows from "
+                f"{tiles.tile_from_rows:d}, of {tiles.coarse_tile:d} below, up to "
+                f"{tiles.max_rows:d}"
             )
 
         self.capture_buckets = get_prefill_token_buckets(config)
@@ -774,18 +796,22 @@ class PrefillGraph:
 
     @property
     def full_capture_warmups(self) -> int:
-        """Number of eager forwards per variant that this rank will run."""
-        return 0 if self.disable else self._bucket_warmup_count(entries=None)
+        """Number of eager forwards per variant for a full in-memory capture."""
+        return self.capture_warmups(entries=None, prefill_archive=None)
 
-    def _bucket_warmup_count(self, *, entries: int | None) -> int:
-        """Only full, non-narrowing captures can opt out of repeated warmups."""
-        if (
-            entries is None
-            and self._narrowing is None
-            and envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP.get()
-        ):
-            return min(1, self.num_warmup)
-        return self.num_warmup
+    def capture_warmups(
+        self, *, entries: int | None, prefill_archive: GraphArchive | None
+    ) -> int:
+        """Eager forwards per variant for this probe or serving capture."""
+        if self.disable:
+            return 0
+        if entries is not None or self._narrowing is not None:
+            return self.num_warmup
+        # The warmup count is part of the archive layout. Keep existing
+        # archives readable when the setting is unset or invalid.
+        setting = envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP
+        single = setting.get() if prefill_archive is None else setting.get_or(False)
+        return min(1, self.num_warmup) if single else self.num_warmup
 
     def _capture_all_buckets(
         self,
@@ -809,7 +835,9 @@ class PrefillGraph:
                 buckets.append(bucket)
             else:
                 inline_counts.setdefault(bucket, []).append(bs)
-        num_warmup = self._bucket_warmup_count(entries=entries)
+        num_warmup = self.capture_warmups(
+            entries=entries, prefill_archive=prefill_archive
+        )
         archive = None
         if prefill_archive is not None:
             if self._narrowing is not None:
@@ -1805,18 +1833,18 @@ class PrefillGraph:
     ) -> int | None:
         """Rows an eager pure extend runs padded to, or None to run it unpadded.
 
-        The next multiple of the inner model's row tile (RowTiledPrefillModel),
-        within its row cap, while the filler stays within the share a bucket
-        replay pads at most (``1 / PREFILL_BUCKET_STEP_DIVISOR``).
+        The fewest rows the inner model's fast paths take whole
+        (RowTiledPrefillModel), within its row cap, while the filler stays
+        within the share a bucket replay pads at most
+        (``1 / PREFILL_BUCKET_STEP_DIVISOR``).
         """
         if self._eager_row_tile is None:
             return None
-        tile, max_rows = self._eager_row_tile
         rows = ctx.input_num_tokens
-        padded_rows = -(-rows // tile) * tile
+        padded_rows = self._eager_row_tile.padded_rows(rows)
         if (
             padded_rows == rows
-            or padded_rows > max_rows
+            or padded_rows > self._eager_row_tile.max_rows
             or (padded_rows - rows) * PREFILL_BUCKET_STEP_DIVISOR > padded_rows
             or ctx.num_extends != ctx.bs
             or ctx.query_shard is not None
@@ -2177,11 +2205,21 @@ class PrefillGraph:
 
 
 def _agree_on_prefill_values(
-    server_args: ServerArgs, prefill_archive: GraphArchive | None, **values: int
+    prefill_graph: PrefillGraph,
+    server_args: ServerArgs,
+    prefill_archive: GraphArchive | None,
+    **values: int,
 ) -> None:
     if server_args.mapping.world_size == 1:
         return
     group = pg_manager.get_process_group("gloo", server_args.mapping.world_group)
+    # Reload and rollback recapture without the startup archive. Compare both
+    # counts before any rank can enter a different number of collectives.
+    values["reload_warmups_per_variant"] = (
+        prefill_graph.full_capture_warmups
+        if prefill_archive is not None and server_args.allow_reload_forward
+        else 0
+    )
     values["archive_save"] = int(
         prefill_archive is not None and not prefill_archive.loading
     )
@@ -2208,9 +2246,12 @@ def check_rank_uniform_prefill_warmups(
 ) -> None:
     """Compare full-capture warmups even on ranks with prefill graphs disabled."""
     _agree_on_prefill_values(
+        prefill_graph,
         server_args,
         prefill_archive,
-        warmups_per_variant=prefill_graph.full_capture_warmups,
+        warmups_per_variant=prefill_graph.capture_warmups(
+            entries=None, prefill_archive=prefill_archive
+        ),
     )
 
 
@@ -2243,7 +2284,9 @@ def check_rank_uniform_prefill_plan(
     enabled = not prefill_graph.disable
     plan = prefill_graph.capture_plan
     max_logits_mb = server_args.deepseek_v4_indexer_prefill_max_logits_mb
-    num_warmup = prefill_graph.full_capture_warmups
+    num_warmup = prefill_graph.capture_warmups(
+        entries=None, prefill_archive=prefill_archive
+    )
     key = repr((sorted(plan.items()), max_logits_mb)).encode()
     digest = zlib.crc32(key) & 0x7FFFFFFF
     mixing_off = os.environ.get("NCCL_GRAPH_MIXING_SUPPORT", "1") == "0"
@@ -2254,6 +2297,7 @@ def check_rank_uniform_prefill_plan(
         f"warmups_per_variant={num_warmup:d}"
     )
     _agree_on_prefill_values(
+        prefill_graph,
         server_args,
         prefill_archive,
         enabled=int(enabled),

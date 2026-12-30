@@ -632,10 +632,10 @@ def _muse_collective_policy_worker(rank, world_size, device):
 
 
 def _muse_twoshot_boundary_worker(rank, world_size, device):
-    """The fused TP4 two-shot boundary equals the unfused path bit for bit.
+    """The fused TP4/TP8 two-shot boundary equals the unfused path bit for bit.
 
-    At 27-172 rows, the unfused path is reduce_outputs (the Lamport
-    two-shot) and then the Triton boundary.
+    Compare against reduce_outputs (Lamport two-shot) followed by the Triton
+    boundary on the same producer buffer.
 
     Checks the row window, eager calls over a mixed row-count sequence with the
     plain two-shot interleaved on the shared state, graph replays with fresh
@@ -644,15 +644,19 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     """
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         ProducerAllReduce,
+        iris_lamport_twoshot_bf16_allreduce,
     )
     from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
         iris_fused_lamport_twoshot_muse_attntail,
     )
-    from utils import assert_no_triton_compile
+    from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
+        _post_norm_residual_pre_norm_kernel,
+    )
+    from utils import assert_no_triton_compile, recorded_triton_launches
 
     state = _muse_state(rank, device, 8192, True)
-    # The two-shot's last row count, a multiple of the world size.
-    last = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192
+    capacity = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192
+    last = capacity if world_size == 4 else 80
     assert last % world_size == 0 and state.twoshot_boundary_max_rows == last
     torch.manual_seed(215)
     pre = torch.randn(8192, device=device).bfloat16()
@@ -669,15 +673,14 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
         )
 
     # The one-shot push keeps its rows; the two-shot fusion takes whole rows a
-    # rank up to the two-shot's last row, and no post-norm weight.
+    # rank within its tuned window, and no post-norm weight.
     first = state.boundary_max_rows + 1
     for rows, post_weight, expected in (
         (first - 1, None, True),
         (first, None, first % world_size == 0),
         (first + 1, None, (first + 1) % world_size == 0),
-        (28, None, True),
-        (28, post, False),
-        (96, None, True),
+        (32, None, True),
+        (32, post, False),
         (last - 2, None, False),
         (last, None, True),
         (last + world_size, None, False),
@@ -704,11 +707,9 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
         reduced = state.reduce_outputs((branch,))[0]
         return _boundary_reference(stream, reduced, None, alpha, beta, pre)
 
-    def check_rows(rows, stream):
-        got = [t.clone() for t in fused(rows, stream)]
-        want = unfused(rows, stream)
+    def check_outputs(rows, got, want):
         for index, (actual, expected) in enumerate(zip(got, want)):
-            assert torch.equal(actual, expected), (
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (
                 rows,
                 index,
                 (actual != expected).sum().item(),
@@ -719,13 +720,19 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     dist.barrier()
     # Startup's warmup compiled the one binary every row count takes.
     with assert_no_triton_compile(iris_fused_lamport_twoshot_muse_attntail):
-        for rows in (28, last, 96, 32, 128, 160, 168, 104, 64, last, 28, 36):
+        sizes = (
+            (28, last, 96, 32, 128, 160, 168, 104, 64, last, 28, 36)
+            if world_size == 4
+            else (32, last, 40, 56, 64, 48, last, 72, 32, 40)
+        )
+        for rows in sizes:
             state.all_reduce.acquire_outputs(((rows, 8192),))[0].copy_(
                 partial_rows(rows)
             )
             stream = torch.randn((rows, 8192), device=device)
             dist.barrier()
-            check_rows(rows, stream)
+            got = [t.clone() for t in fused(rows, stream)]
+            check_outputs(rows, got, unfused(rows, stream))
             # The plain two-shot on the shared state, next to the fusion.
             plain = state.all_reduce.acquire_outputs(((rows, 4096),))[0]
             plain.fill_(rank + 1)
@@ -738,8 +745,43 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
             torch.cuda.synchronize()
             dist.barrier()
 
+    if world_size == 8:
+        # Cross the mailbox limit on the same producer buffer. Only a fused
+        # launch should advance its sender and finisher slots.
+        def epochs():
+            return torch.cat(
+                (
+                    state.twoshot_boundary_sender_epochs,
+                    state.twoshot_boundary_finisher_epochs,
+                )
+            )
+
+        fused_kernel = iris_fused_lamport_twoshot_muse_attntail
+        fallback = (
+            iris_lamport_twoshot_bf16_allreduce,
+            _post_norm_residual_pre_norm_kernel,
+        )
+        expected_epochs = epochs()
+        with assert_no_triton_compile(fused_kernel, *fallback):
+            for rows in (last, last + world_size, last):
+                branch = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
+                branch.fill_(rank + 1)
+                stream = torch.randn((rows, 8192), device=device)
+                with recorded_triton_launches() as launches:
+                    run = fused if admitted(rows, None) else unfused
+                    got = run(rows, stream)
+                expected_kernels = fallback
+                if rows == last:
+                    expected_kernels = (fused_kernel,)
+                    expected_epochs = (expected_epochs + 1) % 3
+                assert launches == [k.fn.__name__ for k in expected_kernels], launches
+                assert torch.equal(epochs(), expected_epochs)
+                reduced = torch.full_like(branch, world_size * (world_size + 1) // 2)
+                want = _boundary_reference(stream, reduced, None, alpha, beta, pre)
+                check_outputs(rows, got, want)
+
     graphs = []
-    for rows in (28, 96, last):
+    for rows in (sizes[0], sizes[2], last):
         stream = torch.randn((rows, 8192), device=device)
         state.all_reduce.acquire_outputs(((rows, 8192),))[0].copy_(partial_rows(rows))
         torch.cuda.synchronize()
@@ -774,7 +816,9 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
             second.replay()
             torch.cuda.synchronize()
             for index, (actual, expected) in enumerate(zip(fused_out, unfused_out)):
-                assert torch.equal(actual, expected), (
+                assert torch.equal(
+                    actual.view(torch.int16), expected.view(torch.int16)
+                ), (
                     step,
                     rows,
                     index,
@@ -785,20 +829,18 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     dist.barrier()
 
 
-def test_muse_twoshot_boundary_matches_unfused():
-    skip_if_unsupported(4, "Muse fused two-shot boundary")
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_muse_twoshot_boundary_matches_unfused(world_size):
+    skip_if_unsupported(world_size, "Muse fused two-shot boundary")
     spawn_and_collect(
         _communication_worker,
-        (4, get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
-        4,
+        (world_size, get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
+        world_size,
     )
 
 
-def _twoshot_boundary_assembly() -> str:
-    """gfx950 assembly of the fused TP4 two-shot boundary on rank 1.
-
-    The region is sized at the two-shot's capacity.
-    """
+def _twoshot_boundary_assembly(world_size: int) -> str:
+    """gfx950 assembly of the fused two-shot boundary on rank 1."""
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         ProducerAllReduce,
         iris_arch_policy,
@@ -807,7 +849,8 @@ def _twoshot_boundary_assembly() -> str:
         iris_fused_lamport_twoshot_muse_attntail as fn,
     )
 
-    local_rows = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192 // 4
+    capacity = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192
+    local_rows = (capacity if world_size == 4 else 80) // world_size
 
     pointers = {
         "input_ptr": "*bf16",
@@ -821,7 +864,7 @@ def _twoshot_boundary_assembly() -> str:
         "pre_bf16_ptr": "*bf16",
         "sender_epochs": "*i32",
         "finisher_epochs": "*i32",
-        "regions": ("i64",) * 4,
+        "regions": ("i64",) * world_size,
         "rows": "i32",
     }
     kernel = _compile_gfx950(
@@ -829,7 +872,7 @@ def _twoshot_boundary_assembly() -> str:
         pointers,
         {
             "RANK": 1,
-            "WORLD_SIZE": 4,
+            "WORLD_SIZE": world_size,
             "WIDTH": 8192,
             "MAX_SHARD_ELEMENTS": local_rows * 8192,
             "MAX_LOCAL_ROWS": local_rows,
@@ -848,13 +891,14 @@ def _twoshot_boundary_assembly() -> str:
     return kernel.asm["amdgcn"]
 
 
-def test_twoshot_boundary_codegen():
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_twoshot_boundary_codegen(world_size):
     """No scratch, and both roles' stage stores follow a workgroup barrier.
 
     Sender and finisher each load their stage and store the next one; a wave
     that loaded after the store would use the next stage's mailbox slot.
     """
-    assembly = _twoshot_boundary_assembly()
+    assembly = _twoshot_boundary_assembly(world_size)
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
     lines = assembly.splitlines()
     stores = [i for i, line in enumerate(lines) if "global_store_dword " in line]
@@ -867,7 +911,8 @@ def test_twoshot_boundary_codegen():
         assert "s_barrier" in lines[index], "a stage store does not follow a barrier"
 
 
-def test_twoshot_boundary_polling_codegen():
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_twoshot_boundary_polling_codegen(world_size):
     """Every poll rereads its words on each retry, with no barrier in the loop.
 
     The polls are the senders' reduce-scatter wait and the finishers' row
@@ -877,7 +922,7 @@ def test_twoshot_boundary_polling_codegen():
     # Polls: loops that read with system scope and store nothing.
     polls = [
         cycle
-        for cycle in polling_cycles(_twoshot_boundary_assembly())
+        for cycle in polling_cycles(_twoshot_boundary_assembly(world_size))
         if any("_load" in line and "sc0 sc1" in line for line in cycle)
         and not any("_store" in line for line in cycle)
     ]
@@ -885,7 +930,8 @@ def test_twoshot_boundary_polling_codegen():
     assert any(_batched_peer_reads(cycle, 1) for cycle in polls)
     # The senders' reduce-scatter wait: every peer's word on each retry.
     assert any(
-        sum("buffer_load_dword " in line and "sc0 sc1" in line for line in cycle) == 3
+        sum("buffer_load_dword " in line and "sc0 sc1" in line for line in cycle)
+        == world_size - 1
         for cycle in polls
     )
     assert all(votes_with_subgroup_mask(cycle) for cycle in polls)
@@ -1223,6 +1269,7 @@ def _row_copy_kernels(world_size):
         iris_pull_allgather_rows,
     )
     from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
     from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
         iris_pull_allgather_moe_inputs,
     )
@@ -1254,17 +1301,26 @@ def _row_copy_kernels(world_size):
                 "PRODUCER_WRITES_THROUGH": writes_through,
                 "EXIT_BARRIER": exit_barrier,
             }
-    for exit_barrier in (False, True):
-        yield iris_pull_allgather_moe_inputs, {
-            "packet": "*u8",
-            "data": "*u8",
-            "scales": "*u8",
-            "ids": "*u8",
-            "weights": "*u8",
-            "ready_flags": "*i32",
-            "heaps": heaps,
-            "rows": "i32",
-        }, {**launch, "QUANTIZED": True, "EXIT_BARRIER": exit_barrier}
+    for quantized in (False, True):
+        num_warps = MuseIrisState._moe_input_gather_num_warps(
+            world_size, quantized=quantized
+        )
+        for exit_barrier in (False, True):
+            yield iris_pull_allgather_moe_inputs, {
+                "packet": "*u8",
+                "data": "*u8",
+                "scales": "*u8",
+                "ids": "*u8",
+                "weights": "*u8",
+                "ready_flags": "*i32",
+                "heaps": heaps,
+                "rows": "i32",
+            }, {
+                **launch,
+                "NUM_WARPS": num_warps,
+                "QUANTIZED": quantized,
+                "EXIT_BARRIER": exit_barrier,
+            }
     for int8_block16 in (False, True):
         yield iris_a2a_transpose_qkvg, {
             "source": "*i8" if int8_block16 else "*bf16",
@@ -1292,7 +1348,11 @@ def test_row_copies_issue_every_peer_load_before_a_store(world_size):
     """
     for fn, types, constexprs in _row_copy_kernels(world_size):
         kernel = _compile_gfx950(
-            fn, types, constexprs, num_warps=4, unspecialized=("rows",)
+            fn,
+            types,
+            constexprs,
+            num_warps=constexprs["NUM_WARPS"],
+            unspecialized=("rows",),
         )
         lines = [line.strip() for line in kernel.asm["amdgcn"].splitlines()]
         first_store = next(
@@ -1816,7 +1876,7 @@ def test_column_routes_lamport_codegen():
         types,
         {
             "RANK": 5,
-            "MAX_ROWS": 43,
+            "MAX_ROWS": 64,
             "EPS": 1e-6,
             "WEIGHT_OFFSET": 1.0,
             "PEER_SIGNAL_STORE_CACHE": iris_arch_policy(
@@ -2965,6 +3025,140 @@ def _int8_block16_round_trip(x):
     return (codes.float() * scale).to(torch.bfloat16).reshape(x.shape).to(x.device)
 
 
+def _owner_heads_worker(rank, world_size, device):
+    from tokenspeed_kernel.ops.attention.mha import mha_extend_with_kvcache
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import (
+        iris_join_owner_heads,
+    )
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+    from tokenspeed_kernel.ops.layernorm._triton.weightless import (
+        _weightless_rmsnorm_gated_sigmoid_kernel,
+    )
+    from tokenspeed_kernel.ops.layernorm.fused_norm import (
+        weightless_rmsnorm_gated_sigmoid,
+    )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mha.extend import (
+        gluon_mha_extend_gfx950,
+    )
+    from utils import assert_no_triton_compile
+
+    # The producer shares a large heap with other collectives. The copied
+    # gate and exchange output still have small, separate allocations.
+    reserve_iris_heap("other_collectives", 2 << 30)
+    state = _muse_state(rank, device, 24576, True)
+    flags = state.row_gather_flags.clone()
+    state.prepare_owned_gate()
+    state.warmup_owner_head_gate(1e-6)
+    assert torch.equal(flags, state.row_gather_flags)
+    rng = torch.Generator(device=device).manual_seed(17 + rank)
+    fp8 = torch.float8_e4m3fn
+    k = torch.randn(1024, 64, 4, 64, device=device, generator=rng).to(fp8)
+    v = torch.randn(1024, 64, 4, 64, device=device, generator=rng).to(fp8)
+    pages = torch.arange(1024, device=device, dtype=torch.int32).view(2, 512)
+
+    def norm(heads, gate, out=None):
+        return weightless_rmsnorm_gated_sigmoid(
+            heads.view(-1, 2048), gate.view(-1, 2048), 32, 64, 1e-6, False, out=out
+        )
+
+    def run(lengths, prefix, window, *, direct):
+        rows = sum(lengths)
+        source = state.acquire_owned_qkvg_output(rows)
+        # The transpose orders peer stores after previous reads and
+        # after this local poison.
+        state.acquire_owner_heads(rows).output.fill_(torch.nan)
+        source.normal_(generator=rng)
+        gate = state.owned_gate_columns(source, rows)
+        qkv = state.all_to_all_transpose_qkvg(source, rows, payload="bf16", gate=False)
+        q = qkv.to(fp8)[:, :2048].view(rows, 32, 64)
+        if prefix:
+            q = q.contiguous()
+        lens = torch.tensor(lengths, device=device, dtype=torch.int32)
+        zero = lens.new_zeros(1)
+        cu_q = torch.cat((zero, lens.cumsum(0, dtype=torch.int32)))
+        cu_kv = torch.cat((zero, (lens + prefix).cumsum(0, dtype=torch.int32)))
+        inputs = dict(
+            q=q,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=cu_kv,
+            k_cache=k,
+            v_cache=v,
+            page_table=pages[: len(lengths)],
+            cache_seqlens=lens + prefix,
+            max_seqlen_q=max(lengths),
+            max_seqlen_k=max(lengths) + prefix,
+            is_causal=True,
+            window_left=window,
+            solution="gluon",
+        )
+        local = mha_extend_with_kvcache(**inputs)
+        if not prefix:
+            # Warm the local path without an owner offer.
+            expected = state.all_to_all_heads_to_owners(local.view(rows, -1), rows)
+            norm(expected, gate, out=gate.view(rows, 2048))
+            return
+        with assert_no_triton_compile(
+            gluon_mha_extend_gfx950,
+            iris_join_owner_heads,
+            _weightless_rmsnorm_gated_sigmoid_kernel,
+        ):
+            target = state.acquire_owner_heads(rows)
+            if direct:
+                saved_gate = gate.clone()
+                alias = source.view(rows, 4608)[:, 2560:]
+                if rank == 0:
+                    torch.cuda._sleep(2_000_000)
+            returned = mha_extend_with_kvcache(**inputs, owner_heads=target)
+            if direct:
+                assert returned is target.output
+                # Read the peer writes before graph replay or another exchange
+                # can give a late sender time to finish.
+                actual = norm(returned, alias, out=gate.view(rows, 2048))
+            if window < 0 and prefix == 8192 and rows == 24576 and len(lengths) == 1:
+                # A graph must not retain the eager peer addresses.
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = mha_extend_with_kvcache(**inputs, owner_heads=target)
+                assert captured is not target.output
+                graph.replay()
+                assert torch.equal(captured.view(torch.int16), local.view(torch.int16))
+            if not direct:
+                assert returned is not target.output
+                assert torch.equal(returned.view(torch.int16), local.view(torch.int16))
+                returned = state.all_to_all_heads_to_owners(
+                    returned.view(rows, -1), rows
+                )
+        expected = state.all_to_all_heads_to_owners(local.view(rows, -1), rows)
+        assert torch.equal(returned.view(torch.int16), expected.view(torch.int16))
+        if direct:
+            reference = norm(expected, saved_gate)
+            assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
+
+    # Warmup sees only strided queries and no owner destination.
+    with kernel_warmup(enabled=True):
+        for window in (-1, 2047):
+            run([2048], 0, window, direct=False)
+    for window in (-1, 2047):
+        run([24576], 8192, window, direct=True)
+        run([6143, 18433], 8192, window, direct=True)
+    # Cross a shard boundary on the smaller full-attention grid and
+    # leave an incomplete pair of blocks in the sliding grid.
+    run([1022, 3070], 8192, -1, direct=True)
+    run([2564, 7696], 8192, 2047, direct=True)
+    run([8192], 8192, 2047, direct=False)
+    run([24576], 8191, -1, direct=False)
+
+
+def test_muse_attention_returns_heads_to_owners():
+    skip_if_unsupported(4, "Muse attention heads on token owners")
+    spawn_and_collect(
+        _communication_worker,
+        (4, get_open_port(), _owner_heads_worker, "nccl"),
+        4,
+    )
+
+
 def _muse_int8_block16_payload_worker(rank, world_size, device):
     """Each owned-row prefill collective with int8-block16 payloads equals the
     BF16 collective of the reference round trip of the same payload, bit for
@@ -3435,7 +3629,7 @@ def _muse_tp_column_routes_worker(rank, world_size, device):
     Every rank writes the same sums, within one BF16 unit of the Lamport
     two-shot all-reduce plus the portable routed norm, and bit for bit when
     each token weights a single route. One graph runs two layers back to back
-    at each of 1, 8, 9, 16, 32, and 43 tokens, interleaved with the generic
+    at counts spanning 1 through 64 tokens, interleaved with the generic
     Lamport one-shot and two-shot reductions; a zero route and negative zeros
     travel as data, one rank is delayed in each replay, and the stage counters
     start at the last stage so the replays wrap them.
@@ -3470,13 +3664,11 @@ def _muse_tp_column_routes_worker(rank, world_size, device):
     if world_size != 8:
         assert not state.can_reduce_column_routed_rmsnorm_sum(8)
         return
-    # It takes over every token count the two-shot route all-reduce served.
-    assert [
-        state.can_reduce_column_routed_rmsnorm_sum(rows) for rows in (0, 1, 43, 44)
-    ] == [False, True, True, False]
+    assert state.column_routes_max_rows == 64
+    assert not state.can_reduce_column_routed_rmsnorm_sum(65)
     assert state.route_scatter_min_rows == 44
     state.column_routes_epochs.fill_(2)
-    counts = (1, 8, 9, 16, 32, 43)
+    counts = (1, 8, 9, 16, 32, 43, 44, 49, 64)
     layers = 2
     norms = [
         (torch.randn(4096, generator=torch.Generator().manual_seed(layer)) * 0.1)
@@ -3606,6 +3798,18 @@ def _muse_tp_column_routes_worker(rank, world_size, device):
         graph.replay()
         torch.cuda.synchronize()
         check(captured, phase)
+    # Make the last route underflow to BF16 negative zero. Only the rows
+    # which previously gathered token sums must clear its sign bit.
+    norms[0].zero_()
+    for rows in (43, 44):
+        partial = routes[rows, 0].fill_(-1e-9)
+        scale = weights[rows, 0].zero_()
+        scale[:, -1] = 1e-37
+        output = state.reduce_column_routed_rmsnorm_sum(
+            partial, scale, norms[0], 1e-6, 1.0
+        )
+        expected_bits = -32768 if rows == 43 else 0
+        assert bool((output.view(torch.int16) == expected_bits).all())
     dist.barrier()
     assert bool((state.column_routes_region == -(2**31)).all())
     epochs = [torch.empty_like(state.column_routes_epochs) for _ in range(world_size)]

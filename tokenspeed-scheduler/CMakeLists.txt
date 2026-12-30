@@ -55,6 +55,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/operations/prefill_chunk.cpp
 
     csrc/scheduler/capacity_model.cpp
+    csrc/scheduler/held_write_backs.cpp
     csrc/scheduler/kv_cache_events.cpp
     csrc/scheduler/kv_event_reconciler.cpp
     csrc/scheduler/lone_request_recovery.cpp
@@ -165,6 +166,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(tokenspeed_scheduler_tests
+        tests/cpp/test_held_write_backs.cpp
         tests/cpp/test_kv_event_prefix_view.cpp
         tests/cpp/test_kv_event_reconciler.cpp
         tests/cpp/test_prefix_hasher.cpp

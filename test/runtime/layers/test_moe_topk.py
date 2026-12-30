@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.gemm import RouterLogitPartials
 
 from tokenspeed.runtime.layers.moe import topk as topk_module
 from tokenspeed.runtime.layers.moe.topk import (
@@ -189,6 +190,98 @@ def test_sigmoid_bias_topk_is_routed_exactly_where_the_config_names_it(
 
     assert taken == ["sigmoid_bias" if config.uses_sigmoid_bias_topk else "grouped"]
     assert config.uses_sigmoid_bias_topk is not bool(overrides)
+
+
+def _sigmoid_bias_config(**overrides) -> TopKConfig:
+    return TopKConfig(
+        **{
+            "top_k": 2,
+            "router_topk": "fused",
+            "router_bias_space": "score",
+            "use_grouped_topk": True,
+            "num_expert_group": 1,
+            "topk_group": 1,
+            "correction_bias": torch.zeros((8,), dtype=torch.float32),
+            "routed_scaling_factor": 1.0,
+            **overrides,
+        }
+    )
+
+
+def test_sigmoid_bias_route_hands_logit_partials_to_the_kernel_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    partials = RouterLogitPartials(torch.zeros((4, 3, 8), dtype=torch.float32))
+    seen: list[object] = []
+
+    def fake_topk(router_logits, top_k, **kwargs):
+        seen.append(router_logits)
+        return torch.ones((3, top_k)), torch.zeros((3, top_k), dtype=torch.int32)
+
+    monkeypatch.setattr(topk_module, "moe_topk", fake_topk)
+    output = select_experts(
+        hidden_states=torch.empty((3, 4), dtype=torch.float32),
+        router_logits=partials,
+        topk_config=_sigmoid_bias_config(),
+    )
+
+    assert seen == [partials]
+    assert output.router_logits is None
+    assert output.topk_ids.shape == (3, 2)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"num_expert_group": 2}, {"correction_bias": None}]
+)
+def test_logit_partials_refuse_routes_that_read_whole_logits(overrides: dict) -> None:
+    partials = RouterLogitPartials(torch.zeros((4, 3, 8), dtype=torch.float32))
+    with pytest.raises(ValueError, match="partials"):
+        select_experts(
+            hidden_states=torch.empty((3, 4), dtype=torch.float32),
+            router_logits=partials,
+            topk_config=_sigmoid_bias_config(**overrides),
+        )
+
+
+@pytest.mark.parametrize(
+    "override,takes",
+    [
+        (None, True),
+        ("triton_minimax_sigmoid_bias_topk", True),
+        ("torch_sigmoid_bias_topk", False),
+        # A solution name resolves as the selection resolves it.
+        ("triton", True),
+        ("torch", False),
+    ],
+)
+def test_logit_partials_follow_the_effective_topk_kernel(
+    monkeypatch: pytest.MonkeyPatch, override: str | None, takes: bool
+) -> None:
+    key = "TOKENSPEED_KERNEL_OVERRIDE_MOE_SIGMOID_BIAS_TOPK"
+    if override is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, override)
+    config = _sigmoid_bias_config()
+    assert config.takes_logit_partials is takes
+    if not takes:
+        with pytest.raises(ValueError, match="partials"):
+            select_experts(
+                hidden_states=torch.empty((3, 4), dtype=torch.float32),
+                router_logits=RouterLogitPartials(torch.zeros((4, 3, 8))),
+                topk_config=config,
+            )
+
+
+def test_bypassed_routing_refuses_logit_partials() -> None:
+    topk = TopK(
+        top_k=2, output_format=TopKOutputFormat.BYPASSED, router_bias_space="score"
+    )
+    with pytest.raises(ValueError, match="whole router logits"):
+        topk(
+            torch.empty((3, 4)),
+            RouterLogitPartials(torch.zeros((4, 3, 8), dtype=torch.float32)),
+        )
 
 
 def _reference_torch_router_topk(

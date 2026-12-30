@@ -31,13 +31,14 @@
   "cases": [
     {
       "id": "glm54.moe.apply/c16-decode",
-      "comparison_epoch": 1,
+      "comparison_epoch": 2,
       "measurement_blocks": 50,
       "definition": {
         "family": "moe",
         "mode": "apply",
         "parameters": {
-          "tokens": 40
+          "tokens": 40,
+          "defer_topk_reduce": true
         },
         "cold_cache": true,
         "seed": 5430
@@ -49,13 +50,14 @@
     },
     {
       "id": "glm54.moe.apply/c32-decode",
-      "comparison_epoch": 1,
+      "comparison_epoch": 2,
       "measurement_blocks": 50,
       "definition": {
         "family": "moe",
         "mode": "apply",
         "parameters": {
-          "tokens": 96
+          "tokens": 96,
+          "defer_topk_reduce": true
         },
         "cold_cache": true,
         "seed": 5431
@@ -63,6 +65,42 @@
       "policy": {
         "max_regression_relative": 0.05,
         "max_regression_absolute_us": 3.0
+      }
+    },
+    {
+      "id": "glm54.moe.apply/small-turn",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "moe",
+        "mode": "apply",
+        "parameters": {
+          "tokens": 1792
+        },
+        "cold_cache": true,
+        "seed": 5432
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 10.0
+      }
+    },
+    {
+      "id": "glm54.moe.apply/full-chunk",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "moe",
+        "mode": "apply",
+        "parameters": {
+          "tokens": 8192
+        },
+        "cold_cache": true,
+        "seed": 5433
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 10.0
       }
     }
   ]

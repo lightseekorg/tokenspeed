@@ -32,17 +32,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("dim", [128, 256])
 @pytest.mark.parametrize("host", [False, True], ids=["hbm", "host-numa"])
 @pytest.mark.parametrize("layout", ["canonical", "packed"])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
-def test_group_gather_across_dedup_threshold(host, layout, index_dtype):
-    """Check strided IDs, collisions, long runs and warmup in both directions."""
+def test_group_gather_across_dedup_threshold(dim, host, layout, index_dtype):
+    """Check strided IDs, collisions, runs, and warmup in both directions."""
     threshold = (
         triton_host_gather._GROUP_HOST_DEDUP_MIN_ROWS
         if host
         else triton_host_gather._GROUP_HBM_DEDUP_MIN_ROWS
     )
-    table = torch.randint(0, 256, (257, 264), device="cuda", dtype=torch.uint8)
+    row_bytes = dim + dim // 32
+    table = torch.randint(0, 256, (257, row_bytes), device="cuda", dtype=torch.uint8)
     columns = 24
     n = (threshold + columns - 1) // columns
     ids = torch.randint(
@@ -93,10 +95,12 @@ def test_group_gather_across_dedup_threshold(host, layout, index_dtype):
     )
 
 
-def test_group_gather_replay_changes_bucket_owners():
+@pytest.mark.parametrize("dim", [128, 256])
+def test_group_gather_replay_changes_bucket_owners(dim):
     """Replay with different IDs and positions beyond a 2 GiB table offset."""
-    rows = (1 << 31) // 264 + 4
-    table = torch.empty((rows, 264), device="cuda", dtype=torch.uint8)
+    row_bytes = dim + dim // 32
+    rows = (1 << 31) // row_bytes + 4
+    table = torch.empty((rows, row_bytes), device="cuda", dtype=torch.uint8)
     table[-4:].random_(0, 255)
     ids = torch.full((2048, 24), rows - 1, dtype=torch.int32, device="cuda")
 

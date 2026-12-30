@@ -250,6 +250,86 @@
         "max_regression_relative": 0.05,
         "max_regression_absolute_us": 1.0
       }
+    },
+    {
+      "id": "glm54.gemm.mm/small-turn-qkv_a",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 1792,
+          "N": 2624,
+          "K": 6144
+        },
+        "cold_cache": true,
+        "seed": 5446
+      },
+      "policy": {
+        "max_regression_relative": 0.1,
+        "max_regression_absolute_us": 3.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/small-turn-o_proj",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 1792,
+          "N": 6144,
+          "K": 2048
+        },
+        "cold_cache": true,
+        "seed": 5447
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 3.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/full-chunk-qkv_a",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 8192,
+          "N": 2624,
+          "K": 6144
+        },
+        "cold_cache": true,
+        "seed": 5448
+      },
+      "policy": {
+        "max_regression_relative": 0.1,
+        "max_regression_absolute_us": 3.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/full-chunk-o_proj",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 8192,
+          "N": 6144,
+          "K": 2048
+        },
+        "cold_cache": true,
+        "seed": 5449
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 3.0
+      }
     }
   ]
 }

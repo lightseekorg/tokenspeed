@@ -227,9 +227,11 @@ the call and counts the mapped ids into its load counters afterwards.
 With online EPLB, V4.1 MegaMoE stages logical top-k IDs directly into its
 symmetric buffer. The input staging kernel hashes the local token row to a
 replica and increments its physical slot counter for live recording rows.
-Only the first hidden-dimension tile handles routes. Short sampling windows
-use a device flag, and CUDA graph replay reads the current replica tables
-and row mask at stable addresses.
+When staging activations for fewer than 64 rows, the first hidden-dimension
+tile also handles routing. For 64 or more rows, a dedicated column of CTAs
+handles routing so replica lookups can overlap FP8 quantization. Short
+sampling windows use a device flag, and CUDA graph replay reads the current
+replica tables and row mask at stable addresses.
 
 `block_scaled_topk` takes the layer's `ExpertDispatch` and makes the same
 choice inside its own launch: the tables are constant within a forward, so it
@@ -325,9 +327,9 @@ MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
 SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply` and its FP16 variant) also
 serve SM100 through SM107, from the same SM107 build.
 
-With precomputed routes, the SiTU kernel plans the routes in the launch that
-quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
-runs only the expert GEMMs from that routing slot
+With precomputed routes, the SiTU kernel plans the routes beside the MXFP8
+quantize of its input (`triton_mxfp8_quantize_routing`), and FlashInfer runs
+only the expert GEMMs from that routing slot
 (`trtllm_fp4_block_scale_routed_moe(routing_metadata=...)`). The slot holds
 what FlashInfer's routing kernel would write, with each expert's routes in
 token order; the expert outputs and their combination do not depend on that
@@ -342,12 +344,18 @@ keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
 512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
 for its predecessor first and releases the expert GEMMs only once every
 program's stores are visible, since they read the tile metadata before their
-own wait. On SM107, a Kimi K3 TP8
-expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
-128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
-launch replaces 8.0 or 9.6 us of quantize and routing kernels. At 1,024 and
-2,048 rows, two and four histogram passes, it takes 8.0 and 17.3 us against
-13.7 and 20.6 us.
+own wait. The plan programs come first in the launch's grid, so they run
+beside the quantize programs. Up to 16,384 routes each plan program counts all
+routes itself in 8,192-route histogram passes, two at 1,024 rows at top-16.
+Past 16,384 routes a count launch first histograms each 2,048-route slice
+once; each plan program sums those slice counts and histograms only its own
+slice's routes before its tokens. On SM107, for a Kimi K3 TP8 expert call (896
+experts, top-16, 3,584-wide latent) under graph replay, quantizing and planning
+take 3.8, 6.2 and 9.8 us at 512, 1,024 and 2,048 rows, the last with its count
+launch, against 11.0, 13.7 and 20.5 us of FlashInfer's quantize and routing
+kernels. Its quantize programs alone take 4.9 us at 2,048 rows, against 3.2 us
+for FlashInfer's standalone quantize, since they run at the register count of
+the plan they share a kernel with.
 
 The SiTU kernel also takes its MXFP8 input prequantized: E4M3 rows of the
 padded width and their linear E8M0 scale bytes, from the plan's
@@ -1109,6 +1117,20 @@ without shared-expert TP; EP routing/quantization and the shared down projection
 keep their owners. Smaller shapes and shared-expert TP retain their
 paths.
 
+`try_latent_moe_route_projections` serves callers whose shared experts read
+other rows than the router, as under attention DP with TP: the shared experts
+project the replica's rows, the router and the routed latent this rank's slice.
+The router and routed weights are consecutive rows of one tensor (packed at
+construction), and `torch_mm_latent_route_input` (NVIDIA) projects them with one FP32-out
+cuBLAS GEMM, then one Triton pass (`_triton/route_split.py`) writes the
+contiguous FP32 logits and rounds the latent once. It serves past
+`BF16_GEMM_MAX_M` rows, where the router and the latent leave their own small-M
+kernels. With weights cold in L2 the packed path took 12.8-17.4 us at 48-224 rows
+and 13.8 us at 256, against 14.3-21.4 and 23.8 us for the separate projections,
+and tied them from 1536 rows up (a 212-SM GPU, CUDA graphs). Kimi-K3 takes it in
+decode forwards only: at prefill widths it only ties, and its FP32 rows of every
+token would stay in the startup allocator cache.
+
 The programs are JIT-built through FlashInfer's toolchain like the Kimi-K3
 router and do not depend on the FlashInfer package shipping its experimental
 kernel sources (release wheels omit them). Prepare/warm up before graph capture;
@@ -1649,3 +1671,18 @@ bias space for Nano).
 `logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
 selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
 feature so kernels that implement only `"score"` are excluded automatically.
+
+## Router logit partials
+
+`moe_topk(..., score_function="sigmoid")`, `select_experts` and `TopK` also
+take `RouterLogitPartials` (from `tokenspeed_kernel.ops.gemm`): contiguous FP32
+`[slices, tokens, experts]` partial sums of the router logits over K slices.
+Kernels declaring the `logit_partials` feature, the Triton minimax and packed
+K3 top-k, add a row's partials in slice order as they load it: the same FP32
+additions as `partials[0] + partials[1] + ...`, so ids and weights equal those
+of the summed logits bit for bit. The slice count is a runtime argument, so
+no row count compiles a new variant. Routes that read whole logits (softmax,
+grouped or sink routing, expert-id maps, in-kernel routing) refuse partials,
+and `select_experts` returns no `router_logits` for them. Callers check
+`sigmoid_bias_topk_takes_logit_partials()` before projecting partials: an
+override that pins a kernel without the feature keeps the whole logits.

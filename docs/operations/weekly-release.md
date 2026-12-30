@@ -1,12 +1,12 @@
 <a id="biweekly-releases"></a>
 # Publish and recover releases
 
-Use this guide to publish nightly, biweekly, scheduler, and MLA releases and to
-recover interrupted publication runs.
+Use this guide to publish nightly, biweekly, scheduler, MLA, and FutureTensor
+releases and to recover interrupted publication runs.
 
 ## Prerequisites
 
-For biweekly, scheduler, and MLA releases, configure `LIGHTSEEK_BOT_TOKEN` for
+For biweekly, scheduler, MLA, and FutureTensor releases, configure `LIGHTSEEK_BOT_TOKEN` for
 the `lightseek-bot` account with repository and workflow access. For biweekly
 releases, also configure the existing `DOCKERHUB_USERNAME` variable and
 `DOCKERHUB_TOKEN` secret. Component workflows continue to use the `pypi`
@@ -302,3 +302,45 @@ To recover a failed publication:
 Do not start a new release to retry publication. An interrupted MLA release can
 block biweekly preflight until the dependency stage completes. Pinned release
 branches remain for recovery.
+
+<a id="futuretensor-releases"></a>
+## Publish a FutureTensor release
+
+To start a FutureTensor release:
+
+1. In GitHub Actions, open **FutureTensor release pipeline**, and then select
+   **Run workflow**.
+2. Select `main`.
+3. Optional: In **version**, enter a stable version greater than both the source
+   and published versions. Leave it blank to increment the greater version's
+   patch.
+4. Select **Run workflow**, wait for the run to finish, and then confirm that
+   both stages succeed.
+
+The workflow completes these stages in order:
+
+1. Bump `tokenspeed-futuretensor/pyproject.toml` through a signed metadata PR.
+2. Run the existing FutureTensor publisher at that exact merged commit on a
+   pinned branch. It builds the `futuretensor` distribution and its
+   `tokenspeed-futuretensor` compatibility distribution, publishes both to PyPI
+   and the `futuretensor-v<version>` wheelhouse release, and waits for the
+   source provenance, artifact hashes, and both pip indexes to match.
+
+The metadata PR merges without waiting for main or PR CI, using the same bot
+exemption and exact-diff lease as the scheduler and MLA pipelines. Publication
+checks remain mandatory. The three pipelines share a concurrency group and the
+existing token and publisher.
+
+### Recover a FutureTensor release
+
+If publication fails, recover the recorded run instead of starting a new release:
+
+1. Inspect the recorded child run and repair the failure.
+2. In **FutureTensor release pipeline**, select **Re-run failed jobs**.
+
+The `weekly-state-futuretensor-*` artifacts retain the reserved version, PRs,
+pinned source, and publisher run. A rerun never dispatches the publisher again.
+Start a new pipeline only for a new release, not to recover a partial one. Pinned
+FutureTensor release branches remain available for recovery. If `main` moves
+after the pipeline records a metadata PR's base, or someone edits the PR, manual
+resolution is required. A rerun does not rebase or overwrite the recorded PR.
