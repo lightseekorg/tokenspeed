@@ -483,6 +483,17 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         """
         self.advance_draft_forward_metadata(frontier)
 
+    def fused_block_length_buffers(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """The per-position and optional per-request targets for fused DFLASH.
+
+        A leaf opts in only if broadcasting the clamped end to these buffers
+        covers every effect of its block length update. Other leaves keep
+        their own update, including any scheduling or sharding metadata.
+        """
+        return None
+
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         """DFLASH: broadcast each request's block-end length to its
         ``block_decode_expansion`` materialized entries (uniform, non-causal),

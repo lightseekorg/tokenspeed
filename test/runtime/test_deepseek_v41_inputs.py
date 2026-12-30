@@ -1117,7 +1117,7 @@ def test_executor_input_capacity_covers_decode_capture(
             runner,
             None,
             SimpleNamespace(arena=SimpleNamespace(runtime_contract=None)),
-            None,
+            SimpleNamespace(request_ends_buf=torch.zeros(4, dtype=torch.int32)),
             None,
             None,
             None,

@@ -41,6 +41,8 @@ from tokenspeed_kernel.ops.metadata import (
     advance_accepted_frontier,
     expand_block_table_rows,
     fuses_admission_rows,
+    load_decode_window,
+    publish_point_window,
     stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramNextInputs, commit_ngram_inputs
@@ -487,6 +489,9 @@ def drafter_accept_lengths(
     Returns:
         A new ``[bs]`` tensor.
     """
+    bs = accept_lengths.shape[0]
+    if decode_requests.indices(bs) == (0, bs, 1):
+        return accept_lengths.clamp_min(1)
     lengths = accept_lengths.clone()
     lengths[decode_requests].clamp_(min=1)
     return lengths
@@ -872,9 +877,7 @@ class ModelExecutor:
             # Per row of a forward (sized like InputBuffers.max_bs), whether
             # the device ended its request, and with a complete decode state:
             # the control plane's word for publishing a request's state.
-            self.request_ends = torch.zeros(
-                max_bs, dtype=torch.int32, device=self.device
-            )
+            self.request_ends = sampling_backend.request_ends_buf[:max_bs]
         # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
         self.nan_guard = NanGuard.create(
             config.enable_nan_detection,
@@ -1680,6 +1683,30 @@ class ModelExecutor:
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)
 
+    def _warmup_input_windows(self, padding_slots: torch.Tensor) -> None:
+        """Warm the launches that pass drafted windows between forwards."""
+        windows = self.runtime_states.future_input_map
+        if self.config.prefill_only:
+            # Its first completed prompt publishes a proposal outside the
+            # prefill graph, and no decode warmup reaches that launch.
+            if self.runtime_states.point_proposals:
+                publish_point_window(
+                    torch.zeros_like(padding_slots),
+                    torch.zeros_like(windows[:1]),
+                    torch.zeros_like(windows[:1]),
+                    torch.zeros_like(windows[:1, 1:]),
+                    torch.zeros((1,), dtype=torch.bool, device=windows.device),
+                )
+            return
+        if self.input_buffers.ngram_previous_tokens_buf is None:
+            load_decode_window(
+                padding_slots,
+                windows,
+                torch.empty_like(windows[:1]),
+                input_vocab_size=self.runtime_states.input_vocab_size,
+                vocab_size=self.runtime_states.vocab_size,
+            )
+
     def _warmup_runtime_and_scheduler_kernels(self) -> None:
         """Warm the kernels the dummy forwards never reach.
 
@@ -1750,6 +1777,7 @@ class ModelExecutor:
         padding_slots = torch.full(
             (1,), padding_index, dtype=torch.int64, device=device
         )
+        self._warmup_input_windows(padding_slots)
         decode_widths = {1}
         if self.drafter is not None:
             decode_widths.add(self.drafter.spec_num_tokens)
@@ -3838,10 +3866,13 @@ class ModelExecutor:
                     output_tokens, output_lengths
                 )
                 if packed is not None:
-                    output_tokens, output_lengths = packed
+                    output_tokens, output_lengths, request_ends = packed
                 else:
                     output_tokens = output_tokens.to("cpu", non_blocking=True)
                     output_lengths = output_lengths.to("cpu", non_blocking=True)
+                    request_ends = self.request_ends.to("cpu", non_blocking=True)
+                # Every row as the stop conditions and the commit left it.
+                output_request_ends = request_ends[:bs]
 
                 if output_logprobs is not None:
                     output_logprobs = output_logprobs.to("cpu", non_blocking=True)
@@ -3860,10 +3891,6 @@ class ModelExecutor:
                     else self.nan_guard.flags_with_invalid_drafts(
                         invalid_drafts, num_extends
                     )
-                )
-                # Every row as the stop conditions and the commit left it.
-                output_request_ends = self.request_ends[:bs].to(
-                    "cpu", non_blocking=True
                 )
 
                 copy_event = self.device_module.Event()
