@@ -107,6 +107,9 @@ class TreeSpec:
         ]  # bit 63 is the sign
         self.chain_mask = torch.tensor(chain_mask, dtype=torch.int64, device=device)
         self.mask_buf = self.chain_mask.repeat(max_bs)
+        # Whether the target's attention verifies a batch's leading rows per
+        # request packed (``packed_tree_verify_supported``), once bound.
+        self.packed_tree_verify_supported = False
 
     @property
     def num_nodes(self) -> int:
