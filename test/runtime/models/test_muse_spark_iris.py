@@ -139,6 +139,42 @@ def _muse_boundary_norms(device):
     return post_norm, pre_norm
 
 
+def test_cached_fp8_exchange_warmup(monkeypatch):
+    pytest.importorskip("iris")
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
+
+    from tokenspeed.runtime.models import muse_spark
+
+    # Exercise the real ownership limits without allocating a symmetric heap.
+    state = MuseIrisState.__new__(MuseIrisState)
+    state.world_size = 4
+    state.row_boundary_supported = True
+    state.owned_route_max_rows = 8192
+    state.all_reduce = SimpleNamespace(
+        producer_direct_max_numel=16384 * 8192,
+        producer_pull=SimpleNamespace(scratch=torch.empty(4096, 8192, device="meta")),
+    )
+    layer = SimpleNamespace(self_attn=SimpleNamespace(owned_output_proj=object()))
+    owner = SimpleNamespace(
+        model=SimpleNamespace(iris_state=state, layers=[layer]),
+        mapping=SimpleNamespace(moe=SimpleNamespace(tp_size=1)),
+    )
+    warm = muse_spark.MuseSparkForConditionalGeneration.extra_extend_warmup_rows
+    args = muse_spark.global_server_args_dict
+    monkeypatch.setitem(args, "prefill_collective_payload", "bf16")
+    fp8 = torch.float8_e4m3fn
+    assert warm(owner, 8192, fp8) == ()
+    assert warm(owner, 8224, fp8) == (8192,)
+    assert warm(owner, 16384, fp8) == ()
+    assert warm(owner, 16448, fp8) == (8192,)
+    assert warm(owner, 8224, torch.bfloat16) == ()
+
+    owner.mapping.moe.tp_size = 4
+    assert warm(owner, 16384, fp8) == (8192,)
+    monkeypatch.setitem(args, "prefill_collective_payload", "int8-block16")
+    assert warm(owner, 8224, fp8) == ()
+
+
 def _prepare_muse_backend(
     world_size, projection, moe, *, expert_tp_size, max_num_tokens=8192
 ):
@@ -956,9 +992,11 @@ def _muse_tp_owned_forward_worker(
     if quantized:
         from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
             gluon_rmsnorm_mxfp4_packet_gfx950,
+            iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs,
         )
 
         packet = gluon_rmsnorm_mxfp4_packet_gfx950
+        fused = iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs
     if down_columns:
         # Exercise the wider sort and a partial last shard beyond 8192 rows.
         sizes += (capacity - 1,)
@@ -1035,13 +1073,13 @@ def _muse_tp_owned_forward_worker(
             # input gather's ahead of the waiting column-split exchange).
             assert state.can_skip_owned_exit_waits(rows)
             if quantized:
-                # Startup must warm the producer even if graph capture never
-                # reaches the owned-row window.
+                # EP4 folds top-k into the gather up to 128 rows per rank.
+                producer = fused if world_size == 4 and rows <= 512 else packet
                 with assert_no_triton_compile(
-                    packet
+                    producer
                 ), _utils.recorded_triton_launches() as launches:
                     exit_free = run_owned(exit_wait=False).clone()
-                assert launches.count(packet.fn.__name__) == 1
+                assert launches.count(producer.fn.__name__) == 1
             else:
                 exit_free = run_owned(exit_wait=False).clone()
             # The waiting run's first collective also closes whatever source

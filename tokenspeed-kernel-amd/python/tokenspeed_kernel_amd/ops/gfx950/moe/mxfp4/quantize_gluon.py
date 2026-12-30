@@ -160,6 +160,18 @@ def _mxfp4_store_cdna4_scale(
 
 
 @gluon.jit
+def _normalize_rms_row(values, width: gl.constexpr, eps):
+    variance = gl.sum(values * values, axis=0) / width
+    return values * gl.rsqrt(variance + eps)
+
+
+@gluon.jit
+def _quantize_weighted_mxfp4_row(values, weight):
+    values *= weight
+    return _mxfp4_quantize_tile_in_layout(values.reshape((1, values.shape[0])))
+
+
+@gluon.jit
 def _rmsnorm_mxfp4_row(
     x_ptr,
     weight_ptr,
@@ -177,14 +189,10 @@ def _rmsnorm_mxfp4_row(
         mask=valid,
         other=0.0,
     ).to(gl.float32)
-    variance = gl.sum(values * values, axis=0) / width
-    values *= gl.rsqrt(variance + eps)
+    values = _normalize_rms_row(values, width, eps)
     weight = gl.load(weight_ptr + offsets, mask=valid, other=0.0).to(gl.float32)
     weight = (weight + weight_offset).to(gl.bfloat16).to(gl.float32)
-    values *= weight
-
-    values = values.reshape((1, BLOCK_K))
-    packed, scale_byte = _mxfp4_quantize_tile_in_layout(values)
+    packed, scale_byte = _quantize_weighted_mxfp4_row(values, weight)
     packed_rows = gl.arange(
         0,
         1,

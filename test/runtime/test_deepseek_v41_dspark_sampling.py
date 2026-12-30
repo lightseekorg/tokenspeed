@@ -21,6 +21,9 @@
 """DSpark samples directly into final proposal views with anchor columns."""
 
 import importlib.util
+import os
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -35,6 +38,11 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     dspark_greedy_workspace,
     sample_dspark_block_greedy,
 )
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=90, suite="runtime-1gpu", disabled_on_runners=["amd-*"])
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 
@@ -194,11 +202,22 @@ def _assert_inplace_graph_replay_matches_eager(
                     vocab,
                     output,
                 )
-            # Reuse one graph as slots switch between direct writes and
-            # filters. Poison destinations to catch leftover values.
-            for top_k, top_p in [(-1, 1.0), (12, 0.9), (1, 1.0), (-1, 0.95)]:
-                ws.pools.top_k[slots] = (1 << 30) if top_k == -1 else top_k
-                ws.pools.top_p[slots] = top_p
+            # Reuse one graph as slots switch between direct writes, mixed
+            # batches, and filters. Poison destinations to catch leftovers.
+            transitions = [
+                ([1 << 30] * 4, [1.0] * 4, False),
+                ([12] * 4, [0.9] * 4, True),
+                ([1] * 4, [1.0] * 4, False),
+                ([1, 1 << 30, 12, 1 << 30], [1.0, 1.0, 0.9, 1.0], True),
+                ([1 << 30] * 4, [0.95] * 4, True),
+            ]
+            for ks, ps, expect_filtered in transitions:
+                ws.pools.top_k[slots] = torch.tensor(
+                    ks, dtype=torch.int32, device="cuda"
+                )
+                ws.pools.top_p[slots] = torch.tensor(
+                    ps, dtype=torch.float32, device="cuda"
+                )
                 source_logits.normal_(generator=gen)
                 start_pos += 29
                 anchors.copy_((anchors + 5) % vocab)
@@ -208,6 +227,8 @@ def _assert_inplace_graph_replay_matches_eager(
                 with torch.cuda.stream(stream):
                     graph.replay()
                 stream.synchronize()
+                if ws.kernel_ws.any_filtered is not None:
+                    assert bool(ws.kernel_ws.any_filtered.item()) == expect_filtered
                 captured_tokens = captured.clone()
                 captured_probs = fused_draft_probs[write_slots].clone()
                 fused_draft_probs.fill_(-5.0)
@@ -239,10 +260,11 @@ def _assert_inplace_graph_replay_matches_eager(
                     rtol=0,
                 )
                 assert (fused_draft_probs[slots] == -5.0).all()
-                if top_k == 1:
-                    assert ((captured_probs > 0).sum(-1) == 1).all()
-                elif top_k == 12:
-                    assert ((captured_probs > 0).sum(-1) <= 12).all()
+                for row_idx, k_val in enumerate(ks):
+                    if k_val == 1:
+                        assert ((captured_probs[row_idx] > 0).sum(-1) == 1).all()
+                    elif k_val == 12:
+                        assert ((captured_probs[row_idx] > 0).sum(-1) <= 12).all()
                 torch.testing.assert_close(
                     captured_probs.sum(-1),
                     torch.ones_like(captured_probs[..., 0]),
@@ -418,7 +440,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     )
     assert torch.equal(tokens[1 : 1 + rows, 1:], ref_tokens[:, 1:])
 
-    # Verify the in-place bias accumulation path matches the read-only path.
+    # Verify the in-place bias accumulation path matches its exact reference.
     inplace_probs = torch.full_like(fused_draft_probs, -2.0)
     inplace_out = torch.full_like(output, -99)
     sample_dspark_block_sampled_inplace(
@@ -433,13 +455,46 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
         vocab,
         inplace_out,
     )
-    torch.testing.assert_close(
-        inplace_probs[write_slots],
-        fused_draft_probs[write_slots],
-        atol=2e-6,
-        rtol=2e-6,
+    uses_bf16_inplace_badd = (
+        base_dtype == torch.bfloat16
+        and ws.kernel_ws.draw_stats is not None
+        and has_cublaslt_gemm_nt()
     )
-    assert torch.equal(inplace_out, output)
+    if uses_bf16_inplace_badd:
+        bf16_ref_probs = torch.full_like(fused_draft_probs, -2.0)
+        bf16_ref_tokens = tokens[1 : 1 + rows].clone()
+        prev_bf16 = bf16_ref_tokens[:, 0].clamp(0, vocab - 1)
+        for step in range(block):
+            emb = markov.embedding(prev_bf16)
+            bias = torch.mm(emb, markov.projection.weight.T, out_dtype=torch.float32)
+            logits = (
+                (base_logits[:, step].float() + bias).to(torch.bfloat16)[:, :vocab]
+            ).contiguous()
+            sampled = torch.empty((rows,), dtype=torch.int32, device="cuda")
+            probabilities = backend.sample_dspark_proposals(
+                logits,
+                slots,
+                start_pos + 1 + (step + 1) * DRAFT_POS_HASH_MUL,
+                sampled,
+            )
+            bf16_ref_probs[:, step].index_copy_(0, write_slots, probabilities)
+            bf16_ref_tokens[:, step + 1].copy_(sampled)
+            prev_bf16 = sampled
+        torch.testing.assert_close(
+            inplace_probs[write_slots],
+            bf16_ref_probs[write_slots],
+            atol=2e-6,
+            rtol=2e-6,
+        )
+        assert torch.equal(inplace_out, bf16_ref_tokens[:, 1:])
+    else:
+        torch.testing.assert_close(
+            inplace_probs[write_slots],
+            fused_draft_probs[write_slots],
+            atol=2e-6,
+            rtol=2e-6,
+        )
+        assert torch.equal(inplace_out, output)
 
     fused_enabled = fused_topk_topp_available
     if numerics == "auto" and vocab >= 1024 and fused_enabled:
@@ -458,7 +513,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
         gen=gen,
         expect_readonly_stage1=(
             numerics == "auto"
-            and base_dtype == torch.float32
+            and base_dtype in (torch.float32, torch.bfloat16)
             and ws.kernel_ws.draw_stats is not None
             and has_cublaslt_gemm_nt()
         ),
@@ -526,3 +581,317 @@ def test_small_vocab_topk1_matches_fused_topk_topp_renorm():
     assert torch.equal(
         small_vocab.argmax(dim=-1), torch.tensor([17, 9, 0], device="cuda")
     )
+
+
+@dataclass(frozen=True)
+class _OuterInnerIfNodeFixture:
+    """Captured graph test inputs shared across outer renorm and inner DSpark.
+
+    Attributes:
+        vocab: Vocabulary size used by both outer renorm and DSpark sampling.
+        rows: Batch size of the captured decode step.
+        markov: Vanilla Markov projection fixture for DSpark block sampling.
+        ws: Preallocated DSpark sampled workspace bound to ``backend``.
+        slots: Request pool slot indices for active rows.
+        write_slots: Destination slot indices for recorded draft probabilities.
+        outer_source: Mutable source probabilities copied before outer renorm.
+        outer_probs: Working buffer mutated by outer ``fused_topk_topp_renorm``.
+        outer_top_ks: Top-k limits passed to outer ``fused_topk_topp_renorm``.
+        outer_top_ps: Top-p limits passed to outer ``fused_topk_topp_renorm``.
+        outer_ws: Scratch workspace for outer ``fused_topk_topp_renorm``.
+        source_logits: Mutable base logits copied into ``work_logits`` per step.
+        work_logits: Working logits buffer consumed in place by DSpark sampling.
+        start_pos: Per-row starting positions for Philox RNG sampling.
+        anchors: Per-row anchor token IDs for Markov lookahead.
+        draft_probs: Output buffer storing recorded DSpark proposal probs.
+        output: Output buffer storing sampled DSpark draft token IDs.
+    """
+
+    vocab: int
+    rows: int
+    markov: DSparkVanillaMarkov
+    ws: object
+    slots: torch.Tensor
+    write_slots: torch.Tensor
+    outer_source: torch.Tensor
+    outer_probs: torch.Tensor
+    outer_top_ks: torch.Tensor
+    outer_top_ps: torch.Tensor
+    outer_ws: torch.Tensor
+    source_logits: torch.Tensor
+    work_logits: torch.Tensor
+    start_pos: torch.Tensor
+    anchors: torch.Tensor
+    draft_probs: torch.Tensor
+    output: torch.Tensor
+
+
+def _build_outer_inner_if_node_fixture(
+    gen: torch.Generator,
+) -> _OuterInnerIfNodeFixture:
+    """Build fixture state for outer renorm and inner DSpark IF-node test."""
+    from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_workspace_size
+
+    from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+        dspark_sampled_workspace,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    vocab, rows, block, rank, pool_rows = 8256, 4, 2, 64, 10
+    embedding = VocabParallelEmbedding(vocab, rank, params_dtype=torch.bfloat16).to(
+        "cuda"
+    )
+    projection = ParallelLMHead(vocab, rank, params_dtype=torch.bfloat16).to("cuda")
+    with torch.no_grad():
+        embedding.weight.copy_(
+            (
+                torch.randint(
+                    -3, 4, (vocab, rank), device="cuda", generator=gen
+                ).float()
+                / 8.0
+            ).to(torch.bfloat16)
+        )
+        projection.weight.copy_(
+            (
+                torch.randint(
+                    -3, 4, projection.weight.shape, device="cuda", generator=gen
+                ).float()
+                / 8.0
+            ).to(torch.bfloat16)
+        )
+    markov = DSparkVanillaMarkov(embedding, projection)
+
+    backend = FlashInferSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="per-request",
+            logprob_order="torch",
+            max_bs=rows,
+            max_draft_tokens_per_req=block + 1,
+            max_req_pool_size=pool_rows - 1,
+            vocab_size=vocab,
+            device="cuda",
+            enable_packed_verify=False,
+        )
+    )
+    params = [
+        SamplingParams(temperature=1.0, top_k=12, top_p=0.9, seed=101),
+        SamplingParams(temperature=1.0, top_k=-1, top_p=0.85, seed=102),
+        SamplingParams(temperature=0.0, top_k=-1, top_p=1.0, seed=103),
+        SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, seed=104),
+    ]
+    for i, param in enumerate(params):
+        param.resolve_seed(f"outer-inner-{i}")
+        param.normalize(None)
+    slots_list = [2, 5, 7, 9]
+    write_slots_list = [1, 4, 6, 8]
+    backend.prepare_step(
+        [f"outer-inner-{i}" for i in range(rows)],
+        slots_list,
+        params,
+        block + 1,
+    )
+    slots = torch.tensor(slots_list, device="cuda", dtype=torch.int64)
+    write_slots = torch.tensor(write_slots_list, device="cuda", dtype=torch.int64)
+    ws = dspark_sampled_workspace(
+        max_rows=rows,
+        vocab_size=vocab,
+        rank=rank,
+        embed_dtype=embedding.weight.dtype,
+        pools=backend.speculative_sampling_pools(),
+        topk_topp_workspace_bytes=backend.dspark_topk_topp_workspace_size(rows, vocab),
+        renorm_probs=backend.renorm_dspark_probabilities,
+        device="cuda",
+    )
+    assert ws.kernel_ws.draw_stats is not None
+    assert ws.kernel_ws.any_filtered is not None
+    assert ws.topk_topp_ws is not None
+
+    outer_source = torch.softmax(
+        torch.randn((rows, vocab), device="cuda", generator=gen), dim=-1
+    )
+    source_logits = torch.randn(
+        (rows, block, projection.num_embeddings_per_partition),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=gen,
+    )
+    return _OuterInnerIfNodeFixture(
+        vocab=vocab,
+        rows=rows,
+        markov=markov,
+        ws=ws,
+        slots=slots,
+        write_slots=write_slots,
+        outer_source=outer_source,
+        outer_probs=torch.empty_like(outer_source),
+        outer_top_ks=torch.tensor(
+            [12, 1 << 30, 1, 1 << 30], dtype=torch.int32, device="cuda"
+        ),
+        outer_top_ps=torch.tensor(
+            [0.9, 0.85, 1.0, 1.0], dtype=torch.float32, device="cuda"
+        ),
+        outer_ws=torch.empty(
+            (fused_topk_topp_workspace_size(rows, vocab),),
+            dtype=torch.uint8,
+            device="cuda",
+        ),
+        source_logits=source_logits,
+        work_logits=torch.empty_like(source_logits),
+        start_pos=torch.tensor([17, 53, 97, 149], device="cuda", dtype=torch.int64),
+        anchors=torch.tensor([3, 19, 41, 83], device="cuda", dtype=torch.int32),
+        draft_probs=torch.full(
+            (pool_rows, block, vocab), -5.0, device="cuda", dtype=torch.float32
+        ),
+        output=torch.empty((rows, block), device="cuda", dtype=torch.int32),
+    )
+
+
+def _assert_outer_inner_transition_matches_eager(
+    fx: _OuterInnerIfNodeFixture,
+    graph: torch.cuda.CUDAGraph,
+    stream: torch.cuda.Stream,
+    run_step,
+    captured: torch.Tensor,
+    gen: torch.Generator,
+    ks: list[int],
+    ps: list[float],
+    expect_filtered: bool,
+) -> None:
+    """Replay one filter transition and compare graph outputs against eager."""
+    fx.ws.pools.top_k[fx.slots] = torch.tensor(ks, dtype=torch.int32, device="cuda")
+    fx.ws.pools.top_p[fx.slots] = torch.tensor(ps, dtype=torch.float32, device="cuda")
+    fx.outer_source.copy_(
+        torch.softmax(
+            torch.randn((fx.rows, fx.vocab), device="cuda", generator=gen), dim=-1
+        )
+    )
+    fx.source_logits.normal_(generator=gen)
+    fx.start_pos.add_(31)
+    fx.anchors.copy_((fx.anchors + 11) % fx.vocab)
+    fx.draft_probs.fill_(-5.0)
+    fx.ws.kernel_ws.probs.fill_(float("nan"))
+
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+
+    assert bool(fx.ws.kernel_ws.any_filtered.item()) == expect_filtered
+    captured_outer = fx.outer_probs.clone()
+    captured_tokens = captured.clone()
+    captured_draft_probs = fx.draft_probs[fx.write_slots].clone()
+
+    fx.draft_probs.fill_(-5.0)
+    eager_tokens = torch.empty_like(captured_tokens)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run_step(eager_tokens)
+    stream.synchronize()
+
+    torch.testing.assert_close(captured_outer, fx.outer_probs, atol=0, rtol=0)
+    assert torch.equal(captured_tokens, eager_tokens)
+    torch.testing.assert_close(
+        captured_draft_probs,
+        fx.draft_probs[fx.write_slots],
+        atol=0,
+        rtol=0,
+    )
+
+
+def test_outer_fused_topk_topp_and_inner_dspark_if_node_in_same_cuda_graph(
+    monkeypatch,
+):
+    """Outer fused_topk_topp_renorm and inner IF-node DSpark capture coexist.
+
+    Reproduces the full decode CUDA graph sequence where target verification
+    calls ``fused_topk_topp_renorm`` in the outer graph (forking onto the
+    per-device side stream) before DSpark calls ``fused_topk_topp_renorm``
+    inside a conditional IF node. Both ``any_filtered=False`` and
+    ``any_filtered=True`` replays must match eager execution exactly.
+    """
+    from tokenspeed_kernel.ops.sampling import capturing_cuda_graph_for_if_node
+    from tokenspeed_kernel.ops.sampling.cuda import (
+        fused_topk_topp_available,
+        fused_topk_topp_renorm,
+    )
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+        sample_dspark_block_sampled_inplace,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if not current_platform().is_nvidia or not fused_topk_topp_available:
+        pytest.skip("requires NVIDIA CUDA with fused_topk_topp extension")
+    try:
+        _ = torch.cuda.CUDAGraph.get_currently_capturing_graph
+        _ = torch.cuda.CUDAGraph.begin_capture_to_if_node
+        _ = torch.cuda.CUDAGraph.end_capture_to_conditional_node
+    except AttributeError:
+        pytest.skip("requires PyTorch CUDA graph conditional IF-node API")
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "standard"
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(79)
+    fx = _build_outer_inner_if_node_fixture(gen)
+
+    def run_step(out_tokens: torch.Tensor) -> torch.Tensor:
+        fx.outer_probs.copy_(fx.outer_source)
+        fused_topk_topp_renorm(
+            fx.outer_probs,
+            fx.outer_top_ks,
+            fx.outer_top_ps,
+            workspace=fx.outer_ws,
+            out=fx.outer_probs,
+            in_place_skip=True,
+        )
+        fx.work_logits.copy_(fx.source_logits)
+        return sample_dspark_block_sampled_inplace(
+            fx.work_logits,
+            fx.anchors,
+            fx.markov,
+            fx.slots,
+            fx.write_slots,
+            fx.start_pos,
+            fx.draft_probs,
+            fx.ws,
+            fx.vocab,
+            out_tokens,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run_step(fx.output)
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            assert capturing_cuda_graph_for_if_node(fx.work_logits.device) is not None
+            captured = run_step(fx.output)
+
+        transitions = [
+            ([1 << 30] * fx.rows, [1.0] * fx.rows, False),
+            ([12, 1 << 30, 1, 1 << 30], [0.9, 0.85, 1.0, 1.0], True),
+            ([1] * fx.rows, [1.0] * fx.rows, False),
+            ([1 << 30] * fx.rows, [0.85] * fx.rows, True),
+            ([16] * fx.rows, [0.9] * fx.rows, True),
+            ([1 << 30] * fx.rows, [1.0] * fx.rows, False),
+        ]
+        for ks, ps, expect_filtered in transitions:
+            _assert_outer_inner_transition_matches_eager(
+                fx, graph, stream, run_step, captured, gen, ks, ps, expect_filtered
+            )
+    finally:
+        stream.synchronize()
+        graph.reset()

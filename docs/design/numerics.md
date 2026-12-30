@@ -627,6 +627,14 @@ exact conversion) instead of materializing an fp32 copy of the `[rows, vocab]`
 tensor first; because both paths go through the one function, whatever
 rounding the kernel applies is applied to both.
 
+A request can also name its own token ids per prompt position
+(`token_ids_logprob_rows`, `torch` order only). In a forward with such ids
+each chunk of the prompt loop computes that log-softmax once and hands the
+tensor to `gather_token_logprobs_torch` and `top_token_logprobs` in place of
+their own; the prompt logprob, the top-k and the named ids are all read from
+it, so the value at a position's actual next token is its prompt logprob bit
+for bit.
+
 Under TP with a vocabulary-parallel LM head, the triton sampler's top-k
 routes keep the sampled rows as each rank's vocabulary shard
 (`SampledVocabShard`): every rank selects its shard's candidates and gathers
@@ -653,14 +661,20 @@ capture and uses HCCL for the reduction. Full-vocabulary callers retain the
 ordinary gather, dtype, and sampling arithmetic described in the preceding
 paragraphs.
 
-Outside bitwise envelopes, dense FlashInfer block and synthetic verification
+Outside bitwise envelopes, FlashInfer block, synthetic, and eligible deferred
+standard chain verification (two to eight draft tokens without output logprobs)
 can reuse the FP32 softmax for unfiltered target rows when fused filtering is
 available and the vocabulary has at least 65,536 tokens. This skips a second
 FP32 sum and scale, so rounding can change a draw at a probability boundary
-even with a fixed seed. Greedy rows use the lowest ID with a maximal logit.
-Filtered stochastic rows retain their usual Top-K and Top-P normalization.
-Standard chain verification keeps the second normalization for residual
-sampling, as do bitwise envelopes for every verification method.
+even with a fixed seed. With `enable_output_logprobs`, standard chain
+verification stays on the materialized renormalized path, while block and
+synthetic verification still reuse the FP32 softmax for unfiltered rows. Greedy
+rows use the lowest ID with a maximal logit. Filtered stochastic rows retain
+their usual Top-K and Top-P normalization. Deferred standard chain verification
+falls back to the target distribution if FP32 rounding leaves zero positive
+residual mass after rejection, matching block verification so a rejected row
+never emits a masked token. Materialized standard chain verification and
+bitwise envelopes keep the second normalization for every verification method.
 
 Sampled DSpark drafts can record greedy and unfiltered proposals directly
 when the fused filter skips those rows. With direct recording on the CUDA

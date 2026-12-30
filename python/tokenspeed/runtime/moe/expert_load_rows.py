@@ -67,6 +67,28 @@ class ExpertLoadRowMask:
         self.mask: torch.Tensor | None = None
         # Optional device scalar shared by every captured layer of this bank.
         self.recording_enabled: torch.Tensor | None = None
+        # Host mirror of ``recording_enabled`` updated by
+        # ``set_recording_enabled`` so uncaptured forwards can skip load
+        # recording outside the active window without a device sync.
+        self._recording_window_closed: bool = False
+
+    @property
+    def is_recording_window_closed(self) -> bool:
+        """Whether the windowed recording gate was explicitly closed on host."""
+        return self._recording_window_closed
+
+    def set_recording_enabled(self, enabled: bool) -> None:
+        """Toggle the windowed recording gate on device and mirror it on host.
+
+        Args:
+            enabled: Whether forwards should count routed physical experts into
+                the load counters.
+        """
+        if self.recording_enabled is None:
+            raise RuntimeError("expert load recording window is not enabled")
+        flag = bool(enabled)
+        self.recording_enabled.fill_(flag)
+        self._recording_window_closed = not flag
 
     @property
     def max_rows(self) -> int:
@@ -203,11 +225,15 @@ class LayerExpertLoad:
         ``-1`` marks zero-expert and masked routes; filler rows are not
         routes either. A single fused kernel update honors both the live-row
         mask and optional ``recording_enabled`` gate while staying
-        graph-capturable.
+        graph-capturable. Uncaptured forwards skip the launch entirely when the
+        windowed gate was closed through ``set_recording_enabled(False)``.
 
         Args:
             topk_ids: ``[rows, top_k]`` physical ids of this layer's routing.
         """
+        capturing = topk_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+        if not capturing and self.rows.is_recording_window_closed:
+            return
         record_expert_load(
             topk_ids,
             self.rows.rows(topk_ids.shape[0]),

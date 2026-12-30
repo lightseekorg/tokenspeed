@@ -294,7 +294,11 @@ def test_mhc_apply_pre_fp8_selects_gfx1250_kernel() -> None:
             residual=dense_tensor_format(torch.bfloat16),
             pre=dense_tensor_format(torch.float32),
         ),
-        traits={"buffer_offsets_fit_int32": True, "hc_mult": 4},
+        traits={
+            "buffer_offsets_fit_int32": True,
+            "hc_mult": 4,
+            "scale_layout": "canonical",
+        },
     )
     assert kernel.name == "gluon_mhc_apply_pre_fp8_group32_gfx1250"
 
