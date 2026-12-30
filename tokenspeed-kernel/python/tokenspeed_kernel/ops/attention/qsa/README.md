@@ -570,11 +570,13 @@ the copied pages. Page, slot and row offsets are 64-bit. Request and slot
 counts and the table and slot-row strides opt out of scalar specialization;
 the page size, slot width and PDL are compile-time.
 
-On SM107 with twelve query heads per KV head over two KV heads,
-`qsa_prefill_reads_fp8_cache` holds and the runtime skips the scratch: its
-large target prefills with logical selections use the six-query kernel
-described in the following section. The physical-slot route on the same FP8
-cache uses the unregistered `cute_dsl_blackwell_qsa_sparse_attention_prefill`
+On SM107 with eight or twelve query heads per KV head over two KV heads,
+`qsa_prefill_reads_fp8_cache` selects direct cache reads. For automatic
+selection, `prefer_qsa_block_prefill` also checks the query dtype and the
+union builder's fixed layout and respects sparse-attention overrides.
+Large target prefills with logical selections use the six-query kernel
+described below. With twelve query heads per KV head the physical-slot
+route on the same FP8 cache uses the unregistered `cute_dsl_blackwell_qsa_sparse_attention_prefill`
 (`prefill=True`). That prefill tactic keeps three FP8 copies in flight and
 computes the 0-3 token private tail on the otherwise idle MMA warp as a
 separate FP32 partial, which the epilogue merges exactly as the BF16 path
