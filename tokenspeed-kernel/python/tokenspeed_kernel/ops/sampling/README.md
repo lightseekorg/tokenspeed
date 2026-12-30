@@ -40,11 +40,16 @@ inclusive FP32 threshold, preserving all ties. The bitmap reuses the last-pass
 output buffer. Unaligned inputs, incomplete 4096-value words and
 uncut rows are processed without pruning.
 
-One 128-thread block per Top-P row computes the normalization factor, skipping
-only groups proved empty. Separate blocks then write every output position,
-including zeros. Both kernels use the same row predicate. The reduction
-preserves per-thread FP32 addition order even when summing small retained
-values first would change the denominator.
+During refinement each warp checks 32 successive iterations of its
+grid-stride loop in one ballot and visits only the marked groups. The grid
+targets at least four blocks per row when enough tiles are available to
+spread uneven boundary hits across blocks.
+
+One 128-thread block per Top-P row computes the normalization factor. Each
+warp loads probabilities for up to two active bitmap words at a time, but
+sums the first word before the second to preserve per-thread FP32 rounding.
+Separate blocks then write every output position, including zeros. Both
+kernels use the same row predicate.
 
 Top-K uses the per-row rank and a fixed output stride of 128. Keys are
 ordered by descending FP32 probability then ascending token ID. Each of 256
