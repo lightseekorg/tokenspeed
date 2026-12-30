@@ -335,8 +335,8 @@ def iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs(
 ):
     """Fuse RMSNorm + MXFP4 quant + biased-sigmoid top-k + pack + pull all-gather.
 
-    Combines top-k selection, direct packet production and peer reads
-    with one bit-exact launch. Each CTA ``program`` computes and writes its own
+    Select the experts, write the packet and read the peers' packets in one
+    launch. The bits match the separate kernels. Each CTA ``program`` writes its own
     strided subset of ``local_rows`` directly into ``packet`` (``.wt``),
     participates in its per-CTA rendezvous, and pulls those same ``local_rows``
     from every peer before unpacking into token order.
