@@ -3569,9 +3569,15 @@ The unsplit kernel places its workgroups by KV head when the head count
 divides the eight XCDs: workgroup `i` lands on XCD `i % 8`, each head gets its own
 `8 / heads` XCDs, and a head's blocks alternate over them, so the workgroups
 sharing an XCD's L2 stream one head's pages. Workgroups left over when the
-launch is not a multiple of eight take each head's last blocks. Blocks then run
-last to first, so the shortest work ends the launch. Every (query block, KV
-head) pair still runs once, so placement does not change the output.
+launch is not a multiple of eight take each head's last blocks.
+
+For these head counts, blocks run in reverse order within each request. For
+ragged full attention on the 8-wave tile, longer contexts come first
+for batches of up to 16 requests. Requests with equal context lengths
+keep their reverse request order. Larger batches keep the original launch
+order to bound the cost per workgroup. Each query block keeps its KV head
+and visits the same pages in the same order. Only its workgroup assignment
+changes.
 
 ### gfx950 MLA extend
 
@@ -4706,8 +4712,15 @@ dense decode GEMV.
 
 Prefill zeroes the rows of non-local routes, then packs each expert's routes,
 in route order and without atomics (per-block histograms, one prefix sum and
-a stable scatter), into 256-row tiles plus at most one 128-row remainder.
-Both GEMMs run the eight-wave warp-pipelined tile of the dense BF16 prefill
+a stable scatter). The standard plan uses 256-row tiles plus at most one
+128-row remainder. For 32 local experts with hidden and intermediate widths
+of 4096 and top-k 8, batches of 17 through 384 tokens use 128-row tiles.
+The last 1 to 64 routes of each expert use one or two 32-row streaming
+tiles to reduce wasted work. A larger remainder uses a single 128-row tile
+to limit weight reads. Warmup runs one batch of each plan when the configured
+batch limit allows it: 17 tokens, and one more than the largest tuned limit.
+
+For 128- and 256-row tiles, both GEMMs run the eight-wave tile of the BF16 prefill
 kernel and gather activation rows through the sorted route ids. Programs are
 numbered over the live tiles only, so the XCD remap spreads them over all
 eight XCDs.
@@ -5360,6 +5373,17 @@ Every registration of the `kimi_k3` MoE-tail API keeps this contract.
   attention-residual block partial, complete before the launch. The launch
   writes that layer's normalized attention input with the separate
   combine's reduction order and roundings.
+- With `attn_norm`, given only where `kimi_k3_moe_tail_applies_attn_norm`
+  holds for the layer, the attention output is a KDA layer's raw recurrence
+  output, and the launch applies the layer's gated output norm as it stages
+  those rows, bit for bit the separate norm launch
+  (`apply_kda_output_norm`). The gfx950 kernel takes it at every row count
+  it serves, with int32 gate offsets (the build rejects a gate stride that
+  overflows them). Its registration applies the norm for a request width
+  only where the KDA verify applies it inline
+  (`kda_retained_verify_fuses_output_norm_gfx950`) at none of the row counts
+  the tail takes: there the tail saves the norm's own launch, and elsewhere
+  the norm stays in the verify.
 
 #### Algorithm
 
@@ -5393,6 +5417,13 @@ projections add into the exchanged layer output. Each task issues its weight
 loads before it waits on its inputs, and a gate/up task past the union reads
 nothing. The kernel is modified from sgl-amd-mono (Apache License 2.0);
 see `THIRDPARTYNOTICES`.
+
+With the gated norm, each output-projection workgroup normalizes the
+attention rows as it stages them in LDS: 32 head rows of 128 values at a
+time, each head row reduced in its own lanes in the separate norm's order.
+Where the rows end inside a chunk, its remaining head rows load zeros and
+stage past the step's rows, in LDS that no other stage uses before the
+projection's GEMVs finish.
 
 ### gfx950 Kimi-K3 KDA front
 

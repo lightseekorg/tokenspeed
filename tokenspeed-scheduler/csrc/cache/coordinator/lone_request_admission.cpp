@@ -36,7 +36,7 @@
 
 #include "cache/coordinator/admission_planner.h"
 #include "cache/coordinator/device_eviction_planner.h"
-#include "cache/coordinator/gds_tiered.h"
+#include "cache/coordinator/gds_planner.h"
 #include "cache/core/block_placement_demand.h"
 #include "core/profile_span.h"
 #include "utils.h"

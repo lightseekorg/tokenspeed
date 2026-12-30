@@ -23,25 +23,23 @@
 #include <memory>
 #include <vector>
 
-#include "cache/coordinator/eviction_policy.h"
-#include "cache/coordinator/gds_trace.h"
 #include "cache/coordinator/victim_set.h"
 
 namespace tokenspeed {
-struct TieredGdsPlan;
 
-// Commit data belongs to the whole selection, not to each physical victim.
-// Only GDS plans allocate it; abandoning a plan has no cache side effects.
-struct GdsEvictionCommit {
-    GdsEvictionStats stats;
-    GdsTrace trace;
-    std::vector<ContentHash> fresh_rejections;
-    std::shared_ptr<const TieredGdsPlan> tiered;
+// Defined in gds_tiered.h so GDS plan internals stay out of planned_eviction.h.
+struct GdsEvictionCommit;
+
+struct GdsEvictionCommitDeleter {
+    void operator()(GdsEvictionCommit* commit) const noexcept;
 };
 
 struct PlannedEviction {
     std::vector<VictimSet> victims;
-    std::unique_ptr<GdsEvictionCommit> gds;
+    std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter> gds;
 };
+
+static_assert(sizeof(std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter>) == sizeof(void*),
+              "GdsEvictionCommit handle must remain pointer-sized with zero LRU overhead");
 
 }  // namespace tokenspeed

@@ -353,6 +353,13 @@ tile the vocabulary, each Markov step runs on the rank's own shard and
 exchanges one best key per row, not the logits. The sparse DFlash2 selector
 records its own conditional probabilities and token IDs.
 
+The tiled sampler can skip the step lookup when vocabulary columns are
+contiguous and row strides are multiples of eight elements. For example,
+one DSpark step reads logits with a row stride of `steps * vocab` and bias
+with a stride of `vocab`. Only the probability writeback uses the alignment
+to vectorize loads. The proposal reduction preserves its FP32 summation
+order and the mapping between tokens and random draws.
+
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole
 block instead of one token per step, so their two token counts are coupled.
 `--speculative-num-draft-tokens` is the verify width -- one anchor row plus one

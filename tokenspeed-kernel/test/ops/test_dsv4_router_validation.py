@@ -217,3 +217,277 @@ def test_cuda_router_preserves_explicit_pdl(
         )
         call = module.softplus_sqrt_topk_flash.call_args
     assert call.args[-1] is enable_pdl
+
+
+def test_moe_topk_expert_dispatch_and_mega_gate_validation() -> None:
+    """Verify CPU input validation for expert_dispatch and bf16_mega_gate."""
+    from tokenspeed_kernel.ops.moe import ExpertDispatch
+    from tokenspeed_kernel.thirdparty.cuda.mega_gate import bf16_mega_gate
+
+    hidden = torch.zeros((4, 256), dtype=torch.bfloat16)
+    weight = torch.zeros((16, 256), dtype=torch.bfloat16)
+    replicas = torch.arange(16, dtype=torch.int32).unsqueeze(1)
+    counts = torch.ones(16, dtype=torch.int32)
+    dispatch = ExpertDispatch(replicas, counts)
+
+    with pytest.raises(ValueError, match="pair"):
+        moe_topk(
+            None,
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            hidden_states=hidden,
+            gate_weight=weight,
+            expert_dispatch=(dispatch,),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="non-negative EP rank"):
+        moe_topk(
+            None,
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            hidden_states=hidden,
+            gate_weight=weight,
+            expert_dispatch=(dispatch, -1),
+        )
+    with pytest.raises(ValueError, match="non-negative EP rank"):
+        moe_topk(
+            None,
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            hidden_states=hidden,
+            gate_weight=weight,
+            expert_dispatch=(dispatch, True),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="non-negative EP rank"):
+        moe_topk(
+            torch.zeros((4, 16)),
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            expert_dispatch=(dispatch, 0),
+        )
+    wrong_dispatch = ExpertDispatch(replicas[:8].contiguous(), counts[:8].contiguous())
+    with pytest.raises(ValueError, match="every expert"):
+        moe_topk(
+            None,
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            hidden_states=hidden,
+            gate_weight=weight,
+            expert_dispatch=(wrong_dispatch, 0),
+        )
+
+    with pytest.raises(ValueError, match="supplied together"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            ep_rank=0,
+            to_physical_map=replicas,
+        )
+    with pytest.raises(ValueError, match="ep_rank is required"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            to_physical_map=replicas,
+            logical_count=counts,
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            ep_rank=-1,
+            to_physical_map=replicas,
+            logical_count=counts,
+        )
+    with pytest.raises(ValueError, match="to_physical_map"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            ep_rank=0,
+            to_physical_map=replicas.to(torch.int64),
+            logical_count=counts,
+        )
+    with pytest.raises(ValueError, match="logical_count"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            ep_rank=0,
+            to_physical_map=replicas,
+            logical_count=counts[:8],
+        )
+
+    mask = torch.tensor([True, False, True, False], dtype=torch.bool)
+    with pytest.raises(ValueError, match="token_mask requires"):
+        moe_topk(
+            torch.zeros((4, 16)),
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            token_mask=mask,
+        )
+    with pytest.raises(ValueError, match="contiguous bool"):
+        moe_topk(
+            None,
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            hidden_states=hidden,
+            gate_weight=weight,
+            token_mask=mask.to(torch.int32),
+        )
+    with pytest.raises(ValueError, match="contiguous bool"):
+        moe_topk(
+            None,
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            hidden_states=hidden,
+            gate_weight=weight,
+            token_mask=torch.ones(8, dtype=torch.bool)[::2],
+        )
+    with pytest.raises(ValueError, match="token_mask"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            token_mask=mask[:3],
+        )
+    with pytest.raises(ValueError, match="token_mask"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            token_mask=torch.ones(8, dtype=torch.bool)[::2],
+        )
+
+
+def test_moe_topk_preserves_positional_random_routing_and_bias_space() -> None:
+    """Verify positional random_routing/bias_space and kw-only new args."""
+    logits = torch.tensor([[-2.0, 0.5, 3.0, 1.0], [2.0, -1.0, 0.0, 4.0]])
+    bias = torch.tensor([1.0, 0.0, -1.0, 0.0])
+    weights, ids = moe_topk(
+        logits,
+        2,
+        "sigmoid",
+        "topk",
+        True,
+        2.5,
+        bias,
+        None,
+        None,
+        None,
+        torch.int64,
+        torch.float64,
+        "torch_sigmoid_bias_topk",
+        "torch",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "score",
+    )
+    scores = logits.sigmoid()
+    expected_ids = (scores + bias).topk(2, dim=-1).indices
+    expected_weights = scores.gather(1, expected_ids)
+    expected_weights = (expected_weights / expected_weights.sum(-1, keepdim=True)) * 2.5
+    torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(weights, expected_weights.double(), rtol=1e-6, atol=1e-7)
+
+    hidden = torch.zeros((4, 16), dtype=torch.bfloat16)
+    weight = torch.zeros((8, 16), dtype=torch.bfloat16)
+    valid_rows = torch.ones((4,), dtype=torch.bool)
+    with pytest.raises(ValueError, match="Random routing requires"):
+        moe_topk(
+            None,
+            2,
+            "sqrt_softplus",
+            "topk",
+            True,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+            torch.int32,
+            torch.float32,
+            None,
+            None,
+            hidden,
+            weight,
+            None,
+            None,
+            None,
+            None,
+            None,
+            (valid_rows, -1),
+        )
+
+    with pytest.raises(TypeError):
+        moe_topk(
+            logits,
+            2,
+            "sigmoid",
+            "topk",
+            True,
+            1.0,
+            bias,
+            None,
+            None,
+            None,
+            torch.int32,
+            torch.float32,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "score",
+            valid_rows,  # type: ignore[misc]
+        )

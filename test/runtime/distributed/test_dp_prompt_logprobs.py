@@ -200,6 +200,13 @@ def _check_prompt_chunks(rank: int, device: torch.device, *, attn_tp_size: int):
                 )
                 plan = None
                 top_k = 5 if order == "torch" else 0
+                # Under torch's order every odd row also names two token ids,
+                # its own target first: only its owner holds them.
+                id_rows = ids = None
+                if top_k and count > 1:
+                    id_rows = torch.arange(1, count, 2, device=device)
+                    ids = torch.stack([targets[id_rows], id_rows + 7], dim=1).flatten()
+                    id_rows = id_rows.repeat_interleave(2)
                 if rank in scoring:
                     plan = InputLogprobRows(
                         rows=torch.arange(count, device=device),
@@ -210,6 +217,13 @@ def _check_prompt_chunks(rank: int, device: torch.device, *, attn_tp_size: int):
                         rows_per_rank=None,
                         gathered_to_rows=None,
                         top_k=top_k,
+                        token_id_rows=id_rows,
+                        token_ids=ids,
+                        token_id_offsets=(
+                            tuple(2 * (row // 2) for row in range(count + 1))
+                            if ids is not None
+                            else ()
+                        ),
                     )
                     mode = ForwardMode.EXTEND
                     sampled = torch.tensor([count - 1], device=device)
@@ -229,6 +243,15 @@ def _check_prompt_chunks(rank: int, device: torch.device, *, attn_tp_size: int):
                 output = processor(None, hidden, head, metadata)
                 expected = hidden @ weight.T
                 assert torch.equal(output.next_token_logits, expected[sampled])
+                if plan is None or ids is None:
+                    assert output.input_token_ids_logprobs_val is None
+                else:
+                    logprobs = torch.log_softmax(expected, dim=-1, dtype=torch.float32)
+                    assert torch.equal(
+                        output.input_token_ids_logprobs_val, logprobs[id_rows, ids]
+                    )
+                    own = output.input_token_ids_logprobs_val[::2]
+                    assert torch.equal(own, output.input_token_logprobs[1::2])
                 if plan is None:
                     assert output.input_token_logprobs is None
                 else:
@@ -340,6 +363,9 @@ def _check_attention_tp_head(rank: int):
         # Targets in both shards; row 1 targets the last token id.
         targets = (torch.arange(count) * 13 + tp.dp_rank) % vocab
         targets[1] = vocab - 1
+        # Row 1 also names the last token id, row 3 every token id.
+        id_rows = torch.tensor([1] + [3] * vocab)
+        ids = torch.tensor([vocab - 1, *range(vocab)])
         plan = InputLogprobRows(
             rows=torch.arange(count),
             targets=targets,
@@ -349,6 +375,11 @@ def _check_attention_tp_head(rank: int):
             rows_per_rank=None,
             gathered_to_rows=None,
             top_k=3,
+            token_id_rows=id_rows,
+            token_ids=ids,
+            token_id_offsets=tuple(
+                int((id_rows < row).sum()) for row in range(count + 1)
+            ),
         )
         metadata = LogitsMetadata(
             forward_mode=ForwardMode.EXTEND,
@@ -366,6 +397,8 @@ def _check_attention_tp_head(rank: int):
         values, top_ids = top_token_logprobs(expected, plan.top_k)
         assert torch.equal(output.input_top_logprobs_val, values)
         assert torch.equal(output.input_top_logprobs_idx, top_ids)
+        logprobs = torch.log_softmax(expected, dim=-1, dtype=torch.float32)
+        assert torch.equal(output.input_token_ids_logprobs_val, logprobs[id_rows, ids])
 
 
 def test_attention_tp_head_prompt_chunks_gloo(tmp_path):

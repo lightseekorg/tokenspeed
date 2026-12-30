@@ -613,3 +613,152 @@ def test_invalid_greedy_proposals_fail_pd_export(mapped, monkeypatch):
     ]
     rows = states.bootstrap_draft_probs(slots)
     assert rows[:, 0].gather(1, out[:, 1:2].long()).flatten().tolist() == [0, 0, 0, 1]
+
+
+def _new_per_request_backend(width, *, max_bs=4, max_pool=5):
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+
+    return AscendFullSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="per-request",
+            logprob_order="torch",
+            enable_packed_verify=False,
+            max_bs=max_bs,
+            max_draft_tokens_per_req=width,
+            max_req_pool_size=max_pool,
+            vocab_size=512,
+            device="npu",
+            enable_tp_sync=False,
+        )
+    )
+
+
+def test_per_request_verify_replays_in_npu_graph_and_matches_eager():
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    backend = _new_per_request_backend(8)
+    slots = torch.tensor([4, 2, 1, 3], device="npu")
+    params = [SamplingParams(temperature=1.0, seed=100 + s) for s in (1, 2, 3, 4)]
+    backend.prepare_step([11, 12, 13, 14], [1, 2, 3, 4], params, num_tokens_per_req=8)
+
+    # Non-uniform distribution across 4 tokens so acceptance & redraw depend on coins.
+    logits = torch.full((32, 512), -100.0, device="npu")
+    logits[:, 1:5] = torch.tensor([0.2, 0.5, -0.1, 0.4], device="npu")
+    proposals = torch.zeros((6, 8, 512), device="npu")
+    proposals[:, :7, 1:5] = 0.25
+    candidates = torch.tensor(
+        [[1, 2, 3, 4, 1, 2, 3, 4]] * 4, dtype=torch.int32, device="npu"
+    )
+    frontiers = torch.tensor([0, 10, 20, 30, 40, 0], dtype=torch.int32, device="npu")
+    info = SamplingBatchInfo(
+        req_pool_indices=slots.clone(),
+        draft_probs=proposals,
+        valid_cache_lengths=frontiers,
+    )
+
+    def run():
+        return backend.verify(
+            LogitsProcessorOutput(logits), info, candidates, tree=None
+        )
+
+    # Warm up Triton kernel before graph capture.
+    run()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        g_tokens, g_lengths = run()
+
+    # Mutate cache frontiers and permute slots (including padding slot 0), then replay.
+    frontiers.copy_(
+        torch.tensor([99, 55, 17, 83, 41, 0], dtype=torch.int32, device="npu")
+    )
+    info.req_pool_indices.copy_(torch.tensor([3, 1, 4, 0], device="npu"))
+    backend._counts.zero_()
+    graph.replay()
+    replayed_tokens = g_tokens.clone()
+    replayed_lengths = g_lengths.clone()
+
+    backend._counts.zero_()
+    eager_tokens, eager_lengths = run()
+    assert torch.equal(replayed_tokens, eager_tokens)
+    assert torch.equal(replayed_lengths, eager_lengths)
+
+
+def test_per_request_batch_invariance_and_draft_domain_separation():
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    alone = _new_per_request_backend(4, max_bs=1, max_pool=5)
+    batched = _new_per_request_backend(4, max_bs=4, max_pool=5)
+    target_param = SamplingParams(temperature=1.0, seed=4242)
+    alone.prepare_step([10], [1], [target_param], num_tokens_per_req=4)
+    batched.prepare_step(
+        [20, 21, 10, 22],
+        [4, 2, 3, 1],
+        [
+            SamplingParams(temperature=1.0, seed=7),
+            SamplingParams(temperature=1.0, seed=8),
+            target_param,
+            SamplingParams(temperature=1.0, seed=9),
+        ],
+        num_tokens_per_req=4,
+    )
+
+    frontiers_alone = torch.tensor([0, 12, 0, 0, 0, 0], dtype=torch.int32, device="npu")
+    frontiers_batch = torch.tensor(
+        [0, 5, 9, 12, 19, 0], dtype=torch.int32, device="npu"
+    )
+    vc_alone, vf_alone = alone._verification_coins(
+        SamplingBatchInfo(
+            req_pool_indices=torch.tensor([1], device="npu"),
+            valid_cache_lengths=frontiers_alone,
+        ),
+        1,
+        4,
+    )
+    vc_batch, vf_batch = batched._verification_coins(
+        SamplingBatchInfo(
+            req_pool_indices=torch.tensor([4, 2, 3, 1], device="npu"),
+            valid_cache_lengths=frontiers_batch,
+        ),
+        4,
+        4,
+    )
+    assert torch.equal(vc_alone[0], vc_batch[2])
+    assert torch.equal(vf_alone[0], vf_batch[2])
+
+    # Draft proposals are also batch-invariant and domain-separated from verify coins.
+    def draft_draws(backend, slots, frontiers, accept_len):
+        states = RuntimeStates(5, 512, 512, 4, device="npu")
+        states.init_draft_probs(spec_num_tokens=4, reject_threshold=2.0)
+        states.valid_cache_lengths.copy_(frontiers)
+        buffers = InputBuffers(5, 20, 5, device="npu")
+        buffers.req_pool_indices_buf[: len(slots)].copy_(
+            torch.tensor(slots, device="npu")
+        )
+        buffers.state_write_req_pool_indices_buf[: len(slots)].copy_(
+            torch.tensor(slots, device="npu")
+        )
+        sampler = backend.create_draft_sampler(
+            runtime_states=states,
+            input_buffers=buffers,
+            spec_num_tokens=4,
+            vocab_map=None,
+        )
+        sampler.prepare_round(
+            torch.tensor(accept_len, dtype=torch.int32, device="npu"), num_extends=0
+        )
+        return backend._draft_coins[: len(slots)].clone()
+
+    dc_alone = draft_draws(alone, [1], frontiers_alone, [1])
+    dc_batch = draft_draws(batched, [4, 2, 3, 1], frontiers_batch, [2, 3, 1, 1])
+    assert torch.equal(dc_alone[0], dc_batch[2])
+    # Same (seed=4242, position=13), verify vs draft must differ due to DRAFT_SEED_DOMAIN.
+    assert not torch.equal(dc_alone[0], vc_alone[0, :3])

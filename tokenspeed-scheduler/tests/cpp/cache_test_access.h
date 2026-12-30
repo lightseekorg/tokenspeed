@@ -137,9 +137,10 @@ struct CacheCoordinatorTestAccess {
     // Where the boundary tree disagrees with the indexes, recounted from
     // scratch: every indexed hash has a node whose entry, State, prefix-closed
     // and pair counts match its entries on both tiers, and a node without
-    // entries stays only for a child or a write-back on its way to the Host.
-    // The CheckpointTree tracks only checkpoints a node holds, and ranks each
-    // by the residency the node's counts give. Empty when they agree. Call it
+    // entries stays only for a child, a write-back on its way to the Host, or
+    // an active publication/recovery-metadata hold. The CheckpointTree tracks
+    // only checkpoints held by residency or metadata holds, and ranks each by
+    // the residency the node's counts give. Empty when they agree. Call it
     // between coordinator operations.
     static std::vector<std::string> BoundaryTreeMismatches(const CacheCoordinator& coordinator) {
         struct Counts {
@@ -147,6 +148,11 @@ struct CacheCoordinatorTestAccess {
             std::array<std::int32_t, kNumCacheTiers> state{};
             std::array<std::int32_t, kNumCacheTiers> closed{};
             std::int32_t pairs{0};
+            std::uint64_t host_state_epoch{0};
+            bool host_state_all_demoted{true};
+            bool host_state_all_on_disk{true};
+            bool host_state_any_pinned{false};
+            std::optional<std::pair<std::uint32_t, CacheBlockLocation>> host_state_first;
         };
         std::unordered_map<ContentHash, Counts> expected;
         const std::array<const BlockPool*, kNumCacheTiers> pools{
@@ -160,7 +166,7 @@ struct CacheCoordinatorTestAccess {
                     continue;
                 }
                 index.ForEachEntry(
-                    *pools[tier], [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot&) {
+                    *pools[tier], [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot& snap) {
                         Counts& counts = expected[key.content_hash];
                         ++counts.entries[tier];
                         counts.state[tier] += state ? 1 : 0;
@@ -168,6 +174,18 @@ struct CacheCoordinatorTestAccess {
                         if (tier == BoundaryTree::kDevice && closed && pools[BoundaryTree::kHost] != nullptr &&
                             index.Contains(*pools[BoundaryTree::kHost], key)) {
                             ++counts.pairs;
+                        }
+                        if (tier == BoundaryTree::kHost && state) {
+                            counts.host_state_epoch =
+                                std::max(counts.host_state_epoch, snap.metadata.eviction.last_access_epoch);
+                            counts.host_state_all_demoted = counts.host_state_all_demoted && snap.metadata.demoted;
+                            const bool on_disk = pools[BoundaryTree::kDisk] != nullptr &&
+                                                 index.Contains(*pools[BoundaryTree::kDisk], key);
+                            counts.host_state_all_on_disk = counts.host_state_all_on_disk && on_disk;
+                            counts.host_state_any_pinned = counts.host_state_any_pinned || snap.pinned;
+                            if (!counts.host_state_first || key.group_id < counts.host_state_first->first) {
+                                counts.host_state_first = {key.group_id, snap.location};
+                            }
                         }
                     });
             }
@@ -203,13 +221,17 @@ struct CacheCoordinatorTestAccess {
             const BoundaryTree::Node* node = pending.back();
             pending.pop_back();
             ++reached;
-            if (!expected.contains(node->hash) && node->first_child == nullptr && node->PendingHostStores() == 0) {
+            if (!expected.contains(node->hash) && node->first_child == nullptr && node->PendingHostStores() == 0 &&
+                node->publications_ == 0) {
                 mismatches.push_back("nothing holds the node " + node->hash.ToString());
             }
             if (checkpoints.Contains(node->hash)) {
                 ++tracked_checkpoints;
                 const CheckpointTree::Residency residency = tree.CheckpointResidency(*node);
-                if (!residency.held) {
+                const auto ckpt_it = checkpoints.nodes_.find(node->hash);
+                const bool has_metadata_holds =
+                    ckpt_it != checkpoints.nodes_.end() && ckpt_it->second.metadata_holds > 0;
+                if (!residency.held && !has_metadata_holds) {
                     mismatches.push_back("the checkpoint tree tracks the unheld checkpoint " + node->hash.ToString());
                 }
                 // Distance is reported for a checkpoint present on any tier.
@@ -235,6 +257,216 @@ struct CacheCoordinatorTestAccess {
         }
         if (tracked_checkpoints != checkpoints.Size()) {
             mismatches.push_back("the checkpoint tree tracks a checkpoint without a boundary node");
+        }
+        // Verify checkpointless Host leaves and Host State ranking structures
+        // against a brute-force walk of the tree and Host State indexes.
+        {
+            std::unordered_set<const BoundaryTree::Node*> exp_ckptless_leaves;
+            std::unordered_set<const BoundaryTree::Node*> exp_dead_host_states;
+            std::unordered_set<const BoundaryTree::Node*> exp_host_dev_ckpts;
+            std::unordered_map<std::uint64_t, std::unordered_set<const BoundaryTree::Node*>> exp_host_tails_by_epoch;
+            std::unordered_map<std::uint64_t, std::unordered_set<const BoundaryTree::Node*>> exp_dev_ckpts_by_epoch;
+            std::array<std::unordered_map<const BoundaryTree::Node*, BoundaryTree::HostStateKey>,
+                       BoundaryTree::kNumHostStateBuckets>
+                exp_regular_buckets;
+            std::vector<const BoundaryTree::Node*> walk;
+            for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+                walk.push_back(root);
+            }
+            while (!walk.empty()) {
+                const BoundaryTree::Node* node = walk.back();
+                walk.pop_back();
+                if (node->OnHost() && node->children_on_host == 0 &&
+                    node->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] == 0) {
+                    exp_ckptless_leaves.insert(node);
+                } else if (node->prev_checkpointless_host_leaf != nullptr ||
+                           node->next_checkpointless_host_leaf != nullptr) {
+                    mismatches.push_back("stale checkpointless_host_leaf pointer on " + node->hash.ToString());
+                }
+                if (tree.RanksHostStateSegments()) {
+                    const auto exp_it = expected.find(node->hash);
+                    const std::int32_t expected_host_states =
+                        exp_it != expected.end() ? exp_it->second.state[BoundaryTree::kHost] : 0;
+                    if (static_cast<std::int32_t>(node->HostStateMembers().size()) != expected_host_states) {
+                        mismatches.push_back("HostStateMembers count mismatch on " + node->hash.ToString());
+                    }
+                    if (expected_host_states > 0) {
+                        const Counts& counts = exp_it->second;
+                        if ((node->tail_tokens > 0 && !tree.Tails().Contains(node->hash)) ||
+                            expected_host_states < coordinator.store_.NumStateGroups()) {
+                            exp_dead_host_states.insert(node);
+                        }
+                        if (node->StateEntries(BoundaryTree::kDevice) > 0) {
+                            exp_host_dev_ckpts.insert(node);
+                        }
+                        if (node->tail_tokens > 0 && node->LatestStateAccessEpoch() > 0) {
+                            exp_host_tails_by_epoch[node->LatestStateAccessEpoch()].insert(node);
+                        }
+                        if (node->IsHostStateSuspended()) {
+                            if (!counts.host_state_any_pinned) {
+                                mismatches.push_back("suspended Host State node has no pinned block on " +
+                                                     node->hash.ToString());
+                            }
+                        } else if (counts.host_state_first.has_value()) {
+                            const bool is_tail = node->tail_tokens > 0;
+                            BoundaryTree::HostStateBucket exp_bucket = BoundaryTree::HostStateBucket::kAligned;
+                            if (counts.host_state_all_demoted) {
+                                exp_bucket = counts.host_state_all_on_disk
+                                                 ? BoundaryTree::HostStateBucket::kDemotedClean
+                                                 : (is_tail ? BoundaryTree::HostStateBucket::kDemotedTail
+                                                            : BoundaryTree::HostStateBucket::kDemotedAligned);
+                            } else if (counts.host_state_all_on_disk) {
+                                exp_bucket = BoundaryTree::HostStateBucket::kClean;
+                            } else if (is_tail) {
+                                exp_bucket = BoundaryTree::HostStateBucket::kTail;
+                            }
+                            const CacheBlockLocation& first_loc = counts.host_state_first->second;
+                            exp_regular_buckets[static_cast<std::size_t>(exp_bucket)].emplace(
+                                node, BoundaryTree::HostStateKey{.state_epoch = counts.host_state_epoch,
+                                                                 .boundary_tokens = node->boundary_tokens,
+                                                                 .first_lcm_block_id = first_loc.lcm_block_id,
+                                                                 .first_slot_index = first_loc.slot_index});
+                        }
+                    } else if (node->IsHostStateSuspended()) {
+                        mismatches.push_back("Host State node without members is suspended on " +
+                                             node->hash.ToString());
+                    }
+                    if (node->StateEntries(BoundaryTree::kDevice) > 0 && node->LatestStateAccessEpoch() > 0) {
+                        exp_dev_ckpts_by_epoch[node->LatestStateAccessEpoch()].insert(node);
+                    }
+                } else if (!node->HostStateMembers().empty()) {
+                    mismatches.push_back("HostStateMembers populated while Host State ranking is disabled on " +
+                                         node->hash.ToString());
+                }
+                for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
+                     child = child->next_sibling) {
+                    walk.push_back(child);
+                }
+            }
+            std::unordered_set<const BoundaryTree::Node*> actual_ckptless;
+            const BoundaryTree::Node* prev = nullptr;
+            for (const BoundaryTree::Node* cur = tree.FirstCheckpointlessHostLeaf(); cur != nullptr;
+                 cur = cur->next_checkpointless_host_leaf) {
+                if (cur->prev_checkpointless_host_leaf != prev) {
+                    mismatches.push_back("broken prev_checkpointless_host_leaf on " + cur->hash.ToString());
+                    break;
+                }
+                if (!actual_ckptless.insert(cur).second || actual_ckptless.size() > tree.Size()) {
+                    mismatches.push_back("cycle in checkpointless_host_leaf list");
+                    break;
+                }
+                prev = cur;
+            }
+            if (actual_ckptless != exp_ckptless_leaves) {
+                mismatches.push_back("checkpointless_host_leaf list disagrees with brute-force set");
+            }
+            if (tree.RanksHostStateSegments()) {
+                std::unordered_set<const BoundaryTree::Node*> actual_dead;
+                for (const BoundaryTree::Node* cur = tree.FirstDeadHostState(); cur != nullptr;
+                     cur = cur->NextDeadHostState()) {
+                    if (!actual_dead.insert(cur).second || actual_dead.size() > tree.Size()) {
+                        mismatches.push_back("cycle in dead_host_state list");
+                        break;
+                    }
+                }
+                if (actual_dead != exp_dead_host_states) {
+                    mismatches.push_back("dead_host_state list disagrees with brute-force set");
+                }
+                std::unordered_set<const BoundaryTree::Node*> actual_hd;
+                for (const BoundaryTree::Node* cur = tree.FirstHostDeviceCheckpoint(); cur != nullptr;
+                     cur = cur->NextHostDeviceCheckpoint()) {
+                    if (!actual_hd.insert(cur).second || actual_hd.size() > tree.Size()) {
+                        mismatches.push_back("cycle in host_device_ckpt list");
+                        break;
+                    }
+                }
+                if (actual_hd != exp_host_dev_ckpts) {
+                    mismatches.push_back("host_device_ckpt list disagrees with brute-force set");
+                }
+                std::unordered_set<std::uint64_t> exp_active_epochs;
+                for (const auto& [ep, tails] : exp_host_tails_by_epoch) {
+                    std::unordered_set<const BoundaryTree::Node*> actual_tails;
+                    for (const BoundaryTree::Node* cur = tree.FirstHostTailAtStateEpoch(ep); cur != nullptr;
+                         cur = cur->NextHostTailInEpoch()) {
+                        actual_tails.insert(cur);
+                    }
+                    if (actual_tails != tails) {
+                        mismatches.push_back("host_tails_by_epoch mismatch at epoch " + std::to_string(ep));
+                    }
+                    if (exp_dev_ckpts_by_epoch.contains(ep)) {
+                        exp_active_epochs.insert(ep);
+                    }
+                }
+                if (tree.ActiveSupersededTailEpochs() != exp_active_epochs) {
+                    mismatches.push_back("active_superseded_epochs disagrees with brute-force set");
+                }
+                if (!exp_host_tails_by_epoch.empty()) {
+                    for (const auto& [ep, devs] : exp_dev_ckpts_by_epoch) {
+                        const auto actual_span = tree.DeviceCheckpointsAtStateEpoch(ep);
+                        std::unordered_set<const BoundaryTree::Node*> actual_devs(actual_span.begin(),
+                                                                                  actual_span.end());
+                        if (actual_devs.size() != actual_span.size() || actual_devs != devs) {
+                            mismatches.push_back("device_ckpts_by_epoch mismatch at epoch " + std::to_string(ep));
+                        }
+                    }
+                }
+                for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
+                    const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
+                    const auto& expected_regular = exp_regular_buckets[b];
+                    std::unordered_set<const BoundaryTree::Node*> seen_regular;
+                    for (const auto& [key, node] : tree.RankedHostStateBucket(bucket)) {
+                        const auto it = expected_regular.find(node);
+                        if (it == expected_regular.end() || key != it->second || !seen_regular.insert(node).second) {
+                            mismatches.push_back("regular Host State bucket mismatch on " + node->hash.ToString() +
+                                                 " in bucket " + std::to_string(b));
+                            break;
+                        }
+                    }
+                    if (seen_regular.size() != expected_regular.size()) {
+                        mismatches.push_back("regular Host State bucket entry count mismatch in bucket " +
+                                             std::to_string(b));
+                    }
+                    if (!tree.TracksAgedHostState()) {
+                        if (!tree.RankedAgedHostStateBucket(bucket).empty()) {
+                            mismatches.push_back("aged_buckets populated while checkpoint retention is disabled");
+                        }
+                        continue;
+                    }
+                    std::unordered_map<const BoundaryTree::Node*, std::pair<std::int32_t, BoundaryTree::HostStateKey>>
+                        expected_aged;
+                    for (const auto& [node, exp_key] : expected_regular) {
+                        const std::int32_t dist =
+                            coordinator.store_.Checkpoints().AgedDistance(node->hash, CacheTier::kHost);
+                        if (dist > 0) {
+                            expected_aged.emplace(node, std::pair{dist, exp_key});
+                        }
+                    }
+                    std::unordered_set<const BoundaryTree::Node*> seen_aged;
+                    for (const auto& [akey, node] : tree.RankedAgedHostStateBucket(bucket)) {
+                        const auto it = expected_aged.find(node);
+                        if (it == expected_aged.end() || -akey.neg_aged_distance != it->second.first ||
+                            akey.state_epoch != it->second.second.state_epoch ||
+                            akey.boundary_tokens != it->second.second.boundary_tokens ||
+                            akey.first_lcm_block_id != it->second.second.first_lcm_block_id ||
+                            akey.first_slot_index != it->second.second.first_slot_index ||
+                            !seen_aged.insert(node).second) {
+                            mismatches.push_back("aged_buckets mismatch on " + node->hash.ToString());
+                            break;
+                        }
+                    }
+                    if (seen_aged.size() != expected_aged.size()) {
+                        mismatches.push_back("aged_buckets missing entries in bucket " + std::to_string(b));
+                    }
+                }
+            } else if (tree.GdsEnabled()) {
+                for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
+                    const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
+                    if (!tree.RankedHostStateBucket(bucket).empty() ||
+                        !tree.RankedAgedHostStateBucket(bucket).empty()) {
+                        mismatches.push_back("Host State ranking bucket non-empty while GDS is enabled");
+                    }
+                }
+            }
         }
         if (!tree.GdsEnabled()) {
             if (tree.FirstDiskOrphan() != nullptr) {
@@ -334,6 +566,26 @@ struct CacheCoordinatorTestAccess {
             }
         }
         return mismatches;
+    }
+
+    static bool HasRecoveryMetadataHolds(const CacheCoordinator& coordinator) {
+        const BoundaryTree& tree = coordinator.store_.Boundaries();
+        std::vector<const BoundaryTree::Node*> pending;
+        for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+            pending.push_back(root);
+        }
+        while (!pending.empty()) {
+            const BoundaryTree::Node* node = pending.back();
+            pending.pop_back();
+            if (node->publications_ > 0) {
+                return true;
+            }
+            for (const BoundaryTree::Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+                pending.push_back(child);
+            }
+        }
+        return std::ranges::any_of(coordinator.Checkpoints().nodes_,
+                                   [](const auto& entry) { return entry.second.metadata_holds > 0; });
     }
 };
 
