@@ -168,10 +168,10 @@ def fused_small_k_chain_verify(
     seed_unscored_argmax: bool,
     greedy_raw_logit_argmax: bool,
     enable_pdl: bool | None,
-    draft_q: torch.Tensor | None = None,
-    draft_q_ids: torch.Tensor | None = None,
-    draft_q_slot: torch.Tensor | None = None,
-    draft_q_pos: torch.Tensor | None = None,
+    draft_q: torch.Tensor | None,
+    draft_q_ids: torch.Tensor | None,
+    draft_q_slot: torch.Tensor | None,
+    draft_q_pos: torch.Tensor | None,
 ) -> None:
     """Verify draft chains directly from target logits under Top-K-first then Top-P.
 

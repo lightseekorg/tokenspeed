@@ -1713,13 +1713,13 @@ def _small_k_fallback_verify_kernel(
     is_residual = acc < NUM_DRAFT - 1
     draft_base = draft_probs_ptr + slot * dp_slot_stride64 + acc64 * dp_step_stride64
     if HAS_SPARSE_Q:
-        res_q_slot = tl.where(
-            is_residual,
-            tl.load(draft_q_slot_ptr + slot * dq_node_stride64 + acc64 + 1).to(
-                tl.int32
-            ),
-            tl.full((), -1, tl.int32),
-        )
+        res_q_slot = tl.load(
+            draft_q_slot_ptr
+            + slot * dq_node_stride64
+            + tl.where(is_residual, acc64 + 1, zero64),
+            mask=is_residual,
+            other=-1,
+        ).to(tl.int32)
         subtract_q = is_residual & (res_q_slot >= 0) & (res_q_slot < dq_num_slots)
         res_q_base = (
             slot * dq_slot_stride64
@@ -2130,10 +2130,10 @@ def triton_fused_small_k_chain_verify(
     seed_unscored_argmax: bool,
     greedy_raw_logit_argmax: bool,
     enable_pdl: bool,
-    draft_q: torch.Tensor | None = None,
-    draft_q_ids: torch.Tensor | None = None,
-    draft_q_slot: torch.Tensor | None = None,
-    draft_q_pos: torch.Tensor | None = None,
+    draft_q: torch.Tensor | None,
+    draft_q_ids: torch.Tensor | None,
+    draft_q_slot: torch.Tensor | None,
+    draft_q_pos: torch.Tensor | None,
 ) -> None:
     """Direct-from-logits small-K Top-K/Top-P renorm + sparse chain verification."""
     batch_size, num_draft = candidates.shape

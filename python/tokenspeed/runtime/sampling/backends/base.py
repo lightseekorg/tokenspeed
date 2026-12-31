@@ -531,7 +531,7 @@ class SamplingBackend(ABC):
         *,
         num_tokens_per_req: int,
         draft_probs: torch.Tensor | None,
-        draft_q: DraftTreeQ | None = None,
+        draft_q: DraftTreeQ | None,
         variants: Sequence[str] | None = None,
     ) -> None:
         """Compile eager speculative verification kernels for declared variants.

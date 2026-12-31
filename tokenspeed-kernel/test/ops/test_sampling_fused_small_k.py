@@ -183,6 +183,10 @@ def test_fused_small_k_chain_verify_matches_baseline(k_list, p_list, dtype):
         seed_unscored_argmax=False,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     assert torch.equal(ref_len, got_len)
     assert torch.equal(ref_idx, got_idx)
@@ -314,6 +318,10 @@ def test_fused_small_k_verify_fallback_tie_overflow_ascending_id():
         seed_unscored_argmax=False,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     assert acc_len.tolist() == [3, 0, 0]
     assert pred[0:4].tolist() == [1024, 1024, 1024, 1024]
@@ -363,6 +371,10 @@ def test_fused_small_k_verify_top_p_one_keeps_tiny_weight(top_k):
         seed_unscored_argmax=False,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     assert acc_len[0].item() == 3
     assert pred[0].item() == 20
@@ -425,6 +437,10 @@ def test_fused_small_k_verify_fp32_prob_tie_break(dtype, val0):
         seed_unscored_argmax=False,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     assert acc_len.tolist() == [3, 0]
     assert pred[0:3].tolist() == [0, 0, 0]
@@ -486,6 +502,10 @@ def test_fused_small_k_verify_k1_consistent_with_later_row_overflow(
             seed_unscored_argmax=False,
             greedy_raw_logit_argmax=greedy_raw_logit_argmax,
             enable_pdl=False,
+            draft_q=None,
+            draft_q_ids=None,
+            draft_q_slot=None,
+            draft_q_pos=None,
         )
         results.append((acc_len[0].item(), pred.tolist()))
 
@@ -519,6 +539,10 @@ def test_fused_small_k_verify_k1_consistent_with_later_row_overflow(
                 seed_unscored_argmax=False,
                 greedy_raw_logit_argmax=True,
                 enable_pdl=False,
+                draft_q=None,
+                draft_q_ids=None,
+                draft_q_slot=None,
+                draft_q_pos=None,
             )
             assert (acc_len[0].item(), pred.tolist()) == (3, [0, 0, 0, 0])
     else:
@@ -605,6 +629,10 @@ def test_fused_small_k_verify_normalization_induced_tie_matches_native():
         seed_unscored_argmax=False,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     assert got_len.tolist()[:2] == [3, 0]
     assert torch.equal(ref_len, got_len)
@@ -713,6 +741,10 @@ def test_fused_small_k_verify_sparse_grammar_row_stays_on_fast_path():
         seed_unscored_argmax=False,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     assert acc_len[0].item() == 3
     assert pred.tolist() == [1234, 1234, 1234, 1234]
@@ -740,6 +772,10 @@ def test_fused_small_k_verify_sparse_grammar_row_stays_on_fast_path():
         seed_unscored_argmax=False,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     assert acc_len[0].item() == 0
 
@@ -785,6 +821,10 @@ def test_fused_small_k_verify_fallback_seed_unscored_argmax():
         seed_unscored_argmax=True,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     assert acc_len[0].item() == 0
     assert pred[0].item() == 111
@@ -831,6 +871,10 @@ def test_fused_small_k_chain_verify_validates_draft_probs_batch_size():
                 seed_unscored_argmax=False,
                 greedy_raw_logit_argmax=False,
                 enable_pdl=False,
+                draft_q=None,
+                draft_q_ids=None,
+                draft_q_slot=None,
+                draft_q_pos=None,
             )
 
 
@@ -888,6 +932,10 @@ def test_fused_small_k_no_recompile_across_runtime_shapes():
             seed_unscored_argmax=False,
             greedy_raw_logit_argmax=False,
             enable_pdl=False,
+            draft_q=None,
+            draft_q_ids=None,
+            draft_q_slot=None,
+            draft_q_pos=None,
         )
 
     from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
@@ -962,6 +1010,10 @@ def test_fused_small_k_cuda_graph_mixed_replay():
             seed_unscored_argmax=False,
             greedy_raw_logit_argmax=False,
             enable_pdl=False,
+            draft_q=None,
+            draft_q_ids=None,
+            draft_q_slot=None,
+            draft_q_pos=None,
         )
 
     run()
@@ -1039,6 +1091,10 @@ def test_fused_small_k_chain_verify_int64_far_end_draft_pool():
         seed_unscored_argmax=False,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
     torch.cuda.synchronize()
     assert acc_len[0].item() == 3
@@ -1432,7 +1488,7 @@ def test_fused_small_k_chain_verify_sparse_draft_q_parity():
     """Verify sparse DraftTreeQ fast path, fallback path, bad hints, missing slots, and zero-residual fallback."""
     device = torch.device("cuda")
     vocab = 32768
-    bs, n, pool, top_k_q = 6, 4, 16, 24
+    bs, n, pool, top_k_q = 7, 4, 16, 24
     rows = bs * n
     g = torch.Generator(device=device).manual_seed(2026)
 
@@ -1445,6 +1501,7 @@ def test_fused_small_k_chain_verify_sparse_draft_q_parity():
     # Req 3: zero-residual degeneracy (one-hot target at 42, q[42] == 1.0, coin forces reject) -> target fallback 42.
     # Req 4: candidate overflow fallback path (all equal logits on step 0, top_k=20) with valid sparse q.
     # Req 5: overflow fallback path with zero-residual degeneracy -> target fallback.
+    # Req 6: overflow fallback on the last pool slot (pool - 1) accepting all draft tokens -> bonus step.
     logits[0, 100] = 8.0
     logits[1, 200] = -8.0
     logits[1, 205] = 8.0
@@ -1460,14 +1517,20 @@ def test_fused_small_k_chain_verify_sparse_draft_q_parity():
     logits[16:20, :] = 0.0  # > CAP ties triggers _small_k_fallback_verify_kernel
     logits[20, :] = 0.0  # overflow fallback + zero residual
     logits[20, :10] = 2.0  # 10 tied winners at 0..9
+    logits[24:27, :] = 0.0  # > CAP ties -> fallback path on last pool slot
+    logits[27, :] = -10.0
+    logits[27, 603] = 10.0  # sharp bonus token after accepting all draft tokens
 
     temps = torch.full((rows,), 0.7, dtype=torch.float32, device=device)
     top_ks = torch.full((rows,), 20, dtype=torch.int32, device=device)
     top_ks[20] = 10
     top_ps = torch.full((rows,), 0.95, dtype=torch.float32, device=device)
     top_ps[20] = 1.0
+    top_ps[24:27] = 1.0
 
-    pool_idx = torch.tensor([2, 5, 7, 9, 11, 14], dtype=torch.int32, device=device)
+    pool_idx = torch.tensor(
+        [2, 5, 7, 9, 11, 14, pool - 1], dtype=torch.int32, device=device
+    )
     candidates = torch.tensor(
         [
             [0, 100, 200, 210],
@@ -1475,6 +1538,7 @@ def test_fused_small_k_chain_verify_sparse_draft_q_parity():
             [0, 400, 401, 402],
             [0, 42, 43, 44],
             [0, 5, 6, 7],
+            [0, 0, 1, 2],
             [0, 0, 1, 2],
         ],
         dtype=torch.int32,
@@ -1535,6 +1599,16 @@ def test_fused_small_k_chain_verify_sparse_draft_q_parity():
     draft_q_slot[14, 1] = 0
     draft_q_pos[14, 1] = 0
 
+    # Req 6 (pool - 1 = 15): fallback row accepting all draft tokens -> bonus step
+    # must not read past the end of draft_q_slot[pool - 1, n - 1].
+    for s in range(n - 1):
+        draft_q[pool - 1, s, :top_k_q] = 1.0 / top_k_q
+        draft_q_ids[pool - 1, s, :top_k_q] = torch.arange(
+            0, top_k_q, dtype=torch.int32, device=device
+        )
+        draft_q_slot[pool - 1, s + 1] = s
+        draft_q_pos[pool - 1, s + 1] = s
+
     got_pred = torch.full((rows,), -1, dtype=torch.int32, device=device)
     got_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
     got_len = torch.zeros((bs,), dtype=torch.int32, device=device)
@@ -1582,10 +1656,13 @@ def test_fused_small_k_chain_verify_sparse_draft_q_parity():
     # Req 5: fallback path zero-residual degeneracy -> target fallback draws within 0..9 (not vocab-1).
     assert got_len[5].item() == 0
     assert 0 <= got_pred[20].item() < 10
+    # Req 6: fallback path on last pool slot accepts all 3 draft tokens + bonus token 603.
+    assert got_len[6].item() == 3
+    assert got_pred[24:28].tolist() == [0, 1, 2, 603]
 
-    # Compare dense-equivalent requests (Reqs 0, 1, 2, 4) directly against dense fused_small_k_chain_verify.
+    # Compare dense-equivalent requests (Reqs 0, 1, 2, 4, 6) directly against dense fused_small_k_chain_verify.
     dense_dp = torch.full((pool, n, vocab), 2.0, dtype=torch.float32, device=device)
-    for slot_id in (2, 5, 11):
+    for slot_id in (2, 5, 11, pool - 1):
         for s in range(n - 1):
             qs = int(draft_q_slot[slot_id, s + 1].item())
             if qs >= 0:
@@ -1614,8 +1691,12 @@ def test_fused_small_k_chain_verify_sparse_draft_q_parity():
         seed_unscored_argmax=True,
         greedy_raw_logit_argmax=False,
         enable_pdl=False,
+        draft_q=None,
+        draft_q_ids=None,
+        draft_q_slot=None,
+        draft_q_pos=None,
     )
-    for req_i in (0, 1, 2, 4):
+    for req_i in (0, 1, 2, 4, 6):
         assert got_len[req_i].item() == ref_len[req_i].item()
         assert torch.equal(got_idx[req_i], ref_idx[req_i])
         al = int(ref_len[req_i].item())
@@ -1627,6 +1708,14 @@ def test_fused_small_k_chain_verify_sparse_draft_q_parity():
 
 def test_fused_small_k_chain_verify_sparse_draft_q_no_recompile_and_validation():
     """Verify sparse DraftTreeQ does not specialize on batch size or dq_top_k and validates inputs."""
+    from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
+        _small_k_bounds_kernel,
+        _small_k_fallback_verify_kernel,
+        _small_k_scan_kernel,
+        _small_k_sparse_chain_verify_kernel,
+        _small_k_verify_merge_renorm_kernel,
+    )
+
     device = torch.device("cuda")
     vocab = 32768
     n = 4
@@ -1680,7 +1769,13 @@ def test_fused_small_k_chain_verify_sparse_draft_q_no_recompile_and_validation()
     # Warm once, then vary both bs and top_k_q under assert_no_triton_compile.
     _run(bs=2, top_k_q=16)
     torch.cuda.synchronize()
-    with assert_no_triton_compile():
+    with assert_no_triton_compile(
+        _small_k_bounds_kernel,
+        _small_k_scan_kernel,
+        _small_k_verify_merge_renorm_kernel,
+        _small_k_sparse_chain_verify_kernel,
+        _small_k_fallback_verify_kernel,
+    ):
         _run(bs=1, top_k_q=32)
         _run(bs=5, top_k_q=96)
         _run(bs=8, top_k_q=128)
@@ -1728,6 +1823,20 @@ def test_fused_small_k_chain_verify_sparse_draft_q_no_recompile_and_validation()
             draft_q_pos=dq_pos,
         )
     with pytest.raises(ValueError, match="either draft_probs or sparse"):
-        fused_small_k_chain_verify(**common, draft_probs=None)
+        fused_small_k_chain_verify(
+            **common,
+            draft_probs=None,
+            draft_q=None,
+            draft_q_ids=None,
+            draft_q_slot=None,
+            draft_q_pos=None,
+        )
     with pytest.raises(ValueError, match="must all be provided together"):
-        fused_small_k_chain_verify(**common, draft_probs=None, draft_q=dq)
+        fused_small_k_chain_verify(
+            **common,
+            draft_probs=None,
+            draft_q=dq,
+            draft_q_ids=None,
+            draft_q_slot=None,
+            draft_q_pos=None,
+        )

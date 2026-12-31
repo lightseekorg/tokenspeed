@@ -798,7 +798,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         *,
         num_tokens_per_req: int,
         draft_probs: torch.Tensor | None,
-        draft_q: DraftTreeQ | None = None,
+        draft_q: DraftTreeQ | None,
         variants: Sequence[str] | None = None,
     ) -> None:
         """Compile fused small-K verify kernels on a 1-request scratch call."""
