@@ -325,6 +325,8 @@ def test_prefill_kernels_repeat_the_first_launch(op, kernel):
     with recorded_kernel_launches(kernel) as (launched,):
         first, between, repeat = op(x), op(other), op(x)
     assert len(launched) == 3
+    # The launches took the cached path, which builds the binder.
+    assert kernel._bind is not None
     assert launched[1] is launched[0] and launched[2] is launched[0]
     if isinstance(first, torch.Tensor):
         first, between, repeat = (first,), (between,), (repeat,)
