@@ -48,7 +48,8 @@ the verify's rows, narrowed to one a request, and the steps after it launch the
 FFN, then the final norm and the LM head, whose tokens must be those of the
 regular head for the launch's own normed rows. After a prompt, the second step
 selects slots again. Last, the served drafter runs the rounds of prompts and
-verifies in turn.
+verifies in turn. Before all of that, the executor's warm-up rounds after dummy
+prompts must have compiled everything that the first prompts' rounds run.
 """
 
 import dataclasses
@@ -1107,7 +1108,13 @@ def _check_draft(
             selection = share.prefill, share.decode
         return out
 
+    startup, after_prompt, after_verify = _served_rounds(
+        draft, cache, tokens, captured, accepted
+    )
     compiles = _count_compiles()
+    _check_first_prompts(startup, after_prompt)
+    ran.clear()
+
     # The head launches after a launch of the FFN only.
     layer.ffn_launches = None
     regular = {case: drafts(*case, idle=False) for case in rounds}
@@ -1149,18 +1156,60 @@ def _check_draft(
     _check_compiles(launches.values(), compiles)
     vocab = draft.config.vocab_size
     counts = [n for n, reuse in rounds if reuse and _launched(launches, n)]
-    after_prompt, after_verify = _served_rounds(
-        draft, cache, tokens, captured, accepted
-    )
     _check_drafter(
         launches, ran, counts, after_prompt, after_verify, cache.width, vocab
     )
 
 
+class _Startup:
+    """What the executor's rounds after dummy prompts read, around the served
+    drafter: there is no target here, so ``hidden`` are its rows, and
+    ``prepare`` lays out prompts for the draft."""
+
+    def __init__(self, drafter, requests: list[int], hidden, prepare) -> None:
+        self.drafter = drafter
+        self.input_buffers = drafter.input_buffers
+        self.draft_attn_backend = drafter.attn_backend
+        self.device = hidden.device
+        self.hidden = hidden
+        self.prepare = prepare
+        # The two parts of an executor that the rounds call.
+        self.forward_step = self.prefill_graph = self
+        self.capture_bs = requests
+
+    def max_dummy_requests(self) -> int:
+        return max(self.capture_bs)
+
+    def make_dummy_draft_batch(self, num_tokens: int, bs: int, backend):
+        from tokenspeed.runtime.execution.context import ForwardContext
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+        from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+        assert num_tokens == bs and backend is self.draft_attn_backend
+        ones = [1] * bs
+        self.prepare(ones, [0] * bs, torch.ones(bs, dtype=torch.int64))
+        return ForwardContext(
+            attn_backend=None,
+            token_to_kv_pool=None,
+            bs=bs,
+            num_extends=bs,
+            input_num_tokens=bs,
+            forward_mode=ForwardMode.EXTEND,
+            output_layout=ForwardOutputLayout(bs, bs, 0, 1),
+        )
+
+    def _forward_dummy_extend(self, ctx, num_tokens: int):
+        from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+
+        return LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=self.hidden[:num_tokens]
+        )
+
+
 def _served_rounds(draft, cache: _Cache, tokens, hidden, accepted):
     """The served drafter's rounds after a prompt and after a verify, as
-    functions of the request count. ``tokens``, ``hidden`` and ``accepted`` are
-    the target's outputs of a round."""
+    functions of the request count, and its startup. ``tokens``, ``hidden`` and
+    ``accepted`` are the target's outputs of a round."""
     from test.runtime.drafter_prefill_graph_test_utils import (
         ToyRunner,
         extend_input,
@@ -1199,8 +1248,8 @@ def _served_rounds(draft, cache: _Cache, tokens, hidden, accepted):
     starts = torch.tensor(STARTS[:most], device=device)
     drafter.runtime_states.valid_cache_lengths[:most] = starts
 
-    def after_prompt(requests: int) -> torch.Tensor:
-        lengths, prefixes = [width] * requests, list(STARTS[:requests])
+    def prepare(lengths: list[int], prefixes: list[int], ids: torch.Tensor) -> None:
+        requests = len(lengths)
         tables = {cache.group: cache.tables[:requests]}
         prepare_extend(
             drafter,
@@ -1208,16 +1257,20 @@ def _served_rounds(draft, cache: _Cache, tokens, hidden, accepted):
             lengths,
             prefixes,
             final=True,
-            ids=tokens[: requests * width],
-            extend_with_prefix=True,
+            ids=ids,
+            extend_with_prefix=any(prefixes),
             extend_seq_lens_cpu=torch.tensor(lengths),
             extend_prefix_lens_cpu=torch.tensor(prefixes),
             extend_replay_lens_cpu=torch.zeros(requests, dtype=torch.int64),
-            extend_prompt_lens_cpu=torch.tensor(prefixes) + width,
+            extend_prompt_lens_cpu=torch.tensor(prefixes) + torch.tensor(lengths),
             query_shard=None,
             block_tables=tables,
             block_tables_cpu={name: table.cpu() for name, table in tables.items()},
         )
+
+    def after_prompt(requests: int) -> torch.Tensor:
+        lengths, prefixes = [width] * requests, list(STARTS[:requests])
+        prepare(lengths, prefixes, tokens[: requests * width])
         sampled, rows = tokens[:requests].int(), hidden[: requests * width]
         return drafter.draft(
             extend_input(drafter, lengths, sampled=sampled, hidden=rows)
@@ -1242,7 +1295,35 @@ def _served_rounds(draft, cache: _Cache, tokens, hidden, accepted):
             )
         )
 
-    return after_prompt, after_verify
+    startup = _Startup(drafter, list(range(1, most + 1)), hidden, prepare)
+    return startup, after_prompt, after_verify
+
+
+@torch.no_grad()
+def _check_first_prompts(startup: _Startup, after_prompt) -> None:
+    """After the startup's rounds the first prompts compile nothing."""
+    from tokenspeed_kernel.compile_monitor import (
+        compile_stats,
+        install_compile_monitor,
+        mark_serving,
+        reopen_startup,
+        uninstall_compile_monitor,
+    )
+
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    install_compile_monitor(on_violation="warn")
+    try:
+        assert startup.drafter.warms_prompt_rounds
+        ModelExecutor._warm_prompt_rounds(startup)
+        assert compile_stats().startup_compiles > 0
+        mark_serving()
+        for requests in startup.capture_bs:
+            after_prompt(requests)
+            assert compile_stats().serving_compiles == 0, requests
+    finally:
+        reopen_startup(())
+        uninstall_compile_monitor()
 
 
 @torch.no_grad()
