@@ -27,10 +27,7 @@ import pytest
 import torch
 
 from tokenspeed.runtime.layers.moe.expert import moe_expert_weight_dtype
-from tokenspeed.runtime.layers.quantization.mxfp4 import (
-    Mxfp4Config,
-    preprocess_mxfp4_checkpoint_weights,
-)
+from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -100,13 +97,14 @@ def test_thead_fp8_fusion_rejects_mixed_component_precision() -> None:
         )
 
 
-def test_thead_checkpoint_loads_fp8_qkvz_and_bf16_gates() -> None:
-    from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5TextConfig
+def test_thead_checkpoint_loads_split_and_fused_gdn_layers() -> None:
+    from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
     from tokenspeed.runtime.models.qwen3_5 import Qwen3_5GatedDeltaNet
+    from tokenspeed.runtime.models.qwen4_exp import load_qwen4_exp_weights
 
-    config = Qwen3_5TextConfig(
+    config = Qwen4ExpTextConfig(
         hidden_size=64,
         linear_num_key_heads=1,
         linear_num_value_heads=2,
@@ -114,40 +112,56 @@ def test_thead_checkpoint_loads_fp8_qkvz_and_bf16_gates() -> None:
         linear_value_head_dim=128,
     )
     config.dtype = torch.bfloat16
-    quant = Mxfp4Config.from_config(_thead_mixed_config())
+    spec = _thead_mixed_config()
+    spec["ignore"].extend(
+        f"model.layers.1.linear_attn.{name}"
+        for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
+    )
+    quant = Mxfp4Config.from_config(spec)
+    mapping = Mapping(rank=0, world_size=1)
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList()
     with set_default_torch_dtype(config.dtype):
-        gdn = Qwen3_5GatedDeltaNet(
-            config,
-            Mapping(rank=0, world_size=1),
-            0,
-            quant_config=quant,
-            enable_fp8_attn_proj=False,
-            prefix="model.layers.0.linear_attn",
-        )
+        for i in range(2):
+            layer = torch.nn.Module()
+            layer.linear_attn = Qwen3_5GatedDeltaNet(
+                config,
+                mapping,
+                i,
+                quant_config=quant,
+                enable_fp8_attn_proj=False,
+                prefix=f"model.layers.{i}.linear_attn",
+            )
+            model.model.layers.append(layer)
+    gdn = model.model.layers[0].linear_attn
     assert gdn.out_proj.weight.dtype == torch.float8_e4m3fn
     prefix = "model.language_model.layers.0.linear_attn"
     codes = torch.arange(768 * 64).remainder(13).view(768, 64).to(torch.float8_e4m3fn)
     scales = torch.arange(1, 769, dtype=torch.float32).reshape(-1, 1) / 128
+    gates = torch.arange(4, dtype=config.dtype)[:, None].expand(4, 64)
     # Exercise flat and column scales in the same fused projection.
     stream = [
         (f"{prefix}.in_proj_qkv.weight", codes[:512]),
         (f"{prefix}.in_proj_qkv.weight_scale", scales[:512, 0]),
         (f"{prefix}.in_proj_z.weight", codes[512:]),
         (f"{prefix}.in_proj_z.weight_scale", scales[512:]),
+        (f"{prefix}.in_proj_b.weight", gates[:2]),
+        (f"{prefix}.in_proj_a.weight", gates[2:]),
     ]
+    fused = torch.arange(772 * 64).remainder(17).view(772, 64).to(config.dtype)
+    for name, weight in zip(("qkv", "z", "b", "a"), fused.split([512, 256, 2, 2])):
+        stream.append((f"model.layers.1.linear_attn.in_proj_{name}.weight", weight))
+
+    load_qwen4_exp_weights(
+        model, config, mapping, stream, quant_config=quant, include_visual=False
+    )
+    torch.testing.assert_close(
+        model.model.layers[1].linear_attn.in_proj_qkvzba.weight, fused
+    )
+    torch.testing.assert_close(gdn.in_proj_ba.weight, gates)
     proj = gdn.in_proj_qkvz
-    for name, value in preprocess_mxfp4_checkpoint_weights(
-        stream, quant, dequantize_mxfp4_module=lambda _: False
-    ):
-        param = proj.get_parameter(name.rsplit(".", 1)[-1])
-        param.weight_loader(param, value, 3 if "in_proj_z" in name else (0, 1, 2))
     proj.quant_method.process_weights_after_loading(proj)
     assert proj.weight.dtype == torch.float8_e4m3fn
     torch.testing.assert_close(proj.weight.float(), codes.t().float(), rtol=0, atol=0)
     torch.testing.assert_close(proj.weight_scale, scales, rtol=0, atol=0)
-    ba = gdn.in_proj_ba.weight
-    assert ba.dtype == torch.bfloat16
-    for shard, value in enumerate((0.25, 0.75)):
-        gate = torch.full((2, 64), value, dtype=ba.dtype)
-        ba.weight_loader(ba, gate, shard)
-        torch.testing.assert_close(ba[2 * shard : 2 * shard + 2], gate, rtol=0, atol=0)

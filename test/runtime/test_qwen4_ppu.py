@@ -54,11 +54,16 @@ def test_deepep_resolves_ppu_expert_backends(monkeypatch):
     assert (args.moe_backend, args.draft_moe_backend) == ("custom", "deep_gemm")
 
 
-def test_online_dense_fp8_preserves_draft_and_rounds_full_rows() -> None:
-    proj = "model.language_model.layers.0.linear_attn.out_proj"
+@pytest.mark.parametrize("config_root", ["model", "model.language_model"])
+@pytest.mark.parametrize("weight_root", ["model", "model.language_model"])
+def test_online_dense_fp8_preserves_draft_and_rounds_full_rows(
+    config_root, weight_root
+) -> None:
+    proj = f"{weight_root}.layers.0.linear_attn.out_proj"
+    target = f"{config_root}.layers.0.linear_attn.out_proj"
     draft = "mtp.layers.0.self_attn.o_proj"
     original = Mxfp4Config.from_config(
-        {"quant_method": "mxfp4", "ignore": [proj, draft]}
+        {"quant_method": "mxfp4", "ignore": [target, draft]}
     )
     assert _target_quant_config(Qwen4ExpTextConfig(), original) == (
         original,

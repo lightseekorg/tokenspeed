@@ -62,6 +62,12 @@ def _target_quant_config(
     )
     if not dense or quant_config.fp8_layer_patterns:
         raise ValueError("quantize_dense_fp8 requires unquantized dense projections")
+    # Config and checkpoint keys need not use the same text-model prefix.
+    aliases = {
+        root + name.split(".layers.", 1)[1]
+        for name in dense
+        for root in ("model.layers.", "model.language_model.layers.")
+    }
     mixed = Mxfp4Config(
         quant_method=quant_config.quant_method,
         is_checkpoint_mxfp4_serialized=quant_config.is_checkpoint_mxfp4_serialized,
@@ -70,9 +76,9 @@ def _target_quant_config(
         ignored_layers=[
             name for name in quant_config.ignored_layers if name not in dense
         ],
-        fp8_layer_patterns=sorted(dense),
+        fp8_layer_patterns=sorted(aliases),
     )
-    return mixed, frozenset(f"{name}.weight" for name in dense)
+    return mixed, frozenset(f"{name}.weight" for name in aliases)
 
 
 def qwen4_dense_weights(
