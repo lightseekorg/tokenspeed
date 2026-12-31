@@ -259,8 +259,9 @@ def load_three_times():
 @gpus(2)
 def test_deferred_loaders_reuse_or_replace_the_window_kept_when_they_open():
     output = run_ranks(load_around_deferred_opens, timeout=240)
-    expected = ("[(True, 1), 1, (False, 1), (False, 1), (False, 1), (False, 1), 'unbound', 1, (False, 1), (True, 1), "
-                "(True, 1, True), (True, 1), 'unreleased', 0, (True, 1), (True, 1, True), 'disagree', (False, 0)]")
+    expected = ("[(True, 1), 1, (False, 1), (False, 1), (False, 1), (False, 1), 'unbound', 1, 'unbuilt', 1, "
+                "(False, 1), (True, 1), (True, 1, True), (True, 1), 'unreleased', 0, (True, 1), (True, 1, True), "
+                "'disagree', (False, 0)]")
     assert output.count(f"registered, kept: {expected}") == 2, output
 
 
@@ -320,6 +321,13 @@ def load_around_deferred_opens():
         deferred = prepare(load_now=False)
         with mock.patch.object(control_link, "_listen", side_effect=OSError("injected")) if rank else nullcontext():
             refused(deferred, "unbound")
+        loads.append(len(windows))
+        # A native loader that cannot open on one rank fails the open on all, and each rank caches the window again.
+        deferred = prepare(load_now=False)
+        if rank == 1:
+            os.truncate(path, 0)
+        refused(deferred, "unbuilt")
+        save_file(tensors, path)
         loads.append(len(windows))
         loads.append(load(prepare(keep_transfer_window=True)))
         # A load in between keeps a window of another size, which the deferred open releases before registering.
