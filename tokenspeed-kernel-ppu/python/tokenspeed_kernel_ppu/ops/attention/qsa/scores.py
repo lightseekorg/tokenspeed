@@ -46,7 +46,10 @@ def score_blocks_kernel(
     stride_q_d,
     stride_k_n,
     stride_k_d,
+    stride_request,
+    stride_complete,
     stride_pt_b,
+    stride_pt_c,
     stride_l_n,
     BLOCK_N: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -67,10 +70,10 @@ def score_blocks_kernel(
         tile = tl.program_id(1)
         # Every group stays within one request, but each query keeps its own
         # complete-block frontier and output row.
-        request = tl.load(request_indices + row).to(tl.int64)
+        request = tl.load(request_indices + row * stride_request).to(tl.int64)
         query_offsets = tl.arange(0, QUERY_TILE)
         complete = tl.load(
-            complete_blocks + row + query_offsets,
+            complete_blocks + (row + query_offsets) * stride_complete,
             mask=query_offsets < QUERY_GROUP_SIZE,
             other=0,
         ).to(tl.int64)
@@ -99,10 +102,10 @@ def score_blocks_kernel(
             ):
                 block_ids = start + tl.arange(0, BLOCK_N)
                 valid = block_ids < max_complete
-                columns = block_ids // page_size
+                columns = (block_ids // page_size).to(tl.int64)
                 offsets = block_ids % page_size
                 pages = tl.load(
-                    page_table + request * stride_pt_b + columns,
+                    page_table + request * stride_pt_b + columns * stride_pt_c,
                     mask=valid,
                     other=0,
                 ).to(tl.int64)
@@ -171,7 +174,10 @@ def score_blocks_into(
         query.stride(2),
         key_cache.stride(0),
         key_cache.stride(2),
+        request_indices.stride(0),
+        complete_blocks.stride(0),
         page_table.stride(0),
+        page_table.stride(1),
         logits.stride(0),
     )
 
@@ -189,7 +195,7 @@ def score_blocks_into(
         for columns in ((1,) if page_size % 16 == 0 else (1, 16, 17)):
             warm_args[8] = warm_args[-1] = columns * page_size
             for stride in (1, 16, 17):
-                warm_args[-2] = stride
+                warm_args[-3] = stride
                 for width in score_groups(limit):
                     for loop in (False, True):
                         variant, _ = specialize(warm_args, width, loop)

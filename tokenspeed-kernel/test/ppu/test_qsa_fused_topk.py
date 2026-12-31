@@ -319,12 +319,13 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
 
     def score(width):
         rows = 2 * width
+        metadata = (table, row[:rows] // width, lengths[:rows])
+        if dtype == torch.bfloat16:
+            metadata = tuple(t.repeat_interleave(2, dim=-1)[..., ::2] for t in metadata)
         return _score(
             q[:rows],
             keys,
-            table,
-            row[:rows] // width,
-            lengths[:rows],
+            *metadata,
             page_size=page_size,
             queries_per_request=width,
         )
@@ -341,7 +342,7 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
     with assert_no_triton_compile(score_blocks_kernel):
         # 18, 21 and 25 rows per request also exercise groups of 6, 7 and 5
         # above the launcher's small-grid cutoff.
-        for width in (3, 4, 5, 6, 7, 8, 18, 21, 24, 25, 48, 64):
+        for width in (1, 3, 4, 5, 6, 7, 8, 18, 21, 24, 25, 48, 64):
             actual = score(width).cpu().view(2, width, cols)
             queries = reference_queries[: 2 * width].reshape(2, width * heads, dim)
             dots = queries @ reference_keys
