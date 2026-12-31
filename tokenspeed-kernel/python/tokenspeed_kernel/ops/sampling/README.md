@@ -144,6 +144,45 @@ bounds, stable IDs, values and adjacent Top-P pointers. In
 `test_sampling_topk_pdl.py`, a producer signals before replacing stale peaks
 that would otherwise make the sampled bound exclude fresh winners.
 
+## Direct-from-logits fused small-K sampling and chain verify
+
+`fused_small_k_sample` and `fused_small_k_chain_verify`
+(`tokenspeed_kernel.ops.sampling.fused_small_k`) avoid full-vocabulary FP32
+probability materialization when rows use finite small Top-K
+(`1 <= top_k <= 128`) on large vocabularies (`16384 <= vocab_size < 2**24`):
+
+* **Candidate selection**: A disjoint stripe pass (`_small_k_bounds_kernel`)
+  establishes a safe inclusive lower bound per row, followed by one vectorized
+  `evict_first` scan (`_small_k_scan_kernel`) over BF16/FP16/FP32 logits into a
+  compact per-row candidate buffer.
+* **Exact `sample()` joint semantics**: `_small_k_scan_kernel` simultaneously
+  reduces per-tile `(row_max, sum_exp)` so `_small_k_merge_joint_sample_kernel`
+  computes exact full-vocabulary `(gmax, Z_full)` and evaluates
+  `filter_apply_order="joint"` (`count(p > p_i) < k` and `sum(p > p_i) < p`)
+  against true full-vocabulary probabilities (never substituting a
+  candidate-only denominator). Surviving candidates are sorted by ascending
+  token ID and sampled with Philox4x32-10.
+* **Exact `verify()` Top-K-first then Top-P + sparse chain rejection**:
+  `_small_k_verify_merge_renorm_kernel` applies Top-K first (lowest-index
+  tie-broken, canonical one-hot for `top_k == 1`, selecting the maximum raw
+  logit when `greedy_raw_logit_argmax=True` to match deferred large-vocabulary
+  verification or FP32 probabilities otherwise) then Top-P renormalization
+  over the `<= 128` candidates. `_small_k_sparse_chain_verify_kernel` checks
+  acceptance and draws the residual `max(p - q, 0)` or bonus token using
+  either dense `draft_probs` (`<= K` scalar 64-bit gathers) or sparse
+  `DraftTreeQ` tables (`draft_q`, `draft_q_ids`, `draft_q_slot`,
+  `draft_q_pos`, matching `chain_speculative_sampling_sparse_q` including its
+  degenerate zero-residual target fallback), sorted in ascending token-ID
+  order to match `_triton_chain_verify_sample`.
+* **Zero-sync conditional fallback**: Rows with `top_k > 128` (including pure
+  Top-P and unfiltered rows), tie overflow, or non-finite inputs set a
+  per-row/per-request device flag handled by a single-CTA streaming fallback
+  kernel without host synchronization, extra CUDA graphs, or `[rows, vocab]`
+  FP32 scratch. All intermediate scratch tensors are fresh per-call allocations
+  (graph-owned under capture, 0 bytes retained after memory release).
+* Exposed as standalone registered Triton ops (`fused_small_k_sample` and
+  `fused_small_k_chain_verify`) in `tokenspeed_kernel.ops.sampling.fused_small_k`.
+
 ## Pool-indexed verification
 
 CUDA chain verification accepts optional `draft_pool_indices`, and Triton block

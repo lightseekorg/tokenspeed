@@ -52,6 +52,15 @@ from tokenspeed_kernel.ops.sampling.draft import (
     draft_sample_workspace,
 )
 from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
+from tokenspeed_kernel.ops.sampling.fused_small_k import (
+    FUSED_SMALL_K_MAX_DRAFT,
+    FUSED_SMALL_K_MAX_K,
+    FUSED_SMALL_K_MAX_VOCAB,
+    FUSED_SMALL_K_MIN_VOCAB,
+    fused_small_k_chain_verify,
+    fused_small_k_sample,
+    fused_small_k_supports,
+)
 from tokenspeed_kernel.ops.sampling.logprob import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.positions import prepare_sampling_offsets
 from tokenspeed_kernel.ops.sampling.synthetic import (
@@ -84,7 +93,14 @@ __all__ = [
     "blockwise_logprobs",
     "capturing_cuda_graph_for_if_node",
     "chain_verify_coins",
+    "FUSED_SMALL_K_MAX_DRAFT",
+    "FUSED_SMALL_K_MAX_K",
+    "FUSED_SMALL_K_MAX_VOCAB",
+    "FUSED_SMALL_K_MIN_VOCAB",
     "FullVocabTopK",
+    "fused_small_k_chain_verify",
+    "fused_small_k_sample",
+    "fused_small_k_supports",
     "prepare_sampling_offsets",
     "sample_synthetic_targets",
     "single_stream_fused_topk_topp",
