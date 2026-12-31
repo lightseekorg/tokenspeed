@@ -567,10 +567,12 @@ class LLExchangeState:
         gather: bool,
         floats: bool,
         query: tuple[torch.Tensor, torch.Tensor] | None = None,
+        max_ctas: int | None = None,
     ) -> None:
         """Run one call; the public entries validate the tensors first.
 
         ``floats`` (gathers only) sends float words as themselves.
+        ``max_ctas`` limits this launch when it overlaps other GPU work.
         """
         payload = src.numel() * src.element_size() // (1 if gather else self.ranks)
         query_args = (0, 0, 1, 1, 1)
@@ -588,6 +590,8 @@ class LLExchangeState:
         # A large float gather is bandwidth-bound and takes every SM it can
         # use; smaller calls leave SMs to the kernels they overlap.
         cap = self.sms if floats and payload >= WIDE_FLOAT_BYTES else MAX_CTAS
+        if max_ctas is not None:
+            cap = min(cap, max_ctas)
         grid = max(1, min(cap, -(-self.ranks * units // THREADS)))
         stream = torch.cuda.current_stream(self.device).cuda_stream
         multicast_ptr = self.float_multicast_ptr if floats else self.multicast_ptr

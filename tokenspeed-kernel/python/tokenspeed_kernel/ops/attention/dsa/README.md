@@ -328,6 +328,25 @@ retains its own visible length, including when the group crosses a page boundary
 Decode layers share one DeepGEMM schedule per tile, including the final
 partial tile. Prefill builds its schedule when scoring each tile.
 
+For DCP decode, all ranks must support LLExchange multicast, PDL, TRT-LLM
+CuTe DSL and the same GVR output layout. LLExchange currently admits groups
+of 2, 4 or 8 ranks. The fused path uses single-tile MXFP4 scoring with BF16
+scores, 64-token pages, top-k 2048 and complete query groups supported by
+the scorer. Its GVR plan uses one 1024-thread CTA per row in the 32768-key
+bucket. The group allocates the score mailbox only if every rank has an
+eligible target or draft layer. Ordinary float exchange stays independent.
+The mailbox fits the smallest GVR wave among ranks and keeps a fixed stride
+across graph replays.
+
+The query gather takes 16-byte-aligned row widths within the exchange's
+capacity and uses up to 64 CTAs. When it can overlap scoring, the tile caches
+a separate `sm_count - 2` CTA schedule for MQA. Without overlap, scoring
+reuses the full schedule. Decode warmup compiles both MQA grids, the Triton
+candidate gather with global lengths and the ordinary owned selector, even
+when the warmup batch only takes one path.
+Unsupported shapes, DeepGEMM, split tiles and explicit overrides of either
+the candidate scorer or the owned selector use the ordinary exchange.
+
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first
 `columns` owned pages with a bounded kernel that walks the table 1024 columns
