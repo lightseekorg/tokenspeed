@@ -58,6 +58,11 @@ import dataclasses
 import json
 from typing import Any
 
+from tokenspeed.runtime.grammar.hy4_format import (
+    HY4_PARSER_NAMES,
+    resolve_hy4_think_markers,
+)
+from tokenspeed.runtime.grammar.hy4_format import single_token_ids as _single_token_ids
 from tokenspeed.runtime.grammar.inkling2_json import (
     MessageBoundary,
     inkling2_boundary,
@@ -156,16 +161,24 @@ def _structural_tag_for_delimited_reasoning(
     return tag.model_dump_json(by_alias=True)
 
 
-def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
+def reasoning_block_markers(
+    reasoning_parser: str,
+    tokenizer: Any | None = None,
+    *,
+    chat_template: str | None = None,
+) -> tuple[str, str] | None:
     """Return the strings that open and close the reasoning block.
 
     For example ``("<think>", "</think>")``. They are read from xgrammar's
     builtin template in ``"auto"`` mode, or the model-specific layout.
     Returns ``None`` when neither supplies a pair of markers.
     """
-    if reasoning_parser in _DELIMITED_REASONING:
-        return _DELIMITED_REASONING[reasoning_parser]
-    model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
+    normalized = reasoning_parser.lower()
+    if normalized in _DELIMITED_REASONING:
+        return _DELIMITED_REASONING[normalized]
+    if normalized in HY4_PARSER_NAMES:
+        return resolve_hy4_think_markers(tokenizer, chat_template=chat_template)
+    model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(normalized)
     if model is None:
         return None
 
@@ -191,6 +204,9 @@ def structural_tag_for_reasoning_response(
     content_format: Any,
     *,
     prompt_opens_reasoning: bool,
+    tokenizer: Any | None = None,
+    block_markers: tuple[str, str] | None = None,
+    chat_template: str | None = None,
 ) -> str | None:
     """Build a JSON-serialized xgrammar tag for reasoning and response content.
 
@@ -207,24 +223,34 @@ def structural_tag_for_reasoning_response(
     Returns ``None`` if ``reasoning_parser`` has no supported layout —
     the caller should leave the user's constraint unchanged in that case.
     """
-    if reasoning_parser in _DELIMITED_REASONING:
-        if reasoning_parser == "ergo" and not prompt_opens_reasoning:
+    normalized = reasoning_parser.lower()
+    if normalized in _DELIMITED_REASONING:
+        if normalized == "ergo" and not prompt_opens_reasoning:
             # Ergo's thinking-off prompt already includes both markers.
             from xgrammar.structural_tag import StructuralTag
 
             return StructuralTag(format=content_format).model_dump_json(by_alias=True)
         return _structural_tag_for_delimited_reasoning(
             content_format,
-            _DELIMITED_REASONING[reasoning_parser],
+            _DELIMITED_REASONING[normalized],
             prompt_opens_reasoning=prompt_opens_reasoning,
         )
-    if reasoning_parser == "inkling":
+    if normalized in HY4_PARSER_NAMES:
+        markers = block_markers or resolve_hy4_think_markers(
+            tokenizer, chat_template=chat_template
+        )
+        return _structural_tag_for_delimited_reasoning(
+            content_format,
+            markers,
+            prompt_opens_reasoning=prompt_opens_reasoning,
+        )
+    if normalized == "inkling":
         return _structural_tag_for_inkling(content_format)
-    if reasoning_parser == "inkling2":
+    if normalized == "inkling2":
         # reasoning_grammar picks this or an answer continuation by the prompt's end.
         return inkling2_structural_tag(content_format, continue_final_message=False)
 
-    model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
+    model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(normalized)
     if model is None:
         return None
 
@@ -390,17 +416,17 @@ class ReasoningGrammar:
     boundary: MessageBoundary | None
 
 
-def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | None:
-    ids = [tokenizer.convert_tokens_to_ids(marker) for marker in markers]
-    if not all(isinstance(i, int) for i in ids):
-        return None
-    if list(tokenizer.convert_ids_to_tokens(ids)) != list(markers):
-        return None
-    return tuple(ids)
-
-
-def _reasoning_marker_ids(reasoning_parser: str, tokenizer) -> tuple[int, int] | None:
-    markers = reasoning_block_markers(reasoning_parser)
+def _reasoning_marker_ids(
+    reasoning_parser: str,
+    tokenizer,
+    *,
+    block_markers: tuple[str, str] | None = None,
+) -> tuple[int, int] | None:
+    markers = (
+        block_markers
+        if block_markers is not None
+        else reasoning_block_markers(reasoning_parser, tokenizer)
+    )
     if markers is None:
         return None
     ids = _single_token_ids(tokenizer, markers)
@@ -424,7 +450,7 @@ def _reasoning_implicit_closer(reasoning_parser: str, tokenizer) -> tuple[int, .
     "<" and ">" has tokens that do not depend on the neighbours, and that text
     is what is matched.
     """
-    if reasoning_parser != "deepseek_v41":
+    if reasoning_parser.lower() != "deepseek_v41":
         return ()
     ids = _single_token_ids(tokenizer, (_DSML_OPENER,))
     if ids is not None:
@@ -439,7 +465,12 @@ def _reasoning_implicit_closer(reasoning_parser: str, tokenizer) -> tuple[int, .
     return ids
 
 
-def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | None:
+def reasoning_grammar(
+    reasoning_parser: str,
+    tokenizer,
+    *,
+    chat_template: str | None = None,
+) -> ReasoningGrammar | None:
     """The engine's ``ReasoningGrammar`` for ``reasoning_parser``, or None
     when xgrammar has no template for it: a JSON schema then constrains the
     whole reply.
@@ -453,11 +484,18 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
     """
     from xgrammar.structural_tag import JSONSchemaFormat
 
+    reasoning_parser = reasoning_parser.lower()
+    block_markers = reasoning_block_markers(
+        reasoning_parser, tokenizer, chat_template=chat_template
+    )
     tags = [
         structural_tag_for_reasoning_response(
             reasoning_parser,
             JSONSchemaFormat(json_schema=_SCHEMA_SLOT),
             prompt_opens_reasoning=opens,
+            tokenizer=tokenizer,
+            block_markers=block_markers,
+            chat_template=chat_template,
         )
         for opens in (True, False)
     ]
@@ -476,11 +514,13 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
                 f"reasoning-parser={reasoning_parser}: the structural tag "
                 f"carries the schema slot {tag.count(schema_slot)} times"
             )
-    markers = _reasoning_marker_ids(reasoning_parser, tokenizer)
+    markers = _reasoning_marker_ids(
+        reasoning_parser, tokenizer, block_markers=block_markers
+    )
     bounded = None
     if markers is not None:
-        closer = reasoning_block_markers(reasoning_parser)[1]
-        bounded = _bound_reasoning_block(tags[0], closer, markers[1])
+        assert block_markers is not None
+        bounded = _bound_reasoning_block(tags[0], block_markers[1], markers[1])
         for slot in (schema_slot, str(_BUDGET_SLOT)):
             if bounded.count(slot) != 1:
                 raise RuntimeError(

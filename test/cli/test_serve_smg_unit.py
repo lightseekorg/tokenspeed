@@ -42,6 +42,8 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "python"))
 from tokenspeed.cli._argsplit import OrchestratorOpts, split_argv
 from tokenspeed.cli.serve_smg import (
     _DEFAULT_SMG_DISABLE_FLAGS,
+    HY4_REASONING_PARSER,
+    HY4_TOOL_CALL_PARSER,
     INKLING2_REASONING_PARSER,
     INKLING2_TOOL_CALL_PARSER,
     INKLING_ATTENTION_BACKEND,
@@ -67,10 +69,12 @@ from tokenspeed.cli.serve_smg import (
     _gateway_args_with_smg_disable_defaults,
     _get_from_args,
     _is_ergo_model,
+    _is_hy4_model,
     _is_inkling_model,
     _is_kimi_k3_model,
     _is_muse_spark_model,
     _prewarm_hf_tokenizer,
+    _smg_parser_args,
     _template_tokenizer,
     _zmq_worker_url,
     run_smg,
@@ -456,6 +460,18 @@ def _make_kimi_k3_model_dir(tmp_path):
     return str(tmp_path)
 
 
+def _make_hy4_flash_model_dir(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "hy_v4_flash",
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+            }
+        )
+    )
+    return str(tmp_path)
+
+
 class _ModelFamily(NamedTuple):
     """One model family's detector and the parser defaults it injects."""
 
@@ -504,6 +520,15 @@ _MODEL_FAMILIES = (
         _is_kimi_k3_model,
         KIMI_K3_REASONING_PARSER,
         KIMI_K3_TOOL_CALL_PARSER,
+    ),
+    _ModelFamily(
+        "hy4_flash",
+        "tencent/Hy4-flash-FP8",
+        _make_hy4_flash_model_dir,
+        _is_hy4_model,
+        HY4_REASONING_PARSER,
+        HY4_TOOL_CALL_PARSER,
+        extra_engine_args=("--grammar-backend", "xgrammar"),
     ),
 )
 
@@ -615,6 +640,358 @@ def test_kimi_k3_parser_defaults_fill_missing_parser_only():
         "--reasoning-parser",
         KIMI_K3_REASONING_PARSER,
     ]
+
+
+def _write_hy4_checkpoint(
+    root: Path,
+    *,
+    tokens: list[tuple[str, int]],
+    jinja_template: str | None = None,
+    tokenizer_config: dict | None = None,
+    model_type: str = "hy_v4_flash",
+    architectures: list[str] | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": model_type,
+                "architectures": architectures or ["HYV4FlashForConditionalGeneration"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "model": {"vocab": {}},
+                "added_tokens": [
+                    {"id": tok_id, "content": content} for content, tok_id in tokens
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    if jinja_template is not None:
+        (root / "chat_template.jinja").write_text(jinja_template, encoding="utf-8")
+    if tokenizer_config is not None:
+        (root / "tokenizer_config.json").write_text(
+            json.dumps(tokenizer_config), encoding="utf-8"
+        )
+    return root
+
+
+def test_hy4_family_metadata_precedence_and_case_canonicalization(tmp_path):
+    """Checkpoint metadata beats unrelated parent directory names in both directions,
+    and parser aliases are canonicalized consistently across engine and gateway."""
+    # Non-HY4 model inside an hy4 parent directory must not match HY4.
+    unrelated = _write_hy4_checkpoint(
+        tmp_path / "eval-hy4-2026" / "Qwen3-8B",
+        tokens=[("<think>", 1), ("</think>", 2)],
+        model_type="qwen3",
+        architectures=["Qwen3ForCausalLM"],
+    )
+    assert not _is_hy4_model(str(unrelated))
+
+    # HY4 checkpoint inside another model family's parent directory (e.g. inkling)
+    # must resolve as HY4 from config.json rather than inheriting Inkling + FA4.
+    hy4_under_inkling = _write_hy4_checkpoint(
+        tmp_path / "inkling" / "my-renamed-ckpt",
+        tokens=[
+            ("<think:opensource>", 10),
+            ("</think:opensource>", 11),
+            ("<tool_calls:opensource>", 12),
+        ],
+    )
+    eng, gw = _args_with_default_model_parsers(
+        ["--model", str(hy4_under_inkling)],
+        ["--model", str(hy4_under_inkling)],
+    )
+    assert _get_from_args(eng, "--reasoning-parser") == HY4_REASONING_PARSER
+    assert _get_from_args(gw, "--tool-call-parser") == HY4_TOOL_CALL_PARSER
+    assert _get_from_args(eng, "--grammar-backend") == "xgrammar"
+    assert "--attention-backend" not in eng
+
+    # Uppercase parser overrides canonicalize across defaults, gateway defaults, and engine.
+    model = "tencent/Hy4-flash-FP8"
+    eng_upper, gw_upper = _args_with_default_model_parsers(
+        ["--model", model, "--reasoning-parser", "HY_V4"],
+        ["--model", model, "--reasoning-parser", "HY_V4"],
+    )
+    assert _get_from_args(eng_upper, "--reasoning-parser") == "hy_v4"
+    assert _get_from_args(gw_upper, "--reasoning-parser") == "hy_v4"
+    assert _get_from_args(gw_upper, "--tool-call-parser") == "hy_v4"
+
+    # Uppercase ``--tool-call-parser HF`` skips HY4 reasoning defaults AND plain fallback.
+    eng_hf, gw_hf = _args_with_default_model_parsers(
+        ["--model", model],
+        ["--model", model, "--tool-call-parser", "HF"],
+    )
+    gw_hf = _gateway_args_with_defaults(gw_hf, attn_dp_size=1)
+    assert "--reasoning-parser" not in eng_hf
+    assert "--reasoning-parser" not in gw_hf
+    assert _get_from_args(gw_hf, "--tool-call-parser") == "hf"
+
+    # Explicit non-HY4 reasoning parsers do not receive a conflicting HY4 tool parser.
+    for explicit in ("passthrough", "plain", "PLAIN", "hf", "HF", "qwen3"):
+        eng_exp, gw_exp = _args_with_default_model_parsers(
+            ["--model", model, "--reasoning-parser", explicit],
+            ["--model", model, "--reasoning-parser", explicit],
+        )
+        assert "--tool-call-parser" not in gw_exp
+        assert _get_from_args(eng_exp, "--grammar-backend") == "xgrammar"
+
+    # Tree drafting steps aside from the xgrammar default.
+    eng_tree, _ = _args_with_default_model_parsers(
+        ["--model", model, "--speculative-eagle-topk", "4"],
+        ["--model", model],
+    )
+    assert "--grammar-backend" not in eng_tree
+
+    # ``--chat-template`` forwards to the engine when HY4 reasoning is active.
+    custom_tpl = str(tmp_path / "bare.jinja")
+    eng_tpl, gw_tpl = _args_with_default_model_parsers(
+        ["--model", model],
+        ["--model", model, "--chat-template", custom_tpl],
+    )
+    assert _get_from_args(eng_tpl, "--chat-template") == custom_tpl
+    assert _get_from_args(gw_tpl, "--chat-template") == custom_tpl
+
+
+def test_hy4_gateway_format_symmetric_validation_and_comments(tmp_path):
+    """Gateway validates both reasoning/tool directions symmetrically, ignores Jinja
+    comments, and rejects missing/synthetic single-token IDs."""
+    mixed_tokens = [
+        ("<think>", 1),
+        ("</think>", 2),
+        ("<think:opensource>", 10),
+        ("</think:opensource>", 11),
+        ("<tool_calls:opensource>", 12),
+        ("</tool_calls:opensource>", 13),
+    ]
+    model_dir = _write_hy4_checkpoint(
+        tmp_path / "Hy4-flash-mixed",
+        tokens=mixed_tokens,
+        jinja_template="{{ '<think:opensource>' }}{{ '</think:opensource>' }}",
+    )
+
+    # Default :opensource checkpoint selects SMG's hy4 table for both parsers.
+    _, gw_default = _args_with_default_model_parsers(
+        ["--model", str(model_dir)], ["--model", str(model_dir)]
+    )
+    assert _smg_parser_args(gw_default) == [
+        "--model",
+        str(model_dir),
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
+
+    # Symmetric check 1: :opensource reasoning with explicit qwen3 tools is rejected.
+    with pytest.raises(ServeConfigError, match="incompatible with --tool-call-parser"):
+        _smg_parser_args(
+            [
+                "--model",
+                str(model_dir),
+                "--reasoning-parser",
+                "hy_v4",
+                "--tool-call-parser",
+                "qwen3",
+                "--chat-template",
+                "{{ '<think:opensource>' }}",
+            ]
+        )
+
+    # Symmetric check 2: explicit non-HY4 reasoning with --tool-call-parser hy_v4 is rejected.
+    with pytest.raises(ServeConfigError, match="incompatible with --reasoning-parser"):
+        _smg_parser_args(
+            [
+                "--model",
+                str(model_dir),
+                "--reasoning-parser",
+                "deepseek_r1",
+                "--tool-call-parser",
+                "hy_v4",
+            ]
+        )
+
+    # Bare <think> template with Jinja comment containing :opensource resolves to bare
+    # and requires --tool-call-parser qwen3.
+    comment_bare = "{# <think:opensource></think:opensource> #}{{ '<think>' }}"
+    with pytest.raises(ServeConfigError, match="--tool-call-parser qwen3"):
+        _smg_parser_args(
+            [
+                "--model",
+                str(model_dir),
+                "--reasoning-parser",
+                "hy_v4",
+                "--chat-template",
+                comment_bare,
+            ]
+        )
+    assert _smg_parser_args(
+        [
+            "--model",
+            str(model_dir),
+            "--reasoning-parser",
+            "hy_v4",
+            "--tool-call-parser",
+            "qwen3",
+            "--chat-template",
+            comment_bare,
+        ]
+    ) == [
+        "--model",
+        str(model_dir),
+        "--reasoning-parser",
+        "qwen3",
+        "--tool-call-parser",
+        "qwen3",
+        "--chat-template",
+        comment_bare,
+    ]
+
+    # Bare <think> with suffixed HY4 tool markers in the active template conflicts with qwen3.
+    with pytest.raises(ServeConfigError, match="suffixed HY4 tool markers"):
+        _smg_parser_args(
+            [
+                "--model",
+                str(model_dir),
+                "--reasoning-parser",
+                "hy_v4",
+                "--tool-call-parser",
+                "qwen3",
+                "--chat-template",
+                "{{ '<think><tool_calls:opensource>' }}",
+            ]
+        )
+
+    # Singular <tool_call:other> in template conflicts with hy4's :opensource table.
+    with pytest.raises(ServeConfigError, match="':opensource' tool markers"):
+        _smg_parser_args(
+            [
+                "--model",
+                str(model_dir),
+                "--reasoning-parser",
+                "hy_v4",
+                "--tool-call-parser",
+                "hy_v4",
+                "--chat-template",
+                "{{ '<think:opensource><tool_call:other>' }}",
+            ]
+        )
+
+    # Tokenizer entries missing real integer IDs must not pass via synthetic IDs.
+    bad_tok_dir = tmp_path / "Hy4-no-ids"
+    bad_tok_dir.mkdir()
+    (bad_tok_dir / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "added_tokens": [
+                    {"content": "<think:opensource>"},
+                    {"content": "</think:opensource>"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ServeConfigError, match="single-token"):
+        _smg_parser_args(
+            [
+                "--model",
+                str(bad_tok_dir),
+                "--reasoning-parser",
+                "hy_v4",
+                "--tool-call-parser",
+                "hy_v4",
+            ]
+        )
+
+    # Missing explicit --chat-template file fails with ServeConfigError.
+    with pytest.raises(ServeConfigError, match="Chat template file not found"):
+        _smg_parser_args(
+            [
+                "--model",
+                str(model_dir),
+                "--reasoning-parser",
+                "hy_v4",
+                "--chat-template",
+                str(tmp_path / "missing.jinja"),
+            ]
+        )
+
+
+def test_hy4_hf_cache_and_revision_aware_resolution(tmp_path, monkeypatch):
+    """Cached HF checkpoints honor --revision and separate --tokenizer metadata."""
+    rev_a = _write_hy4_checkpoint(
+        tmp_path / "rev_a",
+        tokens=[("<think:opensource>", 10), ("</think:opensource>", 11)],
+        jinja_template="{{ '<think:opensource>' }}",
+    )
+    rev_b = _write_hy4_checkpoint(
+        tmp_path / "rev_b",
+        tokens=[("<think>", 1), ("</think>", 2)],
+        jinja_template="{{ '<think>' }}",
+    )
+
+    def fake_cache(repo_id: str, filename: str, *, revision: str | None = None):
+        if repo_id == "org/renamed-model":
+            base = rev_b if revision == "v2" else rev_a
+            target = base / filename
+            return str(target) if target.is_file() else None
+        return None
+
+    import tokenspeed.runtime.model_hub as model_hub
+
+    monkeypatch.setattr(model_hub, "try_to_load_from_cache", fake_cache)
+
+    # Renamed HF repo is detected via cached config.json metadata.
+    eng, gw = _args_with_default_model_parsers(
+        ["--model", "org/renamed-model", "--revision", "v1"],
+        ["--model", "org/renamed-model"],
+    )
+    assert _get_from_args(eng, "--reasoning-parser") == HY4_REASONING_PARSER
+    assert _get_from_args(gw, "--tool-call-parser") == HY4_TOOL_CALL_PARSER
+
+    # Revision v1 resolves :opensource (hy4) and pins the resolved snapshot path for SMG,
+    # while revision v2 resolves bare <think> and requires --tool-call-parser qwen3.
+    smg_v1 = _smg_parser_args(gw, revision="v1")
+    assert _get_from_args(smg_v1, "--reasoning-parser") == "hy4"
+    assert _get_from_args(smg_v1, "--tool-call-parser") == "hy4"
+    assert _get_from_args(smg_v1, "--tokenizer-path") == str(rev_a)
+    with pytest.raises(ServeConfigError, match="':opensource'"):
+        _smg_parser_args(gw, revision="v2")
+    smg_v2 = _smg_parser_args(
+        [
+            "--model",
+            "org/renamed-model",
+            "--reasoning-parser",
+            "hy_v4",
+            "--tool-call-parser",
+            "qwen3",
+        ],
+        revision="v2",
+    )
+    assert _get_from_args(smg_v2, "--reasoning-parser") == "qwen3"
+    assert _get_from_args(smg_v2, "--tool-call-parser") == "qwen3"
+    assert _get_from_args(smg_v2, "--tokenizer-path") == str(rev_b)
+
+    # Bare <think> paired with suffixed <tool_calls:opensource> must reject qwen3 tool parser.
+    with pytest.raises(ServeConfigError, match="tool_suffix"):
+        _smg_parser_args(
+            [
+                "--model",
+                "org/renamed-model",
+                "--reasoning-parser",
+                "hy_v4",
+                "--tool-call-parser",
+                "qwen3",
+                "--chat-template",
+                "{{ '<think><tool_calls:opensource>' }}",
+            ],
+            revision="v2",
+        )
 
 
 def test_ergo_bf16_selects_the_named_table_over_the_checkpoint_template(tmp_path):
@@ -2032,7 +2409,7 @@ def test_engine_tokenizer_is_the_gateways_template_source(
         prewarmed.append,
     )
 
-    assert prewarmed == [model]
+    assert prewarmed == [model, tokenizer]
     gateway_args = captured["gateway_args"]
     assert _get_from_args(gateway_args, "--tokenizer-path") == tokenizer
     assert _get_from_args(gateway_args, "--reasoning-parser") == (
