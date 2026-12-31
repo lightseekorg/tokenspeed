@@ -67,9 +67,8 @@ not in `Submitted` with a second readiness flag. The Disk tier's prefetch
 waits in the same state with a lease its own transfer manager issues; L3 and
 the Disk tier never run together. It owns no Device pages or
 request slot and never enters forward candidates, prefill token reservation
-or capacity-retraction demand. A one-shot preparation bit prevents repeated
-storage attempts after a miss, pressure bypass or soft timeout; ordinary
-admission remains available.
+or capacity-retraction demand. A miss, pressure bypass or soft timeout ends storage
+preparation for this request. Ordinary admission remains available.
 
 `Prefetching` carries a typed continuation, either `Bootstrapping` or
 `Submitted`. The PD bootstrap ACK updates that continuation without ending
@@ -80,15 +79,20 @@ storage ticket until ordinary admission acquires the Host sources. Native
 I/O and its memory references may outlive cancellation or a soft deadline;
 that lifetime stays in `StorageTransferManager`, independently of the FSM.
 
-`AdmissionResources` carries the input context, `storage_prepared` bit and
-optional Ready hold across these pre-admission transitions. The state that
-waits on a query or GET, and the Ready hold after it, own a `StorageLease` on
-the storage ticket; the actual Host references remain in
-`StorageTransferManager`. Whatever ends the state — admission, a soft
-deadline, an abort — drops the lease with it, which detaches the request
-from the ticket: no path has to release L3 by hand. `storage_prepared` means
-the request has considered L3 once, not that a read succeeded. A Ready hold
-likewise does not promise a complete prefix hit.
+`AdmissionResources` carries the input context and `StoragePreparation`.
+Only a Disk retry retains a retry count and a Host-credit watermark. The
+query or GET wait owns a `StorageLease`. A successful read moves the lease
+into a Ready hold. Admission, timeout or abort drops the lease and detaches
+the request from the ticket. The transfer manager owns the Host references.
+A Ready hold does not promise a complete prefix hit.
+
+Peer lookup has an independent wait for Disk credits and can retain an
+offer until a Host landing starts. Only a successful landing takes the
+local Ready hold as its base. Both holds then expire on the peer clock.
+A failed landing leaves the local hold on the storage clock. If a Device
+dependency disappears, a live landing permits one repair attempt. Starting
+the new lookup returns the base to local preparation. The last successful
+boundary survives hold expiry or cache clear for miss attribution.
 
 `plan.cache` contains both Device copies and four Host-only command types:
 `StorageQueryOp`, `StorageGetOp`, `StoragePutOp` and `StorageCancelOp`.

@@ -2027,7 +2027,7 @@ TEST_CASE("PeerDiskInterleavingTest.DiskCreditsAndLookingReadyHoldCoordinateClea
     const auto lookups = reader.TakePeerLookups();
     REQUIRE(lookups.size() == 1u);
 
-    // Holder answers 16 tokens -> startPeerHostLanding keeps Disk storage_hold
+    // Holder answers 16 tokens -> startPeerHostLanding keeps the Disk Ready hold
     // alive while landing [4, 16) so [0, 4) cannot be evicted under Host pressure.
     const PeerAnswer ans = AnswerLookup(holder, lookups[0]);
     Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
@@ -2311,11 +2311,16 @@ TEST_CASE("PeerDiskInterleavingTest.AsyncHostPeerWithDiskReadyHoldCompletesAndPr
         CHECK(reserved->begin_tokens == 4);
         CHECK(reserved->end_tokens == 8);
 
-        // Landing completes -> leaves PeerLooking, preserves Disk hold in storage_base_hold.
+        // The successful landing takes the Disk hold as its base.
         Send(reader, cache::PeerFetchDone{.request_id = "r-async-ok", .num_tokens = reserved->end_tokens});
         CHECK(reader.GetPeerStats().landed_tokens == 4u);
         CHECK(reader.GetPeerStats().unused_host_landings == 0u);
         CHECK(reader.GetDiskStats().held_host_blocks == 2u);
+        CHECK(reader.GetDiskStats().ready_requests == 1u);
+
+        // The local read deadline no longer governs the extended prefix.
+        Send(reader, cache::StorageTick{.now_us = 100'000, .allow_forward = true, .allow_storage = true});
+        CHECK(reader.GetDiskStats().ready_expirations == 0u);
         CHECK(reader.GetDiskStats().ready_requests == 1u);
 
         // Disk base blocks remain non-evictable until admission.
@@ -2345,7 +2350,7 @@ TEST_CASE("PeerDiskInterleavingTest.AsyncHostPeerWithDiskReadyHoldCompletesAndPr
     }
 
     // Subcase 2: async_host_peer_ + Disk Ready hold + FAILED peer Host landing
-    // restores the Disk Ready hold to storage_hold so local admission keeps it.
+    // leaves the Disk Ready hold available for local admission.
     {
         Scheduler reader = make_async_reader();
         REQUIRE(reader.EnableAsyncHostPeer());
@@ -2449,7 +2454,7 @@ TEST_CASE("PeerDiskInterleavingTest.LandingReadyHoldExpiryAndAbortDropBothLandin
         REQUIRE(reader.GetDiskStats().ready_requests == 1u);
     };
 
-    // 1. Peer-clock expiry of the landing Ready hold also releases storage_base_hold.
+    // 1. Peer-clock expiry of the landing Ready hold also releases its Disk base.
     {
         Scheduler reader = make_reader();
         land_with_base_hold(reader, "r-expire");
@@ -2459,7 +2464,7 @@ TEST_CASE("PeerDiskInterleavingTest.LandingReadyHoldExpiryAndAbortDropBothLandin
         CHECK_FALSE(reader.StoragePending());
     }
 
-    // 2. Aborting a request carrying both storage_hold and storage_base_hold leaks neither.
+    // 2. Aborting a request carrying both the peer and Disk holds leaks neither.
     {
         Scheduler reader = make_reader();
         land_with_base_hold(reader, "r-abort");
@@ -3442,7 +3447,7 @@ TEST_CASE("PeerDiskInterleavingTest.PreparePrefetchPreservesDiskPriorityWithFree
     // the SAME Advance() batch — matching production `advance_head` ordering in
     // facade.cc — WITHOUT calling NextExecutionPlan(). Advance() must apply
     // DiskDone before evaluating prefetch expiry, settling the read into
-    // storage_hold instead of falsely expiring it.
+    // a Ready hold instead of falsely expiring it.
     ExecutionEvent tick_and_done;
     tick_and_done.With(cache::StorageTick{.now_us = 15'000, .allow_forward = true, .allow_storage = true});
     tick_and_done.With(cache::DiskDone{.op_id = free_disk_ops[0].op_id, .success = true});

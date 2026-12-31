@@ -51,6 +51,53 @@ std::pair<bool, std::string> ClearL1CacheWithCapturedLog(Scheduler* scheduler) {
 
 }  // namespace
 
+class SharedL2AdmissionSuite : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto config = SchedulerTestSuite::MakeConfig();
+        config.snapshot_allocator.total_pages = 1;
+        config.max_retracted_requests = 0;
+        config.shared_l2_config = SharedL2Config{.max_writes_in_flight = 1, .max_keys_per_write = 4};
+        return config;
+    }
+};
+
+TEST_CASE_METHOD(scheduler_test::Prepared<SharedL2AdmissionSuite>,
+                 "SharedL2Admission.RefreshKeepsTheProvisionalTicketUntilTheFinalAnswer") {
+    Submit(MakeRequestSpec("r", 3));
+    const auto lookups = scheduler_->StartProvisionalSharedL2Lookups();
+    REQUIRE(lookups.size() == 1u);
+    const SharedL2Answer hit{
+        .request_id = "r",
+        .ticket = 7,
+        .num_tokens = PrefixGranularity(),
+        .kv_tokens = PrefixGranularity(),
+        .keys = {CacheKey{.group_id = 0, .content_hash = ContentHash{lookups.front().prefix_hashes.at(0)}}},
+        .buckets = {0},
+        .pool_pages = {10}};
+    REQUIRE(scheduler_->ApplySharedL2Answers({hit}).size() == 1u);
+    CHECK(scheduler_->StartProvisionalSharedL2Lookups().empty());
+    REQUIRE(scheduler_->StartSharedL2Lookups().size() == 1u);
+    const auto waiting = PlanOnce();
+    CHECK(FindForwardBatch(waiting)->request_ids.empty());
+    CHECK(ExtractCacheOpsOfKind<SharedL2Operation>(waiting).empty());
+
+    // A miss supersedes the provisional hit, including its junction and pins.
+    const SharedL2Answer miss{.request_id = "r"};
+    scheduler_->ApplySharedL2Answers({miss});
+    CHECK_THROWS_AS(scheduler_->ApplySharedL2Answers({miss}), std::invalid_argument);
+    // The proxy retires unused entries at the end of a plan. Keep the
+    // request out of that plan so a load cannot acquire a pin of its own.
+    const auto drain = scheduler_->NextExecutionPlan({.allow_prefill = false, .apply_prefill_watermark = false});
+    const auto ops = ExtractCacheOpsOfKind<SharedL2Operation>(drain);
+    REQUIRE(ops.size() == 1u);
+    CHECK(std::get<SharedL2ReleaseOperation>(std::get<SharedL2Operation>(ops.front())).ticket == 7u);
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    REQUIRE(batch);
+    CHECK(batch->extend_prefix_lens.at(0) == 0);
+}
+
 // The D role's admission probes Device alone: its cache arrives by the
 // ordinary remote landing, so even with L3 enabled and storage allowed it
 // must never start a query, a GET or a backup. Dropping the kD check in

@@ -52,10 +52,8 @@ DiskStats Scheduler::GetDiskStats() const {
         const auto* prefetch = request->GetIf<fsm::Prefetching>();
         stats.waiting_requests += prefetch != nullptr && prefetch->lease.IssuedBy(*disk_transfers_);
         const auto* admission = request->AdmissionResourcesPtr();
-        stats.ready_requests +=
-            admission != nullptr &&
-            ((admission->storage_hold && admission->storage_hold->lease.IssuedBy(*disk_transfers_)) ||
-             (admission->storage_base_hold && admission->storage_base_hold->lease.IssuedBy(*disk_transfers_)));
+        const auto* local = admission ? admission->LocalHold() : nullptr;
+        stats.ready_requests += local && local->lease.IssuedBy(*disk_transfers_);
     }
     return stats;
 }
@@ -75,7 +73,6 @@ void Scheduler::handleEvent(const cache::DiskDone& event) {
 }
 
 void Scheduler::prepareDisk(Request& request) {
-    static constexpr std::uint8_t kMaxDiskReadRetries = 4;
     const DiskConfig& limits = disk_transfers_->Config();
     if (auto* state = request.GetIf<fsm::Prefetching>()) {
         if (!state->lease.IssuedBy(*disk_transfers_)) return;
@@ -92,27 +89,24 @@ void Scheduler::prepareDisk(Request& request) {
 
     if (request.Is<fsm::PeerLooking>()) return;
     auto* admission = request.AdmissionResourcesPtr();
-    if (admission == nullptr || admission->storage_prepared || !storage_allowed_) return;
-    if (admission->peer_hit.has_value()) {
-        admission->storage_prepared = true;
+    if (admission == nullptr || admission->storage.Prepared() || !storage_allowed_) return;
+    if (admission->peer.HasHit()) {
+        admission->storage.Finish();
         return;
     }
     // Decode receives its prompt from its PD peer.
     if (config_.role == Role::kD) {
-        admission->storage_prepared = true;
+        admission->storage.Finish();
         return;
     }
     if (coordinator_.Disk().NumDiskCachedBlocks() == 0) {
-        admission->storage_prepared = true;
+        admission->storage.Finish();
         return;
     }
     // Check read credits and any partial-credit backoff watermark BEFORE
     // hashing and prefix probing so saturated queues stay O(1) per plan.
     if (!disk_transfers_->HasReadCredits()) return;
-    if (admission->disk_retry_below_held_blocks.has_value() &&
-        disk_transfers_->NumHeldHostBlocks() >= *admission->disk_retry_below_held_blocks) {
-        return;
-    }
+    if (admission->storage.Blocked(disk_transfers_->NumHeldHostBlocks())) return;
     const auto grain = config_.prefix_granularity;
     const auto max_tokens = cacheablePrefixTokens(request);
     const auto cached_hashes = request.PromptPrefixHashes(max_tokens / grain);
@@ -132,21 +126,18 @@ void Scheduler::prepareDisk(Request& request) {
     const PrefixProbe probe = coordinator_.Prober().ProbePromptPrefix(prompt);
     const auto local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (max_tokens - local < limits.min_prefetch_tokens) {
-        admission->storage_prepared = true;
+        admission->storage.Finish();
         return;
     }
     prompt.prepared_keys = probe.group_keys;
     DiskTransferManager::ReadStartResult started = disk_transfers_->TryStartRead(prompt, local);
     if (!started.lease) {
-        if (!started.retryable || admission->disk_read_retries >= kMaxDiskReadRetries) {
-            admission->storage_prepared = true;
-        } else {
-            ++admission->disk_read_retries;
-            admission->disk_retry_below_held_blocks = disk_transfers_->NumHeldHostBlocks();
-        }
+        if (started.retryable)
+            admission->storage.RetryDisk(disk_transfers_->NumHeldHostBlocks());
+        else
+            admission->storage.Finish();
         return;
     }
-    admission->storage_prepared = true;
     spdlog::debug("[Disk] rid={} op_id={} local_tokens={} bound_tokens={} prefetch read enqueued", request.Id(),
                   started.lease.OperationId(), local, max_tokens);
     const auto deadline =
