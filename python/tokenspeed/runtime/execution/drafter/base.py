@@ -415,6 +415,15 @@ class BaseDrafter:
                 speculates for.
         """
 
+    def bind_target_attn_backend(self, attn_backend: AttentionBackend) -> None:
+        """Bind target attention backend hooks needed by this drafter.
+
+        Called once by ``ModelExecutor`` right after ``wire_target`` so
+        drafters that consume target attention state (such as shared top-k
+        selections) validate and configure the backend directly without
+        model-specific checks in ``ModelExecutor``.
+        """
+
     def prepare_target_forward(self, ctx: ForwardContext) -> None:
         """Hook before the round's target forward.
 
