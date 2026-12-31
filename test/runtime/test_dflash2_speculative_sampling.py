@@ -146,7 +146,8 @@ def _publish(states: RuntimeStates, slots: list[int], has_proposal: list[int]):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
+@pytest.mark.parametrize("draft_seed", [123, 127])
+def test_the_sampled_walk_records_each_chain_at_its_state_write_slot(draft_seed):
     """With the flag on, the walk reads each request's sampling parameters and
     cache length at its pool slot and records its chain at its state-write
     slot (the reserved slot for a graph padding row); no other slot changes."""
@@ -174,7 +175,7 @@ def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
     pools = drafter._walk_pools
     pools.temperature[2], pools.top_k[2] = 0.7, TOP_K_DISABLED
     pools.temperature[5], pools.top_k[5] = 1.0, 1
-    pools.seed[2], pools.seed[5] = 123, 456
+    pools.seed[2], pools.seed[5] = draft_seed, 456
     states.valid_cache_lengths[2], states.valid_cache_lengths[5] = 40, 90
     bs = len(pool_slots)
     drafter.input_buffers.req_pool_indices_buf[:bs] = torch.tensor(pool_slots)
@@ -193,6 +194,11 @@ def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
     )
 
     out = torch.empty(bs, N, dtype=torch.int32, device=device)
+    # The reference below starts at the stored cache lengths. Stage those
+    # positions just as a decode round would, without advancing the frontier.
+    drafter._prepare_proposal_sampling(
+        torch.zeros(bs, dtype=torch.int32, device=device), num_extends=0
+    )
     drafter._walk(candidate_ids, scores, anchors, out, step=None)
 
     # The same walk on explicit arguments, into tables of its own.
