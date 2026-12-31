@@ -56,8 +56,8 @@ the regular path. The runtime's test serves requests of 1, 4 and 6 rows.
 
 The draft is one MoE layer with launches and launch states of its own, at one
 row a request: `ffn` in every draft step, and `head` in the steps whose `ffn`
-launched. The head launch gives tokens and no logits, so it serves greedy drafts
-only.
+launched, at TP 8 for one or two requests. The head launch gives tokens and no
+logits, so it serves greedy drafts only.
 
 ## Boundary
 
