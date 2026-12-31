@@ -51,7 +51,7 @@ register_cuda_ci(
 )
 
 _TIMEOUT_NS = 60_000_000_000
-# MAX_BS is a multiple of neither group size, so the FlashInfer sampler pads it.
+# MAX_BS is a multiple of neither group size, so the pooled sampler pads it.
 MAX_BS, MAX_N = 3, 6
 
 
@@ -158,7 +158,9 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         )
         greedy = GreedySamplingBackend(config)
         deepinfer = DeepInferSamplingBackend(config)
-        assert deepinfer._output_pack_buf.numel() * 4 == pack_bytes
+        # Dense chain verification reconstructs the accepted indices locally.
+        assert deepinfer._output_pack_buf.numel() == rows * (MAX_N + 1)
+        assert greedy._output_pack_buf.numel() == verify_outputs_words(MAX_BS, MAX_N)
         for sampler in (greedy, deepinfer):
             pack = sampler._output_pack_buf
             expected = _bits(pack.numel(), 70, device)

@@ -1311,7 +1311,7 @@ const kimiK31Gb300Pd: Variant = {
     "--speculative-algorithm DSPARK",
     "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
     ...draftSteps(5),
-    "--sampling-backend deepinfer",
+    "--sampling-backend triton",
     ...pdEngine("prefill"),
     ...pdMultiTray(2)
   ],
@@ -1371,7 +1371,7 @@ const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
   "--speculative-algorithm DSPARK",
   "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
   ...draftSteps(5),
-  "--sampling-backend deepinfer",
+  "--sampling-backend triton",
   ...pdEngine(mode),
   ...pdMultiTray(4)
 ];

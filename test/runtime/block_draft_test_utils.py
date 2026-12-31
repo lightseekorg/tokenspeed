@@ -97,7 +97,7 @@ def bind_greedy_block(
     drafter.input_buffers, drafter.runtime_states = buffers, states
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
         max_bs=rows,

@@ -836,8 +836,8 @@ class ServerArgs:
     enable_qsa_prefill_bf16_scratch: bool | None = None
     enable_ple_hot_cache: bool = False
     sampling_backend: str | None = None
-    # Resolve after selecting the backend. DeepInfer keys every draw by request.
-    sampling_stream: str | None = None
+    # Keep the explicit spelling for configurations that pin the RNG stream.
+    sampling_stream: str = "per-request"
     dp_sampling: bool = False
     dp_sampling_min_bs: int | None = None
     attention_use_fp4_indexer_cache: bool | None = None
@@ -1816,17 +1816,6 @@ class ServerArgs:
 
         if self.sampling_backend is None:
             self.sampling_backend = DEFAULT_SAMPLING_BACKEND
-        if self.sampling_stream is None:
-            self.sampling_stream = (
-                "per-request"
-                if self.sampling_backend == "deepinfer" or self.device == "npu"
-                else "batch"
-            )
-        if (
-            self.sampling_backend == "deepinfer"
-            and self.sampling_stream != "per-request"
-        ):
-            raise ValueError("DeepInfer requires --sampling-stream per-request")
         # The numerics switches (docs/design/numerics.md) are closed sets.
         for flag, value, choices in (
             ("--sampling-stream", self.sampling_stream, SAMPLING_STREAMS),
@@ -2970,7 +2959,6 @@ class ServerArgs:
                     f"({sorted(RL_BITWISE_SAMPLING_BACKENDS)}); --sampling-backend "
                     f"{self.sampling_backend} resolves exact ties in reduction order"
                 )
-            self.sampling_stream = "per-request"
         # Keep the trainer's selection order. The envelope still requires
         # batch-invariant top-k and attention leaves.
         self.dsa_slot_order = "selection"
@@ -5908,9 +5896,8 @@ class ServerArgs:
             type=str,
             choices=list(SAMPLING_STREAMS),
             default=ServerArgs.sampling_stream,
-            help="Random stream for sampled rows. The default DeepInfer backend "
-            "requires 'per-request' and uses the request seed and logical token "
-            "position. Other backends default to 'batch' except on NPU.",
+            help="Sampled rows always use per-request random streams. "
+            "Remove --sampling-stream batch from older configurations.",
         )
         parser.add_argument(
             "--dp-sampling",

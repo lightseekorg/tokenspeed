@@ -52,7 +52,7 @@ def test_verify_refreshes_complete_accepted_path(device, bs, width, point):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=bs,
             max_draft_tokens_per_req=width,

@@ -2901,6 +2901,9 @@ class ModelExecutor:
         shard = None
         if self._samples_from_vocab_shard and not config.prefill_only:
             shard = self._draft_probs_shard()
+        self.runtime_states.validate_remote_draft = (
+            self.sampling_backend.validate_remote_draft
+        )
         self.runtime_states.init_draft_probs(
             spec_num_tokens=spec_num_tokens,
             reject_threshold=DRAFT_REJECT_THRESHOLD,

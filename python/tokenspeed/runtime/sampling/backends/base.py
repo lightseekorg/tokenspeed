@@ -47,6 +47,7 @@ from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 if TYPE_CHECKING:
+    import numpy as np
     from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
@@ -92,9 +93,7 @@ class SpeculativeSamplingPools:
 @dataclass
 class SamplingBackendConfig:
     synthetic_acceptance_length: float | None
-    # Random stream of sampled rows ("batch" or
-    # "per-request", see ServerArgs.sampling_stream). Behaviour-selecting, so
-    # it has no default: every constructor names the stream it wants.
+    # Only the per-request stream is supported, including direct API callers.
     sampling_stream: str
     # Selected-token logprob recipe (see
     # ServerArgs.logprob_order). Behaviour-selecting, so no default either.
@@ -138,6 +137,10 @@ class SamplingBackendConfig:
     disaggregation_mode: str | None = None
     # Terminal ID for rows with no legal logits.
     eos_token_id: int = 0
+
+    def __post_init__(self) -> None:
+        if self.sampling_stream != "per-request":
+            raise ValueError("Only --sampling-stream per-request is supported")
 
     @classmethod
     def from_server_args(
@@ -640,6 +643,9 @@ class SamplingBackend(ABC):
     def packed_verify_kinds(self) -> frozenset[str]:
         """Supported CSR proposal laws, independent of the legacy packed flag."""
         return frozenset()
+
+    # Optional whole-row checks for the dense P/D payload before the H2D copy.
+    validate_remote_draft: Callable[[list[int], np.ndarray], bool] | None = None
 
     # Context-only drafters may use a local verifier that owns its own q pool.
     # A provider returns the FP32 mass for each ID in [batch, steps].

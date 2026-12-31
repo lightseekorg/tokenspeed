@@ -2728,7 +2728,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
 
     sonic_cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
         max_bs=4,

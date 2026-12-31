@@ -78,18 +78,18 @@ def uses_draft_position_hash(
     *,
     speculative_algorithm: str | None,
     sampling_backend: str | None,
-    enable_adaptive_verify: bool,
     enable_dsv41_adaptive_dspark: bool,
     draft_architecture: str | None = None,
 ) -> bool:
-    """Whether startup can route through position-keyed draft or verify RNG."""
-    if sampling_backend == "deepinfer":
-        return speculative_algorithm is not None
+    """Whether draft steps share the position space separated by DRAFT_POS_HASH_MUL."""
+    if speculative_algorithm in (None, "DUMMY"):
+        # The model-free drafter generates deterministic point proposals.
+        return False
     is_dsv41_dspark = enable_dsv41_adaptive_dspark or (
         speculative_algorithm == "DSPARK"
         and draft_architecture == _DSV41_DSPARK_ARCHITECTURE
     )
-    return is_dsv41_dspark and sampling_backend == "sonic"
+    return sampling_backend == ("sonic" if is_dsv41_dspark else "deepinfer")
 
 
 def rank_process_title(mapping) -> str:

@@ -98,7 +98,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
     )
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
         max_bs=rows,

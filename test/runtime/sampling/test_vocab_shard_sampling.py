@@ -119,7 +119,7 @@ POOL = 8
 def _config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=BS,
         max_draft_tokens_per_req=N,

@@ -328,9 +328,9 @@ support exceeds the selector width.
 
 Triton block rejection uses dense proposals on Prefill, Decode and fused
 workers, even though Prefill only needs a single target sampling row.
-With `--sampling-stream per-request`, proposal draws use the logical token
+Proposal draws use the logical token
 position, so changing the final prompt chunk's starting offset preserves the
-random key. The batch stream keeps its pre-round offset.
+random key.
 
 ## Block drafters
 

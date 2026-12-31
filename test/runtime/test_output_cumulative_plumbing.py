@@ -138,18 +138,9 @@ def test_logprob_servability_derives_blockwise_support_from_numerical_config():
         )
 
 
-@pytest.mark.parametrize(
-    "backend,stream",
-    [
-        ("deepinfer", "per-request"),
-        ("triton", "batch"),
-        ("triton", "per-request"),
-        ("greedy", "batch"),
-        ("greedy", "per-request"),
-    ],
-)
-def test_cumulative_diagnostics_accept_supported_tp8_sampling(backend, stream):
-    args = _args(sampling_backend=backend, sampling_stream=stream, world_size=8)
+@pytest.mark.parametrize("backend", ["deepinfer", "triton", "greedy"])
+def test_cumulative_diagnostics_accept_supported_tp8_sampling(backend):
+    args = _args(sampling_backend=backend, world_size=8)
     assert args.mapping.attn.tp_size == 8
     assert args.enable_output_logprobs and args.enable_output_cumulative_probs
 
@@ -236,7 +227,7 @@ def test_a_backend_that_does_not_declare_aligned_logprobs_is_refused_at_startup(
     def config(enabled):
         return SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_output_logprobs=True,
             enable_output_cumulative_probs=enabled,

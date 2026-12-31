@@ -90,14 +90,15 @@ This flag is off by default, and `rl-bitwise` does not fold it in. Under
 
 ### `--sampling-stream` option
 
-Syntax: `--sampling-stream {batch,per-request}`. The default DeepInfer backend
-requires `per-request`, keyed by the request seed and logical token position.
-It rejects an explicit `batch` stream. Other explicitly selected backends
-retain their own random-stream behavior and default to `batch` except on NPU.
+The only supported value is `per-request`. It is the default. Existing
+`--sampling-stream per-request` arguments can stay. Remove
+`--sampling-stream batch` when upgrading.
 
-Position-keyed draws do not make model logits batch invariant. Fixed-seed
-comparisons also require identical logits, sampling parameters and request
-state. `rl-bitwise` selects `per-request` on non-NPU devices.
+A request seed and logical position determine the random draw, independent
+of the row number. Draft proposals use the final prompt chunk's end or the
+cache frontier plus the number of tokens just committed. The previous
+pre-round offset could yield a different draft for the same history.
+Identical seeds do not compensate for changes in model logits.
 
 ## Trainer operation order
 

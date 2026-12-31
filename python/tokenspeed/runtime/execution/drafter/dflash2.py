@@ -237,11 +237,10 @@ class DFlash2(DFlash):
             self._canonical_workspace = canonical_sparse_walk_workspace(
                 max_rows, self.selector_top_k, self.device
             )
-            if sampling_backend.config.sampling_stream == "per-request":
-                self._round_offsets = torch.zeros(
-                    max_bs, dtype=torch.int64, device=self.device
-                )
-        elif sampling_backend.config.sampling_stream == "per-request":
+            self._round_offsets = torch.zeros(
+                max_bs, dtype=torch.int64, device=self.device
+            )
+        else:
             self._walk_positions = torch.zeros_like(
                 self.runtime_states.valid_cache_lengths
             )
@@ -798,8 +797,11 @@ class DFlash2(DFlash):
             if step is None or step == self.spec_num_tokens - 2:
                 self.runtime_states.record_draft_samples(table_rows, out[:, 1:], step=0)
             return
-        # The batch stream retains its pre-round position. Per-request draws
-        # use the same frontier as DraftProposalSampler.prepare_round.
+        # Only the deterministic point walk needs no proposal positions.
+        positions = self._walk_positions
+        if point_rows is not None:
+            positions = self.runtime_states.valid_cache_lengths
+        assert positions is not None
         walk_args = (
             candidate_ids,
             scores,
@@ -809,11 +811,7 @@ class DFlash2(DFlash):
             pools.top_k,
             pools.top_p,
             pools.seed,
-            (
-                self.runtime_states.valid_cache_lengths
-                if self._walk_positions is None
-                else self._walk_positions
-            ),
+            positions,
             self.spec_num_tokens,
             self.draft_vocab_size,
             out,

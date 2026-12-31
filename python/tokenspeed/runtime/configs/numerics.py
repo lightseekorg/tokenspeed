@@ -253,7 +253,7 @@ def resolve_numerics_envelope(server_args: ServerArgs) -> None:
 RL_BITWISE_SAMPLING_BACKENDS = frozenset({"deepinfer", "greedy"})
 
 # DeepInfer keys target and proposal Philox streams by request and position.
-SAMPLING_STREAMS = ("batch", "per-request")
+SAMPLING_STREAMS = ("per-request",)
 
 # ``--yarn-ramp-mask-device`` selects the deepseek_yarn linear ramp device;
 # ``--yarn-frequency-device`` selects powers, divisions and interpolation.

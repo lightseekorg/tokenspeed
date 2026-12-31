@@ -66,7 +66,7 @@ exec ts serve \
     --speculative-algorithm DSPARK \
     --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
     --speculative-num-steps 5 --speculative-num-draft-tokens 6 --speculative-eagle-topk 1 \
-    --drafter-attention-backend mha --sampling-backend deepinfer \
+    --drafter-attention-backend mha --sampling-backend sonic \
     --speculative-rejection-sample-method synthetic \
     --synthetic-acceptance-length 3.671 \
     --disable-health-check --enable-log-request-stats \

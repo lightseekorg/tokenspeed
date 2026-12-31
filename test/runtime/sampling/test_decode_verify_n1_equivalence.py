@@ -31,8 +31,6 @@ The one-column verify window must consume the same draw as sample().
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 import torch
 
@@ -52,7 +50,7 @@ MAX_BS = 4
 def _make_config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=1,
@@ -103,10 +101,7 @@ def _logits_output(logits):
 def _backend(name: str):
     from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
 
-    config = _make_config()
-    if name == "deepinfer":
-        config = replace(config, sampling_stream="per-request")
-    return resolve_sampling_backend_class(name)(config)
+    return resolve_sampling_backend_class(name)(_make_config())
 
 
 @requires_cuda

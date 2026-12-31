@@ -103,7 +103,7 @@ def _states() -> RuntimeStates:
 def _sampling_config(device: str) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=N,
@@ -1067,6 +1067,7 @@ def test_proposal_width_under_a_sharded_target(algorithm, prefill, columns):
     executor.drafter = drafter
     executor._samples_from_vocab_shard = True
     executor.sampling_backend = SimpleNamespace(
+        validate_remote_draft=None,
         verifies_vocab_shard_draft_probs=lambda: True,
         supports_vocab_shard=lambda *args: True,
     )

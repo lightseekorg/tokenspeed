@@ -1039,30 +1039,32 @@ def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(
-    "algorithm, backend, adaptive, adaptive_dspark, draft_arch, expected",
+    "algorithm, backend, adaptive_dspark, draft_arch, expected",
     [
-        ("DFLASH", "triton", True, False, None, False),
-        ("DFLASH", "deepinfer", False, False, None, True),
-        ("EAGLE3", "deepinfer", False, False, None, True),
-        ("MTP", "deepinfer", False, False, None, True),
-        (None, "deepinfer", False, False, None, False),
-        ("DFLASH", "sonic", True, False, None, False),
-        ("DSPARK", "greedy", True, True, "DeepseekV41ForCausalLMDSpark", False),
-        ("DSPARK", "sonic", True, True, "DeepseekV41ForCausalLMDSpark", True),
-        ("DSPARK", "greedy", False, False, "DeepseekV41ForCausalLMDSpark", False),
-        ("DSPARK", "sonic", False, False, "DeepseekV41ForCausalLMDSpark", True),
-        ("DSPARK", "triton", False, False, "DeepseekV41ForCausalLMDSpark", False),
-        ("DSPARK", "sonic", False, False, "DSparkDraftModel", False),
+        (None, "deepinfer", False, None, False),
+        ("DUMMY", "deepinfer", False, None, False),
+        ("DFLASH", "deepinfer", False, None, True),
+        ("EAGLE3", "deepinfer", False, None, True),
+        ("MTP", "deepinfer", False, None, True),
+        ("DFLASH", "triton", False, None, False),
+        ("DFLASH", "sonic", False, None, False),
+        ("DSPARK", "deepinfer", False, "DSparkDraftModel", True),
+        ("DSPARK", "deepinfer", False, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "greedy", True, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "sonic", True, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "greedy", False, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "sonic", False, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "triton", False, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "sonic", False, "DSparkDraftModel", False),
     ],
 )
 def test_uses_draft_position_hash_covers_all_position_keyed_modes(
-    algorithm, backend, adaptive, adaptive_dspark, draft_arch, expected
+    algorithm, backend, adaptive_dspark, draft_arch, expected
 ):
     assert (
         rank_setup.uses_draft_position_hash(
             speculative_algorithm=algorithm,
             sampling_backend=backend,
-            enable_adaptive_verify=adaptive,
             enable_dsv41_adaptive_dspark=adaptive_dspark,
             draft_architecture=draft_arch,
         )

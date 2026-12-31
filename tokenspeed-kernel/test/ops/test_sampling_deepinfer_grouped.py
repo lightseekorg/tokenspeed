@@ -247,6 +247,40 @@ def test_integer_logit_group_top_p_boundaries(values, p, count):
     assert (ids < count).all()
 
 
+@pytest.mark.skipif(not torch.version.hip, reason="ROCm segmented sort threshold")
+def test_large_verification_batch_captures_without_sort_sync():
+    rows, vocab = 192 * 16, 8192
+    logits = torch.randn(rows, vocab, device=_DEVICE)
+    args = inputs(rows, vocab)
+    args[1].fill_(0.9)
+    q = torch.full_like(logits, 1.0 / vocab)
+    candidates = torch.zeros(rows, dtype=torch.int32, device=_DEVICE)
+    active = torch.ones(rows, dtype=torch.bool, device=_DEVICE)
+
+    def run():
+        return sample(
+            logits,
+            *args,
+            draft_probs=q,
+            draft_ids=candidates,
+            verify=active,
+            eos_token_id=0,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        expected = run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+    graph.replay()
+    torch.cuda.synchronize()
+    for a, b in zip(actual, expected, strict=True):
+        assert torch.equal(a, b)
+
+
 def test_rows_and_eos_do_not_recompile():
     from tokenspeed_kernel.thirdparty.deepinfer.triton import _draw, _transform
     from utils import assert_no_triton_compile

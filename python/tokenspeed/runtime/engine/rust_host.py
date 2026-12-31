@@ -2019,7 +2019,6 @@ class HostBootstrap:
                 use_draft_position_hash=uses_draft_position_hash(
                     speculative_algorithm=spec_algorithm,
                     sampling_backend=server_args.sampling_backend,
-                    enable_adaptive_verify=server_args.enable_adaptive_verify,
                     enable_dsv41_adaptive_dspark=server_args.enable_dsv41_adaptive_dspark,
                     draft_architecture=(
                         resolve_architecture(draft_model_config.hf_config)

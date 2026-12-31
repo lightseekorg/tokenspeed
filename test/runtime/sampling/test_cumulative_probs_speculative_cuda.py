@@ -72,7 +72,7 @@ def backend_pair():
     return create
 
 
-def _prepare_verify(backend, forced_lengths):
+def _prepare_verify(backend):
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     params = [
@@ -185,12 +185,9 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
             valid_cache_lengths=frontier,
             draft_probs=recorded,
         )
-        forced_lengths = (
-            torch.arange(1, WIDTH + 1, device="cuda") if stream == "batch" else None
-        )
         _set_target_and_proposals(logits, candidates, recorded, step=0)
-        _prepare_verify(baseline, forced_lengths)
-        _prepare_verify(diagnostic, forced_lengths)
+        _prepare_verify(baseline)
+        _prepare_verify(diagnostic)
         if use_graph:
             stream_obj = torch.cuda.Stream()
             stream_obj.wait_stream(torch.cuda.current_stream())
@@ -203,16 +200,12 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
                 captured = _draw(diagnostic, logits, info, candidates)
 
         for step in range(3):
-            if forced_lengths is not None:
-                forced_lengths = forced_lengths.roll(1)
             frontier[1 : LIVE_ROWS + 1].fill_(2048 + step)
-            bonus_ids = _set_target_and_proposals(
-                logits, candidates, recorded, step=step + 1
-            )
+            _set_target_and_proposals(logits, candidates, recorded, step=step + 1)
             original_logits = logits.clone()
             original_recorded = None if recorded is None else recorded.clone()
-            _prepare_verify(baseline, forced_lengths)
-            _prepare_verify(diagnostic, forced_lengths)
+            _prepare_verify(baseline)
+            _prepare_verify(diagnostic)
             expected = _draw(baseline, logits, info, candidates)
             if use_graph:
                 graph.replay()
@@ -222,8 +215,6 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
 
             assert torch.equal(actual[1][:LIVE_ROWS], expected[1][:LIVE_ROWS])
             kept_lengths = actual[1][:LIVE_ROWS].long()
-            if forced_lengths is not None:
-                assert torch.equal(kept_lengths, forced_lengths)
             positions = torch.arange(WIDTH, device="cuda")
             valid = positions < kept_lengths[:, None]
             # Suffix values and padding requests have no emitted token and are
@@ -244,13 +235,6 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
                 tokens[:, :-1][accepted[:, :-1]],
                 candidates[:LIVE_ROWS, 1:][accepted[:, :-1]],
             )
-            last = kept_lengths - 1
-            if forced_lengths is not None:
-                emitted_bonus = tokens.gather(1, last[:, None]).squeeze(-1)
-                assert torch.equal(
-                    emitted_bonus,
-                    bonus_ids[:LIVE_ROWS].gather(1, last[:, None]).squeeze(-1).int(),
-                )
             path = actual[4][:LIVE_ROWS]
             flat_rows = torch.arange(LIVE_ROWS * WIDTH, device="cuda").view(
                 LIVE_ROWS, WIDTH
@@ -275,20 +259,6 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
             torch.testing.assert_close(
                 actual_lps[valid].double(), target_lp, rtol=3e-6, atol=3e-7
             )
-            if forced_lengths is not None:
-                # Rejected-row replacements have target C=.95, versus residual
-                # C=(.45+.25)/.75 after the one-hot proposal is removed.
-                rejected_rows = kept_lengths < WIDTH
-                replacement_c = cumulative.gather(1, last[:, None]).squeeze(-1)
-                torch.testing.assert_close(
-                    replacement_c[rejected_rows],
-                    torch.full_like(replacement_c[rejected_rows], 0.95),
-                    rtol=3e-6,
-                    atol=3e-7,
-                )
-                assert (
-                    torch.abs(replacement_c[rejected_rows] - (0.70 / 0.75)) > 0.01
-                ).all()
             assert torch.equal(logits, original_logits)
             if recorded is not None:
                 assert torch.equal(recorded, original_recorded)

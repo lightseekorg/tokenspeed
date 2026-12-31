@@ -613,6 +613,28 @@ def _state(device, width):
     return states
 
 
+def test_added_token_keeps_its_id_when_markov_table_is_shorter(device):
+    backend = _backend(device, "null", 8, logprobs=False)
+    backend.prepare_step([1], [1], [SamplingParams(temperature=0)], 8)
+    states = _state(device, 8)
+    buffers = InputBuffers(4, 32, _POOL, device=device)
+    buffers.req_pool_indices_buf[0] = 1
+    buffers.state_write_req_pool_indices_buf[0] = 1
+    sampler = backend.create_draft_sampler(
+        runtime_states=states, input_buffers=buffers, spec_num_tokens=8, vocab_map=None
+    )
+    sampler.prepare_round(
+        torch.ones(1, device=device, dtype=torch.int32), num_extends=0
+    )
+    table = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+    latent = torch.empty_like(table[:1])
+    scores = _scores(device, 1, [0.0, 1.0, 2.0])
+    ids = sampler.propose(scores, step=0, next_embedding=(table, latent))
+    assert torch.equal(latent, table[-1:])
+    assert ids.item() == states.draft_sample_ids[1, 0].item() == 2
+    assert states.draft_probs[1, 0, 2].item() == 1.0
+
+
 def test_hot_vocabulary_records_global_ids_and_returns_draft_columns(device):
     backend = _backend(device, "null", 8, logprobs=False)
     backend.prepare_step([11, 12], [1, 2], [SamplingParams(temperature=0)] * 2, 8)
@@ -746,15 +768,28 @@ def test_dflash_prefill_handoff_reject_and_bonus(device):
     ],
 )
 def test_remote_dflash_rejects_corrupt_row_before_verify(device, bad_row):
+    from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
+    from tokenspeed.runtime.execution.model_executor import (
+        ModelExecutor,
+        ModelExecutorConfig,
+    )
     from tokenspeed.runtime.execution.nan_guard import NanGuard
 
     backend = _backend(device, "decode", 8, logprobs=True)
     backend.prepare_step([1, 2], [1, 2], [SamplingParams(seed=7)] * 2, 8)
-    states = _state(device, 8)
+    states = RuntimeStates(_POOL, _VOCAB, _VOCAB, 8, device)
     buffers = InputBuffers(4, 32, _POOL, device=device)
-    backend.create_draft_sampler(
-        runtime_states=states, input_buffers=buffers, spec_num_tokens=8, vocab_map=None
-    )
+    # Even a drafter with no local proposal sampler must validate a landing.
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.runtime_states = states
+    executor.sampling_backend = backend
+    executor.drafter = DummyDrafter.__new__(DummyDrafter)
+    executor._samples_from_vocab_shard = False
+    config = ModelExecutorConfig.__new__(ModelExecutorConfig)
+    config.prefill_only = False
+    config.spec_topk = 1
+    config.eagle_harness = None
+    executor._init_draft_probs(config, 8)
     slots = torch.tensor([1, 2], device=device)
     states.valid_cache_lengths.fill_(8)
     q = torch.zeros(7, _VOCAB, dtype=torch.float32, device="cpu")

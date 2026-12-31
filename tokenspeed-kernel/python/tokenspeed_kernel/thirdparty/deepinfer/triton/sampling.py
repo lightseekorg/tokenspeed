@@ -100,7 +100,21 @@ def _probabilities(logits, temperatures, top_ps, top_ks, max_gaps, eos, table):
     # Eight adjacent columns per lane, including the last partial group.
     threads = min(256, bound // 8)
     stats = torch.empty((rows, 4), device=logits.device, dtype=torch.float32)
-    sorted_logits, order = torch.sort(logits, descending=True, stable=True)
+    if torch.version.hip and rows >= 3000:
+        # rocPRIM synchronizes the host at 3000 segments, which breaks graph
+        # capture. Each pass sorts whole vocabulary rows independently.
+        sorted_logits = torch.empty_like(logits)
+        order = torch.empty_like(logits, dtype=torch.int64)
+        for start in range(0, rows, 256):
+            chunk = slice(start, start + 256)
+            torch.sort(
+                logits[chunk],
+                descending=True,
+                stable=True,
+                out=(sorted_logits[chunk], order[chunk]),
+            )
+    else:
+        sorted_logits, order = torch.sort(logits, descending=True, stable=True)
     lse_kernel[(rows,)](
         table,
         logits,

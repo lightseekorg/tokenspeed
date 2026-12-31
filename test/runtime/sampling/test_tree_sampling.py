@@ -53,7 +53,7 @@ def _config(logprobs: bool) -> SamplingBackendConfig:
         device="cuda",
         enable_output_logprobs=logprobs,
         draft_tree=True,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
     )

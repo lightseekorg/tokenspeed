@@ -53,7 +53,7 @@ class _BufferBackend(SamplingBackend):
 
 def _config(al, bs, width, device):
     return SamplingBackendConfig(
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         synthetic_acceptance_length=al,
         max_bs=bs,
@@ -72,7 +72,7 @@ def test_config_requires_explicit_synthetic_acceptance():
     for length in (None, 2.6):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=length,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_packed_verify=False,
         )

@@ -28,6 +28,7 @@ import msgspec
 import numpy as np
 import torch
 from tokenspeed_kernel.ops.sampling.deepinfer import plan_deepinfer
+from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
 
 from tokenspeed.runtime.layers.logits_processor_output import (
     DeferredLogitsOutput,
@@ -43,7 +44,6 @@ from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs
 
 _MTP_SEED_OFFSET = 1000000007
-_DRAFT_POS_HASH_MUL = 10000019
 
 
 def _min_p_max_gap(sp: SamplingParams) -> float:
@@ -70,8 +70,6 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
     min_draft_mass = 2**-31
 
     def __init__(self, config: SamplingBackendConfig) -> None:
-        if config.sampling_stream != "per-request":
-            raise ValueError("DeepInfer requires --sampling-stream per-request")
         eos = config.eos_token_id
         if not 0 <= eos < config.vocab_size:
             raise ValueError("DeepInfer requires EOS in the target vocabulary")
@@ -144,6 +142,22 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
         return SpeculativeSamplingPools(
             self._temperature_pool, self._top_k_pool, self._top_p_pool, self._seed_pool
+        )
+
+    @staticmethod
+    def validate_remote_draft(ids: list[int], rows: np.ndarray) -> bool:
+        """Check the wire payload once, before it reaches device verification."""
+        # Summing before flooring upper-bounds the quantized mass. Both
+        # prefix totals must fit uint32 and their product must fit int64.
+        return (
+            all(0 <= token < rows.shape[1] for token in ids)
+            and rows.min() >= 0
+            and rows.max() <= 1
+            and (
+                rows[np.arange(len(rows)), ids[1:]]
+                >= DeepInferSamplingBackend.min_draft_mass
+            ).all()
+            and (rows.sum(axis=1, dtype=np.float64) <= 3_000_000_000 / 2**31).all()
         )
 
     def create_draft_sampler(
@@ -323,22 +337,6 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
         return tokens, lengths
 
 
-def _valid_remote_draft(ids: list[int], rows: np.ndarray) -> bool:
-    """Check the wire payload once, before it reaches device verification."""
-    # Summing before flooring upper-bounds the quantized mass. Both
-    # prefix totals must fit uint32 and their product must fit int64.
-    return (
-        all(0 <= token < rows.shape[1] for token in ids)
-        and rows.min() >= 0
-        and rows.max() <= 1
-        and (
-            rows[np.arange(len(rows)), ids[1:]]
-            >= DeepInferSamplingBackend.min_draft_mass
-        ).all()
-        and (rows.sum(axis=1, dtype=np.float64) <= 3_000_000_000 / 2**31).all()
-    )
-
-
 class _DeepInferProposals:
     """Publish the distribution that produced each chain proposal."""
 
@@ -352,7 +350,6 @@ class _DeepInferProposals:
         # even without an explicit anchor. Only an untouched first slot may
         # bootstrap without proposals. The drafter still proposes on Prefill.
         states.context_only_prefill = True
-        states.validate_remote_draft = _valid_remote_draft
         self._vocab_map = None
         self._inverse_map = None
         if vocab_map is not None:
@@ -404,7 +401,7 @@ class _DeepInferProposals:
         write = self._buffers.state_write_req_pool_indices_buf[:bs].long()
         delta = (
             torch.arange(step + 1, step + steps + 1, device=logits.device)
-            * _DRAFT_POS_HASH_MUL
+            * DRAFT_POS_HASH_MUL
         )
         positions = (self._positions[:bs] + delta[:, None]).flatten()
         scores = logits.float()
@@ -430,7 +427,10 @@ class _DeepInferProposals:
         out.copy_(draft_ids[:, 0] if single else draft_ids)
         if next_embedding is not None:
             embedding, dest = next_embedding
-            dest.copy_(embedding.index_select(0, out.long()))
+            # Added target tokens compete with zero Markov bias. Only the
+            # embedding lookup is restricted to the Markov table's vocabulary.
+            lookup = out.long().clamp(0, embedding.shape[0] - 1)
+            dest.copy_(embedding.index_select(0, lookup))
         # Replayed padding shares the final write sink. Preserve it even
         # when several padded rows write the same address.
         active = (write != table.shape[0] - 1)[:, None]

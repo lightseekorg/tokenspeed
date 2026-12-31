@@ -78,6 +78,7 @@ def test_slice_accumulates_batch_row_offset():
     assert info[:4].batch_row_offset == 0
 
 
+@requires_cuda
 def test_mixed_round_preserves_prefill_outputs():
     """The executor's mixed arm snapshots sample() outputs before verify()
     reuses the packed output buffers."""

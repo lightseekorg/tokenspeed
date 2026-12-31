@@ -83,7 +83,7 @@ def _backend() -> SonicSamplingBackend:
     return SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=BS,
             max_draft_tokens_per_req=N,
@@ -305,7 +305,7 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
     backend = SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_packed_verify=False,
             max_bs=BS,

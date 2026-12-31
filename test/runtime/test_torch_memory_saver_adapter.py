@@ -1706,7 +1706,6 @@ def _check_prefill_count_weights_on_cuda():
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
-    from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
@@ -1723,7 +1722,6 @@ def _check_prefill_count_weights_on_cuda():
     params = [SamplingParams(seed=3), SamplingParams(seed=4)]
     for backend_type in (
         DeepInferSamplingBackend,
-        TritonSamplingBackend,
         SonicSamplingBackend,
     ):
         with saver.named_region("runtime_states"):
@@ -3365,7 +3363,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
         executor.sampling_backend = TestVerifier(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                sampling_stream="per-request" if canonical else "batch",
+                sampling_stream="per-request",
                 logprob_order="torch",
                 enable_packed_verify=False,
                 max_bs=max_bs,
@@ -3975,7 +3973,10 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     states, sampler, ws = _bind_sampled_dspark_drafter(
-        saver, SonicSamplingBackend, sampling_stream="batch", prefill_only=prefill_only
+        saver,
+        SonicSamplingBackend,
+        sampling_stream="per-request",
+        prefill_only=prefill_only,
     )
     vocab = states.draft_probs.shape[-1]
     assert sampler._proposal_top_k is not None
@@ -4004,23 +4005,16 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-@pytest.mark.parametrize(
-    "check",
-    [
-        "_check_sonic_dspark_sampled_drafting_on_cuda",
-    ],
-)
 @pytest.mark.parametrize("prefill_only", [False, True])
 def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes(
-    check,
     prefill_only,
 ):
     """A fixed-width verifier's bound DSpark workspace survives weight sleep.
 
-    Each check runs in a memory-saver subprocess: Sonic token-wise and
-    the drafter, then three release/resume
-    cycles leave zero ordinary allocator bytes and keep addresses and data.
+    Three release/resume cycles must leave zero ordinary allocator bytes
+    and preserve the Sonic sampler and drafter addresses and data.
     """
+    check = "_check_sonic_dspark_sampled_drafting_on_cuda"
     memory_saver = pytest.importorskip("torch_memory_saver")
     command = (
         f"from test.runtime.test_torch_memory_saver_adapter import {check}; "
@@ -4697,8 +4691,8 @@ def test_kimi_throwaway_prefill_survives_sleep_and_growth(check):
 
 
 @torch.inference_mode()
-def _check_deepinfer_deferred_verify_on_cuda() -> None:
-    """Verify captured deferred verify leaves zero ordinary bytes on sleep."""
+def _check_deepinfer_verify_on_cuda() -> None:
+    """Verify captured DeepInfer verify leaves zero ordinary bytes on sleep."""
     from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
@@ -4820,6 +4814,6 @@ def _check_deepinfer_deferred_verify_on_cuda() -> None:
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-def test_deepinfer_deferred_verify_survives_sleep_with_zero_ordinary_bytes() -> None:
-    """Captured deferred verify leaves zero ordinary CUDA bytes on sleep."""
-    _run_with_cuda_memory_saver(_check_deepinfer_deferred_verify_on_cuda, timeout=90)
+def test_deepinfer_verify_survives_sleep_with_zero_ordinary_bytes() -> None:
+    """Captured DeepInfer verify leaves zero ordinary CUDA bytes on sleep."""
+    _run_with_cuda_memory_saver(_check_deepinfer_verify_on_cuda, timeout=90)

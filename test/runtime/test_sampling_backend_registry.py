@@ -51,18 +51,18 @@ def test_resolve_sampling_defaults_and_explicit_choices(name):
     args = ServerArgs(model="unused", sampling_backend=name)
     args.resolve_kernel_backends()
     assert args.sampling_backend == (name or "deepinfer")
-    if name in (None, "deepinfer"):
-        assert args.sampling_stream == "per-request"
+    assert args.sampling_stream == "per-request"
     assert registry.resolve_sampling_backend_class(
         None
     ) is registry.resolve_sampling_backend_class("deepinfer")
 
 
-def test_deepinfer_does_not_silently_ignore_batch_stream():
+@pytest.mark.parametrize("backend", [None, "deepinfer", "greedy", "sonic", "triton"])
+def test_retired_batch_stream_is_rejected(backend):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    with pytest.raises(ValueError, match="per-request"):
-        ServerArgs(model="unused", sampling_stream="batch").resolve_kernel_backends()
+    with pytest.raises(ValueError, match="--sampling-stream.*per-request"):
+        ServerArgs(model="unused", sampling_backend=backend, sampling_stream="batch")
 
 
 if __name__ == "__main__":
