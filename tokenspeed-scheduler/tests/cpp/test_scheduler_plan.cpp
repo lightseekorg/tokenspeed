@@ -1929,7 +1929,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
     scheduler_ = std::make_unique<Scheduler>(config_);
     SubmitPrompt("pin", MakeTokens(28, 500));
     CHECK(Round(/*ack=*/false) == (PrefillRows{{"pin", 0, 28, 28}}));
-    CHECK(Round(/*ack=*/false) == PrefillRows{});
+    CHECK(Round(/*ack=*/false).empty());
     CHECK(handed_off_ == std::vector<std::string>{"pin"});
     SubmitPrompt("old_big", MakeTokens(32, 1000));
     SubmitPrompt("old_fit1", MakeTokens(12, 2000));
