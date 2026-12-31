@@ -72,7 +72,6 @@ def _projection_epilogue_kernel(
     HAS_INJECT: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
     BLOCK: tl.constexpr,
-    COMPACT_INJECT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK)
@@ -93,16 +92,14 @@ def _projection_epilogue_kernel(
         mask=down_mask,
     )
     if HAS_INJECT:
-        # The PPU packed projection has only four injection columns per row.
-        cols = tl.arange(0, HC_COUNT) if COMPACT_INJECT else offsets
-        inject_mask = cols < HC_COUNT
+        inject_mask = offsets < HC_COUNT
         inject = tl.load(
-            projected_ptr + row * projected_row_stride + LOWRANK + cols,
+            projected_ptr + row * projected_row_stride + LOWRANK + offsets,
             mask=inject_mask,
             other=0.0,
         ).to(tl.float32)
         tl.store(
-            inject_ptr + row * inject_row_stride + cols,
+            inject_ptr + row * inject_row_stride + offsets,
             inject * projection_scale,
             mask=inject_mask,
         )
@@ -201,6 +198,15 @@ def _launch_projection_epilogue(
     projection_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply projection scale and SiLU."""
+    if current_platform().is_ppu:
+        from tokenspeed_kernel.ops.tuning import is_warming_up
+        from tokenspeed_kernel_ppu.ops.residual.ordered_projection import (
+            projection_epilogue,
+        )
+
+        return projection_epilogue(
+            projected, lowrank, hc_count, projection_scale, warming_up=is_warming_up()
+        )
     rows = projected.shape[0]
     has_inject = projected.shape[1] != lowrank
     activated = torch.empty(
@@ -216,18 +222,7 @@ def _launch_projection_epilogue(
     launch_kwargs = (
         {"launch_pdl": True} if enable_pdl and current_platform().is_nvidia else {}
     )
-    compact = (
-        has_inject
-        and lowrank == 256
-        and hc_count == 4
-        and projected.dtype == torch.bfloat16
-        and current_platform().is_ppu
-    )
-    if compact:
-        launch = kernel_launcher(_projection_epilogue_kernel, (rows,))
-    else:
-        launch = _projection_epilogue_kernel[(rows,)]
-    launch(
+    _projection_epilogue_kernel[(rows,)](
         projected,
         activated,
         activated if inject is None else inject,
@@ -240,14 +235,9 @@ def _launch_projection_epilogue(
         HAS_INJECT=has_inject,
         ENABLE_PDL=enable_pdl,
         BLOCK=block,
-        COMPACT_INJECT=compact,
-        num_warps=1 if compact and rows >= 1024 else 4,
         **launch_kwargs,
     )
     return activated, inject
-
-
-register_triton_warmup(_projection_epilogue_kernel, variants=({"num_warps": (1, 4)},))
 
 
 def _launch_mix_epilogue(

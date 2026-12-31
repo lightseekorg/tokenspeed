@@ -163,3 +163,79 @@ def mask_routes(ids: torch.Tensor, live_requests: torch.Tensor) -> torch.Tensor:
             ids.contiguous(), output, live_requests, rows, topk
         )
     return output
+
+
+def apply_bf16(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    router_logits: torch.Tensor | None,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    num_tokens_global: int | None = None,
+    max_num_tokens_per_gpu: int | None = None,
+    do_finalize: bool = True,
+    enable_pdl: bool = False,
+    *,
+    validate_topk,
+    check_route_tensors,
+    triton_bf16_routes,
+) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
+    """Run portable BF16 expert stages on PPU, with caller-owned EP reduction."""
+    del router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
+    if plan.get("precision_policy", "default") != "default":
+        raise ValueError("PPU BF16 MoE supports the default precision policy")
+    if topk_ids is None or topk_weights is None:
+        raise ValueError("PPU MoE requires precomputed expert IDs and weights")
+    if w.w13_input_layout != "concatenated":
+        raise ValueError("PPU BF16 MoE requires concatenated gate/up weights")
+    check_route_tensors(x, w.w13_weight, w.w2_weight, topk_ids)
+    validate_topk(x, topk_weights, topk_ids)
+    experts = w.w13_weight.shape[0]
+    offset = w.ep_rank * experts
+    routes, canonical = triton_bf16_routes(x, w, topk_ids, expert_offset=offset)
+    ids = (topk_ids.to(torch.int32) - offset).contiguous()
+    output = finalize_routes(
+        routes, canonical, ids, topk_weights.contiguous(), experts, finalize=do_finalize
+    )
+    if do_finalize:
+        return output
+    return (
+        output,
+        None,
+        torch.where((ids.flatten() >= 0) & (ids.flatten() < experts), canonical, -1),
+    )
+
+
+def warmup_bf16(plan: dict, w: torch.nn.Module, apply) -> None:
+    """Warm the portable stages' scalar classes and their two tile switches."""
+    seen = set()
+    # Beyond 128 tokens both tile switches are fixed. One further group of
+    # 16 covers every alignment class of tokens and tokens * top_k.
+    for rows in range(1, min(plan["warmup_max_num_tokens"], 144) + 1):
+        routes = rows * w.top_k
+        key = (
+            rows == 1,
+            rows % 16 == 0,
+            routes == 1,
+            routes % 16 == 0,
+            rows <= 16,
+            routes <= 128,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        x = torch.zeros(
+            (rows, w.w13_weight.shape[2]),
+            device=w.w13_weight.device,
+            dtype=torch.bfloat16,
+        )
+        ids = torch.full(
+            (rows, w.top_k),
+            w.ep_rank * w.w13_weight.shape[0],
+            device=x.device,
+            dtype=torch.int32,
+        )
+        weights = torch.ones((rows, w.top_k), device=x.device, dtype=torch.float32)
+        for finalize in (True, False):
+            apply(plan, x, w, None, weights, ids, do_finalize=finalize)

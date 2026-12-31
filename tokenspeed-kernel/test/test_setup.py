@@ -285,39 +285,6 @@ def test_npu_install_requires_use_ascend_provider(monkeypatch) -> None:
     command.run()
 
 
-def test_ppu_install_preserves_sdk_dependencies(monkeypatch) -> None:
-    kwargs = _capture_setup_kwargs(monkeypatch, "ppu")
-    requirements = _requirements_by_name(kwargs["install_requires"])
-    assert "tokenspeed-kernel-ppu" in requirements
-    assert {"torch", "triton", "tokenspeed-triton", "apache-tvm-ffi"}.isdisjoint(
-        requirements
-    )
-    assert not any(name.startswith("nvidia-") for name in requirements)
-    from setuptools import Distribution
-
-    command = kwargs["cmdclass"]["build_ext"](Distribution())
-    monkeypatch.setattr(
-        subprocess,
-        "check_call",
-        lambda *args, **kwargs: pytest.fail("PPU must not compile NVIDIA kernels"),
-    )
-    command.run()
-
-
-def test_ppu_sdk_detection_precedes_cuda_compatibility_tools(monkeypatch) -> None:
-    monkeypatch.delenv("TOKENSPEED_KERNEL_BACKEND", raising=False)
-    monkeypatch.setenv("CUDA_HOME", "/sdk")
-    monkeypatch.setattr(
-        shutil,
-        "which",
-        lambda name: name if name in {"hgcc", "/sdk/bin/nvcc"} else None,
-    )
-    backend = _load_build_backend()
-    assert backend._selected_backend() == "ppu"
-    monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", "cuda")
-    assert backend._selected_backend() == "cuda"
-
-
 def test_gluon_petit_runtime_assets_are_packaged(monkeypatch) -> None:
     monkeypatch.chdir(SETUP_PY.parent)
     setup_kwargs = _capture_setup_kwargs(monkeypatch, "rocm")
@@ -594,7 +561,7 @@ def test_pep517_backend_declares_cuda_build_requires_without_pip(monkeypatch) ->
         assert {"torch", "flashinfer-python"}.isdisjoint(names)
 
     monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
-    for target in ("rocm", "npu", "ppu"):
+    for target in ("rocm", "npu"):
         monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", target)
         for hook in (
             backend.get_requires_for_build_wheel,

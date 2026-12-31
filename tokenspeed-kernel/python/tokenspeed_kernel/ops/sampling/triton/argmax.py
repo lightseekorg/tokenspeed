@@ -21,12 +21,12 @@
 """Split-vocabulary greedy sampling on PPU."""
 
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
-
-@register_kernel(
+triton_split_vocab_argmax = register_kernel(
     "sampling",
     "argmax",
     name="triton_split_vocab_argmax",
@@ -36,17 +36,4 @@ from tokenspeed_kernel.signature import format_signatures
         "logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
     priority=Priority.SPECIALIZED,
-)
-def triton_split_vocab_argmax(
-    logits: torch.Tensor, *, out: torch.Tensor | None = None
-) -> torch.Tensor:
-    """Return one index per logits row, writing to a supplied int32 or int64 output.
-
-    NaNs are excluded. Ties select the first column. All-NaN rows return -1.
-    """
-    from tokenspeed_kernel.ops.sampling import _validate_argmax_out
-    from tokenspeed_kernel_ppu.ops.sampling.argmax import split_vocab_argmax
-
-    if out is not None:
-        _validate_argmax_out(logits, out)
-    return split_vocab_argmax(logits, out=out)
+)(ImportRef("tokenspeed_kernel_ppu.ops.sampling.argmax", "split_vocab_argmax"))

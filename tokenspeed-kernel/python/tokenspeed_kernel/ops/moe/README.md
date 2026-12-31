@@ -3,6 +3,9 @@
 This reference covers mixture-of-experts (MoE) operations and their
 backend-specific contracts.
 
+See [T-HEAD PPU experts](../../../../../tokenspeed-kernel-ppu/python/tokenspeed_kernel_ppu/ops/moe/README.md) for
+local experts, DeepEP and MegaMoE.
+
 ## Squared-ReLU expert routes
 
 `relu2_moe_routes` applies two expert projections to BF16 activations. It
@@ -16,13 +19,6 @@ to its complete down projection. Normalized rows round to BF16 before the
 weighted FP32 sum. With TP, the runtime first reduces the FP32 partial
 projections across the TP/EP group. With pure EP, it reduces the per-token
 weighted sum.
-
-## BF16 routing on PPU
-
-For 1–256 tokens, 129–256 experts and a renormalized top-k of 5–8,
-`triton_softmax_topk` packs the ordered BF16 score and expert tie-breaker
-into a 32-bit key. It reloads the selected logits for FP32 normalization.
-Other shapes and full-softmax routing keep the 64-bit key.
 
 ## Original block-scaled expert rows
 
@@ -1566,18 +1562,6 @@ A closing AttnRes reads the last MoE row and applies the final norm. A layer's
 output exists as the residual prefix once the next entry (or the closing
 AttnRes) has added its feed-forward row, so drafter captures are taken there.
 
-
-## T-HEAD PPU experts
-
-- Local `deep_gemm` supports BF16 and MXFP4 experts with precomputed top-k
-  IDs. The caller reduces partial results across EP ranks.
-- `--all2all-backend deepep` with `auto` or `deep_gemm` sends BF16 rows to
-  BF16 or MXFP4 experts. Normal dispatch uses variable-sized batches and
-  low-latency dispatch uses masked grouped GEMMs. Auto selects per round.
-- `--moe-backend mega_moe` uses native DeepGEMM dispatch and combine for
-  MXFP4 experts. Use MoE TP1, scattered rows and `--all2all-backend none`.
-
-Both communication backends require memory saving to be disabled.
 
 ## Qwen4 MXFP4 MegaMoE
 

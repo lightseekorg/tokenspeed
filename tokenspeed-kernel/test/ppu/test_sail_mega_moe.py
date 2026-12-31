@@ -30,17 +30,18 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-from test_sail_gemm_moe import _roundtrip
+from ppu.test_sail_gemm_moe import _plan, _roundtrip
 from tokenspeed_kernel.ops.moe import (
     moe_apply,
-    moe_plan,
     moe_process_weights,
     moe_warmup,
 )
 from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.thirdparty.sail_mega_moe import destroy_buffers
 from tokenspeed_kernel.workspace import register_workspace_region
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.thirdparty.sail import destroy_buffers
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_ppu, reason="T-HEAD PPU required"
@@ -125,26 +126,15 @@ def _exercise_mega_moe(rank, world, target_shape):
     )
     capacity = 8
     w = SparseExperts(rank, world, hidden, intermediate, experts, topk)
-    plan = moe_plan(
-        "mxfp4",
-        activation="silu",
-        input_dtype=torch.bfloat16,
-        routing_mode="precomputed_topk",
-        hidden=hidden,
-        ispp=intermediate,
+    plan = _plan(
+        hidden,
+        intermediate,
+        "mega_moe",
         num_experts=experts,
         top_k=topk,
         ep_size=world,
-        internal_activation_dtype="mxfp4",
-        activation_scale_calculation_mode="ceil",
-        swiglu_form="standard",
-        activation_clamped=False,
-        expert_id_repeats=False,
-        combine_order="rank",
-        fast_math=False,
         persistent_max_num_tokens_per_gpu=capacity,
         process_group=dist.group.WORLD,
-        solution="mega_moe",
         features=frozenset({"cuda_graph"}),
     )
     assert plan["apply_kernel_name"] == "ppu_mxfp4_mega_moe_apply"
@@ -176,16 +166,13 @@ def _exercise_mega_moe(rank, world, target_shape):
             topk_weights=scores[:rows],
         )
 
-    for rows in (1, 3, 8):
-        actual = run(rows)
+    def check(actual, rows):
         expected = w.expected(x[:rows], ids[:rows], scores[:rows])
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
-    # The empty rank still owns experts requested by its active peer.
-    rows = 0 if rank == 0 and world > 1 else 3
-    actual = run(rows)
-    expected = w.expected(x[:rows], ids[:rows], scores[:rows])
-    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
-    del actual, expected
+
+    # An empty rank still owns experts requested by its active peer.
+    for rows in (1, 3, 8, 0 if rank == 0 and world > 1 else 3):
+        check(run(rows), rows)
     dist.barrier()
 
     graph = torch.cuda.CUDAGraph()
@@ -197,35 +184,28 @@ def _exercise_mega_moe(rank, world, target_shape):
         ids.add_(1).remainder_(experts)
         live.copy_(torch.tensor([active, capacity], device="cuda", dtype=torch.int32))
         graph.replay()
-        expected = w.expected(x[:active], ids[:active], scores[:active])
-        torch.testing.assert_close(captured[:active], expected, atol=0.02, rtol=0.02)
+        check(captured[:active], active)
         torch.testing.assert_close(
             captured[active:], torch.zeros_like(captured[active:])
         )
     live.fill_(1)
     torch.cuda.synchronize()
-    del graph, captured, expected
+    del graph, captured
 
-    # Destroy only after graphs retire, then recreate and execute using processed weights.
+    def release():
+        dist.barrier()
+        destroy_buffers()
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+        return torch.cuda.mem_get_info()[0]
+
+    # Destroy only after graphs retire, then recreate using processed weights.
     for _ in range(2):
-        dist.barrier()
-        destroy_buffers()
-        gc.collect()
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
-        free_before = torch.cuda.mem_get_info()[0]
-        actual = run(3)
-        expected = w.expected(x[:3], ids[:3], scores[:3])
-        torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
-        del actual, expected
-        dist.barrier()
-        destroy_buffers()
-        gc.collect()
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
-        assert torch.cuda.mem_get_info()[0] >= free_before
-    dist.barrier()
-    destroy_buffers()
+        free_before = release()
+        check(run(3), 3)
+        free_after = release()
+        assert free_after >= free_before
 
 
 @pytest.mark.parametrize("world,target_shape", [(1, False), (2, False), (2, True)])

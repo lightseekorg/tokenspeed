@@ -441,11 +441,11 @@ def select_gated_residual_mix_kernel(
     }
     platform = Platform.get()
     if platform.is_ppu:
-        from tokenspeed_kernel.ops.residual.ppu import supports_ppu_hc
+        from tokenspeed_kernel_ppu.ops.residual import supports_hc
 
-        traits["ppu_hc_supported"] = supports_ppu_hc(
-            platform, flat, hc_count, hidden_size, traits["contiguous"]
-        )
+        traits["ppu_hc_supported"] = ppu.HC_CAPABILITY.satisfied_by(
+            platform
+        ) and supports_hc(flat, hc_count, hidden_size, traits["contiguous"])
     signature = format_signature(
         normalized=dense_tensor_format(flat.dtype),
         projection_weight=dense_tensor_format(projection_weight.dtype),
@@ -1776,9 +1776,9 @@ import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual.ppu  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
+from tokenspeed_kernel.ops.residual import ppu  # noqa: E402
 from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
     set_gated_residual_workspace_region,
 )

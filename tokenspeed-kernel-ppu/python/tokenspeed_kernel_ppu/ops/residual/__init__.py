@@ -23,7 +23,23 @@
 from functools import cache
 from pathlib import Path
 
+import torch
 from tokenspeed_kernel_ppu._native import load_hgcc
+
+
+def supports_hc(
+    flat: torch.Tensor, hc_count: int, hidden_size: int, contiguous: bool
+) -> bool:
+    """Match the vectorized BF16 mix, including for named overrides."""
+    return (
+        flat.is_cuda
+        and flat.dtype == torch.bfloat16
+        and hc_count == 4
+        # The reference mix can use different FP32 contraction on scalar loads.
+        and hidden_size % 16 == 0
+        and flat.data_ptr() % 16 == 0
+        and contiguous
+    )
 
 
 @cache

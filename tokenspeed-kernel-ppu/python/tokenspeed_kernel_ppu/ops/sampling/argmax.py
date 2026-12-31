@@ -85,12 +85,21 @@ def _argmax_merge_kernel(
 
 
 def split_vocab_argmax(
-    logits: torch.Tensor, *, out: torch.Tensor | None
+    logits: torch.Tensor, *, out: torch.Tensor | None = None
 ) -> torch.Tensor:
     """Return the first maximum index per logits row, or -1 for all-NaN rows."""
     rows, columns = logits.shape
-    if out is not None and rows > 1 and out.stride(0) == 0:
-        raise ValueError("out must store an independent index for each row")
+    if out is not None:
+        if out.shape != (rows,):
+            raise ValueError(
+                f"out must have shape (M,)={(rows,)}, got {tuple(out.shape)}"
+            )
+        if out.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"out must be int32 or int64; got {out.dtype}")
+        if out.device != logits.device:
+            raise ValueError("out must be on the same device as logits")
+        if rows > 1 and out.stride(0) == 0:
+            raise ValueError("out must store an independent index for each row")
     if columns == 0:
         raise IndexError("argmax requires a nonempty vocabulary")
     if out is None:

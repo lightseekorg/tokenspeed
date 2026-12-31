@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""PPU W4A4 experts and channelwise FP8 GEMM: numerics and live graph replay."""
+"""PPU expert routing, BF16 and MXFP4 MoE, and channelwise FP8 GEMM."""
+
+from functools import partial
 
 import pytest
 import torch
@@ -26,7 +28,7 @@ import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
 from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
 from tokenspeed_kernel.ops.gemm import mm
-from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
+from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights, moe_topk
 from tokenspeed_kernel.ops.moe._triton.bf16 import _stage1_kernel, _stage2_kernel
 from tokenspeed_kernel.ops.moe._triton.common import _routing_kernel
 from tokenspeed_kernel.ops.moe.routed_norm import gather_moe_routes
@@ -38,7 +40,12 @@ if current_platform().is_ppu:
         _quantize_mxfp4_kernel,
         quantize_mxfp4,
     )
-    from tokenspeed_kernel_ppu.ops.moe.routing import _finalize_kernel, finalize_routes
+    from tokenspeed_kernel_ppu.ops.moe.routing import (
+        _finalize_kernel,
+        _local_route_ids_kernel,
+        finalize_routes,
+        local_route_ids,
+    )
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_ppu, reason="T-HEAD PPU required"
@@ -74,79 +81,85 @@ def _roundtrip(x):
 
 
 class Experts(torch.nn.Module):
-    def __init__(self, hidden, intermediate, experts, ep_rank):
+    """Keep reference weights intact while the backend prepares its local shard."""
+
+    def __init__(
+        self,
+        hidden,
+        intermediate,
+        experts,
+        ep_rank,
+        *,
+        mxfp4=True,
+        topk=None,
+        ep_size=None,
+    ):
         super().__init__()
         self.ep_rank = ep_rank
+        self.hidden_size = hidden
+        self.ep_size = ep_size
+        self.num_experts = experts
+        self.top_k = topk
         self.w13_input_layout = "concatenated"
-        self.reference = (
-            torch.randint(
-                0,
-                256,
-                (experts, 2 * intermediate, hidden // 2),
-                device="cuda",
-                dtype=torch.uint8,
-            ),
-            torch.randint(
-                119,
-                122,
-                (experts, 2 * intermediate, hidden // 32),
-                device="cuda",
-                dtype=torch.uint8,
-            ),
-            torch.randint(
-                0,
-                256,
-                (experts, hidden, intermediate // 2),
-                device="cuda",
-                dtype=torch.uint8,
-            ),
-            torch.randint(
-                119,
-                122,
-                (experts, hidden, intermediate // 32),
-                device="cuda",
-                dtype=torch.uint8,
-            ),
-        )
-        for name, value in zip(
-            ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
-            self.reference,
+        self.mxfp4 = mxfp4
+        # DeepEP compares the combined result against all experts. A local
+        # plan only sees the experts owned by this rank.
+        self.offset = 0 if ep_size is not None else ep_rank * experts
+        self.reference = {}
+        packed = partial(torch.randint, device="cuda", dtype=torch.uint8)
+        for name, out_dim, in_dim in (
+            ("w13_weight", 2 * intermediate, hidden),
+            ("w2_weight", hidden, intermediate),
         ):
+            if mxfp4:
+                self.reference[name] = packed(0, 256, (experts, out_dim, in_dim // 2))
+                self.reference[name + "_scale"] = packed(
+                    119, 122, (experts, out_dim, in_dim // 32)
+                )
+            else:
+                shape = (experts, out_dim, in_dim)
+                self.reference[name] = (
+                    torch.randn(shape, device="cuda", dtype=torch.bfloat16) * 0.02
+                )
+        for name, full in self.reference.items():
+            shard = full if ep_size is None else full.chunk(ep_size)[ep_rank]
             self.register_parameter(
-                name, torch.nn.Parameter(value.clone(), requires_grad=False)
+                name, torch.nn.Parameter(shard.clone(), requires_grad=False)
             )
 
-    def expected(self, x, ids, scores):
-        w13, s13, w2, s2 = self.reference
-        output = torch.zeros(
-            (ids.numel(), x.shape[1]), device=x.device, dtype=torch.bfloat16
-        )
-        xq = _roundtrip(x)
-        for expert in range(w13.shape[0]):
-            rows, slots = torch.where(ids == expert + self.ep_rank * w13.shape[0])
+    def _weight(self, name, expert):
+        value = self.reference[name][expert]
+        if self.mxfp4:
+            return dequantize_mxfp4(value, self.reference[name + "_scale"][expert])
+        return value.float()
+
+    def expected(self, x, ids, scores, *, fused_gate):
+        routes = x.new_zeros((ids.numel(), x.shape[1]))
+        inputs = _roundtrip(x) if self.mxfp4 else x.float()
+        for expert in range(self.num_experts):
+            rows, slots = torch.where(ids == expert + self.offset)
             if not rows.numel():
                 continue
-            mid = (
-                (xq[rows] @ dequantize_mxfp4(w13[expert], s13[expert]).t())
-                .bfloat16()
-                .float()
-            )
-            gate, up = mid.chunk(2, -1)
-            activated = _roundtrip(F.silu(gate) * up)
-            value = (
-                activated @ dequantize_mxfp4(w2[expert], s2[expert]).t()
-            ).bfloat16()
-            output[rows * ids.shape[1] + slots] = value
-        weighted = output.view(*ids.shape, x.shape[1]).float() * scores[..., None]
+            gate_up = inputs[rows] @ self._weight("w13_weight", expert).t()
+            if not fused_gate:
+                gate_up = gate_up.bfloat16().float()
+            gate, up = gate_up.chunk(2, -1)
+            mid = F.silu(gate) * up
+            mid = _roundtrip(mid) if self.mxfp4 else mid.bfloat16().float()
+            down = mid @ self._weight("w2_weight", expert).t()
+            routes[rows * ids.shape[1] + slots] = down.bfloat16()
+        weighted = routes.view(*ids.shape, x.shape[1]).float() * scores[..., None]
         total = torch.zeros_like(x, dtype=torch.float32)
         for slot in range(ids.shape[1]):
             total += weighted[:, slot]
-        return total.bfloat16(), output
+        return total.bfloat16(), routes
 
 
-def _plan(hidden, intermediate, solution):
+def _plan(
+    hidden, intermediate, solution, *, mxfp4=True, features=frozenset(), **options
+):
     return moe_plan(
-        "mxfp4",
+        "mxfp4" if mxfp4 else "unquant",
         activation="silu",
         routing_mode="precomputed_topk",
         hidden=hidden,
@@ -154,12 +167,13 @@ def _plan(hidden, intermediate, solution):
         swiglu_form="standard",
         activation_clamped=False,
         expert_id_repeats=False,
-        internal_activation_dtype="mxfp4",
-        activation_scale_calculation_mode="ceil",
+        internal_activation_dtype="mxfp4" if mxfp4 else "input",
+        activation_scale_calculation_mode="ceil" if mxfp4 else None,
         fast_math=False,
         combine_order="rank",
-        features=frozenset(),
+        features=features,
         solution=solution,
+        **options,
     )
 
 
@@ -189,34 +203,83 @@ def test_mxfp4_quantization(width):
     ],
 )
 def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
-    torch.manual_seed(731)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    module = Experts(hidden, intermediate, experts, ep_rank)
-    plan = _plan(hidden, intermediate, solution)
-    assert plan["apply_kernel_name"] == "ppu_mxfp4_precomputed_moe_apply"
-    moe_process_weights(plan, module)
-    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16) * 0.2
-    ids = torch.rand(rows, experts * (ep_rank + 1), device="cuda").topk(topk).indices
-    weights = torch.rand(rows, topk, device="cuda").softmax(-1)
+    _check_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution, mxfp4=True)
 
-    expected, expected_routes = module.expected(x, ids, weights)
+
+@pytest.mark.parametrize(
+    "rows,hidden,intermediate,experts,topk,ep_rank,solution",
+    [
+        (17, 128, 64, 4, 2, 0, "triton"),
+        (3, 128, 64, 4, 2, 0, "deep_gemm"),
+        (16, 128, 64, 4, 4, 1, None),
+        (4097, 128, 64, 4, 4, 1, None),
+        (1, 2560, 160, 16, 10, 0, None),
+        (17, 2560, 640, 128, 10, 1, None),
+    ],
+)
+def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
     _check_moe(
-        plan,
-        module,
-        x,
-        ids,
-        weights,
-        expected,
-        expected_routes,
-        rtol=0.025,
-        atol=0.003,
-        local_start=ep_rank * experts,
+        rows, hidden, intermediate, experts, topk, ep_rank, solution, mxfp4=False
     )
 
 
-def _check_moe(
-    plan, module, x, ids, weights, expected, expected_routes, *, rtol, atol, local_start
-):
+def _check_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution, *, mxfp4):
+    torch.manual_seed(731)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    w = Experts(hidden, intermediate, experts, ep_rank, mxfp4=mxfp4, topk=topk)
+    plan = _plan(
+        hidden,
+        intermediate,
+        solution,
+        mxfp4=mxfp4,
+        ep_size=None if mxfp4 else ep_rank + 1,
+    )
+    if mxfp4:
+        assert plan["apply_kernel_name"] == "ppu_mxfp4_precomputed_moe_apply"
+        moe_process_weights(plan, w)
+        rtol, atol = 0.025, 0.003
+    else:
+        assert plan["apply_kernel_name"] == (
+            "ppu_bf16_precomputed_moe_apply"
+            if solution == "triton"
+            else "deep_gemm_ppu_bf16_precomputed_moe_apply"
+        )
+        rtol, atol = 0.02, 2e-5
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16) * (
+        0.2 if mxfp4 else 0.1
+    )
+    ids = torch.rand(rows, experts * (ep_rank + 1), device="cuda").topk(topk).indices
+    scores = torch.rand(rows, topk, device="cuda").softmax(-1)
+    _check_routes(plan, w, x, ids, scores, rtol=rtol, atol=atol)
+
+    if rows == 17 and solution == "triton":
+        plan["warmup_max_num_tokens"] = 256
+        plan["warmup"](plan, w)
+        with assert_no_triton_compile(
+            _stage1_kernel, _stage2_kernel, _routing_kernel, _finalize_kernel
+        ):
+            for count in (3, 7, 8, 13, 16, 19, 33, 64, 129, 256):
+                dynamic_x = x[:1].repeat(count, 1)
+                dynamic_ids = ids[:1].repeat(count, 1).to(torch.int32)
+                dynamic_weights = scores[:1].repeat(count, 1)
+                moe_apply(
+                    plan,
+                    dynamic_x,
+                    w,
+                    None,
+                    routing_staged=False,
+                    topk_ids=dynamic_ids,
+                    topk_weights=dynamic_weights,
+                )
+
+
+def _check_routes(plan, module, x, ids, weights, *, rtol, atol):
+    expected, expected_routes = module.expected(
+        x,
+        ids,
+        weights,
+        fused_gate=plan["apply_kernel_name"] == "ppu_bf16_precomputed_moe_apply",
+    )
     rows, hidden = x.shape
     topk = ids.shape[1]
 
@@ -240,8 +303,8 @@ def _check_moe(
     torch.testing.assert_close(
         gathered.flatten(0, 1), expected_routes, rtol=rtol, atol=atol
     )
-    if local_start is not None:
-        torch.testing.assert_close(expanded >= 0, (ids >= local_start).flatten())
+    if module.mxfp4:
+        torch.testing.assert_close(expanded >= 0, (ids >= module.offset).flatten())
     deferred = _finalize_deferred(deferred_result, x, weights)
     torch.testing.assert_close(deferred, actual, rtol=0, atol=0)
 
@@ -260,7 +323,7 @@ def _check_moe(
             atol=0,
         )
 
-    if isinstance(module, Experts):
+    if module.mxfp4:
         x.copy_(torch.randn_like(x) * 0.2)
         invalid_weights = (float("nan"), float("inf"))
     else:
@@ -322,112 +385,6 @@ def test_fp8_channel_gemm(rows, n, k):
     torch.testing.assert_close(captured, forward(), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "rows,hidden,intermediate,experts,topk,ep_rank,solution",
-    [
-        (17, 128, 64, 4, 2, 0, "triton"),
-        (3, 128, 64, 4, 2, 0, "deep_gemm"),
-        (16, 128, 64, 4, 4, 1, None),
-        (4097, 128, 64, 4, 4, 1, None),
-        (1, 2560, 160, 16, 10, 0, None),
-        (17, 2560, 640, 128, 10, 1, None),
-    ],
-)
-def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
-    torch.manual_seed(731)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    w = torch.nn.Module()
-    w.ep_rank, w.w13_input_layout = ep_rank, "concatenated"
-    w.top_k = topk
-    w.w13_weight = (
-        torch.randn(
-            experts, 2 * intermediate, hidden, device="cuda", dtype=torch.bfloat16
-        )
-        * 0.02
-    )
-    w.w2_weight = (
-        torch.randn(experts, hidden, intermediate, device="cuda", dtype=torch.bfloat16)
-        * 0.02
-    )
-    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
-    ids = torch.rand(rows, experts * (ep_rank + 1), device="cuda").topk(topk).indices
-    scores = torch.rand(rows, topk, device="cuda").softmax(-1)
-    plan = moe_plan(
-        "unquant",
-        activation="silu",
-        routing_mode="precomputed_topk",
-        hidden=hidden,
-        ispp=intermediate,
-        ep_size=ep_rank + 1,
-        swiglu_form="standard",
-        activation_clamped=False,
-        expert_id_repeats=False,
-        fast_math=False,
-        combine_order="rank",
-        features=frozenset(),
-        solution=solution,
-    )
-    assert plan["apply_kernel_name"] == (
-        "deep_gemm_ppu_bf16_precomputed_moe_apply"
-        if solution != "triton"
-        else "ppu_bf16_precomputed_moe_apply"
-    )
-    expected_routes = torch.zeros(
-        rows * topk, hidden, device="cuda", dtype=torch.bfloat16
-    )
-    for expert in range(experts):
-        token, slot = torch.where(ids == expert + ep_rank * experts)
-        if not token.numel():
-            continue
-        gate_up = x[token].float() @ w.w13_weight[expert].float().t()
-        if solution != "triton":
-            gate_up = gate_up.bfloat16().float()
-        gate, up = gate_up.chunk(2, -1)
-        mid = (F.silu(gate) * up).bfloat16()
-        expected_routes[token * topk + slot] = (
-            mid.float() @ w.w2_weight[expert].float().t()
-        ).bfloat16()
-    expected = torch.zeros_like(x, dtype=torch.float32)
-    for slot in range(topk):
-        expected += (
-            expected_routes.view(rows, topk, hidden)[:, slot].float()
-            * scores[:, slot, None]
-        )
-
-    _check_moe(
-        plan,
-        w,
-        x,
-        ids,
-        scores,
-        expected.bfloat16(),
-        expected_routes,
-        rtol=0.02,
-        atol=2e-5,
-        local_start=None,
-    )
-
-    if rows == 17 and solution == "triton":
-        plan["warmup_max_num_tokens"] = 256
-        plan["warmup"](plan, w)
-        with assert_no_triton_compile(
-            _stage1_kernel, _stage2_kernel, _routing_kernel, _finalize_kernel
-        ):
-            for count in (3, 7, 8, 13, 16, 19, 33, 64, 129, 256):
-                dynamic_x = x[:1].repeat(count, 1)
-                dynamic_ids = ids[:1].repeat(count, 1).to(torch.int32)
-                dynamic_weights = scores[:1].repeat(count, 1)
-                moe_apply(
-                    plan,
-                    dynamic_x,
-                    w,
-                    None,
-                    routing_staged=False,
-                    topk_ids=dynamic_ids,
-                    topk_weights=dynamic_weights,
-                )
-
-
 def test_finalize_routes_large_source_offset():
     if torch.cuda.mem_get_info()[0] < 8 * (1 << 30):
         pytest.skip("a route buffer past 2**31 BF16 elements needs 8 GiB free")
@@ -468,3 +425,70 @@ def test_mxfp4_batch_sizes_do_not_compile():
     with assert_no_triton_compile(_quantize_mxfp4_kernel, _finalize_kernel):
         for rows in (2, 7, 16, 17, 33):
             run(rows)
+
+
+@pytest.mark.parametrize(
+    "dtype,offset,experts",
+    [(torch.int32, 0, 256), (torch.int64, 64, 64), (torch.int32, 192, 64)],
+)
+def test_local_routes_match_native_expression_and_reuse_rows(dtype, offset, experts):
+    torch.manual_seed(123)
+    ids = torch.randint(-8, 270, (4097, 16), dtype=dtype, device="cuda")
+
+    def check(rows, stride):
+        source = ids[:rows, ::stride][:, :8]
+        x = source.to(torch.int32) - offset
+        expected = torch.where((x >= 0) & (x < experts), x, -1)
+        actual = local_route_ids(source, offset, experts)
+        assert actual.is_contiguous()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    check(4, 1)
+    with assert_no_triton_compile(_local_route_ids_kernel):
+        for n in (0, 1, 2, 5, 8, 17, 129, 4097):
+            for stride in (1, 2):
+                check(n, stride)
+
+
+def test_local_routes_source_offset_exceeds_int32():
+    stride = 2**31 + 17
+    source = torch.empty_strided((2, 1), (stride, 1), dtype=torch.int32, device="cuda")
+    source[0, 0] = 3
+    source[1, 0] = 9
+    expected = torch.tensor([[-1], [5]], dtype=torch.int32, device="cuda")
+    torch.testing.assert_close(local_route_ids(source, 4, 8), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "rows,experts,k,id_dtype",
+    [
+        (63, 255, 7, torch.int32),
+        (256, 256, 8, torch.int64),
+        (257, 256, 8, torch.int64),
+    ],
+)
+def test_ppu_bf16_compact_routes_match_full_width(rows, experts, k, id_dtype):
+    logits = torch.randn(rows, experts, dtype=torch.bfloat16, device="cuda")
+    logits[0].zero_()
+    logits[0, ::2] = -0.0
+    logits[1].fill_(-2.0)
+    logits[1, ::3] = -float("inf")
+    logits[1, -1] = -2.0 + torch.finfo(torch.bfloat16).eps  # Next BF16 above -2.
+
+    def select(scores):
+        return moe_topk(
+            scores,
+            k,
+            score_function="softmax",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            topk_indices_dtype=id_dtype,
+            solution="triton",
+        )
+
+    expected_weights, expected_ids = select(logits.float())
+    weights, ids = select(logits)
+    assert torch.equal(ids, expected_ids)
+    assert torch.equal(weights.view(torch.int32), expected_weights.view(torch.int32))
+    assert torch.equal(ids[0], torch.arange(k, device="cuda", dtype=id_dtype))

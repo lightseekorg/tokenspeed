@@ -18,25 +18,23 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""T-HEAD BF16 and per-channel FP8 GEMMs."""
+"""Register the T-HEAD per-channel FP8 GEMM."""
 
-from __future__ import annotations
+from functools import partial
 
 import torch
-from tokenspeed_kernel.platform import (
-    ArchVersion,
-    CapabilityRequirement,
-)
+from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.import_ref import ImportRef
+from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import ScaleFormat, format_signatures
-from tokenspeed_kernel.thirdparty.sail import available, fp8_channel_mm
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _PPU_15 = CapabilityRequirement(
     vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
 )
 
-
-@register_kernel(
+ppu_mm_fp8_channel = register_kernel(
     "gemm",
     "mm",
     name="ppu_mm_fp8_channel",
@@ -61,32 +59,11 @@ _PPU_15 = CapabilityRequirement(
         "b_scales_per_channel": frozenset({True}),
     },
     features={"cuda_graph"},
-    availability=available,
+    availability=partial(has_optional_package, "deep_gemm"),
     priority=Priority.PERFORMANT,
+)(
+    partial(
+        ImportRef("tokenspeed_kernel_ppu.ops.gemm.fp8", "ppu_mm_fp8_channel"),
+        workspace_region=persistent_workspace_region,
+    )
 )
-def ppu_mm_fp8_channel(
-    A: torch.Tensor,
-    B: torch.Tensor,
-    A_scales: torch.Tensor,
-    B_scales: torch.Tensor,
-    out_dtype: torch.dtype,
-    *,
-    alpha: torch.Tensor | None = None,
-    block_size: list[int] | None = None,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Multiply FP8 [M,K] by [K,N], with FP32 row/column dequant scales."""
-    if alpha is not None or block_size is not None:
-        raise ValueError("PPU per-channel FP8 GEMM takes no alpha or block_size")
-    if out_dtype != torch.bfloat16:
-        raise ValueError("PPU FP8 GEMM requires BF16 output")
-    if not A.is_contiguous() or not B.t().is_contiguous():
-        raise ValueError("PPU FP8 GEMM requires row-major A and column-major B")
-    m, n = A.shape[0], B.shape[1]
-    if out is None:
-        out = torch.empty((m, n), dtype=out_dtype, device=A.device)
-    elif out.shape != (m, n) or out.dtype != out_dtype or not out.is_contiguous():
-        raise ValueError("PPU FP8 GEMM output must be contiguous BF16 [M,N]")
-    if m == 0:
-        return out
-    return fp8_channel_mm(A, B.t(), A_scales.reshape(m, 1), B_scales.reshape(n, 1), out)

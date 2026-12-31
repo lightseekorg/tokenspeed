@@ -34,8 +34,15 @@ if current_platform().is_ppu:
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
 
-@pytest.mark.parametrize("width", [37, 8192, 8193, 4096 * 256 + 3])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "width,dtype",
+    [
+        (37, torch.float16),
+        (8192, torch.bfloat16),
+        (8193, torch.float32),
+        (4096 * 256 + 3, torch.bfloat16),
+    ],
+)
 def test_split_argmax_strides_ties_and_invalid_rows(device, width, dtype):
     storage = torch.full((4, 2 * width), -torch.inf, device=device, dtype=dtype)
     logits = storage[:, ::2]

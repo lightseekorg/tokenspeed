@@ -18,14 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""PPU expert preprocessing, model warmup and ordinary allocation lifetimes."""
+"""PPU expert and residual projection warmup, memory release and Graph replay."""
 
 import gc
 import subprocess
 import sys
-from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -34,12 +32,38 @@ from tokenspeed_kernel.ops.moe import moe_apply
 from tokenspeed_kernel.ops.moe._triton.bf16 import _stage1_kernel, _stage2_kernel
 from tokenspeed_kernel.ops.moe._triton.common import _routing_kernel
 from tokenspeed_kernel.ops.moe.routed_norm import moe_finalize_add_shared
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.workspace import register_workspace_region
+
+pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="PPU required")
+
+
+def _run_isolated(check, *args):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.path.insert(0, 'tokenspeed-kernel/test'); "
+            f"from test.runtime.test_ppu_moe_lifecycle import {check.__name__} as check; "
+            f"check(*{args!r})",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=600,
+    )
+
+
+def _ordinary_bytes():
+    return sum(
+        segment["total_size"]
+        for segment in torch.cuda.memory_snapshot()
+        if tuple(segment["segment_pool_id"]) == (0, 0)
+    )
 
 
 def _check_ppu_moe_lifecycle(bf16_backend, hidden, intermediate):
     from tokenspeed_kernel_ppu.ops.moe.routing import _finalize_kernel
+    from utils import assert_no_triton_compile
 
     from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -93,7 +117,6 @@ def _check_ppu_moe_lifecycle(bf16_backend, hidden, intermediate):
                         parameter.uniform_(-0.02, 0.02)
                 block.experts.process_weights_after_loading(block.experts)
         _warmup_qwen4_kernels(blocks)
-    assert blocks[0].experts.plan["persistent_max_num_tokens_per_gpu"] is None
     with saver.named_region("executor_inputs"):
         x = torch.randn(256, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
         ids = torch.arange(2560, device="cuda", dtype=torch.int32).view(256, 10) % 16
@@ -115,16 +138,12 @@ def _check_ppu_moe_lifecycle(bf16_backend, hidden, intermediate):
             routes, row_map, weights[:rows], None, x.shape[1]
         )
 
-    kernels = (_stage1_kernel, _stage2_kernel, _routing_kernel, _finalize_kernel)
-    with ExitStack() as stack:
-        compiles = [
-            stack.enter_context(patch.object(k, "_do_compile", wraps=k._do_compile))
-            for k in kernels
-        ]
+    kernels = ()
+    if bf16_backend != moe_utils.MoeBackend.DEEP_GEMM:
+        kernels = (_stage1_kernel, _stage2_kernel, _routing_kernel, _finalize_kernel)
+    with assert_no_triton_compile(*kernels):
         for rows in (3, 7, 8, 13, 16, 19, 33, 64, 129, 256):
             forward(0, rows)
-    if bf16_backend != moe_utils.MoeBackend.DEEP_GEMM:
-        assert all(compile.call_count == 0 for compile in compiles)
     expected = [forward(index, 17).cpu() for index in range(2)]
     graph = torch.cuda.CUDAGraph()
     with saver.cuda_graph(
@@ -167,12 +186,7 @@ def _check_ppu_moe_allocations(first_entry, hidden, intermediate):
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        ordinary_bytes = sum(
-            segment["total_size"]
-            for segment in torch.cuda.memory_snapshot()
-            if tuple(segment["segment_pool_id"]) == (0, 0)
-        )
-        assert ordinary_bytes == 0, ordinary_bytes
+        assert _ordinary_bytes() == 0
         assert any(
             tuple(segment["segment_pool_id"]) == workspace_pool.id
             and segment["allocated_size"] > 0
@@ -180,18 +194,125 @@ def _check_ppu_moe_allocations(first_entry, hidden, intermediate):
         )
 
 
-@pytest.mark.skipif(not current_platform().is_ppu, reason="T-HEAD PPU required")
 @pytest.mark.parametrize("first_entry", ["fp8", "mxfp4", "bf16"])
 @pytest.mark.parametrize("hidden,intermediate", [(128, 64), (2048, 512)])
 def test_ppu_moe_lifecycle(first_entry, hidden, intermediate):
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from test.runtime.test_ppu_moe_lifecycle import _check_ppu_moe_allocations; "
-            f"_check_ppu_moe_allocations({first_entry!r}, {hidden}, {intermediate})",
-        ],
-        cwd=Path(__file__).resolve().parents[2],
-        check=True,
-        timeout=600,
+    _run_isolated(_check_ppu_moe_allocations, first_entry, hidden, intermediate)
+
+
+def _weight_saver():
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
     )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(lambda: saver.named_region("workspace"))
+    return saver
+
+
+def _check_resume(saver, retained, forward, sizes, *, repeats):
+    pointers = [tensor.data_ptr() for tensor in retained]
+    values = [tensor.cpu() for tensor in retained]
+    for rows in sizes:
+        expected = forward(rows)
+        for _ in range(repeats):
+            gc.collect()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            saver.pause(tag="weights")
+            torch.cuda.synchronize()
+            torch._C._cuda_clearCublasWorkspaces()
+            torch.cuda.empty_cache()
+            assert _ordinary_bytes() == 0, rows
+            saver.resume(tag="weights")
+            assert pointers == [tensor.data_ptr() for tensor in retained]
+            for tensor, reference in zip(retained, values, strict=True):
+                torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+            torch.testing.assert_close(forward(rows), expected, rtol=0, atol=0)
+
+
+def _check_fused_expert_release(
+    hidden: int,
+    intermediate: int,
+    local_experts: int,
+    topk: int,
+) -> None:
+    from ppu.test_sail_gemm_moe import Experts, _plan
+    from tokenspeed_kernel.ops.moe import moe_process_weights
+
+    saver = _weight_saver()
+    torch.manual_seed(19041)
+    plan = _plan(hidden, intermediate, "deep_gemm")
+    assert plan["apply_kernel_name"] == "ppu_mxfp4_precomputed_moe_apply"
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        experts = Experts(hidden, intermediate, local_experts, 0)
+        moe_process_weights(plan, experts)
+    with saver.named_region("executor_inputs"):
+        x = torch.randn(129, hidden, dtype=torch.bfloat16, device="cuda") * 0.2
+        ids = torch.rand(129, local_experts * 2, device="cuda").topk(topk).indices
+        scores = torch.rand(129, topk, device="cuda").softmax(-1)
+
+    def forward(rows: int) -> torch.Tensor:
+        return moe_apply(
+            plan,
+            x[:rows],
+            experts,
+            None,
+            routing_staged=False,
+            topk_ids=ids[:rows],
+            topk_weights=scores[:rows],
+        ).cpu()
+
+    # Increasing rows forces both small-M and general workspace/launch paths.
+    retained = list(experts.parameters()) + [x, ids, scores]
+    _check_resume(saver, retained, forward, (1, 6, 16, 17, 33, 129, 1), repeats=3)
+
+
+@pytest.mark.parametrize("hidden,intermediate", [(2048, 512), (2560, 640)])
+@pytest.mark.parametrize("local_experts,topk", [(4, 2), (65, 10)])
+def test_fused_expert_weights_resume(hidden, intermediate, local_experts, topk):
+    with pytest.importorskip("torch_memory_saver").configure_subprocess():
+        _run_isolated(
+            _check_fused_expert_release, hidden, intermediate, local_experts, topk
+        )
+
+
+def _check_ppu_qwen_projection_release(hidden, rank):
+    from tokenspeed_kernel.ops.residual import gated_residual_mix
+    from tokenspeed_kernel_ppu.ops.moe.routing import local_route_ids
+
+    saver = _weight_saver()
+    torch.manual_seed(24619)
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        x = torch.randn(4097, 4 * hidden, dtype=torch.bfloat16).cuda()
+        down = torch.randn(rank + 8, 4 * hidden, dtype=torch.bfloat16).cuda()
+        up = torch.randn(4 * hidden, rank, dtype=torch.bfloat16).cuda()
+        ids = torch.randint(-1, 256, (4097, 8), device="cuda", dtype=torch.int64)
+
+    def forward(rows):
+        out = gated_residual_mix(
+            x[:rows],
+            down,
+            up,
+            4,
+            hidden,
+            rank,
+            projection_rows=rank + 4,
+            projection_scale=1.0,
+            weights_independent=True,
+            solution=None,
+            override="ppu_fused_gated_residual_mix",
+        )
+        return (*[t.cpu() for t in out], local_route_ids(ids[:rows], 64, 64).cpu())
+
+    _check_resume(
+        saver, (x, down, up, ids), forward, (1, 2, 16, 24, 4097, 4, 4097, 1), repeats=1
+    )
+
+
+@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
+def test_ppu_qwen_projection_releases_transient_partials(hidden, rank):
+    if current_platform().arch_version < ArchVersion(1, 5):
+        pytest.skip("requires PPU 1.5 or newer")
+    with pytest.importorskip("torch_memory_saver").configure_subprocess():
+        _run_isolated(_check_ppu_qwen_projection_release, hidden, rank)

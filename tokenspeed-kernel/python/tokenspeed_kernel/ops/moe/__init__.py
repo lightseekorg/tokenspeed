@@ -3027,13 +3027,13 @@ def moe_plan(
 
     traits["persistent_workspace"] = persistent_max_num_tokens_per_gpu is not None
     traits["locality_domain_weights"] = solution == "flashinfer_dual_domain"
-    if activation_scale_calculation_mode is not None:
-        traits["activation_scale_calculation_mode"] = activation_scale_calculation_mode
-
     if activation_scale_calculation_mode not in (None, "even", "ceil"):
         raise ValueError(
             f"Unknown activation scale rounding: {activation_scale_calculation_mode!r}"
         )
+    if activation_scale_calculation_mode is not None:
+        traits["activation_scale_calculation_mode"] = activation_scale_calculation_mode
+
     kernel, apply_spec = _select_moe_apply(input_dtype, traits, solution, features)
     # A kernel that routes from logits keeps an FP32 correction bias only if
     # its hook says so; TokenSpeed's top-k routers always add it in FP32.
@@ -3627,8 +3627,6 @@ import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.ppu  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.ppu_deep_ep  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.ppu_mega_moe  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
 
 if current_platform().is_nvidia:

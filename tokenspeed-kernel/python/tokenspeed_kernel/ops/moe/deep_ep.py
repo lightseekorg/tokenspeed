@@ -639,12 +639,12 @@ if _HAS_DEEP_EP_GEMM:
 # requirement only bites for internode low-latency traffic.
 
 
-def _get_bf16_dispatcher(
+def _marlin_mxfp4_get_dispatcher(
     plan: dict,
     w: torch.nn.Module,
     x: torch.Tensor,
 ) -> DeepEPDispatcher:
-    """Reuse one BF16 wire dispatcher per plan for Marlin and PPU experts.
+    """Build (once per plan) the dispatcher owning this layer's DeepEP legs.
 
     Sizing comes from the plan rather than the live batch. Common MoE weight
     processing has already reserved the shared buffer; this dispatcher reuses it.
@@ -677,7 +677,8 @@ def _get_bf16_dispatcher(
         deepep_mode=deepep_mode,
         async_finish=False,
         return_recv_hook=True,
-        # Marlin and PPU experts consume BF16 rows. A wire cast loses precision.
+        # bf16 on the wire: Marlin consumes bf16 activations directly, so the
+        # FP8 wire cast of the DeepGEMM path would only add quantization error.
         use_fp8=False,
     )
     plan["_deepep_dispatcher"] = dispatcher
@@ -817,7 +818,7 @@ def marlin_mxfp4_deepep_moe_apply(
     if topk_weights is None or topk_ids is None:
         raise ValueError("Marlin MXFP4 DeepEP MoE requires precomputed top-k")
 
-    dispatcher = _get_bf16_dispatcher(plan, w, x)
+    dispatcher = _marlin_mxfp4_get_dispatcher(plan, w, x)
     topk_ids = topk_ids.to(torch.int64)
     topk_weights = topk_weights.to(torch.float32)
 

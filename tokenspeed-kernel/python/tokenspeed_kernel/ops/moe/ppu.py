@@ -18,76 +18,37 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""PPU MXFP4 and BF16 experts with caller-owned EP reductions."""
+"""Bind PPU experts to the MoE registry, weight broker and communication plans."""
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
+from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.ops.moe._triton.bf16 import _check_route_tensors, _route_outputs
 from tokenspeed_kernel.ops.moe._triton.common import _validate_topk
+from tokenspeed_kernel.ops.moe.deep_ep import _marlin_mxfp4_get_dispatcher
+from tokenspeed_kernel.ops.moe.deep_gemm import _warmup_m_values, mega_moe_live_requests
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.thirdparty.sail import (
-    available,
-    bf16_moe,
-    mxfp4_moe,
-    prepare_mxfp4_scales,
-)
 from tokenspeed_kernel.weights import get_weight_broker
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
-
-def _prepare_scales(w13_weight_scale, w2_weight_scale):
-    return {
-        "w13_weight_scale": prepare_mxfp4_scales(w13_weight_scale),
-        "w2_weight_scale": prepare_mxfp4_scales(w2_weight_scale),
-    }
-
-
-def ppu_mxfp4_moe_weights(plan: dict, w: torch.nn.Module) -> None:
-    """Convert linear E8M0 scales to the PPU uint16 MN-major representation."""
-    if plan["activation_scale_calculation_mode"] != "ceil":
-        raise ValueError("PPU W4A4 MoE requires round-up MXFP4 activation scales")
-    if w.w13_input_layout != "concatenated":
-        raise ValueError("PPU W4A4 MoE requires concatenated gate/up weights")
-    tensors = (w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale)
-    if any(
-        t.dtype != torch.uint8 or t.ndim != 3 or not t.is_contiguous() for t in tensors
-    ):
-        raise ValueError(
-            "PPU MXFP4 weights require contiguous uint8 [expert,N,K] storage"
-        )
-    experts, twice_intermediate, packed_hidden = w.w13_weight.shape
-    hidden, intermediate = packed_hidden * 2, twice_intermediate // 2
-    if hidden % 32 or intermediate % 32 or twice_intermediate % 2:
-        raise ValueError("PPU MXFP4 expert dimensions must be aligned to group32")
-    if (
-        w.w13_weight_scale.shape != (experts, twice_intermediate, hidden // 32)
-        or w.w2_weight.shape != (experts, hidden, intermediate // 2)
-        or w.w2_weight_scale.shape != (experts, hidden, intermediate // 32)
-    ):
-        raise ValueError("PPU MXFP4 expert weights and group32 scales disagree")
-    get_weight_broker().preprocess(
-        (("w13_weight_scale", "w2_weight_scale"), _prepare_scales), w
-    )
-
-
-def _mxfp4_routes(x, w, topk_ids, offset, experts):
-    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import (
-        mxfp4_expert_weights,
-        quantize_mxfp4,
-    )
-    from tokenspeed_kernel_ppu.ops.moe.routing import local_route_ids
-
-    w13, w2 = mxfp4_expert_weights(w)
-    ids = local_route_ids(topk_ids, offset, experts)
-    routes, inverse = mxfp4_moe(quantize_mxfp4(x), w13, w2, ids)
-    return routes, inverse, ids
-
-
-PPU_MOE_CAPABILITY = CapabilityRequirement(
-    vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
+_register = partial(
+    register_kernel,
+    "moe",
+    "apply",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    priority=Priority.PERFORMANT,
 )
+_deep_gemm_available = partial(has_optional_package, "deep_gemm")
+_deepep_available = partial(has_optional_package, "deep_ep", "deep_gemm")
 
 _COMMON_TRAITS = {
     "activation": frozenset({"silu", "swiglu"}),
@@ -99,7 +60,7 @@ _COMMON_TRAITS = {
     "combine_order": frozenset({"rank"}),
     "supports_bias": frozenset({False}),
 }
-MXFP4_TRAITS = {
+_MXFP4_TRAITS = {
     **_COMMON_TRAITS,
     "weight_dtype": frozenset({"mxfp4"}),
     "activation_scale_calculation_mode": frozenset({"ceil"}),
@@ -121,85 +82,49 @@ _BF16_TRAITS = {
 }
 
 
-@register_kernel(
-    "moe",
-    "apply",
-    name="deep_gemm_ppu_bf16_precomputed_moe_apply",
-    solution="deep_gemm",
-    capability=PPU_MOE_CAPABILITY,
-    signatures=format_signatures("x", "dense", {torch.bfloat16}),
-    traits=_BF16_TRAITS,
-    features={"cuda_graph"},
-    availability=available,
-    priority=Priority.PERFORMANT,
+_DEEPEP_TRAITS = {
+    "supports_ep": frozenset({True}),
+    "supports_all_to_all_ep": frozenset({True}),
+    "a2a_backend": frozenset({"deepep"}),
+    "deepep_modes": frozenset({"normal", "low_latency"}),
+    "supports_deferred_finalize": frozenset({False}),
+    "expert_id_repeats": frozenset({False}),
+    "hidden_alignment": frozenset({128}),
+    "ispp_alignment": frozenset({32}),
+    "precision_policy": frozenset({"default"}),
+}
+
+
+_mxfp4_weights = partial(
+    ImportRef("tokenspeed_kernel_ppu.ops.moe.deep_gemm", "process_weights"),
+    get_broker=get_weight_broker,
 )
-@register_kernel(
-    "moe",
-    "apply",
+_local_experts = partial(
+    ImportRef("tokenspeed_kernel_ppu.ops.moe.deep_gemm", "local_experts"),
+    validate_topk=_validate_topk,
+    check_route_tensors=_check_route_tensors,
+    workspace_region=persistent_workspace_region,
+)
+
+_register(
     name="ppu_mxfp4_precomputed_moe_apply",
     solution="deep_gemm",
-    capability=PPU_MOE_CAPABILITY,
-    signatures=format_signatures("x", "dense", {torch.bfloat16}),
     traits={
-        **MXFP4_TRAITS,
+        **_MXFP4_TRAITS,
         **_LOCAL_TRAITS,
         "hidden_alignment": frozenset({32}),
     },
     features={"cuda_graph"},
-    availability=available,
-    weight_preprocessor=ppu_mxfp4_moe_weights,
-    priority=Priority.PERFORMANT,
-)
-def deep_gemm_ppu_local_moe_apply(
-    plan: dict,
-    x: torch.Tensor,
-    w: torch.nn.Module,
-    router_logits: torch.Tensor | None,
-    topk_weights: torch.Tensor | None,
-    topk_ids: torch.Tensor | None,
-    num_tokens_global: int | None,
-    max_num_tokens_per_gpu: int | None,
-    do_finalize: bool,
-    enable_pdl: bool,
-) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
-    """Run local BF16 or W4A4 experts and leave the EP reduction to the caller.
-
-    Return the weighted token rows or the expert-sorted rows and their inverse
-    map. Both native alignments write -1 for every off-shard route.
-    """
-    from tokenspeed_kernel_ppu.ops.moe.routing import finalize_routes, local_route_ids
-
-    if topk_ids is None or topk_weights is None:
-        raise ValueError("PPU MoE requires precomputed expert IDs and weights")
-    _validate_topk(x, topk_weights, topk_ids)
-    mxfp4 = plan["weight_dtype"] == "mxfp4"
-    if mxfp4:
-        if plan["activation_scale_calculation_mode"] != "ceil":
-            raise ValueError("PPU W4A4 MoE requires round-up MXFP4 activation scales")
-        if x.dtype != torch.bfloat16 or not x.is_contiguous():
-            raise ValueError("PPU MoE input must be contiguous BF16")
-    else:
-        if w.w13_input_layout != "concatenated":
-            raise ValueError("PPU BF16 MoE requires concatenated gate/up weights")
-        _check_route_tensors(x, w.w13_weight, w.w2_weight, topk_ids)
-    if not x.shape[0]:
-        output = torch.empty_like(x)
-        if do_finalize:
-            return output
-        return output, None, x.new_empty((0,), dtype=torch.int32)
-
-    experts = w.w13_weight.shape[0]
-    offset = w.ep_rank * experts
-    if mxfp4:
-        routes, inverse, ids = _mxfp4_routes(x, w, topk_ids, offset, experts)
-    else:
-        ids = local_route_ids(topk_ids, offset, experts)
-        routes, inverse = bf16_moe(x, w.w13_weight, w.w2_weight, ids)
-    if not do_finalize:
-        return routes, None, inverse.flatten()
-    return finalize_routes(
-        routes, inverse, ids, topk_weights.contiguous(), experts, finalize=True
-    )
+    availability=_deep_gemm_available,
+    weight_preprocessor=_mxfp4_weights,
+)(_local_experts)
+_register(
+    name="deep_gemm_ppu_bf16_precomputed_moe_apply",
+    solution="deep_gemm",
+    traits=_BF16_TRAITS,
+    features={"cuda_graph"},
+    availability=_deep_gemm_available,
+)(_local_experts)
 
 
 def triton_bf16_routes(x, w, ids, *, expert_offset: int):
@@ -210,91 +135,92 @@ def triton_bf16_routes(x, w, ids, *, expert_offset: int):
     return routes, torch.arange(ids.numel(), dtype=torch.int32, device=x.device)
 
 
-@register_kernel(
-    "moe",
-    "apply",
+@_register(
     name="ppu_bf16_precomputed_moe_apply",
     solution="triton",
-    capability=PPU_MOE_CAPABILITY,
-    signatures=format_signatures("x", "dense", {torch.bfloat16}),
     traits=_BF16_TRAITS,
     features={"cuda_graph"},
     priority=Priority.PORTABLE,
 )
-def ppu_bf16_precomputed_moe_apply(
-    plan: dict,
-    x: torch.Tensor,
-    w: torch.nn.Module,
-    router_logits: torch.Tensor | None,
-    topk_weights: torch.Tensor | None = None,
-    topk_ids: torch.Tensor | None = None,
-    num_tokens_global: int | None = None,
-    max_num_tokens_per_gpu: int | None = None,
-    do_finalize: bool = True,
-    enable_pdl: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
-    """Run portable BF16 expert stages on PPU, with caller-owned EP reduction."""
-    from tokenspeed_kernel_ppu.ops.moe.routing import finalize_routes
+def ppu_bf16_precomputed_moe_apply(*args, **kwargs):
+    from tokenspeed_kernel_ppu.ops.moe.routing import apply_bf16
 
-    del router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
-    if plan.get("precision_policy", "default") != "default":
-        raise ValueError("PPU BF16 MoE supports the default precision policy")
-    if topk_ids is None or topk_weights is None:
-        raise ValueError("PPU MoE requires precomputed expert IDs and weights")
-    if w.w13_input_layout != "concatenated":
-        raise ValueError("PPU BF16 MoE requires concatenated gate/up weights")
-    _check_route_tensors(x, w.w13_weight, w.w2_weight, topk_ids)
-    _validate_topk(x, topk_weights, topk_ids)
-    experts = w.w13_weight.shape[0]
-    offset = w.ep_rank * experts
-    routes, canonical = triton_bf16_routes(x, w, topk_ids, expert_offset=offset)
-    ids = (topk_ids.to(torch.int32) - offset).contiguous()
-    output = finalize_routes(
-        routes, canonical, ids, topk_weights.contiguous(), experts, finalize=do_finalize
-    )
-    if do_finalize:
-        return output
-    return (
-        output,
-        None,
-        torch.where((ids.flatten() >= 0) & (ids.flatten() < experts), canonical, -1),
+    return apply_bf16(
+        *args,
+        validate_topk=_validate_topk,
+        check_route_tensors=_check_route_tensors,
+        triton_bf16_routes=triton_bf16_routes,
+        **kwargs,
     )
 
 
-def _ppu_bf16_moe_warmup(plan: dict, w: torch.nn.Module) -> None:
-    """Warm the portable stages' scalar classes and their two tile switches."""
-    seen = set()
-    # Beyond 128 tokens both tile switches are fixed. One further group of
-    # 16 covers every alignment class of tokens and tokens * top_k.
-    for rows in range(1, min(plan["warmup_max_num_tokens"], 144) + 1):
-        routes = rows * w.top_k
-        key = (
-            rows == 1,
-            rows % 16 == 0,
-            routes == 1,
-            routes % 16 == 0,
-            rows <= 16,
-            routes <= 128,
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        x = torch.zeros(
-            (rows, w.w13_weight.shape[2]),
-            device=w.w13_weight.device,
-            dtype=torch.bfloat16,
-        )
-        ids = torch.full(
-            (rows, w.top_k),
-            w.ep_rank * w.w13_weight.shape[0],
-            device=x.device,
-            dtype=torch.int32,
-        )
-        weights = torch.ones((rows, w.top_k), device=x.device, dtype=torch.float32)
-        for finalize in (True, False):
-            ppu_bf16_precomputed_moe_apply(
-                plan, x, w, None, weights, ids, do_finalize=finalize
-            )
+ppu_bf16_precomputed_moe_apply._tokenspeed_warmup = partial(
+    ImportRef("tokenspeed_kernel_ppu.ops.moe.routing", "warmup_bf16"),
+    apply=ppu_bf16_precomputed_moe_apply,
+)
+
+# Both Marlin and PPU experts exchange unquantized BF16 rows.
+_deepep_experts = partial(
+    ImportRef("tokenspeed_kernel_ppu.ops.moe.deep_gemm", "deepep_experts"),
+    validate_topk=_validate_topk,
+    get_dispatcher=_marlin_mxfp4_get_dispatcher,
+    workspace_region=persistent_workspace_region,
+    triton_bf16_routes=triton_bf16_routes,
+)
+_register(
+    name="deep_gemm_ppu_bf16_deepep_moe_apply",
+    solution="deep_gemm",
+    traits={
+        **_COMMON_TRAITS,
+        **_DEEPEP_TRAITS,
+        "weight_dtype": frozenset({"unquant"}),
+        "internal_activation_dtype": frozenset({"input"}),
+    },
+    availability=_deepep_available,
+)(_deepep_experts)
+_register(
+    name="deep_gemm_ppu_mxfp4_deepep_moe_apply",
+    solution="deep_gemm",
+    traits={**_MXFP4_TRAITS, **_DEEPEP_TRAITS},
+    availability=_deepep_available,
+    weight_preprocessor=_mxfp4_weights,
+)(_deepep_experts)
 
 
-ppu_bf16_precomputed_moe_apply._tokenspeed_warmup = _ppu_bf16_moe_warmup
+@_register(
+    name="ppu_mxfp4_mega_moe_apply",
+    solution="mega_moe",
+    traits={
+        **_MXFP4_TRAITS,
+        "supports_deferred_finalize": frozenset({False}),
+        "persistent_workspace": frozenset({True}),
+        "hidden_alignment": frozenset({512}),
+        "ispp_alignment": frozenset({64}),
+    },
+    features={"cuda_graph"},
+    availability=_deep_gemm_available,
+    priority=Priority.SPECIALIZED,
+    weight_preprocessor=partial(
+        ImportRef("tokenspeed_kernel_ppu.ops.moe.mega_moe", "process_weights"),
+        get_broker=get_weight_broker,
+        workspace_region=persistent_workspace_region,
+        live_requests=mega_moe_live_requests,
+    ),
+)
+def ppu_mxfp4_mega_moe_apply(*args, **kwargs):
+    from tokenspeed_kernel_ppu.ops.moe.mega_moe import apply
+
+    return apply(
+        *args,
+        workspace_region=persistent_workspace_region,
+        live_requests=mega_moe_live_requests,
+        **kwargs,
+    )
+
+
+ppu_mxfp4_mega_moe_apply._tokenspeed_warmup = partial(
+    ImportRef("tokenspeed_kernel_ppu.ops.moe.mega_moe", "warmup"),
+    workspace_region=persistent_workspace_region,
+    warmup_m_values=_warmup_m_values,
+    apply=ppu_mxfp4_mega_moe_apply,
+)

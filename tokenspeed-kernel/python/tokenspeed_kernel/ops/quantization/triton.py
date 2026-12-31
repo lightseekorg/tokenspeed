@@ -18,7 +18,7 @@ import math
 from typing import NamedTuple, Optional
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import _IS_PPU, tl, triton
 from tokenspeed_kernel.compile_monitor import is_serving
 from tokenspeed_kernel.ops._triton_ptx import rcp_approx_ftz_f32
 from tokenspeed_kernel.ops.quantization._triton_fp8_rows import fp8_row_codes
@@ -334,20 +334,12 @@ def fp8_quantize_per_token(
         return codes, scales
     block = triton.next_power_of_2(k)
     enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
-    warps = min(max(block // 512, 1), 8)
-    if (
-        k == 2048
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and current_platform().is_ppu
-        and x.data_ptr() % 16 == 0
-    ):
-        # Once enough rows are in flight, vector loads let one warp handle a
-        # whole row without a cross-warp reduction. Slices can be misaligned.
-        warps = 1 if m >= 4096 else 4
-        launch = kernel_launcher(_fp8_token_quantize_kernel, (m,))
-    else:
+    warps = token_quantization_warps(x) if _IS_PPU else None
+    if warps is None:
+        warps = min(max(block // 512, 1), 8)
         launch = _fp8_token_quantize_kernel[(m,)]
+    else:
+        launch = kernel_launcher(_fp8_token_quantize_kernel, (m,))
     launch(
         x,
         codes,
@@ -363,7 +355,12 @@ def fp8_quantize_per_token(
     return codes, scales
 
 
-register_triton_warmup(_fp8_token_quantize_kernel, variants=({"num_warps": (1, 4)},))
+if _IS_PPU:
+    from tokenspeed_kernel_ppu.ops.gemm.fp8 import token_quantization_warps
+
+    register_triton_warmup(
+        _fp8_token_quantize_kernel, variants=({"num_warps": (1, 4)},)
+    )
 
 
 @triton.jit(do_not_specialize=["groups"])

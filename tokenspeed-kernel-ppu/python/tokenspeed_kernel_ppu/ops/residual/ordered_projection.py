@@ -26,6 +26,7 @@ from functools import cache
 import torch
 from tokenspeed_kernel_ppu._triton import tl, triton
 from tokenspeed_kernel_ppu.ops.residual import load_fused_hc
+from tokenspeed_kernel_ppu.thirdparty import sail
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -187,6 +188,113 @@ def _projection_schedule(
     return 0, False, ()
 
 
+@triton.jit
+def _projection_epilogue_kernel(
+    projected_ptr,
+    activated_ptr,
+    inject_ptr,
+    projected_row_stride,
+    activated_row_stride,
+    inject_row_stride,
+    projection_scale,
+    LOWRANK: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HAS_INJECT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    COMPACT_INJECT: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    down_mask = offsets < LOWRANK
+    value = tl.load(
+        projected_ptr + row * projected_row_stride + offsets,
+        mask=down_mask,
+        other=0.0,
+    ).to(tl.float32)
+    value *= projection_scale
+    activated = value * tl.sigmoid(value)
+    tl.store(
+        activated_ptr + row * activated_row_stride + offsets,
+        activated,
+        mask=down_mask,
+    )
+    if HAS_INJECT:
+        # The PPU packed projection has only four injection columns per row.
+        cols = tl.arange(0, HC_COUNT) if COMPACT_INJECT else offsets
+        inject_mask = cols < HC_COUNT
+        inject = tl.load(
+            projected_ptr + row * projected_row_stride + LOWRANK + cols,
+            mask=inject_mask,
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(
+            inject_ptr + row * inject_row_stride + cols,
+            inject * projection_scale,
+            mask=inject_mask,
+        )
+
+
+def projection_epilogue(
+    projected: torch.Tensor,
+    lowrank: int,
+    hc_count: int,
+    projection_scale: float,
+    *,
+    warming_up: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Scale projected rows and apply SiLU to their low-rank columns."""
+    rows = projected.shape[0]
+    has_inject = projected.shape[1] != lowrank
+    activated = projected.new_empty((rows, lowrank))
+    inject = projected.new_empty((rows, hc_count)) if has_inject else None
+    compact = (
+        has_inject
+        and lowrank == 256
+        and hc_count == 4
+        and projected.dtype == torch.bfloat16
+    )
+    args = (
+        projected,
+        activated,
+        activated if inject is None else inject,
+        projected.stride(0),
+        activated.stride(0),
+        0 if inject is None else inject.stride(0),
+        projection_scale,
+        lowrank,
+        hc_count,
+        has_inject,
+        triton.next_power_of_2(max(lowrank, hc_count)),
+        compact,
+    )
+    if compact and warming_up:
+        for warps in (1, 4):
+            compiled = _projection_epilogue_kernel.warmup(
+                *args, grid=(1,), num_warps=warps
+            )
+            if compiled is not None:
+                compiled._init_handles()
+    _projection_epilogue_kernel[(rows,)](
+        *args, num_warps=1 if compact and rows >= 1024 else 4
+    )
+    return activated, inject
+
+
+def down_projection(
+    normalized: torch.Tensor, weight: torch.Tensor, *, workspace_region: Callable
+) -> torch.Tensor:
+    # Split-K can change BF16 rounding. Use DeepGEMM only for packed
+    # projections where the reference linear layer reduces K in order.
+    if (
+        normalized.shape[0] >= 4096
+        and weight.shape in ((264, 8192), (328, 10240))
+        and weight.data_ptr() % 16 == 0
+        and sail.available()
+    ):
+        return sail.bf16_mm(normalized, weight, workspace_region=workspace_region)
+    return torch.nn.functional.linear(normalized, weight)
+
+
 def gated_residual_mix(
     normalized: torch.Tensor,
     projection_weight: torch.Tensor,
@@ -196,16 +304,20 @@ def gated_residual_mix(
     lowrank: int,
     projection_rows: int,
     projection_scale: float,
+    weights_independent: bool,
+    packed_up_weight: torch.Tensor | None = None,
     *,
-    warming_up: bool,
-    down_projection: Callable,
-    projection_epilogue: Callable,
+    is_warming_up: Callable[[], bool],
+    workspace_region: Callable,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Mix four BF16 branches and return the mixed rows and optional inject logits.
 
     The cooperative and ordered kernels use the packed projection layout.
-    Other shapes use the caller's projection and shared activation epilogue.
+    Other shapes use a packed or linear projection and a separate epilogue.
     """
+    # Only PDL producers and packed GEMMs use these optional hints.
+    del weights_independent, packed_up_weight
+    warming_up = is_warming_up()
     native = load_fused_hc()
     rows = normalized.shape[0]
     with torch.cuda.device(normalized.device):
@@ -234,7 +346,11 @@ def gated_residual_mix(
                 # A small startup batch can also miss the vendor epilogue.
                 projected = normalized.new_zeros((1, projection_weight.shape[0]))
                 projection_epilogue(
-                    projected[:, :projection_rows], lowrank, hc_count, projection_scale
+                    projected[:, :projection_rows],
+                    lowrank,
+                    hc_count,
+                    projection_scale,
+                    warming_up=warming_up,
                 )
         up_aligned = up_weight.data_ptr() % 16 == 0
         if size and down_aligned and up_aligned:
@@ -262,9 +378,15 @@ def gated_residual_mix(
                 projection_scale,
             )
         else:
-            projected = down_projection(normalized, projection_weight)
+            projected = down_projection(
+                normalized, projection_weight, workspace_region=workspace_region
+            )
             activated, inject = projection_epilogue(
-                projected[:, :projection_rows], lowrank, hc_count, projection_scale
+                projected[:, :projection_rows],
+                lowrank,
+                hc_count,
+                projection_scale,
+                warming_up=warming_up,
             )
         mixed = normalized.new_empty((rows, hidden_size))
         # These multirow up GEMMs accumulate K tiles in the same order as the fused kernel.

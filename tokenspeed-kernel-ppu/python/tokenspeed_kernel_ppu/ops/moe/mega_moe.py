@@ -18,30 +18,21 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""PPU W4A4 MegaMoE on TokenSpeed's existing collective MoE boundary."""
+"""Native W4A4 MegaMoE on T-HEAD PPU."""
 
 from __future__ import annotations
 
+from functools import partial
 from weakref import WeakSet
 
 import torch
 import torch.distributed as dist
-from tokenspeed_kernel.ops.moe.deep_gemm import (
-    _warmup_m_values,
-    mega_moe_live_requests,
-)
-from tokenspeed_kernel.ops.moe.ppu import MXFP4_TRAITS, PPU_MOE_CAPABILITY
-from tokenspeed_kernel.registry import Priority, register_kernel
-from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.thirdparty import sail_mega_moe
-from tokenspeed_kernel.thirdparty.sail import available
-from tokenspeed_kernel.weights import get_weight_broker
-from tokenspeed_kernel.workspace import persistent_workspace_region
+from tokenspeed_kernel_ppu.thirdparty import sail
 
 _warmed_buffers: WeakSet = WeakSet()
 
 
-def _buffer(plan, w):
+def _buffer(plan, w, workspace_region):
     group = plan["process_group"]
     if group is None:
         group = dist.group.WORLD
@@ -49,7 +40,7 @@ def _buffer(plan, w):
         raise RuntimeError("PPU MegaMoE requires an initialized EP process group")
     if group.size() != w.ep_size or group.rank() != w.ep_rank:
         raise ValueError("PPU MegaMoE process group must match the expert shard")
-    return sail_mega_moe.get_buffer(
+    return sail.get_buffer(
         group,
         w.w13_weight.device,
         w.num_experts,
@@ -57,10 +48,28 @@ def _buffer(plan, w):
         w.top_k,
         w.hidden_size,
         w.intermediate_size,
+        workspace_region=workspace_region,
     )
 
 
-def ppu_mega_moe_process_weights(plan: dict, w: torch.nn.Module) -> None:
+def process_weights(plan, w, *, get_broker, workspace_region, live_requests) -> None:
+    """Pack expert tensors and reserve persistent state before graph capture."""
+
+    validate_weights(plan, w)
+    get_broker().preprocess(
+        (
+            ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
+            partial(prepare_weights, workspace_region=workspace_region),
+        ),
+        w,
+    )
+    _buffer(plan, w, workspace_region)
+    with workspace_region():
+        live_requests(w.w13_weight.device)
+
+
+def validate_weights(plan: dict, w: torch.nn.Module) -> None:
+    """Check the collective geometry before transforming packed weights."""
     if w.tp_size != 1:
         raise ValueError("PPU MegaMoE requires MoE TP=1")
     if w.w13_input_layout != "concatenated":
@@ -72,56 +81,30 @@ def ppu_mega_moe_process_weights(plan: dict, w: torch.nn.Module) -> None:
     capacity = plan["persistent_max_num_tokens_per_gpu"]
     if capacity is None or capacity <= 0:
         raise ValueError("PPU MegaMoE requires a positive persistent token capacity")
-    get_weight_broker().preprocess(
-        (
-            ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
-            sail_mega_moe.prepare_weights,
-        ),
-        w,
+
+
+def prepare_weights(
+    w13_weight, w13_weight_scale, w2_weight, w2_weight_scale, *, workspace_region
+):
+    """Return both SwiGLU projections in the collective's native layout."""
+    deep_gemm = sail.get_deep_gemm(
+        w13_weight.device.index, workspace_region=workspace_region
     )
-    _buffer(plan, w)
-    with persistent_workspace_region():
-        mega_moe_live_requests(w.w13_weight.device)
+    first, second = deep_gemm.transform_weights_for_mega_moe(
+        (w13_weight, w13_weight_scale),
+        (w2_weight, w2_weight_scale),
+        activation="swiglu",
+    )
+    return dict(
+        w13_weight=first[0],
+        w13_weight_scale=first[1],
+        w2_weight=second[0],
+        w2_weight_scale=second[1],
+    )
 
 
-@register_kernel(
-    "moe",
-    "apply",
-    name="ppu_mxfp4_mega_moe_apply",
-    solution="mega_moe",
-    capability=PPU_MOE_CAPABILITY,
-    signatures=format_signatures("x", "dense", {torch.bfloat16}),
-    traits={
-        **MXFP4_TRAITS,
-        "supports_deferred_finalize": frozenset({False}),
-        "persistent_workspace": frozenset({True}),
-        "hidden_alignment": frozenset({512}),
-        "ispp_alignment": frozenset({64}),
-    },
-    features={"cuda_graph"},
-    availability=available,
-    priority=Priority.SPECIALIZED,
-    weight_preprocessor=ppu_mega_moe_process_weights,
-)
-def ppu_mxfp4_mega_moe_apply(
-    plan: dict,
-    x: torch.Tensor,
-    w: torch.nn.Module,
-    router_logits: torch.Tensor | None,
-    topk_weights: torch.Tensor | None = None,
-    topk_ids: torch.Tensor | None = None,
-    num_tokens_global: int | None = None,
-    max_num_tokens_per_gpu: int | None = None,
-    do_finalize: bool = True,
-    enable_pdl: bool = False,
-) -> torch.Tensor:
-    """Collectively dispatch local rows and return fully combined BF16 rows.
-
-    All EP ranks participate, including ranks with zero input rows. The
-    existing runner's live/padded request pair masks graph filler routes.
-    """
-    if not do_finalize or enable_pdl:
-        raise ValueError("PPU MegaMoE requires full finalization without PDL")
+def validate_input(plan, x, w, topk_ids, topk_weights):
+    """Check the input and route shapes before acquiring a symmetric buffer."""
     if x.dtype != torch.bfloat16 or x.ndim != 2 or not x.is_contiguous():
         raise ValueError("PPU MegaMoE requires contiguous BF16 [tokens,hidden]")
     if x.shape[1] != w.hidden_size:
@@ -133,29 +116,72 @@ def ppu_mxfp4_mega_moe_apply(
         raise ValueError("PPU MegaMoE requires precomputed routes")
     if topk_ids.shape != shape or topk_weights.shape != shape:
         raise ValueError("PPU MegaMoE routes must have shape [tokens,top_k]")
+
+
+def apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    router_logits: torch.Tensor | None,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    num_tokens_global: int | None = None,
+    max_num_tokens_per_gpu: int | None = None,
+    do_finalize: bool = True,
+    enable_pdl: bool = False,
+    *,
+    workspace_region,
+    live_requests,
+) -> torch.Tensor:
+    """Collectively dispatch local rows and return fully combined BF16 rows.
+
+    All EP ranks participate, including ranks with zero input rows. The
+    existing runner's live/padded request pair masks graph filler routes.
+    """
+    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import mxfp4_expert_weights
     from tokenspeed_kernel_ppu.ops.moe.routing import mask_routes
 
-    buffer = _buffer(plan, w)
-    ids = mask_routes(topk_ids, mega_moe_live_requests(x.device))
+    if not do_finalize or enable_pdl:
+        raise ValueError("PPU MegaMoE requires full finalization without PDL")
+    validate_input(plan, x, w, topk_ids, topk_weights)
+    buffer = _buffer(plan, w, workspace_region)
+    requests = live_requests(x.device)
+    deep_gemm = sail.get_deep_gemm(x.device.index, workspace_region=workspace_region)
+    ids = mask_routes(topk_ids, requests)
     output = torch.empty_like(x)
-    sail_mega_moe.run(
+    w13, w2 = mxfp4_expert_weights(w)
+    deep_gemm.mega_moe_pre_dispatch(
         x,
         ids,
         topk_weights.float().contiguous(),
+        buffer.x,
+        buffer.x_sf,
+        buffer.topk_idx,
+        buffer.topk_weights,
+        num_tokens=x.shape[0],
+        group_size=32,
+        mma_type="fp4xfp4",
+    )
+    deep_gemm.fp4_fp4_mega_moe(
         output,
-        w,
+        w13,
+        w2,
         buffer,
+        recipe=(1, 1, 32),
+        activation="swiglu",
+        activation_clamp=None,
         fast_math=plan["fast_math"],
     )
     return output
 
 
-def warmup_ppu_mega_moe(plan: dict, w: torch.nn.Module) -> None:
-    """Warm native tile choices and graph staging before serving requests."""
-    buffer = _buffer(plan, w)
+def warmup(plan, w, *, workspace_region, warmup_m_values, apply):
+    """Warm the empty-rank case and the shared DeepGEMM tile schedule."""
+    buffer = _buffer(plan, w, workspace_region)
     if buffer in _warmed_buffers:
         return
     capacity = plan["persistent_max_num_tokens_per_gpu"]
+    row_counts = warmup_m_values(capacity)
     device = w.w13_weight.device
     x = torch.zeros((capacity, w.hidden_size), device=device, dtype=torch.bfloat16)
     ids = (
@@ -166,9 +192,6 @@ def warmup_ppu_mega_moe(plan: dict, w: torch.nn.Module) -> None:
     scores = torch.full(
         (capacity, w.top_k), 1 / w.top_k, device=device, dtype=torch.float32
     )
-    for rows in (0, *_warmup_m_values(capacity)):
-        ppu_mxfp4_mega_moe_apply(plan, x[:rows], w, None, scores[:rows], ids[:rows])
+    for rows in (0, *row_counts):
+        apply(plan, x[:rows], w, None, scores[:rows], ids[:rows])
     _warmed_buffers.add(buffer)
-
-
-ppu_mxfp4_mega_moe_apply._tokenspeed_warmup = warmup_ppu_mega_moe

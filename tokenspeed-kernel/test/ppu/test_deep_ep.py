@@ -30,6 +30,7 @@ from datetime import timedelta
 import pytest
 import torch
 import torch.distributed as dist
+from ppu.test_sail_gemm_moe import Experts, _plan
 from tokenspeed_kernel.ops.communication.deep_ep import (
     DeepEPBuffer,
     DeepEPDispatcher,
@@ -136,89 +137,35 @@ def test_dispatch_combine_and_graph(geometry, low_latency, empty_owner):
         torch.testing.assert_close(actual, x * geometry.top_k, rtol=0, atol=0)
 
 
-class Experts(torch.nn.Module):
-    def __init__(self, config, intermediate, mxfp4):
-        super().__init__()
-        from ppu.test_sail_gemm_moe import Experts as QuantizedExperts
-
-        self.ep_size = config.world_size
-        self.ep_rank = dist.get_rank()
-        self.hidden_size = config.hidden_size
-        self.num_experts = config.num_experts
-        self.top_k = config.top_k
-        self.w13_input_layout = "concatenated"
-        self.intermediate = intermediate
-        torch.manual_seed(731)
-        self.reference = None
-        if mxfp4:
-            self.reference = QuantizedExperts(
-                config.hidden_size, intermediate, config.num_experts, 0
-            )
-            full = dict(self.reference.named_parameters())
-        else:
-            shape = (config.num_experts, 2 * intermediate, config.hidden_size)
-            down = (config.num_experts, config.hidden_size, intermediate)
-            full = {
-                name: torch.randn(size, device="cuda", dtype=torch.bfloat16) * 0.02
-                for name, size in (("w13_weight", shape), ("w2_weight", down))
-            }
-        self.full_weights = full
-        for name, value in full.items():
-            shard = value.chunk(config.world_size)[self.ep_rank].clone()
-            self.register_parameter(
-                name, torch.nn.Parameter(shard, requires_grad=False)
-            )
-
-    def expected(self, x, ids, scores):
-        if self.reference is not None:
-            return self.reference.expected(x, ids, scores)[0]
-        output = torch.zeros_like(x, dtype=torch.float32)
-        for expert in range(self.num_experts):
-            rows, slots = torch.where(ids == expert)
-            if not rows.numel():
-                continue
-            gate_up = (
-                x[rows].float() @ self.full_weights["w13_weight"][expert].float().t()
-            )
-            gate, up = gate_up.bfloat16().float().chunk(2, -1)
-            activated = (torch.nn.functional.silu(gate) * up).bfloat16().float()
-            result = activated @ self.full_weights["w2_weight"][expert].float().t()
-            output.index_add_(
-                0, rows, result.bfloat16().float() * scores[rows, slots, None]
-            )
-        return output.bfloat16()
-
-
 @pytest.mark.parametrize("mxfp4", [False, True])
 @pytest.mark.parametrize("low_latency", [False, True])
 def test_dispatched_experts_match_reference(geometry, low_latency, mxfp4):
-    from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
+    from tokenspeed_kernel.ops.moe import moe_apply, moe_process_weights
 
     torch.backends.cuda.matmul.allow_tf32 = False
-    w = Experts(geometry, 160, mxfp4)
-    plan = moe_plan(
-        "mxfp4" if mxfp4 else "unquant",
-        input_dtype=torch.bfloat16,
-        activation="silu",
-        routing_mode="precomputed_topk",
+    torch.manual_seed(731)
+    intermediate = 160
+    w = Experts(
+        geometry.hidden_size,
+        intermediate,
+        geometry.num_experts,
+        dist.get_rank(),
+        mxfp4=mxfp4,
+        topk=geometry.top_k,
+        ep_size=geometry.world_size,
+    )
+    plan = _plan(
+        geometry.hidden_size,
+        intermediate,
+        "deep_gemm" if low_latency else None,
+        mxfp4=mxfp4,
         a2a_backend="deepep",
         ep_size=geometry.world_size,
-        ispp=w.intermediate,
-        hidden=geometry.hidden_size,
         num_experts=geometry.num_experts,
         top_k=geometry.top_k,
-        internal_activation_dtype="mxfp4" if mxfp4 else "input",
-        activation_scale_calculation_mode="ceil" if mxfp4 else None,
         process_group=geometry.group,
         deepep_mode="auto",
         deepep_low_latency_max_num_tokens_per_gpu=geometry.low_latency_max_num_tokens_per_gpu,
-        solution="deep_gemm" if low_latency else None,
-        swiglu_form="standard",
-        activation_clamped=False,
-        expert_id_repeats=False,
-        fast_math=False,
-        combine_order="rank",
-        features=frozenset(),
     )
     assert (
         plan["apply_kernel_name"]
@@ -231,7 +178,6 @@ def test_dispatched_experts_match_reference(geometry, low_latency, mxfp4):
         torch.rand(8, geometry.num_experts, device="cuda").topk(geometry.top_k).indices
     )
     scores = torch.rand_like(ids, dtype=torch.float32).softmax(-1)
-    expected = w.expected(x, ids, scores)
 
     def run():
         return moe_apply(
@@ -246,11 +192,14 @@ def test_dispatched_experts_match_reference(geometry, low_latency, mxfp4):
             num_tokens_global=8 * geometry.world_size,
         )
 
+    def reference():
+        return w.expected(x, ids, scores, fused_gate=False)[0]
+
+    expected = reference()
+    atol = 0.003 if mxfp4 else 2e-4
     for _ in range(2):
         actual = run()
-    torch.testing.assert_close(
-        actual, expected, rtol=0.025, atol=0.003 if mxfp4 else 2e-4
-    )
+    torch.testing.assert_close(actual, expected, rtol=0.025, atol=atol)
     if not low_latency:
         return
     graph = torch.cuda.CUDAGraph()
@@ -261,9 +210,4 @@ def test_dispatched_experts_match_reference(geometry, low_latency, mxfp4):
         ids.copy_((ids + shift) % geometry.num_experts)
         DeepEPBuffer.set_dispatch_mode_as_low_latency()
         graph.replay()
-        torch.testing.assert_close(
-            actual,
-            w.expected(x, ids, scores),
-            rtol=0.025,
-            atol=0.003 if mxfp4 else 2e-4,
-        )
+        torch.testing.assert_close(actual, reference(), rtol=0.025, atol=atol)

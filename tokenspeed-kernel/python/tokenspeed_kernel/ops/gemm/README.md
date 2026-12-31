@@ -417,8 +417,8 @@ commit the file with the tuning tool described earlier to fix them.
 
 ## Per-token/per-channel FP8
 
-The PPU DeepGEMM backend takes E4M3 operands with FP32 per-token activation
-scales and per-channel weight scales and returns BF16.
+The [PPU backend](../../../../../tokenspeed-kernel-ppu/python/tokenspeed_kernel_ppu/ops/moe/README.md#fp8-projections) supports E4M3 inputs
+with per-token activation scales and per-channel weight scales.
 
 Per-channel FP8 projections use FP8 E4M3 weights with FP32 scales per output
 channel and dynamically quantize activations per token. This scale format is
