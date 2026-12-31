@@ -1034,7 +1034,8 @@ class EagleHarness(Eagle4):
         (``decode_graph_floors``; floor 0 for a padded batch it does not list).
         A device chain's depths launch the round's next graph after their
         decision; depths 2 and on and the finalize are instantiated for device
-        launch."""
+        launch. Their private memory joins the memory saver's ``cuda_graph``
+        region, as the decode graph's does, so a memory release frees it."""
         floor = dict(self.harness.decode_graph_floors).get(graph_bs, 0)
         depths = max(self.round_depth(bs) for bs in range(floor + 1, graph_bs + 1))
         lanes = self._lane_context(graph_bs, None, None, True)
@@ -1048,7 +1049,9 @@ class EagleHarness(Eagle4):
                 torch.cuda.synchronize()
                 # The host launches depth 1 (an ordinary graph); the GPU, the rest.
                 graph = torch.cuda.CUDAGraph(keep_graph=chain is not None and depth > 1)
-                with torch.cuda.graph(graph, pool=pool, stream=stream):
+                with self.memory_saver_adapter.cuda_graph(
+                    graph, pool=pool, stream=stream, tag="cuda_graph"
+                ):
                     self._draft_depth(
                         graph_bs, lanes, depth, decide=True, chain=chain is not None
                     )
@@ -1064,7 +1067,9 @@ class EagleHarness(Eagle4):
             self._forget_round_slots(None)
             for sampled in samples:
                 graph = torch.cuda.CUDAGraph(keep_graph=chain is not None)
-                with torch.cuda.graph(graph, pool=pool, stream=stream):
+                with self.memory_saver_adapter.cuda_graph(
+                    graph, pool=pool, stream=stream, tag="cuda_graph"
+                ):
                     self._write_verify_tree(graph_bs, sampled)
                 self._finalize_graphs[(graph_bs, sampled)] = graph
             if chain is not None:
