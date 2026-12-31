@@ -113,8 +113,7 @@ class SamplingBackendConfig:
     # they only declare _SUPPORTS_OUTPUT_CUMULATIVE_PROBS.
     enable_output_cumulative_probs: bool = False
 
-    # Sizing for pre-allocated per-backend buffers (e.g. coin buffers for
-    # rejection sampling). Required to keep RNG out of the CUDA graph.
+    # Size the graph-stable per-backend buffers.
     max_bs: int = 1
     max_draft_tokens_per_req: int = 1
     # Sizing like max_bs: with draft trees (``ServerArgs.speculative_draft_tree``) a backend allocates and warms its tree verify; the ``tree`` argument of ``verify`` picks the rule.
@@ -231,6 +230,7 @@ class SamplingBackend(ABC):
     # so prepare_step() performs flip detection + _reset_slot. False skips
     # pool-state work only; shared synthetic lengths still need refreshing.
     _HAS_POOL_STATE: bool = False
+    _USES_OFFSET_POOL: bool = False
     _SUPPORTS_DP_VERIFY: bool = False
     _SUPPORTS_SYNTHETIC_ACCEPTANCE: bool = False
     # The common diagnostic boundary (sampling/diagnostics.py) needs sample()
@@ -316,10 +316,10 @@ class SamplingBackend(ABC):
             torch.zeros(
                 (config.max_req_pool_size + 1,), dtype=torch.int64, device=config.device
             )
-            if self._HAS_POOL_STATE
+            if self._USES_OFFSET_POOL
             else None
         )
-        if self._HAS_POOL_STATE:
+        if self._USES_OFFSET_POOL:
             self._allocate_pool_index_buffer(config.max_bs)
 
         # Resolved once; None means maybe_broadcast is a no-op.
@@ -654,11 +654,6 @@ class SamplingBackend(ABC):
     def reads_sparse_draft_q(self) -> bool:
         """Whether ``verify`` reads DFlash2's sparse ``RuntimeStates.future_draft_q``
         rather than the dense ``RuntimeStates.draft_probs`` rows."""
-        return False
-
-    def uses_canonical_sparse_draft_q(self) -> bool:
-        """Whether sparse DFlash2 proposals should match the dense
-        canonical softmax and Gumbel-max reduction order bit-for-bit."""
         return False
 
     def reads_only_argmax(self) -> bool:

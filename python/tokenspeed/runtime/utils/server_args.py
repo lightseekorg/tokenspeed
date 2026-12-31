@@ -1331,8 +1331,10 @@ class ServerArgs:
                 "DP-local CUDA graphs require attention/dense/MoE/LM-head TP1, "
                 "no head TP, PP1/KVP1/DCP1/QCP1 and no DP sampling"
             )
-        if self.sampling_backend not in ("greedy", "sonic"):
-            raise ValueError("DP-local CUDA graphs require greedy or sonic sampling")
+        if self.sampling_backend not in ("deepinfer", "greedy", "sonic"):
+            raise ValueError(
+                "DP-local CUDA graphs require deepinfer, greedy or sonic sampling"
+            )
 
     def normalize_adaptive_verify(self):
         self.enable_adaptive_verify |= self.enable_dsv41_adaptive_dspark
@@ -1390,14 +1392,15 @@ class ServerArgs:
             raise ValueError("adaptive DSpark requires CUDA graphs")
 
         if self.speculative_algorithm != "DSPARK" or self.sampling_backend not in (
+            "deepinfer",
             "greedy",
             "sonic",
         ):
             raise ValueError(
-                "V4.1 adaptive verification requires DSPARK and greedy or sonic sampling"
+                "V4.1 adaptive verification requires DSPARK and deepinfer, greedy or sonic sampling"
             )
-        if self.sampling_backend == "sonic" and self.mapping.attn.tp_size != 1:
-            raise ValueError("Adaptive V4.1 DSpark with Sonic requires attention TP1")
+        if self.sampling_backend != "greedy" and self.mapping.attn.tp_size != 1:
+            raise ValueError("Sampled adaptive V4.1 DSpark requires attention TP1")
         if not self.disable_prefill_graph:
             raise ValueError(
                 "V4.1 adaptive verification requires --disable-prefill-graph"
@@ -6190,8 +6193,7 @@ class ServerArgs:
             help="Select decode CUDA graph capacities independently on attention-DP "
             "ranks. Currently requires a supported DSPARK drafter, target and draft "
             "MegaMoE, and TP1 for attention/dense/MoE/LM head. The sampler must be "
-            "greedy, sonic, adaptive DSpark, or flashinfer with "
-            "--speculative-rejection-sample-method block or synthetic.",
+            "deepinfer, greedy or sonic.",
         )
         parser.add_argument(
             "--enable-adaptive-verify",
@@ -6207,8 +6209,8 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.enable_dsv41_adaptive_dspark,
             help="Adapt DeepSeek V4.1 DSpark verification capacity using confidence "
-            "and calibrated step costs. Requires CUDA graphs and greedy sampling "
-            "or flashinfer.",
+            "and calibrated step costs. Requires graphs, --disable-prefill-graph "
+            "and deepinfer, greedy or sonic. Sampled verification requires attention TP1.",
         )
         parser.add_argument(
             "--dsv41-dspark-min-batch-size",
@@ -6353,8 +6355,8 @@ class ServerArgs:
             default=ServerArgs.speculative_rejection_sample_method,
             help="Verify rule, as vLLM's rejection_sample_method. 'standard': the "
             "existing token-wise rule. 'block': block verification of a sampled "
-            "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
-            "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
+            "DSPARK, DFLASH or EAGLE3 chain (--speculative-eagle-topk 1) with "
+            "triton. Synthetic forces acceptance lengths for benchmarking.",
         )
         parser.add_argument(
             "--speculative-greedy-drafts",

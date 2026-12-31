@@ -25,6 +25,26 @@ Draft storage retains native width. The executor configuration explicitly carrie
 `enable_adaptive_verify` from the server arguments to graph owners, including
 ordinary non-speculative startup where it is false.
 
+## DeepSeek V4.1 DSpark
+
+The default DeepInfer path selects a graph capacity from completed N−2
+feedback and measured step costs with no additional gain threshold. It uses
+the latest N−1 confidence scores in request slots to divide that budget.
+At the default confidence temperature of one, each additional position
+receives the FP32 product of the conditional sigmoid probabilities through
+that position. Equal scores favor lower request indices, then earlier
+positions. TS reserves one anchor per graph row and excludes padding from
+the extra positions. The graph ladder, startup calibration and DP agreement
+belong to the engine, so equal inputs to the allocator need the same total
+budget for a direct comparison.
+
+The Markov drafter always publishes full-width dense proposals. Verification
+reads only the packed target rows. Each row uses its original request, prefix
+and position. The last row of each live interval draws a bonus from the target
+and ignores the next proposal. An empty interval contributes no token, count
+or pending anchor. Replaying a different CSR layout changes neither the
+fixed output stride nor the slot that owns the proposal.
+
 ## Causal allocation and online calibration
 
 For each sampled proposal position, read its peak probability, sampled-token

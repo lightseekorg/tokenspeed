@@ -2365,9 +2365,11 @@ buffer after the bias projection consumes it.
 The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
-V4.1 DSpark requires an explicit Sonic or greedy sampler. It replicates the
-Markov projection for Sonic on both Prefill and Decode; greedy loads attention
-TP shards. When drafting is required, the drafter validates the backend at binding and
+V4.1 DSpark uses DeepInfer by default. Sampled drafters replicate the Markov
+projection on Prefill and Decode. Greedy loads attention TP shards. DeepInfer
+applies the Markov correction before sampling each step and stores the exact
+filtered FP32 law alongside its sampled ID. The next step uses that ID as its
+predecessor. When drafting is required, the drafter validates the backend at binding and
 allocates its workspace in `runtime_states`. Sampled drafting gathers sharded
 LM head logits once per block. Each rank records full-vocabulary proposal
 probabilities even when Sonic verifies sharded target logits.
@@ -3343,17 +3345,17 @@ Grammar verify candidates are copied to pinned storage on the main stream before
 its fork event, so the side-stream host fill reads pre-packing tokens even when
 packed verification later rewrites `input_ids_buf` in place.
 The same packed row indices gather request-major xgrammar bitmask rows into
-target-logit order. Greedy and Sonic verification
+target-logit order. DeepInfer, greedy and Sonic verification
 apply those masks and support selected-token output logprobs, as does sampled
 prefill. Cumulative output probabilities remain rejected at startup.
-Packed Sonic verification reads the proposals by request slot.
-`--enable-dp-local-cuda-graph` also supports fixed-width greedy and Sonic
+Packed DeepInfer and Sonic read proposal rows by request slot.
+`--enable-dp-local-cuda-graph` also supports fixed-width DeepInfer, greedy and Sonic
 verification without adaptive DSpark.
 Chain
 `accept_index` entries stay flat `request * width + column` values. Output
 logprob scoring subtracts the request base before adding the packed CSR start.
-A `-1` tail entry uses the request anchor and remains excluded by the accepted
-length. This mapping is required for requests after the first whenever the
+Tail entries have index `-1` and are excluded by the accepted length.
+DeepInfer zeros unused scores after mapping results back to the native width. This mapping is required for requests after the first whenever the
 packed and fixed-width bases differ. Trailing empty requests use the last
 available row for unused slots. An entirely empty batch yields zero scores.
 After target forward, borrowed input storage and collective counts are restored.

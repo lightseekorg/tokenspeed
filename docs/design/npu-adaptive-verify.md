@@ -1,8 +1,9 @@
 # Adaptive DFlash framework on Ascend
 
 The Ascend adaptive-verification framework remains available for external
-integrations. TokenSpeed has no built-in Ascend adaptive sampler after removal
-of `ascend_full`. The built-in adaptive DFlash launch path requires explicit
+integrations. The `ascend_full` DFlash sampler was removed. The separate
+[DeepInfer DSpark path](adaptive-verify.md#deepseek-v4-1-dspark) supports Ascend
+layout allocation and packed verification. The built-in adaptive DFlash launch path requires explicit
 `--sampling-backend triton`; this page describes retained framework contracts,
 not a supported built-in Ascend launch recipe.
 

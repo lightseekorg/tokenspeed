@@ -442,10 +442,7 @@ On NVIDIA CUDA, `chain_speculative_sampling_sparse_q` (two-stage tiled chain
 verify) and `block_speculative_sampling_sparse_q` (three-stage tiled Sun et al.
 block verify for `N <= 32`) in `tokenspeed_kernel.ops.sampling.cuda` read
 sparse `DraftTreeQ` tables directly with 64-bit pool addressing and `slot == -1`
-sentinel semantics. `dflash2_sample_path_canonical` in
-`tokenspeed_kernel.ops.sampling.triton` stages DFlash2 walks through a
-preallocated `CanonicalSparseWalkWorkspace` and normalizes them with
-`sparse_softmax_batch_invariant` (or centered `torch.softmax` off NVIDIA).
+sentinel semantics.
 
 For chain and synthetic verification on vocabularies of at least 65,536 tokens
 outside bitwise envelopes (and without output logprobs),

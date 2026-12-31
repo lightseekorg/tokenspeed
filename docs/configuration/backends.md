@@ -36,8 +36,8 @@ different policies cannot share prefixes during a rolling upgrade. Use
 ## Sampling backends
 
 `deepinfer` is the default on every platform. It requires the `per-request`
-random stream and supports ordinary sampling and fixed-width dense chain
-verification, with temperature, top-k, top-p, min-p, frequency/presence/repetition
+random stream and supports ordinary sampling, fixed-width dense chains and
+adaptive DeepSeek V4.1 DSpark verification, with temperature, top-k, top-p, min-p, frequency/presence/repetition
 penalties, logit bias and grammar masks. Top-k has no backend-specific cap;
 values above the vocabulary size select the whole vocabulary. It uses full
 vocabulary rows and slot-indexed count and bias tables, so budget their memory
@@ -52,9 +52,10 @@ The other built-in backends require an explicit selection:
 | `sonic` | NVIDIA fused sampling and chain verification with filters, penalties, bias and grammar. Unfiltered requests sample the whole vocabulary; filtered requests select among the top 128 candidates. BF16 candidates are ranked at BF16 resolution. Vocabulary-parallel heads gather shard candidates where possible. Uses slot-indexed count and bias tables; see CLI help for their memory cost. |
 
 DeepInfer does not support trees, sparse selector verification, adaptive
-verification, DP sampling, synthetic acceptance or `--speculative-greedy-drafts`.
+DFlash, DP sampling, synthetic acceptance or `--speculative-greedy-drafts`.
 Use `greedy` or `triton` for trees, and `triton` for adaptive DFlash. Native
-DeepSeek V4.1 DSpark requires an explicit `sonic` or `greedy` selection.
+DeepSeek V4.1 DSpark uses DeepInfer by default for both the Markov draft and
+target verification.
 Unsupported combinations fail at startup; no alternate sampler is selected
 automatically. Runtime plugins can register additional sampling backends.
 
@@ -68,12 +69,12 @@ fixed-width dense chains. Remove `--sampling-stream batch` or replace it with
 including on AMD and NPU; add `--sampling-backend greedy` to preserve an
 explicit argmax deployment.
 
-For native DeepSeek V4.1 DSpark, select `--sampling-backend sonic` for sampled
-requests on NVIDIA or `--sampling-backend greedy` for argmax. For tree drafts,
+For native DeepSeek V4.1 DSpark, omit the backend for DeepInfer, select
+`--sampling-backend sonic` for Sonic on NVIDIA or `--sampling-backend greedy`
+for argmax. For tree drafts,
 select `greedy` or `triton`; for adaptive DFlash or experimental block
-verification, select `triton`. There is no built-in Ascend adaptive sampler;
-see the [Ascend framework contract](../design/npu-adaptive-verify.md) for plugin
-integration.
+verification, select `triton`. On Ascend, model and attention support for packed queries is
+required in addition to the DSpark sampler. The [adaptive DFlash framework](../design/npu-adaptive-verify.md) has separate requirements.
 
 Upgrade Prefill and Decode together with matching backend and numerical
 settings. Changing samplers changes random streams and may change fixed-seed

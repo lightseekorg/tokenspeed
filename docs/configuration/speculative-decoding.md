@@ -6,7 +6,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | --- | --- |
 | `--speculative-config` | JSON speculative decoding configuration. |
 | `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
-| `--enable-adaptive-verify` | Off by default. [Adaptive verification](../design/adaptive-verify.md) uses completed feedback and measured graph costs to choose how many target rows to verify. Requires chain decoding with graphs and no DP sampling. `DFLASH` requires explicit `--sampling-backend triton`, with packed MHA limited to Hopper on CUDA. Native DeepSeek V4.1 `DSPARK` requires explicit `greedy` or `sonic` on CUDA with `--disable-prefill-graph`. There is no built-in Ascend adaptive sampler. |
+| `--enable-adaptive-verify` | Off by default. [Adaptive verification](../design/adaptive-verify.md) uses completed feedback and measured graph costs to choose how many target rows to verify. Requires chain decoding with graphs and no DP sampling. `DFLASH` requires explicit `--sampling-backend triton`, with packed MHA limited to Hopper on CUDA. Native DeepSeek V4.1 `DSPARK` uses DeepInfer by default and also accepts explicit `greedy` or `sonic` on supported devices. Set `--disable-prefill-graph` and use attention TP1 for sampled adaptive DSpark. |
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
@@ -191,10 +191,10 @@ retain that backend's q storage.
 
 | Backend | Verification scope |
 | --- | --- |
-| `deepinfer` (default) | Fixed-width dense chains with temperature, uncapped top-k, top-p, min-p, penalties, logit bias and grammar. No trees, sparse selector verification or adaptive verification. |
+| `deepinfer` (default) | Fixed-width dense chains with temperature, uncapped top-k, top-p, min-p, penalties, logit bias and grammar. Also supports packed adaptive V4.1 DSpark. Trees, sparse selector verification and adaptive DFlash are unsupported. |
 | `greedy` | Point proposals and exact-match chain or tree verification. |
 | `triton` | Dense chain rejection sampling, including top-p-only and mixed batches. Also supports sparse selector chains, recursive trees, adaptive DFlash and experimental block verification. No min-p, penalties or bias. |
-| `sonic` | Chain rejection against the full target softmax for unfiltered requests. Filtered draws use the top 128 candidates. Recursive tree rejection is unsupported. Native V4.1 DSpark sampling requires this backend on NVIDIA. |
+| `sonic` | Chain rejection against the full target softmax for unfiltered requests. Filtered draws use the top 128 candidates. Recursive tree rejection is unsupported. |
 
 Only sampled draft writers draw proposal noise. Deterministic point proposals
 leave the target stream unchanged.
@@ -271,7 +271,8 @@ faster at high concurrency because it avoids exchanging logits.
 
 A BF16 draft head sharded across DP ranks always emits BF16 base logits. A
 non-DP-sharded BF16 head (`local_base_logits`) emits BF16 base logits on CUDA
-outside the bitwise envelopes and stays FP32 under `rl-bitwise`, on CDNA5, on
+for Sonic or greedy outside the bitwise envelopes. It keeps FP32 base logits
+for DeepInfer, under `rl-bitwise`, on CDNA5, on
 Ascend, and on CPU. BF16 base logits can affect acceptance length. On the
 in-place sampled path, Markov-corrected logits also stay in BF16 while
 recorded proposal probabilities remain FP32.
@@ -435,7 +436,7 @@ The JSON key is `rejection_sample_method`.
 
 Block verification supports generic `DSPARK`, `EAGLE3` with
 `--speculative-eagle-topk 1`, and `DFLASH` chains. Native DeepSeek V4.1 DSpark
-requires `sonic` or `greedy` and does not support this mode. Eagle records its
+uses `deepinfer`, `sonic` or `greedy` and does not support this mode. Eagle records its
 hot-token distribution over the full vocabulary with zeros outside the draft
 vocabulary. DFlash, DFlash2 and Domino record dense whole-vocabulary proposal
 rows. Attention DP and PD decode are supported; DP sampling and pipeline

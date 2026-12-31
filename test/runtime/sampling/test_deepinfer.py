@@ -474,6 +474,83 @@ def test_mask_and_draft_prefix_penalties(device):
     assert backend._counts[1, :3].tolist() == [0, 1, 1]
 
 
+@pytest.mark.parametrize("width", [1, 6])
+def test_packed_verify_matches_individual_chains_on_replay(device, width):
+    """CSR changes query lengths only. A shortened last row draws a bonus."""
+    slots, positions = [3, 1, 4, 2], [21, 8, 71, 16]
+    params = [
+        SamplingParams(
+            seed=137 + i,
+            top_k=3,
+            temperature=0.75,
+            frequency_penalty=0.5,
+            logit_bias={"1": 0.25},
+            min_p=0.001,
+        )
+        for i in range(4)
+    ]
+    backend = _backend(device, "decode", width, logprobs=True)
+    info = _info(device, slots, positions)
+    table = _state(device, width).draft_probs
+    table.zero_()
+    table[:, :, 0] = 1.0
+    info.draft_probs = table
+    window = torch.zeros((4, width), dtype=torch.int32, device=device)
+    window[:, 0] = 2
+    capacity = 4 if width == 1 else 12
+    logits = _scores(device, capacity, [0.0, 0.1, -0.25, -0.5])
+    logits[::2, 0] = 12.0
+    # Padding may carry arbitrary physical rows, including a missing law.
+    indptr = torch.zeros(5, dtype=torch.int64, device=device)
+
+    def run():
+        output = LogitsProcessorOutput(logits)
+        tokens, lengths = backend.verify(
+            output, info, window, tree=None, query_start_loc=indptr
+        )
+        return tokens, lengths, output.next_token_logprobs
+
+    backend.prepare_step(list(range(4)), slots, params, width)
+    mod = torch.get_device_module(device)
+    stream = mod.Stream()
+    stream.wait_stream(mod.current_stream())
+    with mod.stream(stream):
+        run()
+    mod.current_stream().wait_stream(stream)
+    graph = mod.CUDAGraph() if device == "cuda" else mod.NPUGraph()
+    with mod.graph(graph, stream=stream):
+        tokens, lengths, scores = run()
+    counts = (
+        ([1, 0, 1, 1], [0, 1, 1, 0]) if width == 1 else ([1, 0, 6, 3], [4, 2, 0, 5])
+    )
+    for step, sizes in enumerate(counts, 1):
+        backend.prepare_step(list(range(4 * step, 4 * step + 4)), slots, params, width)
+        indptr[1:].copy_(torch.tensor(sizes, device=device).cumsum(0))
+        graph.replay()
+        start = 0
+        for i, size in enumerate(sizes):
+            slot = slots[i]
+            if not size:
+                assert lengths[i].item() == 0
+                assert backend._counts[slot].sum().item() == 0
+                assert backend._pending_remote_anchor[slot].item() == 1
+                continue
+            ref = _backend(device, "decode", size, logprobs=True)
+            ref.prepare_step([1], [slot], [params[i]], size)
+            one = _info(device, [slot], [positions[i]])
+            one.draft_probs = table[:, :size].contiguous()
+            out = LogitsProcessorOutput(logits[start : start + size])
+            want, length = ref.verify(out, one, window[i : i + 1, :size], tree=None)
+            n = length.item()
+            assert lengths[i].item() == n
+            assert torch.equal(tokens.view(4, width)[i, :n], want[:n])
+            assert torch.equal(
+                scores.view(4, width)[i, :n], out.next_token_logprobs[:n]
+            )
+            assert torch.equal(backend._counts[slot], ref._counts[slot])
+            start += size
+
+
 def test_provisional_chunk_and_restore_preserve_penalties(device):
     backend = _backend(device, "null", 1, logprobs=False)
     sp = SamplingParams(temperature=0, presence_penalty=1)
@@ -611,6 +688,127 @@ def _state(device, width):
         spec_num_tokens=width, reject_threshold=DRAFT_REJECT_THRESHOLD
     )
     return states
+
+
+@pytest.mark.parametrize("vocab", [101, 128])
+@pytest.mark.parametrize("block", [1, 5])
+@torch.inference_mode()
+def test_deepinfer_markov_laws_slots_padding_and_graph_replay(
+    device, monkeypatch, vocab, block
+):
+    from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
+
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+    from tokenspeed.runtime.models.deepseek_v41_dspark import DeepseekV41DSparkModel
+    from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+        DSparkVanillaMarkov,
+        sample_dspark_block_deepinfer,
+    )
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(global_server_args_dict, "sampling_backend", "deepinfer")
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    rows, pool_rows, rank = 5, 10, 32
+    backend = DeepInferSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="per-request",
+            logprob_order="torch",
+            max_bs=rows,
+            max_draft_tokens_per_req=block + 1,
+            max_req_pool_size=pool_rows - 1,
+            vocab_size=vocab,
+            eos_token_id=0,
+            device=device,
+            enable_packed_verify=False,
+        )
+    )
+    params = [
+        SamplingParams(temperature=0, seed=11),
+        SamplingParams(temperature=0.8, top_k=17, top_p=0.9, min_p=0.1, seed=23),
+        SamplingParams(temperature=1.1, seed=37),
+    ]
+    for param in params:
+        param.normalize(None)
+    backend.prepare_step([1, 2, 3], [2, 5, 7], params, block + 1)
+    slots = torch.tensor([2, 5, 7, 0, 0], device=device, dtype=torch.int64)
+    write_slots = torch.tensor([1, 4, 6, 9, 9], device=device, dtype=torch.int64)
+    embedding = VocabParallelEmbedding(vocab, rank, params_dtype=torch.bfloat16).to(
+        device
+    )
+    projection = ParallelLMHead(vocab, rank, params_dtype=torch.bfloat16).to(device)
+    embedding.weight.copy_(
+        torch.randint(-3, 4, embedding.weight.shape, device=device) / 8
+    )
+    projection.weight.copy_(
+        torch.randint(-3, 4, projection.weight.shape, device=device) / 8
+    )
+    markov = DSparkVanillaMarkov(embedding, projection)
+    # This projection method needs no backbone or model weights beyond its
+    # explicit inputs, and must retain FP32 even outside bitwise envelopes.
+    model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
+    torch.nn.Module.__init__(model)
+    hidden = torch.randn(rows, block, rank, device=device, dtype=torch.bfloat16)
+    logits = model.local_base_logits(hidden, projection.weight)
+    assert logits.dtype == torch.float32
+    positions = torch.tensor([11, 77, 133, 0, 0], device=device, dtype=torch.int64)
+    tokens = torch.full((rows + 2, block + 1), -313, device=device, dtype=torch.int32)
+    tokens[1:-1, 0] = torch.arange(rows, device=device, dtype=torch.int32)
+    laws = torch.full((pool_rows, block + 1, vocab), -2.0, device=device)
+
+    def sample():
+        return sample_dspark_block_deepinfer(
+            logits,
+            tokens[1:-1, 0],
+            markov,
+            slots,
+            write_slots,
+            positions,
+            laws,
+            backend,
+            model.local_base_logits,
+            tokens[1:-1, 1:],
+        )
+
+    sample()
+    mod = torch.get_device_module(device)
+    mod.synchronize()
+    graph = mod.CUDAGraph() if device == "cuda" else mod.NPUGraph()
+    with mod.graph(graph):
+        captured = sample()
+    try:
+        for _ in range(3):
+            logits.normal_()
+            positions.add_(29)
+            tokens[1:-1, 0].add_(7).remainder_(vocab)
+            before_tokens = tokens.clone()
+            laws.fill_(-2)
+            expected_laws = laws.clone()
+            previous = before_tokens[1:-1, 0]
+            expected_tokens = before_tokens.clone()
+            for step in range(block):
+                bias = (
+                    markov.embedding(previous.long()).float()
+                    @ projection.weight[:vocab].float().T
+                )
+                ids, probs = backend.sample_draft(
+                    logits[:, step, :vocab] + bias,
+                    slots,
+                    positions + 1 + (step + 1) * DRAFT_POS_HASH_MUL,
+                )
+                expected_tokens[1:-1, step + 1].copy_(ids)
+                expected_laws[write_slots[:3], step] = probs[:3]
+                previous = ids
+            graph.replay()
+            torch.testing.assert_close(tokens, expected_tokens, atol=0, rtol=0)
+            torch.testing.assert_close(laws, expected_laws, atol=0, rtol=0)
+            assert captured.data_ptr() == tokens[1:-1, 1:].data_ptr()
+    finally:
+        graph.reset()
 
 
 def test_added_token_keeps_its_id_when_markov_table_is_shorter(device):
@@ -1013,15 +1211,26 @@ def _release_resume():
         info.draft_probs = states.draft_probs
         window = torch.zeros((1, 8), device="cuda", dtype=torch.int32)
         lengths = torch.ones(1, device="cuda", dtype=torch.int32)
+        indptr = torch.tensor([0, 5], device="cuda", dtype=torch.int64)
     backend.prepare_step([19], [1], [SamplingParams(seed=815)], 8)
 
     def run():
         sampler.prepare_round(lengths, num_extends=0)
         sampler.propose(logits[:7].view(7, 1, -1), step=0, out=window[:, 1:])
-        return backend.verify(LogitsProcessorOutput(logits), info, window, tree=None)
+        native = backend.verify(LogitsProcessorOutput(logits), info, window, tree=None)
+        tokens, counts = (x.clone() for x in native)
+        packed = backend.verify(
+            LogitsProcessorOutput(logits[:5]),
+            info,
+            window,
+            tree=None,
+            query_start_loc=indptr,
+        )
+        return tokens, counts, *packed
 
     expected = tuple(x.cpu() for x in run())
     assert expected[1].item() == 8
+    assert expected[3].item() == 5
 
     def pointers():
         return [t.data_ptr() for t in backend.slot_state_rows(1)] + [

@@ -89,7 +89,9 @@ def uses_draft_position_hash(
         speculative_algorithm == "DSPARK"
         and draft_architecture == _DSV41_DSPARK_ARCHITECTURE
     )
-    return sampling_backend == ("sonic" if is_dsv41_dspark else "deepinfer")
+    return sampling_backend == "deepinfer" or (
+        is_dsv41_dspark and sampling_backend == "sonic"
+    )
 
 
 def rank_process_title(mapping) -> str:

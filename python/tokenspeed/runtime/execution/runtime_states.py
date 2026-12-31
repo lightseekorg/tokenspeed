@@ -128,6 +128,7 @@ class RuntimeStates:
         # Only a deterministic producer and a greedy verifier can share this representation.
         self.point_proposals = False
         self.context_only_prefill = False
+        self.validate_local_drafts = False
         # A local verifier may already own and snapshot its proposal storage.
         self.local_draft_mass: (
             Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None

@@ -39,6 +39,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SpeculativeSamplingPools,
 )
 from tokenspeed.runtime.sampling.backends.full_base import FullSamplingBackendBase
+from tokenspeed.runtime.sampling.packed_verify import packed_row_coordinates
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs
@@ -63,7 +64,9 @@ def _min_p_max_gap(sp: SamplingParams) -> float:
 class DeepInferSamplingBackend(FullSamplingBackendBase):
     """One position-keyed sampler over complete vocabulary rows."""
 
+    _USES_HOST_COINS = False
     _SUPPORTS_DP_VERIFY = False
+    supports_packed_verify = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     top_k_exclusive_max = None
     # The proposal draw floors q * 2**31 to integer mass.
@@ -86,19 +89,6 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             if config.disaggregation_mode == "decode"
             else None
         )
-
-    def _create_capture_generator(self, config):
-        # The host's pool constructor reserves a generator for slot zero.
-        # All live draws are stateless Philox inside the selected kernel.
-        return torch.Generator(device="cpu")
-
-    def _prepare_step_hook(self, num_tokens_per_req, bs, request_pool_indices=None):
-        # No host coins: graph replay reads the live positions and seeds.
-        pass
-
-    def warmup_sampling_offsets(self, valid_cache_lengths):
-        # No host offset kernel. _target computes positions from the frontier.
-        pass
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         if not math.isfinite(sp.temperature):
@@ -127,7 +117,6 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
                 self._seed_pool,
                 self._counts,
                 self._logit_bias,
-                self._has_logit_bias,
                 self._min_p_pool,
                 self._min_p_gap_pool,
                 self._freq_pen_pool,
@@ -200,25 +189,37 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             probs.clamp_max_(1.0).masked_fill_(invalid[:, None], 0.0)
         return ids, probs, accepted
 
+    def sample_draft(
+        self, logits: torch.Tensor, slots: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draw one proposal per row and return its ID and full FP32 law."""
+        ids, probs, _ = self._draw(
+            logits,
+            slots,
+            positions,
+            draft=True,
+            draft_probs=None,
+            draft_ids=None,
+            verify=None,
+        )
+        return ids, probs
+
     def sample(self, logits_output, sampling_info):
-        return self._target(logits_output, sampling_info, None)
+        return self._target(logits_output, sampling_info, None, None)
 
     def verify(
         self, logits_output, sampling_info, candidates, *, tree, query_start_loc=None
     ):
-        if (
-            tree is not None
-            or query_start_loc is not None
-            or sampling_info.draft_q is not None
-        ):
-            raise ValueError("DeepInfer requires a fixed-width dense chain")
-        return self._target(logits_output, sampling_info, candidates)
+        if tree is not None or sampling_info.draft_q is not None:
+            raise ValueError("DeepInfer requires a dense chain")
+        return self._target(logits_output, sampling_info, candidates, query_start_loc)
 
     def _target(
         self,
         output: LogitsProcessorOutput,
         info: SamplingBatchInfo,
         candidates: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if any(
             x is not None
@@ -241,12 +242,46 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
         ):
             output.materialize()
         logits = output.next_token_logits
-        if logits is None or logits.shape != (bs * width, self.config.vocab_size):
+        if (
+            logits is None
+            or logits.ndim != 2
+            or logits.shape[1] != self.config.vocab_size
+            or (query_start_loc is None and logits.shape[0] != bs * width)
+        ):
             raise ValueError(
                 "DeepInfer requires one full vocabulary row per target token"
             )
         if info.valid_cache_lengths is None:
             raise ValueError("DeepInfer requires the request cache frontier")
+        tokens = self._predict_buf[: bs * width]
+        lengths = self._accept_length_buf[:bs]
+        columns = torch.arange(width, device=slots.device)
+        rows = slots.repeat_interleave(width)
+        source_rows = output_rows = None
+        if query_start_loc is not None:
+            if query_start_loc.shape != (bs + 1,):
+                raise ValueError(
+                    "packed verification requires query_start_loc [bs + 1]"
+                )
+            if not bs or not logits.shape[0]:
+                self._accept_index_buf[: bs * width].fill_(-1)
+                if self.config.enable_output_logprobs:
+                    output.next_token_logprobs = torch.zeros_like(
+                        tokens, dtype=torch.float32
+                    )
+                return tokens.zero_(), lengths.zero_()
+            # Map the T physical target rows to the original [B,W] chain.
+            # Only small per-token results are expanded back to that shape.
+            owners, local, live = packed_row_coordinates(
+                query_start_loc, logits.shape[0]
+            )
+            widths = query_start_loc[1:] - query_start_loc[:-1]
+            source_rows = owners * width + local.clamp(0, width - 1)
+            output_rows = (
+                (query_start_loc[:-1, None] + columns)
+                .flatten()
+                .clamp_max(logits.shape[0] - 1)
+            )
         if info.vocab_mask is not None:
             logits = logits.float()
             info.apply_vocab_mask(logits=logits, vocab_mask=info.vocab_mask)
@@ -254,12 +289,16 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
         if candidates is not None and self._pending_remote_anchor is not None:
             # The peer emitted column zero once. Local subsequent anchors are
             # already in the committed history, including after retraction.
-            pending = self._pending_remote_anchor.index_select(0, slots)
+            anchor_slots = (
+                slots if source_rows is None else slots.masked_fill(widths == 0, 0)
+            )
+            pending = self._pending_remote_anchor.index_select(0, anchor_slots)
             anchors = candidates[:, 0].clamp(0, self.config.vocab_size - 1)
-            self._accumulate_counts(slots, anchors, pending)
-            self._pending_remote_anchor.index_fill_(0, slots, 0)
+            self._accumulate_counts(anchor_slots, anchors, pending)
+            self._pending_remote_anchor.index_fill_(0, anchor_slots, 0)
+        row_slots = rows if source_rows is None else rows.index_select(0, source_rows)
         scores = self._apply_penalties_and_bias_for_indices(
-            logits.float(), slots, candidates=candidates
+            logits.float(), slots, candidates=candidates, source_rows=source_rows
         )
         # Penalties run after the model NaN audit. A very small positive
         # repetition penalty can overflow even on finite input. Saturate +inf
@@ -270,46 +309,58 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
         positions = info.valid_cache_lengths.index_select(0, slots).long() + 1
         if info.extend_lengths is not None:
             positions[: info.extend_lengths.numel()] += info.extend_lengths - 1
-        columns = torch.arange(width, device=slots.device)
-        rows = slots.repeat_interleave(width)
+        positions = (positions[:, None] + columns).flatten()
+        if source_rows is not None:
+            positions = positions.index_select(0, source_rows)
         draft_probs = draft_ids = verify = None
         if table is not None:
-            draft_probs = table.index_select(0, slots).flatten(0, 1)
-            # The first input is the anchor. The final target row is the bonus.
             ids = torch.nn.functional.pad(candidates[:, 1:], (0, 1)).flatten().int()
+            if source_rows is None:
+                draft_probs = table.index_select(0, slots).flatten(0, 1)
+                verify = (columns + 1 < width).expand(bs, width).flatten()
+            else:
+                ids = ids.index_select(0, source_rows)
+                draft_probs = table.flatten(0, 1).index_select(
+                    0, row_slots * width + source_rows % width
+                )
+                # The shortened boundary is a fresh target draw, even when
+                # the following draft would have been accepted at full width.
+                verify = live & (local + 1 < widths.index_select(0, owners))
             draft_ids = ids.clamp(0, self.config.vocab_size - 1)
             mass = draft_probs.gather(1, draft_ids[:, None].long()).flatten()
-            # Unwritten slots have a sentinel > 1. The first context-only
-            # window draws a single target token and stops at that column.
+            # Unwritten slots have a sentinel > 1 and draw from the target.
             verify = (
-                (rows != 0)
+                verify
+                & (row_slots != 0)
                 & (ids == draft_ids)
                 & (mass >= self.min_draft_mass)
                 & (mass <= 1)
             )
-            verify.view(bs, width)[:, -1] = False
         ids, _, accepted = self._draw(
             scores,
-            rows,
-            (positions[:, None] + columns).flatten(),
+            row_slots,
+            positions,
             draft=False,
             draft_probs=draft_probs,
             draft_ids=draft_ids,
             verify=verify,
         )
-        tokens = self._predict_buf[: bs * width]
-        lengths = self._accept_length_buf[:bs]
-        tokens.copy_(ids)
+        tokens.copy_(ids if output_rows is None else ids.index_select(0, output_rows))
         if accepted is None:
             lengths.fill_(1)
             self.maybe_broadcast(tokens)
         else:
-            first_failure = torch.where(
-                (accepted & verify).view(bs, width), width, columns
-            )
+            passed = accepted & verify
+            if output_rows is not None:
+                passed = passed.index_select(0, output_rows)
+            first_failure = torch.where(passed.view(bs, width), width, columns)
             lengths.copy_(first_failure.amin(1) + 1)
             self.broadcast_verify_outputs()
+        if output_rows is not None:
+            lengths.masked_fill_(widths == 0, 0)
         emitted = columns < lengths[:, None]
+        if output_rows is not None:
+            tokens.masked_fill_(~emitted.flatten(), 0)
         if candidates is not None:
             indices = torch.arange(bs * width, device=slots.device, dtype=torch.int32)
             self._accept_index_buf[: bs * width].copy_(
@@ -324,13 +375,21 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             if candidates is None and self.config.logprob_order == "torch":
                 torch.where(empty[:, None], scores, logits, out=scores)
                 output.next_token_logits = scores
+            selected = (
+                tokens if source_rows is None else tokens.index_select(0, source_rows)
+            )
             logprobs = gather_token_logprobs(
                 logits,
-                tokens.long(),
+                selected.long(),
                 logprob_order=self.config.logprob_order,
                 scores=output.logprob_scores if info.vocab_mask is None else None,
             )
-            output.next_token_logprobs = logprobs.masked_fill(empty, -torch.inf)
+            logprobs.masked_fill_(empty, -torch.inf)
+            if output_rows is not None:
+                logprobs = logprobs.index_select(0, output_rows).masked_fill_(
+                    ~emitted.flatten(), 0
+                )
+            output.next_token_logprobs = logprobs
         start = info.batch_row_offset
         weights = self._sample_count_weights[start : start + bs, None] * emitted
         self._accumulate_counts(rows, tokens, weights.flatten() * (rows != 0))
@@ -412,14 +471,8 @@ class _DeepInferProposals:
             full = scores.new_full((*scores.shape[:-1], vocab), -torch.inf)
             full.index_copy_(-1, self._vocab_map, scores)
             scores = full
-        ids, probs, _ = self._backend._draw(
-            scores.reshape(-1, vocab),
-            read.repeat(steps),
-            positions,
-            draft=True,
-            draft_probs=None,
-            draft_ids=None,
-            verify=None,
+        ids, probs = self._backend.sample_draft(
+            scores.reshape(-1, vocab), read.repeat(steps), positions
         )
         ids = ids.view(steps, bs).t()
         probs = probs.view(steps, bs, vocab).transpose(0, 1)

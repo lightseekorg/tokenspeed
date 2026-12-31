@@ -49,6 +49,7 @@ class PooledSamplingBackend(SamplingBackend):
     """
 
     _HAS_POOL_STATE = True
+    _USES_HOST_COINS = True
     _SUPPORTS_DP_VERIFY = True
 
     def __init__(self, config: SamplingBackendConfig) -> None:
@@ -153,8 +154,10 @@ class PooledSamplingBackend(SamplingBackend):
         )
 
         # sample() uses a persistent buffer because it may run in a graph.
-        self._sample_count_weights = torch.ones_like(self._ones_buf)
+        self._sample_count_weights = torch.ones_like(self._accept_length_buf)
         self._prefill_state = PrefillSamplingState(self._sample_count_weights)
+        if not self._USES_HOST_COINS:
+            return
         self._cpu_generator_per_slot: list[torch.Generator | None] = [None] * pool_rows
         self._cpu_generator_per_slot[0] = self._capture_gen
 
@@ -164,13 +167,33 @@ class PooledSamplingBackend(SamplingBackend):
         self._top_p_pool[pool_idx].fill_(float(sp.top_p))
         self._seed_pool[pool_idx].fill_(int(sp.seed))
 
+        if not self._USES_HOST_COINS:
+            return
         cpu_gen = torch.Generator(device="cpu")
         cpu_gen.manual_seed(int(sp.seed))
         self._cpu_generator_per_slot[pool_idx] = cpu_gen
 
+    def _allocate_verify_outputs(self, max_rows: int, max_n: int) -> None:
+        # Broadcast only tokens and lengths. The index buffer stays local.
+        group = self.config.tp_group
+        rows = padded_sampling_rows(max_rows, len(group) if group else 1)
+        self._predict_max = rows * max_n
+        self._output_pack_buf = torch.zeros(
+            self._predict_max + rows, dtype=torch.int32, device=self.config.device
+        )
+        self._predict_buf = self._output_pack_buf[: self._predict_max]
+        self._accept_length_buf = self._output_pack_buf[self._predict_max :]
+        self._accept_index_buf = torch.zeros_like(self._predict_buf)
+
     def _init_shared_buffers(self, config: SamplingBackendConfig) -> None:
+        self._predict_local_buf: torch.Tensor | None = None
+        self._accept_index_local_buf: torch.Tensor | None = None
+        self._accept_length_local_buf: torch.Tensor | None = None
+
         max_pad_bs = self._dp_max_pad_bs
         max_n = config.max_draft_tokens_per_req
+        if not self._USES_HOST_COINS:
+            return
         self._coins_buf = torch.zeros(
             (max_pad_bs, max_n), dtype=torch.float32, device=config.device
         )
@@ -180,25 +203,6 @@ class PooledSamplingBackend(SamplingBackend):
 
         self._capture_gen = self._create_capture_generator(config)
         self._capture_gen.manual_seed(config.random_seed)
-
-        self._ones_buf = torch.ones(
-            (max_pad_bs,), dtype=torch.int32, device=config.device
-        )
-        self._predict_max = max_pad_bs * max_n
-        self._output_pack_buf = torch.zeros(
-            (self._predict_max + max_pad_bs,),
-            dtype=torch.int32,
-            device=config.device,
-        )
-        self._predict_buf = self._output_pack_buf[: self._predict_max]
-        self._accept_length_buf = self._output_pack_buf[self._predict_max :]
-        self._accept_index_buf = torch.zeros(
-            (max_pad_bs * max_n,), dtype=torch.int32, device=config.device
-        )
-
-        self._predict_local_buf: torch.Tensor | None = None
-        self._accept_index_local_buf: torch.Tensor | None = None
-        self._accept_length_local_buf: torch.Tensor | None = None
 
     def _create_capture_generator(
         self, config: SamplingBackendConfig
@@ -215,7 +219,7 @@ class PooledSamplingBackend(SamplingBackend):
         bs: int,
         request_pool_indices: list[int] | None = None,
     ) -> None:
-        if bs <= 0:
+        if not self._USES_HOST_COINS or bs <= 0:
             return
 
         n = min(num_tokens_per_req, self.config.max_draft_tokens_per_req)

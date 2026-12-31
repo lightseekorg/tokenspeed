@@ -916,6 +916,7 @@ class InputBuffers:
             if (
                 chain
                 and not runtime_states.context_only_prefill
+                and not runtime_states.validate_local_drafts
                 and -1 in decode_input_ids
             ):
                 explicit = [
@@ -1014,7 +1015,9 @@ class InputBuffers:
             self._verify_masks_dirty = False
         invalid = None
         if num_extends < batch_size and (
-            decode_input_ids is not None or runtime_states.context_only_prefill
+            decode_input_ids is not None
+            or runtime_states.context_only_prefill
+            or runtime_states.validate_local_drafts
         ):
             self._verify_masks_dirty = runtime_states.future_input_map.shape[1] > 1
             invalid = self._prepare_decode_handoff(

@@ -202,11 +202,11 @@ versions and block widths on both roles. The first block travels with its
 [proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
 so Decode can verify it on its first step.
 
-Select `--sampling-backend sonic` explicitly for sampled DSpark on NVIDIA,
-or `--sampling-backend greedy` for argmax. The default DeepInfer sampler and
-Triton are unsupported by native V4.1 DSpark. Fixed-width Sonic supports
-attention TP greater than one; adaptive Sonic requires attention TP1.
-Experimental block verification is unsupported for this drafter.
+Omit the backend to use DeepInfer for the Markov draft and target sampling.
+Select `--sampling-backend sonic` explicitly for Sonic on NVIDIA, or
+`--sampling-backend greedy` for argmax. Fixed-width sampled DSpark supports
+attention TP greater than one. Adaptive sampled DSpark requires attention TP1.
+Triton sampling and experimental block verification are unsupported for this drafter.
 
 ## Adaptive DSpark verification
 
@@ -246,7 +246,7 @@ Before enabling adaptive verification, configure the deployment as follows:
   sampling and head TP, and set LM-head TP equal to attention TP.
 - Use real chain acceptance with TP synchronization. Synthetic acceptance,
   speculative draft trees, and `--full-vocab-top-k` are unsupported.
-- For sampled verification, use NVIDIA SM90 or newer and attention TP1. Keep
+- For sampled verification, use attention TP1. On NVIDIA use SM90 or newer. Keep
   `--speculative-rejection-sample-method standard`, which is the default.
 
 ### Enable adaptive verification
@@ -269,14 +269,14 @@ Before enabling adaptive verification, configure the deployment as follows:
    For sampled verification, add:
 
    ```bash
-   --speculative-algorithm DSPARK --sampling-backend sonic \
+   --speculative-algorithm DSPARK --sampling-backend deepinfer \
    --enable-dsv41-adaptive-dspark \
    --sampling-stream per-request --disable-prefill-graph \
    --dsv41-dspark-min-batch-size 4
    ```
 
    In a prefill/decode (PD) deployment, add the sampled options to the decode
-   worker only; keep the same explicit Sonic backend on the prefill worker.
+   worker only. Select the same sampling backend on the prefill worker.
 
 2. Start the server and wait for CUDA graph capture and startup profiling to
    finish. No calibration dataset is required. Extra graph captures and
@@ -308,6 +308,12 @@ the costs.
 
 #### Sampled verification behavior
 
+DeepInfer verifies dense proposals with the same integer draws used for
+fixed-width decoding. It preserves the position of each token when the
+target rows are packed. Each shortened prefix ends in a target-only bonus
+draw. Replaying a request with the same verified prefix preserves its
+random keys across changes to other requests.
+
 Adaptive Sonic uses its ordinary chain rejection sampler over the packed
 target rows and recorded proposal distributions. It accepts a proposal with
 probability `min(1, p(token)/q(token))`, samples from `max(p - q, 0)` after a
@@ -318,7 +324,7 @@ law at the request slot.
 
 #### Grammar masks and output logprobs
 
-Both adaptive verifiers (greedy and Sonic chain)
+All three adaptive verifiers (DeepInfer, greedy and Sonic)
 support `--grammar-backend xgrammar` and `--enable-output-logprobs`, including
 attention DP with DP-local CUDA graphs. The grammar mask is applied before
 target argmax or probability filtering; ordinary prefill sampling applies the
@@ -352,8 +358,8 @@ MegaMoE retains expert communication across ranks, including ranks with no
 local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
-Fixed-width greedy and Sonic verification can use this flag independently.
-Adaptive Sonic uses the requirements above. With adaptive DSpark
+Fixed-width DeepInfer, greedy and Sonic verification can use this flag
+independently. Adaptive sampling uses the requirements above. With adaptive DSpark
 enabled at attention TP1, DP-local graphs evaluate the budget policy directly
 on GPU in `finish_round` (`dsv41.select_verify_budget`) using a 3-`int32`
 pinned ring transfer and replay the captured `verify_layout` graph against live
@@ -419,7 +425,7 @@ deleted during loading.
 
 ### Verification layout
 
-A captured Triton kernel assigns per-request prefix lengths and builds packed
+A captured device operation assigns per-request prefix lengths and builds packed
 row indexes and CSR boundaries. Ties preserve request/token order. Under
 attention DP, it reads current GPU confidence by request slot and uses
 historical scores when a current row is non-finite. A device-resident live

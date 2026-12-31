@@ -67,6 +67,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -74,7 +75,7 @@ def uses_sampled_dspark_proposals(backend: type[SamplingBackend]) -> bool:
     """Whether this backend samples V4.1 proposals over the full vocabulary."""
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
-    return issubclass(backend, SonicSamplingBackend)
+    return issubclass(backend, (SonicSamplingBackend, DeepInferSamplingBackend))
 
 
 class DSparkVanillaMarkov(nn.Module):
@@ -90,6 +91,48 @@ class DSparkVanillaMarkov(nn.Module):
             raise ValueError("DSpark Markov table and projection ranks differ")
         self.embedding = embedding
         self.projection = projection
+
+
+def sample_dspark_block_deepinfer(
+    base_logits: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    markov_head: DSparkVanillaMarkov,
+    slots: torch.Tensor,
+    write_slots: torch.Tensor,
+    start_pos: torch.Tensor,
+    draft_probs: torch.Tensor,
+    backend: DeepInferSamplingBackend,
+    project_logits: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Draw a Markov block and record its dense conditional proposal laws.
+
+    ``slots`` reads request sampling parameters; ``write_slots`` selects the
+    proposal destination. ``start_pos`` is the last target input position,
+    preceding the bonus anchor. ``project_logits`` is the model's FP32 head
+    projection, shared by base logits and Markov bias to avoid BF16 rounding.
+    Only ``output`` (``[rows, block]``) and live destination rows are modified.
+    """
+    rows, block, _ = base_logits.shape
+    if rows == 0:
+        return output
+    vocab_size = draft_probs.shape[-1]
+    previous = bonus_token_ids
+    positions = start_pos.to(torch.int64) + 1
+    active = (write_slots != draft_probs.shape[0] - 1)[:, None]
+    for step in range(block):
+        embedding = markov_head.embedding(previous.long().clamp(0, vocab_size - 1))
+        bias = project_logits(embedding, markov_head.projection.weight[:vocab_size])
+        logits = base_logits[:, step, :vocab_size].float() + bias
+        ids, probs = backend.sample_draft(
+            logits, slots, positions + (step + 1) * DRAFT_POS_HASH_MUL
+        )
+        draft_probs[write_slots, step : step + 1] = torch.where(
+            active, probs, draft_probs[-1, step]
+        )[:, None, :]
+        output[:, step].copy_(ids)
+        previous = ids
+    return output
 
 
 def dspark_greedy_workspace(
