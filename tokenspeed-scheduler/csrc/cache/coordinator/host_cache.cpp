@@ -478,48 +478,25 @@ HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::
                     }
                 }
                 _assert(shadow.Fits(final_demand), "accumulated Host victims must satisfy final accepted demand");
-                std::pmr::monotonic_buffer_resource min_scratch;
-                FlatHashSet<const BoundaryTree::Node*> evicted_closed_nodes{&min_scratch};
+                if (enforce_closure) {
+                    std::pmr::monotonic_buffer_resource min_scratch;
+                    TierEvictionPlanner::MinimizeWithPrefixClosure(groups, host_pool, shadow, all_victims, final_demand,
+                                                                   /*seeded_closed_nodes=*/nullptr, &min_scratch);
+                    return;
+                }
                 for (auto it = all_victims.rbegin(); it != all_victims.rend(); ++it) {
                     if (it->members.empty()) {
                         continue;
                     }
-                    bool parent_evicted = false;
-                    if (enforce_closure) {
-                        for (const auto& [group_id, location] : it->members) {
-                            if (!groups[group_id].Matcher().IsPrefixClosed()) {
-                                continue;
-                            }
-                            const BoundaryTree::Node* node = groups[group_id].Index().BoundaryOf(host_pool, location);
-                            if (node != nullptr && node->parent != nullptr &&
-                                evicted_closed_nodes.contains(node->parent)) {
-                                parent_evicted = true;
-                                break;
-                            }
-                        }
+                    for (const auto& [group_id, location] : it->members) {
+                        shadow.Restore(group_id, location);
                     }
-                    if (!parent_evicted) {
-                        for (const auto& [group_id, location] : it->members) {
-                            shadow.Restore(group_id, location);
-                        }
-                        if (shadow.Fits(final_demand)) {
-                            it->members.clear();
-                            continue;
-                        }
-                        for (const auto& [group_id, location] : it->members) {
-                            shadow.Remove(group_id, location);
-                        }
+                    if (shadow.Fits(final_demand)) {
+                        it->members.clear();
+                        continue;
                     }
-                    if (enforce_closure) {
-                        for (const auto& [group_id, location] : it->members) {
-                            if (!groups[group_id].Matcher().IsPrefixClosed()) {
-                                continue;
-                            }
-                            if (const BoundaryTree::Node* node =
-                                    groups[group_id].Index().BoundaryOf(host_pool, location)) {
-                                evicted_closed_nodes.insert(node);
-                            }
-                        }
+                    for (const auto& [group_id, location] : it->members) {
+                        shadow.Remove(group_id, location);
                     }
                 }
                 std::erase_if(all_victims,

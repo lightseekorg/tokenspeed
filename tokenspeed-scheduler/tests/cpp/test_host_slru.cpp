@@ -168,19 +168,38 @@ void WriteBackDrain(TierTransferManager& transfers) {
     }
 }
 
-void AssertHostPrefixClosure(const CacheCoordinator& coordinator, const BlockPool& host_pool) {
-    const PrefixCacheIndex& index = coordinator.GroupPrefixIndex(0);
-    index.ForEachEntryWithBoundary(
-        host_pool, [&](const CacheKey&, const PrefixCacheIndex::CachedBlockSnapshot&, const BoundaryTree::Node* node) {
+void AssertClosedGroupHostPrefixClosure(const CacheCoordinator& coordinator, const BlockPool& host_pool) {
+    for (std::int32_t g = 0; g < coordinator.NumGroups(); ++g) {
+        if (!coordinator.GroupMatcher(g).IsPrefixClosed()) {
+            continue;
+        }
+        const PrefixCacheIndex& index = coordinator.GroupPrefixIndex(g);
+        index.ForEachEntryWithBoundary(host_pool, [&](const CacheKey&, const PrefixCacheIndex::CachedBlockSnapshot&,
+                                                      const BoundaryTree::Node* node) {
             REQUIRE(node != nullptr);
             if (node->parent != nullptr) {
-                {
-                    INFO("Host child " << node->hash.ToString() << " outlived its Host parent "
-                                       << node->parent->hash.ToString());
-                    CHECK(node->parent->OnHost());
-                }
+                INFO("Host closed group " << g << " child " << node->hash.ToString() << " outlived its Host parent "
+                                          << node->parent->hash.ToString());
+                CHECK(node->parent->OnHost());
             }
         });
+    }
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+}
+
+void AssertHostPrefixClosure(const CacheCoordinator& coordinator, const BlockPool& host_pool) {
+    for (std::int32_t g = 0; g < coordinator.NumGroups(); ++g) {
+        const PrefixCacheIndex& index = coordinator.GroupPrefixIndex(g);
+        index.ForEachEntryWithBoundary(host_pool, [&](const CacheKey&, const PrefixCacheIndex::CachedBlockSnapshot&,
+                                                      const BoundaryTree::Node* node) {
+            REQUIRE(node != nullptr);
+            if (node->parent != nullptr) {
+                INFO("Host group " << g << " child " << node->hash.ToString() << " outlived its Host parent "
+                                   << node->parent->hash.ToString());
+                CHECK(node->parent->OnHost());
+            }
+        });
+    }
     CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 
@@ -3757,7 +3776,9 @@ TEST_CASE("SlruHostCache.LocalWriteThroughReusesVerifiedPrefixCoverageInO1Across
         CHECK(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[0], 0)));
         CHECK(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[1], 0)));
         CHECK_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[2], 0)));
-        AssertHostPrefixClosure(coord, host);
+        // Subtest 5 deliberately leaves a gap at page 2 while streaming SWA
+        // blocks at pages 3+, so check closed-group prefix closure here.
+        AssertClosedGroupHostPrefixClosure(coord, host);
         CHECK(coord.ClearCache());
     }
 
@@ -3876,7 +3897,9 @@ TEST_CASE("SlruHostCache.LocalWriteThroughReusesVerifiedPrefixCoverageInO1Across
         for (auto& st : stream_tables) {
             coord.Free(st);
         }
-        AssertHostPrefixClosure(coord, host);
+        // Subtest 6 deliberately streams SWA-only tails under eviction so older
+        // window blocks leave before newer ones; check closed-group closure.
+        AssertClosedGroupHostPrefixClosure(coord, host);
         CHECK(coord.ClearCache());
     }
 }
@@ -8555,6 +8578,386 @@ TEST_CASE("SlruHostCache.NotifyUnpinnedDiskCleanMergesWithUnlockedCleanBySlruRan
     }
 
     CHECK(coord.ClearCache());
+}
+
+TEST_CASE("SlruHostCache.MinimizeDoesNotRestoreNonClosedStateChildWhenClosedParentStaysEvicted") {
+    // Regression test (Repro 1): Full (packing 1) + State (packing 2) across 3
+    // Host LCM parents. P0_full and P1_full sit on parents 0 and 1; P1_state
+    // shares parent 2 with an externally pinned State block, so evicting
+    // P1_state frees no empty parent. Evicting P0_full + P1_full must keep
+    // P1_state evicted during minimization (both AcquireHostLanding via
+    // TierEvictionPlanner::Minimize and StartPendingStores via
+    // AcquireHostUnits::minimize_accumulated_victims).
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+        CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 2, .block_granularity = 0},
+    };
+
+    // 1) AcquireHostLanding(2 Full) -> TierEvictionPlanner::Minimize.
+    {
+        BlockPool device{16, {1, 2}};
+        BlockPool host{3, {1, 2}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto pages = HashPages(TokenRun(2 * kPageTokens, 3000000));
+        const CacheKey k_p0_full = KeyOf(pages[0], 0);
+        const CacheKey k_p1_full = KeyOf(pages[1], 0);
+        const CacheKey k_p1_state = KeyOf(pages[1], 1);
+        CacheBlockRef pinned_state;
+        {
+            std::vector<BlockTable> tables(2);
+            const auto adm = AdmitForTest(coord, tables, 2 * kPageTokens);
+            REQUIRE(adm.has_value());
+            CacheCompletedBlocksForTest(coord, tables, pages, adm->access_epoch, 0, 2 * kPageTokens,
+                                        CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                        /*publish_state=*/true);
+            CacheBlockRef h_p0 = host.AcquireBlock(0);
+            CacheBlockRef h_p1 = host.AcquireBlock(0);
+            CacheBlockRef h_s1 = host.AcquireBlock(1);
+            pinned_state = host.AcquireBlock(1);
+            REQUIRE(h_p0);
+            REQUIRE(h_p1);
+            REQUIRE(h_s1);
+            REQUIRE(pinned_state);
+            REQUIRE(h_s1->Location().lcm_block_id == pinned_state->Location().lcm_block_id);
+            coord.Host().CacheHostBlock(h_p0, k_p0_full,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 10,
+                                                         .logical_block_index = 0,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Host().CacheHostBlock(h_p1, k_p1_full,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 11,
+                                                         .logical_block_index = 1,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Host().CacheHostBlock(h_s1, k_p1_state,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 12,
+                                                         .logical_block_index = -1,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Free(tables);
+            REQUIRE(coord.ClearDeviceCache());
+        }
+        REQUIRE(host.NumEmptyLcmBlocks() == 0);
+
+        const std::array<std::uint32_t, 2> req_groups{0, 0};
+        const std::array<std::int32_t, 2> req_buckets{0, 0};
+        auto batch = coord.Host().AcquireHostLanding(req_groups, req_buckets);
+        REQUIRE(batch.stats.allocated == 2u);
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p0_full));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_full));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_state));
+        AssertHostPrefixClosure(coord, host);
+        batch.blocks.clear();
+        pinned_state.reset();
+        CHECK(coord.ClearCache());
+    }
+
+    // 2) StartPendingStores with a 3-page chain where the 3rd page is rejected
+    //    -> AcquireHostUnits::minimize_accumulated_victims.
+    {
+        BlockPool device{16, {1, 2}};
+        BlockPool host{3, {1, 2}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+        TierTransferManager transfers{coord};
+
+        const auto old_pages = HashPages(TokenRun(2 * kPageTokens, 3001000));
+        const CacheKey k_p0_full = KeyOf(old_pages[0], 0);
+        const CacheKey k_p1_full = KeyOf(old_pages[1], 0);
+        const CacheKey k_p1_state = KeyOf(old_pages[1], 1);
+        CacheBlockRef pinned_state;
+        {
+            std::vector<BlockTable> tables(2);
+            const auto adm = AdmitForTest(coord, tables, 2 * kPageTokens);
+            REQUIRE(adm.has_value());
+            CacheCompletedBlocksForTest(coord, tables, old_pages, adm->access_epoch, 0, 2 * kPageTokens,
+                                        CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                        /*publish_state=*/true);
+            CacheBlockRef h_p0 = host.AcquireBlock(0);
+            CacheBlockRef h_p1 = host.AcquireBlock(0);
+            CacheBlockRef h_s1 = host.AcquireBlock(1);
+            pinned_state = host.AcquireBlock(1);
+            REQUIRE(h_p0);
+            REQUIRE(h_p1);
+            REQUIRE(h_s1);
+            REQUIRE(pinned_state);
+            REQUIRE(h_s1->Location().lcm_block_id == pinned_state->Location().lcm_block_id);
+            coord.Host().CacheHostBlock(h_p0, k_p0_full,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 10,
+                                                         .logical_block_index = 0,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Host().CacheHostBlock(h_p1, k_p1_full,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 11,
+                                                         .logical_block_index = 1,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Host().CacheHostBlock(h_s1, k_p1_state,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 12,
+                                                         .logical_block_index = -1,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Free(tables);
+            REQUIRE(coord.ClearDeviceCache());
+        }
+        REQUIRE(host.NumEmptyLcmBlocks() == 0);
+
+        // Stream a new 3-page chain: pages 0 and 1 fit (taking parents 0 & 1),
+        // page 2 is rejected (parent 2 holds pinned_state), exercising
+        // AcquireHostUnits::minimize_accumulated_victims.
+        const auto new_pages = HashPages(TokenRun(3 * kPageTokens, 3002000));
+        std::vector<BlockTable> new_tables(2);
+        const auto adm_new = AdmitForTest(coord, new_tables, 3 * kPageTokens);
+        REQUIRE(adm_new.has_value());
+        CacheCompletedBlocksForTest(coord, new_tables, new_pages, adm_new->access_epoch, 0, 3 * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/true,
+                                    /*publish_state=*/false);
+        const auto wb = transfers.StartPendingStores(StoreSourceGuard::kStreamOrdered, HostStoreCause::kPublication);
+        REQUIRE(wb.has_value());
+        REQUIRE(wb->transfers.size() == 2u);
+        transfers.CompleteWriteBack(wb->op_id);
+
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p0_full));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_full));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_state));
+        CHECK(coord.Host().ContainsHostCachedBlock(KeyOf(new_pages[0], 0)));
+        CHECK(coord.Host().ContainsHostCachedBlock(KeyOf(new_pages[1], 0)));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(new_pages[2], 0)));
+        AssertHostPrefixClosure(coord, host);
+        coord.Free(new_tables);
+        pinned_state.reset();
+        CHECK(coord.ClearCache());
+    }
+
+    // 3) Deeper non-closed grandchild chain: P0_full -> P1_state -> P2_state
+    //    (both P1_state and P2_state share a parent with pinned State blocks),
+    //    with P1_state older than P2_state so P2_state is visited before
+    //    P1_state in reverse minimization order. Evicting P0_full must keep
+    //    BOTH P1_state and P2_state evicted.
+    {
+        BlockPool device{16, {1, 2}};
+        BlockPool host{3, {1, 2}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto pages = HashPages(TokenRun(3 * kPageTokens, 3003000));
+        const CacheKey k_p0_full = KeyOf(pages[0], 0);
+        const CacheKey k_p1_state = KeyOf(pages[1], 1);
+        const CacheKey k_p2_state = KeyOf(pages[2], 1);
+        CacheBlockRef pin_s_a;
+        CacheBlockRef pin_s_b;
+        {
+            std::vector<BlockTable> tables(2);
+            const auto adm = AdmitForTest(coord, tables, 3 * kPageTokens);
+            REQUIRE(adm.has_value());
+            CacheCompletedBlocksForTest(coord, tables, pages, adm->access_epoch, 0, 3 * kPageTokens,
+                                        CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                        /*publish_state=*/true);
+            CacheBlockRef h_p0 = host.AcquireBlock(0);
+            CacheBlockRef h_s1 = host.AcquireBlock(1);
+            pin_s_a = host.AcquireBlock(1);
+            CacheBlockRef h_s2 = host.AcquireBlock(1);
+            pin_s_b = host.AcquireBlock(1);
+            REQUIRE(h_p0);
+            REQUIRE(h_s1);
+            REQUIRE(pin_s_a);
+            REQUIRE(h_s2);
+            REQUIRE(pin_s_b);
+            REQUIRE(h_s1->Location().lcm_block_id == pin_s_a->Location().lcm_block_id);
+            REQUIRE(h_s2->Location().lcm_block_id == pin_s_b->Location().lcm_block_id);
+            coord.Host().CacheHostBlock(h_p0, k_p0_full,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 30,
+                                                         .logical_block_index = 0,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Host().CacheHostBlock(h_s1, k_p1_state,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 10,
+                                                         .logical_block_index = -1,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Host().CacheHostBlock(h_s2, k_p2_state,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 20,
+                                                         .logical_block_index = -1,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Free(tables);
+            REQUIRE(coord.ClearDeviceCache());
+        }
+        REQUIRE(host.NumEmptyLcmBlocks() == 0);
+
+        const std::array<std::uint32_t, 1> req_groups{0};
+        const std::array<std::int32_t, 1> req_buckets{0};
+        auto batch = coord.Host().AcquireHostLanding(req_groups, req_buckets);
+        REQUIRE(batch.stats.allocated == 1u);
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p0_full));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_state));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p2_state));
+        AssertHostPrefixClosure(coord, host);
+        batch.blocks.clear();
+        pin_s_a.reset();
+        pin_s_b.reset();
+        CHECK(coord.ClearCache());
+    }
+}
+
+TEST_CASE("SlruHostCache.MinimizeDoesNotRestoreSlidingWindowChildWhenClosedParentStaysEvicted") {
+    // Regression test (Repro 2): Full (packing 1) + SlidingWindow (packing 2)
+    // across 2 Host LCM parents. P0_full sits on parent 0; P1_sw shares parent
+    // 1 with an externally pinned SW block. Evicting P0_full must keep P1_sw
+    // evicted during minimization through both AcquireHostLanding and
+    // StartPendingStores.
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+        CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                       .sliding_window = kPageTokens + 1,
+                       .cache_blocks_per_lcm_block = 2,
+                       .block_granularity = kPageTokens},
+    };
+
+    // 1) AcquireHostLanding(1 Full) -> TierEvictionPlanner::Minimize.
+    {
+        BlockPool device{16, {1, 2}};
+        BlockPool host{2, {1, 2}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto pages = HashPages(TokenRun(2 * kPageTokens, 3010000));
+        const CacheKey k_p0_full = KeyOf(pages[0], 0);
+        const CacheKey k_p1_sw = KeyOf(pages[1], 1);
+        CacheBlockRef pinned_sw;
+        {
+            std::vector<BlockTable> tables(2);
+            const auto adm = AdmitForTest(coord, tables, 2 * kPageTokens);
+            REQUIRE(adm.has_value());
+            CacheCompletedBlocksForTest(coord, tables, pages, adm->access_epoch, 0, 2 * kPageTokens,
+                                        CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                        /*publish_state=*/false);
+            CacheBlockRef h_p0 = host.AcquireBlock(0);
+            CacheBlockRef h_p1_sw = host.AcquireBlock(1);
+            pinned_sw = host.AcquireBlock(1);
+            REQUIRE(h_p0);
+            REQUIRE(h_p1_sw);
+            REQUIRE(pinned_sw);
+            REQUIRE(h_p1_sw->Location().lcm_block_id == pinned_sw->Location().lcm_block_id);
+            coord.Host().CacheHostBlock(h_p0, k_p0_full,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 10,
+                                                         .logical_block_index = 0,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Host().CacheHostBlock(h_p1_sw, k_p1_sw,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 11,
+                                                         .logical_block_index = 1,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Free(tables);
+            REQUIRE(coord.ClearDeviceCache());
+        }
+        REQUIRE(host.NumEmptyLcmBlocks() == 0);
+
+        const std::array<std::uint32_t, 1> req_groups{0};
+        const std::array<std::int32_t, 1> req_buckets{0};
+        auto batch = coord.Host().AcquireHostLanding(req_groups, req_buckets);
+        REQUIRE(batch.stats.allocated == 1u);
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p0_full));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_sw));
+        AssertHostPrefixClosure(coord, host);
+        batch.blocks.clear();
+        pinned_sw.reset();
+        CHECK(coord.ClearCache());
+    }
+
+    // 2) StartPendingStores with a 2-page chain (page 0 fits on parent 0, page
+    //    1 is rejected because parent 1 holds pinned_sw) ->
+    //    AcquireHostUnits::minimize_accumulated_victims.
+    {
+        BlockPool device{16, {1, 2}};
+        BlockPool host{2, {1, 2}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+        TierTransferManager transfers{coord};
+
+        const auto old_pages = HashPages(TokenRun(2 * kPageTokens, 3011000));
+        const CacheKey k_p0_full = KeyOf(old_pages[0], 0);
+        const CacheKey k_p1_sw = KeyOf(old_pages[1], 1);
+        CacheBlockRef pinned_sw;
+        {
+            std::vector<BlockTable> tables(2);
+            const auto adm = AdmitForTest(coord, tables, 2 * kPageTokens);
+            REQUIRE(adm.has_value());
+            CacheCompletedBlocksForTest(coord, tables, old_pages, adm->access_epoch, 0, 2 * kPageTokens,
+                                        CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                        /*publish_state=*/false);
+            CacheBlockRef h_p0 = host.AcquireBlock(0);
+            CacheBlockRef h_p1_sw = host.AcquireBlock(1);
+            pinned_sw = host.AcquireBlock(1);
+            REQUIRE(h_p0);
+            REQUIRE(h_p1_sw);
+            REQUIRE(pinned_sw);
+            REQUIRE(h_p1_sw->Location().lcm_block_id == pinned_sw->Location().lcm_block_id);
+            coord.Host().CacheHostBlock(h_p0, k_p0_full,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 10,
+                                                         .logical_block_index = 0,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Host().CacheHostBlock(h_p1_sw, k_p1_sw,
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = 11,
+                                                         .logical_block_index = 1,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+            coord.Free(tables);
+            REQUIRE(coord.ClearDeviceCache());
+        }
+        REQUIRE(host.NumEmptyLcmBlocks() == 0);
+
+        const auto new_pages = HashPages(TokenRun(2 * kPageTokens, 3012000));
+        std::vector<BlockTable> new_tables(2);
+        const auto adm_new = AdmitForTest(coord, new_tables, 2 * kPageTokens);
+        REQUIRE(adm_new.has_value());
+        CacheCompletedBlocksForTest(coord, new_tables, new_pages, adm_new->access_epoch, 0, 2 * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/true,
+                                    /*publish_state=*/false);
+        const auto wb = transfers.StartPendingStores(StoreSourceGuard::kStreamOrdered, HostStoreCause::kPublication);
+        REQUIRE(wb.has_value());
+        transfers.CompleteWriteBack(wb->op_id);
+
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p0_full));
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_sw));
+        CHECK(coord.Host().ContainsHostCachedBlock(KeyOf(new_pages[0], 0)));
+        AssertHostPrefixClosure(coord, host);
+        coord.Free(new_tables);
+        pinned_sw.reset();
+        CHECK(coord.ClearCache());
+    }
 }
 
 }  // namespace
