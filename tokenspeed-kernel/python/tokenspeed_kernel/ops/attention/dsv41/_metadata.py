@@ -30,6 +30,13 @@ from contextvars import ContextVar
 import torch
 from tokenspeed_kernel.platform import current_platform
 
+# Packed index keys and scales per dense prefill gather on Blackwell.
+INDEX_HISTORY_BYTES = (
+    int(os.environ.get("TOKENSPEED_PREFILL_INDEX_HISTORY_MB", "1024")) << 20
+)
+if INDEX_HISTORY_BYTES <= 0:
+    raise ValueError("TOKENSPEED_PREFILL_INDEX_HISTORY_MB must be a positive integer")
+
 # One prefill [query rows, history columns] BF16 logits tile stays within
 # this many bytes. Lowering it trades reserved memory for more tiles.
 # Every logits producer and consumer addresses rows in 64 bits, so rows *

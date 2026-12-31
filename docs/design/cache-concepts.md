@@ -3061,6 +3061,9 @@ DeepSeek V4.1 engines that serve prefill reserve one BF16 KV gather buffer
 when binding the cache pool and reuse it across layers. The standalone decode
 role uses paged KV. Its recipe and pool binding both use zero prefill KV rows.
 
+For replicated KV on Blackwell, cache planning and prefill batching share
+a budget for packed index histories, separate from the logits budget.
+
 The same backend narrows the CED decoder to each request's prompt tail
 (`decoder_view()`); the decoder's SWA rows are decode-only state and, being
 in the replayable group, are never expected from a hit either. Decoder SWA

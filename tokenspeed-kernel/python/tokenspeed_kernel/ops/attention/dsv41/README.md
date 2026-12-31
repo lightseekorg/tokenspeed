@@ -48,6 +48,11 @@ by their page-rounded history width. Consecutive tiles owned by one request
 can share a packed history. Each BF16 logits tile still fits
 `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` (10 GiB by default).
 
+On Blackwell with replicated KV, `TOKENSPEED_PREFILL_INDEX_HISTORY_MB` limits
+packed keys and scales per Full or dense Reindex gather. Set it before startup
+to a positive integer in MiB (default 1024). Histories are padded to the widest
+page table in the batch. A history over budget runs alone.
+
 On Blackwell, DeepSelect reads only the visible prefix of each row, with
 invalid pages masked in place. The scorer releases each logits matrix before
 allocating the next tile. DeepGEMM distributes work by visible key ranges
