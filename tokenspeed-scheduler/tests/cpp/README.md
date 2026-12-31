@@ -388,7 +388,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   with tail-first eviction (256 to 1,024 sessions). `ForwardBatch`
   construction and steady-state sparse `GroupAllocator` appends must not scale
   with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
-  must stay logarithmic across 4x more parents.
+  must stay logarithmic across 4x more parents. These runs use a large glibc
+  thread cache (`glibc.malloc.tcache_count`), so that the state of malloc's free
+  lists after setup does not change the counts.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
@@ -416,16 +418,21 @@ python3 test/ci_system/scheduler_perf_guard.py timing \
 
 ## Check C++ include dependencies
 
-To check direct quoted includes under `csrc/`, run the following command from
+To check quoted includes under `csrc/`, run the following command from
 the repository root:
 
 ```bash
 python3 tokenspeed-scheduler/tests/check_cpp_architecture.py
 ```
 
-The pre-commit hook uses the same command. The
-`tests/cpp_architecture_baseline.json` file records existing reverse
-dependencies by source and target. Stale baseline entries fail the check so
+The pre-commit hook uses the same command. It enforces both the cross-layer
+include DAG (direct edges) and declarative file-level forbidden-include rules
+evaluated across transitive quoted includes (such as keeping `cache/tier/`
+headers off `cache_coordinator.h`/`storage_queries.h` and `cache/prefix/` off
+`gds_*` headers). The `tests/cpp_architecture_baseline.json` file records
+existing reverse layer dependencies by source and target; unregistered layers,
+forbidden-include rules, and stale allowlist entries cannot be baselined. Stale
+baseline entries fail the check so
 that removed dependencies stay removed. When you intentionally remove an
 exception, rerun the command with `--update-baseline` and verify that the diff
 only removes that exception.
