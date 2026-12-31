@@ -1,4 +1,4 @@
-"""Coordinate safetensors loading and delivery across CUDA ranks."""
+"""Coordinate safetensors loading and delivery across CUDA or NPU ranks."""
 
 import atexit
 import enum
@@ -20,9 +20,14 @@ import torch.distributed as dist
 
 import futuretensor._C as _C
 from futuretensor._runtime import buffer_sizing
+from futuretensor._runtime import npu_shmem
 from futuretensor._runtime.budget_plan import collect_records
 from futuretensor._runtime.budget_plan import settle_resources
+from futuretensor._runtime.control_link import communicator_address
 from futuretensor._runtime.control_link import ControlChannel
+from futuretensor._runtime.devices import device_module
+from futuretensor._runtime.devices import fallback_device
+from futuretensor._runtime.devices import usable_device
 from futuretensor._runtime.mooncake import MooncakeBackend
 
 DeviceLike = Union[int, str, torch.device]
@@ -149,20 +154,6 @@ def _checked_row_ranges(row_ranges):
     return dict(row_ranges)
 
 
-def _usable_cuda_device(device) -> torch.device:
-    device = torch.device(device)
-    if device.type != "cuda":
-        raise ValueError(f"Unsupported device='{device}', only CUDA devices are supported")
-    if device.index is None:
-        device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    try:
-        with torch.cuda.device(device):
-            pass
-    except Exception as error:
-        raise ValueError(f"Invalid device='{device}': {str(error).splitlines()[0]}") from error
-    return device
-
-
 def _explicit_buffer_size(name, size):
     if size is None:
         return None
@@ -207,7 +198,8 @@ def on_loader_device(method):
 
     @functools.wraps(method)
     def invoke_with_device(self, *args, **kwargs):
-        with torch.cuda.device(self._device):  # pylint: disable=protected-access
+        device = self._device  # pylint: disable=protected-access
+        with device_module(device).device(device):
             return method(self, *args, **kwargs)
 
     return invoke_with_device
@@ -222,7 +214,10 @@ class safe_open:  # pylint: disable=invalid-name
         paths: Path of a safetensors file, or several, loaded in sorted order.
         process_group: Its members all enter with identical files and configuration, except for tensor
             selections and GPU indices. Its NCCL communicator (2.29 or newer, with symmetric windows and host
-            RMA) is borrowed until close; a failed load aborts it and so invalidates the group.
+            RMA) is borrowed until close; a failed load aborts it and so invalidates the group. On Ascend NPUs
+            the group is torch_npu's HCCL group and the ranks share reads through ACLSHMEM, which needs the
+            cann-shmem package: the first such load initializes it for the process, with a heap that fits the
+            device buffer. Set ``FUTURETENSOR_SHMEM_HEAP_BYTES`` for later loads that need a larger one.
         staging_buffer_size: Bytes of pinned host staging, a multiple of the page size.
         device_buffer_size: Bytes of device buffer: a multiple of 16 that fits the largest tensor twice.
             Distributed Mooncake loads with identical whole-tensor selections can grow the default up to
@@ -289,7 +284,7 @@ class safe_open:  # pylint: disable=invalid-name
 
         local_error = matches_tensor = None
         try:
-            self._device = _usable_cuda_device(device)
+            self._device = usable_device(device)
             matches_tensor = compile_name_matcher(tensor_filter)
             self._row_ranges = _checked_row_ranges(row_ranges)
             self._paths = sorted(map(os.fspath, [paths] if isinstance(paths, (str, os.PathLike)) else paths))
@@ -303,7 +298,7 @@ class safe_open:  # pylint: disable=invalid-name
             # Report local validation failures in the first collective so peers can exit.
             local_error = error
             if self._device is None:
-                self._device = torch.device(f"cuda:{torch.cuda.current_device()}")
+                self._device = fallback_device(device)
 
         self._prepare(matches_tensor, local_error, chunk_size, io_depth, free_memory_fraction, backend,
                       staging_buffer_size, device_buffer_size)
@@ -318,8 +313,7 @@ class safe_open:  # pylint: disable=invalid-name
         kept = None
         if self._process_group is not None:
             # The negotiation collectives create the communicator.
-            # pylint: disable-next=protected-access
-            self._communicator_address = self._process_group._get_backend(self._device)._comm_ptr()
+            self._communicator_address = communicator_address(self._process_group, self._device)
             kept = _kept_transfer_windows.get(self._communicator_address)
             self._kept_window_size = 0 if kept is None else kept.size
 
@@ -572,6 +566,9 @@ class safe_open:  # pylint: disable=invalid-name
 
     def _create_native_loader(self):
         communicator = 0 if self._transport is None else self._transport.communicator
+        # On NPU the native loader shares reads through ACLSHMEM, which every rank has to have initialized.
+        npu_shmem.ensure_initialized(self._process_group, self._device, self._rank, self._world_size,
+                                     self.device_buffer_size)
         self._native_loader = _C.Loader(self._plan,
                                         self._device.index,
                                         self._rank,
@@ -616,7 +613,7 @@ class safe_open:  # pylint: disable=invalid-name
         _open_distributed_loaders.discard(self)
         try:
             # Reads of a borrowed view end before its memory is released.
-            current_stream = torch.cuda.current_stream(self._device)
+            current_stream = device_module(self._device).current_stream(self._device)
             if self._borrowed_stream is not None and self._borrowed_stream != current_stream:
                 self._borrowed_stream.synchronize()
             current_stream.synchronize()
@@ -674,7 +671,7 @@ class safe_open:  # pylint: disable=invalid-name
         order, which can differ between ranks and between runs. Callable once,
         and not with ``row_ranges``, whose parts ``parts()`` yields.
 
-        With ``copy=False`` the loader synchronizes only the CUDA stream current
+        With ``copy=False`` the loader synchronizes only the device stream current
         at delivery before reusing the buffer: finish reads on other streams
         before taking the next tensor or leaving the context.
         """
@@ -684,10 +681,11 @@ class safe_open:  # pylint: disable=invalid-name
             yield name, tensor
 
     def _next_copy(self):
-        stream = torch.cuda.current_stream(self._device)
+        module = device_module(self._device)
+        stream = module.current_stream(self._device)
         if not self._pending_copies:
             # A consumer can retain outputs after the initial memory negotiation.
-            free, _ = torch.cuda.mem_get_info(self._device)
+            free, _ = module.mem_get_info(self._device)
             fits = free >= COPY_BATCH_BYTES + self._aligned_maximum_tensor_size
             limit = buffer_sizing.ENTRIES_PER_BUFFER if fits else 1
             batch = self._native_loader.next_batch(self._plan, limit, COPY_BATCH_BYTES)
@@ -728,7 +726,7 @@ class safe_open:  # pylint: disable=invalid-name
                     _, _, begin, end, _, _ = parts[0]
                     if end - begin != entry.shape[0]:
                         entry, skipped = entry[begin:end], begin
-                delivery_stream = torch.cuda.current_stream(self._device)
+                delivery_stream = device_module(self._device).current_stream(self._device)
                 if self._copy:
                     # Copy the whole entry once to amortize the cost across tensors.
                     entry = entry.clone()

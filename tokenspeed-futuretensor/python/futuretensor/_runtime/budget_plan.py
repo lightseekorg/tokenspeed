@@ -13,6 +13,8 @@ import torch
 import torch.distributed as dist
 
 from futuretensor._runtime import cgroup_limits as cgroup
+from futuretensor._runtime.devices import device_label
+from futuretensor._runtime.devices import device_module
 
 UNLIMITED = (1 << 63) - 1
 
@@ -110,8 +112,12 @@ def inspect_scopes():
 
 
 def inspect_rank(device, *, memory_fraction, in_memory_files=False, open_failed=False):
+
+    def free_device_memory():
+        return device_module(device).mem_get_info(device)[0]
+
     # Report query failures through the collective so peers can exit.
-    gpu_available = _attempt(lambda: torch.cuda.mem_get_info(device)[0], (OSError, ValueError, RuntimeError), -1)
+    gpu_available = _attempt(free_device_memory, (OSError, ValueError, RuntimeError), -1)
     return RankReport(inspect_scopes(), gpu_available, memory_fraction, in_memory_files, open_failed)
 
 
@@ -141,13 +147,13 @@ def collect_records(record, process_group, device):
     return [raw[offset:offset + length] for offset in range(0, len(raw), length)]
 
 
-def _check_reports(reports):
+def _check_reports(reports, device):
     """Raise what every rank concludes from the same reports if the load cannot go ahead."""
     for rank, report in enumerate(reports):
         if report.open_failed:
             raise RuntimeError(f"Fail to open on rank={rank}, see the error of that rank")
     if any(report.gpu_available < 0 for report in reports):
-        raise RuntimeError("Fail to query CUDA memory on at least one rank")
+        raise RuntimeError(f"Fail to query {device_label(device)} memory on at least one rank")
     if not all(0 < report.memory_fraction <= 1 for report in reports):
         raise ValueError("free_memory_fraction must be in (0, 1] on every rank")
     if len({report.memory_fraction for report in reports}) > 1:
@@ -181,7 +187,7 @@ def settle_resources(process_group,
         reports = [RankReport.unpack(record) for record in records]
     if local_error is not None:
         raise local_error
-    _check_reports(reports)
+    _check_reports(reports, device)
 
     # The shared budget must fit on every rank.
     fraction = reports[0].memory_fraction

@@ -7,13 +7,14 @@ import socket
 import struct
 from typing import NamedTuple
 import uuid
+import warnings
 
 import psutil
-import torch
 import torch.distributed as dist
 
 from futuretensor._runtime.budget_plan import collect_records
 from futuretensor._runtime.budget_plan import current_boot_uuid
+from futuretensor._runtime.devices import device_module
 
 _FAMILY_TO_IPVERSION = {"AF_INET": 4, "AF_INET6": 6}
 
@@ -180,25 +181,58 @@ def bind_control_listener(group, device, rank, world_size):
         raise
 
 
+def communicator_address(process_group, device):
+    """Return the address that names the group's communicator to the native loader and keys its kept window.
+
+    Call after a collective on ``device``, which creates the communicator.
+    """
+    if device.type == "npu":
+        # torch_npu's ProcessGroupHCCL has no _comm_ptr(). The ACLSHMEM transport never dereferences the address,
+        # so the identity of the group stands in: non-zero, and the same for as long as the group exists, which
+        # the Python wrapper of its backend need not be.
+        return id(process_group)
+    # pylint: disable-next=protected-access
+    return process_group._get_backend(device)._comm_ptr()
+
+
+def _abort_hccl(backend):
+    """Abort the HCCL communicators of torch_npu's process group, which has no abort() of NCCL's signature."""
+    if hasattr(backend, "abort_hccl_comm"):
+        backend.abort_hccl_comm("FutureTensor load failed")
+    elif hasattr(backend, "abort"):
+        backend.abort()
+    else:
+        # The native loader calls this while it fails a load: say so and leave it to report the failure.
+        warnings.warn(f"Fail to abort the HCCL communicator: {type(backend).__name__} has no abort_hccl_comm",
+                      RuntimeWarning)
+
+
 class ControlChannel:
-    """The listener the native loader accepts on, and the process group's NCCL communicator, borrowed until close."""
+    """The listener the native loader accepts on, and the process group's communicator, borrowed until close.
+
+    The communicator is NCCL's or RCCL's, or on NPU the token that stands for the HCCL group.
+    """
 
     def __init__(self, process_group, device):
+        self._device = device
         self.session_token, self.listener, self.endpoints = bind_control_listener(process_group, device,
                                                                                   dist.get_rank(process_group),
                                                                                   dist.get_world_size(process_group))
         try:
             # The address collective initialized the process group's communicator.
             self.nccl_backend = process_group._get_backend(device)
-            stream = torch.cuda.current_stream(device)
+            stream = device_module(device).current_stream(device)
             stream.synchronize()
-            self.communicator = self.nccl_backend._comm_ptr()
+            self.communicator = communicator_address(process_group, device)
         except BaseException:
             self.close()
             raise
 
     def abort(self):
-        self.nccl_backend.abort()
+        if self._device.type == "npu":
+            _abort_hccl(self.nccl_backend)
+        else:
+            self.nccl_backend.abort()
 
     def start(self, native_loader):
         native_loader.start_control_transport(self.listener.fileno(), self.session_token, self.endpoints, self.abort)
