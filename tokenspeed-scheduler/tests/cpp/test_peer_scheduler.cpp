@@ -3253,12 +3253,76 @@ TEST_CASE("PeerLandingReuseMissTest.ReadyHoldExpiryWarmBaseCacheClearAndTailDisp
         }
 
         release_blocker(reader);
+        const ExecutionPlan early =
+            reader.NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 1});
+        CHECK(early.aborts.empty());
+        CHECK(PrefillRows(early).empty());
+        AckWriteBacks(reader, early);
         const ExecutionPlan admitted = Plan(reader);
         CHECK(reader.TakePeerLookups().empty());
         REQUIRE(PrefillRows(admitted) == (std::vector<std::pair<std::string, std::int32_t>>{
                                              {"r-tail", static_cast<std::int32_t>(tail_prefix.size())}}));
         REQUIRE(admitted.peer_local_choices.size() == 1u);
         CHECK(admitted.peer_local_choices[0] == (std::pair<std::string, std::string>{"r-tail", "landing_evicted"}));
+    }
+}
+
+TEST_CASE("PeerSchedulerTest.SettledHolderHintsCanUseTheLocalWindow") {
+    for (const std::string holder : {"reader", "missing", "small"}) {
+        auto cfg = PeerConfigFor("reader");
+        if (holder == "small") cfg.peer_config->min_fetch_tokens = 10 * kP;
+        Scheduler reader{cfg};
+        const auto prompt = MakeAlignedTokens(3, kP);
+        reader.SubmitRequests({RequestSpec{
+            .request_id = "r", .admission_id = 7, .peer_holder = holder, .tokens = prompt, .max_new_tokens = 1}});
+        const auto budget = static_cast<std::int32_t>(prompt.size());
+        CHECK(reader.SoleLocalPrefill(budget, false) == 0u);
+        reader.NextExecutionPlan({.allow_prefill = false, .apply_prefill_watermark = true});
+        const auto lookups = reader.TakePeerLookups();
+        if (holder == "missing") {
+            REQUIRE(lookups.size() == 1u);
+            CHECK(reader.SoleLocalPrefill(budget, false) == 0u);
+            Send(reader, cache::PeerLookupAnswered{.lease = lookups[0].lease, .num_tokens = 0});
+        } else {
+            CHECK(lookups.empty());
+        }
+        CHECK(reader.SoleLocalPrefill(budget, false) == 7u);
+        CHECK(reader.SolePeerPrefill(budget) == 0u);
+    }
+}
+
+TEST_CASE("PeerSchedulerTest.EarlyWindowRequiresASingleLiveLandingWithinBudget") {
+    for (const bool expire : {false, true}) {
+        INFO("expire=" << expire);
+        Scheduler holder{PeerConfigFor("holder")};
+        auto prompt = MakeAlignedTokens(6, kP);
+        WarmOnHolder(holder, prompt);
+        prompt.insert(prompt.end(), {901, 902});
+        Scheduler reader{PeerConfigFor("reader")};
+        Send(reader, cache::PeerTick{.now_us = 1});
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = prompt, .max_new_tokens = 1}});
+        reader.PreparePrefetch();
+        const auto pending = reader.TakePeerLookups();
+        REQUIRE(pending.size() == 1u);
+        const auto answer = AnswerLookup(holder, pending[0]);
+        Send(reader, cache::PeerLookupAnswered{.lease = answer.lease, .num_tokens = answer.num_tokens});
+        const auto plan = reader.PreparePrefetch();
+        REQUIRE(plan.peer_fetches.size() == 1u);
+        const auto end = plan.peer_fetches.front().end_tokens;
+        const auto suffix = static_cast<std::int32_t>(prompt.size()) - end;
+        CHECK(reader.SolePeerPrefill(suffix) == 0u);
+        Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = end});
+        const auto id = reader.SolePeerPrefill(suffix);
+        REQUIRE(id != 0u);
+        CHECK(reader.SolePeerPrefill(suffix - 1) == 0u);
+        CHECK(reader.SolePeerPrefill(suffix) == id);
+        if (expire) {
+            Send(reader, cache::PeerTick{.now_us = 2000});
+        } else {
+            reader.SubmitRequests({RequestSpec{.request_id = "new", .tokens = prompt, .max_new_tokens = 1}});
+        }
+        CHECK(reader.SolePeerPrefill(suffix) == 0u);
     }
 }
 

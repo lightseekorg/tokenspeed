@@ -74,6 +74,70 @@ protected:
     }
 };
 
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>,
+                 "PrefillGateSuite.ShortLocalPromptNeedsNoPeerAndReusedIdsGetANewVote") {
+    auto first = MakeRequestSpec("repeat", 2);
+    first.admission_id = 17;
+    Submit(first);
+    CHECK(scheduler_->SoleLocalPrefill(3, false) == 0u);
+    CHECK(scheduler_->SoleLocalPrefill(4, false) == 17u);
+    CHECK(scheduler_->SoleLocalPrefill(4, true) == 17u);
+    CHECK(scheduler_->SolePeerPrefill(4) == 0u);
+    SendAbortEvent("repeat");
+    Plan(false);
+    first.admission_id = 18;
+    Submit(first);
+    CHECK(scheduler_->SoleLocalPrefill(4, true) == 18u);
+    Submit(MakeRequestSpec("second", 1));
+    CHECK(scheduler_->SoleLocalPrefill(4, true) == 0u);
+}
+
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>,
+                 "PrefillGateSuite.EarlyLocalWindowChecksTheRemainingPrompt") {
+    auto seed = MakeRequestSpec("seed", 3);
+    seed.admission_id = 20;
+    Submit(seed);
+    REQUIRE(InBatch(Batch(Plan(true)), "seed"));
+    SendForwardDone("seed", {60});
+    SendFinish("seed");
+    Plan(false);
+
+    auto capped = MakeRequestSpec("capped", 4);
+    capped.admission_id = 22;
+    capped.max_cached_prefix_tokens = 2;
+    Submit(capped);
+    CHECK(scheduler_->SoleLocalPrefill(2, false) == 0u);
+    CHECK(scheduler_->SoleLocalPrefill(2, true) == 0u);
+    SendAbortEvent("capped");
+    Plan(false);
+
+    auto next = MakeRequestSpec("next", 4);
+    next.admission_id = 21;
+    Submit(next);
+    REQUIRE(scheduler_->SoleLocalPrefill(2, false) == 21u);
+    CHECK(scheduler_->SoleLocalPrefill(1, true) == 0u);
+    CHECK(scheduler_->SoleLocalPrefill(2, true) == 21u);
+    CHECK(InBatch(Batch(Plan(true)), "next"));
+}
+
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>,
+                 "PrefillGateSuite.EarlyLocalWindowCannotBorrowAPeerVoteOrAChunk") {
+    auto spec = MakeRequestSpec("long", 6);
+    spec.admission_id = 31;
+    spec.peer_holder = "remote";
+    Submit(spec);
+    CHECK(scheduler_->SoleLocalPrefill(12, true) == 0u);
+    SendAbortEvent("long");
+    Plan(false);
+
+    spec.peer_holder.clear();
+    spec.admission_id = 32;
+    Submit(spec);
+    CHECK(scheduler_->SoleLocalPrefill(11, true) == 0u);
+    REQUIRE(InBatch(Batch(Plan(true)), "long"));
+    CHECK(scheduler_->SoleLocalPrefill(12, true) == 0u);
+}
+
 TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>, "PrefillGateSuite.ProbeReportsTheRanksOwnWork") {
     // A submitted prompt, nothing decoding.
     Submit(MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1));

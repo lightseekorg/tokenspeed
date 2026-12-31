@@ -855,6 +855,8 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    prefill_delay_min_tokens: int
+    prefill_delay_release_window: int
     prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
 
 
@@ -2235,6 +2237,8 @@ class HostBootstrap:
                 ),
                 eager_grammar=specs.uses_eager_grammar,
                 prefill_delay=server_args.prefill_delay,
+                prefill_delay_min_tokens=server_args.prefill_delay_min_tokens,
+                prefill_delay_release_window=server_args.prefill_delay_release_window,
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,
