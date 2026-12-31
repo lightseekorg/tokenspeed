@@ -23,7 +23,7 @@
 #include <array>
 #include <limits>
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 #include <optional>
 #include <random>
 #include <set>
@@ -42,7 +42,7 @@ KvCacheEvent Remove(std::uint64_t hash) {
 std::vector<std::uint64_t> Hashes(const std::vector<KvCacheEvent>& events, bool stored) {
     std::vector<std::uint64_t> hashes;
     for (const auto& event : events) {
-        EXPECT_EQ(std::holds_alternative<KvBlockStoredEvent>(event), stored);
+        CHECK(std::holds_alternative<KvBlockStoredEvent>(event) == stored);
         std::visit(
             [&](const auto& data) { hashes.insert(hashes.end(), data.block_hashes.begin(), data.block_hashes.end()); },
             event);
@@ -87,93 +87,95 @@ constexpr auto kK = KvEventMedium::kDisk;
 constexpr std::array<bool, kNumKvEventMedia> kOnDisk{false, false, true};
 }  // namespace
 
-TEST(KvEventPrefixView, ADiskChainContinuesAPrefixFromAnyMedium) {
+TEST_CASE("KvEventPrefixView.ADiskChainContinuesAPrefixFromAnyMedium") {
     KvEventPrefixView view;
     // Device, then Host, then Disk: a router continues one prefix down them.
     const std::array chain{Resident(1, std::nullopt, kOnDevice), Resident(2, 1, kOnHost), Resident(3, 2, kOnDisk)};
-    EXPECT_EQ(Feed(view.ApplyMutations(chain)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
-                                                    {true, kD, 1}, {true, kH, 2}, {true, kK, 3}}));
+    CHECK(Feed(view.ApplyMutations(chain)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kD, 1}, {true, kH, 2}, {true, kK, 3}}));
     // A Disk boundary whose parent is out nowhere is not out either.
     const std::array orphan{Resident(5, 4, kOnDisk)};
-    EXPECT_TRUE(view.ApplyMutations(orphan).Empty());
+    CHECK(view.ApplyMutations(orphan).Empty());
     const std::array middle_gone{Gone(2)};
-    EXPECT_EQ(Feed(view.ApplyMutations(middle_gone)),
-              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kK, 3}, {false, kH, 2}}));
+    CHECK(Feed(view.ApplyMutations(middle_gone)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kK, 3}, {false, kH, 2}}));
 }
 
-TEST(KvEventPrefixView, AHostBoundaryUnderADeviceParentIsOutOnTheHost) {
+TEST_CASE("KvEventPrefixView.AHostBoundaryUnderADeviceParentIsOutOnTheHost") {
     KvEventPrefixView view;
     const std::array mutations{Resident(2, 1, kOnHost), Resident(1, std::nullopt, kOnDevice)};
     // Under write-back the tiers hold complementary parts of one prefix.
-    EXPECT_EQ(Feed(view.ApplyMutations(mutations)),
-              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kD, 1}, {true, kH, 2}}));
+    CHECK(Feed(view.ApplyMutations(mutations)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kD, 1}, {true, kH, 2}}));
     // The Device stream stays closed on the Device: a Device child of a Host
     // parent is not out there, but is on no other medium either.
     const std::array child{Resident(3, 2, kOnDevice)};
-    EXPECT_TRUE(view.ApplyMutations(child).Empty());
+    CHECK(view.ApplyMutations(child).Empty());
 }
 
-TEST(KvEventPrefixView, AHostBoundaryWhoseParentIsOutNowhereIsNotOut) {
+TEST_CASE("KvEventPrefixView.AHostBoundaryWhoseParentIsOutNowhereIsNotOut") {
     KvEventPrefixView view;
     // The Device parent is out on no stream: its own parent is on the Host
     // only, so the Device stream cannot hold it, and it is not on the Host.
     const std::array chain{Resident(1, std::nullopt, kOnHost), Resident(2, 1, kOnDevice), Resident(3, 2, kOnHost)};
-    EXPECT_EQ(Feed(view.ApplyMutations(chain)),
-              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kH, 1}}));
+    CHECK(Feed(view.ApplyMutations(chain)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kH, 1}}));
     // Once the parent reaches the Host too, the child follows.
     const std::array copied{Resident(2, 1, kOnBoth)};
-    EXPECT_EQ(Feed(view.ApplyMutations(copied)),
-              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kH, 2}, {true, kH, 3}}));
+    CHECK(Feed(view.ApplyMutations(copied)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kH, 2}, {true, kH, 3}}));
 }
 
-TEST(KvEventPrefixView, AHostChainFollowsItsAncestorsOnEitherMedium) {
+TEST_CASE("KvEventPrefixView.AHostChainFollowsItsAncestorsOnEitherMedium") {
     KvEventPrefixView view;
     const std::array initial{Resident(1, std::nullopt, kOnDevice), Resident(2, 1, kOnHost), Resident(3, 2, kOnHost)};
-    EXPECT_EQ(Feed(view.ApplyMutations(initial)).size(), 3u);
+    CHECK(Feed(view.ApplyMutations(initial)).size() == 3u);
     // The root leaves both media: its Host descendants are no longer reachable.
     const std::array root_gone{Gone(1)};
-    EXPECT_EQ(Feed(view.ApplyMutations(root_gone)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
-                                                        {false, kH, 3}, {false, kH, 2}, {false, kD, 1}}));
+    CHECK(Feed(view.ApplyMutations(root_gone)) == (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
+                                                      {false, kH, 3}, {false, kH, 2}, {false, kD, 1}}));
     // It comes back on the Host: the chain is out on the Host again.
     const std::array root_back{Resident(1, std::nullopt, kOnHost)};
-    EXPECT_EQ(Feed(view.ApplyMutations(root_back)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
-                                                        {true, kH, 1}, {true, kH, 2}, {true, kH, 3}}));
+    CHECK(Feed(view.ApplyMutations(root_back)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kH, 1}, {true, kH, 2}, {true, kH, 3}}));
 }
 
-TEST(KvEventPrefixView, AWriteBackMovesABoundaryFromOneStreamToTheOther) {
+TEST_CASE("KvEventPrefixView.AWriteBackMovesABoundaryFromOneStreamToTheOther") {
     KvEventPrefixView view;
     const std::array cached{Resident(1, std::nullopt, kOnDevice), Resident(2, 1, kOnDevice)};
-    EXPECT_EQ(Feed(view.ApplyMutations(cached)).size(), 2u);
+    CHECK(Feed(view.ApplyMutations(cached)).size() == 2u);
     // Write-through: both media at once, two events for one boundary.
     const std::array copied{Resident(2, 1, kOnBoth)};
-    EXPECT_EQ(Feed(view.ApplyMutations(copied)),
-              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kH, 2}}));
+    CHECK(Feed(view.ApplyMutations(copied)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kH, 2}}));
     // The Device copy leaves: removals come first, leaf-first.
     const std::array evicted{Resident(2, 1, kOnHost), Resident(1, std::nullopt, kOnHost)};
-    EXPECT_EQ(Feed(view.ApplyMutations(evicted)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
-                                                      {false, kD, 2}, {false, kD, 1}, {true, kH, 1}}));
-    EXPECT_THROW(view.ApplyMutations(std::array{KvEventMutation{4, Descriptor(4, std::nullopt), {}}}),
-                 std::invalid_argument)
-        << "a stored boundary names where it is resident";
+    CHECK(Feed(view.ApplyMutations(evicted)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kD, 2}, {false, kD, 1}, {true, kH, 1}}));
+    {
+        INFO("a stored boundary names where it is resident");
+        CHECK_THROWS_AS(view.ApplyMutations(std::array{KvEventMutation{4, Descriptor(4, std::nullopt), {}}}),
+                        std::invalid_argument);
+    }
 }
 
-TEST(KvEventPrefixView, SparseMutationsEmitOnlyFinalVisibilityChanges) {
+TEST_CASE("KvEventPrefixView.SparseMutationsEmitOnlyFinalVisibilityChanges") {
     KvEventPrefixView view;
     const std::array initial{Resident(1, std::nullopt, kOnDevice), Resident(2, 1, kOnDevice)};
-    ASSERT_EQ(view.ApplyMutations(initial).Size(), 2u);
+    REQUIRE(view.ApplyMutations(initial).Size() == 2u);
     // The new leaf can be visited before the root's withdrawal reaches it
     // through the unchanged middle page.
     const std::array withdraw{Gone(1), Resident(3, 2, kOnHost), Resident(3, 2, kOnDisk)};
-    EXPECT_EQ(Feed(view.ApplyMutations(withdraw)),
-              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kD, 2}, {false, kD, 1}}));
+    CHECK(Feed(view.ApplyMutations(withdraw)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kD, 2}, {false, kD, 1}}));
     const std::array restore{Resident(1, std::nullopt, kOnDevice)};
-    EXPECT_EQ(Feed(view.ApplyMutations(restore)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
-                                                      {true, kD, 1}, {true, kD, 2}, {true, kK, 3}}));
+    CHECK(Feed(view.ApplyMutations(restore)) ==
+          (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{true, kD, 1}, {true, kD, 2}, {true, kK, 3}}));
 }
 
-TEST(KvEventPrefixView, EmptyBatchAndSameRoundParentAndMultipleChildrenUpdateWithoutFullSubtreeWalk) {
+TEST_CASE("KvEventPrefixView.EmptyBatchAndSameRoundParentAndMultipleChildrenUpdateWithoutFullSubtreeWalk") {
     KvEventPrefixView view;
-    EXPECT_TRUE(view.ApplyMutations({}).Empty());
+    CHECK(view.ApplyMutations({}).Empty());
     constexpr std::array<bool, kNumKvEventMedia> kHostAndDisk{false, true, true};
     const std::array initial{
         Resident(1, std::nullopt, kOnHost),
@@ -181,7 +183,7 @@ TEST(KvEventPrefixView, EmptyBatchAndSameRoundParentAndMultipleChildrenUpdateWit
         Resident(3, 1, kOnHost),
         Resident(4, 2, kOnHost),
     };
-    ASSERT_EQ(view.ApplyMutations(initial).Size(), 4u);
+    REQUIRE(view.ApplyMutations(initial).Size() == 4u);
 
     // Parent 1 mutates from Host -> Host+Disk (device/any visibility unchanged,
     // so propagate_all is false), while sibling children 2 and 3 also mutate in
@@ -191,12 +193,12 @@ TEST(KvEventPrefixView, EmptyBatchAndSameRoundParentAndMultipleChildrenUpdateWit
         Resident(2, 1, kHostAndDisk),
         Resident(3, 1, kOnDisk),
     };
-    EXPECT_EQ(Feed(view.ApplyMutations(batch)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
-                                                    {false, kH, 3}, {true, kK, 1}, {true, kK, 2}, {true, kK, 3}}));
-    EXPECT_TRUE(view.ApplyMutations({}).Empty());
+    CHECK(Feed(view.ApplyMutations(batch)) == (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
+                                                  {false, kH, 3}, {true, kK, 1}, {true, kK, 2}, {true, kK, 3}}));
+    CHECK(view.ApplyMutations({}).Empty());
 }
 
-TEST(KvEventPrefixView, TheMediumSurvivesTheBatchColumns) {
+TEST_CASE("KvEventPrefixView.TheMediumSurvivesTheBatchColumns") {
     const std::vector<KvCacheEvent> events{
         KvBlockStoredEvent{
             .block_hashes = {7}, .parent_block_hash = 3, .token_ids = {1}, .block_size = 1, .medium = kH},
@@ -204,55 +206,58 @@ TEST(KvEventPrefixView, TheMediumSurvivesTheBatchColumns) {
         KvBlockRemovedEvent{.block_hashes = {5}},
     };
     const KvEventBatch batch = KvEventBatch::FromEvents(events);
-    EXPECT_EQ(std::vector<std::uint8_t>(batch.Media().begin(), batch.Media().end()),
-              (std::vector<std::uint8_t>{1, 1, 0}));
+    CHECK(std::vector<std::uint8_t>(batch.Media().begin(), batch.Media().end()) ==
+          (std::vector<std::uint8_t>{1, 1, 0}));
     const auto restored = batch.ToEvents();
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(restored[0]).medium, kH);
-    EXPECT_EQ(std::get<KvBlockRemovedEvent>(restored[1]).medium, kH);
-    EXPECT_EQ(std::get<KvBlockRemovedEvent>(restored[2]).medium, kD) << "the Device is the default";
+    CHECK(std::get<KvBlockStoredEvent>(restored[0]).medium == kH);
+    CHECK(std::get<KvBlockRemovedEvent>(restored[1]).medium == kH);
+    {
+        INFO("the Device is the default");
+        CHECK(std::get<KvBlockRemovedEvent>(restored[2]).medium == kD);
+    }
 }
 
-TEST(KvEventPrefixView, MiddleEvictionWithdrawsAndRestoresResidentDescendants) {
+TEST_CASE("KvEventPrefixView.MiddleEvictionWithdrawsAndRestoresResidentDescendants") {
     KvEventPrefixView view;
-    EXPECT_EQ(Hashes(view.Apply({Store(1, {}, {1, 2}), Store(2, 1, {3, 4}), Store(3, 2, {5, 6})}), true),
-              (std::vector<std::uint64_t>{1, 2, 3}));
-    EXPECT_EQ(Hashes(view.Apply({Remove(2)}), false), (std::vector<std::uint64_t>{3, 2}));
+    CHECK(Hashes(view.Apply({Store(1, {}, {1, 2}), Store(2, 1, {3, 4}), Store(3, 2, {5, 6})}), true) ==
+          (std::vector<std::uint64_t>{1, 2, 3}));
+    CHECK(Hashes(view.Apply({Remove(2)}), false) == (std::vector<std::uint64_t>{3, 2}));
     const auto restored = view.Apply({Store(2, 1, {3, 4})});
-    EXPECT_EQ(Hashes(restored, true), (std::vector<std::uint64_t>{2, 3}));
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(restored.back()).token_ids, (std::vector<std::int32_t>{5, 6}));
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(restored.back()).parent_block_hash, 2u);
-    EXPECT_EQ(Hashes(view.Apply({Store(4, 3, {7, 8})}), true), (std::vector<std::uint64_t>{4}));
+    CHECK(Hashes(restored, true) == (std::vector<std::uint64_t>{2, 3}));
+    CHECK(std::get<KvBlockStoredEvent>(restored.back()).token_ids == (std::vector<std::int32_t>{5, 6}));
+    CHECK(std::get<KvBlockStoredEvent>(restored.back()).parent_block_hash == 2u);
+    CHECK(Hashes(view.Apply({Store(4, 3, {7, 8})}), true) == (std::vector<std::uint64_t>{4}));
 }
 
-TEST(KvEventPrefixView, MissingAncestorHidesNewBranchesAndShortTailsUntilRestore) {
+TEST_CASE("KvEventPrefixView.MissingAncestorHidesNewBranchesAndShortTailsUntilRestore") {
     KvEventPrefixView view;
     view.Apply({Store(1, {}, {1, 2}), Store(2, 1, {3, 4}), Store(3, 2, {5})});
-    EXPECT_EQ(Hashes(view.Apply({Remove(1)}), false), (std::vector<std::uint64_t>{3, 2, 1}));
-    EXPECT_TRUE(view.Apply({Store(4, 2, {6, 7}), Remove(3)}).empty());
-    EXPECT_EQ(Hashes(view.Apply({Store(1, {}, {1, 2})}), true), (std::vector<std::uint64_t>{1, 2, 4}));
+    CHECK(Hashes(view.Apply({Remove(1)}), false) == (std::vector<std::uint64_t>{3, 2, 1}));
+    CHECK(view.Apply({Store(4, 2, {6, 7}), Remove(3)}).empty());
+    CHECK(Hashes(view.Apply({Store(1, {}, {1, 2})}), true) == (std::vector<std::uint64_t>{1, 2, 4}));
     const auto tail = view.Apply({Store(3, 2, {5})});
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(tail.front()).token_ids, (std::vector<std::int32_t>{5}));
+    CHECK(std::get<KvBlockStoredEvent>(tail.front()).token_ids == (std::vector<std::int32_t>{5}));
 }
 
-TEST(KvEventPrefixView, CoalescesNetChangesAndWaitsForEveryMissingAncestor) {
+TEST_CASE("KvEventPrefixView.CoalescesNetChangesAndWaitsForEveryMissingAncestor") {
     KvEventPrefixView view;
     view.Apply({Store(1, {}, {1, 2}), Store(2, 1, {3, 4}), Store(3, 2, {5, 6})});
-    EXPECT_TRUE(view.Apply({Remove(2), Store(2, 1, {3, 4})}).empty());
-    EXPECT_EQ(Hashes(view.Apply({Remove(1), Remove(2)}), false), (std::vector<std::uint64_t>{3, 2, 1}));
-    EXPECT_TRUE(view.Apply({Store(2, 1, {3, 4})}).empty());
-    EXPECT_EQ(Hashes(view.Apply({Store(1, {}, {1, 2})}), true), (std::vector<std::uint64_t>{1, 2, 3}));
+    CHECK(view.Apply({Remove(2), Store(2, 1, {3, 4})}).empty());
+    CHECK(Hashes(view.Apply({Remove(1), Remove(2)}), false) == (std::vector<std::uint64_t>{3, 2, 1}));
+    CHECK(view.Apply({Store(2, 1, {3, 4})}).empty());
+    CHECK(Hashes(view.Apply({Store(1, {}, {1, 2})}), true) == (std::vector<std::uint64_t>{1, 2, 3}));
 }
 
-TEST(KvEventPrefixView, AcceptsChildrenBeforeParentsAndForgetsFullyRemovedChains) {
+TEST_CASE("KvEventPrefixView.AcceptsChildrenBeforeParentsAndForgetsFullyRemovedChains") {
     KvEventPrefixView view;
-    EXPECT_TRUE(view.Apply({Store(3, 2, {5, 6})}).empty());
-    EXPECT_TRUE(view.Apply({Store(2, 1, {3, 4})}).empty());
-    EXPECT_EQ(Hashes(view.Apply({Store(1, {}, {1, 2})}), true), (std::vector<std::uint64_t>{1, 2, 3}));
-    EXPECT_EQ(Hashes(view.Apply({Remove(1), Remove(2), Remove(3)}), false), (std::vector<std::uint64_t>{3, 2, 1}));
-    EXPECT_TRUE(view.Apply({Remove(3)}).empty());
-    EXPECT_EQ(Hashes(view.Apply({Store(1, {}, {1, 2})}), true), (std::vector<std::uint64_t>{1}));
+    CHECK(view.Apply({Store(3, 2, {5, 6})}).empty());
+    CHECK(view.Apply({Store(2, 1, {3, 4})}).empty());
+    CHECK(Hashes(view.Apply({Store(1, {}, {1, 2})}), true) == (std::vector<std::uint64_t>{1, 2, 3}));
+    CHECK(Hashes(view.Apply({Remove(1), Remove(2), Remove(3)}), false) == (std::vector<std::uint64_t>{3, 2, 1}));
+    CHECK(view.Apply({Remove(3)}).empty());
+    CHECK(Hashes(view.Apply({Store(1, {}, {1, 2})}), true) == (std::vector<std::uint64_t>{1}));
 }
-TEST(KvEventPrefixView, RandomBatchesMatchResidentAncestorClosure) {
+TEST_CASE("KvEventPrefixView.RandomBatchesMatchResidentAncestorClosure") {
     KvEventPrefixView view;
     std::array<bool, 64> resident{};
     std::set<std::uint64_t> visible;
@@ -272,24 +277,27 @@ TEST(KvEventPrefixView, RandomBatchesMatchResidentAncestorClosure) {
         for (const auto& event : view.Apply(std::move(batch))) {
             if (const auto* stored = std::get_if<KvBlockStoredEvent>(&event)) {
                 if (stored->parent_block_hash) {
-                    EXPECT_TRUE(visible.contains(*stored->parent_block_hash));
+                    CHECK(visible.contains(*stored->parent_block_hash));
                 }
-                EXPECT_TRUE(visible.insert(stored->block_hashes.front()).second);
+                CHECK(visible.insert(stored->block_hashes.front()).second);
             } else {
                 const auto hash = std::get<KvBlockRemovedEvent>(event).block_hashes.front();
-                EXPECT_FALSE(visible.contains(hash * 2));
-                EXPECT_FALSE(visible.contains(hash * 2 + 1));
-                EXPECT_EQ(visible.erase(hash), 1u);
+                CHECK_FALSE(visible.contains(hash * 2));
+                CHECK_FALSE(visible.contains(hash * 2 + 1));
+                CHECK(visible.erase(hash) == 1u);
             }
         }
         std::set<std::uint64_t> expected;
         for (std::uint64_t hash = 1; hash < resident.size(); ++hash) {
             if (resident[hash] && (hash == 1 || expected.contains(hash / 2))) expected.insert(hash);
         }
-        EXPECT_EQ(visible, expected) << "batch " << step;
+        {
+            INFO("batch " << step);
+            CHECK(visible == expected);
+        }
     }
 }
-TEST(KvEventBatch, PreservesMultiHashPayloadsParentZeroAndEmptyBatches) {
+TEST_CASE("KvEventBatch.PreservesMultiHashPayloadsParentZeroAndEmptyBatches") {
     const std::vector<KvCacheEvent> original{
         KvBlockStoredEvent{.block_hashes = {0, std::numeric_limits<std::uint64_t>::max()},
                            .parent_block_hash = 0,
@@ -298,19 +306,19 @@ TEST(KvEventBatch, PreservesMultiHashPayloadsParentZeroAndEmptyBatches) {
         KvBlockRemovedEvent{.block_hashes = {17, 29}}};
     const auto batch = KvEventBatch::FromEvents(original);
     const auto restored = batch.ToEvents();
-    ASSERT_EQ(restored.size(), 2u);
+    REQUIRE(restored.size() == 2u);
     const auto& stored = std::get<KvBlockStoredEvent>(restored[0]);
-    EXPECT_EQ(stored.block_hashes, (std::vector<std::uint64_t>{0, std::numeric_limits<std::uint64_t>::max()}));
-    EXPECT_EQ(stored.parent_block_hash, 0u);
-    EXPECT_EQ(stored.token_ids, (std::vector<std::int32_t>{0, 2147483647}));
-    EXPECT_EQ(std::get<KvBlockRemovedEvent>(restored[1]).block_hashes, (std::vector<std::uint64_t>{17, 29}));
-    EXPECT_TRUE(KvEventBatch{}.ToEvents().empty());
+    CHECK(stored.block_hashes == (std::vector<std::uint64_t>{0, std::numeric_limits<std::uint64_t>::max()}));
+    CHECK(stored.parent_block_hash == 0u);
+    CHECK(stored.token_ids == (std::vector<std::int32_t>{0, 2147483647}));
+    CHECK(std::get<KvBlockRemovedEvent>(restored[1]).block_hashes == (std::vector<std::uint64_t>{17, 29}));
+    CHECK(KvEventBatch{}.ToEvents().empty());
     KvEventBatch empty;
-    EXPECT_THROW(empty.Reserve(std::numeric_limits<std::size_t>::max(), 0, 0), std::length_error);
-    EXPECT_TRUE(empty.Empty());
+    CHECK_THROWS_AS(empty.Reserve(std::numeric_limits<std::size_t>::max(), 0, 0), std::length_error);
+    CHECK(empty.Empty());
 }
 
-TEST(KvEventPrefixView, SnapshotsSurviveFurtherMutationsAndTheRoutingView) {
+TEST_CASE("KvEventPrefixView.SnapshotsSurviveFurtherMutationsAndTheRoutingView") {
     KvEventBatch snapshot;
     {
         KvEventPrefixView view;
@@ -319,12 +327,12 @@ TEST(KvEventPrefixView, SnapshotsSurviveFurtherMutationsAndTheRoutingView) {
         const std::array initial{KvEventMutation{2, child, {true, false}}, KvEventMutation{1, parent, {true, false}}};
         snapshot = view.ApplyMutations(initial);
         const std::array removed{KvEventMutation{1, {}, {}}, KvEventMutation{2, {}, {}}};
-        EXPECT_EQ(Hashes(view.ApplyMutations(removed).ToEvents(), false), (std::vector<std::uint64_t>{2, 1}));
+        CHECK(Hashes(view.ApplyMutations(removed).ToEvents(), false) == (std::vector<std::uint64_t>{2, 1}));
     }
     const auto events = snapshot.ToEvents();
-    EXPECT_EQ(Hashes(events, true), (std::vector<std::uint64_t>{1, 2}));
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(events[0]).token_ids, (std::vector<std::int32_t>{1, 2}));
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(events[1]).token_ids, (std::vector<std::int32_t>{3}));
+    CHECK(Hashes(events, true) == (std::vector<std::uint64_t>{1, 2}));
+    CHECK(std::get<KvBlockStoredEvent>(events[0]).token_ids == (std::vector<std::int32_t>{1, 2}));
+    CHECK(std::get<KvBlockStoredEvent>(events[1]).token_ids == (std::vector<std::int32_t>{3}));
 }
 
 class KvEventSnapshotTestSuite : public SchedulerTestSuite {
@@ -338,18 +346,19 @@ protected:
     }
 };
 
-TEST_F(KvEventSnapshotTestSuite, ADrainedBatchOwnsNoCacheOrRequestResources) {
+TEST_CASE_METHOD(scheduler_test::Prepared<KvEventSnapshotTestSuite>,
+                 "KvEventSnapshotTestSuite.ADrainedBatchOwnsNoCacheOrRequestResources") {
     Submit(RequestSpec{.request_id = "r", .tokens = {1, 2, 3, 4}});
     PlanOnce();
     SendForwardDone("r", {5});
     SendFinish("r");
     PlanOnce();
     const auto snapshot = scheduler_->DrainKvEventBatch();
-    ASSERT_EQ(snapshot.Size(), 2u);
-    EXPECT_TRUE(scheduler_->ClearCache());
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    REQUIRE(snapshot.Size() == 2u);
+    CHECK(scheduler_->ClearCache());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
     const auto removed = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_EQ(removed.size(), 2u);
+    REQUIRE(removed.size() == 2u);
 
     Submit(RequestSpec{.request_id = "r", .tokens = {11, 12, 13, 14}});
     PlanOnce();
@@ -357,15 +366,15 @@ TEST_F(KvEventSnapshotTestSuite, ADrainedBatchOwnsNoCacheOrRequestResources) {
     SendFinish("r");
     PlanOnce();
     scheduler_->DrainKvEventBatch();
-    EXPECT_TRUE(scheduler_->ClearCache());
+    CHECK(scheduler_->ClearCache());
     const auto before = snapshot.ToEvents();
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(before[0]).token_ids, (std::vector<std::int32_t>{1, 2}));
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(before[1]).token_ids, (std::vector<std::int32_t>{3, 4}));
+    CHECK(std::get<KvBlockStoredEvent>(before[0]).token_ids == (std::vector<std::int32_t>{1, 2}));
+    CHECK(std::get<KvBlockStoredEvent>(before[1]).token_ids == (std::vector<std::int32_t>{3, 4}));
 }
 
-TEST(KvEventPrefixView, LargeMultiChainBucketSortAndNodeReusePreserveExactOrder) {
+TEST_CASE("KvEventPrefixView.LargeMultiChainBucketSortAndNodeReusePreserveExactOrder") {
     KvEventPrefixView view;
-    EXPECT_TRUE(view.ApplyMutations({}).Empty());
+    CHECK(view.ApplyMutations({}).Empty());
 
     // 4 independent chains x 32 blocks = 128 blocks (>64 bucket-sort threshold),
     // inserted in reversed depth order with mixed media.
@@ -382,15 +391,18 @@ TEST(KvEventPrefixView, LargeMultiChainBucketSortAndNodeReusePreserveExactOrder)
         }
     }
     const auto stored_feed = Feed(view.ApplyMutations(stores));
-    ASSERT_EQ(stored_feed.size(), 192u);  // 2 Device-only chains (64) + 2 Device+Host chains (128).
+    REQUIRE(stored_feed.size() == 192u);  // 2 Device-only chains (64) + 2 Device+Host chains (128).
     // Verify strictly ascending (depth, medium, hash).
     for (std::size_t i = 1; i < stored_feed.size(); ++i) {
         const auto [s0, m0, h0] = stored_feed[i - 1];
         const auto [s1, m1, h1] = stored_feed[i];
-        EXPECT_TRUE(s0 && s1);
+        CHECK((s0 && s1));
         const auto key0 = std::tuple{h0 % 1000u, static_cast<std::uint8_t>(m0), h0};
         const auto key1 = std::tuple{h1 % 1000u, static_cast<std::uint8_t>(m1), h1};
-        EXPECT_LT(key0, key1) << "out-of-order stored event at index " << i;
+        {
+            INFO("out-of-order stored event at index " << i);
+            CHECK(key0 < key1);
+        }
     }
 
     // Remove all 4 roots: cascades 192 removals in strictly descending (depth, medium, hash),
@@ -403,21 +415,24 @@ TEST(KvEventPrefixView, LargeMultiChainBucketSortAndNodeReusePreserveExactOrder)
         }
     }
     const auto removed_feed = Feed(view.ApplyMutations(removals));
-    ASSERT_EQ(removed_feed.size(), 192u);
+    REQUIRE(removed_feed.size() == 192u);
     for (std::size_t i = 1; i < removed_feed.size(); ++i) {
         const auto [s0, m0, h0] = removed_feed[i - 1];
         const auto [s1, m1, h1] = removed_feed[i];
-        EXPECT_FALSE(s0 || s1);
+        CHECK_FALSE((s0 || s1));
         const auto key0 = std::tuple{h0 % 1000u, static_cast<std::uint8_t>(m0), h0};
         const auto key1 = std::tuple{h1 % 1000u, static_cast<std::uint8_t>(m1), h1};
-        EXPECT_GT(key0, key1) << "out-of-order removed event at index " << i;
+        {
+            INFO("out-of-order removed event at index " << i);
+            CHECK(key0 > key1);
+        }
     }
 
     // Re-insert into recycled freelist nodes and confirm identical output.
-    EXPECT_EQ(Feed(view.ApplyMutations(stores)), stored_feed);
+    CHECK(Feed(view.ApplyMutations(stores)) == stored_feed);
 }
 
-TEST(KvEventPrefixView, DeepSparseAndDeepDenseBatchesPreserveExactOrder) {
+TEST_CASE("KvEventPrefixView.DeepSparseAndDeepDenseBatchesPreserveExactOrder") {
     KvEventPrefixView view;
     // Build a deep Device spine covering depths 0..=16448 plus 2 extra sibling
     // branches at depth 16384 to exercise (depth, medium, hash) tie-breaking.
@@ -433,7 +448,7 @@ TEST(KvEventPrefixView, DeepSparseAndDeepDenseBatchesPreserveExactOrder) {
     }
     spine.push_back(Resident(kSiblingA, 16384u, kOnDevice));
     spine.push_back(Resident(kSiblingB, 16384u, kOnDevice));
-    ASSERT_EQ(view.ApplyMutations(spine).Size(), static_cast<std::size_t>(kSpineLen + 2));
+    REQUIRE(view.ApplyMutations(spine).Size() == static_cast<std::size_t>(kSpineLen + 2));
 
     const auto depth_of = [](std::uint64_t hash) noexcept -> std::uint64_t {
         return (hash == kSiblingA || hash == kSiblingB) ? 16384u : (hash - 1u);
@@ -462,24 +477,30 @@ TEST(KvEventPrefixView, DeepSparseAndDeepDenseBatchesPreserveExactOrder) {
         sparse_del.push_back(Resident(hash, parent, kOnDevice));
     }
     const auto sparse_stored = Feed(view.ApplyMutations(sparse_add));
-    ASSERT_EQ(sparse_stored.size(), 67u);
+    REQUIRE(sparse_stored.size() == 67u);
     for (std::size_t i = 1; i < sparse_stored.size(); ++i) {
         const auto [s0, m0, h0] = sparse_stored[i - 1];
         const auto [s1, m1, h1] = sparse_stored[i];
-        EXPECT_TRUE(s0 && s1);
+        CHECK((s0 && s1));
         const auto key0 = std::tuple{depth_of(h0), static_cast<std::uint8_t>(m0), h0};
         const auto key1 = std::tuple{depth_of(h1), static_cast<std::uint8_t>(m1), h1};
-        EXPECT_LT(key0, key1) << "out-of-order deep sparse stored event at index " << i;
+        {
+            INFO("out-of-order deep sparse stored event at index " << i);
+            CHECK(key0 < key1);
+        }
     }
     const auto sparse_removed = Feed(view.ApplyMutations(sparse_del));
-    ASSERT_EQ(sparse_removed.size(), 67u);
+    REQUIRE(sparse_removed.size() == 67u);
     for (std::size_t i = 1; i < sparse_removed.size(); ++i) {
         const auto [s0, m0, h0] = sparse_removed[i - 1];
         const auto [s1, m1, h1] = sparse_removed[i];
-        EXPECT_FALSE(s0 || s1);
+        CHECK_FALSE((s0 || s1));
         const auto key0 = std::tuple{depth_of(h0), static_cast<std::uint8_t>(m0), h0};
         const auto key1 = std::tuple{depth_of(h1), static_cast<std::uint8_t>(m1), h1};
-        EXPECT_GT(key0, key1) << "out-of-order deep sparse removed event at index " << i;
+        {
+            INFO("out-of-order deep sparse removed event at index " << i);
+            CHECK(key0 > key1);
+        }
     }
 
     // 2) Deep dense batch: 67 events at contiguous depths 16384..=16448 plus
@@ -502,43 +523,51 @@ TEST(KvEventPrefixView, DeepSparseAndDeepDenseBatchesPreserveExactOrder) {
         dense_del.push_back(Resident(hash, hash - 1u, kOnDevice));
     }
     const auto dense_stored = Feed(view.ApplyMutations(dense_add));
-    ASSERT_EQ(dense_stored.size(), 67u);
+    REQUIRE(dense_stored.size() == 67u);
     for (std::size_t i = 1; i < dense_stored.size(); ++i) {
         const auto [s0, m0, h0] = dense_stored[i - 1];
         const auto [s1, m1, h1] = dense_stored[i];
-        EXPECT_TRUE(s0 && s1);
+        CHECK((s0 && s1));
         const auto key0 = std::tuple{depth_of(h0), static_cast<std::uint8_t>(m0), h0};
         const auto key1 = std::tuple{depth_of(h1), static_cast<std::uint8_t>(m1), h1};
-        EXPECT_LT(key0, key1) << "out-of-order deep dense stored event at index " << i;
+        {
+            INFO("out-of-order deep dense stored event at index " << i);
+            CHECK(key0 < key1);
+        }
     }
     const auto dense_removed = Feed(view.ApplyMutations(dense_del));
-    ASSERT_EQ(dense_removed.size(), 67u);
+    REQUIRE(dense_removed.size() == 67u);
     for (std::size_t i = 1; i < dense_removed.size(); ++i) {
         const auto [s0, m0, h0] = dense_removed[i - 1];
         const auto [s1, m1, h1] = dense_removed[i];
-        EXPECT_FALSE(s0 || s1);
+        CHECK_FALSE((s0 || s1));
         const auto key0 = std::tuple{depth_of(h0), static_cast<std::uint8_t>(m0), h0};
         const auto key1 = std::tuple{depth_of(h1), static_cast<std::uint8_t>(m1), h1};
-        EXPECT_GT(key0, key1) << "out-of-order deep dense removed event at index " << i;
+        {
+            INFO("out-of-order deep dense removed event at index " << i);
+            CHECK(key0 > key1);
+        }
     }
 }
 
-TEST_F(KvEventSnapshotTestSuite, ColdFirstChunkAdmissionEmitsNoEventsUntilPublication) {
+TEST_CASE_METHOD(scheduler_test::Prepared<KvEventSnapshotTestSuite>,
+                 "KvEventSnapshotTestSuite.ColdFirstChunkAdmissionEmitsNoEventsUntilPublication") {
     Submit(RequestSpec{.request_id = "cold", .tokens = {10, 11, 12, 13, 14, 15, 16, 17}});
     PlanOnce();
     // Cold first chunk should not produce any KV events before forward completion publishes pages.
-    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+    CHECK(scheduler_->DrainKvEventBatch().Empty());
     SendForwardDone("cold", {18});
     SendFinish("cold");
     PlanOnce();
     const auto stored = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_EQ(stored.size(), 4u);
+    REQUIRE(stored.size() == 4u);
     for (const auto& event : stored) {
-        EXPECT_TRUE(std::holds_alternative<KvBlockStoredEvent>(event));
+        CHECK(std::holds_alternative<KvBlockStoredEvent>(event));
     }
 }
 
-TEST_F(KvEventSnapshotTestSuite, WarmPrefixHitAndTailSeedParentHashWithoutRehashingPrefix) {
+TEST_CASE_METHOD(scheduler_test::Prepared<KvEventSnapshotTestSuite>,
+                 "KvEventSnapshotTestSuite.WarmPrefixHitAndTailSeedParentHashWithoutRehashingPrefix") {
     // Seed a 2-page prefix (4 tokens).
     Submit(RequestSpec{.request_id = "seed", .tokens = {10, 11, 12, 13}});
     PlanOnce();
@@ -546,43 +575,43 @@ TEST_F(KvEventSnapshotTestSuite, WarmPrefixHitAndTailSeedParentHashWithoutRehash
     SendFinish("seed");
     PlanOnce();
     const auto seed_events = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_EQ(seed_events.size(), 2u);
+    REQUIRE(seed_events.size() == 2u);
     const std::uint64_t h0 = HashKvBlock(std::vector<std::int32_t>{10, 11}, std::nullopt);
     const std::uint64_t h1 = HashKvBlock(std::vector<std::int32_t>{12, 13}, h0);
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(seed_events[0]).block_hashes, std::vector<std::uint64_t>{h0});
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(seed_events[1]).block_hashes, std::vector<std::uint64_t>{h1});
+    CHECK(std::get<KvBlockStoredEvent>(seed_events[0]).block_hashes == std::vector<std::uint64_t>{h0});
+    CHECK(std::get<KvBlockStoredEvent>(seed_events[1]).block_hashes == std::vector<std::uint64_t>{h1});
 
     // Second request hits the cached 2-page prefix and extends by 2 pages + 1 tail token on decode.
     Submit(RequestSpec{.request_id = "ext", .tokens = {10, 11, 12, 13, 14, 15, 16, 17}});
     PlanOnce();
-    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+    CHECK(scheduler_->DrainKvEventBatch().Empty());
     SendForwardDone("ext", {18});
     PlanOnce();
     // First decode step publishes prompt pages 2 and 3 (seeded from cached page 1).
     const auto ext_events = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_EQ(ext_events.size(), 2u);
+    REQUIRE(ext_events.size() == 2u);
     const std::uint64_t h2 = HashKvBlock(std::vector<std::int32_t>{14, 15}, h1);
     const std::uint64_t h3 = HashKvBlock(std::vector<std::int32_t>{16, 17}, h2);
     const auto& ev2 = std::get<KvBlockStoredEvent>(ext_events[0]);
     const auto& ev3 = std::get<KvBlockStoredEvent>(ext_events[1]);
-    EXPECT_EQ(ev2.block_hashes, std::vector<std::uint64_t>{h2});
-    EXPECT_EQ(ev2.parent_block_hash, std::optional<std::uint64_t>{h1});
-    EXPECT_EQ(ev3.block_hashes, std::vector<std::uint64_t>{h3});
-    EXPECT_EQ(ev3.parent_block_hash, std::optional<std::uint64_t>{h2});
+    CHECK(ev2.block_hashes == std::vector<std::uint64_t>{h2});
+    CHECK(ev2.parent_block_hash == std::optional<std::uint64_t>{h1});
+    CHECK(ev3.block_hashes == std::vector<std::uint64_t>{h3});
+    CHECK(ev3.parent_block_hash == std::optional<std::uint64_t>{h2});
 
     // Finish after one decode step publishes the 1-token tail seeded from h3.
     SendForwardDone("ext", {19});
     SendFinish("ext");
     PlanOnce();
     const auto tail_events = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_EQ(tail_events.size(), 1u);
+    REQUIRE(tail_events.size() == 1u);
     const std::uint64_t h_tail = HashKvBlock(std::vector<std::int32_t>{18}, h3);
     const auto& ev_tail = std::get<KvBlockStoredEvent>(tail_events[0]);
-    EXPECT_EQ(ev_tail.block_hashes, std::vector<std::uint64_t>{h_tail});
-    EXPECT_EQ(ev_tail.parent_block_hash, std::optional<std::uint64_t>{h3});
+    CHECK(ev_tail.block_hashes == std::vector<std::uint64_t>{h_tail});
+    CHECK(ev_tail.parent_block_hash == std::optional<std::uint64_t>{h3});
 }
 
-TEST(FlatPointerIndex, ReserveRejectsUnrepresentableCapacity) {
+TEST_CASE("FlatPointerIndex.ReserveRejectsUnrepresentableCapacity") {
     struct Entry {
         int key;
     };
@@ -590,15 +619,15 @@ TEST(FlatPointerIndex, ReserveRejectsUnrepresentableCapacity) {
         int operator()(const Entry* e) const noexcept { return e->key; }
     };
     FlatPointerIndex<const Entry*, int, KeyOfEntry, std::hash<int>> index{nullptr};
-    EXPECT_THROW(index.Reserve(std::numeric_limits<std::size_t>::max()), std::length_error);
-    EXPECT_TRUE(index.empty());
+    CHECK_THROWS_AS(index.Reserve(std::numeric_limits<std::size_t>::max()), std::length_error);
+    CHECK(index.empty());
     Entry a{42};
     index.Reserve(8);
-    EXPECT_TRUE(index.FindOrInsert(42, [&]() { return &a; }).second);
-    EXPECT_EQ(index.Find(42), &a);
+    CHECK(index.FindOrInsert(42, [&]() { return &a; }).second);
+    CHECK(index.Find(42) == &a);
 }
 
-TEST(FlatPointerIndex, MoveResetsMovedFromSizeAndAllowsReuse) {
+TEST_CASE("FlatPointerIndex.MoveResetsMovedFromSizeAndAllowsReuse") {
     struct Entry {
         int key;
     };
@@ -610,41 +639,44 @@ TEST(FlatPointerIndex, MoveResetsMovedFromSizeAndAllowsReuse) {
 
     FlatPointerIndex<const Entry*, int, KeyOfEntry, std::hash<int>> a{nullptr};
     for (int i = 0; i < 100; ++i) {
-        ASSERT_TRUE(a.FindOrInsert(i, [&]() { return &entries[static_cast<std::size_t>(i)]; }).second);
+        REQUIRE(a.FindOrInsert(i, [&]() { return &entries[static_cast<std::size_t>(i)]; }).second);
     }
-    ASSERT_EQ(a.size(), 100u);
+    REQUIRE(a.size() == 100u);
 
     // Move construction must leave moved-from `a` empty with size 0.
     FlatPointerIndex<const Entry*, int, KeyOfEntry, std::hash<int>> b{std::move(a)};
-    EXPECT_EQ(b.size(), 100u);
-    EXPECT_EQ(b.Find(77), &entries[77]);
+    CHECK(b.size() == 100u);
+    CHECK(b.Find(77) == &entries[77]);
     // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
-    EXPECT_EQ(a.size(), 0u);
-    EXPECT_TRUE(a.empty());
-    EXPECT_EQ(a.Find(77), nullptr);
+    const auto size_after_move = a.size();
+    CHECK(size_after_move == 0u);
+    CHECK(a.empty());
+    CHECK(a.Find(77) == nullptr);
 
     // Reuse moved-from `a` and verify exact size tracking.
-    ASSERT_TRUE(a.FindOrInsert(5, [&]() { return &entries[5]; }).second);
-    EXPECT_EQ(a.size(), 1u);
-    EXPECT_EQ(a.Find(5), &entries[5]);
+    REQUIRE(a.FindOrInsert(5, [&]() { return &entries[5]; }).second);
+    CHECK(a.size() == 1u);
+    CHECK(a.Find(5) == &entries[5]);
 
     // Move assignment must also reset moved-from `b` to size 0 and allow reuse.
     a = std::move(b);
-    EXPECT_EQ(a.size(), 100u);
-    EXPECT_EQ(a.Find(42), &entries[42]);
+    CHECK(a.size() == 100u);
+    CHECK(a.Find(42) == &entries[42]);
     // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
-    EXPECT_EQ(b.size(), 0u);
-    EXPECT_TRUE(b.empty());
-    EXPECT_EQ(b.Find(42), nullptr);
+    const auto size_after_assignment = b.size();
+    CHECK(size_after_assignment == 0u);
+    CHECK(b.empty());
+    CHECK(b.Find(42) == nullptr);
 
-    ASSERT_TRUE(b.FindOrInsert(9, [&]() { return &entries[9]; }).second);
-    EXPECT_EQ(b.size(), 1u);
-    EXPECT_EQ(b.ExtractObject(9, entries[9]), &entries[9]);
-    EXPECT_EQ(b.size(), 0u);
-    EXPECT_TRUE(b.empty());
+    REQUIRE(b.FindOrInsert(9, [&]() { return &entries[9]; }).second);
+    CHECK(b.size() == 1u);
+    CHECK(b.ExtractObject(9, entries[9]) == &entries[9]);
+    const auto size_after_extract = b.size();
+    CHECK(size_after_extract == 0u);
+    CHECK(b.empty());
 }
 
-TEST(KvEventPrefixView, MoveConstructAndMoveAssignSupportReuse) {
+TEST_CASE("KvEventPrefixView.MoveConstructAndMoveAssignSupportReuse") {
     using EventList = std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>;
     KvEventPrefixView src;
     std::vector<KvEventMutation> init;
@@ -652,43 +684,43 @@ TEST(KvEventPrefixView, MoveConstructAndMoveAssignSupportReuse) {
     for (std::uint64_t h = 1; h <= 32; ++h) {
         init.push_back(Resident(h, h == 1 ? std::nullopt : std::optional<std::uint64_t>{h - 1}, kOnDevice));
     }
-    ASSERT_EQ(src.ApplyMutations(init).Size(), 32u);
+    REQUIRE(src.ApplyMutations(init).Size() == 32u);
 
     // Move-construct into `moved`, then reuse `src` for a fresh independent tree.
     KvEventPrefixView moved{std::move(src)};
     const auto moved_evict = Feed(moved.ApplyMutations(std::vector<KvEventMutation>{Gone(32)}));
-    EXPECT_EQ(moved_evict, (EventList{{false, KvEventMedium::kDevice, 32}}));
+    CHECK(moved_evict == (EventList{{false, KvEventMedium::kDevice, 32}}));
 
     // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     const auto reused_store = Feed(src.ApplyMutations(std::vector<KvEventMutation>{
         Resident(500, std::nullopt, kOnDevice),
         Resident(501, 500, kOnDevice),
     }));
-    EXPECT_EQ(reused_store, (EventList{
-                                {true, KvEventMedium::kDevice, 500},
-                                {true, KvEventMedium::kDevice, 501},
-                            }));
+    CHECK(reused_store == (EventList{
+                              {true, KvEventMedium::kDevice, 500},
+                              {true, KvEventMedium::kDevice, 501},
+                          }));
     const auto reused_evict = Feed(src.ApplyMutations(std::vector<KvEventMutation>{Gone(500)}));
-    EXPECT_EQ(reused_evict, (EventList{
-                                {false, KvEventMedium::kDevice, 501},
-                                {false, KvEventMedium::kDevice, 500},
-                            }));
+    CHECK(reused_evict == (EventList{
+                              {false, KvEventMedium::kDevice, 501},
+                              {false, KvEventMedium::kDevice, 500},
+                          }));
 
     // Move-assign `moved` into `target`, then reuse `moved` for another fresh tree.
     KvEventPrefixView target;
-    ASSERT_EQ(target.ApplyMutations(std::vector<KvEventMutation>{Resident(900, std::nullopt, kOnDevice)}).Size(), 1u);
+    REQUIRE(target.ApplyMutations(std::vector<KvEventMutation>{Resident(900, std::nullopt, kOnDevice)}).Size() == 1u);
     target = std::move(moved);
     const auto target_evict = Feed(target.ApplyMutations(std::vector<KvEventMutation>{Gone(31)}));
-    EXPECT_EQ(target_evict, (EventList{{false, KvEventMedium::kDevice, 31}}));
+    CHECK(target_evict == (EventList{{false, KvEventMedium::kDevice, 31}}));
 
     // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     const auto moved_reused = Feed(moved.ApplyMutations(std::vector<KvEventMutation>{
         Resident(600, std::nullopt, kOnDevice),
     }));
-    EXPECT_EQ(moved_reused, (EventList{{true, KvEventMedium::kDevice, 600}}));
+    CHECK(moved_reused == (EventList{{true, KvEventMedium::kDevice, 600}}));
 }
 
-TEST(KvEventPrefixView, WideSingleDepthAndSkewedBatchesPreserveExactOrder) {
+TEST_CASE("KvEventPrefixView.WideSingleDepthAndSkewedBatchesPreserveExactOrder") {
     KvEventPrefixView view;
     // 1) Wide single-depth batch: 200 independent Device roots all at depth 0
     // (all_same_bucket fast path: direct hash-only sort without scatter).
@@ -702,20 +734,20 @@ TEST(KvEventPrefixView, WideSingleDepthAndSkewedBatchesPreserveExactOrder) {
         wide_del.push_back(Gone(hash));
     }
     const auto wide_stored = Feed(view.ApplyMutations(wide_add));
-    ASSERT_EQ(wide_stored.size(), 200u);
+    REQUIRE(wide_stored.size() == 200u);
     for (std::size_t i = 0; i < wide_stored.size(); ++i) {
         const auto [s, m, h] = wide_stored[i];
-        EXPECT_TRUE(s);
-        EXPECT_EQ(m, kD);
-        EXPECT_EQ(h, static_cast<std::uint64_t>(i + 1u));
+        CHECK(s);
+        CHECK(m == kD);
+        CHECK(h == static_cast<std::uint64_t>(i + 1u));
     }
     const auto wide_removed = Feed(view.ApplyMutations(wide_del));
-    ASSERT_EQ(wide_removed.size(), 200u);
+    REQUIRE(wide_removed.size() == 200u);
     for (std::size_t i = 0; i < wide_removed.size(); ++i) {
         const auto [s, m, h] = wide_removed[i];
-        EXPECT_FALSE(s);
-        EXPECT_EQ(m, kD);
-        EXPECT_EQ(h, static_cast<std::uint64_t>(200u - i));
+        CHECK_FALSE(s);
+        CHECK(m == kD);
+        CHECK(h == static_cast<std::uint64_t>(200u - i));
     }
 
     // 2) Skewed multi-depth batch: 180 Device roots at depth 0 + 12 Device
@@ -737,24 +769,30 @@ TEST(KvEventPrefixView, WideSingleDepthAndSkewedBatchesPreserveExactOrder) {
     }
     const auto skewed_depth = [](std::uint64_t hash) noexcept -> std::uint64_t { return hash >= 1000u ? 1u : 0u; };
     const auto skewed_stored = Feed(view.ApplyMutations(skewed_add));
-    ASSERT_EQ(skewed_stored.size(), 192u);
+    REQUIRE(skewed_stored.size() == 192u);
     for (std::size_t i = 1; i < skewed_stored.size(); ++i) {
         const auto [s0, m0, h0] = skewed_stored[i - 1];
         const auto [s1, m1, h1] = skewed_stored[i];
-        EXPECT_TRUE(s0 && s1);
+        CHECK((s0 && s1));
         const auto key0 = std::tuple{skewed_depth(h0), static_cast<std::uint8_t>(m0), h0};
         const auto key1 = std::tuple{skewed_depth(h1), static_cast<std::uint8_t>(m1), h1};
-        EXPECT_LT(key0, key1) << "out-of-order skewed stored event at index " << i;
+        {
+            INFO("out-of-order skewed stored event at index " << i);
+            CHECK(key0 < key1);
+        }
     }
     const auto skewed_removed = Feed(view.ApplyMutations(skewed_del));
-    ASSERT_EQ(skewed_removed.size(), 192u);
+    REQUIRE(skewed_removed.size() == 192u);
     for (std::size_t i = 1; i < skewed_removed.size(); ++i) {
         const auto [s0, m0, h0] = skewed_removed[i - 1];
         const auto [s1, m1, h1] = skewed_removed[i];
-        EXPECT_FALSE(s0 || s1);
+        CHECK_FALSE((s0 || s1));
         const auto key0 = std::tuple{skewed_depth(h0), static_cast<std::uint8_t>(m0), h0};
         const auto key1 = std::tuple{skewed_depth(h1), static_cast<std::uint8_t>(m1), h1};
-        EXPECT_GT(key0, key1) << "out-of-order skewed removed event at index " << i;
+        {
+            INFO("out-of-order skewed removed event at index " << i);
+            CHECK(key0 > key1);
+        }
     }
 }
 
@@ -798,7 +836,8 @@ protected:
     }
 };
 
-TEST_F(KvEventFullStateL3TestSuite, PartialL3ReadRestoresResidentUndescribedHostRootAtColdAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<KvEventFullStateL3TestSuite>,
+                 "KvEventFullStateL3TestSuite.PartialL3ReadRestoresResidentUndescribedHostRootAtColdAdmission") {
     // 1. Seed a 2-page root prefix [10, 11, 12, 13] and drain its initial Device+Host events.
     Submit(RequestSpec{.request_id = "seed", .tokens = {10, 11, 12, 13, 14}});
     PlanOnce();
@@ -807,18 +846,18 @@ TEST_F(KvEventFullStateL3TestSuite, PartialL3ReadRestoresResidentUndescribedHost
     const ExecutionPlan seed_finish = PlanOnce();
     AckWriteBacks(seed_finish);
     const auto seed_events = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_FALSE(seed_events.empty());
+    REQUIRE_FALSE(seed_events.empty());
 
     // 2. Evict all local Device and Host entries and drain the removals so the
     // root's local KV-event descriptor is dropped.
-    ASSERT_TRUE(scheduler_->ClearCache());
+    REQUIRE(scheduler_->ClearCache());
     const auto removed_events = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_FALSE(removed_events.empty());
+    REQUIRE_FALSE(removed_events.empty());
 
     // 3. Submit a new prompt sharing page 0 [10, 11] plus cold pages [20, 21, 22, 23, 24].
     const RequestSpec req{.request_id = "l3_partial", .tokens = {10, 11, 20, 21, 22, 23, 24}};
     const std::vector<std::string> hashes = scheduler_->PrefixHashesForTokens(req.tokens);
-    ASSERT_EQ(hashes.size(), 3u);
+    REQUIRE(hashes.size() == 3u);
     const std::string& root_hash = hashes[0];
     Submit(req);
 
@@ -833,7 +872,7 @@ TEST_F(KvEventFullStateL3TestSuite, PartialL3ReadRestoresResidentUndescribedHost
             if (const auto* storage = std::get_if<StorageOperation>(cache)) query_ops.push_back(*storage);
         }
     }
-    ASSERT_EQ(query_ops.size(), 1u);
+    REQUIRE(query_ops.size() == 1u);
     const auto& query = std::get<StorageQueryOperation>(query_ops.front());
     // Report only root page 0 (Full + State) as present in L3.
     std::vector<std::uint8_t> present;
@@ -853,9 +892,9 @@ TEST_F(KvEventFullStateL3TestSuite, PartialL3ReadRestoresResidentUndescribedHost
             if (const auto* storage = std::get_if<StorageOperation>(cache)) get_ops.push_back(*storage);
         }
     }
-    ASSERT_EQ(get_ops.size(), 1u);
+    REQUIRE(get_ops.size() == 1u);
     const auto& get = std::get<StorageGetOperation>(get_ops.front());
-    ASSERT_EQ(get.keys.size(), 2u);
+    REQUIRE(get.keys.size() == 2u);
 
     // Partial L3 GET completion: Full KV (group 0) succeeds and lands on Host,
     // while State checkpoint (group 1) fails so admission cannot resume on Host.
@@ -872,7 +911,7 @@ TEST_F(KvEventFullStateL3TestSuite, PartialL3ReadRestoresResidentUndescribedHost
     get_done.With(cache::StorageDone{get.op_id, get_success, /*retired=*/true, get_failures});
     scheduler_->Advance(std::move(get_done));
     // Before admission supplies the prompt tokens, the undescribed Host root emits nothing.
-    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+    CHECK(scheduler_->DrainKvEventBatch().Empty());
 
     // 4. Re-enable forward: the request finishes prefetch and is admitted cold
     // (hit_tokens == 0, no Host extension), yet the resident Host root MUST
@@ -883,22 +922,23 @@ TEST_F(KvEventFullStateL3TestSuite, PartialL3ReadRestoresResidentUndescribedHost
     scheduler_->Advance(std::move(tick2));
     const ExecutionPlan admit_plan = PlanOnce();
     const auto* fwd = FindForwardBatch(admit_plan);
-    ASSERT_NE(fwd, nullptr);
-    ASSERT_EQ(fwd->request_ids, std::vector<std::string>{"l3_partial"});
-    EXPECT_EQ(fwd->extend_prefix_lens.at(0), 0);
+    REQUIRE(fwd != nullptr);
+    REQUIRE(fwd->request_ids == std::vector<std::string>{"l3_partial"});
+    CHECK(fwd->extend_prefix_lens.at(0) == 0);
 
     const auto admission_events = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_EQ(admission_events.size(), 1u);
+    REQUIRE(admission_events.size() == 1u);
     const auto* host_stored = std::get_if<KvBlockStoredEvent>(&admission_events[0]);
-    ASSERT_NE(host_stored, nullptr);
-    EXPECT_EQ(host_stored->medium, KvEventMedium::kHost);
-    EXPECT_EQ(host_stored->block_hashes,
-              std::vector<std::uint64_t>{HashKvBlock(std::vector<std::int32_t>{10, 11}, std::nullopt)});
-    EXPECT_EQ(host_stored->parent_block_hash, std::nullopt);
-    EXPECT_EQ(host_stored->token_ids, (std::vector<std::int32_t>{10, 11}));
+    REQUIRE(host_stored != nullptr);
+    CHECK(host_stored->medium == KvEventMedium::kHost);
+    CHECK(host_stored->block_hashes ==
+          std::vector<std::uint64_t>{HashKvBlock(std::vector<std::int32_t>{10, 11}, std::nullopt)});
+    CHECK(host_stored->parent_block_hash == std::nullopt);
+    CHECK(host_stored->token_ids == (std::vector<std::int32_t>{10, 11}));
 }
 
-TEST_F(KvEventFullStateL3TestSuite, StateOnlyPartialL3ReadAllowsLaterHostStoreEventBeforeSecondAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<KvEventFullStateL3TestSuite>,
+                 "KvEventFullStateL3TestSuite.StateOnlyPartialL3ReadAllowsLaterHostStoreEventBeforeSecondAdmission") {
     // 1. Seed a 2-page root prefix [10, 11, 12, 13] and clear local caches so
     // the root's local KV-event descriptor is dropped.
     Submit(RequestSpec{.request_id = "seed", .tokens = {10, 11, 12, 13, 14}});
@@ -906,10 +946,10 @@ TEST_F(KvEventFullStateL3TestSuite, StateOnlyPartialL3ReadAllowsLaterHostStoreEv
     SendForwardDone("seed", {99});
     SendFinish("seed");
     AckWriteBacks(PlanOnce());
-    ASSERT_FALSE(scheduler_->DrainKvEventBatch().Empty());
+    REQUIRE_FALSE(scheduler_->DrainKvEventBatch().Empty());
 
-    ASSERT_TRUE(scheduler_->ClearCache());
-    ASSERT_FALSE(scheduler_->DrainKvEventBatch().Empty());
+    REQUIRE(scheduler_->ClearCache());
+    REQUIRE_FALSE(scheduler_->DrainKvEventBatch().Empty());
 
     // 2. Submit two prompts sharing root page 0 [10, 11] with distinct suffixes.
     const RequestSpec req_a{.request_id = "l3_state_a", .tokens = {10, 11, 20, 21, 22}};
@@ -952,12 +992,12 @@ TEST_F(KvEventFullStateL3TestSuite, StateOnlyPartialL3ReadAllowsLaterHostStoreEv
             }
         }
     }
-    ASSERT_EQ(gets.size(), 2u);
+    REQUIRE(gets.size() == 2u);
 
     // 3. Request A's GET lands ONLY State (group 1) on Host; Full KV (group 0) fails.
     {
         const auto& get_a = gets[0];
-        ASSERT_EQ(get_a.keys.size(), 2u);
+        REQUIRE(get_a.keys.size() == 2u);
         std::vector<std::uint8_t> ok(get_a.keys.size(), 0);
         std::vector<std::uint8_t> fail(get_a.keys.size(), 0);
         for (std::size_t i = 0; i < get_a.keys.size(); ++i) {
@@ -971,7 +1011,7 @@ TEST_F(KvEventFullStateL3TestSuite, StateOnlyPartialL3ReadAllowsLaterHostStoreEv
         done_a.With(cache::StorageDone{get_a.op_id, ok, /*retired=*/true, fail});
         scheduler_->Advance(std::move(done_a));
     }
-    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+    CHECK(scheduler_->DrainKvEventBatch().Empty());
 
     // 4. Admit Request A cold while Request B's GET is still in flight. A's
     // admission must register and retain the root descriptor because Host State
@@ -981,11 +1021,11 @@ TEST_F(KvEventFullStateL3TestSuite, StateOnlyPartialL3ReadAllowsLaterHostStoreEv
     scheduler_->Advance(std::move(tick2));
     const ExecutionPlan admit_a = PlanOnce();
     const auto* fwd_a = FindForwardBatch(admit_a);
-    ASSERT_NE(fwd_a, nullptr);
-    ASSERT_EQ(fwd_a->request_ids, std::vector<std::string>{"l3_state_a"});
-    EXPECT_EQ(fwd_a->extend_prefix_lens.at(0), 0);
+    REQUIRE(fwd_a != nullptr);
+    REQUIRE(fwd_a->request_ids == std::vector<std::string>{"l3_state_a"});
+    CHECK(fwd_a->extend_prefix_lens.at(0) == 0);
     // State-only Host residency is not yet host-publishable, so no event yet.
-    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+    CHECK(scheduler_->DrainKvEventBatch().Empty());
 
     // 5. Pause forwards and complete Request B's in-flight GET with Full KV
     // (group 0). Draining BEFORE B is admitted MUST emit Host BlockStored.
@@ -994,7 +1034,7 @@ TEST_F(KvEventFullStateL3TestSuite, StateOnlyPartialL3ReadAllowsLaterHostStoreEv
     scheduler_->Advance(std::move(tick3));
     {
         const auto& get_b = gets[1];
-        ASSERT_EQ(get_b.keys.size(), 2u);
+        REQUIRE(get_b.keys.size() == 2u);
         std::vector<std::uint8_t> ok(get_b.keys.size(), 0);
         std::vector<std::uint8_t> fail(get_b.keys.size(), 0);
         for (std::size_t i = 0; i < get_b.keys.size(); ++i) {
@@ -1010,14 +1050,14 @@ TEST_F(KvEventFullStateL3TestSuite, StateOnlyPartialL3ReadAllowsLaterHostStoreEv
     }
 
     const auto events = scheduler_->DrainKvEventBatch().ToEvents();
-    ASSERT_EQ(events.size(), 1u);
+    REQUIRE(events.size() == 1u);
     const auto* host_stored = std::get_if<KvBlockStoredEvent>(&events[0]);
-    ASSERT_NE(host_stored, nullptr);
-    EXPECT_EQ(host_stored->medium, KvEventMedium::kHost);
-    EXPECT_EQ(host_stored->block_hashes,
-              std::vector<std::uint64_t>{HashKvBlock(std::vector<std::int32_t>{10, 11}, std::nullopt)});
-    EXPECT_EQ(host_stored->parent_block_hash, std::nullopt);
-    EXPECT_EQ(host_stored->token_ids, (std::vector<std::int32_t>{10, 11}));
+    REQUIRE(host_stored != nullptr);
+    CHECK(host_stored->medium == KvEventMedium::kHost);
+    CHECK(host_stored->block_hashes ==
+          std::vector<std::uint64_t>{HashKvBlock(std::vector<std::int32_t>{10, 11}, std::nullopt)});
+    CHECK(host_stored->parent_block_hash == std::nullopt);
+    CHECK(host_stored->token_ids == (std::vector<std::int32_t>{10, 11}));
 }
 
 }  // namespace tokenspeed::test

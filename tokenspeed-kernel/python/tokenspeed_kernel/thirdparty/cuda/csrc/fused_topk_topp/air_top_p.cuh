@@ -208,9 +208,31 @@ __device__ void vectorizedProcess(size_t threadRank, size_t numThreads, T const*
         WideT const* inCast = reinterpret_cast<WideT const*>(in + skipCnt);
         IdxT const lenCast = (len - skipCnt) / itemsPerScalar;
         const int indexed = skipCnt == 0 ? len / VALUES_PER_WORD * VECTORS_PER_WORD : 0;
-        for (IdxT i = threadRank; i < lenCast; i += numThreads) {
-            if (active && i < indexed &&
-                !(active[i / VECTORS_PER_WORD] & (1u << ((i / 32) % 32)))) continue;
+        // One ballot covers 32 iterations of the warp's grid-stride loop.
+        // Bit k selects the group at base + k * stride, not group base + k.
+        IdxT i = threadRank;
+        if (active) {
+            const unsigned lane = threadIdx.x % 32;
+            const unsigned stride = numThreads / 32;
+            const unsigned groups = indexed / 32;
+            for (unsigned base = threadRank / 32; base < groups; base += 32 * stride) {
+                const unsigned group = base + lane * stride;
+                const bool keep = group < groups && (active[group / 32] & (1u << (group % 32)));
+                unsigned live = __ballot_sync(0xffffffff, keep);
+                while (live) {
+                    const unsigned j = (base + (__ffs(live) - 1) * stride) * 32 + lane;
+                    live &= live - 1;
+                    wide.scalar = inCast[j];
+#pragma unroll
+                    for (int k = 0; k < itemsPerScalar; ++k) {
+                        f(wide.array[k], j * itemsPerScalar + k);
+                    }
+                }
+            }
+            // Resume at this thread's first vector outside the complete bitmap words.
+            if (i < indexed) i += ceilDiv<IdxT>(indexed - i, numThreads) * numThreads;
+        }
+        for (; i < lenCast; i += numThreads) {
             wide.scalar = inCast[i];
             if (levels && i < indexed) {
                 // The leading bits of nonnegative FP32 probabilities encode
@@ -559,8 +581,8 @@ void launchRadixOnly(Counter<T>* counters, HisT<T>* histograms, IdxT* countHisto
     uint32_t blockNum = CalcAirTopPBlockNum<T>(batchSize, vocabSize, smCnt);
     const unsigned tiles = (vocabSize - 1) / (4 * BLOCK_SIZE) + 1;
     // Allow extra CTAs in the second full scan: boundary hits can be very
-    // uneven. Split each row at least twice when there are enough tiles.
-    const unsigned target = std::max(2, ceilDiv(8 * smCnt, batchSize));
+    // uneven. Target at least four CTAs per row when enough tiles are available.
+    const unsigned target = std::max(4, ceilDiv(8 * smCnt, batchSize));
     const unsigned refine = std::max(blockNum, std::min(tiles, target));
     launch(AirTopPRadixKernel<T, 0>, dim3(blockNum, batchSize), dim3(BLOCK_SIZE), 0,
            counters, histograms, countHistograms, buf1, buf2);

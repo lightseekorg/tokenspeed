@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "parameterized_test.h"
+#include <array>
 #include "integration_test_helper.h"
 
 #include <algorithm>
@@ -28,7 +30,7 @@
 namespace tokenspeed::test {
 namespace {
 
-class PrefillOrderTest : public SchedulerTestSuite, public ::testing::WithParamInterface<Role> {
+class PrefillOrderTest : public SchedulerTestSuite, public scheduler_test::Parameter<Role> {
 protected:
     SchedulerConfig MakeConfig() override {
         auto config = SchedulerTestSuite::MakeConfig();
@@ -90,7 +92,7 @@ protected:
         for (int round = 0; round < 16 && scheduler_->RequestTokenSize(request.request_id) != -1; ++round) {
             Land(PlanOnce());
         }
-        ASSERT_EQ(scheduler_->RequestTokenSize(request.request_id), -1);
+        REQUIRE(scheduler_->RequestTokenSize(request.request_id) == -1);
     }
 };
 
@@ -128,12 +130,6 @@ protected:
     }
 };
 
-INSTANTIATE_TEST_SUITE_P(PrefillRole, ShortPrefillYieldOrderTest, ::testing::Values(Role::kP));
-
-INSTANTIATE_TEST_SUITE_P(LocalRoles, PrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
-INSTANTIATE_TEST_SUITE_P(LocalRoles, ShortPrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
-INSTANTIATE_TEST_SUITE_P(LocalRoles, WaitRoundPrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
-
 class WaitTimePrefillOrderTest : public ShortPrefillOrderTest {
 protected:
     SchedulerConfig MakeConfig() override {
@@ -143,71 +139,77 @@ protected:
         return config;
     }
 };
-INSTANTIATE_TEST_SUITE_P(LocalRoles, WaitTimePrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
 
-TEST_P(WaitTimePrefillOrderTest, KeepsShortestFirstBeforeThreshold) {
+const auto kWaitTimePrefillOrderTestCases =
+    scheduler_test::NumberedCases<WaitTimePrefillOrderTest::ParamType>(std::array{Role::kP, Role::kFused});
+
+PARAMETERIZED_TEST_CASE(WaitTimePrefillOrderTest, KeepsShortestFirstBeforeThreshold, "LocalRoles") {
     Start({RequestSpec{.request_id = "long", .tokens = MakeTokens(512, 1000), .max_new_tokens = 1},
            RequestSpec{.request_id = "short", .tokens = MakeTokens(64, 2000), .max_new_tokens = 1}});
     SchedulerTestAccess::BackdateSubmission(*scheduler_, "long", 30);
-    EXPECT_EQ(RunPrefill(), (std::vector<std::string>{"short"}));
+    CHECK(RunPrefill() == (std::vector<std::string>{"short"}));
 }
 
-TEST_P(WaitTimePrefillOrderTest, OldestOverdueFirstEvenWhenMoreWorkRemains) {
+PARAMETERIZED_TEST_CASE(WaitTimePrefillOrderTest, OldestOverdueFirstEvenWhenMoreWorkRemains, "LocalRoles") {
     Start({RequestSpec{.request_id = "long", .tokens = MakeTokens(512, 1000), .max_new_tokens = 1},
            RequestSpec{.request_id = "mid", .tokens = MakeTokens(160, 2000), .max_new_tokens = 1},
            RequestSpec{.request_id = "fresh", .tokens = MakeTokens(64, 3000), .max_new_tokens = 1}});
     const auto wait_seconds = Config().short_prefill_wait_seconds;
     SchedulerTestAccess::BackdateSubmission(*scheduler_, "long", wait_seconds);
     SchedulerTestAccess::BackdateSubmission(*scheduler_, "mid", wait_seconds);
-    EXPECT_EQ(RunPrefill(), (std::vector<std::string>{"long"}));
+    CHECK(RunPrefill() == (std::vector<std::string>{"long"}));
 }
 
-TEST_P(WaitTimePrefillOrderTest, RequiresPositiveWait) {
+PARAMETERIZED_TEST_CASE(WaitTimePrefillOrderTest, RequiresPositiveWait, "LocalRoles") {
     auto config = MakeConfig();
     config.short_prefill_wait_seconds = 0;
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     config.short_prefill_wait_seconds = Config().short_prefill_wait_seconds;
     config.short_prefill_aging = ShortPrefillAging::kDisabled;
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
 }
 
-TEST_P(PrefillOrderTest, DefaultKeepsSubmissionOrderDespiteCachedWork) {
+const auto kPrefillOrderTestCases =
+    scheduler_test::NumberedCases<PrefillOrderTest::ParamType>(std::array{Role::kP, Role::kFused});
+
+PARAMETERIZED_TEST_CASE(PrefillOrderTest, DefaultKeepsSubmissionOrderDespiteCachedWork, "LocalRoles") {
     Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(64), .max_new_tokens = 1});
-    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     Start({RequestSpec{.request_id = "cold", .tokens = MakeTokens(16, 101), .max_new_tokens = 1},
            RequestSpec{.request_id = "hot", .tokens = MakeTokens(65), .max_new_tokens = 1}});
     const auto plan = PlanOnce();
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"cold", "hot"}));
-    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0, 64}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{16, 1}));
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == (std::vector<std::string>{"cold", "hot"}));
+    CHECK(batch->extend_prefix_lens == (std::vector<std::int32_t>{0, 64}));
+    CHECK(batch->input_lengths == (std::vector<std::int32_t>{16, 1}));
 }
 
-TEST_P(PrefillOrderTest, DefaultStartsAnEarlierLongPromptBeforeAShortOne) {
+PARAMETERIZED_TEST_CASE(PrefillOrderTest, DefaultStartsAnEarlierLongPromptBeforeAShortOne, "LocalRoles") {
     Start({RequestSpec{.request_id = "long", .tokens = MakeTokens(128), .max_new_tokens = 1},
            RequestSpec{.request_id = "short", .tokens = MakeTokens(1, 501), .max_new_tokens = 1}});
     const auto plan = PlanOnce();
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"long"}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{64}));
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == (std::vector<std::string>{"long"}));
+    CHECK(batch->input_lengths == (std::vector<std::int32_t>{64}));
 }
 
-TEST_P(ShortPrefillOrderTest, CachedWorkPrecedesAnEarlierShorterColdPrompt) {
+const auto kShortPrefillOrderTestCases =
+    scheduler_test::NumberedCases<ShortPrefillOrderTest::ParamType>(std::array{Role::kP, Role::kFused});
+
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, CachedWorkPrecedesAnEarlierShorterColdPrompt, "LocalRoles") {
     Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(64), .max_new_tokens = 1});
-    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     Start({RequestSpec{.request_id = "cold", .tokens = MakeTokens(16, 101), .max_new_tokens = 1},
            RequestSpec{.request_id = "hot", .tokens = MakeTokens(65), .max_new_tokens = 1}});
     const auto plan = PlanOnce();
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, (std::vector<std::string>{"hot", "cold"}));
-    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{64, 0}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{1, 16}));
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == (std::vector<std::string>{"hot", "cold"}));
+    CHECK(batch->extend_prefix_lens == (std::vector<std::int32_t>{64, 0}));
+    CHECK(batch->input_lengths == (std::vector<std::int32_t>{1, 16}));
 }
 
-TEST_P(ShortPrefillOrderTest, AHostPrefixAlsoReducesTheRemainingWork) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, AHostPrefixAlsoReducesTheRemainingWork, "LocalRoles") {
     auto config = MakeConfig();
     config.device_allocator.total_pages = 17;
     config.cache_groups.front().total_pages = 17;
@@ -216,33 +218,31 @@ TEST_P(ShortPrefillOrderTest, AHostPrefixAlsoReducesTheRemainingWork) {
     scheduler_ = std::make_unique<Scheduler>(config_);
     Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(32), .max_new_tokens = 1});
     Seed(RequestSpec{.request_id = "pressure", .tokens = MakeTokens(55, 101), .max_new_tokens = 1});
-    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     Start({RequestSpec{.request_id = "cold", .tokens = MakeTokens(16, 501), .max_new_tokens = 1},
            RequestSpec{.request_id = "hot", .tokens = MakeTokens(33), .max_new_tokens = 1}});
     const auto plan = PlanOnce();
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_GE(batch->NumExtends(), 1u);
-    EXPECT_EQ(batch->request_ids.front(), "hot");
-    EXPECT_EQ(batch->extend_prefix_lens.front(), 32);
-    EXPECT_EQ(batch->input_lengths.front(), 1);
-    EXPECT_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(plan).empty());
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->NumExtends() >= 1u);
+    CHECK(batch->request_ids.front() == "hot");
+    CHECK(batch->extend_prefix_lens.front() == 32);
+    CHECK(batch->input_lengths.front() == 1);
+    CHECK_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(plan).empty());
 }
 
-TEST_P(ShortPrefillOrderTest, ForbiddenReuseDoesNotImproveTheRank) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, ForbiddenReuseDoesNotImproveTheRank, "LocalRoles") {
     Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(64), .max_new_tokens = 1});
-    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     RequestSpec uncached{.request_id = "uncached", .tokens = MakeTokens(65), .max_new_tokens = 1};
     uncached.max_cached_prefix_tokens = 0;
     Start({uncached, RequestSpec{.request_id = "cold", .tokens = MakeTokens(16, 101), .max_new_tokens = 1}});
     const auto plan = PlanOnce();
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, (std::vector<std::string>{"cold", "uncached"}));
-    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0, 0}));
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == (std::vector<std::string>{"cold", "uncached"}));
+    CHECK(batch->extend_prefix_lens == (std::vector<std::int32_t>{0, 0}));
 }
 
-TEST_P(ShortPrefillOrderTest, ReplayWorkRanksAfterASmallerColdPrompt) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, ReplayWorkRanksAfterASmallerColdPrompt, "LocalRoles") {
     auto config = MakeConfig();
     config.max_scheduled_tokens = 16;
     config.cache_groups.push_back(CacheGroupConfig{
@@ -257,35 +257,34 @@ TEST_P(ShortPrefillOrderTest, ReplayWorkRanksAfterASmallerColdPrompt) {
     config_ = WithHostPackingFromDevice(config);
     scheduler_ = std::make_unique<Scheduler>(config_);
     Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(64), .max_new_tokens = 1});
-    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     // The hit leaves one new token but also replays eight: nine tokens of
     // work must rank after the eight-token cold prompt.
     Start({RequestSpec{.request_id = "cold", .tokens = MakeTokens(8, 501), .max_new_tokens = 1},
            RequestSpec{.request_id = "hit", .tokens = MakeTokens(65), .max_new_tokens = 1}});
     const auto first = PlanOnce();
     const auto* batch = FindForwardBatch(first);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"cold"}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{8}));
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == (std::vector<std::string>{"cold"}));
+    CHECK(batch->input_lengths == (std::vector<std::int32_t>{8}));
     Land(first);
     const auto next = PlanOnce();
     batch = FindForwardBatch(next);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"hit"}));
-    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{56}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{9}));
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == (std::vector<std::string>{"hit"}));
+    CHECK(batch->extend_prefix_lens == (std::vector<std::int32_t>{56}));
+    CHECK(batch->input_lengths == (std::vector<std::int32_t>{9}));
 }
 
-TEST_P(ShortPrefillOrderTest, EqualWorkPreservesSubmissionOrder) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, EqualWorkPreservesSubmissionOrder, "LocalRoles") {
     Start({RequestSpec{.request_id = "first", .tokens = MakeTokens(8, 101), .max_new_tokens = 1},
            RequestSpec{.request_id = "second", .tokens = MakeTokens(8, 201), .max_new_tokens = 1}});
     const auto plan = PlanOnce();
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"first", "second"}));
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == (std::vector<std::string>{"first", "second"}));
 }
 
-TEST_P(ShortPrefillOrderTest, BypassLimitIsAppliedWithinOneBatch) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, BypassLimitIsAppliedWithinOneBatch, "LocalRoles") {
     std::vector<RequestSpec> requests{{.request_id = "old-long", .tokens = MakeTokens(128, 101), .max_new_tokens = 1}};
     for (int i = 0; i < 20; ++i) {
         requests.push_back(RequestSpec{
@@ -294,15 +293,16 @@ TEST_P(ShortPrefillOrderTest, BypassLimitIsAppliedWithinOneBatch) {
     Start(requests);
     const auto plan = PlanOnce();
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
+    REQUIRE(batch != nullptr);
     const auto old = std::find(batch->request_ids.begin(), batch->request_ids.end(), "old-long");
-    ASSERT_NE(old, batch->request_ids.end());
-    EXPECT_EQ(old - batch->request_ids.begin(), 8);
-    EXPECT_EQ(batch->request_ids.back(), "old-long");
-    EXPECT_EQ(batch->input_lengths.back(), 56);
+    REQUIRE(old != batch->request_ids.end());
+    CHECK(old - batch->request_ids.begin() == 8);
+    CHECK(batch->request_ids.back() == "old-long");
+    CHECK(batch->input_lengths.back() == 56);
 }
 
-TEST_P(ShortPrefillOrderTest, WithoutAgingShorterPromptsStillLeadAfterRepeatedOvertakes) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, WithoutAgingShorterPromptsStillLeadAfterRepeatedOvertakes,
+                        "LocalRoles") {
     config_.short_prefill_aging = ShortPrefillAging::kDisabled;
     scheduler_ = std::make_unique<Scheduler>(config_);
     std::vector<RequestSpec> arrivals{{.request_id = "long", .tokens = MakeTokens(160, 1000), .max_new_tokens = 1}};
@@ -317,38 +317,42 @@ TEST_P(ShortPrefillOrderTest, WithoutAgingShorterPromptsStillLeadAfterRepeatedOv
         Land(PlanOnce());
     }
     Start({RequestSpec{.request_id = "medium", .tokens = MakeTokens(64, 4000), .max_new_tokens = 1}});
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"medium"}));
-    EXPECT_EQ(RunPrefill(), (std::vector<std::string>{"long"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"medium"}));
+    CHECK(RunPrefill() == (std::vector<std::string>{"long"}));
 }
 
-TEST_P(WaitRoundPrefillOrderTest, ResidentChunksCountTowardTheFourthRoundForEveryWaiter) {
+const auto kWaitRoundPrefillOrderTestCases =
+    scheduler_test::NumberedCases<WaitRoundPrefillOrderTest::ParamType>(std::array{Role::kP, Role::kFused});
+
+PARAMETERIZED_TEST_CASE(WaitRoundPrefillOrderTest, ResidentChunksCountTowardTheFourthRoundForEveryWaiter,
+                        "LocalRoles") {
     Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(192, 1000), .max_new_tokens = 1}});
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"resident"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"resident"}));
     Start({RequestSpec{.request_id = "first", .tokens = MakeTokens(102, 2000), .max_new_tokens = 1},
            RequestSpec{.request_id = "second", .tokens = MakeTokens(100, 3000), .max_new_tokens = 1}});
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"resident"}));
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"resident"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"resident"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"resident"}));
 
     // On their third round both waiters still rank behind a fresh 96-token prompt.
     Start({RequestSpec{.request_id = "new", .tokens = MakeTokens(96, 4000), .max_new_tokens = 1}});
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"new"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"new"}));
     Start({RequestSpec{.request_id = "small", .tokens = MakeTokens(8, 5000), .max_new_tokens = 1},
            RequestSpec{.request_id = "medium", .tokens = MakeTokens(48, 6000), .max_new_tokens = 1}});
 
     // Only 24 tokens remain after the resident and the small prompt. The old
     // waiters rank at the full chunk of 64, so the 48-token prompt starts first.
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"new", "small", "medium"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"new", "small", "medium"}));
     Start({RequestSpec{.request_id = "waiting", .tokens = MakeTokens(128, 7000), .max_new_tokens = 1}});
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"medium", "first"}));
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"first", "second"}));
-    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"second"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"medium", "first"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"first", "second"}));
+    REQUIRE(RunPrefill() == (std::vector<std::string>{"second"}));
 
     // On its fourth round, "waiting" ranks at 64 and beats a fresh 65.
     Start({RequestSpec{.request_id = "fresh", .tokens = MakeTokens(65, 8000), .max_new_tokens = 1}});
-    EXPECT_EQ(RunPrefill(), (std::vector<std::string>{"second", "waiting"}));
+    CHECK(RunPrefill() == (std::vector<std::string>{"second", "waiting"}));
 }
 
-TEST_P(WaitRoundPrefillOrderTest, MultipleAdmissionsInOneBatchCountAsOneRound) {
+PARAMETERIZED_TEST_CASE(WaitRoundPrefillOrderTest, MultipleAdmissionsInOneBatchCountAsOneRound, "LocalRoles") {
     std::vector<RequestSpec> requests{{.request_id = "long", .tokens = MakeTokens(128, 1000), .max_new_tokens = 1},
                                       {.request_id = "medium", .tokens = MakeTokens(65, 2000), .max_new_tokens = 1}};
     std::vector<std::string> expected;
@@ -359,10 +363,10 @@ TEST_P(WaitRoundPrefillOrderTest, MultipleAdmissionsInOneBatchCountAsOneRound) {
     }
     Start(requests);
     expected.push_back("medium");
-    EXPECT_EQ(RunPrefill(), expected);
+    CHECK(RunPrefill() == expected);
 }
 
-TEST_P(ShortPrefillOrderTest, EachOldestPromptGetsItsOwnBypassAllowance) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, EachOldestPromptGetsItsOwnBypassAllowance, "LocalRoles") {
     std::vector<RequestSpec> requests;
     for (int i = 0; i < 2; ++i) {
         requests.push_back(RequestSpec{
@@ -395,14 +399,14 @@ TEST_P(ShortPrefillOrderTest, EachOldestPromptGetsItsOwnBypassAllowance) {
             expected.push_back("long" + std::to_string(i / 8));
         }
     }
-    EXPECT_EQ(first_admissions, expected);
-    EXPECT_EQ(tokens, 2 * 128 + 17);
+    CHECK(first_admissions == expected);
+    CHECK(tokens == 2 * 128 + 17);
     for (const auto& request : requests) {
-        EXPECT_EQ(scheduler_->RequestTokenSize(request.request_id), -1);
+        CHECK(scheduler_->RequestTokenSize(request.request_id) == -1);
     }
 }
 
-TEST_P(ShortPrefillOrderTest, ContinuousShortArrivalsAdvanceEveryEarlierLongPrompt) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, ContinuousShortArrivalsAdvanceEveryEarlierLongPrompt, "LocalRoles") {
     auto config = MakeConfig();
     config.max_batch_size = 2;
     config.max_resident_requests = config.max_batch_size;
@@ -439,29 +443,33 @@ TEST_P(ShortPrefillOrderTest, ContinuousShortArrivalsAdvanceEveryEarlierLongProm
         }
         Land(plan);
     }
-    EXPECT_EQ(overtakes.front(), 8);
+    CHECK(overtakes.front() == 8);
     for (int i = 0; i < 3; ++i) {
-        EXPECT_GE(overtakes[i], 0);
-        EXPECT_LE(overtakes[i], 8 * (i + 1));
-        EXPECT_EQ(long_tokens[i], 128);
-        EXPECT_EQ(scheduler_->RequestTokenSize("long" + std::to_string(i)), -1);
+        CHECK(overtakes[i] >= 0);
+        CHECK(overtakes[i] <= 8 * (i + 1));
+        CHECK(long_tokens[i] == 128);
+        CHECK(scheduler_->RequestTokenSize("long" + std::to_string(i)) == -1);
     }
 }
 
-TEST_P(ShortPrefillOrderTest, ResidentPrefillKeepsItsPlaceWhenAShortPromptArrives) {
+PARAMETERIZED_TEST_CASE(ShortPrefillOrderTest, ResidentPrefillKeepsItsPlaceWhenAShortPromptArrives, "LocalRoles") {
     Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(128, 101), .max_new_tokens = 1}});
     const auto first = PlanOnce();
-    ASSERT_NE(FindForwardBatch(first), nullptr);
-    ASSERT_EQ(FindForwardBatch(first)->input_lengths, (std::vector<std::int32_t>{64}));
+    REQUIRE(FindForwardBatch(first) != nullptr);
+    REQUIRE(FindForwardBatch(first)->input_lengths == (std::vector<std::int32_t>{64}));
     Land(first);
     Start({RequestSpec{.request_id = "short", .tokens = MakeTokens(1, 501), .max_new_tokens = 1}});
     const auto next = PlanOnce();
-    ASSERT_NE(FindForwardBatch(next), nullptr);
-    EXPECT_EQ(FindForwardBatch(next)->request_ids, (std::vector<std::string>{"resident"}));
-    EXPECT_EQ(FindForwardBatch(next)->input_lengths, (std::vector<std::int32_t>{64}));
+    REQUIRE(FindForwardBatch(next) != nullptr);
+    CHECK(FindForwardBatch(next)->request_ids == (std::vector<std::string>{"resident"}));
+    CHECK(FindForwardBatch(next)->input_lengths == (std::vector<std::int32_t>{64}));
 }
 
-TEST_P(ShortPrefillYieldOrderTest, CarriedFirstAdmissionsProtectTheOldestWaitingPrompt) {
+const auto kShortPrefillYieldOrderTestCases =
+    scheduler_test::NumberedCases<ShortPrefillYieldOrderTest::ParamType>(std::array{Role::kP});
+
+PARAMETERIZED_TEST_CASE(ShortPrefillYieldOrderTest, CarriedFirstAdmissionsProtectTheOldestWaitingPrompt,
+                        "PrefillRole") {
     Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(224, 101), .max_new_tokens = 1}});
     Land(PlanOnce());
     Start({RequestSpec{.request_id = "old-long", .tokens = MakeTokens(128, 501), .max_new_tokens = 1}});
@@ -478,23 +486,23 @@ TEST_P(ShortPrefillYieldOrderTest, CarriedFirstAdmissionsProtectTheOldestWaiting
         Start(shorts);
         const auto plan = PlanOnce();
         const auto* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr);
+        REQUIRE(batch != nullptr);
         expected.push_back("resident");
-        EXPECT_EQ(batch->request_ids, expected);
-        EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{8, 8, 8, 8, 32}));
+        CHECK(batch->request_ids == expected);
+        CHECK(batch->input_lengths == (std::vector<std::int32_t>{8, 8, 8, 8, 32}));
         Land(plan);
     }
     Land(PlanOnce());  // The resident has 32 tokens left after this full chunk.
     Start({RequestSpec{.request_id = "late-short", .tokens = MakeTokens(33, 3001), .max_new_tokens = 1}});
     const auto plan = PlanOnce();
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
+    REQUIRE(batch != nullptr);
     // Eight carried first admissions protect the oldest waiter. The resident
     // finishes first; the protected prompt starts before the later short one.
     // The later prompt cannot fit whole beside either chunk.
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"resident", "old-long"}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{32, 32}));
-    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{192, 0}));
+    CHECK(batch->request_ids == (std::vector<std::string>{"resident", "old-long"}));
+    CHECK(batch->input_lengths == (std::vector<std::int32_t>{32, 32}));
+    CHECK(batch->extend_prefix_lens == (std::vector<std::int32_t>{192, 0}));
 }
 
 }  // namespace

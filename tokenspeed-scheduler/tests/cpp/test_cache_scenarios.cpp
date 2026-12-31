@@ -70,7 +70,8 @@ protected:
     }
 };
 
-TEST_F(ChunkedPrefillSuite, MultiChunkPrefillGrowsFullTableThenDecodes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ChunkedPrefillSuite>,
+                 "ChunkedPrefillSuite.MultiChunkPrefillGrowsFullTableThenDecodes") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     // 8 tokens (4 pages) with max_scheduled_tokens=4 -> 2 prefill chunks.
@@ -78,36 +79,45 @@ TEST_F(ChunkedPrefillSuite, MultiChunkPrefillGrowsFullTableThenDecodes) {
 
     ExecutionPlan chunk1 = PlanOnce();
     const ForwardBatch* op1 = FindForwardBatch(chunk1);
-    ASSERT_NE(op1, nullptr);
-    ASSERT_EQ(op1->BlockTables().count("full"), 1u);
+    REQUIRE(op1 != nullptr);
+    REQUIRE(op1->BlockTables().count("full") == 1u);
     const std::size_t full_after_c1 = op1->BlockTables().at("full").at(0).size();
-    EXPECT_GT(full_after_c1, 0u);
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
+    CHECK(full_after_c1 > 0u);
+    CHECK(scheduler_->DecodingSize() == 0u);
     SendForwardDone("r1");
 
     ExecutionPlan chunk2 = PlanOnce();
     const ForwardBatch* op2 = FindForwardBatch(chunk2);
-    ASSERT_NE(op2, nullptr);
+    REQUIRE(op2 != nullptr);
     const auto full_c2 = op2->BlockTables().at("full").at(0);
-    EXPECT_GT(full_c2.size(), full_after_c1) << "second chunk should extend the full-history block table";
+    {
+        INFO("second chunk should extend the full-history block table");
+        CHECK(full_c2.size() > full_after_c1);
+    }
     for (std::int32_t id : full_c2) {
-        EXPECT_GT(id, 0) << "full-history row must have no null hole";
+        {
+            INFO("full-history row must have no null hole");
+            CHECK(id > 0);
+        }
     }
 
     SendForwardDone("r1", {99});
     ExecutionPlan decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(decode), nullptr);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
+    REQUIRE(FindForwardBatch(decode) != nullptr);
+    CHECK(scheduler_->DecodingSize() == 1u);
     SendForwardDone("r1", {100});
 
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start)
-        << "all pages returned to the pool after a chunked-prefill request finishes";
+    CHECK(scheduler_->DecodingSize() == 0u);
+    {
+        INFO("all pages returned to the pool after a chunked-prefill request finishes");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
 }
 
-TEST_F(ChunkedPrefillSuite, FirstChunkPrepaysPromptHeadroomOnlyInFullHistoryGroup) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ChunkedPrefillSuite>,
+                 "ChunkedPrefillSuite.FirstChunkPrepaysPromptHeadroomOnlyInFullHistoryGroup") {
     // 16 tokens in 4-token chunks with a declared budget of 6: the first
     // chunk prepays the 12 unscheduled prompt tokens plus 6 tokens of decode
     // headroom. The full-history group holds all of it (4 + 18 tokens -> 11
@@ -121,10 +131,10 @@ TEST_F(ChunkedPrefillSuite, FirstChunkPrepaysPromptHeadroomOnlyInFullHistoryGrou
 
     ExecutionPlan chunk1 = PlanOnce();
     const ForwardBatch* op1 = FindForwardBatch(chunk1);
-    ASSERT_NE(op1, nullptr);
-    ASSERT_EQ(op1->input_lengths, (std::vector<std::int32_t>{4}));
-    EXPECT_EQ(op1->BlockTables().at("full").at(0).size(), 11u);
-    EXPECT_EQ(op1->BlockTables().at("swa").at(0).size(), 2u);
+    REQUIRE(op1 != nullptr);
+    REQUIRE(op1->input_lengths == (std::vector<std::int32_t>{4}));
+    CHECK(op1->BlockTables().at("full").at(0).size() == 11u);
+    CHECK(op1->BlockTables().at("swa").at(0).size() == 2u);
 }
 
 // ---------------------------------------------------------------------------
@@ -158,20 +168,20 @@ protected:
     }
 };
 
-TEST_F(ThreeGroupSuite, ThreeGroupsEachEmitARowAndReclaim) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ThreeGroupSuite>, "ThreeGroupSuite.ThreeGroupsEachEmitARowAndReclaim") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/3));
     ExecutionPlan prefill = PlanOnce();
     const ForwardBatch* op = FindForwardBatch(prefill);
-    ASSERT_NE(op, nullptr);
+    REQUIRE(op != nullptr);
 
-    ASSERT_EQ(op->BlockTables().count("full"), 1u);
-    ASSERT_EQ(op->BlockTables().count("swa_small"), 1u);
-    ASSERT_EQ(op->BlockTables().count("swa_big"), 1u);
-    EXPECT_EQ(op->BlockTables().at("full").size(), 1u);
-    EXPECT_EQ(op->BlockTables().at("swa_small").size(), 1u);
-    EXPECT_EQ(op->BlockTables().at("swa_big").size(), 1u);
+    REQUIRE(op->BlockTables().count("full") == 1u);
+    REQUIRE(op->BlockTables().count("swa_small") == 1u);
+    REQUIRE(op->BlockTables().count("swa_big") == 1u);
+    CHECK(op->BlockTables().at("full").size() == 1u);
+    CHECK(op->BlockTables().at("swa_small").size() == 1u);
+    CHECK(op->BlockTables().at("swa_big").size() == 1u);
 
     auto full_pages = RealPages(op->BlockTables().at("full"));
     auto small_pages = RealPages(op->BlockTables().at("swa_small"));
@@ -179,13 +189,15 @@ TEST_F(ThreeGroupSuite, ThreeGroupsEachEmitARowAndReclaim) {
     std::set<std::int32_t> all(full_pages.begin(), full_pages.end());
     all.insert(small_pages.begin(), small_pages.end());
     all.insert(big_pages.begin(), big_pages.end());
-    EXPECT_EQ(all.size(), full_pages.size() + small_pages.size() + big_pages.size())
-        << "groups must not share physical pages";
+    {
+        INFO("groups must not share physical pages");
+        CHECK(all.size() == full_pages.size() + small_pages.size() + big_pages.size());
+    }
 
     SendForwardDone("r1", {42});
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 // ---------------------------------------------------------------------------
@@ -219,34 +231,50 @@ protected:
     }
 };
 
-TEST_F(SubPageWindowSuite, SubPageWindowsPlateauAtTwoRealPages) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SubPageWindowSuite>,
+                 "SubPageWindowSuite.SubPageWindowsPlateauAtTwoRealPages") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/3));
     ExecutionPlan prefill = PlanOnce();
-    ASSERT_NE(FindForwardBatch(prefill), nullptr);
+    REQUIRE(FindForwardBatch(prefill) != nullptr);
     SendForwardDone("r1", {1000});
 
     for (std::int32_t step = 0; step < 24; ++step) {
         ExecutionPlan decode = PlanOnce();
         const ForwardBatch* op = FindForwardBatch(decode);
-        ASSERT_NE(op, nullptr) << "decode step " << step;
+        {
+            INFO("decode step " << step);
+            REQUIRE(op != nullptr);
+        }
         // fullySlidOutBlocks frees only FULLY slid-out pages: 1 <= real pages <= 2.
         const std::size_t w3_real = RealPages(op->BlockTables().at("swa_w3")).size();
         const std::size_t w5_real = RealPages(op->BlockTables().at("swa_w5")).size();
-        EXPECT_GE(w3_real, 1u) << "w=3 lost its live tail page at step " << step;
-        EXPECT_LE(w3_real, 2u) << "w=3 working set exceeded 2 pages at step " << step;
-        EXPECT_GE(w5_real, 1u) << "w=5 lost its live tail page at step " << step;
-        EXPECT_LE(w5_real, 2u) << "w=5 working set exceeded 2 pages at step " << step;
+        {
+            INFO("w=3 lost its live tail page at step " << step);
+            CHECK(w3_real >= 1u);
+        }
+        {
+            INFO("w=3 working set exceeded 2 pages at step " << step);
+            CHECK(w3_real <= 2u);
+        }
+        {
+            INFO("w=5 lost its live tail page at step " << step);
+            CHECK(w5_real >= 1u);
+        }
+        {
+            INFO("w=5 working set exceeded 2 pages at step " << step);
+            CHECK(w5_real <= 2u);
+        }
         SendForwardDone("r1", {1001 + step});
     }
 
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
-TEST_F(SubPageWindowSuite, StraddlingWindowHoldsPreviousPage) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SubPageWindowSuite>, "SubPageWindowSuite.StraddlingWindowHoldsPreviousPage") {
     Submit(MakeRequestSpec("r1", /*num_pages=*/3));
     PlanOnce();
     SendForwardDone("r1", {1000});
@@ -255,16 +283,22 @@ TEST_F(SubPageWindowSuite, StraddlingWindowHoldsPreviousPage) {
     for (std::int32_t step = 0; step < 8; ++step) {
         ExecutionPlan decode = PlanOnce();
         const ForwardBatch* op = FindForwardBatch(decode);
-        ASSERT_NE(op, nullptr);
+        REQUIRE(op != nullptr);
         const std::size_t w3_real = RealPages(op->BlockTables().at("swa_w3")).size();
         const std::size_t w5_real = RealPages(op->BlockTables().at("swa_w5")).size();
-        EXPECT_LE(w3_real, w5_real) << "a smaller window can never hold more pages, step " << step;
+        {
+            INFO("a smaller window can never hold more pages, step " << step);
+            CHECK(w3_real <= w5_real);
+        }
         if (w3_real < w5_real) {
             diverged = true;  // the straddling window (w=5) holds one more real page
         }
         SendForwardDone("r1", {1001 + step});
     }
-    EXPECT_TRUE(diverged) << "w=3 and w=5 never diverged: per-group slides are not independent";
+    {
+        INFO("w=3 and w=5 never diverged: per-group slides are not independent");
+        CHECK(diverged);
+    }
 
     SendFinish("r1");
     PlanOnce();
@@ -297,7 +331,8 @@ protected:
     }
 };
 
-TEST_F(AllFullTwoGroupSuite, BothFullGroupsKeepHistoryNoHoles) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AllFullTwoGroupSuite>,
+                 "AllFullTwoGroupSuite.BothFullGroupsKeepHistoryNoHoles") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
@@ -308,21 +343,24 @@ TEST_F(AllFullTwoGroupSuite, BothFullGroupsKeepHistoryNoHoles) {
     int tok = 43;
     for (int i = 0; i < 4; ++i) {
         last = PlanOnce();
-        ASSERT_NE(FindForwardBatch(*last), nullptr);
+        REQUIRE(FindForwardBatch(*last) != nullptr);
         SendForwardDone("r1", {tok++});
     }
     const ForwardBatch* op = FindForwardBatch(*last);
-    ASSERT_NE(op, nullptr);
+    REQUIRE(op != nullptr);
     for (const char* key : {"full_a", "full_b"}) {
         const auto row = op->BlockTables().at(key).at(0);
         for (std::int32_t id : row) {
-            EXPECT_GT(id, 0) << key << " (full-history) must not develop a null hole";
+            {
+                INFO(key << " (full-history) must not develop a null hole");
+                CHECK(id > 0);
+            }
         }
     }
 
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 // ---------------------------------------------------------------------------
@@ -353,17 +391,21 @@ protected:
     }
 };
 
-TEST_F(PoolAccountingSuite, ThreeRequestsOutOfOrderFinishReclaimExactly) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PoolAccountingSuite>,
+                 "PoolAccountingSuite.ThreeRequestsOutOfOrderFinishReclaimExactly") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     Submit(MakeRequestSpec("r2", /*num_pages=*/4, /*start=*/101));
     Submit(MakeRequestSpec("r3", /*num_pages=*/3, /*start=*/201));
     PlanOnce();  // prefill all three (max_scheduled_tokens=64 covers them)
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u);
+    CHECK(scheduler_->WaitingSize() == 0u);
 
     const std::int32_t free_after_prefill = scheduler_->AvailableLcmBlocks();
-    EXPECT_LT(free_after_prefill, free_at_start) << "prefill must consume pages from the shared pool";
+    {
+        INFO("prefill must consume pages from the shared pool");
+        CHECK(free_after_prefill < free_at_start);
+    }
 
     SendForwardDone("r1", {42});
     SendForwardDone("r2", {142});
@@ -377,60 +419,79 @@ TEST_F(PoolAccountingSuite, ThreeRequestsOutOfOrderFinishReclaimExactly) {
     SendForwardDone("r3", {243});
     SendFinish("r1");
     PlanOnce();
-    EXPECT_LT(scheduler_->AvailableLcmBlocks(), free_at_start) << "pool not fully reclaimed while r3 is still live";
+    {
+        INFO("pool not fully reclaimed while r3 is still live");
+        CHECK(scheduler_->AvailableLcmBlocks() < free_at_start);
+    }
     SendForwardDone("r3", {244});
     SendFinish("r3");
     PlanOnce();
 
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start)
-        << "every page returns to the pool once all requests finish";
+    CHECK(scheduler_->DecodingSize() == 0u);
+    {
+        INFO("every page returns to the pool once all requests finish");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
 }
 
 // Chunked prefill slides the SWA window DURING prefill, then decode keeps
 // sliding. Window convention used below: with N = tokens computed BEFORE a
 // round's forward, the pending query at N attends keys [N-W+1, N], so the
 // first kept page is (N-W+1)/block_granularity and everything below it is freed.
-TEST_F(ChunkedPrefillSuite, ChunkedPrefillThenSwaSlidesToNullHole) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ChunkedPrefillSuite>,
+                 "ChunkedPrefillSuite.ChunkedPrefillThenSwaSlidesToNullHole") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     // 12 tokens (6 pages), max_scheduled_tokens=4 -> 3 prefill chunks.
     Submit(MakeRequestSpec("r1", /*num_pages=*/6));
     PlanOnce();  // chunk 1
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
+    CHECK(scheduler_->DecodingSize() == 0u);
     SendForwardDone("r1");
     // Chunk 2: N=4 -> first kept token 4-4+1=1 -> first kept page 0: no hole.
     ExecutionPlan chunk2 = PlanOnce();
     const ForwardBatch* c2op = FindForwardBatch(chunk2);
-    ASSERT_NE(c2op, nullptr);
+    REQUIRE(c2op != nullptr);
     {
         const auto swa_c2 = c2op->BlockTables().at("swa").at(0);
-        ASSERT_EQ(swa_c2.size(), 4u);
-        EXPECT_EQ(std::count(swa_c2.begin(), swa_c2.end(), 0), 0)
-            << "N=4, W=4: no page fully below token 1, so chunk 2 punches nothing";
+        REQUIRE(swa_c2.size() == 4u);
+        {
+            INFO("N=4, W=4: no page fully below token 1, so chunk 2 punches nothing");
+            CHECK(std::count(swa_c2.begin(), swa_c2.end(), 0) == 0);
+        }
     }
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
+    CHECK(scheduler_->DecodingSize() == 0u);
     SendForwardDone("r1");
     const std::int32_t free_after_c2 = scheduler_->AvailableLcmBlocks();
 
     // Chunk 3: N=8 -> first kept token 5 -> page 5/2=2: slots 0,1 punched MID-PREFILL.
     ExecutionPlan chunk3 = PlanOnce();  // chunk 3 (last)
     const ForwardBatch* c3op = FindForwardBatch(chunk3);
-    ASSERT_NE(c3op, nullptr);
+    REQUIRE(c3op != nullptr);
     {
         const auto swa_c3 = c3op->BlockTables().at("swa").at(0);
-        ASSERT_EQ(swa_c3.size(), 7u);
-        for (int s = 0; s <= 1; ++s) EXPECT_EQ(swa_c3[s], 0) << "slot " << s << " punched during prefill";
-        for (int s = 2; s <= 6; ++s) EXPECT_GT(swa_c3[s], 0) << "slot " << s;
+        REQUIRE(swa_c3.size() == 7u);
+        for (int s = 0; s <= 1; ++s) {
+            INFO("slot " << s << " punched during prefill");
+            CHECK(swa_c3[s] == 0);
+        }
+        for (int s = 2; s <= 6; ++s) {
+            INFO("slot " << s);
+            CHECK(swa_c3[s] > 0);
+        }
         const auto full_row = c3op->BlockTables().at("full").at(0);
         for (std::int32_t id : full_row) {
-            EXPECT_GT(id, 0) << "full group keeps every chunk-built page";
+            {
+                INFO("full group keeps every chunk-built page");
+                CHECK(id > 0);
+            }
         }
     }
     // Chunk-3 balance: slide frees 2 SWA pages, the chunk takes 2/group and
     // the physically-backed decode reservation takes 1/group.
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_after_c2 + 2 - 4 - 2)
-        << "the mid-prefill slide must return the out-of-window pages to the pool";
+    {
+        INFO("the mid-prefill slide must return the out-of-window pages to the pool");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_after_c2 + 2 - 4 - 2);
+    }
 
     SendForwardDone("r1", {99});  // container size 13 (12 prompt + 1 sampled)
 
@@ -440,10 +501,13 @@ TEST_F(ChunkedPrefillSuite, ChunkedPrefillThenSwaSlidesToNullHole) {
     for (int i = 0; i < 4; ++i) {
         ExecutionPlan plan = PlanOnce();
         const ForwardBatch* op = FindForwardBatch(plan);
-        ASSERT_NE(op, nullptr);
+        REQUIRE(op != nullptr);
         const auto full_row = op->BlockTables().at("full").at(0);
         for (std::int32_t id : full_row) {
-            EXPECT_GT(id, 0) << "full group must keep chunk-built history without holes (round " << i << ")";
+            {
+                INFO("full group must keep chunk-built history without holes (round " << i << ")");
+                CHECK(id > 0);
+            }
         }
         swa_rows.push_back(op->BlockTables().at("swa").at(0));
         SendForwardDone("r1", {tok++});
@@ -452,48 +516,82 @@ TEST_F(ChunkedPrefillSuite, ChunkedPrefillThenSwaSlidesToNullHole) {
     auto null_count = [](const std::vector<std::int32_t>& row) { return std::count(row.begin(), row.end(), 0); };
 
     // Round 0 (finalize): N=12 -> first kept page 4; + reserve page -> 7 slots, 4 holes.
-    ASSERT_EQ(swa_rows[0].size(), 7u);
-    EXPECT_EQ(null_count(swa_rows[0]), 4) << "finalize slides at the full prefill length";
-    for (int s = 0; s <= 3; ++s) EXPECT_EQ(swa_rows[0][s], 0) << "slot " << s;
-    for (int s = 4; s <= 6; ++s) EXPECT_GT(swa_rows[0][s], 0) << "slot " << s;
+    REQUIRE(swa_rows[0].size() == 7u);
+    {
+        INFO("finalize slides at the full prefill length");
+        CHECK(null_count(swa_rows[0]) == 4);
+    }
+    for (int s = 0; s <= 3; ++s) {
+        INFO("slot " << s);
+        CHECK(swa_rows[0][s] == 0);
+    }
+    for (int s = 4; s <= 6; ++s) {
+        INFO("slot " << s);
+        CHECK(swa_rows[0][s] > 0);
+    }
 
     // Round 1: N=13 -> first kept page 5; tail room absorbs the acquire.
-    ASSERT_EQ(swa_rows[1].size(), 7u);
-    EXPECT_EQ(null_count(swa_rows[1]), 5);
-    for (int s = 0; s <= 4; ++s) EXPECT_EQ(swa_rows[1][s], 0) << "slot " << s;
-    for (int s = 5; s <= 6; ++s) EXPECT_GT(swa_rows[1][s], 0) << "slot " << s;
+    REQUIRE(swa_rows[1].size() == 7u);
+    CHECK(null_count(swa_rows[1]) == 5);
+    for (int s = 0; s <= 4; ++s) {
+        INFO("slot " << s);
+        CHECK(swa_rows[1][s] == 0);
+    }
+    for (int s = 5; s <= 6; ++s) {
+        INFO("slot " << s);
+        CHECK(swa_rows[1][s] > 0);
+    }
 
     // Round 2: N=14 -> first kept token 11 -> page 5 (unchanged); acquire adds
     // page 7. Sliding at the container size 15 instead would free slot 5 early.
-    ASSERT_EQ(swa_rows[2].size(), 8u);
-    EXPECT_EQ(null_count(swa_rows[2]), 5);
-    EXPECT_GT(swa_rows[2][5], 0) << "slot 5 must survive round 2: key 11 of the pending query lives there";
-    for (int s = 6; s <= 7; ++s) EXPECT_GT(swa_rows[2][s], 0) << "slot " << s;
+    REQUIRE(swa_rows[2].size() == 8u);
+    CHECK(null_count(swa_rows[2]) == 5);
+    {
+        INFO("slot 5 must survive round 2: key 11 of the pending query lives there");
+        CHECK(swa_rows[2][5] > 0);
+    }
+    for (int s = 6; s <= 7; ++s) {
+        INFO("slot " << s);
+        CHECK(swa_rows[2][s] > 0);
+    }
 
     // Round 3: N=15 -> first kept token 12 -> first kept page 6.
-    ASSERT_EQ(swa_rows[3].size(), 8u);
-    EXPECT_EQ(null_count(swa_rows[3]), 6);
-    EXPECT_EQ(swa_rows[3][5], 0) << "slot 5 slides out once the query window has moved past key 11";
-    for (int s = 6; s <= 7; ++s) EXPECT_GT(swa_rows[3][s], 0) << "slot " << s;
+    REQUIRE(swa_rows[3].size() == 8u);
+    CHECK(null_count(swa_rows[3]) == 6);
+    {
+        INFO("slot 5 slides out once the query window has moved past key 11");
+        CHECK(swa_rows[3][5] == 0);
+    }
+    for (int s = 6; s <= 7; ++s) {
+        INFO("slot " << s);
+        CHECK(swa_rows[3][s] > 0);
+    }
 
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
-TEST_F(ThreeGroupSuite, TwoRequestsBatchedAcrossThreeGroupsNoCollision) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ThreeGroupSuite>,
+                 "ThreeGroupSuite.TwoRequestsBatchedAcrossThreeGroupsNoCollision") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     Submit(MakeRequestSpec("r2", /*num_pages=*/3, /*start=*/101));
     ExecutionPlan prefill = PlanOnce();
     const ForwardBatch* op = FindForwardBatch(prefill);
-    ASSERT_NE(op, nullptr);
-    ASSERT_EQ(op->request_ids.size(), 2u);
+    REQUIRE(op != nullptr);
+    REQUIRE(op->request_ids.size() == 2u);
 
     for (const char* key : {"full", "swa_small", "swa_big"}) {
-        ASSERT_EQ(op->BlockTables().count(key), 1u) << key;
-        EXPECT_EQ(op->BlockTables().at(key).size(), 2u) << key;
+        {
+            INFO(key);
+            REQUIRE(op->BlockTables().count(key) == 1u);
+        }
+        {
+            INFO(key);
+            CHECK(op->BlockTables().at(key).size() == 2u);
+        }
     }
 
     std::vector<std::int32_t> every;
@@ -503,15 +601,17 @@ TEST_F(ThreeGroupSuite, TwoRequestsBatchedAcrossThreeGroupsNoCollision) {
     }
     std::vector<std::int32_t> sorted = every;
     std::sort(sorted.begin(), sorted.end());
-    EXPECT_EQ(std::adjacent_find(sorted.begin(), sorted.end()), sorted.end())
-        << "no physical page may be shared across requests or groups";
+    {
+        INFO("no physical page may be shared across requests or groups");
+        CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
+    }
 
     SendForwardDone("r1", {42});
     SendForwardDone("r2", {142});
     SendFinish("r1");
     SendFinish("r2");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 // ---------------------------------------------------------------------------
@@ -544,7 +644,7 @@ protected:
     }
 };
 
-TEST_F(MixedBatchSuite, PrefillAndDecodeShareOnePlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MixedBatchSuite>, "MixedBatchSuite.PrefillAndDecodeShareOnePlan") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
@@ -554,23 +654,43 @@ TEST_F(MixedBatchSuite, PrefillAndDecodeShareOnePlan) {
     Submit(MakeRequestSpec("r2", /*num_pages=*/3, /*start=*/101));
     ExecutionPlan mixed = PlanOnce();
     const ForwardBatch* op = FindForwardBatch(mixed);
-    ASSERT_NE(op, nullptr);
+    REQUIRE(op != nullptr);
 
-    ASSERT_EQ(op->request_ids.size(), 2u);
-    EXPECT_EQ(op->NumExtends(), 1u) << "exactly one prefill row (r2)";
-    EXPECT_EQ(op->decode_input_ids.size(), 1u) << "exactly one decode row (r1)";
+    REQUIRE(op->request_ids.size() == 2u);
+    {
+        INFO("exactly one prefill row (r2)");
+        CHECK(op->NumExtends() == 1u);
+    }
+    {
+        INFO("exactly one decode row (r1)");
+        CHECK(op->decode_input_ids.size() == 1u);
+    }
 
-    EXPECT_EQ(op->request_ids.at(0), "r2") << "prefill partitioned first";
-    EXPECT_EQ(op->request_ids.at(1), "r1") << "decode after prefill";
+    {
+        INFO("prefill partitioned first");
+        CHECK(op->request_ids.at(0) == "r2");
+    }
+    {
+        INFO("decode after prefill");
+        CHECK(op->request_ids.at(1) == "r1");
+    }
 
     for (const char* key : {"full", "swa"}) {
-        ASSERT_EQ(op->BlockTables().count(key), 1u) << key;
-        ASSERT_EQ(op->BlockTables().at(key).size(), 2u) << key;
+        {
+            INFO(key);
+            REQUIRE(op->BlockTables().count(key) == 1u);
+        }
+        {
+            INFO(key);
+            REQUIRE(op->BlockTables().at(key).size() == 2u);
+        }
         auto pages = RealPages(op->BlockTables().at(key));
         std::vector<std::int32_t> sorted = pages;
         std::sort(sorted.begin(), sorted.end());
-        EXPECT_EQ(std::adjacent_find(sorted.begin(), sorted.end()), sorted.end())
-            << key << ": two requests must not share a physical page";
+        {
+            INFO(key << ": two requests must not share a physical page");
+            CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
+        }
     }
 
     SendForwardDone("r1", {43});
@@ -578,12 +698,13 @@ TEST_F(MixedBatchSuite, PrefillAndDecodeShareOnePlan) {
     SendFinish("r1");
     SendFinish("r2");
     PlanOnce();
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->DecodingSize() == 0u);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 // Swa eviction state is tracked independently per request, not batch-wide.
-TEST_F(MixedBatchSuite, PerRequestSwaHoleAtDifferentDecodeDepths) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MixedBatchSuite>,
+                 "MixedBatchSuite.PerRequestSwaHoleAtDifferentDecodeDepths") {
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/101));
     PlanOnce();  // both prefill together (mixed batch)
@@ -595,14 +716,14 @@ TEST_F(MixedBatchSuite, PerRequestSwaHoleAtDifferentDecodeDepths) {
     int t1 = 43, t2 = 143;
     for (int step = 0; step < 5; ++step) {
         last = PlanOnce();
-        ASSERT_NE(FindForwardBatch(*last), nullptr);
+        REQUIRE(FindForwardBatch(*last) != nullptr);
         SendForwardDone("r1", {t1++});
         if (step == 0) {
             SendForwardDone("r2", {t2++});  // r2 advances only once
         }
     }
     const ForwardBatch* op = FindForwardBatch(*last);
-    ASSERT_NE(op, nullptr);
+    REQUIRE(op != nullptr);
 
     // Row order within the op is not guaranteed.
     const auto& ids = op->request_ids;
@@ -610,7 +731,7 @@ TEST_F(MixedBatchSuite, PerRequestSwaHoleAtDifferentDecodeDepths) {
         for (std::size_t i = 0; i < ids.size(); ++i) {
             if (ids[i] == id) return i;
         }
-        ADD_FAILURE() << "request " << id << " not in op";
+        FAIL_CHECK("request " << id << " not in op");
         return 0;
     };
 
@@ -619,10 +740,15 @@ TEST_F(MixedBatchSuite, PerRequestSwaHoleAtDifferentDecodeDepths) {
     const auto full = op->BlockTables().at("full");
     if (std::find(ids.begin(), ids.end(), "r1") != ids.end()) {
         std::size_t r1 = row_of("r1");
-        EXPECT_NE(std::find(swa.at(r1).begin(), swa.at(r1).end(), 0), swa.at(r1).end())
-            << "r1 drove past the window -> swa row must have a null hole";
+        {
+            INFO("r1 drove past the window -> swa row must have a null hole");
+            CHECK(std::find(swa.at(r1).begin(), swa.at(r1).end(), 0) != swa.at(r1).end());
+        }
         for (std::int32_t id : full.at(r1)) {
-            EXPECT_GT(id, 0) << "r1 full-history row must stay hole-free";
+            {
+                INFO("r1 full-history row must stay hole-free");
+                CHECK(id > 0);
+            }
         }
     }
 
@@ -659,14 +785,18 @@ protected:
     }
 };
 
-TEST_F(PrefixGranularityOneSuite, TokenGranularPagesSlideAndReclaim) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefixGranularityOneSuite>,
+                 "PrefixGranularityOneSuite.TokenGranularPagesSlideAndReclaim") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/3));
     ExecutionPlan prefill = PlanOnce();
     const ForwardBatch* pop = FindForwardBatch(prefill);
-    ASSERT_NE(pop, nullptr);
-    EXPECT_EQ(pop->BlockTables().at("full").at(0).size(), 4u) << "three prompt pages plus one preallocated decode page";
+    REQUIRE(pop != nullptr);
+    {
+        INFO("three prompt pages plus one preallocated decode page");
+        CHECK(pop->BlockTables().at("full").at(0).size() == 4u);
+    }
 
     SendForwardDone("r1", {42});
 
@@ -674,22 +804,27 @@ TEST_F(PrefixGranularityOneSuite, TokenGranularPagesSlideAndReclaim) {
     int tok = 43;
     for (int i = 0; i < 4; ++i) {
         last = PlanOnce();
-        ASSERT_NE(FindForwardBatch(*last), nullptr);
+        REQUIRE(FindForwardBatch(*last) != nullptr);
         SendForwardDone("r1", {tok++});
     }
     const ForwardBatch* op = FindForwardBatch(*last);
-    ASSERT_NE(op, nullptr);
+    REQUIRE(op != nullptr);
     const auto full_row = op->BlockTables().at("full").at(0);
     for (std::int32_t id : full_row) {
-        EXPECT_GT(id, 0) << "full group hole-free at prefix_granularity=1";
+        {
+            INFO("full group hole-free at prefix_granularity=1");
+            CHECK(id > 0);
+        }
     }
     const auto swa = op->BlockTables().at("swa").at(0);
-    EXPECT_NE(std::find(swa.begin(), swa.end(), 0), swa.end())
-        << "swa group must develop a null hole at prefix_granularity=1 too";
+    {
+        INFO("swa group must develop a null hole at prefix_granularity=1 too");
+        CHECK(std::find(swa.begin(), swa.end(), 0) != swa.end());
+    }
 
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 // ---------------------------------------------------------------------------
@@ -723,42 +858,54 @@ protected:
     }
 };
 
-TEST_F(TinyPoolSuite, ExhaustedPoolDefersSecondRequestUntilFirstFinishes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TinyPoolSuite>,
+                 "TinyPoolSuite.ExhaustedPoolDefersSecondRequestUntilFirstFinishes") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
-    ASSERT_EQ(free_at_start, 10);
+    REQUIRE(free_at_start == 10);
 
     // r1 exact admission acquires 8 prefill + 2 reserve blocks: free 0.
     Submit(MakeRequestSpec("r1", /*num_pages=*/4));
     ExecutionPlan plan1 = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan1), nullptr);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(FindForwardBatch(plan1) != nullptr);
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
 
     // r2 needs 4 blocks while r1 owns the whole pool: deferred.
     Submit(MakeRequestSpec("r2", /*num_pages=*/1, /*start=*/101));
     SendForwardDone("r1", {99});
     ExecutionPlan blocked = PlanOnce();
     const ForwardBatch* blocked_op = FindForwardBatch(blocked);
-    ASSERT_NE(blocked_op, nullptr);
-    ASSERT_EQ(blocked_op->request_ids.size(), 1u) << "only r1's reserved decode step fits this round";
-    EXPECT_EQ(blocked_op->request_ids.at(0), "r1");
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u) << "deferred r2 stays intact in the waiting set";
+    REQUIRE(blocked_op != nullptr);
+    {
+        INFO("only r1's reserved decode step fits this round");
+        REQUIRE(blocked_op->request_ids.size() == 1u);
+    }
+    CHECK(blocked_op->request_ids.at(0) == "r1");
+    {
+        INFO("deferred r2 stays intact in the waiting set");
+        CHECK(scheduler_->WaitingSize() == 1u);
+    }
     // Finalize consumes the reservation and exposes two slid-out SWA parents.
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 2);
+    CHECK(scheduler_->AvailableLcmBlocks() == 2);
 
     SendForwardDone("r1", {100});
     SendFinish("r1");
     ExecutionPlan plan2 = PlanOnce();
     const ForwardBatch* op2 = FindForwardBatch(plan2);
-    ASSERT_NE(op2, nullptr) << "deferred request must be schedulable after pages free up";
-    ASSERT_EQ(op2->request_ids.size(), 1u);
-    EXPECT_EQ(op2->request_ids.at(0), "r2");
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u);
+    {
+        INFO("deferred request must be schedulable after pages free up");
+        REQUIRE(op2 != nullptr);
+    }
+    REQUIRE(op2->request_ids.size() == 1u);
+    CHECK(op2->request_ids.at(0) == "r2");
+    CHECK(scheduler_->WaitingSize() == 0u);
 
     SendForwardDone("r2", {142});
     SendFinish("r2");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start)
-        << "pool back to baseline after the deferred request completes";
+    {
+        INFO("pool back to baseline after the deferred request completes");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -790,47 +937,52 @@ protected:
     }
 };
 
-TEST_F(PrefillSlideAdmissionSuite, LongPromptAdmittedOnlyBecausePrefillSlides) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillSlideAdmissionSuite>,
+                 "PrefillSlideAdmissionSuite.LongPromptAdmittedOnlyBecausePrefillSlides") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
-    ASSERT_EQ(free_at_start, 12);
+    REQUIRE(free_at_start == 12);
 
     // page=2, W=4, 4-token chunks: c1 charges 4 blocks (2/group), 12 -> 8;
     // c2 (slide credit 0) charges 4, acquires 4 -> free 4.
     Submit(MakeRequestSpec("r1", /*num_pages=*/6));
     ExecutionPlan c1 = PlanOnce();
-    ASSERT_NE(FindForwardBatch(c1), nullptr);
-    ASSERT_EQ(FindForwardBatch(c1)->request_ids.size(), 1u);
+    REQUIRE(FindForwardBatch(c1) != nullptr);
+    REQUIRE(FindForwardBatch(c1)->request_ids.size() == 1u);
     SendForwardDone("r1");
     ExecutionPlan c2 = PlanOnce();
-    ASSERT_NE(FindForwardBatch(c2), nullptr);
-    ASSERT_EQ(FindForwardBatch(c2)->request_ids.size(), 1u);
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 4);
+    REQUIRE(FindForwardBatch(c2) != nullptr);
+    REQUIRE(FindForwardBatch(c2)->request_ids.size() == 1u);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 4);
     SendForwardDone("r1");
 
     // c3 gate: chunk + reserve = 3 blocks/group = 6 vs raw free 4; the pending
     // slide at N=8 frees the 2 swa pages below token 5 -> 4 + 2 = 6, admitted.
     ExecutionPlan c3 = PlanOnce();
     const ForwardBatch* c3op = FindForwardBatch(c3);
-    ASSERT_NE(c3op, nullptr);
-    ASSERT_EQ(c3op->request_ids.size(), 1u) << "final chunk must be admitted via the prefill slide credit";
+    REQUIRE(c3op != nullptr);
+    {
+        INFO("final chunk must be admitted via the prefill slide credit");
+        REQUIRE(c3op->request_ids.size() == 1u);
+    }
     // Op balance: punch 2, acquire 2/group plus 1 reserved/group -> exact fit.
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
 
     // Decode transition: gate needs 2, finalize-slide credit at N=12 gives 2.
     SendForwardDone("r1", {99});
     ExecutionPlan decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(decode), nullptr);
-    ASSERT_EQ(FindForwardBatch(decode)->request_ids.size(), 1u);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 2);
+    REQUIRE(FindForwardBatch(decode) != nullptr);
+    REQUIRE(FindForwardBatch(decode)->request_ids.size() == 1u);
+    CHECK(scheduler_->DecodingSize() == 1u);
+    CHECK(scheduler_->AvailableLcmBlocks() == 2);
 
     SendForwardDone("r1", {100});
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
-TEST_F(PrefillSlideAdmissionSuite, InFlightStorePinsItsSourcesUntilAck) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillSlideAdmissionSuite>,
+                 "PrefillSlideAdmissionSuite.InFlightStorePinsItsSourcesUntilAck") {
     // Sink ON over the LongPromptAdmittedOnlyBecausePrefillSlides math: 12
     // usable pages for r1, c1+c2 charge 8, c3 needs 6 = free 4 + slide credit
     // 2. An ordinary store ticket pins its device sources until the ACK, so the
@@ -862,69 +1014,90 @@ TEST_F(PrefillSlideAdmissionSuite, InFlightStorePinsItsSourcesUntilAck) {
     SendFinish("bystander");
     PlanOnce();  // its finish streams its tail
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
-    ASSERT_EQ(free_at_start, 12);
+    REQUIRE(free_at_start == 12);
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/6));
     ExecutionPlan c1 = PlanOnce();
-    ASSERT_NE(FindForwardBatch(c1), nullptr);
-    ASSERT_EQ(FindForwardBatch(c1)->request_ids.size(), 1u);
+    REQUIRE(FindForwardBatch(c1) != nullptr);
+    REQUIRE(FindForwardBatch(c1)->request_ids.size() == 1u);
     SendForwardDone("r1");
 
     ExecutionPlan c2 = PlanOnce();  // registers pages 0,1 both groups: streaming op1
-    ASSERT_NE(FindForwardBatch(c2), nullptr);
-    ASSERT_EQ(FindForwardBatch(c2)->request_ids.size(), 1u);
+    REQUIRE(FindForwardBatch(c2) != nullptr);
+    REQUIRE(FindForwardBatch(c2)->request_ids.size() == 1u);
     auto wb1 = ExtractCacheOpsOfKind<WriteBackBatch>(c2);
-    ASSERT_EQ(wb1.size(), 1u);
+    REQUIRE(wb1.size() == 1u);
     const auto op1 = std::get<WriteBackBatch>(wb1.front());
-    ASSERT_EQ(op1.op_ids.size(), 1u);
-    EXPECT_EQ(op1.src_pages.at(0).size(), 4u) << "the first completed Full+SWA pages stream together";
-    EXPECT_EQ(op1.source_pinned, std::vector<bool>{true}) << "an ordinary publication pins its sources";
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 4);
+    REQUIRE(op1.op_ids.size() == 1u);
+    {
+        INFO("the first completed Full+SWA pages stream together");
+        CHECK(op1.src_pages.at(0).size() == 4u);
+    }
+    {
+        INFO("an ordinary publication pins its sources");
+        CHECK(op1.source_pinned == std::vector<bool>{true});
+    }
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 4);
     SendForwardDone("r1");
 
     ExecutionPlan stalled = PlanOnce();  // slide credit 2 is pinned by op1: c3 cannot admit yet
     const ForwardBatch* stalled_forward = FindForwardBatch(stalled);
-    ASSERT_TRUE(stalled_forward == nullptr || stalled_forward->request_ids.empty())
-        << "an in-flight pinned store holds the slid pages until the ACK";
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(stalled).empty())
-        << "a retraction would have emitted a snapshot store; the pinned store defers retraction instead";
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u) << "the prefill keeps its place; nothing was retracted";
-    EXPECT_EQ(scheduler_->PrefillSize(), 1u);
+    {
+        INFO("an in-flight pinned store holds the slid pages until the ACK");
+        REQUIRE((stalled_forward == nullptr || stalled_forward->request_ids.empty()));
+    }
+    {
+        INFO("a retraction would have emitted a snapshot store; the pinned store defers retraction instead");
+        CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(stalled).empty());
+    }
+    {
+        INFO("the prefill keeps its place; nothing was retracted");
+        CHECK(scheduler_->WaitingSize() == 0u);
+    }
+    CHECK(scheduler_->PrefillSize() == 1u);
 
     SendWriteBackDone(op1.op_ids.at(0));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 4);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 4);
 
     ExecutionPlan c3 = PlanOnce();  // the ACK released the pins: slide credit 2 -> admitted; emits op2
-    ASSERT_NE(FindForwardBatch(c3), nullptr);
-    ASSERT_EQ(FindForwardBatch(c3)->request_ids.size(), 1u) << "the ACK returns the slid pages; c3 admits";
+    REQUIRE(FindForwardBatch(c3) != nullptr);
+    {
+        INFO("the ACK returns the slid pages; c3 admits");
+        REQUIRE(FindForwardBatch(c3)->request_ids.size() == 1u);
+    }
     auto wb2 = ExtractCacheOpsOfKind<WriteBackBatch>(c3);
-    ASSERT_EQ(wb2.size(), 1u);
+    REQUIRE(wb2.size() == 1u);
     const auto op2 = std::get<WriteBackBatch>(wb2.front());
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
 
     SendForwardDone("r1", {99});
     ExecutionPlan decode = PlanOnce();  // last prefill pages stream on PrefillDone
-    ASSERT_NE(FindForwardBatch(decode), nullptr);
-    ASSERT_EQ(FindForwardBatch(decode)->request_ids.size(), 1u);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
+    REQUIRE(FindForwardBatch(decode) != nullptr);
+    REQUIRE(FindForwardBatch(decode)->request_ids.size() == 1u);
+    CHECK(scheduler_->DecodingSize() == 1u);
     auto wb3 = ExtractCacheOpsOfKind<WriteBackBatch>(decode);
-    ASSERT_EQ(wb3.size(), 1u);
+    REQUIRE(wb3.size() == 1u);
     const auto op3 = std::get<WriteBackBatch>(wb3.front());
 
     SendForwardDone("r1", {100});
     SendFinish("r1");
     ExecutionPlan finish = PlanOnce();  // the partial page at token 13 streams as a tail (full + swa)
     auto wb4 = ExtractCacheOpsOfKind<WriteBackBatch>(finish);
-    ASSERT_EQ(wb4.size(), 1u);
+    REQUIRE(wb4.size() == 1u);
     const auto op4 = std::get<WriteBackBatch>(wb4.front());
-    EXPECT_EQ(op4.src_pages.at(0).size(), 2u);
-    EXPECT_LT(scheduler_->AvailableLcmBlocks(), free_at_start)
-        << "op2/op3/op4 still pin their sources: the pool does not balance before their ACKs";
+    CHECK(op4.src_pages.at(0).size() == 2u);
+    {
+        INFO("op2/op3/op4 still pin their sources: the pool does not balance before their ACKs");
+        CHECK(scheduler_->AvailableLcmBlocks() < free_at_start);
+    }
     SendWriteBackDone(op2.op_ids.at(0));
     SendWriteBackDone(op3.op_ids.at(0));
     SendWriteBackDone(op4.op_ids.at(0));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 14);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start) << "the ACKs return every pinned source";
+    CHECK(scheduler_->HostPoolCachedBlocks() == 14);
+    {
+        INFO("the ACKs return every pinned source");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
 }
 
 // Pool 17 -> 16 usable: swa at full prompt length would need 10+10+2 = 22
@@ -942,9 +1115,10 @@ protected:
     }
 };
 
-TEST_F(PrefillPlateauSuite, SwaWorkingSetPlateausWhileFullGrowsToPromptLength) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillPlateauSuite>,
+                 "PrefillPlateauSuite.SwaWorkingSetPlateausWhileFullGrowsToPromptLength") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
-    ASSERT_EQ(free_at_start, 16);
+    REQUIRE(free_at_start == 16);
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/10));  // 20 tokens, 5 chunks of 4
     std::size_t swa_peak = 0;
@@ -955,27 +1129,45 @@ TEST_F(PrefillPlateauSuite, SwaWorkingSetPlateausWhileFullGrowsToPromptLength) {
         }
         ExecutionPlan plan = PlanOnce();
         const ForwardBatch* op = FindForwardBatch(plan);
-        ASSERT_NE(op, nullptr) << "chunk " << chunk;
-        ASSERT_EQ(op->request_ids.size(), 1u) << "chunk " << chunk << " must be admitted";
+        {
+            INFO("chunk " << chunk);
+            REQUIRE(op != nullptr);
+        }
+        {
+            INFO("chunk " << chunk << " must be admitted");
+            REQUIRE(op->request_ids.size() == 1u);
+        }
         const std::size_t swa_real = RealPages(op->BlockTables().at("swa")).size();
         const std::size_t full_real = RealPages(op->BlockTables().at("full")).size();
-        EXPECT_LE(swa_real, 5u) << "swa exceeded its four-page window plus decode reserve at chunk " << chunk;
-        EXPECT_GE(full_real, full_last) << "full group must grow monotonically, chunk " << chunk;
+        {
+            INFO("swa exceeded its four-page window plus decode reserve at chunk " << chunk);
+            CHECK(swa_real <= 5u);
+        }
+        {
+            INFO("full group must grow monotonically, chunk " << chunk);
+            CHECK(full_real >= full_last);
+        }
         swa_peak = std::max(swa_peak, swa_real);
         full_last = full_real;
     }
-    EXPECT_EQ(swa_peak, 5u) << "the four-page window plus decode reserve must be reached";
-    EXPECT_EQ(full_last, 11u) << "ten prompt pages plus one preallocated decode page";
+    {
+        INFO("the four-page window plus decode reserve must be reached");
+        CHECK(swa_peak == 5u);
+    }
+    {
+        INFO("ten prompt pages plus one preallocated decode page");
+        CHECK(full_last == 11u);
+    }
 
     SendForwardDone("r1", {99});
     ExecutionPlan decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(decode), nullptr);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
+    REQUIRE(FindForwardBatch(decode) != nullptr);
+    CHECK(scheduler_->DecodingSize() == 1u);
 
     SendForwardDone("r1", {100});
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,7 +1212,8 @@ protected:
     }
 };
 
-TEST_F(CapacityBlockPrefixCacheSuite, FailedAdmissionLeavesCacheProgressUncommitted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CapacityBlockPrefixCacheSuite>,
+                 "CapacityBlockPrefixCacheSuite.FailedAdmissionLeavesCacheProgressUncommitted") {
     // A decode round advances the request's prefix-hash chain for the page
     // its last step completed and asks admission to publish that page. When
     // admission fails for capacity, NOTHING of that may stick: the retry must
@@ -1041,14 +1234,14 @@ TEST_F(CapacityBlockPrefixCacheSuite, FailedAdmissionLeavesCacheProgressUncommit
     // publication -- but the pool is full and r2's result is still out, so
     // r1's decode admission fails and the round stays quiet.
     ExecutionPlan quiet = PlanOnce();
-    ASSERT_TRUE(FindForwardBatch(quiet)->request_ids.empty());
+    REQUIRE(FindForwardBatch(quiet)->request_ids.empty());
 
     // r2 leaves; r1's retried decode admission now succeeds and publishes
     // page 2 as part of the same admission.
     SendForwardDone("r2", {144});
     SendFinish("r2");
     ExecutionPlan resumed = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(resumed)->request_ids, std::vector<std::string>{"r1"});
+    REQUIRE(FindForwardBatch(resumed)->request_ids == std::vector<std::string>{"r1"});
     SendForwardDone("r1", {45});
     SendFinish("r1");
     PlanOnce();
@@ -1057,9 +1250,11 @@ TEST_F(CapacityBlockPrefixCacheSuite, FailedAdmissionLeavesCacheProgressUncommit
     Submit(RequestSpec{.request_id = "r3", .tokens = {1, 2, 3, 4, 42, 43, 7}});
     ExecutionPlan hit = PlanOnce();
     const ForwardBatch* op = FindForwardBatch(hit);
-    ASSERT_EQ(op->request_ids, std::vector<std::string>{"r3"});
-    EXPECT_EQ(op->extend_prefix_lens.at(0), 6)
-        << "page 2 was never published: the failed admission's progress leaked into the request";
+    REQUIRE(op->request_ids == std::vector<std::string>{"r3"});
+    {
+        INFO("page 2 was never published: the failed admission's progress leaked into the request");
+        CHECK(op->extend_prefix_lens.at(0) == 6);
+    }
 }
 
 class AllocationRetrySuite : public CapacityBlockSuite {
@@ -1076,15 +1271,16 @@ protected:
     }
 };
 
-TEST_F(AllocationRetrySuite, DecodeAllocationFailureRetriesWithoutPublishingACompletedPage) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AllocationRetrySuite>,
+                 "AllocationRetrySuite.DecodeAllocationFailureRetriesWithoutPublishingACompletedPage") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
-    ASSERT_EQ(free_at_start, 12);
+    REQUIRE(free_at_start == 12);
     Submit(MakeRequestSpec("r1", /*num_pages=*/1));
     Submit(MakeRequestSpec("r2", /*num_pages=*/1, /*start=*/101));
     const ExecutionPlan prefill = PlanOnce();
     const ForwardBatch* prefills = FindForwardBatch(prefill);
-    ASSERT_NE(prefills, nullptr);
-    ASSERT_EQ(prefills->request_ids, (std::vector<std::string>{"r1", "r2"}));
+    REQUIRE(prefills != nullptr);
+    REQUIRE(prefills->request_ids == (std::vector<std::string>{"r1", "r2"}));
     SendForwardDone("r1", {42});
     SendForwardDone("r2", {142});
 
@@ -1092,17 +1288,17 @@ TEST_F(AllocationRetrySuite, DecodeAllocationFailureRetriesWithoutPublishingACom
     // where two-token cache groups need another block but the four-token
     // prefix hash chain has no newly completed page.
     const ExecutionPlan first_decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(first_decode), nullptr);
-    EXPECT_EQ(FindForwardBatch(first_decode)->request_ids, (std::vector<std::string>{"r1", "r2"}));
+    REQUIRE(FindForwardBatch(first_decode) != nullptr);
+    CHECK(FindForwardBatch(first_decode)->request_ids == (std::vector<std::string>{"r1", "r2"}));
     SendForwardDone("r1", {43});
     SendForwardDone("r2", {143});
     const ExecutionPlan second_decode = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(second_decode)->request_ids, (std::vector<std::string>{"r1", "r2"}));
+    REQUIRE(FindForwardBatch(second_decode)->request_ids == (std::vector<std::string>{"r1", "r2"}));
     SendForwardDone("r1", {44});
     const ExecutionPlan blocked = PlanOnce();
     const ForwardBatch* blocked_batch = FindForwardBatch(blocked);
-    EXPECT_TRUE(blocked_batch == nullptr ||
-                std::ranges::find(blocked_batch->request_ids, "r1") == blocked_batch->request_ids.end());
+    CHECK((blocked_batch == nullptr ||
+           std::ranges::find(blocked_batch->request_ids, "r1") == blocked_batch->request_ids.end()));
 
     // Once r2 leaves, r1 retries the same non-publication allocation and gets
     // the new page; its row has grown from the prompt plus reserve to include
@@ -1111,17 +1307,18 @@ TEST_F(AllocationRetrySuite, DecodeAllocationFailureRetriesWithoutPublishingACom
     SendFinish("r2");
     const ExecutionPlan retried = PlanOnce();
     const ForwardBatch* retry_batch = FindForwardBatch(retried);
-    ASSERT_NE(retry_batch, nullptr);
-    ASSERT_EQ(retry_batch->request_ids, (std::vector<std::string>{"r1"}));
-    EXPECT_GT(retry_batch->BlockTables().at("full_a").at(0).size(), 3u);
-    EXPECT_GT(retry_batch->BlockTables().at("full_b").at(0).size(), 3u);
+    REQUIRE(retry_batch != nullptr);
+    REQUIRE(retry_batch->request_ids == (std::vector<std::string>{"r1"}));
+    CHECK(retry_batch->BlockTables().at("full_a").at(0).size() > 3u);
+    CHECK(retry_batch->BlockTables().at("full_b").at(0).size() > 3u);
     SendForwardDone("r1", {44});
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
-TEST_F(CapacityBlockSuite, AllBusyResidentsWaitUntilTheirResultsLand) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CapacityBlockSuite>,
+                 "CapacityBlockSuite.AllBusyResidentsWaitUntilTheirResultsLand") {
     Submit(MakeRequestSpec("r1", 2));
     Submit(MakeRequestSpec("r2", 2, 101));
     PlanOnce();
@@ -1131,60 +1328,61 @@ TEST_F(CapacityBlockSuite, AllBusyResidentsWaitUntilTheirResultsLand) {
     SendForwardDone("r1", {43});
     SendForwardDone("r2", {143});
     PlanOnce();
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 0);
     Submit(MakeRequestSpec("waiting", 1, 201));
     const ExecutionPlan waiting = PlanOnce();
-    EXPECT_TRUE(waiting.aborts.empty());
-    EXPECT_EQ(FindSnapshotStore(waiting), nullptr);
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_EQ(scheduler_->DecodingSize(), 2u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    CHECK(waiting.aborts.empty());
+    CHECK(FindSnapshotStore(waiting) == nullptr);
+    CHECK(scheduler_->RetractedSize() == 0u);
+    CHECK(scheduler_->DecodingSize() == 2u);
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
 
     SendForwardDone("r1", {44});
     SendForwardDone("r2", {144});
     const ExecutionPlan resumed = PlanOnce();
     const SnapshotStoreBatch* store = FindSnapshotStore(resumed);
-    ASSERT_NE(store, nullptr);
-    EXPECT_EQ(store->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_TRUE(resumed.aborts.empty());
-    EXPECT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(store != nullptr);
+    CHECK(store->request_ids == std::vector<std::string>{"r1"});
+    CHECK(resumed.aborts.empty());
+    CHECK(scheduler_->RetractedSize() == 1u);
 }
 
-TEST_F(CapacityBlockSuite, RetractsLargestRunningRequestImmediately) {
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 12);
+TEST_CASE_METHOD(scheduler_test::Prepared<CapacityBlockSuite>,
+                 "CapacityBlockSuite.RetractsLargestRunningRequestImmediately") {
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 12);
 
     // Round 1: both exact admissions include physical decode reservations.
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/101));
     ExecutionPlan prefill = PlanOnce();
     const ForwardBatch* op1 = FindForwardBatch(prefill);
-    ASSERT_NE(op1, nullptr);
-    ASSERT_EQ(op1->request_ids.size(), 2u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(op1 != nullptr);
+    REQUIRE(op1->request_ids.size() == 2u);
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
     SendForwardDone("r1", {42});
     SendForwardDone("r2", {142});
 
     // Round 2: both decode transitions consume their 2-block reservations.
     ExecutionPlan round2 = PlanOnce();
     const ForwardBatch* op2 = FindForwardBatch(round2);
-    ASSERT_NE(op2, nullptr);
-    ASSERT_EQ(op2->request_ids.size(), 2u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(op2 != nullptr);
+    REQUIRE(op2->request_ids.size() == 2u);
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
     SendForwardDone("r1", {43});
     SendForwardDone("r2", {143});
 
     // Round 3: both next steps fit their tail pages (0 fresh blocks).
     ExecutionPlan round3 = PlanOnce();
     const ForwardBatch* op3 = FindForwardBatch(round3);
-    ASSERT_NE(op3, nullptr);
-    ASSERT_EQ(op3->request_ids.size(), 2u);
+    REQUIRE(op3 != nullptr);
+    REQUIRE(op3->request_ids.size() == 2u);
 
     // A blocked round with r2's decode result STILL IN FLIGHT must stay quiet.
     SendForwardDone("r1", {44});
     ExecutionPlan quiet = PlanOnce();
     const ForwardBatch* quiet_op = FindForwardBatch(quiet);
-    ASSERT_NE(quiet_op, nullptr);
-    EXPECT_TRUE(quiet_op->request_ids.empty());
+    REQUIRE(quiet_op != nullptr);
+    CHECK(quiet_op->request_ids.empty());
 
     // Nothing is in flight now, so this blocked round retracts immediately.
     // r1 and r2 tie at 2 generated tokens; deterministic candidate order
@@ -1193,29 +1391,35 @@ TEST_F(CapacityBlockSuite, RetractsLargestRunningRequestImmediately) {
     SendForwardDone("r2", {144});
     ExecutionPlan retract_round = PlanOnce();
     const ForwardBatch* retract_op = FindForwardBatch(retract_round);
-    ASSERT_NE(retract_op, nullptr);
-    EXPECT_EQ(retract_op->request_ids, std::vector<std::string>{"r2"});
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 6 - 2) << "r1's 3 pages x 2 groups return; r2 takes a page pair";
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u) << "r1 is suspended with its image";
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
-    EXPECT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(retract_op != nullptr);
+    CHECK(retract_op->request_ids == std::vector<std::string>{"r2"});
+    {
+        INFO("r1's 3 pages x 2 groups return; r2 takes a page pair");
+        CHECK(scheduler_->AvailableLcmBlocks() == 6 - 2);
+    }
+    {
+        INFO("r1 is suspended with its image");
+        CHECK(scheduler_->WaitingSize() == 1u);
+    }
+    CHECK(scheduler_->DecodingSize() == 1u);
+    CHECK(scheduler_->RetractedSize() == 1u);
     // No Host cache: the whole image (6 computed tokens = 3 pages x 2 groups)
     // goes to the snapshot pool; the store rides beside the empty batch.
     const SnapshotStoreBatch* store = FindSnapshotStore(retract_round);
-    ASSERT_NE(store, nullptr);
-    ASSERT_EQ(store->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_EQ(store->src_pages.at(0).size(), 6u);
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(retract_round).empty());
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 12 - 6);
+    REQUIRE(store != nullptr);
+    REQUIRE(store->request_ids == std::vector<std::string>{"r1"});
+    CHECK(store->src_pages.at(0).size() == 6u);
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(retract_round).empty());
+    CHECK(scheduler_->SnapshotPoolFreeBlocks() == 12 - 6);
 
     // The remaining request keeps decoding on the released pages. r1's image
     // has not been acknowledged, so no restore is attempted yet.
     SendForwardDone("r2", {145});
     ExecutionPlan resumed = PlanOnce();
     const ForwardBatch* resumed_op = FindForwardBatch(resumed);
-    ASSERT_NE(resumed_op, nullptr);
-    ASSERT_EQ(resumed_op->request_ids, std::vector<std::string>{"r2"});
-    EXPECT_EQ(FindRestore(resumed), nullptr);
+    REQUIRE(resumed_op != nullptr);
+    REQUIRE(resumed_op->request_ids == std::vector<std::string>{"r2"});
+    CHECK(FindRestore(resumed) == nullptr);
     AckImageStores(retract_round);
     SendForwardDone("r2", {146});
     SendFinish("r2");
@@ -1223,28 +1427,43 @@ TEST_F(CapacityBlockSuite, RetractsLargestRunningRequestImmediately) {
     // With r2 reaped, r1 is restored: a cache op beside an empty batch, no
     // prefill of any kind, and the prompt window untouched.
     ExecutionPlan readmit = PlanOnce();
-    ASSERT_TRUE(FindForwardBatch(readmit)->request_ids.empty());
+    REQUIRE(FindForwardBatch(readmit)->request_ids.empty());
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_EQ(restore->src_pages.at(0).size(), 6u);
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u) << "Restoring until the ACK";
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->request_ids == std::vector<std::string>{"r1"});
+    CHECK(restore->src_pages.at(0).size() == 6u);
+    {
+        INFO("Restoring until the ACK");
+        CHECK(scheduler_->WaitingSize() == 1u);
+    }
+    CHECK(scheduler_->DecodingSize() == 0u);
     AckRestores(readmit);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u) << "a decoding victim resumes Decoding";
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 12) << "the image is released once copied back";
-    EXPECT_EQ(scheduler_->RequestTokenSize("r1"), 7);
+    {
+        INFO("a decoding victim resumes Decoding");
+        CHECK(scheduler_->DecodingSize() == 1u);
+    }
+    {
+        INFO("the image is released once copied back");
+        CHECK(scheduler_->SnapshotPoolFreeBlocks() == 12);
+    }
+    CHECK(scheduler_->RequestTokenSize("r1") == 7);
 
     ExecutionPlan decode = PlanOnce();
     const ForwardBatch* decode_op = FindForwardBatch(decode);
-    ASSERT_NE(decode_op, nullptr);
-    ASSERT_EQ(decode_op->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_EQ(decode_op->NumExtends(), 0u) << "no recovery prefill: the next step is an ordinary decode";
-    EXPECT_EQ(decode_op->prefill_lengths.at(0), 4) << "nothing was rebased";
+    REQUIRE(decode_op != nullptr);
+    REQUIRE(decode_op->request_ids == std::vector<std::string>{"r1"});
+    {
+        INFO("no recovery prefill: the next step is an ordinary decode");
+        CHECK(decode_op->NumExtends() == 0u);
+    }
+    {
+        INFO("nothing was rebased");
+        CHECK(decode_op->prefill_lengths.at(0) == 4);
+    }
     SendForwardDone("r1", {45});
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 12);
+    CHECK(scheduler_->AvailableLcmBlocks() == 12);
 }
 
 class ConsumedHeadroomRetractionSuite : public SchedulerTestSuite {
@@ -1271,7 +1490,8 @@ protected:
     }
 };
 
-TEST_F(ConsumedHeadroomRetractionSuite, ConsumedPartialHeadroomDoesNotDisableRetraction) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ConsumedHeadroomRetractionSuite>,
+                 "ConsumedHeadroomRetractionSuite.ConsumedPartialHeadroomDoesNotDisableRetraction") {
     RequestSpec first = MakeRequestSpec("a", /*num_pages=*/1, /*start=*/1);
     first.max_new_tokens = 6000;
     RequestSpec second = MakeRequestSpec("b", /*num_pages=*/1, /*start=*/5000);
@@ -1280,9 +1500,9 @@ TEST_F(ConsumedHeadroomRetractionSuite, ConsumedPartialHeadroomDoesNotDisableRet
 
     const ExecutionPlan prefill_plan = PlanOnce();
     const ForwardBatch* prefill = FindForwardBatch(prefill_plan);
-    ASSERT_NE(prefill, nullptr);
-    ASSERT_EQ(prefill->request_ids, (std::vector<std::string>{"a", "b"}));
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(prefill != nullptr);
+    REQUIRE(prefill->request_ids == (std::vector<std::string>{"a", "b"}));
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 0);
     SendForwardDone("a", {42});
     SendForwardDone("b", {43});
 
@@ -1291,8 +1511,14 @@ TEST_F(ConsumedHeadroomRetractionSuite, ConsumedPartialHeadroomDoesNotDisableRet
     for (std::int32_t round = 0; round < 3; ++round) {
         const ExecutionPlan decode_plan = PlanOnce();
         const ForwardBatch* decode = FindForwardBatch(decode_plan);
-        ASSERT_NE(decode, nullptr) << "decode round " << round;
-        ASSERT_EQ(decode->request_ids, (std::vector<std::string>{"a", "b"})) << "decode round " << round;
+        {
+            INFO("decode round " << round);
+            REQUIRE(decode != nullptr);
+        }
+        {
+            INFO("decode round " << round);
+            REQUIRE(decode->request_ids == (std::vector<std::string>{"a", "b"}));
+        }
         SendForwardDone("a", decode_result);
         SendForwardDone("b", decode_result);
     }
@@ -1303,11 +1529,17 @@ TEST_F(ConsumedHeadroomRetractionSuite, ConsumedPartialHeadroomDoesNotDisableRet
     // reserve, or chooseVictim finds nobody and this state never changes.
     const ExecutionPlan blocked_plan = PlanOnce();
     const ForwardBatch* blocked = FindForwardBatch(blocked_plan);
-    ASSERT_NE(blocked, nullptr);
-    EXPECT_EQ(blocked->request_ids, std::vector<std::string>{"b"}) << "a's pages serve b's blocked decode";
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 1) << "a's two blocks freed, b took one";
+    REQUIRE(blocked != nullptr);
+    {
+        INFO("a's pages serve b's blocked decode");
+        CHECK(blocked->request_ids == std::vector<std::string>{"b"});
+    }
+    CHECK(scheduler_->WaitingSize() == 1u);
+    CHECK(scheduler_->DecodingSize() == 1u);
+    {
+        INFO("a's two blocks freed, b took one");
+        CHECK(scheduler_->AvailableLcmBlocks() == 1);
+    }
 
     AckImageStores(blocked_plan);
     SendForwardDone("b", decode_result);
@@ -1315,23 +1547,26 @@ TEST_F(ConsumedHeadroomRetractionSuite, ConsumedPartialHeadroomDoesNotDisableRet
     // "a" is restored -- its computed tokens come back by copy, not by a
     // prefill -- and resumes decoding.
     const ExecutionPlan readmit_plan = PlanOnce();
-    ASSERT_TRUE(FindForwardBatch(readmit_plan)->request_ids.empty());
+    REQUIRE(FindForwardBatch(readmit_plan)->request_ids.empty());
     const SnapshotRestoreBatch* restore = FindRestore(readmit_plan);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"a"});
-    EXPECT_EQ(restore->src_pages.at(0).size(), 2u) << "two 4096-token pages hold the computed tokens";
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->request_ids == std::vector<std::string>{"a"});
+    {
+        INFO("two 4096-token pages hold the computed tokens");
+        CHECK(restore->src_pages.at(0).size() == 2u);
+    }
     AckRestores(readmit_plan);
     const ExecutionPlan decode_plan = PlanOnce();
     const ForwardBatch* decode = FindForwardBatch(decode_plan);
-    ASSERT_NE(decode, nullptr);
-    ASSERT_EQ(decode->request_ids, std::vector<std::string>{"a"});
-    EXPECT_EQ(decode->NumExtends(), 0u);
+    REQUIRE(decode != nullptr);
+    REQUIRE(decode->request_ids == std::vector<std::string>{"a"});
+    CHECK(decode->NumExtends() == 0u);
     SendForwardDone("a", {44});
     SendFinish("a");
     PlanOnce();
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u);
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 4);
+    CHECK(scheduler_->WaitingSize() == 0u);
+    CHECK(scheduler_->DecodingSize() == 0u);
+    CHECK(scheduler_->AvailableLcmBlocks() == 4);
 }
 
 class ScheduledVictimRetractionSuite : public ConsumedHeadroomRetractionSuite {
@@ -1362,16 +1597,22 @@ protected:
     void PrefillAndDecode(const std::vector<std::string>& ids, std::int32_t rounds) {
         const ExecutionPlan prefill_plan = PlanOnce();
         const ForwardBatch* prefill = FindForwardBatch(prefill_plan);
-        ASSERT_NE(prefill, nullptr);
-        ASSERT_EQ(prefill->request_ids, ids);
+        REQUIRE(prefill != nullptr);
+        REQUIRE(prefill->request_ids == ids);
         for (const std::string& id : ids) {
             SendForwardDone(id, {42});
         }
         for (std::int32_t round = 0; round < rounds; ++round) {
             const ExecutionPlan decode_plan = PlanOnce();
             const ForwardBatch* decode = FindForwardBatch(decode_plan);
-            ASSERT_NE(decode, nullptr) << "decode round " << round;
-            ASSERT_EQ(decode->request_ids, ids) << "decode round " << round;
+            {
+                INFO("decode round " << round);
+                REQUIRE(decode != nullptr);
+            }
+            {
+                INFO("decode round " << round);
+                REQUIRE(decode->request_ids == ids);
+            }
             for (const std::string& id : ids) {
                 SendForwardDone(id, kDecodeStep);
             }
@@ -1381,12 +1622,13 @@ protected:
     const std::vector<std::int32_t> kDecodeStep = std::vector<std::int32_t>(1024, 7);
 };
 
-TEST_F(ScheduledVictimRetractionSuite, RequestScheduledThisRoundDoesNotStallTheBlockedDecodes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ScheduledVictimRetractionSuite>,
+                 "ScheduledVictimRetractionSuite.RequestScheduledThisRoundDoesNotStallTheBlockedDecodes") {
     Submit({LongRequest(MakeRequestSpec("a", /*num_pages=*/1, /*start=*/1)),
             LongRequest(MakeRequestSpec("b", /*num_pages=*/1, /*start=*/5000)),
             LongRequest(MakeRequestSpec("c", /*num_pages=*/1, /*start=*/10000))});
     PrefillAndDecode({"a", "b", "c"}, /*rounds=*/3);
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 1);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 1);
 
     // All three have spent their headroom block. The oldest takes the free
     // block and is the largest resident -- the top-ranked victim -- but this
@@ -1395,15 +1637,18 @@ TEST_F(ScheduledVictimRetractionSuite, RequestScheduledThisRoundDoesNotStallTheB
     // the blocked two gives way to the other instead; they tie on everything
     // the ranking weighs, so either may.
     const ExecutionPlan blocked_plan = PlanOnce();
-    EXPECT_EQ(scheduler_->RetractedSize(), 1u);
+    CHECK(scheduler_->RetractedSize() == 1u);
     const SnapshotStoreBatch* store = FindSnapshotStore(blocked_plan);
-    ASSERT_NE(store, nullptr);
-    ASSERT_EQ(store->request_ids.size(), 1u);
+    REQUIRE(store != nullptr);
+    REQUIRE(store->request_ids.size() == 1u);
     const std::string victim = store->request_ids.front();
-    ASSERT_TRUE(victim == "b" || victim == "c") << victim;
+    {
+        INFO(victim);
+        REQUIRE((victim == "b" || victim == "c"));
+    }
     const ForwardBatch* blocked = FindForwardBatch(blocked_plan);
-    ASSERT_NE(blocked, nullptr);
-    EXPECT_EQ(blocked->request_ids, (std::vector<std::string>{"a", victim == "b" ? "c" : "b"}));
+    REQUIRE(blocked != nullptr);
+    CHECK(blocked->request_ids == ((std::vector<std::string>{"a", victim == "b" ? "c" : "b"})));
 }
 
 // The debug knob arms the oldest decode at plan 5. Its forward is still out
@@ -1426,7 +1671,8 @@ protected:
     }
 };
 
-TEST_F(ForcedScheduledVictimSuite, AForcedVictimSittingTheRoundOutIsStillOfferedAndWaitedFor) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ForcedScheduledVictimSuite>,
+                 "ForcedScheduledVictimSuite.AForcedVictimSittingTheRoundOutIsStillOfferedAndWaitedFor") {
     Submit({LongRequest(MakeRequestSpec("a", /*num_pages=*/2, /*start=*/1)),
             LongRequest(MakeRequestSpec("b", /*num_pages=*/1, /*start=*/10000)),
             LongRequest(MakeRequestSpec("c", /*num_pages=*/1, /*start=*/15000)),
@@ -1436,12 +1682,12 @@ TEST_F(ForcedScheduledVictimSuite, AForcedVictimSittingTheRoundOutIsStillOffered
     // stays out.
     const ExecutionPlan last_decode_plan = PlanOnce();
     const ForwardBatch* last_decode = FindForwardBatch(last_decode_plan);
-    ASSERT_NE(last_decode, nullptr);
-    ASSERT_EQ(last_decode->request_ids, (std::vector<std::string>{"a", "b", "c", "d"}));
+    REQUIRE(last_decode != nullptr);
+    REQUIRE(last_decode->request_ids == (std::vector<std::string>{"a", "b", "c", "d"}));
     for (const char* id : {"b", "c", "d"}) {
         SendForwardDone(id, kDecodeStep);
     }
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 1);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 1);
 
     // Plan 5 arms a, which sits the round out while its forward lands. b takes
     // the free block; c and d block. a holds the most blocks, so it is the
@@ -1449,22 +1695,22 @@ TEST_F(ForcedScheduledVictimSuite, AForcedVictimSittingTheRoundOutIsStillOffered
     // scheduled: retraction waits for its forward rather than retracting c or
     // d.
     const ExecutionPlan blocked_plan = PlanOnce();
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_EQ(FindSnapshotStore(blocked_plan), nullptr);
+    CHECK(scheduler_->RetractedSize() == 0u);
+    CHECK(FindSnapshotStore(blocked_plan) == nullptr);
     const ForwardBatch* blocked = FindForwardBatch(blocked_plan);
-    ASSERT_NE(blocked, nullptr);
-    EXPECT_EQ(blocked->request_ids, std::vector<std::string>{"b"});
+    REQUIRE(blocked != nullptr);
+    CHECK(blocked->request_ids == std::vector<std::string>{"b"});
     SendForwardDone("a", kDecodeStep);
     SendForwardDone("b", kDecodeStep);
 
     // a has quiesced: the knob retracts it, and its blocks reach c and d.
     const ExecutionPlan retract_plan = PlanOnce();
     const SnapshotStoreBatch* store = FindSnapshotStore(retract_plan);
-    ASSERT_NE(store, nullptr);
-    EXPECT_EQ(store->request_ids, std::vector<std::string>{"a"});
+    REQUIRE(store != nullptr);
+    CHECK(store->request_ids == std::vector<std::string>{"a"});
     const ForwardBatch* resumed = FindForwardBatch(retract_plan);
-    ASSERT_NE(resumed, nullptr);
-    EXPECT_EQ(resumed->request_ids, (std::vector<std::string>{"b", "c", "d"}));
+    REQUIRE(resumed != nullptr);
+    CHECK(resumed->request_ids == (std::vector<std::string>{"b", "c", "d"}));
 }
 
 // A two-page snapshot pool: room for the image of a request holding two
@@ -1487,7 +1733,8 @@ protected:
     }
 };
 
-TEST_F(ScheduledVictimSmallPoolSuite, AScheduledResidentWhoseImageFitsIsNotChosenOverTheBlockedOnes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ScheduledVictimSmallPoolSuite>,
+                 "ScheduledVictimSmallPoolSuite.AScheduledResidentWhoseImageFitsIsNotChosenOverTheBlockedOnes") {
     Submit({LongRequest(MakeRequestSpec("a", /*num_pages=*/1, /*start=*/1)),
             LongRequest(MakeRequestSpec("b", /*num_pages=*/2, /*start=*/5000)),
             LongRequest(MakeRequestSpec("d", /*num_pages=*/2, /*start=*/15000))});
@@ -1495,9 +1742,9 @@ TEST_F(ScheduledVictimSmallPoolSuite, AScheduledResidentWhoseImageFitsIsNotChose
     Submit({LongRequest(MakeRequestSpec("c", /*num_pages=*/1, /*start=*/10000))});
     const ExecutionPlan admit_plan = PlanOnce();
     const ForwardBatch* admitted = FindForwardBatch(admit_plan);
-    ASSERT_NE(admitted, nullptr);
-    ASSERT_EQ(admitted->request_ids, std::vector<std::string>{"c"});
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 1);
+    REQUIRE(admitted != nullptr);
+    REQUIRE(admitted->request_ids == std::vector<std::string>{"c"});
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 1);
     SendForwardDone("c", {42});
 
     // a takes the free block, c runs on its fresh headroom, b and d block.
@@ -1507,13 +1754,13 @@ TEST_F(ScheduledVictimSmallPoolSuite, AScheduledResidentWhoseImageFitsIsNotChose
     // after schedules c again. The abort tier takes d, the newest offered
     // resident, and b runs on its blocks.
     const ExecutionPlan blocked_plan = PlanOnce();
-    ASSERT_EQ(blocked_plan.aborts.size(), 1u);
-    EXPECT_EQ(blocked_plan.aborts.front().request_id, "d");
-    EXPECT_EQ(blocked_plan.aborts.front().reason, AbortReason::kImageDoesNotFit);
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
+    REQUIRE(blocked_plan.aborts.size() == 1u);
+    CHECK(blocked_plan.aborts.front().request_id == "d");
+    CHECK(blocked_plan.aborts.front().reason == AbortReason::kImageDoesNotFit);
+    CHECK(scheduler_->RetractedSize() == 0u);
     const ForwardBatch* blocked = FindForwardBatch(blocked_plan);
-    ASSERT_NE(blocked, nullptr);
-    EXPECT_EQ(blocked->request_ids, (std::vector<std::string>{"a", "c", "b"}));
+    REQUIRE(blocked != nullptr);
+    CHECK(blocked->request_ids == (std::vector<std::string>{"a", "c", "b"}));
 }
 
 // No snapshot pool: no image ever fits, so a capacity block always ends in the
@@ -1534,7 +1781,8 @@ protected:
     }
 };
 
-TEST_F(ScheduledVictimNoPoolSuite, TheAbortTierTakesTheNewestResidentWhosePagesCanFreeThisRound) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ScheduledVictimNoPoolSuite>,
+                 "ScheduledVictimNoPoolSuite.TheAbortTierTakesTheNewestResidentWhosePagesCanFreeThisRound") {
     Submit({LongRequest(MakeRequestSpec("a", /*num_pages=*/1, /*start=*/1)),
             LongRequest(MakeRequestSpec("b", /*num_pages=*/1, /*start=*/5000)),
             LongRequest(MakeRequestSpec("d", /*num_pages=*/1, /*start=*/15000))});
@@ -1542,9 +1790,9 @@ TEST_F(ScheduledVictimNoPoolSuite, TheAbortTierTakesTheNewestResidentWhosePagesC
     Submit({LongRequest(MakeRequestSpec("c", /*num_pages=*/1, /*start=*/10000))});
     const ExecutionPlan admit_plan = PlanOnce();
     const ForwardBatch* admitted = FindForwardBatch(admit_plan);
-    ASSERT_NE(admitted, nullptr);
-    ASSERT_EQ(admitted->request_ids, std::vector<std::string>{"c"});
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 1);
+    REQUIRE(admitted != nullptr);
+    REQUIRE(admitted->request_ids == std::vector<std::string>{"c"});
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 1);
     SendForwardDone("c", {42});
 
     // a, b and d have spent their headroom block; c, the newest resident, runs
@@ -1555,12 +1803,12 @@ TEST_F(ScheduledVictimNoPoolSuite, TheAbortTierTakesTheNewestResidentWhosePagesC
     // then, its reserve not covering its generation. d is aborted now, and b
     // runs on its blocks.
     const ExecutionPlan blocked_plan = PlanOnce();
-    ASSERT_EQ(blocked_plan.aborts.size(), 1u);
-    EXPECT_EQ(blocked_plan.aborts.front().request_id, "d");
-    EXPECT_EQ(blocked_plan.aborts.front().reason, AbortReason::kImageDoesNotFit);
+    REQUIRE(blocked_plan.aborts.size() == 1u);
+    CHECK(blocked_plan.aborts.front().request_id == "d");
+    CHECK(blocked_plan.aborts.front().reason == AbortReason::kImageDoesNotFit);
     const ForwardBatch* blocked = FindForwardBatch(blocked_plan);
-    ASSERT_NE(blocked, nullptr);
-    EXPECT_EQ(blocked->request_ids, (std::vector<std::string>{"a", "c", "b"}));
+    REQUIRE(blocked != nullptr);
+    CHECK(blocked->request_ids == (std::vector<std::string>{"a", "c", "b"}));
 
     // The three keep decoding: nothing is left waiting on anyone.
     for (std::int32_t round = 0; round < 2; ++round) {
@@ -1568,10 +1816,19 @@ TEST_F(ScheduledVictimNoPoolSuite, TheAbortTierTakesTheNewestResidentWhosePagesC
             SendForwardDone(id, kDecodeStep);
         }
         const ExecutionPlan decode_plan = PlanOnce();
-        EXPECT_TRUE(decode_plan.aborts.empty()) << "decode round " << round;
+        {
+            INFO("decode round " << round);
+            CHECK(decode_plan.aborts.empty());
+        }
         const ForwardBatch* decode = FindForwardBatch(decode_plan);
-        ASSERT_NE(decode, nullptr) << "decode round " << round;
-        EXPECT_EQ(decode->request_ids, (std::vector<std::string>{"a", "b", "c"})) << "decode round " << round;
+        {
+            INFO("decode round " << round);
+            REQUIRE(decode != nullptr);
+        }
+        {
+            INFO("decode round " << round);
+            CHECK(decode->request_ids == (std::vector<std::string>{"a", "b", "c"}));
+        }
     }
 }
 
@@ -1593,7 +1850,8 @@ protected:
     }
 };
 
-TEST_F(FullRoundRetractionSuite, ARoundWithNoRoomForTheGrantRetractsNobody) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FullRoundRetractionSuite>,
+                 "FullRoundRetractionSuite.ARoundWithNoRoomForTheGrantRetractsNobody") {
     // Submission order is the order the decode phase tries them in.
     std::vector<std::string> ids{"b"};
     for (std::int32_t i = 1; i <= 8; ++i) {
@@ -1611,15 +1869,18 @@ TEST_F(FullRoundRetractionSuite, ARoundWithNoRoomForTheGrantRetractsNobody) {
     while (prefilled < ids.size()) {
         const ExecutionPlan prefill_plan = PlanOnce();
         const ForwardBatch* prefill = FindForwardBatch(prefill_plan);
-        ASSERT_NE(prefill, nullptr);
-        ASSERT_FALSE(prefill->request_ids.empty());
-        ASSERT_EQ(prefill->NumExtends(), prefill->request_ids.size()) << "every prompt prefills whole";
+        REQUIRE(prefill != nullptr);
+        REQUIRE_FALSE(prefill->request_ids.empty());
+        {
+            INFO("every prompt prefills whole");
+            REQUIRE(prefill->NumExtends() == prefill->request_ids.size());
+        }
         for (const std::string& id : prefill->request_ids) {
             SendForwardDone(id, {42});
             ++prefilled;
         }
     }
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 0);
     // b and the next seven fill each round's budget. b accepts a whole step
     // each round and spends its headroom in three; the others accept a token
     // at a time and never need another block.
@@ -1627,8 +1888,14 @@ TEST_F(FullRoundRetractionSuite, ARoundWithNoRoomForTheGrantRetractsNobody) {
     for (std::int32_t round = 0; round < 3; ++round) {
         const ExecutionPlan decode_plan = PlanOnce();
         const ForwardBatch* decode = FindForwardBatch(decode_plan);
-        ASSERT_NE(decode, nullptr) << "decode round " << round;
-        ASSERT_EQ(decode->request_ids, first_eight) << "decode round " << round;
+        {
+            INFO("decode round " << round);
+            REQUIRE(decode != nullptr);
+        }
+        {
+            INFO("decode round " << round);
+            REQUIRE(decode->request_ids == first_eight);
+        }
         for (const std::string& id : first_eight) {
             SendForwardDone(id, id == "b" ? std::vector<std::int32_t>(1024, 7) : std::vector<std::int32_t>{7});
         }
@@ -1639,12 +1906,12 @@ TEST_F(FullRoundRetractionSuite, ARoundWithNoRoomForTheGrantRetractsNobody) {
     // and quiescent -- but no grant can join a round with no budget left:
     // retracting f would serve nobody, so nothing is retracted.
     const ExecutionPlan blocked_plan = PlanOnce();
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_EQ(FindSnapshotStore(blocked_plan), nullptr);
-    EXPECT_TRUE(blocked_plan.aborts.empty());
+    CHECK(scheduler_->RetractedSize() == 0u);
+    CHECK(FindSnapshotStore(blocked_plan) == nullptr);
+    CHECK(blocked_plan.aborts.empty());
     const ForwardBatch* blocked = FindForwardBatch(blocked_plan);
-    ASSERT_NE(blocked, nullptr);
-    EXPECT_EQ(blocked->request_ids, std::vector<std::string>(ids.begin() + 1, ids.begin() + 9));
+    REQUIRE(blocked != nullptr);
+    CHECK(blocked->request_ids == std::vector<std::string>(ids.begin() + 1, ids.begin() + 9));
 }
 
 class FusedRetractionL2TestSuite : public CapacityBlockSuite {
@@ -1664,7 +1931,8 @@ protected:
     void CompleteStores(const ExecutionPlan& plan) { AckImageStores(plan); }
 };
 
-TEST_F(FusedRetractionL2TestSuite, RetractionStoresTheLatestCompletedBoundary) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FusedRetractionL2TestSuite>,
+                 "FusedRetractionL2TestSuite.RetractionStoresTheLatestCompletedBoundary") {
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/101));
     ExecutionPlan prefill = PlanOnce();
@@ -1690,22 +1958,48 @@ TEST_F(FusedRetractionL2TestSuite, RetractionStoresTheLatestCompletedBoundary) {
     // store copies only [42 43]; 6 computed tokens end on a page boundary, so
     // no tail page rides the snapshot pool.
     const auto write_backs = ExtractCacheOpsOfKind<WriteBackBatch>(retraction);
-    ASSERT_EQ(write_backs.size(), 1u) << "the image's L2 leg is a stream-ordered store";
+    {
+        INFO("the image's L2 leg is a stream-ordered store");
+        REQUIRE(write_backs.size() == 1u);
+    }
     const auto& write_back = std::get<WriteBackBatch>(write_backs.front());
-    ASSERT_EQ(write_back.op_ids.size(), 1u);
-    EXPECT_EQ(write_back.source_pinned, std::vector<bool>{false})
-        << "the victim's pages are granted away this round; the runtime fences the copy ahead of reuse";
-    EXPECT_EQ(write_back.src_pages.at(0).size(), 2u) << "the one page not yet on Host, in both groups";
+    REQUIRE(write_back.op_ids.size() == 1u);
+    {
+        INFO("the victim's pages are granted away this round; the runtime fences the copy ahead of reuse");
+        CHECK(write_back.source_pinned == std::vector<bool>{false});
+    }
+    {
+        INFO("the one page not yet on Host, in both groups");
+        CHECK(write_back.src_pages.at(0).size() == 2u);
+    }
     const SnapshotStoreBatch* store = FindSnapshotStore(retraction);
-    ASSERT_NE(store, nullptr);
-    EXPECT_EQ(store->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_TRUE(store->src_pages.at(0).empty()) << "no tail page; the op still carries the slot-state blob";
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 4) << "the image pins the Host entries that already exist";
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 8) << "r1's and r2's prompt pages";
+    REQUIRE(store != nullptr);
+    CHECK(store->request_ids == std::vector<std::string>{"r1"});
+    {
+        INFO("no tail page; the op still carries the slot-state blob");
+        CHECK(store->src_pages.at(0).empty());
+    }
+    {
+        INFO("the image pins the Host entries that already exist");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 4);
+    }
+    {
+        INFO("r1's and r2's prompt pages");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 8);
+    }
     CompleteStores(retraction);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 10) << "the ACK publishes the new entries";
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 6) << "the suspended request pins every Host entry of its image";
-    EXPECT_FALSE(scheduler_->CanClearCache()) << "pinned entries refuse a flush";
+    {
+        INFO("the ACK publishes the new entries");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 10);
+    }
+    {
+        INFO("the suspended request pins every Host entry of its image");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 6);
+    }
+    {
+        INFO("pinned entries refuse a flush");
+        CHECK_FALSE(scheduler_->CanClearCache());
+    }
 }
 
 // A victim whose frontier is not page-aligned publishes its partial page as a
@@ -1726,7 +2020,8 @@ protected:
     }
 };
 
-TEST_F(ForcedRetractionL2TailSuite, AVictimsPartialPageIsPublishedAndRestoredAsAPrivateCopy) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ForcedRetractionL2TailSuite>,
+                 "ForcedRetractionL2TailSuite.AVictimsPartialPageIsPublishedAndRestoredAsAPrivateCopy") {
     Submit(RequestSpec{.request_id = "r1", .tokens = {1, 2, 3}});
     CompleteStores(PlanOnce());  // plan 1: prefill
     SendForwardDone("r1", {42});
@@ -1734,14 +2029,22 @@ TEST_F(ForcedRetractionL2TailSuite, AVictimsPartialPageIsPublishedAndRestoredAsA
     // partial page [3] is published as a tail and r1 moves to a fresh copy
     // of it in both groups, so the published block is never written again.
     const ExecutionPlan first_decode = PlanOnce();
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
-    ASSERT_EQ(first_decode.pages_to_copy.size(), 2u);
+    CHECK(scheduler_->TailEntries() == 1u);
+    REQUIRE(first_decode.pages_to_copy.size() == 2u);
     for (const auto& [group_id, pairs] : first_decode.pages_to_copy) {
-        ASSERT_EQ(pairs.size(), 1u) << group_id;
-        EXPECT_NE(pairs.front().first, pairs.front().second) << group_id;
+        {
+            INFO(group_id);
+            REQUIRE(pairs.size() == 1u);
+        }
+        {
+            INFO(group_id);
+            CHECK(pairs.front().first != pairs.front().second);
+        }
         const auto& zeroed = first_decode.pages_to_zero.at(group_id);
-        EXPECT_EQ(std::ranges::find(zeroed, pairs.front().second), zeroed.end())
-            << group_id << ": a copy destination is filled whole, never zeroed";
+        {
+            INFO(group_id << ": a copy destination is filled whole, never zeroed");
+            CHECK(std::ranges::find(zeroed, pairs.front().second) == zeroed.end());
+        }
     }
     CompleteStores(first_decode);
     SendForwardDone("r1", {43});
@@ -1750,37 +2053,56 @@ TEST_F(ForcedRetractionL2TailSuite, AVictimsPartialPageIsPublishedAndRestoredAsA
     // Plan 4 retracts r1 = [1 2 3 42 43 44]: 5 computed tokens, pages [1 2]
     // [3 42] and the partial page [43].
     const ExecutionPlan retraction = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     const auto write_backs = ExtractCacheOpsOfKind<WriteBackBatch>(retraction);
-    ASSERT_EQ(write_backs.size(), 1u);
+    REQUIRE(write_backs.size() == 1u);
     const auto& l2_leg = std::get<WriteBackBatch>(write_backs.front());
-    EXPECT_EQ(l2_leg.src_pages.at(0).size(), 4u) << "page [3 42] and the tail [43], in both groups";
+    {
+        INFO("page [3 42] and the tail [43], in both groups");
+        CHECK(l2_leg.src_pages.at(0).size() == 4u);
+    }
     const SnapshotStoreBatch* store = FindSnapshotStore(retraction);
-    ASSERT_NE(store, nullptr);
-    EXPECT_TRUE(store->src_pages.at(0).empty()) << "every data slot is published; the pool carries the blob only";
+    REQUIRE(store != nullptr);
+    {
+        INFO("every data slot is published; the pool carries the blob only");
+        CHECK(store->src_pages.at(0).empty());
+    }
     CompleteStores(retraction);
-    EXPECT_EQ(scheduler_->TailEntries(), 2u) << "the prompt-end tail [3] and the retraction's tail [43]";
+    {
+        INFO("the prompt-end tail [3] and the retraction's tail [43]");
+        CHECK(scheduler_->TailEntries() == 2u);
+    }
 
     const ExecutionPlan readmit = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r1"});
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->request_ids == std::vector<std::string>{"r1"});
     const auto& hashes = restore->content_hashes.at(0);
     const auto& tiers = restore->source_tiers.at(0);
-    ASSERT_EQ(hashes.size(), 2u) << "the full pages are still Device-cached and claimed; only the tail is copied";
+    {
+        INFO("the full pages are still Device-cached and claimed; only the tail is copied");
+        REQUIRE(hashes.size() == 2u);
+    }
     for (std::size_t i = 0; i < hashes.size(); ++i) {
-        EXPECT_EQ(tiers[i], static_cast<std::uint8_t>(HostTier::kL2));
-        EXPECT_TRUE(hashes[i].empty()) << "the partial page's row is a private copy, not republished";
+        CHECK(tiers[i] == static_cast<std::uint8_t>(HostTier::kL2));
+        {
+            INFO("the partial page's row is a private copy, not republished");
+            CHECK(hashes[i].empty());
+        }
     }
     AckRestores(readmit);
-    EXPECT_EQ(scheduler_->TailEntries(), 2u) << "the published tails stay cached and enumerable";
+    {
+        INFO("the published tails stay cached and enumerable");
+        CHECK(scheduler_->TailEntries() == 2u);
+    }
     const ExecutionPlan decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(decode), nullptr);
-    EXPECT_EQ(FindForwardBatch(decode)->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_EQ(scheduler_->RequestTokenSize("r1"), 6);
+    REQUIRE(FindForwardBatch(decode) != nullptr);
+    CHECK(FindForwardBatch(decode)->request_ids == std::vector<std::string>{"r1"});
+    CHECK(scheduler_->RequestTokenSize("r1") == 6);
 }
 
-TEST_F(FusedRetractionL2TestSuite, AReadmissionThatDoesNotFitWaitsWithoutRetracting) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FusedRetractionL2TestSuite>,
+                 "FusedRetractionL2TestSuite.AReadmissionThatDoesNotFitWaitsWithoutRetracting") {
     // Drive r1 into Retracted with an L2 snapshot while r2 keeps decoding.
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/101));
@@ -1796,7 +2118,7 @@ TEST_F(FusedRetractionL2TestSuite, AReadmissionThatDoesNotFitWaitsWithoutRetract
     SendForwardDone("r2", {144});
     const ExecutionPlan retraction = PlanOnce();  // retracts r1; the grant serves r2's blocked decode
     CompleteStores(retraction);
-    ASSERT_EQ(scheduler_->WaitingSize(), 1u);
+    REQUIRE(scheduler_->WaitingSize() == 1u);
     const auto decoding_before = scheduler_->DecodingSize();
 
     // r1's readmission cannot fit while r2 holds the pool. It must WAIT --
@@ -1804,11 +2126,16 @@ TEST_F(FusedRetractionL2TestSuite, AReadmissionThatDoesNotFitWaitsWithoutRetract
     // keep running unstalled.
     for (std::int32_t token = 145; token < 149; ++token) {
         const ExecutionPlan round = PlanOnce();
-        EXPECT_EQ(scheduler_->WaitingSize(), 1u) << "the readmission waits; nothing new is retracted";
-        EXPECT_EQ(scheduler_->DecodingSize(), decoding_before)
-            << "resident decodes are not sacrificed for a readmission";
+        {
+            INFO("the readmission waits; nothing new is retracted");
+            CHECK(scheduler_->WaitingSize() == 1u);
+        }
+        {
+            INFO("resident decodes are not sacrificed for a readmission");
+            CHECK(scheduler_->DecodingSize() == decoding_before);
+        }
         const ForwardBatch* op = FindForwardBatch(round);
-        ASSERT_NE(op, nullptr);
+        REQUIRE(op != nullptr);
         if (!op->request_ids.empty()) {
             SendForwardDone("r2", {token});
         }
@@ -1819,7 +2146,8 @@ TEST_F(FusedRetractionL2TestSuite, AReadmissionThatDoesNotFitWaitsWithoutRetract
 // A decoding victim resumes decoding with the same tokens: nothing is rebased
 // and nothing is recomputed, whatever RequestSpec::max_cached_prefix_tokens
 // bounded its first admission to.
-TEST_F(FusedRetractionL2TestSuite, ADecodingVictimResumesDecodingWithoutRecomputing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FusedRetractionL2TestSuite>,
+                 "FusedRetractionL2TestSuite.ADecodingVictimResumesDecodingWithoutRecomputing") {
     // r1 returns prompt logprobs from position 0: nothing may be matched at
     // its first admission. r2 shares the pool and keeps decoding.
     RequestSpec capped = MakeRequestSpec("r1", /*num_pages=*/2);
@@ -1828,10 +2156,10 @@ TEST_F(FusedRetractionL2TestSuite, ADecodingVictimResumesDecodingWithoutRecomput
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/101));
     ExecutionPlan prefill = PlanOnce();
     const ForwardBatch* first = FindForwardBatch(prefill);
-    ASSERT_NE(first, nullptr);
-    ASSERT_EQ(first->request_ids.size(), 2u);
-    EXPECT_EQ(first->extend_prefix_lens.at(0), 0);
-    EXPECT_EQ(first->input_lengths.at(0), 4);
+    REQUIRE(first != nullptr);
+    REQUIRE(first->request_ids.size() == 2u);
+    CHECK(first->extend_prefix_lens.at(0) == 0);
+    CHECK(first->input_lengths.at(0) == 4);
     CompleteStores(prefill);
     SendForwardDone("r1", {42});
     SendForwardDone("r2", {142});
@@ -1845,8 +2173,8 @@ TEST_F(FusedRetractionL2TestSuite, ADecodingVictimResumesDecodingWithoutRecomput
     // pages [1 2] [3 4] [42 43] ride Host L2.
     const ExecutionPlan retraction = PlanOnce();
     CompleteStores(retraction);
-    ASSERT_EQ(scheduler_->WaitingSize(), 1u);
-    ASSERT_EQ(scheduler_->DecodingSize(), 1u);
+    REQUIRE(scheduler_->WaitingSize() == 1u);
+    REQUIRE(scheduler_->DecodingSize() == 1u);
     SendForwardDone("r2", {145});  // the decode the grant served
 
     // r2 leaves; r1 is restored. The bound of 0 would have recomputed all 7
@@ -1854,39 +2182,53 @@ TEST_F(FusedRetractionL2TestSuite, ADecodingVictimResumesDecodingWithoutRecomput
     // and the next round is an ordinary decode step.
     const ExecutionPlan resumed = PlanOnce();
     const ForwardBatch* r2_only = FindForwardBatch(resumed);
-    ASSERT_NE(r2_only, nullptr);
-    ASSERT_EQ(r2_only->request_ids, std::vector<std::string>{"r2"});
+    REQUIRE(r2_only != nullptr);
+    REQUIRE(r2_only->request_ids == std::vector<std::string>{"r2"});
     CompleteStores(resumed);
     SendForwardDone("r2", {146});
     SendFinish("r2");
     const ExecutionPlan readmit = PlanOnce();
-    ASSERT_TRUE(FindForwardBatch(readmit)->request_ids.empty());
+    REQUIRE(FindForwardBatch(readmit)->request_ids.empty());
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r1"});
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->request_ids == std::vector<std::string>{"r1"});
     // r2's decode grant evicted some of r1's published Device blocks; those
     // come back from L2 (keyed rows), the ones still Device-cached are
     // claimed without a copy. Nothing rides the snapshot pool: 6 computed
     // tokens end on a page boundary.
     const auto& tiers = restore->source_tiers.at(0);
-    EXPECT_EQ(std::ranges::count(tiers, static_cast<std::uint8_t>(HostTier::kSnapshotPool)), 0);
-    EXPECT_EQ(std::ranges::count(tiers, static_cast<std::uint8_t>(HostTier::kL2)), 2)
-        << "r2 took two of the six freed blocks; the other four stayed Device-cached and are claimed";
+    CHECK(std::ranges::count(tiers, static_cast<std::uint8_t>(HostTier::kSnapshotPool)) == 0);
+    {
+        INFO("r2 took two of the six freed blocks; the other four stayed Device-cached and are claimed");
+        CHECK(std::ranges::count(tiers, static_cast<std::uint8_t>(HostTier::kL2)) == 2);
+    }
     for (const std::string& hash : restore->content_hashes.at(0)) {
-        EXPECT_FALSE(hash.empty()) << "L2 rows carry their key so the ACK republishes them";
+        {
+            INFO("L2 rows carry their key so the ACK republishes them");
+            CHECK_FALSE(hash.empty());
+        }
     }
     AckRestores(readmit);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0) << "the restore released the pins";
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 10) << "the entries stay cached for ordinary reuse";
+    {
+        INFO("the restore released the pins");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
+    }
+    {
+        INFO("the entries stay cached for ordinary reuse");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 10);
+    }
     CompleteStores(readmit);
 
     const ExecutionPlan decode = PlanOnce();
     const ForwardBatch* op = FindForwardBatch(decode);
-    ASSERT_NE(op, nullptr);
-    ASSERT_EQ(op->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_EQ(op->NumExtends(), 0u);
-    EXPECT_EQ(op->prefill_lengths.at(0), 4) << "the prompt window is untouched";
-    EXPECT_EQ(scheduler_->RequestTokenSize("r1"), 7);
+    REQUIRE(op != nullptr);
+    REQUIRE(op->request_ids == std::vector<std::string>{"r1"});
+    CHECK(op->NumExtends() == 0u);
+    {
+        INFO("the prompt window is untouched");
+        CHECK(op->prefill_lengths.at(0) == 4);
+    }
+    CHECK(scheduler_->RequestTokenSize("r1") == 7);
 
     // The restored pages are published again: a prompt sharing r1's first
     // six tokens hits all three.
@@ -1896,9 +2238,9 @@ TEST_F(FusedRetractionL2TestSuite, ADecodingVictimResumesDecodingWithoutRecomput
     Submit(RequestSpec{.request_id = "r3", .tokens = {1, 2, 3, 4, 42, 43, 7}});
     const ExecutionPlan hit = PlanOnce();
     const ForwardBatch* hit_op = FindForwardBatch(hit);
-    ASSERT_NE(hit_op, nullptr);
-    ASSERT_EQ(hit_op->request_ids, std::vector<std::string>{"r3"});
-    EXPECT_EQ(hit_op->extend_prefix_lens.at(0), 6);
+    REQUIRE(hit_op != nullptr);
+    REQUIRE(hit_op->request_ids == std::vector<std::string>{"r3"});
+    CHECK(hit_op->extend_prefix_lens.at(0) == 6);
 }
 
 // The KV-event feed on: every Device publication mutates a boundary that must
@@ -1926,15 +2268,20 @@ protected:
             if (const auto* removed = std::get_if<KvBlockRemovedEvent>(&event)) {
                 if (removed->medium != KvEventMedium::kDevice) continue;
                 for (const std::uint64_t hash : removed->block_hashes) {
-                    ASSERT_TRUE(by_hash.contains(hash)) << "a removal names a boundary never stored";
+                    {
+                        INFO("a removal names a boundary never stored");
+                        REQUIRE(by_hash.contains(hash));
+                    }
                     published.erase(by_hash.at(hash));
                 }
             } else {
                 const auto& stored = std::get<KvBlockStoredEvent>(event);
                 if (stored.medium != KvEventMedium::kDevice) continue;
-                ASSERT_EQ(stored.block_hashes.size(), 1u);
-                ASSERT_TRUE(published.emplace(stored.token_ids, stored.block_hashes.front()).second)
-                    << "a boundary is stored once until it is removed";
+                REQUIRE(stored.block_hashes.size() == 1u);
+                {
+                    INFO("a boundary is stored once until it is removed");
+                    REQUIRE(published.emplace(stored.token_ids, stored.block_hashes.front()).second);
+                }
             }
         }
     }
@@ -1945,7 +2292,8 @@ protected:
     static std::size_t NumRemoved(const std::vector<KvCacheEvent>& events) { return events.size() - NumStored(events); }
 };
 
-TEST_F(FusedRetractionKvEventsSuite, RetractionAndRestorePublishWithTheirDescriptorsRegistered) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FusedRetractionKvEventsSuite>,
+                 "FusedRetractionKvEventsSuite.RetractionAndRestorePublishWithTheirDescriptorsRegistered") {
     // Both publications a retraction makes happen outside an admission: the
     // retraction itself publishes the victim's decode-completed page (which
     // no admission has registered), and the restore's ACK republishes the
@@ -1960,7 +2308,10 @@ TEST_F(FusedRetractionKvEventsSuite, RetractionAndRestorePublishWithTheirDescrip
     SendForwardDone("r2", {142});
     CompleteStores(PlanOnce());  // the first decodes publish both prompts' pages
     Apply(published, scheduler_->DrainKvEvents());
-    EXPECT_EQ(published.size(), 4u) << "two prompt pages each";
+    {
+        INFO("two prompt pages each");
+        CHECK(published.size() == 4u);
+    }
     SendForwardDone("r1", {43});
     SendForwardDone("r2", {143});
     CompleteStores(PlanOnce());
@@ -1975,7 +2326,7 @@ TEST_F(FusedRetractionKvEventsSuite, RetractionAndRestorePublishWithTheirDescrip
     // and evicted within the round) never reported at all -- and its
     // descriptor is dropped either way.
     const ExecutionPlan retraction = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     CompleteStores(retraction);
     Apply(published, scheduler_->DrainKvEvents());
     const std::vector<std::vector<std::int32_t>> r1_pages{{1, 2}, {3, 4}, {42, 43}};
@@ -1989,45 +2340,58 @@ TEST_F(FusedRetractionKvEventsSuite, RetractionAndRestorePublishWithTheirDescrip
         return result;
     };
     const std::vector<std::vector<std::int32_t>> broken = missing();
-    ASSERT_FALSE(broken.empty()) << "r2's grant evicted part of r1's published prefix";
-    EXPECT_TRUE(published.contains({142, 143})) << "r2's own decode page was published by the same admission";
+    {
+        INFO("r2's grant evicted part of r1's published prefix");
+        REQUIRE_FALSE(broken.empty());
+    }
+    {
+        INFO("r2's own decode page was published by the same admission");
+        CHECK(published.contains({142, 143}));
+    }
     SendForwardDone("r2", {145});  // the decode the grant served
 
     CompleteStores(PlanOnce());
     SendForwardDone("r2", {146});
     SendFinish("r2");
     Apply(published, scheduler_->DrainKvEvents());  // r2's finish publishes its own decode page
-    EXPECT_EQ(missing(), broken);
+    CHECK(missing() == broken);
 
     // The restore copies the evicted pages back from L2 and republishes them
     // at the ACK: every boundary of r1's is whole again, through freshly
     // registered descriptors, and nothing else moves.
     const ExecutionPlan readmit = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_EQ(restore->src_pages.at(0).size(), 2u * broken.size()) << "the evicted pages, in both groups";
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->request_ids == std::vector<std::string>{"r1"});
+    {
+        INFO("the evicted pages, in both groups");
+        CHECK(restore->src_pages.at(0).size() == 2u * broken.size());
+    }
     // The restore's own admission may evict r2's leftover cache-only entries
     // for its pages; it publishes nothing before the copy lands.
     const std::vector<KvCacheEvent> before_landing = scheduler_->DrainKvEvents();
-    EXPECT_EQ(NumStored(before_landing), 0u);
+    CHECK(NumStored(before_landing) == 0u);
     Apply(published, before_landing);
-    EXPECT_EQ(missing(), broken);
+    CHECK(missing() == broken);
     AckRestores(readmit);
     const std::vector<KvCacheEvent> after_restore = scheduler_->DrainKvEvents();
-    EXPECT_EQ(NumStored(after_restore), broken.size());
-    EXPECT_EQ(NumRemoved(after_restore), 0u);
+    CHECK(NumStored(after_restore) == broken.size());
+    CHECK(NumRemoved(after_restore) == 0u);
     Apply(published, after_restore);
-    EXPECT_TRUE(missing().empty()) << "every page of the restored request is a stored boundary again";
+    {
+        INFO("every page of the restored request is a stored boundary again");
+        CHECK(missing().empty());
+    }
 
     const ExecutionPlan decode = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(decode)->request_ids, std::vector<std::string>{"r1"});
+    REQUIRE(FindForwardBatch(decode)->request_ids == std::vector<std::string>{"r1"});
     SendForwardDone("r1", {45});
     SendFinish("r1");
     PlanOnce();
 }
 
-TEST_F(FusedRetractionL2TestSuite, TheImageWaitsForAnEarlierStoreThatCarriesOneOfItsKeys) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FusedRetractionL2TestSuite>,
+                 "FusedRetractionL2TestSuite.TheImageWaitsForAnEarlierStoreThatCarriesOneOfItsKeys") {
     // r1's prompt pages are streamed to Host at its first decode (a pinned
     // store). That store is NOT acknowledged before r1 is retracted: the
     // image pins the in-flight ticket's Host block instead of copying the
@@ -2035,60 +2399,85 @@ TEST_F(FusedRetractionL2TestSuite, TheImageWaitsForAnEarlierStoreThatCarriesOneO
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/101));
     ExecutionPlan prefill = PlanOnce();
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(prefill).empty());
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(prefill).empty());
     SendForwardDone("r1", {42});
     SendForwardDone("r2", {142});
     ExecutionPlan first_decode = PlanOnce();
     const auto pinned_stores = ExtractCacheOpsOfKind<WriteBackBatch>(first_decode);
-    ASSERT_EQ(pinned_stores.size(), 1u) << "the first decode streams both prompts' pages";
+    {
+        INFO("the first decode streams both prompts' pages");
+        REQUIRE(pinned_stores.size() == 1u);
+    }
     const auto& pinned = std::get<WriteBackBatch>(pinned_stores.front());
-    ASSERT_EQ(pinned.op_ids.size(), 1u);
-    EXPECT_EQ(pinned.source_pinned, std::vector<bool>{true});
+    REQUIRE(pinned.op_ids.size() == 1u);
+    CHECK(pinned.source_pinned == std::vector<bool>{true});
     SendForwardDone("r1", {43});
     SendForwardDone("r2", {143});
     // A pinned store in flight defers retraction: the blocked round stays
     // quiet until it is acknowledged... so acknowledge nothing yet and let
     // the next step fit its tail page first.
     ExecutionPlan tail = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(tail)->request_ids.size(), 2u);
+    REQUIRE(FindForwardBatch(tail)->request_ids.size() == 2u);
     SendForwardDone("r1", {44});
     SendForwardDone("r2", {144});
     ExecutionPlan deferred = PlanOnce();
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u) << "an in-flight pinned store defers retraction";
-    EXPECT_TRUE(FindForwardBatch(deferred)->request_ids.empty());
+    {
+        INFO("an in-flight pinned store defers retraction");
+        CHECK(scheduler_->RetractedSize() == 0u);
+    }
+    CHECK(FindForwardBatch(deferred)->request_ids.empty());
 
     // Acknowledging the pinned store lets the retraction happen; its own L2
     // leg copies only the page the pinned store did not carry.
     SendWriteBackDone(pinned.op_ids.front());
     ExecutionPlan retraction = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     const auto image_stores = ExtractCacheOpsOfKind<WriteBackBatch>(retraction);
-    ASSERT_EQ(image_stores.size(), 1u);
+    REQUIRE(image_stores.size() == 1u);
     const auto& image_store = std::get<WriteBackBatch>(image_stores.front());
-    EXPECT_EQ(image_store.src_pages.at(0).size(), 2u) << "[42 43] in both groups; the prompt pages are Host-warm";
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 4) << "the image pins the Host-warm prompt pages";
+    {
+        INFO("[42 43] in both groups; the prompt pages are Host-warm");
+        CHECK(image_store.src_pages.at(0).size() == 2u);
+    }
+    {
+        INFO("the image pins the Host-warm prompt pages");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 4);
+    }
     const TierTransferManager::WriteBackStats image_stats = scheduler_->GetHostCacheStats().retraction_stores;
-    EXPECT_EQ(image_stats.host_cached, 4u) << "the two prompt pages in both groups";
-    EXPECT_EQ(image_stats.in_flight, 0u) << "their store was acknowledged first";
-    EXPECT_EQ(image_stats.ops, 1u);
-    EXPECT_EQ(image_stats.blocks, (std::vector<std::uint64_t>{1, 1}));
+    {
+        INFO("the two prompt pages in both groups");
+        CHECK(image_stats.host_cached == 4u);
+    }
+    {
+        INFO("their store was acknowledged first");
+        CHECK(image_stats.in_flight == 0u);
+    }
+    CHECK(image_stats.ops == 1u);
+    CHECK(image_stats.blocks == (std::vector<std::uint64_t>{1, 1}));
     const SnapshotStoreBatch* tail_store = FindSnapshotStore(retraction);
-    ASSERT_NE(tail_store, nullptr);
+    REQUIRE(tail_store != nullptr);
     SendForwardDone("r2", {145});
     SendFinish("r2");
 
     // Neither leg acknowledged: no restore. One leg: still none. Both: the
     // restore is issued.
-    EXPECT_EQ(FindRestore(PlanOnce()), nullptr) << "no store ACK yet";
+    {
+        INFO("no store ACK yet");
+        CHECK(FindRestore(PlanOnce()) == nullptr);
+    }
     SendWriteBackDone(image_store.op_ids.front());
-    EXPECT_EQ(FindRestore(PlanOnce()), nullptr) << "the tail leg is still in flight";
+    {
+        INFO("the tail leg is still in flight");
+        CHECK(FindRestore(PlanOnce()) == nullptr);
+    }
     SendSnapshotDone(tail_store->op_ids.front());
     ExecutionPlan readmit = PlanOnce();
-    ASSERT_NE(FindRestore(readmit), nullptr);
-    EXPECT_EQ(FindRestore(readmit)->request_ids, std::vector<std::string>{"r1"});
+    REQUIRE(FindRestore(readmit) != nullptr);
+    CHECK(FindRestore(readmit)->request_ids == std::vector<std::string>{"r1"});
 }
 
-TEST_F(FusedRetractionL2TestSuite, FinishWhileRetractedReleasesTheImage) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FusedRetractionL2TestSuite>,
+                 "FusedRetractionL2TestSuite.FinishWhileRetractedReleasesTheImage") {
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/101));
     ExecutionPlan prefill = PlanOnce();
@@ -2102,19 +2491,19 @@ TEST_F(FusedRetractionL2TestSuite, FinishWhileRetractedReleasesTheImage) {
     SendForwardDone("r1", {44});
     SendForwardDone("r2", {144});
     const ExecutionPlan retraction = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     CompleteStores(retraction);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 6);
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 6);
 
     // The client gave up on the suspended request: its Host pins drop (the
     // entries stay cached) and its blob slot returns; the Device pool never
     // held anything of it.
     SendFinish("r1");
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 10);
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 12);
-    EXPECT_EQ(FindRestore(PlanOnce()), nullptr);
+    CHECK(scheduler_->RetractedSize() == 0u);
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 10);
+    CHECK(scheduler_->SnapshotPoolFreeBlocks() == 12);
+    CHECK(FindRestore(PlanOnce()) == nullptr);
 }
 
 // An L3 prefetch of a key the retraction's L2 leg is also storing: whichever
@@ -2144,7 +2533,8 @@ protected:
     }
 };
 
-TEST_F(ImageFollowsCanonicalHostEntrySuite, ARedirectedStoreAckRePointsTheImageToTheCanonicalEntry) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageFollowsCanonicalHostEntrySuite>,
+                 "ImageFollowsCanonicalHostEntrySuite.ARedirectedStoreAckRePointsTheImageToTheCanonicalEntry") {
     // r1 = [1 2 3 4] decodes 42, 43, 44: its prompt pages stream to Host at
     // the first decode; the decode page [42 43] completes at plan 3 and is
     // published only when r1 is retracted at plan 4.
@@ -2161,7 +2551,7 @@ TEST_F(ImageFollowsCanonicalHostEntrySuite, ARedirectedStoreAckRePointsTheImageT
     // block beside r1's decode.
     const RequestSpec r3{.request_id = "r3", .tokens = {1, 2, 3, 4, 42, 43, 7}};
     const std::vector<std::string> hashes = scheduler_->PrefixHashesForTokens(r3.tokens);
-    ASSERT_EQ(hashes.size(), 3u);
+    REQUIRE(hashes.size() == 3u);
     Submit(r3);
     ExecutionEvent tick;
     tick.With(cache::StorageTick{1, false, true, StoragePressure{0, 0, 0}});
@@ -2173,7 +2563,7 @@ TEST_F(ImageFollowsCanonicalHostEntrySuite, ARedirectedStoreAckRePointsTheImageT
             if (const auto* storage = std::get_if<StorageOperation>(cache)) query_operations.push_back(*storage);
         }
     }
-    ASSERT_EQ(query_operations.size(), 1u);
+    REQUIRE(query_operations.size() == 1u);
     const auto& query = std::get<StorageQueryOperation>(query_operations.front());
     std::vector<std::uint8_t> present;
     for (const auto& key : query.keys) {
@@ -2190,27 +2580,33 @@ TEST_F(ImageFollowsCanonicalHostEntrySuite, ARedirectedStoreAckRePointsTheImageT
             if (const auto* storage = std::get_if<StorageOperation>(cache)) get_operations.push_back(*storage);
         }
     }
-    ASSERT_EQ(get_operations.size(), 1u);
+    REQUIRE(get_operations.size() == 1u);
     const auto& get = std::get<StorageGetOperation>(get_operations.front());
-    ASSERT_EQ(get.keys.size(), 2u) << "[42 43] in both groups";
+    {
+        INFO("[42 43] in both groups");
+        REQUIRE(get.keys.size() == 2u);
+    }
     ExecutionEvent resume;
     resume.With(cache::StorageTick{2, true, false, StoragePressure{0, 0, 0}});
     scheduler_->Advance(std::move(resume));
     const ExecutionPlan p3 = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(p3)->request_ids, std::vector<std::string>{"r1"});
+    REQUIRE(FindForwardBatch(p3)->request_ids == std::vector<std::string>{"r1"});
     SendForwardDone("r1", {44});
 
     // Plan 4: the knob retracts r1. Its L2 leg finds [42 43] neither
     // Host-cached nor on an in-flight store (the prefetch is no store) and
     // copies it into Host blocks of its own.
     const ExecutionPlan p4 = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     const auto write_backs = ExtractCacheOpsOfKind<WriteBackBatch>(p4);
-    ASSERT_EQ(write_backs.size(), 1u);
+    REQUIRE(write_backs.size() == 1u);
     const auto& batch = std::get<WriteBackBatch>(write_backs.front());
-    ASSERT_EQ(batch.op_ids.size(), 1u);
-    ASSERT_FALSE(batch.source_pinned.at(0));
-    ASSERT_EQ(batch.src_pages.at(0).size(), 2u) << "[42 43] in both groups";
+    REQUIRE(batch.op_ids.size() == 1u);
+    REQUIRE_FALSE(batch.source_pinned.at(0));
+    {
+        INFO("[42 43] in both groups");
+        REQUIRE(batch.src_pages.at(0).size() == 2u);
+    }
     const std::uint32_t image_store = batch.op_ids.at(0);
     const std::int32_t host_free_during_race = scheduler_->HostPoolFreeBlocks();
 
@@ -2220,22 +2616,31 @@ TEST_F(ImageFollowsCanonicalHostEntrySuite, ARedirectedStoreAckRePointsTheImageT
                                      std::vector<std::uint8_t>(get.keys.size(), 0)});
     scheduler_->Advance(std::move(get_done));
     const std::int32_t host_cached_after_prefetch = scheduler_->HostPoolCachedBlocks();
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 6) << "r3 pins its two, the image pins K1, K2";
+    {
+        INFO("r3 pins its two, the image pins K1, K2");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 6);
+    }
     // The image's store lands second and is redirected: the image follows the
     // canonical entries, its own two blocks return to the pool, and every
     // Host entry of the image is pinned by it (and [42 43] by r3 as well).
     SendWriteBackDone(image_store);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), host_cached_after_prefetch) << "no second entry for [42 43]";
-    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), host_free_during_race + 2) << "the redirected store's blocks return";
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 6);
+    {
+        INFO("no second entry for [42 43]");
+        CHECK(scheduler_->HostPoolCachedBlocks() == host_cached_after_prefetch);
+    }
+    {
+        INFO("the redirected store's blocks return");
+        CHECK(scheduler_->HostPoolFreeBlocks() == host_free_during_race + 2);
+    }
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 6);
 
     // r3 admits on the Host hit (K1, K2 and the prefetched [42 43]), then
     // leaves; a churn prompt (seven tokens, its decode slot and the copy-in
     // block of its prompt end) evicts r1's cache-only Device blocks before the
     // image lands, so the restore must copy [42 43] back from Host.
     const ExecutionPlan admit = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(admit)->request_ids, std::vector<std::string>{"r3"});
-    EXPECT_EQ(FindForwardBatch(admit)->extend_prefix_lens.at(0), 6);
+    REQUIRE(FindForwardBatch(admit)->request_ids == std::vector<std::string>{"r3"});
+    CHECK(FindForwardBatch(admit)->extend_prefix_lens.at(0) == 6);
     for (const CacheOperation& op : ExtractCacheOpsOfKind<LoadBackBatch>(admit)) {
         for (const std::uint32_t id : std::get<LoadBackBatch>(op).op_ids) {
             SendLoadBackDone(id);
@@ -2247,14 +2652,17 @@ TEST_F(ImageFollowsCanonicalHostEntrySuite, ARedirectedStoreAckRePointsTheImageT
     SendForwardDone("r3", {10});
     SendFinish("r3");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 6) << "the image's six pins remain";
+    {
+        INFO("the image's six pins remain");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 6);
+    }
     // This unrelated prompt tests eviction, without starting another L3 read.
     ExecutionEvent no_storage;
     no_storage.With(cache::StorageTick{3, true, false, StoragePressure{0, 0, 0}});
     scheduler_->Advance(std::move(no_storage));
     Submit(RequestSpec{.request_id = "churn", .tokens = MakeTokens(7, 501)});
     const ExecutionPlan churn = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(churn)->request_ids, std::vector<std::string>{"churn"});
+    REQUIRE(FindForwardBatch(churn)->request_ids == std::vector<std::string>{"churn"});
     AckWriteBacks(churn);
     SendForwardDone("churn", {509});
     SendFinish("churn");
@@ -2267,16 +2675,21 @@ TEST_F(ImageFollowsCanonicalHostEntrySuite, ARedirectedStoreAckRePointsTheImageT
 
     const ExecutionPlan readmit = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr) << "a pinned entry the restore cannot find would have asserted here";
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r1"});
-    EXPECT_EQ(std::ranges::count(restore->content_hashes.at(0), hashes[2]), 2)
-        << "[42 43] comes back from the canonical Host entries, in both groups";
+    {
+        INFO("a pinned entry the restore cannot find would have asserted here");
+        REQUIRE(restore != nullptr);
+    }
+    REQUIRE(restore->request_ids == std::vector<std::string>{"r1"});
+    {
+        INFO("[42 43] comes back from the canonical Host entries, in both groups");
+        CHECK(std::ranges::count(restore->content_hashes.at(0), hashes[2]) == 2);
+    }
     for (const std::uint8_t tier : restore->source_tiers.at(0)) {
-        EXPECT_EQ(tier, static_cast<std::uint8_t>(HostTier::kL2));
+        CHECK(tier == static_cast<std::uint8_t>(HostTier::kL2));
     }
     AckRestores(readmit);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
-    EXPECT_EQ(scheduler_->RequestTokenSize("r1"), 7);
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
+    CHECK(scheduler_->RequestTokenSize("r1") == 7);
     AckWriteBacks(readmit);
 }
 
@@ -2296,15 +2709,19 @@ protected:
     }
 };
 
-TEST_F(SharedImagePagesSuite, VictimsPinAnInFlightStoresBlocksAndWaitForItsAck) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SharedImagePagesSuite>,
+                 "SharedImagePagesSuite.VictimsPinAnInFlightStoresBlocksAndWaitForItsAck") {
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     PlanOnce();  // plan 1: r1 prefills
     SendForwardDone("r1", {42});
     const ExecutionPlan first_decode = PlanOnce();  // plan 2: r1's first decode streams its prompt pages (pinned)
     const auto pinned_stores = ExtractCacheOpsOfKind<WriteBackBatch>(first_decode);
-    ASSERT_EQ(pinned_stores.size(), 1u);
+    REQUIRE(pinned_stores.size() == 1u);
     const auto& pinned = std::get<WriteBackBatch>(pinned_stores.front());
-    ASSERT_EQ(pinned.src_pages.at(0).size(), 4u) << "two prompt pages in two groups";
+    {
+        INFO("two prompt pages in two groups");
+        REQUIRE(pinned.src_pages.at(0).size() == 4u);
+    }
     SendForwardDone("r1", {43});
 
     // Plan 3 retracts r1 (quiescent). Its prompt pages are travelling on the
@@ -2314,65 +2731,94 @@ TEST_F(SharedImagePagesSuite, VictimsPinAnInFlightStoresBlocksAndWaitForItsAck) 
     // alone. r2, sharing r1's prompt, hits those pages on Device.
     Submit(MakeRequestSpec("r2", /*num_pages=*/2));
     const ExecutionPlan p3 = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     const auto p3_stores = ExtractCacheOpsOfKind<WriteBackBatch>(p3);
-    ASSERT_EQ(p3_stores.size(), 1u);
+    REQUIRE(p3_stores.size() == 1u);
     const auto& r1_l2_leg = std::get<WriteBackBatch>(p3_stores.front());
-    EXPECT_EQ(r1_l2_leg.src_pages.at(0).size(), 2u) << "the tail page with token 42, in both groups";
-    EXPECT_EQ(r1_l2_leg.source_pinned, std::vector<bool>{false}) << "an image leg is stream-ordered";
+    {
+        INFO("the tail page with token 42, in both groups");
+        CHECK(r1_l2_leg.src_pages.at(0).size() == 2u);
+    }
+    {
+        INFO("an image leg is stream-ordered");
+        CHECK(r1_l2_leg.source_pinned == std::vector<bool>{false});
+    }
     const TierTransferManager::WriteBackStats r1_image = scheduler_->GetHostCacheStats().retraction_stores;
-    EXPECT_EQ(r1_image.in_flight, 4u) << "the two prompt pages in both groups ride the pinned store";
-    EXPECT_EQ(r1_image.host_cached, 0u);
-    EXPECT_EQ(r1_image.blocks, (std::vector<std::uint64_t>{1, 1}));
+    {
+        INFO("the two prompt pages in both groups ride the pinned store");
+        CHECK(r1_image.in_flight == 4u);
+    }
+    CHECK(r1_image.host_cached == 0u);
+    CHECK(r1_image.blocks == (std::vector<std::uint64_t>{1, 1}));
     const SnapshotStoreBatch* r1_tail = FindSnapshotStore(p3);
-    ASSERT_NE(r1_tail, nullptr);
-    EXPECT_TRUE(r1_tail->src_pages.at(0).empty()) << "every data slot is published: the pool carries the blob only";
+    REQUIRE(r1_tail != nullptr);
+    {
+        INFO("every data slot is published: the pool carries the blob only");
+        CHECK(r1_tail->src_pages.at(0).empty());
+    }
     const ForwardBatch* r2_prefill = FindForwardBatch(p3);
-    ASSERT_EQ(r2_prefill->request_ids, std::vector<std::string>{"r2"});
-    EXPECT_EQ(r2_prefill->extend_prefix_lens.at(0), 2) << "r2 hits r1's first page (the second is the replay tail)";
+    REQUIRE(r2_prefill->request_ids == std::vector<std::string>{"r2"});
+    {
+        INFO("r2 hits r1's first page (the second is the replay tail)");
+        CHECK(r2_prefill->extend_prefix_lens.at(0) == 2);
+    }
     SendForwardDone("r2", {42});
     const ExecutionPlan p4 = PlanOnce();  // r2's first decode
-    ASSERT_EQ(FindForwardBatch(p4)->request_ids, std::vector<std::string>{"r2"});
+    REQUIRE(FindForwardBatch(p4)->request_ids == std::vector<std::string>{"r2"});
     SendForwardDone("r2", {43});
     const ExecutionPlan p5 = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(p5)->request_ids, std::vector<std::string>{"r2"});
+    REQUIRE(FindForwardBatch(p5)->request_ids == std::vector<std::string>{"r2"});
     SendForwardDone("r2", {44});
 
     // Plan 6 retracts r2: the shared page is still on the pinned store, so
     // r2 pins the same ticket block and waits for the same op.
     const ExecutionPlan p6 = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 2u);
+    REQUIRE(scheduler_->RetractedSize() == 2u);
     const TierTransferManager::WriteBackStats both_images = scheduler_->GetHostCacheStats().retraction_stores;
-    EXPECT_EQ(both_images.in_flight, 8u) << "r2's two prompt pages ride the same pinned store";
-    EXPECT_EQ(both_images.ops, 2u);
-    EXPECT_EQ(both_images.blocks, (std::vector<std::uint64_t>{2, 2}));
+    {
+        INFO("r2's two prompt pages ride the same pinned store");
+        CHECK(both_images.in_flight == 8u);
+    }
+    CHECK(both_images.ops == 2u);
+    CHECK(both_images.blocks == (std::vector<std::uint64_t>{2, 2}));
     const SnapshotStoreBatch* r2_tail = FindSnapshotStore(p6);
-    ASSERT_NE(r2_tail, nullptr);
+    REQUIRE(r2_tail != nullptr);
     AckImageStores(p3);
     AckImageStores(p4);
     AckImageStores(p5);
     AckImageStores(p6);
-    EXPECT_EQ(FindRestore(PlanOnce()), nullptr) << "both images wait for the pinned store they share";
-    EXPECT_EQ(scheduler_->RetractedSize(), 2u);
+    {
+        INFO("both images wait for the pinned store they share");
+        CHECK(FindRestore(PlanOnce()) == nullptr);
+    }
+    CHECK(scheduler_->RetractedSize() == 2u);
 
     SendWriteBackDone(pinned.op_ids.front());
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), scheduler_->HostPoolCachedBlocks())
-        << "every published Host entry is pinned by an image";
+    {
+        INFO("every published Host entry is pinned by an image");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == scheduler_->HostPoolCachedBlocks());
+    }
     const ExecutionPlan restore_r1 = PlanOnce();
-    ASSERT_NE(FindRestore(restore_r1), nullptr);
-    EXPECT_EQ(FindRestore(restore_r1)->request_ids, std::vector<std::string>{"r1"}) << "the older victim first";
+    REQUIRE(FindRestore(restore_r1) != nullptr);
+    {
+        INFO("the older victim first");
+        CHECK(FindRestore(restore_r1)->request_ids == std::vector<std::string>{"r1"});
+    }
     AckRestores(restore_r1);
     const ExecutionPlan restore_r2 = PlanOnce();  // plan 9: the knob also strikes the restored r1 again
-    ASSERT_NE(FindRestore(restore_r2), nullptr);
-    EXPECT_EQ(FindRestore(restore_r2)->request_ids, std::vector<std::string>{"r2"});
+    REQUIRE(FindRestore(restore_r2) != nullptr);
+    CHECK(FindRestore(restore_r2)->request_ids == std::vector<std::string>{"r2"});
     AckRestores(restore_r2);
     AckImageStores(restore_r2);
-    EXPECT_EQ(scheduler_->RequestTokenSize("r2"), 7) << "resumed with the same tokens";
+    {
+        INFO("resumed with the same tokens");
+        CHECK(scheduler_->RequestTokenSize("r2") == 7);
+    }
     SendAbortEvent("r1");
     SendAbortEvent("r2");
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 32);
+    CHECK(scheduler_->RetractedSize() == 0u);
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
+    CHECK(scheduler_->SnapshotPoolFreeBlocks() == 32);
 }
 
 // The debug knob retracts a decoding request on schedule, exemption or not,
@@ -2391,76 +2837,84 @@ protected:
     }
 };
 
-TEST_F(ForcedRetractionSuite, EveryThirdPlanRetractsTheOldestQuiescentDecodingRequest) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ForcedRetractionSuite>,
+                 "ForcedRetractionSuite.EveryThirdPlanRetractsTheOldestQuiescentDecodingRequest") {
     RequestSpec exempt = MakeRequestSpec("r1", /*num_pages=*/2);
     exempt.max_new_tokens = 4;  // ReserveCoversGeneration would exempt it from the victim policy
     Submit(exempt);
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/101));
     ExecutionPlan p1 = PlanOnce();  // plan 1: both prefill
-    ASSERT_EQ(FindForwardBatch(p1)->request_ids.size(), 2u);
+    REQUIRE(FindForwardBatch(p1)->request_ids.size() == 2u);
     SendForwardDone("r1", {42});
     SendForwardDone("r2", {142});
     ExecutionPlan p2 = PlanOnce();  // plan 2: both decode
-    ASSERT_EQ(FindForwardBatch(p2)->request_ids.size(), 2u);
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
+    REQUIRE(FindForwardBatch(p2)->request_ids.size() == 2u);
+    CHECK(scheduler_->RetractedSize() == 0u);
     SendForwardDone("r1", {43});
     SendForwardDone("r2", {143});
 
     // Plan 3 arms the oldest Decoding request, r1 -- quiescent, so it is
     // retracted at once, exemption notwithstanding -- while r2 decodes on.
     ExecutionPlan p3 = PlanOnce();
-    EXPECT_EQ(scheduler_->RetractedSize(), 1u);
-    EXPECT_EQ(FindForwardBatch(p3)->request_ids, std::vector<std::string>{"r2"});
-    ASSERT_NE(FindSnapshotStore(p3), nullptr);
-    EXPECT_EQ(FindSnapshotStore(p3)->request_ids, std::vector<std::string>{"r1"});
+    CHECK(scheduler_->RetractedSize() == 1u);
+    CHECK(FindForwardBatch(p3)->request_ids == std::vector<std::string>{"r2"});
+    REQUIRE(FindSnapshotStore(p3) != nullptr);
+    CHECK(FindSnapshotStore(p3)->request_ids == std::vector<std::string>{"r1"});
     AckImageStores(p3);
     const std::int32_t r1_tokens = scheduler_->RequestTokenSize("r1");
 
     // Plan 4 restores it (nothing blocks the restore); plan 5 decodes both.
     ExecutionPlan p4 = PlanOnce();
-    ASSERT_NE(FindRestore(p4), nullptr);
-    EXPECT_EQ(FindRestore(p4)->request_ids, std::vector<std::string>{"r1"});
+    REQUIRE(FindRestore(p4) != nullptr);
+    CHECK(FindRestore(p4)->request_ids == std::vector<std::string>{"r1"});
     AckRestores(p4);
     SendForwardDone("r2", {144});
     ExecutionPlan p5 = PlanOnce();
-    EXPECT_EQ(FindForwardBatch(p5)->request_ids, (std::vector<std::string>{"r1", "r2"}));
-    EXPECT_EQ(scheduler_->RequestTokenSize("r1"), r1_tokens);
+    CHECK(FindForwardBatch(p5)->request_ids == (std::vector<std::string>{"r1", "r2"}));
+    CHECK(scheduler_->RequestTokenSize("r1") == r1_tokens);
     // Both are in flight at plan 6: the armed victim (r1 again, the oldest)
     // sits the round out and is retracted at plan 7 once its result landed.
     SendForwardDone("r2", {145});
     ExecutionPlan p6 = PlanOnce();
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_EQ(FindForwardBatch(p6)->request_ids, std::vector<std::string>{"r2"}) << "the armed victim sits out";
+    CHECK(scheduler_->RetractedSize() == 0u);
+    {
+        INFO("the armed victim sits out");
+        CHECK(FindForwardBatch(p6)->request_ids == std::vector<std::string>{"r2"});
+    }
     SendForwardDone("r1", {44});
     SendForwardDone("r2", {146});
     ExecutionPlan p7 = PlanOnce();
-    EXPECT_EQ(scheduler_->RetractedSize(), 1u);
-    ASSERT_NE(FindSnapshotStore(p7), nullptr);
-    EXPECT_EQ(FindSnapshotStore(p7)->request_ids, std::vector<std::string>{"r1"});
+    CHECK(scheduler_->RetractedSize() == 1u);
+    REQUIRE(FindSnapshotStore(p7) != nullptr);
+    CHECK(FindSnapshotStore(p7)->request_ids == std::vector<std::string>{"r1"});
 }
 
 // ---------------------------------------------------------------------------
 // Abort-mid-flight pool balance: abort mid-chunked-prefill or mid-decode must
 // return every page to the pool.
 // ---------------------------------------------------------------------------
-TEST_F(ChunkedPrefillSuite, AbortMidPrefillRestoresPoolBaseline) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ChunkedPrefillSuite>,
+                 "ChunkedPrefillSuite.AbortMidPrefillRestoresPoolBaseline") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     // 12 tokens (6 pages), max_scheduled_tokens=4 -> abort lands mid-prefill.
     Submit(MakeRequestSpec("r1", /*num_pages=*/6));
     PlanOnce();  // chunk 1
     PlanOnce();  // chunk 2 -> still Prefilling
-    EXPECT_LT(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() < free_at_start);
 
     SendAbort(*scheduler_, "r1");
     DrainForwardResults("r1");
     PlanOnce();  // reap the aborted request
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start)
-        << "abort mid-prefill must return every page (both groups) to the pool";
+    CHECK(scheduler_->DecodingSize() == 0u);
+    {
+        INFO("abort mid-prefill must return every page (both groups) to the pool");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
 }
 
-TEST_F(ChunkedPrefillSuite, AbortDuringDecodeRestoresPoolBaseline) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ChunkedPrefillSuite>,
+                 "ChunkedPrefillSuite.AbortDuringDecodeRestoresPoolBaseline") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
@@ -2468,17 +2922,19 @@ TEST_F(ChunkedPrefillSuite, AbortDuringDecodeRestoresPoolBaseline) {
     SendForwardDone("r1", {42});
     PlanOnce();  // decode step
     SendForwardDone("r1", {43});
-    EXPECT_LT(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() < free_at_start);
 
     SendAbort(*scheduler_, "r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start)
-        << "abort during decode must return every page to the pool";
+    {
+        INFO("abort during decode must return every page to the pool");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
 }
 
 // Admission owns the prepared refs before the event. If the independent request
 // slot allocation fails, event destruction releases those refs through RAII.
-TEST(EventFailurePath, ReqPoolExhaustionAtFirstChunkLeavesPoolBalanced) {
+TEST_CASE("EventFailurePath.ReqPoolExhaustionAtFirstChunkLeavesPoolBalanced") {
     BlockPool pool(/*num_lcm_blocks=*/31, {1, 1});  // Pages are not the constraint.
     std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{
@@ -2495,15 +2951,15 @@ TEST(EventFailurePath, ReqPoolExhaustionAtFirstChunkLeavesPoolBalanced) {
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{1};
     ReqPoolIndex held = req_pool.Allocate();  // exhaust the single slot
-    ASSERT_EQ(req_pool.AvailableSlots(), 0);
+    REQUIRE(req_pool.AvailableSlots() == 0);
 
     RequestSpec spec{.request_id = "r1", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
     Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 27);
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    REQUIRE(pool.NumEmptyLcmBlocks() == 27);
 
-    EXPECT_THROW(
+    CHECK_THROWS_AS(
         request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/4,
                                                           /*reserve_num_tokens_in_next_schedule_event=*/1, &req_pool,
                                                           fsm::PrefillSource::kLocal, &coordinator, std::move(tables),
@@ -2512,18 +2968,21 @@ TEST(EventFailurePath, ReqPoolExhaustionAtFirstChunkLeavesPoolBalanced) {
                                                           /*copy_in_blocks=*/{},
                                                           /*load_pairs=*/{}, /*awaits_result=*/false}),
         std::runtime_error);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 31) << "a failed req-pool Allocate must not leak block-pool pages";
+    {
+        INFO("a failed req-pool Allocate must not leak block-pool pages");
+        CHECK(pool.NumEmptyLcmBlocks() == 31);
+    }
 
-    EXPECT_NO_THROW(request.Apply(fsm::AbortEvent{&coordinator}));
-    EXPECT_TRUE(request.Is<fsm::Finished>());
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 31);
+    CHECK_NOTHROW(request.Apply(fsm::AbortEvent{&coordinator}));
+    CHECK(request.Is<fsm::Finished>());
+    CHECK(pool.NumEmptyLcmBlocks() == 31);
 }
 
 // ---------------------------------------------------------------------------
 // SWA off-by-one regression: decode admission slides at the number of tokens
 // computed before the pending query.
 // ---------------------------------------------------------------------------
-TEST(SwaWindowBoundary, DecodeStepKeepsOldestInWindowPageAtPageBoundary) {
+TEST_CASE("SwaWindowBoundary.DecodeStepKeepsOldestInWindowPageAtPageBoundary") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{
@@ -2539,56 +2998,59 @@ TEST(SwaWindowBoundary, DecodeStepKeepsOldestInWindowPageAtPageBoundary) {
                         /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(coordinator.NumGroups());
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{1},
-                             },
-                             RequestProgress{
-                                 .num_computed_tokens = 4,
-                             }));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{1},
+                         },
+                         RequestProgress{
+                             .num_computed_tokens = 4,
+                         }));
 
     const auto swa_slot_null = [&](std::int32_t i) { return !tables[1].Blocks()[i]; };
-    ASSERT_EQ(tables[1].NumBlocks(), 3);
-    EXPECT_FALSE(swa_slot_null(0));
+    REQUIRE(tables[1].NumBlocks() == 3);
+    CHECK_FALSE(swa_slot_null(0));
 
     // N=5; keys [2,5] -> page 0 out: slot 0 punched, slot 1 kept.
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{1},
-                             },
-                             RequestProgress{
-                                 .num_computed_tokens = 5,
-                             }));
-    EXPECT_TRUE(swa_slot_null(0));
-    EXPECT_FALSE(swa_slot_null(1));
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{1},
+                         },
+                         RequestProgress{
+                             .num_computed_tokens = 5,
+                         }));
+    CHECK(swa_slot_null(0));
+    CHECK_FALSE(swa_slot_null(1));
 
     // N=6; keys [3,6]: key 3 still lives in page 1, so slot 1 survives.
     const std::int32_t free_before = pool.NumEmptyLcmBlocks();
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{1},
-                             },
-                             RequestProgress{
-                                 .num_computed_tokens = 6,
-                             }));
-    EXPECT_FALSE(swa_slot_null(1)) << "key 3 of the pending query lives in page 1; freeing it is the off-by-one";
-    EXPECT_TRUE(swa_slot_null(0));
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before - 2);
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{1},
+                         },
+                         RequestProgress{
+                             .num_computed_tokens = 6,
+                         }));
+    {
+        INFO("key 3 of the pending query lives in page 1; freeing it is the off-by-one");
+        CHECK_FALSE(swa_slot_null(1));
+    }
+    CHECK(swa_slot_null(0));
+    CHECK(pool.NumEmptyLcmBlocks() == free_before - 2);
 
     // N=7; keys [4,7] -> page 1 fully out, punched exactly now.
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{1},
-                             },
-                             RequestProgress{
-                                 .num_computed_tokens = 7,
-                             }));
-    EXPECT_TRUE(swa_slot_null(1));
-    EXPECT_FALSE(swa_slot_null(2));
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{1},
+                         },
+                         RequestProgress{
+                             .num_computed_tokens = 7,
+                         }));
+    CHECK(swa_slot_null(1));
+    CHECK_FALSE(swa_slot_null(2));
 
     for (const CacheBlockRef& block : tables[0].Blocks()) {
-        EXPECT_TRUE(block);
+        CHECK(block);
     }
     coordinator.Free(tables);
 }
@@ -2620,9 +3082,10 @@ protected:
     }
 };
 
-TEST_F(PhysicalReserveSuite, LaterRequestCannotStealReservedDecodeHeadroom) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PhysicalReserveSuite>,
+                 "PhysicalReserveSuite.LaterRequestCannotStealReservedDecodeHeadroom") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
-    ASSERT_EQ(free_at_start, 10);
+    REQUIRE(free_at_start == 10);
 
     // a: exact admission acquires 6 prefill blocks plus 2 decode-reserve
     // blocks, leaving 2. b needs 4 and must defer.
@@ -2630,64 +3093,74 @@ TEST_F(PhysicalReserveSuite, LaterRequestCannotStealReservedDecodeHeadroom) {
     Submit(MakeRequestSpec("b", /*num_pages=*/1, /*start=*/101));
     ExecutionPlan round1 = PlanOnce();
     const ForwardBatch* op1 = FindForwardBatch(round1);
-    ASSERT_NE(op1, nullptr);
-    ASSERT_EQ(op1->request_ids.size(), 1u) << "b must not be admitted into a's reserved decode blocks";
-    EXPECT_EQ(op1->request_ids.at(0), "a");
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 2);
+    REQUIRE(op1 != nullptr);
+    {
+        INFO("b must not be admitted into a's reserved decode blocks");
+        REQUIRE(op1->request_ids.size() == 1u);
+    }
+    CHECK(op1->request_ids.at(0) == "a");
+    CHECK(scheduler_->WaitingSize() == 1u);
+    CHECK(scheduler_->AvailableLcmBlocks() == 2);
 
     // a's decode transition consumes its already-owned reservation.
     SendForwardDone("a", {99});
     ExecutionPlan round2 = PlanOnce();
     const ForwardBatch* op2 = FindForwardBatch(round2);
-    ASSERT_NE(op2, nullptr);
-    ASSERT_EQ(op2->request_ids.size(), 1u) << "a's decode must proceed into its reserved pages";
-    EXPECT_EQ(op2->request_ids.at(0), "a");
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 2);
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u);
+    REQUIRE(op2 != nullptr);
+    {
+        INFO("a's decode must proceed into its reserved pages");
+        REQUIRE(op2->request_ids.size() == 1u);
+    }
+    CHECK(op2->request_ids.at(0) == "a");
+    CHECK(scheduler_->AvailableLcmBlocks() == 2);
+    CHECK(scheduler_->WaitingSize() == 1u);
 
     SendForwardDone("a", {100});
     SendFinish("a");
     ExecutionPlan round3 = PlanOnce();
     const ForwardBatch* op3 = FindForwardBatch(round3);
-    ASSERT_NE(op3, nullptr);
-    ASSERT_EQ(op3->request_ids.size(), 1u);
-    EXPECT_EQ(op3->request_ids.at(0), "b");
+    REQUIRE(op3 != nullptr);
+    REQUIRE(op3->request_ids.size() == 1u);
+    CHECK(op3->request_ids.at(0) == "b");
 
     SendForwardDone("b", {142});
     SendFinish("b");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
-TEST_F(PhysicalReserveSuite, AbortWithOutstandingReservationLeavesNoPhantom) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PhysicalReserveSuite>,
+                 "PhysicalReserveSuite.AbortWithOutstandingReservationLeavesNoPhantom") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
-    ASSERT_EQ(free_at_start, 10);
+    REQUIRE(free_at_start == 10);
 
     // a owns a 2-block physical decode reservation (see above).
     Submit(MakeRequestSpec("a", /*num_pages=*/3));
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 2);
+    CHECK(scheduler_->AvailableLcmBlocks() == 2);
 
     // Abort before the reserve is consumed: RAII must release it too.
     SendAbort(*scheduler_, "a");
     DrainForwardResults("a");
     PlanOnce();  // reap
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 
     // b needs the whole pool: gate 2*ceil(9/2) = 10 <= 10 only without a phantom.
     Submit(MakeRequestSpec("b", /*num_pages=*/4, /*start=*/101));
     ExecutionPlan plan = PlanOnce();
     const ForwardBatch* op = FindForwardBatch(plan);
-    ASSERT_NE(op, nullptr);
-    ASSERT_EQ(op->request_ids.size(), 1u) << "a leaked reservation would defer b forever";
-    EXPECT_EQ(op->request_ids.at(0), "b");
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(op != nullptr);
+    {
+        INFO("a leaked reservation would defer b forever");
+        REQUIRE(op->request_ids.size() == 1u);
+    }
+    CHECK(op->request_ids.at(0) == "b");
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
 
     SendForwardDone("b", {142});
     SendFinish("b");
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 }  // namespace tokenspeed::test

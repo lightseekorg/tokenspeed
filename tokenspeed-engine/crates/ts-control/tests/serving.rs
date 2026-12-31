@@ -500,8 +500,8 @@ enum EpdCall {
         rid: String,
         indices: Vec<usize>,
     },
-    /// A round with nothing landed still publishes, to settle the pending
-    /// draft round at the same point on every rank.
+    /// Only a peer landed an item this round. Publish locally too so all
+    /// ranks settle the pending draft round together.
     PublishNothing,
     Rebuild {
         rid: String,
@@ -6203,22 +6203,20 @@ async fn an_epd_request_that_lands_while_paused_rebuilds_on_resume() {
         [("PauseSchedulerReqOutput", true)]
     );
     let running = engine.client.generate(epd_request("img-0")).await.unwrap();
-    // The receive settles while paused: the rows are copied out on every
-    // rank (so the replica agrees the request landed), but the request stays
-    // withheld until the resume.
-    let published = |rank: usize| {
-        engine.ranks[rank]
-            .epd_log
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| matches!(call, EpdCall::Publish { rid, .. } if rid == "img-0"))
+    // The fake receivers land one round apart. Rank 1 can log its item
+    // before rank 0 logs the empty publish for that same round.
+    let published_both_rounds = |rank: usize| {
+        let log = engine.ranks[rank].epd_log.lock().unwrap();
+        log.contains(&EpdCall::PublishNothing)
+            && log
+                .iter()
+                .any(|call| matches!(call, EpdCall::Publish { rid, .. } if rid == "img-0"))
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !(published(0) && published(1)) {
+    while !(published_both_rounds(0) && published_both_rounds(1)) {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the request never landed on every rank while paused"
+            "expected both the image and the empty publish on each rank while paused"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -6226,17 +6224,6 @@ async fn an_epd_request_that_lands_while_paused_rebuilds_on_resume() {
         assert!(
             state.epd_admitted.lock().unwrap().is_empty(),
             "rank {rank}: a paused request was admitted"
-        );
-        // Every round with a staged request publishes, even with nothing
-        // landed, so the draft settlement stays aligned across the ranks.
-        assert!(
-            state
-                .epd_log
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|call| matches!(call, EpdCall::PublishNothing)),
-            "rank {rank}: no empty publish while the request waited"
         );
     }
     assert_eq!(
