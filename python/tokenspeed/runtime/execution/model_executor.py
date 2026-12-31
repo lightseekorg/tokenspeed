@@ -1055,12 +1055,13 @@ class ModelExecutor:
         )
 
         # Two streams, named once. `default_stream` is the forward thread's
-        # own: page zeroing runs here, and the cache ops take it by name for
-        # their fences and start events. `execution_stream` carries the model
-        # launches and the runtime-state writes. Dependencies between them are
-        # placed by the consumer: each forward waits on the default stream in
-        # its prologue; zeroing and write-back wait on the execution stream
-        # themselves.
+        # own: the cache ops take it by name for their fences and start
+        # events, and page zeroing runs here in a plan that has such work.
+        # `execution_stream` carries the model launches, the runtime-state
+        # writes and every other plan's page zeroing. Dependencies between
+        # them are placed by the consumer: each forward waits on the default
+        # stream's pending work in its prologue; zeroing and write-back wait
+        # on the other stream themselves.
         self.default_stream = self.device_module.default_stream(self.device)
         self.execution_stream = self.device_module.Stream()
         # Throttles the mm_timing line inside execute_forward_op; the
@@ -3132,19 +3133,48 @@ class ModelExecutor:
             self.token_to_kv_pool.arena.copy_blocks(local_pairs)
         self.execution_stream.wait_stream(self.default_stream)
 
-    def zero_cache_pages(self, pages: Mapping[str, Sequence[int]] | Sequence[int]):
+    def _wait_for_default_stream(self) -> None:
+        """Order the execution stream behind the default stream's pending work.
+
+        Skipped when nothing is pending there: a wait costs both queues a
+        barrier. The query sees work that any code put on the stream, a wait
+        for another stream's event included. Ascend is not known to report
+        such a wait as pending, so it always waits.
+        """
+        if self.device == "npu" or not self.default_stream.query():
+            self.execution_stream.wait_stream(self.default_stream)
+
+    def zero_cache_pages(
+        self, pages: Mapping[str, Sequence[int]] | Sequence[int], *, stream
+    ):
         """Clear newly owned pages and return a CUDA completion event when needed.
 
-        Runs on ``default_stream``, ordered behind the forwards in flight on
-        ``execution_stream``: the pages' previous owner may still be writing
-        them. The plan's later work on the default stream (the load-backs'
-        start event, the remote prefill's fence) inherits the order; the next
-        forward's prologue waits on the default stream and so runs after the
-        zeroing.
+        Ordered behind the forwards in flight on ``execution_stream`` (the
+        pages' previous owner may still be writing them) and behind the default
+        stream's pending work (a store may still be reading them). The next
+        forward runs after the zeroing.
+
+        Args:
+            pages: Scheduler (virtual) block ids per cache group id.
+            stream: ``default_stream`` when the plan has other work there
+                (block copies, cache ops, a remote prefill's fence), which
+                then inherits the order; else ``execution_stream``, so that no
+                second queue has work pending while a forward runs.
+
+        Raises:
+            ValueError: ``stream`` is neither of the two.
         """
         if not pages:
             return None
-        self.default_stream.wait_stream(self.execution_stream)
+        if stream == self.execution_stream:
+            self._wait_for_default_stream()
+        elif stream == self.default_stream:
+            stream.wait_stream(self.execution_stream)
+        else:
+            raise ValueError(
+                "pages are zeroed on the default or the execution stream, "
+                f"got {stream}"
+            )
 
         if isinstance(pages, Mapping):
             # Group-keyed requests carry scheduler (virtual) IDs; pools and the
@@ -3183,7 +3213,10 @@ class ModelExecutor:
                 )
             return None
 
-        with nvtx_range("zero_cache_pages", color="purple"):
+        with (
+            nvtx_range("zero_cache_pages", color="purple"),
+            self.device_module.stream(stream),
+        ):
             target_pool = self.token_to_kv_pool
             target_method = sanitize(target_pool, pages)
             sanitized = target_method is not None
@@ -3221,7 +3254,7 @@ class ModelExecutor:
         if torch.device(self.device).type not in {"cuda", "npu"}:
             return None
         done = self.device_module.Event()
-        done.record(self.default_stream)
+        done.record(stream)
         return done
 
     def complete_pending_drafting(self) -> None:
@@ -3364,10 +3397,11 @@ class ModelExecutor:
 
         with nvtx_range("pre_fill_setup", color="orange"):
             # Behind the default-stream work the plan enqueued ahead of this
-            # forward: the page zeroing, the retraction write-back's fence,
-            # the multimodal features. The runtime-state reads below need no
-            # cross-stream wait -- their writers ran on execution_stream too.
-            self.execution_stream.wait_stream(self.default_stream)
+            # forward: the block copies and their zeroing, the retraction
+            # write-back's fence, the multimodal features. The runtime-state
+            # reads below need no cross-stream wait -- their writers ran on
+            # execution_stream too.
+            self._wait_for_default_stream()
         with self.device_module.stream(self.execution_stream):
             bs = len(forward_op.request_ids)
             # Outside the graph: in-graph sites only OR into the flag buffer.
