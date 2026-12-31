@@ -345,6 +345,12 @@ def eagle_harness_residual_sample(
     )
 
 
+# The verify ops read dense rows only, not logit rows
+# (eagle_harness_logit_rows_available).
+eagle_harness_tree_reject_sample.logit_rows = False
+eagle_harness_residual_sample.logit_rows = False
+
+
 def eagle_harness_publish_draft_q(
     ranked: torch.Tensor,
     node_slot: torch.Tensor,

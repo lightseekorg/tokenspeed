@@ -2010,6 +2010,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             path=path,
             predict=predict,
             accept_length=accept_length,
+            row_stats=None,
         )
         # Rank 0's outputs win: the renorm is not bit-identical across ranks.
         self.broadcast_verify_outputs()

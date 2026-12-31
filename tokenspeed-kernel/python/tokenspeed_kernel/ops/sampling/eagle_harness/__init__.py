@@ -56,6 +56,7 @@ __all__ = [
     "eagle_harness_write_verify_tree",
     "eagle_harness_sample_children",
     "eagle_harness_sampled_max_rows",
+    "eagle_harness_logit_rows_available",
     "eagle_harness_tree_reject_sample",
     "eagle_harness_residual_sample",
     "eagle_harness_publish_draft_q",
@@ -99,6 +100,32 @@ def eagle_harness_sampled_trees_available() -> bool:
     except NoKernelFoundError:
         return False
     return True
+
+
+def eagle_harness_logit_rows_available() -> bool:
+    """Whether the platform's ``eagle_harness_tree_reject_sample`` and
+    ``..._residual_sample`` verify logit rows (``logits``, ``row_stats``,
+    ``overrides``) as well as dense rows, as their implementations declare
+    (``logit_rows``): the Triton build does, the CUDA build takes dense rows
+    only."""
+    if not eagle_harness_sampled_trees_available():
+        return False
+    return all(
+        _kernel(op).impl.logit_rows
+        for op in ("eagle_harness_tree_reject_sample", "eagle_harness_residual_sample")
+    )
+
+
+def _logit_rows(
+    logits: torch.Tensor | None,
+    row_stats: torch.Tensor | None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None,
+) -> dict:
+    """The logit-row arguments to pass on: none for dense rows (all three
+    None), else all three, for the implementation to check."""
+    if logits is None and row_stats is None and overrides is None:
+        return {}
+    return dict(logits=logits, row_stats=row_stats, overrides=overrides)
 
 
 def eagle_harness_update_node_data(
@@ -283,12 +310,20 @@ def eagle_harness_tree_reject_sample(
     predicts: torch.Tensor,
     accept_length: torch.Tensor,
     last_row: torch.Tensor,
+    *,
+    logits: torch.Tensor | None = None,
+    row_stats: torch.Tensor | None = None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Accepts each request's draft tree against the target by rejection
     sampling (sampled trees only). ``q_rows`` is int64: the CUDA kernel
-    reads it through an int64 pointer."""
+    reads it through an int64 pointer. With ``logits`` the target rows are
+    ``softmax(logits / T)`` from ``row_stats`` (``softmax_row_stats``),
+    ``probas`` is not read and the rows' rewrites go to ``overrides``."""
     if q_rows is not None and q_rows.dtype != torch.int64:
         raise ValueError("eagle_harness_tree_reject_sample: q_rows must be int64")
+    # Logit rows: the Triton build only (eagle_harness_logit_rows_available).
+    logit_rows = _logit_rows(logits, row_stats, overrides)
     return _kernel("eagle_harness_tree_reject_sample")(
         probas,
         tokens,
@@ -305,6 +340,7 @@ def eagle_harness_tree_reject_sample(
         predicts,
         accept_length,
         last_row,
+        **logit_rows,
     )
 
 
@@ -317,11 +353,25 @@ def eagle_harness_residual_sample(
     accept_length: torch.Tensor,
     predicts: torch.Tensor,
     num_nodes: int,
+    *,
+    logits: torch.Tensor | None = None,
+    row_stats: torch.Tensor | None = None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Draws each request's bonus token from its last accepted row
-    (sampled trees only)."""
+    (sampled trees only). With ``logits`` (as ``tree_reject_sample`` took
+    them) request ``b`` rebuilds its row in scratch ``probas[b]``."""
+    logit_rows = _logit_rows(logits, row_stats, overrides)
     return _kernel("eagle_harness_residual_sample")(
-        probas, last_row, coins, top_ks, argmax, accept_length, predicts, num_nodes
+        probas,
+        last_row,
+        coins,
+        top_ks,
+        argmax,
+        accept_length,
+        predicts,
+        num_nodes,
+        **logit_rows,
     )
 
 

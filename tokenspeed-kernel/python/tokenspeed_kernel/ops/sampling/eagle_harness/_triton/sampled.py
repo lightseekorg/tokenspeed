@@ -28,6 +28,11 @@ accepts a node's children by recursive rejection against the target
 probabilities, rewriting a rejected node's row into its residual, and the
 bonus token is drawn from the last accepted node's (unnormalized) row.
 
+The target rows are a dense fp32 table, or (logit rows) the logits with each
+row's ``softmax_row_stats``: the verify recomputes the entries it reads,
+writes its changes to a row into that row's override table, and the bonus
+rebuilds the last accepted row from both, bit for bit the dense table's.
+
 The children's Gumbel noise is keyed like the CUDA build's (seed, round
 counter, launch, expanded row, candidate position) but drawn from Triton's
 Philox stream, so the two builds draw different (equally distributed)
@@ -39,6 +44,7 @@ from __future__ import annotations
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling.eagle_harness._triton.policy import _take_f32
 from tokenspeed_kernel.ops.sampling.eagle_harness._triton.tree import _argmax_before
+from tokenspeed_kernel.ops.sampling.triton.softmax import softmax_value
 
 # Verify tree nodes per request, and the row and candidate counts the noise key packs into 10 bits each.
 MAX_TREE_NODES = 64
@@ -226,10 +232,12 @@ def _next_child(parents, idx, n, node, after):
         "num_slots",
         "nc",
         "vocab",
+        "logits_stride",
+        "ov_stride",
     ]
 )
 def _tree_reject_nodes_kernel(
-    probas_ptr,  # fp32 [rows >= bs * n, vocab], unit column stride
+    probas_ptr,  # fp32 [rows >= bs * n, vocab], unit column stride (dense rows)
     probas_stride,
     tokens_ptr,  # int32 [bs, n]
     parents_ptr,  # int32 [bs, n]
@@ -247,7 +255,14 @@ def _tree_reject_nodes_kernel(
     num_slots,
     nc,
     vocab,
+    logits_ptr,  # [rows >= bs * n, vocab], unit column stride (logit rows)
+    logits_stride,
+    stats_ptr,  # fp32 [rows, 3]: softmax_row_stats of the logits
+    ov_ids_ptr,  # int32 [rows, nc + n + 1]: each row's overridden ids or -1
+    ov_vals_ptr,  # fp32, their values
+    ov_stride,
     HAS_Q: tl.constexpr,
+    LOGIT_ROWS: tl.constexpr,
     N_PAD: tl.constexpr,
     BLOCK_NC: tl.constexpr,
     BLOCK_V: tl.constexpr,
@@ -268,6 +283,13 @@ def _tree_reject_nodes_kernel(
 
     The candidates' target values stay in registers through the rejections
     and are written back once.
+
+    Logit rows (``LOGIT_ROWS``) read each entry as ``softmax_value`` of its
+    logit, bit for bit the dense p', and write every column of the node's
+    override row once instead of the row: the candidates' final values
+    (columns ``[0, nc)``, id -1 where unwritten), the zeroed children's
+    tokens (``[nc, nc + n)``, value 0) and the vanished residual's argmax
+    (column ``nc + n``, value 1, applied last).
     """
     b = tl.program_id(0)
     node = tl.program_id(1)
@@ -278,6 +300,14 @@ def _tree_reject_nodes_kernel(
         parents = tl.load(parents_ptr + tree + idx, mask=idx < num_nodes, other=-2)
         row = tree + node
         p_row = probas_ptr + row * probas_stride
+        if LOGIT_ROWS:
+            logits_row = logits_ptr + row * logits_stride
+            row_max = tl.load(stats_ptr + row * 3)
+            inv_sum = tl.load(stats_ptr + row * 3 + 1)
+            inv_temp = tl.load(stats_ptr + row * 3 + 2)
+            # The tokens the no-q children zeroed (at their node index) and the pinned argmax.
+            zeroed = tl.full([N_PAD], -1, tl.int32)
+            pin = tl.full((), -1, tl.int32)
         child = _next_child(parents, idx, num_nodes, node, node)
         accepted = tl.full((), -1, tl.int32)
         greedy = tl.load(top_ks_ptr + row) == 1
@@ -294,10 +324,15 @@ def _tree_reject_nodes_kernel(
             q = tl.load(q_store_ptr + store_row + j, mask=j < nc, other=0.0)
             ids = tl.load(qid_store_ptr + store_row + j, mask=j < nc, other=0)
             live = (j < nc) & (q > 0.0)
-            p = tl.load(p_row + ids, mask=live, other=0.0)
+            in_vocab = (ids >= 0) & (ids < vocab)
+            if LOGIT_ROWS:
+                x = tl.load(logits_row + ids, mask=live & in_vocab, other=0.0)
+                p = softmax_value(x, inv_temp, row_max, inv_sum)
+                p = tl.where(live & in_vocab, p, 0.0)
+            else:
+                p = tl.load(p_row + ids, mask=live, other=0.0)
             q_left = tl.sum(tl.where(live, q, 0.0))
             z_out = tl.maximum(1.0 - tl.sum(p), 0.0)
-            in_vocab = (ids >= 0) & (ids < vocab)
             best_v, best_i = _argmax_fold(
                 p, ids, live & in_vocab, float("-inf"), 2147483647
             )
@@ -343,17 +378,37 @@ def _tree_reject_nodes_kernel(
                             q_left = q_sum
                             rejected = rejected | at
                 child = nxt
-            tl.store(p_row + ids, p, mask=live)
-            if vanished:
-                # Bonus = the target's argmax: untouched entries keep target values (rare, so scanned).
-                tl.debug_barrier()
-                for start in range(0, vocab, BLOCK_V):
-                    v_idx = start + tl.arange(0, BLOCK_V)
-                    v_ok = v_idx < vocab
-                    v = tl.load(p_row + v_idx, mask=v_ok, other=0.0)
-                    best_v, best_i = _argmax_fold(v, v_idx, v_ok, best_v, best_i)
-                tl.debug_barrier()
-                tl.store(p_row + best_i, 1.0)
+            if LOGIT_ROWS:
+                ov_row = row * ov_stride
+                tl.store(
+                    ov_ids_ptr + ov_row + j,
+                    tl.where(live & in_vocab, ids, -1),
+                    mask=j < nc,
+                )
+                tl.store(ov_vals_ptr + ov_row + j, p, mask=j < nc)
+                if vanished:
+                    # The dense scan reads the candidates' lowered values: each is at
+                    # most its target value, folded above, so the target row's
+                    # argmax over the logits is the same.
+                    for start in range(0, vocab, BLOCK_V):
+                        v_idx = start + tl.arange(0, BLOCK_V)
+                        v_ok = v_idx < vocab
+                        x_v = tl.load(logits_row + v_idx, mask=v_ok, other=0.0)
+                        v = softmax_value(x_v, inv_temp, row_max, inv_sum)
+                        best_v, best_i = _argmax_fold(v, v_idx, v_ok, best_v, best_i)
+                    pin = best_i
+            else:
+                tl.store(p_row + ids, p, mask=live)
+                if vanished:
+                    # Bonus = the target's argmax: untouched entries keep target values (rare, so scanned).
+                    tl.debug_barrier()
+                    for start in range(0, vocab, BLOCK_V):
+                        v_idx = start + tl.arange(0, BLOCK_V)
+                        v_ok = v_idx < vocab
+                        v = tl.load(p_row + v_idx, mask=v_ok, other=0.0)
+                        best_v, best_i = _argmax_fold(v, v_idx, v_ok, best_v, best_i)
+                    tl.debug_barrier()
+                    tl.store(p_row + best_i, 1.0)
         elif greedy:
             best = tl.load(argmax_ptr + row)
             tokens = tl.load(tokens_ptr + tree + idx, mask=idx < num_nodes, other=0)
@@ -366,17 +421,46 @@ def _tree_reject_nodes_kernel(
                 nxt = _next_child(parents, idx, num_nodes, node, child)
                 token = tl.load(tokens_ptr + tree + child)
                 if (token >= 0) & (token < vocab):
-                    p_child = tl.load(p_row + token)
+                    if LOGIT_ROWS:
+                        p_child = softmax_value(
+                            tl.load(logits_row + token), inv_temp, row_max, inv_sum
+                        )
+                        # An earlier sibling holding the same token zeroed it.
+                        hit = tl.max((zeroed == token).to(tl.int32)) > 0
+                        p_child = tl.where(hit, 0.0, p_child)
+                    else:
+                        p_child = tl.load(p_row + token)
                     coin = tl.load(coins_ptr + b64 * coins_stride + child)
                     if (p_child > 0.0) & (coin * total < p_child):
                         accepted = child
                         nxt = -1
                     else:
                         total = tl.maximum(total - p_child, 0.0)
-                        tl.store(p_row + token, 0.0)
-                        # A later sibling may hold the same token.
-                        tl.debug_barrier()
+                        if LOGIT_ROWS:
+                            zeroed = tl.where(idx == child, token, zeroed)
+                        else:
+                            tl.store(p_row + token, 0.0)
+                            # A later sibling may hold the same token.
+                            tl.debug_barrier()
                 child = nxt
+        if LOGIT_ROWS:
+            ov_row = row * ov_stride
+            if slot < 0:
+                jj = tl.arange(0, BLOCK_NC)
+                tl.store(
+                    ov_ids_ptr + ov_row + jj,
+                    tl.full([BLOCK_NC], -1, tl.int32),
+                    mask=jj < nc,
+                )
+            on_tree = idx < num_nodes
+            tl.store(ov_ids_ptr + ov_row + nc + idx, zeroed, mask=on_tree)
+            tl.store(
+                ov_vals_ptr + ov_row + nc + idx,
+                tl.zeros([N_PAD], tl.float32),
+                mask=on_tree,
+            )
+            tl.store(ov_ids_ptr + ov_row + nc + num_nodes, pin)
+            tl.store(ov_vals_ptr + ov_row + nc + num_nodes, 1.0)
         tl.store(accepted_ptr + tree + node, accepted)
 
 
@@ -413,9 +497,46 @@ def _tree_reject_path_kernel(
     tl.store(last_row_ptr + b, tree + node)
 
 
-@triton.jit(do_not_specialize=["probas_stride", "num_nodes", "vocab"])
+@triton.jit
+def _residual_draw(p_row, coin, vocab, BLOCK_V: tl.constexpr):
+    """The inverse-CDF draw of ``coin * sum(row)`` from an unnormalized row:
+    the first positive entry whose cumulative mass passes it, or the last
+    positive entry when rounding leaves the target past every entry."""
+    total = tl.zeros((), tl.float32)
+    last = tl.full((), -1, tl.int32)
+    for start in range(0, vocab, BLOCK_V):
+        v_idx = start + tl.arange(0, BLOCK_V)
+        v = tl.load(p_row + v_idx, mask=v_idx < vocab, other=0.0)
+        total += tl.sum(v)
+        last = tl.maximum(last, tl.max(tl.where(v > 0.0, v_idx, -1)))
+    target = coin * total
+    token = tl.full((), -1, tl.int32)
+    acc = tl.zeros((), tl.float32)
+    start = tl.full((), 0, tl.int32)
+    while (token < 0) & (start < vocab):
+        v_idx = start + tl.arange(0, BLOCK_V)
+        v = tl.load(p_row + v_idx, mask=v_idx < vocab, other=0.0)
+        cum = acc + tl.cumsum(v, 0)
+        hit = (cum > target) & (v > 0.0)
+        first = tl.min(tl.where(hit, v_idx, vocab))
+        token = tl.where(first < vocab, first, -1)
+        acc += tl.sum(v)
+        start += BLOCK_V
+    return tl.where(token >= 0, token, tl.maximum(last, 0))
+
+
+@triton.jit(
+    do_not_specialize=[
+        "probas_stride",
+        "num_nodes",
+        "vocab",
+        "logits_stride",
+        "ov_stride",
+        "ov_width",
+    ]
+)
 def _residual_sample_kernel(
-    probas_ptr,
+    probas_ptr,  # fp32: the rows (dense), [bs, vocab] scratch (logit rows)
     probas_stride,
     last_row_ptr,
     coins_ptr,  # fp32 [bs]
@@ -425,42 +546,56 @@ def _residual_sample_kernel(
     predicts_ptr,
     num_nodes,
     vocab,
+    logits_ptr,  # as _tree_reject_nodes_kernel's (logit rows)
+    logits_stride,
+    stats_ptr,
+    ov_ids_ptr,
+    ov_vals_ptr,
+    ov_stride,
+    ov_width,
+    LOGIT_ROWS: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    BLOCK_OV: tl.constexpr,
 ):
     """Request ``b``'s bonus token, at its last predicts entry: the argmax of
-    a greedy row, else the inverse-CDF draw of ``coin * sum(row)`` from the
-    last accepted row (unnormalized): the first positive entry whose
-    cumulative mass passes it, or the last positive entry when rounding
-    leaves the target past every entry."""
+    a greedy row, else ``_residual_draw`` from the last accepted row. Logit
+    rows first rebuild that row in scratch row ``b``: the target p' from
+    the logits, then the row's overrides, the pinned argmax last."""
     b = tl.program_id(0)
     row = tl.load(last_row_ptr + b)
     out = predicts_ptr + b.to(tl.int64) * num_nodes + tl.load(accept_length_ptr + b) - 1
     if tl.load(top_ks_ptr + row) == 1:
         tl.store(out, tl.load(argmax_ptr + row).to(tl.int32))
     else:
-        p_row = probas_ptr + row * probas_stride
-        total = tl.zeros((), tl.float32)
-        last = tl.full((), -1, tl.int32)
-        for start in range(0, vocab, BLOCK_V):
-            v_idx = start + tl.arange(0, BLOCK_V)
-            v = tl.load(p_row + v_idx, mask=v_idx < vocab, other=0.0)
-            total += tl.sum(v)
-            last = tl.maximum(last, tl.max(tl.where(v > 0.0, v_idx, -1)))
-        target = tl.load(coins_ptr + b) * total
-        token = tl.full((), -1, tl.int32)
-        acc = tl.zeros((), tl.float32)
-        start = tl.full((), 0, tl.int32)
-        while (token < 0) & (start < vocab):
-            v_idx = start + tl.arange(0, BLOCK_V)
-            v = tl.load(p_row + v_idx, mask=v_idx < vocab, other=0.0)
-            cum = acc + tl.cumsum(v, 0)
-            hit = (cum > target) & (v > 0.0)
-            first = tl.min(tl.where(hit, v_idx, vocab))
-            token = tl.where(first < vocab, first, -1)
-            acc += tl.sum(v)
-            start += BLOCK_V
-        token = tl.where(token >= 0, token, tl.maximum(last, 0))
-        tl.store(out, token)
+        if LOGIT_ROWS:
+            p_row = probas_ptr + b.to(tl.int64) * probas_stride
+            logits_row = logits_ptr + row * logits_stride
+            row_max = tl.load(stats_ptr + row * 3)
+            inv_sum = tl.load(stats_ptr + row * 3 + 1)
+            inv_temp = tl.load(stats_ptr + row * 3 + 2)
+            for start in range(0, vocab, BLOCK_V):
+                v_idx = start + tl.arange(0, BLOCK_V)
+                v_ok = v_idx < vocab
+                x = tl.load(logits_row + v_idx, mask=v_ok, other=0.0)
+                v = softmax_value(x, inv_temp, row_max, inv_sum)
+                tl.store(p_row + v_idx, v, mask=v_ok)
+            tl.debug_barrier()
+            ov_ids = ov_ids_ptr + row * ov_stride
+            ov_vals = ov_vals_ptr + row * ov_stride
+            for start in range(0, ov_width - 1, BLOCK_OV):
+                k = start + tl.arange(0, BLOCK_OV)
+                k_ok = k < ov_width - 1
+                ids = tl.load(ov_ids + k, mask=k_ok, other=-1)
+                vals = tl.load(ov_vals + k, mask=k_ok, other=0.0)
+                tl.store(p_row + ids, vals, mask=(ids >= 0) & (ids < vocab))
+            tl.debug_barrier()
+            pin = tl.load(ov_ids + ov_width - 1)
+            if (pin >= 0) & (pin < vocab):
+                tl.store(p_row + pin, tl.load(ov_vals + ov_width - 1))
+            tl.debug_barrier()
+        else:
+            p_row = probas_ptr + row * probas_stride
+        tl.store(out, _residual_draw(p_row, tl.load(coins_ptr + b), vocab, BLOCK_V))
 
 
 @triton.jit(

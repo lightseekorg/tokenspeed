@@ -96,6 +96,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     verify_rows_no_filter_from_pools,
     verify_rows_no_filter_scratch_shape,
 )
+from tokenspeed_kernel.ops.sampling.triton.softmax import softmax_row_stats
 from tokenspeed_kernel.ops.sampling.triton.spec_path import (
     CanonicalSparseWalkWorkspace,
     canonical_sparse_walk_workspace,
@@ -123,6 +124,7 @@ from tokenspeed_kernel.ops.sampling.triton.verify import (
 __all__ = [
     "_QRITA_PERCENTILE_TO_STD_TABLE",
     "chain_verify_draft_probs",
+    "softmax_row_stats",
     "target_probs_from_pools",
     "tree_verify_coins",
     "gather_and_expand_scalars",

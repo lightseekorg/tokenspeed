@@ -1047,6 +1047,10 @@ def triton_eagle_harness_tree_reject_sample(
     predicts: torch.Tensor,
     accept_length: torch.Tensor,
     last_row: torch.Tensor,
+    *,
+    logits: torch.Tensor | None = None,
+    row_stats: torch.Tensor | None = None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Accepts each request's draft tree against its target rows by
     rejection sampling, rewriting rejected rows into their residuals.
@@ -1066,10 +1070,28 @@ def triton_eagle_harness_tree_reject_sample(
     ``accept_length`` (int32 ``[bs]``) and ``last_row`` (int64 ``[bs]``, the
     last accepted node's probas row). Grid: one program per node, then one
     per request for the path.
+
+    Logit rows (``logits``, ``row_stats`` and ``overrides``: all three or
+    none): the target rows are ``softmax(logits / T)`` (``[>= bs * N,
+    V]``, unit column stride) with ``row_stats``
+    (``softmax_row_stats``, fp32 ``[>= bs * N, 3]`` contiguous), ``probas``
+    is not read, and each row's rewrites go to its row of ``overrides``
+    (int32 ids and fp32 values, ``[>= bs * N, NC + N + 1]``, unit column
+    stride) for ``residual_sample`` to apply.
     """
     if not (probas.stride(1) == 1 and coins.stride(1) == 1):
         raise ValueError("eagle_harness_tree_reject_sample: unit column strides")
     batch_size, num_nodes = tokens.shape
+    logit_rows = not (logits is None and row_stats is None and overrides is None)
+    if logit_rows:
+        _check_logit_rows(
+            "eagle_harness_tree_reject_sample",
+            logits,
+            row_stats,
+            overrides,
+            batch_size * num_nodes,
+            q_store.size(2) + num_nodes + 1,
+        )
     if num_nodes > _sampled.MAX_TREE_NODES:
         raise ValueError("eagle_harness_tree_reject_sample: at most 64 nodes")
     # The kernels index the trees and their q tables with the trees' row width.
@@ -1078,7 +1100,7 @@ def triton_eagle_harness_tree_reject_sample(
         and parents.size(1) == num_nodes
         and parents.stride(0) == num_nodes
         and coins.size(1) >= num_nodes
-        and probas.size(0) >= batch_size * num_nodes
+        and (logit_rows or probas.size(0) >= batch_size * num_nodes)
         and path.is_contiguous()
         and path.shape == tokens.shape
     ):
@@ -1106,6 +1128,7 @@ def triton_eagle_harness_tree_reject_sample(
     if batch_size == 0:
         return
     n_pad = max(triton.next_power_of_2(num_nodes), 2)
+    ov_ids, ov_vals = overrides if logit_rows else (None, None)
     # Each node's accepted child goes to the path rows, which the walk then rewrites.
     _sampled._tree_reject_nodes_kernel[(batch_size, num_nodes)](
         probas,
@@ -1125,8 +1148,15 @@ def triton_eagle_harness_tree_reject_sample(
         num_nodes,
         q_store.size(1),
         q_store.size(2),
-        probas.size(1),
+        logits.size(1) if logit_rows else probas.size(1),
+        logits,
+        logits.stride(0) if logit_rows else 0,
+        row_stats,
+        ov_ids,
+        ov_vals,
+        ov_ids.stride(0) if logit_rows else 0,
         HAS_Q=q_rows is not None,
+        LOGIT_ROWS=logit_rows,
         N_PAD=n_pad,
         BLOCK_NC=max(triton.next_power_of_2(q_store.size(2)), 2),
         BLOCK_V=1024,
@@ -1160,6 +1190,10 @@ def triton_eagle_harness_residual_sample(
     accept_length: torch.Tensor,
     predicts: torch.Tensor,
     num_nodes: int,
+    *,
+    logits: torch.Tensor | None = None,
+    row_stats: torch.Tensor | None = None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Writes each request's bonus token to ``predicts[b * num_nodes +
     accept_length[b] - 1]`` (int32): the argmax (int64, per probas row) of a
@@ -1167,6 +1201,11 @@ def triton_eagle_harness_residual_sample(
     probas row ``last_row[b]`` (int64) whose cumulative mass passes
     ``coins[b] * sum(row)`` (fp32 coins; the row needs no normalization).
     Grid: one program per request, two passes over the row.
+
+    Logit rows (``logits``, ``row_stats`` and ``overrides`` as
+    ``tree_reject_sample`` took them): request ``b`` rebuilds row
+    ``last_row[b]`` in ``probas`` row ``b`` (scratch, ``[>= bs, V]``) from
+    the logits and the row's overrides, then draws from it.
     """
     if probas.stride(1) != 1:
         raise ValueError("eagle_harness_residual_sample: unit column stride")
@@ -1176,18 +1215,37 @@ def triton_eagle_harness_residual_sample(
         and accept_length.size(0) >= batch_size
     ):
         raise ValueError("eagle_harness_residual_sample: output rows")
-    # last_row indexes probas rows, and so the per-row top-k and argmax.
+    logit_rows = not (logits is None and row_stats is None and overrides is None)
+    if logit_rows:
+        _check_logit_rows(
+            "eagle_harness_residual_sample",
+            logits,
+            row_stats,
+            overrides,
+            batch_size * num_nodes,
+            None,
+        )
+        if not (
+            probas.size(0) >= batch_size
+            and probas.size(1) == logits.size(1)
+            and probas.dtype == torch.float32
+        ):
+            raise ValueError("eagle_harness_residual_sample: fp32 scratch rows")
+    # last_row indexes probas rows (logit rows: the logits'), and so the
+    # per-row top-k and argmax.
+    rows = batch_size * num_nodes if logit_rows else probas.size(0)
     if not (
         top_ks.dim() == 1
         and top_ks.stride(0) == 1
         and argmax.dim() == 1
         and argmax.stride(0) == 1
-        and top_ks.size(0) >= probas.size(0)
-        and argmax.size(0) >= probas.size(0)
+        and top_ks.size(0) >= rows
+        and argmax.size(0) >= rows
     ):
         raise ValueError("eagle_harness_residual_sample: one top-k and argmax per row")
     if batch_size == 0:
         return
+    ov_ids, ov_vals = overrides if logit_rows else (None, None)
     _sampled._residual_sample_kernel[(batch_size,)](
         probas,
         probas.stride(0),
@@ -1199,8 +1257,60 @@ def triton_eagle_harness_residual_sample(
         predicts,
         num_nodes,
         probas.size(1),
+        logits,
+        logits.stride(0) if logit_rows else 0,
+        row_stats,
+        ov_ids,
+        ov_vals,
+        ov_ids.stride(0) if logit_rows else 0,
+        ov_ids.size(1) if logit_rows else 0,
+        LOGIT_ROWS=logit_rows,
         BLOCK_V=4096,
+        BLOCK_OV=128,
     )
+
+
+# The Triton build verifies logit rows (the CUDA build reads dense rows only).
+triton_eagle_harness_tree_reject_sample.logit_rows = True
+triton_eagle_harness_residual_sample.logit_rows = True
+
+
+def _check_logit_rows(
+    op: str,
+    logits: torch.Tensor | None,
+    row_stats: torch.Tensor | None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None,
+    rows: int,
+    width: int | None,
+) -> None:
+    """Logit rows: ``rows`` logits rows with their stats and override rows
+    (``width`` columns when given)."""
+    if logits is None or row_stats is None or overrides is None:
+        raise ValueError(f"{op}: logit rows need logits, row_stats and overrides")
+    ov_ids, ov_vals = overrides
+    if not (
+        logits.dim() == 2
+        and logits.stride(1) == 1
+        and logits.size(0) >= rows
+        and row_stats.dtype == torch.float32
+        and row_stats.is_contiguous()
+        and row_stats.dim() == 2
+        and row_stats.size(1) == 3
+        and row_stats.size(0) >= rows
+    ):
+        raise ValueError(f"{op}: logits and row_stats rows")
+    if not (
+        ov_ids.dtype == torch.int32
+        and ov_vals.dtype == torch.float32
+        and ov_ids.dim() == 2
+        and ov_ids.shape == ov_vals.shape
+        and ov_ids.stride() == ov_vals.stride()
+        and ov_ids.stride(1) == 1
+        and ov_ids.size(0) >= rows
+        and ov_ids.size(1) >= 1
+        and (width is None or ov_ids.size(1) == width)
+    ):
+        raise ValueError(f"{op}: override rows")
 
 
 @register_kernel(
