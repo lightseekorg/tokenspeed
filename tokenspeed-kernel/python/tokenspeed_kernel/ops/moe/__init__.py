@@ -1259,7 +1259,8 @@ def _moe_sigmoid_bias_topk(
             static expert-location dispatch to the selected ids (fused into
             the specialized decode kernel; a gather elsewhere).
         weights_dtype: Dtype for allocated route weights (selection always
-            runs in FP32). Supplied output buffers select their own precision.
+            runs in FP32), and the precision that selects the kernel.
+            Supplied output buffers select their own storage precision.
         override: Optional exact registered kernel name.
         solution: Optional implementation solution.
         out: Optional contiguous weight and expert-ID output buffers. FP32
@@ -1353,7 +1354,8 @@ def _moe_sigmoid_bias_topk(
         and correction_bias.is_contiguous(),
         "normalize_topk_weights": normalize_topk_weights,
         "routed_scaling_factor": routed_scaling_factor,
-        "weights_dtype": out[0].dtype if out is not None else weights_dtype,
+        # The request selects the kernel: FP32 storage of a BF16 request takes the BF16 request's kernel.
+        "weights_dtype": weights_dtype,
         "ids_dtype": out[1].dtype if out is not None else torch.int32,
     }
     bound: dict[str, Any] = {}

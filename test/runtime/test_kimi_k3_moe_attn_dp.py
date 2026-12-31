@@ -200,10 +200,7 @@ def test_attn_dp_replicates_dense_weights_and_selects_transport(
     assert layer.shared_experts.down_proj.tp_size == attn_tp
     assert layer.shared_experts.down_proj.tp_group == mapping.attn.tp_group
     assert layer.experts.kwargs["routing_mode"] == "precomputed_topk"
-    # The all-to-all sends FP32 weights, so its router writes FP32; other transports keep the experts' dtype.
-    assert layer.topk.topk_config.topk_weights_dtype == (
-        torch.float32 if layer.moe_alltoall is not None else weights_dtype
-    )
+    assert layer.topk.topk_config.topk_weights_dtype == weights_dtype
     assert layer.comm is None
     assert layer.native_latent_moe is None
 
@@ -372,11 +369,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             routed = latent.reshape(-1, width)
         torch.testing.assert_close(routed, latent.reshape(-1, width))
         torch.testing.assert_close(routing.topk_ids, ids.reshape(-1, 2))
-        # Through the all-to-all the experts take its FP32 weights.
-        torch.testing.assert_close(
-            routing.topk_weights,
-            weights.reshape(-1, 2).float() if use_alltoall else weights.reshape(-1, 2),
-        )
+        torch.testing.assert_close(routing.topk_weights, weights.reshape(-1, 2))
         return routed * (rank + 1)
 
     def scatter(partial, *, group):
@@ -610,10 +603,10 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         assert max_tokens == capacity
         torch.testing.assert_close(local_hidden[0], data[rank, :rows])
         torch.testing.assert_close(local_hidden[1], scales[rank, :rows])
-        # The router's FP32 weights reach the transport without a cast.
         assert local_weights.dtype == torch.float32
+        # The top-k's FP32 storage reaches the transport without a cast.
         if rows:
-            assert local_weights is route_weights
+            assert local_weights is stored_weights
         return received_pair, ids.reshape(-1, 2), weights.reshape(-1, 2).float()
 
     gathers = iter([latent, ids, weights])
@@ -630,14 +623,11 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
             assert routed is received_pair
         else:
             torch.testing.assert_close(routed, latent.reshape(-1, width))
-        if use_alltoall:
-            assert torch.equal(routing.topk_weights, weights.reshape(-1, 2).float())
-        else:
-            assert routing.topk_weights.dtype == torch.bfloat16
-            assert torch.equal(
-                routing.topk_weights.view(torch.int16),
-                weights.reshape(-1, 2).view(torch.int16),
-            )
+        assert routing.topk_weights.dtype == torch.bfloat16
+        assert torch.equal(
+            routing.topk_weights.view(torch.int16),
+            weights.reshape(-1, 2).view(torch.int16),
+        )
         return latent.reshape(-1, width)
 
     def scatter(partial, *, group):
@@ -651,14 +641,23 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
     def up(value, residual, shared, *, norm_weight, eps):
         return residual + torch.cat((value, value), dim=-1) + shared
 
-    # Under the all-to-all the router writes FP32 weights.
-    route_dtype = torch.float32 if use_alltoall else torch.bfloat16
-    route_weights = weights[rank, :rows].to(route_dtype)
-    topk = mock.Mock(
-        return_value=StandardTopKOutput(route_weights, ids[rank, :rows], None)
-    )
+    stored_weights = None
+
+    def route(*args, out, **kwargs):
+        nonlocal stored_weights
+        # The all-to-all hands the BF16 request FP32 storage; other transports none.
+        assert (out is not None) == use_alltoall
+        if out is None:
+            return StandardTopKOutput(weights[rank, :rows], ids[rank, :rows], None)
+        assert out[0].dtype == torch.float32 and out[0].shape == (rows, 2)
+        out[0].copy_(weights[rank, :rows])
+        out[1].copy_(ids[rank, :rows])
+        stored_weights = out[0]
+        return StandardTopKOutput(out[0], out[1], None)
+
+    topk = mock.Mock(side_effect=route)
     topk.topk_config = SimpleNamespace(
-        topk_weights_dtype=route_dtype, topk_indices_dtype=torch.int32
+        topk_weights_dtype=torch.bfloat16, topk_indices_dtype=torch.int32
     )
     layer = SimpleNamespace(
         mapping=SimpleNamespace(
