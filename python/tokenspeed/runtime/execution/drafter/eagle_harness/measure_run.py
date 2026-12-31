@@ -96,6 +96,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
     ROUND_SAMPLES_DIR,
     ROUND_SAMPLES_PREFIX,
     fit_round_costs,
+    load_round_costs,
     read_round_samples,
     round_samples,
     write_round_costs,
@@ -506,7 +507,8 @@ def _run_samples(sample_dir: str, sweep: str) -> list[str]:
 def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> str:
     """The round pass (see the module): serve each batch size at each prompt
     length on a sweeping exec-mode-0 engine, then fit this run's rounds into
-    ``cost/round_costs.json``; returns its path. Exits, leaving any earlier
+    ``cost/round_costs.json`` and name the lines in it serving passes over
+    (off their neighbours'); returns its path. Exits, leaving any earlier
     file, when the engine could not sweep or no decode graph's rounds price.
     """
     from tokenspeed.runtime.entrypoints.wire_driver import WireDriver, generate_request
@@ -601,6 +603,14 @@ def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> str:
     path = write_round_costs(os.path.join(args.run_dir, "cost"), fitted)
     keys = sorted(int(k) for k in fitted["graph"])
     print(f"[measure] rounds: wrote {path}, graph batches {keys}", flush=True)
+    passed = load_round_costs(os.path.dirname(path), fitted["config"]).passed_over
+    if passed:
+        print(
+            "[measure] rounds: serving reads, in place of these lines off their "
+            "neighbours', the batch's previous line or between its neighbours: "
+            + "; ".join(f"batch {k} {', '.join(t)}" for k, t in sorted(passed.items())),
+            flush=True,
+        )
     return path
 
 
