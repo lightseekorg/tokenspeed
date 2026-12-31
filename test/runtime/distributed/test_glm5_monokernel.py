@@ -777,12 +777,13 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
             GlmMoeDsaModel, model_config, mapping, rank, prefix="model"
         )
     config = model_config.hf_text_config
+    layers = dict(enumerate(model.layers))
     monokernel = Glm5Monokernel(
         config,
-        dict(enumerate(model.layers)),
+        layers,
         attention_layers=launched_attention_layers(config),
         front_layers=launched_front_layers(config),
-        ffn_layers=launched_ffn_layers(config),
+        ffn_layers=launched_ffn_layers(layers),
         mapping=mapping,
         tokens_per_request=tokens_per_request,
     )

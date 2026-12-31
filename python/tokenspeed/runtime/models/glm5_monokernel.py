@@ -236,9 +236,10 @@ def launched_front_layers(config) -> tuple[int, ...]:
     )
 
 
-def launched_ffn_layers(config) -> tuple[int, ...]:
-    """The layers whose FFN part launches: the MoE layers."""
-    return tuple(range(config.first_k_dense_replace, config.num_hidden_layers))
+def launched_ffn_layers(layers: LayerMap[int, torch.nn.Module]) -> tuple[int, ...]:
+    """The ids of the decoder ``layers`` whose FFN part launches: the MoE
+    layers."""
+    return tuple(layer_id for layer_id, layer in layers.items() if layer.is_moe_layer)
 
 
 class Glm5PartLaunches:
