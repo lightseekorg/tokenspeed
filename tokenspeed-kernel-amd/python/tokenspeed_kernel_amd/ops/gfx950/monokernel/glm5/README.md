@@ -145,8 +145,9 @@ that do not attend it keep their bits.
 
 ### Limits
 
-- 1 to 12 rows, whole requests of equal length. The tests run 1 to 6, 8 and 12
-  rows. Each row count and request length is its own compiled plan
+- 1 to 12 rows, whole requests of equal length. The runtime launches the row
+  counts of `glm5_launch_rows`. Each row count and request length is its own
+  compiled plan
   (`compile_gluon_glm5_attn_gfx950`, `compile_gluon_glm5_attn_back_gfx950`), and
   all ranks must have compiled it before the first of them launches it.
 - TP8 and TP4 (`dims.py`), 256 CTAs of 8 waves, no VGPR spills.
@@ -216,9 +217,10 @@ rows of the launch, which decide the order in which its routes add.
 
 ### Limits
 
-- 1 to 12 rows. The tests run 1, 2, 4, 6, 8 and 12. Each row count is its own
-  compiled plan (`compile_gluon_glm5_ffn_gfx950` compiles one ahead). All ranks
-  must have compiled a plan before the first of them launches it.
+- 1 to 12 rows. The tests run 1, 2, 4, 6, 8 and 12 at TP8, and 4, 6 and 8 at
+  TP4. Each row count is its own compiled plan (`compile_gluon_glm5_ffn_gfx950`
+  compiles one ahead). All ranks must have compiled a plan before the first of
+  them launches it.
 - 256 CTAs of 8 waves, one a CU. No VGPR spills, except in the launches of a
   layer with 12 rows at TP4. The LDS arena is at most 128 KiB up to 8 rows and
   160 KiB at 12.
@@ -227,12 +229,13 @@ rows of the launch, which decide the order in which its routes add.
 ### Tests
 
 `test_glm5_layer_gfx950.py` compares both joined launches with the launches of
-the two halves, bit for bit, at 1, 4, 5, 6, 8 and 12 rows: chained launches with
-changing row counts under graph replay and with ranks that start apart, in
-place, operands next to unmapped pages, and rows with NaN and infinity.
+the two halves, bit for bit, at 4, 6, 8 and 12 rows (up to 8 at TP4): chained
+launches with changing row counts under graph replay and with ranks that start
+apart, rows that are loaded too early, operands next to unmapped pages, and rows
+with NaN and infinity.
 
 `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_glm5_ffn_gfx950.py`:
-each stage against the regular kernel or torch, and the whole launch on 8
-ranks: the FP64 comparison, chained launches with changing row counts under
-graph replay and with ranks that start apart, in place, operands that end at
-unmapped pages, and rows with NaN and infinity.
+the row stage against the regular quantizer, the router and pick stages against
+torch, and the whole launch on every rank against FP64 math: chained launches
+with changing row counts under graph replay and with ranks that start apart,
+operands next to unmapped pages, and rows with NaN and infinity.

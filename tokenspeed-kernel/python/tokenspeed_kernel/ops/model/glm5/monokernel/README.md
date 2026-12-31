@@ -21,7 +21,7 @@ selects its slots, the attention has a front of its own.
 
 After an `index_front`, the regular code selects the slots and runs the sparse
 core and the output projection, unless one of the joined launches below does.
-The dense MLPs of the first layers keep the regular code in every forward.
+The dense MLPs keep the regular code in every forward.
 
 ## Joined launches
 
@@ -31,12 +31,12 @@ results of the two:
 | Launch | Joins | Layers |
 |---|---|---|
 | `layer` | `attention` and `ffn` | The MoE layers that read an earlier layer's slots |
-| `index_select` | `index_front` and the selection, for one or two requests. For more, the regular code selects | The layers that select their slots |
+| `index_select` | `index_front` and the selection, for one or two requests of up to 6 rows. For others, and with `--dsa-slot-order sorted`, the regular code selects | The layers that select their slots |
 | `layer_back` | The rest of the attention after the selection, and `ffn` | The MoE layers that select their slots |
 
-So a MoE layer runs as one launch, or as an `index_select` and a `layer_back`
-if it selects its slots. A joined launch is packed from the packed parts and
-stores no weight again.
+So a MoE layer runs as one launch, or, if it selects its slots, as an
+`index_select` (or a front and the regular selection) and a `layer_back`. A
+joined launch is packed from the packed parts and stores no weight again.
 
 ## Row counts
 
@@ -47,7 +47,7 @@ what compiles a launch on every rank. Without graphs (`--enforce-eager`) it
 launches all of them, and each compiles at its first step. A joined launch may
 serve fewer row counts than its parts, which then launch one by one. At every
 other row count, and on as many ranks as a part has no entry for, the part keeps
-the regular path. The runtime's test serves requests of 1, 2, 4 and 6 rows.
+the regular path. The runtime's test serves requests of 1, 4 and 6 rows.
 
 ## Boundary
 
