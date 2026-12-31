@@ -73,7 +73,7 @@ def _projection_epilogue_kernel(
     ENABLE_PDL: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK)
     down_mask = offsets < LOWRANK
     if ENABLE_PDL:
@@ -198,6 +198,15 @@ def _launch_projection_epilogue(
     projection_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply projection scale and SiLU."""
+    if current_platform().is_ppu:
+        from tokenspeed_kernel.ops.tuning import is_warming_up
+        from tokenspeed_kernel_ppu.ops.residual.ordered_projection import (
+            projection_epilogue,
+        )
+
+        return projection_epilogue(
+            projected, lowrank, hc_count, projection_scale, warming_up=is_warming_up()
+        )
     rows = projected.shape[0]
     has_inject = projected.shape[1] != lowrank
     activated = torch.empty(

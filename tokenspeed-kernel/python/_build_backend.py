@@ -45,7 +45,7 @@ from setuptools.build_meta import (  # noqa: F401
 ROOT = Path(__file__).resolve().parent
 REQUIREMENTS_DIR = ROOT / "requirements"
 BACKEND_ENV = "TOKENSPEED_KERNEL_BACKEND"
-VALID_BACKENDS = {"cuda", "rocm", "npu"}
+VALID_BACKENDS = {"cuda", "rocm", "npu", "ppu"}
 SKIP_NESTED_PIP_ENV = "_TOKENSPEED_KERNEL_SKIP_NESTED_PIP"
 
 
@@ -106,14 +106,17 @@ def _selected_backend() -> str:
             raise RuntimeError(f"{BACKEND_ENV} must be one of: {valid}")
         return override
 
+    # The PPU SDK also provides CUDA compatibility tools.
+    if shutil.which("hgcc") is not None:
+        return "ppu"
     if _is_cuda_platform():
         return "cuda"
     if _is_rocm_platform():
         return "rocm"
 
     raise RuntimeError(
-        "Unable to detect CUDA or ROCm for tokenspeed_kernel dependencies. "
-        f"Set {BACKEND_ENV}=cuda, {BACKEND_ENV}=rocm, or {BACKEND_ENV}=npu."
+        "Unable to detect CUDA, ROCm, or PPU for tokenspeed_kernel dependencies. "
+        f"Set {BACKEND_ENV} to one of: {', '.join(sorted(VALID_BACKENDS))}."
     )
 
 

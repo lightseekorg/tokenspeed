@@ -18,7 +18,7 @@ import math
 from typing import NamedTuple, Optional
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import _IS_PPU, tl, triton
 from tokenspeed_kernel.compile_monitor import is_serving
 from tokenspeed_kernel.ops._triton_ptx import rcp_approx_ftz_f32
 from tokenspeed_kernel.ops.quantization._triton_fp8_rows import fp8_row_codes
@@ -334,7 +334,13 @@ def fp8_quantize_per_token(
         return codes, scales
     block = triton.next_power_of_2(k)
     enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
-    _fp8_token_quantize_kernel[(m,)](
+    warps = token_quantization_warps(x) if _IS_PPU else None
+    if warps is None:
+        warps = min(max(block // 512, 1), 8)
+        launch = _fp8_token_quantize_kernel[(m,)]
+    else:
+        launch = kernel_launcher(_fp8_token_quantize_kernel, (m,))
+    launch(
         x,
         codes,
         scales,
@@ -343,10 +349,18 @@ def fp8_quantize_per_token(
         codes.stride(0),
         BLOCK=block,
         ENABLE_PDL=enable_pdl,
-        num_warps=min(max(block // 512, 1), 8),
+        num_warps=warps,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
     return codes, scales
+
+
+if _IS_PPU:
+    from tokenspeed_kernel_ppu.ops.gemm.fp8 import token_quantization_warps
+
+    register_triton_warmup(
+        _fp8_token_quantize_kernel, variants=({"num_warps": (1, 4)},)
+    )
 
 
 @triton.jit(do_not_specialize=["groups"])
@@ -775,6 +789,20 @@ def triton_quantize_fp8_per_token(
     return fp8_quantize_per_token(x, enable_pdl=enable_pdl)
 
 
+@register_kernel(
+    "quantization",
+    "fp8_with_scale",
+    name="triton_quantize_fp8_per_token_ppu",
+    solution="triton",
+    features={"token_fp8_min_scaling"},
+    capability=CapabilityRequirement(vendors=frozenset({"thead"})),
+    signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float16}),
+    traits={
+        "granularity": frozenset({"token"}),
+        "scale_encoding": frozenset({"float32"}),
+    },
+    priority=Priority.PORTABLE + 1,
+)
 @register_kernel(
     "quantization",
     "fp8_with_scale",

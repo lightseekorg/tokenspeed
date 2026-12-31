@@ -307,7 +307,7 @@ def _default_multimodal_encoder_attn_backend() -> str:
         if _platform.arch_version.major == 10:  # Blackwell SM100
             return "fa4"
         return "triton_attn"
-    if _is_amd:
+    if _is_amd or _platform.is_ppu:
         return "triton_attn"
     raise RuntimeError(
         f"No default multimodal encoder attention backend for platform {_platform}; "

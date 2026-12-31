@@ -673,7 +673,7 @@ def test_gdn_replay_commit_registration_stays_portable():
 
     assert spec is not None
     assert spec.solution == "triton"
-    assert spec.capability.vendors == frozenset({"nvidia", "amd"})
+    assert spec.capability.vendors == frozenset({"nvidia", "amd", "thead"})
 
 
 def _reference_states(
@@ -883,8 +883,8 @@ def test_gdn_replay_commit_ring_matches_reference_kernel_bitwise(
     require,
 ):
     require("attention", "gdn_replay_commit", "triton", torch.bfloat16, "q")
-    if not current_platform().is_nvidia:
-        pytest.skip("the pipelined replay is NVIDIA-only")
+    if not (current_platform().is_nvidia or current_platform().is_ppu):
+        pytest.skip("requires a pipelined replay implementation")
     k, v, a, b, A_log, dt_bias, pool, read, write, _ = _inputs(
         device, torch.bfloat16, head_k_dim=128, head_v_dim=head_v_dim
     )

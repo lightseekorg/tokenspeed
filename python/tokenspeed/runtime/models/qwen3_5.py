@@ -185,8 +185,8 @@ def _gdn_group_unquantized(prefix, shard_names, quant_config) -> bool:
     return True
 
 
-def _gdn_in_proj_stacked_mapping(param_names) -> list:
-    if any(name.endswith(".in_proj_qkvz.weight") for name in param_names):
+def _gdn_in_proj_stacked_mapping(*, split: bool) -> list:
+    if split:
         return [
             ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
             ("in_proj_qkvz.", "in_proj_z.", 3),
@@ -1356,6 +1356,10 @@ class Qwen3_5ForConditionalGeneration(AuxCaptureCausalLMMixin, BaseCausalLM):
     def get_stacked_params_mapping(
         self,
     ) -> list[tuple[str, str, int | str | tuple[int, ...]]]:
+        split = any(
+            name.endswith(".in_proj_qkvz.weight")
+            for name, _ in self.named_parameters(remove_duplicate=False)
+        )
         # Dots keep the vision tower's qkv_proj from matching v_proj.
         return [
             (".qkv_proj.", ".q_proj.", "q"),
@@ -1363,9 +1367,7 @@ class Qwen3_5ForConditionalGeneration(AuxCaptureCausalLMMixin, BaseCausalLM):
             (".qkv_proj.", ".v_proj.", "v"),
             (".gate_up_proj.", ".gate_proj.", 0),
             (".gate_up_proj.", ".up_proj.", 1),
-        ] + _gdn_in_proj_stacked_mapping(
-            name for name, _ in self.named_parameters(remove_duplicate=False)
-        )
+        ] + _gdn_in_proj_stacked_mapping(split=split)
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], **kwargs: Any

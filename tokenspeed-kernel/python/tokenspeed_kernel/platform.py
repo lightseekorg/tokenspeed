@@ -134,7 +134,7 @@ class ArchVersion:
 class InterconnectInfo:
     """Multi-GPU interconnect topology."""
 
-    topology: str  # "single_gpu", "pcie", "nvlink_pairs", "nvlink_full", "nvswitch"
+    topology: str  # "single_gpu", "pcie", "nvlink_pairs", "nvlink_full", "nvswitch", "unknown"
     bandwidth_matrix: tuple[tuple[float, ...], ...] | None = None
     nvlink_version: int | None = None
     nvswitch_present: bool = False
@@ -144,7 +144,7 @@ class InterconnectInfo:
 class PlatformInfo:
     """Complete description of a compute platform."""
 
-    vendor: str  # "nvidia", "amd", "ascend"
+    vendor: str  # "nvidia", "amd", "ascend", "thead"
     arch_version: ArchVersion
     device_name: str
     device_count: int
@@ -201,6 +201,10 @@ class PlatformInfo:
     @property
     def is_ascend_950(self) -> bool:
         return self.is_npu and self.device_name.startswith("Ascend950")
+
+    @property
+    def is_ppu(self) -> bool:
+        return self.vendor == "thead"
 
     @property
     def is_cdna4(self) -> bool:
@@ -289,6 +293,14 @@ class PlatformInfo:
             return _hip_host_get_device_pointer(ptr)
         return ptr
 
+    def context_limit_functions(self) -> tuple[Callable, Callable]:
+        """Return the native get/set limit functions for the current GPU context."""
+        if self.is_ppu:
+            driver = ctypes.CDLL("libhggc.so")
+            return driver.hgCtxGetLimit, driver.hgCtxSetLimit
+        driver = ctypes.CDLL("libcuda.so.1")
+        return driver.cuCtxGetLimit, driver.cuCtxSetLimit
+
     @contextlib.contextmanager
     def restore_stack_limit(self) -> Iterator[None]:
         """Restore, when the block exits normally, the stack limit its kernels raised.
@@ -333,6 +345,8 @@ class PlatformInfo:
                 (12, 5): "CDNA5",
             }
             return names.get(arch_version, f"GFX{arch_version[0]}.{arch_version[1]}")
+        if self.is_ppu:
+            return f"PPU{arch_version[0]}.{arch_version[1]}"
         return f"{self.vendor}:{arch_version[0]}.{arch_version[1]}"
 
 
@@ -478,7 +492,11 @@ def max_active_ctas(kernel) -> int:
     if kernel.metadata.num_ctas != 1:
         raise ValueError("CTA occupancy requires a non-cluster kernel")
     backend = kernel.metadata.target.backend
-    if backend == "cuda":
+    if current_platform().is_ppu:
+        # SAIL Triton retains the "cuda" target name but loads HGGC modules.
+        library = ctypes.CDLL("libhggc.so")
+        query = library.hgOccupancyMaxActiveBlocksPerMultiprocessor
+    elif backend == "cuda":
         library = ctypes.CDLL("libcuda.so.1")
         query = library.cuOccupancyMaxActiveBlocksPerMultiprocessor
     elif backend == "hip":
@@ -578,19 +596,48 @@ def _detect_platform() -> PlatformInfo:
         import torch
     except ImportError:
         raise RuntimeError(
-            "tokenspeed-kernel requires PyTorch with NVIDIA CUDA or AMD ROCm support."
+            "tokenspeed-kernel requires a supported accelerator build of PyTorch."
         ) from None
 
     if torch.cuda.is_available():
         if hasattr(torch.version, "hip") and torch.version.hip:
             return _detect_rocm_platform()
+        if getattr(torch.version, "sail", None) is not None:
+            return _detect_ppu_platform()
         return _detect_cuda_platform()
 
     if _npu_is_available():
         return _detect_npu_platform()
 
     raise RuntimeError(
-        "tokenspeed-kernel requires an NVIDIA CUDA, AMD ROCm, or Ascend NPU device."
+        "tokenspeed-kernel requires an NVIDIA CUDA, AMD ROCm, T-HEAD PPU, "
+        "or Ascend NPU device."
+    )
+
+
+def _detect_ppu_platform() -> PlatformInfo:
+    """Detect PPU hardware without interpreting its CUDA compatibility version."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if props.name not in {"ZW-M890L", "ZW-M890P"}:
+        raise RuntimeError(f"Unsupported PPU device: {props.name!r}")
+    device_count = torch.cuda.device_count()
+    return PlatformInfo(
+        vendor="thead",
+        arch_version=ArchVersion(1, 5),
+        device_name=props.name,
+        device_count=device_count,
+        total_memory=props.total_memory,
+        memory_bandwidth=0.0,
+        sm_count=props.multi_processor_count,
+        max_threads_per_sm=props.max_threads_per_multi_processor,
+        max_shared_memory_per_sm=props.shared_memory_per_multiprocessor,
+        sm_features=frozenset(
+            {"tensor_core:f16", "tensor_core:bf16", "tensor_core:f8", "tensor_core:f4"}
+        ),
+        runtime_features=frozenset({"runtime:cuda_graph"}),
+        interconnect=InterconnectInfo(
+            topology="single_gpu" if device_count == 1 else "unknown"
+        ),
     )
 
 

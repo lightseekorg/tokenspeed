@@ -293,6 +293,7 @@ class MoELayer(torch.nn.Module):
 
         fp8_scale_block_shape = None
         internal_activation_dtype = "input"
+        activation_scale_calculation_mode = None
         if self._quant_kind in ("fp8", "w8a16_fp8_block"):
             fp8_scale_block_shape = tuple(self.quant_config.weight_block_size)
             # The loader slices each rank's block scales at ceil(ispp / block)
@@ -330,7 +331,11 @@ class MoELayer(torch.nn.Module):
                 "the flashinfer_trtllm NVFP4 weight layout accepts it",
             )
         if self._quant_kind == "mxfp4":
-            if self.quant_config.is_w4a8_fp8:
+            if isinstance(self.quant_config, Mxfp4Config):
+                internal_activation_dtype, activation_scale_calculation_mode = (
+                    self.quant_config.moe_activation()
+                )
+            elif self.quant_config.is_w4a8_fp8:
                 internal_activation_dtype = "fp8"
             elif getattr(self.quant_config, "use_dynamic_mxfp4_activations", False):
                 internal_activation_dtype = "mxfp4"
@@ -606,6 +611,11 @@ class MoELayer(torch.nn.Module):
             expert_id_repeats=self.zero_expert_num > 0,
             fp8_scale_block_shape=fp8_scale_block_shape,
             internal_activation_dtype=internal_activation_dtype,
+            activation_scale_calculation_mode=(
+                activation_scale_calculation_mode
+                if internal_activation_dtype == "mxfp4"
+                else None
+            ),
             expert_layout=expert_layout,
             with_bias=with_bias,
             process_group=process_group,

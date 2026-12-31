@@ -103,11 +103,21 @@ def torch_kpool_decode_append(
     for req in range(k.shape[0]):
         request_slot = int(request_slots[req])
         first_position = int(seq_lens[req]) - steps
+        if first_position < 0 or not 0 < request_slot < tail_k.shape[0]:
+            continue
         for step in range(steps):
             position = first_position + step
             tail_k[request_slot, position % tail_size] = k[req, step]
             tail_gate[request_slot, position % tail_size] = gate[req, step]
             if position % pool != pool - 1:
+                continue
+            # Draft tokens can close a pool before the index page is allocated.
+            pool_id = position // pool
+            column = pool_id // rows_per_page
+            if column >= index_block_table.shape[1]:
+                continue
+            page = int(index_block_table[req, column])
+            if not 0 < page < index_values.shape[0]:
                 continue
             tail_rows = torch.arange(position - (pool - 1), position + 1)
             tail_rows = tail_rows.remainder(tail_size).to(k.device)
@@ -116,8 +126,6 @@ def torch_kpool_decode_append(
                 tail_gate[request_slot, tail_rows].unsqueeze(0),
                 ape,
             )
-            pool_id = position // pool
-            page = int(index_block_table[req, pool_id // rows_per_page])
             index_values[page, pool_id % rows_per_page] = pooled[0]
             index_scales[page, pool_id % rows_per_page, 0] = encode_index_k_scale(
                 pooled_scale[0]

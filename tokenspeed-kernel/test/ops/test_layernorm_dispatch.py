@@ -35,6 +35,7 @@ def _platform(vendor: str) -> SimpleNamespace:
         is_nvidia=vendor == "nvidia",
         is_amd=vendor == "amd",
         is_npu=vendor == "ascend",
+        is_ppu=vendor == "thead",
     )
 
 

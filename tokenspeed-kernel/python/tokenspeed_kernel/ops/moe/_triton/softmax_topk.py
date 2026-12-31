@@ -18,14 +18,17 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Single-launch softmax top-k routing for NVIDIA, gfx120x and gfx1250 GPUs."""
+"""Single-launch softmax top-k routing for NVIDIA, PPU, gfx120x and gfx1250 GPUs."""
 
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import _IS_PPU, tl, triton
 from tokenspeed_kernel.ops.moe._triton.common import _float32_to_ordered_key
 from tokenspeed_kernel.platform import Platform
+
+if _IS_PPU:
+    from tokenspeed_kernel_ppu.ops.moe.softmax_topk import select_topk_kernel
 
 
 @triton.jit
@@ -47,7 +50,7 @@ def _softmax_topk_kernel(
     ROUTED_SCALING_FACTOR: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     expert = tl.arange(0, BLOCK_EXPERTS)
     valid = expert < NUM_EXPERTS
 
@@ -170,7 +173,12 @@ def triton_softmax_topk(
     else:
         num_warps = 4
 
-    _softmax_topk_kernel[(tokens,)](
+    kernel = _softmax_topk_kernel
+    if _IS_PPU:
+        kernel = select_topk_kernel(
+            router_logits, topk_pad, block_experts, renormalize, wide=kernel
+        )
+    kernel[(tokens,)](
         router_logits,
         weights,
         ids,

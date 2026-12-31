@@ -63,7 +63,7 @@ _platform = current_platform()
 if _platform.is_npu:
     from tokenspeed_kernel.ops.layernorm.ascend import qk_rmsnorm as _qk_rmsnorm
     from tokenspeed_kernel.ops.layernorm.ascend import rmsnorm as _rmsnorm
-elif _platform.is_amd:
+elif _platform.is_amd or _platform.is_ppu:
     from tokenspeed_kernel.ops.layernorm.triton import qk_rmsnorm as _qk_rmsnorm
     from tokenspeed_kernel.ops.layernorm.triton import rmsnorm as triton_rmsnorm
 else:
@@ -82,7 +82,7 @@ def rmsnorm(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Apply RMSNorm with one platform-independent call contract."""
-    if _platform.is_amd:
+    if _platform.is_amd or _platform.is_ppu:
         if residual is not None:
             if out is not None:
                 raise ValueError("fused add rmsnorm does not support out")

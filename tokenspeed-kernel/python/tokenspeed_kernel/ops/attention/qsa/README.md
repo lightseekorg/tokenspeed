@@ -5,6 +5,9 @@ full-cache slots, and attends to those slots. The block selector takes an
 explicit `auto`, `stream`, or `logits` path. Backend selection and overrides
 preserve the requested path.
 
+For T-HEAD dispatch, warmup and block selection, see the
+[PPU QSA guide](../../../../../../tokenspeed-kernel-ppu/python/tokenspeed_kernel_ppu/ops/attention/qsa/README.md).
+
 ## Native top-k diagnostics
 
 For eligible FP32 logits selection on NVIDIA SM90+, an unavailable native

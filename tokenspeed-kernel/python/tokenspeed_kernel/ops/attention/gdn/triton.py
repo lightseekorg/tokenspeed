@@ -38,7 +38,7 @@ expensive here).
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._triton import gl, gluon, libdevice, tl, triton
+from tokenspeed_kernel._triton import _IS_PPU, gl, gluon, libdevice, tl, triton
 from tokenspeed_kernel.ops.attention.gdn import (
     GDN_CHAIN_VERIFY_CHUNKED_MIN_STATES,
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
@@ -124,7 +124,7 @@ def _chain_ancestors(q: torch.Tensor) -> torch.Tensor:
     "gdn_chunk_prefill",
     name="triton_gdn_chunk_prefill",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
@@ -629,6 +629,9 @@ def _launch_fused_gdn_decode_update(
     BK, BV = triton.next_power_of_2(K), min(
         triton.next_power_of_2(V), 8 if tree_ancestors is not None else 32
     )
+    if T == 1 and tree_ancestors is None and current_platform().is_ppu:
+        # Limit each warp to about 1024 FP32 state elements.
+        BV = min(BV, max(8, 1024 // BK))
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
 
@@ -714,7 +717,7 @@ def _launch_fused_gdn_decode_update(
     "gdn_decode_step",
     name="triton_gdn_decode_step",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
@@ -1222,7 +1225,7 @@ def _launch_gdn_tree_verify_chunked(
     "gdn_decode_mtp",
     name="triton_gdn_decode_mtp",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
@@ -1469,8 +1472,11 @@ def triton_gdn_decode_mtp_retained(
     name="triton_gdn_decode_mtp_chain",
     solution="triton",
     capability=CapabilityRequirement(
-        vendors=frozenset({"nvidia"}),
-        min_arch_version=ArchVersion(10, 0),
+        vendors=frozenset({"nvidia", "thead"}),
+        vendor_min_arch_versions={
+            "nvidia": ArchVersion(10, 0),
+            "thead": ArchVersion(1, 5),
+        },
         max_arch_version=ArchVersion(10, 7),
     ),
     signatures=format_signatures(
@@ -1479,6 +1485,7 @@ def triton_gdn_decode_mtp_retained(
     priority=Priority.SPECIALIZED + 1,
     traits={
         "chunked_chain": frozenset({True}),
+        "pending_replay": frozenset({False}),
         "verify_tokens": frozenset(range(2, 17)),
         "num_householder": frozenset({1}),
         "decay_lower_bound": frozenset({False}),
@@ -1562,8 +1569,8 @@ def triton_gdn_decode_mtp_chain(
     "gdn_chain_verify",
     name="triton_gdn_chain_verify",
     solution="triton",
-    # Validated (and selected) on NVIDIA only; its small 16-bit dots are untested on AMD.
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    # Its small 16-bit dots are not validated on AMD.
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
@@ -2756,6 +2763,16 @@ def _gdn_replay_commit_ring_kernel(
         gl.barrier()
 
 
+if _IS_PPU:
+    from tokenspeed_kernel_ppu.ops.attention.gdn import replay as _ppu_replay
+
+    _ring_kernel = _ppu_replay.replay_commit_ring_kernel
+    _RING_OPTIONS = _ppu_replay.RING_OPTIONS
+else:
+    _ring_kernel = _gdn_replay_commit_ring_kernel
+    _RING_OPTIONS = {"SPT_K": 8, "maxnreg": 128, "sched4reg": True}
+
+
 def _ring_replay_supported(
     payload: torch.Tensor,
     draft_token_num: int,
@@ -2770,8 +2787,12 @@ def _ring_replay_supported(
     Its cp.async copies move payload value rows and state tiles byte for byte
     into BF16 shared memory, so the payload must be BF16 like the state.
     """
+    if _IS_PPU:
+        supported = _ppu_replay.can_pipeline(num_k_heads, num_v_heads, head_v_dim)
+    else:
+        supported = current_platform().is_nvidia
     return (
-        current_platform().is_nvidia
+        supported
         and payload.dtype == torch.bfloat16
         and state_dtype == torch.bfloat16
         and head_k_dim == 128
@@ -2789,7 +2810,7 @@ def _ring_replay_supported(
     "gdn_replay_commit",
     name="triton_gdn_replay_commit",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
@@ -2883,7 +2904,7 @@ def triton_gdn_replay_commit(
         )
     ):
         group_tiles = (num_v_heads // num_k_heads) * (head_v_dim // 64)
-        _gdn_replay_commit_ring_kernel[
+        _ring_kernel[
             (
                 (
                     accepted_length.numel() * num_k_heads
@@ -2916,13 +2937,11 @@ def triton_gdn_replay_commit(
             ENABLE_PDL=enable_pdl,
             WARP_SIZE=32,
             THREADS_V=4,
-            SPT_K=8,
             TOKENS_PER_CHUNK=8,
             STAGES=2,
             TILES_ALLOC=triton.next_power_of_2(group_tiles),
             num_warps=4,
-            maxnreg=128,
-            sched4reg=True,
+            **_RING_OPTIONS,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
         return
@@ -3002,7 +3021,7 @@ def triton_gdn_replay_commit(
     "gdn_pending_metadata",
     name="triton_gdn_pending_metadata",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.bfloat16, torch.float16}
     ),

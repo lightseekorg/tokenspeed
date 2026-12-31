@@ -526,6 +526,7 @@ class ServerArgs:
     trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
+    qsa_backend: str = dataclasses.field(default="auto", kw_only=True)
     kv_cache_quant_method: str = "none"
     quantization: str | None = None
     quantization_param_path: nullable_str = None
@@ -1887,6 +1888,12 @@ class ServerArgs:
             ),
         ):
             _require_choice(flag, value, choices)
+        if self.all2all_backend == "deepep" and current_platform().is_ppu:
+            # Both BF16 and MXFP4 use DeepGEMM for DeepEP on PPU.
+            if self.moe_backend == "auto":
+                self.moe_backend = "deep_gemm"
+            if self.draft_moe_backend == "auto":
+                self.draft_moe_backend = "deep_gemm"
         if self.sampling_backend is None:
             # Choose the platform sampler that respects request-level parameters.
             if current_platform().is_nvidia:
@@ -3490,6 +3497,8 @@ class ServerArgs:
         import math
         import mmap
 
+        if self.qsa_backend != "auto" and not current_platform().is_ppu:
+            raise ValueError("Explicit --qsa-backend requires PPU")
         chunk_gib = self.kvstore_host_register_chunk_size
         if self.release_snapshot_on_sleep and (
             not self.retracting_role
@@ -3734,6 +3743,20 @@ class ServerArgs:
             raise ValueError("--weight-memory-policy must be cpu_backup or discard")
         if self.enable_memory_saver and self.weight_memory_policy is None:
             raise ValueError("--enable-memory-saver requires --weight-memory-policy")
+        if self.enable_memory_saver and current_platform().is_ppu:
+            mega_moe_backends = ("mega_moe", "deep_gemm_mega_moe")
+            if (
+                self.all2all_backend == "deepep"
+                or self.moe_backend in mega_moe_backends
+                or (
+                    self.speculative_algorithm is not None
+                    and self.draft_moe_backend in mega_moe_backends
+                )
+            ):
+                raise ValueError(
+                    "PPU MegaMoE and DeepEP cannot use --enable-memory-saver: "
+                    "their native communication buffers do not support pause/resume"
+                )
         if self.weight_memory_policy == "discard":
             if self.device == "npu":
                 if not self.enable_memory_saver:
@@ -4706,6 +4729,13 @@ class ServerArgs:
             '"nvfp4" stores packed E2M1 payloads with one E4M3 scale per 16 '
             "head_dim elements and requires Qwen4-Exp QSA attention. FlatKV "
             "stores the scales inline. The plane-based layout uses separate scales.",
+        )
+        parser.add_argument(
+            "--qsa-backend",
+            choices=("auto", "fa3", "tilelang"),
+            default=ServerArgs.qsa_backend,
+            help="PPU sparse attention implementation. Auto uses the kernel registry. "
+            "This option does not affect index scoring or block selection.",
         )
         parser.add_argument(
             "--kv-cache-quant-method",
@@ -6472,7 +6502,8 @@ class ServerArgs:
             "--enable-deferred-gdn-state",
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
-            help="Defer accepted GDN recurrent replay by one round (BF16 T4 chains) "
+            help="Defer accepted GDN replay to the next verify step "
+            "(BF16 chains of width 4 on NVIDIA or 2–8 on PPU) "
             "when --linear-attn-history-capacity is omitted.",
         )
         parser.add_argument(

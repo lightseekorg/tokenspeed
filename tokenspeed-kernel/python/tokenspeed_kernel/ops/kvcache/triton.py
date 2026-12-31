@@ -955,7 +955,7 @@ def ascend_triton_zero_page_groups(backing, groups):
     name="triton_zero_page_groups",
     solution="triton",
     signatures=format_signatures(("backing",), "dense", {torch.uint8}),
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     priority=Priority.PORTABLE,
 )
 def triton_zero_page_groups(

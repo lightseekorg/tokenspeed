@@ -383,12 +383,13 @@ class GdnAttnBackend(CapacityPrefillBackend):
 
     def _allocate_pending_state(self, draft_token_num: int) -> None:
         replay = self._gdn_replay
-        if draft_token_num != 4 or not gdn_pending_replay_supported(
+        if not gdn_pending_replay_supported(
             self.dtype,
             geometry=replay.geometry,
             state_dtype=replay.state_dtype,
             num_householder=self._num_householder,
             decay_lower_bound=self._decay_lower_bound,
+            verify_width=draft_token_num,
         ):
             return
         from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (

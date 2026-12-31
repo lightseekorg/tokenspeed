@@ -248,3 +248,6 @@ boundaries switch to DeepGEMM's `MegaMHC`; FP8 attention with stream overlap
 uses local HC for 337–384 rows and switches to `MegaMHC` from 385 rows. Global
 row offsets are widened to `int64`, and the CuTe compile cache keys only on
 static shape, output-mode, and layout invariants.
+
+See [gated residual mix on PPU](../../../../../tokenspeed-kernel-ppu/python/tokenspeed_kernel_ppu/ops/residual/README.md)
+for the native BF16 layout, scheduling and warmup rules.

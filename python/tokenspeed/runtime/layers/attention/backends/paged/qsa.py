@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.attention.qsa import (
     QSASparseMetadata,
     QSAWorkspace,
     qsa_sparse_attention,
+    resolve_ppu_qsa_backend,
 )
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
@@ -45,6 +46,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
 )
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
+from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
     QSABf16PrefillScratch,
@@ -105,6 +107,11 @@ class QSAAttnBackend(MHAAttnBackend):
         )
         self.supports_packed_verify = False
         self._metadata_capacity_rows = 0
+        indexer = config.component(QSAConfig)
+        backend = indexer.backend_name if indexer is not None else None
+        self._qsa_kernel_override = resolve_ppu_qsa_backend(
+            backend or "auto", self.kv_cache_dtype
+        )
         self._qsa_workspace = QSAWorkspace()
         self._fp8_query = (
             envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY.get() and not self.is_draft
@@ -399,7 +406,7 @@ class QSAAttnBackend(MHAAttnBackend):
             metadata_capacity_rows=max(q.shape[0], self._metadata_capacity_rows),
             k_scale=k_scale,
             v_scale=v_scale,
-            override=None,
+            override=self._qsa_kernel_override,
             solution=None,
             sparse_metadata=sparse_metadata,
             q_scale=1.0 if fp8_query else None,

@@ -54,7 +54,9 @@ def _fp4_decode(code):
     value = tl.where(magnitude == 5, 3.0, value)
     value = tl.where(magnitude == 6, 4.0, value)
     value = tl.where(magnitude == 7, 6.0, value)
-    return tl.where((code & 8) != 0, -value, value)
+    # Arithmetic negation can lose the sign of zero under fast math.
+    sign = (code.to(tl.int32) & 8) << 28
+    return (value.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
 
 
 @triton.jit

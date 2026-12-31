@@ -54,8 +54,8 @@ platform = current_platform()
 torch.manual_seed(42)
 
 pytestmark = pytest.mark.skipif(
-    not (platform.is_nvidia or platform.is_amd),
-    reason="Triton layernorm tests require an NVIDIA or AMD GPU.",
+    not (platform.is_nvidia or platform.is_amd or platform.is_ppu),
+    reason="Triton layernorm tests require an NVIDIA GPU, AMD GPU or PPU.",
 )
 
 

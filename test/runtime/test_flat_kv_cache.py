@@ -1098,10 +1098,11 @@ def test_fp8_qsa_index_rejects_conflicting_scopes(monkeypatch):
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("mode", ["bf16", "fp8", "target_fp8"])
 def test_shared_plane_qsa_compression_and_recent_write(graph, mode, monkeypatch):
-    if mode != "bf16" and (
-        torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 9
-    ):
-        pytest.skip("E4M3 scoring requires SM90+")
+    from tokenspeed_kernel.platform import current_platform
+
+    platform = current_platform()
+    if mode != "bf16" and not (platform.is_hopper_plus or platform.is_ppu):
+        pytest.skip("E4M3 scoring requires SM90+ or PPU")
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(mode == "fp8"))
     monkeypatch.setenv(
         "TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX", str(mode == "target_fp8")
@@ -1214,28 +1215,6 @@ def test_shared_plane_qsa_compression_and_recent_write(graph, mode, monkeypatch)
             table.fill_(group.page_count - 1 - index * group.cache_blocks_per_lcm_block)
         keys.add_(1)
         capture.replay()
-    # The same kernel writing a dense output isolates layout addressing from
-    # PyTorch/Triton RMSNorm differences at BF16 rounding boundaries.
-    expected = torch.empty((2, 64, 1, 128), device="cuda", dtype=keys.dtype)
-    qwen4_exp_qsa_compress_and_store(
-        keys,
-        logical,
-        requests,
-        recent_locs,
-        arena.field(qsa_raw_key_field(layers[0])),
-        positions,
-        arena.field(qsa_rope_position_field(layers[0])),
-        weight,
-        1e-6,
-        cos_sin,
-        256 + logical,
-        expected,
-        64,
-        4,
-        256,
-        stage_verify_buffers=None,
-        stage_draft=False,
-    )
     for layer in layers:
         compressed_id = qsa_compressed_field(layer)
         block = raw_tables[QWEN4_EXP_QSA_CACHE_GROUP].item()
@@ -1246,6 +1225,30 @@ def test_shared_plane_qsa_compression_and_recent_write(graph, mode, monkeypatch)
         size = 128 if fp8 else 256
         assert arena.plan.field(compressed_id).payload_bytes == 64 * size
         actual = arena.buffer[offset : offset + size].view(dtype).view(1, 128)
+        # The same kernel writing a dense output isolates layout addressing from
+        # PyTorch/Triton RMSNorm differences at BF16 rounding boundaries.
+        # PPU rounds directly to the layer's index dtype, which can differ for drafts.
+        reference_dtype = dtype if platform.is_ppu else keys.dtype
+        expected = torch.empty((2, 64, 1, 128), device="cuda", dtype=reference_dtype)
+        qwen4_exp_qsa_compress_and_store(
+            keys,
+            logical,
+            requests,
+            recent_locs,
+            arena.field(qsa_raw_key_field(layer)),
+            positions,
+            arena.field(qsa_rope_position_field(layer)),
+            weight,
+            1e-6,
+            cos_sin,
+            256 + logical,
+            expected,
+            64,
+            4,
+            256,
+            stage_verify_buffers=None,
+            stage_draft=False,
+        )
         torch.testing.assert_close(
             actual.float(), expected[1, 0].to(dtype).float(), atol=0, rtol=0
         )

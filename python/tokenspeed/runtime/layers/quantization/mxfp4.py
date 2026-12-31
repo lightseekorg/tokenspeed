@@ -28,6 +28,7 @@ from typing import Any
 import torch
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.layers.quantization import mxfp4_thead
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.utils import should_ignore_quant_layer
@@ -374,11 +375,17 @@ class Mxfp4Config(QuantizationConfig):
         fp8_layer_patterns: list[str] | None = None,
         fp8_table_patterns: list[str] | None = None,
         fp8_block_layer_names: list[str] | None = None,
+        activation_scale_calculation_mode: str | None = None,
     ):
         super().__init__(ignored_layers=ignored_layers)
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.is_w4a8_fp8 = is_w4a8_fp8
         self.use_dynamic_mxfp4_activations = use_dynamic_mxfp4_activations
+        self.activation_scale_calculation_mode = (
+            (activation_scale_calculation_mode or "even")
+            if use_dynamic_mxfp4_activations
+            else None
+        )
         self.quant_method = quant_method
         self.group_size = 32
         # Per-layer FP8 overrides from the checkpoint (e.g. ``*self_attn*``),
@@ -426,6 +433,8 @@ class Mxfp4Config(QuantizationConfig):
         )
 
         raw_ignored = cls.get_from_keys_or(config, ["ignored_layers", "exclude"], None)
+        if quant_method == "mxfp4" and raw_ignored is None:
+            raw_ignored = mxfp4_thead.expand_expert_ignores(config.get("ignore"))
         is_amd_quark = _is_amd_quark_mxfp4_checkpoint(config)
         if is_amd_quark and raw_ignored:
             # Fused runtime modules made of excluded components.
@@ -435,11 +444,19 @@ class Mxfp4Config(QuantizationConfig):
             _fp8_override_layer_patterns(config) if is_amd_quark else ([], [], [])
         )
 
+        # T-HEAD lists W8A8 projections separately from the W4A4 default.
+        channelwise = quant_method == "mxfp4" and "fp8_channelwise_layers" in config
+        if channelwise:
+            fp8_layer_patterns = _normalize_ignored_layer_patterns(
+                config["fp8_channelwise_layers"]
+            )
+
         return cls(
             ignored_layers=ignored_layers,
             is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
             is_w4a8_fp8=is_w4a8_fp8,
-            use_dynamic_mxfp4_activations=use_dynamic_mxfp4_activations,
+            use_dynamic_mxfp4_activations=use_dynamic_mxfp4_activations or channelwise,
+            activation_scale_calculation_mode="ceil" if channelwise else None,
             quant_method=quant_method,
             fp8_layer_patterns=fp8_layer_patterns,
             fp8_table_patterns=fp8_table_patterns,
@@ -499,6 +516,18 @@ class Mxfp4Config(QuantizationConfig):
             )
         return True
 
+    def moe_activation(self) -> tuple[str, str | None]:
+        """Resolve routed-expert activation dtype and scale rounding."""
+        if self.is_w4a8_fp8:
+            return "fp8", None
+        if self.use_dynamic_mxfp4_activations:
+            return "mxfp4", self.activation_scale_calculation_mode
+        # Weight-only MXFP4 checkpoints use dynamic W4A4 on PPU for experts
+        # only. Dense layers retain their own activation policy.
+        if self.quant_method == "mxfp4" and current_platform().is_ppu:
+            return "mxfp4", "ceil"
+        return "input", None
+
     def get_moe_quant_config(self, prefix: str) -> QuantizationConfig:
         """Block-FP8 routed experts use the block-FP8 MoE path."""
         if self._moe_experts_are_fp8_block(prefix):
@@ -541,8 +570,13 @@ class Mxfp4Config(QuantizationConfig):
             )
         if is_fp8_block:
             return "block"
-        if not self.fp8_layer_patterns or not should_ignore_quant_layer(
-            prefix=module_name, ignored_layers=self.fp8_layer_patterns
+        matches = (
+            mxfp4_thead.matches_channelwise
+            if self.quant_method == "mxfp4"
+            else should_ignore_quant_layer
+        )
+        if not self.fp8_layer_patterns or not matches(
+            module_name, self.fp8_layer_patterns
         ):
             return None
         leaf = module_name.rsplit(".", 1)[-1]
@@ -566,7 +600,7 @@ class Mxfp4Config(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 90
+        return 15 if current_platform().is_ppu else 90
 
     @classmethod
     def get_name(cls) -> str:

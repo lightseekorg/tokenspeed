@@ -363,7 +363,9 @@ def apply_stop_conditions(
     "apply_stop_conditions",
     name="triton_apply_stop_conditions",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "ascend"})),
+    capability=CapabilityRequirement(
+        vendors=frozenset({"nvidia", "amd", "ascend", "thead"})
+    ),
     signatures=format_signatures("req_pool_indices", "dense", {torch.int64}),
     priority=Priority.PORTABLE,
 )

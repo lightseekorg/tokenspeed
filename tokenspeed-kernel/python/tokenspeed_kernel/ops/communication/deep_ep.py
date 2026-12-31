@@ -71,6 +71,9 @@ def _resolve_allow_mnnvl(device_index: int) -> bool:
         if override is not None:
             _allow_mnnvl_resolved = override == "1"
             source = f"{_ALLOW_MNNVL_ENV}={override}"
+        elif current_platform().is_ppu:
+            _allow_mnnvl_resolved = False
+            source = "PPU intranode ICN"
         else:
             _allow_mnnvl_resolved = fabric_allocation_supported(device_index)
             source = "fabric allocation probe"
@@ -97,7 +100,9 @@ class _MissingBuffer(metaclass=_MissingBufferMeta):
         _raise_deepep_unavailable()
 
 
-if current_platform().is_nvidia and has_optional_package("deep_ep"):
+if (current_platform().is_nvidia or current_platform().is_ppu) and has_optional_package(
+    "deep_ep"
+):
     from deep_ep import Buffer
 else:
     Buffer = _MissingBuffer

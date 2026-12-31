@@ -3,6 +3,9 @@
 This reference covers mixture-of-experts (MoE) operations and their
 backend-specific contracts.
 
+See [T-HEAD PPU experts](../../../../../tokenspeed-kernel-ppu/python/tokenspeed_kernel_ppu/ops/moe/README.md) for
+local experts, DeepEP and MegaMoE.
+
 ## Squared-ReLU expert routes
 
 `relu2_moe_routes` applies two expert projections to BF16 activations. It

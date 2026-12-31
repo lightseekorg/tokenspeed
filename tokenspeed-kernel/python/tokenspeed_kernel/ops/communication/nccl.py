@@ -59,7 +59,7 @@ def find_nccl_library() -> str:
     """
     We either use the library file specified by the `TOKENSPEED_NCCL_SO_PATH`
     environment variable, or we find the library file brought by PyTorch.
-    After importing `torch`, `libnccl.so.2` or `librccl.so.1` can be
+    After importing `torch`, `libnccl.so.2`, `librccl.so.1` or `libpccl.so` can be
     found by `ctypes` automatically.
     """
 
@@ -73,12 +73,14 @@ def find_nccl_library() -> str:
         )
     else:
         platform = current_platform()
-        if platform.is_nvidia:
+        if platform.is_ppu:
+            so_file = "libpccl.so"
+        elif platform.is_nvidia:
             so_file = "libnccl.so.2"
         elif platform.is_amd:
             so_file = "librccl.so.1"
         else:
-            raise ValueError("NCCL only supports CUDA and ROCm backends.")
+            raise ValueError("NCCL requires an NVIDIA GPU, AMD GPU or PPU.")
         logger.debug(f"Found nccl from library {so_file!s}")
     return so_file
 
@@ -312,6 +314,7 @@ class NCCLLibrary:
     def __init__(self, so_file: Optional[str] = None):
 
         so_file = so_file or find_nccl_library()
+        self._is_pccl = current_platform().is_ppu
 
         try:
             if so_file not in NCCLLibrary.path_to_dict_mapping:
@@ -321,7 +324,7 @@ class NCCLLibrary:
         except Exception as e:
             logger.error(
                 f"Failed to load NCCL library from {so_file!s} ."
-                "It is expected if you are not running on NVIDIA/AMD GPUs."
+                "It is expected if you are not running on an NVIDIA GPU, AMD GPU or PPU."
                 "Otherwise, the nccl library might not exist, be corrupted "
                 f"or it does not support the current platform {platform.platform()!s}."
                 "If you already have the library, please set the "
@@ -333,7 +336,11 @@ class NCCLLibrary:
         if so_file not in NCCLLibrary.path_to_dict_mapping:
             _funcs: Dict[str, Any] = {}
             for func in NCCLLibrary.exported_functions:
-                f = getattr(self.lib, func.name)
+                # PCCL shares these signatures and enums, with native symbol names.
+                name = func.name
+                if self._is_pccl:
+                    name = name.replace("nccl", "pccl", 1)
+                f = getattr(self.lib, name)
                 f.restype = func.restype
                 f.argtypes = func.argtypes
                 _funcs[func.name] = f
@@ -351,6 +358,11 @@ class NCCLLibrary:
     def ncclGetVersion(self) -> str:
         version = ctypes.c_int()
         self.NCCL_CHECK(self._funcs["ncclGetVersion"](ctypes.byref(version)))
+        if self._is_pccl:
+            # PCCL encodes major * 1000 + minor * 100 + patch.
+            major, remainder = divmod(version.value, 1000)
+            minor, patch = divmod(remainder, 100)
+            return f"{major}.{minor}.{patch}"
         version_str = str(version.value)
         # something like 21903 --> "2.19.3"
         major = version_str[0].lstrip("0")

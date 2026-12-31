@@ -316,7 +316,7 @@ chunked-chain candidate and the general MTP kernels under that one contract.
 Explicit `solution` and `override` requests use the same selection.
 
 The `chunked_chain` trait describes the Triton candidate's supported input:
-an output-only 2–16-token Blackwell chain, BF16 state, equal power-of-two head
+an output-only 2–16-token Blackwell or PPU chain, BF16 state, equal power-of-two head
 dimensions from 64, contiguous heads and request-major rows. Packed projection
 views satisfy that layout; arbitrary inner strides do not. A replay payload
 destination excludes this candidate. CuTe WY has higher priority for its
@@ -407,6 +407,12 @@ current one replays. It keeps the per-tile arithmetic, so results match the
 per-tile kernel bitwise.
 
 ## Deferred accepted-prefix replay
+
+For BF16 chains with equal key and value widths, call
+`gdn_pending_replay_supported` with the configured verification width before
+allocating replay buffers. Omitting the width queries four-token support.
+See [PPU chain verification and replay](../../../../../../tokenspeed-kernel-ppu/python/tokenspeed_kernel_ppu/ops/attention/gdn/README.md)
+for supported widths and launch constraints on PPU.
 
 On supported NVIDIA BF16 K128/V128 four-token chains, the next verify
 can replay the previous accepted prefix while it reads the recurrent

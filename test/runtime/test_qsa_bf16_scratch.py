@@ -221,6 +221,7 @@ def _recipe(
         enable_replay_ssm=False,
         mamba_ssm_dtype="float32",
         disaggregation_mode=role,
+        qsa_backend="auto",
         enable_qsa_prefill_bf16_scratch=enabled,
         chunked_prefill_size=chunk,
         numerics=numerics,

@@ -28,6 +28,7 @@ from __future__ import annotations
 import functools
 
 import torch as _torch
+from tokenspeed_kernel._triton import _IS_PPU
 from tokenspeed_kernel.ops.sampling._argmax_mask import (
     _mask_argmax_result,
     _validate_argmax_mask,
@@ -1186,3 +1187,6 @@ import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_shard_draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_topk  # noqa: E402,F401
+
+if _IS_PPU:
+    import tokenspeed_kernel.ops.sampling.triton.argmax  # noqa: E402,F401

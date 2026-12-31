@@ -506,6 +506,15 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
     head_dim: int,
     rotary_dim: int,
 ) -> None:
+    actual, expected = _check_fused_query_and_verify_staging(
+        device, heads, head_dim, rotary_dim, torch.bfloat16
+    )
+    torch.testing.assert_close(actual, expected.bfloat16(), rtol=2e-2, atol=2e-2)
+
+
+def _check_fused_query_and_verify_staging(
+    device, heads, head_dim, rotary_dim, index_dtype
+):
     torch.manual_seed(7)
     rows, ratio = 6, 4
     section = rotary_dim // 6
@@ -534,7 +543,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
     k_weight = torch.rand(head_dim, device=device) + 0.5
     cos_sin_cache = torch.randn(64, rotary_dim, device=device)
     expected_compressed = torch.zeros(
-        4, 64, 1, head_dim, device=device, dtype=torch.bfloat16
+        4, 64, 1, head_dim, device=device, dtype=index_dtype
     )
     actual_compressed = torch.zeros_like(expected_compressed)
 
@@ -550,7 +559,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         cos_sin_cache,
         rotary_dim,
         sections,
-    ).to(query.dtype)
+    )
     qwen4_exp_qsa_compress_and_store(
         token_k,
         logical,
@@ -603,13 +612,15 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         stage_draft=False,
     )
 
-    torch.testing.assert_close(actual_query, expected_query, rtol=2e-2, atol=2e-2)
     # The query's own program must leave the compressed keys' bits unchanged.
-    torch.testing.assert_close(actual_compressed, expected_compressed, rtol=0, atol=0)
+    assert torch.equal(
+        actual_compressed.view(torch.uint8), expected_compressed.view(torch.uint8)
+    )
     torch.testing.assert_close(staged[0], token_k[-4:].reshape_as(staged[0]))
     torch.testing.assert_close(staged[1], position_values[-4:].reshape_as(staged[1]))
     torch.testing.assert_close(staged[2], logical[-4:].reshape_as(staged[2]))
     torch.testing.assert_close(staged[3], recent_locs[-4:].reshape_as(staged[3]))
+    return actual_query, expected_query
 
 
 def test_qwen4_exp_qsa_fused_draft_staging_reads_old_ring_first(

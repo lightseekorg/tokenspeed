@@ -235,6 +235,18 @@ def test_layer_quant_config_routes_fp8_attention(monkeypatch) -> None:
     assert route("model.layers.1.block_sparse_moe.shared_experts.gate_up_proj") is None
 
 
+@pytest.mark.parametrize("projection", ["qkv_proj", "gate_up_proj", "in_proj_qkvzba"])
+def test_fp8_override_glob_matches_fused_projection(monkeypatch, projection) -> None:
+    _mock_platform(monkeypatch, is_amd=True)
+    config = _amd_quark_mxfp4_config(_fp4_e8m0_per_group(is_dynamic=True))
+    config["layer_quant_config"] = {f"*.{projection}": _fp8_per_channel_w8a8()}
+
+    layer = _linear(Mxfp4Config.from_config(config), f"model.layers.0.{projection}")
+
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    assert layer.weight_scale.shape == (384, 1)
+
+
 def test_rejects_unsupported_layer_quant_config(monkeypatch) -> None:
     _mock_platform(monkeypatch, is_amd=True)
     config = _amd_quark_mxfp4_config(_fp4_e8m0_per_group(is_dynamic=True))

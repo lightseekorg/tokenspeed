@@ -48,7 +48,9 @@ class StackDriver:
 @pytest.mark.parametrize("limit", [0, 2048])
 def test_stack_limit_is_restored_across_sleep_cycles(monkeypatch, limit):
     driver = StackDriver(limit)
-    monkeypatch.setattr(cuda_stack, "_driver", lambda: driver)
+    monkeypatch.setattr(
+        cuda_stack, "_driver", lambda: (driver.cuCtxGetLimit, driver.cuCtxSetLimit)
+    )
     for _ in range(2):
         saved = cuda_stack.trim_cuda_stack()
         assert saved == limit
@@ -60,12 +62,14 @@ def test_stack_limit_is_restored_across_sleep_cycles(monkeypatch, limit):
 @pytest.mark.parametrize("operation", ["read", "trim", "restore"])
 def test_stack_driver_failure_propagates(monkeypatch, operation):
     driver = StackDriver(2048)
-    monkeypatch.setattr(cuda_stack, "_driver", lambda: driver)
+    monkeypatch.setattr(
+        cuda_stack, "_driver", lambda: (driver.cuCtxGetLimit, driver.cuCtxSetLimit)
+    )
     if operation == "read":
         driver.get_error = 201
     else:
         driver.set_error = 201
-    with pytest.raises(RuntimeError, match="CUresult 201"):
+    with pytest.raises(RuntimeError, match="driver error 201"):
         if operation == "restore":
             cuda_stack.restore_cuda_stack(2048)
         else:

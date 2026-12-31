@@ -50,6 +50,7 @@ from tokenspeed_kernel.signature import (
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 _is_nvidia = current_platform().is_nvidia
+_is_ppu = current_platform().is_ppu
 _SCORE_MAX_WAVES = 3
 # Token write locations can exceed int32 while their physical page IDs still fit.
 QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE = torch.int64
@@ -294,6 +295,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     norm_epsilon,
     query_norm_epsilon,
     stage_verify_start,
+    ROUND_FP8_VIA_BF16: tl.constexpr,
     recent_page_size,
     compress_ratio,
     compressed_token_page_size,
@@ -671,8 +673,8 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
             compressed_page * compressed_rows_per_page + within // compress_ratio
         ) * stride_cc_row
         out_dtype = compressed_cache.dtype.element_ty
-        # Round the same normalized and rotated values as the BF16 index.
-        rounded_dtype = tl.bfloat16 if out_dtype == tl.float8e4nv else out_dtype
+        # NVIDIA rounds through the BF16 index. PPU writes E4M3 directly.
+        rounded_dtype = tl.bfloat16 if ROUND_FP8_VIA_BF16 else out_dtype
         tl.store(
             compressed_cache + target + half_offsets * stride_cc_d,
             rotated_first.to(rounded_dtype).to(out_dtype),
@@ -833,7 +835,9 @@ def qwen4_exp_qsa_compress_and_store(
         otherwise ``None``.
     """
 
-    if compressed_cache.dtype == torch.float8_e4m3fn and (
+    fp8_index = compressed_cache.dtype == torch.float8_e4m3fn
+    round_fp8_via_bf16 = fp8_index and not _is_ppu
+    if round_fp8_via_bf16 and (
         not current_platform().is_hopper_plus or token_k.dtype != torch.bfloat16
     ):
         raise ValueError("FP8 QSA indexing requires BF16 projections and NVIDIA SM90+")
@@ -862,7 +866,7 @@ def qwen4_exp_qsa_compress_and_store(
             raise ValueError("Qwen4-Exp QSA fused query has invalid shapes")
         query_output = torch.empty(
             (rows, int(num_query_heads), head_dim),
-            dtype=query.dtype,
+            dtype=compressed_cache.dtype if _is_ppu and fp8_index else query.dtype,
             device=query.device,
         )
     else:
@@ -968,6 +972,7 @@ def qwen4_exp_qsa_compress_and_store(
         float(norm_epsilon),
         float(query_norm_epsilon),
         rows - staged_rows,
+        round_fp8_via_bf16,
         recent_page_size,
         compress_ratio,
         compressed_token_page_size,
@@ -1638,7 +1643,7 @@ def _qwen4_exp_qsa_score_blocks_kernel(
         group_iterations = 1
     for iteration in range(group_iterations):
         group = group_start + iteration * group_step
-        row = group * QUERY_GROUP_SIZE
+        row = group.to(tl.int64) * QUERY_GROUP_SIZE
         tile = tl.program_id(1)
         # Every group stays within one request, but each query keeps its own
         # complete-block frontier and output row.
@@ -1825,6 +1830,15 @@ def triton_qsa_block_scores(
     logits = torch.empty((rows, num_blocks), dtype=torch.float32, device=query.device)
     if rows == 0 or num_blocks == 0:
         return logits
+    if _is_ppu:
+        from tokenspeed_kernel.ops.attention.qsa.ppu import score_blocks_into
+
+        return score_blocks_into(
+            (query, key_cache, page_table, request_indices, complete_blocks),
+            logits,
+            page_size,
+            queries_per_request,
+        )
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     block_h = triton.next_power_of_2(query.shape[1])
     # Long uniform runs reuse K across 32 queries. With four index heads this
@@ -1934,6 +1948,9 @@ def triton_qsa_block_topk_select(
 
 
 _FP32_SCORES = format_signature(logits=dense_tensor_format(torch.float32))
+_INDEX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+if _is_ppu:
+    _INDEX_DTYPES += (torch.float8_e4m3fn,)
 _FP8_INDEX_CAPABILITY = CapabilityRequirement(
     vendors=frozenset({"nvidia"}), min_arch_version=ArchVersion(9, 0)
 )
@@ -1951,14 +1968,14 @@ register_kernel(
     "qsa_block_scores",
     name="triton_qsa_block_scores",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=frozenset(
         {
             format_signature(
                 query=dense_tensor_format(dtype),
                 key_cache=dense_tensor_format(dtype),
             )
-            for dtype in (torch.bfloat16, torch.float16, torch.float32)
+            for dtype in _INDEX_DTYPES
         }
     ),
     priority=Priority.PORTABLE,
@@ -1970,14 +1987,14 @@ register_kernel(
     "qsa_block_topk_stream",
     name="triton_qsa_block_topk_stream",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=frozenset(
         {
             format_signature(
                 query=dense_tensor_format(dtype),
                 key_cache=dense_tensor_format(dtype),
             )
-            for dtype in (torch.bfloat16, torch.float16, torch.float32)
+            for dtype in _INDEX_DTYPES
         }
     ),
     priority=Priority.PORTABLE,
@@ -2011,7 +2028,7 @@ register_kernel(
     "qsa_block_topk_select",
     name="triton_qsa_block_topk_select",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=frozenset({_FP32_SCORES}),
     priority=Priority.PORTABLE,
     features=frozenset({"logits"}),
@@ -2666,6 +2683,8 @@ def triton_qsa_sparse_attention(
     """
 
     del max_seqlen_q, metadata_capacity_rows
+    if _is_ppu and q.dtype is torch.float8_e4m3fn:
+        raise TypeError("Triton QSA sparse attention requires an unquantized query")
     rows, num_heads, head_dim = q.shape
     fp4 = k_cache.dtype == torch.uint8
     if fp4:
@@ -2773,7 +2792,7 @@ register_kernel(
     "qsa_sparse_attention",
     name="triton_qsa_sparse_attention",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=frozenset(
         {
             format_signature(

@@ -626,7 +626,6 @@ class QwenGDNRecipe(CacheRecipe):
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
         if (
             self.server_args.enable_deferred_gdn_state
-            and verify_width == 4
             and not self.server_args.decode_monokernel
             and self.server_args.pipeline_parallel_size == 1
             and not self.draft_tree
@@ -656,6 +655,7 @@ class QwenGDNRecipe(CacheRecipe):
                 state_dtype=dtype,
                 num_householder=linear_attn.num_householder,
                 decay_lower_bound=linear_attn.decay_lower_bound,
+                verify_width=verify_width,
             ):
                 return 2 * payload + parameters + metadata
         return payload + parameters

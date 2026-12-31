@@ -23,33 +23,38 @@
 import ctypes
 from functools import cache
 
-_STACK_SIZE = 0  # CU_LIMIT_STACK_SIZE
+_STACK_SIZE = 0  # CU_LIMIT_STACK_SIZE / HG_LIMIT_STACK_SIZE
 
 
 @cache
-def _driver() -> ctypes.CDLL:
-    """Bind the CUDA driver only when a CUDA worker first hands off its device."""
-    lib = ctypes.CDLL("libcuda.so.1")
-    lib.cuCtxGetLimit.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_int]
-    lib.cuCtxSetLimit.argtypes = [ctypes.c_int, ctypes.c_size_t]
-    return lib
+def _driver():
+    """Bind native context APIs when a worker first hands off its device."""
+    from tokenspeed_kernel.platform import current_platform
+
+    get_limit, set_limit = current_platform().context_limit_functions()
+    get_limit.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_int]
+    set_limit.argtypes = [ctypes.c_int, ctypes.c_size_t]
+    get_limit.restype = set_limit.restype = ctypes.c_int
+    return get_limit, set_limit
 
 
 def _set_stack(size: int) -> None:
-    """Resize the current context's stack or propagate the native CUDA error."""
-    result = _driver().cuCtxSetLimit(_STACK_SIZE, size)
+    """Resize the current context's stack or propagate the native driver error."""
+    _, set_limit = _driver()
+    result = set_limit(_STACK_SIZE, size)
     if result:
         raise RuntimeError(
-            f"cuCtxSetLimit(STACK_SIZE, {size}) failed with CUresult {result}"
+            f"CtxSetLimit(STACK_SIZE, {size}) failed with driver error {result}"
         )
 
 
 def trim_cuda_stack() -> int:
     """Shrink the stack after GPU work drains and return the size required on wake."""
     previous = ctypes.c_size_t()
-    result = _driver().cuCtxGetLimit(ctypes.byref(previous), _STACK_SIZE)
+    get_limit, _ = _driver()
+    result = get_limit(ctypes.byref(previous), _STACK_SIZE)
     if result:
-        raise RuntimeError(f"cuCtxGetLimit(STACK_SIZE) failed with CUresult {result}")
+        raise RuntimeError(f"CtxGetLimit(STACK_SIZE) failed with driver error {result}")
     if previous.value:
         _set_stack(0)
     return previous.value

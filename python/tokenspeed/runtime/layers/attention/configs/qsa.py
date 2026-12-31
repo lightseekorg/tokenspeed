@@ -34,7 +34,7 @@ class QSAConfig(AttnComponentSpec):
 
     @classmethod
     def generate(cls, server_args, model_config, is_draft: bool = False):
-        del server_args, is_draft
+        del is_draft
         hf_config = model_config.hf_config
         config = getattr(hf_config, "text_config", hf_config)
         if getattr(config, "indexer_n_heads", None) is None:
@@ -50,4 +50,5 @@ class QSAConfig(AttnComponentSpec):
             index_head_dim=int(config.indexer_head_dim),
             block_topk=budget // ratio,
             compressed_page_size=64,
+            backend_name=server_args.qsa_backend,
         )

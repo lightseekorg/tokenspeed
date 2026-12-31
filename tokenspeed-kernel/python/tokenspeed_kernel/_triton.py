@@ -32,6 +32,8 @@ from functools import partial
 import torch
 
 _IS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
+# SAIL exposes CUDA-compatible APIs. Use its build marker before device selection.
+_IS_PPU = not _IS_NPU and getattr(torch.version, "sail", None) is not None
 
 if _IS_NPU:
     from tokenspeed_kernel_npu._triton import libdevice, proton, tl, triton
@@ -71,6 +73,17 @@ if _IS_NPU:
             return _UnavailableGluonKernel(fn, {})
 
     gluon = _UnavailableGluon()
+elif _IS_PPU:
+    from tokenspeed_kernel_ppu._triton import (
+        TensorDescriptor,
+        aggregate,
+        gl,
+        gluon,
+        libdevice,
+        proton,
+        tl,
+        triton,
+    )
 else:
     import tokenspeed_triton as triton
     import tokenspeed_triton.experimental.gluon.language as gl
@@ -175,7 +188,7 @@ def redirect_triton_to_tokenspeed_triton():
     Outside the ``with`` block ``sys.modules`` is restored to its prior
     state, so unrelated code is unaffected.
     """
-    if _IS_NPU:
+    if _IS_NPU or _IS_PPU:
         yield
         return
 

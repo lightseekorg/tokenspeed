@@ -211,19 +211,26 @@ def _mtp_index_sharing_enabled(config) -> bool:
 
 
 def _build_mtp_lm_head(config, mapping: Mapping, quant_config, prefix: str):
+    # The MXFP4 export names the shared output projection in its ignore list.
+    head_name = (
+        "lm_head"
+        if isinstance(quant_config, Mxfp4Config)
+        and quant_config.quant_method == "mxfp4"
+        else "model.shared_head.head"
+    )
     if mapping.attn.has_dp and not mapping.lm_head.has_tp:
         return ReplicatedLinear(
             config.hidden_size,
             config.vocab_size,
             bias=False,
             quant_config=quant_config,
-            prefix=add_prefix("model.shared_head.head", prefix),
+            prefix=add_prefix(head_name, prefix),
         )
     return ParallelLMHead(
         config.vocab_size,
         config.hidden_size,
         quant_config=quant_config,
-        prefix=add_prefix("model.shared_head.head", prefix),
+        prefix=add_prefix(head_name, prefix),
         tp_rank=mapping.lm_head.tp_rank,
         tp_size=mapping.lm_head.tp_size,
         tp_group=mapping.lm_head.tp_group,

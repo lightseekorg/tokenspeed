@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.ple import (
     ple_page_gather_pair,
     prepare_ngram_reciprocals,
 )
+from tokenspeed_kernel.platform import current_platform
 from transformers import PretrainedConfig
 
 import tokenspeed.runtime.distributed.comm_manager as comm_module
@@ -816,6 +817,7 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         full_page_size=64,
         complete_blocks=complete,
         queries_per_request=8,
+        is_prefill=False,
         defer_slots=False,
         live_page_counts=None,
         backend=backend,
@@ -960,6 +962,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
     assert recent_table[:, :1].tolist() == [[3], [5]]
     assert selections[0][0][3] is qsa_table
     assert selections[0][1]["queries_per_request"] == 1
+    assert selections[0][1]["is_prefill"]
     assert torch.equal(selections[0][0][4], stacks.table(FULL_ATTENTION, 2))
     assert prepare_calls[0][1] == {
         "compressed_token_page_size": 256,
@@ -1602,6 +1605,7 @@ def test_qwen4_exp_qsa_select_slots_matches_reference(defer_slots) -> None:
         full_page_size=full_page_size,
         complete_blocks=complete.to(torch.int32),
         queries_per_request=1,
+        is_prefill=False,
         defer_slots=defer_slots,
         live_page_counts=None,
         backend=_qsa_root(
@@ -2002,6 +2006,9 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
     monkeypatch: pytest.MonkeyPatch, cache_dtype: torch.dtype, mxfp8: bool
 ) -> None:
     backend = object.__new__(QSAAttnBackend)
+    backend._qsa_kernel_override = qsa_backend_module.resolve_ppu_qsa_backend(
+        "fa3", cache_dtype
+    )
     backend._metadata_capacity_rows = 32
     backend.is_mxfp8 = mxfp8
     k_cache = torch.empty((32, 1, 8), dtype=cache_dtype)
@@ -2037,6 +2044,11 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
     ((key_cache, value_cache, kwargs),) = calls
     assert key_cache is k_cache and value_cache is v_cache
     assert kwargs["metadata_capacity_rows"] == 32
+    assert kwargs["override"] == (
+        "ppu_flash_attention_qsa_fp8"
+        if cache_dtype == torch.float8_e4m3fn
+        else "ppu_flash_attention_qsa_bf16"
+    )
     unit = 1.0 if cache_dtype == torch.float8_e4m3fn else None
     assert kwargs["k_scale"] == unit and kwargs["v_scale"] == unit
 
@@ -2054,7 +2066,7 @@ def test_qsa_passes_logical_selection_to_kernel(
         torch_qsa_selected_attention,
     )
     from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
-    from tokenspeed_kernel.platform import ArchVersion, current_platform
+    from tokenspeed_kernel.platform import ArchVersion
     from tokenspeed_kernel.selection import kernel_override
 
     from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
@@ -3645,6 +3657,10 @@ def test_ple_online_fp8_checkpoint_prescan(tmp_path, draft, offload):
     model.config = SimpleNamespace(num_experts=None, split_ngram_parts=2)
     model.mapping = Mapping(rank=0, world_size=1)
     model.quant_config = None
+    if draft:
+        model.moe_quantization = "none"
+    else:
+        model.online_fp8 = frozenset()
     model.model = torch.nn.Module()
     model.model.ple = ple
 
@@ -4258,7 +4274,10 @@ class _SharedHeadDraftTransformer(torch.nn.Module):
 
 
 @pytest.mark.parametrize("attention_dp", [False, True])
-def test_qwen4_exp_nextn_shares_unquantized_target_head(monkeypatch, attention_dp):
+@pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
+def test_qwen4_exp_nextn_shares_unquantized_target_head(
+    monkeypatch, attention_dp, quantization
+):
     from tokenspeed.runtime.layers.linear import ReplicatedLinear
     from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
     from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
@@ -4283,8 +4302,11 @@ def test_qwen4_exp_nextn_shares_unquantized_target_head(monkeypatch, attention_d
         attn_tp_size=1,
         attn_dp_size=2 if attention_dp else 1,
     )
-    quant = Nvfp4Config(
-        exclude_modules=["lm_head", "mtp.fc_embedding", "mtp.fc_hidden"]
+    ignored = ["lm_head", "mtp.fc_embedding", "mtp.fc_hidden"]
+    quant = (
+        Nvfp4Config(exclude_modules=ignored)
+        if quantization == "nvfp4"
+        else Mxfp4Config.from_config({"quant_method": "mxfp4", "ignore": ignored})
     )
     draft = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(config, mapping, quant)
     target_head = ReplicatedLinear(
@@ -4297,6 +4319,10 @@ def test_qwen4_exp_nextn_shares_unquantized_target_head(monkeypatch, attention_d
     )
     with torch.no_grad():
         target_head.weight.copy_(torch.randn_like(target_head.weight))
+    # Weight postprocessing runs before the target shares its head with the draft.
+    if quantization == "mxfp4":
+        assert draft.lm_head.weight.shape == target_head.weight.shape
+        draft.lm_head.quant_method.process_weights_after_loading(draft.lm_head)
     embed = torch.nn.Embedding(128, 128, dtype=torch.bfloat16).weight
     draft.set_embed_and_head_module(embed, target_head)
     hidden = torch.randn(3, 128, dtype=torch.bfloat16)
@@ -4427,13 +4453,14 @@ def test_hyperconnection_attention_residual_rows(
 @_requires_cuda
 @pytest.mark.skipif(torch.version.hip is not None, reason="CUDA graph ordering check")
 @pytest.mark.parametrize(
-    "hidden_size,num_heads,num_kv_heads,head_dim,index_heads,index_dim,bs",
+    "hidden_size,num_heads,num_kv_heads,head_dim,index_heads,index_dim,bs,width",
     [
-        (64, 2, 1, 32, 1, 32, 1),
-        (2560, 24, 4, 256, 4, 128, 1),
-        (2560, 24, 4, 256, 4, 128, 128),
+        (64, 2, 1, 32, 1, 32, 1, 4),
+        (2560, 24, 4, 256, 4, 128, 1, 4),
+        (2560, 24, 4, 256, 4, 128, 128, 4),
+        (256, 2, 1, 256, 1, 128, 2, 6),
     ],
-    ids=["small", "tp1-full-width", "tp1-bs128"],
+    ids=["small", "tp1-full-width", "tp1-bs128", "ppu-six-row-verify"],
 )
 @torch.inference_mode()
 def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
@@ -4445,6 +4472,7 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
     index_heads,
     index_dim,
     bs,
+    width,
 ):
     """Exercise the real layer and stream fork with tensor-only GPU kernels.
 
@@ -4457,6 +4485,9 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
     from tokenspeed_kernel.ops.attention.prologue import GQAPrologueOutput
 
     from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    if width == 6 and not current_platform().is_ppu:
+        pytest.skip("PPU verify width")
 
     config = Qwen4ExpTextConfig(
         vocab_size=128,
@@ -4485,8 +4516,8 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         ).to(dtype=torch.bfloat16)
     for parameter in layer.parameters():
         parameter.normal_(std=0.05)
-    rows = bs * 4
-    backend = _qsa_root(kernel_page_size=64, max_bs=bs, spec=4, is_draft=False)
+    rows = bs * width
+    backend = _qsa_root(kernel_page_size=64, max_bs=bs, spec=width, is_draft=False)
 
     class Pool:
         def __init__(self):
@@ -4497,7 +4528,7 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         token_to_kv_pool=Pool(),
         bs=bs,
         num_extends=0,
-        output_layout=ForwardOutputLayout(0, 0, bs, 4),
+        output_layout=ForwardOutputLayout(0, 0, bs, width),
         input_num_tokens=rows,
         forward_mode=ForwardMode.DECODE,
     )
@@ -4537,10 +4568,10 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
     oversized_ctx = replace(
         ctx,
         bs=129,
-        input_num_tokens=129 * 4,
-        output_layout=ForwardOutputLayout(0, 0, 129, 4),
+        input_num_tokens=129 * width,
+        output_layout=ForwardOutputLayout(0, 0, 129, width),
     )
-    oversized = hidden.new_empty((129 * 4, hidden_size))
+    oversized = hidden.new_empty((129 * width, hidden_size))
     assert not layer._can_overlap_qsa(oversized, oversized_ctx)
     for _ in range(3):
         layer.self_attention(positions, hidden, ctx)

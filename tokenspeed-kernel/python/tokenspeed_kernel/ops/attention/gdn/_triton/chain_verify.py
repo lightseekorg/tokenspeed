@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 import torch
-from tokenspeed_kernel._triton import TensorDescriptor, tl, triton
+from tokenspeed_kernel._triton import _IS_PPU, TensorDescriptor, tl, triton
 from tokenspeed_kernel.ops.attention.gdn import (
     GDN_CHAIN_VERIFY_MAX_TOKENS,
     GdnRetainedReplay,
@@ -685,6 +685,21 @@ def launch_gdn_chain_verify(
         )
     if scale is None:
         scale = K**-0.5
+    if _IS_PPU and retained is None:
+        from tokenspeed_kernel_ppu.ops.attention.gdn import chain_verify
+
+        block_rows = _row_bucket(T)
+        return chain_verify.launch_gdn_chain_verify(
+            (q, k, v, a, b, A_log, dt_bias),
+            initial_state,
+            initial_state_indices,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+            tiers=_CHAIN_VERIFY_LAUNCH_TIERS[block_rows],
+            block_rows=block_rows,
+            enable_pdl=pdl_enabled(),
+            warming=is_warming_up(),
+        )
     # Two K16 stages keep the FP32 projection fragments in registers.
     if initial_state.dtype == torch.float32:
         cfg = dict(block_v=64, nk=K // 16, num_warps=1, num_stages=2)

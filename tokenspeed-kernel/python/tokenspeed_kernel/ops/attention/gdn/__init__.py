@@ -832,7 +832,7 @@ GDN_CHAIN_VERIFY_MAX_TOKENS = 16
 GDN_CHAIN_VERIFY_CHUNKED_MIN_TOKENS = 13
 GDN_CHAIN_VERIFY_CHUNKED_MIN_STATES = 24
 
-# State dtypes whose 2- to 16-token chains take the chain form (measured on Blackwell).
+# State dtypes whose 2- to 16-token chains take the chain form on Blackwell and PPU.
 GDN_CHAIN_VERIFY_CHAIN_STATE_DTYPES = frozenset({torch.bfloat16})
 
 
@@ -852,16 +852,19 @@ def gdn_chain_verify_form(
     num_tokens: int, num_states: int, state_dtype: torch.dtype, *, chain_form: bool
 ) -> GdnChainVerifyForm:
     """The fastest form of a chain of ``num_tokens`` over ``num_states`` states."""
-    if not current_platform().is_blackwell or num_tokens > GDN_CHAIN_VERIFY_MAX_TOKENS:
+    platform = current_platform()
+    if num_tokens > GDN_CHAIN_VERIFY_MAX_TOKENS:
         return GdnChainVerifyForm.STEP
     if (
         chain_form
+        and (platform.is_blackwell or platform.is_ppu)
         and num_tokens >= 2
         and state_dtype in GDN_CHAIN_VERIFY_CHAIN_STATE_DTYPES
     ):
         return GdnChainVerifyForm.CHAIN
     if (
-        num_tokens >= GDN_CHAIN_VERIFY_CHUNKED_MIN_TOKENS
+        platform.is_blackwell
+        and num_tokens >= GDN_CHAIN_VERIFY_CHUNKED_MIN_TOKENS
         and num_states >= GDN_CHAIN_VERIFY_CHUNKED_MIN_STATES
     ):
         return GdnChainVerifyForm.TREE
@@ -899,7 +902,7 @@ class GdnPendingReplay:
     current batch's accepted lengths. Its ``rows`` already match the live pages
     across all layers. Unmatched requests carry a negative row and zero length.
     ``write_bank`` is a device scalar selecting the current payload destination.
-    Only BF16, K=V=128, four-token chains with in-place state are supported.
+    BF16 chains require equal key and value widths and in-place state.
     """
 
     payload: torch.Tensor
@@ -1058,36 +1061,36 @@ def _validate_pending_replay(pending, q, k, v, a, b, state, indices) -> None:
     vheads = v.shape[2]
     width = heads * dim + vheads * v.shape[-1] + 2 * vheads
     payload = pending.payload
-    if payload.ndim != 4 or pending.steps.ndim != 2:
+    if payload.ndim != 4 or pending.steps.ndim != 2 or pending.pages.ndim != 3:
         raise ValueError(
             "pending replay needs banked payloads and accepted-length rows"
         )
-    capacity = payload.shape[2] // 4
+    capacity = pending.pages.shape[2]
     layers = payload.shape[1]
     if (
-        tokens != 4
-        or dim != 128
-        or v.shape[-1] != 128
+        not 2 <= tokens <= 8
+        or dim not in (64, 128)
+        or v.shape[-1] != dim
         or heads < 1
         or vheads < heads
         or vheads % heads
         or batch > capacity
         or not 0 <= pending.layer < layers
-        or payload.shape != (2, layers, capacity * 4, width)
+        or payload.shape != (2, layers, capacity * tokens, width)
         or pending.steps.shape not in ((2, capacity), (1, batch))
         or pending.pages.shape != (2, layers, capacity)
         or pending.rows.shape != (batch,)
         or pending.write_bank.shape != (1,)
         or k.shape != q.shape
         or v.shape[:2] != q.shape[:2]
-        or a.shape != (batch, 4, vheads)
+        or a.shape != (batch, tokens, vheads)
         or b.shape != a.shape
         or state.ndim != 4
-        or state.shape[1:] != (vheads, 128, 128)
+        or state.shape[1:] != (vheads, dim, dim)
         or indices.shape != (batch,)
     ):
         raise ValueError(
-            "pending replay requires matching batch banks and BF16 H/HV K128/V128 T4 geometry"
+            "pending replay requires matching banks and equal BF16 key and value widths of 64 or 128"
         )
     for tensor in (payload, q, k, v, state):
         if tensor.dtype != torch.bfloat16 or tensor.device != q.device:
@@ -1116,20 +1119,23 @@ def gdn_pending_replay_supported(
     state_dtype: torch.dtype,
     num_householder: int,
     decay_lower_bound: float | None,
+    verify_width: int = 4,
 ) -> bool:
-    """Return registry support for activation/state dtypes and (H, HV, K, V).
+    """Return registry support for a chain width, dtypes and (H, HV, K, V).
 
-    The contract is output-only four-token chain verify with in-place BF16
-    state. No payloads are allocated or device data read by this query.
+    Omitting the width preserves the original four-token query. Cache planning
+    and workspace allocation pass the configured width explicitly. The contract
+    is output-only chain verify with in-place BF16 state. This query allocates
+    no payloads and reads no device data.
     """
     _validate_gdp_params(num_householder, decay_lower_bound)
-    heads, vheads, _, _ = geometry
+    heads, vheads, key_dim, value_dim = geometry
     if (
         num_householder != 1
         or decay_lower_bound is not None
         or dtype != torch.bfloat16
         or state_dtype != torch.bfloat16
-        or geometry[2:] != (128, 128)
+        or key_dim != value_dim
         or heads < 1
         or vheads < heads
         or vheads % heads
@@ -1147,9 +1153,9 @@ def gdn_pending_replay_supported(
             "gdn_decode_mtp",
             signature,
             traits={
-                "head_dim": 128,
-                "value_head_dim": 128,
-                "verify_tokens": 4,
+                "head_dim": key_dim,
+                "value_head_dim": value_dim,
+                "verify_tokens": verify_width,
                 "num_householder": 1,
                 "decay_lower_bound": False,
                 "output_only": True,
@@ -1160,8 +1166,13 @@ def gdn_pending_replay_supported(
         )
     except NoKernelFoundError:
         return False
-    return True in KernelRegistry.get().get_by_name(kernel.name).traits.get(
-        "pending_replay", ()
+    # An explicit kernel override bypasses registry filtering.
+    traits = KernelRegistry.get().get_by_name(kernel.name).traits
+    return (
+        True in traits.get("pending_replay", ())
+        and verify_width in traits["verify_tokens"]
+        and key_dim in traits["head_dim"]
+        and value_dim in traits["value_head_dim"]
     )
 
 
@@ -1576,6 +1587,16 @@ def gdn_decode_mtp(
         validate = _validate_retained_replay if retained else _validate_pending_replay
         validate(pending_replay, q, k, v, a, b, initial_state, initial_state_indices)
         extra["pending_replay"] = pending_replay
+        if not retained and current_platform().is_ppu:
+            traits.update(
+                ppu.deferred_traits(
+                    (q, k, v, a, b, A_log, dt_bias),
+                    (initial_state, initial_state_indices, pending_replay),
+                    use_qk_l2norm=use_qk_l2norm,
+                    solution=solution,
+                    override=override,
+                )
+            )
     if output_norm is not None:
         if output_norm.gate.shape != (
             q.shape[0] * q.shape[1],
@@ -2598,6 +2619,7 @@ def gdn_replay_commit_supported(
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.gdn import ppu  # noqa: E402
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 

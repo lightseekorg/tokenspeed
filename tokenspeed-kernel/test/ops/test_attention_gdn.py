@@ -2849,7 +2849,10 @@ def test_gdn_chain_verify_without_qk_l2norm(device: str, require):
     torch.testing.assert_close(out.double(), want, rtol=2**-7, atol=2e-4)
 
 
-def test_gdn_chain_verify_compiles_once_per_launch_tier(device: str, require):
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_gdn_chain_verify_compiles_once_per_launch_tier(
+    device: str, require, head_dim: int
+):
     """Launches at ``gdn_chain_verify_warm_batch_sizes`` compile every batch and row count."""
     require("attention", "gdn_chain_verify", "triton", torch.bfloat16, "q")
     from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
@@ -2868,6 +2871,7 @@ def test_gdn_chain_verify_compiles_once_per_launch_tier(device: str, require):
             T=T,
             batch=batch,
             num_v_heads=num_v_heads,
+            head_dim=head_dim,
             pool_size=batch,
         )
         gdn_chain_verify(
@@ -2889,7 +2893,16 @@ def test_gdn_chain_verify_compiles_once_per_launch_tier(device: str, require):
     for T in (3, 8, 16):
         for batch in gdn_chain_verify_warm_batch_sizes(range(1, 129), num_v_heads, T):
             run(batch, T)
-    with assert_no_triton_compile(gdn_chain_verify_kernel):
+    if current_platform().is_ppu:
+        from tokenspeed_kernel_ppu.ops.attention.gdn import chain_verify
+
+        kernels = [
+            chain_verify.gdn_chain_verify_kernel,
+            chain_verify.gdn_chain_gram_kernel,
+        ]
+    else:
+        kernels = [gdn_chain_verify_kernel]
+    with assert_no_triton_compile(*kernels):
         for T in (3, 4, 5, 8, 13, 16):
             for batch in (1, 5, 9, 20, 32, 40, 65, 90, 128):
                 run(batch, T)

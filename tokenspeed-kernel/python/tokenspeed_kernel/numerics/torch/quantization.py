@@ -401,7 +401,11 @@ def torch_quantize_fp8_with_scale(
     del enable_pdl
     ue8m0 = scale_encoding == "ue8m0"
     if granularity == "block":
-        assert block_size is not None and x.ndim == 2
+        assert block_size is not None
+        if x.ndim != 2:
+            raise ValueError(
+                f"block FP8 quantization requires a 2-D tensor, got {x.ndim}D"
+            )
         rows, cols = x.shape
         bm, bk = block_size
         padded = x.float().new_zeros(-(-rows // bm) * bm, -(-cols // bk) * bk)

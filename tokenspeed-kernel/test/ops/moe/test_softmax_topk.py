@@ -71,9 +71,12 @@ def test_torch_reference_runs_on_cpu() -> None:
 needs_fused_softmax_topk = pytest.mark.skipif(
     not torch.cuda.is_available()
     or not (
-        Platform.get().is_nvidia or Platform.get().is_rdna4 or Platform.get().is_cdna5
+        Platform.get().is_nvidia
+        or Platform.get().is_ppu
+        or Platform.get().is_rdna4
+        or Platform.get().is_cdna5
     ),
-    reason="fused softmax-topk requires NVIDIA, gfx120x or gfx1250",
+    reason="fused softmax-topk requires NVIDIA, PPU, gfx120x or gfx1250",
 )
 
 
@@ -122,6 +125,8 @@ def _assert_valid_topk(
         (64, 256, 8, torch.float16),
         (7, 16, 3, torch.float32),  # non-power-of-two top-k
         (2, 896, 16, torch.float32),
+        (1, 512, 10, torch.bfloat16),
+        (257, 512, 10, torch.bfloat16),
     ],
 )
 def test_triton_matches_softmax_topk(

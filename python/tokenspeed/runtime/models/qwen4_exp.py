@@ -30,6 +30,7 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen4_exp_config import (
@@ -79,6 +80,10 @@ from tokenspeed.runtime.models.qwen3_5 import (
     build_qwen3_5_mlp,
 )
 from tokenspeed.runtime.models.qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
+from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import (
+    _target_quant_config,
+    qwen4_dense_weights,
+)
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
@@ -419,8 +424,8 @@ class Qwen4ExpAttentionDecoderLayer(
     def _can_overlap_qsa(
         self, hidden_states: torch.Tensor, ctx: ForwardContext
     ) -> bool:
-        # Performance policy: four BF16 verify rows per request, up to BS128
-        # on TP1. Other TP sizes retain the single-request policy.
+        # On PPU the indexer checks for a full window at the configured width.
+        # Other platforms overlap four verify rows per request.
         max_bs = 128 if self.attn_tp_size == 1 else 1
         return (
             self.indexer is not None
@@ -428,7 +433,7 @@ class Qwen4ExpAttentionDecoderLayer(
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and 1 <= ctx.bs <= max_bs
-            and hidden_states.shape[0] == ctx.bs * 4
+            and (hidden_states.shape[0] == ctx.bs * 4 or current_platform().is_ppu)
             and self.indexer.can_overlap(ctx, num_rows=hidden_states.shape[0])
         )
 
@@ -811,7 +816,10 @@ def load_qwen4_exp_weights(
         ("mix_inject_proj", "input_mix_weight_down", "mix"),
         ("mix_inject_proj", "block_inject_weight", "inject"),
     ]
-    stacked += _gdn_in_proj_stacked_mapping(params)
+    # Per-layer quantization can mix split and fused GDN projections.
+    # The loader picks the destination present in each layer.
+    stacked += _gdn_in_proj_stacked_mapping(split=True)
+    stacked += _gdn_in_proj_stacked_mapping(split=False)
     num_experts = getattr(config, "num_experts", None)
     moe_loader = None
     if num_experts is not None:
@@ -995,6 +1003,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
         prefix: str = "",
     ) -> None:
         text_config = getattr(config, "text_config", config)
+        quant_config, self.online_fp8 = _target_quant_config(text_config, quant_config)
         super().__init__(text_config, mapping, quant_config, prefix)
         self._checkpoint_dir: str | None = None
 
@@ -1003,7 +1012,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
             self,
             self.config,
             self.mapping,
-            weights,
+            qwen4_dense_weights(weights, self.online_fp8),
             quant_config=self.quant_config,
             include_visual=False,
         )
@@ -1042,6 +1051,9 @@ class Qwen4ExpForConditionalGeneration(
         is_multimodal_active: bool = True,
         mm_attention_backend: str | None = None,
     ) -> None:
+        quant_config, self.online_fp8 = _target_quant_config(
+            config.text_config, quant_config
+        )
         super().__init__(
             config,
             mapping,
@@ -1057,7 +1069,7 @@ class Qwen4ExpForConditionalGeneration(
             self,
             self.config,
             self.mapping,
-            weights,
+            qwen4_dense_weights(weights, self.online_fp8),
             quant_config=self.quant_config,
             include_visual=self.is_multimodal_active,
         )
