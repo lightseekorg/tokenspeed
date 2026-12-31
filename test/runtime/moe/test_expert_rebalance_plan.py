@@ -83,15 +83,10 @@ def _simulate(old, new, ep_rank_nodes, num_local):
     for r, plan in plans.items():
         for dst_slot, src_slot in plan.local_copy:
             staging[r][dst_slot] = live[r][src_slot]
-    # 3. Live writes from staging, then free-riders live -> live in slot order.
+    # 3. Every new slot reads from staging, including repeated receives.
     for r, plan in plans.items():
-        for dst_slot, _ in plan.recv:
-            live[r][dst_slot] = staging[r][dst_slot]
-        for dst_slot, _ in plan.local_copy:
-            live[r][dst_slot] = staging[r][dst_slot]
-        for dst_slot, src_slot in plan.free_rider:
-            assert src_slot < dst_slot
-            live[r][dst_slot] = live[r][src_slot]
+        for dst_slot, src_slot in plan.staging_writes():
+            live[r][dst_slot] = staging[r][src_slot]
     return plans, live
 
 
@@ -101,11 +96,7 @@ def _check(old, new, ep_rank_nodes, num_local):
     for r in range(ep_size):
         assert live[r] == new[r * num_local : (r + 1) * num_local], r
         plan = plans[r]
-        touched = (
-            [d for d, _ in plan.recv]
-            + [d for d, _ in plan.local_copy]
-            + [d for d, _ in plan.free_rider]
-        )
+        touched = [dst for dst, _ in plan.staging_writes()]
         # Each changed slot is covered exactly once; unchanged slots never.
         changed = [
             s
@@ -125,6 +116,7 @@ def _check(old, new, ep_rank_nodes, num_local):
                 assert src_rank in same_node
         for dst_slot, src_slot in plan.free_rider:
             # Only an earlier slot that itself receives the expert.
+            assert src_slot < dst_slot
             assert new[r * num_local + src_slot] == new[r * num_local + dst_slot]
             assert old[r * num_local + src_slot] != new[r * num_local + src_slot]
     return plans

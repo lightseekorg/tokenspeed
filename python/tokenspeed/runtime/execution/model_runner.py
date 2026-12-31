@@ -64,10 +64,6 @@ from tokenspeed.runtime.moe.expert_location import (
     get_global_expert_location_metadata,
     set_global_expert_location_metadata,
 )
-from tokenspeed.runtime.moe.expert_location_updater import (
-    ExpertLocationUpdater,
-    build_expert_location_updater,
-)
 from tokenspeed.runtime.multimodal.embedder import warmup_multimodal_encoders
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict_update
@@ -80,6 +76,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.moe.expert_location_updater import ExpertLocationUpdater
     from tokenspeed.runtime.multimodal.inputs import MultimodalForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -234,21 +231,11 @@ class ModelRunner:
             self.expert_placement = build_expert_placement(
                 server_args, model_config, draft=self.is_draft_worker
             )
+        # The factory wires EPLB after loading both models, before KV profiling.
         self.expert_location_updater: ExpertLocationUpdater | None = None
         set_global_expert_location_metadata(self.expert_placement)
         try:
             self.load_model()
-            if (
-                server_args.enable_eplb
-                and self.expert_placement is not None
-                and not (
-                    self.is_draft_worker and server_args.eplb_balance_draft is False
-                )
-            ):
-                with self.memory_saver_adapter.named_region("runtime_states"):
-                    self.expert_location_updater = build_expert_location_updater(
-                        self.model, model_config, server_args
-                    )
         finally:
             if self.is_draft_worker:
                 set_global_expert_location_metadata(target_placement)

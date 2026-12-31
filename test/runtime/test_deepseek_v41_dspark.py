@@ -1281,10 +1281,9 @@ def dspark_checkpoint_dir(request, tmp_path):
     return root
 
 
-def test_online_eplb_draft_choice(dspark_checkpoint_dir):
+def _eplb_configs(checkpoint, *, rank, **options):
     args = ServerArgs(
-        model=dspark_checkpoint_dir,
-        device="cpu",
+        model=checkpoint,
         data_parallel_size=2,
         ep_size=2,
         speculative_algorithm="DSPARK",
@@ -1292,12 +1291,18 @@ def test_online_eplb_draft_choice(dspark_checkpoint_dir):
         ep_dispatch_algorithm="static",
         expert_distribution_recorder_mode="stat",
         eplb_rebalance_num_iterations=10,
+        **options,
     )
-    args.mapping.rank = 0
+    args.mapping.rank = rank
     target = ModelConfig(args.model, model_override_args="{}", server_args=args)
     draft = ModelConfig(
         args.model, model_override_args="{}", server_args=args, is_draft_worker=True
     )
+    return args, target, draft
+
+
+def test_online_eplb_draft_choice(dspark_checkpoint_dir):
+    args, target, draft = _eplb_configs(dspark_checkpoint_dir, rank=0, device="cpu")
     assert build_expert_placement(args, target, draft=False) is not None
     # The target architecture only supports EPLB in the target role.
     assert build_expert_placement(args, target, draft=True) is None
@@ -1366,21 +1371,14 @@ def test_draft_ep_num_redundant_experts_placement_and_cli(dspark_checkpoint_dir)
 
     # Independent target/draft redundancy under online EPLB with draft
     # rebalancing off keeps draft load counters disabled.
-    no_bal = ServerArgs(
-        model=dspark_checkpoint_dir,
+    no_bal, target, draft = _eplb_configs(
+        dspark_checkpoint_dir,
+        rank=0,
         device="cpu",
-        data_parallel_size=2,
-        ep_size=2,
-        speculative_algorithm="DSPARK",
-        enable_eplb=True,
         eplb_balance_draft=False,
         ep_num_redundant_experts=2,
         draft_ep_num_redundant_experts=4,
-        ep_dispatch_algorithm="static",
-        expert_distribution_recorder_mode="stat",
-        eplb_rebalance_num_iterations=10,
     )
-    no_bal.mapping.rank = 0
     target_pl = build_expert_placement(no_bal, target, draft=False)
     draft_static = build_expert_placement(no_bal, draft, draft=True)
     assert target_pl is not None and target_pl.physical_load is not None

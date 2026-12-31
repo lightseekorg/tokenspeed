@@ -1561,12 +1561,10 @@ class DeviceHandle:
     ) -> None:
         """Move one chunk of layers' expert weights and switch their routing tables.
 
-        Runs inside the execution stream: the P2P over the EP group and the
-        slot copies land behind the in-flight forward, each layer's tables
-        switch right after its slots, and the next forward is enqueued after
-        the whole chunk. The stream is synchronized at the
-        end -- a deliberate, low-rate host wait like ``update_weights`` -- so a
-        P2P failure surfaces in this call rather than in a later forward.
+        The execution stream orders EP transfers and slot copies after the
+        in-flight forward. Each layer's tables switch right after its slots.
+        The next forward is enqueued after the whole chunk. Synchronizing the
+        stream at the end surfaces transfer failures in this call.
 
         Args:
             layer_ids: The chunk's layers.
