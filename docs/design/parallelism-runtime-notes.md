@@ -173,13 +173,17 @@ basis, see [Numerics envelopes](numerics.md).
 ## Large GPU DSA sparse prefill sharding
 
 Under plain attention TP with replicated MLA latent KV (no KVP, no query
-context parallelism), a GPU DSA sparse prefill of at least 4096 rows (3072 on
-gfx950) runs its core attention on a row shard instead of a head shard. An
-all-to-all hands each rank `1 / W` of the rows with every rank's heads (padded
-to the trtllm-gen core's head count), the core attends them, and a second
-all-to-all returns each rank's heads of every row. The core then reads each
-selected KV row once for all heads instead of once per rank. The bitwise
-numerics envelopes keep the head shard.
+context parallelism), a GPU DSA sparse prefill of at least 4096 rows runs its
+core attention on a row shard instead of a head shard. An all-to-all hands each
+rank `1 / W` of the rows with every rank's heads (padded to the trtllm-gen
+core's head count), the core attends them, and a second all-to-all returns each
+rank's heads of every row. The core then reads each selected KV row once for
+all heads instead of once per rank. The bitwise numerics envelopes keep the
+head shard.
+
+The gfx950 core reads the selection once per tile of 16 heads. There the split
+starts at 3072 rows if it at least halves the tiles, as for 64 heads at TP8
+(8 tiles to 4). For 96 heads (8 to 6) it starts at 4096.
 
 On gfx950 the same split also runs under KV parallelism with BF16 KV, where the
 prefill gathers the whole history on every rank first.

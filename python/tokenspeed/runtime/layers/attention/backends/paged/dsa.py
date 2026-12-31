@@ -143,8 +143,7 @@ _OWNED_INDEX_COLUMN_ALIGN = 16
 # Sparse prefills of at least this many rows attend every head on a row shard;
 # at TP8 the exchanges cost less than the core saves above ~3k rows on GB300.
 _ROW_SHARD_MIN_ROWS = 4096
-# A lower minimum on gfx950, measured at TP8. A shorter prefill without cached
-# history can lose more in the exchanges than its core saves.
+# The gfx950 minimum where a split at least halves the core's 16-head tiles.
 _GFX950_ROW_SHARD_MIN_ROWS = 3072
 # Measured crossover (short-extend A/B on K3.1): 128-512 rows on 32k-64k keep the sharded arm, 2000 on 64k does not.
 _ROW_SHARD_HISTORY_TOKENS_PER_ROW = 48
@@ -496,6 +495,8 @@ class DSABackend(PagedAttentionBackend):
         )
         # The gfx950 core reads the selection once per tile of 16 heads. This
         # checks its geometry; configure_runtime asks the registry for the core.
+        split_tiles = math.ceil(self.num_attention_heads / 16)
+        local_tiles = spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
         self._gfx950_row_shard = (
             row_shard
             and (len(self.kvp_group) == 1 or dsa_kvp_history_prefill(config))
@@ -505,9 +506,9 @@ class DSABackend(PagedAttentionBackend):
             and config.kv_cache_quant_method != "per_token_head"
             and (self.kv_lora_rank, self.qk_rope_head_dim) == (512, 64)
             and self.num_local_heads * spec.attn_tp_size == self.num_attention_heads
-            and math.ceil(self.num_attention_heads / 16)
-            < spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
+            and split_tiles < local_tiles
         )
+        self._gfx950_split_halves_tiles = 2 * split_tiles <= local_tiles
         if self._row_shard_prefill:
             # NCCL connects the exchange's peers on its first all-to-all.
             connect_row_exchange(self.attn_tp_group, self.device)
@@ -2915,7 +2916,12 @@ class DSABackend(PagedAttentionBackend):
         return (
             self._gfx950_row_shard
             and self._row_shard_prefill
-            and q.shape[0] >= _GFX950_ROW_SHARD_MIN_ROWS
+            and q.shape[0]
+            >= (
+                _GFX950_ROW_SHARD_MIN_ROWS
+                if self._gfx950_split_halves_tiles
+                else _ROW_SHARD_MIN_ROWS
+            )
             and q.dtype == torch.bfloat16
         )
 
