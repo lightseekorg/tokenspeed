@@ -246,6 +246,29 @@ def test_final_tap_gathers_where_the_last_layer_scattered(
     torch.testing.assert_close(aux[0], expected, rtol=0, atol=0)
 
 
+def test_final_tap_of_a_last_layer_that_adds_its_residual(monkeypatch):
+    """A launch of a whole layer returns complete rows and no residual."""
+
+    def layer(positions, hidden_states, ctx, residual, aux_hidden_states=None):
+        return hidden_states, None
+
+    layer.comm_manager, ctx = _last_layer_comm(monkeypatch, 3, True, False)
+    model = object.__new__(BaseTransformerModel)
+    nn.Module.__init__(model)
+    model.layers = [layer]
+    model.layers_to_capture = [2]
+    model._dflash_capture_idx_map = {}
+    model.norm = torch.neg
+    x = torch.randn(2, 8)
+
+    hidden, aux = model.forward(
+        torch.zeros(2, dtype=torch.long), None, ctx, input_embeds=x
+    )
+
+    assert torch.equal(hidden, -x)
+    assert len(aux) == 1 and torch.equal(aux[0], x)
+
+
 @_LAST_LAYER_LAYOUTS
 def test_muse_final_tap_gathers_where_the_last_layer_scattered(
     monkeypatch, layer_id, prev_is_moe, is_moe

@@ -38,11 +38,18 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
+from transformers import PretrainedConfig  # noqa: E402
+
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
+from tokenspeed.runtime.models.glm5 import (  # noqa: E402
+    GlmMoeDsaMonokernelDecoderLayer,
+)
 from tokenspeed.runtime.models.glm5_monokernel import (  # noqa: E402
     Glm5Monokernel,
     Glm5PartLaunches,
     graph_requests,
+    launched_ffn_layers,
+    rows_by_launch,
     whole_request_rows,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
@@ -70,6 +77,49 @@ def test_steps_that_the_warm_up_runs_launch(monkeypatch) -> None:
     assert whole_request_rows(kernel_rows, 1, graph_requests()) == (1, 2, 4, 8)
     monkeypatch.setitem(global_server_args_dict, "enforce_eager", True)
     assert whole_request_rows(kernel_rows, 1, graph_requests()) == kernel_rows
+
+
+def test_the_ffn_of_every_moe_layer_launches() -> None:
+    """A checkpoint can have dense layers between its MoE layers."""
+    config = PretrainedConfig(
+        n_routed_experts=256, first_k_dense_replace=3, moe_layer_freq=2
+    )
+    layers = {}
+    for layer_id in range(7):
+        layer = object.__new__(GlmMoeDsaMonokernelDecoderLayer)
+        torch.nn.Module.__init__(layer)
+        layer.config, layer.layer_id, layer.is_nextn = config, layer_id, False
+        layers[layer_id] = layer
+    assert launched_ffn_layers(layers) == (4, 6)
+
+
+# A dense layer that selects its slots, one that shares them, and a MoE layer of
+# each kind.
+LAYERS = {
+    "attention": (1, 3),
+    "index_front": (0, 2),
+    "index_select": (0, 2),
+    "ffn": (2, 3),
+    "layer": (3,),
+    "layer_back": (2,),
+}
+
+
+def test_a_joined_launch_replaces_its_parts() -> None:
+    """The parts of a joined launch run alone at the rows that it does not
+    serve, and in the layers that have only one of them."""
+    rows = (4, 8, 12)
+    every = dict.fromkeys(LAYERS, rows)
+    assert rows_by_launch(LAYERS, every) == every | {"index_front": (), "ffn": ()}
+    # One joined launch serves fewer rows than the other.
+    fewer = every | {"layer_back": (4, 8), "index_select": (4,)}
+    assert rows_by_launch(LAYERS, fewer) == fewer | {
+        "index_front": (8, 12),
+        "ffn": (12,),
+    }
+    # Without the dense layer that shares its slots.
+    moe = LAYERS | {"attention": (3,)}
+    assert rows_by_launch(moe, every)["attention"] == ()
 
 
 def _launch_first_steps(rank: int, path: str) -> None:
@@ -140,6 +190,7 @@ def test_the_trainers_operation_orders_are_refused(monkeypatch, flag, value) -> 
             {0: None},
             attention_layers=(0,),
             front_layers=(),
+            ffn_layers=(),
             mapping=mapping,
             tokens_per_request=6,
         )

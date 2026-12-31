@@ -31,17 +31,24 @@ persistent launches of a TP rank
   input norm, latent projections, KV write and query, the index query and the
   write of the index keys. At the row counts and requests that a launch with
   the selection serves, it selects the slots too; otherwise the regular code
-  selects from there (``GlmMoeDsaAttention.select_from_front``).
+  selects from there (``GlmMoeDsaAttention.select_from_front``);
+* the FFN of every MoE layer: the norm, the router, the routed and shared
+  MXFP4 experts, the all-reduce and the residual add.
 
-The regular code runs the rest: the sparse core and the output projection after
-an index front, and every FFN.
+A MoE layer joins two parts in one launch at the row counts that the joined
+launch serves: the attention and the FFN, or, after an index front and the
+selection, the attention from the sparse core on and the FFN. At its other row
+counts it launches the parts one by one, and the attention of a front ends with
+the regular code. So does the attention of the dense layers' fronts, and the
+dense MLPs keep the regular code.
 
-A launch takes complete rows without the next norm. The attention's returns
-them, which the layer passes on as ``(rows, None)``. An attention that the
-regular code ends returns this rank's rows and the residual. The regular code
-already meets that boundary: its all-reduce also returns the complete rows (the
-residual), so a launch after a regular part needs no kernel more, and a regular
-part after a launch starts with one RMSNorm.
+A launch takes complete rows without the next norm, and all but the index
+front return them, which the parts pass on as ``(rows, None)``. An attention
+that the regular code ends returns this rank's rows and the residual. The
+regular code already meets that
+boundary: its all-reduce also returns the complete rows (the residual), so a
+launch after a regular part needs no kernel more, and a regular part after a
+launch starts with one RMSNorm.
 
 A part launches at the row counts that its kernel serves on this number of
 ranks (``glm5_launch_rows``), and only in decode steps, so every layer and every
@@ -66,6 +73,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
 )
 from tokenspeed_kernel.ops.model.glm5.monokernel import (
     Glm5AttentionInputs,
+    Glm5CoreInputs,
     Glm5IndexFrontInputs,
     Glm5IndexFrontOutputs,
     Glm5IndexSelectInputs,
@@ -73,15 +81,24 @@ from tokenspeed_kernel.ops.model.glm5.monokernel import (
     Glm5Part,
     glm5_attention_compile,
     glm5_attention_decode,
+    glm5_ffn_compile,
+    glm5_ffn_decode,
     glm5_index_front_compile,
     glm5_index_front_decode,
     glm5_index_front_outputs,
     glm5_index_select_compile,
     glm5_index_select_decode,
     glm5_launch_rows,
+    glm5_layer_back_compile,
+    glm5_layer_back_decode,
+    glm5_layer_compile,
+    glm5_layer_decode,
     prepare_glm5_attention,
+    prepare_glm5_ffn,
     prepare_glm5_index_front,
     prepare_glm5_index_select,
+    prepare_glm5_layer,
+    prepare_glm5_layer_back,
 )
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError
@@ -157,13 +174,39 @@ def takes_launch(rows: int, ctx: ForwardContext, served: tuple[int, ...]) -> boo
     return ctx.forward_mode.is_decode() and rows in served
 
 
-def rows_by_launch(served: dict[str, tuple[int, ...]]) -> dict[str, tuple[int, ...]]:
-    """The rows at which each kind of launch runs, by ``Glm5Part.part``, from the
-    rows that each serves. The launch that also selects runs instead of the
-    front alone."""
-    select = served["index_select"]
-    front = tuple(rows for rows in served["index_front"] if rows not in select)
-    return served | {"index_front": front}
+def rows_by_launch(
+    layers: dict[str, tuple[int, ...]], served: dict[str, tuple[int, ...]]
+) -> dict[str, tuple[int, ...]]:
+    """The rows at which each kind of launch runs in some layer, by
+    ``Glm5Part.part``. A joined launch runs instead of its parts wherever it
+    serves the layer.
+
+    Args:
+        layers: The layers that each kind of launch can serve.
+        served: The rows at which it serves them.
+    """
+    index = {*served["index_front"], *served["index_select"]}
+    # The launch from the core on takes a front's rows.
+    back = tuple(rows for rows in served["layer_back"] if rows in index)
+    joined = dict.fromkeys(layers["layer"], served["layer"])
+    joined |= dict.fromkeys(layers["layer_back"], back)
+    selected = dict.fromkeys(layers["index_select"], served["index_select"])
+
+    def alone(part: str, instead: dict[int, tuple[int, ...]]) -> tuple[int, ...]:
+        return tuple(
+            rows
+            for rows in served[part]
+            if any(rows not in instead.get(layer, ()) for layer in layers[part])
+        )
+
+    return {
+        "attention": alone("attention", joined),
+        "index_front": alone("index_front", selected),
+        "index_select": served["index_select"],
+        "ffn": alone("ffn", joined),
+        "layer": served["layer"],
+        "layer_back": back,
+    }
 
 
 def launched_attention_layers(config) -> tuple[int, ...]:
@@ -191,6 +234,12 @@ def launched_front_layers(config) -> tuple[int, ...]:
         for layer in range(config.num_hidden_layers)
         if not glm_dsa_skip_indexer_topk(config, layer)
     )
+
+
+def launched_ffn_layers(layers: LayerMap[int, torch.nn.Module]) -> tuple[int, ...]:
+    """The ids of the decoder ``layers`` whose FFN part launches: the MoE
+    layers."""
+    return tuple(layer_id for layer_id, layer in layers.items() if layer.is_moe_layer)
 
 
 class Glm5PartLaunches:
@@ -284,6 +333,22 @@ class Glm5PartLaunches:
         return torch.zeros(rows, hidden_size, dtype=torch.bfloat16, device=device)
 
 
+class Glm5FfnLaunches(Glm5PartLaunches):
+    """The FFN launches of the MoE layers."""
+
+    def run(self, layer_id: int, a: torch.Tensor) -> torch.Tensor:
+        """Launch layer ``layer_id``'s FFN part from the complete rows ``a``
+        after its attention. The returned rows are valid until the next FFN
+        launch."""
+        part, rows = self.layers[layer_id], a.shape[0]
+        out = self.out[:rows]
+        self.before_first(
+            layer_id, rows, (), partial(glm5_ffn_compile, part, self.state, rows)
+        )
+        glm5_ffn_decode(part, self.state, a, out)
+        return out
+
+
 def latent_write_target(attn, ctx: ForwardContext, rows: int) -> LatentKVCache:
     """The latent cache of the layer of ``attn`` and the slots that a decode
     step of ``rows`` rows writes, as the regular decode writes them
@@ -344,6 +409,23 @@ def attention_inputs(
         selected_counts=counts,
         positions=rotary.positions,
         cos_sin=rotary.cos_sin_cache,
+    )
+
+
+def core_inputs(
+    attn, front: Glm5IndexFrontOutputs, ctx: ForwardContext
+) -> Glm5CoreInputs:
+    """The query, cache and slots of a decode step's launch from the sparse
+    core on in the layer of ``attn``, after its index front and selection."""
+    rows = front.query.shape[0]
+    cache = latent_write_target(attn, ctx, rows)
+    selected, counts = selected_slots(attn, ctx, rows)
+    return Glm5CoreInputs(
+        query=front.query,
+        kv_cache=cache.kv_cache.view(-1, cache.kv_cache.shape[-1]),
+        write_slots=cache.slots,
+        selected=selected,
+        selected_counts=counts,
     )
 
 
@@ -464,6 +546,8 @@ class Glm5IndexSelectLaunches(Glm5IndexFrontLaunches):
 class Glm5AttentionLaunches(Glm5PartLaunches):
     """The attention launches of the layers with a shared selection."""
 
+    decode, compile_only = glm5_attention_decode, glm5_attention_compile
+
     def run(
         self,
         layer_id: int,
@@ -482,9 +566,43 @@ class Glm5AttentionLaunches(Glm5PartLaunches):
             layer_id,
             x.shape[0],
             (inputs.kv_cache,),
-            partial(glm5_attention_compile, *operands),
+            partial(type(self).compile_only, *operands),
         )
-        glm5_attention_decode(*operands)
+        type(self).decode(*operands)
+        return out
+
+
+class Glm5LayerLaunches(Glm5AttentionLaunches):
+    """The launches of whole MoE layers with a shared selection."""
+
+    decode, compile_only = glm5_layer_decode, glm5_layer_compile
+
+
+class Glm5LayerBackLaunches(Glm5PartLaunches):
+    """The launches from the sparse core on of the MoE layers that select their
+    own slots."""
+
+    def run(
+        self,
+        layer_id: int,
+        attn,
+        front: Glm5IndexFrontOutputs,
+        x: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
+        """Launch the rest of layer ``layer_id`` after its index front and the
+        selection. ``x``: the complete rows that the front took. The returned
+        rows are valid until the next of these launches."""
+        part, out = self.layers[layer_id], self.out[: x.shape[0]]
+        inputs = core_inputs(attn, front, ctx)
+        operands = part, self.state, inputs, x, out
+        self.before_first(
+            layer_id,
+            x.shape[0],
+            (inputs.kv_cache,),
+            partial(glm5_layer_back_compile, *operands),
+        )
+        glm5_layer_back_decode(*operands)
         return out
 
 
@@ -497,6 +615,7 @@ class Glm5Monokernel:
             layer class.
         attention_layers: The layers whose attention part launches.
         front_layers: The layers whose index front launches.
+        ffn_layers: The layers whose FFN part launches.
         mapping: The parallel mapping: attention TP, MoE TP and dense TP must
             be one group of whole rows, with MoE EP 1, no attention DP, KV or
             query parallelism, and one pipeline stage.
@@ -512,6 +631,7 @@ class Glm5Monokernel:
         *,
         attention_layers: tuple[int, ...],
         front_layers: tuple[int, ...],
+        ffn_layers: tuple[int, ...],
         mapping,
         tokens_per_request: int,
     ) -> None:
@@ -554,6 +674,7 @@ class Glm5Monokernel:
         self.layers = layers
         self.attention_layers = attention_layers
         self.front_layers = front_layers
+        self.ffn_layers = ffn_layers
         self.mapping = mapping
         self.tokens_per_request = tokens_per_request
         # Set by pack(); None for launches that no layer runs.
@@ -561,6 +682,10 @@ class Glm5Monokernel:
         self.front: Glm5IndexFrontLaunches | None = None
         # The index front and the selection in one launch.
         self.select: Glm5IndexSelectLaunches | None = None
+        self.ffn: Glm5FfnLaunches | None = None
+        # Of two parts at once.
+        self.layer: Glm5LayerLaunches | None = None
+        self.layer_back: Glm5LayerBackLaunches | None = None
         # Set by prepare_communication(): each part's words, if it has any, and
         # the group's heap bases.
         self.heap_words: dict[str, torch.Tensor] = {}
@@ -645,6 +770,35 @@ class Glm5Monokernel:
             front=front, softmax_scale=indexer.weights_softmax_scale
         )
 
+    def _pack_ffn(self, layer) -> Glm5Part:
+        """Raises ValueError or NoKernelFoundError when no launch serves it."""
+        config = self.config
+        mlp = layer.mlp
+        if not mlp.shared_expert_fused:
+            raise ValueError("the shared expert does not run in the routed launch")
+        if mlp.gate.float32_logits:
+            raise ValueError("the router keeps FP32 logits")
+        if mlp.topk.simulate_routing:
+            raise ValueError("the router simulates its routing")
+        swiglu = mlp.experts.swiglu_arg
+        return prepare_glm5_ffn(
+            norm=layer.post_attention_layernorm.weight,
+            gate=mlp.gate.weight,
+            bias=mlp.gate.e_score_correction_bias,
+            experts=mlp.experts,
+            constants={
+                "norm_eps": layer.post_attention_layernorm.variance_epsilon,
+                "routed_scale": config.routed_scaling_factor,
+                "top_k": config.num_experts_per_tok,
+                "n_group": config.n_group,
+                "topk_group": config.topk_group,
+                "norm_topk_prob": config.norm_topk_prob,
+                "scoring_func": config.scoring_func,
+                "swiglu_limit": None if swiglu is None else swiglu.limit,
+            },
+            world=self.mapping.attn.tp_size,
+        )
+
     def served_rows(
         self, part: str, requests: tuple[int, ...] | None
     ) -> tuple[int, ...]:
@@ -675,10 +829,10 @@ class Glm5Monokernel:
         return parts
 
     def pack(self) -> None:
-        """Pack the launched parts from the loaded weights, an index front and
-        its selection as one where a launch serves both. The kernels' row counts
-        for this number of ranks decide which parts launch; the regular kernels
-        run the others. Reserve the launches' words on the Iris heap, which does not
+        """Pack the launched parts from the loaded weights, and join two parts
+        of a layer where a launch serves both. The kernels' row counts for this
+        number of ranks decide which parts launch; the regular kernels run the
+        others. Reserve the launches' words on the Iris heap, which does not
         grow once it exists.
 
         Raises:
@@ -700,6 +854,9 @@ class Glm5Monokernel:
             )
         requests = graph_requests()
         shared, selecting = self.attention_layers, self.front_layers
+        moe = self.ffn_layers
+        whole = tuple(layer for layer in shared if layer in moe)
+        back = tuple(layer for layer in selecting if layer in moe)
         # The layers that each kind of launch can serve. The joined launch keeps
         # the slots in its own order, so with --dsa-slot-order sorted the front
         # launches alone and the regular top-k follows it.
@@ -708,6 +865,9 @@ class Glm5Monokernel:
             "attention": shared,
             "index_front": selecting,
             "index_select": () if ordered else selecting,
+            "ffn": moe,
+            "layer": whole,
+            "layer_back": back,
         }
         rows = {
             part: self.served_rows(part, requests) if layers[part] else ()
@@ -726,16 +886,33 @@ class Glm5Monokernel:
             logger.info(
                 f"Decode monokernel: no GLM-5.3 {', '.join(none)} launch {steps}"
             )
-        rows = rows_by_launch(rows)
+        rows = rows_by_launch(layers, rows)
+
+        def needed(*kinds: str) -> tuple[int, ...]:
+            """The layers that some launch of ``kinds`` serves."""
+            return tuple(
+                sorted({i for kind in kinds if rows[kind] for i in layers[kind]})
+            )
+
+        attention = self._pack_part(
+            "attention",
+            needed("attention", "layer", "layer_back"),
+            self._pack_attention,
+        )
+        front = self._pack_part(
+            "index front",
+            needed("index_front", "index_select"),
+            self._pack_index_front,
+        )
+        ffn = self._pack_part(
+            "FFN", needed("ffn", "layer", "layer_back"), self._pack_ffn
+        )
         cpu_group = pg_manager.get_process_group("gloo", self.mapping.attn.tp_group)
         if rows["attention"]:
             self.attention = Glm5AttentionLaunches(
-                self._pack_part("attention", shared, self._pack_attention),
-                rows["attention"],
-                cpu_group,
+                {i: attention[i] for i in shared}, rows["attention"], cpu_group
             )
-        if rows["index_front"] or rows["index_select"]:
-            front = self._pack_part("index front", selecting, self._pack_index_front)
+        if front:
             heads = self.layers[selecting[0]].self_attn.num_local_heads
         if rows["index_front"]:
             self.front = Glm5IndexFrontLaunches(
@@ -748,6 +925,26 @@ class Glm5Monokernel:
                 cpu_group,
                 heads,
             )
+        if rows["ffn"]:
+            self.ffn = Glm5FfnLaunches(ffn, rows["ffn"], cpu_group)
+        if rows["layer"]:
+            self.layer = Glm5LayerLaunches(
+                {
+                    i: prepare_glm5_layer(attention=attention[i], ffn=ffn[i])
+                    for i in whole
+                },
+                rows["layer"],
+                cpu_group,
+            )
+        if rows["layer_back"]:
+            self.layer_back = Glm5LayerBackLaunches(
+                {
+                    i: prepare_glm5_layer_back(attention=attention[i], ffn=ffn[i])
+                    for i in back
+                },
+                rows["layer_back"],
+                cpu_group,
+            )
         for part in self.launches():
             words = part.sample.sizes.heap_words
             if words:
@@ -758,7 +955,14 @@ class Glm5Monokernel:
 
     def launches(self) -> tuple[Glm5PartLaunches, ...]:
         """The launches that some layer runs."""
-        parts = (self.attention, self.front, self.select)
+        parts = (
+            self.attention,
+            self.front,
+            self.select,
+            self.ffn,
+            self.layer,
+            self.layer_back,
+        )
         return tuple(part for part in parts if part is not None)
 
     def prepare_communication(self, device: torch.device) -> None:
@@ -803,6 +1007,9 @@ class Glm5Monokernel:
                     self.config.hidden_size,
                     device,
                 )
+        if self.ffn is not None:
+            for layer_id in self.ffn.layers:
+                self.layers[layer_id].ffn_launches = self.ffn
         if self.attention is not None:
             for layer_id in self.attention.layers:
                 self.layers[layer_id].attention_launches = self.attention
@@ -812,6 +1019,12 @@ class Glm5Monokernel:
         if self.select is not None:
             for layer_id in self.select.layers:
                 self.layers[layer_id].select_launches = self.select
+        if self.layer is not None:
+            for layer_id in self.layer.layers:
+                self.layers[layer_id].layer_launches = self.layer
+        if self.layer_back is not None:
+            for layer_id in self.layer_back.layers:
+                self.layers[layer_id].back_launches = self.layer_back
         for part in self.launches():
             logger.info(
                 f"Decode monokernel: GLM-5.3 {part.sample.part} launches for "
@@ -832,6 +1045,31 @@ class Glm5MonokernelLayer:
         self.attention_launches: Glm5AttentionLaunches | None = None
         self.front_launches: Glm5IndexFrontLaunches | None = None
         self.select_launches: Glm5IndexSelectLaunches | None = None
+        self.ffn_launches: Glm5FfnLaunches | None = None
+        self.layer_launches: Glm5LayerLaunches | None = None
+        self.back_launches: Glm5LayerBackLaunches | None = None
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        residual: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # A layer has at most one of the two joined launches.
+        joined = self.layer_launches or self.back_launches
+        if joined is None or not joined.serves(positions.shape[-1], ctx):
+            return super().forward(
+                positions, hidden_states, ctx, residual, aux_hidden_states
+            )
+        x = self._layer_input(hidden_states, residual, ctx, aux_hidden_states)
+        attn = self.self_attn
+        if self.back_launches is None:
+            return joined.run(self.layer_id, attn, x, positions, ctx), None
+        launches = self._index_launches(positions.shape[-1], ctx)
+        front = launches.run(self.layer_id, attn, x, positions, ctx)
+        return joined.run(self.layer_id, attn, front, x, ctx), None
 
     def _index_launches(
         self, rows: int, ctx: ForwardContext
@@ -888,6 +1126,14 @@ class Glm5MonokernelLayer:
         residual: torch.Tensor | None,
         ctx: ForwardContext,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        launches = self.ffn_launches
+        if launches is not None and launches.serves(hidden_states.shape[0], ctx):
+            if residual is not None:
+                # After a regular attention, as in attend().
+                _, hidden_states = self.comm_manager.post_attn_reduce_norm(
+                    hidden_states, residual, ctx
+                )
+            return launches.run(self.layer_id, hidden_states), None
         if residual is None:
             # After an attention launch: the rows only need their norm.
             normed = self.post_attention_layernorm(hidden_states)
@@ -900,16 +1146,21 @@ class Glm5MonokernelLayer:
 
 __all__ = [
     "Glm5AttentionLaunches",
+    "Glm5FfnLaunches",
     "Glm5IndexFrontLaunches",
     "Glm5IndexSelectLaunches",
+    "Glm5LayerBackLaunches",
+    "Glm5LayerLaunches",
     "Glm5Monokernel",
     "Glm5MonokernelLayer",
     "Glm5PartLaunches",
     "attention_inputs",
+    "core_inputs",
     "graph_requests",
     "index_front_inputs",
     "index_select_inputs",
     "launched_attention_layers",
+    "launched_ffn_layers",
     "launched_front_layers",
     "rows_by_launch",
     "takes_launch",

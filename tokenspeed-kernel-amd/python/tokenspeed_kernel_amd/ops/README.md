@@ -2367,8 +2367,9 @@ Recovery, each in its own function:
 `gluon_glm5_index_topk_gfx950` (`monokernel/glm5/index_topk.py`) scores and
 selects GLM-5.3's decode top-2048 in one launch, for one or two requests of 1-6
 rows. `launch_dsa_decode_topk_gfx950` takes it when the shapes and formats fit
-(`fits_index_topk`), and the scorer with its selection launches otherwise. The
-stages are written so that a layer launch can host them.
+(`fits_index_topk`) and the slot order is `selection`, and the scorer with its
+selection launches otherwise. The stages are written so that a layer launch can
+host them.
 
 #### Contract
 
@@ -2444,10 +2445,9 @@ above and the core follow as launches of their own.
 
 #### Contract
 
-- **Input**: complete BF16 rows before the input norm, at most 12. The tests
-  cover 4, 6, 8 and 12, as one request or two, and 12 as three. Lengths, slots,
-  positions and pool sizes are runtime values. The work depends on the number of
-  rows alone, so two requests may have any two lengths.
+- **Input**: complete BF16 rows before the input norm, at most 12. Lengths,
+  slots, positions and pool sizes are runtime values. The work depends on the
+  number of rows alone, so two requests may have any two lengths.
 - **Outputs for the selection**: the index queries, E4M3 with an FP32 scale a
   head, and the BF16 head weights, contiguous.
 - **Output for the core**: the absorbed query, E4M3 `[rows, heads, 576]`.
@@ -2494,7 +2494,8 @@ other way round: the score tasks wait for `iqb`, so the key's stages move to
 `gluon_glm5_index_select_gfx950` (`monokernel/glm5/index_select.py`) is the
 front above and the one-launch top-k in a single launch, for the shapes that
 the top-k serves: one or two requests of 1-6 rows. The sparse core follows as a
-launch of its own. More requests take the front and the regular selection.
+launch of its own. More requests, and the slot order `sorted`, take the front
+and the regular selection.
 
 #### Contract
 

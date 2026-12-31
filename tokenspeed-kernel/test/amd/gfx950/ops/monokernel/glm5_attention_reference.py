@@ -299,6 +299,13 @@ class Launcher:
             self.words = heap.zeros((n,), dtype=torch.int64)
             self.bases = group.bases
         self.table = rotary_table(self.device)
+        if group is not None:
+            n_back = attn_words.buffer_words(attn_layer.back_plan(d, 4, 4))
+            self.back = (
+                torch.zeros(n_back, **kw),
+                heap.zeros((n,), dtype=torch.int64),
+                torch.zeros_like(self.counts),
+            )
 
     def plan(self, rows: int, chain: int):
         plan = attn_layer.attn_plan(self.dims, rows, chain)
@@ -344,6 +351,19 @@ class Launcher:
             input_eps=INPUT_EPS,
             latent_eps=LATENT_EPS,
         )  # fmt: skip
+
+    def launch_back(self, layer: Layer, batch: Batch, query, cache, out) -> None:
+        """Issue one launch from the core on."""
+        core = (
+            cache, batch.slots, batch.lens, batch.locs, layer.w_vc, layer.qkv[0],
+        )  # fmt: skip
+        attn_layer.launch_gluon_glm5_attn_back_gfx950(
+            attn_layer.back_plan(self.dims, batch.rows, batch.chain),
+            (*self.back, self.bases, query, core, (batch.x, *layer.o, out)),
+            None,
+            rank=self.rank,
+            softmax_scale=SCALE,
+        )
 
     def _words(self, plan):
         """The payloads of the last launch's words, by region."""
