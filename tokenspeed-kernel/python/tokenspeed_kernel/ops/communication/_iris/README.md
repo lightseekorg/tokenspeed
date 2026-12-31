@@ -268,20 +268,35 @@ waits", lists the regions; the state raises on a write that breaks it). The
 residual boundary writes the next layer's input rows straight into the row
 gather's pull scratch with write-through stores, so the gather skips its
 staging copy and release. Startup compiles these exit-free variants
-(`warmup_owned_exit_free`), since decode capture may not reach the owned-row
+(`warmup_owned_rows`), since decode capture may not reach the owned-row
 window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
 column-split intermediate exchange and each forward's last gather keep their
 exit waits.
 
-The MoE input gather copies a 2048-byte packet tile with two 64-lane
+On gfx950, the four-rank fused top-k gather takes priority for eligible
+owned batches up to 512 rows. For other owned batches with prequantized
+MXFP4 experts, `gluon_rmsnorm_mxfp4_packet_gfx950` normalizes
+each owner's 4096 BF16 features and quantizes them directly into the Iris
+packet. One workgroup writes 2048 E2M1 bytes, 128 E8M0 scales in group
+order, eight int32 expert IDs and eight FP32 weights. It zeroes padding on
+the last rank. Both producers use the same RMSNorm and MXFP4 quantizer.
+The gather restores the CDNA4 scale layout at the destination.
+
+The write-through producer saves a packing launch and a round trip through
+local quantized tensors. The gather waits at entry. Its exit wait or the
+following expert collective closes the packet before the post-expert
+projection reuses its storage. Unquantized BF16 inputs keep the separate
+packer.
+
+The separate MoE input gather copies a 2048-byte packet tile with two 64-lane
 subgroups at 16 bytes per lane on TP4 and for TP8 MXFP4. TP8 BF16 retains
 four subgroups. Both launches use the same packet layout and peer waits.
 
 Two launches fuse the row-local work of an owned-row layer with the gather
 behind it, with the same bits as the separate kernels:
 
-- **MoE input gather, up to 128 rows a rank:** RMSNorm, MXFP4 quantization and
-  top-k of the owned rows, then the packet gather. It replaces four launches.
+- **MoE input gather, four ranks with up to 128 rows a rank:** RMSNorm, MXFP4 quantization and
+  top-k of the owned rows, then the packet gather.
 - **MLP boundary and row gather, up to 64 rows a rank:** post-norm, gated
   residual and the next layer's pre-norm, then the gather of its input rows.
 

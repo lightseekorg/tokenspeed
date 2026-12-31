@@ -2696,6 +2696,16 @@ class MuseSparkMoE(nn.Module):
             bias_space="score",
         )
 
+    def _owned_packet_norm(self) -> tuple[torch.Tensor, float, float] | None:
+        """Select the packet producer when top-k runs separately."""
+        if (
+            self.expert_quant_kind == "mxfp4"
+            and self.experts.supports_prequantized_input
+        ):
+            norm = self.pre_expert_norm
+            return norm.weight, norm.eps, norm.weight_offset
+        return None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2729,6 +2739,7 @@ class MuseSparkMoE(nn.Module):
                 max_num_tokens_per_gpu,
                 owned_global_rows,
             )
+        packet_norm = None
         routed = (
             self._route_and_quantize_inputs(hidden_states, router_input, decode)
             if owned_global_rows is None
@@ -2777,20 +2788,13 @@ class MuseSparkMoE(nn.Module):
                         # One launch normalizes, quantizes, selects the experts
                         # and gathers the rows after the router.
                         fused_owned_gather = True
-                        compressed_quantized = None
-                    elif (
-                        self.expert_quant_kind == "mxfp4"
-                        and self.experts.supports_prequantized_input
-                    ):
-                        compressed_quantized = rmsnorm_mxfp4_quant(
-                            compressed,
-                            norm_weight,
-                            self.pre_expert_norm.eps,
-                            self.pre_expert_norm.weight_offset,
-                        )
                     else:
-                        compressed = self.pre_expert_norm(compressed, compressed.dtype)
-                        compressed_quantized = None
+                        packet_norm = self._owned_packet_norm()
+                        if packet_norm is None:
+                            compressed = self.pre_expert_norm(
+                                compressed, compressed.dtype
+                            )
+                    compressed_quantized = None
                 elif (
                     self.expert_quant_kind == "mxfp4"
                     and self.experts.supports_prequantized_input
@@ -2868,20 +2872,15 @@ class MuseSparkMoE(nn.Module):
                     )
                 )
             else:
-                expert_input = (
-                    compressed_quantized
-                    if compressed_quantized is not None
-                    else compressed
-                )
                 compressed, topk_ids, topk_weights = iris.gather_owned_moe_inputs(
-                    expert_input,
+                    compressed,
                     topk_ids,
                     topk_weights,
                     owned_global_rows,
                     valid_rows,
                     exit_wait=exit_wait,
+                    packet_norm=packet_norm,
                 )
-            compressed_quantized = None
             router_logits = None
         combined = self._experts_combined(
             (
@@ -4506,6 +4505,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         # few rows (MuseSparkMoE's gather, RMSNorm and top-k path); compile
         # that launch for every row count it serves, once a weight shape.
         router_mm_shapes = set()
+        packet_norm = None
         for layer in self.model.layers:
             mlp = layer.mlp
             projection = mlp.pre_expert_proj
@@ -4515,6 +4515,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 or projection.workspace is None
             ):
                 continue
+            if packet_norm is None:
+                packet_norm = mlp._owned_packet_norm()
             weight = projection._local_weight()
             shape = (
                 tuple(mlp.gate.weight.shape),
@@ -4555,10 +4557,10 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             and owned_rows in (16384, 24576)
         ):
             _prepare_expert_return(self.model.layers, state, group, owned_rows)
+        state.warmup_owned_rows(packet_norm=packet_norm)
         if state.can_skip_owned_exit_waits(MUSE_OWNED_ROWS_MIN_TOKENS):
             # Only decode layers in the owned-row window skip their exit
             # waits, and decode capture may not reach that window.
-            state.warmup_owned_exit_free()
             layers = self.model.layers
             _warm_exit_free_boundaries(
                 [
