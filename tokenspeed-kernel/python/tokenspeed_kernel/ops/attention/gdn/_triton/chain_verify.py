@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 import torch
-from tokenspeed_kernel._triton import TensorDescriptor, tl, triton
+from tokenspeed_kernel._triton import _IS_PPU, TensorDescriptor, tl, triton
 from tokenspeed_kernel.ops.attention.gdn import (
     GDN_CHAIN_VERIFY_MAX_TOKENS,
     GdnRetainedReplay,
@@ -43,9 +43,9 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enable
 
 
 @triton.jit
-def _window_matmul(x, y, BS: tl.constexpr, MIN_DOT_K: tl.constexpr):
-    """FP32 tile products: a dot where supported, in-order outer products below."""
-    if BS >= MIN_DOT_K:
+def _window_matmul(x, y, BS: tl.constexpr):
+    """``x @ y`` of fp32 tiles: a dot from 8 rows, in-order outer products below."""
+    if BS >= 8:
         out = tl.dot(x, y, input_precision="ieee")
     else:
         cols = tl.arange(0, BS)
@@ -237,7 +237,6 @@ def gdn_chain_verify_kernel(
     stride_b_t,
     stride_h0,
     h0_desc,
-    meta,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -245,7 +244,6 @@ def gdn_chain_verify_kernel(
     BV: tl.constexpr,
     BS: tl.constexpr,
     LOG2_BS: tl.constexpr,
-    WINDOW_DOT_MIN_K: tl.constexpr,
     BK: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -301,11 +299,7 @@ def gdn_chain_verify_kernel(
     p_k = k + rows[:, None] * stride_k_t + i_h * K
     r_q = tl.where(valid, scale, 0.0)
     r_k = tl.where(valid, 1.0, 0.0)
-    if meta is not None:
-        base = meta + (i_n * H + i_h) * (BS * BS * 2 + BS * 2)
-        r_q = tl.load(base + 2 * BS * BS + nodes)
-        r_k = tl.load(base + 2 * BS * BS + BS + nodes)
-    elif USE_QK_L2NORM_IN_KERNEL:
+    if USE_QK_L2NORM_IN_KERNEL:
         sq_q = tl.zeros([BS], dtype=tl.float32)
         sq_k = tl.zeros([BS], dtype=tl.float32)
         for kc in tl.static_range(0, K, BK):
@@ -333,13 +327,8 @@ def gdn_chain_verify_kernel(
         gram = tl.zeros((2 * BS, BS), tl.float32)
         dense_products = tl.zeros((BV, 2 * BS), tl.float32)
     else:
-        if meta is None:
-            kk = tl.zeros((BS, BS), tl.float32)
-            qk = tl.zeros((BS, BS), tl.float32)
-        else:
-            matrix = nodes[:, None] * BS + nodes[None, :]
-            kk = tl.load(base + matrix)
-            qk = tl.load(base + BS * BS + matrix)
+        kk = tl.zeros((BS, BS), tl.float32)
+        qk = tl.zeros((BS, BS), tl.float32)
         hkT = tl.zeros((BV, BS), tl.float32)
         hqT = tl.zeros((BV, BS), tl.float32)
     if HAS_RETAINED:
@@ -427,12 +416,11 @@ def gdn_chain_verify_kernel(
             c_kr = (c_kf - c_k.to(tl.float32)).to(h0.dtype.element_ty)
             c_kT = tl.trans(c_k)
             c_krT = tl.trans(c_kr)
-            if meta is None:
-                kk += tl.dot(c_k, c_kT)
-                kk += tl.dot(c_k, c_krT)
-                kk += tl.dot(c_kr, c_kT)
-                qk += tl.dot(c_q, c_kT)
-                qk += tl.dot(c_q, c_krT)
+            kk += tl.dot(c_k, c_kT)
+            kk += tl.dot(c_k, c_krT)
+            kk += tl.dot(c_kr, c_kT)
+            qk += tl.dot(c_q, c_kT)
+            qk += tl.dot(c_q, c_krT)
             hkT += tl.dot(c_h, c_kT)
             hkT += tl.dot(c_h, c_krT)
             hqT += tl.dot(c_h, tl.trans(c_q))
@@ -537,9 +525,7 @@ def gdn_chain_verify_kernel(
         path_gates = tl.where(anc, b_g[None, :], 0.0)
         gate = tl.sum(path_gates, 1)
         # Each segment sums its own gates; a difference of prefix sums would cancel an extreme gate.
-        segment = _window_matmul(
-            path_gates, tl.trans(tl.where(anc, 0.0, 1.0)), BS, WINDOW_DOT_MIN_K
-        )
+        segment = _window_matmul(path_gates, tl.trans(tl.where(anc, 0.0, 1.0)), BS)
         decay = tl.where(anc, tl.exp(segment), 0.0)
         m = tl.where(
             anc & (nodes[:, None] != nodes[None, :]), b_beta[:, None] * decay * kk, 0.0
@@ -549,18 +535,14 @@ def gdn_chain_verify_kernel(
         inv = (block == 0).to(tl.float32) - tl.where(block == 1, m, 0.0)
         for level in tl.static_range(1, LOG2_BS):
             c = tl.where((block >> level) == 1, m, 0.0)
-            inv -= _window_matmul(
-                inv, _window_matmul(c, inv, BS, WINDOW_DOT_MIN_K), BS, WINDOW_DOT_MIN_K
-            )
+            inv -= _window_matmul(inv, _window_matmul(c, inv, BS), BS)
 
         decay_h0 = tl.exp(gate)[None, :]
         # A vanished decay drops the h0 terms even where an extreme state overflowed them.
         hkT = tl.where(decay_h0 > 0, decay_h0 * hkT, 0.0)
         hqT = tl.where(decay_h0 > 0, decay_h0 * hqT, 0.0)
-        uT = _window_matmul(
-            b_beta[None, :] * (b_vT - hkT), tl.trans(inv), BS, WINDOW_DOT_MIN_K
-        )
-        b_oT = hqT + _window_matmul(uT, tl.trans(decay * qk), BS, WINDOW_DOT_MIN_K)
+        uT = _window_matmul(b_beta[None, :] * (b_vT - hkT), tl.trans(inv), BS)
+        b_oT = hqT + _window_matmul(uT, tl.trans(decay * qk), BS)
     if HAS_RETAINED:
         tl.store(
             candidates[None, :] + H * K + i_hv * V + o_v[:, None],
@@ -703,21 +685,33 @@ def launch_gdn_chain_verify(
         )
     if scale is None:
         scale = K**-0.5
+    if _IS_PPU and retained is None:
+        from tokenspeed_kernel_ppu.ops.attention.gdn import chain_verify
+
+        block_rows = _row_bucket(T)
+        return chain_verify.launch_gdn_chain_verify(
+            (q, k, v, a, b, A_log, dt_bias),
+            initial_state,
+            initial_state_indices,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+            tiers=_CHAIN_VERIFY_LAUNCH_TIERS[block_rows],
+            block_rows=block_rows,
+            enable_pdl=pdl_enabled(),
+            warming=is_warming_up(),
+        )
     # Two K16 stages keep the FP32 projection fragments in registers.
     if initial_state.dtype == torch.float32:
         cfg = dict(block_v=64, nk=K // 16, num_warps=1, num_stages=2)
     else:
         cfg = gdn_chain_verify_launch(B, HV, T)
     nk = cfg["nk"]
+    BV = min(cfg["block_v"], V)
     BS = _row_bucket(T)
-    platform = current_platform()
-    # Splitting the 128-wide state improves PPU occupancy for short chains.
-    # A 256-wide state benefits from the original larger tile.
-    max_block_v = 64 if platform.is_ppu and V == 128 and BS == 4 else V
-    BV = min(cfg["block_v"], max_block_v)
     o = q.new_empty(B, T, HV, V)
     if B == 0:
         return o
+    platform = current_platform()
     use_tma_state = (
         retained is not None
         and BS == 4
@@ -788,8 +782,6 @@ def launch_gdn_chain_verify(
         V=V,
         BS=BS,
         LOG2_BS=BS.bit_length() - 1,
-        # PPU FP32 dot requires a reduction dimension of at least 16.
-        WINDOW_DOT_MIN_K=16 if platform.is_ppu else 8,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
         ENABLE_PDL=enable_pdl,
         HAS_RETAINED=retained is not None,
@@ -798,20 +790,7 @@ def launch_gdn_chain_verify(
         and retained.records.shape[1] > GDN_HISTORY_TILE.value,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
-    # Reuse Q/K products when several value heads or tiles share the same key.
-    warming = is_warming_up() and initial_state.dtype != torch.float32
-    can_share = platform.is_ppu and retained is None and q.dtype == initial_state.dtype
-    shared = can_share and (H < HV or BV < V)
-    if shared or (warming and can_share):
-        from tokenspeed_kernel_ppu.ops.attention.gdn.chain_verify import (
-            gdn_chain_gram_kernel,
-        )
-
-        meta = torch.empty(
-            (B, H, 2 * BS * (BS + 1)), dtype=torch.float32, device=q.device
-        )
-        gram_args = (q, k, meta, T, q.stride(1), k.stride(1), scale, H, K, BS)
-    if warming:
+    if is_warming_up() and initial_state.dtype != torch.float32:
         # Compile every reachable tier using the actual operand types, pointer
         # alignment and strides. Warmup does not launch or touch caller buffers.
         batches = {
@@ -820,20 +799,10 @@ def launch_gdn_chain_verify(
         }
         for batch in gdn_chain_verify_warm_batch_sizes(sorted(batches), HV, T):
             warm_cfg = gdn_chain_verify_launch(batch, HV, T)
-            warm_bv = min(warm_cfg["block_v"], max_block_v)
-            warm_shared = can_share and (H < HV or warm_bv < V)
-            if warm_shared:
-                gdn_chain_gram_kernel.warmup(
-                    *gram_args,
-                    K // warm_cfg["nk"],
-                    use_qk_l2norm,
-                    grid=(B, H),
-                    num_warps=warm_cfg["num_warps"],
-                )
+            warm_bv = min(warm_cfg["block_v"], V)
             gdn_chain_verify_kernel.warmup(
                 *args,
                 state_descriptor(warm_bv, K // warm_cfg["nk"]),
-                meta if warm_shared else None,
                 **common,
                 BV=warm_bv,
                 BK=K // warm_cfg["nk"],
@@ -841,14 +810,9 @@ def launch_gdn_chain_verify(
                 num_stages=warm_cfg["num_stages"],
                 grid=(triton.cdiv(V, warm_bv), B, HV),
             )
-    if shared:
-        gdn_chain_gram_kernel[(B, H)](
-            *gram_args, K // nk, use_qk_l2norm, num_warps=cfg["num_warps"]
-        )
     gdn_chain_verify_kernel[(triton.cdiv(V, BV), B, HV)](
         *args,
         state_descriptor(BV, K // nk),
-        meta if shared else None,
         **common,
         BV=BV,
         BK=K // nk,

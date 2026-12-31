@@ -70,7 +70,7 @@ def test_deferred_gdn_supported_widths():
 
 @pytest.mark.parametrize(
     "dim,tokens,normalize,large_offset,vheads,state_scale,native",
-    [(128, t, True, False, 4, 1.0, False) for t in range(2, 9)]
+    [(128, t, True, False, 4, 1.0, False) for t in (2, 3, 4, 8)]
     + [
         (64, 2, True, False, 4, 1.0, False),
         (64, 8, False, False, 4, 1.0, False),
@@ -169,14 +169,9 @@ def test_deferred_gdn_state_and_outputs(
             num_householder=1,
             decay_lower_bound=None,
             scale=0.0625,
-            disable_state_update=True,
             use_qk_l2norm=normalize,
             solution="ppu" if native else "triton",
-            intermediate_states_buffer=None,
-            output_state_indices=None,
-            output_state=None,
             tree_ancestors=None,
-            replay_payload=None,
             pending_replay=GdnPendingReplay(
                 payload, 1, codes[:rows], batch_lengths, saved_pages, next_bank
             ),

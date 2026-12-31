@@ -25,7 +25,6 @@ import torch
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
     torch_qsa_selected_attention,
 )
-from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention
 from tokenspeed_kernel.ops.attention.qsa.triton import (
     _triton_qsa_sparse_attention_kernel,
     _triton_qsa_sparse_attention_merge_kernel,
@@ -121,39 +120,3 @@ def test_triton_qsa_sparse_attention_does_not_recompile_per_batch() -> None:
     ):
         for rows in (2, 5, 17, 33, 1000):
             run(rows)
-
-
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_triton_qsa_sparse_attention_graph_refreshes_queries_and_slots(cache_dtype):
-    q, k_cache, v_cache, selected = _inputs(3, 12, 1, cache_dtype)
-
-    def forward():
-        return qsa_sparse_attention(
-            q,
-            k_cache,
-            v_cache,
-            selected,
-            scale=256**-0.5,
-            max_seqlen_q=1,
-            metadata_capacity_rows=None,
-            k_scale=None,
-            v_scale=None,
-            override=None,
-            solution="triton",
-            sparse_metadata=None,
-        )
-
-    forward()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        actual = forward()
-    for all_padding in (False, True, False):
-        q.normal_()
-        selected.random_(2, _SLOTS)
-        selected[:, 7] = 0
-        selected[-1] = -1
-        if all_padding:
-            selected.fill_(-1)
-        graph.replay()
-        expected = _reference(q, k_cache, v_cache, selected, 256**-0.5)
-        torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)

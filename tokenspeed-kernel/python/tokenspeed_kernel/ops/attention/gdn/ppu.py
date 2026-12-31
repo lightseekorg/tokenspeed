@@ -20,7 +20,10 @@
 
 """Native PPU deferred GDN verification."""
 
+from functools import partial
+
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -32,50 +35,25 @@ from tokenspeed_kernel.selection import resolve_kernel_override
 from tokenspeed_kernel.signature import format_signatures
 
 
-def probe_hgcc_verify(
-    q,
-    k,
-    v,
-    a,
-    b,
-    A_log,
-    dt_bias,
-    state,
-    indices,
-    pending_replay,
-    *,
-    use_qk_l2norm,
-    solution,
-    override,
-) -> bool | None:
-    """Leave the trait unset when the request bypasses automatic HGCC selection."""
+def deferred_traits(inputs, state, *, use_qk_l2norm, solution, override):
+    """Keep storage eligibility in the selection cache key, except for named overrides."""
     if (
-        q.shape[1] != 4
+        inputs[0].shape[1] != 4
         or not use_qk_l2norm
         or solution not in (None, "ppu")
         or resolve_kernel_override("attention", "gdn_decode_mtp", override) is not None
     ):
-        return None
+        return {}
     from tokenspeed_kernel_ppu.ops.attention.gdn.hgcc_verify import hgcc_library_for
 
-    return (
-        hgcc_library_for(
-            q,
-            k,
-            v,
-            a,
-            b,
-            A_log,
-            dt_bias,
-            state,
-            indices,
-            pending_replay,
-            current_platform(),
-            force=solution == "ppu",
-            warming=is_warming_up(),
-        )
-        is not None
+    library = hgcc_library_for(
+        *inputs,
+        *state,
+        current_platform(),
+        force=solution == "ppu",
+        warming=is_warming_up(),
     )
+    return {"hgcc_ready": library is not None}
 
 
 _PPU = CapabilityRequirement(
@@ -98,130 +76,34 @@ _DEFERRED_TRAITS = {
 }
 
 
-def _check_deferred_chain(
-    pending,
-    *,
-    num_householder,
-    decay_lower_bound,
-    disable_state_update,
-    intermediate_states_buffer,
-    output_state_indices,
-    output_state,
-    tree_ancestors,
-    replay_payload,
-):
-    # Named overrides bypass the registry's platform and trait checks.
-    if (
-        not current_platform().is_ppu
-        or pending is None
-        or num_householder != 1
-        or decay_lower_bound is not None
-        or not disable_state_update
-        or intermediate_states_buffer is not None
-        or output_state_indices is not None
-        or output_state is not None
-        or tree_ancestors is not None
-        or replay_payload is not None
-    ):
-        raise ValueError("deferred replay requires an output-only PPU chain")
-
-
-@register_kernel(
+_verify = partial(
+    ImportRef("tokenspeed_kernel_ppu.ops.attention.gdn", "verify_deferred_chain"),
+    current_platform=current_platform,
+    is_warming_up=is_warming_up,
+)
+_register = partial(
+    register_kernel,
     "attention",
     "gdn_decode_mtp",
-    name="triton_gdn_deferred_mtp",
-    solution="triton",
     capability=_PPU,
     signatures=_BF16_QKV,
+)
+
+triton_gdn_deferred_mtp = _register(
+    name="triton_gdn_deferred_mtp",
+    solution="triton",
     # Keep the ordinary chain first for a solution-wide Triton override.
     priority=Priority.SPECIALIZED,
     traits={**_DEFERRED_TRAITS, "verify_tokens": frozenset(range(2, 9))},
-)
-def triton_gdn_deferred_mtp(
-    q,
-    k,
-    v,
-    *,
-    A_log,
-    a,
-    dt_bias,
-    b,
-    initial_state,
-    initial_state_indices,
-    scale,
-    use_qk_l2norm,
-    pending_replay=None,
-    **controls,
-):
-    _check_deferred_chain(pending_replay, **controls)
-    from tokenspeed_kernel_ppu.ops.attention.gdn.deferred_verify import (
-        launch_gdn_deferred_verify,
-    )
+)(partial(_verify, hgcc=False))
 
-    return launch_gdn_deferred_verify(
-        q,
-        k,
-        v,
-        pending=pending_replay,
-        sm_count=current_platform().sm_count,
-        warmup=is_warming_up(),
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state=initial_state,
-        initial_state_indices=initial_state_indices,
-        scale=scale,
-        use_qk_l2norm=use_qk_l2norm,
-    )
-
-
-@register_kernel(
-    "attention",
-    "gdn_decode_mtp",
+ppu_hgcc_gdn_deferred_mtp = _register(
     name="ppu_hgcc_gdn_deferred_mtp",
     solution="ppu",
-    capability=_PPU,
-    signatures=_BF16_QKV,
     priority=Priority.SPECIALIZED + 3,
     traits={
         **_DEFERRED_TRAITS,
         "problem_filter": frozenset({lambda traits: traits.get("hgcc_ready", False)}),
         "verify_tokens": frozenset({4}),
     },
-)
-def ppu_hgcc_gdn_deferred_mtp(
-    q,
-    k,
-    v,
-    *,
-    A_log,
-    a,
-    dt_bias,
-    b,
-    initial_state,
-    initial_state_indices,
-    scale,
-    use_qk_l2norm,
-    pending_replay=None,
-    **controls,
-):
-    _check_deferred_chain(pending_replay, **controls)
-    if not use_qk_l2norm:
-        raise ValueError("HGCC deferred replay requires QK normalization")
-    from tokenspeed_kernel_ppu.ops.attention.gdn.hgcc_verify import launch_hgcc_verify
-
-    return launch_hgcc_verify(
-        q,
-        k,
-        v,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        initial_state,
-        initial_state_indices,
-        pending_replay,
-        scale,
-        current_platform(),
-    )
+)(partial(_verify, hgcc=True))

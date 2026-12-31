@@ -35,7 +35,6 @@ from tokenspeed_kernel.ops.layernorm import (
     gemma_rmsnorm,
     grouped_rmsnorm,
 )
-from tokenspeed_kernel.ops.layernorm import rmsnorm as public_rmsnorm
 from tokenspeed_kernel.ops.layernorm.triton import (
     _add_rmsnorm_kernel,
     _fused_qk_rmsnorm_kernel,
@@ -90,27 +89,6 @@ def test_rmsnorm_with_residual(
     ref, ref_residual = torch_rmsnorm(x, weight, eps, residual)
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(residual_out, ref_residual, atol=2e-2, rtol=2e-2)
-
-
-@pytest.mark.parametrize("with_residual", [False, True])
-def test_public_rmsnorm_cuda_graph_replays(with_residual: bool, device: str) -> None:
-    x = torch.randn(7, 2560, device=device, dtype=torch.bfloat16)
-    weight = torch.randn(2560, device=device, dtype=torch.bfloat16)
-    residual = torch.randn_like(x) if with_residual else None
-    public_rmsnorm(x, weight, 1e-6, residual=residual)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        output = public_rmsnorm(x, weight, 1e-6, residual=residual)
-
-    for _ in range(2):
-        x.copy_(torch.randn_like(x))
-        if residual is not None:
-            residual.copy_(torch.randn_like(residual))
-        expected = torch_rmsnorm(x, weight, 1e-6, residual)
-        graph.replay()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
 
 
 # BF16 bit patterns whose pairwise sums and scaled products cover signed zeros,

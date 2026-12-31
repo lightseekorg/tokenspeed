@@ -38,7 +38,7 @@ expensive here).
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._triton import gl, gluon, libdevice, tl, triton
+from tokenspeed_kernel._triton import _IS_PPU, gl, gluon, libdevice, tl, triton
 from tokenspeed_kernel.ops.attention.gdn import (
     GDN_CHAIN_VERIFY_CHUNKED_MIN_STATES,
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
@@ -2509,21 +2509,6 @@ def _prefetch_l1_asm(outputs, inputs):
     return "\n".join(f"prefetch.global.L1 [{p}];" for p in ptrs)
 
 
-@gluon.constexpr_function
-def _has_async_load():
-    return hasattr(gl.nvidia.ampere.async_copy, "async_load")
-
-
-@gluon.jit
-def _gdn_stage_async(dst, src, mask, IS_PPU: gl.constexpr):
-    # Older PPU SDKs expose only the original name. Newer Gluon retains
-    # that name as a stub that raises at compile time.
-    if IS_PPU and not _has_async_load():
-        gl.nvidia.ampere.async_copy.async_copy_global_to_shared(dst, src, mask=mask)
-    else:
-        gl.nvidia.ampere.async_copy.async_load(dst, src, mask=mask)
-
-
 @gluon.jit(do_not_specialize=["B", "T", "PAYLOAD_LAYER_STRIDE", "L"])
 def _gdn_replay_commit_ring_kernel(
     payload,
@@ -2551,7 +2536,6 @@ def _gdn_replay_commit_ring_kernel(
     TOKENS_PER_CHUNK: gl.constexpr,
     STAGES: gl.constexpr,
     TILES_ALLOC: gl.constexpr,
-    IS_PPU: gl.constexpr,
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -2633,46 +2617,41 @@ def _gdn_replay_commit_ring_kernel(
                 + (jt % NV) * BV
                 + c_vv[None, :]
             )
-            _gdn_stage_async(
+            gl.nvidia.ampere.async_copy.async_load(
                 values_smem.index(jt),
                 src,
                 mask=(t_v < steps)[:, None] & (c_vv < BV)[None, :],
-                IS_PPU=IS_PPU,
             )
         for s in gl.static_range(STAGES - 1):
             if s < TILES:
-                _gdn_stage_async(
+                gl.nvidia.ampere.async_copy.async_load(
                     ring.index(s),
                     read_base
                     + (first_hv + s // NV) * (V * K)
                     + (s % NV) * (BV * K)
                     + tile_offsets,
                     mask=state_mask,
-                    IS_PPU=IS_PPU,
                 )
             gl.nvidia.ampere.async_copy.commit_group()
 
-        if not IS_PPU:
-            # Warm L1 with the gate rows the per-tile loads below read.
-            pf_layout: gl.constexpr = gl.BlockedLayout(
-                [1], [WARP_SIZE], [gl.num_warps()], [0]
-            )
-            lane = gl.arange(0, 64, layout=pf_layout)
-            tok = gl.minimum(lane // 16, T - 1)
-            li = lane % 16
-            line_off = gl.where(
-                li < 2,
-                i_h * K + li * 64,
-                gl.where(
-                    li < 8,
-                    key_width + first_hv * V + (li - 2) * 64,
-                    gl.where(li < 11, key_width + value_width + (li - 8) * 64, 0),
-                ),
-            )
-            pf_ptrs = (
-                payload + request_base + tok.to(gl.int64) * payload_width + line_off
-            )
-            gl.inline_asm(_prefetch_l1_asm, ("l",), [pf_ptrs], (), is_pure=False)
+        # Warm L1 with the gate rows the per-tile loads below read.
+        pf_layout: gl.constexpr = gl.BlockedLayout(
+            [1], [WARP_SIZE], [gl.num_warps()], [0]
+        )
+        lane = gl.arange(0, 64, layout=pf_layout)
+        tok = gl.minimum(lane // 16, T - 1)
+        li = lane % 16
+        line_off = gl.where(
+            li < 2,
+            i_h * K + li * 64,
+            gl.where(
+                li < 8,
+                key_width + first_hv * V + (li - 2) * 64,
+                gl.where(li < 11, key_width + value_width + (li - 8) * 64, 0),
+            ),
+        )
+        pf_ptrs = payload + request_base + tok.to(gl.int64) * payload_width + line_off
+        gl.inline_asm(_prefetch_l1_asm, ("l",), [pf_ptrs], (), is_pure=False)
 
         # The key head, normalized once with the reference load and arithmetic.
         key_layout: gl.constexpr = gl.BlockedLayout(
@@ -2712,14 +2691,13 @@ def _gdn_replay_commit_ring_kernel(
             gl.barrier()
             jn = j + STAGES - 1
             if jn < TILES:
-                _gdn_stage_async(
+                gl.nvidia.ampere.async_copy.async_load(
                     ring.index(jn % STAGES),
                     read_base
                     + (first_hv + jn // NV) * (V * K)
                     + (jn % NV) * (BV * K)
                     + tile_offsets,
                     mask=state_mask,
-                    IS_PPU=IS_PPU,
                 )
             gl.nvidia.ampere.async_copy.commit_group()
 
@@ -2785,6 +2763,16 @@ def _gdn_replay_commit_ring_kernel(
         gl.barrier()
 
 
+if _IS_PPU:
+    from tokenspeed_kernel_ppu.ops.attention.gdn import replay as _ppu_replay
+
+    _ring_kernel = _ppu_replay.replay_commit_ring_kernel
+    _RING_OPTIONS = _ppu_replay.RING_OPTIONS
+else:
+    _ring_kernel = _gdn_replay_commit_ring_kernel
+    _RING_OPTIONS = {"SPT_K": 8, "maxnreg": 128, "sched4reg": True}
+
+
 def _ring_replay_supported(
     payload: torch.Tensor,
     draft_token_num: int,
@@ -2799,13 +2787,12 @@ def _ring_replay_supported(
     Its cp.async copies move payload value rows and state tiles byte for byte
     into BF16 shared memory, so the payload must be BF16 like the state.
     """
-    platform = current_platform()
-    # A PPU copy group needs a second value tile to pipeline. With just one,
-    # the PPU backend lowers the BF16 async copy to an unsupported 2-byte access.
-    if platform.is_ppu and num_k_heads == num_v_heads and head_v_dim == 64:
-        return False
+    if _IS_PPU:
+        supported = _ppu_replay.can_pipeline(num_k_heads, num_v_heads, head_v_dim)
+    else:
+        supported = current_platform().is_nvidia
     return (
-        (platform.is_nvidia or platform.is_ppu)
+        supported
         and payload.dtype == torch.bfloat16
         and state_dtype == torch.bfloat16
         and head_k_dim == 128
@@ -2916,9 +2903,8 @@ def triton_gdn_replay_commit(
             state_dtype,
         )
     ):
-        is_ppu = current_platform().is_ppu
         group_tiles = (num_v_heads // num_k_heads) * (head_v_dim // 64)
-        _gdn_replay_commit_ring_kernel[
+        _ring_kernel[
             (
                 (
                     accepted_length.numel() * num_k_heads
@@ -2951,14 +2937,11 @@ def triton_gdn_replay_commit(
             ENABLE_PDL=enable_pdl,
             WARP_SIZE=32,
             THREADS_V=4,
-            # Match the per-tile recurrence reduction order on each platform.
-            SPT_K=4 if is_ppu else 8,
             TOKENS_PER_CHUNK=8,
             STAGES=2,
             TILES_ALLOC=triton.next_power_of_2(group_tiles),
             num_warps=4,
-            IS_PPU=is_ppu,
-            **({} if is_ppu else {"maxnreg": 128, "sched4reg": True}),
+            **_RING_OPTIONS,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
         return

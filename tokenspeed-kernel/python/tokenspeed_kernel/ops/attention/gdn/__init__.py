@@ -1588,24 +1588,15 @@ def gdn_decode_mtp(
         validate(pending_replay, q, k, v, a, b, initial_state, initial_state_indices)
         extra["pending_replay"] = pending_replay
         if not retained and current_platform().is_ppu:
-            # Probe actual storage before caching a deferred kernel selection.
-            ready = ppu.probe_hgcc_verify(
-                q,
-                k,
-                v,
-                a,
-                b,
-                A_log,
-                dt_bias,
-                initial_state,
-                initial_state_indices,
-                pending_replay,
-                use_qk_l2norm=use_qk_l2norm,
-                solution=solution,
-                override=override,
+            traits.update(
+                ppu.deferred_traits(
+                    (q, k, v, a, b, A_log, dt_bias),
+                    (initial_state, initial_state_indices, pending_replay),
+                    use_qk_l2norm=use_qk_l2norm,
+                    solution=solution,
+                    override=override,
+                )
             )
-            if ready is not None:
-                traits["hgcc_ready"] = ready
     if output_norm is not None:
         if output_norm.gate.shape != (
             q.shape[0] * q.shape[1],
