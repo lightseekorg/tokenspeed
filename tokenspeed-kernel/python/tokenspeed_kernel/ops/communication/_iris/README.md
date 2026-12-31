@@ -112,6 +112,15 @@ the all-gather slots and applies the boundary, avoiding a separate write
 and read of the reduced tensor. The fused kernel has its own mailboxes
 and per-sender and per-row stage counters.
 
+For Muse's MLP boundary at TP8 (`gemv_all_gather_boundary`), each rank projects
+only its 1,024-column shard of the replicated `[8192, 4096]` post-expert weight
+and gathers the columns through the one-shot Lamport mailbox (sized by
+`lamport_capacity`) fused with the residual update and normalization for up to
+64 rows: 1-8 rows fuse the column GEMV into the senders, 9-32 rows run the
+bitwise column-shard decode GEMM first, and 33-64 rows run `gemm.mm` on the
+column shard (changing the GEMM summation order relative to the replicated
+full-width projection).
+
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
 partials reduce into the bank's own Lamport mailbox, and per-row finishers
@@ -316,18 +325,19 @@ the two-shot window (up to 43 rows). Only a full two-shot heap serves larger
 batches on this path. For rows 44 through 64, it converts negative zero to
 positive zero to match the token-owner gather.
 
-At TP4 with EP4, one launch normalizes and sums each token's local routes and
-reduces the sums across the ranks with a Lamport two-shot. It serves the rows
-past the one-shot window, from 44 through 256 in multiples of 4. Other counts
-keep the separate sum and all-reduce. It adds the ranks in the order of the
-collective it replaces, so the result is the same bit for bit: in pairs like
-the plain two-shot, or in rank order like the pull reduce-scatter for owned
-rows, except that a negative zero from the pull becomes zero here. Its
-mailboxes are separate and take at most 12 MiB on each GPU: three stages of
-both phases for 256 rows. Owned-row layers (from 192 rows) run only
-the reduce-scatter phase and ignore `exit_wait`. The launch pushes its sums
+At TP4 with EP4 and TP8 with EP8, one launch normalizes and sums each token's
+local routes and reduces the sums across the ranks with a Lamport two-shot. At
+TP4 it serves rows past the one-shot window, from 44 through 256 in multiples
+of 4 (at most 12 MiB of separate mailboxes per GPU); at TP8 it serves 24
+through 64 rows in multiples of 8 (at most 3 MiB per GPU). Other counts keep
+the one-shot or separate sum and all-reduce. It adds the ranks in the order of
+the collective it replaces, so the result is the same bit for bit: in pairs
+like the TP4 plain two-shot, or in rank order like the TP8 all-reduce and the
+TP4 pull reduce-scatter for owned rows, except that a negative zero from the
+pull becomes zero here. Owned-row TP4 layers (from 192 rows) run only the
+reduce-scatter phase and ignore `exit_wait`. The launch pushes its sums
 into the peers' mailboxes, so no peer reads its buffers. Every rank owns at
-least one row and returns only after the parts of all three peers have arrived.
+least one row and returns only after the parts of all its peers have arrived.
 A peer sends its part after its earlier launches, so its reads of the MoE-input
 packet have ended by then.
 

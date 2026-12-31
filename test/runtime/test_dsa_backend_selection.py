@@ -1127,24 +1127,28 @@ def test_kvp_history_rows_split_over_the_owners(monkeypatch, is_draft):
 
 
 @pytest.mark.parametrize(
-    "vendor,minimum,core_heads", [("amd", 4096, 96), ("nvidia", 4096, 128)]
+    "vendor,heads,minimum,core_heads",
+    [("amd", 64, 3072, 64), ("amd", 96, 4096, 96), ("nvidia", 96, 4096, 128)],
 )
-def test_row_shard_prefill_cutoff_and_heads(monkeypatch, vendor, minimum, core_heads):
+def test_row_shard_prefill_cutoff_and_heads(
+    monkeypatch, vendor, heads, minimum, core_heads
+):
     from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
     platform = replace(
         current_platform(), vendor=vendor, arch_version=ArchVersion(9, 5)
     )
     monkeypatch.setitem(dsa.global_server_args_dict, "numerics", "auto")
-    leaf, _ = _row_shard_leaf(monkeypatch, platform, heads=96, attn_tp_rank=3)
+    leaf, _ = _row_shard_leaf(monkeypatch, platform, heads=heads, attn_tp_rank=3)
     monkeypatch.setattr(
         dsa,
         "select_kernel",
         lambda *a, **kw: SimpleNamespace(name="gluon_dsa_prefill_gfx950"),
     )
     leaf.configure_runtime(block_granularity=128, virtual_block_count=17, shard_count=1)
+    local = heads // 8
     layer = PagedAttention(
-        12, 576, 0.125, 1, 0, v_head_dim=512, rotary_emb=None, qk_norm=None
+        local, 576, 0.125, 1, 0, v_head_dim=512, rotary_emb=None, qk_norm=None
     )
     cache = torch.empty(64, 576, dtype=torch.bfloat16)
     pool = SimpleNamespace(get_key_buffer=lambda _: cache)
@@ -1163,12 +1167,12 @@ def test_row_shard_prefill_cutoff_and_heads(monkeypatch, vendor, minimum, core_h
 
     monkeypatch.setattr(dsa, "dsa_prefill", core)
 
-    def run(rows, heads, dtype, **overrides):
+    def run(rows, q_heads, dtype, **overrides):
         inputs = dict(
             topk_slots=slots[:rows], topk_lens=lens[:rows], kv_seq_lens=lens[:rows] + 1
         )
         leaf.forward_sparse_prefill(
-            q=torch.empty(1, heads, 576, dtype=dtype).expand(rows, -1, -1),
+            q=torch.empty(1, q_heads, 576, dtype=dtype).expand(rows, -1, -1),
             layer=layer,
             token_to_kv_pool=pool,
             max_seq_len=minimum + 1,
@@ -1177,28 +1181,28 @@ def test_row_shard_prefill_cutoff_and_heads(monkeypatch, vendor, minimum, core_h
 
     for rows in (minimum - 1, minimum, minimum + 1):
         with pytest.raises(_SelectionProbe) as exc:
-            run(rows, 12, torch.bfloat16)
+            run(rows, local, torch.bfloat16)
         expected = (
-            ((rows, 12), 0)
+            ((rows, local), 0)
             if rows < minimum
             else ((minimum // 8, core_heads), 3 * (minimum // 8) + rows - minimum)
         )
         assert exc.value.args == expected
     with pytest.raises(_SelectionProbe) as exc:
-        run(minimum, 96, torch.bfloat16)
-    assert exc.value.args == ((minimum, 96), 0)
+        run(minimum, heads, torch.bfloat16)
+    assert exc.value.args == ((minimum, heads), 0)
     if platform.is_amd:
         with pytest.raises(_SelectionProbe) as exc:
-            run(minimum, 12, torch.float16)
-        assert exc.value.args == ((minimum, 12), 0)
+            run(minimum, local, torch.float16)
+        assert exc.value.args == ((minimum, local), 0)
         with pytest.raises(RuntimeError, match="one length per row"):
-            run(minimum, 12, torch.bfloat16, topk_lens=lens[:minimum, None])
+            run(minimum, local, torch.bfloat16, topk_lens=lens[:minimum, None])
     else:
         rows = dsa._ROW_SHARD_MIN_ROWS
         source = (0, slots[:1].expand(rows, -1), lens[:1].expand(rows), 64)
         assert (
             leaf.forward_row_shard_prefill_pair(
-                q=cache[:12].expand(rows, -1, -1),
+                q=cache[:local].expand(rows, -1, -1),
                 token_to_kv_pool=pool,
                 history=source,
                 window=source,
@@ -1209,7 +1213,7 @@ def test_row_shard_prefill_cutoff_and_heads(monkeypatch, vendor, minimum, core_h
         )
     for key in ("topk_slots", "topk_lens", "kv_seq_lens"):
         with pytest.raises(RuntimeError, match="mismatch"):
-            run(minimum, 12, torch.bfloat16, **{key: lens})
+            run(minimum, local, torch.bfloat16, **{key: lens})
 
 
 def test_gfx950_gathered_history_splits_long_groups_only(monkeypatch):
@@ -1236,7 +1240,7 @@ def test_gfx950_gathered_history_splits_long_groups_only(monkeypatch):
     )
     monkeypatch.setattr(dsa, "dsa_prefill", lambda **kw: "local")
     monkeypatch.setattr(dsa, "_with_local_partial", lambda state, partial: state)
-    minimum = dsa._ROW_SHARD_MIN_ROWS
+    minimum = dsa._GFX950_ROW_SHARD_MIN_ROWS
 
     def run(rows, partial=None):
         slots = torch.zeros(1, 2048, dtype=torch.int32).expand(rows, -1)
@@ -1277,7 +1281,7 @@ def test_gfx950_prefill_pair_matches_local_heads(monkeypatch, kvp):
     from tokenspeed.runtime.layers.attention import prefill_head_exchange as exchange
 
     rows, world, heads = 9, 8, 2
-    monkeypatch.setattr(dsa, "_ROW_SHARD_MIN_ROWS", rows)
+    monkeypatch.setattr(dsa, "_GFX950_ROW_SHARD_MIN_ROWS", rows)
     monkeypatch.setitem(dsa.global_server_args_dict, "numerics", "auto")
     platform = replace(current_platform(), vendor="amd", arch_version=ArchVersion(9, 5))
     gen = torch.Generator().manual_seed(19)

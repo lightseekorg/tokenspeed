@@ -633,6 +633,7 @@ def test_route_tiled_gemms_preserve_route_slots() -> None:
         BLOCK_K=128,
         BLOCK_M=16,
         PREFETCH_TILES=0,
+        CACHE_REPEATED=False,
         EXPERT_START=expert_start,
         NUM_EXPERTS=NUM_EXPERTS,
         MAX_ROWS=max_rows,
@@ -792,7 +793,9 @@ def test_route_tile_size_does_not_change_bits(
         return actual, mapping
 
     wide, wide_mapping = launch(config)
-    narrow, narrow_mapping = launch(config._replace(block_m=16, single_job=False))
+    narrow, narrow_mapping = launch(
+        config._replace(block_m=16, single_job=False, cache_repeated=False)
+    )
     torch.testing.assert_close(wide_mapping, narrow_mapping, atol=0, rtol=0)
     owned = wide_mapping >= 0
     assert owned.any()
@@ -805,7 +808,7 @@ def test_route_tile_row_counts_share_their_entry_compile() -> None:
     """Every EP4 route-tile row count compiles nothing beyond its entry's.
 
     The row count is a runtime argument; only the entry's schedule (tile
-    widths, prefetch depth, waves, route capacity) is compile-time. Each
+    widths, prefetch depth, waves, route capacity and caching) is compile-time. Each
     entry's first row count warms its kernels, then every row count served by
     the 17-256 row entries launches without a new specialization.
     """
@@ -1596,6 +1599,10 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 ids.copy_(torch.arange(128, 136, device="cuda").expand(rows, 8))
                 ids[1:34:2, 0] = expert_start
                 ids[2:34:2, 7] = expert_start
+            elif phase == 0 and ep_size == 4 and rows == 194:
+                # The only local group is full and has no neighbors.
+                ids.copy_(torch.arange(128, 136, device="cuda").expand(rows, 8))
+                ids[:32, 0] = expert_start
             elif phase == 0:
                 ids.copy_(
                     torch.arange(expert_start, expert_start + 8, device="cuda").expand(
