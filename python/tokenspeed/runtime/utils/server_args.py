@@ -1888,6 +1888,12 @@ class ServerArgs:
             ),
         ):
             _require_choice(flag, value, choices)
+        if self.all2all_backend == "deepep" and current_platform().is_ppu:
+            # Both BF16 and MXFP4 use DeepGEMM for DeepEP on PPU.
+            if self.moe_backend == "auto":
+                self.moe_backend = "deep_gemm"
+            if self.draft_moe_backend == "auto":
+                self.draft_moe_backend = "deep_gemm"
         if self.sampling_backend is None:
             # Choose the platform sampler that respects request-level parameters.
             if current_platform().is_nvidia:

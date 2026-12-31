@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen4 dense FP8 loading and PPU sparse attention policy."""
+"""Qwen4 dense FP8 loading and PPU backend selection."""
 
+from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 from test.runtime.test_qwen4_exp import _qsa_cache_test_indexer, _qsa_root
 
@@ -35,8 +36,22 @@ from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import (
     _target_quant_config,
     qwen4_dense_weights,
 )
+from tokenspeed.runtime.utils import server_args
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
+
+def test_deepep_resolves_ppu_expert_backends(monkeypatch):
+    args = server_args.ServerArgs(model="x")
+    platform = replace(current_platform(), vendor="thead")
+    monkeypatch.setattr(server_args, "current_platform", lambda: platform)
+    args.all2all_backend = "deepep"
+    args.resolve_kernel_backends()
+    assert (args.moe_backend, args.draft_moe_backend) == ("deep_gemm", None)
+
+    args.moe_backend, args.draft_moe_backend = "custom", "auto"
+    args.resolve_kernel_backends()
+    assert (args.moe_backend, args.draft_moe_backend) == ("custom", "deep_gemm")
 
 
 def test_online_dense_fp8_preserves_draft_and_rounds_full_rows() -> None:

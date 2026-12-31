@@ -209,13 +209,10 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         self.layer_index = layer_index
         self.tp_size = mapping.world_size
         self.stream_fork = StreamFork(alt_stream)
-        # PPU auto selects DeepEP kernels for both MXFP4 and BF16 experts.
-        # Other platforms require an explicit compute backend for these legs.
+        # The selected MoE kernel must own both dispatch and combine.
         moe_backend = get_moe_backend()
         self.use_deepep = get_all2all_backend().is_deepep() and (
-            moe_backend.is_flashinfer_cutedsl()
-            or moe_backend.is_deep_gemm()
-            or (moe_backend.is_auto() and current_platform().is_ppu)
+            moe_backend.is_flashinfer_cutedsl() or moe_backend.is_deep_gemm()
         )
         self.use_mega_moe = moe_backend.is_mega_moe()
         if self.use_mega_moe:

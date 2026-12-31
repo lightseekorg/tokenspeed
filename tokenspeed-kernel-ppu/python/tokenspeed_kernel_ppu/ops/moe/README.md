@@ -8,11 +8,12 @@ symmetric buffer reuse across layers.
   IDs. The PPU package maps off-shard routes to -1 and returns either a
   weighted sum or sorted rows with an inverse map. The caller reduces partial
   results across EP ranks.
-- `--all2all-backend deepep` with `auto` or `deep_gemm` sends BF16 rows to
-  BF16 or MXFP4 experts. Normal dispatch uses variable-sized batches and
+- With `--all2all-backend deepep`, the server resolves `--moe-backend auto`
+  to `deep_gemm` for BF16 and MXFP4 experts. The draft inherits this choice
+  unless explicitly configured. Normal dispatch uses variable-sized batches and
   the PPU experts apply the route weights. Low-latency dispatch uses masked
-  grouped GEMMs and the dispatcher applies weights during combine. Auto
-  selects per round.
+  grouped GEMMs and the dispatcher applies weights during combine.
+  `--deepep-mode auto` selects the dispatch mode per round.
 - `--moe-backend mega_moe` uses native DeepGEMM dispatch and combine for
   MXFP4 experts. Use MoE TP1, scattered rows and `--all2all-backend none`.
   Every rank participates, including those without local rows. The PPU
