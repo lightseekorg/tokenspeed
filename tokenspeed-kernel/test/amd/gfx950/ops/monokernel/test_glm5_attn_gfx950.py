@@ -57,12 +57,8 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (  # noqa: E402
 )
 
 GROUPS = {"tp8": dims.GLM53_TP8, "tp4": dims.GLM53_TP4}
-# The error of a stage on the inputs it got. A projection's partial sums round
-# to BF16 (0.0017 a row), and where a group's maximum is a multiple of 7, an
-# activation can lie exactly between two codes, which the launch's reciprocal
-# and FP64 then break differently: one large activation moves a row to 0.0055.
 # The value rows have the probabilities' and latents' roundings.
-PROJECTION, VALUE = 0.006, 0.004
+VALUE = 0.004
 
 
 @pytest.fixture(scope="module")
@@ -83,30 +79,13 @@ def _rows(rows: int, seed: int, device) -> torch.Tensor:
     return (4 * torch.randn(rows, H, generator=g, device=device)).bfloat16()
 
 
-def _assert_rounded(codes: torch.Tensor, exact: torch.Tensor) -> None:
-    """E4M3 ``codes`` of FP64 values that went through BF16: half an E4M3 step
-    away at most, and half a BF16 step (2^-8) of the value and of what it is
-    made of: a product's inputs, or a turned pair, which can be several times
-    the row's RMS where the value is small."""
-    got, exact = codes.double().flatten(1), exact.flatten(1)
-    size = torch.maximum(got.abs(), exact.abs())
-    step = torch.exp2(torch.floor(torch.log2(size.clamp(min=2**-6))) - 3)
-    slack = 2**-8 * size + 2**-6 * exact.square().mean(1, keepdim=True).sqrt()
-    assert ((got - exact).abs() <= step / 2 + slack).all()
-
-
 def _assert_stages(launcher, layer, result) -> None:
     """Each stage on the inputs it really got, against FP64 math."""
     batch = result.batch
-    want = ref.latents(layer, batch.x, ref.quantized)
-    assert error(result.latents, want) < PROJECTION
-    lat = result.latents.double()
-    want = ref.query_columns(layer, lat, ref.quantized)
-    assert error(result.columns, want) < PROJECTION
-    table = launcher.table
-    _assert_rounded(result.new_keys, ref.new_keys(layer, lat, batch.positions, table))
-    columns = result.columns.double()
-    _assert_rounded(result.query, ref.absorbed(layer, columns, batch.positions, table))
+    ref.assert_projections(
+        layer, batch, launcher.table,
+        result.latents, result.columns, result.new_keys, result.query,
+    )  # fmt: skip
     # The cache holds what the core got, and nothing else changed.
     cache = batch.pool.clone()
     cache[batch.locs] = result.new_keys
@@ -259,7 +238,7 @@ def test_rows_outside_the_table_and_the_cache(launcher, layer, position, slot):
         assert torch.equal(got.row_bits(r), want.row_bits(r)), r
     nearest = positions.clamp(0, ref.MAX_POSITIONS - 1)
     columns = got.columns.double()
-    _assert_rounded(got.query, ref.absorbed(layer, columns, nearest, launcher.table))
+    ref.assert_rounded(got.query, ref.absorbed(layer, columns, nearest, launcher.table))
     after = batch.pool.clone()
     after[batch.locs] = want.new_keys
     after[batch.locs[bad]] = batch.pool[batch.locs[bad]]
@@ -371,7 +350,7 @@ def _assert_output(launcher, layer, result) -> None:
     got = result.out.double() - x.double()
     # Half a BF16 step of the output, which the residual dominates.
     step = 2**-8 * torch.maximum(result.out.double().abs(), x.double().abs())
-    room = 2 * PROJECTION * total.square().mean(1, keepdim=True).sqrt()
+    room = 2 * ref.PROJECTION * total.square().mean(1, keepdim=True).sqrt()
     assert ((got - total).abs() <= 1.01 * step + 4 * room).all()
     outs = [torch.empty_like(result.out.cpu()) for _ in range(launcher.dims.world)]
     dist.all_gather(outs, result.out.cpu())

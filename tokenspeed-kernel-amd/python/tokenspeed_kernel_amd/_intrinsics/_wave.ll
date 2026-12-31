@@ -61,6 +61,15 @@ entry:
   ret i32 %r
 }
 
+; %x of lane %lane, a wave-uniform number, in an SGPR.
+declare i32 @llvm.amdgcn.readlane.i32(i32, i32)
+
+define i32 @__tokenspeed_wave_readlane_i32(i32 %x, i32 %lane) alwaysinline {
+entry:
+  %r = call i32 @llvm.amdgcn.readlane.i32(i32 %x, i32 %lane)
+  ret i32 %r
+}
+
 ; A ballot bit is set for each active lane whose int32 predicate is nonzero.
 define i64 @__tokenspeed_wave_ballot_i64(i32 %predicate) alwaysinline {
 entry:

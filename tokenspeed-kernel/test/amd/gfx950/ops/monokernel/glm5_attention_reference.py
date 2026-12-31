@@ -47,6 +47,11 @@ SCALE = 256**-0.5
 INPUT_EPS, LATENT_EPS = 1e-5, 1e-6
 THETA = 8e6
 MAX_POSITIONS = 1 << 20
+# The error of a projection on the inputs it got. Its partial sums round to
+# BF16 (0.0017 a row), and where a group's maximum is a multiple of 7, an
+# activation can lie exactly between two codes, which the launch's reciprocal
+# and FP64 then break differently: one large activation moves a row to 0.0055.
+PROJECTION = 0.006
 BF16, E4M3 = torch.bfloat16, torch.float8_e4m3fn
 
 
@@ -179,6 +184,28 @@ def attended(layer, query, keys_of):
         lat = p @ keys[:, :KL].double()
         out.append(torch.einsum("hk,hnk->hn", lat, layer.w_vc.double()).flatten())
     return torch.stack(out)
+
+
+def assert_rounded(codes: torch.Tensor, exact: torch.Tensor) -> None:
+    """E4M3 ``codes`` of FP64 values that went through BF16: half an E4M3 step
+    away at most, and half a BF16 step (2^-8) of the value and of what it is
+    made of: a product's inputs, or a turned pair, which can be several times
+    the row's RMS where the value is small."""
+    got, exact = codes.double().flatten(1), exact.flatten(1)
+    size = torch.maximum(got.abs(), exact.abs())
+    step = torch.exp2(torch.floor(torch.log2(size.clamp(min=2**-6))) - 3)
+    slack = 2**-8 * size + 2**-6 * exact.square().mean(1, keepdim=True).sqrt()
+    assert ((got - exact).abs() <= step / 2 + slack).all()
+
+
+def assert_projections(layer, batch, table, lat, columns, keys, query) -> None:
+    """The stages up to the core's query, each on the inputs it really got."""
+    at = batch.positions
+    assert error(lat, latents(layer, batch.x, quantized)) < PROJECTION
+    lat, columns = lat.double(), columns.double()
+    assert error(columns, query_columns(layer, lat, quantized)) < PROJECTION
+    assert_rounded(keys, new_keys(layer, lat, at, table))
+    assert_rounded(query, absorbed(layer, columns, at, table))
 
 
 # --- A batch -----------------------------------------------------------------

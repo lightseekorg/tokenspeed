@@ -108,12 +108,14 @@ a step and the first of the next keep the ranks within one launch).
 GLM-5.3 launches a fixed subset of parts this way. The boundary is a layer's
 complete rows without the next norm, which the regular all-reduce also returns.
 So a launch after a regular part needs no other kernel, and a regular part
-after a launch starts with one RMSNorm. The number of a launch, which each CTA
-counts on the device, selects its copy of the words, so the launches of a part
-share launch state of their own. A part without a launch on so many ranks, or at
-a step's row count, keeps the regular code; the kernels' table of row counts
-decides that before a layer is packed. The model's kernel README names the
-parts.
+after a launch starts with one RMSNorm. Two neighboring parts may be joined in
+one launch, for the hand-over between them: it gives the results of the two
+launches it replaces. Every kind of launch has launch state of its own, because
+the number of a launch, which each CTA counts on the device, selects its copy of
+the words. Only the kinds that some layer runs get state and binaries. A part
+without a launch on so many ranks, or at a step's row count, keeps the regular
+code; the kernels' table of row counts decides that before a layer is packed.
+The model's kernel README names the parts and the joined launches.
 
 **Same caches, same layouts.** A monokernel reads and writes the KV cache,
 the recurrent state pages, and the other per-request caches exactly as the
@@ -236,8 +238,9 @@ count. The rules for the stages that write, read and zero them are in one
 place, "Zero-sentinel words" in the monokernel package's `README.md`, with
 what the plan checks and what a stage's author must make sure of.
 
-**With two copies, no stage has to zero the words.** Every hand-off of a
-GLM-5.3 launch is a zero-sentinel word of 64 bits in a region of two copies.
+**With two copies, no stage has to zero the words.** The hand-offs of a
+GLM-5.3 launch are zero-sentinel words of 64 bits in regions of two copies. (Not
+those inside the index selection, which their one reader zeroes after the read.)
 A launch writes and reads one copy and zeroes the other, which the launch
 before it used. Nothing waits for these zeros: the last launch has ended on
 this rank, and no writer of the next one has started, since a rank can be one
@@ -245,8 +248,9 @@ launch ahead of another but not two. Only the zeros of a peer region have an
 order: they land before this rank sends the part that lets its peers finish
 the launch. The copy follows from a count of the launches that each CTA keeps
 in device memory, so no host value enters it. The launches that share a buffer
-therefore share its counters and its regions: a launch with other regions has a
-buffer and counters of its own.
+therefore share its counters and its regions: a launch with other regions,
+such as an index front without its selection, has a buffer and counters of its
+own.
 
 **What a launch writes reaches its readers as words.** Plain cached loads merge
 the reads of a value that many CTAs need, but no cache is coherent within a

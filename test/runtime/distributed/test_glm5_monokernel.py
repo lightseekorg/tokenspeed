@@ -31,20 +31,24 @@ windows write two or more neighbouring rows, some across a page boundary, and
 the row counts change between steps, with regular steps in between.
 
 Each launch must match the regular kernels run from the same rows, including
-the rows it writes into the latent cache, and must leave the rest of the cache
-alone; the steps with launches must match the steps without. After repeated
-``weights`` release cycles, ordinary Torch allocator segments hold only what
-the communication preparation holds, and the resumed steps, eager and from a
-CUDA graph, repeat their first outputs bit for bit
+the rows it writes into the latent cache and the index keys, and must leave
+the rest of them alone; an index front must also lead the selection to the
+regular one's slots; the steps with launches must match the steps without.
+After repeated ``weights`` release cycles, ordinary Torch allocator segments
+hold only what the communication preparation holds, and the resumed steps,
+eager and from a CUDA graph, repeat their first outputs bit for bit
 (``docs/design/event-loop.md``).
 
 On four ranks the launches serve fewer row counts, and the regular kernels run
 the other steps.
 """
 
+import dataclasses
 import json
 import os
 import sys
+from contextlib import ExitStack
+from functools import partial
 from unittest.mock import Mock, patch
 
 import pytest
@@ -57,14 +61,14 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=350, suite="runtime-8gpu", exclusive_group="process-groups")
+register_cuda_ci(est_time=500, suite="runtime-8gpu", exclusive_group="process-groups")
 
 HIDDEN, EXPERTS, TOP_K, INDEX_TOPK = 6144, 256, 8, 2048
 PAGE = 64
 # Cache pages of the served deployment: 2.2 GB of latents a layer.
 PAGES = 60_000
-# The attention of a "shared" layer launches, here before a dense MLP and before a
-# MoE. That of a "full" layer, which selects its slots, keeps the regular path.
+# The launches of the layers below: an attention launch and an index front, whose
+# attention ends with regular kernels, each before a dense MLP and before a MoE.
 INDEXER_TYPES = ("full", "shared", "shared", "shared", "full", "shared")
 DENSE_LAYERS = 2
 # Row counts of one test's steps, by the rows a request: launched ones, one
@@ -196,7 +200,11 @@ def _count_compiles() -> dict[str, Mock]:
     """From here on, the calls that compile each part's launch kernel."""
     from tokenspeed_kernel.ops.model.glm5.monokernel import gluon
 
-    kernels = {"attention": gluon._attn.gluon_glm5_attn_gfx950}
+    kernels = {
+        "attention": gluon._attn.gluon_glm5_attn_gfx950,
+        "index_front": gluon._front.gluon_glm5_index_front_gfx950,
+        "index_select": gluon._index_select.gluon_glm5_index_select_gfx950,
+    }
     return {
         part: patch.object(kernel, "_do_compile", wraps=kernel._do_compile).start()
         for part, kernel in kernels.items()
@@ -361,6 +369,12 @@ class _Cache:
             self.pool.get_key_buffer(i).view(-1, 576).view(torch.uint8)
             for i in range(len(indexers))
         ]
+        # An index page as int32 words: 64 keys of 32 words, then their scales.
+        self.index_planes = {
+            i: self.pool.get_index_k_buffer(i).view(-1, PAGE * 132).view(torch.int32)
+            for i, selects in enumerate(indexers)
+            if selects
+        }
         slots = self.planes[0].shape[0]
         assert slots * 576 > 2**31
         self.tables = self._page_tables(slots // PAGE).to(device)
@@ -443,6 +457,24 @@ class _Cache:
         plane = self.planes[layer].view(torch.int32)
         return plane.sum() - plane[slots].sum()
 
+    def index_words(self, slots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Where the index keys of ``slots`` lie in an index plane: 32 words of
+        codes and the scale."""
+        page, place = slots[:, None] // PAGE, slots[:, None] % PAGE
+        codes = place * 32 + torch.arange(32, device=slots.device)
+        return page, torch.cat((codes, PAGE * 32 + place), dim=1)
+
+    def index_rest(self, layer: int, slots: torch.Tensor) -> torch.Tensor:
+        """A sum over the layer's index keys outside of ``slots``."""
+        plane = self.index_planes[layer]
+        return plane.sum() - plane[self.index_words(slots)].sum()
+
+    def index_keys(self, layer: int, slots: torch.Tensor) -> torch.Tensor:
+        """``[rows, 128]``: the values of the index keys in ``slots``."""
+        words = self.index_planes[layer][self.index_words(slots)]
+        codes = words[:, :32].contiguous().view(torch.float8_e4m3fn).float()
+        return codes * words[:, 32:].contiguous().view(torch.float32)
+
 
 def _order_selections(layers) -> None:
     """Sort the slots that each indexer layer selects. The scorer returns the
@@ -480,7 +512,11 @@ class _CheckedLaunches:
 
     def __init__(self, model, monokernel, cache: _Cache) -> None:
         self.model, self.cache, self.monokernel = model, cache, monokernel
-        self.checks = {"attention": self.check_attention}
+        self.checks = {
+            "attention": self.check_attention,
+            "index_front": partial(self.check_front, "index_front"),
+            "index_select": partial(self.check_front, "index_select"),
+        }
         # The unchecked launches, by part.
         self.run = {p.sample.part: p.run for p in monokernel.launches()}
         self.checked: list[tuple[str, int]] = []
@@ -497,7 +533,10 @@ class _CheckedLaunches:
     def _regular_attention(self, layer, positions, x, ctx) -> torch.Tensor:
         """The complete rows after the layer's attention by the regular
         kernels, which write the caches."""
-        with patch.object(layer, "attention_launches", None):
+        names = "attention_launches", "front_launches", "select_launches"
+        with ExitStack() as stack:
+            for name in names:
+                stack.enter_context(patch.object(layer, name, None))
             rows, residual = layer.attend(positions, x, ctx, None, None)
         return layer.comm_manager.post_attn_reduce_norm(rows, residual, ctx)[1]
 
@@ -525,6 +564,77 @@ class _CheckedLaunches:
         assert (kv_error < 0.1).all(), (len(x), layer_id, kv_error)
         self._same_on_all_ranks(out)
         self.checked.append(("attention", layer_id))
+        return out
+
+    def check_front(self, part, layer_id, attn, x, positions, ctx):
+        """A launch of an index front, and the selection by the launch itself
+        or by the regular kernels after it."""
+        layer, cache = self.model.layers[layer_id], self.cache
+        slots, shared = cache.write_slots(positions), ctx.attn_backend.sparse_topk
+        plane, words = cache.index_planes[layer_id], cache.index_words(slots)
+        rest = cache.rest(layer_id, slots), cache.index_rest(layer_id, slots)
+        # NaN codes in the rows' own slots: a step writes the same keys into the
+        # first layer as the step before it.
+        cache.planes[layer_id][slots], plane[words] = 0x7F, 0x7F7F7F7F
+        # Slots that no step selects, so what the launch leaves out shows.
+        attn._decode_topk_indices_buffer.fill_(-2)
+        out = self.run[part](layer_id, attn, x, positions, ctx)
+        got = cache.planes[layer_id][slots].clone(), plane[words].clone()
+        assert (got[0] != 0x7F).all() and (got[1] != 0x7F7F7F7F).all()
+        after = cache.rest(layer_id, slots), cache.index_rest(layer_id, slots)
+        assert after == rest
+        keys = cache.index_keys(layer_id, slots)
+        published = shared.decode
+        chosen, counts = published.topk_indices, published.topk_lens
+        assert torch.equal((chosen >= 0).sum(dim=1), counts)
+        assert (chosen >= -1).all()
+        rows = attn.core_from_front(out, ctx)
+        complete = layer.comm_manager.post_attn_reduce_norm(rows, x, ctx)[1]
+        # The regular selection writes the same buffers.
+        selection = dataclasses.replace(
+            published, topk_indices=chosen.clone(), topk_lens=counts.clone()
+        )
+        # The regular kernels from the same rows: they write both caches, select,
+        # and run the same core, here over the launch's slots.
+        select, regular_slots = attn._compute_decode_topk_indices, []
+
+        def regular_select(*args, **kwargs):
+            regular_slots.append(select(*args, **kwargs).topk_indices.clone())
+            return selection
+
+        attn._compute_decode_topk_indices = regular_select
+        want = self._regular_attention(layer, positions, x, ctx)
+        attn._compute_decode_topk_indices = select
+        fp8 = torch.float8_e4m3fn
+        want_kv = cache.planes[layer_id][slots].view(fp8).float()
+        kv_error = _relative_error(got[0].view(fp8), want_kv, torch.zeros_like(want_kv))
+        want_keys = cache.index_keys(layer_id, slots)
+        key_error = _relative_error(keys, want_keys, torch.zeros_like(want_keys))
+        # A row's share of slots that the regular kernels select as well. The two
+        # paths scale the inputs of the block-FP8 projections differently, so
+        # their index queries differ by the rounding of E4M3 codes, a few
+        # percent: enough to swap the slots next to the last selected score.
+        # With a wrong query it would be near the share of the keys that a row
+        # selects, 0.1 for the first request.
+        (regular,) = regular_slots
+        same = torch.stack(
+            [
+                torch.isin(a[a >= 0], b).double().mean()
+                for a, b in zip(selection.topk_indices, regular)
+            ]
+        )
+        error = _relative_error(complete, want, x)
+        where = len(x), layer_id
+        assert (kv_error < 0.1).all(), (where, kv_error)
+        assert (key_error < 0.1).all(), (where, key_error)
+        assert (same > 0.9).all(), (where, same)
+        assert (error < 0.1).all(), (where, error)
+        # What follows reads the launch's own keys and slots.
+        cache.planes[layer_id][slots], plane[words] = got
+        chosen.copy_(selection.topk_indices)
+        counts.copy_(selection.topk_lens)
+        shared.decode = published
+        self.checked.append((part, layer_id))
         return out
 
 
@@ -564,6 +674,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     from tokenspeed.runtime.models.glm5_monokernel import (
         Glm5Monokernel,
         launched_attention_layers,
+        launched_front_layers,
     )
 
     steps = STEPS[tokens_per_request]
@@ -580,6 +691,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         config,
         dict(enumerate(model.layers)),
         attention_layers=launched_attention_layers(config),
+        front_layers=launched_front_layers(config),
         mapping=mapping,
         tokens_per_request=tokens_per_request,
     )
@@ -612,6 +724,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     launches = monokernel.launches()
     # Every step of these rows launches some part of a layer.
     served = tuple(sorted({rows for part in launches for rows in part.rows}))
+    index_parts = [p for p in (monokernel.front, monokernel.select) if p is not None]
     checks = _CheckedLaunches(model, monokernel, cache)
 
     @torch.no_grad()
@@ -638,12 +751,15 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
             model(None, positions, ctx, input_embeds=embeds[:rows])
 
     def launched_parts(rows: int) -> list[tuple[str, int]]:
-        """The launches of a step, in order: all that the kernel has on so many
-        ranks."""
-        if rows not in gluon._ROWS["attention"].get(world, ()):
-            return []
-        shared = (i for i, kind in enumerate(INDEXER_TYPES) if kind == "shared")
-        return [("attention", layer) for layer in shared]
+        """The launches of a step, in order: all that the kernels have on so
+        many ranks."""
+        kinds = {
+            part for part in gluon._ROWS if rows in gluon._ROWS[part].get(world, ())
+        }
+        selects = monokernel.select is not None and rows in monokernel.select.rows
+        index = "index_select" if selects else "index_front"
+        parts = ["attention" if kind == "shared" else index for kind in INDEXER_TYPES]
+        return [(part, layer) for layer, part in enumerate(parts) if part in kinds]
 
     first = {}
     with checks:
@@ -685,7 +801,8 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     retained = (
         *(t for part in launches for t in (part.state.heap_words, part.state.counts)),
         *(part.state.local_words for part in launches),
-        *(part.out for part in launches),
+        *(part.out for part in launches if part not in index_parts),
+        *(rows for part in index_parts for rows in vars(part.out).values()),
         *(layer.self_attn.w_kc for layer in model.layers),
     )
     addresses = [t.data_ptr() for t in retained]
@@ -708,6 +825,7 @@ def _check_dummy_load(
     from tokenspeed.runtime.configs.load_config import LoadConfig
     from tokenspeed.runtime.engine.rank_setup import load_model_config
     from tokenspeed.runtime.model_loader import get_model
+    from tokenspeed.runtime.utils.env import global_server_args_dict
 
     args, _ = _start_rank(path, rank, world, tokens_per_request, 1, device)
     model = get_model(
@@ -716,7 +834,13 @@ def _check_dummy_load(
         device_config=DeviceConfig("cuda"),
     )
     parts = {part.sample.part for part in model.monokernel.launches()}
-    assert parts == {"attention"}
+    assert parts == {"attention", "index_select"}
+    # The joined launch keeps the slots in the order that it selected them.
+    global_server_args_dict["dsa_slot_order"] = "sorted"
+    ordered = model.build_monokernel()
+    ordered.pack()
+    parts = {part.sample.part for part in ordered.launches()}
+    assert parts == {"attention", "index_front"}
 
 
 def _worker(rank: int, path: str, world: int, tokens_per_request: int, check) -> None:
