@@ -18,7 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL sampling on Hopper and Blackwell. Only vocabulary and mode are static."""
+"""Deterministic multi-CTA Split-V CuTe DSL sampling on Hopper and Blackwell.
+
+Only vocabulary size and verification mode are static. Split count depends
+strictly on vocabulary size (never batch size) for exact rl-bitwise invariance.
+"""
 
 from functools import cache
 
@@ -26,9 +30,40 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cuda.bindings.driver import CUstream
-from cutlass import Boolean, Float32, Int32, Int64
-from tokenspeed_kernel.thirdparty.cute_dsl.deepinfer._draw import draw_rows
-from tokenspeed_kernel.thirdparty.cute_dsl.deepinfer._filter import THREADS
+from cutlass import Boolean, Float32, Int32, Int64, Uint32
+from tokenspeed_kernel.thirdparty.cute_dsl.deepinfer._draw import draw_or_verify
+from tokenspeed_kernel.thirdparty.cute_dsl.deepinfer._filter import (
+    THREADS,
+    norm_chunk,
+    radix_hist_chunk,
+    radix_reduce,
+    retained_chunk,
+    write_totals_chunk,
+)
+
+# Static Split-V chunk size (in 8192-element tiles, i.e. 16384 columns/split)
+# and digit-0 privatized shared-memory histogram copies (16 KiB smem).
+# Strictly independent of batch size so rl-bitwise invariance holds exactly.
+_CHUNK_TILES = 2
+_DIGIT0_PRIV_COPIES = 2
+
+
+def _split_geometry(
+    vocab: int, chunk_tiles: int = _CHUNK_TILES
+) -> tuple[int, int, int, int]:
+    """Return static (num_splits, groups, slots, hist_width) from vocab alone."""
+    total_tiles = (vocab + 8191) // 8192
+    num_splits = (total_tiles + chunk_tiles - 1) // chunk_tiles
+    groups = 2048 if vocab >= 8192 else max(2048, 1 << (vocab - 1).bit_length())
+    slots = 1 << ((vocab - 1) // groups).bit_length()
+    hist_width = max(2048, groups)
+    return num_splits, groups, slots, hist_width
+
+
+def _row_tile_limit(num_splits: int, hist_width: int) -> int:
+    """Cap ephemeral per-call workspace at ~320 MiB while keeping serving 1-shot."""
+    per_row_bytes = num_splits * hist_width * 8
+    return max(1, min(2048, (320 * 1024 * 1024) // max(per_row_bytes, 1)))
 
 
 @cute.jit
@@ -46,49 +81,172 @@ def _launch(
     probs: cute.Tensor,
     ids: cute.Tensor,
     accepted,
+    chunk_f32: cute.Tensor,
+    chunk_u32: cute.Tensor,
+    row_f32: cute.Tensor,
+    row_u32: cute.Tensor,
+    hist_c: cute.Tensor,
+    hist_m: cute.Tensor,
+    row_offset: Int32,
+    chunk_rows: Int32,
     eos: Int32,
+    chunk_tiles: cutlass.Constexpr,
+    priv_copies: cutlass.Constexpr,
     stream: CUstream,
 ):
-    grid = (logits.shape[0], 1, 1)
-    block = (THREADS, 1, 1)
-    # Short rows use one slot per ID in vocabulary order. Padding to at
-    # least one 8-element fragment per thread adds only zero-weight leaves.
     vocab = cutlass.const_expr(logits.shape[1])
+    total_tiles = cutlass.const_expr((vocab + 8191) // 8192)
+    num_splits = cutlass.const_expr((total_tiles + chunk_tiles - 1) // chunk_tiles)
     groups = cutlass.const_expr(
         2048 if vocab >= 8192 else max(2048, 1 << (vocab - 1).bit_length())
     )
     slots = cutlass.const_expr(1 << ((vocab - 1) // groups).bit_length())
-    draw_rows(
+    hist_width = cutlass.const_expr(max(2048, groups))
+
+    block = (THREADS, 1, 1)
+    grid_split = (chunk_rows, num_splits, 1)
+    grid_row = (chunk_rows, 1, 1)
+
+    norm_chunk(
         logits,
         temperatures,
-        top_ps,
-        top_ks,
-        max_gaps,
+        chunk_f32,
+        row_offset,
+        vocab,
+        num_splits,
+        chunk_tiles,
+    ).launch(grid=grid_split, block=block, stream=stream)
+
+    for digit in cutlass.range_constexpr(3):
+        radix_hist_chunk(
+            logits,
+            temperatures,
+            top_ps,
+            top_ks,
+            max_gaps,
+            chunk_f32,
+            chunk_u32,
+            row_f32,
+            row_u32,
+            hist_c,
+            hist_m,
+            row_offset,
+            vocab,
+            num_splits,
+            chunk_tiles,
+            hist_width,
+            digit,
+            priv_copies,
+        ).launch(grid=grid_split, block=block, stream=stream)
+
+        radix_reduce(
+            max_gaps,
+            chunk_f32,
+            chunk_u32,
+            row_f32,
+            row_u32,
+            hist_c,
+            hist_m,
+            row_offset,
+            vocab,
+            num_splits,
+            hist_width,
+            digit,
+        ).launch(grid=grid_row, block=block, stream=stream)
+
+    retained_chunk(
+        logits,
+        chunk_f32,
+        chunk_u32,
+        row_f32,
+        row_u32,
+        row_offset,
+        vocab,
+        num_splits,
+        chunk_tiles,
+    ).launch(grid=grid_split, block=block, stream=stream)
+
+    write_totals_chunk(
+        logits,
+        probs,
+        draft_probs,
+        verify,
+        chunk_f32,
+        chunk_u32,
+        row_f32,
+        row_u32,
+        hist_c,
+        hist_m if verify is not None else None,
+        row_offset,
+        eos,
+        vocab,
+        num_splits,
+        chunk_tiles,
+        groups,
+        hist_width,
+    ).launch(grid=grid_split, block=block, stream=stream)
+
+    draw_or_verify(
         probs,
         seeds,
         positions,
         draft_probs,
         draft_ids,
         verify,
+        row_u32,
+        hist_c,
+        hist_m if verify is not None else None,
         ids,
         accepted,
+        row_offset,
         eos,
+        num_splits,
         groups,
         slots,
-    ).launch(grid=grid, block=block, stream=stream)
+        hist_width,
+    ).launch(grid=grid_row, block=block, stream=stream)
 
 
 @cache
 def compile_sampling(device, vocab, verify):
-    rows = cute.sym_int()
+    total_rows = cute.sym_int()
+    scratch_rows = cute.sym_int()
+    num_splits, _, _, hist_width = _split_geometry(vocab, _CHUNK_TILES)
 
     def vector(dtype):
         return cute.runtime.make_fake_tensor(
-            dtype, (rows,), (1,), assumed_align=max(dtype.width // 8, 1)
+            dtype, (total_rows,), (1,), assumed_align=max(dtype.width // 8, 1)
         )
 
     matrix = cute.runtime.make_fake_tensor(
-        Float32, (rows, vocab), (vocab, 1), assumed_align=16 if vocab % 8192 == 0 else 4
+        Float32,
+        (total_rows, vocab),
+        (vocab, 1),
+        assumed_align=16 if vocab % 8192 == 0 else 4,
+    )
+    chunk_f32 = cute.runtime.make_fake_tensor(
+        Float32,
+        (scratch_rows, 4 * num_splits),
+        (4 * num_splits, 1),
+        assumed_align=16,
+    )
+    chunk_u32 = cute.runtime.make_fake_tensor(
+        Uint32,
+        (scratch_rows, 3 * num_splits),
+        (3 * num_splits, 1),
+        assumed_align=4,
+    )
+    row_f32 = cute.runtime.make_fake_tensor(
+        Float32, (scratch_rows, 6), (6, 1), assumed_align=4
+    )
+    row_u32 = cute.runtime.make_fake_tensor(
+        Uint32, (scratch_rows, 8), (8, 1), assumed_align=16
+    )
+    hist_3d = cute.runtime.make_fake_tensor(
+        Uint32,
+        (scratch_rows, num_splits, hist_width),
+        (num_splits * hist_width, hist_width, 1),
+        assumed_align=16,
     )
     flag = vector(Boolean)
     token = vector(Int32)
@@ -109,7 +267,17 @@ def compile_sampling(device, vocab, verify):
             matrix,
             token,
             flag if verify else None,
+            chunk_f32,
+            chunk_u32,
+            row_f32,
+            row_u32,
+            hist_3d,
+            hist_3d,
             Int32(0),
+            Int32(0),
+            Int32(0),
+            _CHUNK_TILES,
+            _DIGIT0_PRIV_COPIES,
             stream,
             options="--enable-tvm-ffi",
         )
@@ -157,20 +325,48 @@ def cute_dsl_deepinfer_sample(
         compiled = compile_sampling(logits.device.index, vocab, verify is not None)
         if max_gaps is None:
             max_gaps = torch.full_like(temperatures, float("inf"))
-        compiled(
-            logits,
-            temperatures,
-            top_ps,
-            top_ks,
-            max_gaps,
-            seeds,
-            positions,
-            draft_probs,
-            draft_ids,
-            verify,
-            probs,
-            ids,
-            accepted,
-            eos_token_id,
+        num_splits, _, _, hist_width = _split_geometry(vocab, _CHUNK_TILES)
+        row_tile = _row_tile_limit(num_splits, hist_width)
+        scratch_rows = min(rows, row_tile)
+        device = logits.device
+        chunk_f32 = torch.empty(
+            (scratch_rows, 4 * num_splits), dtype=torch.float32, device=device
         )
+        chunk_u32 = torch.empty(
+            (scratch_rows, 3 * num_splits), dtype=torch.uint32, device=device
+        )
+        row_f32 = torch.empty((scratch_rows, 6), dtype=torch.float32, device=device)
+        row_u32 = torch.empty((scratch_rows, 8), dtype=torch.uint32, device=device)
+        hist_c = torch.empty(
+            (scratch_rows, num_splits, hist_width), dtype=torch.uint32, device=device
+        )
+        hist_m = torch.empty(
+            (scratch_rows, num_splits, hist_width), dtype=torch.uint32, device=device
+        )
+        for row_offset in range(0, rows, row_tile):
+            chunk_rows = min(row_tile, rows - row_offset)
+            compiled(
+                logits,
+                temperatures,
+                top_ps,
+                top_ks,
+                max_gaps,
+                seeds,
+                positions,
+                draft_probs,
+                draft_ids,
+                verify,
+                probs,
+                ids,
+                accepted,
+                chunk_f32,
+                chunk_u32,
+                row_f32,
+                row_u32,
+                hist_c,
+                hist_m,
+                row_offset,
+                chunk_rows,
+                eos_token_id,
+            )
     return ids, probs, accepted

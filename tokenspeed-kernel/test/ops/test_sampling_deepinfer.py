@@ -355,3 +355,120 @@ def test_deepinfer_upstream_bits(device):
         small = run(3, q[:3], draft[:3], verify[:3])
         for out, full in zip(small, (ids, p, accepted), strict=True):
             assert torch.equal(out, full[:3])
+
+
+def test_deepinfer_batch_invariance_across_batch_sizes(device):
+    """Row outputs must be bit-identical across bs=1, 4, 20, and 128 without recompile."""
+    vocab = 163840
+    base_rows = 8
+    row = torch.arange(base_rows, dtype=torch.int32, device=device)
+    col = torch.arange(vocab, dtype=torch.int32, device=device)
+    base_logits = ((col[None, :] * 1039 + row[:, None] * 157) % 65521).float() / 4096
+    base_logits[1::3] = base_logits[1::3].round()
+    base_logits[4, :-4] = -torch.inf
+    base_logits[7].fill_(-torch.inf)
+    base_temps = torch.tensor(
+        [0.0, 0.7, 1.0, 1.2, 0.8, 1.0, 0.9, 1.0], device=device, dtype=torch.float32
+    )
+    base_ps = torch.tensor(
+        [1.0, 0.35, 0.95, 1.0, 0.8, 0.95, 0.6, 0.9], device=device, dtype=torch.float32
+    )
+    base_ks = torch.tensor(
+        [1, -1, 32, 80, -1, 32, -1, 16], dtype=torch.int32, device=device
+    )
+    base_gaps = torch.tensor(
+        [torch.inf, 0.5, torch.inf, 0.75, 0.25, 1.0, torch.inf, 0.5],
+        device=device,
+        dtype=torch.float32,
+    )
+    base_seeds = row.long() * 1000000007 + 19
+    base_pos = row.long() * 331 + 77
+
+    plan = plan_deepinfer(base_logits.device, vocab, 8)
+    kernel = plan.kernel
+
+    def tile_to(bs: int):
+        reps = (bs + base_rows - 1) // base_rows
+        return (
+            base_logits.repeat(reps, 1)[:bs].contiguous(),
+            base_temps.repeat(reps)[:bs].contiguous(),
+            base_ps.repeat(reps)[:bs].contiguous(),
+            base_ks.repeat(reps)[:bs].contiguous(),
+            base_gaps.repeat(reps)[:bs].contiguous(),
+            base_seeds.repeat(reps)[:bs].contiguous(),
+            base_pos.repeat(reps)[:bs].contiguous(),
+        )
+
+    guard = nullcontext()
+    if current_platform().is_nvidia:
+        from utils import assert_no_cute_compile
+
+        guard = assert_no_cute_compile()
+
+    with guard:
+        l128, t128, p128, k128, g128, s128, pos128 = tile_to(128)
+        d128, q128, _ = kernel(
+            l128,
+            t128,
+            p128,
+            k128,
+            s128,
+            pos128,
+            max_gaps=g128,
+            draft_probs=None,
+            draft_ids=None,
+            verify=None,
+            eos_token_id=2,
+        )
+        v_logits128 = l128.clone()
+        v_logits128[::2] = v_logits128[::2].flip(1)
+        v_mask128 = (torch.arange(128, device=device) % 4) != 3
+        v_ids128, v_p128, v_acc128 = kernel(
+            v_logits128,
+            t128,
+            p128,
+            k128,
+            s128,
+            pos128,
+            max_gaps=g128,
+            draft_probs=q128,
+            draft_ids=d128,
+            verify=v_mask128,
+            eos_token_id=2,
+        )
+
+        for bs in (1, 4, 20):
+            lb, tb, pb, kb, gb, sb, posb = tile_to(bs)
+            db, qb, _ = kernel(
+                lb,
+                tb,
+                pb,
+                kb,
+                sb,
+                posb,
+                max_gaps=gb,
+                draft_probs=None,
+                draft_ids=None,
+                verify=None,
+                eos_token_id=2,
+            )
+            assert torch.equal(db, d128[:bs])
+            assert torch.equal(qb, q128[:bs])
+
+            vlb = v_logits128[:bs].contiguous()
+            vid, vp, vacc = kernel(
+                vlb,
+                tb,
+                pb,
+                kb,
+                sb,
+                posb,
+                max_gaps=gb,
+                draft_probs=qb,
+                draft_ids=db,
+                verify=v_mask128[:bs].contiguous(),
+                eos_token_id=2,
+            )
+            assert torch.equal(vid, v_ids128[:bs])
+            assert torch.equal(vp, v_p128[:bs])
+            assert torch.equal(vacc, v_acc128[:bs])

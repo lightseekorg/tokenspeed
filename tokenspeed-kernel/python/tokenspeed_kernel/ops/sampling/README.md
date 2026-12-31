@@ -48,7 +48,11 @@ inside the CPU-backed `runtime_states` memory-saver region: the plan owns the
 it. All invocation scratch is temporary. Ascend limits a call to 65535 rows.
 CuTe vector loads require 16-byte aligned logits and draft rows when vocabulary
 is a multiple of 8192. Global row and vocabulary offsets are widened before
-multiplication, including the padded leaves of the integer tree.
+multiplication, including the padded leaves of the integer tree. On NVIDIA,
+`cute_dsl_deepinfer_sample` uses deterministic multi-CTA Split-V over static
+16,384-column chunks (`S = ceil(vocab / 16384)`, independent of batch size)
+with fixed split-order reductions and bounded ephemeral scratch so `rl-bitwise`
+batch invariance and zero-byte memory release hold across all batch sizes.
 
 `test/ops/test_sampling_deepinfer.py` checks filtered probabilities, fixed
 upstream bit patterns and mixed verification. The `flat`, `grouped` and `math`

@@ -52,3 +52,25 @@ def store_f32x4(ptr, values):
         cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy=128
     )
     cute.copy(copy, values, destination)
+
+
+@cute.jit
+def load_u32x4(ptr):
+    """Load four contiguous Uint32 values into registers with one 128-bit access."""
+    source = cute.make_tensor(ptr.align(16), cute.make_layout(4))
+    values = cute.make_rmem_tensor(4, cutlass.Uint32)
+    copy = cute.make_copy_atom(
+        cute.nvgpu.CopyUniversalOp(), cutlass.Uint32, num_bits_per_copy=128
+    )
+    cute.copy(copy, source, values)
+    return values
+
+
+@cute.jit
+def store_u32x4(ptr, values):
+    """Store four register-held Uint32 values with one 128-bit access."""
+    destination = cute.make_tensor(ptr.align(16), cute.make_layout(4))
+    copy = cute.make_copy_atom(
+        cute.nvgpu.CopyUniversalOp(), cutlass.Uint32, num_bits_per_copy=128
+    )
+    cute.copy(copy, values, destination)

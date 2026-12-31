@@ -24,13 +24,14 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Boolean, Int32, Int64, Uint32, Uint64
 from cutlass.utils import SmemAllocator
+from tokenspeed_kernel.thirdparty.cute_dsl.deepinfer._common import load_u32x4
 from tokenspeed_kernel.thirdparty.cute_dsl.deepinfer._filter import (
+    FLAG_MASKED,
     THREADS,
-    _load_tile,
     _weight,
-    filter_logits,
     row_view,
     scan,
+    split_view,
 )
 
 
@@ -84,17 +85,24 @@ def _draw(seed, position, mass, wide: cutlass.Constexpr):
 
 
 @cute.jit
-def _draft_totals(row, vocab: cutlass.Constexpr, groups: cutlass.Constexpr):
-    """Sum draft weights in the same column order as the target."""
+def _sum_group_totals(
+    part: cute.Tensor,
+    local_row,
+    num_splits: cutlass.Constexpr,
+    groups: cutlass.Constexpr,
+    hist_width: cutlass.Constexpr,
+):
+    """Deterministically sum chunk-local uint32 group totals in split order 0..S-1."""
     tid = cute.arch.thread_idx()[0]
     items = cutlass.const_expr(groups // THREADS)
     totals = cute.make_rmem_tensor(items, Uint32)
     totals.fill(0)
-    for tile in range(cute.ceil_div(vocab, 8192)):
-        values = _load_tile(row, tile * 8192, tid, vocab, groups)
-        for i in cutlass.range_constexpr(32):
-            # The logits loader pads the last tile with -inf.
-            totals[i % items] += _weight(cutlass.max(values[i], 0.0))
+    for s in cutlass.range_constexpr(num_splits):
+        ps = split_view(part, local_row, s, hist_width)
+        for v in cutlass.range_constexpr(items // 4):
+            vec4 = load_u32x4(ps.iterator + tid * items + v * 4)
+            for j in cutlass.range_constexpr(4):
+                totals[v * 4 + j] += vec4[j]
     return totals
 
 
@@ -184,6 +192,7 @@ def _verify(
     pos,
     cp,
     zp,
+    totals_q,
     scratch,
     cq,
     outer,
@@ -193,7 +202,7 @@ def _verify(
     vocab = cutlass.const_expr(cute.size(p))
     groups = cutlass.const_expr(cute.size(outer) - 1)
     slots = cutlass.const_expr(cute.size(inner) - 1)
-    zq = _cdf(_draft_totals(q, vocab, groups), cq, scratch)
+    zq = _cdf(totals_q, cq, scratch)
     px = zq * Int64(_weight(p[x]))
     qx = zp * Int64(_weight(q[x]))
     # Invalid proposals must never enter rejection modulo zero.
@@ -224,45 +233,53 @@ def _verify(
 
 
 @cute.kernel
-def draw_rows(
-    logits: cute.Tensor,
-    temperatures: cute.Tensor,
-    top_ps: cute.Tensor,
-    top_ks: cute.Tensor,
-    max_gaps: cute.Tensor,
+def draw_or_verify(
     probs: cute.Tensor,
     seeds: cute.Tensor,
     positions: cute.Tensor,
     draft_probs,
     draft_ids,
     verify,
+    row_u32: cute.Tensor,
+    part_p: cute.Tensor,
+    part_q,
     ids: cute.Tensor,
     accepted,
+    row_offset: Int32,
     eos: Int32,
+    num_splits: cutlass.Constexpr,
     groups: cutlass.Constexpr,
     slots: cutlass.Constexpr,
+    hist_width: cutlass.Constexpr,
 ):
-    row = cute.arch.block_idx()[0]
+    """Stage 7: sum chunk group totals and run exact two-level integer draw/verify."""
+    local_row = cute.arch.block_idx()[0]
     tid = cute.arch.thread_idx()[0]
+    global_row = Int64(row_offset) + Int64(local_row)
     vocab = cutlass.const_expr(probs.shape[1])
+
     smem = SmemAllocator()
     scratch = smem.allocate_tensor(Uint32, cute.make_layout(8))
     cp = smem.allocate_tensor(Uint32, cute.make_layout(max(groups, slots) + 1))
-    p = row_view(probs, row)
-    seed, pos = seeds[row], positions[row]
+
+    ru = row_view(row_u32, local_row)
+    masked = Boolean((Uint32(ru[4]) & Uint32(FLAG_MASKED)) != Uint32(0))
+
+    p = row_view(probs, global_row)
+    seed = seeds[global_row]
+    pos = positions[global_row]
     active = Boolean(False)
     if cutlass.const_expr(verify is not None):
-        active = verify[row]
+        active = Boolean(verify[global_row])
         cq = smem.allocate_tensor(Uint32, cute.make_layout(max(groups, slots) + 1))
         outer = smem.allocate_tensor(Int64, cute.make_layout(groups + 1))
         inner = smem.allocate_tensor(Int64, cute.make_layout(slots + 1))
-    token = eos
+
+    token = Int32(eos)
     ok = Boolean(False)
-    totals, masked = filter_logits(
-        logits, temperatures, top_ps, top_ks, max_gaps, probs, eos, smem, groups
-    )
     if not masked:
-        zp = _cdf(totals, cp, scratch)
+        totals_p = _sum_group_totals(part_p, local_row, num_splits, groups, hist_width)
+        zp = _cdf(totals_p, cp, scratch)
         if zp == 0:
             token = Int32(-1)
         elif not active:
@@ -273,20 +290,24 @@ def draw_rows(
             token = group + groups * _bisect(cp, remainder, Int32(0), Int32(slots))
             ok = Boolean(True)
         elif cutlass.const_expr(verify is not None):
+            totals_q = _sum_group_totals(
+                part_q, local_row, num_splits, groups, hist_width
+            )
             token, ok = _verify(
                 p,
-                row_view(draft_probs, row),
-                draft_ids[row],
+                row_view(draft_probs, global_row),
+                draft_ids[global_row],
                 seed,
                 pos,
                 cp,
                 zp,
+                totals_q,
                 scratch,
                 cq,
                 outer,
                 inner,
             )
     if tid == 0:
-        ids[row] = token
+        ids[global_row] = token
         if cutlass.const_expr(verify is not None):
-            accepted[row] = ok
+            accepted[global_row] = ok
