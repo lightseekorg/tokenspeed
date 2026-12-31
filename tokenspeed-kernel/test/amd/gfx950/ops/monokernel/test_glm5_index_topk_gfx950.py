@@ -588,6 +588,18 @@ def test_the_decode_leaf_serves_every_shape(reqs, chain, slot_order):
     assert torch.equal(out, want)
 
 
+def test_a_cache_that_ends_inside_a_page_is_refused():
+    """As by the regular path: a key's scale lies at the end of its page, so
+    the last keys of such a cache would read other bytes."""
+    keys = 32 * PAGE + 1
+    inputs = _random_inputs(4, [keys], seed=9)
+    cache = torch.zeros((keys, DIM + 4), dtype=torch.uint8, device=DEVICE)
+    table = torch.arange(WIDTH, dtype=torch.int32, device=DEVICE)[None] % 33
+    inputs = dataclasses.replace(inputs, block_table=table, index_k_cache=cache)
+    with pytest.raises(ValueError, match="index_k_cache"):
+        _regular(inputs, index_topk.launch_dsa_decode_topk_gfx950, warm_variants=False)
+
+
 def _behind(inputs: Inputs, prefills: int, width: int) -> Inputs:
     """``inputs`` as the decode requests of a batch that starts with
     ``prefills`` others, whose block tables are ``width`` pages wide."""
@@ -603,11 +615,12 @@ def _behind(inputs: Inputs, prefills: int, width: int) -> Inputs:
     )
 
 
-@pytest.mark.parametrize("warm_chain, chain", [(1, 1), (6, 6), (6, 1)])
+@pytest.mark.parametrize("warm_chain, chain", [(1, 1), (6, 6), (6, 1), (8, 1)])
 def test_warmup_compiles_every_batch_of_the_one_launch(warm_chain, chain):
     """A server warms up with one batch size. Later it may decode fewer
     requests, also behind the prefills of a mixed batch, and a draft selects
-    for one row a request after a prompt."""
+    for one row a request after a prompt, whether or not the one launch serves
+    the target's rows."""
     kernel = index_topk.gluon_glm5_index_topk_gfx950
     leaf = partial(
         dsa_gluon.gluon_dsa_decode_topk_standard_gfx950, logits_dtype=torch.float32

@@ -147,13 +147,11 @@ def _fits_formats(
     *,
     page_size: int,
     topk: int,
-    q_len_per_req: int,
 ) -> bool:
     """:func:`fits_index_topk` for what does not change from batch to batch."""
     row_bytes = int(PAGE_BYTES) // int(PAGE)
     return (
         (page_size, topk) == (int(PAGE), int(TOPK))
-        and q_len_per_req <= MAX_CHAIN
         and q.dtype == torch.float8_e4m3fn
         and q_scales is not None
         and q_scales.dtype == torch.float32
@@ -165,6 +163,10 @@ def _fits_formats(
         and block_table.dim() == 2
         and index_k_cache.dim() == 2
         and index_k_cache.shape[1] in (int(PAGE_BYTES), row_bytes)
+        # Whole pages, whose scales load as FP32 words: the regular path raises
+        # for any other cache.
+        and index_k_cache.numel() % int(PAGE_BYTES) == 0
+        and index_k_cache.storage_offset() % 4 == 0
         # The memory layouts. Pairs of weights load as words, so their rows
         # start at even elements.
         and all(
@@ -187,6 +189,7 @@ def _fits_shapes(
     reqs, width = seq_lens.numel(), block_table.shape[1]
     return (
         0 < q.shape[0] == reqs * q_len_per_req <= dims.MAX_ROWS
+        and q_len_per_req <= MAX_CHAIN
         and reqs <= min(MAX_REQS, block_table.shape[0])
         # Narrower tables take another regular selection, one launch as well.
         and width * int(PAGE) > sparse_mla._MULTI_CTA_ONEBLOCK_MAX_COLS
@@ -218,7 +221,6 @@ def fits_index_topk(
         index_k_cache,
         page_size=page_size,
         topk=topk,
-        q_len_per_req=q_len_per_req,
     ) and _fits_shapes(q, seq_lens, block_table, q_len_per_req)
 
 
@@ -368,13 +370,15 @@ def launch_dsa_decode_topk_gfx950(
     workspaces, so that a captured graph replays their address."""
     tensors = (q, q_scales, weights, seq_lens, block_table, index_k_cache)
     fits = slot_order == "selection" and _fits_formats(
-        *tensors, page_size=page_size, topk=topk, q_len_per_req=q_len_per_req
+        *tensors, page_size=page_size, topk=topk
     )
     if fits and warm_variants:
         (wbuf,) = sparse_mla._persistent_topk_workspace(1, q.device, _allocate_words)
         slots = torch.empty((1, int(TOPK)), dtype=torch.int32, device=q.device)
         for reqs in range(1, MAX_REQS + 1):
             for chain in sorted({1, q_len_per_req}):
+                if chain > MAX_CHAIN:
+                    continue  # the regular path serves these
                 compile_gluon_glm5_index_topk_gfx950(
                     wbuf,
                     *tensors,
