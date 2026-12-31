@@ -38,6 +38,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     _mxfp4_quantize_tile,
+    _mxfp4_quantize_tile_in_layout,
     _mxfp4_store_cdna4_scale,
 )
 
@@ -61,9 +62,20 @@ def _direct_swiglu_reduce(
     beta: gl.constexpr,
     OUT_BLOCK_N: gl.constexpr,
 ):
-    BLOCK_M: gl.constexpr = acc.shape[0]
     split_layout: gl.constexpr = _direct_swiglu_split_layout(gl.num_warps())
     acc = gl.convert_layout(acc, split_layout)
+    return _swiglu_pairs(acc, alpha, limit, beta, OUT_BLOCK_N)
+
+
+@gluon.jit
+def _swiglu_pairs(
+    acc,
+    alpha: gl.constexpr,
+    limit: gl.constexpr,
+    beta: gl.constexpr,
+    OUT_BLOCK_N: gl.constexpr,
+):
+    BLOCK_M: gl.constexpr = acc.shape[0]
     reshaped = acc.reshape((BLOCK_M, OUT_BLOCK_N, 2))
     gate, linear = gl.split(reshaped)
     if limit > 0.0:
@@ -198,6 +210,7 @@ def _stage1_mxfp4_direct_mfma_gluon(
             PREFETCH_TILES,
             False,
             PAIR_SCALES=False,
+            PAIR_N=False,
         )
 
         out_tile = _direct_swiglu_reduce(
@@ -394,6 +407,17 @@ def _store_group(plan_routes, plan_descriptors, group, expert, count, members, B
     gl.store(plan_descriptors + group * 3 + 2, expert)
 
 
+@gluon.constexpr_function
+def _single_job_scale_layout():
+    return gl.DistributedLinearLayout(
+        [[16, 0]],
+        [[1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2]],
+        [[32, 0], [64, 0]],
+        [],
+        [128, 4],
+    )
+
+
 def _route_tile_launch_metadata(grid, kernel, args):
     return {"name": f"{kernel.name} (routes={args['out'].shape[0]})"}
 
@@ -434,6 +458,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     PREGROUPED: gl.constexpr,
     PAIR_SCALES: gl.constexpr,
     PACK_MEMBERS: gl.constexpr,
+    SINGLE_JOB: gl.constexpr,
 ):
     """Batch one expert's route tile and store intermediates in token/slot order.
 
@@ -445,7 +470,9 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     routes per group) and ``plan_descriptors`` (start, count, expert per
     group). With ``PREGROUPED``, ``gluon_mxfp4_moe_route_groups_gfx950``
     already wrote that grouping, route map and group count, and every program
-    reads its jobs' groups as stage 2 does.
+    reads its jobs' groups as stage 2 does. With ``SINGLE_JOB``, program IDs
+    index a host bound on tiles. Excess programs exit after the group count
+    is known. Other schedules stride over jobs by the grid size.
     """
     gl.static_assert(
         not PACK_MEMBERS or not PREGROUPED, "packed lookup requires ungrouped routes"
@@ -461,22 +488,37 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     INTER_PACKED: gl.constexpr = INTERMEDIATE // 2
     KP: gl.constexpr = BLOCK_K // 2
     KS: gl.constexpr = BLOCK_K // 32
+    if SINGLE_JOB:
+        gl.static_assert(PACK_MEMBERS and PAIR_SCALES and not PREGROUPED)
+        gl.static_assert(BLOCK_M == 32 and BLOCK_N == 256 and BLOCK_K == 256)
+        gl.static_assert(gl.num_warps() == 4)
+    # Four neighboring MFMA tiles give each subgroup 64 columns, keeping
+    # SwiGLU and 32-value quantization groups within that subgroup.
     layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(
-        BLOCK_M, BLOCK_N, KS, gl.num_warps()
+        BLOCK_M,
+        BLOCK_N,
+        KS,
+        gl.num_warps(),
+        tiles_per_warp=[1, 4] if SINGLE_JOB else None,
     )
     mfma: gl.constexpr = layouts[0]
     la: gl.constexpr = layouts[1]
     lb: gl.constexpr = layouts[2]
     lsa: gl.constexpr = layouts[3]
-    lsb: gl.constexpr = layouts[4]
+    lsb: gl.constexpr = _single_job_scale_layout() if SINGLE_JOB else layouts[4]
     am = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, la))[:, None]
     ak = gl.arange(0, KP, layout=gl.SliceLayout(0, la))[None, :]
     bk = gl.arange(0, KP, layout=gl.SliceLayout(1, lb))[:, None]
     bn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, lb))[None, :]
     asm = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, lsa))[:, None]
     ask = gl.arange(0, KS, layout=gl.SliceLayout(0, lsa))[None, :]
-    bsn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, lsb))[:, None]
-    bsk = gl.arange(0, KS, layout=gl.SliceLayout(0, lsb))[None, :]
+    if SINGLE_JOB:
+        # Each scale word covers N and N+16 at two successive K steps.
+        word_n = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(1, lsb))[:, None]
+        word_k = gl.arange(0, KS // 2, layout=gl.SliceLayout(0, lsb))[None, :]
+    else:
+        bsn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, lsb))[:, None]
+        bsk = gl.arange(0, KS, layout=gl.SliceLayout(0, lsb))[None, :]
     if PREGROUPED:
         groups = gl.load(group_count)
     else:
@@ -485,7 +527,18 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         )
         if gl.program_id(0) == 0:
             _store_route_map(route_map, group_count, route_expert, groups, rows, TOPK)
-    for job in range(gl.program_id(0), groups * (TWO_I // BLOCK_N), gl.num_programs(0)):
+    first = gl.program_id(0)
+    jobs = groups * (TWO_I // BLOCK_N)
+    if SINGLE_JOB:
+        # A full grid makes the route histogram dead before the K loop.
+        if first >= jobs:
+            return
+    for i in range(
+        0 if SINGLE_JOB else first,
+        1 if SINGLE_JOB else jobs,
+        1 if SINGLE_JOB else gl.num_programs(0),
+    ):
+        job = first if SINGLE_JOB else i
         group = job // (TWO_I // BLOCK_N)
         n = job % (TWO_I // BLOCK_N)
         if PREGROUPED:
@@ -518,14 +571,19 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         woff = expert.to(gl.int64) * WE
         wsoff = expert.to(gl.int64) * SE
         ncols = n * BLOCK_N + bn
-        nscols = n * BLOCK_N + bsn
+        if SINGLE_JOB:
+            scale_n = n * word_n.shape[0] + word_n
+            scale_k = word_k
+        else:
+            scale_n = n * BLOCK_N + bsn
+            scale_k = bsk
         acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
         acc = _direct_mxfp4_k_loop(
             acc,
             ak,
             bk,
             ask,
-            bsk,
+            scale_k,
             am,
             asm,
             x,
@@ -536,7 +594,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             woff,
             wsoff,
             ncols,
-            nscols,
+            scale_n,
             soff,
             1,
             XS0,
@@ -552,9 +610,19 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             PREFETCH_TILES,
             True,
             PAIR_SCALES,
+            PAIR_N=SINGLE_JOB,
         )
-        tile = _direct_swiglu_reduce(acc, 1.0, 0.0, 0.0, BLOCK_N // 2)
-        packed, scale = _mxfp4_quantize_tile(tile)
+        if SINGLE_JOB:
+            split_layout: gl.constexpr = gl.BlockedLayout(
+                [1, 16], [16, 4], [1, 4], [1, 0]
+            )
+            tile = _swiglu_pairs(
+                gl.convert_layout(acc, split_layout), 1.0, 0.0, 0.0, BLOCK_N // 2
+            )
+            packed, scale = _mxfp4_quantize_tile_in_layout(tile)
+        else:
+            tile = _direct_swiglu_reduce(acc, 1.0, 0.0, 0.0, BLOCK_N // 2)
+            packed, scale = _mxfp4_quantize_tile(tile)
         pr = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, packed.type.layout))
         pc = gl.arange(0, BLOCK_N // 4, layout=gl.SliceLayout(0, packed.type.layout))
         destination = gl.convert_layout(members, gl.SliceLayout(1, packed.type.layout))
