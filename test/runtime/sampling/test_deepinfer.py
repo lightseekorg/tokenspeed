@@ -1426,6 +1426,7 @@ def _release_resume():
         dspark_pos = torch.tensor([19], device="cuda", dtype=torch.int64)
         dspark_out = torch.empty((1, 5), device="cuda", dtype=torch.int32)
     backend.prepare_step([19], [1], [SamplingParams(seed=815)], 8)
+    backend.warmup_prefill_sampling(logits[:1])
 
     def run():
         sample_dspark_block_deepinfer(
@@ -1499,6 +1500,57 @@ def test_validate_remote_draft_edge_cases():
     row = np.zeros((1, 8), dtype=np.float32)
     row[0, 2] = 1.0
     assert validate([0, 2], row) is True
+
+
+def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from tokenspeed_kernel.ops.sampling.triton import deepinfer_ops
+
+    backend = _backend(device, "prefill", 4, logprobs=False)
+    backend.prepare_step([11, 12], [1, 2], [SamplingParams(seed=7)] * 2, 1)
+    backend._counts[1, 3] = 5
+    before_counts = backend._counts.clone()
+
+    warm_logits = torch.zeros((2, _VOCAB), dtype=torch.bfloat16, device=device)
+    backend.warmup_prefill_sampling(warm_logits)
+    assert torch.bfloat16 in backend._prefill_warmed_dtypes
+    assert torch.equal(backend._counts, before_counts)
+    # Second call with the same dtype is a no-op.
+    backend.warmup_prefill_sampling(warm_logits)
+    assert torch.equal(backend._counts, before_counts)
+
+    kernels = (
+        deepinfer_ops._deepinfer_prepare_verify_meta_kernel,
+        deepinfer_ops._deepinfer_prepare_target_scores_kernel,
+        deepinfer_ops._deepinfer_finalize_verify_kernel,
+        deepinfer_ops._deepinfer_commit_counts_kernel,
+    )
+    torch.get_device_module(device).synchronize()
+    with ExitStack() as stack:
+        mocks = [
+            stack.enter_context(patch.object(k, "_do_compile", wraps=k._do_compile))
+            for k in kernels
+        ]
+        # First live prefill (int32 extend_lengths, matching runtime) and
+        # ordinary decode (extend_lengths=None).
+        prefill_info = _info(device, [1, 2], [10, 12])
+        prefill_info.extend_lengths = torch.tensor(
+            [4, 3], dtype=torch.int32, device=device
+        )
+        backend.sample(
+            LogitsProcessorOutput(_scores(device, 2, [0.0, 2.0]).to(torch.bfloat16)),
+            prefill_info,
+        )
+        decode_info = _info(device, [1, 2], [14, 15])
+        backend.sample(
+            LogitsProcessorOutput(_scores(device, 2, [0.0, 2.0]).to(torch.bfloat16)),
+            decode_info,
+        )
+        torch.get_device_module(device).synchronize()
+    for kernel, mock in zip(kernels, mocks, strict=True):
+        assert mock.call_count == 0, f"{kernel.fn.__name__} compiled during live sample"
 
 
 if __name__ == "__main__":

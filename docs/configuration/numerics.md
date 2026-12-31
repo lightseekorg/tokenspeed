@@ -21,7 +21,8 @@ register additional envelopes.
 - `rl-bitwise` folds the determinism switches
   (`--batch-invariant-collectives`, `--disable-autotune`, `--disable-tf32`,
   `--disable-pdl`, no fused all-reduce, batch-invariant MoE planning,
-  `--sampling-stream per-request`, and `--dsa-slot-order selection`) so tokens
+  `--dsa-slot-order selection`, and `deepinfer` sampling — or `greedy` on AMD —
+  while rejecting `flashinfer`) so tokens
   and logprobs are bitwise identical across runs and batch compositions within
   one deployment with a fixed world size, parallel layout, model, and kernels.
   It also folds the trainer-operation-order switches documented on this page so

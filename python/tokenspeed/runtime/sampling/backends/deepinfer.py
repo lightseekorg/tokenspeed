@@ -105,6 +105,7 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             if config.disaggregation_mode == "decode"
             else None
         )
+        self._prefill_warmed_dtypes: set[torch.dtype] = set()
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         if not math.isfinite(sp.temperature):
@@ -282,6 +283,98 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
 
     def sample(self, logits_output, sampling_info):
         return self._target(logits_output, sampling_info, None, None)
+
+    def warmup_prefill_sampling(self, logits: torch.Tensor | None) -> None:
+        """Compile prefill helper kernels on a 1-row scratch call for padding slot 0."""
+        if (
+            logits is None
+            or logits.ndim != 2
+            or logits.shape[0] == 0
+            or logits.shape[1] != self.config.vocab_size
+            or logits.dtype in self._prefill_warmed_dtypes
+        ):
+            return
+        row_logits = logits[:1]
+        device = row_logits.device
+        slot0 = torch.zeros((1,), dtype=torch.int64, device=device)
+        zero_frontier = torch.zeros((1,), dtype=torch.int32, device=device)
+        one_extend = torch.ones((1,), dtype=torch.int32, device=device)
+        for extend_lengths in (one_extend, None):
+            (
+                row_slots,
+                temperatures,
+                top_k,
+                top_p,
+                seeds,
+                max_gaps,
+                positions,
+                _,
+                _,
+            ) = deepinfer_prepare_verify_meta(
+                self._temperature_pool,
+                self._top_k_pool,
+                self._top_p_pool,
+                self._seed_pool,
+                self._min_p_gap_pool,
+                slot0,
+                zero_frontier,
+                extend_lengths=extend_lengths,
+                candidates=None,
+                table=None,
+                owners=None,
+                local_cols=None,
+                live=None,
+                widths=None,
+                rows=1,
+                width=1,
+                vocab_size=self.config.vocab_size,
+            )
+        scores = self._prepare_target_scores(
+            row_logits,
+            row_slots,
+            candidates=None,
+            owners=None,
+            local_cols=None,
+            width=1,
+        )
+        ids, _, _ = self.plan.kernel(
+            scores,
+            temperatures,
+            top_p,
+            top_k,
+            seeds,
+            positions,
+            max_gaps=max_gaps,
+            draft_probs=None,
+            draft_ids=None,
+            verify=None,
+            eos_token_id=self.eos_token_id,
+        )
+        tokens_out = torch.empty((1,), dtype=torch.int32, device=device)
+        lengths_out = torch.empty((1,), dtype=torch.int32, device=device)
+        deepinfer_finalize_verify(
+            ids,
+            accepted=None,
+            verify=None,
+            query_start_loc=None,
+            tokens_out=tokens_out,
+            lengths_out=lengths_out,
+            bs=1,
+            width=1,
+        )
+        # Slot 0 is excluded from count updates, so no request state changes.
+        deepinfer_commit_counts(
+            self._counts,
+            slot0,
+            tokens_out,
+            lengths_out,
+            self._sample_count_weights,
+            accept_index_out=None,
+            batch_row_offset=0,
+            width=1,
+            mask_unemitted_tokens=False,
+        )
+        self._prefill_warmed_dtypes.add(row_logits.dtype)
 
     def verify(
         self, logits_output, sampling_info, candidates, *, tree, query_start_loc=None

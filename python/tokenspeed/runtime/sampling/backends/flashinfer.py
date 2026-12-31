@@ -468,10 +468,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         # residual mass; preserve out-of-place FP32 renormalization here. The
         # deferred chain path below adds that target fallback on uncut rows.
         synthetic = self.config.synthetic_acceptance_length is not None
-        if (
-            (synthetic or self._block_verify)
-            and self._uses_fused_filter(logits)
-        ):
+        if (synthetic or self._block_verify) and self._uses_fused_filter(logits):
             probs = try_verify_softmax(logits, temperatures, top_ks)
             if probs is not None:
                 # The softmax already wrote one-hot greedy rows. The filter
@@ -510,10 +507,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             ``(probs, deferred_target)`` where ``deferred_target`` is ``None``
             when every row of ``probs`` is materialized.
         """
-        if (
-            can_defer
-            and self._uses_fused_filter(logits)
-        ):
+        if can_defer and self._uses_fused_filter(logits):
             deferred_result = try_verify_softmax_deferred(
                 logits, temperatures, top_ks, top_ps
             )
@@ -610,10 +604,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         """
         if not self._uses_fused_filter(logits):
             return True
-        return (
-            can_defer
-            and verify_softmax_deferred_supports(logits)
-        )
+        return can_defer and verify_softmax_deferred_supports(logits)
 
     def warmup_verify_sampling(
         self,
@@ -1211,14 +1202,12 @@ class FlashInferSamplingBackend(SamplingBackend):
             self._fused_small_k_verify_warmed_dtypes.add(logits.dtype)
             self._fused_small_k_verify_warmed_keys.add((logits.dtype, use_sparse_q))
         else:
-            target_probs, deferred_target = (
-                self._native_verify_probabilities_for_chain(
-                    logits,
-                    temperatures,
-                    top_ks,
-                    top_ps,
-                    can_defer=can_defer,
-                )
+            target_probs, deferred_target = self._native_verify_probabilities_for_chain(
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                can_defer=can_defer,
             )
             target_probs = target_probs.reshape(bs, n, -1)
 

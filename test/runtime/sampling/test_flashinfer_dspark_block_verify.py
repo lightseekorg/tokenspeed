@@ -56,6 +56,7 @@ register_cuda_ci(
 
 from tokenspeed_kernel.ops.sampling import cuda as cuda_sampling  # noqa: E402
 from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available  # noqa: E402
+from tokenspeed_kernel.ops.sampling.flashinfer import softmax  # noqa: E402
 from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
     block_verify,
     common,
@@ -65,7 +66,6 @@ from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
     synthetic,
     verify_coins,
 )
-from tokenspeed_kernel.ops.sampling.flashinfer import softmax  # noqa: E402
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
 from tokenspeed_kernel.thirdparty.deepgemm import has_cublaslt_gemm_nt  # noqa: E402
 

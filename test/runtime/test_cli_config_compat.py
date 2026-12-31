@@ -653,8 +653,24 @@ class TestCLIConfigCompat:
         assert sa.speculative_rejection_sample_method == "synthetic"
 
     def test_synthetic_acceptance_length_rejects_unsupported_modes(self, subtests):
+        from tokenspeed_kernel.platform import current_platform
+
+        platform = current_platform()
         unsupported = [
-            ([], "requires --sampling-backend greedy"),
+            *(
+                [
+                    (
+                        [],
+                        (
+                            "with sampled drafts requires a DSPARK, EAGLE3 or DFLASH chain"
+                            if platform.is_nvidia
+                            else "requires --sampling-backend greedy"
+                        ),
+                    )
+                ]
+                if not platform.is_amd
+                else []
+            ),
             *[
                 (["--sampling-backend", name], "requires --sampling-backend greedy")
                 for name in ("triton", "deepinfer")
@@ -694,8 +710,26 @@ class TestCLIConfigCompat:
                 )
                 sa = self._from_cli_args_no_init(args)
                 sa.resolve_basic_defaults()
+                sa.resolve_kernel_backends()
                 with pytest.raises((ValueError), match=(message)):
                     sa.resolve_speculative_decoding()
+        if platform.is_amd:
+            args = self._parse_args(
+                [
+                    "--model",
+                    "test/model",
+                    "--speculative-algorithm",
+                    "MTP",
+                    "--synthetic-acceptance-length",
+                    "2.6",
+                ]
+            )
+            sa = self._from_cli_args_no_init(args)
+            sa.resolve_basic_defaults()
+            sa.resolve_kernel_backends()
+            sa.resolve_speculative_decoding()
+            assert sa.sampling_backend == "greedy"
+            assert sa.speculative_rejection_sample_method == "synthetic"
 
     def test_synthetic_acceptance_length_conflicting_sources(self):
         args = self._parse_args(
