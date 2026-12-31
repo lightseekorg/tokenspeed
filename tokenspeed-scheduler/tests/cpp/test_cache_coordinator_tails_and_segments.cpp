@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "parameterized_test.h"
+#include <array>
 #include "cache_coordinator_test_fixture.h"
 
 #include <limits>
@@ -43,7 +45,7 @@ std::array<bool, 2> CheckpointMarks(const BoundaryTree::Node& node) {
 // bucket s % shard_count); group 1 is a State group whose every block takes a
 // parent of its own.
 // ---------------------------------------------------------------------------
-class ShardedTailCopyTest : public ::testing::Test {
+class ShardedTailCopyTest : public scheduler_test::Fixture {
 protected:
     static constexpr std::int32_t kP = 4;
 
@@ -66,7 +68,7 @@ protected:
     // A group-0 block held outside any request, in `bucket`.
     std::vector<CacheBlockRef> Resident(std::int32_t bucket) {
         std::vector<CacheBlockRef> block = pool_.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{bucket});
-        EXPECT_EQ(block.size(), 1u);
+        CHECK(block.size() == 1u);
         return block;
     }
 
@@ -145,9 +147,9 @@ protected:
     // tail block.
     void CacheTailInBucketZero(CacheBlockLocation& source) {
         std::vector<BlockTable> owner(2);
-        ASSERT_TRUE(AdmitForTest(coordinator_, owner, 3));
+        REQUIRE(AdmitForTest(coordinator_, owner, 3));
         source = owner[0].Blocks()[0]->Location();
-        EXPECT_EQ(BucketOf(owner[0].Blocks()[0]), 0);
+        CHECK(BucketOf(owner[0].Blocks()[0]) == 0);
         coordinator_.CacheCompletedBlocks(owner, FinalTailAtThree(/*publish_state=*/true),
                                           CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_));
         coordinator_.Free(owner);
@@ -163,9 +165,9 @@ protected:
     // sets `location` to its block.
     void CacheUnrelatedPage(CacheBlockLocation& location) {
         std::vector<BlockTable> filler(2);
-        ASSERT_TRUE(AdmitForTest(coordinator_, filler, coordinator_.Prober().ProbePrefix({}),
-                                 GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                                 StateStep{StateStep::Kind::kKeep}));
+        REQUIRE(AdmitForTest(coordinator_, filler, coordinator_.Prober().ProbePrefix({}),
+                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                             StateStep{StateStep::Kind::kKeep}));
         location = filler[0].Blocks()[0]->Location();
         CacheFullBlocksForTest(coordinator_, filler, unrelated_page_);
         coordinator_.Free(filler);
@@ -180,9 +182,10 @@ protected:
 
 // A P-role publication must not deduplicate the physical pages still read
 // by the transfer, for full pages and for a final partial page alike.
-TEST_F(ShardedTailCopyPackingFourTest, PreservedPublicationKeepsPrivateTransferSources) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingFourTest>,
+                 "ShardedTailCopyPackingFourTest.PreservedPublicationKeepsPrivateTransferSources") {
     for (const bool partial : {false, true}) {
-        SCOPED_TRACE(partial);
+        INFO(partial);
         std::vector<BlockTable> canonical(2);
         std::vector<BlockTable> source(2);
         const auto admit = [&](std::vector<BlockTable>& table) {
@@ -190,12 +193,12 @@ TEST_F(ShardedTailCopyPackingFourTest, PreservedPublicationKeepsPrivateTransferS
                                 GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
                                 StateStep{StateStep::Kind::kKeep});
         };
-        ASSERT_TRUE(admit(canonical));
-        ASSERT_TRUE(admit(source));
+        REQUIRE(admit(canonical));
+        REQUIRE(admit(source));
         const auto source_page_ids = coordinator_.Allocator(0).BlockTablePageIds(source[0]);
         const CacheBlockLocation canonical_location = canonical[0].Blocks()[0]->Location();
         const CacheBlockLocation source_location = source[0].Blocks()[0]->Location();
-        ASSERT_NE(source_location, canonical_location);
+        REQUIRE(source_location != canonical_location);
         RequestProgress progress = FinalTailAtThree(/*publish_state=*/false);
         const std::vector<std::string> hashes = ContentHashes({{1, 2, 3, 99}});
         if (!partial) {
@@ -208,22 +211,21 @@ TEST_F(ShardedTailCopyPackingFourTest, PreservedPublicationKeepsPrivateTransferS
         coordinator_.Free(canonical);
         progress.completed_pages->preserve_source_blocks = true;
         coordinator_.CacheCompletedBlocks(source, progress, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_));
-        EXPECT_EQ(source[0].Blocks()[0]->Location(), source_location);
-        EXPECT_EQ(coordinator_.Allocator(0).BlockTablePageIds(source[0]), source_page_ids);
-        EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0,
-                                                               Key(partial ? tail_hash_ : hashes.front(), 0)),
-                  canonical_location);
+        CHECK(source[0].Blocks()[0]->Location() == source_location);
+        CHECK(coordinator_.Allocator(0).BlockTablePageIds(source[0]) == source_page_ids);
+        CHECK((CacheCoordinatorTestAccess::DeviceLocationOf(
+                  coordinator_, 0, Key(partial ? tail_hash_ : hashes.front(), 0))) == canonical_location);
         coordinator_.Free(source);
         coordinator_.ClearCache();
-        EXPECT_EQ(pool_.NumEmptyLcmBlocks(), 3);
+        CHECK(pool_.NumEmptyLcmBlocks() == 3);
     }
 }
 
-TEST(CacheCoordinatorPublicationTest, CompletedPublicationDeduplicatesOnlyWhenSourcesMayMove) {
+TEST_CASE("CacheCoordinatorPublicationTest.CompletedPublicationDeduplicatesOnlyWhenSourcesMayMove") {
     for (const bool preserve_sources : {false, true}) {
         for (const bool canonical_pinned : {false, true}) {
-            SCOPED_TRACE(preserve_sources);
-            SCOPED_TRACE(canonical_pinned);
+            INFO(preserve_sources);
+            INFO(canonical_pinned);
             BlockPool pool(12, {1, 1});
             const std::array specs{
                 CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
@@ -234,8 +236,8 @@ TEST(CacheCoordinatorPublicationTest, CompletedPublicationDeduplicatesOnlyWhenSo
             const std::vector<std::string> hashes = ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}});
             std::vector<BlockTable> canonical(2);
             std::vector<BlockTable> source(2);
-            ASSERT_TRUE(AdmitForTest(coordinator, canonical, 8));
-            ASSERT_TRUE(AdmitForTest(coordinator, source, 8));
+            REQUIRE(AdmitForTest(coordinator, canonical, 8));
+            REQUIRE(AdmitForTest(coordinator, source, 8));
             RequestProgress progress{.completed_pages = CompletedPages{.prefix_hashes = hashes, .publish_state = true},
                                      .num_computed_tokens = 8};
             coordinator.CacheCompletedBlocks(canonical, progress,
@@ -244,8 +246,8 @@ TEST(CacheCoordinatorPublicationTest, CompletedPublicationDeduplicatesOnlyWhenSo
             const auto canonical_state = coordinator.Allocator(1).BlockTablePageIds(canonical[1]);
             const auto source_kv = coordinator.Allocator(0).BlockTablePageIds(source[0]);
             const auto source_state = coordinator.Allocator(1).BlockTablePageIds(source[1]);
-            ASSERT_NE(source_kv, canonical_kv);
-            ASSERT_NE(source_state[1], canonical_state[1]);
+            REQUIRE(source_kv != canonical_kv);
+            REQUIRE(source_state[1] != canonical_state[1]);
             if (!canonical_pinned) {
                 coordinator.Free(canonical);
             }
@@ -253,93 +255,112 @@ TEST(CacheCoordinatorPublicationTest, CompletedPublicationDeduplicatesOnlyWhenSo
             progress.completed_pages->preserve_source_blocks = preserve_sources;
             coordinator.CacheCompletedBlocks(source, progress,
                                              CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
-            EXPECT_EQ(coordinator.Allocator(0).BlockTablePageIds(source[0]),
-                      preserve_sources ? source_kv : canonical_kv);
-            EXPECT_EQ(
-                coordinator.Allocator(1).BlockTablePageIds(source[1]),
-                (std::vector<std::int32_t>{source_state[0], preserve_sources ? source_state[1] : canonical_state[1]}));
+            CHECK(coordinator.Allocator(0).BlockTablePageIds(source[0]) ==
+                  (preserve_sources ? source_kv : canonical_kv));
+            CHECK(coordinator.Allocator(1).BlockTablePageIds(source[1]) ==
+                  ((std::vector<std::int32_t>{source_state[0],
+                                              preserve_sources ? source_state[1] : canonical_state[1]})));
             // The two KV pages and checkpoint occupy three physical parents,
             // independently of whether another request pins the canonical copy.
-            EXPECT_EQ(pool.NumEmptyLcmBlocks() - empty_before, preserve_sources ? 0 : 3);
-            EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).device.num_common_tokens, 8);
+            CHECK(pool.NumEmptyLcmBlocks() - empty_before == (preserve_sources ? 0 : 3));
+            CHECK(coordinator.Prober().ProbePrefix(hashes).device.num_common_tokens == 8);
             coordinator.Free(source);
             coordinator.Free(canonical);
             coordinator.ClearCache();
-            EXPECT_EQ(pool.NumEmptyLcmBlocks(), 12);
+            CHECK(pool.NumEmptyLcmBlocks() == 12);
         }
     }
 }
 
-TEST_F(ShardedTailCopyPackingFourTest, HitterCopyWaitsForAHoleInTheSourceBucket) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingFourTest>,
+                 "ShardedTailCopyPackingFourTest.HitterCopyWaitsForAHoleInTheSourceBucket") {
     CacheBlockLocation source;
-    ASSERT_NO_FATAL_FAILURE(CacheTailInBucketZero(source));
+    CacheTailInBucketZero(source);
     // Group 0's two holes are both in bucket 1; the one empty parent left is
     // what the hitter's State live slot needs.
     std::vector<CacheBlockRef> resident = Resident(0);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[0], 0);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[1], 2);
-    ASSERT_EQ(pool_.NumEmptyLcmBlocks(), 1);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[0] == 0);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[1] == 2);
+    REQUIRE(pool_.NumEmptyLcmBlocks() == 1);
 
-    ASSERT_EQ(ProbeTail().device.num_common_tokens, 3);
+    REQUIRE(ProbeTail().device.num_common_tokens == 3);
     std::vector<BlockTable> hitter(2);
-    EXPECT_FALSE(AdmitForTest(coordinator_, hitter, ProbeTail(), GroupDemand{.extent = DenseGrowth{1}}))
-        << "the copy of the bucket-0 tail block would take the State group's empty parent";
-    EXPECT_EQ(hitter[0].NumBlocks(), 0);
-    EXPECT_EQ(pool_.NumEmptyLcmBlocks(), 1) << "a refused admission takes nothing";
+    {
+        INFO("the copy of the bucket-0 tail block would take the State group's empty parent");
+        CHECK_FALSE(AdmitForTest(coordinator_, hitter, ProbeTail(), GroupDemand{.extent = DenseGrowth{1}}));
+    }
+    CHECK(hitter[0].NumBlocks() == 0);
+    {
+        INFO("a refused admission takes nothing");
+        CHECK(pool_.NumEmptyLcmBlocks() == 1);
+    }
 
     // A bucket-0 hole lets the copy land beside its source.
     resident.clear();
     const auto admitted = AdmitForTest(coordinator_, hitter, ProbeTail(), GroupDemand{.extent = DenseGrowth{1}});
-    ASSERT_TRUE(admitted);
-    ASSERT_EQ(admitted->pages_to_copy[0].size(), 1u);
-    EXPECT_EQ(admitted->pages_to_copy[0].front().first, coordinator_.Allocator(0).ResolveDeviceCacheBlockId(source));
-    EXPECT_EQ(BucketOf(hitter[0].Blocks()[0]), 0);
-    EXPECT_EQ(pool_.NumEmptyLcmBlocks(), 0);
+    REQUIRE(admitted);
+    REQUIRE(admitted->pages_to_copy[0].size() == 1u);
+    CHECK(admitted->pages_to_copy[0].front().first == coordinator_.Allocator(0).ResolveDeviceCacheBlockId(source));
+    CHECK(BucketOf(hitter[0].Blocks()[0]) == 0);
+    CHECK(pool_.NumEmptyLcmBlocks() == 0);
     coordinator_.Free(hitter);
 }
 
-TEST_F(ShardedTailCopyPackingFourTest, HitterCopyIsFundedByAnEvictionInTheSourceBucket) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingFourTest>,
+                 "ShardedTailCopyPackingFourTest.HitterCopyIsFundedByAnEvictionInTheSourceBucket") {
     CacheBlockLocation source;
-    ASSERT_NO_FATAL_FAILURE(CacheTailInBucketZero(source));
+    CacheTailInBucketZero(source);
     // Bucket 0's only other slot holds an unrelated cached page; bucket 1
     // has a hole, and the one empty parent is the State live slot's.
     std::vector<CacheBlockRef> resident = Resident(1);
     CacheBlockLocation page;
-    ASSERT_NO_FATAL_FAILURE(CacheUnrelatedPage(page));
-    ASSERT_EQ(coordinator_.Allocator(0).BucketOf(page), 0);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[0], 0);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[1], 1);
-    ASSERT_EQ(pool_.NumEmptyLcmBlocks(), 1);
+    CacheUnrelatedPage(page);
+    REQUIRE(coordinator_.Allocator(0).BucketOf(page) == 0);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[0] == 0);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[1] == 1);
+    REQUIRE(pool_.NumEmptyLcmBlocks() == 1);
 
     std::vector<BlockTable> hitter(2);
     const auto admitted = AdmitForTest(coordinator_, hitter, ProbeTail(), GroupDemand{.extent = DenseGrowth{1}});
-    ASSERT_TRUE(admitted) << "evicting the bucket-0 page makes room for the copy";
-    ASSERT_EQ(admitted->pages_to_copy[0].size(), 1u);
-    EXPECT_EQ(admitted->pages_to_copy[0].front().first, coordinator_.Allocator(0).ResolveDeviceCacheBlockId(source));
-    EXPECT_EQ(hitter[0].Blocks()[0]->Location(), page) << "the copy lands in the evicted page's slot";
-    EXPECT_FALSE(CachedUnrelatedPage().has_value());
-    EXPECT_EQ(pool_.NumEmptyLcmBlocks(), 0);
+    {
+        INFO("evicting the bucket-0 page makes room for the copy");
+        REQUIRE(admitted);
+    }
+    REQUIRE(admitted->pages_to_copy[0].size() == 1u);
+    CHECK(admitted->pages_to_copy[0].front().first == coordinator_.Allocator(0).ResolveDeviceCacheBlockId(source));
+    {
+        INFO("the copy lands in the evicted page's slot");
+        CHECK(hitter[0].Blocks()[0]->Location() == page);
+    }
+    CHECK_FALSE(CachedUnrelatedPage().has_value());
+    CHECK(pool_.NumEmptyLcmBlocks() == 0);
     coordinator_.Free(hitter);
 }
 
-TEST_F(ShardedTailCopyPackingFourTest, HitterCopyIsNotFundedByAnEvictionInAnotherBucket) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingFourTest>,
+                 "ShardedTailCopyPackingFourTest.HitterCopyIsNotFundedByAnEvictionInAnotherBucket") {
     CacheBlockLocation source;
-    ASSERT_NO_FATAL_FAILURE(CacheTailInBucketZero(source));
+    CacheTailInBucketZero(source);
     // Bucket 0 is full; the only cached entry to evict besides the hit is a
     // page in bucket 1, and the one empty parent is the State live slot's.
     std::vector<CacheBlockRef> resident = Resident(0);
     CacheBlockLocation page;
-    ASSERT_NO_FATAL_FAILURE(CacheUnrelatedPage(page));
-    ASSERT_EQ(coordinator_.Allocator(0).BucketOf(page), 1);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[0], 0);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[1], 1);
-    ASSERT_EQ(pool_.NumEmptyLcmBlocks(), 1);
+    CacheUnrelatedPage(page);
+    REQUIRE(coordinator_.Allocator(0).BucketOf(page) == 1);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[0] == 0);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[1] == 1);
+    REQUIRE(pool_.NumEmptyLcmBlocks() == 1);
 
     std::vector<BlockTable> hitter(2);
-    EXPECT_FALSE(AdmitForTest(coordinator_, hitter, ProbeTail(), GroupDemand{.extent = DenseGrowth{1}}))
-        << "a bucket-1 hole cannot hold the copy of the bucket-0 tail block";
-    EXPECT_EQ(CachedUnrelatedPage(), page) << "a refused admission evicts nothing";
-    EXPECT_EQ(pool_.NumEmptyLcmBlocks(), 1);
+    {
+        INFO("a bucket-1 hole cannot hold the copy of the bucket-0 tail block");
+        CHECK_FALSE(AdmitForTest(coordinator_, hitter, ProbeTail(), GroupDemand{.extent = DenseGrowth{1}}));
+    }
+    {
+        INFO("a refused admission evicts nothing");
+        CHECK(CachedUnrelatedPage() == page);
+    }
+    CHECK(pool_.NumEmptyLcmBlocks() == 1);
 }
 
 // The owner's prompt admission takes its tail block and the copy-in block
@@ -348,39 +369,54 @@ TEST_F(ShardedTailCopyPackingFourTest, HitterCopyIsNotFundedByAnEvictionInAnothe
 // group's live parent; the remaining empty parent serves the first decode's
 // rotation. The first decode copies the published block into the reserved
 // one and acquires no KV block of its own.
-TEST_F(ShardedTailCopyPackingFourTest, OwnerReservesItsCopyInBlockBesideItsTailBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingFourTest>,
+                 "ShardedTailCopyPackingFourTest.OwnerReservesItsCopyInBlockBesideItsTailBlock") {
     const std::vector<CacheBlockRef> first = Resident(0);
     const std::vector<CacheBlockRef> second = Resident(0);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[0], 0);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[1], 2);
-    ASSERT_EQ(pool_.NumEmptyLcmBlocks(), 2);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[0] == 0);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[1] == 2);
+    REQUIRE(pool_.NumEmptyLcmBlocks() == 2);
 
     std::vector<BlockTable> owner(2);
     auto prompt = AdmitOwnerPrompt(owner, StateStep{StateStep::Kind::kRotate});
-    ASSERT_TRUE(prompt) << "bucket 1 holds the pair; bucket 0 would need a parent the State group takes";
-    ASSERT_EQ(prompt->copy_in_blocks.size(), 2u);
-    ASSERT_EQ(prompt->copy_in_blocks[0].size(), 1u);
-    EXPECT_TRUE(prompt->copy_in_blocks[1].empty()) << "a State group moves off its published slot by rotation";
+    {
+        INFO("bucket 1 holds the pair; bucket 0 would need a parent the State group takes");
+        REQUIRE(prompt);
+    }
+    REQUIRE(prompt->copy_in_blocks.size() == 2u);
+    REQUIRE(prompt->copy_in_blocks[0].size() == 1u);
+    {
+        INFO("a State group moves off its published slot by rotation");
+        CHECK(prompt->copy_in_blocks[1].empty());
+    }
     const CacheBlockRef& copy_in = prompt->copy_in_blocks[0].front();
     const CacheBlockLocation published = owner[0].Blocks()[0]->Location();
-    EXPECT_EQ(BucketOf(owner[0].Blocks()[0]), 1);
-    EXPECT_EQ(BucketOf(copy_in), 1);
+    CHECK(BucketOf(owner[0].Blocks()[0]) == 1);
+    CHECK(BucketOf(copy_in) == 1);
     const GroupAllocator& allocator = coordinator_.Allocator(0);
-    EXPECT_EQ(prompt->new_page_ids[0], std::vector<std::int32_t>{allocator.ResolveDeviceCacheBlockId(published)})
-        << "the copy-in fills its block whole: nothing zeroes it";
-    EXPECT_EQ(pool_.NumEmptyLcmBlocks(), 1);
+    {
+        INFO("the copy-in fills its block whole: nothing zeroes it");
+        CHECK(prompt->new_page_ids[0] == std::vector<std::int32_t>{allocator.ResolveDeviceCacheBlockId(published)});
+    }
+    CHECK(pool_.NumEmptyLcmBlocks() == 1);
 
     const auto decode =
         AdmitOwnerDecode(owner, /*publish_state=*/true, prompt->copy_in_blocks, StateStep{StateStep::Kind::kRotate});
-    ASSERT_TRUE(decode);
-    EXPECT_EQ(pool_.NumEmptyLcmBlocks(), 0);
+    REQUIRE(decode);
+    CHECK(pool_.NumEmptyLcmBlocks() == 0);
     const std::vector<std::pair<std::int32_t, std::int32_t>> copies{
         {allocator.ResolveDeviceCacheBlockId(published), allocator.ResolveCacheBlockId(*owner[0].Blocks()[0])}};
-    EXPECT_EQ(decode->pages_to_copy[0], copies);
-    EXPECT_TRUE(decode->new_page_ids[0].empty());
-    EXPECT_EQ(BucketOf(owner[0].Blocks()[0]), 1) << "the owner writes on in the reserved block";
-    EXPECT_EQ(CachedTailBlock(), published) << "the published block is the tail's entry";
-    EXPECT_EQ(coordinator_.NumTailEntries(), 1u);
+    CHECK(decode->pages_to_copy[0] == copies);
+    CHECK(decode->new_page_ids[0].empty());
+    {
+        INFO("the owner writes on in the reserved block");
+        CHECK(BucketOf(owner[0].Blocks()[0]) == 1);
+    }
+    {
+        INFO("the published block is the tail's entry");
+        CHECK(CachedTailBlock() == published);
+    }
+    CHECK(coordinator_.NumTailEntries() == 1u);
     coordinator_.Free(owner);
 }
 
@@ -388,19 +424,19 @@ TEST_F(ShardedTailCopyPackingFourTest, OwnerReservesItsCopyInBlockBesideItsTailB
 // other bucket. The owner's publication finds the key held: it touches that
 // entry, keeps writing its own block and copies nothing; its copy-in block
 // goes back.
-TEST_F(ShardedTailCopyPackingFourTest, OwnerKeepsWritingItsBlockWhenTheTailIsPublishedAlready) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingFourTest>,
+                 "ShardedTailCopyPackingFourTest.OwnerKeepsWritingItsBlockWhenTheTailIsPublishedAlready") {
     std::vector<BlockTable> owner(2);
     auto prompt = AdmitOwnerPrompt(owner, StateStep{StateStep::Kind::kKeep});
-    ASSERT_TRUE(prompt);
+    REQUIRE(prompt);
     const CacheBlockLocation own = owner[0].Blocks()[0]->Location();
-    ASSERT_EQ(BucketOf(owner[0].Blocks()[0]), 0);
-    ASSERT_EQ(BucketOf(prompt->copy_in_blocks[0].front()), 0);
+    REQUIRE(BucketOf(owner[0].Blocks()[0]) == 0);
+    REQUIRE(BucketOf(prompt->copy_in_blocks[0].front()) == 0);
     std::vector<BlockTable> other(2);
-    ASSERT_TRUE(AdmitForTest(coordinator_, other, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{3}}, RequestProgress{},
-                             StateStep{StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, other, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{3}}, RequestProgress{}, StateStep{StateStep::Kind::kKeep}));
     const CacheBlockLocation canonical = other[0].Blocks()[0]->Location();
-    ASSERT_EQ(BucketOf(other[0].Blocks()[0]), 1);
+    REQUIRE(BucketOf(other[0].Blocks()[0]) == 1);
     coordinator_.CacheCompletedBlocks(other, FinalTailAtThree(/*publish_state=*/false),
                                       CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_));
     coordinator_.Free(other);
@@ -408,12 +444,24 @@ TEST_F(ShardedTailCopyPackingFourTest, OwnerKeepsWritingItsBlockWhenTheTailIsPub
     const std::int64_t bucket_zero_holes = pool_.FreeSlotsByBucket(0)[0];
     const auto decode =
         AdmitOwnerDecode(owner, /*publish_state=*/false, prompt->copy_in_blocks, StateStep{StateStep::Kind::kKeep});
-    ASSERT_TRUE(decode);
-    EXPECT_TRUE(decode->pages_to_copy[0].empty()) << "nothing to move off: the owner's block is not published";
-    EXPECT_EQ(owner[0].Blocks()[0]->Location(), own);
-    EXPECT_EQ(CachedTailBlock(), canonical) << "the other request's block stays the tail's entry";
-    EXPECT_TRUE(prompt->copy_in_blocks[0].empty()) << "the admission consumes the copy-in blocks it is handed";
-    EXPECT_EQ(pool_.FreeSlotsByBucket(0)[0], bucket_zero_holes + 1) << "the unused copy-in block went back";
+    REQUIRE(decode);
+    {
+        INFO("nothing to move off: the owner's block is not published");
+        CHECK(decode->pages_to_copy[0].empty());
+    }
+    CHECK(owner[0].Blocks()[0]->Location() == own);
+    {
+        INFO("the other request's block stays the tail's entry");
+        CHECK(CachedTailBlock() == canonical);
+    }
+    {
+        INFO("the admission consumes the copy-in blocks it is handed");
+        CHECK(prompt->copy_in_blocks[0].empty());
+    }
+    {
+        INFO("the unused copy-in block went back");
+        CHECK(pool_.FreeSlotsByBucket(0)[0] == bucket_zero_holes + 1);
+    }
     coordinator_.Free(owner);
 }
 
@@ -423,32 +471,39 @@ TEST_F(ShardedTailCopyPackingFourTest, OwnerKeepsWritingItsBlockWhenTheTailIsPub
 // checkpoint, whose eviction takes the tail along. The owner's publication
 // then registers its own block and copies it into the copy-in block it
 // reserved in that block's bucket.
-TEST_F(ShardedTailCopyPackingFourTest, OwnerCopiesInWhenItsAdmissionEvictsTheTailPublishedFirst) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingFourTest>,
+                 "ShardedTailCopyPackingFourTest.OwnerCopiesInWhenItsAdmissionEvictsTheTailPublishedFirst") {
     std::vector<BlockTable> owner(2);
     auto prompt = AdmitOwnerPrompt(owner, StateStep{StateStep::Kind::kKeep});
-    ASSERT_TRUE(prompt);
+    REQUIRE(prompt);
     const CacheBlockLocation own = owner[0].Blocks()[0]->Location();
-    ASSERT_EQ(BucketOf(owner[0].Blocks()[0]), 0);
-    ASSERT_EQ(owner[1].NumBlocks(), 0);
+    REQUIRE(BucketOf(owner[0].Blocks()[0]) == 0);
+    REQUIRE(owner[1].NumBlocks() == 0);
     std::vector<BlockTable> other(2);
-    ASSERT_TRUE(AdmitForTest(coordinator_, other, 3));
+    REQUIRE(AdmitForTest(coordinator_, other, 3));
     const CacheBlockLocation canonical = other[0].Blocks()[0]->Location();
-    ASSERT_EQ(BucketOf(other[0].Blocks()[0]), 1);
+    REQUIRE(BucketOf(other[0].Blocks()[0]) == 1);
     coordinator_.CacheCompletedBlocks(other, FinalTailAtThree(/*publish_state=*/true),
                                       CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_));
     coordinator_.Free(other);
-    ASSERT_EQ(CachedTailBlock(), canonical);
-    ASSERT_EQ(pool_.NumEmptyLcmBlocks(), 1);
+    REQUIRE(CachedTailBlock() == canonical);
+    REQUIRE(pool_.NumEmptyLcmBlocks() == 1);
 
     const auto decode = AdmitOwnerDecode(owner, /*publish_state=*/false, prompt->copy_in_blocks,
                                          StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true});
-    ASSERT_TRUE(decode);
+    REQUIRE(decode);
     const GroupAllocator& allocator = coordinator_.Allocator(0);
-    ASSERT_EQ(decode->pages_to_copy[0].size(), 1u);
-    EXPECT_EQ(decode->pages_to_copy[0].front().first, allocator.ResolveDeviceCacheBlockId(own));
-    EXPECT_EQ(BucketOf(owner[0].Blocks()[0]), 0) << "the copy lands in the reserved block, beside its source";
-    EXPECT_EQ(CachedTailBlock(), own) << "the owner's block is the tail's entry now";
-    EXPECT_EQ(owner[1].NumBlocks(), 2);
+    REQUIRE(decode->pages_to_copy[0].size() == 1u);
+    CHECK(decode->pages_to_copy[0].front().first == allocator.ResolveDeviceCacheBlockId(own));
+    {
+        INFO("the copy lands in the reserved block, beside its source");
+        CHECK(BucketOf(owner[0].Blocks()[0]) == 0);
+    }
+    {
+        INFO("the owner's block is the tail's entry now");
+        CHECK(CachedTailBlock() == own);
+    }
+    CHECK(owner[1].NumBlocks() == 2);
     coordinator_.Free(owner);
 }
 
@@ -457,33 +512,39 @@ TEST_F(ShardedTailCopyPackingFourTest, OwnerCopiesInWhenItsAdmissionEvictsTheTai
 // no victim can add a second there; the two cached pages in bucket 0 can
 // leave, and once both have, bucket 0 holds the pair. A bucket fixed before
 // the victims were chosen could never fit.
-TEST_F(ShardedTailCopyPackingFourTest, APairsBucketFollowsTheVictimsTheFitChooses) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingFourTest>,
+                 "ShardedTailCopyPackingFourTest.APairsBucketFollowsTheVictimsTheFitChooses") {
     const std::vector<std::string> pages = ContentHashes({{5, 6, 7, 8}, {9, 10, 11, 12}});
     std::vector<CacheBlockLocation> cached;
     for (std::size_t page = 0; page < pages.size(); ++page) {
         std::vector<BlockTable> filler(2);
-        ASSERT_TRUE(AdmitForTest(coordinator_, filler, coordinator_.Prober().ProbePrefix({}),
-                                 GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                                 StateStep{StateStep::Kind::kKeep}));
+        REQUIRE(AdmitForTest(coordinator_, filler, coordinator_.Prober().ProbePrefix({}),
+                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                             StateStep{StateStep::Kind::kKeep}));
         cached.push_back(filler[0].Blocks()[0]->Location());
         CacheFullBlocksForTest(coordinator_, filler, std::span<const std::string>(pages).subspan(page, 1));
         coordinator_.Free(filler);
     }
-    ASSERT_EQ(coordinator_.Allocator(0).BucketOf(cached[0]), 0);
-    ASSERT_EQ(coordinator_.Allocator(0).BucketOf(cached[1]), 0);
+    REQUIRE(coordinator_.Allocator(0).BucketOf(cached[0]) == 0);
+    REQUIRE(coordinator_.Allocator(0).BucketOf(cached[1]) == 0);
     const std::vector<CacheBlockRef> held = Resident(1);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[0], 0);
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[1], 1);
-    ASSERT_EQ(pool_.NumEmptyLcmBlocks(), 2) << "the State group's two slots take both";
+    REQUIRE(pool_.FreeSlotsByBucket(0)[0] == 0);
+    REQUIRE(pool_.FreeSlotsByBucket(0)[1] == 1);
+    {
+        INFO("the State group's two slots take both");
+        REQUIRE(pool_.NumEmptyLcmBlocks() == 2);
+    }
 
     std::vector<BlockTable> owner(2);
     auto prompt = AdmitOwnerPrompt(owner, StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true});
-    ASSERT_TRUE(prompt);
-    EXPECT_EQ(BucketOf(owner[0].Blocks()[0]), 0);
-    EXPECT_EQ(BucketOf(prompt->copy_in_blocks[0].front()), 0);
+    REQUIRE(prompt);
+    CHECK(BucketOf(owner[0].Blocks()[0]) == 0);
+    CHECK(BucketOf(prompt->copy_in_blocks[0].front()) == 0);
     for (std::size_t page = 0; page < pages.size(); ++page) {
-        EXPECT_FALSE(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(pages[page], 0)).has_value())
-            << "page " << page << " left for the pair";
+        {
+            INFO("page " << page << " left for the pair");
+            CHECK_FALSE(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(pages[page], 0)).has_value());
+        }
     }
     coordinator_.Free(owner);
 }
@@ -496,19 +557,23 @@ protected:
     ShardedTailCopyPackingTwoTest() : ShardedTailCopyTest(/*packing=*/2, /*block_granularity=*/kP, /*shard_count=*/2) {}
 };
 
-TEST_F(ShardedTailCopyPackingTwoTest, ATailBlockAndItsCopyInBlockShareABucketOfTwoParents) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPackingTwoTest>,
+                 "ShardedTailCopyPackingTwoTest.ATailBlockAndItsCopyInBlockShareABucketOfTwoParents") {
     // A parent of the group holds bucket 0's slot elsewhere: its bucket-1
     // hole and an empty parent's bucket-1 slot hold the pair.
     const std::vector<CacheBlockRef> held = Resident(0);
-    ASSERT_EQ(pool_.NumEmptyLcmBlocks(), 2);
+    REQUIRE(pool_.NumEmptyLcmBlocks() == 2);
     std::vector<BlockTable> owner(2);
     auto prompt = AdmitOwnerPrompt(owner, StateStep{StateStep::Kind::kKeep});
-    ASSERT_TRUE(prompt);
+    REQUIRE(prompt);
     const CacheBlockRef& copy_in = prompt->copy_in_blocks[0].front();
-    EXPECT_EQ(BucketOf(owner[0].Blocks()[0]), 1);
-    EXPECT_EQ(BucketOf(copy_in), 1);
-    EXPECT_NE(owner[0].Blocks()[0]->Location().lcm_block_id, copy_in->Location().lcm_block_id);
-    EXPECT_EQ(pool_.NumEmptyLcmBlocks(), 1) << "one parent opened: bucket 1's hole held the other block";
+    CHECK(BucketOf(owner[0].Blocks()[0]) == 1);
+    CHECK(BucketOf(copy_in) == 1);
+    CHECK(owner[0].Blocks()[0]->Location().lcm_block_id != copy_in->Location().lcm_block_id);
+    {
+        INFO("one parent opened: bucket 1's hole held the other block");
+        CHECK(pool_.NumEmptyLcmBlocks() == 1);
+    }
     coordinator_.Free(owner);
 }
 
@@ -562,46 +627,52 @@ protected:
 // Both tail slots are new to the owner's table: each takes its block and its
 // copy-in block together, the two pairs in the two buckets the fit chose.
 // The first decode copies each published block into its slot's copy-in block.
-TEST_F(ShardedTailCopyPastAPageTest, OwnerReservesACopyInBlockPerTailSlot) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPastAPageTest>,
+                 "ShardedTailCopyPastAPageTest.OwnerReservesACopyInBlockPerTailSlot") {
     std::vector<BlockTable> owner(2);
     auto prompt = AdmitOwnerPrompt(owner);
-    ASSERT_TRUE(prompt);
-    ASSERT_EQ(prompt->copy_in_blocks[0].size(), 2u);
+    REQUIRE(prompt);
+    REQUIRE(prompt->copy_in_blocks[0].size() == 2u);
     for (std::int32_t slot : {2, 3}) {
-        EXPECT_EQ(BucketOf(prompt->copy_in_blocks[0][static_cast<std::size_t>(slot - 2)]),
-                  BucketOf(owner[0].Blocks()[static_cast<std::size_t>(slot)]))
-            << "slot " << slot;
+        {
+            INFO("slot " << slot);
+            CHECK(BucketOf(prompt->copy_in_blocks[0][static_cast<std::size_t>(slot - 2)]) ==
+                  BucketOf(owner[0].Blocks()[static_cast<std::size_t>(slot)]));
+        }
     }
-    EXPECT_NE(BucketOf(owner[0].Blocks()[2]), BucketOf(owner[0].Blocks()[3])) << "each pair took the emptier bucket";
+    {
+        INFO("each pair took the emptier bucket");
+        CHECK(BucketOf(owner[0].Blocks()[2]) != BucketOf(owner[0].Blocks()[3]));
+    }
     const CacheBlockLocation first = owner[0].Blocks()[2]->Location();
     const CacheBlockLocation second = owner[0].Blocks()[3]->Location();
 
     const auto decode = AdmitOwnerDecode(owner, prompt->copy_in_blocks);
-    ASSERT_TRUE(decode);
+    REQUIRE(decode);
     const GroupAllocator& allocator = coordinator_.Allocator(0);
     const std::vector<std::pair<std::int32_t, std::int32_t>> copies{
         {allocator.ResolveDeviceCacheBlockId(first), allocator.ResolveCacheBlockId(*owner[0].Blocks()[2])},
         {allocator.ResolveDeviceCacheBlockId(second), allocator.ResolveCacheBlockId(*owner[0].Blocks()[3])},
     };
-    EXPECT_EQ(decode->pages_to_copy[0], copies);
-    EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(hashes_[1], 0)), first);
-    EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(hashes_[1], 0, /*page_offset=*/1)),
-              second);
+    CHECK(decode->pages_to_copy[0] == copies);
+    CHECK(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(hashes_[1], 0)) == first);
+    CHECK(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(hashes_[1], 0, /*page_offset=*/1)) ==
+          second);
     coordinator_.Free(owner);
 }
 
 // Another request published the tail at both page offsets first: the owner
 // keeps writing both its blocks, and copies neither.
-TEST_F(ShardedTailCopyPastAPageTest, OwnerKeepsItsTailBlocksWhenTheTailIsPublishedAlready) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ShardedTailCopyPastAPageTest>,
+                 "ShardedTailCopyPastAPageTest.OwnerKeepsItsTailBlocksWhenTheTailIsPublishedAlready") {
     std::vector<BlockTable> owner(2);
     auto prompt = AdmitOwnerPrompt(owner);
-    ASSERT_TRUE(prompt);
+    REQUIRE(prompt);
     const CacheBlockLocation own_first = owner[0].Blocks()[2]->Location();
     const CacheBlockLocation own_second = owner[0].Blocks()[3]->Location();
     std::vector<BlockTable> other(2);
-    ASSERT_TRUE(AdmitForTest(coordinator_, other, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{7}}, RequestProgress{},
-                             StateStep{StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, other, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{7}}, RequestProgress{}, StateStep{StateStep::Kind::kKeep}));
     const CacheBlockLocation canonical_first = other[0].Blocks()[2]->Location();
     const CacheBlockLocation canonical_second = other[0].Blocks()[3]->Location();
     coordinator_.CacheCompletedBlocks(other, FinalTailAtSeven(),
@@ -609,13 +680,13 @@ TEST_F(ShardedTailCopyPastAPageTest, OwnerKeepsItsTailBlocksWhenTheTailIsPublish
     coordinator_.Free(other);
 
     const auto decode = AdmitOwnerDecode(owner, prompt->copy_in_blocks);
-    ASSERT_TRUE(decode);
-    EXPECT_TRUE(decode->pages_to_copy[0].empty());
-    EXPECT_EQ(owner[0].Blocks()[2]->Location(), own_first);
-    EXPECT_EQ(owner[0].Blocks()[3]->Location(), own_second);
-    EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(hashes_[1], 0)), canonical_first);
-    EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(hashes_[1], 0, /*page_offset=*/1)),
-              canonical_second);
+    REQUIRE(decode);
+    CHECK(decode->pages_to_copy[0].empty());
+    CHECK(owner[0].Blocks()[2]->Location() == own_first);
+    CHECK(owner[0].Blocks()[3]->Location() == own_second);
+    CHECK(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(hashes_[1], 0)) == canonical_first);
+    CHECK(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(hashes_[1], 0, /*page_offset=*/1)) ==
+          canonical_second);
     coordinator_.Free(owner);
 }
 
@@ -628,26 +699,35 @@ protected:
 // The chunk that reaches a prompt end holds the copy-in block its first
 // decode spends, so that chunk waits when the pool has no room for it -- not
 // the first decode, which needs no block it did not reserve.
-TEST_F(UnshardedTailCopyTest, TheChunkReachingAPromptEndWaitsForItsCopyInBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<UnshardedTailCopyTest>,
+                 "UnshardedTailCopyTest.TheChunkReachingAPromptEndWaitsForItsCopyInBlock") {
     std::vector<std::vector<CacheBlockRef>> held = FillBucket(0);
-    ASSERT_EQ(held.size(), 12u);
+    REQUIRE(held.size() == 12u);
     held.pop_back();
-    ASSERT_EQ(pool_.FreeSlotsByBucket(0)[0], 1) << "room for the tail block, not for its copy-in block";
+    {
+        INFO("room for the tail block, not for its copy-in block");
+        REQUIRE(pool_.FreeSlotsByBucket(0)[0] == 1);
+    }
 
     std::vector<BlockTable> owner(2);
-    EXPECT_FALSE(AdmitOwnerPrompt(owner, StateStep{StateStep::Kind::kKeep}));
-    EXPECT_EQ(owner[0].NumBlocks(), 0) << "a failed admission changes nothing";
-    ASSERT_TRUE(AdmitForTest(coordinator_, owner, coordinator_.Prober().ProbePrefix({}),
+    CHECK_FALSE(AdmitOwnerPrompt(owner, StateStep{StateStep::Kind::kKeep}));
+    {
+        INFO("a failed admission changes nothing");
+        CHECK(owner[0].NumBlocks() == 0);
+    }
+    {
+        INFO("the same chunk fits when no admission after it keeps writing past its end");
+        REQUIRE(AdmitForTest(coordinator_, owner, coordinator_.Prober().ProbePrefix({}),
                              GroupDemand{.extent = DenseGrowth{3}}, RequestProgress{},
-                             StateStep{StateStep::Kind::kKeep}))
-        << "the same chunk fits when no admission after it keeps writing past its end";
+                             StateStep{StateStep::Kind::kKeep}));
+    }
     coordinator_.Free(owner);
 
     held.pop_back();
     const auto prompt = AdmitOwnerPrompt(owner, StateStep{StateStep::Kind::kKeep});
-    ASSERT_TRUE(prompt);
-    EXPECT_EQ(prompt->copy_in_blocks[0].size(), 1u);
-    EXPECT_EQ(pool_.FreeSlotsByBucket(0)[0], 0);
+    REQUIRE(prompt);
+    CHECK(prompt->copy_in_blocks[0].size() == 1u);
+    CHECK(pool_.FreeSlotsByBucket(0)[0] == 0);
     coordinator_.Free(owner);
 }
 
@@ -656,56 +736,72 @@ TEST_F(UnshardedTailCopyTest, TheChunkReachingAPromptEndWaitsForItsCopyInBlock) 
 // junction is cached already -- here it is not, as when that tail left both
 // tiers after the probe. Such a State-only boundary is no hit, the probe
 // needing the KV tail too, and it leaves like any cache once released.
-TEST_F(UnshardedTailCopyTest, AJunctionPublishesItsStateAndKeepsItsKvTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<UnshardedTailCopyTest>,
+                 "UnshardedTailCopyTest.AJunctionPublishesItsStateAndKeepsItsKvTail") {
     std::vector<BlockTable> owner(2);
-    ASSERT_TRUE(AdmitForTest(coordinator_, owner, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{3}}, RequestProgress{},
-                             StateStep{StateStep::Kind::kRotate}));
+    REQUIRE(AdmitForTest(coordinator_, owner, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{3}}, RequestProgress{},
+                         StateStep{StateStep::Kind::kRotate}));
     const CacheBlockLocation kv_block = owner[0].Blocks()[0]->Location();
     const CacheBlockLocation state_block = owner[1].Blocks()[1]->Location();
     RequestProgress junction = FinalTailAtThree(/*publish_state=*/true);
     junction.completed_pages->owner_tail = OwnerTail::kKept;
-    ASSERT_TRUE(AdmitForTest(coordinator_, owner, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{1}}, junction, StateStep{StateStep::Kind::kRotate}));
-    EXPECT_FALSE(CachedTailBlock().has_value()) << "no KV block under the tail's hash";
-    EXPECT_EQ(owner[0].Blocks()[0]->Location(), kv_block) << "the owner writes on in its KV block";
-    EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 1, Key(tail_hash_, 1)), state_block)
-        << "the state is published under the tail's hash";
+    REQUIRE(AdmitForTest(coordinator_, owner, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{1}}, junction, StateStep{StateStep::Kind::kRotate}));
+    {
+        INFO("no KV block under the tail's hash");
+        CHECK_FALSE(CachedTailBlock().has_value());
+    }
+    {
+        INFO("the owner writes on in its KV block");
+        CHECK(owner[0].Blocks()[0]->Location() == kv_block);
+    }
+    {
+        INFO("the state is published under the tail's hash");
+        CHECK(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 1, Key(tail_hash_, 1)) == state_block);
+    }
     const PrefixProbe probe =
         coordinator_.Prober().ProbePromptPrefix(PromptPrefix{.prefix_hashes = {}, .tokens = prompt_, .max_tokens = 3});
-    EXPECT_EQ(probe.device.num_common_tokens, 0) << "no hit at the tail without its KV";
+    {
+        INFO("no hit at the tail without its KV");
+        CHECK(probe.device.num_common_tokens == 0);
+    }
     coordinator_.Free(owner);
 
     // A prompt that needs all three parents -- two State blocks (live +
     // checkpoint) and a KV block -- takes the checkpoint's.
     std::vector<BlockTable> other(2);
-    ASSERT_TRUE(AdmitForTest(coordinator_, other, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{3}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}));
-    EXPECT_FALSE(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 1, Key(tail_hash_, 1)).has_value());
+    REQUIRE(AdmitForTest(coordinator_, other, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{3}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}));
+    CHECK_FALSE(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 1, Key(tail_hash_, 1)).has_value());
     coordinator_.Free(other);
 }
 
-TEST_F(UnshardedTailCopyTest, OwnerCopiesInWhenItsAdmissionEvictsTheTailPublishedFirst) {
+TEST_CASE_METHOD(scheduler_test::Prepared<UnshardedTailCopyTest>,
+                 "UnshardedTailCopyTest.OwnerCopiesInWhenItsAdmissionEvictsTheTailPublishedFirst") {
     std::vector<BlockTable> owner(2);
     auto prompt = AdmitOwnerPrompt(owner, StateStep{StateStep::Kind::kKeep});
-    ASSERT_TRUE(prompt);
+    REQUIRE(prompt);
     const CacheBlockLocation own = owner[0].Blocks()[0]->Location();
     std::vector<BlockTable> other(2);
-    ASSERT_TRUE(AdmitForTest(coordinator_, other, 3));
+    REQUIRE(AdmitForTest(coordinator_, other, 3));
     coordinator_.CacheCompletedBlocks(other, FinalTailAtThree(/*publish_state=*/true),
                                       CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_));
     coordinator_.Free(other);
-    ASSERT_EQ(pool_.NumEmptyLcmBlocks(), 1);
+    REQUIRE(pool_.NumEmptyLcmBlocks() == 1);
 
     // The owner's State group shapes its two slots: the tail's checkpoint
     // leaves, and the tail with it.
     const auto decode = AdmitOwnerDecode(owner, /*publish_state=*/false, prompt->copy_in_blocks,
                                          StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true});
-    ASSERT_TRUE(decode);
-    ASSERT_EQ(decode->pages_to_copy[0].size(), 1u);
-    EXPECT_EQ(decode->pages_to_copy[0].front().first, coordinator_.Allocator(0).ResolveDeviceCacheBlockId(own));
-    EXPECT_EQ(CachedTailBlock(), own) << "the owner's block is published at the tail";
+    REQUIRE(decode);
+    REQUIRE(decode->pages_to_copy[0].size() == 1u);
+    CHECK(decode->pages_to_copy[0].front().first == coordinator_.Allocator(0).ResolveDeviceCacheBlockId(own));
+    {
+        INFO("the owner's block is published at the tail");
+        CHECK(CachedTailBlock() == own);
+    }
     coordinator_.Free(owner);
 }
 
@@ -714,7 +810,7 @@ TEST_F(UnshardedTailCopyTest, OwnerCopiesInWhenItsAdmissionEvictsTheTailPublishe
 // hash@T beside the full pages, and the entries of one tail live and die as
 // a unit across groups.
 // ---------------------------------------------------------------------------
-class TailPublicationTest : public ::testing::Test {
+class TailPublicationTest : public scheduler_test::Fixture {
 protected:
     static constexpr std::int32_t kP = 4;
     // Group 0: full attention with 2-token blocks (two blocks per page);
@@ -744,7 +840,7 @@ protected:
     // num_computed_tokens as a final frontier. Returns the tail published.
     TailPublication PublishFinal(std::vector<BlockTable>& tables, const std::vector<std::int32_t>& tokens,
                                  std::int32_t num_computed_tokens) {
-        EXPECT_TRUE(AdmitForTest(coordinator_, tables, static_cast<std::int32_t>(tokens.size())));
+        CHECK(AdmitForTest(coordinator_, tables, static_cast<std::int32_t>(tokens.size())));
         const std::int32_t full_pages = num_computed_tokens / kP;
         std::vector<std::vector<std::int32_t>> pages;
         for (std::int32_t page = 0; page < full_pages; ++page) {
@@ -802,70 +898,77 @@ protected:
     std::vector<std::string> hashes_;
 };
 
-TEST_F(TailPublicationTest, BoundaryKeyEnumerationPreservesBorrowedKeysAndNamespaces) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailPublicationTest>,
+                 "TailPublicationTest.BoundaryKeyEnumerationPreservesBorrowedKeysAndNamespaces") {
     CacheKey boundary{
         .namespace_id = 7, .group_id = 99, .content_hash = ContentHash{std::string(64, 'h')}, .page_offset = 99};
     const CacheKey original = boundary;
     std::vector<CacheKey> borrowed;
     coordinator_.Store().ForEachBoundaryKey(boundary, /*tail_tokens=*/3, [&](std::size_t group, const CacheKey& key) {
-        EXPECT_EQ(key.group_id, group);
-        EXPECT_EQ(key.namespace_id, original.namespace_id);
-        EXPECT_EQ(key.content_hash, original.content_hash);
+        CHECK(key.group_id == group);
+        CHECK(key.namespace_id == original.namespace_id);
+        CHECK(key.content_hash == original.content_hash);
         borrowed.push_back(key);
     });
-    EXPECT_EQ(boundary, original);
-    ASSERT_FALSE(borrowed.empty());
+    CHECK(boundary == original);
+    REQUIRE_FALSE(borrowed.empty());
 
     std::vector<CacheKey> temporary;
     coordinator_.Store().ForEachBoundaryKey(
         CacheKey{.namespace_id = original.namespace_id, .content_hash = original.content_hash}, /*tail_tokens=*/3,
         [&](std::size_t, const CacheKey& key) { temporary.push_back(key); });
-    EXPECT_EQ(temporary, borrowed);
+    CHECK(temporary == borrowed);
 }
 
-TEST_F(TailPublicationTest, PublishesThePartialPageUnderHashAtT) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailPublicationTest>,
+                 "TailPublicationTest.PublishesThePartialPageUnderHashAtT") {
     std::vector<BlockTable> tables(3);
     // 11 computed tokens: two full pages, then rows [8, 11) of page 2.
     const TailPublication tail = PublishFinal(tables, MakeTokens(12), /*num_computed_tokens=*/11);
-    ASSERT_EQ(tail.tail_tokens, 3);
-    ASSERT_EQ(hashes_.size(), 2u);
-    EXPECT_EQ(coordinator_.NumTailEntries(), 1u);
+    REQUIRE(tail.tail_tokens == 3);
+    REQUIRE(hashes_.size() == 2u);
+    CHECK(coordinator_.NumTailEntries() == 1u);
     // Group 0 (g = 2): blocks [8,10) and the partial [10,11) -> offsets 0, 1.
-    EXPECT_TRUE(Cached(0, tail.hash.ToString(), 0));
-    EXPECT_TRUE(Cached(0, tail.hash.ToString(), 1));
-    EXPECT_FALSE(Cached(0, tail.hash.ToString(), 2));
+    CHECK(Cached(0, tail.hash.ToString(), 0));
+    CHECK(Cached(0, tail.hash.ToString(), 1));
+    CHECK_FALSE(Cached(0, tail.hash.ToString(), 2));
     // Group 1 (g = 4): the single partial block.
-    EXPECT_TRUE(Cached(1, tail.hash.ToString(), 0));
-    EXPECT_FALSE(Cached(1, tail.hash.ToString(), 1));
+    CHECK(Cached(1, tail.hash.ToString(), 0));
+    CHECK_FALSE(Cached(1, tail.hash.ToString(), 1));
     // Group 2 (sliding, W = 3): the window behind 11 is rows [9, 11), which
     // the two tail blocks [8, 10) and [10, 11) hold -- one block more than a
     // page-aligned boundary's lookback.
-    EXPECT_TRUE(Cached(2, tail.hash.ToString(), 1));
-    EXPECT_TRUE(Cached(2, tail.hash.ToString(), 0));
-    EXPECT_TRUE(Cached(0, hashes_[1], 1)) << "the full pages are published as before";
-    EXPECT_EQ(coordinator_.Store().TailBlocksFor(0, 3), 2);
-    EXPECT_EQ(coordinator_.Store().TailBlocksFor(1, 3), 1);
-    EXPECT_EQ(coordinator_.Store().DeviceBoundaryResidency(Key(tail.hash.ToString(), 0), tail.tail_tokens),
-              CacheStore::BoundaryResidency::kComplete);
+    CHECK(Cached(2, tail.hash.ToString(), 1));
+    CHECK(Cached(2, tail.hash.ToString(), 0));
+    {
+        INFO("the full pages are published as before");
+        CHECK(Cached(0, hashes_[1], 1));
+    }
+    CHECK(coordinator_.Store().TailBlocksFor(0, 3) == 2);
+    CHECK(coordinator_.Store().TailBlocksFor(1, 3) == 1);
+    CHECK(coordinator_.Store().DeviceBoundaryResidency(Key(tail.hash.ToString(), 0), tail.tail_tokens) ==
+          CacheStore::BoundaryResidency::kComplete);
     coordinator_.Free(tables);
 }
 
-TEST_F(TailPublicationTest, AnAlignedFrontierPublishesNoTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailPublicationTest>,
+                 "TailPublicationTest.AnAlignedFrontierPublishesNoTail") {
     std::vector<BlockTable> tables(3);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, 8));
+    REQUIRE(AdmitForTest(coordinator_, tables, 8));
     const std::vector<std::string> hashes = ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}});
     CacheCompletedBlocksForTest(coordinator_, tables, hashes, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/8, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
-    EXPECT_EQ(coordinator_.NumTailEntries(), 0u);
+    CHECK(coordinator_.NumTailEntries() == 0u);
     coordinator_.Free(tables);
 }
 
-TEST_F(TailPublicationTest, EvictingOneTailBlockTakesItsCompanionsAndPrunesTheTable) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailPublicationTest>,
+                 "TailPublicationTest.EvictingOneTailBlockTakesItsCompanionsAndPrunesTheTable") {
     std::vector<BlockTable> tables(3);
     const TailPublication tail = PublishFinal(tables, MakeTokens(12), /*num_computed_tokens=*/11);
     coordinator_.Free(tables);  // cache-only: every tail block is evictable
-    ASSERT_EQ(coordinator_.NumTailEntries(), 1u);
+    REQUIRE(coordinator_.NumTailEntries() == 1u);
 
     // Evicting group 1's partial block through the planner's path takes group
     // 0's two blocks and the sliding group's two blocks with it: a tail is
@@ -873,61 +976,78 @@ TEST_F(TailPublicationTest, EvictingOneTailBlockTakesItsCompanionsAndPrunesTheTa
     CacheBlockLocation location{};
     {
         const CacheBlockRef victim = coordinator_.GroupPrefixIndex(1).Find(pool_, Key(tail.hash.ToString(), 1, 0));
-        ASSERT_TRUE(static_cast<bool>(victim));
+        REQUIRE(static_cast<bool>(victim));
         location = victim->Location();
     }
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 1, location));
-    EXPECT_FALSE(Cached(0, tail.hash.ToString(), 0));
-    EXPECT_FALSE(Cached(0, tail.hash.ToString(), 1));
-    EXPECT_FALSE(Cached(2, tail.hash.ToString(), 1));
-    EXPECT_FALSE(Cached(2, tail.hash.ToString(), 0));
+    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 1, location));
+    CHECK_FALSE(Cached(0, tail.hash.ToString(), 0));
+    CHECK_FALSE(Cached(0, tail.hash.ToString(), 1));
+    CHECK_FALSE(Cached(2, tail.hash.ToString(), 1));
+    CHECK_FALSE(Cached(2, tail.hash.ToString(), 0));
     // The victim and its four companions count under the same reason; there
     // is no Host tier to hold any of them.
     const CacheEvictor::DeviceEvictionCounts& evicted = coordinator_.DeviceEvictions().admission;
-    EXPECT_EQ(evicted.blocks, 5u);
-    EXPECT_EQ(evicted.host_resident, 0u);
-    EXPECT_EQ(coordinator_.NumTailEntries(), 0u) << "no tier holds the hash any more";
-    EXPECT_TRUE(Cached(0, hashes_[1], 0)) << "the full pages stay";
-    EXPECT_EQ(coordinator_.Store().DeviceBoundaryResidency(Key(tail.hash.ToString(), 0), tail.tail_tokens),
-              CacheStore::BoundaryResidency::kNone);
+    CHECK(evicted.blocks == 5u);
+    CHECK(evicted.host_resident == 0u);
+    {
+        INFO("no tier holds the hash any more");
+        CHECK(coordinator_.NumTailEntries() == 0u);
+    }
+    {
+        INFO("the full pages stay");
+        CHECK(Cached(0, hashes_[1], 0));
+    }
+    CHECK(coordinator_.Store().DeviceBoundaryResidency(Key(tail.hash.ToString(), 0), tail.tail_tokens) ==
+          CacheStore::BoundaryResidency::kNone);
 }
 
 // A companion pinned through a tail's cascade stays; once released it is the
 // tail's last Device entry, and evicting it takes nothing else but the hint.
-TEST_F(TailPublicationTest, ACompanionPinnedThroughTheCascadeLaterLeavesAloneWithTheHint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailPublicationTest>,
+                 "TailPublicationTest.ACompanionPinnedThroughTheCascadeLaterLeavesAloneWithTheHint") {
     std::vector<BlockTable> tables(3);
     const TailPublication tail = PublishFinal(tables, MakeTokens(12), /*num_computed_tokens=*/11);
     coordinator_.Free(tables);
     CacheBlockRef pinned = coordinator_.GroupPrefixIndex(0).Find(pool_, Key(tail.hash.ToString(), 0, 0));
-    ASSERT_TRUE(static_cast<bool>(pinned));
+    REQUIRE(static_cast<bool>(pinned));
     CacheBlockLocation victim{};
     {
         const CacheBlockRef block = coordinator_.GroupPrefixIndex(1).Find(pool_, Key(tail.hash.ToString(), 1, 0));
-        ASSERT_TRUE(static_cast<bool>(block));
+        REQUIRE(static_cast<bool>(block));
         victim = block->Location();
     }
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 1, victim));
-    EXPECT_TRUE(Cached(0, tail.hash.ToString(), 0)) << "pinned";
-    EXPECT_FALSE(Cached(0, tail.hash.ToString(), 1));
-    EXPECT_FALSE(Cached(2, tail.hash.ToString(), 0));
-    EXPECT_FALSE(Cached(2, tail.hash.ToString(), 1));
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 4u);
-    EXPECT_EQ(coordinator_.NumTailEntries(), 1u) << "the pinned entry keeps the hint";
+    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 1, victim));
+    {
+        INFO("pinned");
+        CHECK(Cached(0, tail.hash.ToString(), 0));
+    }
+    CHECK_FALSE(Cached(0, tail.hash.ToString(), 1));
+    CHECK_FALSE(Cached(2, tail.hash.ToString(), 0));
+    CHECK_FALSE(Cached(2, tail.hash.ToString(), 1));
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 4u);
+    {
+        INFO("the pinned entry keeps the hint");
+        CHECK(coordinator_.NumTailEntries() == 1u);
+    }
 
     const CacheBlockLocation last = pinned->Location();
     pinned.reset();
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 0, last));
-    EXPECT_FALSE(Cached(0, tail.hash.ToString(), 0));
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 5u);
-    EXPECT_EQ(coordinator_.NumTailEntries(), 0u);
-    EXPECT_TRUE(Cached(0, hashes_[1], 0)) << "the full pages stay";
-    EXPECT_TRUE(Cached(1, hashes_[1], 0));
+    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 0, last));
+    CHECK_FALSE(Cached(0, tail.hash.ToString(), 0));
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 5u);
+    CHECK(coordinator_.NumTailEntries() == 0u);
+    {
+        INFO("the full pages stay");
+        CHECK(Cached(0, hashes_[1], 0));
+    }
+    CHECK(Cached(1, hashes_[1], 0));
 }
 
 // A sliding group's acceptance is not monotone in T: it can hold the lookback
 // behind a tail while the lookback behind the page boundary below it is gone.
 // The probe judges it per candidate, so the tail stays resumable.
-TEST_F(TailPublicationTest, ASlidingGroupMissingThePageLookbackStillResumesAtTheTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailPublicationTest>,
+                 "TailPublicationTest.ASlidingGroupMissingThePageLookbackStillResumesAtTheTail") {
     std::vector<BlockTable> tables(3);
     const std::vector<std::int32_t> tokens = MakeTokens(12);
     const TailPublication tail = PublishFinal(tables, tokens, /*num_computed_tokens=*/11);
@@ -939,25 +1059,25 @@ TEST_F(TailPublicationTest, ASlidingGroupMissingThePageLookbackStillResumesAtThe
     CacheBlockLocation location{};
     {
         const CacheBlockRef victim = coordinator_.GroupPrefixIndex(2).Find(pool_, Key(hashes_[1], 2, 1));
-        ASSERT_TRUE(static_cast<bool>(victim));
+        REQUIRE(static_cast<bool>(victim));
         location = victim->Location();
     }
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 2, location));
-    EXPECT_TRUE(Cached(2, tail.hash.ToString(), 1));
+    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 2, location));
+    CHECK(Cached(2, tail.hash.ToString(), 1));
 
     const PrefixProbe probe = coordinator_.Prober().ProbePromptPrefix(
         PromptPrefix{.prefix_hashes = hashes_, .tokens = tokens, .max_tokens = 11});
-    EXPECT_EQ(probe.device.num_common_tokens, 11);
-    ASSERT_TRUE(probe.device.tail.has_value());
-    EXPECT_EQ(probe.device.tail->hash, tail.hash);
-    EXPECT_EQ(probe.device.tail->per_group[2].hits, (std::vector<std::uint8_t>{1, 1}));
+    CHECK(probe.device.num_common_tokens == 11);
+    REQUIRE(probe.device.tail.has_value());
+    CHECK(probe.device.tail->hash == tail.hash);
+    CHECK(probe.device.tail->per_group[2].hits == (std::vector<std::uint8_t>{1, 1}));
 
     // Below the tail the page boundary 8 is not resumable for the sliding
     // group, and a sliding group publishes only its newest boundary's
     // lookback, so nothing below 8 is resumable either.
     const PrefixProbe below = coordinator_.Prober().ProbePromptPrefix(
         PromptPrefix{.prefix_hashes = hashes_, .tokens = tokens, .max_tokens = 10});
-    EXPECT_EQ(below.device.num_common_tokens, 0);
+    CHECK(below.device.num_common_tokens == 0);
 }
 
 // Oracle: whatever the page size P, the block size g and the window W, a
@@ -965,7 +1085,7 @@ TEST_F(TailPublicationTest, ASlidingGroupMissingThePageLookbackStillResumesAtThe
 // block that intersects the window [T - W + 1, T) the first query after T
 // attends -- the owner published them and the hitter claimed (or copied)
 // them; blocks below the window stay holes.
-TEST(SlidingWindowOracleTest, AHitterHoldsEveryBlockOfTheWindowBehindAnUnalignedBoundary) {
+TEST_CASE("SlidingWindowOracleTest.AHitterHoldsEveryBlockOfTheWindowBehindAnUnalignedBoundary") {
     std::mt19937 rng{11};
     for (std::int32_t trial = 0; trial < 160; ++trial) {
         const std::int32_t g = std::array{1, 2, 4}[rng() % 3];
@@ -992,7 +1112,7 @@ TEST(SlidingWindowOracleTest, AHitterHoldsEveryBlockOfTheWindowBehindAnUnaligned
         const std::int32_t L = T + 1 + static_cast<std::int32_t>(rng() % P);
         const std::vector<std::int32_t> tokens = MakeTokens(L, 1000 * (trial + 1));
         std::vector<BlockTable> owner(2);
-        ASSERT_TRUE(AdmitForTest(coord, owner, L));
+        REQUIRE(AdmitForTest(coord, owner, L));
         std::vector<std::vector<std::int32_t>> pages;
         for (std::int32_t page = 0; page < T / P; ++page) {
             pages.emplace_back(tokens.begin() + page * P, tokens.begin() + (page + 1) * P);
@@ -1017,24 +1137,32 @@ TEST(SlidingWindowOracleTest, AHitterHoldsEveryBlockOfTheWindowBehindAnUnaligned
         prompt.push_back(7);
         const PrefixProbe probe =
             coord.Prober().ProbePromptPrefix(PromptPrefix{.prefix_hashes = hashes, .tokens = prompt, .max_tokens = T});
-        ASSERT_EQ(probe.device.num_common_tokens, T) << "P=" << P << " g=" << g << " W=" << W << " T=" << T;
+        {
+            INFO("P=" << P << " g=" << g << " W=" << W << " T=" << T);
+            REQUIRE(probe.device.num_common_tokens == T);
+        }
         std::vector<BlockTable> hitter(2);
-        ASSERT_TRUE(AdmitForTest(coord, hitter, PrefixProbe{probe}, GroupDemand{.extent = DenseGrowth{1}}))
-            << "P=" << P << " g=" << g << " W=" << W << " T=" << T;
+        {
+            INFO("P=" << P << " g=" << g << " W=" << W << " T=" << T);
+            REQUIRE(AdmitForTest(coord, hitter, PrefixProbe{probe}, GroupDemand{.extent = DenseGrowth{1}}));
+        }
         const std::span<const CacheBlockRef> row = hitter[1].Blocks();
         const std::int32_t first_window_row = std::max(0, T - W + 1);
         for (std::int32_t block = 0; block * g < T; ++block) {
             const std::int32_t block_end = std::min((block + 1) * g, T);
             const bool in_window = block_end > first_window_row;
-            ASSERT_LT(static_cast<std::size_t>(block), row.size());
-            EXPECT_EQ(static_cast<bool>(row[static_cast<std::size_t>(block)]), in_window)
-                << "P=" << P << " g=" << g << " W=" << W << " T=" << T << " block " << block;
+            REQUIRE(static_cast<std::size_t>(block) < row.size());
+            {
+                INFO("P=" << P << " g=" << g << " W=" << W << " T=" << T << " block " << block);
+                CHECK(static_cast<bool>(row[static_cast<std::size_t>(block)]) == in_window);
+            }
         }
         coord.Free(hitter);
     }
 }
 
-TEST_F(TailPublicationTest, CapDropsTheLeastRecentlyUsedTailUnderOnePriorWithItsBlocks) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailPublicationTest>,
+                 "TailPublicationTest.CapDropsTheLeastRecentlyUsedTailUnderOnePriorWithItsBlocks") {
     // Nine requests sharing page 0 and ending at nine different offsets of
     // page 1 publish nine tails under the same prior; the first tail is hit
     // by a probe before the ninth arrives.
@@ -1049,55 +1177,77 @@ TEST_F(TailPublicationTest, CapDropsTheLeastRecentlyUsedTailUnderOnePriorWithIts
         if (extra == TailTable::kMaxTailsPerPrior + 1) {
             const auto hit = CacheCoordinatorTestAccess::MatchPromptPrefix(
                 coordinator_, PromptPrefix{.prefix_hashes = hashes_, .tokens = streams.front(), .max_tokens = kP + 3});
-            ASSERT_EQ(hit.device.num_common_tokens, kP + 3) << "the first tail is a hit";
+            {
+                INFO("the first tail is a hit");
+                REQUIRE(hit.device.num_common_tokens == kP + 3);
+            }
         }
         tables.emplace_back(3);
         tails.push_back(PublishFinal(tables.back(), tokens, /*num_computed_tokens=*/kP + 3));
         streams.push_back(std::move(tokens));
         coordinator_.Free(tables.back());
     }
-    EXPECT_EQ(coordinator_.NumTailEntries(), static_cast<std::size_t>(TailTable::kMaxTailsPerPrior));
-    EXPECT_EQ(coordinator_.TailCapEvictions(), 1);
-    EXPECT_TRUE(Cached(0, tails.front().hash.ToString(), 0)) << "the hit kept the first tail";
-    EXPECT_FALSE(Cached(0, tails[1].hash.ToString(), 0)) << "the least recently used tail's blocks left the index";
-    EXPECT_FALSE(Cached(1, tails[1].hash.ToString(), 0));
-    EXPECT_FALSE(Cached(2, tails[1].hash.ToString(), 1));
-    EXPECT_FALSE(Cached(0, tails[1].hash.ToString(), 1));
-    EXPECT_FALSE(Cached(2, tails[1].hash.ToString(), 0));
+    CHECK(coordinator_.NumTailEntries() == static_cast<std::size_t>(TailTable::kMaxTailsPerPrior));
+    CHECK(coordinator_.TailCapEvictions() == 1);
+    {
+        INFO("the hit kept the first tail");
+        CHECK(Cached(0, tails.front().hash.ToString(), 0));
+    }
+    {
+        INFO("the least recently used tail's blocks left the index");
+        CHECK_FALSE(Cached(0, tails[1].hash.ToString(), 0));
+    }
+    CHECK_FALSE(Cached(1, tails[1].hash.ToString(), 0));
+    CHECK_FALSE(Cached(2, tails[1].hash.ToString(), 1));
+    CHECK_FALSE(Cached(0, tails[1].hash.ToString(), 1));
+    CHECK_FALSE(Cached(2, tails[1].hash.ToString(), 0));
     // The cap evicts the dropped tail's blocks itself: the three rows [4, 7)
     // in two blocks of group 0, one of group 1, and two of the sliding group
     // (its window behind 7 starts at row 5).
-    EXPECT_EQ(coordinator_.DeviceEvictions().tail_cap.blocks, 5u);
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 0u) << "the pool never ran short";
+    CHECK(coordinator_.DeviceEvictions().tail_cap.blocks == 5u);
+    {
+        INFO("the pool never ran short");
+        CHECK(coordinator_.DeviceEvictions().admission.blocks == 0u);
+    }
     for (std::size_t i = 2; i < tails.size(); ++i) {
-        EXPECT_TRUE(Cached(0, tails[i].hash.ToString(), 0)) << "tail " << i;
+        {
+            INFO("tail " << i);
+            CHECK(Cached(0, tails[i].hash.ToString(), 0));
+        }
     }
 }
 
-TEST_F(TailPublicationTest, CapCountsOnlyTheBlocksItEvictsAndLeavesAPinnedCompanionIndexed) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailPublicationTest>,
+                 "TailPublicationTest.CapCountsOnlyTheBlocksItEvictsAndLeavesAPinnedCompanionIndexed") {
     // The ninth tail drops the first, whose first block in group 0 is still
     // referenced, as a request table would hold it.
     CacheBlockRef pinned;
     const std::vector<TailPublication> tails = PublishNineTails([&](const std::vector<TailPublication>& published) {
         pinned = coordinator_.GroupPrefixIndex(0).Find(pool_, Key(published.front().hash.ToString(), 0, 0));
     });
-    ASSERT_TRUE(static_cast<bool>(pinned));
-    EXPECT_EQ(coordinator_.TailCapEvictions(), 1);
-    EXPECT_TRUE(Cached(0, tails.front().hash.ToString(), 0)) << "the pinned companion stays indexed";
-    EXPECT_FALSE(Cached(0, tails.front().hash.ToString(), 1));
-    EXPECT_FALSE(Cached(1, tails.front().hash.ToString(), 0));
-    EXPECT_FALSE(Cached(2, tails.front().hash.ToString(), 0));
-    EXPECT_FALSE(Cached(2, tails.front().hash.ToString(), 1));
+    REQUIRE(static_cast<bool>(pinned));
+    CHECK(coordinator_.TailCapEvictions() == 1);
+    {
+        INFO("the pinned companion stays indexed");
+        CHECK(Cached(0, tails.front().hash.ToString(), 0));
+    }
+    CHECK_FALSE(Cached(0, tails.front().hash.ToString(), 1));
+    CHECK_FALSE(Cached(1, tails.front().hash.ToString(), 0));
+    CHECK_FALSE(Cached(2, tails.front().hash.ToString(), 0));
+    CHECK_FALSE(Cached(2, tails.front().hash.ToString(), 1));
     // Only the blocks the cap evicted count: group 0's second block, but not
     // its pinned first one.
-    EXPECT_EQ(coordinator_.DeviceEvictions().tail_cap.blocks, 4u);
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 0u) << "the pool never ran short";
+    CHECK(coordinator_.DeviceEvictions().tail_cap.blocks == 4u);
+    {
+        INFO("the pool never ran short");
+        CHECK(coordinator_.DeviceEvictions().admission.blocks == 0u);
+    }
 
     // Released, it is an ordinary cache entry, left to the eviction order:
     // without write-back nothing collects dead entries.
     pinned.reset();
     coordinator_.CollectDeadEntries();
-    EXPECT_TRUE(Cached(0, tails.front().hash.ToString(), 0));
+    CHECK(Cached(0, tails.front().hash.ToString(), 0));
 }
 
 // The tail cap with a Host tier: a dropped tail can never be matched again,
@@ -1123,50 +1273,75 @@ protected:
     }
 };
 
-TEST_F(TailCapHostTest, CapDropsTheTailsHostEntriesToo) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailCapHostTest>, "TailCapHostTest.CapDropsTheTailsHostEntriesToo") {
     // The two oldest tails are on the Host before the ninth arrives.
     const std::vector<TailPublication> tails = PublishNineTails([&](const std::vector<TailPublication>& published) {
-        EXPECT_EQ(StoreOnHost(published[0]), 5) << "two, one and two blocks in groups 0, 1 and 2";
-        EXPECT_EQ(StoreOnHost(published[1]), 5);
+        {
+            INFO("two, one and two blocks in groups 0, 1 and 2");
+            CHECK(StoreOnHost(published[0]) == 5);
+        }
+        CHECK(StoreOnHost(published[1]) == 5);
     });
-    EXPECT_EQ(coordinator_.TailCapEvictions(), 1);
-    EXPECT_EQ(coordinator_.NumTailEntries(), static_cast<std::size_t>(TailTable::kMaxTailsPerPrior));
-    EXPECT_EQ(coordinator_.Host().NumHostCachedBlocks(), 5) << "only the second tail's five Host entries are left";
+    CHECK(coordinator_.TailCapEvictions() == 1);
+    CHECK(coordinator_.NumTailEntries() == static_cast<std::size_t>(TailTable::kMaxTailsPerPrior));
+    {
+        INFO("only the second tail's five Host entries are left");
+        CHECK(coordinator_.Host().NumHostCachedBlocks() == 5);
+    }
     coordinator_.Store().ForEachBoundaryKey(
         CacheKey{.content_hash = tails[0].hash}, tails[0].tail_tokens, [&](std::size_t, const CacheKey& key) {
-            EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(key)) << "group " << key.group_id;
-            EXPECT_FALSE(Cached(key.group_id, tails[0].hash.ToString(), key.page_offset)) << "group " << key.group_id;
+            {
+                INFO("group " << key.group_id);
+                CHECK_FALSE(coordinator_.Host().ContainsHostCachedBlock(key));
+            }
+            {
+                INFO("group " << key.group_id);
+                CHECK_FALSE(Cached(key.group_id, tails[0].hash.ToString(), key.page_offset));
+            }
         });
-    coordinator_.Store().ForEachBoundaryKey(
-        CacheKey{.content_hash = tails[1].hash}, tails[1].tail_tokens, [&](std::size_t, const CacheKey& key) {
-            EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(key)) << "group " << key.group_id;
-        });
+    coordinator_.Store().ForEachBoundaryKey(CacheKey{.content_hash = tails[1].hash}, tails[1].tail_tokens,
+                                            [&](std::size_t, const CacheKey& key) {
+                                                {
+                                                    INFO("group " << key.group_id);
+                                                    CHECK(coordinator_.Host().ContainsHostCachedBlock(key));
+                                                }
+                                            });
     // Each entry leaves after the Device's, so none is Device-resident.
-    EXPECT_EQ(coordinator_.Evictor().HostEvictions().tail_cap.blocks, 5u);
-    EXPECT_EQ(coordinator_.Evictor().HostEvictions().tail_cap.device_resident, 0u);
-    EXPECT_EQ(coordinator_.DeviceEvictions().tail_cap.blocks, 5u) << "the Device side is unchanged";
+    CHECK(coordinator_.Evictor().HostEvictions().tail_cap.blocks == 5u);
+    CHECK(coordinator_.Evictor().HostEvictions().tail_cap.device_resident == 0u);
+    {
+        INFO("the Device side is unchanged");
+        CHECK(coordinator_.DeviceEvictions().tail_cap.blocks == 5u);
+    }
 }
 
-TEST_F(TailCapHostTest, CapLeavesAPinnedHostEntryOfTheTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailCapHostTest>, "TailCapHostTest.CapLeavesAPinnedHostEntryOfTheTail") {
     // The two oldest tails are on the Host before the ninth arrives, and a
     // load-back reads the first one's group 0 block.
     CacheBlockRef held;
     const std::vector<TailPublication> tails = PublishNineTails([&](const std::vector<TailPublication>& published) {
-        EXPECT_EQ(StoreOnHost(published[0]), 5);
-        EXPECT_EQ(StoreOnHost(published[1]), 5);
+        CHECK(StoreOnHost(published[0]) == 5);
+        CHECK(StoreOnHost(published[1]) == 5);
         held = coordinator_.Store().AcquireHostCachedBlock(Key(published[0].hash.ToString(), 0));
     });
-    ASSERT_TRUE(static_cast<bool>(held));
-    EXPECT_EQ(coordinator_.TailCapEvictions(), 1);
-    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(tails[0].hash.ToString(), 0)))
-        << "the load-back's source stays";
-    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(tails[0].hash.ToString(), 0, /*page_offset=*/1)));
-    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(tails[0].hash.ToString(), 1)));
-    EXPECT_EQ(coordinator_.Host().NumHostCachedBlocks(), 6);
-    EXPECT_EQ(coordinator_.Evictor().HostEvictions().tail_cap.blocks, 4u) << "only the unpinned ones count: 1, 1 and 2";
+    REQUIRE(static_cast<bool>(held));
+    CHECK(coordinator_.TailCapEvictions() == 1);
+    {
+        INFO("the load-back's source stays");
+        CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(tails[0].hash.ToString(), 0)));
+    }
+    CHECK_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(tails[0].hash.ToString(), 0, /*page_offset=*/1)));
+    CHECK_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(tails[0].hash.ToString(), 1)));
+    CHECK(coordinator_.Host().NumHostCachedBlocks() == 6);
+    {
+        INFO("only the unpinned ones count: 1, 1 and 2");
+        CHECK(coordinator_.Evictor().HostEvictions().tail_cap.blocks == 4u);
+    }
     held.reset();
-    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(tails[0].hash.ToString(), 0)))
-        << "an ordinary entry again";
+    {
+        INFO("an ordinary entry again");
+        CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(tails[0].hash.ToString(), 0)));
+    }
 }
 
 // The tail cap under the write-back policy: what it leaves of a dropped tail
@@ -1179,52 +1354,65 @@ protected:
 // CapCountsOnlyTheBlocksItEvictsAndLeavesAPinnedCompanionIndexed when writing
 // back: the pinned companion waits, and the first collection once it is
 // released takes it and the tail's node; nothing else is dead.
-TEST_F(TailCapWriteBackTest, ACappedTailLeftoverIsCollectedOnceUnpinned) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailCapWriteBackTest>,
+                 "TailCapWriteBackTest.ACappedTailLeftoverIsCollectedOnceUnpinned") {
     CacheBlockRef pinned;
     const std::vector<TailPublication> tails = PublishNineTails([&](const std::vector<TailPublication>& published) {
         pinned = coordinator_.GroupPrefixIndex(0).Find(pool_, Key(published.front().hash.ToString(), 0, 0));
     });
-    ASSERT_TRUE(static_cast<bool>(pinned));
-    ASSERT_EQ(coordinator_.TailCapEvictions(), 1);
-    ASSERT_TRUE(Cached(0, tails.front().hash.ToString(), 0));
+    REQUIRE(static_cast<bool>(pinned));
+    REQUIRE(coordinator_.TailCapEvictions() == 1);
+    REQUIRE(Cached(0, tails.front().hash.ToString(), 0));
     const BoundaryTree& tree = CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator_);
     const CacheEvictor::DeviceEvictionCounts& collected = coordinator_.DeviceEvictions().dead_entry_collection;
 
     coordinator_.CollectDeadEntries();
-    EXPECT_TRUE(Cached(0, tails.front().hash.ToString(), 0)) << "still in use";
-    EXPECT_EQ(collected.blocks, 0u);
+    {
+        INFO("still in use");
+        CHECK(Cached(0, tails.front().hash.ToString(), 0));
+    }
+    CHECK(collected.blocks == 0u);
 
     pinned.reset();
     coordinator_.CollectDeadEntries();
-    EXPECT_FALSE(Cached(0, tails.front().hash.ToString(), 0));
-    EXPECT_EQ(tree.Find(tails.front().hash), nullptr);
-    EXPECT_EQ(collected.blocks, 1u) << "the pinned companion alone";
-    EXPECT_EQ(collected.host_resident, 0u);
-    for (std::size_t i = 1; i < tails.size(); ++i) {
-        EXPECT_TRUE(Cached(0, tails[i].hash.ToString(), 0)) << "tail " << i;
+    CHECK_FALSE(Cached(0, tails.front().hash.ToString(), 0));
+    CHECK(tree.Find(tails.front().hash) == nullptr);
+    {
+        INFO("the pinned companion alone");
+        CHECK(collected.blocks == 1u);
     }
-    EXPECT_TRUE(Cached(0, hashes_[0], 0)) << "the prior page";
-    EXPECT_EQ(coordinator_.NumTailEntries(), static_cast<std::size_t>(TailTable::kMaxTailsPerPrior));
+    CHECK(collected.host_resident == 0u);
+    for (std::size_t i = 1; i < tails.size(); ++i) {
+        {
+            INFO("tail " << i);
+            CHECK(Cached(0, tails[i].hash.ToString(), 0));
+        }
+    }
+    {
+        INFO("the prior page");
+        CHECK(Cached(0, hashes_[0], 0));
+    }
+    CHECK(coordinator_.NumTailEntries() == static_cast<std::size_t>(TailTable::kMaxTailsPerPrior));
 }
 
 // The same leftover, never collected: an admission takes it as the oldest
 // victim. No probe enumerates a tail without its hint, so it is not written
 // back (a dead entry, not written back); the next victim, the second tail, is.
-TEST_F(TailCapWriteBackTest, ACappedTailIsNotWrittenBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailCapWriteBackTest>, "TailCapWriteBackTest.ACappedTailIsNotWrittenBack") {
     CacheBlockRef pinned;
     const std::vector<TailPublication> tails = PublishNineTails([&](const std::vector<TailPublication>& published) {
         pinned = coordinator_.GroupPrefixIndex(0).Find(pool_, Key(published.front().hash.ToString(), 0, 0));
     });
-    ASSERT_TRUE(Cached(0, tails.front().hash.ToString(), 0));
+    REQUIRE(Cached(0, tails.front().hash.ToString(), 0));
     pinned.reset();
     // One block per group, none free.
     const std::vector<CacheBlockRef> held = pool_.AcquireBlocks(0, pool_.NumEmptyLcmBlocks());
     std::vector<BlockTable> tables(3);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, 2));
+    REQUIRE(AdmitForTest(coordinator_, tables, 2));
     coordinator_.Free(tables);
 
-    EXPECT_FALSE(Cached(0, tails.front().hash.ToString(), 0));
-    EXPECT_EQ(coordinator_.DeadEntriesNotWrittenBack(), 1u);
+    CHECK_FALSE(Cached(0, tails.front().hash.ToString(), 0));
+    CHECK(coordinator_.DeadEntriesNotWrittenBack() == 1u);
     std::vector<CacheKey> recorded;
     for (CacheEvictor::EvictedSegment& segment : coordinator_.TakeEvictedSegments()) {
         for (const CacheEvictor::EvictedBlock& member : segment.members) {
@@ -1233,12 +1421,18 @@ TEST_F(TailCapWriteBackTest, ACappedTailIsNotWrittenBack) {
         // The plan's drain finds no Host room for it.
         coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
     }
-    EXPECT_EQ(recorded.size(), 5u) << "the second tail's two, one and two blocks";
+    {
+        INFO("the second tail's two, one and two blocks");
+        CHECK(recorded.size() == 5u);
+    }
     const BoundaryTree& tree = CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator_);
     for (const CacheKey& key : recorded) {
-        EXPECT_EQ(key.content_hash, tails[1].hash);
+        CHECK(key.content_hash == tails[1].hash);
         if (const BoundaryTree::Node* node = tree.Find(key.content_hash)) {
-            EXPECT_EQ(node->PendingHostStores(), 0) << "no store holds it once settled";
+            {
+                INFO("no store holds it once settled");
+                CHECK(node->PendingHostStores() == 0);
+            }
         }
     }
 }
@@ -1247,7 +1441,8 @@ TEST_F(TailCapWriteBackTest, ACappedTailIsNotWrittenBack) {
 // node started by a Host entry (an L3 GET's) before the tail's publication:
 // that publication has no parent to link the node to, but gives it its
 // boundary, so the admission still finds the capped tail dead.
-TEST_F(TailCapWriteBackTest, ACappedTailWhoseNodeAHostEntryStartedIsNotWrittenBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailCapWriteBackTest>,
+                 "TailCapWriteBackTest.ACappedTailWhoseNodeAHostEntryStartedIsNotWrittenBack") {
     const BoundaryTree& tree = CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator_);
     std::vector<TailPublication> tails;
     CacheBlockRef pinned;
@@ -1266,26 +1461,29 @@ TEST_F(TailCapWriteBackTest, ACappedTailWhoseNodeAHostEntryStartedIsNotWrittenBa
         coordinator_.Free(tables);
         if (extra == 1) {
             const BoundaryTree::Node* node = tree.Find(tails.front().hash);
-            ASSERT_NE(node, nullptr);
-            EXPECT_EQ(node->parent, nullptr);
-            EXPECT_EQ(node->boundary_tokens, 3);
-            EXPECT_EQ(node->tail_tokens, 3);
+            REQUIRE(node != nullptr);
+            CHECK(node->parent == nullptr);
+            CHECK(node->boundary_tokens == 3);
+            CHECK(node->tail_tokens == 3);
         }
     }
-    ASSERT_EQ(coordinator_.TailCapEvictions(), 1);
-    ASSERT_TRUE(Cached(0, tails.front().hash.ToString(), 0));
+    REQUIRE(coordinator_.TailCapEvictions() == 1);
+    REQUIRE(Cached(0, tails.front().hash.ToString(), 0));
     pinned.reset();
     // One block per group, none free.
     const std::vector<CacheBlockRef> held = pool_.AcquireBlocks(0, pool_.NumEmptyLcmBlocks());
     std::vector<BlockTable> tables(3);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, 2));
+    REQUIRE(AdmitForTest(coordinator_, tables, 2));
     coordinator_.Free(tables);
 
-    EXPECT_FALSE(Cached(0, tails.front().hash.ToString(), 0));
-    EXPECT_EQ(coordinator_.DeadEntriesNotWrittenBack(), 1u);
+    CHECK_FALSE(Cached(0, tails.front().hash.ToString(), 0));
+    CHECK(coordinator_.DeadEntriesNotWrittenBack() == 1u);
     for (CacheEvictor::EvictedSegment& segment : coordinator_.TakeEvictedSegments()) {
         for (const CacheEvictor::EvictedBlock& member : segment.members) {
-            EXPECT_NE(member.key.content_hash, tails.front().hash) << "the capped tail is not recorded";
+            {
+                INFO("the capped tail is not recorded");
+                CHECK(member.key.content_hash != tails.front().hash);
+            }
         }
         // The plan's drain finds no Host room for it.
         coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
@@ -1299,7 +1497,8 @@ TEST_F(TailCapWriteBackTest, ACappedTailWhoseNodeAHostEntryStartedIsNotWrittenBa
 // entry in use -- without State groups no checkpoint boundary flips and the
 // tail's node stays, so nothing but the settlement itself queues it again --
 // and the first collection once the load let go takes it.
-TEST_F(TailCapWriteBackTest, ACancelledTailInUseIsCollectedOnceReleased) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TailCapWriteBackTest>,
+                 "TailCapWriteBackTest.ACancelledTailInUseIsCollectedOnceReleased") {
     TierTransferManager transfers{coordinator_};
     std::vector<std::int32_t> tokens = MakeTokens(kP);
     for (std::int32_t i = 0; i < 3; ++i) {
@@ -1315,13 +1514,15 @@ TEST_F(TailCapWriteBackTest, ACancelledTailInUseIsCollectedOnceReleased) {
     // The tail's five blocks are the oldest (with the prior page's window
     // block, a set of its own).
     std::vector<CacheBlockRef> held = pool_.AcquireBlocks(0, pool_.NumEmptyLcmBlocks());
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, 2));
+    REQUIRE(AdmitForTest(coordinator_, tables, 2));
     coordinator_.Free(tables);
     held.clear();
     const std::optional<WriteBackOperation> op = transfers.StartEvictionStores();
-    ASSERT_TRUE(op.has_value());
-    ASSERT_EQ(std::ranges::count(op->transfers, tail.hash.ToString(), &CacheTransfer::content_hash), 4)
-        << "all but the one the Host held";
+    REQUIRE(op.has_value());
+    {
+        INFO("all but the one the Host held");
+        REQUIRE(std::ranges::count(op->transfers, tail.hash.ToString(), &CacheTransfer::content_hash) == 4);
+    }
     const CacheEvictor::HostEvictionStats before = coordinator_.Evictor().HostEvictions();
     CacheBlockRef load = coordinator_.Store().AcquireHostCachedBlock(Key(tail.hash.ToString(), 0, 0));
     for (std::int32_t extra = 2; extra <= TailTable::kMaxTailsPerPrior + 1; ++extra) {
@@ -1332,24 +1533,30 @@ TEST_F(TailCapWriteBackTest, ACancelledTailInUseIsCollectedOnceReleased) {
         PublishFinal(tables, other, /*num_computed_tokens=*/kP + 3);
         coordinator_.Free(tables);
     }
-    ASSERT_EQ(coordinator_.TailCapEvictions(), 1);
+    REQUIRE(coordinator_.TailCapEvictions() == 1);
     // A plan's collection while the store is out: the tail it queued is not
     // dead yet.
     coordinator_.CollectDeadEntries();
-    ASSERT_NE(CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator_).Find(tail.hash), nullptr);
+    REQUIRE(CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator_).Find(tail.hash) != nullptr);
 
     const std::vector<HostPublication> published = transfers.CompleteWriteBack(op->op_id);
-    EXPECT_EQ(published.size(), 1u) << "the prior page's window block";
-    EXPECT_TRUE(std::ranges::none_of(
-        published, [&](const HostPublication& entry) { return entry.key.content_hash == tail.hash; }));
-    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(tail.hash.ToString(), 0, 0))) << "in use";
+    {
+        INFO("the prior page's window block");
+        CHECK(published.size() == 1u);
+    }
+    CHECK(std::ranges::none_of(published,
+                               [&](const HostPublication& entry) { return entry.key.content_hash == tail.hash; }));
+    {
+        INFO("in use");
+        CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(tail.hash.ToString(), 0, 0)));
+    }
     coordinator_.CollectDeadEntries();
-    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(tail.hash.ToString(), 0, 0)));
+    CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(tail.hash.ToString(), 0, 0)));
     load.reset();
     coordinator_.CollectDeadEntries();
-    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(tail.hash.ToString(), 0, 0)));
-    EXPECT_EQ(coordinator_.Evictor().HostEvictions().dead_entry.blocks - before.dead_entry.blocks, 1u);
-    EXPECT_EQ(CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator_).Find(tail.hash), nullptr);
+    CHECK_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(tail.hash.ToString(), 0, 0)));
+    CHECK(coordinator_.Evictor().HostEvictions().dead_entry.blocks - before.dead_entry.blocks == 1u);
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator_).Find(tail.hash) == nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,7 +1565,7 @@ TEST_F(TailCapWriteBackTest, ACancelledTailInUseIsCollectedOnceReleased) {
 // shape: P = 4, one Full group (one block per page, four per parent) and three
 // State groups (one per parent), in a pool of exactly seven parents.
 // ---------------------------------------------------------------------------
-class StateCheckpointCascadeTest : public ::testing::Test {
+class StateCheckpointCascadeTest : public scheduler_test::Fixture {
 protected:
     static constexpr std::int32_t kP = 4;
 
@@ -1382,14 +1589,14 @@ protected:
     // are empty again.
     void PublishCheckpointAndFinish() {
         std::vector<BlockTable> tables(4);
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables, 3 * kP));
+        REQUIRE(AdmitForTest(coordinator_, tables, 3 * kP));
         CacheCompletedBlocksForTest(coordinator_, tables, hashes_,
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                     /*first_new_prefix_page=*/0, /*num_computed_tokens=*/3 * kP,
                                     CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
                                     /*publish_state=*/true);
         coordinator_.Free(tables);
-        ASSERT_EQ(coordinator_.NumEmptyLcmBlocks(), 3);
+        REQUIRE(coordinator_.NumEmptyLcmBlocks() == 3);
     }
 
     bool Cached(std::uint32_t group, std::size_t page) const {
@@ -1409,26 +1616,37 @@ protected:
     std::vector<std::string> hashes_;
 };
 
-TEST_F(StateCheckpointCascadeTest, EvictingOneStateCheckpointEvictsTheOtherStateGroupsAtItsHash) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointCascadeTest>,
+                 "StateCheckpointCascadeTest.EvictingOneStateCheckpointEvictsTheOtherStateGroupsAtItsHash") {
     PublishCheckpointAndFinish();
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 1, CheckpointLocation(1)));
+    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 1, CheckpointLocation(1)));
 
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_FALSE(Cached(group, 2)) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(Cached(group, 2));
+        }
     }
     for (std::size_t page = 0; page < 3; ++page) {
-        EXPECT_TRUE(Cached(0, page)) << "a checkpoint takes no KV along: page " << page;
+        {
+            INFO("a checkpoint takes no KV along: page " << page);
+            CHECK(Cached(0, page));
+        }
     }
-    EXPECT_EQ(coordinator_.Store().DeviceBoundaryResidency(Key(hashes_[2], 0), /*tail_tokens=*/0),
-              CacheStore::BoundaryResidency::kPartial);
-    EXPECT_EQ(coordinator_.NumEmptyLcmBlocks(), 6) << "three State parents freed";
+    CHECK(coordinator_.Store().DeviceBoundaryResidency(Key(hashes_[2], 0), /*tail_tokens=*/0) ==
+          CacheStore::BoundaryResidency::kPartial);
+    {
+        INFO("three State parents freed");
+        CHECK(coordinator_.NumEmptyLcmBlocks() == 6);
+    }
     // The checkpoint and the two it takes along count under the same reason.
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 3u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 3u);
 }
 
 // The KV block of a page without checkpoints leaves alone; the KV block of
 // the checkpoint's page takes every State group's checkpoint along.
-TEST_F(StateCheckpointCascadeTest, EvictingAPagesKvBlockTakesOnlyTheCheckpointsAtItsHash) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointCascadeTest>,
+                 "StateCheckpointCascadeTest.EvictingAPagesKvBlockTakesOnlyTheCheckpointsAtItsHash") {
     PublishCheckpointAndFinish();
     const auto kv_location = [&](std::size_t page) {
         const std::optional<CacheBlockLocation> location =
@@ -1436,60 +1654,89 @@ TEST_F(StateCheckpointCascadeTest, EvictingAPagesKvBlockTakesOnlyTheCheckpointsA
         _assert(location.has_value(), "the page is published");
         return *location;
     };
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 0, kv_location(1)));
-    EXPECT_FALSE(Cached(0, 1));
+    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 0, kv_location(1)));
+    CHECK_FALSE(Cached(0, 1));
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_TRUE(Cached(group, 2)) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK(Cached(group, 2));
+        }
     }
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 1u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 1u);
 
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 0, kv_location(2)));
+    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 0, kv_location(2)));
     for (std::uint32_t group = 0; group <= 3; ++group) {
-        EXPECT_FALSE(Cached(group, 2)) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(Cached(group, 2));
+        }
     }
-    EXPECT_TRUE(Cached(0, 0));
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 5u);
-    EXPECT_EQ(coordinator_.NumEmptyLcmBlocks(), 6) << "three State parents freed";
+    CHECK(Cached(0, 0));
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 5u);
+    {
+        INFO("three State parents freed");
+        CHECK(coordinator_.NumEmptyLcmBlocks() == 6);
+    }
 }
 
-TEST_F(StateCheckpointCascadeTest, APinnedStateSiblingStaysWhenItsCheckpointIsEvicted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointCascadeTest>,
+                 "StateCheckpointCascadeTest.APinnedStateSiblingStaysWhenItsCheckpointIsEvicted") {
     PublishCheckpointAndFinish();
     // Group 3's checkpoint is held, as a request table resuming on it would.
     CacheBlockRef pinned = coordinator_.GroupPrefixIndex(3).Find(pool_, Key(hashes_[2], 3));
-    ASSERT_TRUE(static_cast<bool>(pinned));
+    REQUIRE(static_cast<bool>(pinned));
 
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 2, CheckpointLocation(2)));
-    EXPECT_FALSE(Cached(1, 2));
-    EXPECT_FALSE(Cached(2, 2));
-    EXPECT_TRUE(Cached(3, 2)) << "the pinned sibling stays indexed";
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 2u) << "group 2's checkpoint and group 1's";
+    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 2, CheckpointLocation(2)));
+    CHECK_FALSE(Cached(1, 2));
+    CHECK_FALSE(Cached(2, 2));
+    {
+        INFO("the pinned sibling stays indexed");
+        CHECK(Cached(3, 2));
+    }
+    {
+        INFO("group 2's checkpoint and group 1's");
+        CHECK(coordinator_.DeviceEvictions().admission.blocks == 2u);
+    }
 
     pinned.reset();
-    EXPECT_TRUE(Cached(3, 2)) << "released, it is an ordinary cache entry again";
-    EXPECT_EQ(coordinator_.NumEmptyLcmBlocks(), 5);
+    {
+        INFO("released, it is an ordinary cache entry again");
+        CHECK(Cached(3, 2));
+    }
+    CHECK(coordinator_.NumEmptyLcmBlocks() == 5);
 }
 
 // A new request's six State blocks (a zero state and a live slot per group)
 // need three parents beyond the three empty ones: the planner takes the three
 // checkpoints, oldest-first group 1's, whose eviction takes the other two;
 // their own planned evictions then find them gone, and the admission fits.
-TEST_F(StateCheckpointCascadeTest, PlannedCheckpointVictimsLeaveTogether) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointCascadeTest>,
+                 "StateCheckpointCascadeTest.PlannedCheckpointVictimsLeaveTogether") {
     PublishCheckpointAndFinish();
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}));
 
     for (std::size_t group = 1; group <= 3; ++group) {
-        EXPECT_EQ(tables[group].NumBlocks(), 2) << "group " << group;
-        EXPECT_FALSE(Cached(static_cast<std::uint32_t>(group), 2)) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK(tables[group].NumBlocks() == 2);
+        }
+        {
+            INFO("group " << group);
+            CHECK_FALSE(Cached(static_cast<std::uint32_t>(group), 2));
+        }
     }
     for (std::size_t page = 0; page < 3; ++page) {
-        EXPECT_TRUE(Cached(0, page)) << "the Full group's hole funds its block: page " << page;
+        {
+            INFO("the Full group's hole funds its block: page " << page);
+            CHECK(Cached(0, page));
+        }
     }
     // Each checkpoint counts once: a planned eviction that finds its victim
     // already gone counts nothing.
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 3u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 3u);
     coordinator_.Free(tables);
 }
 
@@ -1498,9 +1745,10 @@ TEST_F(StateCheckpointCascadeTest, PlannedCheckpointVictimsLeaveTogether) {
 // the pool's seven parents are all in use, so it funds the new live slots and
 // is evicted -- counted as the request's own reclaim, not as an admission's
 // victim. (The zero states the second chunk releases were never cached.)
-TEST_F(StateCheckpointCascadeTest, RequestReclaimCountsApartFromAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointCascadeTest>,
+                 "StateCheckpointCascadeTest.RequestReclaimCountsApartFromAdmission") {
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, kP));
+    REQUIRE(AdmitForTest(coordinator_, tables, kP));
     for (std::int32_t pages = 1; pages <= 2; ++pages) {
         const RequestProgress progress{
             .completed_pages = CompletedPages{.prefix_hashes = std::span<const std::string>(hashes_).first(
@@ -1510,19 +1758,27 @@ TEST_F(StateCheckpointCascadeTest, RequestReclaimCountsApartFromAdmission) {
                                               .boundary_kind = CacheBoundaryKind::kChunk},
             .num_computed_tokens = pages * kP,
         };
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                                 GroupDemand{.extent = DenseGrowth{kP}}, progress))
-            << "chunk " << pages + 1;
+        {
+            INFO("chunk " << pages + 1);
+            REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                                 GroupDemand{.extent = DenseGrowth{kP}}, progress));
+        }
     }
 
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_FALSE(Cached(group, 0)) << "group " << group;
-        EXPECT_TRUE(Cached(group, 1)) << "the checkpoint at 8 is the new slot 0: group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(Cached(group, 0));
+        }
+        {
+            INFO("the checkpoint at 8 is the new slot 0: group " << group);
+            CHECK(Cached(group, 1));
+        }
     }
     // The three State groups' checkpoints at 4, and nothing else.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.request_reclaim.blocks, 3u);
-    EXPECT_EQ(evictions.admission.blocks, 0u);
+    CHECK(evictions.request_reclaim.blocks == 3u);
+    CHECK(evictions.admission.blocks == 0u);
     coordinator_.Free(tables);
 }
 
@@ -1537,7 +1793,7 @@ TEST_F(StateCheckpointCascadeTest, RequestReclaimCountsApartFromAdmission) {
 // P = 4: Full group 0 with 2-token blocks, Full group 1 with 4-token blocks,
 // two State groups; one block per parent.
 // ---------------------------------------------------------------------------
-class PlannedVictimCascadeFixture : public ::testing::Test {
+class PlannedVictimCascadeFixture : public scheduler_test::Fixture {
 protected:
     static constexpr std::int32_t kP = 4;
     // Each session: two full pages and a tail of three tokens, cached as six
@@ -1563,7 +1819,9 @@ protected:
 
     void TearDown() override {
         const std::vector<std::string> mismatches = CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator_);
-        EXPECT_TRUE(mismatches.empty()) << mismatches.size() << " mismatches, first: " << mismatches.front();
+        if (!mismatches.empty()) {
+            FAIL_CHECK(mismatches.size() << " mismatches, first: " << mismatches.front());
+        }
     }
 
     // A finished session over kSessionTokens tokens from `first_token`: its
@@ -1572,7 +1830,7 @@ protected:
     void PublishSession(std::int32_t first_token) {
         const std::vector<std::int32_t> tokens = MakeTokens(kSessionTokens, first_token);
         std::vector<BlockTable> tables(4);
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables, kSessionTokens));
+        REQUIRE(AdmitForTest(coordinator_, tables, kSessionTokens));
         const std::vector<std::string> hashes =
             ContentHashes({std::vector<std::int32_t>(tokens.begin(), tokens.begin() + kP),
                            std::vector<std::int32_t>(tokens.begin() + kP, tokens.begin() + 2 * kP)});
@@ -1606,20 +1864,22 @@ protected:
         for (std::int32_t session = 0; session < kSessions; ++session) {
             PublishSession(1000 * (session + 1));
         }
-        ASSERT_EQ(CachedBlocks(), kSessions * kBlocksPerSession);
+        REQUIRE(CachedBlocks() == kSessions * kBlocksPerSession);
         const std::vector<CacheBlockRef> held = pool_.AcquireBlocks(0, pool_.NumEmptyLcmBlocks());
         // 41 + 21 Full blocks and two blocks per State group (live +
         // checkpoint): all 66 cached blocks.
         constexpr std::int32_t kRequestTokens = 82;
         std::vector<BlockTable> tables(4);
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                                 GroupDemand{.extent = DenseGrowth{kRequestTokens}}, RequestProgress{},
-                                 StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}));
-        EXPECT_EQ(CachedBlocks(), 0);
+        REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                             GroupDemand{.extent = DenseGrowth{kRequestTokens}}, RequestProgress{},
+                             StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}));
+        CHECK(CachedBlocks() == 0);
         const CacheEvictor::DeviceEvictionStats& evicted = coordinator_.DeviceEvictions();
-        EXPECT_EQ(evicted.admission.blocks + evicted.stranded_suffix.blocks,
-                  static_cast<std::uint64_t>(kSessions * kBlocksPerSession))
-            << "a victim a cascade took first counts once";
+        {
+            INFO("a victim a cascade took first counts once");
+            CHECK(evicted.admission.blocks + evicted.stranded_suffix.blocks ==
+                  static_cast<std::uint64_t>(kSessions * kBlocksPerSession));
+        }
         coordinator_.Free(tables);
     }
 
@@ -1638,11 +1898,13 @@ protected:
     PlannedSegmentCascadeTest() : PlannedVictimCascadeFixture(/*write_back=*/true) {}
 };
 
-TEST_F(PlannedVictimCascadeTest, VictimsACascadeTookFirstLeaveOnce) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PlannedVictimCascadeTest>,
+                 "PlannedVictimCascadeTest.VictimsACascadeTookFirstLeaveOnce") {
     AdmitOverEveryCachedBlock();
 }
 
-TEST_F(PlannedSegmentCascadeTest, VictimsACascadeTookFirstLeaveOnce) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PlannedSegmentCascadeTest>,
+                 "PlannedSegmentCascadeTest.VictimsACascadeTookFirstLeaveOnce") {
     AdmitOverEveryCachedBlock();
 }
 
@@ -1663,51 +1925,65 @@ protected:
                                          /*num_snapshot_pages=*/0) {}
 };
 
-TEST_F(BoundaryTreeCoordinatorTest, TreeNodesFollowPublication) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.TreeNodesFollowPublication") {
     std::vector<BlockTable> tables(4);
     // 22 tokens: five pages and a tail of 2, the checkpoint under the tail.
     const std::optional<TailPublication> tail = PublishFinal(tables, MakeTokens(22));
     coordinator_.Free(tables);
-    ASSERT_TRUE(tail.has_value());
-    ASSERT_EQ(hashes_.size(), 5u);
+    REQUIRE(tail.has_value());
+    REQUIRE(hashes_.size() == 5u);
 
-    EXPECT_EQ(Tree().Size(), 6u);
-    EXPECT_EQ(NodeOf(hashes_[0]).parent, nullptr);
+    CHECK(Tree().Size() == 6u);
+    CHECK(NodeOf(hashes_[0]).parent == nullptr);
     for (std::size_t page = 0; page < hashes_.size(); ++page) {
         const Node& node = NodeOf(hashes_[page]);
         if (page > 0) {
-            EXPECT_EQ(node.parent, &NodeOf(hashes_[page - 1])) << "page " << page;
+            {
+                INFO("page " << page);
+                CHECK(node.parent == &NodeOf(hashes_[page - 1]));
+            }
         }
-        EXPECT_EQ(node.boundary_tokens, static_cast<std::int32_t>(page + 1) * kP);
-        EXPECT_EQ(node.tail_tokens, 0);
+        CHECK(node.boundary_tokens == static_cast<std::int32_t>(page + 1) * kP);
+        CHECK(node.tail_tokens == 0);
         // The checkpoint at 22 is the only checkpoint boundary; every page
         // below counts it.
-        EXPECT_FALSE(node.HasCheckpoint(kDevice)) << "page " << page;
-        EXPECT_EQ(node.checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0})) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK_FALSE(node.HasCheckpoint(kDevice));
+        }
+        {
+            INFO("page " << page);
+            CHECK(node.checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
+        }
     }
     const Node& tail_node = NodeOf(tail->hash.ToString());
-    EXPECT_EQ(tail_node.parent, &NodeOf(hashes_[4]));
-    EXPECT_EQ(tail_node.boundary_tokens, 22);
-    EXPECT_EQ(tail_node.tail_tokens, 2);
-    EXPECT_TRUE(tail_node.HasCheckpoint(kDevice));
-    EXPECT_EQ(tail_node.checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}));
-    EXPECT_EQ(Tree().FirstHostLeaf(), nullptr) << "nothing on the Host";
+    CHECK(tail_node.parent == &NodeOf(hashes_[4]));
+    CHECK(tail_node.boundary_tokens == 22);
+    CHECK(tail_node.tail_tokens == 2);
+    CHECK(tail_node.HasCheckpoint(kDevice));
+    CHECK(tail_node.checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
+    {
+        INFO("nothing on the Host");
+        CHECK(Tree().FirstHostLeaf() == nullptr);
+    }
 }
 
 // The in-forward checkpoint at 8 sits on a page the same publication
 // hashes. Its nodes are linked before the State groups register, so it
 // counts in its ancestors as it is published -- by a finish
 // (CacheCompletedBlocks) and by the next chunk's admission alike.
-TEST_F(BoundaryTreeCoordinatorTest, ANewCheckpointCountsInItsAncestorsWhenItIsPublished) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.ANewCheckpointCountsInItsAncestorsWhenItIsPublished") {
     for (const bool by_admission : {false, true}) {
-        SCOPED_TRACE(by_admission);
+        INFO(by_admission);
         const std::vector<std::int32_t> tokens = MakeTokens(12, by_admission ? 100 : 1);
         // The chunk [0, 12) writes the state at 8 into a block of its own.
         std::vector<BlockTable> tables(4);
         std::optional<AdmissionResult> chunk = AdmitForTest(
             coordinator_, tables, coordinator_.Prober().ProbePrefix({}), GroupDemand{.extent = DenseGrowth{12}},
             RequestProgress{}, StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true});
-        ASSERT_TRUE(chunk.has_value());
+        REQUIRE(chunk.has_value());
         std::vector<CacheBlockRef> checkpoints = std::move(chunk->state_checkpoint_blocks);
         const std::vector<std::string> hashes = ContentHashes({{tokens.begin(), tokens.begin() + 4},
                                                                {tokens.begin() + 4, tokens.begin() + 8},
@@ -1720,23 +1996,26 @@ TEST_F(BoundaryTreeCoordinatorTest, ANewCheckpointCountsInItsAncestorsWhenItIsPu
             .num_computed_tokens = 12,
         };
         if (by_admission) {
-            ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                                     GroupDemand{.extent = DenseGrowth{4}}, progress));
+            REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                                 GroupDemand{.extent = DenseGrowth{4}}, progress));
         } else {
             coordinator_.CacheCompletedBlocks(tables, progress,
                                               CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_));
         }
-        EXPECT_TRUE(NodeOf(hashes[1]).HasCheckpoint(kDevice));
-        EXPECT_EQ(NodeOf(hashes[1]).parent, &NodeOf(hashes[0]));
-        EXPECT_EQ(NodeOf(hashes[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}));
-        EXPECT_EQ(NodeOf(hashes[1]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}));
-        EXPECT_EQ(NodeOf(hashes[2]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{0, 0}))
-            << "the page after the checkpoint";
+        CHECK(NodeOf(hashes[1]).HasCheckpoint(kDevice));
+        CHECK(NodeOf(hashes[1]).parent == &NodeOf(hashes[0]));
+        CHECK(NodeOf(hashes[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
+        CHECK(NodeOf(hashes[1]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
+        {
+            INFO("the page after the checkpoint");
+            CHECK(NodeOf(hashes[2]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{0, 0}));
+        }
         coordinator_.Free(tables);
     }
 }
 
-TEST_F(BoundaryTreeCoordinatorTest, ANodeLivesWhileEitherTierHoldsItsHash) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.ANodeLivesWhileEitherTierHoldsItsHash") {
     std::vector<BlockTable> tables(4);
     PublishFinal(tables, MakeTokens(12));  // three pages, the checkpoint under the last
     coordinator_.Free(tables);
@@ -1745,32 +2024,33 @@ TEST_F(BoundaryTreeCoordinatorTest, ANodeLivesWhileEitherTierHoldsItsHash) {
         StoreOnHost(Key(hashes_[2], group));
     }
     const Node* last = &NodeOf(hashes_[2]);
-    EXPECT_TRUE(last->OnHost());
-    EXPECT_EQ(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 1}));
-    EXPECT_EQ(Tree().FirstHostLeaf(), last);
+    CHECK(last->OnHost());
+    CHECK(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 1}));
+    CHECK(Tree().FirstHostLeaf() == last);
 
     // The Device evicts the page and, with it, the checkpoint: the Host keeps
     // the node, linked as it was.
     EvictOnDevice(Key(hashes_[2], 0));
-    ASSERT_EQ(Tree().Find(ContentHash{hashes_[2]}), last);
-    EXPECT_EQ(last->parent, &NodeOf(hashes_[1]));
-    EXPECT_EQ(CheckpointMarks(*last), (std::array<bool, 2>{false, true}));
-    EXPECT_EQ(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{0, 1}));
+    REQUIRE(Tree().Find(ContentHash{hashes_[2]}) == last);
+    CHECK(last->parent == &NodeOf(hashes_[1]));
+    CHECK(CheckpointMarks(*last) == (std::array<bool, 2>{false, true}));
+    CHECK(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{0, 1}));
 
     // The Host evicts the checkpoint (its cascade takes every State group's)
     // and then the page: the node leaves, the pages below stay.
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(hashes_[2], 2)));
-    EXPECT_EQ(CheckpointMarks(*last), (std::array<bool, 2>{false, false}));
-    EXPECT_EQ(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{0, 0}));
-    EXPECT_TRUE(last->OnHost());
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(hashes_[2], 0)));
-    EXPECT_EQ(Tree().Find(ContentHash{hashes_[2]}), nullptr);
-    EXPECT_EQ(Tree().Size(), 2u);
-    EXPECT_EQ(NodeOf(hashes_[1]).first_child, nullptr);
-    EXPECT_EQ(Tree().FirstHostLeaf(), nullptr);
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(hashes_[2], 2)));
+    CHECK(CheckpointMarks(*last) == (std::array<bool, 2>{false, false}));
+    CHECK(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{0, 0}));
+    CHECK(last->OnHost());
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(hashes_[2], 0)));
+    CHECK(Tree().Find(ContentHash{hashes_[2]}) == nullptr);
+    CHECK(Tree().Size() == 2u);
+    CHECK(NodeOf(hashes_[1]).first_child == nullptr);
+    CHECK(Tree().FirstHostLeaf() == nullptr);
 }
 
-TEST_F(BoundaryTreeCoordinatorTest, AGapNodeKeepsItsChildrenLinked) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.AGapNodeKeepsItsChildrenLinked") {
     std::vector<BlockTable> tables(4);
     PublishFinal(tables, MakeTokens(12));
     coordinator_.Free(tables);
@@ -1778,30 +2058,33 @@ TEST_F(BoundaryTreeCoordinatorTest, AGapNodeKeepsItsChildrenLinked) {
     // The middle page leaves the Device; the last page still hangs under it.
     EvictOnDevice(Key(hashes_[1], 0));
     const Node* gap = Tree().Find(ContentHash{hashes_[1]});
-    ASSERT_NE(gap, nullptr);
-    EXPECT_EQ(coordinator_.Store().DeviceBoundaryResidency(Key(hashes_[1], 0), /*tail_tokens=*/0),
-              CacheStore::BoundaryResidency::kNone);
-    EXPECT_EQ(gap->first_child, &NodeOf(hashes_[2]));
-    EXPECT_EQ(NodeOf(hashes_[2]).parent, gap);
-    EXPECT_EQ(gap->checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}))
-        << "it still counts the checkpoint below it";
+    REQUIRE(gap != nullptr);
+    CHECK(coordinator_.Store().DeviceBoundaryResidency(Key(hashes_[1], 0), /*tail_tokens=*/0) ==
+          CacheStore::BoundaryResidency::kNone);
+    CHECK(gap->first_child == &NodeOf(hashes_[2]));
+    CHECK(NodeOf(hashes_[2]).parent == gap);
+    {
+        INFO("it still counts the checkpoint below it");
+        CHECK(gap->checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
+    }
     // Nothing reaches the last page past the gap, but without write-back
     // nothing collects it either: it ages out through the eviction order.
     coordinator_.CollectDeadEntries();
-    EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[2], 0)));
-    EXPECT_EQ(coordinator_.DeviceEvictions().dead_entry_collection.blocks, 0u);
+    CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[2], 0)));
+    CHECK(coordinator_.DeviceEvictions().dead_entry_collection.blocks == 0u);
 
     // Once the page below leaves too, nothing hangs under the gap and it goes
     // with it.
     EvictOnDevice(Key(hashes_[2], 0));
-    EXPECT_EQ(Tree().Find(ContentHash{hashes_[2]}), nullptr);
-    EXPECT_EQ(Tree().Find(ContentHash{hashes_[1]}), nullptr);
-    EXPECT_EQ(Tree().Size(), 1u);
-    EXPECT_EQ(NodeOf(hashes_[0]).first_child, nullptr);
-    EXPECT_EQ(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{0, 0}));
+    CHECK(Tree().Find(ContentHash{hashes_[2]}) == nullptr);
+    CHECK(Tree().Find(ContentHash{hashes_[1]}) == nullptr);
+    CHECK(Tree().Size() == 1u);
+    CHECK(NodeOf(hashes_[0]).first_child == nullptr);
+    CHECK(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{0, 0}));
 }
 
-TEST_F(BoundaryTreeCoordinatorTest, ClearCacheEmptiesTheBoundaryTree) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.ClearCacheEmptiesTheBoundaryTree") {
     std::vector<BlockTable> tables(4);
     PublishFinal(tables, MakeTokens(12));
     coordinator_.Free(tables);
@@ -1809,22 +2092,23 @@ TEST_F(BoundaryTreeCoordinatorTest, ClearCacheEmptiesTheBoundaryTree) {
     for (std::uint32_t group = 0; group < 4; ++group) {
         StoreOnHost(Key(hashes_[2], group));
     }
-    ASSERT_EQ(Tree().Size(), 3u);
+    REQUIRE(Tree().Size() == 3u);
 
-    ASSERT_TRUE(coordinator_.ClearCache());
-    EXPECT_EQ(Tree().Size(), 0u);
-    EXPECT_EQ(Tree().FirstHostLeaf(), nullptr);
+    REQUIRE(coordinator_.ClearCache());
+    CHECK(Tree().Size() == 0u);
+    CHECK(Tree().FirstHostLeaf() == nullptr);
 
     // The next publication starts the tree afresh.
     std::vector<BlockTable> next(4);
     PublishFinal(next, MakeTokens(8));
     coordinator_.Free(next);
-    EXPECT_EQ(Tree().Size(), 2u);
-    EXPECT_EQ(NodeOf(hashes_[1]).parent, &NodeOf(hashes_[0]));
-    EXPECT_EQ(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}));
+    CHECK(Tree().Size() == 2u);
+    CHECK(NodeOf(hashes_[1]).parent == &NodeOf(hashes_[0]));
+    CHECK(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
 }
 
-TEST_F(BoundaryTreeCoordinatorTest, ClearDeviceCacheKeepsTheNodesHostEntriesNeed) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.ClearDeviceCacheKeepsTheNodesHostEntriesNeed") {
     std::vector<BlockTable> tables(4);
     PublishFinal(tables, MakeTokens(16));  // four pages, the checkpoint under the last
     coordinator_.Free(tables);
@@ -1834,27 +2118,34 @@ TEST_F(BoundaryTreeCoordinatorTest, ClearDeviceCacheKeepsTheNodesHostEntriesNeed
         StoreOnHost(Key(hashes_[3], group));
     }
 
-    ASSERT_TRUE(coordinator_.ClearDeviceCache());
-    EXPECT_EQ(coordinator_.Host().NumHostCachedBlocks(), 5) << "Host L2 is untouched";
+    REQUIRE(coordinator_.ClearDeviceCache());
+    {
+        INFO("Host L2 is untouched");
+        CHECK(coordinator_.Host().NumHostCachedBlocks() == 5);
+    }
     // The two pages between hold nothing any more but link the last one.
-    EXPECT_EQ(Tree().Size(), 4u);
+    CHECK(Tree().Size() == 4u);
     for (std::size_t page = 1; page < 4; ++page) {
-        EXPECT_EQ(NodeOf(hashes_[page]).parent, &NodeOf(hashes_[page - 1])) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(NodeOf(hashes_[page]).parent == &NodeOf(hashes_[page - 1]));
+        }
     }
     for (const std::string& hash : hashes_) {
-        EXPECT_EQ(NodeOf(hash).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{0, 1}));
+        CHECK(NodeOf(hash).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{0, 1}));
     }
-    EXPECT_FALSE(NodeOf(hashes_[1]).OnHost());
+    CHECK_FALSE(NodeOf(hashes_[1]).OnHost());
     // The first page is a Host leaf too: no child of it is on the Host.
-    EXPECT_EQ(Tree().FirstHostLeaf(), &NodeOf(hashes_[0]));
-    EXPECT_EQ(NodeOf(hashes_[0]).next_host_leaf, &NodeOf(hashes_[3]));
+    CHECK(Tree().FirstHostLeaf() == &NodeOf(hashes_[0]));
+    CHECK(NodeOf(hashes_[0]).next_host_leaf == &NodeOf(hashes_[3]));
 }
 
 // The tail hint goes exactly when the last entry under the tail hash leaves
 // either tier, as before the boundary tree (TailPublicationTest's
 // EvictingOneTailBlockTakesItsCompanionsAndPrunesTheTable), and the tail's
 // node goes with it.
-TEST_F(BoundaryTreeCoordinatorTest, TailHintPruningIsUnchangedWithoutPendingStores) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.TailHintPruningIsUnchangedWithoutPendingStores") {
     std::vector<BlockTable> first(4);
     const TailPublication device_only = *PublishFinal(first, MakeTokens(22));
     coordinator_.Free(first);
@@ -1862,48 +2153,52 @@ TEST_F(BoundaryTreeCoordinatorTest, TailHintPruningIsUnchangedWithoutPendingStor
     const TailPublication host_too = *PublishFinal(second, MakeTokens(22, 100));
     coordinator_.Free(second);
     StoreOnHost(Key(host_too.hash.ToString(), 0));
-    ASSERT_EQ(coordinator_.NumTailEntries(), 2u);
+    REQUIRE(coordinator_.NumTailEntries() == 2u);
 
     // One block of a Device-only tail takes the rest; the hint and the node
     // leave with the last of them.
     EvictOnDevice(Key(device_only.hash.ToString(), 1));
-    EXPECT_EQ(
-        coordinator_.Store().DeviceBoundaryResidency(Key(device_only.hash.ToString(), 0), device_only.tail_tokens),
-        CacheStore::BoundaryResidency::kNone);
-    EXPECT_EQ(coordinator_.NumTailEntries(), 1u);
-    EXPECT_EQ(Tree().Find(device_only.hash), nullptr);
+    CHECK(coordinator_.Store().DeviceBoundaryResidency(Key(device_only.hash.ToString(), 0), device_only.tail_tokens) ==
+          CacheStore::BoundaryResidency::kNone);
+    CHECK(coordinator_.NumTailEntries() == 1u);
+    CHECK(Tree().Find(device_only.hash) == nullptr);
 
     // The Host still holds the other tail's KV block: hint and node stay
     // until it leaves too.
     EvictOnDevice(Key(host_too.hash.ToString(), 0));
-    EXPECT_EQ(coordinator_.NumTailEntries(), 1u);
-    ASSERT_NE(Tree().Find(host_too.hash), nullptr);
-    EXPECT_TRUE(NodeOf(host_too.hash.ToString()).OnHost());
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(host_too.hash.ToString(), 0)));
-    EXPECT_EQ(coordinator_.NumTailEntries(), 0u);
-    EXPECT_EQ(Tree().Find(host_too.hash), nullptr);
-    EXPECT_EQ(Tree().Size(), 10u) << "both sessions' five pages stay on the Device";
+    CHECK(coordinator_.NumTailEntries() == 1u);
+    REQUIRE(Tree().Find(host_too.hash) != nullptr);
+    CHECK(NodeOf(host_too.hash.ToString()).OnHost());
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(host_too.hash.ToString(), 0)));
+    CHECK(coordinator_.NumTailEntries() == 0u);
+    CHECK(Tree().Find(host_too.hash) == nullptr);
+    {
+        INFO("both sessions' five pages stay on the Device");
+        CHECK(Tree().Size() == 10u);
+    }
 }
 
 // A Host entry no publication linked -- an L3 GET, or a store whose Device
 // entry left before its ACK -- starts a node without a parent.
-TEST_F(BoundaryTreeCoordinatorTest, AHostEntryWithoutAPublicationStartsANodeOfItsOwn) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.AHostEntryWithoutAPublicationStartsANodeOfItsOwn") {
     StoreOnHost(Key("orphan", 0));
     StoreOnHost(Key("orphan", 1));
     const Node& node = NodeOf("orphan");
-    EXPECT_EQ(node.parent, nullptr);
-    EXPECT_EQ(node.boundary_tokens, 0);
-    EXPECT_TRUE(node.OnHost());
-    EXPECT_EQ(CheckpointMarks(node), (std::array<bool, 2>{false, true}));
-    EXPECT_EQ(Tree().FirstHostLeaf(), &node);
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key("orphan", 0)));
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key("orphan", 1)));
-    EXPECT_EQ(Tree().Size(), 0u);
+    CHECK(node.parent == nullptr);
+    CHECK(node.boundary_tokens == 0);
+    CHECK(node.OnHost());
+    CHECK(CheckpointMarks(node) == (std::array<bool, 2>{false, true}));
+    CHECK(Tree().FirstHostLeaf() == &node);
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key("orphan", 0)));
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key("orphan", 1)));
+    CHECK(Tree().Size() == 0u);
 }
 
 // A restore's republished Device entry whose node left while no tier held the
 // hash starts a node without a parent, and its eviction takes the node along.
-TEST_F(BoundaryTreeCoordinatorTest, ARepublishedDeviceEntryWithoutANodeStartsOneOfItsOwn) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.ARepublishedDeviceEntryWithoutANodeStartsOneOfItsOwn") {
     {
         CacheBlockRef page = pool_.AcquireBlock(0);
         coordinator_.CacheDeviceBlock(page, Key("restored", 0), /*logical_block_index=*/0, CacheBoundaryKind::kEndpoint,
@@ -1913,15 +2208,15 @@ TEST_F(BoundaryTreeCoordinatorTest, ARepublishedDeviceEntryWithoutANodeStartsOne
                                       CacheBoundaryKind::kEndpoint, /*access_epoch=*/1);
     }
     const Node* node = Tree().Find(ContentHash{"restored"});
-    ASSERT_NE(node, nullptr);
-    EXPECT_EQ(node->parent, nullptr);
-    EXPECT_EQ(node->boundary_tokens, 0);
-    EXPECT_FALSE(node->OnHost());
-    EXPECT_EQ(CheckpointMarks(*node), (std::array<bool, 2>{true, false}));
-    EXPECT_EQ(node->checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}));
+    REQUIRE(node != nullptr);
+    CHECK(node->parent == nullptr);
+    CHECK(node->boundary_tokens == 0);
+    CHECK_FALSE(node->OnHost());
+    CHECK(CheckpointMarks(*node) == (std::array<bool, 2>{true, false}));
+    CHECK(node->checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
     // The page leaves the Device and takes the checkpoint along.
     EvictOnDevice(Key("restored", 0));
-    EXPECT_EQ(Tree().Size(), 0u);
+    CHECK(Tree().Size() == 0u);
 }
 
 // A request holds a page whose node an entry started without a parent -- a
@@ -1931,20 +2226,21 @@ TEST_F(BoundaryTreeCoordinatorTest, ARepublishedDeviceEntryWithoutANodeStartsOne
 // parent goes on past that node, so the publication links it under the page
 // before it too, which then counts the Host page and the Device checkpoint
 // boundary at 12.
-TEST_F(BoundaryTreeCoordinatorTest, APublicationLinksTheNodeOfAPageItHolds) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.APublicationLinksTheNodeOfAPageItHolds") {
     const std::vector<std::int32_t> tokens = MakeTokens(12);
     const std::vector<std::string> hashes = ContentHashes({{tokens.begin(), tokens.begin() + 4},
                                                            {tokens.begin() + 4, tokens.begin() + 8},
                                                            {tokens.begin() + 8, tokens.end()}});
     StoreOnHost(Key(hashes[1], 0));
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, 12));
+    REQUIRE(AdmitForTest(coordinator_, tables, 12));
     const std::uint64_t epoch = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_);
     for (std::int32_t page = 0; page < 2; ++page) {
         coordinator_.CacheFullBlocks(tables, std::span{hashes}.subspan(page, 1), epoch, /*first_prefix_page=*/page,
                                      CacheBoundaryKind::kChunk);
     }
-    ASSERT_EQ(NodeOf(hashes[1]).parent, nullptr);
+    REQUIRE(NodeOf(hashes[1]).parent == nullptr);
     const RequestProgress progress{
         .completed_pages = CompletedPages{.prefix_hashes = hashes,
                                           .first_new_prefix_page = 2,
@@ -1955,13 +2251,13 @@ TEST_F(BoundaryTreeCoordinatorTest, APublicationLinksTheNodeOfAPageItHolds) {
     coordinator_.CacheCompletedBlocks(tables, progress, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_));
     coordinator_.Free(tables);
 
-    EXPECT_EQ(NodeOf(hashes[0]).parent, nullptr);
-    EXPECT_EQ(NodeOf(hashes[1]).parent, &NodeOf(hashes[0]));
-    EXPECT_EQ(NodeOf(hashes[1]).boundary_tokens, 2 * kP);
-    EXPECT_EQ(NodeOf(hashes[2]).parent, &NodeOf(hashes[1]));
-    EXPECT_EQ(NodeOf(hashes[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}));
-    EXPECT_EQ(NodeOf(hashes[0]).children_on_host, 1);
-    EXPECT_EQ(Tree().FirstHostLeaf(), &NodeOf(hashes[1]));
+    CHECK(NodeOf(hashes[0]).parent == nullptr);
+    CHECK(NodeOf(hashes[1]).parent == &NodeOf(hashes[0]));
+    CHECK(NodeOf(hashes[1]).boundary_tokens == 2 * kP);
+    CHECK(NodeOf(hashes[2]).parent == &NodeOf(hashes[1]));
+    CHECK(NodeOf(hashes[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
+    CHECK(NodeOf(hashes[0]).children_on_host == 1);
+    CHECK(Tree().FirstHostLeaf() == &NodeOf(hashes[1]));
 }
 
 // The Host's checkpoint at 8 (an L3 GET's, or a write-through ACK's after its
@@ -1969,7 +2265,8 @@ TEST_F(BoundaryTreeCoordinatorTest, APublicationLinksTheNodeOfAPageItHolds) {
 // pages through it links that node under the page before it, which then counts
 // the Host checkpoint boundary and the Device checkpoint boundary at 12 under
 // it, as it would had the publication come first.
-TEST_F(BoundaryTreeCoordinatorTest, APublicationLinksTheNodeAHostEntryStarted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.APublicationLinksTheNodeAHostEntryStarted") {
     const std::vector<std::int32_t> tokens = MakeTokens(12);
     const std::vector<std::string> hashes = ContentHashes({{tokens.begin(), tokens.begin() + 4},
                                                            {tokens.begin() + 4, tokens.begin() + 8},
@@ -1977,25 +2274,25 @@ TEST_F(BoundaryTreeCoordinatorTest, APublicationLinksTheNodeAHostEntryStarted) {
     for (std::uint32_t group = 1; group <= 3; ++group) {
         StoreOnHost(Key(hashes[1], group));
     }
-    ASSERT_EQ(NodeOf(hashes[1]).parent, nullptr);
+    REQUIRE(NodeOf(hashes[1]).parent == nullptr);
     std::vector<BlockTable> tables(4);
     PublishFinal(tables, tokens);
     coordinator_.Free(tables);
-    ASSERT_EQ(hashes_, hashes);
+    REQUIRE(hashes_ == hashes);
 
-    EXPECT_EQ(NodeOf(hashes[1]).parent, &NodeOf(hashes[0]));
-    EXPECT_EQ(NodeOf(hashes[1]).boundary_tokens, 2 * kP);
-    EXPECT_EQ(NodeOf(hashes[2]).parent, &NodeOf(hashes[1]));
-    EXPECT_EQ(NodeOf(hashes[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 1}));
-    EXPECT_EQ(NodeOf(hashes[0]).children_on_host, 1);
-    EXPECT_EQ(Tree().FirstHostLeaf(), &NodeOf(hashes[1]));
+    CHECK(NodeOf(hashes[1]).parent == &NodeOf(hashes[0]));
+    CHECK(NodeOf(hashes[1]).boundary_tokens == 2 * kP);
+    CHECK(NodeOf(hashes[2]).parent == &NodeOf(hashes[1]));
+    CHECK(NodeOf(hashes[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 1}));
+    CHECK(NodeOf(hashes[0]).children_on_host == 1);
+    CHECK(Tree().FirstHostLeaf() == &NodeOf(hashes[1]));
 
     // Both checkpoint boundaries leave; the pages stay on the Device.
     EvictOnDevice(Key(hashes[2], 1));
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(hashes[1], 1)));
-    EXPECT_EQ(NodeOf(hashes[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{0, 0}));
-    EXPECT_EQ(NodeOf(hashes[0]).children_on_host, 0);
-    EXPECT_EQ(Tree().Size(), 3u);
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(hashes[1], 1)));
+    CHECK(NodeOf(hashes[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{0, 0}));
+    CHECK(NodeOf(hashes[0]).children_on_host == 0);
+    CHECK(Tree().Size() == 3u);
 }
 
 // A Host hit at 16 on the Device's pages 0 and 1: its admission publishes
@@ -2003,7 +2300,8 @@ TEST_F(BoundaryTreeCoordinatorTest, APublicationLinksTheNodeAHostEntryStarted) {
 // link them. They still hang under the pages before them, since some tier
 // held each of them from its first publication on. The hit's checkpoints
 // stay private, so the Host alone holds those at 16.
-TEST_F(BoundaryTreeCoordinatorTest, AHostExtensionKeepsItsPagesLinkedToTheirParents) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.AHostExtensionKeepsItsPagesLinkedToTheirParents") {
     std::vector<std::int32_t> tokens = MakeTokens(16);
     std::vector<BlockTable> published(4);
     PublishFinal(published, tokens);
@@ -2022,23 +2320,26 @@ TEST_F(BoundaryTreeCoordinatorTest, AHostExtensionKeepsItsPagesLinkedToTheirPare
     tokens.push_back(77);
     PrefixProbe probe =
         coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = hashes, .tokens = tokens, .max_tokens = 4 * kP});
-    ASSERT_EQ(probe.device.full_page_tokens, 2 * kP);
-    ASSERT_EQ(probe.host.num_common_tokens, 4 * kP);
+    REQUIRE(probe.device.full_page_tokens == 2 * kP);
+    REQUIRE(probe.host.num_common_tokens == 4 * kP);
     std::vector<BlockTable> tables(4);
     const std::optional<AdmissionResult> admitted =
         AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{1}});
-    ASSERT_TRUE(admitted.has_value());
+    REQUIRE(admitted.has_value());
     for (std::int32_t page = 2; page < 4; ++page) {
         coordinator_.CacheFullBlocks(tables, std::span<const std::string>(hashes).subspan(page, 1),
                                      admitted->access_epoch, page, CacheBoundaryKind::kChunk);
     }
 
-    EXPECT_EQ(NodeOf(hashes[0]).parent, nullptr);
+    CHECK(NodeOf(hashes[0]).parent == nullptr);
     for (std::size_t page = 1; page < hashes.size(); ++page) {
-        EXPECT_EQ(NodeOf(hashes[page]).parent, &NodeOf(hashes[page - 1])) << "page " << page;
-        EXPECT_EQ(NodeOf(hashes[page]).boundary_tokens, static_cast<std::int32_t>(page + 1) * kP);
+        {
+            INFO("page " << page);
+            CHECK(NodeOf(hashes[page]).parent == &NodeOf(hashes[page - 1]));
+        }
+        CHECK(NodeOf(hashes[page]).boundary_tokens == static_cast<std::int32_t>(page + 1) * kP);
     }
-    EXPECT_EQ(CheckpointMarks(NodeOf(hashes[3])), (std::array<bool, 2>{false, true}));
+    CHECK(CheckpointMarks(NodeOf(hashes[3])) == (std::array<bool, 2>{false, true}));
     coordinator_.Free(tables);
 }
 
@@ -2046,12 +2347,12 @@ TEST_F(BoundaryTreeCoordinatorTest, AHostExtensionKeepsItsPagesLinkedToTheirPare
 // group holds the first page, so only the link keeps its node, and it leaves
 // with the last checkpoint boundary under it instead of staying behind for
 // good.
-TEST(BoundaryTreeStateOnlyTest, APageAboveALinkedNodeLeavesWithTheLastCheckpointUnderIt) {
+TEST_CASE("BoundaryTreeStateOnlyTest.APageAboveALinkedNodeLeavesWithTheLastCheckpointUnderIt") {
     constexpr std::int32_t kP = 4;
     const std::vector<CacheGroupSpec> specs(
         3, CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1});
     for (const bool write_back_evictions : {false, true}) {
-        SCOPED_TRACE(write_back_evictions);
+        INFO(write_back_evictions);
         BlockPool pool(/*num_lcm_blocks=*/8, {1, 1, 1});
         BlockPool host_pool(/*num_lcm_blocks=*/4, {1, 1, 1});
         CacheCoordinator coordinator = MakeCoordinator(
@@ -2064,27 +2365,27 @@ TEST(BoundaryTreeStateOnlyTest, APageAboveALinkedNodeLeavesWithTheLastCheckpoint
             coordinator.Host().CacheHostBlock(block, Key(hashes[1], group), std::nullopt);
         }
         std::vector<BlockTable> tables(3);
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, 3 * kP));
+        REQUIRE(AdmitForTest(coordinator, tables, 3 * kP));
         CacheCompletedBlocksForTest(coordinator, tables, hashes,
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                     /*first_new_prefix_page=*/0, /*num_computed_tokens=*/3 * kP,
                                     CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
                                     /*publish_state=*/true);
         coordinator.Free(tables);
-        ASSERT_EQ(tree.Size(), 3u);
-        EXPECT_EQ(tree.Find(ContentHash{hashes[1]})->parent, tree.Find(ContentHash{hashes[0]}));
-        EXPECT_EQ(tree.Find(ContentHash{hashes[0]})->checkpoint_boundaries_in_subtree,
-                  (std::array<std::int32_t, kNumCacheTiers>{1, 1, 0}));
+        REQUIRE(tree.Size() == 3u);
+        CHECK(tree.Find(ContentHash{hashes[1]})->parent == tree.Find(ContentHash{hashes[0]}));
+        CHECK(tree.Find(ContentHash{hashes[0]})->checkpoint_boundaries_in_subtree ==
+              (std::array<std::int32_t, kNumCacheTiers>{1, 1, 0}));
 
         // The Device's checkpoint at 12 and then the Host's at 8 leave, each
         // taking the other groups' at its hash along.
         const std::optional<CacheBlockLocation> device_checkpoint =
             CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, Key(hashes[2], 0));
-        ASSERT_TRUE(device_checkpoint &&
-                    CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, 0, *device_checkpoint));
-        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, Key(hashes[1], 0)));
-        EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
-        EXPECT_EQ(tree.Size(), 0u);
+        REQUIRE(
+            (device_checkpoint && CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, 0, *device_checkpoint)));
+        REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, Key(hashes[1], 0)));
+        CHECK(coordinator.Host().NumHostCachedBlocks() == 0);
+        CHECK(tree.Size() == 0u);
     }
 }
 
@@ -2093,10 +2394,10 @@ TEST(BoundaryTreeStateOnlyTest, APageAboveALinkedNodeLeavesWithTheLastCheckpoint
 // a finish (CacheCompletedBlocks) or the next chunk's admission publishes it.
 // The next publication that registers a checkpoint links the whole chain
 // again.
-TEST(BoundaryTreeStateOnlyTest, APublicationThatRegistersNothingLeavesNoNode) {
+TEST_CASE("BoundaryTreeStateOnlyTest.APublicationThatRegistersNothingLeavesNoNode") {
     constexpr std::int32_t kP = 4;
     for (const bool by_admission : {false, true}) {
-        SCOPED_TRACE(by_admission);
+        INFO(by_admission);
         BlockPool pool(/*num_lcm_blocks=*/8, {1});
         CacheCoordinator coordinator = MakeCoordinator(
             std::vector<CacheGroupSpec>{{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1}}, kP, pool,
@@ -2104,7 +2405,7 @@ TEST(BoundaryTreeStateOnlyTest, APublicationThatRegistersNothingLeavesNoNode) {
             /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
         const BoundaryTree& tree = CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator);
         std::vector<BlockTable> tables(1);
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, 8));
+        REQUIRE(AdmitForTest(coordinator, tables, 8));
         const std::vector<std::string> hashes = ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}});
         const RequestProgress chunk_end{
             .completed_pages = CompletedPages{.prefix_hashes = hashes,
@@ -2114,12 +2415,12 @@ TEST(BoundaryTreeStateOnlyTest, APublicationThatRegistersNothingLeavesNoNode) {
             .num_computed_tokens = 8,
         };
         if (by_admission) {
-            ASSERT_TRUE(AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{4}}, chunk_end));
+            REQUIRE(AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{4}}, chunk_end));
         } else {
             coordinator.CacheCompletedBlocks(tables, chunk_end,
                                              CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
         }
-        EXPECT_EQ(tree.Size(), 0u);
+        CHECK(tree.Size() == 0u);
 
         // The prompt end at 8 publishes the checkpoint over pages published
         // before.
@@ -2131,19 +2432,19 @@ TEST(BoundaryTreeStateOnlyTest, APublicationThatRegistersNothingLeavesNoNode) {
             .num_computed_tokens = 8,
         };
         if (by_admission) {
-            ASSERT_TRUE(AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{4}}, prompt_end));
+            REQUIRE(AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{4}}, prompt_end));
         } else {
             coordinator.CacheCompletedBlocks(tables, prompt_end,
                                              CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
         }
         coordinator.Free(tables);
-        ASSERT_EQ(tree.Size(), 2u);
-        EXPECT_EQ(tree.Find(ContentHash{hashes[1]})->parent, tree.Find(ContentHash{hashes[0]}));
-        EXPECT_TRUE(tree.Find(ContentHash{hashes[1]})->HasCheckpoint(static_cast<std::size_t>(CacheTier::kDevice)));
-        EXPECT_EQ(tree.Find(ContentHash{hashes[0]})->checkpoint_boundaries_in_subtree,
-                  (std::array<std::int32_t, kNumCacheTiers>{1, 0, 0}));
-        EXPECT_EQ(tree.Find(ContentHash{hashes[1]})->checkpoint_boundaries_in_subtree,
-                  (std::array<std::int32_t, kNumCacheTiers>{1, 0, 0}));
+        REQUIRE(tree.Size() == 2u);
+        CHECK(tree.Find(ContentHash{hashes[1]})->parent == tree.Find(ContentHash{hashes[0]}));
+        CHECK(tree.Find(ContentHash{hashes[1]})->HasCheckpoint(static_cast<std::size_t>(CacheTier::kDevice)));
+        CHECK(tree.Find(ContentHash{hashes[0]})->checkpoint_boundaries_in_subtree ==
+              (std::array<std::int32_t, kNumCacheTiers>{1, 0, 0}));
+        CHECK(tree.Find(ContentHash{hashes[1]})->checkpoint_boundaries_in_subtree ==
+              (std::array<std::int32_t, kNumCacheTiers>{1, 0, 0}));
     }
 }
 
@@ -2151,26 +2452,37 @@ TEST(BoundaryTreeStateOnlyTest, APublicationThatRegistersNothingLeavesNoNode) {
 // without write-back: the planner takes one block at a time, as it did before
 // segments. A's group-1 checkpoint alone funds the block; its eviction takes
 // the rest of A's tail along, and a3 and a2 stay.
-TEST_F(BoundaryTreeCoordinatorTest, WriteThroughEvictsBlocksAsBefore) {
+TEST_CASE_METHOD(scheduler_test::Prepared<BoundaryTreeCoordinatorTest>,
+                 "BoundaryTreeCoordinatorTest.WriteThroughEvictsBlocksAsBefore") {
     PublishTwoSessionsSharingTwoPages();
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
 
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail_.hash.ToString(), group)))
-            << "group " << group;
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail_.hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail_.hash.ToString(), group)));
+        }
+        {
+            INFO("group " << group);
+            CHECK(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail_.hash.ToString(), group)));
+        }
     }
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes_[page], 0))) << "page " << page;
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes_[page], 0))) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes_[page], 0)));
+        }
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes_[page], 0)));
+        }
     }
     // A's tail: its KV block and three checkpoints.
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 4u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 4u);
     coordinator_.Free(tables);
 }
 
@@ -2192,69 +2504,88 @@ protected:
 // A's checkpoint at its tail is the oldest candidate. Its segment climbs to a2,
 // below the pages B shares, and leaves whole, deepest first: the tail's
 // checkpoints and KV block, a3, a2. Nothing of it lies under the candidate.
-TEST_F(SegmentEvictionTest, ALeafSegmentLeavesWholeWithItsCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.ALeafSegmentLeavesWholeWithItsCheckpoint") {
     PublishTwoSessionsSharingTwoPages();
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
     // The plan's drain finds no Host room: every segment is dropped.
     for (CacheEvictor::EvictedSegment& segment : coordinator_.TakeEvictedSegments()) {
         coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
     }
 
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail_.hash.ToString(), group)))
-            << "group " << group;
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail_.hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail_.hash.ToString(), group)));
+        }
+        {
+            INFO("group " << group);
+            CHECK(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail_.hash.ToString(), group)));
+        }
     }
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_EQ(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes_[page], 0)), page < 2)
-            << "page " << page;
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes_[page], 0))) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes_[page], 0)) == (page < 2));
+        }
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes_[page], 0)));
+        }
     }
-    EXPECT_EQ(Tree().Size(), 5u) << "s0, s1, b2, b3 and tB";
-    EXPECT_EQ(NodeOf(b_hashes_[1]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}));
+    {
+        INFO("s0, s1, b2, b3 and tB");
+        CHECK(Tree().Size() == 5u);
+    }
+    CHECK(NodeOf(b_hashes_[1]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
     // A's tail (its KV block and three checkpoints), a3 and a2.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 6u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
+    CHECK(evictions.admission.blocks == 6u);
+    CHECK(evictions.stranded_suffix.blocks == 0u);
     coordinator_.Free(tables);
 }
 
 // Once A's checkpoint boundary left, B's is the only one under s1 and s0: B's
 // segment climbs to the root and takes the shared pages along, and the tree is
 // empty.
-TEST_F(SegmentEvictionTest, ASharedPrefixLeavesWithItsLastSegment) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.ASharedPrefixLeavesWithItsLastSegment") {
     PublishTwoSessionsSharingTwoPages();
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> first(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, first, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, first, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> second(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, second, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, second, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
     // The plan's drain finds no Host room: every segment is dropped.
     for (CacheEvictor::EvictedSegment& segment : coordinator_.TakeEvictedSegments()) {
         coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
     }
 
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes_[page], 0))) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes_[page], 0)));
+        }
     }
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail_.hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail_.hash.ToString(), group)));
+        }
     }
-    EXPECT_EQ(Tree().Size(), 0u);
+    CHECK(Tree().Size() == 0u);
     // a2 and a3, then s0, s1, b2 and b3; each tail's KV block and three
     // checkpoints.
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 14u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 14u);
     coordinator_.Free(first);
     coordinator_.Free(second);
 }
@@ -2262,34 +2593,47 @@ TEST_F(SegmentEvictionTest, ASharedPrefixLeavesWithItsLastSegment) {
 // A checkpoint at 8 under a deeper one at 16, which the second publication left
 // the older: the page at 8 still serves the deeper checkpoint boundary, so only
 // the three checkpoints at 8 leave.
-TEST_F(SegmentEvictionTest, ANestedCheckpointLeavesWithoutItsPages) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.ANestedCheckpointLeavesWithoutItsPages") {
     std::vector<BlockTable> shorter(4);
     PublishFinal(shorter, MakeTokens(8));
     coordinator_.Free(shorter);
     std::vector<BlockTable> longer(4);
     PublishFinal(longer, MakeTokens(16));
     coordinator_.Free(longer);
-    ASSERT_EQ(NodeOf(hashes_[1]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{2, 0}));
+    REQUIRE(NodeOf(hashes_[1]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{2, 0}));
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
     // The plan's drain finds no Host room: every segment is dropped.
     for (CacheEvictor::EvictedSegment& segment : coordinator_.TakeEvictedSegments()) {
         coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
     }
 
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes_[1], group))) << "group " << group;
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes_[3], group))) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes_[1], group)));
+        }
+        {
+            INFO("group " << group);
+            CHECK(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes_[3], group)));
+        }
     }
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0))) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0)));
+        }
     }
-    EXPECT_FALSE(NodeOf(hashes_[1]).HasCheckpoint(kDevice));
-    EXPECT_EQ(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 0}));
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 3u) << "the three checkpoints at 8";
+    CHECK_FALSE(NodeOf(hashes_[1]).HasCheckpoint(kDevice));
+    CHECK(NodeOf(hashes_[0]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 0}));
+    {
+        INFO("the three checkpoints at 8");
+        CHECK(coordinator_.DeviceEvictions().admission.blocks == 3u);
+    }
     coordinator_.Free(tables);
 }
 
@@ -2297,7 +2641,8 @@ TEST_F(SegmentEvictionTest, ANestedCheckpointLeavesWithoutItsPages) {
 // boundary: no part of A's segment may leave, so the planner passes over all of
 // it to B's, and A's tail keeps its KV block, which one block at a time the
 // group-1 checkpoint's eviction would have taken along.
-TEST_F(SegmentEvictionTest, APinnedCheckpointKeepsItsWholeSegment) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.APinnedCheckpointKeepsItsWholeSegment") {
     std::vector<BlockTable> a_tables(4);
     const TailPublication a_tail = *PublishFinal(a_tables, MakeTokens(18));
     const std::vector<std::string> a_hashes = hashes_;
@@ -2306,32 +2651,43 @@ TEST_F(SegmentEvictionTest, APinnedCheckpointKeepsItsWholeSegment) {
     const TailPublication b_tail = *PublishFinal(b_tables, MakeTokens(18, 100));
     coordinator_.Free(b_tables);
     const CacheBlockRef pinned = coordinator_.GroupPrefixIndex(3).Find(pool_, Key(a_tail.hash.ToString(), 3));
-    ASSERT_TRUE(static_cast<bool>(pinned));
+    REQUIRE(static_cast<bool>(pinned));
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
 
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail.hash.ToString(), group)))
-            << "group " << group;
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail.hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail.hash.ToString(), group)));
+        }
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail.hash.ToString(), group)));
+        }
     }
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes[page], 0))) << "page " << page;
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0))) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes[page], 0)));
+        }
+        {
+            INFO("page " << page);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0)));
+        }
     }
     // B's four pages, and its tail's KV block and three checkpoints.
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 8u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 8u);
     coordinator_.Free(tables);
 }
 
 // The new request resumes at 8 on A's first two Device pages and a Host
 // checkpoint there, so those pages are hits it keeps: A's segment climbs no
 // higher than a2. Had it taken a1 and a0, it could not have left at all.
-TEST_F(SegmentEvictionTest, TheSegmentClimbStopsAtProtectedHitPages) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.TheSegmentClimbStopsAtProtectedHitPages") {
     const std::vector<std::int32_t> tokens = MakeTokens(18);
     std::vector<BlockTable> a_tables(4);
     const TailPublication a_tail = *PublishFinal(a_tables, tokens);
@@ -2346,24 +2702,29 @@ TEST_F(SegmentEvictionTest, TheSegmentClimbStopsAtProtectedHitPages) {
     const std::vector<std::string> prompt_hashes{hashes_[0], hashes_[1]};
     PrefixProbe probe = coordinator_.Prober().ProbePromptPrefix(
         {.prefix_hashes = prompt_hashes, .tokens = tokens, .max_tokens = 2 * kP});
-    ASSERT_EQ(probe.device.num_common_tokens, 2 * kP);
+    REQUIRE(probe.device.num_common_tokens == 2 * kP);
     const CacheEvictor::DeviceEvictionStats before = coordinator_.DeviceEvictions();
     std::vector<BlockTable> tables(4);
     const std::optional<AdmissionResult> result =
         AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}});
-    ASSERT_TRUE(result);
-    EXPECT_EQ(result->device_prefix_tokens, 2 * kP);
-    EXPECT_EQ(result->load_pairs.size(), 3u);
+    REQUIRE(result);
+    CHECK(result->device_prefix_tokens == 2 * kP);
+    CHECK(result->load_pairs.size() == 3u);
 
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_EQ(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0)), page < 2) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0)) == (page < 2));
+        }
     }
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail.hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail.hash.ToString(), group)));
+        }
     }
     // a2, a3, and the tail's KV block and three checkpoints.
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks - before.admission.blocks, 6u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks - before.admission.blocks == 6u);
     coordinator_.Free(tables);
 }
 
@@ -2371,7 +2732,8 @@ TEST_F(SegmentEvictionTest, TheSegmentClimbStopsAtProtectedHitPages) {
 // tails and checkpoints at their finishes, so s1 and s0 are the oldest entries.
 // Both checkpoint boundaries depend on them: they are passed over, and A's
 // segment leaves without them.
-TEST_F(SegmentEvictionTest, APageTwoCheckpointBoundariesShareWaitsForTheLastOfThem) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.APageTwoCheckpointBoundariesShareWaitsForTheLastOfThem") {
     const std::vector<std::int32_t> a = MakeTokens(18);
     std::vector<std::int32_t> b = MakeTokens(18, 100);
     std::copy_n(a.begin(), 2 * kP, b.begin());
@@ -2380,7 +2742,7 @@ TEST_F(SegmentEvictionTest, APageTwoCheckpointBoundariesShareWaitsForTheLastOfTh
     std::array<TailPublication, 2> tails;
     for (std::size_t r = 0; r < 2; ++r) {
         const std::vector<std::int32_t>& tokens = r == 0 ? a : b;
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables[r], 18));
+        REQUIRE(AdmitForTest(coordinator_, tables[r], 18));
         hashes[r] = ContentHashes({{tokens.begin(), tokens.begin() + 4},
                                    {tokens.begin() + 4, tokens.begin() + 8},
                                    {tokens.begin() + 8, tokens.begin() + 12},
@@ -2406,28 +2768,37 @@ TEST_F(SegmentEvictionTest, APageTwoCheckpointBoundariesShareWaitsForTheLastOfTh
             CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_));
         coordinator_.Free(tables[r]);
     }
-    ASSERT_EQ(NodeOf(hashes[0][1]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{2, 0}));
+    REQUIRE(NodeOf(hashes[0][1]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{2, 0}));
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     const CacheEvictor::DeviceEvictionStats before = coordinator_.DeviceEvictions();
     std::vector<BlockTable> next(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
 
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_EQ(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes[0][page], 0)), page < 2)
-            << "page " << page;
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes[1][page], 0))) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes[0][page], 0)) == (page < 2));
+        }
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes[1][page], 0)));
+        }
     }
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(tails[0].hash.ToString(), group)))
-            << "group " << group;
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(tails[1].hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(tails[0].hash.ToString(), group)));
+        }
+        {
+            INFO("group " << group);
+            CHECK(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(tails[1].hash.ToString(), group)));
+        }
     }
     // A's third and fourth pages, and its tail's KV block and three
     // checkpoints.
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks - before.admission.blocks, 6u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks - before.admission.blocks == 6u);
     coordinator_.Free(next);
 }
 
@@ -2439,36 +2810,48 @@ TEST_F(SegmentEvictionTest, APageTwoCheckpointBoundariesShareWaitsForTheLastOfTh
 // (taking both segments in), and s0, its single slot not needed, stays. Block
 // by block (write-through) the same admission fits; without the second try it
 // would fail every time, the cache unchanged.
-TEST_F(SegmentEvictionTest, SharedPagesLeaveOnceEveryCheckpointBoundaryUnderThemLeaves) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.SharedPagesLeaveOnceEveryCheckpointBoundaryUnderThemLeaves") {
     PublishTwoSessionsSharingTwoPages();
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{31 * kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{31 * kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
     // The plan's drain finds no Host room: every segment is dropped.
     for (CacheEvictor::EvictedSegment& segment : coordinator_.TakeEvictedSegments()) {
         coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
     }
 
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_EQ(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes_[page], 0)), page == 0)
-            << "page " << page;
-        EXPECT_EQ(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes_[page], 0)), page == 0)
-            << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes_[page], 0)) == (page == 0));
+        }
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes_[page], 0)) == (page == 0));
+        }
     }
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail_.hash.ToString(), group)))
-            << "group " << group;
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail_.hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail_.hash.ToString(), group)));
+        }
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(b_tail_.hash.ToString(), group)));
+        }
     }
-    EXPECT_EQ(Tree().Size(), 1u) << "s0";
+    {
+        INFO("s0");
+        CHECK(Tree().Size() == 1u);
+    }
     // a2, a3, b2, b3 and s1; each tail's KV block and three checkpoints. The
     // segments keep their reason inside s1's set.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 13u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
+    CHECK(evictions.admission.blocks == 13u);
+    CHECK(evictions.stranded_suffix.blocks == 0u);
     coordinator_.Free(tables);
 }
 
@@ -2476,10 +2859,11 @@ TEST_F(SegmentEvictionTest, SharedPagesLeaveOnceEveryCheckpointBoundaryUnderThem
 // RequestReclaimCountsApartFromAdmission, evicting by segments: the third
 // chunk's released checkpoint at 4 leaves, the other groups' at its hash with
 // it, as the request's own reclaim, and the page under it stays.
-TEST_F(SegmentEvictionTest, ReleasedCheckpointsCountAsTheRequestsOwnReclaim) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.ReleasedCheckpointsCountAsTheRequestsOwnReclaim") {
     const std::vector<std::string> hashes = ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}});
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, kP));
+    REQUIRE(AdmitForTest(coordinator_, tables, kP));
     for (std::int32_t pages = 1; pages <= 2; ++pages) {
         if (pages == 2) {
             // The Full block takes the one spare parent; the three new live
@@ -2494,27 +2878,36 @@ TEST_F(SegmentEvictionTest, ReleasedCheckpointsCountAsTheRequestsOwnReclaim) {
                                               .boundary_kind = CacheBoundaryKind::kChunk},
             .num_computed_tokens = pages * kP,
         };
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                                 GroupDemand{.extent = DenseGrowth{kP}}, progress))
-            << "chunk " << pages + 1;
+        {
+            INFO("chunk " << pages + 1);
+            REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                                 GroupDemand{.extent = DenseGrowth{kP}}, progress));
+        }
     }
 
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes[0], group))) << "group " << group;
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes[1], group))) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes[0], group)));
+        }
+        {
+            INFO("group " << group);
+            CHECK(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes[1], group)));
+        }
     }
     // The three checkpoints at 4.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.request_reclaim.blocks, 3u);
-    EXPECT_EQ(evictions.admission.blocks, 0u);
+    CHECK(evictions.request_reclaim.blocks == 3u);
+    CHECK(evictions.admission.blocks == 0u);
     coordinator_.Free(tables);
 }
 
-TEST_F(SegmentEvictionTest, AReleasedAlignedInputCanResumeAnotherBranchAfterWriteBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.AReleasedAlignedInputCanResumeAnotherBranchAfterWriteBack") {
     const std::vector<std::string> hashes = ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}});
     const auto prefix = std::span<const std::string>(hashes).first(2);
     std::vector<BlockTable> first(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, first, 2 * kP));
+    REQUIRE(AdmitForTest(coordinator_, first, 2 * kP));
     CacheCompletedBlocksForTest(coordinator_, first, prefix, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/2 * kP,
                                 CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
@@ -2522,9 +2915,11 @@ TEST_F(SegmentEvictionTest, AReleasedAlignedInputCanResumeAnotherBranchAfterWrit
     coordinator_.Free(first);
 
     auto probe = coordinator_.Prober().ProbePrefix(prefix);
-    ASSERT_EQ(probe.device.num_common_tokens, 2 * kP);
+    REQUIRE(probe.device.num_common_tokens == 2 * kP);
     std::vector<BlockTable> next(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, next, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}));
+    const bool admitted =
+        AdmitForTest(coordinator_, next, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}).has_value();
+    REQUIRE(admitted);
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     // The rotation needs its old input's parents. The newer State at 12
     // cannot replace the checkpoint at 8 for a branch that diverges there.
@@ -2535,31 +2930,31 @@ TEST_F(SegmentEvictionTest, AReleasedAlignedInputCanResumeAnotherBranchAfterWrit
                                           .boundary_kind = CacheBoundaryKind::kEndpoint},
         .num_computed_tokens = 3 * kP,
     };
-    ASSERT_TRUE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{0}}, progress));
-    EXPECT_EQ(coordinator_.DeviceEvictions().request_reclaim.blocks, 3u);
-    EXPECT_EQ(coordinator_.Prober().ProbePrefix(prefix).device.kv_tokens, 2 * kP);
-    EXPECT_EQ(coordinator_.DeviceEvictions().request_reclaim_for_write_back, 3u);
+    REQUIRE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{0}}, progress));
+    CHECK(coordinator_.DeviceEvictions().request_reclaim.blocks == 3u);
+    CHECK(coordinator_.Prober().ProbePrefix(prefix).device.kv_tokens == 2 * kP);
+    CHECK(coordinator_.DeviceEvictions().request_reclaim_for_write_back == 3u);
     auto segments = coordinator_.TakeEvictedSegments();
-    ASSERT_EQ(segments.size(), 1u);
-    ASSERT_EQ(segments.front().members.size(), 3u);
+    REQUIRE(segments.size() == 1u);
+    REQUIRE(segments.front().members.size() == 3u);
     for (auto& member : segments.front().members) {
-        EXPECT_EQ(member.key.content_hash, ContentHash{hashes[1]});
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(member.key.group_id).Contains(pool_, member.key));
-        EXPECT_TRUE(member.metadata.eviction.was_acquired);
-        EXPECT_FALSE(member.host_block);
+        CHECK(member.key.content_hash == ContentHash{hashes[1]});
+        CHECK_FALSE(coordinator_.GroupPrefixIndex(member.key.group_id).Contains(pool_, member.key));
+        CHECK(member.metadata.eviction.was_acquired);
+        CHECK_FALSE(member.host_block);
         member.host_block = host_pool_.AcquireBlock(member.key.group_id);
-        ASSERT_TRUE(member.host_block);
+        REQUIRE(member.host_block);
     }
-    EXPECT_EQ(coordinator_.Host().SettleEvictedSegment(std::move(segments.front()), /*placed_on_host=*/true).size(),
-              3u);
+    CHECK(coordinator_.Host().SettleEvictedSegment(std::move(segments.front()), /*placed_on_host=*/true).size() == 3u);
     const auto resumed = coordinator_.Prober().ProbePrefix(prefix);
-    EXPECT_EQ(resumed.device.num_common_tokens, 2 * kP);
-    EXPECT_EQ(resumed.host.num_common_tokens, 2 * kP);
+    CHECK(resumed.device.num_common_tokens == 2 * kP);
+    CHECK(resumed.host.num_common_tokens == 2 * kP);
     coordinator_.Free(next);
 }
 
-TEST_F(SegmentEvictionTest, SettleEvictedSegmentReleasesMemberHostBlocksBeforeReturning) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.SettleEvictedSegmentReleasesMemberHostBlocksBeforeReturning") {
     const std::vector<std::int32_t> first_tokens = MakeTokens(2 * kP);
     std::vector<BlockTable> first(4);
     PublishFinal(first, first_tokens);
@@ -2570,15 +2965,15 @@ TEST_F(SegmentEvictionTest, SettleEvictedSegmentReleasesMemberHostBlocksBeforeRe
     coordinator_.Free(second);
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> next(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}));
+    REQUIRE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}));
     auto segments = coordinator_.TakeEvictedSegments();
-    ASSERT_EQ(segments.size(), 1u);
+    REQUIRE(segments.size() == 1u);
     const std::size_t num_members = segments.front().members.size();
-    ASSERT_GT(num_members, 0u);
+    REQUIRE(num_members > 0u);
     for (auto& member : segments.front().members) {
         member.host_block = host_pool_.AcquireBlock(member.key.group_id);
-        ASSERT_TRUE(member.host_block);
+        REQUIRE(member.host_block);
     }
 
     // Keep `segments` alive across settlement and inspect Host pin counts
@@ -2589,62 +2984,63 @@ TEST_F(SegmentEvictionTest, SettleEvictedSegmentReleasesMemberHostBlocksBeforeRe
     // before returning rather than relying on parameter destruction.
     CacheKey published_key{};
     const auto verify_placed_before_full_expression_ends = [&](std::vector<HostPublication> published) {
-        ASSERT_EQ(published.size(), num_members);
+        REQUIRE(published.size() == num_members);
         published_key = published.front().key;
-        EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), static_cast<std::int32_t>(num_members));
+        CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == static_cast<std::int32_t>(num_members));
         published.clear();
-        EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+        CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 0);
     };
     verify_placed_before_full_expression_ends(
         coordinator_.Host().SettleEvictedSegment(std::move(segments.front()), /*placed_on_host=*/true));
-    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 0);
 
     // Also verify the unplaced path releases both member Host block references
     // and preservation holds before SettleEvictedSegment returns.
     std::vector<BlockTable> third(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, third, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}));
+    REQUIRE(AdmitForTest(coordinator_, third, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}));
     auto unplaced_segments = coordinator_.TakeEvictedSegments();
-    ASSERT_EQ(unplaced_segments.size(), 1u);
-    ASSERT_FALSE(unplaced_segments.front().members.empty());
+    REQUIRE(unplaced_segments.size() == 1u);
+    REQUIRE_FALSE(unplaced_segments.front().members.empty());
     CacheBlockRef host_pin = coordinator_.GroupPrefixIndex(published_key.group_id).Find(host_pool_, published_key);
-    ASSERT_TRUE(host_pin);
+    REQUIRE(host_pin);
     auto& unplaced_member = unplaced_segments.front().members.front();
     unplaced_member.host_block = host_pin;
     unplaced_member.preservation_holds =
         std::make_shared<std::vector<CacheBlockRef>>(std::vector<CacheBlockRef>{host_pin});
     host_pin.reset();
-    ASSERT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 1);
+    REQUIRE(coordinator_.Host().NumPinnedHostCachedBlocks() == 1);
     const auto verify_unplaced_before_full_expression_ends = [&](const std::vector<HostPublication>& published) {
-        EXPECT_TRUE(published.empty());
-        EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+        CHECK(published.empty());
+        CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 0);
     };
     verify_unplaced_before_full_expression_ends(
         coordinator_.Host().SettleEvictedSegment(std::move(unplaced_segments.front()), /*placed_on_host=*/false));
-    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 0);
 
     coordinator_.Free(third);
     coordinator_.Free(next);
 }
 
-TEST_F(SegmentEvictionTest, AReleasedSupersededTailIsNotWrittenBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.AReleasedSupersededTailIsNotWrittenBack") {
     std::vector<BlockTable> first(4);
     const auto tail = *PublishFinal(first, MakeTokens(6));
     coordinator_.Free(first);
     const std::vector<std::int32_t> tokens = MakeTokens(8);
     const auto hashes = ContentHashes({{tokens.begin(), tokens.begin() + kP}});
     auto probe = coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = hashes, .tokens = tokens, .max_tokens = 7});
-    ASSERT_EQ(probe.device.num_common_tokens, 6);
+    REQUIRE(probe.device.num_common_tokens == 6);
     std::vector<BlockTable> next(4);
     const auto admitted = AdmitForTest(coordinator_, next, std::move(probe), GroupDemand{.extent = DenseGrowth{2}});
-    ASSERT_TRUE(admitted);
+    REQUIRE(admitted);
     coordinator_.MarkSupersededStateInput(tail.hash, admitted->access_epoch);
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
-    ASSERT_TRUE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{0}}, RequestProgress{.num_computed_tokens = 8}));
-    EXPECT_EQ(coordinator_.DeviceEvictions().request_reclaim.blocks, 4u);
-    EXPECT_TRUE(coordinator_.TakeEvictedSegments().empty());
-    EXPECT_EQ(coordinator_.DeviceEvictions().request_reclaim_for_write_back, 0u);
+    REQUIRE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{0}}, RequestProgress{.num_computed_tokens = 8}));
+    CHECK(coordinator_.DeviceEvictions().request_reclaim.blocks == 4u);
+    CHECK(coordinator_.TakeEvictedSegments().empty());
+    CHECK(coordinator_.DeviceEvictions().request_reclaim_for_write_back == 0u);
     coordinator_.Free(next);
 }
 
@@ -2654,7 +3050,8 @@ TEST_F(SegmentEvictionTest, AReleasedSupersededTailIsNotWrittenBack) {
 // slot, and nothing else is free: the released checkpoints' set holds the
 // tail's KV block too, as their eviction takes it along, so the plan counts
 // its slot and fits. Every block of the tail leaves as B's own reclaim.
-TEST_F(SegmentEvictionTest, AReleasedTailCheckpointLeavesWithItsTailsKvBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.AReleasedTailCheckpointLeavesWithItsTailsKvBlock") {
     std::vector<BlockTable> a_tables(4);
     const std::vector<std::int32_t> a = MakeTokens(18);
     const TailPublication a_tail = *PublishFinal(a_tables, a);
@@ -2668,25 +3065,32 @@ TEST_F(SegmentEvictionTest, AReleasedTailCheckpointLeavesWithItsTailsKvBlock) {
                                                              {b.begin() + 16, b.begin() + 20}});
     PrefixProbe probe =
         coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = b_hashes, .tokens = b, .max_tokens = 23});
-    ASSERT_EQ(probe.device.num_common_tokens, 18);
-    ASSERT_TRUE(probe.device.tail.has_value());
+    REQUIRE(probe.device.num_common_tokens == 18);
+    REQUIRE(probe.device.tail.has_value());
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{6}}));
+    const bool admitted =
+        AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{6}}).has_value();
+    REQUIRE(admitted);
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{.num_computed_tokens = 24}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{.num_computed_tokens = 24}));
 
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail.hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail.hash.ToString(), group)));
+        }
     }
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0))) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0)));
+        }
     }
     // The tail's KV block and three checkpoints.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.request_reclaim.blocks, 4u);
-    EXPECT_EQ(evictions.admission.blocks, 0u);
+    CHECK(evictions.request_reclaim.blocks == 4u);
+    CHECK(evictions.admission.blocks == 0u);
     coordinator_.Free(tables);
 }
 
@@ -2696,7 +3100,8 @@ TEST_F(SegmentEvictionTest, AReleasedTailCheckpointLeavesWithItsTailsKvBlock) {
 // re-dates the tail's entries, to epoch 0. Once B releases them, the next
 // admission that needs room takes them first and drops them as request
 // reclaim, never written back.
-TEST_F(SegmentEvictionTest, AMarkUnderAHeldCheckpointTakesEffectOnceItIsReleased) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.AMarkUnderAHeldCheckpointTakesEffectOnceItIsReleased") {
     std::vector<BlockTable> a_tables(4);
     const std::vector<std::int32_t> a = MakeTokens(18);
     const TailPublication a_tail = *PublishFinal(a_tables, a);
@@ -2713,8 +3118,8 @@ TEST_F(SegmentEvictionTest, AMarkUnderAHeldCheckpointTakesEffectOnceItIsReleased
     std::vector<BlockTable> tables(4);
     const std::optional<AdmissionResult> admitted =
         AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{6}});
-    ASSERT_TRUE(admitted.has_value());
-    ASSERT_EQ(admitted->resumed_tail_hash, a_tail.hash);
+    REQUIRE(admitted.has_value());
+    REQUIRE(admitted->resumed_tail_hash == a_tail.hash);
     const auto metadata_of = [&](std::uint32_t group) {
         const CacheBlockRef block =
             coordinator_.GroupPrefixIndex(group).Find(pool_, Key(a_tail.hash.ToString(), group));
@@ -2723,44 +3128,62 @@ TEST_F(SegmentEvictionTest, AMarkUnderAHeldCheckpointTakesEffectOnceItIsReleased
     std::vector<PrefixCacheIndex::CachedBlockMetadata> before;
     for (std::uint32_t group = 0; group < 4; ++group) {
         before.push_back(*metadata_of(group));
-        EXPECT_EQ(before.back().eviction.last_access_epoch, admitted->access_epoch) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK(before.back().eviction.last_access_epoch == admitted->access_epoch);
+        }
     }
 
     coordinator_.MarkSupersededStateInput(a_tail.hash, admitted->access_epoch);
     for (std::uint32_t group = 0; group < 4; ++group) {
         const PrefixCacheIndex::CachedBlockMetadata after = *metadata_of(group);
-        EXPECT_EQ(after.eviction.last_access_epoch, 0u) << "group " << group;
-        EXPECT_EQ(after.eviction.logical_block_index, before[group].eviction.logical_block_index) << "group " << group;
-        EXPECT_EQ(after.eviction.boundary_kind, before[group].eviction.boundary_kind) << "group " << group;
-        EXPECT_EQ(after.eviction.was_acquired, before[group].eviction.was_acquired) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK(after.eviction.last_access_epoch == 0u);
+        }
+        {
+            INFO("group " << group);
+            CHECK(after.eviction.logical_block_index == before[group].eviction.logical_block_index);
+        }
+        {
+            INFO("group " << group);
+            CHECK(after.eviction.boundary_kind == before[group].eviction.boundary_kind);
+        }
+        {
+            INFO("group " << group);
+            CHECK(after.eviction.was_acquired == before[group].eviction.was_acquired);
+        }
     }
 
     coordinator_.Free(tables);
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> next(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, next, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
     // The room needs A's four pages too. With the tail gone, no checkpoint
     // boundary lies under them on either tier, so they are dead and dropped as
     // well: nothing is written back.
-    EXPECT_TRUE(coordinator_.TakeEvictedSegments().empty());
+    CHECK(coordinator_.TakeEvictedSegments().empty());
     for (std::uint32_t group = 0; group < 4; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail.hash.ToString(), group)))
-            << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(a_tail.hash.ToString(), group)));
+        }
     }
     // The tail's KV block and three checkpoints leave as the request's
     // reclaim, A's four pages as the admission's victims.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.request_reclaim.blocks, 4u);
-    EXPECT_EQ(evictions.admission.blocks, 4u);
+    CHECK(evictions.request_reclaim.blocks == 4u);
+    CHECK(evictions.admission.blocks == 4u);
     coordinator_.Free(next);
 }
 
 // C resumes at A's tail after B did, so the tail's entries carry C's epoch:
 // B's finish leaves them unmarked, C's input until C finishes, and C's
 // finish marks them.
-TEST_F(SegmentEvictionTest, AnEarlierFinishLeavesALaterHittersInputUnmarked) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.AnEarlierFinishLeavesALaterHittersInputUnmarked") {
     std::vector<BlockTable> a_tables(4);
     const std::vector<std::int32_t> a = MakeTokens(18);
     const TailPublication a_tail = *PublishFinal(a_tables, a);
@@ -2779,12 +3202,12 @@ TEST_F(SegmentEvictionTest, AnEarlierFinishLeavesALaterHittersInputUnmarked) {
         std::vector<BlockTable> tables(4);
         const std::optional<AdmissionResult> admitted =
             AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{4}});
-        ASSERT_TRUE(admitted.has_value());
-        ASSERT_EQ(admitted->resumed_tail_hash, a_tail.hash);
+        REQUIRE(admitted.has_value());
+        REQUIRE(admitted->resumed_tail_hash == a_tail.hash);
         epochs.push_back(admitted->access_epoch);
         coordinator_.Free(tables);
     }
-    ASSERT_LT(epochs[0], epochs[1]);
+    REQUIRE(epochs[0] < epochs[1]);
     const auto epochs_now = [&] {
         std::vector<std::uint64_t> now;
         for (std::uint32_t group = 0; group < 4; ++group) {
@@ -2797,9 +3220,15 @@ TEST_F(SegmentEvictionTest, AnEarlierFinishLeavesALaterHittersInputUnmarked) {
     };
 
     coordinator_.MarkSupersededStateInput(a_tail.hash, epochs[0]);
-    EXPECT_EQ(epochs_now(), std::vector<std::uint64_t>(4, epochs[1])) << "B's finish";
+    {
+        INFO("B's finish");
+        CHECK(epochs_now() == std::vector<std::uint64_t>(4, epochs[1]));
+    }
     coordinator_.MarkSupersededStateInput(a_tail.hash, epochs[1]);
-    EXPECT_EQ(epochs_now(), std::vector<std::uint64_t>(4, 0)) << "C's finish";
+    {
+        INFO("C's finish");
+        CHECK(epochs_now() == std::vector<std::uint64_t>(4, 0));
+    }
 }
 
 // A's two pages, published without a checkpoint, are older than B's two and
@@ -2808,11 +3237,11 @@ TEST_F(SegmentEvictionTest, AnEarlierFinishLeavesALaterHittersInputUnmarked) {
 // frees no parent; B's segment frees its three State parents and, with A's,
 // the shared Full parent. Restoring newest first, B's set is still needed and
 // A's is not: it returns whole, where block by block a1 would stay evicted.
-TEST_F(SegmentEvictionTest, TheRestorePassReturnsWholeSets) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>, "SegmentEvictionTest.TheRestorePassReturnsWholeSets") {
     const std::vector<std::int32_t> a = MakeTokens(2 * kP);
     const std::vector<std::string> a_hashes = ContentHashes({{a.begin(), a.begin() + kP}, {a.begin() + kP, a.end()}});
     std::vector<BlockTable> a_tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, a_tables, 2 * kP));
+    REQUIRE(AdmitForTest(coordinator_, a_tables, 2 * kP));
     CacheCompletedBlocksForTest(coordinator_, a_tables, a_hashes,
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/2 * kP,
@@ -2824,21 +3253,24 @@ TEST_F(SegmentEvictionTest, TheRestorePassReturnsWholeSets) {
     coordinator_.Free(b_tables);
     HoldFreeCapacity(pool_, /*spare_parents=*/5);
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}));
 
     for (const std::string& hash : a_hashes) {
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hash, 0)));
+        CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hash, 0)));
     }
     for (const std::string& hash : hashes_) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hash, 0)));
+        CHECK_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hash, 0)));
     }
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes_[1], group))) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(hashes_[1], group)));
+        }
     }
     // B's two pages and three checkpoints.
-    EXPECT_EQ(coordinator_.DeviceEvictions().admission.blocks, 5u);
+    CHECK(coordinator_.DeviceEvictions().admission.blocks == 5u);
     coordinator_.Free(tables);
 }
 
@@ -2850,7 +3282,8 @@ TEST_F(SegmentEvictionTest, TheRestorePassReturnsWholeSets) {
 // segment cannot climb past x1 and holds a2, in use, so it stays -- but b2 and
 // b3 beside a2 form sets of their own, and b3 alone funds the Full block a
 // fresh request needs.
-TEST_F(SegmentEvictionTest, AFailedSetLeavesAnIdleBranchBesideItsPinsEvictable) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.AFailedSetLeavesAnIdleBranchBesideItsPinsEvictable") {
     const std::vector<std::int32_t> x = MakeTokens(2 * kP);
     std::vector<BlockTable> x_tables(4);
     PublishFinal(x_tables, x);
@@ -2865,16 +3298,18 @@ TEST_F(SegmentEvictionTest, AFailedSetLeavesAnIdleBranchBesideItsPinsEvictable) 
     const std::vector<std::string> a_prompt{a_hashes[0], a_hashes[1]};
     PrefixProbe probe =
         coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = a_prompt, .tokens = a, .max_tokens = 2 * kP});
-    ASSERT_EQ(probe.device.num_common_tokens, 2 * kP);
+    REQUIRE(probe.device.num_common_tokens == 2 * kP);
     std::vector<BlockTable> a_tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, a_tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}));
-    ASSERT_TRUE(AdmitForTest(
-        coordinator_, a_tables, coordinator_.Prober().ProbePrefix({}), GroupDemand{.extent = DenseGrowth{kP}},
-        RequestProgress{.completed_pages = CompletedPages{.prefix_hashes = a_hashes,
-                                                          .first_new_prefix_page = 2,
-                                                          .publish_state = false,
-                                                          .boundary_kind = CacheBoundaryKind::kChunk},
-                        .num_computed_tokens = 3 * kP}));
+    const bool admitted =
+        AdmitForTest(coordinator_, a_tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}}).has_value();
+    REQUIRE(admitted);
+    REQUIRE(AdmitForTest(coordinator_, a_tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}},
+                         RequestProgress{.completed_pages = CompletedPages{.prefix_hashes = a_hashes,
+                                                                           .first_new_prefix_page = 2,
+                                                                           .publish_state = false,
+                                                                           .boundary_kind = CacheBoundaryKind::kChunk},
+                                         .num_computed_tokens = 3 * kP}));
 
     std::vector<std::int32_t> b = x;
     const std::vector<std::int32_t> b_more = MakeTokens(2 * kP, 300);
@@ -2887,38 +3322,46 @@ TEST_F(SegmentEvictionTest, AFailedSetLeavesAnIdleBranchBesideItsPinsEvictable) 
         StoreOnHost(Key(b_hashes[3], group));
     }
     EvictOnDevice(Key(b_hashes[3], 1));  // the State cascade takes groups 2 and 3 along
-    ASSERT_EQ(NodeOf(x_hashes[1]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 1}));
-    ASSERT_EQ(NodeOf(b_hashes[3]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{0, 1}));
-    ASSERT_EQ(NodeOf(a_hashes[2]).parent, &NodeOf(x_hashes[1]));
+    REQUIRE(NodeOf(x_hashes[1]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 1}));
+    REQUIRE(NodeOf(b_hashes[3]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{0, 1}));
+    REQUIRE(NodeOf(a_hashes[2]).parent == &NodeOf(x_hashes[1]));
     for (std::uint32_t group = 1; group <= 3; ++group) {
         const CacheBlockRef x_checkpoint = coordinator_.GroupPrefixIndex(group).Find(pool_, Key(x_hashes[1], group));
-        ASSERT_EQ(x_checkpoint.use_count(), 2) << "only the index holds X's checkpoint, group " << group;
-        ASSERT_LT(
-            coordinator_.GroupPrefixIndex(group)
-                .MetadataFor(pool_, x_checkpoint->Location())
-                ->eviction.last_access_epoch,
-            coordinator_.GroupPrefixIndex(0)
-                .MetadataFor(pool_, *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(b_hashes[3], 0)))
-                ->eviction.last_access_epoch)
-            << "X's checkpoint is older than B's pages, group " << group;
+        {
+            INFO("only the index holds X's checkpoint, group " << group);
+            REQUIRE(x_checkpoint.use_count() == 2);
+        }
+        {
+            INFO("X's checkpoint is older than B's pages, group " << group);
+            REQUIRE(coordinator_.GroupPrefixIndex(group)
+                        .MetadataFor(pool_, x_checkpoint->Location())
+                        ->eviction.last_access_epoch <
+                    coordinator_.GroupPrefixIndex(0)
+                        .MetadataFor(
+                            pool_, *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 0, Key(b_hashes[3], 0)))
+                        ->eviction.last_access_epoch);
+        }
     }
 
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
 
-    EXPECT_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes[3], 0)));
-    EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes[2], 0)));
+    CHECK_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes[3], 0)));
+    CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes[2], 0)));
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(x_hashes[1], group))) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(x_hashes[1], group)));
+        }
     }
     // b3; the setup's eviction of B's three Device checkpoints before it.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 4u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
-    EXPECT_EQ(evictions.request_reclaim.blocks, 0u);
+    CHECK(evictions.admission.blocks == 4u);
+    CHECK(evictions.stranded_suffix.blocks == 0u);
+    CHECK(evictions.request_reclaim.blocks == 0u);
     coordinator_.Free(tables);
     coordinator_.Free(a_tables);
 
@@ -2926,12 +3369,12 @@ TEST_F(SegmentEvictionTest, AFailedSetLeavesAnIdleBranchBesideItsPinsEvictable) 
     // must also reconsider that set after its blocking owners release it.
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     std::vector<BlockTable> retry(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, retry, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
-    EXPECT_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes[2], 0)));
+    REQUIRE(AdmitForTest(coordinator_, retry, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
+    CHECK_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(a_hashes[2], 0)));
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(x_hashes[1], group)));
+        CHECK_FALSE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(x_hashes[1], group)));
     }
     coordinator_.Free(retry);
 }
@@ -2943,7 +3386,8 @@ TEST_F(SegmentEvictionTest, AFailedSetLeavesAnIdleBranchBesideItsPinsEvictable) 
 // c2 c3 are hits it keeps and X's checkpoint is not. X's segment holds c2
 // and c3 and stays, but B's branch beside them may leave: R's six State
 // blocks take the six spare parents, and b3 alone funds its Full block.
-TEST_F(SegmentEvictionTest, KeptHitsLeaveAnIdleBranchBesideThemEvictable) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.KeptHitsLeaveAnIdleBranchBesideThemEvictable") {
     const std::vector<std::int32_t> x = MakeTokens(2 * kP);
     std::vector<BlockTable> x_tables(4);
     PublishFinal(x_tables, x);
@@ -2966,33 +3410,39 @@ TEST_F(SegmentEvictionTest, KeptHitsLeaveAnIdleBranchBesideThemEvictable) {
     }
     const std::vector<std::string>& c_hashes = branch_hashes[0];
     const std::vector<std::string>& b_hashes = branch_hashes[1];
-    ASSERT_EQ(NodeOf(x_hashes[1]).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{1, 2}));
+    REQUIRE(NodeOf(x_hashes[1]).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{1, 2}));
 
     std::vector<std::int32_t> r = branch[0];
     const std::vector<std::int32_t> r_more = MakeTokens(kP, 600);
     r.insert(r.end(), r_more.begin(), r_more.end());
     PrefixProbe probe =
         coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = c_hashes, .tokens = r, .max_tokens = 4 * kP});
-    ASSERT_EQ(probe.device.num_common_tokens, 4 * kP);
+    REQUIRE(probe.device.num_common_tokens == 4 * kP);
     HoldFreeCapacity(pool_, /*spare_parents=*/6);
     std::vector<BlockTable> tables(4);
     const std::optional<AdmissionResult> result =
         AdmitForTest(coordinator_, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kP}});
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->device_prefix_tokens, 4 * kP);
-    EXPECT_EQ(result->load_pairs.size(), 3u) << "C's checkpoint from the Host";
+    REQUIRE(result.has_value());
+    CHECK(result->device_prefix_tokens == 4 * kP);
+    {
+        INFO("C's checkpoint from the Host");
+        CHECK(result->load_pairs.size() == 3u);
+    }
 
-    EXPECT_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes[3], 0)));
-    EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes[2], 0)));
-    EXPECT_TRUE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(c_hashes[3], 0)));
+    CHECK_FALSE(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes[3], 0)));
+    CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(b_hashes[2], 0)));
+    CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(c_hashes[3], 0)));
     for (std::uint32_t group = 1; group <= 3; ++group) {
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(x_hashes[1], group))) << "group " << group;
+        {
+            INFO("group " << group);
+            CHECK(coordinator_.GroupPrefixIndex(group).Contains(pool_, Key(x_hashes[1], group)));
+        }
     }
     // b3; the setup's evictions of C's and B's three Device checkpoints each
     // before it.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 7u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
+    CHECK(evictions.admission.blocks == 7u);
+    CHECK(evictions.stranded_suffix.blocks == 0u);
     coordinator_.Free(tables);
 }
 
@@ -3004,7 +3454,8 @@ TEST_F(SegmentEvictionTest, KeptHitsLeaveAnIdleBranchBesideThemEvictable) {
 // deepest first, whose set takes the one under it over whole; the first two
 // pages stay. The four that leave form one segment, deepest first, each held
 // on the Host already.
-TEST_F(SegmentEvictionTest, ASessionWithoutADeviceCheckpointLeavesFromItsSuffix) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SegmentEvictionTest>,
+                 "SegmentEvictionTest.ASessionWithoutADeviceCheckpointLeavesFromItsSuffix") {
     std::vector<BlockTable> published(4);
     PublishFinal(published, MakeTokens(6 * kP));
     coordinator_.Free(published);
@@ -3016,36 +3467,45 @@ TEST_F(SegmentEvictionTest, ASessionWithoutADeviceCheckpointLeavesFromItsSuffix)
     }
     EvictOnDevice(Key(hashes_[5], 1));  // the State cascade takes groups 2 and 3 along
     for (const std::string& hash : hashes_) {
-        ASSERT_TRUE(NodeOf(hash).OnDevice());
-        ASSERT_EQ(NodeOf(hash).checkpoint_boundaries_in_subtree, (CheckpointBoundaryCounts{0, 1}));
+        REQUIRE(NodeOf(hash).OnDevice());
+        REQUIRE(NodeOf(hash).checkpoint_boundaries_in_subtree == (CheckpointBoundaryCounts{0, 1}));
     }
 
     HoldFreeCapacity(pool_, /*spare_parents=*/0);
     const CacheEvictor::DeviceEvictionStats before = coordinator_.DeviceEvictions();
     std::vector<BlockTable> tables(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{4 * kP}}, RequestProgress{},
-                             StateStep{.kind = StateStep::Kind::kKeep}));
+    REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                         GroupDemand{.extent = DenseGrowth{4 * kP}}, RequestProgress{},
+                         StateStep{.kind = StateStep::Kind::kKeep}));
     std::vector<CacheEvictor::EvictedSegment> segments = coordinator_.TakeEvictedSegments();
-    ASSERT_EQ(segments.size(), 1u);
+    REQUIRE(segments.size() == 1u);
     std::vector<std::string> order;
     for (const CacheEvictor::EvictedBlock& member : segments[0].members) {
         order.push_back(member.key.content_hash.ToString());
-        EXPECT_TRUE(static_cast<bool>(member.host_block)) << "held on the Host since it was stored there";
+        {
+            INFO("held on the Host since it was stored there");
+            CHECK(static_cast<bool>(member.host_block));
+        }
     }
-    EXPECT_EQ(order, (std::vector<std::string>{hashes_[5], hashes_[4], hashes_[3], hashes_[2]}));
-    ASSERT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 4);
+    CHECK(order == (std::vector<std::string>{hashes_[5], hashes_[4], hashes_[3], hashes_[2]}));
+    REQUIRE(coordinator_.Host().NumPinnedHostCachedBlocks() == 4);
     coordinator_.Host().SettleEvictedSegment(std::move(segments[0]), /*placed_on_host=*/true);
-    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 0);
 
     for (std::size_t page = 0; page < 6; ++page) {
-        EXPECT_EQ(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0)), page < 2) << "page " << page;
-        EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[page], 0))) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0)) == (page < 2));
+        }
+        {
+            INFO("page " << page);
+            CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[page], 0)));
+        }
     }
     // The last four pages, each a victim chosen for itself.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator_.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks - before.admission.blocks, 4u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
+    CHECK(evictions.admission.blocks - before.admission.blocks == 4u);
+    CHECK(evictions.stranded_suffix.blocks == 0u);
     coordinator_.Free(tables);
 }
 
@@ -3053,7 +3513,7 @@ TEST_F(SegmentEvictionTest, ASessionWithoutADeviceCheckpointLeavesFromItsSuffix)
 // is its page and everything under it. A Full group of four blocks per parent
 // in a pool of one parent; the finish published p2 and p3 after a chunk end
 // published p0 and p1, so p1 is the oldest candidate past p0's suffix order.
-TEST(SegmentEvictionWithoutStateTest, AMiddlePageTakesItsDeviceSuffix) {
+TEST_CASE("SegmentEvictionWithoutStateTest.AMiddlePageTakesItsDeviceSuffix") {
     constexpr std::int32_t kP = 4;
     BlockPool pool(/*num_lcm_blocks=*/1, {4});
     BlockPool host_pool(/*num_lcm_blocks=*/1, {4});
@@ -3065,7 +3525,7 @@ TEST(SegmentEvictionWithoutStateTest, AMiddlePageTakesItsDeviceSuffix) {
     const std::vector<std::string> hashes =
         ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}});
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, 4 * kP));
+    REQUIRE(AdmitForTest(coordinator, tables, 4 * kP));
     CacheCompletedBlocksForTest(coordinator, tables, std::span<const std::string>(hashes).first(2),
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/2 * kP, CacheBoundaryKind::kChunk,
@@ -3075,29 +3535,32 @@ TEST(SegmentEvictionWithoutStateTest, AMiddlePageTakesItsDeviceSuffix) {
                                 CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
                                 /*publish_state=*/false);
     coordinator.Free(tables);
-    ASSERT_EQ(pool.NumFreeSlots(0), 0);
+    REQUIRE(pool.NumFreeSlots(0) == 0);
 
     std::vector<BlockTable> next(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, next, kP));
+    REQUIRE(AdmitForTest(coordinator, next, kP));
     // The plan's drain finds no Host room: the segment is dropped.
     for (CacheEvictor::EvictedSegment& segment : coordinator.TakeEvictedSegments()) {
         coordinator.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
     }
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_EQ(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[page], 0)), page == 0) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[page], 0)) == (page == 0));
+        }
     }
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 1u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 2u);
+    CHECK(evictions.admission.blocks == 1u);
+    CHECK(evictions.stranded_suffix.blocks == 2u);
     // No page is left on the Device without its parent.
-    EXPECT_EQ(CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator).Size(), 1u);
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator).Size() == 1u);
     coordinator.Free(next);
 }
 
 // p3 is the first candidate and its set is p3 alone; p2's set is p2 and p3,
 // so it takes p3's set in whole, and p3 still counts as a victim chosen for
 // itself, not as p2's stranded suffix.
-TEST(SegmentEvictionWithoutStateTest, ASetAbsorbsTheSetsBelowIt) {
+TEST_CASE("SegmentEvictionWithoutStateTest.ASetAbsorbsTheSetsBelowIt") {
     constexpr std::int32_t kP = 4;
     BlockPool pool(/*num_lcm_blocks=*/1, {4});
     BlockPool host_pool(/*num_lcm_blocks=*/1, {4});
@@ -3109,7 +3572,7 @@ TEST(SegmentEvictionWithoutStateTest, ASetAbsorbsTheSetsBelowIt) {
     const std::vector<std::string> hashes =
         ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}});
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, 4 * kP));
+    REQUIRE(AdmitForTest(coordinator, tables, 4 * kP));
     CacheCompletedBlocksForTest(coordinator, tables, hashes, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/4 * kP,
                                 CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
@@ -3117,13 +3580,16 @@ TEST(SegmentEvictionWithoutStateTest, ASetAbsorbsTheSetsBelowIt) {
     coordinator.Free(tables);
 
     std::vector<BlockTable> next(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, next, 2 * kP));
+    REQUIRE(AdmitForTest(coordinator, next, 2 * kP));
     for (std::size_t page = 0; page < 4; ++page) {
-        EXPECT_EQ(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[page], 0)), page < 2) << "page " << page;
+        {
+            INFO("page " << page);
+            CHECK(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[page], 0)) == (page < 2));
+        }
     }
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 2u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
+    CHECK(evictions.admission.blocks == 2u);
+    CHECK(evictions.stranded_suffix.blocks == 0u);
     coordinator.Free(next);
 }
 
@@ -3131,7 +3597,7 @@ TEST(SegmentEvictionWithoutStateTest, ASetAbsorbsTheSetsBelowIt) {
 // at, so it leaves alone even when evicting by segments: the finish published
 // the two window blocks behind 16 (window 8), the oldest candidates; the fresh
 // request's two blocks take their parents, and no Full page goes.
-TEST(SegmentEvictionWithoutStateTest, SlidingWindowBlocksStillLeaveAlone) {
+TEST_CASE("SegmentEvictionWithoutStateTest.SlidingWindowBlocksStillLeaveAlone") {
     constexpr std::int32_t kP = 4;
     BlockPool pool(/*num_lcm_blocks=*/8, {1, 1});
     BlockPool host_pool(/*num_lcm_blocks=*/8, {1, 1});
@@ -3147,20 +3613,23 @@ TEST(SegmentEvictionWithoutStateTest, SlidingWindowBlocksStillLeaveAlone) {
     const std::vector<std::string> hashes =
         ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}});
     std::vector<BlockTable> tables(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, 4 * kP));
+    REQUIRE(AdmitForTest(coordinator, tables, 4 * kP));
     CacheCompletedBlocksForTest(coordinator, tables, hashes, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/4 * kP,
                                 CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
                                 /*publish_state=*/false);
     coordinator.Free(tables);
-    ASSERT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 2);
+    REQUIRE(coordinator.GroupPrefixIndex(1).NumEntries(pool) == 2);
     const std::vector<CacheBlockRef> held = pool.AcquireBlocks(0, pool.NumEmptyLcmBlocks());
 
     std::vector<BlockTable> next(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, next, kP));
-    EXPECT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 0);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 4);
-    EXPECT_EQ(coordinator.DeviceEvictions().admission.blocks, 2u) << "the two window blocks";
+    REQUIRE(AdmitForTest(coordinator, next, kP));
+    CHECK(coordinator.GroupPrefixIndex(1).NumEntries(pool) == 0);
+    CHECK(coordinator.GroupPrefixIndex(0).NumEntries(pool) == 4);
+    {
+        INFO("the two window blocks");
+        CHECK(coordinator.DeviceEvictions().admission.blocks == 2u);
+    }
     coordinator.Free(next);
 }
 
@@ -3170,7 +3639,7 @@ TEST(SegmentEvictionWithoutStateTest, SlidingWindowBlocksStillLeaveAlone) {
 // would not enter: the checkpoint at 12 leaves alone. One State group in a
 // pool of four blocks; the checkpoint holds one, the test two more, and a
 // fresh request needs two.
-TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheDeviceDoesNotHold) {
+TEST_CASE("SegmentEvictionWithoutAClosedGroupTest.TheClimbStopsBelowAPageTheDeviceDoesNotHold") {
     constexpr std::int32_t kP = 4;
     BlockPool pool(/*num_lcm_blocks=*/4, {1});
     BlockPool host_pool(/*num_lcm_blocks=*/4, {1});
@@ -3181,29 +3650,29 @@ TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheDeviceDoe
     const BoundaryTree& tree = CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator);
     const std::vector<std::string> hashes = ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}});
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, 3 * kP));
+    REQUIRE(AdmitForTest(coordinator, tables, 3 * kP));
     CacheCompletedBlocksForTest(coordinator, tables, hashes, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/3 * kP,
                                 CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
                                 /*publish_state=*/true);
     coordinator.Free(tables);
-    ASSERT_FALSE(tree.Find(ContentHash{hashes[1]})->OnDevice());
-    ASSERT_EQ(tree.Find(ContentHash{hashes[0]})->checkpoint_boundaries_in_subtree,
-              (std::array<std::int32_t, kNumCacheTiers>{1, 0, 0}));
+    REQUIRE_FALSE(tree.Find(ContentHash{hashes[1]})->OnDevice());
+    REQUIRE(tree.Find(ContentHash{hashes[0]})->checkpoint_boundaries_in_subtree ==
+            (std::array<std::int32_t, kNumCacheTiers>{1, 0, 0}));
     const std::vector<CacheBlockRef> held = pool.AcquireBlocks(0, pool.NumEmptyLcmBlocks());
 
     std::vector<BlockTable> next(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, next, kP));
+    REQUIRE(AdmitForTest(coordinator, next, kP));
     // The plan's drain finds no Host room: the segment is dropped.
     std::vector<CacheEvictor::EvictedSegment> segments = coordinator.TakeEvictedSegments();
-    ASSERT_EQ(segments.size(), 1u);
-    EXPECT_EQ(segments[0].members.size(), 1u);
+    REQUIRE(segments.size() == 1u);
+    CHECK(segments[0].members.size() == 1u);
     coordinator.Host().SettleEvictedSegment(std::move(segments[0]), /*placed_on_host=*/false);
-    EXPECT_FALSE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[2], 0)));
+    CHECK_FALSE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[2], 0)));
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 1u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
-    EXPECT_EQ(tree.Size(), 0u);
+    CHECK(evictions.admission.blocks == 1u);
+    CHECK(evictions.stranded_suffix.blocks == 0u);
+    CHECK(tree.Size() == 0u);
     coordinator.Free(next);
 }
 
@@ -3212,7 +3681,7 @@ TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheDeviceDoe
 // fresh request needs three parents, all held but those the cache fills: the
 // checkpoint's segment climbs to the window's first page and no further, and
 // takes in the two window blocks, chosen alone before it.
-TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheWindowLeftBehind) {
+TEST_CASE("SegmentEvictionWithoutAClosedGroupTest.TheClimbStopsBelowAPageTheWindowLeftBehind") {
     constexpr std::int32_t kP = 4;
     BlockPool pool(/*num_lcm_blocks=*/8, {1, 1});
     BlockPool host_pool(/*num_lcm_blocks=*/8, {1, 1});
@@ -3228,31 +3697,31 @@ TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheWindowLef
     const std::vector<std::string> hashes =
         ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}});
     std::vector<BlockTable> tables(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, 4 * kP));
+    REQUIRE(AdmitForTest(coordinator, tables, 4 * kP));
     CacheCompletedBlocksForTest(coordinator, tables, hashes, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/4 * kP,
                                 CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
                                 /*publish_state=*/true);
     coordinator.Free(tables);
-    ASSERT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 2);
-    ASSERT_FALSE(tree.Find(ContentHash{hashes[1]})->OnDevice());
-    ASSERT_TRUE(tree.Find(ContentHash{hashes[2]})->OnDevice());
+    REQUIRE(coordinator.GroupPrefixIndex(0).NumEntries(pool) == 2);
+    REQUIRE_FALSE(tree.Find(ContentHash{hashes[1]})->OnDevice());
+    REQUIRE(tree.Find(ContentHash{hashes[2]})->OnDevice());
     const std::vector<CacheBlockRef> held = pool.AcquireBlocks(0, pool.NumEmptyLcmBlocks());
 
     std::vector<BlockTable> next(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, next, kP));
+    REQUIRE(AdmitForTest(coordinator, next, kP));
     // The plan's drain finds no Host room: the segment is dropped.
     std::vector<CacheEvictor::EvictedSegment> segments = coordinator.TakeEvictedSegments();
-    ASSERT_EQ(segments.size(), 1u);
-    EXPECT_EQ(segments[0].members.size(), 3u);
+    REQUIRE(segments.size() == 1u);
+    CHECK(segments[0].members.size() == 3u);
     coordinator.Host().SettleEvictedSegment(std::move(segments[0]), /*placed_on_host=*/false);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 0);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 0);
+    CHECK(coordinator.GroupPrefixIndex(0).NumEntries(pool) == 0);
+    CHECK(coordinator.GroupPrefixIndex(1).NumEntries(pool) == 0);
     // The two window blocks and the checkpoint.
     const CacheEvictor::DeviceEvictionStats& evictions = coordinator.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 3u);
-    EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
-    EXPECT_EQ(tree.Size(), 0u);
+    CHECK(evictions.admission.blocks == 3u);
+    CHECK(evictions.stranded_suffix.blocks == 0u);
+    CHECK(tree.Size() == 0u);
     coordinator.Free(next);
 }
 
@@ -3261,11 +3730,12 @@ TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheWindowLef
 // and the planner's keys, never an address. K3 shape in a pool of 16 parents,
 // the Full group's pages dealt over the parameter's KV-parallel shards;
 // sessions of 18 tokens fork from the first at varying pages.
-class SegmentEvictionMirrorTest : public ::testing::TestWithParam<std::int32_t> {};
+class SegmentEvictionMirrorTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::int32_t> {};
 
-INSTANTIATE_TEST_SUITE_P(KvShards, SegmentEvictionMirrorTest, ::testing::Values(1, 2, 4));
+const auto kSegmentEvictionMirrorTestCases =
+    scheduler_test::NumberedCases<SegmentEvictionMirrorTest::ParamType>(std::array{1, 2, 4});
 
-TEST_P(SegmentEvictionMirrorTest, EvictionSetsMatchOnTwoMirroredCoordinators) {
+PARAMETERIZED_TEST_CASE(SegmentEvictionMirrorTest, EvictionSetsMatchOnTwoMirroredCoordinators, "KvShards") {
     constexpr std::int32_t kP = 4;
     const std::vector<CacheGroupSpec> specs{
         {.attn_kind = AttnKind::kFull,
@@ -3317,23 +3787,46 @@ TEST_P(SegmentEvictionMirrorTest, EvictionSetsMatchOnTwoMirroredCoordinators) {
             }
             coordinators[c].Free(tables);
         }
-        ASSERT_EQ(admitted[0].has_value(), admitted[1].has_value()) << "session " << session;
+        {
+            INFO("session " << session);
+            REQUIRE(admitted[0].has_value() == admitted[1].has_value());
+        }
         if (admitted[0]) {
-            EXPECT_EQ(admitted[0]->new_page_ids, admitted[1]->new_page_ids) << "session " << session;
+            {
+                INFO("session " << session);
+                CHECK(admitted[0]->new_page_ids == admitted[1]->new_page_ids);
+            }
         }
         const CacheEvictor::DeviceEvictionStats& lhs = coordinators[0].DeviceEvictions();
         const CacheEvictor::DeviceEvictionStats& rhs = coordinators[1].DeviceEvictions();
-        EXPECT_EQ(lhs.admission.blocks, rhs.admission.blocks) << "session " << session;
-        EXPECT_EQ(lhs.stranded_suffix.blocks, rhs.stranded_suffix.blocks) << "session " << session;
-        EXPECT_EQ(lhs.request_reclaim.blocks, rhs.request_reclaim.blocks) << "session " << session;
-        for (std::size_t group = 0; group < specs.size(); ++group) {
-            EXPECT_EQ(coordinators[0].GroupPrefixIndex(static_cast<std::int32_t>(group)).NumEntries(*pools[0]),
-                      coordinators[1].GroupPrefixIndex(static_cast<std::int32_t>(group)).NumEntries(*pools[1]))
-                << "session " << session;
+        {
+            INFO("session " << session);
+            CHECK(lhs.admission.blocks == rhs.admission.blocks);
         }
-        EXPECT_EQ(pools[0]->NumEmptyLcmBlocks(), pools[1]->NumEmptyLcmBlocks()) << "session " << session;
+        {
+            INFO("session " << session);
+            CHECK(lhs.stranded_suffix.blocks == rhs.stranded_suffix.blocks);
+        }
+        {
+            INFO("session " << session);
+            CHECK(lhs.request_reclaim.blocks == rhs.request_reclaim.blocks);
+        }
+        for (std::size_t group = 0; group < specs.size(); ++group) {
+            {
+                INFO("session " << session);
+                CHECK(coordinators[0].GroupPrefixIndex(static_cast<std::int32_t>(group)).NumEntries(*pools[0]) ==
+                      coordinators[1].GroupPrefixIndex(static_cast<std::int32_t>(group)).NumEntries(*pools[1]));
+            }
+        }
+        {
+            INFO("session " << session);
+            CHECK(pools[0]->NumEmptyLcmBlocks() == pools[1]->NumEmptyLcmBlocks());
+        }
     }
-    EXPECT_GT(coordinators[0].DeviceEvictions().admission.blocks, 0u) << "the pool forced segment evictions";
+    {
+        INFO("the pool forced segment evictions");
+        CHECK(coordinators[0].DeviceEvictions().admission.blocks > 0u);
+    }
 }
 
 }  // namespace

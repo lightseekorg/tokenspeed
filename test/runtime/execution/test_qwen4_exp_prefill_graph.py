@@ -221,7 +221,7 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
         write_page=1,
     )
     backend = Qwen4ExpBackend.__new__(Qwen4ExpBackend)
-    backend.uses_logical_qsa_prefill = False
+    backend._logical_qsa_prefill_plan = None
     backend.indexer_backend = SimpleNamespace(
         spec_num_tokens=1,
         is_draft=False,

@@ -34,7 +34,7 @@
 // group's copy-in block, and evicting the cached pages beside its own blocks
 // frees none.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
@@ -144,9 +144,9 @@ protected:
         for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("a7") != -1; ++plan) {
             Land(PlanOnce());
         }
-        ASSERT_EQ(scheduler_->RequestTokenSize("a7"), -1);
-        ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 12);
-        ASSERT_EQ(scheduler_->AvailableLcmBlocks(), kParents);
+        REQUIRE(scheduler_->RequestTokenSize("a7") == -1);
+        REQUIRE(scheduler_->EmptyLcmBlocks() == 12);
+        REQUIRE(scheduler_->AvailableLcmBlocks() == kParents);
     }
 
     // Another layout: `parents` parents of four history blocks of
@@ -183,23 +183,25 @@ protected:
             AckWriteBacks(next);
             Land(next);
         }
-        ASSERT_EQ(scheduler_->RequestTokenSize("b"), -1);
+        REQUIRE(scheduler_->RequestTokenSize("b") == -1);
         Submit(RequestSpec{.request_id = "X", .tokens = MakeTokens(x_tokens, 20000), .max_new_tokens = 1});
         for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("X") != -1; ++plan) {
             const ExecutionPlan next = PlanOnce();
             AckWriteBacks(next);
             Land(next);
         }
-        ASSERT_EQ(scheduler_->RequestTokenSize("X"), -1);
-        ASSERT_EQ(scheduler_->TailEntries(), 1u);
-        ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 1);
+        REQUIRE(scheduler_->RequestTokenSize("X") == -1);
+        REQUIRE(scheduler_->TailEntries() == 1u);
+        REQUIRE(scheduler_->EmptyLcmBlocks() == 1);
     }
 
     // Whatever a test did, the boundary tree ends in step with the indexes.
     void TearDown() override {
         const std::vector<std::string> mismatches =
             CacheCoordinatorTestAccess::BoundaryTreeMismatches(SchedulerTestAccess::Coordinator(*scheduler_));
-        EXPECT_TRUE(mismatches.empty()) << mismatches.size() << " mismatches, first: " << mismatches.front();
+        if (!mismatches.empty()) {
+            FAIL_CHECK(mismatches.size() << " mismatches, first: " << mismatches.front());
+        }
     }
 
     std::int32_t next_token_{7000};
@@ -217,83 +219,93 @@ protected:
 // its eight blocks and its own copy-in block. An unwritten block moves
 // without a copy: its new page is zeroed. The copy-in block's is not: the
 // copy-in fills it whole.
-TEST_F(LoneRequestCompactionSuite, RePlacesItsReserveBlockAndRetriesInTheSamePlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.RePlacesItsReserveBlockAndRetriesInTheSamePlan") {
     FragmentThePool();
-    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 128);
+    REQUIRE(scheduler_->MaxSingleRequestTokens() == 128);
     const std::vector<std::int32_t> prompt = MakeTokens(126, 3000);
     Submit(RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1});
 
     const ExecutionPlan first = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(first);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"});
-    EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{64});
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"R"});
+    CHECK(batch->input_lengths == std::vector<std::int32_t>{64});
     // The prompt end's block (slot 15) and its copy-in block take the first
     // two holes (pages 2 and 8); the rest fill the six other holes first,
     // then four fresh parents whole and one half.
     const std::vector<std::int32_t> before{14, 20, 26, 32, 38, 44, 49, 50, 51, 52, 53, 54, 55, 56, 5, 2};
-    EXPECT_EQ(batch->block_tables.at("full_attention").AbsoluteRows(), before);
-    EXPECT_EQ(batch->block_tables.at("sliding").AbsoluteRows(),
-              (std::vector<std::int32_t>{6, 9, 12, 15, 18, 21, 24, 2}));
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+    CHECK(batch->block_tables.at("full_attention").AbsoluteRows() == before);
+    CHECK(batch->block_tables.at("sliding").AbsoluteRows() == (std::vector<std::int32_t>{6, 9, 12, 15, 18, 21, 24, 2}));
+    CHECK(scheduler_->EmptyLcmBlocks() == 0);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
     Land(first);
 
     const ExecutionPlan second = PlanOnce();
     batch = FindForwardBatch(second);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{64});
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"R"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{64});
     std::vector<std::int32_t> after = before;
     after[14] = 13;
-    EXPECT_EQ(batch->block_tables.at("full_attention").AbsoluteRows(), after);
-    EXPECT_EQ(batch->block_tables.at("sliding").AbsoluteRows(),
-              (std::vector<std::int32_t>{6, 9, 12, 15, 18, 21, 24, 2, 4, 8, 11, 14, 17, 20, 23, 3}));
+    CHECK(batch->block_tables.at("full_attention").AbsoluteRows() == after);
+    CHECK(batch->block_tables.at("sliding").AbsoluteRows() ==
+          (std::vector<std::int32_t>{6, 9, 12, 15, 18, 21, 24, 2, 4, 8, 11, 14, 17, 20, 23, 3}));
     // Page 19, the copy-in block's new place, is not zeroed.
-    EXPECT_EQ(second.pages_to_zero.at("full_attention"), (std::vector<std::int32_t>{13}));
-    EXPECT_EQ(second.pages_to_zero.at("sliding"), (std::vector<std::int32_t>{4, 8, 11, 14, 17, 20, 23, 3}));
+    CHECK(second.pages_to_zero.at("full_attention") == (std::vector<std::int32_t>{13}));
+    CHECK(second.pages_to_zero.at("sliding") == (std::vector<std::int32_t>{4, 8, 11, 14, 17, 20, 23, 3}));
     for (const auto& [group, copies] : second.pages_to_copy) {
-        EXPECT_TRUE(copies.empty()) << group;
+        {
+            INFO(group);
+            CHECK(copies.empty());
+        }
     }
     HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.lone_compactions, 1u);
-    EXPECT_EQ(stats.lone_compaction_moves, 2u);
-    EXPECT_EQ(stats.device_evictions.compaction.blocks, 2u);
+    CHECK(stats.lone_compactions == 1u);
+    CHECK(stats.lone_compaction_moves == 2u);
+    CHECK(stats.device_evictions.compaction.blocks == 2u);
     Land(second);
     PlanOnce();
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
     stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.lone_compactions, 1u);
-    EXPECT_EQ(stats.lone_compaction_moves, 2u);
+    CHECK(stats.lone_compactions == 1u);
+    CHECK(stats.lone_compaction_moves == 2u);
 
     // The same prompt again hits the 15 pages it published, where they are.
     Submit(RequestSpec{.request_id = "R2", .tokens = prompt, .max_new_tokens = 1});
     const ExecutionPlan hit = PlanOnce();
     batch = FindForwardBatch(hit);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R2"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{120});
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"R2"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{120});
     const std::vector<std::int32_t>& row = batch->block_tables.at("full_attention").AbsoluteRows();
-    ASSERT_EQ(row.size(), 16u);
-    EXPECT_TRUE(std::equal(row.begin(), row.begin() + 15, after.begin()));
+    REQUIRE(row.size() == 16u);
+    CHECK(std::equal(row.begin(), row.begin() + 15, after.begin()));
 }
 
 // The same prompt on an empty pool takes the same two plans without a
 // compaction: it runs only when an admission fails.
-TEST_F(LoneRequestCompactionSuite, CompactsNothingWhenTheAdmissionFits) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.CompactsNothingWhenTheAdmissionFits") {
     Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(126, 3000), .max_new_tokens = 1});
     for (int plan = 0; plan < 2; ++plan) {
         const ExecutionPlan next = PlanOnce();
-        ASSERT_NE(FindForwardBatch(next), nullptr) << plan;
+        {
+            INFO(plan);
+            REQUIRE(FindForwardBatch(next) != nullptr);
+        }
         for (const auto& [group, copies] : next.pages_to_copy) {
-            EXPECT_TRUE(copies.empty()) << group;
+            {
+                INFO(group);
+                CHECK(copies.empty());
+            }
         }
         Land(next);
     }
     PlanOnce();
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks, 0u);
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks == 0u);
 }
 
 // Under KV parallelism (two shards, one block of each per parent) the twelve
@@ -306,7 +318,8 @@ TEST_F(LoneRequestCompactionSuite, CompactsNothingWhenTheAdmissionFits) {
 // those two move to the bucket-0 slots of cached pages beside the request's
 // own blocks (pages 31 and 37, cleared): only an unwritten block without a
 // copy-in block beside it changes bucket, and nothing is copied.
-TEST_F(LoneRequestCompactionSuite, RePlacesUnwrittenBlocksAcrossBucketsUnderKvParallelism) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.RePlacesUnwrittenBlocksAcrossBucketsUnderKvParallelism") {
     config_.device_allocator.total_pages = 45;
     config_.max_scheduled_tokens = 128;
     config_.cache_groups[0].total_pages = 45 * 2;
@@ -322,60 +335,70 @@ TEST_F(LoneRequestCompactionSuite, RePlacesUnwrittenBlocksAcrossBucketsUnderKvPa
     for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("a11") != -1; ++plan) {
         Land(PlanOnce());
     }
-    ASSERT_EQ(scheduler_->RequestTokenSize("a11"), -1);
-    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 20);
-    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 256);
+    REQUIRE(scheduler_->RequestTokenSize("a11") == -1);
+    REQUIRE(scheduler_->EmptyLcmBlocks() == 20);
+    REQUIRE(scheduler_->MaxSingleRequestTokens() == 256);
     Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(254, 3000), .max_new_tokens = 1});
 
     const ExecutionPlan first = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(first);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"});
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"R"});
     std::vector<std::int32_t> before{32, 38, 44, 50, 56, 62, 68};
     for (std::int32_t page = 73; page <= 88; ++page) {
         before.push_back(page);
     }
     before.insert(before.end(), {5, 6, 11, 12, 17, 18, 23, 24, 20});
-    EXPECT_EQ(batch->block_tables.at("full_attention").AbsoluteRows(), before);
+    CHECK(batch->block_tables.at("full_attention").AbsoluteRows() == before);
     Land(first);
 
     const ExecutionPlan second = PlanOnce();
     batch = FindForwardBatch(second);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{128});
+    REQUIRE(batch != nullptr);
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{128});
     std::vector<std::int32_t> after = before;
     after[16] = 31;
     after[24] = 37;
     after[31] = 6;
-    EXPECT_EQ(batch->block_tables.at("full_attention").AbsoluteRows(), after);
+    CHECK(batch->block_tables.at("full_attention").AbsoluteRows() == after);
     // A page's bucket is (page - 1) % shards: the prompt end's block stays in
     // bucket 1 (20 -> 6); the free blocks it and the copy-in block displace
     // leave it (82 -> 31, 6 -> 37).
     for (const std::int32_t page : {20, 6, 82}) {
-        EXPECT_EQ((page - 1) % 2, 1) << page;
+        {
+            INFO(page);
+            CHECK((page - 1) % 2 == 1);
+        }
     }
     for (const std::int32_t page : {31, 37}) {
-        EXPECT_EQ((page - 1) % 2, 0) << page;
+        {
+            INFO(page);
+            CHECK((page - 1) % 2 == 0);
+        }
     }
     // Page 82, the copy-in block's new place, is not zeroed.
-    EXPECT_EQ(second.pages_to_zero.at("full_attention"), (std::vector<std::int32_t>{31, 37, 6}));
+    CHECK(second.pages_to_zero.at("full_attention") == (std::vector<std::int32_t>{31, 37, 6}));
     for (const auto& [group, copies] : second.pages_to_copy) {
-        EXPECT_TRUE(copies.empty()) << group;
+        {
+            INFO(group);
+            CHECK(copies.empty());
+        }
     }
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.lone_compactions, 1u);
-    EXPECT_EQ(stats.lone_compaction_moves, 4u);
-    EXPECT_EQ(stats.device_evictions.compaction.blocks, 2u);
+    CHECK(stats.lone_compactions == 1u);
+    CHECK(stats.lone_compaction_moves == 4u);
+    CHECK(stats.device_evictions.compaction.blocks == 2u);
     Land(second);
     PlanOnce();
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
 }
 
 // Under the write-back policy the cached page a compaction clears from a
 // destination slot is written back like any eviction: recorded as a segment
 // of this plan and drained into its write-back batch, beside the pages the
 // retry's own eviction takes.
-TEST_F(LoneRequestCompactionSuite, WritesBackTheClearedPageInTheSamePlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.WritesBackTheClearedPageInTheSamePlan") {
     config_.host_allocator.total_pages = 33;
     config_.disable_l2_cache = false;
     config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
@@ -388,11 +411,11 @@ TEST_F(LoneRequestCompactionSuite, WritesBackTheClearedPageInTheSamePlan) {
     Land(first);
 
     const ExecutionPlan second = PlanOnce();
-    ASSERT_NE(FindForwardBatch(second), nullptr);
-    EXPECT_EQ(second.pages_to_zero.at("full_attention"), (std::vector<std::int32_t>{13}));
+    REQUIRE(FindForwardBatch(second) != nullptr);
+    CHECK(second.pages_to_zero.at("full_attention") == (std::vector<std::int32_t>{13}));
     // Under write-back a cleared page takes the node's other Device entry
     // along: its sliding twin.
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks, 4u);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks == 4u);
     // History pages 13 and 19 (the cached pages cleared from the destination
     // slots) are rows of the plan's write-back, with their sliding twins and
     // the pages the retry's own eviction takes.
@@ -400,23 +423,23 @@ TEST_F(LoneRequestCompactionSuite, WritesBackTheClearedPageInTheSamePlan) {
     for (const CacheOperation& op : ExtractCacheOpsOfKind<WriteBackBatch>(second)) {
         const WriteBackBatch& batch = std::get<WriteBackBatch>(op);
         for (std::size_t i = 0; i < batch.op_ids.size(); ++i) {
-            EXPECT_FALSE(batch.source_pinned[i]);
+            CHECK_FALSE(batch.source_pinned[i]);
             for (std::size_t j = 0; j < batch.src_pages[i].size(); ++j) {
                 rows.emplace_back(batch.group_ids[i][j], batch.src_pages[i][j]);
             }
         }
     }
-    EXPECT_NE(std::ranges::find(rows, std::pair<std::uint32_t, std::int32_t>{0u, 13}), rows.end());
-    EXPECT_NE(std::ranges::find(rows, std::pair<std::uint32_t, std::int32_t>{0u, 19}), rows.end());
-    EXPECT_EQ(rows.size(), 13u);
+    CHECK(std::ranges::find(rows, std::pair<std::uint32_t, std::int32_t>{0u, 13}) != rows.end());
+    CHECK(std::ranges::find(rows, std::pair<std::uint32_t, std::int32_t>{0u, 19}) != rows.end());
+    CHECK(rows.size() == 13u);
     AckWriteBacks(second);
     Land(second);
     const ExecutionPlan last = PlanOnce();
     AckWriteBacks(last);
     Land(last);
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
 }
 
 // When the cached history pages beside the request's blocks are held (here
@@ -428,7 +451,8 @@ TEST_F(LoneRequestCompactionSuite, WritesBackTheClearedPageInTheSamePlan) {
 // could leave keeps a held page, so no move would free one. From then on the
 // request makes no progress for Scheduler::kNoProgressAbortPlans plans and
 // is aborted with the reason, its pages staying published.
-TEST_F(LoneRequestCompactionSuite, PublishesCompletedPagesFirstAndAbortsWhenNothingCanEverMove) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.PublishesCompletedPagesFirstAndAbortsWhenNothingCanEverMove") {
     FragmentThePool();
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
     const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
@@ -444,86 +468,103 @@ TEST_F(LoneRequestCompactionSuite, PublishesCompletedPagesFirstAndAbortsWhenNoth
                 continue;
             }
             CacheBlockRef block = coordinator.GroupPrefixIndex(0).Find(pool, key);
-            ASSERT_TRUE(block);
+            REQUIRE(block);
             held.push_back(std::move(block));
         }
     }
-    ASSERT_EQ(held.size(), 8u);
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 20);
+    REQUIRE(held.size() == 8u);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 20);
 
     const std::vector<std::int32_t> prompt = MakeTokens(126, 3000);
     Submit(RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1});
     const ExecutionPlan first = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(first);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->block_tables.at("full_attention").AbsoluteRows(),
-              (std::vector<std::int32_t>{14, 20, 26, 32, 38, 44, 49, 50, 51, 52, 53, 54, 55, 56, 5, 2}));
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+    REQUIRE(batch != nullptr);
+    CHECK(batch->block_tables.at("full_attention").AbsoluteRows() ==
+          (std::vector<std::int32_t>{14, 20, 26, 32, 38, 44, 49, 50, 51, 52, 53, 54, 55, 56, 5, 2}));
+    CHECK(scheduler_->EmptyLcmBlocks() == 0);
     Land(first);
     const std::vector<CacheKey> keys = scheduler_->ExpandPrefixKeys(scheduler_->PrefixHashesForTokens(prompt));
-    ASSERT_EQ(keys.size(), 30u);  // 15 full pages of the prompt, in each group
-    EXPECT_FALSE(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[0]));
+    REQUIRE(keys.size() == 30u);  // 15 full pages of the prompt, in each group
+    CHECK_FALSE(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[0]));
 
     const ExecutionPlan second = PlanOnce();
-    ASSERT_NE(FindForwardBatch(second), nullptr);
-    EXPECT_TRUE(FindForwardBatch(second)->request_ids.empty());
-    EXPECT_TRUE(second.aborts.empty());
+    REQUIRE(FindForwardBatch(second) != nullptr);
+    CHECK(FindForwardBatch(second)->request_ids.empty());
+    CHECK(second.aborts.empty());
     for (const auto& [group, pages] : second.pages_to_zero) {
-        EXPECT_TRUE(pages.empty()) << group;
+        {
+            INFO(group);
+            CHECK(pages.empty());
+        }
     }
     for (const auto& [group, copies] : second.pages_to_copy) {
-        EXPECT_TRUE(copies.empty()) << group;
+        {
+            INFO(group);
+            CHECK(copies.empty());
+        }
     }
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks, 0u);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks == 0u);
     // The first chunk's eight pages are published; the rest are not.
     for (std::size_t i = 0; i < 15; ++i) {
-        EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[i]).has_value(), i < 8) << i;
+        {
+            INFO(i);
+            CHECK(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[i]).has_value() == (i < 8));
+        }
     }
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), 126);
+    CHECK(scheduler_->RequestTokenSize("R") == 126);
 
     // The hole beside the request's slot 14 (page 6) is free, but every
     // parent the request could leave (slots 2 to 5, pages 26 to 44) keeps a
     // held page beside its block: nothing moves and the retry still fails.
     const ExecutionPlan third = PlanOnce();
-    EXPECT_TRUE(FindForwardBatch(third)->request_ids.empty());
-    EXPECT_TRUE(third.aborts.empty());
-    EXPECT_TRUE(third.pages_to_copy.at("full_attention").empty());
-    EXPECT_TRUE(third.pages_to_zero.at("full_attention").empty());
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compaction_moves, 0u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks, 0u);
+    CHECK(FindForwardBatch(third)->request_ids.empty());
+    CHECK(third.aborts.empty());
+    CHECK(third.pages_to_copy.at("full_attention").empty());
+    CHECK(third.pages_to_zero.at("full_attention").empty());
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
+    CHECK(scheduler_->GetHostCacheStats().lone_compaction_moves == 0u);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks == 0u);
     // The publication's plan was the first built empty; every plan up to the
     // one before the kNoProgressAbortPlans-th moves nothing and aborts
     // nothing.
     for (std::int64_t stalled = 2; stalled + 1 < Scheduler::kNoProgressAbortPlans; ++stalled) {
         const ExecutionPlan next = PlanOnce();
-        ASSERT_TRUE(FindForwardBatch(next)->request_ids.empty()) << stalled;
-        ASSERT_TRUE(next.aborts.empty()) << stalled;
-        ASSERT_TRUE(next.pages_to_copy.at("full_attention").empty()) << stalled;
+        {
+            INFO(stalled);
+            REQUIRE(FindForwardBatch(next)->request_ids.empty());
+        }
+        {
+            INFO(stalled);
+            REQUIRE(next.aborts.empty());
+        }
+        {
+            INFO(stalled);
+            REQUIRE(next.pages_to_copy.at("full_attention").empty());
+        }
     }
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), 126);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
+    CHECK(scheduler_->RequestTokenSize("R") == 126);
     const ExecutionPlan last = PlanOnce();
-    EXPECT_TRUE(FindForwardBatch(last)->request_ids.empty());
-    ASSERT_EQ(last.aborts.size(), 1u);
-    EXPECT_EQ(last.aborts.front().request_id, "R");
-    EXPECT_EQ(last.aborts.front().reason, AbortReason::kNoProgress);
-    EXPECT_NE(last.aborts.front().detail.find("no progress for " + std::to_string(Scheduler::kNoProgressAbortPlans) +
-                                              " consecutive plans"),
-              std::string::npos);
-    EXPECT_NE(last.aborts.front().detail.find("its admission needs Device pages"), std::string::npos);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+    CHECK(FindForwardBatch(last)->request_ids.empty());
+    REQUIRE(last.aborts.size() == 1u);
+    CHECK(last.aborts.front().request_id == "R");
+    CHECK(last.aborts.front().reason == AbortReason::kNoProgress);
+    CHECK(last.aborts.front().detail.find("no progress for " + std::to_string(Scheduler::kNoProgressAbortPlans) +
+                                          " consecutive plans") != std::string::npos);
+    CHECK(last.aborts.front().detail.find("its admission needs Device pages") != std::string::npos);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
     // Finished by the abort, it leaves at the next plan: its unwritten
     // blocks are freed (three fresh parents and the half parent empty; the
     // fourth fresh one keeps two published pages), its published pages (and
     // their sliding twins) stay cached beside the eight held ones.
-    EXPECT_TRUE(PlanOnce().aborts.empty());
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 4);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 20);
+    CHECK(PlanOnce().aborts.empty());
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
+    CHECK(scheduler_->EmptyLcmBlocks() == 4);
+    CHECK(scheduler_->AvailableLcmBlocks() == 20);
     held.clear();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), kParents);
+    CHECK(scheduler_->AvailableLcmBlocks() == kParents);
 }
 
 // The no-progress abort never takes the compaction's own plan. The layout
@@ -534,7 +575,8 @@ TEST_F(LoneRequestCompactionSuite, PublishesCompletedPagesFirstAndAbortsWhenNoth
 // parent then empties, but the retry needs two parents and still fails, so
 // the plan runs nothing -- it is the compaction's, not the abort's; the
 // next plan, with nothing left to move, is.
-TEST_F(LoneRequestCompactionSuite, NeverAbortsInTheCompactionsOwnPlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.NeverAbortsInTheCompactionsOwnPlan") {
     FragmentThePool();
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
     const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
@@ -547,37 +589,42 @@ TEST_F(LoneRequestCompactionSuite, NeverAbortsInTheCompactionsOwnPlan) {
             }
         }
     }
-    ASSERT_EQ(held.size(), 8u);
+    REQUIRE(held.size() == 8u);
     Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(126, 3000), .max_new_tokens = 1});
     Land(PlanOnce());
-    EXPECT_TRUE(FindForwardBatch(PlanOnce())->request_ids.empty());  // publishes the first chunk's pages
+    CHECK(FindForwardBatch(PlanOnce())->request_ids.empty());  // publishes the first chunk's pages
     for (std::int64_t stalled = 1; stalled + 1 < Scheduler::kNoProgressAbortPlans; ++stalled) {
         const ExecutionPlan next = PlanOnce();
-        ASSERT_TRUE(next.aborts.empty()) << stalled;
-        ASSERT_TRUE(next.pages_to_copy.at("full_attention").empty()) << stalled;
+        {
+            INFO(stalled);
+            REQUIRE(next.aborts.empty());
+        }
+        {
+            INFO(stalled);
+            REQUIRE(next.pages_to_copy.at("full_attention").empty());
+        }
     }
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
     held[2] = CacheBlockRef{};
     const ExecutionPlan own = PlanOnce();
-    EXPECT_TRUE(FindForwardBatch(own)->request_ids.empty());
-    EXPECT_TRUE(own.aborts.empty());
-    EXPECT_TRUE(own.pages_to_copy.at("full_attention").empty());
-    EXPECT_EQ(own.pages_to_zero.at("full_attention"), std::vector<std::int32_t>{13});
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compaction_moves, 1u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks, 1u);
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), 126);
+    CHECK(FindForwardBatch(own)->request_ids.empty());
+    CHECK(own.aborts.empty());
+    CHECK(own.pages_to_copy.at("full_attention").empty());
+    CHECK(own.pages_to_zero.at("full_attention") == std::vector<std::int32_t>{13});
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 1u);
+    CHECK(scheduler_->GetHostCacheStats().lone_compaction_moves == 1u);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks == 1u);
+    CHECK(scheduler_->RequestTokenSize("R") == 126);
     const ExecutionPlan last = PlanOnce();
-    ASSERT_EQ(last.aborts.size(), 1u);
-    EXPECT_EQ(last.aborts.front().request_id, "R");
-    EXPECT_EQ(last.aborts.front().reason, AbortReason::kNoProgress);
-    EXPECT_NE(last.aborts.front().detail.find(
-                  "no progress for " + std::to_string(Scheduler::kNoProgressAbortPlans + 1) + " consecutive plans"),
-              std::string::npos);
-    EXPECT_TRUE(PlanOnce().aborts.empty());
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
+    REQUIRE(last.aborts.size() == 1u);
+    CHECK(last.aborts.front().request_id == "R");
+    CHECK(last.aborts.front().reason == AbortReason::kNoProgress);
+    CHECK(last.aborts.front().detail.find("no progress for " + std::to_string(Scheduler::kNoProgressAbortPlans + 1) +
+                                          " consecutive plans") != std::string::npos);
+    CHECK(PlanOnce().aborts.empty());
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
     held.clear();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), kParents);
+    CHECK(scheduler_->AvailableLcmBlocks() == kParents);
 }
 
 // Under KV parallelism a lone first admission whose probe hits a Device tail
@@ -592,7 +639,8 @@ TEST_F(LoneRequestCompactionSuite, NeverAbortsInTheCompactionsOwnPlan) {
 // ends the stall streak: S, the same prompt submitted right after, stalls
 // the same way and is aborted at its own kNoProgressAbortPlans-th plan, not
 // at its first.
-TEST_F(LoneRequestCompactionSuite, AbortsALoneFirstAdmissionItsDeviceTailBindsToOneBucket) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.AbortsALoneFirstAdmissionItsDeviceTailBindsToOneBucket") {
     config_ = MakeConfig();
     config_.device_allocator.total_pages = 4;
     config_.max_scheduled_tokens = 16;
@@ -600,38 +648,46 @@ TEST_F(LoneRequestCompactionSuite, AbortsALoneFirstAdmissionItsDeviceTailBindsTo
     config_.cache_groups[0].total_pages = 4 * 2;
     config_.cache_groups[0].shard_count = 2;
     scheduler_ = std::make_unique<Scheduler>(config_);
-    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 32);
+    REQUIRE(scheduler_->MaxSingleRequestTokens() == 32);
     Submit(RequestSpec{.request_id = "X", .tokens = MakeTokens(17, 20000), .max_new_tokens = 1});
     for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("X") != -1; ++plan) {
         Land(PlanOnce());
     }
-    ASSERT_EQ(scheduler_->RequestTokenSize("X"), -1);
-    ASSERT_EQ(scheduler_->TailEntries(), 1u);
+    REQUIRE(scheduler_->RequestTokenSize("X") == -1);
+    REQUIRE(scheduler_->TailEntries() == 1u);
     std::vector<std::int32_t> prompt = MakeTokens(17, 20000);
     const std::vector<std::int32_t> more = MakeTokens(14, 50000);
     prompt.insert(prompt.end(), more.begin(), more.end());
     for (const std::string id : {"R", "S"}) {
-        SCOPED_TRACE(id);
+        INFO(id);
         Submit(RequestSpec{.request_id = id, .tokens = prompt, .max_new_tokens = 1});
         for (std::int64_t stalled = 1; stalled < Scheduler::kNoProgressAbortPlans; ++stalled) {
             const ExecutionPlan next = PlanOnce();
-            ASSERT_TRUE(FindForwardBatch(next)->request_ids.empty()) << stalled;
-            ASSERT_TRUE(next.aborts.empty()) << stalled;
-            ASSERT_EQ(scheduler_->WaitingSize(), 1u) << stalled;
+            {
+                INFO(stalled);
+                REQUIRE(FindForwardBatch(next)->request_ids.empty());
+            }
+            {
+                INFO(stalled);
+                REQUIRE(next.aborts.empty());
+            }
+            {
+                INFO(stalled);
+                REQUIRE(scheduler_->WaitingSize() == 1u);
+            }
         }
         const ExecutionPlan last = PlanOnce();
-        ASSERT_EQ(last.aborts.size(), 1u);
-        EXPECT_EQ(last.aborts.front().request_id, id);
-        EXPECT_EQ(last.aborts.front().reason, AbortReason::kNoProgress);
-        EXPECT_NE(last.aborts.front().detail.find(
-                      "no progress for " + std::to_string(Scheduler::kNoProgressAbortPlans) + " consecutive plans"),
-                  std::string::npos);
-        EXPECT_NE(last.aborts.front().detail.find("its admission needs Device pages"), std::string::npos);
-        EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+        REQUIRE(last.aborts.size() == 1u);
+        CHECK(last.aborts.front().request_id == id);
+        CHECK(last.aborts.front().reason == AbortReason::kNoProgress);
+        CHECK(last.aborts.front().detail.find("no progress for " + std::to_string(Scheduler::kNoProgressAbortPlans) +
+                                              " consecutive plans") != std::string::npos);
+        CHECK(last.aborts.front().detail.find("its admission needs Device pages") != std::string::npos);
+        CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
     }
-    EXPECT_TRUE(PlanOnce().aborts.empty());
-    EXPECT_EQ(scheduler_->RequestTokenSize("S"), -1);
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(PlanOnce().aborts.empty());
+    CHECK(scheduler_->RequestTokenSize("S") == -1);
+    CHECK(scheduler_->TailEntries() == 1u);
 }
 
 // The P and D roles keep only the stall warning: a stuck Submitted request
@@ -641,7 +697,8 @@ TEST_F(LoneRequestCompactionSuite, AbortsALoneFirstAdmissionItsDeviceTailBindsTo
 // slots, the free one in the other bucket than the tail; R, X plus a token,
 // needs the tail's private copy in the tail's bucket, and waits past
 // kNoProgressAbortPlans plans with the warning logged and no abort.
-TEST_F(LoneRequestCompactionSuite, PRoleNeverAbortsALoneStuckFirstAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.PRoleNeverAbortsALoneStuckFirstAdmission") {
     config_ = MakeConfig();
     config_.role = Role::kP;
     config_.device_allocator.total_pages = 4;
@@ -650,7 +707,7 @@ TEST_F(LoneRequestCompactionSuite, PRoleNeverAbortsALoneStuckFirstAdmission) {
     config_.cache_groups[0].total_pages = 4 * 2;
     config_.cache_groups[0].shard_count = 2;
     scheduler_ = std::make_unique<Scheduler>(config_);
-    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 40);
+    REQUIRE(scheduler_->MaxSingleRequestTokens() == 40);
     const auto submit = [&](const std::string& id, const std::vector<std::int32_t>& tokens) {
         Submit(RequestSpec{.request_id = id, .tokens = tokens, .max_new_tokens = 1});
         ExecutionEvent bootstrapped;
@@ -668,8 +725,8 @@ TEST_F(LoneRequestCompactionSuite, PRoleNeverAbortsALoneStuckFirstAdmission) {
             scheduler_->Advance(read);
         }
     }
-    ASSERT_EQ(scheduler_->RequestTokenSize("X"), -1);
-    ASSERT_EQ(scheduler_->TailEntries(), 1u);
+    REQUIRE(scheduler_->RequestTokenSize("X") == -1);
+    REQUIRE(scheduler_->TailEntries() == 1u);
     prompt.push_back(1);
     submit("R", prompt);
 
@@ -685,14 +742,13 @@ TEST_F(LoneRequestCompactionSuite, PRoleNeverAbortsALoneStuckFirstAdmission) {
         forwards += FindForwardBatch(next)->request_ids.size();
     }
     spdlog::set_default_logger(previous);
-    EXPECT_EQ(aborts, 0u);
-    EXPECT_EQ(forwards, 0u);
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
-    EXPECT_NE(log.str().find("no work scheduled for " + std::to_string(Scheduler::kNoProgressAbortPlans) +
-                             " consecutive rounds"),
-              std::string::npos);
-    EXPECT_EQ(log.str().find("no-progress abort"), std::string::npos);
+    CHECK(aborts == 0u);
+    CHECK(forwards == 0u);
+    CHECK(scheduler_->WaitingSize() == 1u);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
+    CHECK(log.str().find("no work scheduled for " + std::to_string(Scheduler::kNoProgressAbortPlans) +
+                         " consecutive rounds") != std::string::npos);
+    CHECK(log.str().find("no-progress abort") == std::string::npos);
 }
 
 // Once the held pages are released but one (a0's history page, so the seven
@@ -706,7 +762,8 @@ TEST_F(LoneRequestCompactionSuite, PRoleNeverAbortsALoneStuckFirstAdmission) {
 // its index entry following under the same key; parents 2 and 21 fund the
 // retry. The same prompt afterwards hits all 15 published pages, slot 5 of
 // them at page 13.
-TEST_F(LoneRequestCompactionSuite, MovesPublishedPagesByCopyAndKeepsTheirKeys) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.MovesPublishedPagesByCopyAndKeepsTheirKeys") {
     FragmentThePool();
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
     const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
@@ -721,85 +778,84 @@ TEST_F(LoneRequestCompactionSuite, MovesPublishedPagesByCopyAndKeepsTheirKeys) {
             }
         }
     }
-    ASSERT_EQ(held.size(), 15u);
+    REQUIRE(held.size() == 15u);
     const std::vector<std::int32_t> prompt = MakeTokens(126, 3000);
     Submit(RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1});
     Land(PlanOnce());
     const std::vector<CacheKey> keys = scheduler_->ExpandPrefixKeys(scheduler_->PrefixHashesForTokens(prompt));
     const ExecutionPlan publishes = PlanOnce();  // publishes the first chunk's pages
-    EXPECT_TRUE(FindForwardBatch(publishes)->request_ids.empty());
-    EXPECT_TRUE(publishes.aborts.empty());
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), 126);
+    CHECK(FindForwardBatch(publishes)->request_ids.empty());
+    CHECK(publishes.aborts.empty());
+    CHECK(scheduler_->RequestTokenSize("R") == 126);
     const std::optional<CacheBlockLocation> published_at =
         CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[5]);
-    ASSERT_TRUE(published_at);
-    EXPECT_EQ(pool.ResolveCacheBlockId(0, *published_at), 44);
+    REQUIRE(published_at);
+    CHECK(pool.ResolveCacheBlockId(0, *published_at) == 44);
     const std::optional<PrefixCacheIndex::CachedBlockSnapshot> before =
         coordinator.GroupPrefixIndex(0).Inspect(pool, keys[5]);
-    ASSERT_TRUE(before);
+    REQUIRE(before);
     const BoundaryTree& tree = CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator);
     const BoundaryTree::Node* node = tree.Find(keys[5].content_hash);
-    ASSERT_NE(node, nullptr);
+    REQUIRE(node != nullptr);
     const std::int32_t node_entries = node->Entries(BoundaryTree::kDevice);
     held.erase(held.begin() + 1, held.end());  // a0's history page stays held
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 7);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 7);
 
     const ExecutionPlan second = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(second);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{64});
-    EXPECT_EQ(batch->block_tables.at("full_attention").AbsoluteRows(),
-              (std::vector<std::int32_t>{14, 20, 26, 32, 38, 13, 49, 50, 51, 52, 53, 54, 55, 56, 7, 2}));
-    EXPECT_EQ(second.pages_to_copy.at("full_attention"),
-              (std::vector<std::pair<std::int32_t, std::int32_t>>{{44, 13}}));
-    EXPECT_TRUE(second.pages_to_copy.at("sliding").empty());
-    EXPECT_EQ(second.pages_to_zero.at("full_attention"), std::vector<std::int32_t>{7});
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"R"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{64});
+    CHECK(batch->block_tables.at("full_attention").AbsoluteRows() ==
+          (std::vector<std::int32_t>{14, 20, 26, 32, 38, 13, 49, 50, 51, 52, 53, 54, 55, 56, 7, 2}));
+    CHECK(second.pages_to_copy.at("full_attention") == (std::vector<std::pair<std::int32_t, std::int32_t>>{{44, 13}}));
+    CHECK(second.pages_to_copy.at("sliding").empty());
+    CHECK(second.pages_to_zero.at("full_attention") == std::vector<std::int32_t>{7});
     // Parents 2 and 21, vacated, go to the sliding group (pages 3 and 22)
     // with the parents of the cached sliding pages the retry evicts.
-    EXPECT_EQ(second.pages_to_zero.at("sliding"), (std::vector<std::int32_t>{8, 11, 14, 17, 20, 23, 22, 3}));
+    CHECK(second.pages_to_zero.at("sliding") == (std::vector<std::int32_t>{8, 11, 14, 17, 20, 23, 22, 3}));
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.lone_compactions, 1u);
-    EXPECT_EQ(stats.lone_compaction_moves, 2u);
-    EXPECT_EQ(stats.device_evictions.compaction.blocks, 2u);
+    CHECK(stats.lone_compactions == 1u);
+    CHECK(stats.lone_compaction_moves == 2u);
+    CHECK(stats.device_evictions.compaction.blocks == 2u);
     // The entry moved with its key: same epochs, logical page, boundary kind
     // and session at the new location, nothing left at the old one, and its
     // boundary-tree node never changed hands.
     const std::optional<CacheBlockLocation> moved_to =
         CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[5]);
-    ASSERT_TRUE(moved_to);
-    EXPECT_EQ(pool.ResolveCacheBlockId(0, *moved_to), 13);
-    EXPECT_FALSE(pool.IsOccupied(*published_at) &&
-                 coordinator.GroupPrefixIndex(0).KeyOf(pool, *published_at).has_value());
+    REQUIRE(moved_to);
+    CHECK(pool.ResolveCacheBlockId(0, *moved_to) == 13);
+    CHECK_FALSE(
+        (pool.IsOccupied(*published_at) && coordinator.GroupPrefixIndex(0).KeyOf(pool, *published_at).has_value()));
     const std::optional<PrefixCacheIndex::CachedBlockSnapshot> after =
         coordinator.GroupPrefixIndex(0).Inspect(pool, keys[5]);
-    ASSERT_TRUE(after);
-    EXPECT_EQ(after->location, *moved_to);
-    EXPECT_EQ(after->metadata.eviction.last_access_epoch, before->metadata.eviction.last_access_epoch);
-    EXPECT_EQ(after->metadata.max_access_epoch, before->metadata.max_access_epoch);
-    EXPECT_EQ(after->metadata.eviction.logical_block_index, before->metadata.eviction.logical_block_index);
-    EXPECT_EQ(after->metadata.eviction.boundary_kind, before->metadata.eviction.boundary_kind);
-    EXPECT_EQ(after->metadata.eviction.was_acquired, before->metadata.eviction.was_acquired);
-    EXPECT_EQ(after->metadata.session, before->metadata.session);
-    EXPECT_TRUE(after->pinned);  // the request's own table holds it
-    EXPECT_EQ(tree.Find(keys[5].content_hash), node);
-    EXPECT_EQ(node->boundary_tokens, 6 * kP);
-    EXPECT_EQ(node->Entries(BoundaryTree::kDevice), node_entries);
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    REQUIRE(after);
+    CHECK(after->location == *moved_to);
+    CHECK(after->metadata.eviction.last_access_epoch == before->metadata.eviction.last_access_epoch);
+    CHECK(after->metadata.max_access_epoch == before->metadata.max_access_epoch);
+    CHECK(after->metadata.eviction.logical_block_index == before->metadata.eviction.logical_block_index);
+    CHECK(after->metadata.eviction.boundary_kind == before->metadata.eviction.boundary_kind);
+    CHECK(after->metadata.eviction.was_acquired == before->metadata.eviction.was_acquired);
+    CHECK(after->metadata.session == before->metadata.session);
+    CHECK(after->pinned);  // the request's own table holds it
+    CHECK(tree.Find(keys[5].content_hash) == node);
+    CHECK(node->boundary_tokens == 6 * kP);
+    CHECK(node->Entries(BoundaryTree::kDevice) == node_entries);
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
     Land(second);
     PlanOnce();
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
 
     Submit(RequestSpec{.request_id = "R2", .tokens = prompt, .max_new_tokens = 1});
     const ExecutionPlan hit = PlanOnce();
     batch = FindForwardBatch(hit);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R2"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{120});
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"R2"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{120});
     const std::vector<std::int32_t>& row = batch->block_tables.at("full_attention").AbsoluteRows();
-    ASSERT_EQ(row.size(), 16u);
-    EXPECT_EQ(std::vector<std::int32_t>(row.begin(), row.begin() + 15),
-              (std::vector<std::int32_t>{14, 20, 26, 32, 38, 13, 49, 50, 51, 52, 53, 54, 55, 56, 7}));
+    REQUIRE(row.size() == 16u);
+    CHECK(std::vector<std::int32_t>(row.begin(), row.begin() + 15) ==
+          (std::vector<std::int32_t>{14, 20, 26, 32, 38, 13, 49, 50, 51, 52, 53, 54, 55, 56, 7}));
 }
 
 // With a shared L2 pool a publication beyond the write limits waits in the
@@ -809,7 +865,8 @@ TEST_F(LoneRequestCompactionSuite, MovesPublishedPagesByCopyAndKeepsTheirKeys) {
 // fill. The layout above with one pool write of four blocks at a time: the
 // compaction waits until the queued pages are written, and no plan's write
 // names a block the plan copies into.
-TEST_F(LoneRequestCompactionSuite, WaitsForTheQueuedPoolWritesOfThePagesItMoves) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.WaitsForTheQueuedPoolWritesOfThePagesItMoves") {
     config_ = MakeConfig();
     config_.disable_l2_cache = false;
     config_.host_allocator.total_pages = 65;
@@ -845,9 +902,11 @@ TEST_F(LoneRequestCompactionSuite, WaitsForTheQueuedPoolWritesOfThePagesItMoves)
             writing.push_back(write->op_id);
             for (std::size_t i = 0; i < write->keys.size(); ++i) {
                 const auto& copies = plan.pages_to_copy.at(config_.cache_groups[write->keys[i].group_id].group_id);
-                EXPECT_TRUE(std::ranges::none_of(
-                    copies, [&](const auto& copy) { return copy.second == write->device_blocks[i]; }))
-                    << "a pool write reads block " << write->device_blocks[i] << ", which the plan's copy fills";
+                {
+                    INFO("a pool write reads block " << write->device_blocks[i] << ", which the plan's copy fills");
+                    CHECK(std::ranges::none_of(
+                        copies, [&](const auto& copy) { return copy.second == write->device_blocks[i]; }));
+                }
             }
         }
         return plan;
@@ -863,12 +922,12 @@ TEST_F(LoneRequestCompactionSuite, WaitsForTheQueuedPoolWritesOfThePagesItMoves)
     for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("a7") != -1; ++plan) {
         Land(next_plan());
     }
-    ASSERT_EQ(scheduler_->RequestTokenSize("a7"), -1);
+    REQUIRE(scheduler_->RequestTokenSize("a7") == -1);
     for (int plan = 0; plan < 16 && (coordinator.Host().HasPendingStores() || !writing.empty()); ++plan) {
         next_plan();
     }
-    ASSERT_FALSE(coordinator.Host().HasPendingStores());
-    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 12);
+    REQUIRE_FALSE(coordinator.Host().HasPendingStores());
+    REQUIRE(scheduler_->EmptyLcmBlocks() == 12);
     std::vector<CacheBlockRef> held;
     for (std::int32_t k = 0; k < 8; ++k) {
         for (const CacheKey& key :
@@ -878,16 +937,16 @@ TEST_F(LoneRequestCompactionSuite, WaitsForTheQueuedPoolWritesOfThePagesItMoves)
             }
         }
     }
-    ASSERT_EQ(held.size(), 15u);
+    REQUIRE(held.size() == 15u);
     Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(126, 3000), .max_new_tokens = 1});
     miss();
     Land(next_plan());
     // The first chunk's sixteen published blocks: four in the one write, the
     // rest queued.
     const ExecutionPlan publishes = next_plan();
-    EXPECT_TRUE(FindForwardBatch(publishes)->request_ids.empty());
-    ASSERT_EQ(writing.size(), 1u);
-    ASSERT_TRUE(coordinator.Host().HasPendingStores());
+    CHECK(FindForwardBatch(publishes)->request_ids.empty());
+    REQUIRE(writing.size() == 1u);
+    REQUIRE(coordinator.Host().HasPendingStores());
     held.erase(held.begin() + 1, held.end());
     // The second chunk needs the compaction, which moves a published page by
     // a copy: it runs once nothing is queued.
@@ -895,18 +954,17 @@ TEST_F(LoneRequestCompactionSuite, WaitsForTheQueuedPoolWritesOfThePagesItMoves)
     for (int plan = 0; plan < 8 && !second; ++plan) {
         ExecutionPlan next = next_plan();
         if (FindForwardBatch(next)->request_ids.empty()) {
-            EXPECT_TRUE(next.pages_to_copy.at("full_attention").empty());
-            EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+            CHECK(next.pages_to_copy.at("full_attention").empty());
+            CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
         } else {
             second = std::move(next);
         }
     }
-    ASSERT_TRUE(second);
-    EXPECT_EQ(FindForwardBatch(*second)->request_ids, std::vector<std::string>{"R"});
-    EXPECT_EQ(FindForwardBatch(*second)->extend_prefix_lens, std::vector<std::int32_t>{64});
-    EXPECT_EQ(second->pages_to_copy.at("full_attention"),
-              (std::vector<std::pair<std::int32_t, std::int32_t>>{{44, 13}}));
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
+    REQUIRE(second);
+    CHECK(FindForwardBatch(*second)->request_ids == std::vector<std::string>{"R"});
+    CHECK(FindForwardBatch(*second)->extend_prefix_lens == std::vector<std::int32_t>{64});
+    CHECK(second->pages_to_copy.at("full_attention") == (std::vector<std::pair<std::int32_t, std::int32_t>>{{44, 13}}));
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 1u);
 }
 
 // The same at a first admission, whose compaction moves the pages it hits:
@@ -919,7 +977,8 @@ TEST_F(LoneRequestCompactionSuite, WaitsForTheQueuedPoolWritesOfThePagesItMoves)
 // and R, X's prompt and one token more, cannot be admitted until X's tail
 // block moves (24 -> 1). The compaction waits until X's pages are written
 // where they are, and no plan's write names a block the plan copies into.
-TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionWaitsForTheQueuedPoolWritesOfTheHitPages) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.FirstAdmissionCompactionWaitsForTheQueuedPoolWritesOfTheHitPages") {
     config_ = MakeConfig();
     config_.device_allocator.total_pages = 11;
     config_.cache_groups[0].total_pages = 11 * 4;
@@ -958,9 +1017,11 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionWaitsForTheQueuedPool
             writing.push_back(write->op_id);
             for (std::size_t i = 0; i < write->keys.size(); ++i) {
                 const auto& copies = plan.pages_to_copy.at(config_.cache_groups[write->keys[i].group_id].group_id);
-                EXPECT_TRUE(std::ranges::none_of(
-                    copies, [&](const auto& copy) { return copy.second == write->device_blocks[i]; }))
-                    << "a pool write reads block " << write->device_blocks[i] << ", which the plan's copy fills";
+                {
+                    INFO("a pool write reads block " << write->device_blocks[i] << ", which the plan's copy fills");
+                    CHECK(std::ranges::none_of(
+                        copies, [&](const auto& copy) { return copy.second == write->device_blocks[i]; }));
+                }
             }
         }
         return plan;
@@ -974,19 +1035,19 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionWaitsForTheQueuedPool
     for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("b") != -1; ++plan) {
         Land(next_plan());
     }
-    ASSERT_EQ(scheduler_->RequestTokenSize("b"), -1);
+    REQUIRE(scheduler_->RequestTokenSize("b") == -1);
     for (int plan = 0; plan < 16 && (coordinator.Host().HasPendingStores() || !writing.empty()); ++plan) {
         next_plan();
     }
-    ASSERT_FALSE(coordinator.Host().HasPendingStores());
+    REQUIRE_FALSE(coordinator.Host().HasPendingStores());
     // X's finish starts a write of five of its blocks, which no plan has
     // carried yet, and leaves the rest queued.
     Submit(RequestSpec{.request_id = "X", .tokens = MakeTokens(43, 20000), .max_new_tokens = 1});
     miss();
     Land(next_plan());
-    ASSERT_TRUE(coordinator.Host().HasPendingStores());
-    ASSERT_TRUE(writing.empty());
-    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 1);
+    REQUIRE(coordinator.Host().HasPendingStores());
+    REQUIRE(writing.empty());
+    REQUIRE(scheduler_->EmptyLcmBlocks() == 1);
     Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(44, 20000), .max_new_tokens = 1});
     miss();
     // R's first chunk needs the compaction, which moves the tail block by a
@@ -994,18 +1055,18 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionWaitsForTheQueuedPool
     // blocks instead, and the compaction runs once none is queued.
     for (int plan = 0; plan < 8 && coordinator.Host().HasPendingStores(); ++plan) {
         const ExecutionPlan writes = next_plan();
-        EXPECT_TRUE(FindForwardBatch(writes)->request_ids.empty());
-        EXPECT_TRUE(writes.pages_to_copy.at("full_attention").empty());
-        EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
-        ASSERT_EQ(writing.size(), 1u);
+        CHECK(FindForwardBatch(writes)->request_ids.empty());
+        CHECK(writes.pages_to_copy.at("full_attention").empty());
+        CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
+        REQUIRE(writing.size() == 1u);
     }
-    ASSERT_FALSE(coordinator.Host().HasPendingStores());
+    REQUIRE_FALSE(coordinator.Host().HasPendingStores());
     const ExecutionPlan moves = next_plan();
-    EXPECT_EQ(FindForwardBatch(moves)->request_ids, std::vector<std::string>{"R"});
-    EXPECT_EQ(FindForwardBatch(moves)->extend_prefix_lens, std::vector<std::int32_t>{43});
-    EXPECT_EQ(moves.pages_to_copy.at("full_attention"),
-              (std::vector<std::pair<std::int32_t, std::int32_t>>{{24, 1}, {24, 2}}));
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
+    CHECK(FindForwardBatch(moves)->request_ids == std::vector<std::string>{"R"});
+    CHECK(FindForwardBatch(moves)->extend_prefix_lens == std::vector<std::int32_t>{43});
+    CHECK(moves.pages_to_copy.at("full_attention") ==
+          (std::vector<std::pair<std::int32_t, std::int32_t>>{{24, 1}, {24, 2}}));
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 1u);
 }
 
 // A plan that may run no forward (a `keep` pause) starts no pool write
@@ -1013,7 +1074,8 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionWaitsForTheQueuedPool
 // cache cannot be cleared before it is done: the next plan carries it all
 // the same. X finishes on its first token, the next round allows no forward,
 // and its plan carries X's write; the cache clears once the write is done.
-TEST_F(LoneRequestCompactionSuite, APlanWithoutForwardsCarriesThePoolWriteAFinishStarted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.APlanWithoutForwardsCarriesThePoolWriteAFinishStarted") {
     config_ = MakeConfig();
     config_.disable_l2_cache = false;
     config_.host_allocator.total_pages = 65;
@@ -1029,26 +1091,35 @@ TEST_F(LoneRequestCompactionSuite, APlanWithoutForwardsCarriesThePoolWriteAFinis
     }
     scheduler_->ApplySharedL2Answers(answers);
     Land(PlanOnce());
-    EXPECT_FALSE(scheduler_->CanClearCache()) << "X's finish started the pool write of its pages";
+    {
+        INFO("X's finish started the pool write of its pages");
+        CHECK_FALSE(scheduler_->CanClearCache());
+    }
 
     ExecutionEvent pause;
     pause.With(cache::StorageTick{1, /*allow_forward=*/false, /*allow_storage=*/true, StoragePressure{0, 0, 0}});
     scheduler_->Advance(std::move(pause));
     const ExecutionPlan plan = PlanOnce();
-    EXPECT_EQ(FindForwardBatch(plan), nullptr);
+    CHECK(FindForwardBatch(plan) == nullptr);
     std::vector<std::uint32_t> write_op_ids;
     for (const CacheOperation& op : ExtractCacheOpsOfKind<SharedL2Operation>(plan)) {
         if (const auto* write = std::get_if<SharedL2WriteOperation>(&std::get<SharedL2Operation>(op))) {
             write_op_ids.push_back(write->op_id);
         }
     }
-    ASSERT_EQ(write_op_ids.size(), 1u) << "the plan carries the write X's finish started";
-    EXPECT_FALSE(scheduler_->CanClearCache()) << "the write still pins X's pages";
+    {
+        INFO("the plan carries the write X's finish started");
+        REQUIRE(write_op_ids.size() == 1u);
+    }
+    {
+        INFO("the write still pins X's pages");
+        CHECK_FALSE(scheduler_->CanClearCache());
+    }
 
     ExecutionEvent done;
     done.With(cache::SharedL2WriteDone{.op_id = write_op_ids[0]});
     scheduler_->Advance(std::move(done));
-    EXPECT_TRUE(scheduler_->CanClearCache());
+    CHECK(scheduler_->CanClearCache());
 }
 
 // A parent is vacated only when the retry can take what stays in it. The
@@ -1061,9 +1132,10 @@ TEST_F(LoneRequestCompactionSuite, APlanWithoutForwardsCarriesThePoolWriteAFinis
 // evictable page) takes the other slot and, with parent 2, funds the retry
 // in the same plan, and nothing of parent 21 is copied, zeroed or evicted.
 // With a7's page evictable, parents 2 and 21 go.
-TEST_F(LoneRequestCompactionSuite, NeverVacatesAParentAHeldPageKeepsBound) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.NeverVacatesAParentAHeldPageKeepsBound") {
     for (const bool hold_a7 : {true, false}) {
-        SCOPED_TRACE(hold_a7 ? "a7's page held" : "a7's page evictable");
+        INFO((hold_a7 ? "a7's page held" : "a7's page evictable"));
         scheduler_ = std::make_unique<Scheduler>(config_);
         FragmentThePool();
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
@@ -1082,16 +1154,16 @@ TEST_F(LoneRequestCompactionSuite, NeverVacatesAParentAHeldPageKeepsBound) {
                 }
             }
         }
-        ASSERT_EQ(history.size(), 8u);
-        ASSERT_EQ(sliding.size(), 7u);
+        REQUIRE(history.size() == 8u);
+        REQUIRE(sliding.size() == 7u);
         const std::vector<std::int32_t> prompt = MakeTokens(126, 3000);
         Submit(RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1});
         Land(PlanOnce());
-        ASSERT_TRUE(FindForwardBatch(PlanOnce())->request_ids.empty());  // publishes the first chunk's pages
+        REQUIRE(FindForwardBatch(PlanOnce())->request_ids.empty());  // publishes the first chunk's pages
         const std::vector<CacheKey> keys = scheduler_->ExpandPrefixKeys(scheduler_->PrefixHashesForTokens(prompt));
         const CacheBlockLocation slot5_at = *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[5]);
-        ASSERT_EQ(pool.ResolveCacheBlockId(0, slot5_at), 44);
-        ASSERT_EQ(history[7]->Location().lcm_block_id, slot5_at.lcm_block_id);
+        REQUIRE(pool.ResolveCacheBlockId(0, slot5_at) == 44);
+        REQUIRE(history[7]->Location().lcm_block_id == slot5_at.lcm_block_id);
         sliding.clear();
         for (const std::int32_t k : {1, 4, 5, 6}) {
             history[static_cast<std::size_t>(k)] = CacheBlockRef{};
@@ -1102,25 +1174,25 @@ TEST_F(LoneRequestCompactionSuite, NeverVacatesAParentAHeldPageKeepsBound) {
 
         const ExecutionPlan second = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(second);
-        ASSERT_NE(batch, nullptr);
-        EXPECT_EQ(batch->request_ids, std::vector<std::string>{"R"});
-        EXPECT_EQ(second.pages_to_copy.at("full_attention"),
-                  (std::vector<std::pair<std::int32_t, std::int32_t>>{{hold_a7 ? 38 : 44, 25}}));
-        EXPECT_EQ(second.pages_to_zero.at("full_attention"), std::vector<std::int32_t>{7});
+        REQUIRE(batch != nullptr);
+        CHECK(batch->request_ids == std::vector<std::string>{"R"});
+        CHECK(second.pages_to_copy.at("full_attention") ==
+              ((std::vector<std::pair<std::int32_t, std::int32_t>>{{hold_a7 ? 38 : 44, 25}})));
+        CHECK(second.pages_to_zero.at("full_attention") == std::vector<std::int32_t>{7});
         const HostCacheStats stats = scheduler_->GetHostCacheStats();
-        EXPECT_EQ(stats.lone_compactions, 1u);
-        EXPECT_EQ(stats.lone_compaction_moves, 2u);
-        EXPECT_EQ(stats.device_evictions.compaction.blocks, 2u);  // a1's and a4's pages, from pages 7 and 25
+        CHECK(stats.lone_compactions == 1u);
+        CHECK(stats.lone_compaction_moves == 2u);
+        CHECK(stats.device_evictions.compaction.blocks == 2u);  // a1's and a4's pages, from pages 7 and 25
         if (hold_a7) {
-            EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[5]), slot5_at);
-            EXPECT_EQ(pool.OccupiedCount(slot5_at.lcm_block_id), 2);
+            CHECK(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[5]) == slot5_at);
+            CHECK(pool.OccupiedCount(slot5_at.lcm_block_id) == 2);
         }
-        EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+        CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
         Land(second);
         PlanOnce();
-        EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
+        CHECK(scheduler_->RequestTokenSize("R") == -1);
         history.clear();
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), kParents);
+        CHECK(scheduler_->AvailableLcmBlocks() == kParents);
     }
 }
 
@@ -1135,9 +1207,10 @@ TEST_F(LoneRequestCompactionSuite, NeverVacatesAParentAHeldPageKeepsBound) {
 // copies slot 5 (page 44) into page 19, which frees two parents, the retry
 // still fails, and the plan runs nothing. The next plan, with nothing left
 // to move, retracts R (a snapshot pool) or aborts it, and admits S.
-TEST_F(LoneRequestCompactionSuite, NeverRetractsTheRequestItsCompactionCopiesInto) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.NeverRetractsTheRequestItsCompactionCopiesInto") {
     for (const bool snapshot_pool : {true, false}) {
-        SCOPED_TRACE(snapshot_pool ? "snapshot pool" : "no snapshot pool");
+        INFO((snapshot_pool ? "snapshot pool" : "no snapshot pool"));
         config_ = MakeConfig();
         if (snapshot_pool) {
             config_.snapshot_allocator.total_pages = config_.device_allocator.total_pages;
@@ -1160,36 +1233,35 @@ TEST_F(LoneRequestCompactionSuite, NeverRetractsTheRequestItsCompactionCopiesInt
                 }
             }
         }
-        ASSERT_EQ(held.size(), 8u);
-        ASSERT_TRUE(held_sliding);
+        REQUIRE(held.size() == 8u);
+        REQUIRE(held_sliding);
         Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(126, 3000), .max_new_tokens = 1});
         Land(PlanOnce());
-        ASSERT_TRUE(FindForwardBatch(PlanOnce())->request_ids.empty());  // publishes the first chunk's pages
+        REQUIRE(FindForwardBatch(PlanOnce())->request_ids.empty());  // publishes the first chunk's pages
         for (const std::size_t k : {2, 3, 7}) {
             held[k] = CacheBlockRef{};
         }
         Submit(RequestSpec{.request_id = "S", .tokens = MakeTokens(kP, 9000), .max_new_tokens = 1});
 
         const ExecutionPlan own = PlanOnce();
-        EXPECT_TRUE(FindForwardBatch(own)->request_ids.empty());
-        EXPECT_EQ(own.pages_to_copy.at("full_attention"),
-                  (std::vector<std::pair<std::int32_t, std::int32_t>>{{44, 19}}));
-        EXPECT_EQ(own.pages_to_zero.at("full_attention"), std::vector<std::int32_t>{13});
-        EXPECT_TRUE(own.aborts.empty());
-        EXPECT_EQ(FindSnapshotStore(own), nullptr);
-        EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-        EXPECT_EQ(scheduler_->RequestTokenSize("R"), 126);
-        EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
+        CHECK(FindForwardBatch(own)->request_ids.empty());
+        CHECK(own.pages_to_copy.at("full_attention") == (std::vector<std::pair<std::int32_t, std::int32_t>>{{44, 19}}));
+        CHECK(own.pages_to_zero.at("full_attention") == std::vector<std::int32_t>{13});
+        CHECK(own.aborts.empty());
+        CHECK(FindSnapshotStore(own) == nullptr);
+        CHECK(scheduler_->RetractedSize() == 0u);
+        CHECK(scheduler_->RequestTokenSize("R") == 126);
+        CHECK(scheduler_->GetHostCacheStats().lone_compactions == 1u);
 
         const ExecutionPlan next = PlanOnce();
-        EXPECT_EQ(FindForwardBatch(next)->request_ids, std::vector<std::string>{"S"});
-        EXPECT_TRUE(next.pages_to_copy.at("full_attention").empty());
+        CHECK(FindForwardBatch(next)->request_ids == std::vector<std::string>{"S"});
+        CHECK(next.pages_to_copy.at("full_attention").empty());
         if (snapshot_pool) {
-            EXPECT_NE(FindSnapshotStore(next), nullptr);
-            EXPECT_EQ(scheduler_->RetractedSize(), 1u);
+            CHECK(FindSnapshotStore(next) != nullptr);
+            CHECK(scheduler_->RetractedSize() == 1u);
         } else {
-            ASSERT_EQ(next.aborts.size(), 1u);
-            EXPECT_EQ(next.aborts.front().request_id, "R");
+            REQUIRE(next.aborts.size() == 1u);
+            CHECK(next.aborts.front().request_id == "R");
         }
     }
 }
@@ -1203,9 +1275,10 @@ TEST_F(LoneRequestCompactionSuite, NeverRetractsTheRequestItsCompactionCopiesInt
 // block, copies nothing, and the retry still fails; with S waiting, the
 // plan runs nothing. The next plan, with nothing left to move, retracts R
 // (a snapshot pool) or aborts it, and admits S.
-TEST_F(LoneRequestCompactionSuite, NeverRetractsTheRequestWhoseBlocksItsCompactionZeroes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.NeverRetractsTheRequestWhoseBlocksItsCompactionZeroes") {
     for (const bool snapshot_pool : {true, false}) {
-        SCOPED_TRACE(snapshot_pool ? "snapshot pool" : "no snapshot pool");
+        INFO((snapshot_pool ? "snapshot pool" : "no snapshot pool"));
         config_ = MakeConfig();
         if (snapshot_pool) {
             config_.snapshot_allocator.total_pages = config_.device_allocator.total_pages;
@@ -1225,32 +1298,35 @@ TEST_F(LoneRequestCompactionSuite, NeverRetractsTheRequestWhoseBlocksItsCompacti
                 }
             }
         }
-        ASSERT_EQ(held.size(), 3u);
+        REQUIRE(held.size() == 3u);
         Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(126, 3000), .max_new_tokens = 1});
         Land(PlanOnce());
         Submit(RequestSpec{.request_id = "S", .tokens = MakeTokens(kP, 9000), .max_new_tokens = 1});
 
         const ExecutionPlan own = PlanOnce();
-        EXPECT_TRUE(FindForwardBatch(own)->request_ids.empty());
-        EXPECT_EQ(own.pages_to_zero.at("full_attention"), (std::vector<std::int32_t>{13, 25, 31, 37}));
-        EXPECT_TRUE(own.pages_to_zero.at("sliding").empty());
+        CHECK(FindForwardBatch(own)->request_ids.empty());
+        CHECK(own.pages_to_zero.at("full_attention") == (std::vector<std::int32_t>{13, 25, 31, 37}));
+        CHECK(own.pages_to_zero.at("sliding").empty());
         for (const auto& [group, copies] : own.pages_to_copy) {
-            EXPECT_TRUE(copies.empty()) << group;
+            {
+                INFO(group);
+                CHECK(copies.empty());
+            }
         }
-        EXPECT_TRUE(own.aborts.empty());
-        EXPECT_EQ(FindSnapshotStore(own), nullptr);
-        EXPECT_EQ(scheduler_->RequestTokenSize("R"), 126);
-        EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
-        EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compaction_moves, 5u);
+        CHECK(own.aborts.empty());
+        CHECK(FindSnapshotStore(own) == nullptr);
+        CHECK(scheduler_->RequestTokenSize("R") == 126);
+        CHECK(scheduler_->GetHostCacheStats().lone_compactions == 1u);
+        CHECK(scheduler_->GetHostCacheStats().lone_compaction_moves == 5u);
 
         const ExecutionPlan next = PlanOnce();
-        EXPECT_EQ(FindForwardBatch(next)->request_ids, std::vector<std::string>{"S"});
+        CHECK(FindForwardBatch(next)->request_ids == std::vector<std::string>{"S"});
         if (snapshot_pool) {
-            EXPECT_NE(FindSnapshotStore(next), nullptr);
-            EXPECT_EQ(scheduler_->RetractedSize(), 1u);
+            CHECK(FindSnapshotStore(next) != nullptr);
+            CHECK(scheduler_->RetractedSize() == 1u);
         } else {
-            ASSERT_EQ(next.aborts.size(), 1u);
-            EXPECT_EQ(next.aborts.front().request_id, "R");
+            REQUIRE(next.aborts.size() == 1u);
+            CHECK(next.aborts.front().request_id == "R");
         }
     }
 }
@@ -1260,7 +1336,8 @@ TEST_F(LoneRequestCompactionSuite, NeverRetractsTheRequestWhoseBlocksItsCompacti
 // nothing of its own scatters; and its chunk admissions never compact
 // anyway, since the transfer pin holds its pages until the peer has read
 // them. The same layout completes without a compaction.
-TEST_F(LoneRequestCompactionSuite, PRoleChunkAdmissionsNeverCompact) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.PRoleChunkAdmissionsNeverCompact") {
     config_.role = Role::kP;
     scheduler_ = std::make_unique<Scheduler>(config_);
     std::vector<RequestSpec> prompts;
@@ -1274,16 +1351,16 @@ TEST_F(LoneRequestCompactionSuite, PRoleChunkAdmissionsNeverCompact) {
     scheduler_->Advance(bootstrapped);
     Land(PlanOnce());
     const ExecutionPlan handoff = PlanOnce();
-    ASSERT_TRUE(handoff.remote_decode);
-    ASSERT_EQ(handoff.remote_decode->request_ids.size(), 8u);
+    REQUIRE(handoff.remote_decode);
+    REQUIRE(handoff.remote_decode->request_ids.size() == 8u);
     ExecutionEvent read;
     for (const std::string& id : handoff.remote_decode->request_ids) {
         read.With(pd::SucceededEvent{id});
     }
     scheduler_->Advance(read);
     PlanOnce();
-    ASSERT_EQ(scheduler_->RequestTokenSize("a7"), -1);
-    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 12);
+    REQUIRE(scheduler_->RequestTokenSize("a7") == -1);
+    REQUIRE(scheduler_->EmptyLcmBlocks() == 12);
 
     Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(134, 3000), .max_new_tokens = 1});
     ExecutionEvent bootstrap;
@@ -1292,29 +1369,41 @@ TEST_F(LoneRequestCompactionSuite, PRoleChunkAdmissionsNeverCompact) {
     for (const std::int32_t computed : {0, 64, 128}) {
         const ExecutionPlan next = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(next);
-        ASSERT_NE(batch, nullptr) << computed;
-        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"}) << computed;
-        EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{computed});
+        {
+            INFO(computed);
+            REQUIRE(batch != nullptr);
+        }
+        {
+            INFO(computed);
+            REQUIRE(batch->request_ids == std::vector<std::string>{"R"});
+        }
+        CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{computed});
         for (const auto& [group, copies] : next.pages_to_copy) {
-            EXPECT_TRUE(copies.empty()) << group;
+            {
+                INFO(group);
+                CHECK(copies.empty());
+            }
         }
         Land(next);
-        EXPECT_TRUE(scheduler_->PdTransferPinned("R")) << computed;
+        {
+            INFO(computed);
+            CHECK(scheduler_->PdTransferPinned("R"));
+        }
     }
     // Its first chunk took the eight holes; the second took the slots of four
     // cached pages it evicted and two fresh parents, the last one more slot.
     const ExecutionPlan done = PlanOnce();
-    ASSERT_TRUE(done.remote_decode);
-    EXPECT_EQ(done.remote_decode->request_ids, std::vector<std::string>{"R"});
-    EXPECT_EQ(done.remote_decode->block_tables.at("full_attention").AbsoluteRows(),
-              (std::vector<std::int32_t>{2, 8, 14, 20, 26, 32, 38, 44, 1, 7, 13, 19, 29, 30, 35, 36, 25}));
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks, 0u);
+    REQUIRE(done.remote_decode);
+    CHECK(done.remote_decode->request_ids == std::vector<std::string>{"R"});
+    CHECK(done.remote_decode->block_tables.at("full_attention").AbsoluteRows() ==
+          (std::vector<std::int32_t>{2, 8, 14, 20, 26, 32, 38, 44, 1, 7, 13, 19, 29, 30, 35, 36, 25}));
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.compaction.blocks == 0u);
     ExecutionEvent read_back;
     read_back.With(pd::SucceededEvent{"R"});
     scheduler_->Advance(read_back);
     PlanOnce();
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
 }
 
 // At a first admission the probe's Device tail block may be relocated as part
@@ -1334,9 +1423,10 @@ TEST_F(LoneRequestCompactionSuite, PRoleChunkAdmissionsNeverCompact) {
 // which would take the tail's slot next were it any cached page, into a hole of
 // another kept parent (page 66); the tail stays where it is, and the retry
 // admits and copies it from there.
-TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesTailBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.FirstAdmissionCompactionNeverClearsTheProbesTailBlock") {
     for (const bool write_back : {false, true}) {
-        SCOPED_TRACE(write_back ? "write-back" : "write-through");
+        INFO((write_back ? "write-back" : "write-through"));
         config_ = MakeConfig();
         config_.device_allocator.total_pages = 20;
         config_.host_allocator.total_pages = write_back ? 20 : 0;
@@ -1362,7 +1452,7 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
             AckWriteBacks(next);
             Land(next);
         }
-        ASSERT_EQ(scheduler_->RequestTokenSize("b7"), -1);
+        REQUIRE(scheduler_->RequestTokenSize("b7") == -1);
         std::vector<std::int32_t> q_prompt = MakeTokens(24, 450);  // b7's prompt
         const std::vector<std::int32_t> q_new = MakeTokens(70, 3000);
         q_prompt.insert(q_prompt.end(), q_new.begin(), q_new.end());
@@ -1372,8 +1462,8 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
             AckWriteBacks(next);
             Land(next);
         }
-        ASSERT_EQ(scheduler_->RequestTokenSize("Q"), -1);
-        ASSERT_EQ(scheduler_->TailEntries(), 1u);
+        REQUIRE(scheduler_->RequestTokenSize("Q") == -1);
+        REQUIRE(scheduler_->TailEntries() == 1u);
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
         LoneRequestAdmission lone{coordinator};
         const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
@@ -1391,14 +1481,14 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
             });
         };
         const PrefixProbe probe = probe_now();
-        ASSERT_EQ(probe.device.num_common_tokens, 94);
-        ASSERT_EQ(probe.device.full_page_tokens, 88);
-        ASSERT_TRUE(probe.device.tail);
-        ASSERT_EQ(probe.device.tail->tail_tokens, 6);
+        REQUIRE(probe.device.num_common_tokens == 94);
+        REQUIRE(probe.device.full_page_tokens == 88);
+        REQUIRE(probe.device.tail);
+        REQUIRE(probe.device.tail->tail_tokens == 6);
         const std::vector<CacheBlockLocation> tail_at = index.MatchedLocations(
             pool, probe.device.tail->group_keys[0], /*begin_block=*/0, probe.device.tail->per_group[0]);
-        ASSERT_EQ(tail_at.size(), 1u);
-        EXPECT_EQ(pool.ResolveCacheBlockId(0, tail_at.front()), 50);
+        REQUIRE(tail_at.size() == 1u);
+        CHECK(pool.ResolveCacheBlockId(0, tail_at.front()) == 50);
         const CacheKey tail_key = *index.KeyOf(pool, tail_at.front());
         const std::vector<CacheBlockLocation> hits =
             index.MatchedLocations(pool, (*probe.group_keys)[0], /*begin_block=*/0, probe.device.per_group[0]);
@@ -1406,7 +1496,7 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
         for (const CacheBlockLocation hit : hits) {
             hit_pages.push_back(pool.ResolveCacheBlockId(0, hit));
         }
-        ASSERT_EQ(hit_pages, (std::vector<std::int32_t>{51, 52, 65, 67, 68, 53, 54, 55, 56, 57, 58}));
+        REQUIRE(hit_pages == (std::vector<std::int32_t>{51, 52, 65, 67, 68, 53, 54, 55, 56, 57, 58}));
         std::vector<CacheBlockRef> held{index.Find(pool, *index.KeyOf(pool, hits.front()))};
         std::vector<std::int32_t> held_pages;
         for (std::int32_t parent = 1; parent <= pool.NumLcmBlocks(); ++parent) {
@@ -1417,14 +1507,14 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
                 held_pages.push_back(pool.ResolveCacheBlockId(0, first));
             }
         }
-        ASSERT_EQ(held_pages, (std::vector<std::int32_t>{1, 21, 33, 41, 61}));
-        ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 10);
+        REQUIRE(held_pages == (std::vector<std::int32_t>{1, 21, 33, 41, 61}));
+        REQUIRE(scheduler_->EmptyLcmBlocks() == 10);
         // The page under the tail, one of the two that move.
         const CacheKey moved_key = *index.KeyOf(pool, hits.back());
         const PrefixCacheIndex::CachedBlockMetadata moved_before = *index.MetadataFor(pool, hits.back());
         const BoundaryTree& tree = CacheCoordinatorTestAccess::BoundaryTreeOf(coordinator);
         const BoundaryTree::Node* moved_node = tree.Find(moved_key.content_hash);
-        ASSERT_NE(moved_node, nullptr);
+        REQUIRE(moved_node != nullptr);
 
         std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
         const std::vector<GroupDemand> demands =
@@ -1436,35 +1526,34 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
                        /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                        /*session_id=*/{}, /*cache_group_id=*/{});
         const auto* failed_shortfall = std::get_if<AdmissionShortfall>(&failed_outcome);
-        ASSERT_NE(failed_shortfall, nullptr);
-        EXPECT_EQ(*failed_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+        REQUIRE(failed_shortfall != nullptr);
+        CHECK(*failed_shortfall == (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
         const HostCacheStats before = scheduler_->GetHostCacheStats();
         const std::optional<AdmissionResult> compacted =
             lone.Compact(PrefixProbe{initial_probe}, demands, RequestProgress{}, /*copy_in_blocks=*/{},
                          /*copy_in_point=*/std::nullopt);
-        ASSERT_TRUE(compacted);
-        EXPECT_EQ(compacted->pages_to_copy[0],
-                  (std::vector<std::pair<std::int32_t, std::int32_t>>{{57, 49}, {58, 66}}));
-        EXPECT_TRUE(compacted->pages_to_copy[1].empty());
+        REQUIRE(compacted);
+        CHECK(compacted->pages_to_copy[0] == (std::vector<std::pair<std::int32_t, std::int32_t>>{{57, 49}, {58, 66}}));
+        CHECK(compacted->pages_to_copy[1].empty());
         for (const std::vector<std::int32_t>& zeroed : compacted->new_page_ids) {
-            EXPECT_TRUE(zeroed.empty());
+            CHECK(zeroed.empty());
         }
         // The admission counts the compaction and its moves; the evicted
         // block is a compaction eviction of the coordinator's.
         const HostCacheStats after = scheduler_->GetHostCacheStats();
-        EXPECT_EQ(lone.Compactions(), 1u);
-        EXPECT_EQ(lone.CompactionMoves(), 2u);
-        EXPECT_EQ(after.device_evictions.compaction.blocks - before.device_evictions.compaction.blocks, 1u);
-        EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 11);
-        EXPECT_EQ(scheduler_->TailEntries(), 1u);
-        EXPECT_EQ(index.KeyOf(pool, tail_at.front()), tail_key);
+        CHECK(lone.Compactions() == 1u);
+        CHECK(lone.CompactionMoves() == 2u);
+        CHECK(after.device_evictions.compaction.blocks - before.device_evictions.compaction.blocks == 1u);
+        CHECK(scheduler_->EmptyLcmBlocks() == 11);
+        CHECK(scheduler_->TailEntries() == 1u);
+        CHECK(index.KeyOf(pool, tail_at.front()) == tail_key);
         // The moved page's entry went with its copy, its node untouched.
         const std::optional<PrefixCacheIndex::CachedBlockSnapshot> moved_after = index.Inspect(pool, moved_key);
-        ASSERT_TRUE(moved_after);
-        EXPECT_EQ(pool.ResolveCacheBlockId(0, moved_after->location), 66);
-        EXPECT_EQ(moved_after->metadata.max_access_epoch, moved_before.max_access_epoch);
-        EXPECT_EQ(tree.Find(moved_key.content_hash), moved_node);
-        EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+        REQUIRE(moved_after);
+        CHECK(pool.ResolveCacheBlockId(0, moved_after->location) == 66);
+        CHECK(moved_after->metadata.max_access_epoch == moved_before.max_access_epoch);
+        CHECK(tree.Find(moved_key.content_hash) == moved_node);
+        CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 
         // Reuse the pre-compaction PrefixProbe on retry, matching
         // LoneRequestRecovery::AdmitFirstChunk.
@@ -1473,12 +1562,11 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
                        /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                        /*session_id=*/{}, /*cache_group_id=*/{});
         const auto* admitted = std::get_if<AdmissionResult>(&admitted_outcome);
-        ASSERT_NE(admitted, nullptr);
-        EXPECT_EQ(admitted->device_prefix_tokens, 94);
-        EXPECT_TRUE(
-            std::ranges::any_of(admitted->pages_to_copy[0],
-                                [](const std::pair<std::int32_t, std::int32_t>& copy) { return copy.first == 50; }));
-        EXPECT_EQ(tables[0].NumBlocks(), 18);  // 11 hit pages, the tail's copy, 48 new tokens
+        REQUIRE(admitted != nullptr);
+        CHECK(admitted->device_prefix_tokens == 94);
+        CHECK(std::ranges::any_of(admitted->pages_to_copy[0],
+                                  [](const std::pair<std::int32_t, std::int32_t>& copy) { return copy.first == 50; }));
+        CHECK(tables[0].NumBlocks() == 18);  // 11 hit pages, the tail's copy, 48 new tokens
     }
 }
 
@@ -1494,7 +1582,8 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
 // took other parents, into page 9, a hole. The retry admits R in the same
 // plan and copies the tail into its own block from page 24, not from the
 // moved block, whose copy lands with it.
-TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.FirstAdmissionCompactionMovesTheProbesTailBlock") {
     struct Layout {
         bool write_back;
         bool grouped;
@@ -1503,9 +1592,9 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlo
     for (const auto& [write_back, grouped, proactive] :
          {Layout{}, Layout{.grouped = true}, Layout{.write_back = true}, Layout{.write_back = true, .grouped = true},
           Layout{.write_back = true, .proactive = true}}) {
-        SCOPED_TRACE(grouped ? "group owner" : "ungrouped");
-        SCOPED_TRACE(write_back ? "write-back" : "no Host tier");
-        SCOPED_TRACE(proactive ? "proactive" : "on demand");
+        INFO((grouped ? "group owner" : "ungrouped"));
+        INFO((write_back ? "write-back" : "no Host tier"));
+        INFO((proactive ? "proactive" : "on demand"));
         LeaveATailBesideCache(/*parents=*/10, /*history_block_tokens=*/kP, /*x_tokens=*/43, write_back, proactive);
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
         const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
@@ -1516,12 +1605,12 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlo
             .tokens = prompt,
             .max_tokens = static_cast<std::int32_t>(prompt.size()) - 1,
         });
-        ASSERT_EQ(probe.device.num_common_tokens, 43);
-        ASSERT_TRUE(probe.device.tail);
+        REQUIRE(probe.device.num_common_tokens == 43);
+        REQUIRE(probe.device.tail);
         const std::vector<CacheBlockLocation> tail_at = index.MatchedLocations(
             pool, probe.device.tail->group_keys[0], /*begin_block=*/0, probe.device.tail->per_group[0]);
-        ASSERT_EQ(tail_at.size(), 1u);
-        ASSERT_EQ(pool.ResolveCacheBlockId(0, tail_at.front()), 24);
+        REQUIRE(tail_at.size() == 1u);
+        REQUIRE(pool.ResolveCacheBlockId(0, tail_at.front()) == 24);
         const CacheKey tail_key = *index.KeyOf(pool, tail_at.front());
 
         if (proactive) {
@@ -1539,46 +1628,45 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlo
                            .max_new_tokens = 1});
         const ExecutionPlan plan = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr);
-        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"});
-        EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{43});
+        REQUIRE(batch != nullptr);
+        REQUIRE(batch->request_ids == std::vector<std::string>{"R"});
+        CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{43});
         const std::int32_t moved_to = write_back ? 9 : 1;
-        EXPECT_EQ(plan.pages_to_copy.at("full_attention"),
-                  (std::vector<std::pair<std::int32_t, std::int32_t>>{{24, moved_to}, {24, write_back ? 19 : 2}}));
+        CHECK(plan.pages_to_copy.at("full_attention") ==
+              ((std::vector<std::pair<std::int32_t, std::int32_t>>{{24, moved_to}, {24, write_back ? 19 : 2}})));
         // The sliding group's copy of its own tail block, which stays.
-        EXPECT_EQ(
-            plan.pages_to_copy.at("sliding"),
-            (std::vector<std::pair<std::int32_t, std::int32_t>>{write_back ? std::pair{10, 2} : std::pair{5, 10}}));
+        CHECK(plan.pages_to_copy.at("sliding") ==
+              ((std::vector<std::pair<std::int32_t, std::int32_t>>{write_back ? std::pair{10, 2} : std::pair{5, 10}})));
         const HostCacheStats stats = scheduler_->GetHostCacheStats();
-        EXPECT_EQ(stats.lone_compactions, 1u);
-        EXPECT_EQ(stats.lone_compaction_moves, 1u);
-        EXPECT_EQ(stats.device_evictions.compaction.blocks, write_back ? 0u : 1u);
+        CHECK(stats.lone_compactions == 1u);
+        CHECK(stats.lone_compaction_moves == 1u);
+        CHECK(stats.device_evictions.compaction.blocks == (write_back ? 0u : 1u));
         // The copy into the tail lands after stores. Even a watermark
         // eviction must not read its new location in this plan.
-        EXPECT_EQ(stats.device_evictions.watermark.blocks, 0u);
+        CHECK(stats.device_evictions.watermark.blocks == 0u);
         for (const auto& operation : ExtractCacheOpsOfKind<WriteBackBatch>(plan)) {
             const auto& stores = std::get<WriteBackBatch>(operation);
             for (std::size_t op = 0; op < stores.op_ids.size(); ++op) {
                 for (std::size_t row = 0; row < stores.group_ids[op].size(); ++row) {
                     if (stores.group_ids[op][row] != 0) continue;
-                    EXPECT_NE(stores.src_pages[op][row], moved_to);
+                    CHECK(stores.src_pages[op][row] != moved_to);
                 }
             }
         }
         const std::optional<CacheBlockLocation> tail_now =
             CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, tail_key);
-        ASSERT_TRUE(tail_now);
-        EXPECT_EQ(pool.ResolveCacheBlockId(0, *tail_now), moved_to);
-        EXPECT_EQ(scheduler_->TailEntries(), 1u);
+        REQUIRE(tail_now);
+        CHECK(pool.ResolveCacheBlockId(0, *tail_now) == moved_to);
+        CHECK(scheduler_->TailEntries() == 1u);
         AckWriteBacks(plan);
         Land(plan);
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
+        CHECK(scheduler_->RequestTokenSize("R") == -1);
         if (grouped) {
             // Compaction retries preserve group ownership: ending the cut
             // cannot demote its cache, but ending the group can.
-            EXPECT_EQ(coordinator.DemoteSessions({"cut"}, true), 0u);
-            EXPECT_GT(coordinator.DemoteCacheGroups({"teacher-group"}, true), 0u);
+            CHECK(coordinator.DemoteSessions({"cut"}, true) == 0u);
+            CHECK(coordinator.DemoteCacheGroups({"teacher-group"}, true) > 0u);
         }
     }
 }
@@ -1591,35 +1679,39 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlo
 // store ticket would hold it), so R's retry still fails after the tail
 // moved to page 1; S, a one-page prompt, waits behind R. The compaction's
 // plan copies the tail and runs nothing; S is admitted in the next plan.
-TEST_F(LoneRequestCompactionSuite, CompactionPlanAdmitsNoLaterPrompt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.CompactionPlanAdmitsNoLaterPrompt") {
     LeaveATailBesideCache(/*parents=*/10, /*history_block_tokens=*/kP, /*x_tokens=*/43, /*write_back=*/false,
                           /*proactive=*/false);
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
     const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
     const PrefixCacheIndex& index = coordinator.GroupPrefixIndex(0);
     const CacheBlockLocation page3{.lcm_block_id = 1, .slot_index = 2};
-    ASSERT_EQ(pool.ResolveCacheBlockId(0, page3), 3);
+    REQUIRE(pool.ResolveCacheBlockId(0, page3) == 3);
     CacheBlockRef held = index.Find(pool, *index.KeyOf(pool, page3));
-    ASSERT_TRUE(held);
+    REQUIRE(held);
     Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(44, 20000), .max_new_tokens = 1});
     Submit(RequestSpec{.request_id = "S", .tokens = MakeTokens(kP, 60000), .max_new_tokens = 1});
 
     const ExecutionPlan own = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(own);
-    EXPECT_TRUE(batch == nullptr || batch->request_ids.empty());
-    EXPECT_EQ(own.pages_to_copy.at("full_attention"), (std::vector<std::pair<std::int32_t, std::int32_t>>{{24, 1}}));
+    CHECK((batch == nullptr || batch->request_ids.empty()));
+    CHECK(own.pages_to_copy.at("full_attention") == (std::vector<std::pair<std::int32_t, std::int32_t>>{{24, 1}}));
     for (const auto& [group, pages] : own.pages_to_zero) {
-        EXPECT_TRUE(pages.empty()) << group;
+        {
+            INFO(group);
+            CHECK(pages.empty());
+        }
     }
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 1u);
 
     const ExecutionPlan next = PlanOnce();
     batch = FindForwardBatch(next);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, std::vector<std::string>{"S"});
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == std::vector<std::string>{"S"});
     Land(next);
     PlanOnce();
-    EXPECT_EQ(scheduler_->RequestTokenSize("S"), -1);
+    CHECK(scheduler_->RequestTokenSize("S") == -1);
 }
 
 // At most one of the probe's tail blocks moves per compaction: the retry
@@ -1634,7 +1726,8 @@ TEST_F(LoneRequestCompactionSuite, CompactionPlanAdmitsNoLaterPrompt) {
 // plan's moves the first (3 -> 12) and the retry admits R, copying each tail
 // block from where it was in that plan: the first from page 3, the second
 // from page 11.
-TEST_F(LoneRequestCompactionSuite, MovesOneProbeTailBlockPerCompaction) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.MovesOneProbeTailBlockPerCompaction") {
     LeaveATailBesideCache(/*parents=*/13, /*history_block_tokens=*/kP / 2, /*x_tokens=*/22, /*write_back=*/false,
                           /*proactive=*/false);
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
@@ -1645,8 +1738,8 @@ TEST_F(LoneRequestCompactionSuite, MovesOneProbeTailBlockPerCompaction) {
         .tokens = prompt,
         .max_tokens = static_cast<std::int32_t>(prompt.size()) - 1,
     });
-    ASSERT_EQ(probe.device.num_common_tokens, 22);
-    ASSERT_TRUE(probe.device.tail);
+    REQUIRE(probe.device.num_common_tokens == 22);
+    REQUIRE(probe.device.tail);
     std::vector<CacheBlockRef> held;
     std::vector<CacheKey> tail_keys;
     for (std::uint32_t group = 0; group < 2; ++group) {
@@ -1657,12 +1750,12 @@ TEST_F(LoneRequestCompactionSuite, MovesOneProbeTailBlockPerCompaction) {
             pool, probe.device.tail->group_keys[group], /*begin_block=*/0, probe.device.tail->per_group[group]);
         reached.insert(reached.end(), tail_at.begin(), tail_at.end());
         if (group == 0) {
-            ASSERT_EQ(tail_at.size(), 2u);
+            REQUIRE(tail_at.size() == 2u);
             for (const CacheBlockLocation location : tail_at) {
                 tail_keys.push_back(*index.KeyOf(pool, location));
             }
-            EXPECT_EQ(pool.ResolveCacheBlockId(0, tail_at[0]), 3);
-            EXPECT_EQ(pool.ResolveCacheBlockId(0, tail_at[1]), 14);
+            CHECK(pool.ResolveCacheBlockId(0, tail_at[0]) == 3);
+            CHECK(pool.ResolveCacheBlockId(0, tail_at[1]) == 14);
         }
         for (std::int32_t parent = 1; parent <= pool.NumLcmBlocks(); ++parent) {
             if (pool.BoundGroup(parent) != std::optional<std::uint32_t>{group} ||
@@ -1689,24 +1782,24 @@ TEST_F(LoneRequestCompactionSuite, MovesOneProbeTailBlockPerCompaction) {
     Submit(RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1});
 
     const ExecutionPlan first = PlanOnce();
-    EXPECT_TRUE(FindForwardBatch(first)->request_ids.empty());
-    EXPECT_EQ(first.pages_to_copy.at("full_attention"), (std::vector<std::pair<std::int32_t, std::int32_t>>{{14, 11}}));
-    EXPECT_EQ(tail_pages(), (std::vector<std::int32_t>{3, 11}));
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
+    CHECK(FindForwardBatch(first)->request_ids.empty());
+    CHECK(first.pages_to_copy.at("full_attention") == (std::vector<std::pair<std::int32_t, std::int32_t>>{{14, 11}}));
+    CHECK(tail_pages() == (std::vector<std::int32_t>{3, 11}));
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 1u);
 
     const ExecutionPlan second = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(second);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{22});
-    EXPECT_EQ(second.pages_to_copy.at("full_attention"),
-              (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 12}, {3, 27}, {11, 28}}));
-    EXPECT_EQ(tail_pages(), (std::vector<std::int32_t>{12, 11}));
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 2u);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compaction_moves, 2u);
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"R"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{22});
+    CHECK(second.pages_to_copy.at("full_attention") ==
+          (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 12}, {3, 27}, {11, 28}}));
+    CHECK(tail_pages() == (std::vector<std::int32_t>{12, 11}));
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 2u);
+    CHECK(scheduler_->GetHostCacheStats().lone_compaction_moves == 2u);
     Land(second);
     PlanOnce();
-    EXPECT_EQ(scheduler_->RequestTokenSize("R"), -1);
+    CHECK(scheduler_->RequestTokenSize("R") == -1);
 }
 
 // On the D role the probe leaves a tail's partial KV block a hole for the
@@ -1722,7 +1815,8 @@ TEST_F(LoneRequestCompactionSuite, MovesOneProbeTailBlockPerCompaction) {
 // claims the checkpoint; its admission fails, the compaction moves a hit
 // page into the slot of the tail's history block, evicting that block alone,
 // and the retry admits R.
-TEST_F(LoneRequestCompactionSuite, DRoleCompactionHoldsThePromptEndCheckpointItClaims) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.DRoleCompactionHoldsThePromptEndCheckpointItClaims") {
     config_ = MakeConfig();
     config_.role = Role::kD;
     config_.device_allocator.total_pages = 9;
@@ -1734,7 +1828,7 @@ TEST_F(LoneRequestCompactionSuite, DRoleCompactionHoldsThePromptEndCheckpointItC
                                                .attn_kind = AttnKind::kState,
                                                .transfer_policy = CacheTransferPolicy::LatestSnapshot};
     scheduler_ = std::make_unique<Scheduler>(config_);
-    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 52);
+    REQUIRE(scheduler_->MaxSingleRequestTokens() == 52);
     // The peer's prefill lands with the first token, and the request
     // finishes on its first decode.
     const auto run = [&](const std::vector<RequestSpec>& prompts) {
@@ -1759,7 +1853,7 @@ TEST_F(LoneRequestCompactionSuite, DRoleCompactionHoldsThePromptEndCheckpointItC
             }
             scheduler_->Advance(landed);
         }
-        ASSERT_EQ(scheduler_->RequestTokenSize(prompts.back().request_id), -1);
+        REQUIRE(scheduler_->RequestTokenSize(prompts.back().request_id) == -1);
     };
     std::vector<RequestSpec> pages;
     for (std::int32_t k = 0; k < 8; ++k) {
@@ -1769,12 +1863,12 @@ TEST_F(LoneRequestCompactionSuite, DRoleCompactionHoldsThePromptEndCheckpointItC
     run(pages);
     const std::vector<std::int32_t> prompt = MakeTokens(41, 3000);
     run({RequestSpec{.request_id = "X", .tokens = prompt, .max_new_tokens = 1}});
-    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+    CHECK(scheduler_->GetHostCacheStats().lone_compactions == 0u);
     run({RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1}});
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.lone_compactions, 1u);
-    EXPECT_EQ(stats.lone_compaction_moves, 1u);
-    EXPECT_EQ(stats.device_evictions.compaction.blocks, 1u);
+    CHECK(stats.lone_compactions == 1u);
+    CHECK(stats.lone_compaction_moves == 1u);
+    CHECK(stats.device_evictions.compaction.blocks == 1u);
 }
 
 // The plan's copies compose as they are recorded
@@ -1787,7 +1881,8 @@ TEST_F(LoneRequestCompactionSuite, DRoleCompactionHoldsThePromptEndCheckpointItC
 // first: the runtime copies before it zeroes, so the zero would wipe the
 // copy. A copy's source may be zeroed (read before it is), and a page of
 // another group is another page.
-TEST_F(LoneRequestCompactionSuite, ComposesACopyFromABlockTheSamePlanFills) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.ComposesACopyFromABlockTheSamePlanFills") {
     using Copies = std::vector<std::pair<std::int32_t, std::int32_t>>;
     const auto record = [&](ExecutionPlan& plan, Copies copies, std::vector<std::int32_t> zeroes = {},
                             std::vector<std::int32_t> sliding_zeroes = {}) {
@@ -1802,49 +1897,49 @@ TEST_F(LoneRequestCompactionSuite, ComposesACopyFromABlockTheSamePlanFills) {
     {
         ExecutionPlan plan;
         record(plan, {{24, 1}});
-        EXPECT_EQ(record(plan, {{1, 2}, {7, 8}}), (Copies{{24, 1}, {24, 2}, {7, 8}}));
-        EXPECT_TRUE(plan.pages_to_copy.at("sliding").empty());
+        CHECK(record(plan, {{1, 2}, {7, 8}}) == (Copies{{24, 1}, {24, 2}, {7, 8}}));
+        CHECK(plan.pages_to_copy.at("sliding").empty());
     }
     {
         ExecutionPlan plan;
         record(plan, {{24, 1}});
-        EXPECT_EQ(record(plan, {{1, 24}}), (Copies{{24, 1}}));
+        CHECK(record(plan, {{1, 24}}) == (Copies{{24, 1}}));
     }
     {
         ExecutionPlan plan;
         record(plan, {{24, 1}});
         record(plan, {{1, 2}});
-        EXPECT_EQ(record(plan, {{2, 3}}), (Copies{{24, 1}, {24, 2}, {24, 3}}));
+        CHECK(record(plan, {{2, 3}}) == (Copies{{24, 1}, {24, 2}, {24, 3}}));
     }
     {
         ExecutionPlan plan;
         record(plan, {{24, 1}});
-        EXPECT_EQ(record(plan, {{5, 24}}), (Copies{{24, 1}, {5, 24}}));
+        CHECK(record(plan, {{5, 24}}) == (Copies{{24, 1}, {5, 24}}));
     }
     {
         ExecutionPlan plan;
         record(plan, {{24, 1}});
-        EXPECT_THROW(record(plan, {{9, 1}}), std::runtime_error);
+        CHECK_THROWS_AS(record(plan, {{9, 1}}), std::runtime_error);
     }
     {
         ExecutionPlan plan;
         record(plan, {{24, 1}});
-        EXPECT_THROW(record(plan, {}, {1}), std::runtime_error);
+        CHECK_THROWS_AS(record(plan, {}, {1}), std::runtime_error);
     }
     {
         ExecutionPlan plan;
         record(plan, {}, {1});
-        EXPECT_THROW(record(plan, {{24, 1}}), std::runtime_error);
+        CHECK_THROWS_AS(record(plan, {{24, 1}}), std::runtime_error);
     }
     {
         ExecutionPlan plan;
-        EXPECT_THROW(record(plan, {{24, 1}}, {1}), std::runtime_error);
+        CHECK_THROWS_AS(record(plan, {{24, 1}}, {1}), std::runtime_error);
     }
     {
         ExecutionPlan plan;
-        EXPECT_EQ(record(plan, {{24, 1}}, {24}, {1}), (Copies{{24, 1}}));
-        EXPECT_EQ(plan.pages_to_zero.at("full_attention"), std::vector<std::int32_t>{24});
-        EXPECT_EQ(plan.pages_to_zero.at("sliding"), std::vector<std::int32_t>{1});
+        CHECK(record(plan, {{24, 1}}, {24}, {1}) == (Copies{{24, 1}}));
+        CHECK(plan.pages_to_zero.at("full_attention") == std::vector<std::int32_t>{24});
+        CHECK(plan.pages_to_zero.at("sliding") == std::vector<std::int32_t>{1});
     }
 }
 
@@ -1860,7 +1955,8 @@ TEST_F(LoneRequestCompactionSuite, ComposesACopyFromABlockTheSamePlanFills) {
 // restore claims nothing and copies every slot back -- history into the
 // holes beside O's pages (pages 4 and 6), sliding into parents 6 and 1 --
 // without waiting for O's stores.
-TEST_F(LoneRequestCompactionSuite, ALoneRestoreDropsClaimsThatLeaveNoPlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRequestCompactionSuite>,
+                 "LoneRequestCompactionSuite.ALoneRestoreDropsClaimsThatLeaveNoPlan") {
     config_.device_allocator.total_pages = 7;
     config_.cache_groups[0].total_pages = 7 * 2;
     config_.cache_groups[1].total_pages = 7;
@@ -1881,30 +1977,42 @@ TEST_F(LoneRequestCompactionSuite, ALoneRestoreDropsClaimsThatLeaveNoPlan) {
     for (int plan = 2; plan <= 3; ++plan) {
         const ExecutionPlan next = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(next);
-        ASSERT_NE(batch, nullptr) << plan;
-        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"V"}) << plan;
+        {
+            INFO(plan);
+            REQUIRE(batch != nullptr);
+        }
+        {
+            INFO(plan);
+            REQUIRE(batch->request_ids == std::vector<std::string>{"V"});
+        }
         if (plan == 2) {
-            EXPECT_EQ(batch->block_tables.at("full_attention").AbsoluteRows(), (std::vector<std::int32_t>{2, 7}));
-            EXPECT_EQ(batch->block_tables.at("sliding").AbsoluteRows(), (std::vector<std::int32_t>{5, 6}));
+            CHECK(batch->block_tables.at("full_attention").AbsoluteRows() == (std::vector<std::int32_t>{2, 7}));
+            CHECK(batch->block_tables.at("sliding").AbsoluteRows() == (std::vector<std::int32_t>{5, 6}));
         }
         AckWriteBacks(next);
         SendForwardDone("V", {++next_token_});
     }
     Submit(RequestSpec{.request_id = "O", .tokens = MakeTokens(kP + 1, 9000), .max_new_tokens = 1});
     const ExecutionPlan retraction = PlanOnce();
-    ASSERT_NE(FindSnapshotStore(retraction), nullptr);
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
-    ASSERT_NE(FindForwardBatch(retraction), nullptr);
-    ASSERT_EQ(FindForwardBatch(retraction)->request_ids, std::vector<std::string>{"O"});
+    REQUIRE(FindSnapshotStore(retraction) != nullptr);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
+    REQUIRE(FindForwardBatch(retraction) != nullptr);
+    REQUIRE(FindForwardBatch(retraction)->request_ids == std::vector<std::string>{"O"});
     AckImageStores(retraction);
     Land(retraction);
 
     const ExecutionPlan alone = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(alone);
-    ASSERT_NE(restore, nullptr) << "a lone restore does not wait for O's stores";
-    EXPECT_EQ(restore->group_ids.front(), (std::vector<std::uint32_t>{0, 0, 1, 1}));
-    EXPECT_EQ(restore->dst_pages.front(), (std::vector<std::int32_t>{4, 6, 6, 1}));
-    EXPECT_EQ(restore->source_tiers.front(), (std::vector<std::uint8_t>{0, 0, 0, 0})) << "all from Host L2";
+    {
+        INFO("a lone restore does not wait for O's stores");
+        REQUIRE(restore != nullptr);
+    }
+    CHECK(restore->group_ids.front() == (std::vector<std::uint32_t>{0, 0, 1, 1}));
+    CHECK(restore->dst_pages.front() == (std::vector<std::int32_t>{4, 6, 6, 1}));
+    {
+        INFO("all from Host L2");
+        CHECK(restore->source_tiers.front() == (std::vector<std::uint8_t>{0, 0, 0, 0}));
+    }
 }
 
 // A copy-in block the request holds re-places within its bucket and is never
@@ -1924,7 +2032,7 @@ TEST_F(LoneRequestCompactionSuite, ALoneRestoreDropsClaimsThatLeaveNoPlan) {
 // can free: the compaction vacates the copy-in block's parent -- the one
 // single-block parent with nothing fixed -- into a cleared slot of parent 1
 // (page 17) without a zero, and the retry's copy-in fills that page.
-TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) {
+TEST_CASE("LoneRequestCopyInCompactionTest.RePlacesAHeldCopyInBlockWithoutZeroingIt") {
     BlockPool pool(/*num_lcm_blocks=*/9, {4, 1});
     CacheCoordinator coordinator = MakeCoordinator(
         std::vector<CacheGroupSpec>{
@@ -1943,11 +2051,13 @@ TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) 
     std::vector<std::vector<BlockTable>> freed;
     for (std::int32_t k = 0; k < 7; ++k) {
         freed.emplace_back(2);
-        ASSERT_TRUE(AdmitForTest(coordinator, freed.back(), coordinator.Prober().ProbePrefix({}),
+        {
+            INFO(k);
+            REQUIRE(AdmitForTest(coordinator, freed.back(), coordinator.Prober().ProbePrefix({}),
                                  GroupDemand{.extent = DenseGrowth{32}}, RequestProgress{},
                                  StateStep{StateStep::Kind::kKeep}, /*copy_in_blocks=*/{},
-                                 /*copy_in_point=*/std::nullopt))
-            << k;
+                                 /*copy_in_point=*/std::nullopt));
+        }
         const std::vector<std::string> hashes = page_hashes(MakeTokens(32, 1000 + 100 * k), 4);
         coordinator.CacheFullBlocks(freed.back(), std::span<const std::string>(hashes).first(k < 2 ? 3 : 1),
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), /*first_prefix_page=*/0,
@@ -1956,27 +2066,26 @@ TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) 
     for (std::vector<BlockTable>& tables : freed) {
         coordinator.Free(tables);
     }
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 2);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 2);
 
     const std::vector<std::int32_t> prompt = MakeTokens(126, 3000);
     std::vector<BlockTable> r(2);
     std::optional<AdmissionResult> admitted = AdmitForTest(
         coordinator, r, coordinator.Prober().ProbePrefix({}), GroupDemand{.extent = DenseGrowth{126}},
         RequestProgress{}, StateStep{StateStep::Kind::kRotate}, /*copy_in_blocks=*/{}, CopyInPoint{.tokens = 126});
-    ASSERT_TRUE(admitted);
+    REQUIRE(admitted);
     // Rotate once so both State slots occupy parents 8 and 9 as the scenario describes.
-    ASSERT_TRUE(AdmitForTest(coordinator, r, coordinator.Prober().ProbePrefix({}),
-                             GroupDemand{.extent = DenseGrowth{0}}, RequestProgress{},
-                             StateStep{StateStep::Kind::kRotate}, /*copy_in_blocks=*/{},
-                             /*copy_in_point=*/std::nullopt));
+    REQUIRE(AdmitForTest(coordinator, r, coordinator.Prober().ProbePrefix({}), GroupDemand{.extent = DenseGrowth{0}},
+                         RequestProgress{}, StateStep{StateStep::Kind::kRotate}, /*copy_in_blocks=*/{},
+                         /*copy_in_point=*/std::nullopt));
     std::vector<std::vector<CacheBlockRef>> copy_in = std::move(admitted->copy_in_blocks);
-    ASSERT_EQ(copy_in.size(), 2u);
-    ASSERT_EQ(copy_in[0].size(), 1u);
-    ASSERT_TRUE(copy_in[0][0]);
+    REQUIRE(copy_in.size() == 2u);
+    REQUIRE(copy_in[0].size() == 1u);
+    REQUIRE(copy_in[0][0]);
     const GroupAllocator& allocator = coordinator.Allocator(0);
-    EXPECT_EQ(allocator.ResolveCacheBlockId(*r[0].Blocks().back()), 4);
-    EXPECT_EQ(allocator.ResolveCacheBlockId(*copy_in[0][0]), 8);
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    CHECK(allocator.ResolveCacheBlockId(*r[0].Blocks().back()) == 4);
+    CHECK(allocator.ResolveCacheBlockId(*copy_in[0][0]) == 8);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
     const std::vector<std::string> hashes = page_hashes(prompt, 15);
     coordinator.CacheFullBlocks(r, std::span<const std::string>(hashes).first(8), admitted->access_epoch,
                                 /*first_prefix_page=*/0, CacheBoundaryKind::kChunk);
@@ -2002,35 +2111,41 @@ TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) 
             demands[i].extent = StateStep{.kind = StateStep::Kind::kRotate};
         }
     }
-    ASSERT_TRUE(std::holds_alternative<AdmissionShortfall>(
+    REQUIRE(std::holds_alternative<AdmissionShortfall>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, copy_in,
                    /*copy_in_point=*/std::nullopt, admitted->access_epoch,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
     const std::optional<AdmissionResult> compacted =
         lone.Compact(coordinator.Prober().ProbePrefix({}), demands, progress, copy_in, /*copy_in_point=*/std::nullopt);
-    ASSERT_TRUE(compacted);
-    EXPECT_EQ(allocator.ResolveCacheBlockId(*copy_in[0][0]), 17);
+    REQUIRE(compacted);
+    CHECK(allocator.ResolveCacheBlockId(*copy_in[0][0]) == 17);
     for (std::size_t i = 0; i < compacted->new_page_ids.size(); ++i) {
-        EXPECT_TRUE(compacted->new_page_ids[i].empty()) << i;
-        EXPECT_TRUE(compacted->pages_to_copy[i].empty()) << i;
+        {
+            INFO(i);
+            CHECK(compacted->new_page_ids[i].empty());
+        }
+        {
+            INFO(i);
+            CHECK(compacted->pages_to_copy[i].empty());
+        }
     }
-    EXPECT_EQ(lone.Compactions(), 1u);
-    EXPECT_EQ(lone.CompactionMoves(), 1u);
-    EXPECT_EQ(coordinator.DeviceEvictions().compaction.blocks, 1u);
+    CHECK(lone.Compactions() == 1u);
+    CHECK(lone.CompactionMoves() == 1u);
+    CHECK(coordinator.DeviceEvictions().compaction.blocks == 1u);
     const AdmissionOutcome retried_outcome =
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, copy_in,
                    /*copy_in_point=*/std::nullopt, admitted->access_epoch,
                    /*session_id=*/{}, /*cache_group_id=*/{});
     const auto* retried = std::get_if<AdmissionResult>(&retried_outcome);
-    ASSERT_NE(retried, nullptr);
-    EXPECT_EQ(retried->pages_to_copy[0], (std::vector<std::pair<std::int32_t, std::int32_t>>{{4, 17}}));
+    REQUIRE(retried != nullptr);
+    CHECK(retried->pages_to_copy[0] == (std::vector<std::pair<std::int32_t, std::int32_t>>{{4, 17}}));
     // The plan carries both results: no page one of them copies into is
     // zeroed by either.
     for (const auto& [source, destination] : retried->pages_to_copy[0]) {
-        EXPECT_EQ(std::ranges::find(compacted->new_page_ids[0], destination), compacted->new_page_ids[0].end());
-        EXPECT_EQ(std::ranges::find(retried->new_page_ids[0], destination), retried->new_page_ids[0].end());
+        CHECK(std::ranges::find(compacted->new_page_ids[0], destination) == compacted->new_page_ids[0].end());
+        CHECK(std::ranges::find(retried->new_page_ids[0], destination) == retried->new_page_ids[0].end());
     }
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 
 // A parent whose other block is the request's own expired window block is
@@ -2046,7 +2161,7 @@ TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) 
 // needs a parent nothing frees: the compaction keeps parent 1 and moves
 // slot 1 (page 8) into the slot of G's cached page 2 (cleared), and the
 // retry reclaims slot 0 and rotates into parent 4.
-TEST(LoneRequestWindowCompactionTest, VacatesAParentBesideAnExpiredBlockTheRetryReclaims) {
+TEST_CASE("LoneRequestWindowCompactionTest.VacatesAParentBesideAnExpiredBlockTheRetryReclaims") {
     BlockPool pool(/*num_lcm_blocks=*/4, {2, 1});
     CacheCoordinator coordinator = MakeCoordinator(
         std::vector<CacheGroupSpec>{
@@ -2059,58 +2174,58 @@ TEST(LoneRequestWindowCompactionTest, VacatesAParentBesideAnExpiredBlockTheRetry
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     LoneRequestAdmission lone{coordinator};
     std::vector<BlockTable> g(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, g, GroupDemand{.extent = DenseGrowth{16}}));
+    REQUIRE(AdmitForTest(coordinator, g, GroupDemand{.extent = DenseGrowth{16}}));
     const std::vector<std::int32_t> g_tokens = MakeTokens(16, 1000);
     const std::vector<std::string> g_hashes = ComputePrefixHashes(
         std::vector<std::span<const std::int32_t>>{std::span(g_tokens).first(kP), std::span(g_tokens).subspan(kP)}, "");
     CacheFullBlocksForTest(coordinator, g, g_hashes);
     coordinator.Free(g);
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 3);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 3);
 
     std::vector<BlockTable> r(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{16}}));
+    REQUIRE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{16}}));
     // Populate both State slots before the second chunk so it must evict G's first page.
-    ASSERT_TRUE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{0}}));
-    ASSERT_TRUE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{7}},
-                             RequestProgress{.num_computed_tokens = 16}));
+    REQUIRE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{0}}));
+    REQUIRE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{7}},
+                         RequestProgress{.num_computed_tokens = 16}));
     const GroupAllocator& allocator = coordinator.Allocator(0);
     std::vector<std::int32_t> pages;
     for (const CacheBlockRef& block : r[0].Blocks()) {
         pages.push_back(allocator.ResolveCacheBlockId(*block));
     }
-    ASSERT_EQ(pages, (std::vector<std::int32_t>{5, 6, 1}));
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(pages == (std::vector<std::int32_t>{5, 6, 1}));
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
     const CacheBlockRef held_state_input = r[1].Blocks()[0];
 
     const std::vector<GroupDemand> demands{
         GroupDemand{.table = &r[0], .extent = DenseGrowth{1}},
         GroupDemand{.table = &r[1], .extent = StateStep{.kind = StateStep::Kind::kRotate}}};
     const RequestProgress progress{.num_computed_tokens = 23};
-    ASSERT_TRUE(std::holds_alternative<AdmissionShortfall>(
+    REQUIRE(std::holds_alternative<AdmissionShortfall>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
     const std::optional<AdmissionResult> compacted = lone.Compact(
         coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt);
-    ASSERT_TRUE(compacted);
-    EXPECT_EQ(compacted->pages_to_copy[0], (std::vector<std::pair<std::int32_t, std::int32_t>>{{6, 2}}));
-    EXPECT_TRUE(compacted->pages_to_copy[1].empty());
+    REQUIRE(compacted);
+    CHECK(compacted->pages_to_copy[0] == (std::vector<std::pair<std::int32_t, std::int32_t>>{{6, 2}}));
+    CHECK(compacted->pages_to_copy[1].empty());
     for (const std::vector<std::int32_t>& zeroed : compacted->new_page_ids) {
-        EXPECT_TRUE(zeroed.empty());
+        CHECK(zeroed.empty());
     }
-    EXPECT_EQ(lone.Compactions(), 1u);
-    EXPECT_EQ(lone.CompactionMoves(), 1u);
-    EXPECT_EQ(coordinator.DeviceEvictions().compaction.blocks, 1u);
-    EXPECT_EQ(pool.OccupiedCount(3), 1);  // slot 0's expired block alone
+    CHECK(lone.Compactions() == 1u);
+    CHECK(lone.CompactionMoves() == 1u);
+    CHECK(coordinator.DeviceEvictions().compaction.blocks == 1u);
+    CHECK(pool.OccupiedCount(3) == 1);  // slot 0's expired block alone
 
-    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+    REQUIRE(std::holds_alternative<AdmissionResult>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
-    EXPECT_FALSE(r[0].Blocks()[0]);
-    EXPECT_EQ(pool.BoundGroup(3), std::optional<std::uint32_t>{1u});
-    EXPECT_EQ(coordinator.Allocator(1).ResolveCacheBlockId(*r[1].Blocks()[1]), 3);
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    CHECK_FALSE(r[0].Blocks()[0]);
+    CHECK(pool.BoundGroup(3) == std::optional<std::uint32_t>{1u});
+    CHECK(coordinator.Allocator(1).ResolveCacheBlockId(*r[1].Blocks()[1]) == 3);
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 
 // A free block one vacate round displaced can be displaced again by the
@@ -2126,7 +2241,7 @@ TEST(LoneRequestWindowCompactionTest, VacatesAParentBesideAnExpiredBlockTheRetry
 // and none is free. The compaction keeps parents 1 and 2: slot 4 takes page
 // 6, slot 7 giving it up for page 5; slot 5 then takes page 5, slot 7
 // moving on to page 7, and the retry admits.
-TEST(LoneRequestBucketCompactionTest, ZeroesOnlyThePageADisplacedBlockEndsOn) {
+TEST_CASE("LoneRequestBucketCompactionTest.ZeroesOnlyThePageADisplacedBlockEndsOn") {
     BlockPool pool(/*num_lcm_blocks=*/13, {4, 1});
     CacheCoordinator coordinator = MakeCoordinator(
         std::vector<CacheGroupSpec>{
@@ -2139,13 +2254,13 @@ TEST(LoneRequestBucketCompactionTest, ZeroesOnlyThePageADisplacedBlockEndsOn) {
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     LoneRequestAdmission lone{coordinator};
     std::vector<BlockTable> r(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{64}}));
+    REQUIRE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{64}}));
     GroupAllocator& allocator = coordinator.Allocator(0);
-    ASSERT_EQ(allocator.BlockTablePageIds(r[0]), (std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7, 8}));
+    REQUIRE(allocator.BlockTablePageIds(r[0]) == (std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7, 8}));
     // Parents 11 to 13, held whole, are bound to the first group while R's
     // blocks are placed into them.
     std::vector<CacheBlockRef> held = pool.AcquireUpToBlocks(0, 12);
-    ASSERT_EQ(held.size(), 12u);
+    REQUIRE(held.size() == 12u);
     const auto place = [&](std::int32_t slot, CacheBlockLocation destination) {
         std::erase_if(held, [&](const CacheBlockRef& block) { return block->Location() == destination; });
         allocator.SwapInFreshBlock(pool, r[0], slot, r[0].AvailableTokens(), destination);
@@ -2157,29 +2272,29 @@ TEST(LoneRequestBucketCompactionTest, ZeroesOnlyThePageADisplacedBlockEndsOn) {
     std::erase_if(held, [](const CacheBlockRef& block) {
         return block->Location() != CacheBlockLocation{.lcm_block_id = 11, .slot_index = 0};
     });
-    ASSERT_EQ(allocator.BlockTablePageIds(r[0]), (std::vector<std::int32_t>{1, 2, 3, 4, 50, 45, 8, 6}));
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(allocator.BlockTablePageIds(r[0]) == (std::vector<std::int32_t>{1, 2, 3, 4, 50, 45, 8, 6}));
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
 
     const std::vector<GroupDemand> demands{GroupDemand{.table = &r[0], .extent = DenseGrowth{16}},
                                            GroupDemand{.table = &r[1], .extent = DenseGrowth{16}}};
     const RequestProgress progress{.num_computed_tokens = 56};
-    ASSERT_TRUE(std::holds_alternative<AdmissionShortfall>(
+    REQUIRE(std::holds_alternative<AdmissionShortfall>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
     const std::optional<AdmissionResult> compacted = lone.Compact(
         coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt);
-    ASSERT_TRUE(compacted);
-    EXPECT_EQ(compacted->pages_to_copy[0], (std::vector<std::pair<std::int32_t, std::int32_t>>{{50, 6}, {45, 5}}));
-    EXPECT_EQ(compacted->new_page_ids[0], std::vector<std::int32_t>{7});
-    EXPECT_EQ(allocator.BlockTablePageIds(r[0]), (std::vector<std::int32_t>{1, 2, 3, 4, 6, 5, 8, 7}));
-    EXPECT_EQ(lone.CompactionMoves(), 4u);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
-    EXPECT_TRUE(std::holds_alternative<AdmissionResult>(
+    REQUIRE(compacted);
+    CHECK(compacted->pages_to_copy[0] == (std::vector<std::pair<std::int32_t, std::int32_t>>{{50, 6}, {45, 5}}));
+    CHECK(compacted->new_page_ids[0] == std::vector<std::int32_t>{7});
+    CHECK(allocator.BlockTablePageIds(r[0]) == (std::vector<std::int32_t>{1, 2, 3, 4, 6, 5, 8, 7}));
+    CHECK(lone.CompactionMoves() == 4u);
+    CHECK(pool.NumEmptyLcmBlocks() == 2);
+    CHECK(std::holds_alternative<AdmissionResult>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 
 // Of parents holding equally many of the request's blocks, one holding only
@@ -2197,7 +2312,7 @@ TEST(LoneRequestBucketCompactionTest, ZeroesOnlyThePageADisplacedBlockEndsOn) {
 // Kept by id instead (parents 1 and 2), slot 1 found no bucket-0 slot and
 // took page 3, which slot 2 gave up -- emptying parent 2 unless slot 2 moved
 // beside it.
-TEST(LoneRequestBucketCompactionTest, VacatesAParentOfFreeBlocksFirstAmongEquallyDenseOnes) {
+TEST_CASE("LoneRequestBucketCompactionTest.VacatesAParentOfFreeBlocksFirstAmongEquallyDenseOnes") {
     BlockPool pool(/*num_lcm_blocks=*/5, {2, 1});
     CacheCoordinator coordinator = MakeCoordinator(
         std::vector<CacheGroupSpec>{
@@ -2220,46 +2335,48 @@ TEST(LoneRequestBucketCompactionTest, VacatesAParentOfFreeBlocksFirstAmongEquall
     };
     std::vector<std::vector<BlockTable>> others(6, std::vector<BlockTable>(2));
     for (std::vector<BlockTable>& tables : others) {
-        ASSERT_TRUE(admit(tables, kP, 0, RequestProgress{}));
+        REQUIRE(admit(tables, kP, 0, RequestProgress{}));
     }
     const GroupAllocator& allocator = coordinator.Allocator(0);
     for (std::size_t k = 0; k < others.size(); ++k) {
-        ASSERT_EQ(allocator.BlockTablePageIds(others[k][0]),
-                  std::vector<std::int32_t>{static_cast<std::int32_t>(k) + 1})
-            << k;
+        {
+            INFO(k);
+            REQUIRE(allocator.BlockTablePageIds(others[k][0]) ==
+                    std::vector<std::int32_t>{static_cast<std::int32_t>(k) + 1});
+        }
     }
     others[0] = std::vector<BlockTable>(2);
     others[4] = std::vector<BlockTable>(2);
     std::vector<BlockTable> r(2);
-    ASSERT_TRUE(admit(r, 2 * kP, 2 * kP, RequestProgress{}));
+    REQUIRE(admit(r, 2 * kP, 2 * kP, RequestProgress{}));
     others[2] = std::vector<BlockTable>(2);
-    ASSERT_TRUE(admit(r, kP, 0, RequestProgress{.num_computed_tokens = 2 * kP}));
+    REQUIRE(admit(r, kP, 0, RequestProgress{.num_computed_tokens = 2 * kP}));
     others.clear();
-    ASSERT_EQ(allocator.BlockTablePageIds(r[0]), (std::vector<std::int32_t>{1, 5, 3}));
-    ASSERT_EQ(coordinator.Allocator(1).BlockTablePageIds(r[1]), (std::vector<std::int32_t>{4, 5}));
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(allocator.BlockTablePageIds(r[0]) == (std::vector<std::int32_t>{1, 5, 3}));
+    REQUIRE(coordinator.Allocator(1).BlockTablePageIds(r[1]) == (std::vector<std::int32_t>{4, 5}));
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
 
     const std::vector<GroupDemand> demands{GroupDemand{.table = &r[0], .extent = DenseGrowth{kP}},
                                            GroupDemand{.table = &r[1], .extent = DenseGrowth{kP}}};
     const RequestProgress progress{.num_computed_tokens = 2 * kP};
-    ASSERT_TRUE(std::holds_alternative<AdmissionShortfall>(
+    REQUIRE(std::holds_alternative<AdmissionShortfall>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
     const std::optional<AdmissionResult> compacted = lone.Compact(
         coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt);
-    ASSERT_TRUE(compacted);
-    EXPECT_TRUE(compacted->pages_to_copy[0].empty());
-    EXPECT_EQ(compacted->new_page_ids[0], std::vector<std::int32_t>{2});
-    EXPECT_EQ(allocator.BlockTablePageIds(r[0]), (std::vector<std::int32_t>{1, 5, 2}));
-    EXPECT_EQ(lone.CompactionMoves(), 1u);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_TRUE(std::holds_alternative<AdmissionResult>(
+    REQUIRE(compacted);
+    CHECK(compacted->pages_to_copy[0].empty());
+    CHECK(compacted->new_page_ids[0] == std::vector<std::int32_t>{2});
+    CHECK(allocator.BlockTablePageIds(r[0]) == (std::vector<std::int32_t>{1, 5, 2}));
+    CHECK(lone.CompactionMoves() == 1u);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    CHECK(std::holds_alternative<AdmissionResult>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
-    EXPECT_EQ(pool.BoundGroup(2), std::optional<std::uint32_t>{1u});
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    CHECK(pool.BoundGroup(2) == std::optional<std::uint32_t>{1u});
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 
 // A free block that gives its slot up re-places in its own parent first: it
@@ -2273,7 +2390,7 @@ TEST(LoneRequestBucketCompactionTest, VacatesAParentOfFreeBlocksFirstAmongEquall
 // (written, bucket 0) finds no free bucket-0 slot in them, so slot 5 gives
 // page 5 up and moves beside it to page 6 -- not to page 4, the free slot of
 // parent 1, which the kept order reaches first -- and the retry admits.
-TEST(LoneRequestBucketCompactionTest, ReplacesADisplacedBlockInItsOwnParentFirst) {
+TEST_CASE("LoneRequestBucketCompactionTest.ReplacesADisplacedBlockInItsOwnParentFirst") {
     BlockPool pool(/*num_lcm_blocks=*/9, {4, 1});
     CacheCoordinator coordinator = MakeCoordinator(
         std::vector<CacheGroupSpec>{
@@ -2286,14 +2403,14 @@ TEST(LoneRequestBucketCompactionTest, ReplacesADisplacedBlockInItsOwnParentFirst
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     LoneRequestAdmission lone{coordinator};
     std::vector<BlockTable> r(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{6 * kP}}));
+    REQUIRE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{6 * kP}}));
     GroupAllocator& allocator = coordinator.Allocator(0);
-    ASSERT_EQ(allocator.BlockTablePageIds(r[0]), (std::vector<std::int32_t>{1, 2, 3, 4, 5, 6}));
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    REQUIRE(allocator.BlockTablePageIds(r[0]) == (std::vector<std::int32_t>{1, 2, 3, 4, 5, 6}));
+    REQUIRE(pool.NumEmptyLcmBlocks() == 1);
     // Parent 9 and the rest of parent 2, held, are bound to the first group
     // while R's blocks are placed into them.
     std::vector<CacheBlockRef> held = pool.AcquireUpToBlocks(0, 6);
-    ASSERT_EQ(held.size(), 6u);
+    REQUIRE(held.size() == 6u);
     const auto place = [&](std::int32_t slot, CacheBlockLocation destination) {
         std::erase_if(held, [&](const CacheBlockRef& block) { return block->Location() == destination; });
         allocator.SwapInFreshBlock(pool, r[0], slot, r[0].AvailableTokens(), destination);
@@ -2302,34 +2419,34 @@ TEST(LoneRequestBucketCompactionTest, ReplacesADisplacedBlockInItsOwnParentFirst
     place(4, CacheBlockLocation{.lcm_block_id = 2, .slot_index = 2});
     place(5, CacheBlockLocation{.lcm_block_id = 2, .slot_index = 0});
     held.clear();
-    ASSERT_EQ(allocator.BlockTablePageIds(r[0]), (std::vector<std::int32_t>{1, 2, 3, 33, 7, 5}));
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(allocator.BlockTablePageIds(r[0]) == (std::vector<std::int32_t>{1, 2, 3, 33, 7, 5}));
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
 
     const std::vector<GroupDemand> demands{GroupDemand{.table = &r[0], .extent = DenseGrowth{0}},
                                            GroupDemand{.table = &r[1], .extent = DenseGrowth{kP}}};
     const RequestProgress progress{.num_computed_tokens = 5 * kP};
-    ASSERT_TRUE(std::holds_alternative<AdmissionShortfall>(
+    REQUIRE(std::holds_alternative<AdmissionShortfall>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
     const std::optional<AdmissionResult> compacted = lone.Compact(
         coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt);
-    ASSERT_TRUE(compacted);
-    EXPECT_EQ(compacted->pages_to_copy[0], (std::vector<std::pair<std::int32_t, std::int32_t>>{{33, 5}}));
-    EXPECT_EQ(compacted->new_page_ids[0], std::vector<std::int32_t>{6});
-    EXPECT_EQ(allocator.BlockTablePageIds(r[0]), (std::vector<std::int32_t>{1, 2, 3, 5, 7, 6}));
-    EXPECT_EQ(r[0].Blocks()[5]->Location().lcm_block_id, 2);
-    EXPECT_EQ(lone.CompactionMoves(), 2u);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_TRUE(std::holds_alternative<AdmissionResult>(
+    REQUIRE(compacted);
+    CHECK(compacted->pages_to_copy[0] == (std::vector<std::pair<std::int32_t, std::int32_t>>{{33, 5}}));
+    CHECK(compacted->new_page_ids[0] == std::vector<std::int32_t>{6});
+    CHECK(allocator.BlockTablePageIds(r[0]) == (std::vector<std::int32_t>{1, 2, 3, 5, 7, 6}));
+    CHECK(r[0].Blocks()[5]->Location().lcm_block_id == 2);
+    CHECK(lone.CompactionMoves() == 2u);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    CHECK(std::holds_alternative<AdmissionResult>(
         lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                    /*session_id=*/{}, /*cache_group_id=*/{})));
-    EXPECT_EQ(pool.BoundGroup(9), std::optional<std::uint32_t>{1u});
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    CHECK(pool.BoundGroup(9) == std::optional<std::uint32_t>{1u});
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 
-TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthPublication) {
+TEST_CASE("LoneRequestRecoveryTest.AdmitStepPreservesFailedShortfallAcrossZeroGrowthPublication") {
     SchedulerConfig config;
     config.role = Role::kFused;
     config.prefix_granularity = kP;
@@ -2372,7 +2489,7 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
     std::vector<CacheBlockRef> temp_holes;
     for (std::int32_t p = 0; p < 2; ++p) {
         auto pair = pool.AcquireBlocks(0, 2);
-        ASSERT_EQ(pair.size(), 2u);
+        REQUIRE(pair.size() == 2u);
         coordinator.GroupPrefixIndex(0).Register(
             pool, pair[0], CacheKey{.group_id = 0, .content_hash = ContentHash{"foreign-" + std::to_string(p)}},
             /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk, nullptr, nullptr);
@@ -2388,14 +2505,14 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
     Request& request = *requests.front();
     std::vector<BlockTable> tables(2);
     const std::optional<AdmissionResult> first = AdmitForTest(coordinator, tables, /*num_tokens=*/2 * kP);
-    ASSERT_TRUE(first);
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(first);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
     request.Apply(fsm::SchedulePrefillFirstChunkEvent{
         /*tokens_this_round=*/2 * kP, /*reserve_num_tokens_in_next_schedule_event=*/0, &req_pool,
         fsm::PrefillSource::kLocal, &coordinator, std::move(tables), /*hit_tokens=*/0,
         fsm::CacheProgress{.access_epoch = first->access_epoch}, /*copy_in_blocks=*/{}, /*load_pairs=*/{},
         /*awaits_result=*/false});
-    ASSERT_TRUE(request.Is<fsm::Prefilling>());
+    REQUIRE(request.Is<fsm::Prefilling>());
 
     LoneRequestRecovery recovery{coordinator, transfers, requests, config, group_ids};
     recovery.StartPlan();
@@ -2411,8 +2528,8 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
         request, cache_progress, request.NumComputedTokens(), kP, /*stream_completed_to_host=*/false,
         PublicationPoint::kChunk, /*allow_state_checkpoint=*/false, /*preserve_source_blocks=*/false,
         /*publish_to_cache=*/true);
-    ASSERT_TRUE(progress.completed_pages);
-    ASSERT_EQ(progress.completed_pages->prefix_hashes.size(), 2u);
+    REQUIRE(progress.completed_pages);
+    REQUIRE(progress.completed_pages->prefix_hashes.size() == 2u);
     const std::vector<GroupDemand> demands =
         MakeGroupDemands(request.BlockTablesRef(), config.cache_groups, GroupDemand{.extent = DenseGrowth{kP}},
                          StateStep{.kind = StateStep::Kind::kKeep});
@@ -2422,14 +2539,14 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
     // and the returned AdmissionOutcome must retain the failed shared shortfall.
     const std::optional<AdmissionOutcome> outcome =
         recovery.AdmitStep(plan, request, staged, demands, progress, /*copy_in_point=*/std::nullopt);
-    ASSERT_TRUE(outcome.has_value());
+    REQUIRE(outcome.has_value());
     const auto* shortfall = std::get_if<AdmissionShortfall>(&*outcome);
-    ASSERT_NE(shortfall, nullptr);
-    EXPECT_EQ(*shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
-    EXPECT_TRUE(recovery.ActedInPlan());
-    EXPECT_EQ(recovery.Compactions(), 0u);
+    REQUIRE(shortfall != nullptr);
+    CHECK(*shortfall == (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    CHECK(recovery.ActedInPlan());
+    CHECK(recovery.Compactions() == 0u);
     for (const std::string& hash : progress.completed_pages->prefix_hashes) {
-        EXPECT_TRUE(
+        CHECK(
             coordinator.GroupPrefixIndex(0).Contains(pool, CacheKey{.group_id = 0, .content_hash = ContentHash{hash}}));
     }
 
@@ -2447,7 +2564,7 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                           /*session_id=*/{}, /*cache_group_id=*/{});
     const auto* peer_admit = std::get_if<AdmissionResult>(&peer_outcome);
-    ASSERT_NE(peer_admit, nullptr);
+    REQUIRE(peer_admit != nullptr);
     requests.back()->Apply(fsm::SchedulePrefillFirstChunkEvent{
         /*tokens_this_round=*/kP, /*reserve_num_tokens_in_next_schedule_event=*/0, &req_pool,
         fsm::PrefillSource::kLocal, &coordinator, std::move(peer_tables), /*hit_tokens=*/0,
@@ -2455,10 +2572,10 @@ TEST(LoneRequestRecoveryTest, AdmitStepPreservesFailedShortfallAcrossZeroGrowthP
         /*awaits_result=*/false});
     recovery.StartPlan();
     StagedCacheProgress peer_staged{request.CacheProgressRef()};
-    EXPECT_FALSE(recovery.AdmitStep(plan, request, peer_staged, demands, RequestProgress{}, std::nullopt).has_value());
-    EXPECT_FALSE(recovery.AdmitFirstChunk(plan, request, coordinator.Prober().ProbePrefix({}), demands, std::nullopt)
-                     .has_value());
-    EXPECT_FALSE(recovery.Restore(request, RetractionImage{}, demands, std::nullopt, first->access_epoch).has_value());
+    CHECK_FALSE(recovery.AdmitStep(plan, request, peer_staged, demands, RequestProgress{}, std::nullopt).has_value());
+    CHECK_FALSE(recovery.AdmitFirstChunk(plan, request, coordinator.Prober().ProbePrefix({}), demands, std::nullopt)
+                    .has_value());
+    CHECK_FALSE(recovery.Restore(request, RetractionImage{}, demands, std::nullopt, first->access_epoch).has_value());
 }
 
 }  // namespace

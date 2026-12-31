@@ -23,7 +23,7 @@
 // token-spanned groups, a StateStep for a State group's two slots, and the
 // reserve each History group holds beyond the tokens it computes.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <cstdint>
 #include <limits>
@@ -48,7 +48,7 @@ CacheGroupConfig Group(const char* id, AttnKind kind) {
     return group;
 }
 
-TEST(MakeGroupDemandsTest, HistoryGroupsTakeThePrototypeAndStateGroupsTheStep) {
+TEST_CASE("MakeGroupDemandsTest.HistoryGroupsTakeThePrototypeAndStateGroupsTheStep") {
     const std::vector<CacheGroupConfig> groups = {
         Group("full", AttnKind::kFull),
         Group("state", AttnKind::kState),
@@ -57,16 +57,19 @@ TEST(MakeGroupDemandsTest, HistoryGroupsTakeThePrototypeAndStateGroupsTheStep) {
     const std::vector<GroupDemand> demands =
         MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{6}, .reserve_tokens = 3},
                          StateStep{StateStep::Kind::kRelease});
-    ASSERT_EQ(demands.size(), 2u);
-    EXPECT_EQ(demands[0].table, &tables[0]);
-    EXPECT_EQ(demands[0].extent, (GroupExtent{DenseGrowth{6}}));
-    EXPECT_EQ(demands[0].reserve_tokens, 3);
-    EXPECT_EQ(demands[1].table, &tables[1]);
-    EXPECT_EQ(demands[1].extent, (GroupExtent{StateStep{StateStep::Kind::kRelease}}));
-    EXPECT_EQ(demands[1].reserve_tokens, 0) << "a State group's slots hold no token reserve";
+    REQUIRE(demands.size() == 2u);
+    CHECK(demands[0].table == &tables[0]);
+    CHECK(demands[0].extent == (GroupExtent{DenseGrowth{6}}));
+    CHECK(demands[0].reserve_tokens == 3);
+    CHECK(demands[1].table == &tables[1]);
+    CHECK(demands[1].extent == (GroupExtent{StateStep{StateStep::Kind::kRelease}}));
+    {
+        INFO("a State group's slots hold no token reserve");
+        CHECK(demands[1].reserve_tokens == 0);
+    }
 }
 
-TEST(ReservePrefillDemandsTest, EachKindHoldsItsOwnShareOfTheRound) {
+TEST_CASE("ReservePrefillDemandsTest.EachKindHoldsItsOwnShareOfTheRound") {
     const std::vector<CacheGroupConfig> groups = {
         Group("full", AttnKind::kFull),
         Group("swa", AttnKind::kSlidingWindow),
@@ -80,12 +83,12 @@ TEST(ReservePrefillDemandsTest, EachKindHoldsItsOwnShareOfTheRound) {
     ReservePrefillDemands(
         demands, groups,
         PrefillReserve{.decode_input_tokens = 2, .completes_prefill = false, .prompt_headroom_tokens = 30});
-    EXPECT_EQ(demands[0].reserve_tokens, 30);
-    EXPECT_EQ(demands[1].reserve_tokens, 0);
-    EXPECT_EQ(demands[2].reserve_tokens, 0);
-    EXPECT_EQ(demands[0].extent, (GroupExtent{DenseGrowth{6}}));
-    EXPECT_EQ(demands[1].extent, (GroupExtent{DenseGrowth{6}}));
-    EXPECT_EQ(demands[2].extent, (GroupExtent{StateStep{StateStep::Kind::kRotate}}));
+    CHECK(demands[0].reserve_tokens == 30);
+    CHECK(demands[1].reserve_tokens == 0);
+    CHECK(demands[2].reserve_tokens == 0);
+    CHECK(demands[0].extent == (GroupExtent{DenseGrowth{6}}));
+    CHECK(demands[1].extent == (GroupExtent{DenseGrowth{6}}));
+    CHECK(demands[2].extent == (GroupExtent{StateStep{StateStep::Kind::kRotate}}));
     // The completing chunk: every History group holds the decode slot; the
     // State group's step costs its fresh slot and nothing beyond.
     demands =
@@ -93,12 +96,12 @@ TEST(ReservePrefillDemandsTest, EachKindHoldsItsOwnShareOfTheRound) {
     ReservePrefillDemands(
         demands, groups,
         PrefillReserve{.decode_input_tokens = 2, .completes_prefill = true, .prompt_headroom_tokens = 0});
-    EXPECT_EQ(demands[0].reserve_tokens, 2);
-    EXPECT_EQ(demands[1].reserve_tokens, 2);
-    EXPECT_EQ(demands[2].reserve_tokens, 0);
+    CHECK(demands[0].reserve_tokens == 2);
+    CHECK(demands[1].reserve_tokens == 2);
+    CHECK(demands[2].reserve_tokens == 0);
 }
 
-TEST(ReservePrefillDemandsTest, SlidingWindowPrepaysUnrecycledGrowthUpToItsLookback) {
+TEST_CASE("ReservePrefillDemandsTest.SlidingWindowPrepaysUnrecycledGrowthUpToItsLookback") {
     // Window 8 and 4-token blocks: a token reads a 7-token lookback, the most
     // growth recycling can fall behind by, and 7 + 4 prompt tokens after the
     // hit slide every hit page out before the first decode.
@@ -126,7 +129,7 @@ TEST(ReservePrefillDemandsTest, SlidingWindowPrepaysUnrecycledGrowthUpToItsLookb
     };
     std::vector<BlockTable> tables(1);
     for (const auto& c : cases) {
-        SCOPED_TRACE(c.name);
+        INFO(c.name);
         const std::vector<CacheGroupConfig> groups = {c.replayable ? replayable : swa};
         std::vector<GroupDemand> demands = MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{6}},
                                                             StateStep{StateStep::Kind::kRotate});
@@ -137,11 +140,11 @@ TEST(ReservePrefillDemandsTest, SlidingWindowPrepaysUnrecycledGrowthUpToItsLookb
                                              .swa_hit_tokens = c.hit_tokens,
                                              .swa_later_chunk_tokens = c.later_chunk_tokens,
                                              .swa_prompt_after_hit_tokens = c.prompt_after_hit_tokens});
-        EXPECT_EQ(demands[0].reserve_tokens, c.expected);
+        CHECK(demands[0].reserve_tokens == c.expected);
     }
 }
 
-TEST(ReservePrefillDemandsTest, AWindowNearInt32MaxStillCountsTheHit) {
+TEST_CASE("ReservePrefillDemandsTest.AWindowNearInt32MaxStillCountsTheHit") {
     // Its lookback plus a block passes INT32_MAX; the prompt's 10 tokens
     // after the hit are far short of it, so the hit counts toward the prepay.
     CacheGroupConfig swa = Group("swa", AttnKind::kSlidingWindow);
@@ -156,10 +159,10 @@ TEST(ReservePrefillDemandsTest, AWindowNearInt32MaxStillCountsTheHit) {
                                          .prompt_headroom_tokens = 30,
                                          .swa_hit_tokens = 20,
                                          .swa_prompt_after_hit_tokens = 10});
-    EXPECT_EQ(demands[0].reserve_tokens, 20);
+    CHECK(demands[0].reserve_tokens == 20);
 }
 
-TEST(ShapeReplayablePrefillDemandsTest, ShapesOnlyReplayableGroupsPastExistingTable) {
+TEST_CASE("ShapeReplayablePrefillDemandsTest.ShapesOnlyReplayableGroupsPastExistingTable") {
     CacheGroupConfig full = Group("full", AttnKind::kFull);
     CacheGroupConfig swa = Group("swa", AttnKind::kSlidingWindow);
     CacheGroupConfig replayable = Group("replayable", AttnKind::kSlidingWindow);
@@ -172,17 +175,17 @@ TEST(ShapeReplayablePrefillDemandsTest, ShapesOnlyReplayableGroupsPastExistingTa
     std::vector<GroupDemand> demands =
         MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{20}}, StateStep{StateStep::Kind::kRotate});
     ShapeReplayablePrefillDemands(demands, groups, 20);
-    EXPECT_EQ(demands[0].extent, (GroupExtent{DenseGrowth{20}}));
-    EXPECT_EQ(demands[1].extent, (GroupExtent{DenseGrowth{20}}));
-    EXPECT_EQ(demands[2].extent, (GroupExtent{SparseSuffix{.extent_tokens = 20, .first_block = 3, .head_blocks = 0}}));
-    EXPECT_EQ(demands[3].extent, (GroupExtent{StateStep{StateStep::Kind::kRotate}}));
+    CHECK(demands[0].extent == (GroupExtent{DenseGrowth{20}}));
+    CHECK(demands[1].extent == (GroupExtent{DenseGrowth{20}}));
+    CHECK(demands[2].extent == (GroupExtent{SparseSuffix{.extent_tokens = 20, .first_block = 3, .head_blocks = 0}}));
+    CHECK(demands[3].extent == (GroupExtent{StateStep{StateStep::Kind::kRotate}}));
 
     // When the suffix starts at block 0 (extent=10 -> retained [3, 10), first_block=0 == NumBlocks),
     // the demand stays dense so ReplayedDemands / dense placement handle it without overlap.
     demands =
         MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{10}}, StateStep{StateStep::Kind::kRotate});
     ShapeReplayablePrefillDemands(demands, groups, 10);
-    EXPECT_EQ(demands[2].extent, (GroupExtent{DenseGrowth{10}}));
+    CHECK(demands[2].extent == (GroupExtent{DenseGrowth{10}}));
 }
 
 }  // namespace

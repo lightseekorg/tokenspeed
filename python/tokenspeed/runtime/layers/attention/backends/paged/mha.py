@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.mha import (
+    OwnerHeads,
     mha_decode_schedule,
     mha_decode_takes_schedule,
     mha_decode_with_kvcache,
@@ -274,6 +275,16 @@ class MHAAttnBackend(PagedAttentionBackend):
     def reads_fp8_kv_scales(self, layer: PagedAttention) -> bool:
         # Both reads hand them to the kernel (_fp8_scale_kwargs).
         return True
+
+    def can_prepare_cached_extend(self, layer: PagedAttention) -> bool:
+        # Only the dense cached-prefix arm consumes no live K/V rows.
+        metadata = self.forward_extend_metadata
+        return (
+            type(self) is MHAAttnBackend
+            and metadata is not None
+            and not metadata.is_mixed
+            and (metadata.max_extend_prefix_len > 0 or is_warming_up())
+        )
 
     def decode_kv_view(
         self, layer: PagedAttention, token_to_kv_pool
@@ -931,8 +942,8 @@ class MHAAttnBackend(PagedAttentionBackend):
     def forward_extend(
         self,
         q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
         layer: PagedAttention,
         out_cache_loc: torch.Tensor,
         token_to_kv_pool,
@@ -940,12 +951,10 @@ class MHAAttnBackend(PagedAttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         assert layer.qk_head_dim == layer.v_head_dim
-        assert k is not None and v is not None
-
+        if k is None or v is None:
+            assert k is None and v is None and self.can_prepare_cached_extend(layer)
+            assert self.forward_extend_metadata.max_extend_prefix_len > 0
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
-        k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
-        v = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
-
         metadata = self.forward_extend_metadata
         sinks = kwargs.get("sinks")
         plan = self.plan(
@@ -970,9 +979,25 @@ class MHAAttnBackend(PagedAttentionBackend):
                 # cached-prefix kernel a later prefix-cache hit runs. Run that
                 # too, on the same rows, so it compiles its variants now; its
                 # output is not used.
-                self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+                self._forward_extend(
+                    q,
+                    layer,
+                    token_to_kv_pool,
+                    metadata,
+                    sinks,
+                    owner_heads=kwargs.get("owner_heads"),
+                )
+            k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
+            v = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
             return self._forward_prefill(q, k, v, layer, metadata, sinks)
-        return self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+        return self._forward_extend(
+            q,
+            layer,
+            token_to_kv_pool,
+            metadata,
+            sinks,
+            owner_heads=None if metadata.is_mixed else kwargs.get("owner_heads"),
+        )
 
     def _forward_mixed(
         self,
@@ -1056,6 +1081,8 @@ class MHAAttnBackend(PagedAttentionBackend):
         token_to_kv_pool,
         metadata: MHAExtendMetadata,
         sinks: torch.Tensor | None,
+        *,
+        owner_heads: OwnerHeads | None = None,
     ) -> torch.Tensor:
         (q,) = _slice_extend_inputs(metadata, q)
 
@@ -1084,8 +1111,11 @@ class MHAAttnBackend(PagedAttentionBackend):
             logit_cap=layer.logit_cap,
             sinks=sinks,
             solution=self.kernel_solution,
+            owner_heads=owner_heads,
             **scale_kwargs,
         )
+        if owner_heads is not None and output is owner_heads.output:
+            return output
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     # ------------------------------------------------------------------

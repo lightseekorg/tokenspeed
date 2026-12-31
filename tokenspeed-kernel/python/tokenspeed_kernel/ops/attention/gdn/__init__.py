@@ -2209,6 +2209,11 @@ def gdn_retained_round(
     state_dtype: torch.dtype,
     verify_width: int,
     taps: int,
+    fold_stream: torch.cuda.Stream | None = None,
+    fold_ready_event: torch.cuda.Event | None = None,
+    fold_done_event: torch.cuda.Event | None = None,
+    round_scratch: torch.Tensor | None = None,
+    round_count: torch.Tensor | None = None,
 ) -> None:
     """Prepare or commit a retained round across layers.
 
@@ -2249,6 +2254,11 @@ def gdn_retained_round(
         state_dtype=state_dtype,
         verify_width=verify_width,
         taps=taps,
+        fold_stream=fold_stream,
+        fold_ready_event=fold_ready_event,
+        fold_done_event=fold_done_event,
+        round_scratch=round_scratch,
+        round_count=round_count,
     )
 
 

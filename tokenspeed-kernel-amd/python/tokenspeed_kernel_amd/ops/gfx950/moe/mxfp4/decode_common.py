@@ -187,6 +187,7 @@ def _direct_mxfp4_load_tile(
     BLOCK_K_PACKED: gl.constexpr,
     BLOCK_K_SCALE: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
+    PAIR_SCALES: gl.constexpr,
 ):
     """Load one direct MXFP4xMXFP4 K tile into MFMA operand layouts."""
     a, a_scale = _direct_mxfp4_load_activation_tile(
@@ -226,6 +227,7 @@ def _direct_mxfp4_load_tile(
         BLOCK_K_PACKED,
         BLOCK_K_SCALE,
         STREAM_WEIGHTS,
+        PAIR_SCALES,
     )
     return a, b, a_scale, b_scale
 
@@ -250,6 +252,7 @@ def _direct_mxfp4_load_weight_tile(
     BLOCK_K_PACKED: gl.constexpr,
     BLOCK_K_SCALE: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
+    PAIR_SCALES: gl.constexpr,
 ):
     """Load one K tile of the gdot128-shuffled weight and its scales."""
     k_pack_b = kt * BLOCK_K_PACKED + bk
@@ -273,12 +276,41 @@ def _direct_mxfp4_load_weight_tile(
         # route and keeps them cached for its other routes.
         cache=".cs" if STREAM_WEIGHTS else None,
     )
-    b_scale = gl.amd.cdna4.buffer_load(
-        ptr=w_scale_ptr,
-        offsets=b_scale_off.to(gl.int32),
-        mask=(n_cols_s < N_DIM) & (k_scale_b < (K_DIM // 32)),
-        other=127,
-    )
+    if PAIR_SCALES:
+        # A 256-wide K tile contains two 128-wide MFMA steps. Load the
+        # first step's four scale columns and their partners at byte +2.
+        gl.static_assert(BLOCK_K_SCALE == 8)
+        BLOCK_N: gl.constexpr = n_cols_s.shape[0]
+        pair_layout: gl.constexpr = _direct_mxfp4_mfma_layouts(
+            16, BLOCK_N, 4, gl.num_warps()
+        )[4]
+        rows = gl.convert_layout(
+            n_cols_s.reshape((BLOCK_N,)), gl.SliceLayout(1, pair_layout)
+        )
+        cols = gl.arange(0, 4, layout=gl.SliceLayout(0, pair_layout))
+        offsets = _cdna4_swizzled_mxfp4_scale_offset(
+            s_expert_off, rows[:, None], kt * 8 + cols[None, :], stride_slin, stride_snb
+        ).to(gl.int32)
+        words = gl.amd.cdna4.buffer_load(
+            ptr=w_scale_ptr.to(gl.pointer_type(gl.uint32), bitcast=True),
+            offsets=offsets // 4,
+        )
+        # Align both scales with one variable shift. The second is now
+        # always in byte 2, so its shift is constant.
+        words = words >> ((offsets % 4) * 8)
+        pairs = gl.join(words.to(gl.uint8), (words >> 16).to(gl.uint8))
+        # [N, 4, 2] -> [N, 2, 4] restores K order before the scaled MFMA.
+        scales = gl.permute(pairs, [0, 2, 1])
+        b_scale = gl.convert_layout(
+            scales.reshape((BLOCK_N, 8)), b_scale_off.type.layout
+        )
+    else:
+        b_scale = gl.amd.cdna4.buffer_load(
+            ptr=w_scale_ptr,
+            offsets=b_scale_off.to(gl.int32),
+            mask=(n_cols_s < N_DIM) & (k_scale_b < (K_DIM // 32)),
+            other=127,
+        )
     return b, b_scale
 
 
@@ -372,6 +404,7 @@ def _direct_mxfp4_k_loop(
     BLOCK_K_SCALE: gl.constexpr,
     PREFETCH_TILES: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
+    PAIR_SCALES: gl.constexpr,
 ):
     """Accumulate every K tile in order into ``acc``.
 
@@ -407,6 +440,7 @@ def _direct_mxfp4_k_loop(
                     BLOCK_K_PACKED,
                     BLOCK_K_SCALE,
                     STREAM_WEIGHTS,
+                    PAIR_SCALES,
                 ),
             )
         activations = ()
@@ -453,6 +487,7 @@ def _direct_mxfp4_k_loop(
                         BLOCK_K_PACKED,
                         BLOCK_K_SCALE,
                         STREAM_WEIGHTS,
+                        PAIR_SCALES,
                     ),
                 )
                 activations = activations + (
@@ -513,6 +548,7 @@ def _direct_mxfp4_k_loop(
             BLOCK_K_PACKED,
             BLOCK_K_SCALE,
             STREAM_WEIGHTS,
+            PAIR_SCALES,
         )
         for kt in range(0, NUM_KT - 1):
             next_a, next_b, next_a_scale, next_b_scale = _direct_mxfp4_load_tile(
@@ -545,6 +581,7 @@ def _direct_mxfp4_k_loop(
                 BLOCK_K_PACKED,
                 BLOCK_K_SCALE,
                 STREAM_WEIGHTS,
+                PAIR_SCALES,
             )
             acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
             a, b, a_scale, b_scale = next_a, next_b, next_a_scale, next_b_scale
@@ -581,6 +618,7 @@ def _direct_mxfp4_k_loop(
                 BLOCK_K_PACKED,
                 BLOCK_K_SCALE,
                 STREAM_WEIGHTS,
+                PAIR_SCALES,
             )
             acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
     return acc
@@ -625,12 +663,73 @@ def _route_groups_from_ids(
 
 
 @gluon.jit
+def _packed_route_members(
+    route_expert,
+    expert,
+    part,
+    count,
+    BLOCK_M: gl.constexpr,
+    member_layout: gl.constexpr,
+):
+    """Find each member by searching at most 64 runs of 16 consecutive routes."""
+    ROUTE_BLOCK: gl.constexpr = route_expert.shape[0]
+    layout: gl.constexpr = _route_layout(gl.num_warps())
+    # Each run has at most sixteen slots. Add a high count per hit,
+    # keeping the hit mask in the low 16 bits. The scan is over runs.
+    RUN: gl.constexpr = 16
+    RUNS: gl.constexpr = ROUTE_BLOCK // RUN
+    gl.static_assert(
+        ROUTE_BLOCK % RUN == 0 and RUNS <= 64,
+        "packed lookup needs complete 16-slot runs and a single-subgroup scan",
+    )
+    route = gl.arange(0, ROUTE_BLOCK, layout=layout)
+    tag = 65536 + (1 << (route % RUN))
+    hits = gl.where(route_expert == expert, tag, 0)
+    runs = gl.sum(hits.reshape((RUNS, RUN)), 1)
+    runs = gl.convert_layout(runs, layout)
+    number = runs >> 16
+    begin = gl.cumsum(number, 0) - number
+    cols: gl.constexpr = gl.SliceLayout(0, member_layout)
+    rows: gl.constexpr = gl.SliceLayout(1, member_layout)
+    member = gl.arange(0, BLOCK_M, layout=rows)
+    target = part * BLOCK_M + gl.where(member < count, member, 0)
+    begin = gl.convert_layout(begin, cols)
+    number = gl.convert_layout(number, cols)
+    run = gl.arange(0, RUNS, layout=cols)
+    bits = gl.convert_layout(runs & 65535, cols)
+    offset = target[:, None] - begin[None, :]
+    # One run contains the requested match. Its ordinal fits in 4 bits.
+    key = gl.sum(
+        gl.where(
+            (offset >= 0) & (offset < number[None, :]),
+            ((run << 20) | bits)[None, :] | ((offset & 15) << 16),
+            0,
+        ),
+        1,
+    )
+    key = gl.convert_layout(key, layout)
+    mask = key & 65535
+    nth = (key >> 16) & 15
+    chosen = (key >> 20) * RUN
+    # Binary selection preserves route order, including repeated IDs.
+    for i in gl.static_range(4):
+        low = RUN >> (i + 1)
+        nlow = gl.extra.libdevice.popc((mask & ((1 << low) - 1)).to(gl.int32))
+        right = nth >= nlow
+        chosen = gl.where(right, chosen + low, chosen)
+        mask = gl.where(right, mask >> low, mask)
+        nth = gl.where(right, nth - nlow, nth)
+    return chosen
+
+
+@gluon.jit
 def _group_routes(
     route_expert,
     counts,
     first_group,
     group,
     BLOCK_M: gl.constexpr,
+    PACK_MEMBERS: gl.constexpr,
 ):
     """Return one group's local expert, route count, and padded routes.
 
@@ -652,16 +751,24 @@ def _group_routes(
     count = gl.minimum(
         gl.sum(gl.where(in_group, counts, 0), 0) - part * BLOCK_M, BLOCK_M
     )
-    selected = (route_expert == expert).to(gl.int32)
-    # Each selected route's position in the group; routes of other experts
-    # and of the expert's other groups fall outside [0, BLOCK_M).
-    rank = gl.where(
-        selected != 0, gl.cumsum(selected, 0) - selected - part * BLOCK_M, BLOCK_M
-    )
-    route = gl.arange(0, ROUTE_BLOCK, layout=layout)
-    first = gl.min(gl.where(rank == 0, route, ROUTE_BLOCK), 0)
-    rank = gl.convert_layout(rank, gl.SliceLayout(0, member_layout))[None, :]
-    route = gl.arange(0, ROUTE_BLOCK, layout=gl.SliceLayout(0, member_layout))[None, :]
-    row = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, member_layout))
-    routes = gl.sum(gl.where(rank == row[:, None], route, 0), 1)
-    return expert, count, gl.where(row < count, routes, first)
+    if PACK_MEMBERS:
+        routes = _packed_route_members(
+            route_expert, expert, part, count, BLOCK_M, member_layout
+        )
+    else:
+        selected = (route_expert == expert).to(gl.int32)
+        # Each selected route's position in the group; routes of other experts
+        # and of the expert's other groups fall outside [0, BLOCK_M).
+        rank = gl.where(
+            selected != 0, gl.cumsum(selected, 0) - selected - part * BLOCK_M, BLOCK_M
+        )
+        route = gl.arange(0, ROUTE_BLOCK, layout=layout)
+        first = gl.min(gl.where(rank == 0, route, ROUTE_BLOCK), 0)
+        rank = gl.convert_layout(rank, gl.SliceLayout(0, member_layout))[None, :]
+        route = gl.arange(0, ROUTE_BLOCK, layout=gl.SliceLayout(0, member_layout))[
+            None, :
+        ]
+        row = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, member_layout))
+        routes = gl.sum(gl.where(rank == row[:, None], route, 0), 1)
+        routes = gl.where(row < count, routes, first)
+    return expert, count, routes

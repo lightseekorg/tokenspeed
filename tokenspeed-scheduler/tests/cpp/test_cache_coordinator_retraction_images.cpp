@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "parameterized_test.h"
+#include <array>
 #include "cache_coordinator_test_fixture.h"
 
 #include <functional>
@@ -44,7 +46,7 @@ namespace {
 // copy-in block it held for it; its restore reserves it again, in the bucket
 // of the rebuilt block of the partial page [4, 5). The copy-in fills that
 // block whole, so the plan zeroes none of it.
-TEST(RetractionImageTest, ARestoreReservesTheCopyInBlockOfThePointItResumesAt) {
+TEST_CASE("RetractionImageTest.ARestoreReservesTheCopyInBlockOfThePointItResumesAt") {
     BlockPool pool(4, {4});
     BlockPool host_pool(4, {4});
     BlockPool snapshot_pool(4, {4});
@@ -57,9 +59,9 @@ TEST(RetractionImageTest, ARestoreReservesTheCopyInBlockOfThePointItResumesAt) {
                         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
                         /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/5));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/5));
     auto image = coordinator.TakeImage(tables, /*num_tokens=*/5, NoHostSlots(1));
-    ASSERT_TRUE(image);
+    REQUIRE(image);
     image->store_pairs.clear();
     coordinator.Free(tables);
 
@@ -68,13 +70,13 @@ TEST(RetractionImageTest, ARestoreReservesTheCopyInBlockOfThePointItResumesAt) {
     const AdmissionOutcome outcome = coordinator.Restore(image->image, demands, CopyInPoint{.tokens = 5},
                                                          CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
     const auto* restore = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->copy_in_blocks.size(), 1u);
-    ASSERT_EQ(restore->copy_in_blocks[0].size(), 1u);
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->copy_in_blocks.size() == 1u);
+    REQUIRE(restore->copy_in_blocks[0].size() == 1u);
     const GroupAllocator& allocator = coordinator.Allocator(0);
     const CacheBlockRef& copy_in = restore->copy_in_blocks[0].front();
-    EXPECT_EQ(allocator.BucketOf(copy_in->Location()), allocator.BucketOf(restored[0].Blocks()[2]->Location()));
-    EXPECT_EQ(std::ranges::count(restore->new_page_ids[0], allocator.ResolveCacheBlockId(*copy_in)), 0);
+    CHECK(allocator.BucketOf(copy_in->Location()) == allocator.BucketOf(restored[0].Blocks()[2]->Location()));
+    CHECK(std::ranges::count(restore->new_page_ids[0], allocator.ResolveCacheBlockId(*copy_in)) == 0);
     coordinator.Free(restored);
 }
 
@@ -83,7 +85,7 @@ TEST(RetractionImageTest, ARestoreReservesTheCopyInBlockOfThePointItResumesAt) {
 // prompt end's partial page [4, 5) is part of the restore's growth, so the
 // restore reserves its copy-in block beside it, as the first admission did,
 // the two in one bucket.
-TEST(RetractionImageTest, AMidPromptRestoreReservesTheCopyInBlockOfTheBlockItGrows) {
+TEST_CASE("RetractionImageTest.AMidPromptRestoreReservesTheCopyInBlockOfTheBlockItGrows") {
     BlockPool pool(4, {4});
     BlockPool host_pool(4, {4});
     BlockPool snapshot_pool(4, {4});
@@ -96,12 +98,12 @@ TEST(RetractionImageTest, AMidPromptRestoreReservesTheCopyInBlockOfTheBlockItGro
                         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
                         /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/2));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/2));
     auto image = coordinator.TakeImage(tables, /*num_tokens=*/2, NoHostSlots(1));
-    ASSERT_TRUE(image);
+    REQUIRE(image);
     image->store_pairs.clear();
     coordinator.Free(tables);
-    ASSERT_EQ(image->image.tables[0].num_blocks, 1);
+    REQUIRE(image->image.tables[0].num_blocks == 1);
 
     // The rest of the prompt and its decode slot: four tokens, two blocks.
     std::vector<BlockTable> restored(1);
@@ -109,21 +111,26 @@ TEST(RetractionImageTest, AMidPromptRestoreReservesTheCopyInBlockOfTheBlockItGro
     const AdmissionOutcome outcome = coordinator.Restore(image->image, demands, CopyInPoint{.tokens = 5},
                                                          CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
     const auto* restore = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restored[0].NumBlocks(), 3);
-    ASSERT_EQ(restore->copy_in_blocks.size(), 1u);
-    ASSERT_EQ(restore->copy_in_blocks[0].size(), 1u);
+    REQUIRE(restore != nullptr);
+    REQUIRE(restored[0].NumBlocks() == 3);
+    REQUIRE(restore->copy_in_blocks.size() == 1u);
+    REQUIRE(restore->copy_in_blocks[0].size() == 1u);
     const GroupAllocator& allocator = coordinator.Allocator(0);
     const CacheBlockRef& copy_in = restore->copy_in_blocks[0].front();
-    ASSERT_TRUE(copy_in);
-    EXPECT_EQ(allocator.BucketOf(copy_in->Location()), allocator.BucketOf(restored[0].Blocks()[2]->Location()));
-    EXPECT_EQ(restore->new_page_ids[0].size(), 2u) << "the grown blocks are zeroed";
-    EXPECT_EQ(std::ranges::count(restore->new_page_ids[0], allocator.ResolveCacheBlockId(*copy_in)), 0)
-        << "the copy-in fills its block whole";
+    REQUIRE(copy_in);
+    CHECK(allocator.BucketOf(copy_in->Location()) == allocator.BucketOf(restored[0].Blocks()[2]->Location()));
+    {
+        INFO("the grown blocks are zeroed");
+        CHECK(restore->new_page_ids[0].size() == 2u);
+    }
+    {
+        INFO("the copy-in fills its block whole");
+        CHECK(std::ranges::count(restore->new_page_ids[0], allocator.ResolveCacheBlockId(*copy_in)) == 0);
+    }
     coordinator.Free(restored);
 }
 
-TEST(RetractionImageTest, PublishedSlotsRideHostCacheAndRestoreAsKeyedLoads) {
+TEST_CASE("RetractionImageTest.PublishedSlotsRideHostCacheAndRestoreAsKeyedLoads") {
     BlockPool pool(8, {1});
     BlockPool host_pool(8, {1});
     BlockPool snapshot_pool(8, {1});
@@ -134,26 +141,26 @@ TEST(RetractionImageTest, PublishedSlotsRideHostCacheAndRestoreAsKeyedLoads) {
         specs, 2, pool, /*enable_l3_storage=*/false, &host_pool, /*disk_pool=*/nullptr, &snapshot_pool,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/5));  // 3 blocks: two full pages + a tail
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/5));  // 3 blocks: two full pages + a tail
     const std::vector<std::string> hashes{"h0", "h1"};
     CacheFullBlocksForTest(coordinator, tables, hashes);
 
     // The two published pages name their keys; the unaligned tail does not.
     auto published = coordinator.PublishedDataSlots(tables, /*num_tokens=*/5);
-    ASSERT_EQ(published.size(), 1u);
-    ASSERT_EQ(published[0].size(), 2u);
-    EXPECT_EQ(published[0][0].slot_index, 0);
-    EXPECT_EQ(published[0][0].key, Key("h0", 0));
-    EXPECT_EQ(published[0][1].slot_index, 1);
-    EXPECT_EQ(published[0][1].key, Key("h1", 0));
-    EXPECT_EQ(published[0][0].block, tables[0].Blocks()[0]);
+    REQUIRE(published.size() == 1u);
+    REQUIRE(published[0].size() == 2u);
+    CHECK(published[0][0].slot_index == 0);
+    CHECK(published[0][0].key == Key("h0", 0));
+    CHECK(published[0][1].slot_index == 1);
+    CHECK(published[0][1].key == Key("h1", 0));
+    CHECK(published[0][0].block == tables[0].Blocks()[0]);
 
     // The transfer manager swaps the Host L2 block in for each published slot
     // (here: one already cached on Host, one freshly allocated for the store).
     // (as StartRetractionStores does: the published slot with its Host block
     // swapped in, keeping how the Device entry was published)
-    EXPECT_EQ(published[0][0].logical_block_index, 0);
-    EXPECT_EQ(published[0][1].logical_block_index, 1);
+    CHECK(published[0][0].logical_block_index == 0);
+    CHECK(published[0][1].logical_block_index == 1);
     std::vector<std::vector<ImageSlot>> host_slots(1);
     CacheBlockRef warm = coordinator.Host().AcquireHostBlock(0, /*bucket=*/0);
     coordinator.Host().CacheHostBlock(warm, Key("h0", 0), std::nullopt);
@@ -164,16 +171,19 @@ TEST(RetractionImageTest, PublishedSlotsRideHostCacheAndRestoreAsKeyedLoads) {
     host_slots[0][1].block = fresh;
 
     auto image = coordinator.TakeImage(tables, /*num_tokens=*/5, host_slots);
-    ASSERT_TRUE(image);
-    ASSERT_EQ(image->image.tables[0].slots.size(), 3u);
-    EXPECT_TRUE(image->image.tables[0].slots[0].InHostCache());
-    EXPECT_TRUE(image->image.tables[0].slots[1].InHostCache());
-    EXPECT_FALSE(image->image.tables[0].slots[2].InHostCache());
-    EXPECT_EQ(image->image.tables[0].slots[2].slot_index, 2);
-    ASSERT_EQ(image->store_pairs.size(), 1u) << "only the tail page is copied to the snapshot pool";
-    EXPECT_EQ(image->store_pairs[0].source, tables[0].Blocks()[2]);
-    EXPECT_EQ(snapshot_pool.NumEmptyLcmBlocks(), 7);
-    EXPECT_EQ(image->image.tables[0].available_tokens, 1);
+    REQUIRE(image);
+    REQUIRE(image->image.tables[0].slots.size() == 3u);
+    CHECK(image->image.tables[0].slots[0].InHostCache());
+    CHECK(image->image.tables[0].slots[1].InHostCache());
+    CHECK_FALSE(image->image.tables[0].slots[2].InHostCache());
+    CHECK(image->image.tables[0].slots[2].slot_index == 2);
+    {
+        INFO("only the tail page is copied to the snapshot pool");
+        REQUIRE(image->store_pairs.size() == 1u);
+    }
+    CHECK(image->store_pairs[0].source == tables[0].Blocks()[2]);
+    CHECK(snapshot_pool.NumEmptyLcmBlocks() == 7);
+    CHECK(image->image.tables[0].available_tokens == 1);
 
     // Publish the store's destination as its ACK would, then free the victim
     // (the store pairs and the published-slot listing hold Device refs only
@@ -184,50 +194,62 @@ TEST(RetractionImageTest, PublishedSlotsRideHostCacheAndRestoreAsKeyedLoads) {
     image->store_pairs.clear();
     published.clear();
     coordinator.Free(tables);
-    EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 2) << "the image pins its Host L2 entries";
+    {
+        INFO("the image pins its Host L2 entries");
+        CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 2);
+    }
     // The victim's published Device blocks are gone from the Device index too,
     // so the restore must copy the published slots back from Host L2.
-    ASSERT_TRUE(coordinator.ClearDeviceCache());
+    REQUIRE(coordinator.ClearDeviceCache());
 
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 1}};
     auto restore = RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1);
-    ASSERT_TRUE(restore);
-    EXPECT_EQ(restored[0].NumBlocks(), 3);
-    EXPECT_EQ(restored[0].AvailableTokens(), 1);
-    EXPECT_TRUE(restore->new_page_ids[0].empty()) << "the copies fill every rebuilt page; the reserve fits the tail";
-    ASSERT_EQ(restore->load_pairs.size(), 2u);
-    EXPECT_EQ(restore->load_pairs[0].key, Key("h0", 0));
-    EXPECT_EQ(restore->load_pairs[1].key, Key("h1", 0));
-    EXPECT_TRUE(restore->load_pairs[0].source.IsOwnedBy(host_pool));
-    EXPECT_EQ(restore->load_pairs[0].destination, restored[0].Blocks()[0]);
+    REQUIRE(restore);
+    CHECK(restored[0].NumBlocks() == 3);
+    CHECK(restored[0].AvailableTokens() == 1);
+    {
+        INFO("the copies fill every rebuilt page; the reserve fits the tail");
+        CHECK(restore->new_page_ids[0].empty());
+    }
+    REQUIRE(restore->load_pairs.size() == 2u);
+    CHECK(restore->load_pairs[0].key == Key("h0", 0));
+    CHECK(restore->load_pairs[1].key == Key("h1", 0));
+    CHECK(restore->load_pairs[0].source.IsOwnedBy(host_pool));
+    CHECK(restore->load_pairs[0].destination == restored[0].Blocks()[0]);
     // The rows carry how the entries were published before the retraction,
     // and the ACK's republication keeps that metadata.
-    EXPECT_EQ(restore->load_pairs[0].logical_block_index, 0);
-    EXPECT_EQ(restore->load_pairs[1].logical_block_index, 1);
-    EXPECT_EQ(restore->load_pairs[1].boundary_kind, CacheBoundaryKind::kChunk);
+    CHECK(restore->load_pairs[0].logical_block_index == 0);
+    CHECK(restore->load_pairs[1].logical_block_index == 1);
+    CHECK(restore->load_pairs[1].boundary_kind == CacheBoundaryKind::kChunk);
     coordinator.CacheDeviceBlock(restore->load_pairs[1].destination, restore->load_pairs[1].key,
                                  restore->load_pairs[1].logical_block_index, restore->load_pairs[1].boundary_kind,
                                  /*access_epoch=*/1);
     const auto republished = coordinator.GroupPrefixIndex(0).MetadataFor(pool, restored[0].Blocks()[1]->Location());
-    ASSERT_TRUE(republished);
-    EXPECT_EQ(republished->eviction.logical_block_index, 1);
-    EXPECT_EQ(republished->eviction.boundary_kind, CacheBoundaryKind::kChunk);
-    ASSERT_EQ(restore->snapshot_pairs.size(), 1u);
-    EXPECT_TRUE(restore->snapshot_pairs[0].key.content_hash.empty());
-    EXPECT_TRUE(restore->snapshot_pairs[0].source.IsOwnedBy(snapshot_pool));
-    EXPECT_EQ(restore->snapshot_pairs[0].destination, restored[0].Blocks()[2]);
+    REQUIRE(republished);
+    CHECK(republished->eviction.logical_block_index == 1);
+    CHECK(republished->eviction.boundary_kind == CacheBoundaryKind::kChunk);
+    REQUIRE(restore->snapshot_pairs.size() == 1u);
+    CHECK(restore->snapshot_pairs[0].key.content_hash.empty());
+    CHECK(restore->snapshot_pairs[0].source.IsOwnedBy(snapshot_pool));
+    CHECK(restore->snapshot_pairs[0].destination == restored[0].Blocks()[2]);
 
     coordinator.Free(restored);
     restore.reset();  // the copy pairs pin both ends until the runtime's ACK
     host_slots.clear();
     image.reset();
-    EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 0) << "dropping the image unpins the Host entries";
-    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 2) << "they stay cached for ordinary reuse";
-    EXPECT_EQ(snapshot_pool.NumEmptyLcmBlocks(), 8);
+    {
+        INFO("dropping the image unpins the Host entries");
+        CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 0);
+    }
+    {
+        INFO("they stay cached for ordinary reuse");
+        CHECK(coordinator.Host().NumHostCachedBlocks() == 2);
+    }
+    CHECK(snapshot_pool.NumEmptyLcmBlocks() == 8);
 }
 
-TEST(RetractionImageTest, SnapshotRefusesWithoutMutationWhenThePoolCannotHoldTheImage) {
+TEST_CASE("RetractionImageTest.SnapshotRefusesWithoutMutationWhenThePoolCannotHoldTheImage") {
     BlockPool pool(8, {1, 1});
     BlockPool snapshot_pool(3, {1, 1});
     const std::vector<CacheGroupSpec> specs{
@@ -239,21 +261,30 @@ TEST(RetractionImageTest, SnapshotRefusesWithoutMutationWhenThePoolCannotHoldThe
                                                    /*stream_device_cache_to_host=*/false,
                                                    /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));  // 2 + 2 blocks > 3 snapshot parents
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));  // 2 + 2 blocks > 3 snapshot parents
     CacheBlockRef pinned = snapshot_pool.AcquireBlock(0);
-    ASSERT_TRUE(pinned);
+    REQUIRE(pinned);
 
-    EXPECT_FALSE(coordinator.TakeImage(tables, /*num_tokens=*/4, NoHostSlots(2)));
-    EXPECT_EQ(snapshot_pool.NumEmptyLcmBlocks(), 2) << "the first group's blocks were not taken for a failing image";
-    EXPECT_EQ(snapshot_pool.NumOccupiedSlots(), 1);
+    CHECK_FALSE(coordinator.TakeImage(tables, /*num_tokens=*/4, NoHostSlots(2)));
+    {
+        INFO("the first group's blocks were not taken for a failing image");
+        CHECK(snapshot_pool.NumEmptyLcmBlocks() == 2);
+    }
+    CHECK(snapshot_pool.NumOccupiedSlots() == 1);
 
     pinned.reset();
-    EXPECT_FALSE(coordinator.TakeImage(tables, /*num_tokens=*/4, NoHostSlots(2))) << "4 blocks never fit 3 parents";
-    EXPECT_TRUE(coordinator.TakeImage(tables, /*num_tokens=*/2, NoHostSlots(2))) << "1 + 1 blocks do";
+    {
+        INFO("4 blocks never fit 3 parents");
+        CHECK_FALSE(coordinator.TakeImage(tables, /*num_tokens=*/4, NoHostSlots(2)));
+    }
+    {
+        INFO("1 + 1 blocks do");
+        CHECK(coordinator.TakeImage(tables, /*num_tokens=*/2, NoHostSlots(2)));
+    }
     coordinator.Free(tables);
 }
 
-TEST(RetractionImageTest, SnapshotIsRefusedWithoutASnapshotPool) {
+TEST_CASE("RetractionImageTest.SnapshotIsRefusedWithoutASnapshotPool") {
     BlockPool pool(8, {1});
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
@@ -264,13 +295,13 @@ TEST(RetractionImageTest, SnapshotIsRefusedWithoutASnapshotPool) {
                         /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
-    EXPECT_FALSE(coordinator.HasSnapshotPool());
-    EXPECT_FALSE(coordinator.TakeImage(tables, /*num_tokens=*/4, NoHostSlots(1)));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    CHECK_FALSE(coordinator.HasSnapshotPool());
+    CHECK_FALSE(coordinator.TakeImage(tables, /*num_tokens=*/4, NoHostSlots(1)));
     coordinator.Free(tables);
 }
 
-TEST(RetractionImageTest, RestoreEvictsCacheOnlyBlocksAndFailsCleanlyWhenPinned) {
+TEST_CASE("RetractionImageTest.RestoreEvictsCacheOnlyBlocksAndFailsCleanlyWhenPinned") {
     BlockPool pool(4, {1});
     BlockPool snapshot_pool(8, {1});
     const std::vector<CacheGroupSpec> specs{
@@ -281,9 +312,9 @@ TEST(RetractionImageTest, RestoreEvictsCacheOnlyBlocksAndFailsCleanlyWhenPinned)
                                                    /*stream_device_cache_to_host=*/false,
                                                    /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));  // 3 of 4 Device parents
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));  // 3 of 4 Device parents
     auto image = coordinator.TakeImage(tables, /*num_tokens=*/6, NoHostSlots(1));
-    ASSERT_TRUE(image);
+    REQUIRE(image);
     image->store_pairs.clear();  // resolved into the wire op; the Device sources are released
     coordinator.Free(tables);
 
@@ -292,29 +323,43 @@ TEST(RetractionImageTest, RestoreEvictsCacheOnlyBlocksAndFailsCleanlyWhenPinned)
     for (std::int32_t i = 0; i < 4; ++i) {
         CacheForGroup(coordinator, pool, "other-" + std::to_string(i), /*group_id=*/0);
     }
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
     CacheBlockRef pin = coordinator.GroupPrefixIndex(0).Find(pool, Key("other-0", 0));
-    ASSERT_TRUE(pin);
+    REQUIRE(pin);
 
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 1}};
-    EXPECT_FALSE(RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1))
-        << "one pinned entry leaves only three evictable parents for four blocks";
-    EXPECT_EQ(restored[0].NumBlocks(), 0) << "a failed restore leaves nothing allocated";
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0) << "and evicts nothing";
-    EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 4);
+    {
+        INFO("one pinned entry leaves only three evictable parents for four blocks");
+        CHECK_FALSE(RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1));
+    }
+    {
+        INFO("a failed restore leaves nothing allocated");
+        CHECK(restored[0].NumBlocks() == 0);
+    }
+    {
+        INFO("and evicts nothing");
+        CHECK(pool.NumEmptyLcmBlocks() == 0);
+    }
+    CHECK(coordinator.GroupPrefixIndex(0).NumEntries(pool) == 4);
 
     pin.reset();
     const auto restore = RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1);
-    ASSERT_TRUE(restore);
-    EXPECT_EQ(restored[0].NumBlocks(), 4);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 0) << "the restore evicted the cache-only blocks";
-    ASSERT_EQ(restore->new_page_ids.size(), 1u);
-    EXPECT_EQ(restore->new_page_ids[0].size(), 1u) << "only the re-reserved page is zeroed; the copies fill the rest";
+    REQUIRE(restore);
+    CHECK(restored[0].NumBlocks() == 4);
+    {
+        INFO("the restore evicted the cache-only blocks");
+        CHECK(coordinator.GroupPrefixIndex(0).NumEntries(pool) == 0);
+    }
+    REQUIRE(restore->new_page_ids.size() == 1u);
+    {
+        INFO("only the re-reserved page is zeroed; the copies fill the rest");
+        CHECK(restore->new_page_ids[0].size() == 1u);
+    }
     coordinator.Free(restored);
 }
 
-TEST(RetractionImageTest, RestoreClaimsStillCachedDeviceBlocksInsteadOfCopying) {
+TEST_CASE("RetractionImageTest.RestoreClaimsStillCachedDeviceBlocksInsteadOfCopying") {
     BlockPool pool(8, {1});
     BlockPool host_pool(8, {1});
     BlockPool snapshot_pool(8, {1});
@@ -325,7 +370,7 @@ TEST(RetractionImageTest, RestoreClaimsStillCachedDeviceBlocksInsteadOfCopying) 
         specs, 2, pool, /*enable_l3_storage=*/false, &host_pool, /*disk_pool=*/nullptr, &snapshot_pool,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/5));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/5));
     const std::vector<std::string> hashes{"h0", "h1"};
     CacheFullBlocksForTest(coordinator, tables, hashes);
     const std::vector<CacheBlockRef> original(tables[0].Blocks().begin(), tables[0].Blocks().end());
@@ -337,31 +382,46 @@ TEST(RetractionImageTest, RestoreClaimsStillCachedDeviceBlocksInsteadOfCopying) 
         slot.block = std::move(host);
     }
     auto image = coordinator.TakeImage(tables, /*num_tokens=*/5, host_slots);
-    ASSERT_TRUE(image);
+    REQUIRE(image);
     image->store_pairs.clear();
     host_slots.clear();
     coordinator.Free(tables);
     // The victim's published blocks survive as cache-only Device entries (the
     // test's `original` copies keep the old tail block alive as well).
-    ASSERT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 2);
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 5);
+    REQUIRE(coordinator.GroupPrefixIndex(0).NumEntries(pool) == 2);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 5);
 
     // Fill the pool so that copying both published pages would not fit: the
     // restore needs only the tail page because it claims the two cached blocks
     // as a prefix hit would, and the reserve fits the imaged tail capacity.
     std::vector<CacheBlockRef> others = pool.AcquireBlocks(0, 4);
-    ASSERT_EQ(others.size(), 4u);
+    REQUIRE(others.size() == 4u);
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 1}};
     auto restore = RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1);
-    ASSERT_TRUE(restore);
-    EXPECT_EQ(restored[0].Blocks()[0], original[0]) << "slot 0 is the still-cached canonical block";
-    EXPECT_EQ(restored[0].Blocks()[1], original[1]);
-    EXPECT_NE(restored[0].Blocks()[2], original[2]) << "the tail page is a fresh block filled by the copy";
-    EXPECT_TRUE(restore->load_pairs.empty()) << "nothing to copy from Host L2";
-    ASSERT_EQ(restore->snapshot_pairs.size(), 1u);
-    EXPECT_TRUE(restore->new_page_ids[0].empty()) << "claimed and copied pages alike need no zeroing";
-    EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumPinnedEntries(pool), 2) << "the claims pin the entries";
+    REQUIRE(restore);
+    {
+        INFO("slot 0 is the still-cached canonical block");
+        CHECK(restored[0].Blocks()[0] == original[0]);
+    }
+    CHECK(restored[0].Blocks()[1] == original[1]);
+    {
+        INFO("the tail page is a fresh block filled by the copy");
+        CHECK(restored[0].Blocks()[2] != original[2]);
+    }
+    {
+        INFO("nothing to copy from Host L2");
+        CHECK(restore->load_pairs.empty());
+    }
+    REQUIRE(restore->snapshot_pairs.size() == 1u);
+    {
+        INFO("claimed and copied pages alike need no zeroing");
+        CHECK(restore->new_page_ids[0].empty());
+    }
+    {
+        INFO("the claims pin the entries");
+        CHECK(coordinator.GroupPrefixIndex(0).NumPinnedEntries(pool) == 2);
+    }
     coordinator.Free(restored);
 }
 
@@ -377,13 +437,13 @@ TEST(RetractionImageTest, RestoreClaimsStillCachedDeviceBlocksInsteadOfCopying) 
 // fresh block, group 0 in four parents. Page 0's old entries survive the plan
 // (pages 2 and 5); at the ACK they stay the keys' entries and the tables keep
 // their copies unindexed.
-TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
+TEST_CASE("RetractionImageTest.ALoneRestoreDropsClaimsThatBindTooManyParents") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
     for (const bool alone_variant : {false, true}) {
-        SCOPED_TRACE(alone_variant);
+        INFO(alone_variant);
         BlockPool pool(12, {2, 1});
         BlockPool host_pool(16, {2, 1});
         BlockPool snapshot_pool(4, {2, 1});
@@ -396,9 +456,9 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
         const GroupAllocator& single = coordinator.Allocator(1);
         const std::vector<std::string> hashes = ContentHashes({{1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}, {11, 12}});
         std::vector<BlockTable> victim(2);
-        ASSERT_TRUE(AdmitForTest(coordinator, victim, /*num_tokens=*/13));
-        EXPECT_EQ(paged.BlockTablePageIds(victim[0]), (std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7}));
-        EXPECT_EQ(single.BlockTablePageIds(victim[1]), (std::vector<std::int32_t>{5, 6, 7, 8, 9, 10, 11}));
+        REQUIRE(AdmitForTest(coordinator, victim, /*num_tokens=*/13));
+        CHECK(paged.BlockTablePageIds(victim[0]) == (std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7}));
+        CHECK(single.BlockTablePageIds(victim[1]) == (std::vector<std::int32_t>{5, 6, 7, 8, 9, 10, 11}));
         CacheFullBlocksForTest(coordinator, victim, hashes);
         std::vector<std::vector<ImageSlot>> host_slots = coordinator.PublishedDataSlots(victim, /*num_tokens=*/13);
         for (std::vector<ImageSlot>& slots : host_slots) {
@@ -409,18 +469,21 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
             }
         }
         auto image = coordinator.TakeImage(victim, /*num_tokens=*/13, host_slots);
-        ASSERT_TRUE(image);
-        ASSERT_EQ(image->store_pairs.size(), 2u) << "only the tails go to the snapshot pool";
+        REQUIRE(image);
+        {
+            INFO("only the tails go to the snapshot pool");
+            REQUIRE(image->store_pairs.size() == 2u);
+        }
         image->store_pairs.clear();
         host_slots.clear();
         coordinator.Free(victim);
-        ASSERT_TRUE(coordinator.ClearDeviceCache());
+        REQUIRE(coordinator.ClearDeviceCache());
 
         // Six group-0 parents, each a cached page beside a hole.
         std::vector<CacheBlockRef> holes;
         for (std::int32_t k = 0; k < 6; ++k) {
             std::vector<CacheBlockRef> pair = pool.AcquireBlocks(0, 2);
-            ASSERT_EQ(pair.size(), 2u);
+            REQUIRE(pair.size() == 2u);
             coordinator.GroupPrefixIndex(0).Register(pool, pair[0], Key("other-" + std::to_string(k), 0),
                                                      CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                                      /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
@@ -429,12 +492,12 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
         }
         holes.clear();
         std::vector<BlockTable> later(2);
-        ASSERT_TRUE(AdmitForTest(coordinator, later, /*num_tokens=*/12));
-        EXPECT_EQ(paged.BlockTablePageIds(later[0]), (std::vector<std::int32_t>{2, 4, 6, 8, 22, 24}));
-        EXPECT_EQ(single.BlockTablePageIds(later[1]), (std::vector<std::int32_t>{5, 6, 7, 8, 9, 10}));
+        REQUIRE(AdmitForTest(coordinator, later, /*num_tokens=*/12));
+        CHECK(paged.BlockTablePageIds(later[0]) == (std::vector<std::int32_t>{2, 4, 6, 8, 22, 24}));
+        CHECK(single.BlockTablePageIds(later[1]) == (std::vector<std::int32_t>{5, 6, 7, 8, 9, 10}));
         CacheFullBlocksForTest(coordinator, later, hashes);
         coordinator.Free(later);
-        ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+        REQUIRE(pool.NumEmptyLcmBlocks() == 0);
 
         std::vector<BlockTable> restored(2);
         std::vector<GroupDemand> demands{
@@ -447,63 +510,88 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
                           : coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
         if (!alone_variant) {
             const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
-            ASSERT_NE(shortfall, nullptr) << "the claimed layout needs thirteen parents";
-            EXPECT_TRUE(shortfall->shared);
-            EXPECT_FALSE(shortfall->l1_mapped_host);
-            EXPECT_EQ(restored[0].NumBlocks(), 0);
-            EXPECT_EQ(restored[1].NumBlocks(), 0);
-            EXPECT_EQ(coordinator.DeviceEvictions().restore.blocks, 0u);
-            EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 12);
-            EXPECT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 6);
+            {
+                INFO("the claimed layout needs thirteen parents");
+                REQUIRE(shortfall != nullptr);
+            }
+            CHECK(shortfall->shared);
+            CHECK_FALSE(shortfall->l1_mapped_host);
+            CHECK(restored[0].NumBlocks() == 0);
+            CHECK(restored[1].NumBlocks() == 0);
+            CHECK(coordinator.DeviceEvictions().restore.blocks == 0u);
+            CHECK(coordinator.GroupPrefixIndex(0).NumEntries(pool) == 12);
+            CHECK(coordinator.GroupPrefixIndex(1).NumEntries(pool) == 6);
             continue;
         }
         auto* restore = std::get_if<AdmissionResult>(&outcome);
-        ASSERT_NE(restore, nullptr) << "a dense layout of the image needs eleven";
-        EXPECT_EQ(paged.BlockTablePageIds(restored[0]), (std::vector<std::int32_t>{1, 23, 24, 19, 20, 21, 22}));
-        EXPECT_EQ(single.BlockTablePageIds(restored[1]), (std::vector<std::int32_t>{9, 4, 8, 3, 7, 2, 6}));
-        EXPECT_TRUE(restore->new_page_ids[0].empty() && restore->new_page_ids[1].empty())
-            << "the reserve fits the tails";
-        EXPECT_EQ(coordinator.DeviceEvictions().restore.blocks, 16u) << "all the cache but page 0's old entries";
-        ASSERT_EQ(restore->load_pairs.size(), 12u);
+        {
+            INFO("a dense layout of the image needs eleven");
+            REQUIRE(restore != nullptr);
+        }
+        CHECK(paged.BlockTablePageIds(restored[0]) == (std::vector<std::int32_t>{1, 23, 24, 19, 20, 21, 22}));
+        CHECK(single.BlockTablePageIds(restored[1]) == (std::vector<std::int32_t>{9, 4, 8, 3, 7, 2, 6}));
+        {
+            INFO("the reserve fits the tails");
+            CHECK((restore->new_page_ids[0].empty() && restore->new_page_ids[1].empty()));
+        }
+        {
+            INFO("all the cache but page 0's old entries");
+            CHECK(coordinator.DeviceEvictions().restore.blocks == 16u);
+        }
+        REQUIRE(restore->load_pairs.size() == 12u);
         for (std::uint32_t g = 0; g < 2; ++g) {
             for (std::size_t j = 0; j < hashes.size(); ++j) {
                 const BlockTransfer& row = restore->load_pairs[g * hashes.size() + j];
-                EXPECT_EQ(row.key, Key(hashes[j], g)) << g << "/" << j;
-                EXPECT_TRUE(row.source.IsOwnedBy(host_pool));
-                EXPECT_EQ(row.destination, restored[g].Blocks()[j]);
+                {
+                    INFO(g << "/" << j);
+                    CHECK(row.key == Key(hashes[j], g));
+                }
+                CHECK(row.source.IsOwnedBy(host_pool));
+                CHECK(row.destination == restored[g].Blocks()[j]);
             }
         }
-        ASSERT_EQ(restore->snapshot_pairs.size(), 2u);
+        REQUIRE(restore->snapshot_pairs.size() == 2u);
         for (std::uint32_t g = 0; g < 2; ++g) {
-            EXPECT_TRUE(restore->snapshot_pairs[g].key.content_hash.empty());
-            EXPECT_EQ(restore->snapshot_pairs[g].destination, restored[g].Blocks()[6]);
+            CHECK(restore->snapshot_pairs[g].key.content_hash.empty());
+            CHECK(restore->snapshot_pairs[g].destination == restored[g].Blocks()[6]);
         }
-        EXPECT_EQ(paged.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(0).Find(pool, Key(hashes[0], 0))), 2);
-        EXPECT_EQ(single.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[0], 1))), 5);
+        CHECK(paged.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(0).Find(pool, Key(hashes[0], 0))) == 2);
+        CHECK(single.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[0], 1))) == 5);
 
         // The ACK republishes every keyed row, as CompleteSnapshotRestore does.
         for (BlockTransfer& row : restore->load_pairs) {
             coordinator.CacheDeviceBlock(row.destination, row.key, row.logical_block_index, row.boundary_kind,
                                          /*access_epoch=*/1);
         }
-        EXPECT_EQ(paged.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(0).Find(pool, Key(hashes[0], 0))), 2)
-            << "the old entry stays the key's";
-        EXPECT_EQ(single.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[0], 1))), 5);
+        {
+            INFO("the old entry stays the key's");
+            CHECK(paged.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(0).Find(pool, Key(hashes[0], 0))) == 2);
+        }
+        CHECK(single.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[0], 1))) == 5);
         for (std::uint32_t g = 0; g < 2; ++g) {
             const PrefixCacheIndex& index = coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g));
-            EXPECT_FALSE(index.KeyOf(pool, restored[g].Blocks()[0])) << "the table keeps its copy of page 0";
-            for (std::size_t j = 1; j < hashes.size(); ++j) {
-                EXPECT_EQ(index.KeyOf(pool, restored[g].Blocks()[j]), Key(hashes[j], g)) << g << "/" << j;
+            {
+                INFO("the table keeps its copy of page 0");
+                CHECK_FALSE(index.KeyOf(pool, restored[g].Blocks()[0]));
             }
-            EXPECT_FALSE(index.KeyOf(pool, restored[g].Blocks()[6])) << "the tail stays private";
-            EXPECT_EQ(index.NumEntries(pool), 6);
+            for (std::size_t j = 1; j < hashes.size(); ++j) {
+                {
+                    INFO(g << "/" << j);
+                    CHECK(index.KeyOf(pool, restored[g].Blocks()[j]) == Key(hashes[j], g));
+                }
+            }
+            {
+                INFO("the tail stays private");
+                CHECK_FALSE(index.KeyOf(pool, restored[g].Blocks()[6]));
+            }
+            CHECK(index.NumEntries(pool) == 6);
         }
-        EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+        CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
         coordinator.Free(restored);
     }
 }
 
-TEST(RetractionImageTest, ShardedImageKeepsEveryCopyInItsBucket) {
+TEST_CASE("RetractionImageTest.ShardedImageKeepsEveryCopyInItsBucket") {
     // packing 4, two owners: block v is owned by (v - 1) % 2 == slot % 2.
     BlockPool pool(4, {4});
     BlockPool host_pool(4, {4});
@@ -517,36 +605,35 @@ TEST(RetractionImageTest, ShardedImageKeepsEveryCopyInItsBucket) {
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     const GroupAllocator& allocator = coordinator.Allocator(0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/10));  // 5 blocks, balanced over both buckets
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/10));  // 5 blocks, balanced over both buckets
     std::vector<std::int32_t> device_buckets;
     for (const CacheBlockRef& block : tables[0].Blocks()) {
         device_buckets.push_back(allocator.BucketOf(block->Location()));
     }
-    EXPECT_EQ(std::ranges::count(device_buckets, 0), 3);
-    EXPECT_EQ(std::ranges::count(device_buckets, 1), 2);
+    CHECK(std::ranges::count(device_buckets, 0) == 3);
+    CHECK(std::ranges::count(device_buckets, 1) == 2);
 
     // Published slots 0 and 1 take Host blocks in their own buckets.
     const std::vector<std::string> hashes{"h0", "h1"};
     CacheFullBlocksForTest(coordinator, tables, hashes);
     std::vector<std::vector<ImageSlot>> host_slots(1);
     std::vector<std::vector<ImageSlot>> published = coordinator.PublishedDataSlots(tables, 10);
-    ASSERT_EQ(published[0].size(), 2u);
+    REQUIRE(published[0].size() == 2u);
     for (ImageSlot& slot : published[0]) {
         CacheBlockRef host = coordinator.Host().AcquireHostBlock(0, allocator.BucketOf(slot.block->Location()));
-        ASSERT_TRUE(host);
-        EXPECT_EQ(allocator.BucketOf(host->Location()), device_buckets[static_cast<std::size_t>(slot.slot_index)]);
+        REQUIRE(host);
+        CHECK(allocator.BucketOf(host->Location()) == device_buckets[static_cast<std::size_t>(slot.slot_index)]);
         coordinator.Host().CacheHostBlock(host, slot.key, std::nullopt);
         slot.block = std::move(host);
         host_slots[0].push_back(std::move(slot));
     }
     auto image = coordinator.TakeImage(tables, /*num_tokens=*/10, host_slots);
-    ASSERT_TRUE(image);
+    REQUIRE(image);
     for (const BlockTransfer& pair : image->store_pairs) {
-        EXPECT_EQ(allocator.BucketOf(pair.source->Location()), allocator.BucketOf(pair.destination->Location()));
+        CHECK(allocator.BucketOf(pair.source->Location()) == allocator.BucketOf(pair.destination->Location()));
     }
     for (const ImageSlot& slot : image->image.tables[0].slots) {
-        EXPECT_EQ(allocator.BucketOf(slot.block->Location()),
-                  device_buckets[static_cast<std::size_t>(slot.slot_index)]);
+        CHECK(allocator.BucketOf(slot.block->Location()) == device_buckets[static_cast<std::size_t>(slot.slot_index)]);
     }
     image->store_pairs.clear();
     coordinator.Free(tables);
@@ -554,17 +641,17 @@ TEST(RetractionImageTest, ShardedImageKeepsEveryCopyInItsBucket) {
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 1}};
     const auto restore = RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1);
-    ASSERT_TRUE(restore);
+    REQUIRE(restore);
     for (const BlockTransfer& pair : restore->load_pairs) {
-        EXPECT_EQ(allocator.BucketOf(pair.source->Location()), allocator.BucketOf(pair.destination->Location()));
+        CHECK(allocator.BucketOf(pair.source->Location()) == allocator.BucketOf(pair.destination->Location()));
     }
     for (const BlockTransfer& pair : restore->snapshot_pairs) {
-        EXPECT_EQ(allocator.BucketOf(pair.source->Location()), allocator.BucketOf(pair.destination->Location()));
+        CHECK(allocator.BucketOf(pair.source->Location()) == allocator.BucketOf(pair.destination->Location()));
     }
     coordinator.Free(restored);
 }
 
-TEST(RetractionImageTest, BucketConstrainedRestoreFailsCleanlyWhileOtherBucketsHaveRoom) {
+TEST_CASE("RetractionImageTest.BucketConstrainedRestoreFailsCleanlyWhileOtherBucketsHaveRoom") {
     // packing 2, two owners, two parents: the image holds two bucket-1 blocks,
     // so it needs both parents' slot 1, and a resident request pins one.
     BlockPool pool(2, {2});
@@ -579,9 +666,9 @@ TEST(RetractionImageTest, BucketConstrainedRestoreFailsCleanlyWhileOtherBucketsH
                                                    /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     const GroupAllocator& allocator = coordinator.Allocator(0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));  // 2 blocks, one per bucket
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));  // 2 blocks, one per bucket
     auto image = coordinator.TakeImage(tables, /*num_tokens=*/4, NoHostSlots(1));
-    ASSERT_TRUE(image);
+    REQUIRE(image);
     image->store_pairs.clear();
     coordinator.Free(tables);
 
@@ -589,29 +676,37 @@ TEST(RetractionImageTest, BucketConstrainedRestoreFailsCleanlyWhileOtherBucketsH
     // hole in parent 2 only: the image's bucket-0 block fits anywhere, but
     // nothing lets a bucket-1 block take a bucket-0 hole.
     std::vector<CacheBlockRef> resident = pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{1});
-    ASSERT_EQ(resident.size(), 1u);
+    REQUIRE(resident.size() == 1u);
     std::vector<CacheBlockRef> resident_too = pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{1});
-    ASSERT_EQ(resident_too.size(), 1u);
-    ASSERT_EQ(pool.NumFreeSlots(0), 2) << "two bucket-0 holes remain";
+    REQUIRE(resident_too.size() == 1u);
+    {
+        INFO("two bucket-0 holes remain");
+        REQUIRE(pool.NumFreeSlots(0) == 2);
+    }
 
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 0}};
-    EXPECT_FALSE(RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1))
-        << "the bucket-1 slot has no home although two holes are free";
-    EXPECT_EQ(restored[0].NumBlocks(), 0);
-    EXPECT_EQ(pool.NumFreeSlots(0), 2) << "nothing was allocated";
+    {
+        INFO("the bucket-1 slot has no home although two holes are free");
+        CHECK_FALSE(RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1));
+    }
+    CHECK(restored[0].NumBlocks() == 0);
+    {
+        INFO("nothing was allocated");
+        CHECK(pool.NumFreeSlots(0) == 2);
+    }
 
     resident_too.clear();
     const auto restore = RestoreDemands(coordinator, image->image, restored, demands, /*access_epoch=*/1);
-    ASSERT_TRUE(restore);
+    REQUIRE(restore);
     for (const ImageSlot& slot : image->image.tables[0].slots) {
-        EXPECT_EQ(allocator.BucketOf(restored[0].Blocks()[static_cast<std::size_t>(slot.slot_index)]->Location()),
-                  allocator.BucketOf(slot.block->Location()));
+        CHECK(allocator.BucketOf(restored[0].Blocks()[static_cast<std::size_t>(slot.slot_index)]->Location()) ==
+              allocator.BucketOf(slot.block->Location()));
     }
     coordinator.Free(restored);
 }
 
-TEST(RetractionImageTest, HostAllocationFollowsTheSourceBucket) {
+TEST_CASE("RetractionImageTest.HostAllocationFollowsTheSourceBucket") {
     BlockPool pool(2, {2});
     BlockPool host_pool(2, {2});
     const std::vector<CacheGroupSpec> specs{
@@ -628,19 +723,22 @@ TEST(RetractionImageTest, HostAllocationFollowsTheSourceBucket) {
         CacheBlockRef block = host_pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{i % 2}).front();
         coordinator.Host().CacheHostBlock(block, Key("old-" + std::to_string(i), 0), std::nullopt);
     }
-    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
 
     const std::array<std::uint32_t, 2> groups{0, 0};
     const std::array<std::int32_t, 2> buckets{1, 1};
     HostCache::HostAllocationBatch batch = coordinator.Host().AcquireHostBlocks(groups, buckets);
-    ASSERT_TRUE(batch.blocks[0]);
-    ASSERT_TRUE(batch.blocks[1]);
-    EXPECT_EQ(allocator.BucketOf(batch.blocks[0]->Location()), 1);
-    EXPECT_EQ(allocator.BucketOf(batch.blocks[1]->Location()), 1);
-    EXPECT_EQ(batch.stats.group_scans, 1u);
-    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 2) << "only bucket-1 entries were evicted";
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key("old-0", 0)));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key("old-2", 0)));
+    REQUIRE(batch.blocks[0]);
+    REQUIRE(batch.blocks[1]);
+    CHECK(allocator.BucketOf(batch.blocks[0]->Location()) == 1);
+    CHECK(allocator.BucketOf(batch.blocks[1]->Location()) == 1);
+    CHECK(batch.stats.group_scans == 1u);
+    {
+        INFO("only bucket-1 entries were evicted");
+        CHECK(coordinator.Host().NumHostCachedBlocks() == 2);
+    }
+    CHECK(coordinator.Host().ContainsHostCachedBlock(Key("old-0", 0)));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(Key("old-2", 0)));
 }
 
 }  // namespace
@@ -660,7 +758,7 @@ TEST(RetractionImageTest, HostAllocationFollowsTheSourceBucket) {
 // pages and a snapshot pool of one block: the Host could take four of them
 // by evicting every entry, which leaves two for the pool. The split refuses
 // the image on the Host's account, and every entry stays.
-TEST(RetractionImageSplitTest, ARefusedImageLeavesTheHostAsItWas) {
+TEST_CASE("RetractionImageSplitTest.ARefusedImageLeavesTheHostAsItWas") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
@@ -677,7 +775,7 @@ TEST(RetractionImageSplitTest, ARefusedImageLeavesTheHostAsItWas) {
         coordinator.Host().CacheHostBlock(block, Key(hash, 0), std::nullopt);
     }
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/12));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/12));
     const std::vector<std::string> image_pages = ContentHashes({{1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}, {11, 12}});
     CacheCompletedBlocksForTest(coordinator, tables, image_pages,
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
@@ -686,26 +784,32 @@ TEST(RetractionImageSplitTest, ARefusedImageLeavesTheHostAsItWas) {
 
     const TierTransferManager::RetractionImageSplit split =
         transfers.SplitRetractionImage(tables, /*num_tokens=*/12, coordinator.PublishedDataSlots(tables, 12));
-    EXPECT_EQ(split.shortfall, ImageShortfall::kHostL2);
-    EXPECT_EQ(split.boundaries.size(), 6u);
-    EXPECT_EQ(split.num_host_boundaries, 4u) << "the Host takes four pages by evicting all four entries";
-    for (const std::string& hash : cached) {
-        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(hash, 0))) << hash;
+    CHECK(split.shortfall == ImageShortfall::kHostL2);
+    CHECK(split.boundaries.size() == 6u);
+    {
+        INFO("the Host takes four pages by evicting all four entries");
+        CHECK(split.num_host_boundaries == 4u);
     }
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, 0u);
-    EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    for (const std::string& hash : cached) {
+        {
+            INFO(hash);
+            CHECK(coordinator.Host().ContainsHostCachedBlock(Key(hash, 0)));
+        }
+    }
+    CHECK(coordinator.Evictor().HostEvictions().lru.blocks == 0u);
+    CHECK(host_pool.NumEmptyLcmBlocks() == 0);
     coordinator.Free(tables);
 }
 
 // Plan the Full row in the pinned parent's freeable slot, leaving the other
 // parent available for State; choosing a placement before planning would block it.
-TEST(RetractionImageSplitTest, JointPlanningPlacesTheImageBesidePinnedHistory) {
+TEST_CASE("RetractionImageSplitTest.JointPlanningPlacesTheImageBesidePinnedHistory") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
     };
     for (const std::int32_t snapshot_parents : {1, 3}) {
-        SCOPED_TRACE(snapshot_parents);
+        INFO(snapshot_parents);
         BlockPool pool(8, {4, 1});
         BlockPool host_pool(2, {4, 1});
         BlockPool snapshot_pool(snapshot_parents, {4, 1});
@@ -725,9 +829,9 @@ TEST(RetractionImageSplitTest, JointPlanningPlacesTheImageBesidePinnedHistory) {
                 pinned = std::move(block);
             }
         }
-        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+        REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
         std::vector<BlockTable> tables(2);
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/2));
+        REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/2));
         const std::vector<std::string> image_page = ContentHashes({{1, 2}});
         CacheCompletedBlocksForTest(coordinator, tables, image_page,
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
@@ -737,22 +841,27 @@ TEST(RetractionImageSplitTest, JointPlanningPlacesTheImageBesidePinnedHistory) {
 
         TierTransferManager::RetractionImageSplit split =
             transfers.SplitRetractionImage(tables, /*num_tokens=*/2, coordinator.PublishedDataSlots(tables, 2));
-        ASSERT_EQ(split.boundaries.size(), 1u);
-        EXPECT_EQ(split.group_ids, (std::vector<std::uint32_t>{0, 1}))
-            << "one boundary: the Full row, then the State row";
-        ASSERT_EQ(split.num_host_boundaries, 1u);
-        ASSERT_FALSE(split.shortfall.has_value());
+        REQUIRE(split.boundaries.size() == 1u);
+        {
+            INFO("one boundary: the Full row, then the State row");
+            CHECK(split.group_ids == (std::vector<std::uint32_t>{0, 1}));
+        }
+        REQUIRE(split.num_host_boundaries == 1u);
+        REQUIRE_FALSE(split.shortfall.has_value());
         const auto stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
             /*num_tokens=*/2, std::move(split));
-        ASSERT_TRUE(stores.has_value());
-        ASSERT_TRUE(stores->host_store.has_value());
-        EXPECT_EQ(stores->host_store->transfers.size(), 2u);
-        EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback, 0u);
+        REQUIRE(stores.has_value());
+        REQUIRE(stores->host_store.has_value());
+        CHECK(stores->host_store->transfers.size() == 2u);
+        CHECK(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback == 0u);
         for (std::size_t i = 0; i < cached.size(); ++i) {
-            EXPECT_EQ(coordinator.Host().ContainsHostCachedBlock(Key(cached[i], 0)), i == 4 || i >= 6) << i;
+            {
+                INFO(i);
+                CHECK(coordinator.Host().ContainsHostCachedBlock(Key(cached[i], 0)) == (i == 4 || i >= 6));
+            }
         }
-        EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, 5u);
+        CHECK(coordinator.Evictor().HostEvictions().lru.blocks == 5u);
         coordinator.Free(tables);
     }
 }
@@ -766,7 +875,7 @@ TEST(RetractionImageSplitTest, JointPlanningPlacesTheImageBesidePinnedHistory) {
 // first State block fits beside it, and the second takes F. G stays: the
 // plan counts the sibling the cascade frees rather than taking another
 // victim for its room.
-TEST(RetractionImageSplitTest, ACheckpointVictimFreesItsStateSiblingInThePlan) {
+TEST_CASE("RetractionImageSplitTest.ACheckpointVictimFreesItsStateSiblingInThePlan") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
@@ -786,9 +895,9 @@ TEST(RetractionImageSplitTest, ACheckpointVictimFreesItsStateSiblingInThePlan) {
         CacheBlockRef block = host_pool.AcquireBlock(key.group_id);
         coordinator.Host().CacheHostBlock(block, key, std::nullopt);
     }
-    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
     std::vector<BlockTable> tables(3);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/2));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/2));
     CacheCompletedBlocksForTest(coordinator, tables, ContentHashes({{1, 2}}),
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/2, CacheBoundaryKind::kEndpoint,
@@ -796,24 +905,27 @@ TEST(RetractionImageSplitTest, ACheckpointVictimFreesItsStateSiblingInThePlan) {
 
     TierTransferManager::RetractionImageSplit split =
         transfers.SplitRetractionImage(tables, /*num_tokens=*/2, coordinator.PublishedDataSlots(tables, 2));
-    ASSERT_EQ(split.group_ids, (std::vector<std::uint32_t>{0, 1, 2}));
-    ASSERT_EQ(split.num_host_boundaries, 1u);
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.group_ids == (std::vector<std::uint32_t>{0, 1, 2}));
+    REQUIRE(split.num_host_boundaries == 1u);
+    REQUIRE_FALSE(split.shortfall.has_value());
     std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
         /*num_tokens=*/2, std::move(split));
-    ASSERT_TRUE(stores.has_value());
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[0]));
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[1]));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(host_keys[2])) << "G is no victim";
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[3]));
+    REQUIRE(stores.has_value());
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[0]));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[1]));
+    {
+        INFO("G is no victim");
+        CHECK(coordinator.Host().ContainsHostCachedBlock(host_keys[2]));
+    }
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[3]));
     coordinator.Free(tables);
 }
 
 // An image waits for an earlier store that carries one of its pages, its own
 // L2 leg and its tail leg; each wait lands with its own op's ACK, in whatever
 // order the ACKs come, and nothing else has to record it.
-TEST(RetractionImageSplitTest, EachStoreTheImageWaitsForLandsWithItsOwnAck) {
+TEST_CASE("RetractionImageSplitTest.EachStoreTheImageWaitsForLandsWithItsOwnAck") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
@@ -827,7 +939,7 @@ TEST(RetractionImageSplitTest, EachStoreTheImageWaitsForLandsWithItsOwnAck) {
     SnapshotSlotAllocator blob_slots(1);
     TierTransferManager transfers(coordinator);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     const std::vector<std::string> pages = ContentHashes({{1, 2}, {3, 4}});
     const std::uint64_t epoch = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
     // Page 0 streams to the Host on a store still in flight; page 1 does not.
@@ -836,25 +948,25 @@ TEST(RetractionImageSplitTest, EachStoreTheImageWaitsForLandsWithItsOwnAck) {
                                 /*stream_completed_to_host=*/true, /*publish_state=*/false);
     const std::optional<WriteBackOperation> earlier =
         transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
-    ASSERT_TRUE(earlier.has_value());
+    REQUIRE(earlier.has_value());
     CacheCompletedBlocksForTest(coordinator, tables, pages, epoch, /*first_new_prefix_page=*/1,
                                 /*num_computed_tokens=*/4, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
 
     TierTransferManager::RetractionImageSplit split =
         transfers.SplitRetractionImage(tables, /*num_tokens=*/4, coordinator.PublishedDataSlots(tables, 4));
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
         /*num_tokens=*/4, std::move(split));
-    ASSERT_TRUE(stores.has_value());
-    ASSERT_TRUE(stores->host_store.has_value());
+    REQUIRE(stores.has_value());
+    REQUIRE(stores->host_store.has_value());
     std::vector<std::uint32_t> waited;
     for (const StoreWait& wait : stores->image_stores) {
         waited.push_back(wait.op_id);
     }
-    EXPECT_EQ(waited,
-              (std::vector<std::uint32_t>{earlier->op_id, stores->host_store->op_id, stores->snapshot_store.op_id}));
+    CHECK(waited ==
+          (std::vector<std::uint32_t>{earlier->op_id, stores->host_store->op_id, stores->snapshot_store.op_id}));
     const auto landed = [&stores] {
         std::vector<bool> out;
         for (const StoreWait& wait : stores->image_stores) {
@@ -862,19 +974,19 @@ TEST(RetractionImageSplitTest, EachStoreTheImageWaitsForLandsWithItsOwnAck) {
         }
         return out;
     };
-    EXPECT_EQ(landed(), (std::vector<bool>{false, false, false}));
+    CHECK(landed() == (std::vector<bool>{false, false, false}));
     transfers.CompleteSnapshotStore(stores->snapshot_store.op_id);
-    EXPECT_EQ(landed(), (std::vector<bool>{false, false, true}));
+    CHECK(landed() == (std::vector<bool>{false, false, true}));
     transfers.CompleteWriteBack(stores->host_store->op_id);
-    EXPECT_EQ(landed(), (std::vector<bool>{false, true, true}));
+    CHECK(landed() == (std::vector<bool>{false, true, true}));
     transfers.CompleteWriteBack(earlier->op_id);
-    EXPECT_EQ(landed(), (std::vector<bool>{true, true, true}));
+    CHECK(landed() == (std::vector<bool>{true, true, true}));
     coordinator.Free(tables);
 }
 
 // Reconsidering tentative placements lets the older Full parent leave for State
 // while both image pages share the other freed parent. The newer checkpoint stays.
-TEST(RetractionImageSplitTest, JointPlacementPreservesTheNewerCheckpoint) {
+TEST_CASE("RetractionImageSplitTest.JointPlacementPreservesTheNewerCheckpoint") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
@@ -897,9 +1009,9 @@ TEST(RetractionImageSplitTest, JointPlacementPreservesTheNewerCheckpoint) {
             coordinator.Host().CacheHostBlock(blocks[i], host_keys[i], std::nullopt);
         }
     }
-    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
     std::vector<BlockTable> tables(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     CacheCompletedBlocksForTest(coordinator, tables, ContentHashes({{1, 2}, {3, 4}}),
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/4, CacheBoundaryKind::kEndpoint,
@@ -907,17 +1019,17 @@ TEST(RetractionImageSplitTest, JointPlacementPreservesTheNewerCheckpoint) {
 
     TierTransferManager::RetractionImageSplit split =
         transfers.SplitRetractionImage(tables, /*num_tokens=*/4, coordinator.PublishedDataSlots(tables, 4));
-    ASSERT_EQ(split.group_ids, (std::vector<std::uint32_t>{0, 0, 1}));
-    ASSERT_EQ(split.num_host_boundaries, 2u);
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.group_ids == (std::vector<std::uint32_t>{0, 0, 1}));
+    REQUIRE(split.num_host_boundaries == 2u);
+    REQUIRE_FALSE(split.shortfall.has_value());
     std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
         /*num_tokens=*/4, std::move(split));
-    ASSERT_TRUE(stores.has_value());
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[0]));
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[1]));
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[2]));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(host_keys[3]));
+    REQUIRE(stores.has_value());
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[0]));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[1]));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[2]));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(host_keys[3]));
     coordinator.Free(tables);
 }
 
@@ -927,7 +1039,7 @@ TEST(RetractionImageSplitTest, JointPlacementPreservesTheNewerCheckpoint) {
 // free slot, so Y cannot go whole, though it is the oldest parent: the A
 // block takes X's unpinned entry, as AcquireHostBlocks places the B block
 // before it picks a victim. Taking Y would leave the B block without room.
-TEST(RetractionImageSplitTest, ARowInFreeRoomKeepsItsParentFromGoingWhole) {
+TEST_CASE("RetractionImageSplitTest.ARowInFreeRoomKeepsItsParentFromGoingWhole") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
@@ -946,26 +1058,29 @@ TEST(RetractionImageSplitTest, ARowInFreeRoomKeepsItsParentFromGoingWhole) {
         coordinator.Host().CacheHostBlock(x_entry, Key(cached[1], 0), std::nullopt);
     }
     coordinator.Host().CacheHostBlock(pinned, Key(cached[2], 0), std::nullopt);
-    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
 
     const std::vector<std::uint32_t> group_ids{0, 1};
     const std::vector<std::int32_t> buckets{0, 0};
     const std::vector<HostCache::HostSegmentRows> boundaries{{.first_row = 0, .past_end_row = 2}};
-    EXPECT_EQ(coordinator.Host().NumHostBoundariesThatFit(group_ids, buckets, boundaries), 1u);
+    CHECK(coordinator.Host().NumHostBoundariesThatFit(group_ids, buckets, boundaries) == 1u);
     const HostCache::HostAllocationBatch batch =
         coordinator.Host().AcquireHostBoundaries(group_ids, buckets, boundaries);
-    EXPECT_EQ(batch.stats.allocated, 2u);
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(cached[0], 1))) << "Y's entry is no victim";
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(cached[1], 0)));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(cached[2], 0)));
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, 1u);
+    CHECK(batch.stats.allocated == 2u);
+    {
+        INFO("Y's entry is no victim");
+        CHECK(coordinator.Host().ContainsHostCachedBlock(Key(cached[0], 1)));
+    }
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(cached[1], 0)));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(Key(cached[2], 0)));
+    CHECK(coordinator.Evictor().HostEvictions().lru.blocks == 1u);
 }
 
 // A Full group and a State group, one block per parent each. The Host holds
 // a State checkpoint, the oldest, and a Full entry. A Full block's victim is
 // the older of the two: the State parent, whole, rather than the Full
 // group's own younger entry.
-TEST(RetractionImageSplitTest, AnOlderParentOfAnotherGroupBeatsAYoungerEntry) {
+TEST_CASE("RetractionImageSplitTest.AnOlderParentOfAnotherGroupBeatsAYoungerEntry") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
@@ -981,17 +1096,20 @@ TEST(RetractionImageSplitTest, AnOlderParentOfAnotherGroupBeatsAYoungerEntry) {
         CacheBlockRef block = host_pool.AcquireBlock(key.group_id);
         coordinator.Host().CacheHostBlock(block, key, std::nullopt);
     }
-    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
 
     const std::vector<std::uint32_t> group_ids{0};
     const std::vector<std::int32_t> buckets{0};
     const std::vector<HostCache::HostSegmentRows> boundaries{{.first_row = 0, .past_end_row = 1}};
-    EXPECT_EQ(coordinator.Host().NumHostBoundariesThatFit(group_ids, buckets, boundaries), 1u);
+    CHECK(coordinator.Host().NumHostBoundariesThatFit(group_ids, buckets, boundaries) == 1u);
     const HostCache::HostAllocationBatch batch =
         coordinator.Host().AcquireHostBoundaries(group_ids, buckets, boundaries);
-    EXPECT_EQ(batch.stats.allocated, 1u);
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[0]));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(host_keys[1])) << "the younger Full entry is no victim";
+    CHECK(batch.stats.allocated == 1u);
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[0]));
+    {
+        INFO("the younger Full entry is no victim");
+        CHECK(coordinator.Host().ContainsHostCachedBlock(host_keys[1]));
+    }
 }
 
 // KV parallelism over two shards, two Full blocks per parent; the Host's one
@@ -999,7 +1117,7 @@ TEST(RetractionImageSplitTest, AnOlderParentOfAnotherGroupBeatsAYoungerEntry) {
 // in bucket 1 takes the bucket-1 entry: the oldest of its own bucket, and one
 // entry rather than the whole parent its newest occupant dates. The older
 // bucket-0 entry stays.
-TEST(RetractionImageSplitTest, ARowTakesTheOldestEntryOfItsBucketNotItsWholeParent) {
+TEST_CASE("RetractionImageSplitTest.ARowTakesTheOldestEntryOfItsBucketNotItsWholeParent") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2, .shard_count = 2},
@@ -1014,18 +1132,21 @@ TEST(RetractionImageSplitTest, ARowTakesTheOldestEntryOfItsBucketNotItsWholePare
         CacheBlockRef block = host_pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{bucket}).front();
         coordinator.Host().CacheHostBlock(block, Key(cached[static_cast<std::size_t>(bucket)], 0), std::nullopt);
     }
-    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
 
     const std::vector<std::uint32_t> group_ids{0};
     const std::vector<std::int32_t> buckets{1};
     const std::vector<HostCache::HostSegmentRows> boundaries{{.first_row = 0, .past_end_row = 1}};
-    EXPECT_EQ(coordinator.Host().NumHostBoundariesThatFit(group_ids, buckets, boundaries), 1u);
+    CHECK(coordinator.Host().NumHostBoundariesThatFit(group_ids, buckets, boundaries) == 1u);
     const HostCache::HostAllocationBatch batch =
         coordinator.Host().AcquireHostBoundaries(group_ids, buckets, boundaries);
-    ASSERT_EQ(batch.stats.allocated, 1u);
-    EXPECT_EQ(coordinator.Allocator(0).BucketOf(batch.blocks.front()->Location()), 1);
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(cached[0], 0))) << "the bucket-0 entry is no victim";
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(cached[1], 0)));
+    REQUIRE(batch.stats.allocated == 1u);
+    CHECK(coordinator.Allocator(0).BucketOf(batch.blocks.front()->Location()) == 1);
+    {
+        INFO("the bucket-0 entry is no victim");
+        CHECK(coordinator.Host().ContainsHostCachedBlock(Key(cached[0], 0)));
+    }
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(cached[1], 0)));
 }
 
 // KV parallelism over two shards, two Full blocks per parent: a page's block
@@ -1039,13 +1160,13 @@ TEST(RetractionImageSplitTest, ARowTakesTheOldestEntryOfItsBucketNotItsWholePare
 // pages, the split refuses the image and nothing is evicted; with one, the
 // retraction places exactly the first two pages, each beside its Device
 // block's bucket, and the last two ride the pool as the split predicted.
-TEST(RetractionImageSplitTest, OneFullHostBucketDecidesTheSplitBeforeAnyEviction) {
+TEST_CASE("RetractionImageSplitTest.OneFullHostBucketDecidesTheSplitBeforeAnyEviction") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2, .shard_count = 2},
     };
     for (const std::int32_t snapshot_parents : {0, 1}) {
-        SCOPED_TRACE(snapshot_parents);
+        INFO(snapshot_parents);
         BlockPool pool(4, {2});
         BlockPool host_pool(2, {2});
         BlockPool snapshot_pool(snapshot_parents, {2});
@@ -1062,9 +1183,9 @@ TEST(RetractionImageSplitTest, OneFullHostBucketDecidesTheSplitBeforeAnyEviction
             CacheBlockRef unpinned = host_pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{0}).front();
             coordinator.Host().CacheHostBlock(unpinned, Key(cached[1], 0), std::nullopt);
         }
-        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+        REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
         std::vector<BlockTable> tables(1);
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));
+        REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));
         const std::vector<std::string> image_pages = ContentHashes({{1, 2}, {3, 4}, {5, 6}, {7, 8}});
         CacheCompletedBlocksForTest(coordinator, tables, image_pages,
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
@@ -1074,33 +1195,44 @@ TEST(RetractionImageSplitTest, OneFullHostBucketDecidesTheSplitBeforeAnyEviction
 
         TierTransferManager::RetractionImageSplit split =
             transfers.SplitRetractionImage(tables, /*num_tokens=*/8, coordinator.PublishedDataSlots(tables, 8));
-        EXPECT_EQ(split.buckets, (std::vector<std::int32_t>{0, 1, 0, 1}));
-        EXPECT_EQ(split.num_host_boundaries, 2u);
-        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(cached[1], 0))) << "the split evicts nothing";
+        CHECK(split.buckets == (std::vector<std::int32_t>{0, 1, 0, 1}));
+        CHECK(split.num_host_boundaries == 2u);
+        {
+            INFO("the split evicts nothing");
+            CHECK(coordinator.Host().ContainsHostCachedBlock(Key(cached[1], 0)));
+        }
         if (snapshot_parents == 0) {
-            EXPECT_EQ(split.shortfall, ImageShortfall::kHostL2);
+            CHECK(split.shortfall == ImageShortfall::kHostL2);
             coordinator.Free(tables);
             continue;
         }
-        ASSERT_FALSE(split.shortfall.has_value());
+        REQUIRE_FALSE(split.shortfall.has_value());
         std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
             /*num_tokens=*/8, std::move(split));
-        ASSERT_TRUE(stores.has_value());
-        ASSERT_TRUE(stores->host_store.has_value());
+        REQUIRE(stores.has_value());
+        REQUIRE(stores->host_store.has_value());
         const std::vector<CacheTransfer>& copies = stores->host_store->transfers;
-        ASSERT_EQ(copies.size(), 2u);
+        REQUIRE(copies.size() == 2u);
         for (std::size_t page = 0; page < copies.size(); ++page) {
-            EXPECT_EQ(copies[page].content_hash, image_pages[page]);
-            EXPECT_EQ((copies[page].source_page - 1) % 2, (copies[page].destination_page - 1) % 2)
-                << "page " << page << " keeps its owner";
+            CHECK(copies[page].content_hash == image_pages[page]);
+            {
+                INFO("page " << page << " keeps its owner");
+                CHECK((copies[page].source_page - 1) % 2 == (copies[page].destination_page - 1) % 2);
+            }
         }
         const TierTransferManager::WriteBackStats& stats = transfers.WriteBackStatsFor(HostStoreCause::kRetraction);
-        EXPECT_EQ(stats.snapshot_fallback, 2u);
-        EXPECT_EQ(stats.image_refused, 0u);
-        EXPECT_EQ(stores->snapshot_store.transfers.size(), 2u) << "the last two pages ride the pool";
-        EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(cached[1], 0))) << "the first page took its place";
-        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(cached[0], 0)));
+        CHECK(stats.snapshot_fallback == 2u);
+        CHECK(stats.image_refused == 0u);
+        {
+            INFO("the last two pages ride the pool");
+            CHECK(stores->snapshot_store.transfers.size() == 2u);
+        }
+        {
+            INFO("the first page took its place");
+            CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(cached[1], 0)));
+        }
+        CHECK(coordinator.Host().ContainsHostCachedBlock(Key(cached[0], 0)));
         coordinator.Free(tables);
     }
 }
@@ -1113,7 +1245,7 @@ TEST(RetractionImageSplitTest, OneFullHostBucketDecidesTheSplitBeforeAnyEviction
 // as well: the row goes to bucket 0, where the Host's one parent has a free
 // block, not to bucket 1, which a pinned entry fills. The probe's split and
 // the one made after the publication agree.
-TEST(RetractionImageSplitTest, TheProbeCountsARowInTheBucketOfTheBlockItsPublicationDedupesOnto) {
+TEST_CASE("RetractionImageSplitTest.TheProbeCountsARowInTheBucketOfTheBlockItsPublicationDedupesOnto") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2, .shard_count = 2},
@@ -1130,11 +1262,11 @@ TEST(RetractionImageSplitTest, TheProbeCountsARowInTheBucketOfTheBlockItsPublica
     // bucket-0 slot; the victim's takes that parent's bucket-1 hole, which
     // goes before a new parent.
     std::vector<BlockTable> publisher(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, publisher, /*num_tokens=*/2));
+    REQUIRE(AdmitForTest(coordinator, publisher, /*num_tokens=*/2));
     std::vector<BlockTable> victim(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, victim, /*num_tokens=*/2));
-    ASSERT_EQ(allocator.BucketOf(publisher[0].Blocks()[0]->Location()), 0);
-    ASSERT_EQ(allocator.BucketOf(victim[0].Blocks()[0]->Location()), 1);
+    REQUIRE(AdmitForTest(coordinator, victim, /*num_tokens=*/2));
+    REQUIRE(allocator.BucketOf(publisher[0].Blocks()[0]->Location()) == 0);
+    REQUIRE(allocator.BucketOf(victim[0].Blocks()[0]->Location()) == 1);
     const std::vector<std::string> page = ContentHashes({{1, 2}});
     CacheCompletedBlocksForTest(coordinator, publisher, page, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/2, CacheBoundaryKind::kEndpoint,
@@ -1153,20 +1285,23 @@ TEST(RetractionImageSplitTest, TheProbeCountsARowInTheBucketOfTheBlockItsPublica
     };
     const std::vector<std::vector<ImageSlot>> probed =
         coordinator.PublishedDataSlotsAfter(victim, /*num_tokens=*/2, progress);
-    ASSERT_EQ(probed[0].size(), 1u);
-    EXPECT_EQ(probed[0][0].block, publisher[0].Blocks()[0]) << "the block the publication leaves the slot on";
+    REQUIRE(probed[0].size() == 1u);
+    {
+        INFO("the block the publication leaves the slot on");
+        CHECK(probed[0][0].block == publisher[0].Blocks()[0]);
+    }
     const TierTransferManager::RetractionImageSplit probe =
         transfers.SplitRetractionImage(victim, /*num_tokens=*/2, probed);
-    EXPECT_EQ(probe.buckets, (std::vector<std::int32_t>{0}));
-    EXPECT_EQ(probe.num_host_boundaries, 1u);
+    CHECK(probe.buckets == (std::vector<std::int32_t>{0}));
+    CHECK(probe.num_host_boundaries == 1u);
 
     coordinator.CacheCompletedBlocks(victim, progress, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
-    ASSERT_EQ(victim[0].Blocks()[0], publisher[0].Blocks()[0]);
+    REQUIRE(victim[0].Blocks()[0] == publisher[0].Blocks()[0]);
     const TierTransferManager::RetractionImageSplit retraction =
         transfers.SplitRetractionImage(victim, /*num_tokens=*/2, coordinator.PublishedDataSlots(victim, 2));
-    EXPECT_EQ(retraction.buckets, probe.buckets);
-    EXPECT_EQ(retraction.num_host_boundaries, probe.num_host_boundaries);
-    EXPECT_EQ(retraction.shortfall, probe.shortfall);
+    CHECK(retraction.buckets == probe.buckets);
+    CHECK(retraction.num_host_boundaries == probe.num_host_boundaries);
+    CHECK(retraction.shortfall == probe.shortfall);
     coordinator.Free(victim);
     coordinator.Free(publisher);
 }
@@ -1179,11 +1314,11 @@ TEST(RetractionImageSplitTest, TheProbeCountsARowInTheBucketOfTheBlockItsPublica
 // pages' Full blocks and both State slots. Numbered in declaration order, the
 // State checkpoint would put the last page first, whose two rows the one
 // parent cannot take, and the pool could not hold the rest.
-TEST(RetractionImageSplitTest, BoundariesGoShallowestFirstWhateverTheGroupOrder) {
+TEST_CASE("RetractionImageSplitTest.BoundariesGoShallowestFirstWhateverTheGroupOrder") {
     const CacheGroupSpec full{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2};
     const CacheGroupSpec state{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0};
     for (const bool state_first : {false, true}) {
-        SCOPED_TRACE(state_first);
+        INFO(state_first);
         const std::vector<CacheGroupSpec> specs =
             state_first ? std::vector<CacheGroupSpec>{state, full} : std::vector<CacheGroupSpec>{full, state};
         const std::uint32_t full_group = state_first ? 1 : 0;
@@ -1197,7 +1332,7 @@ TEST(RetractionImageSplitTest, BoundariesGoShallowestFirstWhateverTheGroupOrder)
         SnapshotSlotAllocator blob_slots(1);
         TierTransferManager transfers(coordinator);
         std::vector<BlockTable> tables(2);
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
+        REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
         const std::vector<std::string> image_pages = ContentHashes({{1, 2}, {3, 4}, {5, 6}});
         CacheCompletedBlocksForTest(coordinator, tables, image_pages,
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
@@ -1207,22 +1342,24 @@ TEST(RetractionImageSplitTest, BoundariesGoShallowestFirstWhateverTheGroupOrder)
 
         TierTransferManager::RetractionImageSplit split =
             transfers.SplitRetractionImage(tables, /*num_tokens=*/6, coordinator.PublishedDataSlots(tables, 6));
-        ASSERT_EQ(split.boundaries.size(), 3u);
+        REQUIRE(split.boundaries.size() == 3u);
         for (std::size_t page = 0; page < split.boundaries.size(); ++page) {
-            EXPECT_EQ(split.slots[split.boundaries[page].first_row].key.content_hash, ContentHash{image_pages[page]})
-                << "boundary " << page;
+            {
+                INFO("boundary " << page);
+                CHECK(split.slots[split.boundaries[page].first_row].key.content_hash == ContentHash{image_pages[page]});
+            }
         }
-        EXPECT_EQ(split.num_host_boundaries, 1u);
-        ASSERT_FALSE(split.shortfall.has_value());
+        CHECK(split.num_host_boundaries == 1u);
+        REQUIRE_FALSE(split.shortfall.has_value());
         std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
             /*num_tokens=*/6, std::move(split));
-        ASSERT_TRUE(stores.has_value());
-        ASSERT_TRUE(stores->host_store.has_value());
-        ASSERT_EQ(stores->host_store->transfers.size(), 1u);
-        EXPECT_EQ(stores->host_store->transfers[0].content_hash, image_pages[0]);
-        EXPECT_EQ(stores->host_store->transfers[0].group_id, full_group);
-        EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback, 3u);
+        REQUIRE(stores.has_value());
+        REQUIRE(stores->host_store.has_value());
+        REQUIRE(stores->host_store->transfers.size() == 1u);
+        CHECK(stores->host_store->transfers[0].content_hash == image_pages[0]);
+        CHECK(stores->host_store->transfers[0].group_id == full_group);
+        CHECK(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback == 3u);
         coordinator.Free(tables);
     }
 }
@@ -1241,7 +1378,7 @@ TEST(RetractionImageSplitTest, BoundariesGoShallowestFirstWhateverTheGroupOrder)
 // pool takes every later row, no image is refused, and no pinned entry or
 // copy the image reuses moves. An image the split refuses is never taken, and
 // leaves every Host entry where it was.
-TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
+TEST_CASE("RetractionImageSplitTest.ProbeAndCommitAgreeOnEveryImage") {
     struct Geometry {
         std::int32_t shards;
         std::int32_t packing;
@@ -1269,9 +1406,9 @@ TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
             }
             const auto num_groups = static_cast<std::uint32_t>(specs.size());
             for (std::int32_t trial = 0; trial < 120; ++trial) {
-                SCOPED_TRACE(testing::Message() << "by segments " << place_by_segments << ", shards " << geometry.shards
-                                                << ", packing " << geometry.packing << ", State groups "
-                                                << geometry.num_state_groups << ", trial " << trial);
+                INFO("by segments " << place_by_segments << ", shards " << geometry.shards << ", packing "
+                                    << geometry.packing << ", State groups " << geometry.num_state_groups << ", trial "
+                                    << trial);
                 BlockPool pool(32, packings);
                 BlockPool host_pool(2 + static_cast<std::int32_t>(rng() % 5), packings);
                 BlockPool snapshot_pool(1 + static_cast<std::int32_t>(rng() % 4), packings);
@@ -1284,7 +1421,7 @@ TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
                 TierTransferManager transfers(coordinator);
                 std::vector<BlockTable> tables(num_groups);
                 const auto num_pages = 1 + static_cast<std::int32_t>(rng() % 8);
-                ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/2 * num_pages));
+                REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/2 * num_pages));
                 std::vector<std::vector<std::int32_t>> page_tokens;
                 for (std::int32_t page = 0; page < num_pages; ++page) {
                     page_tokens.push_back({1000 * trial + 2 * page + 1, 1000 * trial + 2 * page + 2});
@@ -1348,22 +1485,26 @@ TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
 
                 TierTransferManager::RetractionImageSplit split =
                     transfers.SplitRetractionImage(tables, 2 * num_pages, published);
-                EXPECT_EQ(host_locations(), before) << "the split mutates nothing";
+                {
+                    INFO("the split mutates nothing");
+                    CHECK(host_locations() == before);
+                }
                 const std::size_t k = split.num_host_boundaries;
-                ASSERT_LE(k, split.boundaries.size());
+                REQUIRE(k <= split.boundaries.size());
                 for (std::size_t j = 0; j <= split.boundaries.size(); ++j) {
                     const std::size_t num_rows = j == 0 ? 0 : split.boundaries[j - 1].past_end_row;
-                    EXPECT_EQ(coordinator.Host().NumHostBoundariesThatFit(std::span(split.group_ids).first(num_rows),
-                                                                          std::span(split.buckets).first(num_rows),
-                                                                          std::span(split.boundaries).first(j)),
-                              std::min(j, k))
-                        << j << " boundaries";
+                    {
+                        INFO(j << " boundaries");
+                        CHECK(coordinator.Host().NumHostBoundariesThatFit(
+                                  std::span(split.group_ids).first(num_rows), std::span(split.buckets).first(num_rows),
+                                  std::span(split.boundaries).first(j)) == std::min(j, k));
+                    }
                 }
                 num_without_rows += split.slots.empty() ? 1 : 0;
                 num_short_of_the_host += k < split.boundaries.size() ? 1 : 0;
                 if (split.shortfall) {
                     ++num_refused;
-                    EXPECT_EQ(host_locations(), before);
+                    CHECK(host_locations() == before);
                     coordinator.Free(tables);
                     continue;
                 }
@@ -1381,7 +1522,7 @@ TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
                 std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
                     "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()),
                     tables, 2 * num_pages, std::move(split));
-                ASSERT_TRUE(stores.has_value());
+                REQUIRE(stores.has_value());
                 std::vector<CacheTransfer> copies;
                 if (stores->host_store) {
                     for (const CacheTransfer& copy : stores->host_store->transfers) {
@@ -1390,11 +1531,11 @@ TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
                                                        .page_offset = copy.page_offset});
                     }
                 }
-                EXPECT_EQ(copies, expected_copies);
+                CHECK(copies == expected_copies);
                 const TierTransferManager::WriteBackStats& stats =
                     transfers.WriteBackStatsFor(HostStoreCause::kRetraction);
-                EXPECT_EQ(stats.snapshot_fallback, num_pool_rows);
-                EXPECT_EQ(stats.image_refused, 0u);
+                CHECK(stats.snapshot_fallback == num_pool_rows);
+                CHECK(stats.image_refused == 0u);
                 num_taken_after_evicting += coordinator.Host().NumHostCachedBlocks() < num_cached_before ? 1 : 0;
                 num_taken_with_pool_rows += num_pool_rows > 0 ? 1 : 0;
                 const std::vector<std::optional<CacheBlockLocation>> after = host_locations();
@@ -1403,7 +1544,10 @@ TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
                         pinned, [&](const CacheBlockRef& block) { return block->Location() == before[i]; });
                     const bool reused = host_keys[i].content_hash.ToString().rfind("other", 0) != 0;
                     if (is_pinned || reused) {
-                        EXPECT_EQ(after[i], before[i]) << host_keys[i].content_hash;
+                        {
+                            INFO(host_keys[i].content_hash);
+                            CHECK(after[i] == before[i]);
+                        }
                     }
                 }
                 coordinator.Free(tables);
@@ -1411,12 +1555,12 @@ TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
         }
     }
     // Every case occurred.
-    EXPECT_GT(num_taken, 0u);
-    EXPECT_GT(num_taken_after_evicting, 0u);
-    EXPECT_GT(num_taken_with_pool_rows, 0u);
-    EXPECT_GT(num_refused, 0u);
-    EXPECT_GT(num_without_rows, 0u);
-    EXPECT_GT(num_short_of_the_host, 0u);
+    CHECK(num_taken > 0u);
+    CHECK(num_taken_after_evicting > 0u);
+    CHECK(num_taken_with_pool_rows > 0u);
+    CHECK(num_refused > 0u);
+    CHECK(num_without_rows > 0u);
+    CHECK(num_short_of_the_host > 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,7 +1584,8 @@ protected:
 // of the Host's tree, A's own pages and tail, whole, and B still resumes from
 // the Host. Block by block it would take s1, and the next collection both
 // sessions under that gap.
-TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegTakesAHostLeafNotAMiddlePage) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageWriteBackTransactionTest>,
+                 "ImageWriteBackTransactionTest.AnImagesL2LegTakesAHostLeafNotAMiddlePage") {
     PublishTwoSessionsSharingTwoPages();
     const std::vector<CacheKey> a = KeysOf(a_hashes_, a_tail_);
     const std::vector<CacheKey> b = KeysOf(b_hashes_, b_tail_);
@@ -1452,30 +1597,39 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegTakesAHostLeafNotAMiddlePage)
     for (std::size_t member = 2; member < b.size(); ++member) {
         StoreOnHost(b[member]);
     }
-    ASSERT_TRUE(coordinator_.ClearDeviceCache());
+    REQUIRE(coordinator_.ClearDeviceCache());
     HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
 
     std::vector<BlockTable> image(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, image, kP));
+    REQUIRE(AdmitForTest(coordinator_, image, kP));
     CacheCompletedBlocksForTest(coordinator_, image, ContentHashes({MakeTokens(kP, 900)}),
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/kP, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
     TierTransferManager::RetractionImageSplit split =
         transfers_.SplitRetractionImage(image, kP, coordinator_.PublishedDataSlots(image, kP));
-    ASSERT_EQ(split.group_ids, (std::vector<std::uint32_t>{0}));
-    ASSERT_EQ(split.num_host_boundaries, 1u);
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.group_ids == (std::vector<std::uint32_t>{0}));
+    REQUIRE(split.num_host_boundaries == 1u);
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, kP,
         std::move(split));
-    ASSERT_TRUE(stores.has_value());
+    REQUIRE(stores.has_value());
     coordinator_.Free(image);
 
-    EXPECT_EQ(coordinator_.Evictor().HostEvictions().lru.blocks, 6u) << "a2, a3, A's tail block and its checkpoints";
+    {
+        INFO("a2, a3, A's tail block and its checkpoints");
+        CHECK(coordinator_.Evictor().HostEvictions().lru.blocks == 6u);
+    }
     coordinator_.CollectDeadEntries();
-    EXPECT_EQ(HostEntries(b), 8) << "B resumes from the Host";
-    EXPECT_EQ(HostEntries(a), 2) << "s0 and s1";
+    {
+        INFO("B resumes from the Host");
+        CHECK(HostEntries(b) == 8);
+    }
+    {
+        INFO("s0 and s1");
+        CHECK(HostEntries(a) == 2);
+    }
 }
 
 // A's write-back is in flight -- a2, a3, A's tail block and checkpoints,
@@ -1484,7 +1638,8 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegTakesAHostLeafNotAMiddlePage)
 // would land under a gap. The leg takes B's own pages and tail; A publishes
 // at its ACK and resumes from the Host. Block by block the leg would take s1,
 // the first of the oldest entries.
-TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegDoesNotCutAboveAnInFlightSegment) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageWriteBackTransactionTest>,
+                 "ImageWriteBackTransactionTest.AnImagesL2LegDoesNotCutAboveAnInFlightSegment") {
     const std::vector<std::int32_t> a_tokens = MakeTokens(18);
     std::vector<std::int32_t> b_tokens = MakeTokens(18, 100);
     std::copy_n(a_tokens.begin(), 2 * kP, b_tokens.begin());
@@ -1500,36 +1655,51 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegDoesNotCutAboveAnInFlightSegm
     const std::vector<CacheKey> b = KeysOf(hashes_, b_tail);
     coordinator_.Free(tables);
     const std::optional<WriteBackOperation> a_op = EvictOldestAndDrain();
-    ASSERT_TRUE(a_op.has_value());
-    ASSERT_EQ(a_op->transfers.size(), 6u) << "a2, a3, A's tail block and its checkpoints";
+    REQUIRE(a_op.has_value());
+    {
+        INFO("a2, a3, A's tail block and its checkpoints");
+        REQUIRE(a_op->transfers.size() == 6u);
+    }
     const std::optional<WriteBackOperation> b_op = EvictOldestAndDrain();
-    ASSERT_TRUE(b_op.has_value());
-    ASSERT_EQ(b_op->transfers.size(), 6u) << "B's own; s0 and s1 are on the Host";
-    ASSERT_EQ(transfers_.CompleteWriteBack(b_op->op_id).size(), 8u);
+    REQUIRE(b_op.has_value());
+    {
+        INFO("B's own; s0 and s1 are on the Host");
+        REQUIRE(b_op->transfers.size() == 6u);
+    }
+    REQUIRE(transfers_.CompleteWriteBack(b_op->op_id).size() == 8u);
     HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
 
     std::vector<BlockTable> image(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, image, kP));
+    REQUIRE(AdmitForTest(coordinator_, image, kP));
     CacheCompletedBlocksForTest(coordinator_, image, ContentHashes({MakeTokens(kP, 900)}),
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/kP, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
     TierTransferManager::RetractionImageSplit split =
         transfers_.SplitRetractionImage(image, kP, coordinator_.PublishedDataSlots(image, kP));
-    ASSERT_EQ(split.num_host_boundaries, 1u);
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.num_host_boundaries == 1u);
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, kP,
         std::move(split));
-    ASSERT_TRUE(stores.has_value());
+    REQUIRE(stores.has_value());
     coordinator_.Free(image);
-    EXPECT_EQ(HostEntries(b), 2) << "s0 and s1";
-    EXPECT_EQ(coordinator_.Evictor().HostEvictions().lru.blocks, 6u) << "b2, b3, B's tail block and its checkpoints";
+    {
+        INFO("s0 and s1");
+        CHECK(HostEntries(b) == 2);
+    }
+    {
+        INFO("b2, b3, B's tail block and its checkpoints");
+        CHECK(coordinator_.Evictor().HostEvictions().lru.blocks == 6u);
+    }
 
-    EXPECT_EQ(transfers_.CompleteWriteBack(a_op->op_id).size(), 6u);
+    CHECK(transfers_.CompleteWriteBack(a_op->op_id).size() == 6u);
     coordinator_.CollectDeadEntries();
-    EXPECT_EQ(HostEntries(a), 8) << "A resumes from the Host";
-    EXPECT_EQ(transfers_.WriteBackStatsFor(HostStoreCause::kEviction).cancelled, 0u);
+    {
+        INFO("A resumes from the Host");
+        CHECK(HostEntries(a) == 8);
+    }
+    CHECK(transfers_.WriteBackStatsFor(HostStoreCause::kEviction).cancelled == 0u);
 }
 
 // As above, A's write-back is in flight under s1, but B's own entries have
@@ -1540,52 +1710,67 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegDoesNotCutAboveAnInFlightSegm
 // settlement does not look above its node), and the next collection takes it
 // under the gap. Nothing stays pinned or in flight once the image's copies
 // land and it is let go.
-TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegFallsBackToSingleBlocksAboveAnInFlightSegment) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageWriteBackTransactionTest>,
+                 "ImageWriteBackTransactionTest.AnImagesL2LegFallsBackToSingleBlocksAboveAnInFlightSegment") {
     PublishTwoSessionsSharingTwoPages();
     const std::optional<WriteBackOperation> a_op = EvictOldestAndDrain();
-    ASSERT_TRUE(a_op.has_value());
-    ASSERT_EQ(a_op->transfers.size(), 6u);
+    REQUIRE(a_op.has_value());
+    REQUIRE(a_op->transfers.size() == 6u);
     const std::optional<WriteBackOperation> b_op = EvictOldestAndDrain();
-    ASSERT_TRUE(b_op.has_value());
-    ASSERT_EQ(transfers_.CompleteWriteBack(b_op->op_id).size(), 8u) << "B with s0 and s1";
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(b_tail_.hash.ToString(), 1)));
+    REQUIRE(b_op.has_value());
+    {
+        INFO("B with s0 and s1");
+        REQUIRE(transfers_.CompleteWriteBack(b_op->op_id).size() == 8u);
+    }
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator_, Key(b_tail_.hash.ToString(), 1)));
     coordinator_.CollectDeadEntries();
-    ASSERT_EQ(coordinator_.Host().NumHostCachedBlocks(), 2) << "s0 and s1";
+    {
+        INFO("s0 and s1");
+        REQUIRE(coordinator_.Host().NumHostCachedBlocks() == 2);
+    }
     CacheBlockRef reader = coordinator_.Store().AcquireHostCachedBlock(Key(b_hashes_[0], 0));
-    ASSERT_TRUE(static_cast<bool>(reader));
+    REQUIRE(static_cast<bool>(reader));
     HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
 
     std::vector<BlockTable> image(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, image, kP));
+    REQUIRE(AdmitForTest(coordinator_, image, kP));
     CacheCompletedBlocksForTest(coordinator_, image, ContentHashes({MakeTokens(kP, 900)}),
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/kP, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
     TierTransferManager::RetractionImageSplit split =
         transfers_.SplitRetractionImage(image, kP, coordinator_.PublishedDataSlots(image, kP));
-    ASSERT_EQ(split.num_host_boundaries, 1u);
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.num_host_boundaries == 1u);
+    REQUIRE_FALSE(split.shortfall.has_value());
     std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, kP,
         std::move(split));
-    ASSERT_TRUE(stores.has_value());
+    REQUIRE(stores.has_value());
     coordinator_.Free(image);
-    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(b_hashes_[1], 0))) << "s1";
+    {
+        INFO("s1");
+        CHECK_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(b_hashes_[1], 0)));
+    }
 
-    EXPECT_EQ(transfers_.CompleteWriteBack(a_op->op_id).size(), 6u) << "A publishes";
-    EXPECT_EQ(transfers_.WriteBackStatsFor(HostStoreCause::kEviction).cancelled, 0u);
+    {
+        INFO("A publishes");
+        CHECK(transfers_.CompleteWriteBack(a_op->op_id).size() == 6u);
+    }
+    CHECK(transfers_.WriteBackStatsFor(HostStoreCause::kEviction).cancelled == 0u);
     const CacheEvictor::HostEvictionStats before = coordinator_.Evictor().HostEvictions();
     coordinator_.CollectDeadEntries();
-    EXPECT_EQ(coordinator_.Evictor().HostEvictions().dead_entry.blocks - before.dead_entry.blocks, 6u)
-        << "a2, a3, A's tail block and its checkpoints, under the gap";
+    {
+        INFO("a2, a3, A's tail block and its checkpoints, under the gap");
+        CHECK(coordinator_.Evictor().HostEvictions().dead_entry.blocks - before.dead_entry.blocks == 6u);
+    }
 
     reader.reset();
-    ASSERT_TRUE(stores->host_store.has_value());
+    REQUIRE(stores->host_store.has_value());
     transfers_.CompleteWriteBack(stores->host_store->op_id);
     transfers_.CompleteSnapshotStore(stores->snapshot_store.op_id);
     stores.reset();
-    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
-    EXPECT_FALSE(transfers_.HasAnyInFlight());
+    CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 0);
+    CHECK_FALSE(transfers_.HasAnyInFlight());
 }
 
 // An image's Host entries stay pinned until its restore. A first image's
@@ -1594,9 +1779,10 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegFallsBackToSingleBlocksAboveA
 // by segments. Then a session Z, on the Host alone, whose tail KV a reader
 // holds. A third image's leg reclaims Z's unpinned State while retaining its
 // KV. Neither step touches the earlier images' entries.
-TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegLeavesAnotherImagesEntries) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageWriteBackTransactionTest>,
+                 "ImageWriteBackTransactionTest.AnImagesL2LegLeavesAnotherImagesEntries") {
     std::vector<BlockTable> first(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, first, kP));
+    REQUIRE(AdmitForTest(coordinator_, first, kP));
     const std::vector<std::string> first_page = ContentHashes({MakeTokens(kP, 900)});
     CacheCompletedBlocksForTest(coordinator_, first, first_page,
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
@@ -1604,12 +1790,12 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegLeavesAnotherImagesEntries) {
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
     TierTransferManager::RetractionImageSplit split =
         transfers_.SplitRetractionImage(first, kP, coordinator_.PublishedDataSlots(first, kP));
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> first_image = transfers_.StartRetractionStores(
         "first", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), first, kP,
         std::move(split));
-    ASSERT_TRUE(first_image.has_value());
-    ASSERT_TRUE(first_image->host_store.has_value());
+    REQUIRE(first_image.has_value());
+    REQUIRE(first_image->host_store.has_value());
     transfers_.CompleteWriteBack(first_image->host_store->op_id);
     transfers_.CompleteSnapshotStore(first_image->snapshot_store.op_id);
     coordinator_.Free(first);
@@ -1623,29 +1809,32 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegLeavesAnotherImagesEntries) {
     for (const CacheKey& key : y) {
         StoreOnHost(key);
     }
-    ASSERT_TRUE(coordinator_.ClearDeviceCache());
+    REQUIRE(coordinator_.ClearDeviceCache());
     HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
 
     std::vector<BlockTable> second(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, second, kP));
+    REQUIRE(AdmitForTest(coordinator_, second, kP));
     const std::vector<std::string> second_page = ContentHashes({MakeTokens(kP, 950)});
     CacheCompletedBlocksForTest(coordinator_, second, second_page,
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/kP, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
     split = transfers_.SplitRetractionImage(second, kP, coordinator_.PublishedDataSlots(second, kP));
-    ASSERT_EQ(split.num_host_boundaries, 1u);
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.num_host_boundaries == 1u);
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> second_image = transfers_.StartRetractionStores(
         "second", /*request_pool_index=*/2, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), second, kP,
         std::move(split));
-    ASSERT_TRUE(second_image.has_value());
-    ASSERT_TRUE(second_image->host_store.has_value());
+    REQUIRE(second_image.has_value());
+    REQUIRE(second_image->host_store.has_value());
     transfers_.CompleteWriteBack(second_image->host_store->op_id);
     transfers_.CompleteSnapshotStore(second_image->snapshot_store.op_id);
     coordinator_.Free(second);
-    EXPECT_EQ(HostEntries(y), 0) << "Y, whole";
-    EXPECT_EQ(coordinator_.Store().AcquireHostCachedBlock(first_key)->Location(), first_location);
+    {
+        INFO("Y, whole");
+        CHECK(HostEntries(y) == 0);
+    }
+    CHECK(coordinator_.Store().AcquireHostCachedBlock(first_key)->Location() == first_location);
     const CacheKey second_key = Key(second_page[0], 0);
     const CacheBlockLocation second_location = coordinator_.Store().AcquireHostCachedBlock(second_key)->Location();
 
@@ -1656,31 +1845,34 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegLeavesAnotherImagesEntries) {
     for (const CacheKey& key : z) {
         StoreOnHost(key);
     }
-    ASSERT_TRUE(coordinator_.ClearDeviceCache());
+    REQUIRE(coordinator_.ClearDeviceCache());
     const CacheBlockRef reader = coordinator_.Store().AcquireHostCachedBlock(Key(z_tail.hash.ToString(), 0));
-    ASSERT_TRUE(static_cast<bool>(reader));
+    REQUIRE(static_cast<bool>(reader));
     HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
 
     std::vector<BlockTable> third(4);
-    ASSERT_TRUE(AdmitForTest(coordinator_, third, kP));
+    REQUIRE(AdmitForTest(coordinator_, third, kP));
     CacheCompletedBlocksForTest(coordinator_, third, ContentHashes({MakeTokens(kP, 990)}),
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/kP, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
     split = transfers_.SplitRetractionImage(third, kP, coordinator_.PublishedDataSlots(third, kP));
-    ASSERT_EQ(split.num_host_boundaries, 1u);
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.num_host_boundaries == 1u);
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> third_image = transfers_.StartRetractionStores(
         "third", /*request_pool_index=*/3, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), third, kP,
         std::move(split));
-    ASSERT_TRUE(third_image.has_value());
+    REQUIRE(third_image.has_value());
     coordinator_.Free(third);
     for (const CacheKey& key : z) {
-        EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(key), key.group_id == 0);
+        CHECK(coordinator_.Host().ContainsHostCachedBlock(key) == (key.group_id == 0));
     }
-    EXPECT_EQ(HostEntries(z), 5) << "Z's four pages and pinned tail KV remain";
-    EXPECT_EQ(coordinator_.Store().AcquireHostCachedBlock(first_key)->Location(), first_location);
-    EXPECT_EQ(coordinator_.Store().AcquireHostCachedBlock(second_key)->Location(), second_location);
+    {
+        INFO("Z's four pages and pinned tail KV remain");
+        CHECK(HostEntries(z) == 5);
+    }
+    CHECK(coordinator_.Store().AcquireHostCachedBlock(first_key)->Location() == first_location);
+    CHECK(coordinator_.Store().AcquireHostCachedBlock(second_key)->Location() == second_location);
 }
 
 // A retracted session's pages are cache on the Device once the victim lets
@@ -1689,32 +1881,41 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegLeavesAnotherImagesEntries) {
 // borrows that store's blocks -- they publish at its ACK -- and copies
 // nothing: each block crosses once, and the segment publishes at the image
 // store's ACK, on the same Host entries.
-TEST_F(ImageWriteBackTransactionTest, AnEvictionDrainBorrowsAnImagesTicket) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageWriteBackTransactionTest>,
+                 "ImageWriteBackTransactionTest.AnEvictionDrainBorrowsAnImagesTicket") {
     std::vector<BlockTable> image(4);
     const TailPublication tail = *PublishFinal(image, MakeTokens(18));
     const std::vector<CacheKey> keys = KeysOf(hashes_, tail);
     TierTransferManager::RetractionImageSplit split =
         transfers_.SplitRetractionImage(image, 18, coordinator_.PublishedDataSlots(image, 18));
-    ASSERT_EQ(split.slots.size(), 8u) << "four pages, the tail block and its checkpoints";
-    ASSERT_FALSE(split.shortfall.has_value());
+    {
+        INFO("four pages, the tail block and its checkpoints");
+        REQUIRE(split.slots.size() == 8u);
+    }
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, 18,
         std::move(split));
-    ASSERT_TRUE(stores.has_value());
-    ASSERT_TRUE(stores->host_store.has_value());
-    ASSERT_EQ(stores->host_store->transfers.size(), 8u);
+    REQUIRE(stores.has_value());
+    REQUIRE(stores->host_store.has_value());
+    REQUIRE(stores->host_store->transfers.size() == 8u);
     coordinator_.Free(image);
 
-    EXPECT_FALSE(EvictOldestAndDrain().has_value()) << "nothing to copy";
+    {
+        INFO("nothing to copy");
+        CHECK_FALSE(EvictOldestAndDrain().has_value());
+    }
     const TierTransferManager::WriteBackStats& stats = transfers_.WriteBackStatsFor(HostStoreCause::kEviction);
-    EXPECT_EQ(stats.in_flight, 8u);
-    EXPECT_EQ(stats.ops, 0u);
-    EXPECT_EQ(stats.blocks, (std::vector<std::uint64_t>{0, 0, 0, 0}));
-    EXPECT_EQ(transfers_.CompleteWriteBack(stores->host_store->op_id).size(), 8u + 8u)
-        << "the image's entries, then the segment's, the same";
-    EXPECT_EQ(HostEntries(keys), 8);
-    EXPECT_EQ(coordinator_.Host().NumHostCachedBlocks(), 8);
-    EXPECT_EQ(stats.cancelled, 0u);
+    CHECK(stats.in_flight == 8u);
+    CHECK(stats.ops == 0u);
+    CHECK(stats.blocks == (std::vector<std::uint64_t>{0, 0, 0, 0}));
+    {
+        INFO("the image's entries, then the segment's, the same");
+        CHECK(transfers_.CompleteWriteBack(stores->host_store->op_id).size() == 8u + 8u);
+    }
+    CHECK(HostEntries(keys) == 8);
+    CHECK(coordinator_.Host().NumHostCachedBlocks() == 8);
+    CHECK(stats.cancelled == 0u);
 }
 
 // X's eviction write-back is in flight when a request publishes X's prompt on
@@ -1724,41 +1925,48 @@ TEST_F(ImageWriteBackTransactionTest, AnEvictionDrainBorrowsAnImagesTicket) {
 // them: it takes Host blocks of its own and copies every slot. The per-prior
 // cap then drops the prompt's tail, and X's segment is cancelled at its ACK;
 // the image's copies land and publish all the same.
-TEST_F(ImageWriteBackTransactionTest, AnImageDoesNotBorrowAnEvictionWriteBacksTicket) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageWriteBackTransactionTest>,
+                 "ImageWriteBackTransactionTest.AnImageDoesNotBorrowAnEvictionWriteBacksTicket") {
     const std::vector<std::int32_t> tokens = MakeTokens(18);
     std::vector<BlockTable> tables(4);
     PublishFinal(tables, tokens);
     const std::vector<std::string> pages = hashes_;
     coordinator_.Free(tables);
     const std::optional<WriteBackOperation> x_op = EvictOldestAndDrain();
-    ASSERT_TRUE(x_op.has_value());
-    ASSERT_EQ(x_op->transfers.size(), 8u);
+    REQUIRE(x_op.has_value());
+    REQUIRE(x_op->transfers.size() == 8u);
 
     std::vector<BlockTable> image(4);
     const TailPublication tail = *PublishFinal(image, tokens);
     const std::vector<CacheKey> keys = KeysOf(pages, tail);
     TierTransferManager::RetractionImageSplit split =
         transfers_.SplitRetractionImage(image, 18, coordinator_.PublishedDataSlots(image, 18));
-    EXPECT_TRUE(split.host_slot_stores.empty()) << "nothing borrowed";
-    ASSERT_EQ(split.slots.size(), 8u);
-    ASSERT_EQ(split.num_host_boundaries, split.boundaries.size());
-    ASSERT_FALSE(split.shortfall.has_value());
+    {
+        INFO("nothing borrowed");
+        CHECK(split.host_slot_stores.empty());
+    }
+    REQUIRE(split.slots.size() == 8u);
+    REQUIRE(split.num_host_boundaries == split.boundaries.size());
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, 18,
         std::move(split));
-    ASSERT_TRUE(stores.has_value());
-    ASSERT_TRUE(stores->host_store.has_value());
-    EXPECT_EQ(stores->host_store->transfers.size(), 8u);
-    EXPECT_EQ(transfers_.WriteBackStatsFor(HostStoreCause::kRetraction).in_flight, 0u);
+    REQUIRE(stores.has_value());
+    REQUIRE(stores->host_store.has_value());
+    CHECK(stores->host_store->transfers.size() == 8u);
+    CHECK(transfers_.WriteBackStatsFor(HostStoreCause::kRetraction).in_flight == 0u);
     coordinator_.Free(image);
 
     PublishEightTailsWithoutCheckpoints(pages);
-    ASSERT_EQ(coordinator_.TailCapEvictions(), 1);
-    EXPECT_TRUE(transfers_.CompleteWriteBack(x_op->op_id).empty());
-    EXPECT_EQ(transfers_.WriteBackStatsFor(HostStoreCause::kEviction).cancelled, 8u);
-    EXPECT_EQ(transfers_.CompleteWriteBack(stores->host_store->op_id).size(), 8u);
-    EXPECT_EQ(HostEntries(keys), 8);
-    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 8) << "the image's";
+    REQUIRE(coordinator_.TailCapEvictions() == 1);
+    CHECK(transfers_.CompleteWriteBack(x_op->op_id).empty());
+    CHECK(transfers_.WriteBackStatsFor(HostStoreCause::kEviction).cancelled == 8u);
+    CHECK(transfers_.CompleteWriteBack(stores->host_store->op_id).size() == 8u);
+    CHECK(HostEntries(keys) == 8);
+    {
+        INFO("the image's");
+        CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 8);
+    }
 }
 
 // The segment step plans every boundary of an image and places the leading
@@ -1767,11 +1975,12 @@ TEST_F(ImageWriteBackTransactionTest, AnImageDoesNotBorrowAnEvictionWriteBacksTi
 // policy; the Host holds the parameter's number of an older prompt's pages,
 // alone, and no other room. The leg takes their places, a boundary each, and
 // the pool takes the rest.
-class ImageHostPrefixTest : public ::testing::TestWithParam<std::int32_t> {};
+class ImageHostPrefixTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::int32_t> {};
 
-INSTANTIATE_TEST_SUITE_P(HostPrefixes, ImageHostPrefixTest, ::testing::Values(0, 2, 3));
+const auto kImageHostPrefixTestCases =
+    scheduler_test::NumberedCases<ImageHostPrefixTest::ParamType>(std::array{0, 2, 3});
 
-TEST_P(ImageHostPrefixTest, TheSegmentStepPlacesTheBoundariesTheHostCanTake) {
+PARAMETERIZED_TEST_CASE(ImageHostPrefixTest, TheSegmentStepPlacesTheBoundariesTheHostCanTake, "HostPrefixes") {
     const std::int32_t num_host_pages = GetParam();
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
@@ -1787,7 +1996,7 @@ TEST_P(ImageHostPrefixTest, TheSegmentStepPlacesTheBoundariesTheHostCanTake) {
     TierTransferManager transfers(coordinator);
     const std::vector<std::string> older = ContentHashes({{91, 92}, {93, 94}, {95, 96}});
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
     CacheCompletedBlocksForTest(coordinator, tables, older, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/6, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
@@ -1801,9 +2010,9 @@ TEST_P(ImageHostPrefixTest, TheSegmentStepPlacesTheBoundariesTheHostCanTake) {
             held.push_back(std::move(block));
         }
     }
-    ASSERT_TRUE(coordinator.ClearDeviceCache());
+    REQUIRE(coordinator.ClearDeviceCache());
 
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
     const std::vector<std::string> image_pages = ContentHashes({{1, 2}, {3, 4}, {5, 6}});
     CacheCompletedBlocksForTest(coordinator, tables, image_pages,
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
@@ -1811,24 +2020,26 @@ TEST_P(ImageHostPrefixTest, TheSegmentStepPlacesTheBoundariesTheHostCanTake) {
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
     TierTransferManager::RetractionImageSplit split =
         transfers.SplitRetractionImage(tables, /*num_tokens=*/6, coordinator.PublishedDataSlots(tables, 6));
-    ASSERT_EQ(split.boundaries.size(), 3u);
-    EXPECT_EQ(split.num_host_boundaries, static_cast<std::size_t>(num_host_pages));
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.boundaries.size() == 3u);
+    CHECK(split.num_host_boundaries == static_cast<std::size_t>(num_host_pages));
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
         /*num_tokens=*/6, std::move(split));
-    ASSERT_TRUE(stores.has_value());
+    REQUIRE(stores.has_value());
     std::vector<std::string> copied;
     if (stores->host_store) {
         for (const CacheTransfer& copy : stores->host_store->transfers) {
             copied.push_back(copy.content_hash);
         }
     }
-    EXPECT_EQ(copied, std::vector<std::string>(image_pages.begin(), image_pages.begin() + num_host_pages));
-    EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback,
-              static_cast<std::uint64_t>(3 - num_host_pages));
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, static_cast<std::uint64_t>(num_host_pages))
-        << "the older prompt's pages";
+    CHECK(copied == std::vector<std::string>(image_pages.begin(), image_pages.begin() + num_host_pages));
+    CHECK(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback ==
+          static_cast<std::uint64_t>(3 - num_host_pages));
+    {
+        INFO("the older prompt's pages");
+        CHECK(coordinator.Evictor().HostEvictions().lru.blocks == static_cast<std::uint64_t>(num_host_pages));
+    }
     coordinator.Free(tables);
 }
 
@@ -1840,7 +2051,7 @@ TEST_P(ImageHostPrefixTest, TheSegmentStepPlacesTheBoundariesTheHostCanTake) {
 // image's three pages: by segments Y's two pages, a leaf at a time, make room
 // for the first two; the fallback places the third in z0's place, its room
 // counted beside the room Y left, and z1 stays.
-TEST(ImageSegmentsThenBlocksTest, TheFallbackPlansOnTheHostTheSegmentsLeave) {
+TEST_CASE("ImageSegmentsThenBlocksTest.TheFallbackPlansOnTheHostTheSegmentsLeave") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
@@ -1858,7 +2069,7 @@ TEST(ImageSegmentsThenBlocksTest, TheFallbackPlansOnTheHostTheSegmentsLeave) {
     std::vector<BlockTable> tables(1);
     for (const std::vector<std::string>& prompt : {z, y}) {
         const auto num_tokens = 2 * static_cast<std::int32_t>(prompt.size());
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, num_tokens));
+        REQUIRE(AdmitForTest(coordinator, tables, num_tokens));
         CacheCompletedBlocksForTest(coordinator, tables, prompt,
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                     /*first_new_prefix_page=*/0, num_tokens, CacheBoundaryKind::kEndpoint,
@@ -1869,41 +2080,44 @@ TEST(ImageSegmentsThenBlocksTest, TheFallbackPlansOnTheHostTheSegmentsLeave) {
             coordinator.Host().CacheHostBlock(block, Key(page, 0), std::nullopt);
         }
     }
-    ASSERT_TRUE(coordinator.ClearDeviceCache());
-    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(coordinator.ClearDeviceCache());
+    REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
     const CacheBlockRef reader = coordinator.Store().AcquireHostCachedBlock(Key(z.back(), 0));
 
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
     CacheCompletedBlocksForTest(coordinator, tables, ContentHashes({{1, 2}, {3, 4}, {5, 6}}),
                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                 /*first_new_prefix_page=*/0, /*num_computed_tokens=*/6, CacheBoundaryKind::kEndpoint,
                                 /*stream_completed_to_host=*/false, /*publish_state=*/false);
     TierTransferManager::RetractionImageSplit split =
         transfers.SplitRetractionImage(tables, /*num_tokens=*/6, coordinator.PublishedDataSlots(tables, 6));
-    ASSERT_EQ(split.num_host_boundaries, 3u);
-    ASSERT_FALSE(split.shortfall.has_value());
+    REQUIRE(split.num_host_boundaries == 3u);
+    REQUIRE_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
         /*num_tokens=*/6, std::move(split));
-    ASSERT_TRUE(stores.has_value());
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(y[0], 0)));
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(y[1], 0)));
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(z[0], 0)));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(z[1], 0))) << "the fallback counts the room Y left";
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, 3u);
+    REQUIRE(stores.has_value());
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(y[0], 0)));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(y[1], 0)));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(z[0], 0)));
+    {
+        INFO("the fallback counts the room Y left");
+        CHECK(coordinator.Host().ContainsHostCachedBlock(Key(z[1], 0)));
+    }
+    CHECK(coordinator.Evictor().HostEvictions().lru.blocks == 3u);
     coordinator.Free(tables);
 }
 
 // Both Host policies fit the complete image while protecting the pinned checkpoint.
 // The segment policy can reclaim its dead checkpoint before the shared block plan.
-TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceTheWholeImageWithAPinnedCheckpoint) {
+TEST_CASE("ImageSegmentsThenBlocksTest.BothPoliciesPlaceTheWholeImageWithAPinnedCheckpoint") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
     };
     for (const bool write_back_evictions : {false, true}) {
-        SCOPED_TRACE(write_back_evictions);
+        INFO(write_back_evictions);
         BlockPool pool(8, {2, 1, 1});
         BlockPool host_pool(5, {2, 1, 1});
         BlockPool snapshot_pool(2, {2, 1, 1});
@@ -1928,10 +2142,13 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceTheWholeImageWithAPinnedCheck
                 pinned = std::move(block);
             }
         }
-        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
-        ASSERT_EQ(host_pool.NumFreeSlots(0), 1) << "beside y";
+        REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
+        {
+            INFO("beside y");
+            REQUIRE(host_pool.NumFreeSlots(0) == 1);
+        }
         std::vector<BlockTable> tables(3);
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));
+        REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));
         CacheCompletedBlocksForTest(coordinator, tables, ContentHashes({{1, 2}, {3, 4}, {5, 6}, {7, 8}}),
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                     /*first_new_prefix_page=*/0, /*num_computed_tokens=*/8,
@@ -1940,36 +2157,39 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceTheWholeImageWithAPinnedCheck
 
         TierTransferManager::RetractionImageSplit split =
             transfers.SplitRetractionImage(tables, /*num_tokens=*/8, coordinator.PublishedDataSlots(tables, 8));
-        ASSERT_EQ(split.group_ids, (std::vector<std::uint32_t>{0, 0, 0, 0, 1, 2}));
-        ASSERT_EQ(split.num_host_boundaries, 4u);
-        ASSERT_FALSE(split.shortfall.has_value());
+        REQUIRE(split.group_ids == (std::vector<std::uint32_t>{0, 0, 0, 0, 1, 2}));
+        REQUIRE(split.num_host_boundaries == 4u);
+        REQUIRE_FALSE(split.shortfall.has_value());
         const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
             /*num_tokens=*/8, std::move(split));
-        ASSERT_TRUE(stores.has_value());
-        ASSERT_TRUE(stores->host_store.has_value());
-        EXPECT_EQ(stores->host_store->transfers.size(), 6u);
-        EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback, 0u);
+        REQUIRE(stores.has_value());
+        REQUIRE(stores->host_store.has_value());
+        CHECK(stores->host_store->transfers.size() == 6u);
+        CHECK(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback == 0u);
         for (const CacheKey& key : {z, x, y, w, y_checkpoint}) {
-            EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(key)) << key.content_hash << " " << key.group_id;
+            {
+                INFO(key.content_hash << " " << key.group_id);
+                CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(key));
+            }
         }
-        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(x_checkpoint));
-        EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, write_back_evictions ? 4u : 5u);
-        EXPECT_EQ(coordinator.Evictor().HostEvictions().dead_entry.blocks, write_back_evictions ? 1u : 0u);
+        CHECK(coordinator.Host().ContainsHostCachedBlock(x_checkpoint));
+        CHECK(coordinator.Evictor().HostEvictions().lru.blocks == (write_back_evictions ? 4u : 5u));
+        CHECK(coordinator.Evictor().HostEvictions().dead_entry.blocks == (write_back_evictions ? 1u : 0u));
         coordinator.Free(tables);
     }
 }
 
 // The pinned Full entry stays; both policies place Full beside it and reserve
 // the two empty parents for the State rows.
-TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceABoundaryWithPinnedHistory) {
+TEST_CASE("ImageSegmentsThenBlocksTest.BothPoliciesPlaceABoundaryWithPinnedHistory") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
     };
     for (const bool write_back_evictions : {false, true}) {
-        SCOPED_TRACE(write_back_evictions);
+        INFO(write_back_evictions);
         BlockPool pool(8, {2, 1, 1});
         BlockPool host_pool(3, {2, 1, 1});
         BlockPool snapshot_pool(2, {2, 1, 1});
@@ -1992,10 +2212,13 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceABoundaryWithPinnedHistory) {
                 pinned = std::move(block);
             }
         }
-        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
-        ASSERT_EQ(host_pool.NumFreeSlots(0), 0) << "w beside x";
+        REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
+        {
+            INFO("w beside x");
+            REQUIRE(host_pool.NumFreeSlots(0) == 0);
+        }
         std::vector<BlockTable> tables(3);
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/2));
+        REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/2));
         CacheCompletedBlocksForTest(
             coordinator, tables, ContentHashes({{1, 2}}), CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
             /*first_new_prefix_page=*/0, /*num_computed_tokens=*/2, CacheBoundaryKind::kEndpoint,
@@ -2003,36 +2226,39 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceABoundaryWithPinnedHistory) {
 
         TierTransferManager::RetractionImageSplit split =
             transfers.SplitRetractionImage(tables, /*num_tokens=*/2, coordinator.PublishedDataSlots(tables, 2));
-        ASSERT_EQ(split.group_ids, (std::vector<std::uint32_t>{0, 1, 2}));
-        ASSERT_EQ(split.num_host_boundaries, 1u);
-        ASSERT_FALSE(split.shortfall.has_value());
+        REQUIRE(split.group_ids == (std::vector<std::uint32_t>{0, 1, 2}));
+        REQUIRE(split.num_host_boundaries == 1u);
+        REQUIRE_FALSE(split.shortfall.has_value());
         const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
             /*num_tokens=*/2, std::move(split));
-        ASSERT_TRUE(stores.has_value());
-        ASSERT_TRUE(stores->host_store.has_value());
-        EXPECT_EQ(stores->host_store->transfers.size(), 3u);
-        EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback, 0u);
+        REQUIRE(stores.has_value());
+        REQUIRE(stores->host_store.has_value());
+        CHECK(stores->host_store->transfers.size() == 3u);
+        CHECK(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback == 0u);
         for (const CacheKey& key : {v, w_checkpoint, w}) {
-            EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(key)) << key.content_hash << " " << key.group_id;
+            {
+                INFO(key.content_hash << " " << key.group_id);
+                CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(key));
+            }
         }
-        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(x));
-        EXPECT_EQ(coordinator.Evictor().HostEvictions().dead_entry.blocks, write_back_evictions ? 3u : 0u);
-        EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, write_back_evictions ? 0u : 3u);
+        CHECK(coordinator.Host().ContainsHostCachedBlock(x));
+        CHECK(coordinator.Evictor().HostEvictions().dead_entry.blocks == (write_back_evictions ? 3u : 0u));
+        CHECK(coordinator.Evictor().HostEvictions().lru.blocks == (write_back_evictions ? 0u : 3u));
         coordinator.Free(tables);
     }
 }
 
 // An earlier image page uses an existing hole; the remaining page and its
 // State rows still fit without evicting either pinned Full entry.
-TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceMultipleBoundariesWithPinnedHistory) {
+TEST_CASE("ImageSegmentsThenBlocksTest.BothPoliciesPlaceMultipleBoundariesWithPinnedHistory") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
     };
     for (const bool write_back_evictions : {false, true}) {
-        SCOPED_TRACE(write_back_evictions);
+        INFO(write_back_evictions);
         BlockPool pool(8, {2, 1, 1});
         BlockPool host_pool(4, {2, 1, 1});
         BlockPool snapshot_pool(2, {2, 1, 1});
@@ -2056,10 +2282,13 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceMultipleBoundariesWithPinnedH
                 pinned.push_back(std::move(block));
             }
         }
-        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
-        ASSERT_EQ(host_pool.NumFreeSlots(0), 1) << "beside y";
+        REQUIRE(host_pool.NumEmptyLcmBlocks() == 0);
+        {
+            INFO("beside y");
+            REQUIRE(host_pool.NumFreeSlots(0) == 1);
+        }
         std::vector<BlockTable> tables(3);
-        ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+        REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
         CacheCompletedBlocksForTest(coordinator, tables, ContentHashes({{1, 2}, {3, 4}}),
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                     /*first_new_prefix_page=*/0, /*num_computed_tokens=*/4,
@@ -2068,23 +2297,26 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceMultipleBoundariesWithPinnedH
 
         TierTransferManager::RetractionImageSplit split =
             transfers.SplitRetractionImage(tables, /*num_tokens=*/4, coordinator.PublishedDataSlots(tables, 4));
-        ASSERT_EQ(split.group_ids, (std::vector<std::uint32_t>{0, 0, 1, 2}));
-        ASSERT_EQ(split.num_host_boundaries, 2u);
-        ASSERT_FALSE(split.shortfall.has_value());
+        REQUIRE(split.group_ids == (std::vector<std::uint32_t>{0, 0, 1, 2}));
+        REQUIRE(split.num_host_boundaries == 2u);
+        REQUIRE_FALSE(split.shortfall.has_value());
         const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
             /*num_tokens=*/4, std::move(split));
-        ASSERT_TRUE(stores.has_value());
-        ASSERT_TRUE(stores->host_store.has_value());
-        EXPECT_EQ(stores->host_store->transfers.size(), 4u);
-        EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback, 0u);
+        REQUIRE(stores.has_value());
+        REQUIRE(stores->host_store.has_value());
+        CHECK(stores->host_store->transfers.size() == 4u);
+        CHECK(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback == 0u);
         for (const CacheKey& key : {v, w_checkpoint, w}) {
-            EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(key)) << key.content_hash << " " << key.group_id;
+            {
+                INFO(key.content_hash << " " << key.group_id);
+                CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(key));
+            }
         }
-        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(x));
-        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(y));
-        EXPECT_EQ(coordinator.Evictor().HostEvictions().dead_entry.blocks, write_back_evictions ? 3u : 0u);
-        EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, write_back_evictions ? 0u : 3u);
+        CHECK(coordinator.Host().ContainsHostCachedBlock(x));
+        CHECK(coordinator.Host().ContainsHostCachedBlock(y));
+        CHECK(coordinator.Evictor().HostEvictions().dead_entry.blocks == (write_back_evictions ? 3u : 0u));
+        CHECK(coordinator.Evictor().HostEvictions().lru.blocks == (write_back_evictions ? 0u : 3u));
         coordinator.Free(tables);
     }
 }
@@ -2099,15 +2331,16 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceMultipleBoundariesWithPinnedH
 // X's Host State copies. The second selects X's remaining history separately;
 // the third uses Y's oldest KV entry of each bucket. Every leg must preserve
 // its Device source buckets as the available victims change.
-class ShardedImageWriteBackTest : public WriteBackTransactionTest, public ::testing::WithParamInterface<std::int32_t> {
+class ShardedImageWriteBackTest : public WriteBackTransactionTest, public scheduler_test::Parameter<std::int32_t> {
 protected:
     ShardedImageWriteBackTest()
         : WriteBackTransactionTest(/*full_shard_count=*/GetParam(), /*num_snapshot_pages=*/32) {}
 };
 
-INSTANTIATE_TEST_SUITE_P(KvShards, ShardedImageWriteBackTest, ::testing::Values(2, 4));
+const auto kShardedImageWriteBackTestCases =
+    scheduler_test::NumberedCases<ShardedImageWriteBackTest::ParamType>(std::array{2, 4});
 
-TEST_P(ShardedImageWriteBackTest, AnImagesHostBlocksKeepTheirDeviceBlocksBuckets) {
+PARAMETERIZED_TEST_CASE(ShardedImageWriteBackTest, AnImagesHostBlocksKeepTheirDeviceBlocksBuckets, "KvShards") {
     const std::int32_t shards = GetParam();
     std::vector<BlockTable> tables(4);
     const TailPublication x_tail = *PublishFinal(tables, MakeTokens(14));
@@ -2122,13 +2355,13 @@ TEST_P(ShardedImageWriteBackTest, AnImagesHostBlocksKeepTheirDeviceBlocksBuckets
         }
     }
     const CacheBlockRef reader = coordinator_.Store().AcquireHostCachedBlock(Key(y_tail.hash.ToString(), 1));
-    ASSERT_TRUE(static_cast<bool>(reader));
+    REQUIRE(static_cast<bool>(reader));
 
     for (std::int32_t image_index = 0; image_index < 3; ++image_index) {
-        SCOPED_TRACE(image_index);
+        INFO(image_index);
         HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
         std::vector<BlockTable> image(4);
-        ASSERT_TRUE(AdmitForTest(coordinator_, image, shards * kP));
+        REQUIRE(AdmitForTest(coordinator_, image, shards * kP));
         std::vector<std::vector<std::int32_t>> image_tokens;
         for (std::int32_t page = 0; page < shards; ++page) {
             image_tokens.push_back(MakeTokens(kP, 900 + 50 * image_index + kP * page));
@@ -2145,43 +2378,51 @@ TEST_P(ShardedImageWriteBackTest, AnImagesHostBlocksKeepTheirDeviceBlocksBuckets
         for (const CacheBlockRef& block : image[0].Blocks()) {
             image_buckets.push_back(coordinator_.Allocator(0).BucketOf(block->Location()));
         }
-        ASSERT_EQ(split.buckets, image_buckets);
-        ASSERT_EQ(std::set<std::int32_t>(image_buckets.begin(), image_buckets.end()).size(),
-                  static_cast<std::size_t>(shards))
-            << "a page per bucket";
-        ASSERT_EQ(split.num_host_boundaries, static_cast<std::size_t>(shards));
-        ASSERT_FALSE(split.shortfall.has_value());
+        REQUIRE(split.buckets == image_buckets);
+        {
+            INFO("a page per bucket");
+            REQUIRE(std::set<std::int32_t>(image_buckets.begin(), image_buckets.end()).size() ==
+                    static_cast<std::size_t>(shards));
+        }
+        REQUIRE(split.num_host_boundaries == static_cast<std::size_t>(shards));
+        REQUIRE_FALSE(split.shortfall.has_value());
         const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image,
             shards * kP, std::move(split));
-        ASSERT_TRUE(stores.has_value());
-        ASSERT_TRUE(stores->host_store.has_value());
+        REQUIRE(stores.has_value());
+        REQUIRE(stores->host_store.has_value());
         const std::vector<CacheTransfer>& copies = stores->host_store->transfers;
-        ASSERT_EQ(copies.size(), static_cast<std::size_t>(shards));
+        REQUIRE(copies.size() == static_cast<std::size_t>(shards));
         for (std::size_t page = 0; page < copies.size(); ++page) {
-            EXPECT_EQ(copies[page].content_hash, image_pages[page]);
+            CHECK(copies[page].content_hash == image_pages[page]);
             // A page's bucket is (page id - 1) % shard_count (BucketOf).
-            EXPECT_EQ((copies[page].source_page - 1) % shards, (copies[page].destination_page - 1) % shards)
-                << "page " << page;
+            {
+                INFO("page " << page);
+                CHECK((copies[page].source_page - 1) % shards == (copies[page].destination_page - 1) % shards);
+            }
         }
         transfers_.CompleteSnapshotStore(stores->snapshot_store.op_id);
         coordinator_.Free(image);
-        EXPECT_EQ(transfers_.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback, 0u);
-        EXPECT_EQ(coordinator_.Evictor().HostEvictions().duplicate.blocks, image_index == 0 ? 3u : 7u)
-            << "X's State leaves before its history";
-        EXPECT_EQ(coordinator_.Evictor().HostEvictions().lru.blocks +
-                      coordinator_.Evictor().HostEvictions().duplicate_kv.blocks,
-                  image_index == 2 ? static_cast<std::uint64_t>(shards) : 0u);
-        EXPECT_EQ(HostEntries(x), image_index == 0 ? 4 : 0);
+        CHECK(transfers_.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback == 0u);
+        {
+            INFO("X's State leaves before its history");
+            CHECK(coordinator_.Evictor().HostEvictions().duplicate.blocks == (image_index == 0 ? 3u : 7u));
+        }
+        CHECK(coordinator_.Evictor().HostEvictions().lru.blocks +
+                  coordinator_.Evictor().HostEvictions().duplicate_kv.blocks ==
+              (image_index == 2 ? static_cast<std::uint64_t>(shards) : 0u));
+        CHECK(HostEntries(x) == (image_index == 0 ? 4 : 0));
         for (const auto& key : x) {
-            EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(key), image_index == 0 && key.group_id == 0);
+            CHECK(coordinator_.Host().ContainsHostCachedBlock(key) == (image_index == 0 && key.group_id == 0));
         }
         // Y's KV entries come first, one per slot of one parent: the first
         // `shards` are the oldest of each bucket.
         for (std::size_t i = 0; i < y.size(); ++i) {
-            EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(y[i]),
-                      image_index != 2 || i >= static_cast<std::size_t>(shards))
-                << "Y's entry " << i;
+            {
+                INFO("Y's entry " << i);
+                CHECK(coordinator_.Host().ContainsHostCachedBlock(y[i]) ==
+                      (image_index != 2 || i >= static_cast<std::size_t>(shards)));
+            }
         }
     }
 }
@@ -2197,26 +2438,27 @@ TEST_P(ShardedImageWriteBackTest, AnImagesHostBlocksKeepTheirDeviceBlocksBuckets
 // publication), and the image follows it. One Host entry per key; once the
 // image is let go nothing is pinned or in flight, and the extra copies' Host
 // blocks are free again.
-TEST_F(ImageWriteBackTransactionTest, AnImageBetweenASegmentsTwoAcksCopiesItsKeysAgain) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageWriteBackTransactionTest>,
+                 "ImageWriteBackTransactionTest.AnImageBetweenASegmentsTwoAcksCopiesItsKeysAgain") {
     for (const bool own_op_first : {true, false}) {
-        SCOPED_TRACE(own_op_first);
+        INFO(own_op_first);
         std::vector<BlockTable> tables(4);
         const TailPublication x_tail = *PublishFinal(tables, MakeTokens(18));
         const std::vector<CacheKey> x = KeysOf(hashes_, x_tail);
         coordinator_.Free(tables);
         const std::optional<WriteBackOperation> x_op = EvictOldestAndDrain();
-        ASSERT_TRUE(x_op.has_value());
+        REQUIRE(x_op.has_value());
         std::vector<std::int32_t> y_tokens = MakeTokens(18);
         y_tokens[16] = 9000;
         const TailPublication y_tail = *PublishFinal(tables, y_tokens);
         coordinator_.Free(tables);
         const std::vector<CacheKey> y_own = KeysOf({}, y_tail);
         const std::optional<WriteBackOperation> y_op = EvictOldestAndDrain();
-        ASSERT_TRUE(y_op.has_value());
-        ASSERT_EQ(y_op->transfers.size(), 4u);
-        EXPECT_EQ(transfers_.CompleteWriteBack(own_op_first ? y_op->op_id : x_op->op_id).size(),
-                  own_op_first ? 0u : 8u);
-        EXPECT_EQ(HostEntries(y_own), 0);
+        REQUIRE(y_op.has_value());
+        REQUIRE(y_op->transfers.size() == 4u);
+        CHECK((transfers_.CompleteWriteBack(own_op_first ? y_op->op_id : x_op->op_id).size()) ==
+              (own_op_first ? 0u : 8u));
+        CHECK(HostEntries(y_own) == 0);
         const std::int32_t empty_parents = host_pool_.NumEmptyLcmBlocks();
         const std::int32_t free_kv_slots = host_pool_.NumFreeSlots(0);
 
@@ -2224,38 +2466,41 @@ TEST_F(ImageWriteBackTransactionTest, AnImageBetweenASegmentsTwoAcksCopiesItsKey
         PublishFinal(image, y_tokens);
         TierTransferManager::RetractionImageSplit split =
             transfers_.SplitRetractionImage(image, 18, coordinator_.PublishedDataSlots(image, 18));
-        EXPECT_TRUE(split.host_slot_stores.empty()) << "nothing borrowed";
-        ASSERT_EQ(split.slots.size(), own_op_first ? 8u : 4u);
-        ASSERT_FALSE(split.shortfall.has_value());
+        {
+            INFO("nothing borrowed");
+            CHECK(split.host_slot_stores.empty());
+        }
+        REQUIRE(split.slots.size() == (own_op_first ? 8u : 4u));
+        REQUIRE_FALSE(split.shortfall.has_value());
         std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, 18,
             std::move(split));
-        ASSERT_TRUE(stores.has_value());
-        ASSERT_TRUE(stores->host_store.has_value());
+        REQUIRE(stores.has_value());
+        REQUIRE(stores->host_store.has_value());
         coordinator_.Free(image);
 
-        EXPECT_EQ(transfers_.CompleteWriteBack(own_op_first ? x_op->op_id : y_op->op_id).size(),
-                  own_op_first ? 8u + 8u : 8u);
-        EXPECT_EQ(HostEntries(x), 8);
-        EXPECT_EQ(HostEntries(y_own), 4);
-        EXPECT_EQ(stores->host_store->transfers.size(), own_op_first ? 8u : 4u);
+        CHECK((transfers_.CompleteWriteBack(own_op_first ? x_op->op_id : y_op->op_id).size()) ==
+              (own_op_first ? 8u + 8u : 8u));
+        CHECK(HostEntries(x) == 8);
+        CHECK(HostEntries(y_own) == 4);
+        CHECK(stores->host_store->transfers.size() == (own_op_first ? 8u : 4u));
         stores->image.FollowPublished(transfers_.CompleteWriteBack(stores->host_store->op_id));
         for (const ImageTable& table : stores->image.tables) {
             for (const ImageSlot& slot : table.slots) {
                 if (slot.InHostCache()) {
-                    EXPECT_EQ(slot.block, coordinator_.Store().AcquireHostCachedBlock(slot.key));
+                    CHECK(slot.block == coordinator_.Store().AcquireHostCachedBlock(slot.key));
                 }
             }
         }
         transfers_.CompleteSnapshotStore(stores->snapshot_store.op_id);
         stores.reset();
-        EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
-        EXPECT_FALSE(transfers_.HasAnyInFlight());
-        EXPECT_EQ(host_pool_.NumEmptyLcmBlocks(), empty_parents);
-        EXPECT_EQ(host_pool_.NumFreeSlots(0), free_kv_slots);
-        EXPECT_EQ(coordinator_.Host().NumHostCachedBlocks(), 8 + 4);
-        EXPECT_EQ(transfers_.WriteBackStatsFor(HostStoreCause::kEviction).cancelled, 0u);
-        ASSERT_TRUE(coordinator_.ClearCache());
+        CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 0);
+        CHECK_FALSE(transfers_.HasAnyInFlight());
+        CHECK(host_pool_.NumEmptyLcmBlocks() == empty_parents);
+        CHECK(host_pool_.NumFreeSlots(0) == free_kv_slots);
+        CHECK(coordinator_.Host().NumHostCachedBlocks() == 8 + 4);
+        CHECK(transfers_.WriteBackStatsFor(HostStoreCause::kEviction).cancelled == 0u);
+        REQUIRE(coordinator_.ClearCache());
     }
 }
 
@@ -2271,13 +2516,14 @@ TEST_F(ImageWriteBackTransactionTest, AnImageBetweenASegmentsTwoAcksCopiesItsKey
 // collection leaves it. Each ACK publishes its segment once, whole; a repeated
 // one publishes nothing. Once every ACK is in, the Host holds the five
 // sessions, no entry is pinned, nothing is in flight, and the cache clears.
-TEST_F(ImageWriteBackTransactionTest, RestoreOnlyPlansPublishEachSegmentOnceAtItsLateAck) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ImageWriteBackTransactionTest>,
+                 "ImageWriteBackTransactionTest.RestoreOnlyPlansPublishEachSegmentOnceAtItsLateAck") {
     std::vector<RetractionImage> images;
     for (std::int32_t request = 0; request < 5; ++request) {
         std::vector<BlockTable> tables(4);
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables, kP));
+        REQUIRE(AdmitForTest(coordinator_, tables, kP));
         std::optional<CacheCoordinator::ImageTaken> image = coordinator_.TakeImage(tables, kP, NoHostSlots(4));
-        ASSERT_TRUE(image.has_value());
+        REQUIRE(image.has_value());
         image->store_pairs.clear();
         coordinator_.Free(tables);
         images.push_back(std::move(image->image));
@@ -2294,27 +2540,33 @@ TEST_F(ImageWriteBackTransactionTest, RestoreOnlyPlansPublishEachSegmentOnceAtIt
     const std::array<std::int32_t, 5> ack_plan{0 + 3, 1 + 1, 2 + 5, 3 + 2, 4 + 4};
     std::vector<WriteBackOperation> ops;
     for (std::int32_t plan = 0; plan <= 8; ++plan) {
-        SCOPED_TRACE(plan);
+        INFO(plan);
         std::vector<BlockTable> restored(4);
         for (std::size_t session = 0; session < ops.size(); ++session) {
             if (ack_plan[session] == plan) {
-                EXPECT_EQ(transfers_.CompleteWriteBack(ops[session].op_id).size(), 8u) << "session " << session;
-                EXPECT_TRUE(transfers_.CompleteWriteBack(ops[session].op_id).empty()) << "session " << session;
+                {
+                    INFO("session " << session);
+                    CHECK(transfers_.CompleteWriteBack(ops[session].op_id).size() == 8u);
+                }
+                {
+                    INFO("session " << session);
+                    CHECK(transfers_.CompleteWriteBack(ops[session].op_id).empty());
+                }
             }
         }
         if (plan < 5) {
             HoldFreeCapacity(pool_, /*spare_parents=*/3);
-            ASSERT_TRUE(RestoreDemands(coordinator_, images[static_cast<std::size_t>(plan)], restored,
-                                       {GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 1},
-                                        GroupDemand{.extent = StateStep{StateStep::Kind::kKeep}},
-                                        GroupDemand{.extent = StateStep{StateStep::Kind::kKeep}},
-                                        GroupDemand{.extent = StateStep{StateStep::Kind::kKeep}}},
-                                       /*access_epoch=*/1));
+            REQUIRE(RestoreDemands(coordinator_, images[static_cast<std::size_t>(plan)], restored,
+                                   {GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 1},
+                                    GroupDemand{.extent = StateStep{StateStep::Kind::kKeep}},
+                                    GroupDemand{.extent = StateStep{StateStep::Kind::kKeep}},
+                                    GroupDemand{.extent = StateStep{StateStep::Kind::kKeep}}},
+                                   /*access_epoch=*/1));
         }
         std::optional<WriteBackOperation> op = transfers_.StartEvictionStores();
-        ASSERT_EQ(op.has_value(), plan < 5);
+        REQUIRE(op.has_value() == (plan < 5));
         if (op) {
-            EXPECT_EQ(op->transfers.size(), 8u);
+            CHECK(op->transfers.size() == 8u);
             ops.push_back(std::move(*op));
         }
         coordinator_.CollectDeadEntries();
@@ -2322,22 +2574,34 @@ TEST_F(ImageWriteBackTransactionTest, RestoreOnlyPlansPublishEachSegmentOnceAtIt
             const bool landed = ack_plan[session] <= plan;
             for (const CacheKey& key : sessions[session]) {
                 const Node* node = Tree().Find(key.content_hash);
-                ASSERT_NE(node, nullptr) << "session " << session;
-                EXPECT_EQ(node->PendingHostStores() > 0, !landed) << "session " << session;
-                EXPECT_FALSE(node->OnDevice()) << "session " << session;
-                EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(key), landed) << "session " << session;
+                {
+                    INFO("session " << session);
+                    REQUIRE(node != nullptr);
+                }
+                {
+                    INFO("session " << session);
+                    CHECK((node->PendingHostStores() > 0) == !landed);
+                }
+                {
+                    INFO("session " << session);
+                    CHECK_FALSE(node->OnDevice());
+                }
+                {
+                    INFO("session " << session);
+                    CHECK(coordinator_.Host().ContainsHostCachedBlock(key) == landed);
+                }
             }
         }
         coordinator_.Free(restored);
     }
-    EXPECT_EQ(coordinator_.DeviceEvictions().restore.blocks, 5u * 8u);
-    EXPECT_EQ(coordinator_.Host().NumHostCachedBlocks(), 5 * 8);
-    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
-    EXPECT_FALSE(transfers_.HasAnyInFlight());
-    EXPECT_TRUE(coordinator_.ClearCache());
+    CHECK(coordinator_.DeviceEvictions().restore.blocks == 5u * 8u);
+    CHECK(coordinator_.Host().NumHostCachedBlocks() == 5 * 8);
+    CHECK(coordinator_.Host().NumPinnedHostCachedBlocks() == 0);
+    CHECK_FALSE(transfers_.HasAnyInFlight());
+    CHECK(coordinator_.ClearCache());
 }
 
-TEST(RetractionImageTest, TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsStillUnfit) {
+TEST_CASE("RetractionImageTest.TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsStillUnfit") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
@@ -2353,7 +2617,7 @@ TEST(RetractionImageTest, TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsSti
     const std::vector<std::string> hashes = ContentHashes({{1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}, {11, 12}});
 
     std::vector<BlockTable> victim(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, victim, /*num_tokens=*/13));
+    REQUIRE(AdmitForTest(coordinator, victim, /*num_tokens=*/13));
     CacheFullBlocksForTest(coordinator, victim, hashes);
     std::vector<std::vector<ImageSlot>> host_slots = coordinator.PublishedDataSlots(victim, /*num_tokens=*/13);
     for (std::vector<ImageSlot>& slots : host_slots) {
@@ -2364,17 +2628,17 @@ TEST(RetractionImageTest, TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsSti
         }
     }
     auto image = coordinator.TakeImage(victim, /*num_tokens=*/13, host_slots);
-    ASSERT_TRUE(image);
+    REQUIRE(image);
     image->store_pairs.clear();
     host_slots.clear();
     coordinator.Free(victim);
-    ASSERT_TRUE(coordinator.ClearDeviceCache());
+    REQUIRE(coordinator.ClearDeviceCache());
 
     // Scatter the six claimable group-0 pages across six separate parents beside cached entries.
     std::vector<CacheBlockRef> holes;
     for (std::int32_t k = 0; k < 6; ++k) {
         std::vector<CacheBlockRef> pair = pool.AcquireBlocks(0, 2);
-        ASSERT_EQ(pair.size(), 2u);
+        REQUIRE(pair.size() == 2u);
         coordinator.GroupPrefixIndex(0).Register(pool, pair[0], Key("other-" + std::to_string(k), 0),
                                                  CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
                                                  /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
@@ -2383,18 +2647,18 @@ TEST(RetractionImageTest, TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsSti
     }
     holes.clear();
     std::vector<BlockTable> later(2);
-    ASSERT_TRUE(AdmitForTest(coordinator, later, /*num_tokens=*/12));
+    REQUIRE(AdmitForTest(coordinator, later, /*num_tokens=*/12));
     CacheFullBlocksForTest(coordinator, later, hashes);
     coordinator.Free(later);
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
 
     // Pin two cached group-1 parents so both round 1 (claiming: 13 parents) and
     // round 2 (no claims: 11 parents > 10 unpinned) fail.
     std::vector<CacheBlockRef> extra_pins;
     extra_pins.push_back(coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[0], 1)));
     extra_pins.push_back(coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[1], 1)));
-    ASSERT_TRUE(extra_pins[0]);
-    ASSERT_TRUE(extra_pins[1]);
+    REQUIRE(extra_pins[0]);
+    REQUIRE(extra_pins[1]);
 
     std::vector<BlockTable> restored(2);
     std::vector<GroupDemand> demands{
@@ -2406,25 +2670,25 @@ TEST(RetractionImageTest, TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsSti
     const AdmissionOutcome both_rounds_fail =
         coordinator.RestoreWithoutClaimsIfUnfit(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
     const auto* round2_shortfall = std::get_if<AdmissionShortfall>(&both_rounds_fail);
-    ASSERT_NE(round2_shortfall, nullptr);
-    EXPECT_EQ(*round2_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
-    EXPECT_EQ(restored[0].NumBlocks(), 0);
-    EXPECT_EQ(restored[1].NumBlocks(), 0);
-    EXPECT_EQ(coordinator.DeviceEvictions().restore.blocks, 0u);
+    REQUIRE(round2_shortfall != nullptr);
+    CHECK(*round2_shortfall == (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    CHECK(restored[0].NumBlocks() == 0);
+    CHECK(restored[1].NumBlocks() == 0);
+    CHECK(coordinator.DeviceEvictions().restore.blocks == 0u);
 
     // Releasing the extra pins keeps round 1 unfit (13 > 12) while round 2 fits (11 <= 12).
     extra_pins.clear();
     const AdmissionOutcome single_round =
         coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
     const auto* round1_shortfall = std::get_if<AdmissionShortfall>(&single_round);
-    ASSERT_NE(round1_shortfall, nullptr);
-    EXPECT_EQ(*round1_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    REQUIRE(round1_shortfall != nullptr);
+    CHECK(*round1_shortfall == (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
 
     const AdmissionOutcome second_round_fits =
         lone.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
     const auto* result = std::get_if<AdmissionResult>(&second_round_fits);
-    ASSERT_NE(result, nullptr);
-    EXPECT_EQ(result->load_pairs.size(), 12u);
+    REQUIRE(result != nullptr);
+    CHECK(result->load_pairs.size() == 12u);
     coordinator.Free(restored);
 }
 

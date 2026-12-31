@@ -47,6 +47,9 @@ from tokenspeed_kernel_amd._triton import gl, gluon
 
 __all__ = [
     "MAX_TOKENS",
+    "decode_config",
+    "down_tile",
+    "gate_up_swiglu_tile",
     "gluon_bf16_moe_routes_decode_stage1_gfx950",
     "gluon_bf16_moe_routes_decode_stage2_gfx950",
     "launch_gluon_bf16_moe_routes_decode_gfx950",
@@ -202,6 +205,71 @@ def _route_gemm(
     return gl.sum(acc, axis=0)
 
 
+@gluon.jit
+def gate_up_swiglu_tile(
+    x_ptr,
+    a_rows,
+    w13_ptr,
+    expert,
+    n_tile,
+    HIDDEN: gl.constexpr,
+    INTERMEDIATE: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """``silu(gate) * up`` of rows ``a_rows`` of ``x`` (< 0: zeros) for one
+    expert's output columns ``[n_tile * BLOCK_N / 2, ...)``.
+
+    ``w13`` is ``[experts, 2 * INTERMEDIATE, HIDDEN]`` with the gate rows first.
+    Returns the FP32 ``[BLOCK_M, BLOCK_N / 2]`` tile.
+    """
+    WL: gl.constexpr = _weight_layout(BLOCK_K, gl.num_warps())
+    n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gl.SliceLayout(1, WL)))
+    # Even columns are gate rows, odd columns the matching up rows.
+    w_rows = (n % 2) * INTERMEDIATE + n_tile * (BLOCK_N // 2) + n // 2
+    w_base = w13_ptr + expert.to(gl.int64) * (2 * INTERMEDIATE * HIDDEN)
+    acc = _route_gemm(x_ptr, a_rows, w_base, w_rows, HIDDEN, BLOCK_M, BLOCK_N, BLOCK_K)
+    SL: gl.constexpr = _swiglu_layout(BLOCK_N, gl.num_warps())
+    acc = gl.convert_layout(acc, SL)
+    gate, up = gl.split(acc.reshape((BLOCK_M, BLOCK_N // 2, 2)))
+    return gate * (1.0 / (1.0 + gl.exp(-gate))) * up
+
+
+@gluon.jit
+def down_tile(
+    inter_ptr,
+    a_rows,
+    w2_ptr,
+    expert,
+    n_tile,
+    HIDDEN: gl.constexpr,
+    INTERMEDIATE: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """Rows ``a_rows`` of ``inter`` (< 0: zeros) times one expert's down
+    projection, output columns ``[n_tile * BLOCK_N, ...)``.
+
+    ``w2`` is ``[experts, HIDDEN, INTERMEDIATE]``. Returns the FP32
+    ``[BLOCK_M, BLOCK_N]`` tile.
+    """
+    WL: gl.constexpr = _weight_layout(BLOCK_K, gl.num_warps())
+    n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gl.SliceLayout(1, WL)))
+    w_base = w2_ptr + expert.to(gl.int64) * (HIDDEN * INTERMEDIATE)
+    return _route_gemm(
+        inter_ptr,
+        a_rows,
+        w_base,
+        n_tile * BLOCK_N + n,
+        INTERMEDIATE,
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_K,
+    )
+
+
 @gluon.jit(launch_metadata=_decode_launch_metadata, do_not_specialize=("num_tokens",))
 def gluon_bf16_moe_routes_decode_stage1_gfx950(
     x_ptr,
@@ -235,20 +303,20 @@ def gluon_bf16_moe_routes_decode_stage1_gfx950(
     )
     local_expert = expert - expert_start
     if leader & (local_expert >= 0) & (local_expert < NUM_EXPERTS):
-        WL: gl.constexpr = _weight_layout(BLOCK_K, gl.num_warps())
-        n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gl.SliceLayout(1, WL)))
-        # Even columns are gate rows, odd columns the matching up rows.
-        w_rows = (n % 2) * INTERMEDIATE + n_tile * (BLOCK_N // 2) + n // 2
-        w_base = w13_ptr + local_expert.to(gl.int64) * (2 * INTERMEDIATE * HIDDEN)
         token = gl.arange(0, BLOCK_M, gl.SliceLayout(1, _ids_layout(gl.num_warps())))
         a_rows = gl.where(token_route >= 0, token, -1)
-        acc = _route_gemm(
-            x_ptr, a_rows, w_base, w_rows, HIDDEN, BLOCK_M, BLOCK_N, BLOCK_K
+        h = gate_up_swiglu_tile(
+            x_ptr,
+            a_rows,
+            w13_ptr,
+            local_expert,
+            n_tile,
+            HIDDEN,
+            INTERMEDIATE,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
         )
-        SL: gl.constexpr = _swiglu_layout(BLOCK_N, gl.num_warps())
-        acc = gl.convert_layout(acc, SL)
-        gate, up = gl.split(acc.reshape((BLOCK_M, BLOCK_N // 2, 2)))
-        h = gate * (1.0 / (1.0 + gl.exp(-gate))) * up
         col = n_tile * (BLOCK_N // 2) + gl.arange(
             0, BLOCK_N // 2, gl.SliceLayout(0, h.type.layout)
         )
@@ -293,14 +361,13 @@ def gluon_bf16_moe_routes_decode_stage2_gfx950(
     local_expert = expert - expert_start
     owned = (local_expert >= 0) & (local_expert < NUM_EXPERTS)
     if leader & owned:
-        WL: gl.constexpr = _weight_layout(BLOCK_K, gl.num_warps())
-        n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gl.SliceLayout(1, WL)))
-        w_base = w2_ptr + local_expert.to(gl.int64) * (HIDDEN * INTERMEDIATE)
-        acc = _route_gemm(
+        acc = down_tile(
             inter_ptr,
             token_route,
-            w_base,
-            n_tile * BLOCK_N + n,
+            w2_ptr,
+            local_expert,
+            n_tile,
+            HIDDEN,
             INTERMEDIATE,
             BLOCK_M,
             BLOCK_N,
@@ -322,7 +389,7 @@ def gluon_bf16_moe_routes_decode_stage2_gfx950(
         )
 
 
-def _decode_config(intermediate_size: int) -> tuple[int, int, int, int]:
+def decode_config(intermediate_size: int) -> tuple[int, int, int, int]:
     """Return ``(stage1 BLOCK_N, BLOCK_K, stage2 BLOCK_N, BLOCK_K)``.
 
     Stage 2 uses 16 output columns for long reductions (``I >= 2048``), else 32.
@@ -361,7 +428,7 @@ def launch_gluon_bf16_moe_routes_decode_gfx950(
     num_experts, two_i, _ = w13.shape
     intermediate_size = two_i // 2
     top_k = topk_ids.shape[1]
-    stage1_block_n, stage1_block_k, stage2_block_n, stage2_block_k = _decode_config(
+    stage1_block_n, stage1_block_k, stage2_block_n, stage2_block_k = decode_config(
         intermediate_size
     )
     inter = torch.empty(

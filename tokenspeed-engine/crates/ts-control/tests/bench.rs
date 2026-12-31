@@ -82,6 +82,7 @@ fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
         grammar_terminated_at: None,
         input_token_logprobs: None,
         input_top_logprobs: None,
+        input_token_ids_logprobs: None,
         output_top_logprobs: None,
     }
 }

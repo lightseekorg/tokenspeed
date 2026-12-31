@@ -82,6 +82,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     _wide_tile_gemm,
     a_operand_lds_layout,
     lds_copy_layout,
+    weights_read_once,
 )
 
 _NUM_XCDS = 8
@@ -250,6 +251,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
     INPUT_SORTED: gl.constexpr = False,
     A_FORMAT: gl.constexpr = "e2m1",
     NUM_XCDS: gl.constexpr = 1,
+    WEIGHT_NT: gl.constexpr = False,
 ):
     """Stage 2 1x2 kernel: 2 waves/CTA, BLOCK_N=256, 2-stage v3 pipeline.
 
@@ -270,6 +272,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
     (the default for this wrapper) launches the per-tile grid
     ``(num_pid_m * num_pid_n,)``.
     """
+    W_CACHE: gl.constexpr = ".cg" if WEIGHT_NT else ""
 
     gl.static_assert(
         BLOCK_M == 32
@@ -904,10 +907,18 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                     a_scale0, a_scale1 = _load_scale_pair(
                         a_scales_ptr, a_m_part + a_k_part0
                     )
-                b0_c0 = gl.amd.cdna4.buffer_load(ptr=b_base_ptr, offsets=offs_b_c0)
-                b0_c1 = gl.amd.cdna4.buffer_load(ptr=b_base_ptr, offsets=offs_b_c1)
-                b0_c2 = gl.amd.cdna4.buffer_load(ptr=b_base_ptr, offsets=offs_b_c2)
-                b0_c3 = gl.amd.cdna4.buffer_load(ptr=b_base_ptr, offsets=offs_b_c3)
+                b0_c0 = gl.amd.cdna4.buffer_load(
+                    ptr=b_base_ptr, offsets=offs_b_c0, cache=W_CACHE
+                )
+                b0_c1 = gl.amd.cdna4.buffer_load(
+                    ptr=b_base_ptr, offsets=offs_b_c1, cache=W_CACHE
+                )
+                b0_c2 = gl.amd.cdna4.buffer_load(
+                    ptr=b_base_ptr, offsets=offs_b_c2, cache=W_CACHE
+                )
+                b0_c3 = gl.amd.cdna4.buffer_load(
+                    ptr=b_base_ptr, offsets=offs_b_c3, cache=W_CACHE
+                )
                 if not COALESCE_SCALES:
                     bsc_k_iter0 = b_k_lanes
                     bsc_k_off0 = (
@@ -929,16 +940,16 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                     )
 
                 b1_c0 = gl.amd.cdna4.buffer_load(
-                    ptr=b_base_ptr, offsets=offs_b_c0 + B_DATA_K_STEP1
+                    ptr=b_base_ptr, offsets=offs_b_c0 + B_DATA_K_STEP1, cache=W_CACHE
                 )
                 b1_c1 = gl.amd.cdna4.buffer_load(
-                    ptr=b_base_ptr, offsets=offs_b_c1 + B_DATA_K_STEP1
+                    ptr=b_base_ptr, offsets=offs_b_c1 + B_DATA_K_STEP1, cache=W_CACHE
                 )
                 b1_c2 = gl.amd.cdna4.buffer_load(
-                    ptr=b_base_ptr, offsets=offs_b_c2 + B_DATA_K_STEP1
+                    ptr=b_base_ptr, offsets=offs_b_c2 + B_DATA_K_STEP1, cache=W_CACHE
                 )
                 b1_c3 = gl.amd.cdna4.buffer_load(
-                    ptr=b_base_ptr, offsets=offs_b_c3 + B_DATA_K_STEP1
+                    ptr=b_base_ptr, offsets=offs_b_c3 + B_DATA_K_STEP1, cache=W_CACHE
                 )
 
                 if COALESCE_SCALES:
@@ -1318,28 +1329,28 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             b_odd_c3_off = offs_b_c3 + (pair_k + 1) * B_DATA_K_STEP1
 
                         b_even_c0 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_even_c0_off
+                            ptr=b_base_ptr, offsets=b_even_c0_off, cache=W_CACHE
                         )
                         b_even_c1 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_even_c1_off
+                            ptr=b_base_ptr, offsets=b_even_c1_off, cache=W_CACHE
                         )
                         b_even_c2 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_even_c2_off
+                            ptr=b_base_ptr, offsets=b_even_c2_off, cache=W_CACHE
                         )
                         b_even_c3 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_even_c3_off
+                            ptr=b_base_ptr, offsets=b_even_c3_off, cache=W_CACHE
                         )
                         b_odd_c0 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_odd_c0_off
+                            ptr=b_base_ptr, offsets=b_odd_c0_off, cache=W_CACHE
                         )
                         b_odd_c1 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_odd_c1_off
+                            ptr=b_base_ptr, offsets=b_odd_c1_off, cache=W_CACHE
                         )
                         b_odd_c2 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_odd_c2_off
+                            ptr=b_base_ptr, offsets=b_odd_c2_off, cache=W_CACHE
                         )
                         b_odd_c3 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_odd_c3_off
+                            ptr=b_base_ptr, offsets=b_odd_c3_off, cache=W_CACHE
                         )
 
                         bsc_k_even = pair_k * BLOCK_K_SCALE + b_k_lanes
@@ -1500,16 +1511,16 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             b_tail_c2_off = offs_b_c2 + tail_k * B_DATA_K_STEP1
                             b_tail_c3_off = offs_b_c3 + tail_k * B_DATA_K_STEP1
                         b_tail_c0 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_tail_c0_off
+                            ptr=b_base_ptr, offsets=b_tail_c0_off, cache=W_CACHE
                         )
                         b_tail_c1 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_tail_c1_off
+                            ptr=b_base_ptr, offsets=b_tail_c1_off, cache=W_CACHE
                         )
                         b_tail_c2 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_tail_c2_off
+                            ptr=b_base_ptr, offsets=b_tail_c2_off, cache=W_CACHE
                         )
                         b_tail_c3 = gl.amd.cdna4.buffer_load(
-                            ptr=b_base_ptr, offsets=b_tail_c3_off
+                            ptr=b_base_ptr, offsets=b_tail_c3_off, cache=W_CACHE
                         )
                         bsc_k_tail = tail_k * BLOCK_K_SCALE + b_k_lanes
                         bsc_k_off_tail = (
@@ -1689,6 +1700,7 @@ def _stage2_wide_launch_metadata(grid, kernel, args):
     }
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=_stage2_wide_launch_metadata,
     do_not_specialize=["EM", "token_num"],
@@ -1717,6 +1729,9 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
     SORT_BLOCK_M: gl.constexpr,
     APPLY_ROUTED_WEIGHT: gl.constexpr,
     NUM_XCDS: gl.constexpr,
+    OWNER_HALF: gl.constexpr,
+    HALF_OWNER_ROWS: gl.constexpr,
+    WEIGHT_NT: gl.constexpr = False,
 ):
     """Reduce-mode E2M1 stage 2 on 64-row x 256-column tiles, 4 waves.
 
@@ -1768,6 +1783,15 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
     if off_experts == -1:
         return
 
+    if OWNER_HALF >= 0:
+        # The sort puts each owner's first half before any later
+        # rows of the same expert. Finish a straddling tile in pass zero.
+        first = gl.load(sorted_token_ids_ptr + pid_m * BLOCK_M) & 0xFFFFFF
+        if first >= token_num:
+            return
+        if (first // HALF_OWNER_ROWS) % 2 != OWNER_HALF:
+            return
+
     acc_group0, acc_group1 = _wide_tile_gemm(
         a_ptr,
         stride_am,
@@ -1788,6 +1812,7 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
         N,
         NUM_K_TILES,
         INPUT_SORTED=True,
+        WEIGHT_NT=WEIGHT_NT,
     )
 
     # ---- epilogue: one pass over the 64 x 256 BF16 tile ---------------------
@@ -1948,6 +1973,8 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     b_layout: int,
     wide_tile: bool,
     out_initialized: bool,
+    weight_nt: bool | None = None,
+    owner_half: int | None = None,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
 
@@ -1999,6 +2026,8 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
         w2_scale     : (E, D, K_physical // 32) uint8 e8m0; both scale
                        tensors retain physical CDNA4 panel pitches
         out          : (token_num, D) bf16 -- final per-token output
+        owner_half : optional index into the two halves of each owner.
+            Both passes share the canonical deferred destination.
         deferred_out : optional (token_num * topk, D) bf16 route destination
                        for do_finalize=False
         sorted_*     : generated with ``sort_block_m`` when it differs
@@ -2129,6 +2158,8 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             f"stage2 1x2 block_m must be 32, 64, 128, or 16 for E2M1; got {BLOCK_M}"
         )
     SORT_BLOCK_M = BLOCK_M if sort_block_m is None else int(sort_block_m)
+    if weight_nt is None:
+        weight_nt = weights_read_once(token_num, topk, E_w, BLOCK_M)
     if SORT_BLOCK_M not in (16, 32, 64, 128) or SORT_BLOCK_M % BLOCK_M != 0:
         raise NotImplementedError(
             "stage2 1x2 sort_block_m must be one of 16, 32, 64, 128 "
@@ -2214,6 +2245,19 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
         c_stride_m = out.stride(0)
         c_stride_n = out.stride(1)
 
+    if owner_half is not None and not (
+        owner_half in (0, 1)
+        and wide_tile
+        and not do_finalize
+        and not initialize_unowned_routes
+        and SORT_BLOCK_M == 64
+        and token_num % 1024 == 0
+        and (topk, N, K) == (8, 4096, 4096)
+        and (owner_half == 0 or deferred_out is not None)
+    ):
+        raise ValueError(
+            "split owners require deferred wide tiles and a shared route destination"
+        )
     if wide_tile:
         if not (
             _use_reduce
@@ -2264,6 +2308,9 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             SORT_BLOCK_M=SORT_BLOCK_M,
             APPLY_ROUTED_WEIGHT=do_finalize,
             NUM_XCDS=_NUM_XCDS,
+            WEIGHT_NT=weight_nt,
+            OWNER_HALF=-1 if owner_half is None else owner_half,
+            HALF_OWNER_ROWS=0 if owner_half is None else token_num // 8,
             num_warps=4,
         )
     else:
@@ -2310,6 +2357,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             INPUT_SORTED=bool(input_sorted),
             A_FORMAT=a_format,
             NUM_XCDS=_NUM_XCDS if _use_reduce else 1,
+            WEIGHT_NT=weight_nt,
             num_warps=NUM_WARPS,
             # Each tile sits just above a register occupancy step, which only
             # one scheduler meets. The default scheduler grows the 64-row

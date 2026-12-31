@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <array>
@@ -102,7 +102,7 @@ inline CacheBlockLocation CacheBoundaryForGroup(CacheCoordinator& coordinator, B
 }
 
 inline std::vector<GroupDemand> FreshDemands(std::vector<BlockTable>& tables, std::span<const std::int32_t> tokens) {
-    EXPECT_EQ(tables.size(), tokens.size());
+    CHECK(tables.size() == tokens.size());
     std::vector<GroupDemand> demands;
     demands.reserve(tables.size());
     for (std::size_t i = 0; i < tables.size(); ++i) {
@@ -128,7 +128,7 @@ inline std::vector<std::vector<ImageSlot>> NoHostSlots(std::int32_t num_groups) 
     return std::vector<std::vector<ImageSlot>>(static_cast<std::size_t>(num_groups));
 }
 
-class HostSlidingSuffixTest : public ::testing::Test {
+class HostSlidingSuffixTest : public scheduler_test::Fixture {
 protected:
     static constexpr std::int32_t kP = 4;
 
@@ -139,7 +139,7 @@ protected:
         }
         hashes_ = ContentHashes(pages);
         std::vector<BlockTable> tables(3);
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables, 16));
+        REQUIRE(AdmitForTest(coordinator_, tables, 16));
         CacheCompletedBlocksForTest(coordinator_, tables, hashes_,
                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator_),
                                     /*first_new_prefix_page=*/0, /*num_computed_tokens=*/16,
@@ -154,8 +154,8 @@ protected:
             if (group != 0) {
                 const auto location =
                     CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, group, Key(hashes_.back(), group));
-                ASSERT_TRUE(location);
-                ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, group, *location));
+                REQUIRE(location);
+                REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, group, *location));
             }
         }
     }
@@ -186,7 +186,7 @@ protected:
     std::vector<CacheBlockRef> held_{};
 };
 
-class BoundaryTreeCoordinatorFixture : public ::testing::Test {
+class BoundaryTreeCoordinatorFixture : public scheduler_test::Fixture {
 protected:
     static constexpr std::int32_t kP = 4;
     static constexpr std::size_t kDevice = static_cast<std::size_t>(CacheTier::kDevice);
@@ -223,7 +223,9 @@ protected:
     // Whatever a test did, the tree ends in step with the indexes.
     void TearDown() override {
         const std::vector<std::string> mismatches = CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator_);
-        EXPECT_TRUE(mismatches.empty()) << mismatches.size() << " mismatches, first: " << mismatches.front();
+        if (!mismatches.empty()) {
+            FAIL_CHECK(mismatches.size() << " mismatches, first: " << mismatches.front());
+        }
     }
 
     // Admits a request over `tokens` and publishes all of them as a final
@@ -233,7 +235,7 @@ protected:
     std::optional<TailPublication> PublishFinal(std::vector<BlockTable>& tables,
                                                 const std::vector<std::int32_t>& tokens) {
         const auto num_tokens = static_cast<std::int32_t>(tokens.size());
-        EXPECT_TRUE(AdmitForTest(coordinator_, tables, num_tokens));
+        CHECK(AdmitForTest(coordinator_, tables, num_tokens));
         std::vector<std::vector<std::int32_t>> pages;
         for (std::int32_t page = 0; page < num_tokens / kP; ++page) {
             pages.emplace_back(tokens.begin() + page * kP, tokens.begin() + (page + 1) * kP);
@@ -271,8 +273,8 @@ protected:
     void EvictOnDevice(const CacheKey& key) {
         const std::optional<CacheBlockLocation> location =
             CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, key.group_id, key);
-        ASSERT_TRUE(location.has_value());
-        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, key.group_id, *location));
+        REQUIRE(location.has_value());
+        REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, key.group_id, *location));
     }
 
     // Two finished sessions over the same first two pages, A before B, each
@@ -303,8 +305,8 @@ protected:
         for (CacheBlockRef& block : pool.AcquireBlocks(1, pool.NumEmptyLcmBlocks() - spare_parents)) {
             held_.push_back(std::move(block));
         }
-        ASSERT_EQ(pool.NumFreeSlots(0), 0);
-        ASSERT_EQ(pool.NumEmptyLcmBlocks(), spare_parents);
+        REQUIRE(pool.NumFreeSlots(0) == 0);
+        REQUIRE(pool.NumEmptyLcmBlocks() == spare_parents);
     }
 
     BlockPool pool_;
@@ -346,9 +348,9 @@ protected:
         const std::size_t held_before = held_.size();
         HoldFreeCapacity(pool_, /*spare_parents=*/0);
         std::vector<BlockTable> tables(4);
-        EXPECT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                                 GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                                 StateStep{.kind = StateStep::Kind::kKeep}));
+        CHECK(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                           GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                           StateStep{.kind = StateStep::Kind::kKeep}));
         coordinator_.Free(tables);
         // The Device room it held goes back; Host room a test held stays held.
         held_.resize(held_before);
@@ -363,7 +365,7 @@ protected:
             std::vector<std::int32_t> tokens = MakeTokens(page_tokens);
             tokens.push_back(1000 * extra);
             std::vector<BlockTable> tables(4);
-            ASSERT_TRUE(AdmitForTest(coordinator_, tables, page_tokens + 1));
+            REQUIRE(AdmitForTest(coordinator_, tables, page_tokens + 1));
             coordinator_.CacheCompletedBlocks(
                 tables,
                 RequestProgress{

@@ -2684,12 +2684,15 @@ def iris_lamport_twoshot_rs_wait_reduce(
     WORLD_SIZE: gl.constexpr,
     MAX_SHARD_ELEMENTS: gl.constexpr,
     LAYOUT: gl.constexpr,
+    TP4_RANK_ORDER: gl.constexpr,
 ):
     """Wait for every peer's part of this rank's shard at offsets and reduce.
 
     own is this rank's part. Returns the FP32 sum rounded once to BF16, with
-    negative zero sent as zero: at TP4 in the push two-shot's pairwise order
-    (r0 + r1) + (r2 + r3), at TP8 in rank order (the one-shot result).
+    negative zero sent as zero. At TP4 the order follows the collective that the
+    caller replaces: (r0 + r1) + (r2 + r3) as in the push two-shot all-reduce,
+    or with TP4_RANK_ORDER ((r0 + r1) + r2) + r3 as in the pull reduce-scatter.
+    TP8 always adds in rank order (the one-shot result).
     """
     PHASE: gl.constexpr = WORLD_SIZE * MAX_SHARD_ELEMENTS
     scattered = _iris_wait_lamport_slots(
@@ -2709,12 +2712,11 @@ def iris_lamport_twoshot_rs_wait_reduce(
             terms += (
                 scattered[(source - RANK + WORLD_SIZE) % WORLD_SIZE - 1].to(gl.float32),
             )
-    if WORLD_SIZE == 4:
-        # TP4 replaces the push two-shot on these payloads, so it adds as the
-        # push does: FP32 (r0 + r1) + (r2 + r3), one BF16 rounding.
+    if WORLD_SIZE == 4 and not TP4_RANK_ORDER:
+        # Add as the push two-shot does: FP32 pairs, one BF16 rounding.
         accumulator = (terms[0] + terms[1]) + (terms[2] + terms[3])
     else:
-        # Match the one-shot result: FP32 sum in rank order, one BF16 rounding.
+        # As the TP8 one-shot and the pull: FP32 rank order, one BF16 rounding.
         accumulator = terms[0]
         for source in gl.static_range(1, WORLD_SIZE):
             accumulator += terms[source]
@@ -2877,6 +2879,7 @@ def _iris_lamport_twoshot_tile(
         WORLD_SIZE,
         MAX_SHARD_ELEMENTS,
         layout,
+        TP4_RANK_ORDER=False,
     )
     iris_lamport_twoshot_ag_push(
         reduced,
@@ -3148,6 +3151,7 @@ def iris_lamport_twoshot_bf16_allreduce_fused(
         WORLD_SIZE,
         MAX_SHARD_ELEMENTS,
         layout,
+        TP4_RANK_ORDER=False,
     )
     iris_lamport_twoshot_ag_push(
         reduced,
