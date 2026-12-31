@@ -23,7 +23,8 @@
 Each of the 8 waves takes keys of its own: of a chunk of ``CHUNK`` keys, wave
 ``w`` copies, scores and sums keys ``32 w .. 32 w + 31`` for all 64 MFMA rows
 (8 token rows of 8 q heads). A CTA then loads and converts a key once, and a
-wave reads only LDS that it wrote, with no barrier a chunk.
+wave reads only LDS that it wrote. The loop needs no barrier a chunk, but the
+compiler still adds one where a chunk's copies reuse a slot of the ring.
 
 The softmax keeps no running maximum. q and k are head-normalized, so a score
 in log2 units lies within ``|q| |k| QK_SCALE`` = 63 of 0 (a little more after
