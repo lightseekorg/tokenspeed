@@ -36,13 +36,13 @@ from pathlib import Path
 
 import pytest
 import torch
-from guarded_memory import GuardedMemory
 from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import glm5_index_reference as ix  # noqa: E402
+from guarded_memory import GuardedMemory  # noqa: E402
 from tokenspeed_kernel.ops.attention.dsa import gluon as dsa_gluon  # noqa: E402
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # noqa: E402
