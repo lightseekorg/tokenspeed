@@ -52,6 +52,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     reserve_flashinfer_trtllm_dsa_buffers,
     trtllm_sparse_mla_query_heads,
 )
+from tokenspeed_kernel.ops.attention.sink import apply_attention_sink
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform
@@ -167,12 +168,17 @@ def _projected(
 def _with_local_partial(
     state: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     local_partial: tuple[torch.Tensor, torch.Tensor] | None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """A core's output, merged with ``local_partial`` when given: the core then
-    returned its LSE too."""
-    if local_partial is None:
+    """A core's output, merged with ``local_partial`` and rescaled by ``sinks`` when given."""
+    if local_partial is None and sinks is None:
         return state
-    return attn_merge_state(*state, *local_partial)[0]
+    out, lse = state
+    if local_partial is not None:
+        out, lse = attn_merge_state(out, lse, *local_partial)
+    if sinks is not None:
+        apply_attention_sink(out, lse, sinks, inplace=True)
+    return out
 
 
 def _priority_band(name: str) -> str:
@@ -2278,13 +2284,20 @@ class DSABackend(PagedAttentionBackend):
                 "preserve the capped-score semantics before enabling this model."
             )
 
-    def _validate_dense_context(self, seq_lens: torch.Tensor, bs: int) -> None:
-        if seq_lens is None or bs <= 0:
-            return
-        active_seq_lens = seq_lens[:bs]
-        if active_seq_lens.numel() == 0:
-            return
-        max_seq_len = int(active_seq_lens.max().item())
+    def _validate_dense_context(
+        self,
+        seq_lens: torch.Tensor,
+        bs: int,
+        *,
+        max_seq_len: int | None = None,
+    ) -> None:
+        if max_seq_len is None:
+            if seq_lens is None or bs <= 0:
+                return
+            active_seq_lens = seq_lens[:bs]
+            if active_seq_lens.numel() == 0:
+                return
+            max_seq_len = int(active_seq_lens.max().item())
         if max_seq_len > self.index_topk:
             raise NotImplementedError(
                 "TokenSpeed DSA dense attention is exact only when every "
@@ -2330,6 +2343,8 @@ class DSABackend(PagedAttentionBackend):
         batch_size,
         causal,
         out: torch.Tensor | None = None,
+        window_left: int = -1,
+        query_start_offsets: torch.Tensor | None = None,
     ):
         self._validate_logit_cap(logits_soft_cap)
         if self.query_shard_metadata is not None:
@@ -2337,7 +2352,16 @@ class DSABackend(PagedAttentionBackend):
                 "a sharded DSA extend attends through forward_sparse_prefill; the "
                 "dense delegate sees whole-span metadata for shard rows"
             )
-        self._validate_dense_context(seq_lens, batch_size)
+        self._validate_dense_context(
+            seq_lens,
+            batch_size,
+            max_seq_len=int(max_kv_len) if max_kv_len is not None else None,
+        )
+        extra_kwargs: dict[str, object] = {}
+        if window_left >= 0:
+            extra_kwargs["window_left"] = window_left
+        if query_start_offsets is not None:
+            extra_kwargs["query_start_offsets"] = query_start_offsets
         return self._dense_backend.forward_extend_chunked(
             q,
             k,
@@ -2352,6 +2376,7 @@ class DSABackend(PagedAttentionBackend):
             batch_size=batch_size,
             causal=causal,
             out=out,
+            **extra_kwargs,
         )
 
     def forward_decode(
@@ -2368,6 +2393,7 @@ class DSABackend(PagedAttentionBackend):
         topk_owned: bool = False,
         gathered_query: torch.Tensor | None = None,
         value_projection: ValueProjection | None = None,
+        sinks: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
         self._validate_logit_cap(layer.logit_cap)
@@ -2382,6 +2408,7 @@ class DSABackend(PagedAttentionBackend):
                 topk_owned=topk_owned,
                 gathered_query=gathered_query,
                 value_projection=value_projection,
+                sinks=sinks,
             )
         if topk_owned or gathered_query is not None or value_projection is not None:
             raise ValueError(
@@ -2394,6 +2421,8 @@ class DSABackend(PagedAttentionBackend):
         if metadata is not None and metadata.seq_lens_k is not None:
             num_extends = int(metadata.num_extends or 0)
             self._validate_dense_context(metadata.seq_lens_k[num_extends:], bs)
+        if sinks is not None:
+            kwargs["sinks"] = sinks
         return self._dense_backend.forward_decode(
             q=q,
             k=k,
@@ -2417,6 +2446,7 @@ class DSABackend(PagedAttentionBackend):
         max_seq_len: int,
         value_projection: ValueProjection | None = None,
         local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Attend to preselected KV slots and merge DCP partials.
 
@@ -2460,6 +2490,12 @@ class DSABackend(PagedAttentionBackend):
             or (self.history_prefill is not None and self._history_rows_sharded)
         ):
             raise ValueError("a row-sharded sparse prefill merges no local partial")
+        if sinks is not None and (
+            self.history_prefill is not None and self._history_rows_sharded
+        ):
+            raise NotImplementedError(
+                "row-sharded DSA sparse prefill does not support attention sinks"
+            )
         heads = self._query_heads(q, layer)
         if layer.logit_cap and layer.logit_cap > 0:
             self._validate_logit_cap(layer.logit_cap)
@@ -2521,6 +2557,7 @@ class DSABackend(PagedAttentionBackend):
             )
         if (
             local_partial is None
+            and sinks is None
             and self._row_shard_prefill
             and len(self.kvp_group) == 1
             and heads == self.num_local_heads
@@ -2578,6 +2615,7 @@ class DSABackend(PagedAttentionBackend):
                 topk_slots=topk_slots,
                 topk_lens=topk_lens,
                 max_seq_len=max_seq_len,
+                sinks=sinks,
             )
             if self.step_counter is not None:
                 self.step_counter.record_cache()
@@ -2617,6 +2655,7 @@ class DSABackend(PagedAttentionBackend):
                 topk_lens=topk_lens,
                 max_seq_len=max_seq_len,
                 local_partial=local_partial,
+                sinks=sinks,
             )
             if self.step_counter is not None and local_partial is None:
                 self.step_counter.record_cache()
@@ -2650,6 +2689,7 @@ class DSABackend(PagedAttentionBackend):
                     topk_slots=topk_slots,
                     topk_lens=topk_lens,
                     local_partial=local_partial,
+                    sinks=sinks,
                 )
                 if self.step_counter is not None and local_partial is None:
                     self.step_counter.record_cache()
@@ -2668,6 +2708,7 @@ class DSABackend(PagedAttentionBackend):
                 live_heads = gathered_heads
             elif not keep_all_heads:
                 q_view = gather_query_heads(q_view, self.kvp_group)
+        want_lse = use_dcp or local_partial is not None or sinks is not None
         out = dsa_prefill(
             q=q_view,
             kv_cache=kv_cache,
@@ -2687,7 +2728,7 @@ class DSABackend(PagedAttentionBackend):
             page_size=self.kernel_page_size,
             logit_cap=layer.logit_cap,
             k_scale=1.0,
-            return_lse=use_dcp or local_partial is not None,
+            return_lse=want_lse,
             solution=self.kernel_solution,
             kernel_plan=self.prefill_kernel_plan,
             slot_order=self.slot_order,
@@ -2698,6 +2739,10 @@ class DSABackend(PagedAttentionBackend):
                 local_output = local_output[:, :live_heads]
                 local_lse = local_lse[:, :live_heads]
             if value_projection is not None and not keep_all_heads:
+                if sinks is not None:
+                    raise NotImplementedError(
+                        "DSA DCP projected-value prefill does not support attention sinks"
+                    )
                 out = combine_project_attention_partials(
                     local_output,
                     local_lse,
@@ -2713,12 +2758,12 @@ class DSABackend(PagedAttentionBackend):
                 local_lse,
                 group=self.kvp_group,
                 rank=self.kvp_rank,
-                sink=None,
+                sink=sinks,
                 keep_all_heads=keep_all_heads,
                 local_partial=local_partial,
             )
         else:
-            out = _with_local_partial(out, local_partial)
+            out = _with_local_partial(out, local_partial, sinks)
         # GLM's sparse-prefill path writes both the latent KV and index_k before
         # entering this method, but bypasses the backend's forward and its
         # normal PD readiness hook. Publish the layer only after the dependent
@@ -2742,6 +2787,7 @@ class DSABackend(PagedAttentionBackend):
         topk_lens: torch.Tensor,
         max_seq_len: int,
         local_partial: tuple[torch.Tensor, torch.Tensor] | None,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Per request group, gather the latent history pages and attend the
         group's rows against them with the query's heads, merged with
@@ -2758,6 +2804,7 @@ class DSABackend(PagedAttentionBackend):
                 kv_seq_lens,
                 max_seq_len,
                 local_partial=local_partial,
+                sinks=sinks,
             )
         out = self._prefill_output(q_view, layer)
         for group in groups:
@@ -2776,6 +2823,7 @@ class DSABackend(PagedAttentionBackend):
                     if local_partial is None
                     else (local_partial[0][rows], local_partial[1][rows])
                 ),
+                sinks=sinks,
             )
         return out
 
@@ -2876,12 +2924,15 @@ class DSABackend(PagedAttentionBackend):
         kv_seq_lens: torch.Tensor | None,
         max_seq_len: int,
         local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``dsa_prefill`` of rows against a gathered buffer ``kv``, merged with
         ``local_partial`` when given. A long prefill of this rank's heads runs
         on a row shard where the core gains from it."""
         if (
             local_partial is None
+            and sinks is None
             and self._row_shard_prefill
             and q.shape[1] == self.num_local_heads
             and self._can_shard_prefill(q, layer, topk_slots, kv)
@@ -2913,12 +2964,12 @@ class DSABackend(PagedAttentionBackend):
             page_size=self.kernel_page_size,
             logit_cap=layer.logit_cap,
             k_scale=1.0,
-            return_lse=local_partial is not None,
+            return_lse=local_partial is not None or sinks is not None,
             solution=self.kernel_solution,
             kernel_plan=self.prefill_kernel_plan,
             slot_order=self.slot_order,
         )
-        return _with_local_partial(state, local_partial)
+        return _with_local_partial(state, local_partial, sinks)
 
     def _can_shard_gfx950_query(self, q: torch.Tensor) -> bool:
         return (
@@ -3128,6 +3179,7 @@ class DSABackend(PagedAttentionBackend):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         local_partial: tuple[torch.Tensor, torch.Tensor] | None,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The head-sharded KVP arm with the qlayout lever: the same core and
         exchange as ``dsa_prefill`` plus ``combine_attention_partials``, bit
@@ -3157,7 +3209,7 @@ class DSABackend(PagedAttentionBackend):
             head_dim=self.kv_lora_rank,
             partial_dtype=torch.bfloat16,
             output_dtype=torch.bfloat16,
-            sink=None,
+            sink=sinks,
             local_partial=local_partial,
         )
 
@@ -3171,6 +3223,7 @@ class DSABackend(PagedAttentionBackend):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         max_seq_len: int,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The gathered-buffer arm: per request group, gather the history and
         attend this rank's rows of the group against it."""
@@ -3207,6 +3260,7 @@ class DSABackend(PagedAttentionBackend):
                 topk_lens[rows],
                 None if kv_seq_lens is None else kv_seq_lens[rows],
                 max_seq_len,
+                sinks=sinks,
             )
         return out
 
@@ -3242,6 +3296,7 @@ class DSABackend(PagedAttentionBackend):
         gathered_query: torch.Tensor | None = None,
         value_projection: ValueProjection | None = None,
         local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sparse decode over ``topk_indices``: the whole selection as
         scheduler slots, or with ``topk_owned`` (a sharded cache only) this
@@ -3375,7 +3430,7 @@ class DSABackend(PagedAttentionBackend):
         # Gathered heads the core's padded query holds; None for an unpadded query.
         live_heads = None
         topk_slots = topk_indices.view(num_tokens, -1)
-        if value_projection is not None and not use_dcp:
+        if value_projection is not None and sinks is None and not use_dcp:
             projected_rows = self._projected_decode_rows(
                 tokens=num_tokens,
                 topk=topk_slots.shape[1],
@@ -3469,6 +3524,7 @@ class DSABackend(PagedAttentionBackend):
                     gathered_query=gathered_query,
                     value_projection=value_projection,
                     local_partial=local_partial,
+                    sinks=sinks,
                 )
                 if value_projection is not None:
                     return out
@@ -3506,7 +3562,7 @@ class DSABackend(PagedAttentionBackend):
             kv_seq_lens=kv_seq_lens,
             logit_cap=layer.logit_cap,
             k_scale=1.0,
-            return_lse=use_dcp or local_partial is not None,
+            return_lse=use_dcp or local_partial is not None or sinks is not None,
             solution=self.kernel_solution,
             kernel_plan=self.decode_kernel_plan,
             slot_order=self.slot_order,
@@ -3517,6 +3573,10 @@ class DSABackend(PagedAttentionBackend):
                 local_output = local_output[:, :live_heads]
                 local_lse = local_lse[:, :live_heads]
             if value_projection is not None and not keep_all_heads:
+                if sinks is not None:
+                    raise NotImplementedError(
+                        "DSA DCP projected-value decode does not support attention sinks"
+                    )
                 out = combine_project_attention_partials(
                     local_output,
                     local_lse,
@@ -3530,14 +3590,14 @@ class DSABackend(PagedAttentionBackend):
                 local_lse,
                 group=self.kvp_group,
                 rank=self.kvp_rank,
-                sink=None,
+                sink=sinks,
                 keep_all_heads=keep_all_heads,
                 local_partial=local_partial,
             ).to(
                 torch.bfloat16 if q_view.dtype == torch.float8_e4m3fn else q_view.dtype
             )
         else:
-            out = _with_local_partial(out, local_partial)
+            out = _with_local_partial(out, local_partial, sinks)
         return _projected(
             out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
         )
@@ -3554,6 +3614,7 @@ class DSABackend(PagedAttentionBackend):
         gathered_query: torch.Tensor | None,
         value_projection: ValueProjection | None,
         local_partial: tuple[torch.Tensor, torch.Tensor] | None,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The head-sharded KVP decode as :meth:`_forward_dcp_records_prefill`
         runs the prefill, bit for bit as ``dsa_decode`` plus
@@ -3598,6 +3659,10 @@ class DSABackend(PagedAttentionBackend):
         # The core writes BF16 partials for its FP8 query, and the combine
         # keeps their dtype: the BF16 output the other arm casts to.
         if value_projection is not None:
+            if sinks is not None:
+                raise NotImplementedError(
+                    "DSA DCP projected-value decode does not support attention sinks"
+                )
             return combine_project_attention_records(
                 records,
                 group=self.kvp_group,
@@ -3610,6 +3675,6 @@ class DSABackend(PagedAttentionBackend):
             head_dim=self.kv_lora_rank,
             partial_dtype=torch.bfloat16,
             output_dtype=torch.bfloat16,
-            sink=None,
+            sink=sinks,
             local_partial=local_partial,
         )
