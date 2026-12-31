@@ -62,3 +62,15 @@ entry:
   call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 1, i32 0)
   ret i32 0
 }
+
+; Keeps the block it is in whole (_extern.convergent_marker). Every class may
+; cross the barrier, so it orders nothing and emits no instruction; it is here
+; for its convergent attribute. The function needs the attribute too: LLVM's
+; first passes run before the call is inlined.
+declare void @llvm.amdgcn.sched.barrier(i32 immarg)
+
+define i32 @__tokenspeed_isched_convergent_marker() convergent alwaysinline {
+entry:
+  call void @llvm.amdgcn.sched.barrier(i32 4095)
+  ret i32 0
+}

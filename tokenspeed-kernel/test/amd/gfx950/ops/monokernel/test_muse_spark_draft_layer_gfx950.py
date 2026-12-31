@@ -38,7 +38,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import payloads  # noqa: E402
+from monokernel_testing import fill_words, payloads  # noqa: E402
 from monokernel_testing import words as plain_words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
@@ -441,15 +441,11 @@ def _two_requests_worker(
                 run(a, tables[0:1], step, keys_a),
                 run(b, tables[1:2], step + 1, keys_b),
             ]
-            both = run(
-                {
-                    k: torch.cat([a[k], b[k]])
-                    for k in ("x", "residual", "seq_len", "positions", "slots")
-                },
-                tables,
-                step + 2,
-                keys_a + keys_b,
-            )
+            joined = {
+                k: torch.cat([a[k], b[k]])
+                for k in ("x", "residual", "seq_len", "positions", "slots")
+            }
+            both = run(joined, tables, step + 2, keys_a + keys_b)
             step += 3
             for q in range(2):
                 block = slice(q * rows, (q + 1) * rows)
@@ -457,6 +453,28 @@ def _two_requests_worker(
                 # stored); the output: every column.
                 assert torch.equal(both[0][block, own], one[q][0][:, own])
                 assert torch.equal(both[1][block], one[q][1]), (layer, q)
+
+            if not last:
+                # Reuse the scratch at both widths after clearing the weights.
+                # Every gate/up round must replace every seeded partial: the
+                # output alone would hide a stale one behind a zero factor.
+                assert torch.count_nonzero(one[0][1]) > 0
+                weights.gu.zero_()
+                count = 16 * 2 * ref.INTER_RANK
+                seed = torch.ones(count, device=device).view(torch.int32)
+                for rt, table, keys in (
+                    (a, tables[0:1], keys_a),
+                    (joined, tables, keys_a + keys_b),
+                ):
+                    used = plan(len(keys), last)
+                    for r in range(len(keys)):
+                        fill_words(scratch, used, "gpart", seed, row=r)
+                    _, cleared = run(rt, table, step, keys)
+                    step += 1
+                    assert torch.count_nonzero(cleared) == 0
+                    for r in range(len(keys)):
+                        left = plain_words(scratch, used, "gpart", count, row=r)
+                        assert not left.view(torch.float32).any(), (layer, r)
     finally:
         dist.destroy_process_group()
 

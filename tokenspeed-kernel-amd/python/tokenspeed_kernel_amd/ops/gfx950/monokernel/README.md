@@ -31,6 +31,7 @@ See also:
 | Model directory | Model |
 | --- | --- |
 | [`deepseek_v41/`](deepseek_v41/README.md) | DeepSeek V4.1 Flash: the FFN half of every decoder layer, TP2 or TP4 with MXFP4 routed experts. |
+| [`glm5/`](glm5/README.md) | GLM-5.3: a MoE layer in one launch (whole, or from the attention's core on after the layer's own token selection), or either half of it, TP8 or TP4 with MXFP4 routed and shared experts (A4W4), 1 to 12 rows. |
 | [`glm53_flash/`](glm53_flash/README.md) | GLM-5.3-Flash: the FFN half of every MoE layer, TP2 or TP4 with MXFP4 routed and shared experts (A4W4). |
 | [`glm_loop/`](glm_loop/README.md) | GLM-5.4: TP8 decode plans and MXFP8 FFN stages. |
 | [`inkling2/`](inkling2/README.md) | Inkling2: TP4 decoder layers with expert EP4 and NVFP4 or MXFP8 experts. |
@@ -261,15 +262,16 @@ read once a launch, and `parity` alternates from launch to launch.
 
 ### Zero-sentinel words
 
-A zero-sentinel word is a 32-bit word that is its own ready flag: 0 means
-"not here yet". The producer stores the value complemented and moves on. It
-does not wait for its stores and raises no flag. The consumer polls the word
-until it is not 0 (`poll_mixed`), in the same spin as its tagged pairs, so the
-data comes back with the poll. No tag guards the word, so somebody must zero it
-between two launches. These are all the rules; the other places in the code
-and the docs point here. "(Plan)" marks what `Plan` checks when you construct
-it, "(compile)" what a kernel checks when it compiles, and "(author)" what
-only the stage's author can make sure of.
+A zero-sentinel word is a 32-bit word that is its own ready flag: 0 means "not
+here yet". The producer stores the value complemented and moves on. It does not
+wait for its stores and raises no flag. The consumer polls the word until it is
+not 0 (`poll_mixed`), in the same spin as its tagged pairs, so the data comes
+back with the poll. No tag guards the word, so somebody must zero it between
+two launches. These are all the rules; the other places in the code and the
+docs point here, but for GLM-5.3's 64-bit words in two copies, which follow the
+rules in [`glm5/words.py`](glm5/words.py). "(Plan)" marks what `Plan` checks
+when you construct it, "(compile)" what a kernel checks when it compiles, and
+"(author)" what only the stage's author can make sure of.
 
 1. **Values.** The words carry FP data, or integers that are never -1. A
    stored word is never 0: all ones, an FP32 NaN, reads back as the NaN

@@ -63,7 +63,6 @@ from tokenspeed.runtime.layers.moe.utils import get_moe_backend, mega_moe_capaci
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
-from tokenspeed.runtime.layers.quantization.utils import block_dequant
 from tokenspeed.runtime.layers.rotary_embedding import RotaryEmbedding, get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MoE
@@ -317,18 +316,6 @@ class GlmLoopIndexer(GlmDsaIndexer):
 
     def head_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return mm(hidden_states, self.weights_proj.weight, out_dtype=torch.float32)
-
-    def merge_wk_weights_proj(self) -> None:
-        """Fill the merged projection if the loader skipped ``load_weights``."""
-        if self._wk_weights_proj_loaded:
-            return
-        wk = self.wk.weight
-        if wk.dtype == torch.float8_e4m3fn:
-            block = self.wk.quant_method.quant_config.weight_block_size
-            wk = block_dequant(wk, self.wk.weight_scale_inv, block)
-        merged = torch.cat((wk.to(torch.bfloat16), self.weights_proj.weight))
-        self.wk_weights_proj.weight.data.copy_(merged)
-        self.set_wk_weights_proj_loaded()
 
 
 class GlmLoopAttention(GlmMoeDsaAttention):
@@ -641,7 +628,7 @@ class GlmLoopModel(GlmMoeDsaModel):
                 GlmLoopMonokernelDecoderLayer,
             )
 
-            self.layer_cls = GlmLoopMonokernelDecoderLayer
+            self.monokernel_layer_cls = GlmLoopMonokernelDecoderLayer
         widths = {mapping.dense.tp_size, mapping.moe.tp_ep_size}
         if mapping.has_attn_tp and widths != {mapping.attn.tp_size}:
             # Other widths scatter a layer's rows; the loop blends whole ones.
@@ -947,7 +934,7 @@ class GlmLoopModelNextN(GlmMoeDsaModelNextN):
                 GlmLoopMonokernelDraftDecoderLayer,
             )
 
-            self.decoder_cls = GlmLoopMonokernelDraftDecoderLayer
+            self.monokernel_decoder_cls = GlmLoopMonokernelDraftDecoderLayer
         super().__init__(config, mapping, quant_config)
 
     def decoder_positions(self, positions, ctx):
@@ -992,7 +979,9 @@ class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
         )
 
     def warmup_prefill_boundaries(self, num_tokens: int) -> None:
-        """Warm the two boundaries after draft attention narrows the rows."""
+        """Warm the projection's all-reduce, then the two boundaries after draft
+        attention narrows the rows."""
+        super().warmup_prefill_boundaries(num_tokens)
         layer = self.model.decoder
         comm = layer.comm_manager
         rows = IRIS_PREFILL_TWO_SHOT_MIN_ROWS

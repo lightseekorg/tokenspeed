@@ -26,6 +26,7 @@ cache), else the Triton causal prefix decode plus ``tree_window_attention``."""
 
 import os
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -306,7 +307,12 @@ def test_eagle4_lanes_match_reference(window_left, topk, steps, kv_dtype):
         kv_dtype=kv_dtype,
     )
     lanes = Eagle4TreeLanes(
-        topk, steps, 8, torch.device("cuda"), slides=window_left >= 0
+        topk,
+        steps,
+        8,
+        torch.device("cuda"),
+        slides=window_left >= 0,
+        allocation_region=nullcontext,
     )
     assert lanes.mask_words == (window + 63) // 64
     backend.bind_tree_draft(lanes)
@@ -344,7 +350,14 @@ def test_tree_cascade_graph_replay_matches_eager(lane_rows, kv_dtype):
     pages = backend.max_num_pages
     lanes = None
     if lane_rows:
-        lanes = Eagle4TreeLanes(topk, steps, 8, torch.device("cuda"), slides=False)
+        lanes = Eagle4TreeLanes(
+            topk,
+            steps,
+            8,
+            torch.device("cuda"),
+            slides=False,
+            allocation_region=nullcontext,
+        )
         backend.bind_tree_draft(lanes)
         mask = lanes.lane_mask
     else:

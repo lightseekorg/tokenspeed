@@ -326,6 +326,11 @@ def _restore_raw_glm_dsa_fields(config: PretrainedConfig, raw_config: dict) -> N
     ):
         if key in raw_config:
             setattr(config, key, raw_config[key])
+    # The runtime's own fields, which the Transformers config class does not
+    # declare: --decode-monokernel, and with it a decode step's token rows a
+    # request (ModelConfig sets both, never the checkpoint).
+    config.decode_monokernel = False
+    config.decode_tokens_per_request = 1
 
 
 def _is_speculators_dspark_config(raw_config: dict) -> bool:

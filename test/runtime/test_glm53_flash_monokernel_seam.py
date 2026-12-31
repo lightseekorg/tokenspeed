@@ -112,4 +112,4 @@ def test_glm53_flash_checkpoints_take_the_switch() -> None:
     assert decode_monokernel_refusal(["Glm53FlashForConditionalGeneration"]) is None
     # The released checkpoints' legacy architecture name.
     assert decode_monokernel_refusal(["Glm5NextForConditionalGeneration"]) is None
-    assert decode_monokernel_refusal(["GlmMoeDsaForCausalLM"]) is not None
+    assert decode_monokernel_refusal(["DeepseekV3ForCausalLM"]) is not None
