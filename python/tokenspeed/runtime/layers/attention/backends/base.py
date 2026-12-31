@@ -934,6 +934,16 @@ class AttentionBackend(CachePoolBinding, ABC):
             f"{type(self).__name__} must implement refresh_decode_metadata"
         )
 
+    def arm_async_decode_prep(self) -> None:
+        """Allow the next ``refresh_decode_metadata`` to overlap async prep work.
+
+        The caller must join the work with ``wait_pending_decode_prep`` before
+        launching the decode forward or starting a CUDA graph capture.
+        """
+
+    def wait_pending_decode_prep(self) -> None:
+        """Join any asynchronous decode metadata/state preparation onto the current stream."""
+
     def init_forward_metadata_capture_cuda_graph(
         self,
         bs: int,

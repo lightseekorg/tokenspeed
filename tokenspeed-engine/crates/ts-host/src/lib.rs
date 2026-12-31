@@ -1442,6 +1442,7 @@ fn cache_event_protocol() -> String {
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
     module.add("epd_embedding_cache_v1", true)?;
+    module.add("epd_embedding_l3_v1", true)?;
     module.add("epd_http_rvq_v1", true)?;
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
     module.add_function(wrap_pyfunction!(run_host, module)?)?;

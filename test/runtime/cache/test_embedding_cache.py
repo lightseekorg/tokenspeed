@@ -156,3 +156,27 @@ def test_load_before_reusing_pages_with_deepstack(device, monkeypatch):
         assert torch.equal(deep, first[1])
     assert torch.equal(again[0][1][0], second[0])
     assert again[0][1][1] is None
+
+
+def test_storage_fence_covers_split_main_and_deepstack(device):
+    storage = EmbeddingStorage(2 * PAGE_BYTES, 4 * PAGE_BYTES, torch.device(device))
+    rows = PAGE_BYTES // 16 + 1
+    main = torch.ones((rows, 2), dtype=torch.float32, device=device)
+    deep = torch.full_like(main, -3)
+    storage.stage(1, (main, deep))
+    storage.apply([], [], (1, 5), [], [])
+    if device == "cuda":
+        torch.cuda.synchronize()
+    storage.host.buffer.fill_(0xAB)
+    storage.publish(5, [3, 0])
+    event = storage.host.record_event()
+    if event is not None:
+        event.synchronize()
+    # The last 16 bytes of the embedding occupy the start of page 0.
+    # No CPU write or DMA should touch the unused part of the page.
+    assert torch.all(storage.host.buffer[16:PAGE_BYTES] == 0xAB)
+    storage.host.restore(6, rows, (2, 2), main.dtype)
+    recovered = storage.host.load(6, [3, 0])
+    assert torch.equal(recovered[0], main)
+    assert torch.equal(recovered[1], deep)
+    storage.host.synchronize()

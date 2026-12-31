@@ -933,9 +933,11 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         ),
         runtime_states=None,
         attn_backend=SimpleNamespace(
+            arm_async_decode_prep=lambda: None,
+            wait_pending_decode_prep=lambda: None,
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()
-            )
+            ),
         ),
         max_tokens_per_req=width,
         drafter=None,

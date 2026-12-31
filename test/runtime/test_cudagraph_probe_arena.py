@@ -206,6 +206,152 @@ def test_probe_holds_disjoint_parents_for_every_capture_group(family) -> None:
     assert built.spec.memory_plan.num_lcm_blocks >= parents
 
 
+def _dummy_prefill_graph(built, *, max_bs: int, context_len: int):
+    """A prefill graph over the arena of ``built``, for its dummy batches: the
+    real arena, request buffers and block-table packer, and a backend that
+    takes the metadata."""
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    graph = prefill_graph.PrefillGraph.__new__(prefill_graph.PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
+    graph.attn_backend = SimpleNamespace(init_forward_metadata=lambda **_: None)
+    graph.token_to_kv_pool = SimpleNamespace(
+        arena=CacheArena(
+            built.spec.memory_plan,
+            "cpu",
+            cache_group_specs=built.spec.cache_group_specs,
+            storage_plan=built.spec.storage_plan,
+        )
+    )
+    graph.config = SimpleNamespace(
+        device="cpu",
+        context_len=context_len,
+        physical_context_len=context_len,
+        world_size=1,
+        query_shard_size=1,
+        query_shard_rank=0,
+    )
+    graph.dp_size = 1
+    graph.drafter = None
+    graph.input_buffers = InputBuffers(
+        max_bs=max_bs,
+        max_num_tokens=max_bs,
+        state_write_padding_pool_index=0,
+        device="cpu",
+    )
+    return graph
+
+
+@pytest.mark.parametrize("family", sorted(_RECIPES))
+def test_the_largest_dummy_batch_is_what_the_arena_holds(family) -> None:
+    recipe = _RECIPES[family]()
+    recipe.cache_budget_bytes = 0
+    recipe.probe_batch_rows = 16
+    graph = _dummy_prefill_graph(recipe.setup(), max_bs=2048, context_len=4096)
+    most = graph.max_dummy_requests()
+    assert 16 <= most < 2048
+    assert graph.make_dummy_batch(most, most).bs == most
+    with pytest.raises(ValueError, match="page ID outside"):
+        graph.make_dummy_batch(most + 1, most + 1)
+
+
+def test_a_default_mtp_server_drafts_after_prompts_on_its_probe_arena(tmp_path) -> None:
+    """GLM-5's MTP draft at the default concurrency: the decode graphs go up to
+    80 requests, more than the probe arena has blocks for."""
+    import json
+    from test.runtime.test_glm_dsa_prefill_graph import _GLM_CONFIG
+
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.execution.forward_step import (
+        DecodeLadderArgs,
+        get_batch_sizes_to_capture,
+    )
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({**_GLM_CONFIG, "index_share_for_mtp_iteration": True})
+    )
+    args = ServerArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        chunked_prefill_size=8192,
+        speculative_algorithm="MTP",
+        draft_model_path_use_base=True,
+        speculative_num_steps=5,
+        speculative_num_draft_tokens=6,
+        speculative_eagle_topk=1,
+        disable_kvstore=True,
+    )
+    args.mapping.rank = 0
+    target, draft = (
+        ModelConfig(
+            str(tmp_path),
+            trust_remote_code=False,
+            model_override_args="{}",
+            dtype="bfloat16",
+            is_draft_worker=is_draft,
+            server_args=args,
+        )
+        for is_draft in (False, True)
+    )
+    recipe = setup.cache_recipe(
+        "dsa",
+        server_args=args,
+        model_config=target,
+        attn_config=registry._create_attn_config(args, target),
+        draft_model_config=draft,
+        draft_attn_config=registry._create_attn_config(args, draft, is_draft=True),
+        cache_budget_bytes=0,
+        decode_input_tokens=6,
+        overlap_schedule_depth=1,
+        probe_batch_rows=device.probe_arena_floor(
+            args,
+            target,
+            args.chunked_prefill_size,
+            decoder_rows_per_request=None,
+        ),
+    )
+    graph = _dummy_prefill_graph(
+        recipe.setup(), max_bs=args.max_num_seqs, context_len=target.context_len
+    )
+    ladder = get_batch_sizes_to_capture(
+        DecodeLadderArgs(
+            cudagraph_capture_sizes=args.cudagraph_capture_sizes,
+            max_num_seqs=args.max_num_seqs,
+            data_parallel_size=args.mapping.attn.dp_size,
+            disable_cuda_graph_padding=args.disable_cuda_graph_padding,
+            max_cudagraph_capture_size=args.max_cudagraph_capture_size,
+        )
+    )
+    rounds = []
+    graph.drafter = SimpleNamespace(
+        run=lambda *, base_ctx, **_: rounds.append(base_ctx.bs)
+    )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.prefill_graph = graph
+    executor.drafter = graph.drafter
+    executor.input_buffers = graph.input_buffers
+    executor.forward_step = SimpleNamespace(capture_bs=ladder)
+    executor.draft_attn_backend = None
+    executor.device = "cpu"
+    executor._forward_dummy_extend = lambda ctx, rows: LogitsProcessorOutput(
+        next_token_logits=None, hidden_states=torch.zeros(rows, 1)
+    )
+    executor._warm_prompt_rounds()
+    most = graph.max_dummy_requests()
+    assert 16 <= most < max(ladder)
+    counts = {min(count, most) for bs in ladder for count in (bs, bs + 1)}
+    assert rounds == sorted(counts, reverse=True)
+
+
 def test_the_probe_arena_does_not_grow_with_max_num_seqs() -> None:
     def arena_bytes(max_bs: int) -> int:
         recipe = _kimi_k3_recipe(max_bs=max_bs)
