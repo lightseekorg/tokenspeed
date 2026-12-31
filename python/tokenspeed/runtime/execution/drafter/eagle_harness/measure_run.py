@@ -594,8 +594,12 @@ def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> list[str]:
         env={
             "TOKENSPEED_EAGLE_HARNESS_W_POLICY": "sweep",
             "TOKENSPEED_EAGLE_HARNESS_SWEEP_ID": sweep,
+            "TOKENSPEED_EAGLE_HARNESS_SWEEP_BATCH_SIZES": ",".join(
+                str(bs) for bs in sorted({bs for bs, _ in runs})
+            ),
         },
     )
+    swept = False
     try:
         for batch_size, context in runs:
             params = {
@@ -623,8 +627,14 @@ def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> list[str]:
             print(
                 f"[measure] rounds: batch {batch_size}, context {context}", flush=True
             )
+        swept = True
     finally:
         engine.shutdown()
+        if not swept:
+            # A sweep cut short would read as its batch sizes' newest rounds.
+            for path, header in _sample_files(sample_dir):
+                if header.get("sweep") == sweep:
+                    os.remove(path)
     # Round passes splitting a run across GPUs share its sample directory.
     paths = [p for p, h in _sample_files(sample_dir) if h.get("sweep") == sweep]
     if not paths:

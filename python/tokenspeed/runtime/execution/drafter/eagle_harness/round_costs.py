@@ -614,7 +614,8 @@ class RoundTimer:
     ``<directory>/samples_<pid>_<uuid>.jsonl`` (engines in other containers
     or hosts sharing the directory may run under the same PID): a header
     (``"t": "h"``, the time and ``header``: the server's ``config``, the
-    ``sweep`` id) and a round (``"r"``) per timed forward.
+    ``sweep`` id and its ``batch_sizes``) and a round (``"r"``) per timed
+    forward.
     :meth:`close` (or leaving a ``with`` block) closes the file."""
 
     def __init__(self, directory: str, header: dict) -> None:

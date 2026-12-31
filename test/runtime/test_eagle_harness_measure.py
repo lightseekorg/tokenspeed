@@ -369,5 +369,64 @@ def test_measure_run_fit_pass_fits_every_part_of_the_newest_config(tmp_path) -> 
         assert f.read() == fitted
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_measure_run_round_pass_cut_short_leaves_no_samples(
+    tmp_path, monkeypatch
+) -> None:
+    """A round pass whose runs do not all finish removes its engine's sample
+    files (by the header's sweep id), which would read as its batch sizes'
+    newest rounds; another sweep's stay. The engine's header declares the
+    batch sizes the pass serves."""
+    import argparse
+    import types
+
+    from tokenspeed.runtime.entrypoints import wire_driver
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
+        ROUND_SAMPLES_DIR,
+        RoundTimer,
+    )
+
+    sample_dir = str(tmp_path / ROUND_SAMPLES_DIR)
+    RoundTimer(sample_dir, {"sweep": "other"}).close()
+    envs = []
+
+    class Engine:
+        """Writes its sweep's sample file, and aborts every request."""
+
+        def __init__(self, argv, *, env, **kwargs) -> None:
+            envs.append(env)
+            sweep = env["TOKENSPEED_EAGLE_HARNESS_SWEEP_ID"]
+            self.timer = RoundTimer(sample_dir, {"sweep": sweep})
+
+        def generate(self, requests):
+            done = dict(finish_reason="abort", output_ids=[], finish_details=None)
+            return [types.SimpleNamespace(**done) for _ in requests]
+
+        def shutdown(self) -> None:
+            self.timer.close()
+
+    monkeypatch.setattr(wire_driver, "WireDriver", Engine)
+    monkeypatch.setattr(
+        measure_run, "eagle_harness_device_chain_available", lambda: False
+    )
+    monkeypatch.setattr(
+        measure_run, "eagle_harness_policy_verify_cap_supported", lambda: True
+    )
+    args = argparse.Namespace(
+        model="test/model", draft_model="test/draft", run_dir=str(tmp_path),
+        tp_size=1, attention_backend="mha", kv_cache_dtype="auto",
+        compute_intensity="high_intensity", topk=4, num_steps=12,
+        num_draft_tokens=16, start_bs=1, max_bs=32, mamba_ssm_dtype="float32",
+        gpu_memory_utilization=0.85, sampling_backend="triton",
+        max_cudagraph_capture_size=16, round_batch_sizes="2,8",
+        round_contexts="256", round_new_tokens=8, round_token_budget=1 << 20,
+    )  # fmt: skip
+    with pytest.raises(SystemExit, match="finished 'abort'"):
+        measure_run.measure_rounds(args, list(range(100)))
+    assert envs[0]["TOKENSPEED_EAGLE_HARNESS_SWEEP_BATCH_SIZES"] == "2,8"
+    assert [h["sweep"] for _, h in measure_run._sample_files(sample_dir)] == ["other"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

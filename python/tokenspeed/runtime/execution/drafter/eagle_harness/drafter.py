@@ -720,11 +720,13 @@ class EagleHarness(Eagle4):
                 "without them"
             )
         if mode == "sweep" and self.draft_model_runner.mapping.rank == 0:
+            sizes = envs.TOKENSPEED_EAGLE_HARNESS_SWEEP_BATCH_SIZES.get()
             round_caps.timer = RoundTimer(
                 f"{self.harness.data_path}/{ROUND_SAMPLES_DIR}",
                 {
                     "config": config,
                     "sweep": envs.TOKENSPEED_EAGLE_HARNESS_SWEEP_ID.get(),
+                    "batch_sizes": [int(bs) for bs in sizes.split(",") if bs],
                 },
             )
         logger.info(
