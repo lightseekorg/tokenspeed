@@ -24,7 +24,7 @@ import json
 import math
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -265,6 +265,19 @@ def _forward_context(mode: str, rows: int) -> "ForwardContext":
             0 if decode else 1, 0 if decode else 1, rows if decode else 0, 1
         ),
     )
+
+
+def _kernel_test_utils():
+    """``tokenspeed-kernel/test/utils.py``, which this test tree cannot import
+    by name."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[3] / "tokenspeed-kernel/test/utils.py"
+    spec = importlib.util.spec_from_file_location("kernel_test_utils", path)
+    helpers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helpers)
+    return helpers
 
 
 def _stub(cls: type) -> torch.nn.Module:
@@ -857,6 +870,7 @@ def test_muse_spark_moe_matches_torch_reference(bf16_default_dtype) -> None:
         project=True,
         payload="bf16",
         exit_wait=True,
+        decode=True,
     )
     assert sentinel is None
 
@@ -1668,19 +1682,12 @@ def test_qkv_fp8_projection_takes_its_row_window_and_the_producer_copy(
         assert torch.equal(given, projected)
 
 
-@requires_gpu
-@pytest.mark.skipif(
-    not current_platform().is_cdna4, reason="the skinny FP8 GEMM is gfx950-only"
-)
-@pytest.mark.parametrize("mode", ["DECODE", "EXTEND"])
-def test_attention_takes_the_fp8_qkv_in_decode_forwards_only(
-    bf16_default_dtype, monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
-    """With --dense-fp8-small-m, a decode forward's attention gets the FP8
-    projection's q/k/v and an extend forward of the same rows the BF16
-    projection's (the two differ at these rows), so prompt K / V stays BF16."""
-    monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_small_m", "qkv")
-    heads, kv_heads, head_dim, rows = 32, 4, 64, 48
+def _fp8_qkv_attention(
+    monkeypatch: pytest.MonkeyPatch, rows: int
+) -> MuseSparkAttention:
+    """One TP4 rank's attention (32 query and 4 K/V heads of 64) with an FP8 QKV
+    copy; the core attention is a mock that returns ``rows`` zero rows."""
+    heads, kv_heads, head_dim = 32, 4, 64
     attention = _stub(MuseSparkAttention)
     attention.hidden_size, attention.head_dim = 8192, head_dim
     attention.num_heads, attention.num_kv_heads = heads, kv_heads
@@ -1711,6 +1718,53 @@ def test_attention_takes_the_fp8_qkv_in_decode_forwards_only(
     monkeypatch.setattr(
         module, "weightless_rmsnorm_gated_sigmoid", lambda out, *args: out
     )
+    return attention
+
+
+def _head_request(rows: int, eps: float) -> dict[str, object]:
+    """A NoPE layer's request for ``rows`` decode rows: FP8 query, FP8 paged
+    K/V cache (zeros) of 4 heads, distinct slots."""
+    from tokenspeed_kernel.ops.attention.prologue.types import HeadKVCache, HeadNorm
+
+    norm = HeadNorm(
+        torch.full((64,), 1.25, device="cuda"),
+        torch.ones(64, device="cuda"),
+        weight_offset=0.0,
+        eps=eps,
+        round_before_rope=False,
+        batch_invariant=False,
+    )
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    slots = torch.randperm(3200, device="cuda", generator=generator)[:rows]
+    planes = torch.zeros(2, 50, 64, 4, 64, dtype=torch.float8_e4m3fn, device="cuda")
+    return {
+        "norm": norm,
+        "rotary": None,
+        "cache": HeadKVCache(planes[0], planes[1], None, slots.to(torch.int32)),
+        "query_dtype": torch.float8_e4m3fn,
+    }
+
+
+@requires_gpu
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the skinny FP8 GEMM is gfx950-only"
+)
+@pytest.mark.parametrize("mode", ["DECODE", "EXTEND"])
+def test_attention_takes_the_fp8_qkv_in_decode_forwards_only(
+    bf16_default_dtype, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """With --dense-fp8-small-m, a decode forward's attention gets the FP8
+    projection's q/k/v and an extend forward of the same rows the BF16
+    projection's (the two differ at these rows), so prompt K / V stays BF16."""
+    monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_small_m", "qkv")
+    # The merged launch writes K / V itself and hands over a prepared query; this
+    # test reads the separate launches' q/k/v.
+    monkeypatch.setattr(
+        module, "fp8_projection_prologue_folds", lambda *args, **kwargs: False
+    )
+    rows = 48
+    attention = _fp8_qkv_attention(monkeypatch, rows)
+    attention.attn.prologue_request.return_value = {}
     normalized = torch.randn(rows, 8192, device="cuda").bfloat16()
     fp8 = attention.qkv_proj.forward_rows(normalized, None)
     bf16 = attention.qkv_proj(normalized)[0]
@@ -1723,6 +1777,189 @@ def test_attention_takes_the_fp8_qkv_in_decode_forwards_only(
     assert torch.equal(q, expected[:, :q_end])
     assert torch.equal(k, expected[:, q_end:kv_end])
     assert torch.equal(v, expected[:, kv_end : kv_end + attention.kv_size])
+
+
+@requires_gpu
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the merged FP8 prologue is gfx950-only"
+)
+@pytest.mark.parametrize("override", [None, "triton_gqa_prologue"])
+def test_attention_folds_the_fp8_qkv_into_the_prologue(
+    bf16_default_dtype, monkeypatch: pytest.MonkeyPatch, override: str | None
+) -> None:
+    """A decode forward in the FP8 window hands attention the prepared query
+    and writes K/V itself, with the bits of the FP8 projection followed by
+    ``gqa_prologue``. An override of the GQA prologue keeps the two apart."""
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.ops.attention.prologue import gqa_prologue
+    from tokenspeed_kernel.selection import kernel_override
+
+    monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_small_m", "qkv")
+    monkeypatch.setitem(module.global_server_args_dict, "numerics", "auto")
+    rows = 48
+    attention = _fp8_qkv_attention(monkeypatch, rows)
+    got, want = _head_request(rows, 1e-5), _head_request(rows, 1e-5)
+    attention.attn.prologue_request.return_value = got
+    normalized = torch.randn(rows, 8192, device="cuda").bfloat16()
+    scope = (
+        nullcontext()
+        if override is None
+        else kernel_override("attention", "gqa_prologue", override)
+    )
+    with scope:
+        attention(
+            torch.arange(rows, device="cuda"),
+            normalized,
+            None,
+            _forward_context("DECODE", rows),
+            None,
+            None,
+        )
+    query, k, v = attention.attn.call_args.args[:3]
+    if override is not None:
+        assert k is not None and v is not None
+        assert not bool(got["cache"].k_cache.view(torch.uint8).any())
+        return
+    assert k is None and v is None
+    projected = attention.qkv_proj.forward_rows(normalized, None)
+    q_end, kv_end = attention.q_size, attention.q_size + attention.kv_size
+    expected = gqa_prologue(
+        projected[:, :q_end],
+        projected[:, q_end:kv_end],
+        projected[:, kv_end : kv_end + attention.kv_size],
+        **want,
+        return_kv=False,
+        solution=None,
+        override=None,
+    )
+    assert torch.equal(query.view(torch.uint8), expected.q.view(torch.uint8))
+    for plane in ("k_cache", "v_cache"):
+        written = getattr(got["cache"], plane).view(torch.uint8)
+        assert bool(written.any())
+        assert torch.equal(written, getattr(want["cache"], plane).view(torch.uint8))
+
+
+@requires_gpu
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the merged FP8 prologue is gfx950-only"
+)
+@pytest.mark.parametrize(
+    "startup",
+    [32, module._DENSE_FP8_MAX_ROWS + 32, module.MUSE_OWNED_QKVG_MIN_TOKENS],
+)
+@pytest.mark.parametrize("with_rope", [False, True])
+def test_startup_decode_outside_the_fp8_window_compiles_the_merged_prologue(
+    bf16_default_dtype, monkeypatch: pytest.MonkeyPatch, startup: int, with_rope: bool
+) -> None:
+    """An eager startup may decode only below or only above the FP8 window.
+    It compiles the merged prologue's binaries for the window's row counts
+    without running them, so serving 33 to 128 rows compiles nothing. The
+    largest startup decodes owned rows, which its collectives project. The
+    attention backend resolves the write slots, one per row it is asked for."""
+    from tokenspeed_kernel.ops.attention.prologue.gluon import fp8_parts_prologue
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+    from tokenspeed.runtime.layers.paged_attention import PagedAttention
+    from tokenspeed.runtime.layers.rotary_embedding import get_rope
+
+    helpers = _kernel_test_utils()
+    monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_small_m", "qkv")
+    monkeypatch.setitem(module.global_server_args_dict, "numerics", "auto")
+    attention = _fp8_qkv_attention(monkeypatch, startup)
+    # An eps no other case uses: the binaries are this case's own.
+    most = max(startup, module._DENSE_FP8_MAX_ROWS)
+    request = _head_request(most, 1e-6 * (startup + with_rope))
+    cache = request["cache"]
+    with torch.device("cuda"):
+        rope = get_rope(
+            64,
+            rotary_dim=64,
+            max_position=4096,
+            base=10000,
+            is_neox_style=False,
+            rope_scaling=None,
+            dtype=torch.float32,
+            partial_rotary_factor=1.0,
+        )
+    attention.attn = PagedAttention(
+        32,
+        64,
+        64**-0.5,
+        num_kv_heads=4,
+        layer_id=0,
+        rotary_emb=rope if with_rope else None,
+        qk_norm=request["norm"],
+    )
+    attention.attn.bind_cache_group("full")
+    queries = []
+
+    def attend(q, k, v, positions, ctx, **kwargs):
+        queries.append((q.dtype, k is None))
+        return torch.zeros(q.shape[0], attention.q_size, device="cuda")
+
+    monkeypatch.setattr(attention.attn, "forward", attend)
+    config = _mha_attn_config(
+        kv_heads=4,
+        head_dim=64,
+        kv_dtype=torch.float8_e4m3fn,
+        layer_types=None,
+        windows=None,
+        draft=False,
+    )
+    backend = CacheGroupRouter(
+        lambda group_id, granularity: pytest.fail("no pool is bound"),
+        is_draft=False,
+        spec_num_tokens=1,
+        device="cuda",
+        consumed_group_ids=None,
+    )
+    backend.leaves[attention.attn.group_id] = MHAAttnBackend(
+        config, config.components[0], kernel_page_size=64
+    )
+    normalized = torch.randn(most, 8192, device="cuda").bfloat16()
+    positions = torch.arange(most, device="cuda")
+    # Stands in for the owned-row projection and its exchange.
+    attention.qkv_proj.project_owned_rows = lambda rows, global_rows: rows
+    attention.iris_state = SimpleNamespace(
+        all_to_all_transpose_qkvg=lambda projected, global_rows, payload, gate: (
+            projected.new_zeros((global_rows, 2 * attention.q_size + 512))
+        )
+    )
+
+    def decode(rows: int) -> None:
+        owned = rows if rows >= module.MUSE_OWNED_QKVG_MIN_TOKENS else None
+        local = rows if owned is None else rows // 4
+        # The decode round's slots, which the router reads from a bound pool.
+        monkeypatch.setattr(
+            backend, "write_locations", lambda layer, mode: cache.slots[:rows]
+        )
+        ctx = replace(
+            _forward_context("DECODE", rows),
+            attn_backend=backend,
+            token_to_kv_pool=SimpleNamespace(
+                dtype=torch.float8_e4m3fn,
+                kv_write_target=lambda layer_id, slots, owned: replace(
+                    cache, slots=slots
+                ),
+            ),
+        )
+        attention(positions[:rows], normalized[:local], None, ctx, owned, None)
+
+    with kernel_warmup(enabled=True):
+        decode(startup)
+    # The startup rows took the BF16 projection and the separate prologue.
+    assert queries == [(torch.bfloat16, False)]
+    assert not bool(cache.k_cache.view(torch.uint8).any())
+    with helpers.assert_no_triton_compile(fp8_parts_prologue):
+        for rows in (33, 64, 65, 128):
+            decode(rows)
+    assert queries[1:] == [(torch.float8_e4m3fn, True)] * 4
+    assert bool(cache.k_cache.view(torch.uint8).any())
 
 
 @requires_gpu
@@ -3337,6 +3574,27 @@ def test_router_with_mm_warmup_refuses_an_unprepared_weight() -> None:
     columns = torch.zeros(64, 256, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="not prepared"):
         router.warm_with_mm(columns, 128)
+
+
+@requires_gpu
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the split-K router GEMV is gfx950-only"
+)
+@pytest.mark.parametrize(("solution", "parts"), [(None, True), ("triton", False)])
+def test_router_parts_stand_in_only_for_the_split_k_router(
+    monkeypatch: pytest.MonkeyPatch, solution: str | None, parts: bool
+) -> None:
+    """route_and_quantize adds the split-K router's parts on its prepared
+    weight, so another router keeps its own launch, and so does a router whose
+    weight is not prepared yet."""
+    monkeypatch.setitem(module.global_server_args_dict, "numerics", "auto")
+    with torch.device("cuda"):
+        router = module.MuseSparkRouter(
+            hidden_size=8192, num_experts=256, multiplier=1.0, solution=solution
+        )
+    assert not router.supports_split_k_parts()
+    router.process_weights_after_loading(router)
+    assert router.supports_split_k_parts() == parts
 
 
 if __name__ == "__main__":

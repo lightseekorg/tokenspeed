@@ -137,6 +137,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
             "flashinfer_paged": partial(GdnFlashInferHistory, paged=True),
         }[linear_attn.gdn_verify_backend]
         self._retained_history: GdnRetainedHistory | GdnFlashInferHistory | None = None
+        self._async_decode_prep_armed: bool = False
         self._request_stopped: torch.Tensor | None = None
         self._request_slot_count = RequestSlotLayout(
             config.max_resident_requests
@@ -518,6 +519,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
         super().reset_execution_workspace(execution_slots, stream=stream)
         if self._retained_history is not None:
             with stream_scope(stream):
+                self._retained_history.wait_pending_fold()
                 self._retained_history.slot_state.index_fill_(0, execution_slots, 0)
 
     def fold_deferred_state(
@@ -607,6 +609,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
             for_graph_replay=for_graph_replay,
             **kwargs,
         )
+        async_fold = self._async_decode_prep_armed
+        self._async_decode_prep_armed = False
         history = self._retained_history
         if history is None:
             return
@@ -620,7 +624,16 @@ class GdnAttnBackend(CapacityPrefillBackend):
             self.state_in_tables[bs - 1],
             self.state_out_tables[bs - 1],
             actual_bs=actual_bs,
+            async_fold=async_fold,
         )
+
+    def arm_async_decode_prep(self) -> None:
+        self._async_decode_prep_armed = True
+
+    def wait_pending_decode_prep(self) -> None:
+        self._async_decode_prep_armed = False
+        if self._retained_history is not None:
+            self._retained_history.wait_pending_fold()
 
     def _prepare_prefill_state_inputs(
         self,

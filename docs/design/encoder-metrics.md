@@ -9,8 +9,9 @@ metrics.
 
 The attention tensor-parallel (TP) group's first rank reports logical requests,
 image items, queues, cache decisions, batching, and copy-complete outcomes.
-Each dispatched item counts as one cache lookup. A hit requires a local
-hit on every rank.
+Each dispatched item counts as one cache lookup. A hit requires either a local
+hit on every rank or a complete shared restore on every rank.
+`tokenspeed:encoder_l3_hits_total` counts the latter subset at dispatch.
 Every encode TP rank reports its physical writes with a `tp_rank` label. A write
 timeout is counted as a transfer failure. Vision and ring-copy failures belong
 to the logical failed-item counter and do not increment transfer failures.

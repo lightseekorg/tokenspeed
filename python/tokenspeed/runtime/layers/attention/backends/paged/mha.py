@@ -276,6 +276,16 @@ class MHAAttnBackend(PagedAttentionBackend):
         # Both reads hand them to the kernel (_fp8_scale_kwargs).
         return True
 
+    def can_prepare_cached_extend(self, layer: PagedAttention) -> bool:
+        # Only the dense cached-prefix arm consumes no live K/V rows.
+        metadata = self.forward_extend_metadata
+        return (
+            type(self) is MHAAttnBackend
+            and metadata is not None
+            and not metadata.is_mixed
+            and (metadata.max_extend_prefix_len > 0 or is_warming_up())
+        )
+
     def decode_kv_view(
         self, layer: PagedAttention, token_to_kv_pool
     ) -> DecodeKVView | None:
@@ -950,8 +960,8 @@ class MHAAttnBackend(PagedAttentionBackend):
     def forward_extend(
         self,
         q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
         layer: PagedAttention,
         out_cache_loc: torch.Tensor,
         token_to_kv_pool,
@@ -959,12 +969,10 @@ class MHAAttnBackend(PagedAttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         assert layer.qk_head_dim == layer.v_head_dim
-        assert k is not None and v is not None
-
+        if k is None or v is None:
+            assert k is None and v is None and self.can_prepare_cached_extend(layer)
+            assert self.forward_extend_metadata.max_extend_prefix_len > 0
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
-        k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
-        v = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
-
         metadata = self.forward_extend_metadata
         sinks = kwargs.get("sinks")
         plan = self.plan(
@@ -997,6 +1005,8 @@ class MHAAttnBackend(PagedAttentionBackend):
                     sinks,
                     owner_heads=kwargs.get("owner_heads"),
                 )
+            k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
+            v = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
             return self._forward_prefill(q, k, v, layer, metadata, sinks)
         return self._forward_extend(
             q,

@@ -1767,6 +1767,111 @@ def mhc_post_comb_hc4(
 
 
 @triton.jit
+def _mhc_pre_weighted_tile_hc4(
+    residual,
+    residual_base,
+    offs,
+    mask,
+    hidden_size: tl.constexpr,
+    evict: tl.constexpr,
+    p0,
+    p1,
+    p2,
+    p3,
+):
+    r0 = tl.load(
+        residual + residual_base + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy=evict,
+    ).to(tl.float32)
+    r1 = tl.load(
+        residual + residual_base + hidden_size + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy=evict,
+    ).to(tl.float32)
+    r2 = tl.load(
+        residual + residual_base + 2 * hidden_size + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy=evict,
+    ).to(tl.float32)
+    r3 = tl.load(
+        residual + residual_base + 3 * hidden_size + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy=evict,
+    ).to(tl.float32)
+    # Preserve the rounding point of the unfused path, which materializes
+    # the weighted residual sum as BF16 before RMSNorm reads it back.
+    return (p0 * r0 + p1 * r1 + p2 * r2 + p3 * r3).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _store_group32_fp8_tile(
+    normalized,
+    out,
+    q_out,
+    s_out,
+    out_base,
+    offs,
+    mask,
+    tile_start,
+    token_id,
+    stride_s,
+    hidden_size: tl.constexpr,
+    block_d: tl.constexpr,
+    packed_scales: tl.constexpr,
+):
+    tl.store(
+        out + out_base + offs,
+        normalized,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+    num_groups: tl.constexpr = block_d // 32
+    values = tl.reshape(normalized.to(tl.float32), (num_groups, 32))
+    raw = tl.maximum(tl.max(tl.abs(values), 1), 1e-4) * (1.0 / 448.0)
+    bits = raw.to(tl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    quantized = tl.reshape(
+        values * (1.0 / (exponent << 23).to(tl.float32, bitcast=True))[:, None],
+        (block_d,),
+    ).to(tl.float8e4nv)
+    tl.store(
+        q_out + out_base + offs,
+        quantized,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+
+    group_idx = tile_start // 32 + tl.arange(0, num_groups)
+    if packed_scales:
+        words_per_tile: tl.constexpr = block_d // 128
+        packed = tl.sum(
+            tl.reshape(
+                tl.where(group_idx < hidden_size // 32, exponent, 0),
+                (words_per_tile, 4),
+            )
+            << (tl.arange(0, 4) * 8)[None, :],
+            1,
+        )
+        word_idx = tile_start // 128 + tl.arange(0, words_per_tile).to(tl.int64)
+        tl.store(
+            s_out + word_idx * stride_s + token_id,
+            packed,
+            mask=word_idx < hidden_size // 128,
+        )
+    else:
+        tl.store(
+            s_out + token_id * (hidden_size // 32) + group_idx,
+            exponent.to(tl.uint8),
+            mask=group_idx < hidden_size // 32,
+        )
+
+
+@triton.jit
 def _mhc_pre_layer_norm_hc4_kernel(
     pre_mix,
     residual,
@@ -1774,39 +1879,74 @@ def _mhc_pre_layer_norm_hc4_kernel(
     out,
     hidden_size: tl.constexpr,
     eps: tl.constexpr,
-    block_h: tl.constexpr,
+    block_d: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     token_id = tl.program_id(0).to(tl.int64)
-    hidden_offsets = tl.arange(0, block_h)
-    hidden_mask = hidden_offsets < hidden_size
     residual_base = token_id * 4 * hidden_size
+    out_base = token_id * hidden_size
+    p0 = tl.load(pre_mix + token_id * 4).to(tl.float32)
+    p1 = tl.load(pre_mix + token_id * 4 + 1).to(tl.float32)
+    p2 = tl.load(pre_mix + token_id * 4 + 2).to(tl.float32)
+    p3 = tl.load(pre_mix + token_id * 4 + 3).to(tl.float32)
+    d = tl.arange(0, block_d)
 
-    layer_input = tl.zeros((block_h,), tl.float32)
-    for hc_id in tl.static_range(0, 4):
-        pre = tl.load(pre_mix + token_id * 4 + hc_id).to(tl.float32)
-        residual_values = tl.load(
-            residual + residual_base + hc_id * hidden_size + hidden_offsets,
-            mask=hidden_mask,
-            other=0.0,
-        ).to(tl.float32)
-        layer_input += pre * residual_values
-
-    # Preserve the rounding point of the unfused path, which materializes the
-    # weighted residual sum as BF16 before RMSNorm reads it back.
-    layer_input = layer_input.to(tl.bfloat16).to(tl.float32)
-    variance = tl.sum(layer_input * layer_input, axis=0) / hidden_size
-    norm_scale = tl.rsqrt(variance + eps)
-    norm_weight = tl.load(weight + hidden_offsets, mask=hidden_mask, other=0.0).to(
-        tl.float32
-    )
-    tl.store(
-        out + token_id * hidden_size + hidden_offsets,
-        layer_input * norm_scale * norm_weight,
-        mask=hidden_mask,
-    )
+    if block_d >= hidden_size:
+        mask = d < hidden_size
+        li = _mhc_pre_weighted_tile_hc4(
+            residual, residual_base, d, mask, hidden_size, "evict_first", p0, p1, p2, p3
+        )
+        norm_scale = tl.rsqrt(tl.sum(li * li, axis=0) / hidden_size + eps)
+        norm_weight = tl.load(weight + d, mask=mask, other=0.0).to(tl.float32)
+        tl.store(
+            out + out_base + d,
+            (li * norm_scale * norm_weight).to(out.dtype.element_ty),
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+    else:
+        var_acc = tl.zeros((block_d,), tl.float32)
+        for tile_start in range(0, hidden_size, block_d):
+            offs = tile_start + d
+            mask = offs < hidden_size
+            li = _mhc_pre_weighted_tile_hc4(
+                residual,
+                residual_base,
+                offs,
+                mask,
+                hidden_size,
+                "evict_last",
+                p0,
+                p1,
+                p2,
+                p3,
+            )
+            var_acc += li * li
+        norm_scale = tl.rsqrt(tl.sum(var_acc, axis=0) / hidden_size + eps)
+        for tile_start in range(0, hidden_size, block_d):
+            offs = tile_start + d
+            mask = offs < hidden_size
+            li = _mhc_pre_weighted_tile_hc4(
+                residual,
+                residual_base,
+                offs,
+                mask,
+                hidden_size,
+                "evict_first",
+                p0,
+                p1,
+                p2,
+                p3,
+            )
+            norm_weight = tl.load(weight + offs, mask=mask, other=0.0).to(tl.float32)
+            tl.store(
+                out + out_base + offs,
+                (li * norm_scale * norm_weight).to(out.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
     # Releasing the next kernel only after the store measured faster than at
     # the start, where its early CTAs slow this kernel down.
     if ENABLE_PDL:
@@ -1854,7 +1994,12 @@ def mhc_pre_layer_norm_hc4(
     num_tokens = residual.numel() // (4 * hidden_size)
     if num_tokens == 0:
         return
-    block_h = triton.next_power_of_2(hidden_size)
+    if hidden_size <= 8192:
+        block_d = max(32, triton.next_power_of_2(hidden_size))
+        num_warps = 4
+    else:
+        block_d = 1024
+        num_warps = 8
     enable_pdl = pdl_enabled()
     _mhc_pre_layer_norm_hc4_kernel[(num_tokens,)](
         pre_mix,
@@ -1863,11 +2008,234 @@ def mhc_pre_layer_norm_hc4(
         out,
         hidden_size=hidden_size,
         eps=eps,
-        block_h=block_h,
+        block_d=block_d,
         ENABLE_PDL=enable_pdl,
-        num_warps=8,
+        num_warps=num_warps,
+        enable_fp_fusion=False,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
+
+
+@triton.jit(do_not_specialize=["scale_stride"])
+def _mhc_pre_layer_norm_fp8_group32_hc4_kernel(
+    pre_mix,
+    residual,
+    weight,
+    out,
+    q_out,
+    s_out,
+    scale_stride,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    block_d: tl.constexpr,
+    packed_scales: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    token_id = tl.program_id(0).to(tl.int64)
+    residual_base = token_id * 4 * hidden_size
+    out_base = token_id * hidden_size
+    p0 = tl.load(pre_mix + token_id * 4).to(tl.float32)
+    p1 = tl.load(pre_mix + token_id * 4 + 1).to(tl.float32)
+    p2 = tl.load(pre_mix + token_id * 4 + 2).to(tl.float32)
+    p3 = tl.load(pre_mix + token_id * 4 + 3).to(tl.float32)
+    d = tl.arange(0, block_d)
+    stride_s = tl.zeros((), dtype=tl.int64) + scale_stride
+
+    if block_d >= hidden_size:
+        mask = d < hidden_size
+        li = _mhc_pre_weighted_tile_hc4(
+            residual, residual_base, d, mask, hidden_size, "evict_first", p0, p1, p2, p3
+        )
+        norm_scale = tl.rsqrt(tl.sum(li * li, axis=0) / hidden_size + eps)
+        norm_weight = tl.load(weight + d, mask=mask, other=0.0).to(tl.float32)
+        normalized = (li * norm_scale * norm_weight).to(out.dtype.element_ty)
+        _store_group32_fp8_tile(
+            normalized,
+            out,
+            q_out,
+            s_out,
+            out_base,
+            d,
+            mask,
+            0,
+            token_id,
+            stride_s,
+            hidden_size,
+            block_d,
+            packed_scales,
+        )
+    else:
+        var_acc = tl.zeros((block_d,), tl.float32)
+        for tile_start in range(0, hidden_size, block_d):
+            offs = tile_start + d
+            mask = offs < hidden_size
+            li = _mhc_pre_weighted_tile_hc4(
+                residual,
+                residual_base,
+                offs,
+                mask,
+                hidden_size,
+                "evict_last",
+                p0,
+                p1,
+                p2,
+                p3,
+            )
+            var_acc += li * li
+        norm_scale = tl.rsqrt(tl.sum(var_acc, axis=0) / hidden_size + eps)
+        for tile_start in range(0, hidden_size, block_d):
+            offs = tile_start + d
+            mask = offs < hidden_size
+            li = _mhc_pre_weighted_tile_hc4(
+                residual,
+                residual_base,
+                offs,
+                mask,
+                hidden_size,
+                "evict_first",
+                p0,
+                p1,
+                p2,
+                p3,
+            )
+            norm_weight = tl.load(weight + offs, mask=mask, other=0.0).to(tl.float32)
+            normalized = (li * norm_scale * norm_weight).to(out.dtype.element_ty)
+            _store_group32_fp8_tile(
+                normalized,
+                out,
+                q_out,
+                s_out,
+                out_base,
+                offs,
+                mask,
+                tile_start,
+                token_id,
+                stride_s,
+                hidden_size,
+                block_d,
+                packed_scales,
+            )
+
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@register_kernel(
+    "residual",
+    "mhc_apply_pre_fp8_group32",
+    name="triton_mhc_apply_pre_fp8_group32",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                residual=dense_tensor_format(torch.bfloat16),
+                pre=dense_tensor_format(torch.float32),
+            )
+        }
+    ),
+    traits={
+        "hc_mult": frozenset({4}),
+        "scale_layout": frozenset({"canonical", "packed"}),
+    },
+    priority=Priority.PORTABLE,
+)
+def triton_mhc_apply_pre_fp8_group32(
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    *,
+    scale_layout: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Collapse four mHC streams, apply RMSNorm, and quantize to group-32 FP8.
+
+    Args:
+        residual: Contiguous BF16 residual streams shaped ``[..., 4, H]``.
+        pre: Contiguous FP32 mixing coefficients shaped ``[..., 4]``.
+        norm_weight: Contiguous BF16 or FP32 RMSNorm weight shaped ``[H]``.
+        norm_eps: Positive RMSNorm epsilon.
+        scale_layout: ``"canonical"`` for uint8 ``[T, H // 32]`` scales or
+            ``"packed"`` for MN-major int32 ``[T, H // 128]`` words strided
+            ``(1, (T + 3) // 4 * 4)`` for DeepGEMM ``fp8_projection``.
+
+    Returns:
+        Tuple ``(normalized, codes, scales)`` with BF16 ``[..., H]``
+        normalized rows, contiguous E4M3 ``[T, H]`` codes, and group-32 UE8M0
+        scales in ``scale_layout``.
+    """
+    if scale_layout not in ("canonical", "packed"):
+        raise ValueError(f"unsupported group-32 scale layout: {scale_layout!r}")
+    if residual.shape[-2] != 4 or pre.shape[-1] != 4:
+        raise ValueError("triton_mhc_apply_pre_fp8_group32 requires four streams")
+    hidden_size = residual.shape[-1]
+    if hidden_size <= 0 or hidden_size % 32 != 0:
+        raise ValueError(
+            f"hidden_size must be a positive multiple of 32, got {hidden_size}"
+        )
+    if scale_layout == "packed" and hidden_size % 128 != 0:
+        raise ValueError(
+            f"packed scale_layout requires hidden_size divisible by 128, got {hidden_size}"
+        )
+    if (
+        norm_weight.shape != (hidden_size,)
+        or norm_weight.dtype not in (residual.dtype, torch.float32)
+        or norm_weight.device != residual.device
+        or pre.device != residual.device
+        or not (
+            residual.is_contiguous()
+            and pre.is_contiguous()
+            and norm_weight.is_contiguous()
+        )
+    ):
+        raise ValueError(
+            "triton_mhc_apply_pre_fp8_group32 requires contiguous colocated inputs"
+        )
+    num_tokens = residual.numel() // (4 * hidden_size)
+    out = residual.new_empty((*residual.shape[:-2], hidden_size))
+    codes = torch.empty(
+        (num_tokens, hidden_size), dtype=torch.float8_e4m3fn, device=residual.device
+    )
+    packed = scale_layout == "packed"
+    scale_stride = (num_tokens + 3) // 4 * 4 if packed else 0
+    if packed:
+        scales = torch.empty(
+            (hidden_size // 128) * scale_stride,
+            dtype=torch.int32,
+            device=residual.device,
+        ).as_strided((num_tokens, hidden_size // 128), (1, scale_stride))
+    else:
+        scales = torch.empty(
+            (num_tokens, hidden_size // 32), dtype=torch.uint8, device=residual.device
+        )
+    if num_tokens:
+        if hidden_size <= 8192:
+            block_d = max(128, triton.next_power_of_2(hidden_size))
+            num_warps = 4
+        else:
+            block_d = 1024
+            num_warps = 8
+        enable_pdl = pdl_enabled()
+        kernel_launcher(_mhc_pre_layer_norm_fp8_group32_hc4_kernel, (num_tokens,))(
+            pre,
+            residual,
+            norm_weight,
+            out,
+            codes,
+            scales,
+            scale_stride,
+            hidden_size=hidden_size,
+            eps=norm_eps,
+            block_d=block_d,
+            packed_scales=packed,
+            enable_pdl=enable_pdl,
+            num_warps=num_warps,
+            enable_fp_fusion=False,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    return out, codes, scales
 
 
 def _mhc_prefill_config_hc4(num_tokens: int) -> tuple[int, int, int]:
@@ -2351,6 +2719,562 @@ def normalized_dot_gate(
             in_place=in_place,
             enable_pdl=enable_pdl,
             num_warps=num_warps,
+            enable_fp_fusion=False,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    return out
+
+
+@triton.jit
+def _engram_gate_from_sums(hh, kk, hwk, eps, dim: tl.constexpr):
+    rstd = tl.rsqrt(hh / dim + eps) * tl.rsqrt(kk / dim + eps)
+    dot = hwk * rstd * (dim**-0.5)
+    magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1e-6))
+    signed = tl.where(dot.to(tl.int32, bitcast=True) < 0, -magnitude, magnitude)
+    return tl.sigmoid(signed)
+
+
+@triton.jit
+def _mhc_post_tile_hc4(
+    x_row,
+    r_row,
+    offs,
+    in_bounds,
+    dim: tl.constexpr,
+    evict: tl.constexpr,
+    p0,
+    p1,
+    p2,
+    p3,
+    c00,
+    c01,
+    c02,
+    c03,
+    c10,
+    c11,
+    c12,
+    c13,
+    c20,
+    c21,
+    c22,
+    c23,
+    c30,
+    c31,
+    c32,
+    c33,
+):
+    # Match _mhc_post_hc4_triton_kernel's exact FMA order and BF16 rounding.
+    xp = tl.load(x_row + offs, mask=in_bounds, other=0.0, eviction_policy=evict).to(
+        tl.float32
+    )
+    a0 = p0 * xp
+    a1 = p1 * xp
+    a2 = p2 * xp
+    a3 = p3 * xp
+    r0 = tl.load(r_row + offs, mask=in_bounds, other=0.0, eviction_policy=evict).to(
+        tl.float32
+    )
+    a0 = tl.fma(c00, r0, a0)
+    a1 = tl.fma(c01, r0, a1)
+    a2 = tl.fma(c02, r0, a2)
+    a3 = tl.fma(c03, r0, a3)
+    r1 = tl.load(
+        r_row + dim + offs, mask=in_bounds, other=0.0, eviction_policy=evict
+    ).to(tl.float32)
+    a0 = tl.fma(c10, r1, a0)
+    a1 = tl.fma(c11, r1, a1)
+    a2 = tl.fma(c12, r1, a2)
+    a3 = tl.fma(c13, r1, a3)
+    r2 = tl.load(
+        r_row + 2 * dim + offs, mask=in_bounds, other=0.0, eviction_policy=evict
+    ).to(tl.float32)
+    a0 = tl.fma(c20, r2, a0)
+    a1 = tl.fma(c21, r2, a1)
+    a2 = tl.fma(c22, r2, a2)
+    a3 = tl.fma(c23, r2, a3)
+    r3 = tl.load(
+        r_row + 3 * dim + offs, mask=in_bounds, other=0.0, eviction_policy=evict
+    ).to(tl.float32)
+    a0 = tl.fma(c30, r3, a0)
+    a1 = tl.fma(c31, r3, a1)
+    a2 = tl.fma(c32, r3, a2)
+    a3 = tl.fma(c33, r3, a3)
+    return (
+        a0.to(tl.bfloat16),
+        a1.to(tl.bfloat16),
+        a2.to(tl.bfloat16),
+        a3.to(tl.bfloat16),
+    )
+
+
+@triton.jit
+def _load_mhc_post_coeffs_hc4(post_ptr, comb_ptr, row):
+    post_base = row * 4
+    p0 = tl.load(post_ptr + post_base).to(tl.float32)
+    p1 = tl.load(post_ptr + post_base + 1).to(tl.float32)
+    p2 = tl.load(post_ptr + post_base + 2).to(tl.float32)
+    p3 = tl.load(post_ptr + post_base + 3).to(tl.float32)
+    comb_base = row * 16
+    c00 = tl.load(comb_ptr + comb_base).to(tl.float32)
+    c01 = tl.load(comb_ptr + comb_base + 1).to(tl.float32)
+    c02 = tl.load(comb_ptr + comb_base + 2).to(tl.float32)
+    c03 = tl.load(comb_ptr + comb_base + 3).to(tl.float32)
+    c10 = tl.load(comb_ptr + comb_base + 4).to(tl.float32)
+    c11 = tl.load(comb_ptr + comb_base + 5).to(tl.float32)
+    c12 = tl.load(comb_ptr + comb_base + 6).to(tl.float32)
+    c13 = tl.load(comb_ptr + comb_base + 7).to(tl.float32)
+    c20 = tl.load(comb_ptr + comb_base + 8).to(tl.float32)
+    c21 = tl.load(comb_ptr + comb_base + 9).to(tl.float32)
+    c22 = tl.load(comb_ptr + comb_base + 10).to(tl.float32)
+    c23 = tl.load(comb_ptr + comb_base + 11).to(tl.float32)
+    c30 = tl.load(comb_ptr + comb_base + 12).to(tl.float32)
+    c31 = tl.load(comb_ptr + comb_base + 13).to(tl.float32)
+    c32 = tl.load(comb_ptr + comb_base + 14).to(tl.float32)
+    c33 = tl.load(comb_ptr + comb_base + 15).to(tl.float32)
+    return (
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    )
+
+
+@triton.jit
+def _engram_stream_tile_sums(h_bf, kv_stream, qw_stream, kw_stream, offs, in_bounds):
+    h = h_bf.to(tl.float32)
+    k = tl.load(
+        kv_stream + offs, mask=in_bounds, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    w = tl.load(qw_stream + offs, mask=in_bounds, other=0.0).to(tl.float32) * tl.load(
+        kw_stream + offs, mask=in_bounds, other=0.0
+    ).to(tl.float32)
+    return (
+        tl.sum(h * h, axis=0),
+        tl.sum(k * k, axis=0),
+        tl.sum(h * w * k, axis=0),
+    )
+
+
+@triton.jit
+def _store_hc4_tile(o_row, offs, in_bounds, dim: tl.constexpr, h0, h1, h2, h3):
+    tl.store(o_row + offs, h0, mask=in_bounds, eviction_policy="evict_first")
+    tl.store(o_row + dim + offs, h1, mask=in_bounds, eviction_policy="evict_first")
+    tl.store(o_row + 2 * dim + offs, h2, mask=in_bounds, eviction_policy="evict_first")
+    tl.store(o_row + 3 * dim + offs, h3, mask=in_bounds, eviction_policy="evict_first")
+
+
+@triton.jit
+def _mhc_post_engram_passthrough_hc4(
+    x_row,
+    r_row,
+    o_row,
+    dim: tl.constexpr,
+    block_d: tl.constexpr,
+    p0,
+    p1,
+    p2,
+    p3,
+    c00,
+    c01,
+    c02,
+    c03,
+    c10,
+    c11,
+    c12,
+    c13,
+    c20,
+    c21,
+    c22,
+    c23,
+    c30,
+    c31,
+    c32,
+    c33,
+):
+    d = tl.arange(0, block_d)
+    for tile_start in range(0, dim, block_d):
+        offs = tile_start + d
+        in_bounds = offs < dim
+        h0, h1, h2, h3 = _mhc_post_tile_hc4(
+            x_row,
+            r_row,
+            offs,
+            in_bounds,
+            dim,
+            "evict_first",
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+        _store_hc4_tile(o_row, offs, in_bounds, dim, h0, h1, h2, h3)
+
+
+@triton.jit
+def _mhc_post_engram_active_hc4(
+    x_row,
+    r_row,
+    kv_row,
+    qw_ptr,
+    kw_ptr,
+    o_row,
+    eps,
+    dim: tl.constexpr,
+    block_d: tl.constexpr,
+    p0,
+    p1,
+    p2,
+    p3,
+    c00,
+    c01,
+    c02,
+    c03,
+    c10,
+    c11,
+    c12,
+    c13,
+    c20,
+    c21,
+    c22,
+    c23,
+    c30,
+    c31,
+    c32,
+    c33,
+):
+    d = tl.arange(0, block_d)
+    acc_hh0 = 0.0
+    acc_kk0 = 0.0
+    acc_hwk0 = 0.0
+    acc_hh1 = 0.0
+    acc_kk1 = 0.0
+    acc_hwk1 = 0.0
+    acc_hh2 = 0.0
+    acc_kk2 = 0.0
+    acc_hwk2 = 0.0
+    acc_hh3 = 0.0
+    acc_kk3 = 0.0
+    acc_hwk3 = 0.0
+
+    # Pass 1: form post-mapped streams on the fly with scalar gate accumulators
+    # so 1024-wide tiles keep 128-bit vector loads and L1 residency.
+    for tile_start in range(0, dim, block_d):
+        offs = tile_start + d
+        in_bounds = offs < dim
+        h0, h1, h2, h3 = _mhc_post_tile_hc4(
+            x_row,
+            r_row,
+            offs,
+            in_bounds,
+            dim,
+            "evict_last",
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+        hh0, kk0, hwk0 = _engram_stream_tile_sums(
+            h0, kv_row, qw_ptr, kw_ptr, offs, in_bounds
+        )
+        hh1, kk1, hwk1 = _engram_stream_tile_sums(
+            h1, kv_row + dim, qw_ptr + dim, kw_ptr + dim, offs, in_bounds
+        )
+        hh2, kk2, hwk2 = _engram_stream_tile_sums(
+            h2, kv_row + 2 * dim, qw_ptr + 2 * dim, kw_ptr + 2 * dim, offs, in_bounds
+        )
+        hh3, kk3, hwk3 = _engram_stream_tile_sums(
+            h3, kv_row + 3 * dim, qw_ptr + 3 * dim, kw_ptr + 3 * dim, offs, in_bounds
+        )
+        acc_hh0 += hh0
+        acc_kk0 += kk0
+        acc_hwk0 += hwk0
+        acc_hh1 += hh1
+        acc_kk1 += kk1
+        acc_hwk1 += hwk1
+        acc_hh2 += hh2
+        acc_kk2 += kk2
+        acc_hwk2 += hwk2
+        acc_hh3 += hh3
+        acc_kk3 += kk3
+        acc_hwk3 += hwk3
+
+    g0 = _engram_gate_from_sums(acc_hh0, acc_kk0, acc_hwk0, eps, dim)
+    g1 = _engram_gate_from_sums(acc_hh1, acc_kk1, acc_hwk1, eps, dim)
+    g2 = _engram_gate_from_sums(acc_hh2, acc_kk2, acc_hwk2, eps, dim)
+    g3 = _engram_gate_from_sums(acc_hh3, acc_kk3, acc_hwk3, eps, dim)
+
+    # Pass 2: re-read L1-resident x_row and r_row, apply gated value once.
+    v_row = kv_row + 4 * dim
+    out_ty = o_row.dtype.element_ty
+    for tile_start in range(0, dim, block_d):
+        offs = tile_start + d
+        in_bounds = offs < dim
+        h0, h1, h2, h3 = _mhc_post_tile_hc4(
+            x_row,
+            r_row,
+            offs,
+            in_bounds,
+            dim,
+            "evict_first",
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+        val = tl.load(
+            v_row + offs, mask=in_bounds, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+        _store_hc4_tile(
+            o_row,
+            offs,
+            in_bounds,
+            dim,
+            (h0.to(tl.float32) + g0 * val).to(out_ty),
+            (h1.to(tl.float32) + g1 * val).to(out_ty),
+            (h2.to(tl.float32) + g2 * val).to(out_ty),
+            (h3.to(tl.float32) + g3 * val).to(out_ty),
+        )
+
+
+@triton.jit(
+    do_not_specialize=["eps"],
+    do_not_specialize_on_alignment=["mask_ptr"],
+)
+def _mhc_post_normalized_dot_gate_hc4_kernel(
+    x_ptr,
+    r_ptr,
+    post_ptr,
+    comb_ptr,
+    kv_ptr,
+    qw_ptr,
+    kw_ptr,
+    mask_ptr,
+    o_ptr,
+    eps,
+    dim: tl.constexpr,
+    block_d: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    x_row = x_ptr + row * dim
+    r_row = r_ptr + (row * 4) * dim
+    o_row = o_ptr + (row * 4) * dim
+    (
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    ) = _load_mhc_post_coeffs_hc4(post_ptr, comb_ptr, row)
+
+    if tl.load(mask_ptr + row) == 0:
+        _mhc_post_engram_passthrough_hc4(
+            x_row,
+            r_row,
+            o_row,
+            dim,
+            block_d,
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+    else:
+        _mhc_post_engram_active_hc4(
+            x_row,
+            r_row,
+            kv_ptr + (row * 5) * dim,
+            qw_ptr,
+            kw_ptr,
+            o_row,
+            eps,
+            dim,
+            block_d,
+            p0,
+            p1,
+            p2,
+            p3,
+            c00,
+            c01,
+            c02,
+            c03,
+            c10,
+            c11,
+            c12,
+            c13,
+            c20,
+            c21,
+            c22,
+            c23,
+            c30,
+            c31,
+            c32,
+            c33,
+        )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@register_kernel(
+    "residual",
+    "mhc_post_normalized_dot_gate",
+    name="triton_mhc_post_normalized_dot_gate",
+    solution="triton",
+    signatures=[format_signature(residual=dense_tensor_format(torch.bfloat16))],
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    traits={"hc_mult": frozenset({4})},
+    priority=Priority.PORTABLE,
+)
+def triton_mhc_post_normalized_dot_gate(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    key_value: torch.Tensor,
+    query_weight: torch.Tensor,
+    key_weight: torch.Tensor,
+    mask: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Fuse hc=4 mHC post-mapping with Engram normalized dot-product gating.
+
+    Avoids materializing the intermediate post-mapped residual streams in HBM
+    by computing them in registers across two tiled passes.
+
+    Args:
+        hidden_states: Contiguous BF16 previous sublayer output ``[..., H]``.
+        residual: Contiguous BF16 previous residual streams ``[..., 4, H]``.
+        post: Contiguous FP32 post mix ``[..., 4]`` or ``[..., 4, 1]``.
+        comb: Contiguous FP32 combine mix ``[..., 4, 4]``.
+        key_value: Contiguous BF16 ``[..., 5 * H]`` keys and value.
+        query_weight: Contiguous BF16 query weights ``[4, H]``.
+        key_weight: Contiguous BF16 key weights ``[4, H]``.
+        mask: Contiguous boolean ``[...]`` participation mask.
+        eps: Positive RMSNorm epsilon.
+
+    Returns:
+        Contiguous BF16 updated residual streams ``[..., 4, H]``.
+    """
+    dim = residual.shape[-1]
+    tokens = residual.numel() // (4 * dim)
+    out = torch.empty_like(residual)
+    if tokens:
+        block_d = min(1024, max(32, triton.next_power_of_2(dim)))
+        num_warps = 2 if block_d >= 256 else 4
+        enable_pdl = pdl_enabled()
+        kernel_launcher(_mhc_post_normalized_dot_gate_hc4_kernel, (tokens,))(
+            hidden_states.view(tokens, dim),
+            residual.view(tokens, 4, dim),
+            post.view(tokens, 4),
+            comb.view(tokens, 4, 4),
+            key_value.view(tokens, 5 * dim),
+            query_weight,
+            key_weight,
+            mask.view(tokens),
+            out.view(tokens, 4, dim),
+            float(eps),
+            dim=dim,
+            block_d=block_d,
+            enable_pdl=enable_pdl,
+            num_warps=num_warps,
+            num_stages=2,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
         )

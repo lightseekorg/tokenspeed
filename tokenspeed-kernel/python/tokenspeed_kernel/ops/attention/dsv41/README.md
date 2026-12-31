@@ -376,6 +376,10 @@ current-block normalization, RoPE, and SWA encoding
 (`_dspark_workspace_current_kernel`). The history copy issues 128-bit `uint64`
 vector loads and stores at two warps when the window and output strides are
 16-byte aligned, falling back to BF16 row copies for unaligned views.
+`dspark_workspace_history` and `dspark_workspace_current` expose those two
+halves separately over a caller-owned `[batch, history + block_size, 512]`
+workspace so draft stages can overlap the history copy on an auxiliary stream
+with main-stream QKV projections and join before encoding the current block.
 
 `dspark_rows_multi` fuses per-stage DSpark context-window writes into one
 Triton launch (`_dspark_rows_multi_kernel`) across up to four stages per launch

@@ -62,6 +62,16 @@ class EmbeddingStorage:
                 _cache_tensor(deepstack) if deepstack is not None else None,
             )
 
+    def require_host(self) -> HostEmbeddingStorage:
+        if self.host is None:
+            raise RuntimeError(
+                "an encoder cache plan requires Host pages with L2 disabled"
+            )
+        return self.host
+
+    def publish(self, key: int, pages: list[int]) -> None:
+        self.require_host().store(key, pages, self._resident[key])
+
     def apply(
         self,
         loads: list[tuple[int, list[int]]],
@@ -72,7 +82,7 @@ class EmbeddingStorage:
     ) -> list[tuple[int, Embedding]]:
         """Execute one CachePlan, retaining hits before evicting any tensors."""
         for key, pages in loads:
-            self._resident[key] = self.host.load(key, pages)
+            self._resident[key] = self.require_host().load(key, pages)
         results = [(admission, self._resident[key]) for admission, key in hits]
         if fill is not None:
             admission, key = fill
@@ -80,7 +90,7 @@ class EmbeddingStorage:
         for key, pages in evictions:
             value = self._resident.pop(key)
             if pages:
-                self.host.store(key, pages, value)
+                self.require_host().store(key, pages, value)
         for key in discard:
-            self.host.discard(key)
+            self.require_host().discard(key)
         return results

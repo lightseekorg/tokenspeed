@@ -125,6 +125,77 @@ def iris_a2a_transpose_qkvg(
     )
 
 
+@gluon.jit(do_not_specialize=["local_rows"])
+def iris_a2a_fp8_qkv(
+    packet,
+    query,
+    key,
+    value,
+    slots,
+    ready_flags,
+    heaps,
+    local_rows,
+    RANK: gl.constexpr,
+    FLAG_ROWS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    WAIT_VMEM: gl.constexpr,
+):
+    """Pull two query rows or sixteen K/V rows per 4 KiB tile from each TP4 source.
+
+    The four consecutive bundles of a token belong to ranks 0 through 3.
+    Only the destination knows the physical slot for each token.
+    """
+    # Units are 32-bit words. Q, K and V planes stay disjoint until exit.
+    program = gl.program_id(0)
+    peers = _iris_peer_pointers(packet, heaps, RANK)
+    epoch = (
+        gl.atomic_add(ready_flags + program * 4 + RANK, 1, sem="relaxed", scope="gpu")
+        + 1
+    )
+    _iris_rendezvous(ready_flags, heaps, program, epoch, RANK, NUM_WARPS, True)
+    lanes = gl.arange(0, 1024, layout=gl.BlockedLayout([4], [64], [NUM_WARPS], [0]))
+    # 2 x 2048-byte queries per tile. local_rows is a multiple of 16.
+    for i in range(program, local_rows // 2, gl.num_programs(0)):
+        src = ((2 * i + lanes // 512) * 4 + RANK) * 512 + lanes % 512
+        parts = ()
+        for step in gl.static_range(4):
+            parts += (
+                gl.amd.cdna4.buffer_load(peers[(RANK + step) % 4], src, cache=".cg"),
+            )
+        for step in gl.static_range(4):
+            dst = ((RANK + step) % 4 * local_rows + 2 * i) * 512 + lanes
+            gl.amd.cdna4.buffer_store(parts[step], query, dst)
+    # 16 x 256 bytes per tile. slots already describe receiver-local placement.
+    for i in range(program, local_rows // 16, gl.num_programs(0)):
+        rows = 16 * i + lanes // 64
+        ch = lanes % 64
+        src = local_rows * 2048 + (4 * rows + RANK) * 64 + ch
+        keys = ()
+        values = ()
+        destinations = ()
+        for step in gl.static_range(4):
+            peer = (RANK + step) % 4
+            off = gl.load(slots + peer * local_rows + rows).to(gl.int64) * 64 + ch
+            destinations += (off,)
+            keys += (
+                gl.amd.cdna4.buffer_load(peers[(RANK + step) % 4], src, cache=".cg"),
+            )
+            values += (
+                gl.amd.cdna4.buffer_load(
+                    peers[(RANK + step) % 4], src + local_rows * 256, cache=".cg"
+                ),
+            )
+        for step in gl.static_range(4):
+            gl.store(key + destinations[step], keys[step])
+            gl.store(value + destinations[step], values[step])
+    # The very next attention launch can write heads over any peer's packet.
+    WAIT_VMEM()
+    gl.barrier()
+    _iris_rendezvous(
+        ready_flags + FLAG_ROWS * 4, heaps, program, epoch, RANK, NUM_WARPS, False
+    )
+
+
 @gluon.jit(do_not_specialize=["rows"])
 def iris_a2a_heads_to_owners(
     source,

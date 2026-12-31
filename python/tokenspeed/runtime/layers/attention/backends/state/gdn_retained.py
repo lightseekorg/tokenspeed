@@ -72,14 +72,14 @@ def gdn_retained_workspace_bytes(
         * channels
         * conv_dtype_bytes
     )
-    # Two int32 fields per slot, five int32 fields and one int64 slot
-    # per batch row, a selection count, seven int64 descriptors per layer.
+    # Two int32 fields per slot, eight int32 fields and one int64 slot
+    # per batch row, two selection counts, seven int64 descriptors per layer.
     return (
         records
         + ring
         + 8 * execution_slot_count
-        + 28 * batch_capacity
-        + 4
+        + 40 * batch_capacity
+        + 8
         + 56 * layers
     )
 
@@ -175,6 +175,10 @@ class _GdnHistoryWorkspace:
         self.selected = torch.empty(
             batch_capacity + 1, device=device, dtype=torch.int32
         )
+        self._round_scratch = torch.empty(
+            (3, batch_capacity), device=device, dtype=torch.int32
+        )
+        self._round_count = torch.empty((1,), device=device, dtype=torch.int32)
         self.state_addresses = torch.tensor(
             [state.data_ptr() for _, state in states], device=device, dtype=torch.uint64
         )
@@ -194,6 +198,30 @@ class _GdnHistoryWorkspace:
         )
         self.live_pages: torch.Tensor | None = None
         self.request_slots: torch.Tensor | None = None
+        self._fold_stream: torch.cuda.Stream | None = (
+            torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        )
+        self._fold_ready_event: torch.cuda.Event | None = (
+            torch.cuda.Event() if device.type == "cuda" else None
+        )
+        self._fold_done_event: torch.cuda.Event | None = (
+            torch.cuda.Event() if device.type == "cuda" else None
+        )
+        self._fold_pending: bool = False
+
+    def wait_pending_fold(self) -> None:
+        """Join an in-flight asynchronous retained fold onto the current stream."""
+        if self._fold_pending and self._fold_done_event is not None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "wait_pending_fold() cannot join an uncaptured side-stream "
+                    "fold during CUDA graph capture; call wait_pending_decode_prep() "
+                    "before starting capture."
+                )
+            torch.cuda.current_stream(self.ring.device).wait_event(
+                self._fold_done_event
+            )
+            self._fold_pending = False
 
     @property
     def nbytes(self) -> int:
@@ -207,6 +235,8 @@ class _GdnHistoryWorkspace:
                 self.lengths,
                 self.heads,
                 self.selected,
+                self._round_scratch,
+                self._round_count,
                 self.state_addresses,
                 self.state_strides,
                 self.conv_addresses,
@@ -240,21 +270,25 @@ class _GdnHistoryWorkspace:
         Args:
             batch: Number of leading batch rows the forward runs.
         """
+        self.wait_pending_fold()
 
     def begin_verify(self, read_pages: torch.Tensor, write_pages: torch.Tensor) -> None:
         """Start any work that may only run once per actual forward."""
+        del read_pages, write_pages
+        self.wait_pending_fold()
 
     def warmup(self, conv: torch.Tensor, state: torch.Tensor) -> None:
         """Compile the prepare and acceptance stages before a request owns a slot."""
         slots = torch.zeros(1, device=self.ring.device, dtype=torch.int64)
-        requests = torch.zeros(1, device=self.ring.device, dtype=torch.int32)
+        requests = torch.zeros(1, device=self.ring.device, dtype=torch.int64)
+        accepted = torch.zeros(1, device=self.ring.device, dtype=torch.int32)
         pages = torch.full(
             (self.group_count, 1), -1, device=self.ring.device, dtype=torch.int32
         )
         stopped = torch.zeros(2, device=self.ring.device, dtype=torch.bool)
-        self.prepare(slots, requests, pages, pages, actual_bs=1)
+        self.prepare(slots, requests, pages, pages, actual_bs=1, async_fold=False)
         self.begin_verify(pages, pages)
-        self.commit(requests, stopped)
+        self.commit(accepted, stopped)
         self.materialize(pages, pages, slots)
         initial = torch.empty(
             (1, *state.shape[1:]), dtype=torch.float32, device=state.device
@@ -300,8 +334,18 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
         *,
         accepted: torch.Tensor | None,
         stopped: torch.Tensor | None,
+        async_fold: bool = False,
     ) -> None:
+        self.wait_pending_fold()
         batch = write_pages.shape[1]
+        use_async = (
+            async_fold
+            and accepted is None
+            and self._fold_stream is not None
+            and self._fold_ready_event is not None
+            and self._fold_done_event is not None
+            and not torch.cuda.is_current_stream_capturing()
+        )
         gdn_retained_round(
             self.records,
             self.ring,
@@ -323,7 +367,14 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
             state_dtype=self.state_dtype,
             verify_width=self.verify_width,
             taps=self.taps,
+            fold_stream=self._fold_stream if use_async else None,
+            fold_ready_event=self._fold_ready_event if use_async else None,
+            fold_done_event=self._fold_done_event if use_async else None,
+            round_scratch=self._round_scratch,
+            round_count=self._round_count,
         )
+        if use_async:
+            self._fold_pending = True
 
     def _fold(
         self,
@@ -357,6 +408,7 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
         write_pages: torch.Tensor,
         *,
         actual_bs: int,
+        async_fold: bool,
     ) -> None:
         """Make room for verify and place each dense base on its live page.
 
@@ -379,7 +431,11 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
                 State page for this step.
             actual_bs: Number of leading rows that belong to real requests;
                 padded rows beyond it are not prepared.
+            async_fold: When True, launch any dense-state fold on the retained
+                history's side stream so subsequent metadata/input prep overlaps
+                until ``wait_pending_fold()`` joins it onto the current stream.
         """
+        self.wait_pending_fold()
         self.decode_slots[: slots.numel()].copy_(slots)
         self.live_pages = write_pages
         self.request_slots = request_slots
@@ -389,6 +445,7 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
             request_slots[:actual_bs],
             accepted=None,
             stopped=None,
+            async_fold=async_fold,
         )
 
     def commit(self, accepted: torch.Tensor, stopped: torch.Tensor) -> None:
@@ -442,6 +499,7 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
             slots: INT64 execution-slot indices mapping each prefill row to its
                 row in ``records``, ``ring``, and ``slot_state``.
         """
+        self.wait_pending_fold()
         gdn_retained_prefill(
             self.records[layer],
             self.ring[layer],
@@ -458,6 +516,7 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
         self, read_pages: torch.Tensor, write_pages: torch.Tensor, slots: torch.Tensor
     ) -> None:
         """Materialize selected slots before retraction."""
+        self.wait_pending_fold()
         state = self.slot_state.index_select(0, slots)
         lengths, heads = (column.contiguous() for column in state.unbind(1))
         pending = ((lengths > 0) | (heads > 0)) & (write_pages > 0).any(dim=0)

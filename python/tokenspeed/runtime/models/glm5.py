@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     PREFILL_THROWAWAY_MIN_KEYS,
     dsa_decode_dcp_records_supported,
     dsa_decode_dcp_records_workspace_bytes,
+    dsa_decode_index_candidates_take_folded_fp8,
     dsa_decode_topk,
     dsa_index_candidates,
     dsa_prefill_topk,
@@ -314,6 +315,7 @@ class GlmDsaDecodeTopK:
     dcp_index: Any = None
     dcp_source: Any = None
     dcp_q_len: int = 0
+    dcp_q_dtype: torch.dtype | None = None
     dcp_capturing: bool = False
     # Under a cache placement whose ranks each selected their own share: that
     # placement. ``topk_indices`` then holds this rank's local cache slots,
@@ -879,15 +881,12 @@ class GlmDsaSparseAttentionMixin:
         *,
         logical_num_tokens: int | None = None,
         query_rider: torch.Tensor | None = None,
-        rider_ready: Callable[[], None] | None = None,
+        rider_fork: StreamFork | None = None,
     ) -> GlmDsaDecodeTopK | None:
-        """The decode rows' top-k. ``query_rider`` (the backend's
-        ``dcp_decode_query_rider``) rides an owned top-k's score gather,
-        every rank's rows coming back as ``gathered_query``; a top-k
-        selected otherwise leaves the query to its core's own gather.
-        ``rider_ready`` orders the current stream after the rider's producer
-        once the scores are enqueued, or is None when the rider is ordered or
-        absent."""
+        """The decode rows' top-k. Owned selection gathers ``query_rider``
+        and returns every rank's rows as ``gathered_query``. Other paths
+        leave the query gather to the decode core. ``rider_fork`` is the
+        fork producing the query, or None if already ordered or absent."""
         metadata = getattr(ctx.attn_backend, "forward_decode_metadata", None)
         if metadata is None or metadata.page_table is None:
             return None
@@ -927,7 +926,7 @@ class GlmDsaSparseAttentionMixin:
             num_decode_tokens=decode_window.num_tokens,
             topk=topk,
             query_rider=query_rider,
-            rider_ready=rider_ready,
+            rider_fork=rider_fork,
         )
 
     def _compute_decode_topk_indices_portable(
@@ -942,27 +941,41 @@ class GlmDsaSparseAttentionMixin:
         num_decode_tokens: int,
         topk: int,
         query_rider: torch.Tensor | None = None,
-        rider_ready: Callable[[], None] | None = None,
+        rider_fork: StreamFork | None = None,
     ) -> GlmDsaDecodeTopK:
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
         placement = ctx.attn_backend.cache_placement(self.attn_mqa)
         decode_end = decode_start + num_decode_tokens
-        if indexer_output.decode_topk_inputs is None:
+        written = indexer_output.decode_topk_inputs
+        # KVP FP8 candidates take the written query only with folded scales.
+        if (
+            written is not None
+            and placement is not None
+            and not self.index_query_mxfp4
+            and not dsa_decode_index_candidates_take_folded_fp8(
+                index_k_cache,
+                index_heads=self.indexer.index_n_heads,
+                head_dim=self.indexer.index_head_dim,
+                page_size=ctx.token_to_kv_pool.index_k_page_size,
+                topk=topk,
+                query_group_size=q_len_per_req,
+                logits_dtype=self.indexer_logits_dtype,
+                index_k_format=ctx.token_to_kv_pool.index_k_format,
+            )
+        ):
+            written = None
+        if written is None:
             q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
                 indexer_output.query_rows(decode_start, decode_end),
                 indexer_output.weights[decode_start:decode_end],
                 index_k_cache,
             )
         else:
-            q, q_scales, weights, softmax_scale = indexer_output.decode_topk_inputs
+            q, q_scales, weights, softmax_scale = written
             if decode_start != 0 or q.shape[0] != num_decode_tokens:
                 raise RuntimeError(
                     f"the index-K write quantized rows [0, {q.shape[0]}), "
                     f"not the decode window [{decode_start}, {decode_end})"
-                )
-            if placement is not None and not self.index_query_mxfp4:
-                raise RuntimeError(
-                    "the KV-parallel FP8 decode top-k quantizes its own index queries"
                 )
 
         if topk != self.decode_topk_columns():
@@ -1004,6 +1017,7 @@ class GlmDsaSparseAttentionMixin:
                 placement=placement,
                 page_table=page_table,
                 q_len_per_req=q_len_per_req,
+                q_dtype=q.dtype,
                 rows=q.shape[0],
                 capturing=capturing,
                 max_logits_bytes=max_logits_bytes,
@@ -1054,7 +1068,7 @@ class GlmDsaSparseAttentionMixin:
                     initial_tokens=0,
                     local_tokens=0,
                     rider=query_rider,
-                    rider_ready=rider_ready,
+                    rider_fork=rider_fork,
                     q_scales=q_scales,
                     out=topk_slice,
                     lens_out=topk_lens_slice,
@@ -1106,6 +1120,7 @@ class GlmDsaSparseAttentionMixin:
             dcp_index=dcp_index,
             dcp_source=None if dcp_index is None else metadata,
             dcp_q_len=q_len_per_req,
+            dcp_q_dtype=q.dtype,
             dcp_capturing=capturing,
             owned_placement=owned_placement,
             gathered_query=gathered_query,
@@ -1119,6 +1134,7 @@ class GlmDsaSparseAttentionMixin:
         placement: Any,
         page_table: torch.Tensor,
         q_len_per_req: int,
+        q_dtype: torch.dtype,
         rows: int,
         capturing: bool,
         max_logits_bytes: int | None,
@@ -1127,8 +1143,8 @@ class GlmDsaSparseAttentionMixin:
 
         The shared top-k is cleared whenever a forward's metadata is built,
         so its decode record is this forward's. Its metadata is reused when
-        it was built from the same decode metadata, page table, rows and
-        logits budget, in the same capture state: an eager step followed by a
+        it was built from the same decode metadata, page table, rows, query
+        dtype and logits budget, in the same capture state: an eager step followed by a
         capture on the same metadata (as a graph runner's warm-up does when
         the share is not cleared in between) must not bake the eager build
         into the graph, whose replays refresh lengths in place. A draft
@@ -1144,6 +1160,7 @@ class GlmDsaSparseAttentionMixin:
             or prev.dcp_source is not metadata
             or prev.dcp_capturing != capturing
             or prev.dcp_q_len != q_len_per_req
+            or prev.dcp_q_dtype != q_dtype
             or index.placement != placement
             or index.query_requests.shape[0] != rows
             or index.max_logits_bytes != max_logits_bytes
@@ -2087,9 +2104,11 @@ class GlmDsaSparseAttentionMixin:
                 scale words, and folded weights under ``index_query_mxfp4``.
                 The core then skips its index-K write. Every row must decode,
                 and the keys must be the caller's ``index_key_weights``. Under
-                KV placement the launch wrote only this rank's keys and, for
-                FP8, the KV-parallel top-k quantizes its own index queries.
-                None writes the keys here.
+                KV placement the launch wrote only this rank's keys; an FP8
+                KV-parallel top-k scores the written query where its
+                candidates take folded scales
+                (``dsa_decode_index_candidates_take_folded_fp8``) and
+                quantizes its own otherwise. None writes the keys here.
             q_norm_fp8: ``q_norm`` as its producer quantized it
                 (``takes_group_fp8_rows`` of ``q_b_proj``), or None; ``q_b_proj``
                 and the indexer's ``wq_b`` then skip their quantization.
@@ -2314,14 +2333,12 @@ class GlmDsaSparseAttentionMixin:
             if written_index_query is not None:
                 if num_prefill_tokens > 0:
                     raise RuntimeError("a written index query needs a decode round")
-                # The KV-parallel FP8 top-k quantizes its own index queries.
-                if self.index_query_mxfp4 or placement is None:
-                    indexer_output = replace(
-                        indexer_output,
-                        decode_topk_inputs=GlmDsaTopKInputs(
-                            *written_index_query, softmax_scale=1.0
-                        ),
-                    )
+                indexer_output = replace(
+                    indexer_output,
+                    decode_topk_inputs=GlmDsaTopKInputs(
+                        *written_index_query, softmax_scale=1.0
+                    ),
+                )
             elif (
                 self.index_k_write_quantizes_query
                 and num_prefill_tokens == 0
@@ -2464,16 +2481,16 @@ class GlmDsaSparseAttentionMixin:
                     # After the index-K write; joined before attention reads it.
                     with self.decode_topk_fork.branch_after_main():
                         decode_topk = self._compute_decode_topk_indices(
-                            indexer_output, ctx, query_rider=None, rider_ready=None
+                            indexer_output, ctx, query_rider=None, rider_fork=None
                         )
                 else:
-                    # Beside the absorption; a rider joins it after scoring.
+                    # Owned selection can continue the gather on the absorption stream.
                     decode_topk = self._compute_decode_topk_indices(
                         indexer_output,
                         ctx,
                         query_rider=query_rider,
-                        rider_ready=(
-                            None if query_rider is None else self.decode_topk_fork.join
+                        rider_fork=(
+                            None if query_rider is None else self.decode_topk_fork
                         ),
                     )
                 if decode_topk is not None and decode_topk.gathered_query is not None:

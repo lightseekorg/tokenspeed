@@ -111,6 +111,10 @@ wire_struct! {
         pub peer_expected_tokens: Option<u64> = None,
         /// Request binary full-vocabulary head/tail rows, with top_logprobs_num K.
         pub return_full_vocab_topk: bool = false,
+        /// Token ids to score at each scored prompt position: one list per
+        /// position from `logprob_start_len` to the one before the last; an
+        /// empty list skips its position.
+        pub token_ids_logprob_rows: Option<Vec<Vec<i32>>> = None,
     }
 }
 
@@ -148,6 +152,7 @@ impl TokenizedGenerateReqInput {
             peer_holder: None,
             peer_expected_tokens: None,
             return_full_vocab_topk: false,
+            token_ids_logprob_rows: None,
         }
     }
 }

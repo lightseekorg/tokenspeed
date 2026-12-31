@@ -50,15 +50,22 @@ def _draft_logits(
     col_stride,
     bias_row_stride,
     bias_col_stride,
+    ALIGNED_ROWS: tl.constexpr,
 ):
+    start = row * row_stride
+    if ALIGNED_ROWS:
+        start = tl.multiple_of(start, 8)
     values = tl.load(
-        logits + row * row_stride + columns.to(tl.int64) * col_stride,
+        logits + start + columns.to(tl.int64) * col_stride,
         mask,
         other=float("-inf"),
     )
     if bias is not None:
+        bias_start = row * bias_row_stride
+        if ALIGNED_ROWS:
+            bias_start = tl.multiple_of(bias_start, 8)
         correction = tl.load(
-            bias + row * bias_row_stride + columns.to(tl.int64) * bias_col_stride,
+            bias + bias_start + columns.to(tl.int64) * bias_col_stride,
             mask,
             other=0,
         ).to(values.dtype)
@@ -95,6 +102,7 @@ def _draft_sample_partials(
     step,
     offset_scale,
     bs,
+    PACKED_STEP: tl.constexpr,
     V: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -103,7 +111,8 @@ def _draft_sample_partials(
     tile = tl.program_id(1)
     columns = tile * BLOCK + tl.arange(0, BLOCK)
     mask = columns < V
-    slot = tl.load(slots + row % bs).to(tl.int64)
+    request = row if PACKED_STEP else row % bs
+    slot = tl.load(slots + request).to(tl.int64)
     temp = tl.maximum(tl.load(temperature + slot), 1.0e-20)
     greedy = tl.load(top_k + slot) == 1
     values = _draft_logits(
@@ -113,9 +122,10 @@ def _draft_sample_partials(
         columns,
         mask,
         row_stride,
-        col_stride,
+        1 if PACKED_STEP else col_stride,
         bias_row_stride,
-        bias_col_stride,
+        1 if PACKED_STEP else bias_col_stride,
+        ALIGNED_ROWS=False,
     )
     scaled = values / temp
     bad = (
@@ -129,12 +139,13 @@ def _draft_sample_partials(
         scores = tl.where(mask & (values == values), values, float("-inf"))
     else:
         seed = tl.load(seeds + slot).to(tl.int64)
+        block_step = tl.full((), 0, tl.int64) if PACKED_STEP else row // bs
         if round_offsets is None:
             position = tl.load(valid_lengths + slot).to(tl.int64)
-            offset = position * offset_scale + _DRAFT_SALT + step + row // bs
+            offset = position * offset_scale + _DRAFT_SALT + step + block_step
         else:
             offset = tl.where(
-                slot == 0, 0, tl.load(round_offsets + row % bs) + step + row // bs
+                slot == 0, 0, tl.load(round_offsets + request) + step + block_step
             )
         mixed_seed = tl.randint(seed, offset)
         uniform = tl.maximum(tl.rand(mixed_seed, columns), 1.0e-7)
@@ -235,8 +246,6 @@ def _draft_sample_reduce(
         "col_stride",
         "bias_row_stride",
         "bias_col_stride",
-        "q_pool_stride",
-        "q_step_stride",
         "out_stride",
         "out_step_stride",
         "bs",
@@ -265,6 +274,7 @@ def _draft_sample_record(
     bs,
     step,
     sentinel,
+    PACKED_STEP: tl.constexpr,
     V_RECORD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -283,6 +293,8 @@ def _draft_sample_record(
     greedy = tl.load(top_k + slot) == 1
     maximum = tl.load(normalizers + row * 2)
     inverse_sum = tl.load(normalizers + row * 2 + 1)
+    # Expose row alignment only here. Vectorizing the partials load
+    # would change which lanes add which probabilities.
     values = _draft_logits(
         logits,
         bias,
@@ -290,9 +302,10 @@ def _draft_sample_record(
         draft_columns,
         mapped,
         row_stride,
-        col_stride,
+        1 if PACKED_STEP else col_stride,
         bias_row_stride,
-        bias_col_stride,
+        1 if PACKED_STEP else bias_col_stride,
+        ALIGNED_ROWS=PACKED_STEP,
     )
     probabilities = tl.exp(values / temp - maximum) * inverse_sum
     if greedy:
@@ -343,6 +356,13 @@ def triton_draft_sample_and_record(
     next_embedding,
 ):
     bs = logits.shape[-2]
+    # DSpark slices [batch, steps, vocab] one step at a time. Columns are
+    # contiguous, but logits and bias need not have the same row stride.
+    packed_step = logits.ndim == 2 and all(
+        x.stride(1) == 1 and x.stride(0) % 8 == 0
+        for x in (logits, bias)
+        if x is not None
+    )
     if logits.ndim == 3:
         logits = logits.reshape(-1, logits.shape[-1])
         if bias is not None:
@@ -370,6 +390,7 @@ def triton_draft_sample_and_record(
         step,
         offset_scale,
         bs,
+        PACKED_STEP=packed_step,
         V=vocab,
         TILES=tiles,
         BLOCK=DRAFT_SAMPLE_BLOCK,
@@ -409,8 +430,10 @@ def triton_draft_sample_and_record(
         bs,
         step,
         sentinel,
+        PACKED_STEP=packed_step,
         V_RECORD=q.shape[2],
         BLOCK=DRAFT_SAMPLE_BLOCK,
+        num_warps=2,
     )
     return out
 
@@ -468,6 +491,7 @@ def _draft_greedy_step(
         col_stride,
         bias_row_stride,
         bias_col_stride,
+        ALIGNED_ROWS=False,
     )
     eligible = mask & (values == values)
     scores = tl.where(eligible, values, float("-inf"))
