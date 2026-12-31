@@ -20,10 +20,15 @@
 
 """The window's slots must equal the chain of tensor ops they replace."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.metadata import causal_window_slots
 from tokenspeed_kernel.ops.metadata.window_slots import _causal_window_slots_kernel
+from tokenspeed_kernel.platform import ArchVersion
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from utils import assert_no_triton_compile
 
 DEVICES = [
@@ -34,6 +39,28 @@ DEVICES = [
     ),
 ]
 GEOMETRY = {"page_size": 64, "window": 128, "width": 512}
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_window_slots_dispatch(
+    h100_platform, b200_platform, mi350_platform, mi450_platform, dtype
+):
+    signature = format_signature(lengths=dense_tensor_format(dtype))
+    for platform in (h100_platform, b200_platform, mi350_platform, mi450_platform):
+        selected = select_kernel(
+            "metadata", "causal_window_slots", signature, platform=platform
+        )
+        assert selected.name == "triton_causal_window_slots"
+    ascend = replace(
+        h100_platform,
+        vendor="ascend",
+        arch_version=ArchVersion(9, 1),
+        device_name="Ascend",
+    )
+    fallback = select_kernel(
+        "metadata", "causal_window_slots", signature, platform=ascend
+    )
+    assert fallback.name == "torch_causal_window_slots"
 
 
 def _reference(page_table, requests, ends):
@@ -98,20 +125,50 @@ def test_prefill_rows_read_their_own_request(device):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_batch_shapes_reuse_one_compiled_kernel():
+@pytest.mark.parametrize("k", [1, 4])
+def test_window_slots_graph_reads_updated_lengths(k):
+    signature = format_signature(lengths=dense_tensor_format(torch.int32))
+    selected = select_kernel("metadata", "causal_window_slots", signature)
+    assert selected.name == "triton_causal_window_slots"
+    table = _page_table(2)
+    pages = table.cuda()[:, :1024]
+    lengths = torch.tensor([63, 129], dtype=torch.int32, device="cuda")
+
+    def launch():
+        return causal_window_slots(pages, lengths, k=k, row_requests=None, **GEOMETRY)
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        slots, counts = launch()
+    lengths.copy_(torch.tensor([131, 65], dtype=torch.int32, device="cuda"))
+    graph.replay()
+    ends = [n - k + 1 + t for n in (131, 65) for t in range(k)]
+    want_slots, want_counts = _reference(table, [0] * k + [1] * k, ends)
+    assert torch.equal(slots.cpu(), want_slots)
+    assert torch.equal(counts.cpu(), want_counts)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("explicit_rows", [False, True])
+def test_batch_shapes_reuse_one_compiled_kernel(explicit_rows):
     def launch(requests, k, start=0):
-        table = _page_table(requests + start).cuda()
+        table = _page_table(requests + start, pages=1024 + start).cuda()
         lengths = torch.arange(requests + start, dtype=torch.int32, device="cuda")
         causal_window_slots(
             table[start:, :1024],
             lengths[start:] + 500,
             k=k,
-            row_requests=None,
+            row_requests=(
+                lengths[:requests].repeat_interleave(k) if explicit_rows else None
+            ),
             **GEOMETRY,
         )
 
     launch(2, 4)
     with assert_no_triton_compile(_causal_window_slots_kernel):
+        # Cross the 16-element alignment boundary (stride 1032 -> 1040).
+        launch(2, 4, start=8)
         for requests, k, start in ((1, 1, 0), (1, 4, 1), (16, 4, 0), (16, 1, 3)):
             launch(requests, k, start)
 

@@ -25,6 +25,10 @@ from functools import lru_cache
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.ops.attention.dsa.gvr_topk import (
+    gvr_row_decode_topk,
+    has_gvr_topk,
+)
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
     _mxfp4_cache_view,
     _sparse_candidate_logits,
@@ -38,7 +42,9 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (
     PreparedIndexQuery,
 )
 from tokenspeed_kernel.ops.attention.dsv41._metadata import (
+    DeferredCandidateExtraction,
     IndexGeometry,
+    current_deferred_candidate_extraction,
     index_logit_rows,
 )
 from tokenspeed_kernel.ops.attention.dsv41._triton.rope import (
@@ -64,10 +70,12 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     clean_logits,
     clean_logits_for_selection,
     dense_ranges,
+    finish_write_candidates,
     finish_write_selection,
     mask_invalid_pages,
     mask_invalid_table_pages,
     pack_index_inputs,
+    prepare_native_block_scores,
     quantize_index_queries,
     safe_metadata,
     safe_metadata_with_invalid_flag,
@@ -765,11 +773,20 @@ def index_topk(
     # Prefill callers declare which rows share a history (new_index_metadata
     # history_rows); those gather each history once and score densely.
     # Without that declaration (decode/verify) every row scores paged.
+    # Only callers that explicitly declare replicated_kv=True enable GVR BF16;
+    # sharded KV and unspecified callers keep DeepSelect tie breaking.
     history_rows = None if index_metadata is None else index_metadata.history_rows
-    dense = not sparse and history_rows is not None
+    replicated_kv = False if index_metadata is None else index_metadata.replicated_kv
+    is_decode = history_rows is None
+    dense = not sparse and not is_decode
+    use_gvr_decode = is_decode and replicated_kv
     # Dense selects block candidates from the MQA logits in place, keeping one
     # score matrix inside the index_logit_rows budget; paged prepares a copy.
     prepare_blocks = candidate_topk > 0 and capacity <= 65536 and not dense
+    deferred = current_deferred_candidate_extraction()
+    defer_candidates = (
+        deferred is not None and candidate_topk > 0 and not sparse and not dense
+    )
     # One packed history can serve multiple query tiles. The runtime bounds
     # each tile using the page-rounded width, including any padding.
     tile = max(1, query_chunk_size)
@@ -831,7 +848,13 @@ def index_topk(
                 skip_score_topk=topk,
                 index_metadata=index_metadata,
             )
-            indices = _native_indices(logits, ends, topk)
+            indices = _select_decode_indices(
+                logits,
+                ends,
+                topk,
+                max_seq_len=logits.shape[1],
+                decode=use_gvr_decode,
+            )
             finish_write_selection(
                 (indices, logits, ends, normalized, capacity, 8),
                 None,
@@ -840,6 +863,10 @@ def index_topk(
                 True,
             )
             continue
+        # Defer only the final tile so multi-tile calls release each earlier
+        # logits matrix before allocating the next one (standard decode fits in
+        # a single tile, so end == n holds on every decode call).
+        defer_tile = defer_candidates and end == n
         if dense:
             logits, visible = _dense_scores(
                 packed,
@@ -867,7 +894,7 @@ def index_topk(
                 index_metadata,
                 begin,
                 end,
-                prepare_blocks,
+                prepare_blocks and not defer_tile,
             )
         _finish_tile(
             logits,
@@ -878,24 +905,302 @@ def index_topk(
             prepared_blocks,
             tuple(tensor[begin:end] for tensor in out),
             tile_slots,
+            capacity=capacity,
+            decode=use_gvr_decode,
+            defer_candidates=deferred if defer_tile else None,
+            use_block_max=prepare_blocks,
         )
         # Drop the old matrix before allocating the next full-budget tile.
         del logits
     return out
 
 
+# Vendored GVR BF16 decode dispatch tables (pcw, code_radix, tallws,
+# complement, and 16-bit route overrides) are specialized for these K values.
+_GVR_BF16_DECODE_TOPK = frozenset({512, 1024, 2048})
+# Above 16384 columns, vendored GVR BF16 switches to self-sampling R=1 where
+# sparse or tied ReLU MQA logits overflow SCPB=8192 and fall into slow scalar
+# re-sweeps (+0.2 to +3.1 ms/layer on GB300); <= 16384 stays cliff-free across
+# all distributions (including Reindex 2048x8=16384) and beats DeepSelect.
+_GVR_BF16_DECODE_MAX_SEQ_LEN = 16384
+
+
+def _gvr_decode_eligible(
+    scores: torch.Tensor,
+    ends: torch.Tensor,
+    topk: int,
+    *,
+    max_seq_len: int,
+    decode: bool,
+) -> bool:
+    """Return whether ``scores`` and ``ends`` select via GVR BF16 decode.
+
+    Args:
+        scores: 2-D score matrix ``[rows, columns]``.
+        ends: 1-D exclusive per-row valid column bounds ``[rows]``.
+        topk: Number of columns selected per row.
+        max_seq_len: Capture-stable upper bound of every row's valid length.
+        decode: Whether the call serves decode/verify rather than prefill.
+
+    Returns:
+        True when Blackwell GVR BF16 decode can run in place on ``scores`` and
+        fall back to GVR prefill plans on uncaptured serving batches.
+    """
+    if (
+        not decode
+        or not has_gvr_topk()
+        or topk not in _GVR_BF16_DECODE_TOPK
+        or max_seq_len > _GVR_BF16_DECODE_MAX_SEQ_LEN
+        or not scores.is_cuda
+        or scores.dtype != torch.bfloat16
+        or scores.ndim != 2
+        or scores.shape[1] == 0
+        or scores.shape[1] > _GVR_BF16_DECODE_MAX_SEQ_LEN
+        or scores.stride(1) != 1
+        or scores.stride(0) < scores.shape[1]
+        or scores.stride(0) % 8 != 0
+        or (scores.shape[0] <= 1 and scores.shape[1] % 8 != 0)
+        or scores.data_ptr() % 16 != 0
+        or not ends.is_cuda
+        or ends.dtype != torch.int32
+        or not ends.is_contiguous()
+        or ends.shape != (scores.shape[0],)
+    ):
+        return False
+    if scores.shape[0] == 0:
+        return True
+    required = scores.storage_offset() + scores.shape[0] * scores.stride(0)
+    available = scores.untyped_storage().nbytes() // scores.element_size()
+    return available >= required
+
+
+def _select_decode_indices(
+    scores: torch.Tensor,
+    ends: torch.Tensor,
+    topk: int,
+    *,
+    max_seq_len: int,
+    decode: bool,
+) -> torch.Tensor:
+    """Select per-row top-k column indices via GVR BF16 decode or DeepSelect.
+
+    Args:
+        scores: Aligned 2-D score matrix ``[rows, columns]``.
+        ends: Contiguous int32 ``[rows]`` valid exclusive column bounds.
+        topk: Number of indices to select per row.
+        max_seq_len: Capture-stable upper bound of every row's valid length.
+        decode: Whether this call serves decode/verify (enables GVR BF16) or
+            prefill (keeps DeepSelect).
+
+    Returns:
+        Int32 ``[rows, topk]`` unsorted indices for selection finishing.
+    """
+    if _gvr_decode_eligible(scores, ends, topk, max_seq_len=max_seq_len, decode=decode):
+        out = torch.empty(
+            (scores.shape[0], topk), dtype=torch.int32, device=scores.device
+        )
+        return gvr_row_decode_topk(
+            scores,
+            ends,
+            max_seq_len=max_seq_len,
+            out=out,
+        )
+    return _native_indices(scores, ends, topk)
+
+
+def _select_prepared_row_picks(
+    logits: torch.Tensor,
+    visible: torch.Tensor,
+    topk: int,
+    *,
+    capacity: int,
+    decode: bool,
+):
+    """Select full-history row picks, using GVR BF16 on eligible decode rows.
+
+    Args:
+        logits: 2-D score matrix ``[rows, width]``.
+        visible: Int32 ``[rows]`` clamped visible column counts.
+        topk: Number of row indices to select.
+        capacity: Capture-stable upper bound of valid history columns.
+        decode: Whether this call serves decode/verify rather than prefill.
+
+    Returns:
+        Tuple ``(indices, scores, ends, candidates)`` for finishing, or
+        ``None`` when nothing is selectable.
+    """
+    if _gvr_decode_eligible(logits, visible, topk, max_seq_len=capacity, decode=decode):
+        indices = _select_decode_indices(
+            logits,
+            visible,
+            topk,
+            max_seq_len=capacity,
+            decode=True,
+        )
+        return indices, logits, visible, None
+    return _prepared_picks(logits, visible, topk)
+
+
+def _select_candidate_pool_picks(
+    logits: torch.Tensor,
+    visible: torch.Tensor,
+    candidate_topk: int,
+    prepared_blocks: tuple[torch.Tensor, torch.Tensor] | None,
+    *,
+    capacity: int,
+    use_block_max: bool,
+    decode: bool,
+):
+    """Reduce eight-row candidate block maxima and select top-k block indices.
+
+    Args:
+        logits: 2-D score matrix ``[rows, width]``.
+        visible: Int32 ``[rows]`` clamped visible token counts.
+        candidate_topk: Number of candidate blocks to select per row.
+        prepared_blocks: Precomputed ``(block_scores, block_ends)``, or
+            ``None`` to compute them from ``logits``.
+        capacity: Capture-stable upper bound of valid token columns.
+        use_block_max: Whether to compute block maxima with
+            ``block_max_from_logits`` instead of
+            ``prepare_native_block_scores`` when ``prepared_blocks`` is
+            ``None``.
+        decode: Whether this call serves decode/verify (enables GVR BF16) or
+            prefill.
+
+    Returns:
+        Tuple ``(indices, block_scores, block_ends)`` for finishing, or
+        ``None`` when nothing is selectable.
+    """
+    block_max_seq_len = (capacity + 7) // 8
+    if prepared_blocks is not None:
+        block_scores, block_ends = prepared_blocks
+        return (
+            _select_decode_indices(
+                block_scores,
+                block_ends,
+                candidate_topk,
+                max_seq_len=block_max_seq_len,
+                decode=decode,
+            ),
+            block_scores,
+            block_ends,
+        )
+    if logits.shape[0] == 0 or logits.shape[1] == 0:
+        return None
+    if decode:
+        input_alignment = deep_select_alignment()[0]
+        if use_block_max and logits.shape[1] >= capacity:
+            block_scores, block_ends = block_max_from_logits(
+                logits, visible, capacity, input_alignment
+            )
+        else:
+            block_scores, block_ends = prepare_native_block_scores(
+                logits, visible, 8, input_alignment // logits.element_size()
+            )
+        return (
+            _select_decode_indices(
+                block_scores,
+                block_ends,
+                candidate_topk,
+                max_seq_len=block_max_seq_len,
+                decode=True,
+            ),
+            block_scores,
+            block_ends,
+        )
+    return _candidate_picks(logits, visible, candidate_topk, 8)
+
+
+def _run_deferred_candidates(
+    logits: torch.Tensor,
+    visible: torch.Tensor,
+    *,
+    capacity: int,
+    candidate_topk: int,
+    use_block_max: bool,
+    decode: bool,
+    blocks_out: torch.Tensor,
+    block_lengths_out: torch.Tensor,
+) -> None:
+    """Compute and write deferred candidate blocks on the current stream.
+
+    Args:
+        logits: Masked 2-D score matrix ``[rows, width]`` retained from the
+            candidate-source scoring pass.
+        visible: Int32 ``[rows]`` clamped visible token counts.
+        capacity: Capture-stable upper bound of valid token columns.
+        candidate_topk: Number of candidate blocks to select per row.
+        use_block_max: Whether to use ``block_max_from_logits`` instead of
+            ``prepare_native_block_scores``.
+        decode: Whether to route eligible BF16 block top-k through GVR decode.
+        blocks_out: Contiguous int32 ``[rows, candidate_topk]`` output.
+        block_lengths_out: Contiguous int32 ``[rows]`` valid count output.
+    """
+    if logits.is_cuda:
+        stream = torch.cuda.current_stream(logits.device)
+        logits.record_stream(stream)
+        visible.record_stream(stream)
+    pool_picks = _select_candidate_pool_picks(
+        logits,
+        visible,
+        candidate_topk,
+        None,
+        capacity=capacity,
+        use_block_max=use_block_max,
+        decode=decode,
+    )
+    if pool_picks is None:
+        blocks_out.fill_(-1)
+        block_lengths_out.zero_()
+        return
+    finish_write_candidates(pool_picks, blocks_out, block_lengths_out)
+
+
 def _finish_tile(
-    logits, visible, candidates, topk, candidate_topk, prepared_blocks, out, slots
+    logits,
+    visible,
+    candidates,
+    topk,
+    candidate_topk,
+    prepared_blocks,
+    out,
+    slots,
+    *,
+    capacity: int,
+    decode: bool,
+    defer_candidates: DeferredCandidateExtraction | None,
+    use_block_max: bool,
 ):
     """Select a paged or dense tile and finish it in one launch.
 
-    Runs the DeepSelect launches of _select_topk_prepared / select_topk and,
-    for a candidate source, select_candidates or the prepared block picks, in
-    the same order, then one finish_write_selection for the rows, the pool
-    and the requested slots instead of their finish, write and slot passes.
+    Runs row top-k (GVR BF16 on eligible decode rows, else DeepSelect) and,
+    for a candidate source, block-maxima selection in the same order, then one
+    ``finish_write_selection`` for the rows, the pool, and the requested slots.
+    When ``defer_candidates`` is provided on a candidate-source tile, only row
+    picks and slots finish immediately and block-maxima extraction is queued on
+    ``defer_candidates`` so the caller can release the main stream first.
+
+    Args:
+        logits: 2-D score matrix ``[rows, width]``.
+        visible: Int32 ``[rows]`` clamped visible token counts.
+        candidates: Candidate block IDs ``[rows, blocks]`` or ``None``.
+        topk: Number of row indices to select.
+        candidate_topk: Number of candidate blocks to select, or ``0``.
+        prepared_blocks: Optional precomputed ``(block_scores, block_ends)``.
+        out: Four output tensors ``(rows, lengths, blocks, block_lengths)``.
+        slots: Optional ``SelectionSlots`` destination for physical slots.
+        capacity: Capture-stable upper bound of valid history columns.
+        decode: Whether this tile serves decode/verify rather than prefill.
+        defer_candidates: Collector for asynchronous candidate-block
+            extraction, or ``None`` to extract candidates synchronously.
+        use_block_max: Whether deferred or on-demand decode block reduction
+            uses ``block_max_from_logits`` instead of
+            ``prepare_native_block_scores``.
     """
     if candidates is None:
-        row_picks = _prepared_picks(logits, visible, topk)
+        row_picks = _select_prepared_row_picks(
+            logits, visible, topk, capacity=capacity, decode=decode
+        )
         block_size = 1
     else:
         row_picks = _topk_picks(logits, visible, candidates, topk, 8)
@@ -912,15 +1217,48 @@ def _finish_tile(
         if slots is not None:
             slots.out.fill_(-1)
         return
+    if (
+        defer_candidates is not None
+        and candidate_topk
+        and candidates is None
+        and prepared_blocks is None
+    ):
+        finish_write_selection(
+            (*row_picks, logits.shape[1], block_size),
+            None,
+            (out[0], out[1], out[2][:, :0], out[3]),
+            slots,
+            False,
+        )
+        tile_logits = logits
+        tile_visible = visible
+        tile_blocks = out[2]
+        tile_block_lengths = out[3]
+
+        def _extract() -> None:
+            _run_deferred_candidates(
+                tile_logits,
+                tile_visible,
+                capacity=capacity,
+                candidate_topk=candidate_topk,
+                use_block_max=use_block_max,
+                decode=decode,
+                blocks_out=tile_blocks,
+                block_lengths_out=tile_block_lengths,
+            )
+
+        defer_candidates.defer(_extract)
+        return
     pool_picks = None
-    if candidate_topk and prepared_blocks is None:
-        pool_picks = _candidate_picks(logits, visible, candidate_topk, 8)
-    elif prepared_blocks is not None:
-        block_scores, block_ends = prepared_blocks
-        pool_picks = (
-            _native_indices(block_scores, block_ends, candidate_topk),
-            block_scores,
-            block_ends,
+    if candidate_topk:
+        pool_picks = _select_candidate_pool_picks(
+            logits,
+            visible,
+            candidate_topk,
+            prepared_blocks,
+            capacity=capacity,
+            use_block_max=use_block_max,
+            decode=decode,
         )
     if candidate_topk and pool_picks is None:
         # No block is selectable (a score row without columns): an all -1

@@ -586,6 +586,7 @@ def _iris_muse_twoshot_send_tiles(
         WORLD_SIZE,
         MAX_SHARD_ELEMENTS,
         layout,
+        TP4_RANK_ORDER=False,
     )
     iris_lamport_twoshot_ag_push(
         reduced,
@@ -1240,7 +1241,16 @@ def muse_attntail_own(
         region + stage * (2 * PHASE) + RANK * MAX_SHARD_ELEMENTS, offsets, valid, layout
     )
     b = iris_lamport_twoshot_rs_wait_reduce(
-        region, stage, own, offsets, valid, RANK, WORLD_SIZE, MAX_SHARD_ELEMENTS, layout
+        region,
+        stage,
+        own,
+        offsets,
+        valid,
+        RANK,
+        WORLD_SIZE,
+        MAX_SHARD_ELEMENTS,
+        layout,
+        TP4_RANK_ORDER=False,
     )
     iris_lamport_twoshot_ag_push(
         b,

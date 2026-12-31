@@ -29,6 +29,7 @@ vendor tokenspeed-triton targets.
 from __future__ import annotations
 
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import pdl_enabled
 
 _REG_FLAG = 1 << 62
 
@@ -42,7 +43,11 @@ def _resolve(v, regs_ptr):
 
 
 @triton.jit
-def _prep_tape_kernel(descs_ptr, regs_ptr, BLOCK: tl.constexpr):
+def _prep_tape_kernel(
+    descs_ptr, regs_ptr, BLOCK: tl.constexpr, ENABLE_PDL: tl.constexpr
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     d = descs_ptr + tl.program_id(0) * 8
     opcode = tl.load(d)
     dst = tl.cast(_resolve(tl.load(d + 1), regs_ptr), tl.pointer_type(tl.int32))
@@ -100,6 +105,8 @@ def _prep_tape_kernel(descs_ptr, regs_ptr, BLOCK: tl.constexpr):
             working = tl.load(rows + o * m + 1, mask=mask, other=0)
             tl.store(dst + o, tl.where(checkpoint > 0, checkpoint, working), mask=mask)
             tl.store(state_out + o, working, mask=mask)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def run_tape(descs, regs) -> None:
@@ -111,6 +118,10 @@ def run_tape(descs, regs) -> None:
     n_ops = descs.shape[0]
     if n_ops == 0:
         return
+    enable_pdl = pdl_enabled()
+    pdl_kw = {"launch_pdl": True} if enable_pdl else {}
     # A tail fill scrubs up to a buffer's capacity (thousands of entries)
     # every step, so each program takes wide blocks.
-    _prep_tape_kernel[(n_ops,)](descs, regs, BLOCK=1024, num_warps=4)
+    _prep_tape_kernel[(n_ops,)](
+        descs, regs, BLOCK=1024, ENABLE_PDL=enable_pdl, num_warps=4, **pdl_kw
+    )

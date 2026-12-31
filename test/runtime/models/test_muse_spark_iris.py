@@ -25,6 +25,7 @@ import importlib.util
 import os
 import sys
 import traceback
+from contextlib import nullcontext
 from functools import partial
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
@@ -63,7 +64,8 @@ def _kernel_test_utils():
     return utils
 
 
-assert_no_triton_compile = _kernel_test_utils().assert_no_triton_compile
+_utils = _kernel_test_utils()
+assert_no_triton_compile = _utils.assert_no_triton_compile
 
 
 def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
@@ -137,6 +139,42 @@ def _muse_boundary_norms(device):
     return post_norm, pre_norm
 
 
+def test_cached_fp8_exchange_warmup(monkeypatch):
+    pytest.importorskip("iris")
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
+
+    from tokenspeed.runtime.models import muse_spark
+
+    # Exercise the real ownership limits without allocating a symmetric heap.
+    state = MuseIrisState.__new__(MuseIrisState)
+    state.world_size = 4
+    state.row_boundary_supported = True
+    state.owned_route_max_rows = 8192
+    state.all_reduce = SimpleNamespace(
+        producer_direct_max_numel=16384 * 8192,
+        producer_pull=SimpleNamespace(scratch=torch.empty(4096, 8192, device="meta")),
+    )
+    layer = SimpleNamespace(self_attn=SimpleNamespace(owned_output_proj=object()))
+    owner = SimpleNamespace(
+        model=SimpleNamespace(iris_state=state, layers=[layer]),
+        mapping=SimpleNamespace(moe=SimpleNamespace(tp_size=1)),
+    )
+    warm = muse_spark.MuseSparkForConditionalGeneration.extra_extend_warmup_rows
+    args = muse_spark.global_server_args_dict
+    monkeypatch.setitem(args, "prefill_collective_payload", "bf16")
+    fp8 = torch.float8_e4m3fn
+    assert warm(owner, 8192, fp8) == ()
+    assert warm(owner, 8224, fp8) == (8192,)
+    assert warm(owner, 16384, fp8) == ()
+    assert warm(owner, 16448, fp8) == (8192,)
+    assert warm(owner, 8224, torch.bfloat16) == ()
+
+    owner.mapping.moe.tp_size = 4
+    assert warm(owner, 16384, fp8) == (8192,)
+    monkeypatch.setitem(args, "prefill_collective_payload", "int8-block16")
+    assert warm(owner, 8224, fp8) == ()
+
+
 def _prepare_muse_backend(
     world_size, projection, moe, *, expert_tp_size, max_num_tokens=8192
 ):
@@ -173,6 +211,7 @@ def _prepare_muse_backend(
     )
     owner = SimpleNamespace(
         mapping=SimpleNamespace(
+            pp_size=1,
             attn=SimpleNamespace(tp_size=world_size, tp_group=group),
             moe=SimpleNamespace(
                 tp_ep_group=group,
@@ -816,7 +855,15 @@ def _muse_tp_routes_worker(rank, world_size, device):
 
 
 def _muse_tp_owned_forward_worker(
-    rank, world_size, device, *, quantized: bool, down_columns: bool
+    rank,
+    world_size,
+    device,
+    *,
+    quantized: bool,
+    down_columns: bool,
+    expert_ep_size: int,
+    chunk_size: int,
+    sizes: tuple[int, ...] = (192, 193, 1029),
 ):
     """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
 
@@ -825,6 +872,8 @@ def _muse_tp_owned_forward_worker(
     shard) and must agree with the full-row path within BF16 rounding; without
     it the test drops the copy to check the full-row path.
     """
+    from tokenspeed_kernel.selection import kernel_override
+
     from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
     from tokenspeed.runtime.distributed import process_group_manager as pgm
     from tokenspeed.runtime.distributed.comm_backend.registry import (
@@ -842,8 +891,8 @@ def _muse_tp_owned_forward_worker(
         world_size=world_size,
         attn_tp_size=world_size,
         dense_tp_size=world_size,
-        moe_tp_size=world_size,
-        moe_ep_size=1,
+        moe_tp_size=world_size // expert_ep_size,
+        moe_ep_size=expert_ep_size,
         vision_tp_size=world_size,
         linear_attn_tp_size=world_size,
         nprocs_per_node=world_size,
@@ -898,7 +947,7 @@ def _muse_tp_owned_forward_worker(
     )
     with torch.device(device):
         moe = MuseSparkMoE(config, mapping, quant_config, 0, "model.layers.0.mlp", None)
-    assert (moe.down_columns is not None) == quantized
+    assert (moe.down_columns is not None) == (quantized and expert_ep_size == 1)
     if not down_columns:
         moe.down_columns = None
     torch.manual_seed(117)
@@ -933,12 +982,99 @@ def _muse_tp_owned_forward_worker(
         moe.experts.w2_weight.normal_(0, 0.02)
     moe.experts.process_weights_after_loading(moe.experts)
     moe.gate.process_weights_after_loading(moe.gate)
-    capacity = 24576 if down_columns else 8192
+    capacity = chunk_size
+    split_return = expert_ep_size == 4 and chunk_size > 8192
+    if split_return:
+        global_server_args_dict["disable_prefill_graph"] = True
+        pgm.process_group_manager.register_process_group(
+            "gloo", group, dist.new_group(backend="gloo")
+        )
     global_server_args_dict["chunked_prefill_size"] = capacity
     _, state = _prepare_muse_backend(
-        world_size, None, moe, expert_tp_size=world_size, max_num_tokens=capacity
+        world_size,
+        None,
+        moe,
+        expert_tp_size=world_size // expert_ep_size,
+        max_num_tokens=capacity,
     )
-    sizes = (192, 193, 1029)
+    if split_return:
+        from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
+            iris_routed_rmsnorm_weighted_sum_write_through,
+        )
+        from tokenspeed_kernel.ops.communication._iris.reduce_scatter import (
+            iris_pull_reduce_scatter,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
+            _moe_sorting_stage1_kernel,
+            _moe_sorting_stage4_kernel,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
+            gluon_mxfp4_moe_stage2_e2m1_wide_gfx950,
+        )
+
+        # Compare both halves through the post-expert projection. Reset the
+        # counters only while all peers are idle to cross wrap in the split.
+        assert moe.expert_return is not None
+        rows, stream = moe.expert_return
+        assert rows == capacity
+        local = torch.randn(rows // 4, 8192, device=device)
+        args = (local, local.float(), rows, rows // 4, rows)
+        reference, _ = moe(
+            *args, project=True, payload="bf16", exit_wait=True, decode=False
+        )
+        reference = reference.clone()
+        torch.cuda.synchronize()
+        dist.barrier()
+        flags = state.row_scatter_flags.view(torch.int32)
+        flags.fill_(-2)
+        torch.cuda.synchronize()
+        dist.barrier()
+        with assert_no_triton_compile(
+            _moe_sorting_stage1_kernel,
+            _moe_sorting_stage4_kernel,
+            gluon_mxfp4_moe_stage2_e2m1_wide_gfx950,
+            iris_routed_rmsnorm_weighted_sum_write_through,
+            iris_pull_reduce_scatter,
+        ):
+            combined, _ = moe(
+                *args,
+                project=True,
+                payload="bf16",
+                exit_wait=True,
+                decode=False,
+                return_stream=stream,
+            )
+        assert torch.equal(reference.view(torch.int16), combined.view(torch.int16))
+        assert bool((flags == 2).all())
+        dist.barrier()
+
+        # One stale scale alias must disable the split on every rank.
+        from tokenspeed.runtime.models.muse_spark import _prepare_expert_return
+
+        weight = moe.experts.w2_weight_triton_tensor
+        saved = weight.gluon_package_prefill_scale
+        try:
+            if rank == 0:
+                weight.gluon_package_prefill_scale = saved.clone()
+            _prepare_expert_return([SimpleNamespace(mlp=moe)], state, group, rows)
+        finally:
+            weight.gluon_package_prefill_scale = saved
+        assert moe.expert_return is None
+        fallback, _ = moe(
+            *args, project=True, payload="bf16", exit_wait=True, decode=False
+        )
+        assert torch.equal(reference.view(torch.int16), fallback.view(torch.int16))
+        assert bool((flags == 4).all())
+        dist.barrier()
+
+    if quantized:
+        from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+            gluon_rmsnorm_mxfp4_packet_gfx950,
+            iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs,
+        )
+
+        packet = gluon_rmsnorm_mxfp4_packet_gfx950
+        fused = iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs
     if down_columns:
         # Exercise the wider sort and a partial last shard beyond 8192 rows.
         sizes += (capacity - 1,)
@@ -976,6 +1112,7 @@ def _muse_tp_owned_forward_worker(
                 project=True,
                 payload="bf16",
                 exit_wait=True,
+                decode=True,
             )
             expected_rows = expected_rows.clone()
             expected = expected_rows[first : first + valid]
@@ -990,13 +1127,18 @@ def _muse_tp_owned_forward_worker(
                     project=True,
                     payload="bf16",
                     exit_wait=exit_wait,
+                    decode=True,
                 )
                 return result
 
             if rows > 8192:
                 # Large prefills wait at exit and exchange sorted intermediates.
                 flags = state.intermediate_gather_flags.clone()
-                actual = run_owned(exit_wait=True)
+                with assert_no_triton_compile(
+                    packet
+                ), _utils.recorded_triton_launches() as launches:
+                    actual = run_owned(exit_wait=True)
+                assert launches.count(packet.fn.__name__) == 1
                 assert not torch.equal(flags, state.intermediate_gather_flags)
                 torch.testing.assert_close(
                     actual[:valid], expected, atol=2**-7, rtol=2**-7
@@ -1008,13 +1150,35 @@ def _muse_tp_owned_forward_worker(
             # and the route reduce-scatter's (or, with down_columns, the MoE
             # input gather's ahead of the waiting column-split exchange).
             assert state.can_skip_owned_exit_waits(rows)
-            exit_free = run_owned(exit_wait=False).clone()
+            if quantized:
+                # EP4 folds top-k into the gather up to 128 rows per rank.
+                producer = fused if world_size == 4 and rows <= 512 else packet
+                with assert_no_triton_compile(
+                    producer
+                ), _utils.recorded_triton_launches() as launches:
+                    exit_free = run_owned(exit_wait=False).clone()
+                assert launches.count(producer.fn.__name__) == 1
+            else:
+                exit_free = run_owned(exit_wait=False).clone()
             # The waiting run's first collective also closes whatever source
             # the exit-free run left open.
-            actual = run_owned(exit_wait=True).clone()
+            record = expert_ep_size == 4 and rows == 192 and step == 0
+            with (
+                _utils.recorded_triton_launches() if record else nullcontext()
+            ) as launches:
+                actual = run_owned(exit_wait=True)
+            if launches is not None:
+                for stage in (1, 2):
+                    wide = f"gluon_mxfp4_moe_stage{stage}_e2m1_wide_gfx950"
+                    direct = f"gluon_mxfp4_moe_stage{stage}_route_tiles_gfx950"
+                    assert launches.count(wide) == 1, launches
+                    assert direct not in launches, launches
+            actual = actual.clone()
             repeat = run_owned(exit_wait=True)
-            if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
-                # Only waits differ, so a run that repeats its bits keeps them.
+            if expert_ep_size > 1 or torch.equal(
+                repeat.view(torch.int16), actual.view(torch.int16)
+            ):
+                # Changing the exit wait must preserve every bit.
                 assert torch.equal(
                     exit_free.view(torch.int16), actual.view(torch.int16)
                 )
@@ -1031,22 +1195,44 @@ def _muse_tp_owned_forward_worker(
             if quantized and rows == 192:
                 # Decode batches route and quantize in two launches; each row
                 # matches the same row of the 192-row batch, too large for them.
-                for small in (8, 16):
+                # At TP4, 33-96 rows also fold the router and this rank's
+                # pre-expert columns into one launch, unless a GEMM override
+                # keeps the separate launches.
+                fold = "iris_router_and_projection_parts"
+                for small, override in (
+                    (8, None),
+                    (16, None),
+                    (48, None),
+                    (48, "torch_mm"),
+                ):
                     rows_in = full[:small].contiguous()
                     router_in = rows_in.float()
-                    assert (
-                        moe._route_and_quantize_inputs(rows_in, router_in) is not None
-                    )
-                    decode, _ = moe(
-                        rows_in,
-                        router_in,
-                        small,
-                        small,
-                        None,
-                        True,
-                        payload="bf16",
-                        exit_wait=True,
-                    )
+                    with (
+                        kernel_override("gemm", "mm", override)
+                        if override is not None
+                        else nullcontext()
+                    ):
+                        assert moe.routes_in_parts() == (override is None)
+                        with _utils.recorded_triton_launches() as launches:
+                            assert (
+                                moe._route_and_quantize_inputs(rows_in, router_in, True)
+                                is not None
+                            )
+                        if override is not None or small < 33:
+                            assert fold not in launches, launches
+                        elif world_size == 4:
+                            assert fold in launches, launches
+                        decode, _ = moe(
+                            rows_in,
+                            router_in,
+                            small,
+                            small,
+                            None,
+                            True,
+                            payload="bf16",
+                            exit_wait=True,
+                            decode=True,
+                        )
                     torch.testing.assert_close(
                         decode, expected_rows[:small], atol=2**-7, rtol=2**-7
                     )
@@ -1336,7 +1522,13 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         ) % 256
         weights = ids.float() / 256
         packet, all_ids, all_weights = state.gather_owned_moe_inputs(
-            moe_rows, ids, weights, rows, valid, exit_wait=True
+            moe_rows,
+            ids,
+            weights,
+            rows,
+            valid,
+            exit_wait=True,
+            packet_norm=None,
         )
         torch.testing.assert_close(
             bits(packet), bits(hidden[:, :4096].contiguous()), atol=0, rtol=0
@@ -1477,7 +1669,13 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
         local_rows = (rows + world_size - 1) // world_size
         valid = max(0, min(local_rows, rows - rank * local_rows))
         packet, _, _ = state.gather_owned_moe_inputs(
-            case["packet"], case["ids"], case["scores"], rows, valid, exit_wait=True
+            case["packet"],
+            case["ids"],
+            case["scores"],
+            rows,
+            valid,
+            exit_wait=True,
+            packet_norm=None,
         )
         if rank == rows % world_size:
             torch.cuda._sleep(20000)
@@ -2007,7 +2205,13 @@ def test_muse_tp8_column_routes_release():
         ),
         pytest.param(_muse_tp_routes_worker, "nccl", id="tp_routes"),
         pytest.param(
-            partial(_muse_tp_owned_forward_worker, quantized=False, down_columns=False),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=False,
+                down_columns=False,
+                expert_ep_size=1,
+                chunk_size=8192,
+            ),
             "nccl",
             id="tp_owned_forward",
         ),
@@ -2035,8 +2239,74 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
                 _muse_tp_owned_forward_worker,
                 quantized=True,
                 down_columns=down_columns,
+                expert_ep_size=1,
+                chunk_size=24576 if down_columns else 8192,
             ),
             "nccl",
         ),
         8,
+    )
+
+
+def test_muse_ep4_owned_a4w4_forward():
+    _skip_if_unsupported(4, "Muse EP4 A4W4 owned forward")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            4,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=4,
+                chunk_size=8192,
+                # The first row count above the wide range leaves three pad rows.
+                sizes=(192, 193, 257, 1029),
+            ),
+            "nccl",
+        ),
+        4,
+    )
+
+
+def test_muse_ep8_owned_a4w4_forward():
+    _skip_if_unsupported(8, "Muse EP8 A4W4 owned forward")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            8,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=8,
+                chunk_size=8192,
+            ),
+            "nccl",
+        ),
+        8,
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [16384, 24576])
+def test_muse_owned_expert_return(chunk_size):
+    world_size = 4
+    _skip_if_unsupported(world_size, "Muse A4W4 expert return")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            world_size,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=world_size,
+                chunk_size=chunk_size,
+            ),
+            "nccl",
+        ),
+        world_size,
     )

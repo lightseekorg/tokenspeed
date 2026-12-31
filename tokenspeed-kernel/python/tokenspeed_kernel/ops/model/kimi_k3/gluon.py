@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Registers the AMD Gluon Kimi-K3 MoE layer tail (gfx950)."""
+"""Registers the AMD Gluon Kimi-K3 MoE layer tail and KDA front (gfx950)."""
 
 from __future__ import annotations
 
@@ -32,14 +32,24 @@ import torch.distributed as dist
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 try:
     from tokenspeed_kernel_amd.ops.gfx950.kimi_k3 import moe_tail as _moe_tail
 except ImportError:
     _moe_tail = None
 
+try:
+    from tokenspeed_kernel_amd.ops.gfx950.kimi_k3 import kda_front as _kda_front
+except ImportError:
+    _kda_front = None
+
 
 if _moe_tail is not None:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.decode import (
+        kda_retained_verify_fuses_output_norm_gfx950 as _verify_fuses_attn_norm,
+    )
+
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),
         max_arch_version=ArchVersion(9, 5),
@@ -146,6 +156,18 @@ if _moe_tail is not None:
         # The row counts a launch takes: the shape's and its multiples up
         # to MAX_ROWS, several requests' decode steps in one launch.
         rows: frozenset[int]
+
+    def _verify_leaves_attn_norm(width: int, rows: frozenset[int]) -> bool:
+        """Whether the KDA verify of ``width`` tokens a request leaves the
+        gated output norm to a launch of its own at every row count in
+        ``rows``. Only then does the tail take the norm over, saving that
+        launch; where the verify applies the norm inline at some count, the
+        layer keeps it there. The verify applies it inline only when it
+        projects the gate itself (no raw gate given)."""
+        return not any(
+            _verify_fuses_attn_norm(count // width, count, width, False)
+            for count in rows
+        )
 
     @register_kernel(
         "kimi_k3",
@@ -260,12 +282,14 @@ if _moe_tail is not None:
         slot = _SLOT_BASE + layer_index
         if not _SLOT_BASE <= slot < 2 * _SLOT_BASE:
             raise ValueError(f"layer {layer_index} has no tail slot")
+        rows = frozenset(range(shape.rows, _moe_tail.MAX_ROWS + 1, shape.rows))
         return weights, _LayerOptions(
             build=build,
             slot=slot,
             starts_step=starts_step,
-            applies_attn_norm=_moe_tail.gated_norm_rows(shape.rows),
-            rows=frozenset(range(shape.rows, _moe_tail.MAX_ROWS + 1, shape.rows)),
+            applies_attn_norm=_moe_tail.gated_norm_rows(shape.rows)
+            and _verify_leaves_attn_norm(shape.rows, rows),
+            rows=rows,
         )
 
     def _check_rows(tensor: torch.Tensor, rows: int, width: int, what: str) -> None:
@@ -412,3 +436,141 @@ if _moe_tail is not None:
             dist.barrier(group=workspace.cpu_group)
             workspace.compiled.add(compiled)
         launch(compile_only=False)
+
+
+if _kda_front is not None:
+    _FRONT_CAPABILITY = CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    )
+    # The sizes the projection's tiling and the verify are written for; the
+    # rows, the verify window and the heads are checked per step
+    # (``kda_front_serves``).
+    _FRONT_TRAITS = {
+        "hidden_size": frozenset({_kda_front.HIDDEN}),
+        "head_dim": frozenset({_kda_front.HEAD_DIM}),
+    }
+    _FRONT_SIGNATURES = format_signatures("hidden_states", "dense", {torch.bfloat16})
+
+    @register_kernel(
+        "kimi_k3",
+        "kda_front_prepare",
+        name="gluon_kimi_k3_kda_front_prepare_gfx950",
+        solution="gluon",
+        capability=_FRONT_CAPABILITY,
+        signatures=_FRONT_SIGNATURES,
+        traits=_FRONT_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_kimi_k3_kda_front_prepare_gfx950(*, device: torch.device) -> Any:
+        scratch_pairs, compute_units = _kda_front.kda_front_workspace_sizes(device)
+        # Every launch tags its handoffs with each CTA's launch count, so the
+        # buffers start zeroed once and keep their contents across launches
+        # and memory releases.
+        with persistent_workspace_region():
+            return _kda_front.KdaFrontWorkspace(
+                scratch=torch.zeros(scratch_pairs, dtype=torch.int64, device=device),
+                steps=torch.zeros(compute_units, dtype=torch.int32, device=device),
+            )
+
+    @register_kernel(
+        "kimi_k3",
+        "kda_front_serves",
+        name="gluon_kimi_k3_kda_front_serves_gfx950",
+        solution="gluon",
+        capability=_FRONT_CAPABILITY,
+        signatures=_FRONT_SIGNATURES,
+        traits=_FRONT_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_kimi_k3_kda_front_serves_gfx950(
+        workspace: Any,
+        *,
+        rows: int,
+        batch_size: int,
+        draft_token_num: int,
+        num_heads: int,
+        head_dim: int,
+        projection_rows: int,
+        history_capacity: int,
+        lower_bound: float | None,
+        ring_matches_projection: bool,
+    ) -> bool:
+        return _kda_front.kda_front_supported(
+            rows=rows,
+            batch=batch_size,
+            draft_token_num=draft_token_num,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            hidden=_kda_front.HIDDEN,
+            projection_rows=projection_rows,
+            capacity=history_capacity,
+            lower_bound=lower_bound,
+            ring_matches_projection=ring_matches_projection,
+            # The workspace holds one launch count per CTA, one CTA per CU.
+            compute_units=workspace.steps.shape[0],
+        )
+
+    @register_kernel(
+        "kimi_k3",
+        "kda_front",
+        name="gluon_kimi_k3_kda_front_gfx950",
+        solution="gluon",
+        capability=_FRONT_CAPABILITY,
+        signatures=_FRONT_SIGNATURES,
+        traits=_FRONT_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_kimi_k3_kda_front_gfx950(
+        workspace: Any,
+        projection: Any,
+        *,
+        conv_weights: torch.Tensor,
+        f_b_weight: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        state_pool: torch.Tensor,
+        read_indices: torch.Tensor,
+        num_heads: int,
+        head_dim: int,
+        draft_token_num: int,
+        lower_bound: float | None,
+        retained_records: Any,
+    ) -> torch.Tensor:
+        ring = retained_records.qkv_ring
+        if ring is None:
+            raise ValueError("the KDA front convolves from the pre-convolution ring")
+        history = retained_records.history
+        return _kda_front.launch_gluon_kimi_k3_kda_front_gfx950(
+            hidden_states=projection.hidden_states,
+            weight=projection.weight,
+            projection=projection.out,
+            blocks=projection.blocks,
+            score_weight_a=projection.score_weight_a,
+            score_weight_b=projection.score_weight_b,
+            scratch_a=projection.scratch_a,
+            scratch_b=projection.scratch_b,
+            eps=projection.eps,
+            qkv_ring=ring.rows,
+            qkv_ring_heads=ring.heads,
+            conv_weights=conv_weights,
+            f_b_weight=f_b_weight,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            # This rank's heads, as the fused verify passes the pool.
+            state_pool=state_pool[:, :num_heads],
+            read_indices=read_indices,
+            query_start_loc=retained_records.query_start_loc,
+            correction=history.correction,
+            retained_key=history.key,
+            retained_decay=history.decay,
+            retained_length=history.length,
+            live_indices=history.live_state_indices,
+            record_slots=history.record_slots,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            draft_token_num=draft_token_num,
+            lower_bound=lower_bound,
+            workspace=workspace,
+        )

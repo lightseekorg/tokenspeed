@@ -17,7 +17,7 @@ The following table lists the parameters for selecting model and tokenizer sourc
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
 | `--tokenizer-mode` | Accepted for compatibility and ignored: the engine always reads the gateway's tokenizer. |
-| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
+| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `futuretensor`, `mooncake`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `futuretensor` and `mooncake` require CUDA (or ROCm/HIP) and NCCL/RCCL 2.29 or newer for multi-rank collective loading. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
 | `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` options, see [Run:ai model streamer options](#run-ai-model-streamer-options) on this page. |
 | `--trust-remote-code` | Allow custom model code from the model repository. `ts serve` forwards this flag to SMG when enabled, allowing its Python chat renderer fallback. Disabled by default on the CLI. |
 | `--revision` | Model branch, tag, or commit. |
@@ -31,6 +31,48 @@ own quantization metadata; the target's override, including an explicit
 `--speculative-draft-model-quantization`. Other HF overrides still apply to
 both models. For a BF16 draft with a quantized target, use a BF16 draft
 checkpoint and `--dtype bfloat16` without selecting draft quantization.
+
+### FutureTensor
+
+Both `futuretensor` and `mooncake` require CUDA (or ROCm/HIP) and load
+safetensors directly to device memory. The model can be a local directory or a
+Hugging Face repo ID. Models with host-resident parameters (such as offloaded
+PLE n-gram tables) must use a CPU-staged format such as `safetensors`.
+
+```bash
+ts serve ./model --load-format futuretensor
+```
+
+For DeepSeek V4.1 Engram tables on GPU, both formats stream each rank's rows
+of the embedding weights and scales into its local shard. Host tables continue
+to load through CPU safetensors slices.
+
+To reuse weights across server restarts with `mooncake`, install
+`tokenspeed-mooncake` (or `mooncake-transfer-engine`), keep a Mooncake master
+and one Store provider per host running (see the
+[FutureTensor README](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-futuretensor/README.md#preload-weights-into-mooncake-store)),
+and preload the checkpoint once before starting the server. Replace `MASTER_IP`
+with the address of the Mooncake master. Keep the Store running and the
+original files accessible; each reader needs the same resolved checkpoint
+directory and access to the preloader's manifest cache. For a Hugging Face repo
+ID, preload the corresponding local snapshot directory.
+
+```bash
+python -m futuretensor.mooncake ./model --master MASTER_IP:50051
+```
+
+```bash
+ts serve ./model --load-format mooncake
+```
+
+For both formats, ranks loading the same full primary checkpoint at startup
+share one read plan over NCCL or RCCL (requires NCCL/RCCL 2.29 or newer and
+identical checkpoint files on every rank): each rank reads its assigned ranges
+into host staging and forwards weights over the communicator. Filtered, stage-specific, and secondary sources, as well as in-place disk
+reloads (`update_weights_from_disk`), load independently per rank. Plain
+`futuretensor` loading does not require Mooncake and lets FutureTensor select
+`URING` (direct I/O) or `MMAP` (for files in memory, mostly in the OS page
+cache, or when `io_uring` is unavailable).
 
 <a id="run-ai-model-streamer-options"></a>
 ### Run:ai model streamer options

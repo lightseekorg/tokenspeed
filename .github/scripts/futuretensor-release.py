@@ -166,7 +166,9 @@ def alias_wheel(
             new_info.internal_attr = info.internal_attr
             new_info.create_system = info.create_system
             archive.writestr(new_info, data)
-            record_lines.append(_record_entry(filename, data))
+            # Wheels can contain explicit ZIP directories, but RECORD lists only files.
+            if not info.is_dir():
+                record_lines.append(_record_entry(filename, data))
         record_path = f"{target_info_name}/RECORD"
         record_data = ("\n".join([*record_lines, f"{record_path},,"]) + "\n").encode()
         date_time = entries[0][0].date_time if entries else (1980, 1, 1, 0, 0, 0)
@@ -288,7 +290,7 @@ def _validate_wheel(path: Path, name: str, version: str) -> str:
     if distribution != normalize(name) or wheel_version != version:
         raise ValueError(f"unexpected wheel filename: {path.name}")
     with zipfile.ZipFile(path) as archive:
-        names = archive.namelist()
+        names = {info.filename for info in archive.infolist() if not info.is_dir()}
         info_name = f"{normalize(name)}-{version}.dist-info"
         if f"{info_name}/METADATA" not in names:
             raise ValueError(f"missing METADATA in {path.name}")
@@ -301,10 +303,11 @@ def _validate_wheel(path: Path, name: str, version: str) -> str:
         if record_name not in names:
             raise ValueError(f"missing RECORD in {path.name}")
         record = archive.read(record_name).decode("utf-8")
-        for line in record.splitlines():
-            filename, _, _ = line.partition(",")
-            if filename and filename not in names:
-                raise ValueError(f"RECORD references missing file {filename}")
+        recorded = {line.partition(",")[0] for line in record.splitlines()}
+        if recorded != names:
+            raise ValueError(
+                f"RECORD mismatch in {path.name}: {sorted(recorded ^ names)}"
+            )
     return tags
 
 

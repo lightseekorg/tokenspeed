@@ -26,9 +26,9 @@ from tokenspeed_kernel.ops.kvcache._triton.huffman import (
     _CAPABILITY,
     _SIGNATURES,
     _STREAM_BYTES,
-    _check,
     _layout,
 )
+from tokenspeed_kernel.ops.kvcache.huffman import _check, _check_host_rows
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 
@@ -260,16 +260,7 @@ def triton_huffman_host(
         raise ValueError("invalid Host slot or tail layout")
     _parents, pack, parts, words = host_slots.shape
     tail = host_tails.shape[1]
-    for host, dtype in ((host_slots, torch.int32), (host_tails, torch.uint8)):
-        if (
-            host.device.type != "cpu"
-            or host.dtype != dtype
-            or not host.numel()
-            or not host.is_pinned()
-            or not host[0].is_contiguous()
-            or host.stride(0) < host[0].numel()
-        ):
-            raise ValueError("expected nonoverlapping pinned Host rows")
+    _check_host_rows(host_slots, host_tails)
     layout = _layout(pages)
     device = pages.device
     width = triton.cdiv(layout.tokens * layout.channels, _STREAM_BYTES)

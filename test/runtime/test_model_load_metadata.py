@@ -20,11 +20,15 @@
 
 """Startup checkpoint metadata remains usable after the source is removed."""
 
+import gc
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -164,6 +168,8 @@ def test_remappable_bootstrap_identifies_loaded_snapshot_with_updater(
     [
         ("auto", "local"),
         ("dummy", "local"),
+        ("futuretensor", "local"),
+        ("mooncake", "local"),
         ("runai_streamer", "local"),
         ("auto", "hub"),
     ],
@@ -173,6 +179,15 @@ def test_disk_reload_keeps_shape_validation_after_initial_source_is_removed(
 ):
     if startup_format == "runai_streamer":
         pytest.importorskip("runai_model_streamer")
+    if startup_format in ("futuretensor", "mooncake"):
+        ft = pytest.importorskip("futuretensor")
+        if not torch.cuda.is_available():
+            pytest.skip("requires FutureTensor and CUDA")
+        if startup_format == "mooncake":
+            # Use the real index and CUDA loader with local storage in place of a Store.
+            monkeypatch.setattr(
+                ft.MooncakeBackend, "for_checkpoint", lambda _: nullcontext()
+            )
     initial = tmp_path / "initial"
     _write_checkpoint(initial, scale=1)
     model_type = _CheckpointLinear
@@ -197,9 +212,25 @@ def test_disk_reload_keeps_shape_validation_after_initial_source_is_removed(
 
         model_type = OfflineAfterLoad
     runner = _startup_runner(initial, startup_format, model_type, monkeypatch)
+    if startup_format in ("futuretensor", "mooncake"):
+        runner.device = "cuda"
     if source_kind == "hub":
         runner.model_config.model_path = "fixture/model"
-    runner.load_model()
+    if startup_format in ("futuretensor", "mooncake"):
+        # Verify unfiltered FutureTensor/Mooncake startup reuses its own index
+        # instead of performing a second header read via safetensors_tensor_shapes.
+        with pytest.MonkeyPatch.context() as startup_mp:
+
+            def forbid_header_reread(*args, **kwargs):
+                raise AssertionError("should reuse FutureTensor checkpoint_shapes()")
+
+            startup_mp.setattr(
+                loader_module, "safetensors_tensor_shapes", forbid_header_reread
+            )
+            runner.load_model()
+        assert runner._disk_reload_shapes == {"weight": (3, 4), "bias": (4,)}
+    else:
+        runner.load_model()
     before = [parameter.detach().clone() for parameter in runner.model.parameters()]
     shutil.rmtree(initial)
 
@@ -224,8 +255,8 @@ def test_disk_reload_keeps_shape_validation_after_initial_source_is_removed(
         UpdateWeightFromDiskReqInput(model_path=str(replacement), load_format="auto")
     )
     assert ok, message
-    assert torch.equal(runner.model.weight, expected["weight"].T)
-    assert torch.equal(runner.model.bias, expected["bias"])
+    assert torch.equal(runner.model.weight.cpu(), expected["weight"].T)
+    assert torch.equal(runner.model.bias.cpu(), expected["bias"])
 
 
 @pytest.mark.parametrize(
@@ -532,3 +563,102 @@ def test_remappable_runai_peer_identifies_streamed_objects(
     # A top-level shard outside the index does not supply these weights.
     save_file({"bias": torch.zeros(4)}, local(source) / "unused.safetensors")
     assert load().peer_checkpoint_id == second.peer_checkpoint_id
+
+
+@pytest.mark.parametrize("startup_format", ["futuretensor", "mooncake"])
+def test_futuretensor_truncated_shard_raises_loader_value_error(
+    tmp_path, monkeypatch, startup_format
+):
+    ft = pytest.importorskip("futuretensor")
+    if not torch.cuda.is_available():
+        pytest.skip("requires FutureTensor and CUDA")
+    if startup_format == "mooncake":
+        monkeypatch.setattr(
+            ft.MooncakeBackend, "for_checkpoint", lambda _: nullcontext()
+        )
+    _write_checkpoint(tmp_path, scale=1)
+    shard = tmp_path / "model.safetensors"
+    shard.write_bytes(shard.read_bytes()[:-1])
+    runner = _startup_runner(tmp_path, startup_format, _CheckpointLinear, monkeypatch)
+    runner.device = "cuda"
+    with pytest.raises(ValueError, match="unreadable safetensors shard"):
+        runner.load_model()
+
+
+def _check_futuretensor_memory_saver_release() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        initial = root / "initial"
+        replacement = root / "replacement"
+        expected_initial = _write_checkpoint(initial, scale=2)
+        expected_replacement = _write_checkpoint(replacement, scale=5)
+
+        with pytest.MonkeyPatch.context() as mp:
+            runner = _startup_runner(initial, "futuretensor", _CheckpointLinear, mp)
+            runner.device = "cuda"
+            runner.server_args.enable_memory_saver = True
+            runner.server_args.weight_memory_policy = "cpu_backup"
+            runner.server_args.kvstore_storage_backend = None
+            runner.server_args.peer_prefix_port = None
+            runner.server_args.model_update_config = None
+            runner.memory_saver_adapter = TorchMemorySaverAdapter.create(
+                True, device="cuda"
+            )
+            runner.load_model()
+            assert torch.equal(runner.model.weight.cpu(), expected_initial["weight"].T)
+            assert torch.equal(runner.model.bias.cpu(), expected_initial["bias"])
+
+            def assert_zero_ordinary_pool() -> None:
+                gc.collect()
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                ordinary = sum(
+                    segment["total_size"]
+                    for segment in torch.cuda.memory_snapshot()
+                    if segment["device"] == torch.cuda.current_device()
+                    and tuple(segment["segment_pool_id"]) == (0, 0)
+                )
+                assert ordinary == 0, ordinary
+
+            for cycle in range(2):
+                weight_ptr = runner.model.weight.data_ptr()
+                bias_ptr = runner.model.bias.data_ptr()
+                expected = expected_initial if cycle == 0 else expected_replacement
+                runner.memory_saver_adapter.pause("weights")
+                assert_zero_ordinary_pool()
+                runner.memory_saver_adapter.resume("weights")
+                assert runner.model.weight.data_ptr() == weight_ptr
+                assert runner.model.bias.data_ptr() == bias_ptr
+                assert torch.equal(runner.model.weight.cpu(), expected["weight"].T)
+                assert torch.equal(runner.model.bias.cpu(), expected["bias"])
+                if cycle == 0:
+                    ok, message = runner.update_weights_from_disk(
+                        UpdateWeightFromDiskReqInput(
+                            model_path=str(replacement),
+                            load_format="futuretensor",
+                        )
+                    )
+                    assert ok, message
+                    assert_zero_ordinary_pool()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_futuretensor_load_and_reload_release_leaves_zero_default_cuda_pool() -> None:
+    pytest.importorskip("futuretensor")
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_model_load_metadata import "
+                "_check_futuretensor_memory_saver_release; "
+                "_check_futuretensor_memory_saver_release()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=120,
+        )

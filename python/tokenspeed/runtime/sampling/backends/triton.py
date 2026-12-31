@@ -395,7 +395,8 @@ class TritonSamplingBackend(SamplingBackend):
         the top-k routes at 128 candidates only, but an eager step whose
         finite top_k all fit in 64 selects 64 (``_select_top_k_top_p_pad``).
         The warmup samples and verifies the padding slot at each count, with
-        and without a vocabulary mask when the server applies one.
+        and without a vocabulary mask when the server applies one. It then
+        samples one gathered row on each route that reads whole rows.
         """
         device = shard.logits.device
         num_tokens_per_req = candidates.shape[1]
@@ -458,6 +459,13 @@ class TritonSamplingBackend(SamplingBackend):
                         candidates,
                         tree=None,
                     )
+            self._warm_whole_row_samples(
+                LogitsProcessorOutput(
+                    next_token_logits=None,
+                    vocab_shard=shard.rows(slice(0, 1)),
+                ),
+                info(None, 1),
+            )
         finally:
             self._sample_route, self._top_k_top_p_pad = saved
 
@@ -506,6 +514,7 @@ class TritonSamplingBackend(SamplingBackend):
             ids,
             values,
             logprob_values,
+            skip_nan=False,
         )
         return ids, values, logprob_values
 
@@ -1259,30 +1268,47 @@ class TritonSamplingBackend(SamplingBackend):
         *,
         tree: TreeVerifyBatch | None,
     ) -> None:
-        """Compile the eager top-k routes during the startup warm-up.
+        """Compile the eager sampling routes during the startup warm-up.
 
         The warm decode and graph capture verify at 128 candidates only. An
         eager step whose finite top_k all fit in 64 selects 64
         (``_select_top_k_top_p_pad``), and the first token after a prefill is
         a one-row ``sample``; both compile their own top-k kernels. Sampling
         and verifying this step's logits at each count, with the same dtype
-        and window as serving, compiles them before serving starts.
+        and window as serving, compiles them before serving starts. The first
+        token's sample on the other routes is ``_warm_whole_row_samples``.
         """
         logits = logits_output.next_token_logits
         saved = (self._sample_route, self._top_k_top_p_pad)
         self._warming_sampling_variants = True
         try:
             self._sample_route = _SAMPLE_ROUTE_GUMBEL_TOP_K
+            first_row = dataclasses.replace(logits_output, next_token_logits=logits[:1])
             for pad in (_TOP_K_TOP_P_SMALL_PAD, _TOP_K_TOP_P_PAD):
                 self._top_k_top_p_pad = pad
-                self.sample(
-                    dataclasses.replace(logits_output, next_token_logits=logits[:1]),
-                    sampling_info[:1],
-                )
+                self.sample(first_row, sampling_info[:1])
                 self.verify(logits_output, sampling_info, candidates, tree=tree)
+            self._warm_whole_row_samples(first_row, sampling_info[:1])
         finally:
             self._sample_route, self._top_k_top_p_pad = saved
             self._warming_sampling_variants = False
+
+    def _warm_whole_row_samples(
+        self, first_row: LogitsProcessorOutput, sampling_info: SamplingBatchInfo
+    ) -> None:
+        """Compile the one-row ``sample`` of the routes without a finite top-k.
+
+        A request's first token is such a sample. With a draft, every decode
+        step verifies instead, so graph capture compiles none of these kernels.
+        The caller restores the sample route.
+        """
+        for route in (
+            _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
+            _SAMPLE_ROUTE_GUMBEL_TOP_P,
+            _SAMPLE_ROUTE_GUMBEL_GENERIC,
+        ):
+            self._sample_route = route
+            self.sample(first_row, sampling_info)
 
     supports_packed_verify = True
     supports_packed_verify_filters = True
