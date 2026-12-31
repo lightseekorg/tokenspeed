@@ -31,8 +31,11 @@
 
 namespace tokenspeed {
 struct HostCopyVictim {
-    std::uint64_t epoch;
+    std::uint64_t epoch{0};
     std::vector<std::pair<std::uint32_t, CacheBlockLocation>> members;
+    std::uint8_t slru_tier{0};
+    // Deepest logical block first (-logical_block_index) under Host SLRU; 0 under LRU.
+    std::int32_t position_rank{0};
 };
 
 struct HostKvDuplicateCandidate {
@@ -54,7 +57,11 @@ void VisitHostKvDuplicateCandidates(const CacheStore& store,
 // HostCopiesBeforeDirty without materializing the full Host pool.
 class HostCopyCursor {
 public:
-    explicit HostCopyCursor(const CacheStore& store, bool disk_clean_only = false);
+    // `auto_record_taken`: when true, yielding a victim immediately records it
+    // as taken for SLRU prefix-closure parent exposure; when false, the caller
+    // must call `NotifyTaken` only for victims it actually accepts (preventing
+    // skipped multi-block members from prematurely exposing their parent).
+    HostCopyCursor(const CacheStore& store, bool disk_clean_only, bool auto_record_taken);
     ~HostCopyCursor();
     HostCopyCursor(const HostCopyCursor&) = delete;
     HostCopyCursor& operator=(const HostCopyCursor&) = delete;
@@ -62,6 +69,16 @@ public:
     HostCopyCursor& operator=(HostCopyCursor&&) noexcept;
 
     std::optional<HostCopyVictim> Next();
+    // Marks a Host entry already taken by the caller (e.g., seeded victims) so
+    // SLRU prefix-closure tracking exposes newly childless Disk-clean parents.
+    void NotifyTaken(std::uint32_t group_id, CacheBlockLocation location);
+    // Registers a newly unpinned Host entry so a live cursor can offer it as a
+    // Disk-clean victim without rebuilding or re-seeding the planner.
+    void NotifyUnpinned(std::uint32_t group_id, CacheBlockLocation location);
+    // Enables live pin checks on queued/streamed victims so a live planner can
+    // skip Host blocks pinned after cursor creation without rebuilding.
+    void EnableLivePinChecks() noexcept;
+    std::size_t ScannedDiskCleanCandidates() const noexcept;
 
 private:
     struct State;

@@ -5774,6 +5774,331 @@ TEST_CASE("DiskTierTest.LruCleaningRepairFallbackDoesNotStarveBehindOlderEntries
             CHECK(repaired);
         }
     }
+    // SLRU repair scan crossing Probationary -> Protected boundary:
+    // place 18,000 non-repairable Probationary KV blocks + 18,000 non-repairable
+    // Protected KV blocks ahead of a dirty Protected ancestor needed by a
+    // Disk-only checkpoint. Resuming by full EvictionRank (slru_tier, epoch)
+    // must advance across the tier boundary and repair the Protected ancestor
+    // instead of cycling inside Probationary.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        limits.max_host_blocks = 256;
+        limits.max_write_host_blocks = 256;
+        limits.max_blocks_per_operation = 64;
+        constexpr int kProbPrompts = 900;  // 900 * 20 = 18,000 Probationary KV blocks
+        constexpr int kProtPrompts = 900;  // 900 * 20 = 18,000 Protected KV blocks
+        // Host capacity must leave 75% Protected cap > 18,000 KV blocks + repair ancestor.
+        const std::int32_t kv_parents = ((kProbPrompts + kProtPrompts) * 20 + 31) / 32;
+        const std::int32_t state_parents = kProbPrompts + kProtPrompts;
+        const std::int32_t host_parents = kv_parents + state_parents + 64;
+        DiskTierCache cache(specs, /*disk_parents=*/64, limits, host_parents);
+        cache.coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        // Populate 18,000 Protected KV entries (older epochs) + 18,000 Probationary
+        // KV entries (newer epochs, so epoch-only resume would jump back into them).
+        for (int i = 0; i < kProtPrompts; ++i) {
+            const auto keys = cache.OnHostOnly(Prompt(20, 300000 + i));
+            cache.coordinator.Host().TouchHostKeys(std::span{keys}.first(20));
+        }
+        // Repairable dirty ancestor promoted into Protected AFTER the 18,000
+        // Protected entries above, so reaching it requires resuming inside tier 1.
+        const auto repair_chain = cache.OnHostOnly(Prompt(2, 970000));  // P0, P1, State1
+        cache.coordinator.Host().TouchHostKeys(std::span{repair_chain}.first(1));
+        REQUIRE(
+            cache.coordinator.GroupPrefixIndex(0).Inspect(cache.host, repair_chain[0])->metadata.eviction.slru_tier ==
+            1u);
+        const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
+        CopyToDisk(cache, tip_keys);
+        cache.EvictFromHost(tip_keys);
+
+        for (int i = 0; i < kProbPrompts; ++i) {
+            cache.OnHostOnly(Prompt(20, 400000 + i));
+        }
+
+        std::int32_t filler_seed = 980000;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            cache.OnHostOnly(Prompt(1, filler_seed++));
+        }
+        REQUIRE_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/8).meets_target);
+
+        // Scan 1 (tick 0) covers 16,384 Probationary entries (backoff 8);
+        // Scan 2 (tick 9) crosses into Protected (backoff 16);
+        // Scan 3 (tick 26) reaches and repairs the Protected ancestor.
+        bool repaired = false;
+        for (int tick = 0; tick < 40 && !repaired; ++tick) {
+            cache.disks.StartCleaning();
+            const auto writes = cache.disks.TakeCommands();
+            if (!writes.empty()) {
+                REQUIRE(writes.size() == 1u);
+                cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+                repaired = cache.coordinator.Disk().ContainsDiskCachedBlock(repair_chain[0]);
+            }
+        }
+        {
+            INFO("SLRU repair scan must resume by full EvictionRank across Probationary -> Protected");
+            CHECK(repaired);
+        }
+    }
+}
+
+TEST_CASE("DiskTierTest.SlruRepairFallbackResumesWithinSingleOversizedDemotionRank") {
+    // Regression test: when a single Protected-cap bulk demotion places
+    // > 2 * 16,384 non-repairable blocks and a trailing dirty repairable
+    // ancestor into ONE Probationary rank (same refresh epoch), both Hybrid and
+    // KV-only fallback scans must:
+    //   1) seek directly past saved tie-breakers in O(log N) and stream entries
+    //      lazily in candidate order (including interior blocks), keeping
+    //      entries visited per tick bounded by kMaxRepairFallbackRawSteps
+    //      instead of re-reading all N entries on every tick; and
+    //   2) resume across multiple chunks within that same rank and eventually
+    //      repair the trailing ancestor.
+    constexpr std::size_t kBudget = 16384u;
+
+    // 1) Hybrid (Full + State): 34,000 (> 2 * 16,384) non-repairable
+    //    Probationary KV blocks preceding a dirty ancestor needed by a
+    //    Disk-only checkpoint in one rank.
+    {
+        const std::vector<CacheGroupSpec> specs{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+            {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        };
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        limits.max_host_blocks = 256;
+        limits.max_write_host_blocks = 256;
+        limits.max_blocks_per_operation = 1;
+        // 5,600 parents * 32 = 179,200 weight; 75% Protected cap = 134,400 weight.
+        constexpr std::int32_t kHostParents = 5600;
+        constexpr int kBulkPrompts = 170;  // 170 * 200 = 34,000 KV blocks (> 2 * 16,384)
+        constexpr int kPagesPerPrompt = 200;
+        constexpr std::size_t kBulkBlocks =
+            static_cast<std::size_t>(kBulkPrompts) * static_cast<std::size_t>(kPagesPerPrompt);
+        DiskTierCache cache(specs, /*disk_parents=*/64, limits, kHostParents);
+        cache.coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        std::vector<CacheKey> bulk_kv_keys;
+        bulk_kv_keys.reserve(kBulkBlocks);
+        for (int i = 0; i < kBulkPrompts; ++i) {
+            const auto keys = cache.OnHostOnly(Prompt(kPagesPerPrompt, 500000 + i));
+            bulk_kv_keys.insert(bulk_kv_keys.end(), keys.begin(), keys.begin() + kPagesPerPrompt);
+        }
+        // Repair chain allocated AFTER all bulk prompts so P0 (logical_block_index = 0)
+        // has a larger lcm_block_id than every bulk prompt's page-0 block and
+        // sorts LAST inside the shared demotion rank.
+        const auto repair_chain = cache.OnHostOnly(Prompt(2, 590000));  // P0, P1, State1
+        const CacheKey& repair_ancestor = repair_chain[0];
+        const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
+        CopyToDisk(cache, tip_keys);
+        cache.EvictFromHost(tip_keys);
+
+        // Promote the 34,000 bulk KV blocks and P0 into Protected (weight 34,001).
+        cache.coordinator.Host().TouchHostKeys(bulk_kv_keys);
+        cache.coordinator.Host().TouchHostKeys(std::span{&repair_ancestor, 1});
+
+        // Fill Protected up to 15 weight below the 134,400 cap with 3,137 newer
+        // State checkpoints (3,137 * 32 = 100,384; total Protected = 134,385).
+        std::vector<CacheKey> filler_states;
+        filler_states.reserve(3137);
+        for (int i = 0; i < 3137; ++i) {
+            const auto keys = cache.OnHostOnly(Prompt(1, 510000 + i));
+            filler_states.push_back(keys.back());
+        }
+        cache.coordinator.Host().TouchHostKeys(filler_states);
+
+        // Promote 1,064 newer State checkpoints (weight 34,048) in ONE
+        // TouchHostKeys call so all 34,000 bulk KV blocks AND P0 are demoted
+        // into ONE single Probationary rank sharing one refresh epoch.
+        std::vector<CacheKey> pusher_states;
+        pusher_states.reserve(1064);
+        for (int i = 0; i < 1064; ++i) {
+            const auto keys = cache.OnHostOnly(Prompt(1, 520000 + i));
+            pusher_states.push_back(keys.back());
+        }
+        cache.coordinator.Host().TouchHostKeys(pusher_states);
+
+        const auto ancestor_snap = cache.coordinator.GroupPrefixIndex(0).Inspect(cache.host, repair_ancestor);
+        REQUIRE(ancestor_snap.has_value());
+        REQUIRE(ancestor_snap->metadata.eviction.slru_tier == 0u);
+        const std::uint64_t demoted_epoch = ancestor_snap->metadata.eviction.last_access_epoch;
+        for (const CacheKey& k : bulk_kv_keys) {
+            const auto snap = cache.coordinator.GroupPrefixIndex(0).Inspect(cache.host, k);
+            REQUIRE(snap.has_value());
+            REQUIRE(snap->metadata.eviction.slru_tier == 0u);
+            REQUIRE(snap->metadata.eviction.last_access_epoch == demoted_epoch);
+        }
+
+        std::int32_t filler_seed = 530000;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            cache.OnHostOnly(Prompt(1, filler_seed++));
+        }
+        REQUIRE_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/8).meets_target);
+
+        // Tick 1 exhausts the 16,384 raw-step budget inside the single demotion
+        // rank without reading all 34,000 entries.
+        cache.disks.StartCleaning();
+        CHECK(cache.disks.TakeCommands().empty());
+        const std::size_t tick1_visited = cache.disks.LastRepairScanEntriesVisited();
+        CHECK(tick1_visited >= kBudget);
+        CHECK(tick1_visited <= kBudget + 2u);
+
+        // Subsequent ticks must seek directly past saved tie-breakers, visiting
+        // at most kBudget + 2 entries per tick and ~N total across all chunks.
+        std::size_t total_visited = tick1_visited;
+        std::size_t active_scan_ticks = 1u;
+        bool repaired = false;
+        for (int tick = 0; tick < 60 && !repaired; ++tick) {
+            cache.disks.StartCleaning();
+            const std::size_t visited = cache.disks.LastRepairScanEntriesVisited();
+            if (visited > 0u) {
+                ++active_scan_ticks;
+                CHECK(visited <= kBudget + 2u);
+                total_visited += visited;
+            }
+            const auto writes = cache.disks.TakeCommands();
+            if (!writes.empty()) {
+                REQUIRE(writes.size() == 1u);
+                cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+                repaired = cache.coordinator.Disk().ContainsDiskCachedBlock(repair_ancestor);
+            }
+        }
+        {
+            // Older unpromoted Probationary KV blocks from filler/pusher states
+            // (3,137 + 1,064 = 4,201) plus the 34,001-entry demotion rank =
+            // 38,202 total entries visited across 3 chunks with zero re-reads.
+            INFO("Hybrid SLRU repair fallback must stream O(budget) per tick across a >2*16,384 demotion rank");
+            CHECK(repaired);
+            CHECK(active_scan_ticks == 3u);
+            CHECK(total_visited <= kBulkBlocks + 4250u);
+        }
+    }
+
+    // 2) KV-only (FullOnly): same single > 2 * 16,384 demotion rank in Phase 2
+    //    fallback (repairable interior ancestor sits under a pinned Disk-clean
+    //    leaf so Phase 1 cannot peel it).
+    {
+        const std::vector<CacheGroupSpec> specs{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+        };
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        limits.max_host_blocks = 256;
+        limits.max_write_host_blocks = 256;
+        limits.max_blocks_per_operation = 1;
+        // 4,400 parents * 32 = 140,800 blocks; 75% Protected cap = 105,600 blocks.
+        constexpr std::int32_t kHostParents = 4400;
+        constexpr int kBulkPrompts = 170;  // 170 * 200 = 34,000 blocks (> 2 * 16,384)
+        constexpr int kPagesPerPrompt = 200;
+        constexpr std::size_t kBulkBlocks =
+            static_cast<std::size_t>(kBulkPrompts) * static_cast<std::size_t>(kPagesPerPrompt);
+        DiskTierCache cache(specs, /*disk_parents=*/64, limits, kHostParents);
+        cache.coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        std::vector<CacheKey> bulk_kv_keys;
+        bulk_kv_keys.reserve(kBulkBlocks);
+        for (int i = 0; i < kBulkPrompts; ++i) {
+            const auto keys = cache.OnHostOnly(Prompt(kPagesPerPrompt, 600000 + i));
+            bulk_kv_keys.insert(bulk_kv_keys.end(), keys.begin(), keys.end());
+        }
+        // Repair chain {P0, P1}: copy P1 to Disk and pin P1 on Host so Phase 1
+        // skips P1 and only Phase 2 can reach dirty interior ancestor P0.
+        const auto repair_chain = cache.OnHostOnly(Prompt(2, 690000));
+        REQUIRE(repair_chain.size() == 2u);
+        const CacheKey& repair_ancestor = repair_chain[0];
+        const CacheKey& repair_tip = repair_chain[1];
+        CopyToDisk(cache, std::span{&repair_tip, 1});
+        CacheBlockRef pin_tip = cache.coordinator.Store().AcquireHostCachedBlock(repair_tip);
+        REQUIRE(pin_tip);
+
+        cache.coordinator.Host().TouchHostKeys(bulk_kv_keys);
+        cache.coordinator.Host().TouchHostKeys(std::span{&repair_ancestor, 1});
+
+        // Fill Protected to exact cap 105,600 (34,001 + 71,599).
+        constexpr std::size_t kFillerBlocks = 71599u;
+        std::vector<CacheKey> filler_keys;
+        filler_keys.reserve(kFillerBlocks);
+        for (int i = 0; i < 358; ++i) {
+            const auto keys = cache.OnHostOnly(Prompt(kPagesPerPrompt, 610000 + i));
+            for (const CacheKey& k : keys) {
+                if (filler_keys.size() < kFillerBlocks) {
+                    filler_keys.push_back(k);
+                }
+            }
+        }
+        REQUIRE(filler_keys.size() == kFillerBlocks);
+        cache.coordinator.Host().TouchHostKeys(filler_keys);
+
+        // Promote 34,001 newer blocks in ONE TouchHostKeys call -> demotes all
+        // 34,000 bulk blocks AND P0 into ONE single Probationary rank.
+        constexpr std::size_t kPusherBlocks = kBulkBlocks + 1u;
+        std::vector<CacheKey> pusher_keys;
+        pusher_keys.reserve(kPusherBlocks);
+        for (int i = 0; i < 171; ++i) {
+            const auto keys = cache.OnHostOnly(Prompt(kPagesPerPrompt, 620000 + i));
+            for (const CacheKey& k : keys) {
+                if (pusher_keys.size() < kPusherBlocks) {
+                    pusher_keys.push_back(k);
+                }
+            }
+        }
+        REQUIRE(pusher_keys.size() == kPusherBlocks);
+        cache.coordinator.Host().TouchHostKeys(pusher_keys);
+
+        const auto ancestor_snap = cache.coordinator.GroupPrefixIndex(0).Inspect(cache.host, repair_ancestor);
+        REQUIRE(ancestor_snap.has_value());
+        REQUIRE(ancestor_snap->metadata.eviction.slru_tier == 0u);
+        const std::uint64_t demoted_epoch = ancestor_snap->metadata.eviction.last_access_epoch;
+        for (const CacheKey& k : bulk_kv_keys) {
+            const auto snap = cache.coordinator.GroupPrefixIndex(0).Inspect(cache.host, k);
+            REQUIRE(snap.has_value());
+            REQUIRE(snap->metadata.eviction.slru_tier == 0u);
+            REQUIRE(snap->metadata.eviction.last_access_epoch == demoted_epoch);
+        }
+
+        std::int32_t filler_seed = 630000;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            cache.OnHostOnly(Prompt(1, filler_seed++));
+        }
+        REQUIRE_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/8).meets_target);
+
+        cache.disks.StartCleaning();
+        CHECK(cache.disks.TakeCommands().empty());
+        const std::size_t tick1_visited = cache.disks.LastRepairScanEntriesVisited();
+        CHECK(tick1_visited >= kBudget);
+        CHECK(tick1_visited <= kBudget + 2u);
+
+        std::size_t total_visited = tick1_visited;
+        std::size_t active_scan_ticks = 1u;
+        bool repaired = false;
+        for (int tick = 0; tick < 60 && !repaired; ++tick) {
+            cache.disks.StartCleaning();
+            const std::size_t visited = cache.disks.LastRepairScanEntriesVisited();
+            if (visited > 0u) {
+                ++active_scan_ticks;
+                CHECK(visited <= kBudget + 2u);
+                total_visited += visited;
+            }
+            const auto writes = cache.disks.TakeCommands();
+            if (!writes.empty()) {
+                REQUIRE(writes.size() == 1u);
+                cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+                repaired = cache.coordinator.Disk().ContainsDiskCachedBlock(repair_ancestor);
+            }
+        }
+        {
+            // 200 older unpromoted leftover blocks from filler/pusher prompts
+            // plus the 34,001-entry demotion rank = 34,201 total entries across
+            // 3 chunks with zero re-reads.
+            INFO("KV-only SLRU repair fallback must stream O(budget) per tick across a >2*16,384 demotion rank");
+            CHECK(repaired);
+            CHECK(active_scan_ticks == 3u);
+            CHECK(total_visited <= kBulkBlocks + 250u);
+        }
+        pin_tip.reset();
+    }
 }
 
 TEST_CASE("DiskTierTest.AcquireHostLandingLargeDiskCleanPoolBenchmark") {

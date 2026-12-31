@@ -31,13 +31,16 @@
 // With Disk, Host placement first reclaims dead entries and usable Device
 // duplicates, then safe Disk-clean copies, before ordinary dirty candidates.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -47,9 +50,11 @@
 #include "cache/coordinator/clean_host_copies.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
+#include "cache/coordinator/flat_hash_map.h"
 #include "cache/coordinator/parent_fit_eviction.h"
 #include "cache/core/block_placement_demand.h"
 #include "cache/core/cache_types.h"
+#include "cache/prefix/boundary_tree.h"
 
 namespace tokenspeed {
 
@@ -78,8 +83,11 @@ public:
           pool_{pool},
           plan_{pool, store.Groups()},
           tier_{tier},
+          host_slru_{tier == CacheTier::kHost && store.UsesSlru()},
+          enforce_host_prefix_closure_{host_slru_ && store.HasPrefixClosedGroups()},
           aging_{history.CheckpointAgingFor(tier)},
-          candidates_{store.Groups(), pool, aging_} {}
+          candidates_{host_slru_ ? CacheEvictionCandidates::ForHostLeaves(store.Groups(), pool, aging_)
+                                 : CacheEvictionCandidates{store.Groups(), pool, aging_}} {}
     virtual ~TierEvictionPlanner() = default;
     TierEvictionPlanner(const TierEvictionPlanner&) = delete;
     TierEvictionPlanner& operator=(const TierEvictionPlanner&) = delete;
@@ -88,8 +96,18 @@ public:
 
     // Counts an entry as gone in the shadow (a victim a caller chose).
     void Seed(std::uint32_t group_id, CacheBlockLocation location) {
-        taken_.insert(location);
-        plan_.Remove(group_id, location);
+        takeLocation(group_id, location, /*record_undo=*/false);
+        if (enforce_host_prefix_closure_) {
+            seeded_locations_.emplace_back(group_id, location);
+            if (copy_cursor_) {
+                copy_cursor_->NotifyTaken(group_id, location);
+            }
+            if (groups_[group_id].Matcher().IsPrefixClosed()) {
+                if (const BoundaryTree::Node* node = groups_[group_id].Index().BoundaryOf(pool_, location)) {
+                    seeded_closed_nodes_.insert(node);
+                }
+            }
+        }
     }
 
     using VictimSkipPredicate = std::function<bool(std::uint32_t group_id, CacheBlockLocation location)>;
@@ -99,6 +117,7 @@ public:
     // ineligible. Must not be followed by another Fit call on the same planner.
     bool FitWhole(std::span<const BlockPlacementDemand> block_demands) {
         _assert(!used_parent_fit_, "FitWhole cannot follow a parent-fit selection on the same planner");
+        _assert(!rolled_back_, "FitWhole cannot follow RollbackVictimsTo on the same planner");
         if (plan_.Fits(block_demands)) {
             return true;
         }
@@ -114,7 +133,7 @@ public:
                     set.members.reserve(entry.num_members);
                     for (std::size_t i = 0; i < entry.num_members; ++i) {
                         const auto& [group_id, location] = outcome.eviction.members[entry.first_member + i];
-                        Seed(group_id, location);
+                        takeLocation(group_id, location, /*record_undo=*/false);
                         set.members.push_back({group_id, location});
                     }
                     victims_.push_back(std::move(set));
@@ -132,54 +151,266 @@ public:
     // Takes victims until the demand fits; false when the tier cannot fund it.
     bool Fit(std::span<const BlockPlacementDemand> block_demands, const VictimSkipPredicate& skip_victim = {}) {
         _assert(!used_parent_fit_, "incremental Fit cannot follow a parent-fit FitWhole");
+        _assert(!rolled_back_, "Fit cannot follow RollbackVictimsTo on the same planner");
         const CacheEvictionCandidates::LocationSet no_request_reclaims{&scratch_};
         return plan_.SelectUntilFits(block_demands, [&] {
             while (const auto copy = nextCopy()) {
+                const std::size_t undo_before = closure_undo_.size();
                 VictimSet set;
                 for (const auto& [group, location] : copy->members) {
                     if (taken_.contains(location)) continue;
-                    Seed(group, location);
+                    takeLocation(group, location, /*record_undo=*/true);
                     set.members.push_back({group, location});
                 }
                 if (set.members.empty()) continue;
                 victims_.push_back(std::move(set));
+                victim_meta_.push_back(VictimMeta{.closure_undo_before = undo_before, .from_copy_cursor = true});
                 return true;
             }
-            while (const auto candidate =
-                       candidates_.Next({}, taken_, no_request_reclaims,
-                                        [&](CacheBlockLocation location) { return taken_.contains(location); })) {
+            if (const auto clean = nextUnlockedClean(skip_victim)) {
+                const std::size_t undo_before = closure_undo_.size();
+                VictimSet set;
+                takeLocation(clean->group_id, clean->location, /*record_undo=*/true);
+                set.members.push_back({clean->group_id, clean->location});
+                victims_.push_back(std::move(set));
+                victim_meta_.push_back(VictimMeta{.closure_undo_before = undo_before, .from_copy_cursor = false});
+                return true;
+            }
+            while (const auto candidate = nextCandidate(no_request_reclaims, skip_victim)) {
                 if (taken_.contains(candidate->location)) continue;
                 if (skip_victim && skip_victim(candidate->group_id, candidate->location)) continue;
+                const std::size_t undo_before = closure_undo_.size();
                 VictimSet set;
                 const auto take = [&](std::uint32_t group_id, CacheBlockLocation location) {
-                    Seed(group_id, location);
+                    takeLocation(group_id, location, /*record_undo=*/true);
                     set.members.push_back({group_id, location});
                 };
-                take(candidate->group_id, candidate->location);
-                // State eviction takes the other unpinned State groups at this boundary.
+                // State eviction takes the other unpinned State groups at this
+                // boundary. Under Host SLRU, defer the boundary until the
+                // highest effective rank among its eligible siblings so a cold
+                // sibling never pulls a Protected sibling ahead of purely cold
+                // candidates.
                 if (store_.GroupIsState(candidate->group_id)) {
                     const auto key = groups_[candidate->group_id].Index().KeyOf(pool_, candidate->location);
+                    const StateEffectiveRank candidate_rank = stateCandidateRank(*candidate);
+                    const std::int32_t aged_distance = activeAgedDistance(*candidate);
+                    bool deferred = false;
+                    std::vector<Member> siblings;
                     store_.ForEachBoundaryKey(*key, /*tail_tokens=*/0, [&](std::size_t i, const CacheKey& sibling_key) {
-                        if (!store_.GroupIsState(i)) return;
+                        if (deferred || groups_[i].Id() == candidate->group_id || !store_.GroupIsState(i)) return;
                         const auto sibling = groups_[i].Index().Inspect(pool_, sibling_key);
-                        if (sibling && !sibling->pinned && !taken_.contains(sibling->location) &&
-                            !(skip_victim && skip_victim(groups_[i].Id(), sibling->location))) {
-                            take(groups_[i].Id(), sibling->location);
+                        if (!sibling || sibling->pinned || taken_.contains(sibling->location) ||
+                            (skip_victim && skip_victim(groups_[i].Id(), sibling->location))) {
+                            return;
                         }
+                        if (host_slru_ &&
+                            effectiveStateRank(sibling->metadata.eviction, aged_distance) > candidate_rank) {
+                            deferred = true;
+                            return;
+                        }
+                        siblings.push_back({groups_[i].Id(), sibling->location});
                     });
+                    if (deferred) continue;
+                    take(candidate->group_id, candidate->location);
+                    for (const Member& sibling : siblings) {
+                        take(sibling.group_id, sibling.location);
+                    }
+                } else {
+                    take(candidate->group_id, candidate->location);
                 }
                 victims_.push_back(std::move(set));
+                victim_meta_.push_back(VictimMeta{.closure_undo_before = undo_before, .from_copy_cursor = false});
                 return true;
             }
             return false;
         });
     }
 
+    // Restores victims appended after `victim_count` (e.g. after a failed
+    // incremental Fit() before calling Minimize()). Must not be followed by Fit().
+    void RollbackVictimsTo(std::size_t victim_count) {
+        _assert(victim_count <= victims_.size(), "rollback target exceeds recorded victims");
+        rolled_back_ = true;
+        for (std::size_t i = victims_.size(); i > victim_count; --i) {
+            for (const Member& m : victims_[i - 1].members) {
+                plan_.Restore(m.group_id, m.location);
+                taken_.Erase(m.location);
+            }
+        }
+        victims_.resize(victim_count);
+        if (victim_meta_.size() > victim_count) {
+            victim_meta_.resize(victim_count);
+        }
+    }
+
+    // Restores victims appended after `victim_count` while keeping shadow
+    // occupancy, taken locations, prefix-closure counters, and candidate
+    // cursors consistent for subsequent Fit() calls. Returns false (falling
+    // back to RollbackVictimsTo) when rolled-back victims came from
+    // HostCopyCursor or aged State checkpoints whose stream state cannot be
+    // rewound in place.
+    bool RollbackVictimsInPlace(std::size_t victim_count) {
+        _assert(!used_parent_fit_, "RollbackVictimsInPlace cannot follow a parent-fit FitWhole");
+        _assert(!rolled_back_, "RollbackVictimsInPlace cannot follow a terminal RollbackVictimsTo");
+        _assert(victim_count <= victims_.size(), "rollback target exceeds recorded victims");
+        if (victim_count == victims_.size()) {
+            return true;
+        }
+        _assert(victim_meta_.size() == victims_.size(), "victim undo metadata must stay aligned with victims");
+        for (std::size_t i = victim_count; i < victims_.size(); ++i) {
+            if (victim_meta_[i].from_copy_cursor) {
+                RollbackVictimsTo(victim_count);
+                return false;
+            }
+            if (aging_.tree != nullptr) {
+                for (const Member& m : victims_[i].members) {
+                    if (store_.GroupIsState(m.group_id)) {
+                        RollbackVictimsTo(victim_count);
+                        return false;
+                    }
+                }
+            }
+        }
+        std::vector<Member> rolled_back_members;
+        for (std::size_t i = victims_.size(); i > victim_count; --i) {
+            const auto& members = victims_[i - 1].members;
+            for (auto it = members.rbegin(); it != members.rend(); ++it) {
+                plan_.Restore(it->group_id, it->location);
+                taken_.Erase(it->location);
+                rolled_back_members.push_back(*it);
+            }
+        }
+        const std::size_t undo_target = victim_meta_[victim_count].closure_undo_before;
+        while (closure_undo_.size() > undo_target) {
+            const ClosureUndo undo = closure_undo_.back();
+            closure_undo_.pop_back();
+            if (undo.decremented_children) {
+                if (std::int32_t* rem = remaining_host_children_.Find(undo.parent)) {
+                    ++(*rem);
+                }
+                unlocked_parents_.Erase(undo.parent);
+            }
+            if (undo.decremented_entries) {
+                if (std::int32_t* rem = remaining_host_entries_.Find(undo.node)) {
+                    ++(*rem);
+                }
+            }
+        }
+        if (!newly_exposed_parents_.empty()) {
+            std::erase_if(newly_exposed_parents_, [&](const BoundaryTree::Node* parent) {
+                return parent == nullptr || effectiveRemainingHostChildren(parent) > 0;
+            });
+        }
+        victims_.resize(victim_count);
+        victim_meta_.resize(victim_count);
+        for (const Member& m : rolled_back_members) {
+            enqueueAvailableBlock(m.group_id, m.location, /*allow_disk_clean_heap=*/true);
+        }
+        return true;
+    }
+
+    // Marks that one or more resident Host entries became pinned after this
+    // planner started so subsequent Fit() calls skip newly pinned entries in
+    // buffered/unlocked/streamed candidates without rebuilding or re-seeding.
+    void NotifyPinned() noexcept {
+        check_live_pins_ = true;
+        if (copy_cursor_) {
+            copy_cursor_->EnableLivePinChecks();
+        }
+    }
+
+    // Registers a Host block whose temporary dependency pin was just released
+    // so subsequent Fit() calls can select it without rebuilding the planner
+    // or replaying prior victims via Seed(). Returns false when a rebuild is
+    // needed to preserve exact priority (e.g., a Device duplicate on a
+    // Disk-enabled pool or an aged State checkpoint).
+    bool NotifyUnpinned(std::uint32_t group_id, CacheBlockLocation location) {
+        _assert(!used_parent_fit_, "NotifyUnpinned cannot follow a parent-fit FitWhole");
+        _assert(!rolled_back_, "NotifyUnpinned cannot follow a terminal RollbackVictimsTo");
+        if (taken_.contains(location)) {
+            return true;
+        }
+        const CacheGroup& group = groups_[group_id];
+        const auto key = group.Index().KeyOf(pool_, location);
+        if (!key) {
+            return true;
+        }
+        const auto entry = group.Index().Inspect(pool_, *key);
+        if (!entry || entry->pinned) {
+            return true;
+        }
+        if (store_.GroupIsState(group_id) && (aging_.tree != nullptr || store_.DiskPool() != nullptr)) {
+            return false;
+        }
+        if (!isShadowClosedLeaf(group_id, location)) {
+            return true;
+        }
+        if (store_.DiskPool() != nullptr) {
+            if (group.Index().Contains(store_.DevicePool(), *key)) {
+                return false;
+            }
+            if (entry->has_disk_peer) {
+                ensureCopyCursor();
+                if (copy_cursor_) {
+                    copy_cursor_->NotifyUnpinned(group_id, location);
+                }
+                return true;
+            }
+        }
+        enqueueCandidate(group, *entry, /*disk_clean_heap=*/false);
+        return true;
+    }
+
     void Minimize(std::span<const BlockPlacementDemand> block_demands) {
-        victims_ = plan_.Minimize(std::move(victims_), block_demands);
+        if (!enforce_host_prefix_closure_) {
+            victims_ = plan_.Minimize(std::move(victims_), block_demands);
+            return;
+        }
+        // Reverse order decides parents before children: never restore a
+        // prefix-closed KV child whose parent stayed evicted (or was pre-seeded
+        // as evicted).
+        FlatHashSet<const BoundaryTree::Node*> evicted_closed_nodes{&scratch_};
+        for (auto it = victims_.rbegin(); it != victims_.rend(); ++it) {
+            if (it->members.empty()) continue;
+            bool parent_evicted = false;
+            for (const Member& m : it->members) {
+                if (!groups_[m.group_id].Matcher().IsPrefixClosed()) continue;
+                const BoundaryTree::Node* node = groups_[m.group_id].Index().BoundaryOf(pool_, m.location);
+                if (node != nullptr && node->parent != nullptr &&
+                    (evicted_closed_nodes.contains(node->parent) || seeded_closed_nodes_.contains(node->parent))) {
+                    parent_evicted = true;
+                    break;
+                }
+            }
+            if (!parent_evicted) {
+                for (const Member& m : it->members) plan_.Restore(m.group_id, m.location);
+                if (plan_.Fits(block_demands)) {
+                    it->members.clear();
+                    continue;
+                }
+                for (const Member& m : it->members) plan_.Remove(m.group_id, m.location);
+            }
+            for (const Member& m : it->members) {
+                if (groups_[m.group_id].Matcher().IsPrefixClosed()) {
+                    if (const BoundaryTree::Node* node = groups_[m.group_id].Index().BoundaryOf(pool_, m.location)) {
+                        evicted_closed_nodes.insert(node);
+                    }
+                }
+            }
+        }
+        std::erase_if(victims_, [](const VictimSet& set) { return set.members.empty(); });
     }
     const std::vector<VictimSet>& Victims() const { return victims_; }
     std::vector<VictimSet> TakeVictims() { return std::move(victims_); }
+    const ShadowOccupancy& Shadow() const noexcept { return plan_.Shadow(); }
+    const CacheEvictionCandidates::LocationSet& TakenLocations() const noexcept { return taken_; }
+    void CopyTakenAndClosureState(CacheEvictionCandidates::LocationSet& out_taken,
+                                  FlatHashMap<const BoundaryTree::Node*, std::int32_t>& out_rem_entries,
+                                  FlatHashMap<const BoundaryTree::Node*, std::int32_t>& out_rem_children) const {
+        out_taken.CopyFrom(taken_);
+        out_rem_entries.CopyFrom(remaining_host_entries_);
+        out_rem_children.CopyFrom(remaining_host_children_);
+    }
     Stats GetStats() const {
         if (used_parent_fit_) {
             return {.group_scans = parent_fit_group_scans_,
@@ -187,7 +418,8 @@ public:
                     .parent_candidates = plan_.TouchedParents()};
         }
         return {.group_scans = candidates_.GroupScans(),
-                .block_candidates = candidates_.ScannedCandidates(),
+                .block_candidates = candidates_.ScannedCandidates() + unlocked_candidates_ +
+                                    (copy_cursor_ ? copy_cursor_->ScannedDiskCleanCandidates() : 0),
                 .parent_candidates = plan_.TouchedParents()};
     }
 
@@ -204,11 +436,259 @@ protected:
     }
 
 private:
+    using StateEffectiveRank = std::tuple<std::uint8_t, std::uint64_t, std::int32_t, std::uint64_t>;
+
+    static StateEffectiveRank stateCandidateRank(const CacheEvictionCandidates::Candidate& candidate) noexcept {
+        return {candidate.slru_tier, candidate.rank_epoch, -candidate.aged_distance, candidate.last_access_epoch};
+    }
+
+    // A sibling's aged distance only affects deferral when `candidate` itself
+    // ranks as aged: if `candidate` is unaged and older than the cutoff, any
+    // same-tier sibling at or above the cutoff already outranks it either way.
+    static std::int32_t activeAgedDistance(const CacheEvictionCandidates::Candidate& candidate) noexcept {
+        return candidate.aged_distance;
+    }
+
+    StateEffectiveRank effectiveStateRank(const PrefixCacheIndex::EvictionMetadata& meta,
+                                          std::int32_t aged_distance) const noexcept {
+        const bool is_aged = aged_distance != 0 && meta.last_access_epoch >= aging_.cutoff_epoch;
+        const std::uint64_t rank_epoch = is_aged ? aging_.cutoff_epoch : meta.last_access_epoch;
+        const std::int32_t effective_distance = is_aged ? aged_distance : 0;
+        return {meta.slru_tier, rank_epoch, -effective_distance, meta.last_access_epoch};
+    }
+
+    static bool candidateAfter(const CacheEvictionCandidates::Candidate& lhs,
+                               const CacheEvictionCandidates::Candidate& rhs) {
+        return CacheEvictionCandidates::Before(rhs, lhs);
+    }
+
+    bool isLocationPinned(std::uint32_t group_id, CacheBlockLocation location) const noexcept {
+        return check_live_pins_ && groups_[group_id].Index().IsLocationPinned(pool_, location);
+    }
+
+    // Exposes a closed-group Host parent whose last Host child just left in the
+    // shadow plan, routing Disk-clean entries ahead of dirty candidates.
+    void unlockClosedParent(const BoundaryTree::Node* parent) {
+        const bool check_disk_clean = store_.DiskPool() != nullptr;
+        store_.ForEachClosedBoundaryKey(*parent, [&](std::size_t g, const CacheKey& key) {
+            const CacheGroup& group = groups_[g];
+            const auto entry = group.Index().Inspect(pool_, key);
+            if (!entry || entry->pinned || taken_.contains(entry->location) || !in_unlocked_.insert(entry->location)) {
+                return;
+            }
+            const PrefixCacheIndex::EvictionCandidate evict_cand{
+                .location = entry->location,
+                .metadata = entry->metadata.eviction,
+            };
+            CacheEvictionCandidates::Candidate candidate = CacheEvictionCandidates::MakeCandidate(group, evict_cand);
+            if (check_disk_clean && entry->has_disk_peer) {
+                unlocked_clean_.push_back(std::move(candidate));
+                std::ranges::push_heap(unlocked_clean_, candidateAfter);
+            } else {
+                unlocked_.push_back(std::move(candidate));
+                std::ranges::push_heap(unlocked_, candidateAfter);
+            }
+            ++unlocked_candidates_;
+        });
+    }
+
+    void drainNewlyExposedParents() {
+        if (newly_exposed_parents_.empty()) {
+            return;
+        }
+        for (const BoundaryTree::Node* parent : newly_exposed_parents_) {
+            if (parent != nullptr && unlocked_parents_.insert(parent)) {
+                unlockClosedParent(parent);
+            }
+        }
+        newly_exposed_parents_.clear();
+    }
+
+    std::int32_t effectiveRemainingHostChildren(const BoundaryTree::Node* node) const {
+        if (node == nullptr) {
+            return 0;
+        }
+        if (const std::int32_t* rem = remaining_host_children_.Find(node)) {
+            return *rem;
+        }
+        return node->children_on_host;
+    }
+
+    bool isShadowClosedLeaf(std::uint32_t group_id, CacheBlockLocation location) const {
+        if (!enforce_host_prefix_closure_ || !groups_[group_id].Matcher().IsPrefixClosed()) {
+            return true;
+        }
+        const BoundaryTree::Node* node = groups_[group_id].Index().BoundaryOf(pool_, location);
+        return node == nullptr || effectiveRemainingHostChildren(node) == 0;
+    }
+
+    void enqueueCandidate(const CacheGroup& group, const PrefixCacheIndex::CachedBlockSnapshot& entry,
+                          bool disk_clean_heap) {
+        if (!in_unlocked_.insert(entry.location)) {
+            return;
+        }
+        const PrefixCacheIndex::EvictionCandidate evict_cand{
+            .location = entry.location,
+            .metadata = entry.metadata.eviction,
+        };
+        CacheEvictionCandidates::Candidate candidate = CacheEvictionCandidates::MakeCandidate(group, evict_cand);
+        if (disk_clean_heap) {
+            unlocked_clean_.push_back(std::move(candidate));
+            std::ranges::push_heap(unlocked_clean_, candidateAfter);
+        } else {
+            unlocked_.push_back(std::move(candidate));
+            std::ranges::push_heap(unlocked_, candidateAfter);
+        }
+        ++unlocked_candidates_;
+    }
+
+    void enqueueAvailableBlock(std::uint32_t group_id, CacheBlockLocation location, bool allow_disk_clean_heap) {
+        if (taken_.contains(location) || !isShadowClosedLeaf(group_id, location)) {
+            return;
+        }
+        const CacheGroup& group = groups_[group_id];
+        const auto key = group.Index().KeyOf(pool_, location);
+        if (!key) {
+            return;
+        }
+        const auto entry = group.Index().Inspect(pool_, *key);
+        if (!entry || entry->pinned) {
+            return;
+        }
+        const bool disk_clean = allow_disk_clean_heap && store_.DiskPool() != nullptr && entry->has_disk_peer;
+        enqueueCandidate(group, *entry, disk_clean);
+    }
+
+    std::optional<CacheEvictionCandidates::Candidate> nextUnlockedClean(const VictimSkipPredicate& skip_victim) {
+        if (!enforce_host_prefix_closure_ && unlocked_clean_.empty()) {
+            return std::nullopt;
+        }
+        drainNewlyExposedParents();
+        while (!unlocked_clean_.empty()) {
+            std::ranges::pop_heap(unlocked_clean_, candidateAfter);
+            const CacheEvictionCandidates::Candidate chosen = unlocked_clean_.back();
+            unlocked_clean_.pop_back();
+            in_unlocked_.Erase(chosen.location);
+            if (taken_.contains(chosen.location) || isLocationPinned(chosen.group_id, chosen.location) ||
+                !isShadowClosedLeaf(chosen.group_id, chosen.location) ||
+                (skip_victim && skip_victim(chosen.group_id, chosen.location))) {
+                continue;
+            }
+            return chosen;
+        }
+        return std::nullopt;
+    }
+
+    void takeLocation(std::uint32_t group_id, CacheBlockLocation location, bool record_undo) {
+        taken_.insert(location);
+        plan_.Remove(group_id, location);
+        if (!enforce_host_prefix_closure_) {
+            return;
+        }
+        const BoundaryTree::Node* node = groups_[group_id].Index().BoundaryOf(pool_, location);
+        if (node == nullptr) {
+            return;
+        }
+        std::int32_t& rem_entries = *remaining_host_entries_.TryEmplace(node, node->Entries(BoundaryTree::kHost)).first;
+        if (rem_entries == 0) {
+            return;
+        }
+        --rem_entries;
+        ClosureUndo undo{.node = node, .decremented_entries = true};
+        if (rem_entries == 0 && node->PendingHostStores() == 0 && node->parent != nullptr && node->parent->OnHost()) {
+            // The node leaves the Host: its parent counts that once. A parent that
+            // was emptied before left its own parent's count then, so this must
+            // not climb past it.
+            const BoundaryTree::Node* parent = node->parent;
+            std::int32_t& rem_children = *remaining_host_children_.TryEmplace(parent, parent->children_on_host).first;
+            if (rem_children > 0) {
+                --rem_children;
+                undo.parent = parent;
+                undo.decremented_children = true;
+                if (rem_children == 0 &&
+                    *remaining_host_entries_.TryEmplace(parent, parent->Entries(BoundaryTree::kHost)).first > 0) {
+                    newly_exposed_parents_.push_back(parent);
+                }
+            }
+        }
+        if (record_undo) {
+            closure_undo_.push_back(undo);
+        }
+    }
+
+    std::optional<CacheEvictionCandidates::Candidate> nextCandidate(
+        const CacheEvictionCandidates::LocationSet& no_request_reclaims, const VictimSkipPredicate& skip_victim) {
+        const auto is_taken = [&](CacheBlockLocation location) { return taken_.contains(location); };
+        if (!enforce_host_prefix_closure_ && unlocked_.empty() && !buffered_candidate_ && !check_live_pins_) {
+            return candidates_.Next({}, taken_, no_request_reclaims, is_taken);
+        }
+        drainNewlyExposedParents();
+        while (true) {
+            if (buffered_candidate_ &&
+                (taken_.contains(buffered_candidate_->location) ||
+                 isLocationPinned(buffered_candidate_->group_id, buffered_candidate_->location) ||
+                 !isShadowClosedLeaf(buffered_candidate_->group_id, buffered_candidate_->location) ||
+                 (skip_victim && skip_victim(buffered_candidate_->group_id, buffered_candidate_->location)))) {
+                buffered_candidate_.reset();
+            }
+            while (!unlocked_.empty() &&
+                   (taken_.contains(unlocked_.front().location) ||
+                    isLocationPinned(unlocked_.front().group_id, unlocked_.front().location) ||
+                    !isShadowClosedLeaf(unlocked_.front().group_id, unlocked_.front().location) ||
+                    (skip_victim && skip_victim(unlocked_.front().group_id, unlocked_.front().location)))) {
+                in_unlocked_.Erase(unlocked_.front().location);
+                std::ranges::pop_heap(unlocked_, candidateAfter);
+                unlocked_.pop_back();
+            }
+            if (!buffered_candidate_) {
+                const PrefixCacheIndex::EvictionRank limit =
+                    unlocked_.empty()
+                        ? PrefixCacheIndex::EvictionRank{.slru_tier = 1,
+                                                         .epoch = std::numeric_limits<std::uint64_t>::max()}
+                        : unlocked_.front().Rank();
+                while (true) {
+                    const auto candidate = candidates_.NextUpToRank(limit, {}, taken_, no_request_reclaims, is_taken);
+                    if (!candidate) {
+                        break;
+                    }
+                    if (taken_.contains(candidate->location) ||
+                        isLocationPinned(candidate->group_id, candidate->location)) {
+                        continue;
+                    }
+                    if (skip_victim && skip_victim(candidate->group_id, candidate->location)) {
+                        continue;
+                    }
+                    buffered_candidate_ = *candidate;
+                    break;
+                }
+            }
+            if (!buffered_candidate_ && unlocked_.empty()) {
+                return std::nullopt;
+            }
+            if (buffered_candidate_ &&
+                (unlocked_.empty() || CacheEvictionCandidates::Before(*buffered_candidate_, unlocked_.front()))) {
+                return std::exchange(buffered_candidate_, std::nullopt);
+            }
+            std::ranges::pop_heap(unlocked_, candidateAfter);
+            const CacheEvictionCandidates::Candidate chosen = unlocked_.back();
+            unlocked_.pop_back();
+            in_unlocked_.Erase(chosen.location);
+            return chosen;
+        }
+    }
+
     void ensureCopyCursor() {
         if (copies_initialized_) return;
         copies_initialized_ = true;
         if (tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr) {
-            copy_cursor_ = std::make_unique<HostCopyCursor>(store_);
+            copy_cursor_ = std::make_unique<HostCopyCursor>(store_, /*disk_clean_only=*/false,
+                                                            /*auto_record_taken=*/true);
+            if (check_live_pins_) {
+                copy_cursor_->EnableLivePinChecks();
+            }
+            for (const auto& [group_id, location] : seeded_locations_) {
+                copy_cursor_->NotifyTaken(group_id, location);
+            }
         }
     }
 
@@ -225,7 +705,18 @@ private:
         if (peeked_copy_.has_value()) {
             auto copy = std::move(peeked_copy_);
             peeked_copy_.reset();
-            return copy;
+            bool any_pinned = false;
+            if (check_live_pins_) {
+                for (const auto& [group_id, location] : copy->members) {
+                    if (isLocationPinned(group_id, location)) {
+                        any_pinned = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_pinned) {
+                return copy;
+            }
         }
         if (!copy_cursor_) return std::nullopt;
         return copy_cursor_->Next();
@@ -236,9 +727,13 @@ private:
     const BlockPool& pool_;
     CacheEvictionPlan plan_;
     CacheTier tier_;
+    bool host_slru_{false};
+    bool enforce_host_prefix_closure_{false};
     CheckpointAging aging_;
     bool copies_initialized_{false};
     bool used_parent_fit_{false};
+    bool rolled_back_{false};
+    bool check_live_pins_{false};
     std::size_t parent_fit_group_scans_{0};
     std::size_t parent_fit_block_candidates_{0};
     std::unique_ptr<HostCopyCursor> copy_cursor_;
@@ -251,6 +746,31 @@ private:
     alignas(std::max_align_t) std::byte scratch_buffer_[kInlineScratchBytes];
     std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_, sizeof(scratch_buffer_)};
     CacheEvictionCandidates::LocationSet taken_{&scratch_};
+    CacheEvictionCandidates::LocationSet in_unlocked_{&scratch_};
+    // Host SLRU prefix-closure state (empty when enforce_host_prefix_closure_ is false).
+    FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_entries_{&scratch_};
+    FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_children_{&scratch_};
+    FlatHashSet<const BoundaryTree::Node*> seeded_closed_nodes_{&scratch_};
+    FlatHashSet<const BoundaryTree::Node*> unlocked_parents_{&scratch_};
+    std::vector<std::pair<std::uint32_t, CacheBlockLocation>> seeded_locations_;
+    std::vector<const BoundaryTree::Node*> newly_exposed_parents_;
+    std::vector<CacheEvictionCandidates::Candidate> unlocked_clean_;
+    std::vector<CacheEvictionCandidates::Candidate> unlocked_;
+    struct ClosureUndo {
+        const BoundaryTree::Node* node{nullptr};
+        const BoundaryTree::Node* parent{nullptr};
+        bool decremented_entries{false};
+        bool decremented_children{false};
+    };
+    struct VictimMeta {
+        std::size_t closure_undo_before{0};
+        bool from_copy_cursor{false};
+    };
+
+    std::size_t unlocked_candidates_{0};
+    std::optional<CacheEvictionCandidates::Candidate> buffered_candidate_;
+    std::vector<ClosureUndo> closure_undo_;
+    std::vector<VictimMeta> victim_meta_;
     std::vector<VictimSet> victims_;
 };
 

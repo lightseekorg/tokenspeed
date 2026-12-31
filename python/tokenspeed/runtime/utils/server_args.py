@@ -1206,6 +1206,7 @@ class ServerArgs:
             )
 
     def validate_prefix_cache_eviction(self) -> None:
+        """Validate prefix-cache eviction flags and tier prerequisites."""
         watermark = self.kv_cache_proactive_eviction_watermark
         fraction = self.kv_cache_proactive_eviction_fraction
         if (watermark is None) != (fraction is None):
@@ -1221,8 +1222,8 @@ class ServerArgs:
             raise ValueError("--kv-cache-proactive-eviction-fraction must be in (0, 1]")
         if watermark is not None and not self.enable_prefix_caching:
             raise ValueError("proactive eviction requires prefix caching")
-        if self.prefix_cache_evict_policy not in ("lru", "gds"):
-            raise ValueError("prefix-cache-evict-policy must be lru or gds")
+        if self.prefix_cache_evict_policy not in ("lru", "slru", "gds"):
+            raise ValueError("prefix-cache-evict-policy must be lru, slru, or gds")
         if self.kvstore_evict_tail_checkpoints_first and (
             self.kvstore_write_policy != "write_back"
             or self.prefix_cache_evict_policy != "lru"
@@ -1251,11 +1252,23 @@ class ServerArgs:
             raise ValueError(
                 "GDS with Disk requires explicit --prefix-cache-gds-disk-read-cost A B"
             )
-        if self.prefix_cache_evict_policy == "lru":
+        if self.prefix_cache_evict_policy in ("lru", "slru"):
             if cost is not None:
                 raise ValueError(
                     "prefix-cache-gds-prefill-cost requires the gds policy"
                 )
+            if self.prefix_cache_evict_policy == "slru":
+                if not self.enable_prefix_caching:
+                    raise ValueError("slru requires prefix caching")
+                if self.shared_l2_config is not None:
+                    raise ValueError(
+                        "--prefix-cache-evict-policy slru is not supported with "
+                        "--shared-l2-config; use lru"
+                    )
+                if self.disable_kvstore:
+                    raise ValueError(
+                        "slru requires a local Host L2 cache (unset --disable-kvstore)"
+                    )
             return
         if not self.enable_prefix_caching:
             raise ValueError("gds requires prefix caching")
@@ -4979,11 +4992,15 @@ class ServerArgs:
         )
         parser.add_argument(
             "--prefix-cache-evict-policy",
-            choices=("lru", "gds"),
+            choices=("lru", "slru", "gds"),
             default=ServerArgs.prefix_cache_evict_policy,
-            help="Prefix-cache retention policy. GDS jointly manages Device and "
-            "Host retention and requires State cache groups, prefix caching and "
-            "explicit prefill cost D E. Disk keeps its existing replacement policy.",
+            help="Prefix-cache retention policy. SLRU applies 2-tier "
+            "probationary/protected eviction to a local Host L2 cache "
+            "(requiring prefix caching and leaving --disable-kvstore unset; "
+            "not supported with --shared-l2-config) while keeping Device L1 "
+            "LRU. GDS jointly manages Device and Host retention and requires "
+            "State cache groups, prefix caching and explicit prefill cost "
+            "D E. Disk keeps its existing replacement policy.",
         )
         parser.add_argument(
             "--prefix-cache-gds-prefill-cost",

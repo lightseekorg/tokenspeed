@@ -190,6 +190,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_coordinator_host_tier.cpp
         tests/cpp/test_cache_coordinator_tails_and_segments.cpp
         tests/cpp/test_cache_coordinator_host_segments.cpp
+        tests/cpp/test_host_slru.cpp
         tests/cpp/test_cache_coordinator_write_back.cpp
         tests/cpp/test_cache_coordinator_retraction_images.cpp
         tests/cpp/test_checkpoint_retention.cpp

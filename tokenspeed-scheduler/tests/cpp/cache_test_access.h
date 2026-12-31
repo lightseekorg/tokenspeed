@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/tier/transfer_manager.h"
 #include "scheduler/kv_cache_events.h"
 #include "utils.h"
 
@@ -123,6 +124,62 @@ struct CacheCoordinatorTestAccess {
         return coordinator.store_.Boundaries();
     }
 
+    // Drops what BoundaryTree remembers of the Host prefixes that
+    // write-through drains walked (verified prefixes and gap jumps).
+    static void ForgetHostClosedWalks(CacheCoordinator& coordinator) {
+        coordinator.store_.Boundaries().host_closed_walks_.reset();
+    }
+
+    // The Host rows of prefix-closed groups at a boundary with no link to the
+    // page before it. Host SLRU takes such a boundary for the end of a chain.
+    static std::vector<std::string> UnlinkedHostRows(const CacheCoordinator& coordinator) {
+        std::vector<std::string> unlinked;
+        const CacheStore& store = coordinator.Store();
+        for (const CacheGroup& group : store.Groups()) {
+            if (!group.Matcher().IsPrefixClosed()) {
+                continue;
+            }
+            group.Index().ForEachEntryWithBoundary(
+                *store.HostPool(),
+                [&](const CacheKey&, const PrefixCacheIndex::CachedBlockSnapshot&, const BoundaryTree::Node* node) {
+                    const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : store.PrefixGranularity();
+                    if (node->boundary_tokens == 0 || (node->parent == nullptr && node->boundary_tokens > span)) {
+                        unlinked.push_back("Host group " + std::to_string(group.Id()) + " holds " +
+                                           node->hash.ToString() + ", which has no link to the page before it");
+                    }
+                });
+        }
+        return unlinked;
+    }
+
+    static std::size_t LastHostUnitPlannerBuilds(const CacheCoordinator& coordinator) noexcept {
+        return coordinator.Host().last_unit_planner_builds_;
+    }
+
+    static std::size_t LastHostUnitPlannerSeeds(const CacheCoordinator& coordinator) noexcept {
+        return coordinator.Host().last_unit_planner_seeds_;
+    }
+
+    static std::size_t LastHostUnitAncestorPinWalks(const CacheCoordinator& coordinator) noexcept {
+        return coordinator.Host().last_unit_ancestor_pin_walks_;
+    }
+
+    static std::size_t LastHostUnitVictimCandidates(const CacheCoordinator& coordinator) noexcept {
+        return coordinator.Host().last_unit_victim_candidates_;
+    }
+
+    static std::size_t LastHostUnitFitCalls(const CacheCoordinator& coordinator) noexcept {
+        return coordinator.Host().last_unit_fit_calls_;
+    }
+
+    static std::size_t LastPureKvLeafBuilds(const CacheCoordinator& coordinator) noexcept {
+        return coordinator.Host().last_pure_kv_leaf_builds_;
+    }
+
+    static std::size_t LastPureKvLeafKeyInspections(const CacheCoordinator& coordinator) noexcept {
+        return coordinator.Host().last_pure_kv_leaf_key_inspections_;
+    }
+
     using BoundaryRouteRefreshStats = CacheCoordinator::BoundaryRouteRefreshStats;
     static std::vector<ContentHash> RefreshBoundaryRoutesWithStats(CacheCoordinator& coordinator, bool disk_enabled,
                                                                    BoundaryRouteRefreshStats& stats) {
@@ -148,6 +205,7 @@ struct CacheCoordinatorTestAccess {
             std::array<std::int32_t, kNumCacheTiers> state{};
             std::array<std::int32_t, kNumCacheTiers> closed{};
             std::int32_t pairs{0};
+            std::uint8_t host_state_slru_tier{0};
             std::uint64_t host_state_epoch{0};
             bool host_state_all_demoted{true};
             bool host_state_all_on_disk{true};
@@ -176,8 +234,13 @@ struct CacheCoordinatorTestAccess {
                             ++counts.pairs;
                         }
                         if (tier == BoundaryTree::kHost && state) {
-                            counts.host_state_epoch =
-                                std::max(counts.host_state_epoch, snap.metadata.eviction.last_access_epoch);
+                            const std::uint8_t entry_tier = snap.metadata.eviction.slru_tier;
+                            const std::uint64_t entry_epoch = snap.metadata.eviction.last_access_epoch;
+                            if (entry_tier > counts.host_state_slru_tier ||
+                                (entry_tier == counts.host_state_slru_tier && entry_epoch > counts.host_state_epoch)) {
+                                counts.host_state_slru_tier = entry_tier;
+                                counts.host_state_epoch = entry_epoch;
+                            }
                             counts.host_state_all_demoted = counts.host_state_all_demoted && snap.metadata.demoted;
                             const bool on_disk = pools[BoundaryTree::kDisk] != nullptr &&
                                                  index.Contains(*pools[BoundaryTree::kDisk], key);
@@ -325,7 +388,8 @@ struct CacheCoordinatorTestAccess {
                                 node, BoundaryTree::HostStateKey{.state_epoch = counts.host_state_epoch,
                                                                  .boundary_tokens = node->boundary_tokens,
                                                                  .first_lcm_block_id = first_loc.lcm_block_id,
-                                                                 .first_slot_index = first_loc.slot_index});
+                                                                 .first_slot_index = first_loc.slot_index,
+                                                                 .slru_tier = counts.host_state_slru_tier});
                         }
                     } else if (node->IsHostStateSuspended()) {
                         mismatches.push_back("Host State node without members is suspended on " +
@@ -444,7 +508,8 @@ struct CacheCoordinatorTestAccess {
                     std::unordered_set<const BoundaryTree::Node*> seen_aged;
                     for (const auto& [akey, node] : tree.RankedAgedHostStateBucket(bucket)) {
                         const auto it = expected_aged.find(node);
-                        if (it == expected_aged.end() || -akey.neg_aged_distance != it->second.first ||
+                        if (it == expected_aged.end() || akey.slru_tier != it->second.second.slru_tier ||
+                            -akey.neg_aged_distance != it->second.first ||
                             akey.state_epoch != it->second.second.state_epoch ||
                             akey.boundary_tokens != it->second.second.boundary_tokens ||
                             akey.first_lcm_block_id != it->second.second.first_lcm_block_id ||
@@ -708,6 +773,16 @@ struct KvEventPrefixViewTestAccess {
                                                 ApplyStats& stats) {
         stats = {};
         return view.applyMutationsImpl<true>(mutations, &stats);
+    }
+};
+
+struct TierTransferManagerTestAccess {
+    static void SetNextOperation(TierTransferManager& manager, std::uint64_t value) { manager.next_op_id_ = value; }
+    static std::size_t LastPendingStoreBoundaryVisits(const TierTransferManager& manager) {
+        return manager.last_pending_store_boundary_visits_;
+    }
+    static std::size_t LastPendingStorePinAcquisitions(const TierTransferManager& manager) {
+        return manager.last_pending_store_pin_acquisitions_;
     }
 };
 

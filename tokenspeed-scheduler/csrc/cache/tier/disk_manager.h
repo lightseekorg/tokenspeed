@@ -27,6 +27,7 @@
 #include <span>
 #include <vector>
 
+#include "cache/coordinator/cleaning_branch.h"
 #include "cache/coordinator/recovery_metadata.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
@@ -117,6 +118,7 @@ public:
     std::vector<const CacheBlockRef*> HeldDiskBlockRefs() const;
     std::size_t NumQueuedCleanings() const { return 0; }
     std::uint64_t WrittenBlocks() const { return written_blocks_; }
+    std::size_t LastRepairScanEntriesVisited() const noexcept { return last_repair_scan_entries_visited_; }
     std::uint64_t ReadBlocks() const { return read_blocks_; }
     std::uint64_t FailedReads() const { return failed_reads_; }
     std::uint64_t FailedWrites() const { return failed_writes_; }
@@ -184,10 +186,12 @@ private:
     std::uint32_t consecutive_empty_wakeups_{0};
     std::uint32_t idle_scan_backoff_ticks_{0};
     CleaningWakeState last_empty_scan_wake_{};
-    // Epoch cursor for bounded multi-tick fallback repair scans: resumes
-    // strictly after this epoch on the next probe until wrap-around so newer
-    // repairable ancestors behind thousands of clean entries are never starved.
-    std::optional<std::uint64_t> repair_scan_resume_epoch_;
+    // Cursor for bounded multi-tick fallback repair scans: resumes strictly
+    // after the last completed (slru_tier, epoch) rank, or within the first
+    // rank after its last consumed candidate when a single rank fills the
+    // budget, until wrap-around.
+    std::optional<RepairScanResumeCursor> repair_scan_resume_cursor_;
+    std::size_t last_repair_scan_entries_visited_{0};
     std::uint64_t idle_scan_skips_{0};
     std::uint64_t dropped_cleanings_{0};
 };

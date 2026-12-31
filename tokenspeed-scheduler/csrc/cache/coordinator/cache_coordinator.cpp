@@ -724,6 +724,18 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
         // A continuing decode has no prefix to acquire. A partial tail can
         // still have its own matches even when the full-page range is empty.
         if (!probe.per_group[i].hits.empty()) {
+            if constexpr (Tier == CacheTier::kHost) {
+                if (store_.UsesSlru() && !GroupIsState(i)) {
+                    PrefixCacheIndex& index = store_.Groups()[i].Index();
+                    for (std::size_t j = 0; j < probe.per_group[i].hits.size(); ++j) {
+                        if (probe.per_group[i].hits[j] != 0) {
+                            index.SetLogicalBlockIndexIfMissing(
+                                pool, group_keys[i][static_cast<std::size_t>(begin_block) + j],
+                                begin_block + static_cast<std::int32_t>(j));
+                        }
+                    }
+                }
+            }
             out.per_group[i] = store_.Groups()[i].Index().AcquireMatchedAndTouch(
                 pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch),
                 refresh);
@@ -732,6 +744,18 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
             }
         }
         if (probe.tail && !probe.tail->group_keys[i].empty()) {
+            if constexpr (Tier == CacheTier::kHost) {
+                if (store_.UsesSlru() && !GroupIsState(i)) {
+                    PrefixCacheIndex& index = store_.Groups()[i].Index();
+                    const std::int32_t tail_base = probe.full_page_tokens / store_.Geometry()[i].BlockGranularity();
+                    for (std::size_t j = 0; j < probe.tail->per_group[i].hits.size(); ++j) {
+                        if (probe.tail->per_group[i].hits[j] != 0) {
+                            index.SetLogicalBlockIndexIfMissing(pool, probe.tail->group_keys[i][j],
+                                                                tail_base + static_cast<std::int32_t>(j));
+                        }
+                    }
+                }
+            }
             // The tail's blocks follow the full pages in the same table.
             PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatchedAndTouch(
                 pool, probe.tail->group_keys[i], /*begin_block=*/0, probe.tail->per_group[i], access_epoch,
@@ -811,7 +835,8 @@ CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& p
                                                           access_epoch, SessionForAccess(access_epoch));
             if (store_.HostPool() != nullptr) {
                 store_.Groups()[i].Index().TouchExisting(*store_.HostPool(), probe.state_at_prompt_end->group_keys[i],
-                                                         match.blocks, access_epoch, SessionForAccess(access_epoch));
+                                                         match.blocks, access_epoch, SessionForAccess(access_epoch),
+                                                         /*promote_slru=*/true);
             }
             out.state_at_prompt_end[i] = std::move(match.blocks.front());
             if (BoundaryTree::Node* node = store_.Boundaries().Find(probe.state_at_prompt_end->hash)) {
@@ -900,7 +925,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportListing(const PrefixProbe
         FatalCheck(static_cast<bool>(block), "a listed page is still indexed when it is exported");
         index.RecordUseExisting(*pool, page.key);
         index.TouchExisting(*pool, std::span{&page.key, 1}, std::span{&block, 1}, access_epoch,
-                            SessionForAccess(access_epoch));
+                            SessionForAccess(access_epoch), /*promote_slru=*/true);
         out.blocks.push_back(
             ExportedBlock{.key = page.key, .slot = page.slot, .tier = page.tier, .block = std::move(block)});
     }
@@ -1232,7 +1257,8 @@ void CacheCoordinator::cacheBlocksForGroup(std::size_t group_index, std::span<Ca
         return;
     }
     if (store_.HostPool() != nullptr) {
-        store_.Groups()[group_index].Index().TouchExisting(*store_.HostPool(), keys, blocks, access_epoch, session);
+        store_.Groups()[group_index].Index().TouchExisting(*store_.HostPool(), keys, blocks, access_epoch, session,
+                                                           /*promote_slru=*/false);
     }
     for (auto& [key, block_ref] : newly_cached) {
         if (store_.MutationSink()) {

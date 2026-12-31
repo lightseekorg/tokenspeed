@@ -25,6 +25,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -472,6 +474,18 @@ std::vector<CacheKey> CacheStore::KeysForGroup(std::span<const std::string> cont
     return keys;
 }
 
+std::int32_t CacheStore::NumClosedBoundaryKeys(std::int32_t tail_tokens) const {
+    _assert(tail_tokens >= 0 && tail_tokens < prefix_granularity_, "a tail lies strictly inside a prefix page");
+    std::int64_t total = 0;
+    for (const std::size_t i : metadata_.routing_history_groups) {
+        const auto group = static_cast<std::int32_t>(i);
+        total += tail_tokens > 0 ? TailBlocksFor(group, tail_tokens) - FirstTailBlockNeeded(group, tail_tokens)
+                                 : BlocksPerBoundary(group);
+    }
+    _assert(total <= std::numeric_limits<std::int32_t>::max(), "closed boundary key count overflows int32");
+    return static_cast<std::int32_t>(total);
+}
+
 std::int32_t CacheStore::NumBoundaryKeys(std::int32_t tail_tokens) const {
     _assert(tail_tokens >= 0 && tail_tokens < prefix_granularity_, "a tail lies strictly inside a prefix page");
     std::int32_t total = 0;
@@ -521,6 +535,214 @@ std::vector<CacheKey> CacheStore::ExpandPrefixKeys(std::span<const std::string> 
         keys.insert(keys.end(), std::make_move_iterator(group_keys.begin()), std::make_move_iterator(group_keys.end()));
     }
     return keys;
+}
+
+namespace {
+
+std::int64_t SlruProtectedShare(std::int64_t total) noexcept {
+    constexpr std::int64_t kNum = PrefixCacheEvictionConfig::kSlruProtectedNumerator;
+    constexpr std::int64_t kDen = PrefixCacheEvictionConfig::kSlruProtectedDenominator;
+    return (total / kDen) * kNum + ((total % kDen) * kNum) / kDen;
+}
+
+}  // namespace
+
+void CacheStore::ConfigureEviction(PrefixCacheEvictionConfig config) {
+    _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
+    config.Validate();
+    if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
+        throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
+    if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
+        throw std::invalid_argument(
+            "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
+    if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+        (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
+        throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
+    if (config.policy == PrefixCacheEvictionConfig::Policy::kSlru && host_pool_ == nullptr)
+        throw std::invalid_argument("SLRU eviction requires a Host L2 pool");
+    _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
+            "GDS requires at least one State cache group");
+    const bool next_slru = config.policy == PrefixCacheEvictionConfig::Policy::kSlru;
+    if (UsesSlru() || next_slru) {
+        _assert(host_pool_ != nullptr, "Host SLRU requires a Host pool");
+        for (const CacheGroup& group : groups_) {
+            _assert(group.Index().NumEntries(*host_pool_) == 0,
+                    "configure or disable Host SLRU on an empty Host cache");
+        }
+    }
+    eviction_config_ = std::move(config);
+    checkpoints_.SetGdsEnabled(UsesGds());
+    boundary_tree_.SetGdsEnabled(UsesGds());
+    disableHostSlru();
+    if (UsesSlru()) {
+        configureHostSlru();
+    }
+}
+
+void CacheStore::disableHostSlru() {
+    boundary_tree_.SetHostLeafObserver({});
+    boundary_tree_.ClearHostClosedWalks();
+    slru_pool_budget_ = {};
+    if (host_pool_ == nullptr) {
+        return;
+    }
+    for (CacheGroup& group : groups_) {
+        group.Index().DisableSlru(*host_pool_);
+    }
+}
+
+void CacheStore::configureHostSlru() {
+    _assert(host_pool_ != nullptr, "Host SLRU requires a Host pool");
+    slru_pool_budget_ = {};
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+        if (!groups_[i].Spec().replayable) {
+            slru_pool_budget_.cached_groups.push_back(i);
+        }
+    }
+    if (slru_pool_budget_.cached_groups.empty()) {
+        return;
+    }
+    const std::int64_t num_parents = host_pool_->NumLcmBlocks();
+    if (HasPrefixClosedGroups()) {
+        boundary_tree_.SetHostLeafObserver([this](const BoundaryTree::Node& node, bool is_host_leaf) {
+            ForEachClosedBoundaryKey(node, [&](std::size_t g, const CacheKey& key) {
+                groups_[g].Index().OnHostLeafStatusChanged(*host_pool_, key, is_host_leaf);
+            });
+        });
+    }
+    const auto slru_tie_ranking = [&](std::size_t g) {
+        return PrefixCacheIndex::SlruTieRanking{
+            .closed = groups_[g].Matcher().IsPrefixClosed(),
+            .sink_blocks = groups_[g].Allocator().KeptHeadBlocks(),
+            .has_sink = groups_[g].Spec().sink_tokens > 0,
+        };
+    };
+    // Maintain the full-tier tie-order index only where needed: Disk repair
+    // scans read interior closed blocks, and non-closed groups (sliding-window
+    // and State) stream candidates lazily during normal Host placement. Prefix-
+    // closed groups without Disk already stream via host_leaf_order, so
+    // skipping tie_order avoids extra map maintenance on every prefix hit.
+    const auto should_track_tie_order = [&](std::size_t g) {
+        return disk_pool_ != nullptr || !groups_[g].Matcher().IsPrefixClosed();
+    };
+    // Stream Disk-backed non-closed entries lazily in HostCopyOlder order:
+    // sliding-window groups always, and a lone State group (no multi-State
+    // sibling cascade needed; multi-State groups stay on the max-sibling-rank
+    // path).
+    const auto should_track_disk_clean_all = [&](std::size_t g) {
+        if (disk_pool_ == nullptr || groups_[g].Matcher().IsPrefixClosed()) {
+            return false;
+        }
+        return !GroupIsState(g) || NumStateGroups() == 1;
+    };
+    if (slru_pool_budget_.cached_groups.size() == 1) {
+        const std::size_t g = slru_pool_budget_.cached_groups[0];
+        const std::int64_t total_blocks = num_parents * std::int64_t{host_pool_->Packing(groups_[g].Id())};
+        groups_[g].Index().EnableSlru(*host_pool_, SlruProtectedShare(total_blocks), slru_tie_ranking(g),
+                                      should_track_tie_order(g), should_track_disk_clean_all(g));
+        return;
+    }
+    // Pool-wide 75% Protected cap across multiple cached groups sharing one
+    // Host BlockPool: normalize each block to its exact LCM-parent fraction.
+    const std::int64_t max_lcm = num_parents > 0 ? std::numeric_limits<std::int64_t>::max() / num_parents
+                                                 : std::numeric_limits<std::int64_t>::max();
+    std::int64_t common_packing = 1;
+    bool exact_lcm = true;
+    for (const std::size_t g : slru_pool_budget_.cached_groups) {
+        const std::int64_t packing = host_pool_->Packing(groups_[g].Id());
+        const std::int64_t reduced = packing / std::gcd(common_packing, packing);
+        if (common_packing > max_lcm / reduced) {
+            exact_lcm = false;
+            break;
+        }
+        common_packing *= reduced;
+    }
+    slru_pool_budget_.group_weights.assign(groups_.size(), 0);
+    if (exact_lcm) {
+        for (const std::size_t g : slru_pool_budget_.cached_groups) {
+            slru_pool_budget_.group_weights[g] = common_packing / host_pool_->Packing(groups_[g].Id());
+        }
+        slru_pool_budget_.max_protected_weight = SlruProtectedShare(num_parents * common_packing);
+    } else {
+        constexpr std::int64_t kFallbackScale = std::int64_t{1} << 20;
+        const std::int64_t scale = std::min(kFallbackScale, max_lcm);
+        for (const std::size_t g : slru_pool_budget_.cached_groups) {
+            slru_pool_budget_.group_weights[g] =
+                std::max<std::int64_t>(1, scale / host_pool_->Packing(groups_[g].Id()));
+        }
+        slru_pool_budget_.max_protected_weight = SlruProtectedShare(num_parents * scale);
+    }
+    for (const std::size_t g : slru_pool_budget_.cached_groups) {
+        groups_[g].Index().EnableSlruWithPoolBudget(
+            *host_pool_, [this, g](std::uint64_t refresh_epoch) { return reserveHostSlruProtected(g, refresh_epoch); },
+            slru_tie_ranking(g), should_track_tie_order(g), should_track_disk_clean_all(g));
+    }
+}
+
+bool CacheStore::reserveHostSlruProtected(std::size_t group_index, std::uint64_t refresh_epoch) {
+    const std::int64_t needed = slru_pool_budget_.group_weights[group_index];
+    if (needed <= 0 || needed > slru_pool_budget_.max_protected_weight) {
+        return false;
+    }
+    std::int64_t current = 0;
+    for (const std::size_t g : slru_pool_budget_.cached_groups) {
+        current += groups_[g].Index().SlruProtectedCount(*host_pool_) * slru_pool_budget_.group_weights[g];
+    }
+    const std::int64_t max_current = slru_pool_budget_.max_protected_weight - needed;
+    if (current <= max_current) {
+        return true;
+    }
+    // Select enough unpinned Protected weight before committing any demotion
+    // so a failed reservation leaves Protected entries untouched. Compare
+    // (epoch, -depth_tokens, -page_offset, group_index) across groups so equal
+    // epochs demote deepest blocks first across the shared pool.
+    const std::size_t num_cached = slru_pool_budget_.cached_groups.size();
+    std::vector<PrefixCacheIndex::ProtectedDemotionCursor> cursors(num_cached);
+    std::vector<std::optional<PrefixCacheIndex::ProtectedDemotionCandidate>> heads(num_cached);
+    std::vector<std::size_t> demotions_per_group(num_cached, 0);
+    for (std::size_t idx = 0; idx < num_cached; ++idx) {
+        const std::size_t g = slru_pool_budget_.cached_groups[idx];
+        heads[idx] = groups_[g].Index().NextEvictableProtected(*host_pool_, cursors[idx]);
+    }
+    const auto demotion_rank = [&](std::size_t g, const PrefixCacheIndex::ProtectedDemotionCandidate& candidate) {
+        const std::int32_t block_gran = groups_[g].Spec().block_granularity;
+        const std::int32_t gran = block_gran > 0 ? block_gran : prefix_granularity_;
+        const std::int64_t neg_depth_tokens =
+            candidate.logical_block_index >= 0
+                ? -(static_cast<std::int64_t>(candidate.logical_block_index) + 1) * static_cast<std::int64_t>(gran)
+                : std::int64_t{1};
+        const std::int32_t neg_page_offset = candidate.page_offset >= 0 ? -candidate.page_offset : 1;
+        return std::tuple{candidate.last_access_epoch, neg_depth_tokens, neg_page_offset, g};
+    };
+    while (current > max_current) {
+        std::optional<std::size_t> best_idx;
+        for (std::size_t idx = 0; idx < num_cached; ++idx) {
+            if (!heads[idx]) {
+                continue;
+            }
+            if (!best_idx || demotion_rank(slru_pool_budget_.cached_groups[idx], *heads[idx]) <
+                                 demotion_rank(slru_pool_budget_.cached_groups[*best_idx], *heads[*best_idx])) {
+                best_idx = idx;
+            }
+        }
+        if (!best_idx) {
+            return false;
+        }
+        const std::size_t g = slru_pool_budget_.cached_groups[*best_idx];
+        ++demotions_per_group[*best_idx];
+        current -= slru_pool_budget_.group_weights[g];
+        if (current > max_current) {
+            heads[*best_idx] = groups_[g].Index().NextEvictableProtected(*host_pool_, cursors[*best_idx]);
+        }
+    }
+    for (std::size_t idx = 0; idx < num_cached; ++idx) {
+        const std::size_t g = slru_pool_budget_.cached_groups[idx];
+        for (std::size_t count = 0; count < demotions_per_group[idx]; ++count) {
+            FatalCheck(groups_[g].Index().DemoteOldestProtected(*host_pool_, refresh_epoch),
+                       "selected SLRU Protected entry disappeared before demotion");
+        }
+    }
+    return true;
 }
 
 void CacheStore::SetMutationSink(CacheMutationSink sink) {

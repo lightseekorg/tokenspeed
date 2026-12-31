@@ -98,8 +98,12 @@ inline ParentFitOutcome PlanParentFitEviction(
     _assert(request_reclaim_locations.size() == request_reclaim_candidates.size(),
             "every request reclaim location has its candidate");
 
-    // Spill slots have no prefix keys to enumerate by parent.
-    if (pool.HostTails()) return {.status = ParentFitStatus::kIneligible};
+    // Spill slots have no prefix keys to enumerate by parent. Host SLRU orders
+    // by (slru_tier, epoch) and enforces prefix-tree leaf closure during block
+    // placement, so run the TierEvictionPlanner walk directly.
+    if (pool.HostTails() || (store.UsesSlru() && &pool == store.HostPool())) {
+        return {.status = ParentFitStatus::kIneligible};
+    }
 
     ShadowOccupancy shadow{pool, groups};
     ParentFitEviction result;

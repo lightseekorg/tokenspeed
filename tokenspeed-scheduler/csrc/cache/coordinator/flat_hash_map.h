@@ -170,6 +170,11 @@ public:
         size_ = 0;
     }
 
+    void CopyFrom(const FlatHashMap& other) {
+        slots_.assign(other.slots_.begin(), other.slots_.end());
+        size_ = other.size_;
+    }
+
     std::size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return size_ == 0; }
 
@@ -221,6 +226,7 @@ public:
     bool contains(const Key& key) const { return keys_.contains(key); }
     bool Erase(const Key& key) { return keys_.Erase(key); }
     void clear() { keys_.clear(); }
+    void CopyFrom(const FlatHashSet& other) { keys_.CopyFrom(other.keys_); }
     std::size_t size() const noexcept { return keys_.size(); }
     bool empty() const noexcept { return keys_.empty(); }
 

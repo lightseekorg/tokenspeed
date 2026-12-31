@@ -56,6 +56,7 @@ public:
     std::span<const std::int64_t> HolesByBucket(std::size_t group_index) const {
         return shadow_.HolesByBucket(group_index);
     }
+    const ShadowOccupancy& Shadow() const noexcept { return shadow_; }
 
     template <typename SelectNext>
     bool SelectUntilFits(std::span<const BlockPlacementDemand> block_demands, SelectNext&& select_next) const {

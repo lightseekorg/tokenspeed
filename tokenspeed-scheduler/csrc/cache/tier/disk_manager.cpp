@@ -151,7 +151,7 @@ void DiskTransferManager::resetIdleScanBackoff() noexcept {
     consecutive_empty_scans_ = 0;
     consecutive_empty_wakeups_ = 0;
     idle_scan_backoff_ticks_ = 0;
-    repair_scan_resume_epoch_.reset();
+    repair_scan_resume_cursor_.reset();
 }
 
 std::uint64_t DiskTransferManager::nextId() {
@@ -310,6 +310,7 @@ void DiskTransferManager::Disable() {
 }
 
 void DiskTransferManager::StartCleaning() {
+    last_repair_scan_entries_visited_ = 0;
     if (disabled_) return;
     if (write_backoff_ticks_remaining_ > 0) {
         --write_backoff_ticks_remaining_;
@@ -342,7 +343,7 @@ void DiskTransferManager::StartCleaning() {
     if (idle_scan_backoff_ticks_ > 0) {
         if (consecutive_empty_wakeups_ < kMaxImmediateEmptyWakeups && cleaningWakeStateChanged()) {
             idle_scan_backoff_ticks_ = 0;
-            repair_scan_resume_epoch_.reset();
+            repair_scan_resume_cursor_.reset();
             woke_from_signal = true;
         } else {
             --idle_scan_backoff_ticks_;
@@ -372,10 +373,11 @@ void DiskTransferManager::StartCleaning() {
         .gates = gates,
         .max_blocks_hint = credits,
         .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
-        .repair_scan_resume_epoch = repair_scan_resume_epoch_,
+        .repair_scan_resume_cursor = repair_scan_resume_cursor_,
     };
     const CleaningScanResult scan = coordinator_.VisitHostCleaningBranches(query, builder);
-    repair_scan_resume_epoch_ = scan.next_repair_scan_resume_epoch;
+    repair_scan_resume_cursor_ = scan.next_repair_scan_resume_cursor;
+    last_repair_scan_entries_visited_ = scan.repair_fallback_entries_visited;
 
     CleaningTicketBuilder::Result built = builder.Finish();
     dropped_cleanings_ += built.dropped_cleanings;

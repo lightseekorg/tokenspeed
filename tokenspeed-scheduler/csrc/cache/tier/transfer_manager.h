@@ -39,6 +39,7 @@
 #include "cache/core/block_table.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
+#include "cache/prefix/boundary_tree.h"
 #include "cache/tier/transfer.h"
 #include "resource/allocator/req_pool_allocator.h"
 
@@ -307,9 +308,74 @@ private:
         CacheBlockRef host_block_ref;
     };
 
+    using WriteBackPrefixWaiters = std::unordered_map<CacheKey, std::vector<std::uint32_t>, CacheKeyHash>;
+
+    // RAII waiter registration for an open local write-through op waiting on
+    // closed prefix keys carried by earlier in-flight write-backs.
+    class WriteBackPrefixWaitGuard {
+    public:
+        WriteBackPrefixWaitGuard() noexcept = default;
+        WriteBackPrefixWaitGuard(std::uint32_t op_id, WriteBackPrefixWaiters& waiters) noexcept
+            : op_id_{op_id}, waiters_{&waiters} {}
+        WriteBackPrefixWaitGuard(const WriteBackPrefixWaitGuard&) = delete;
+        WriteBackPrefixWaitGuard& operator=(const WriteBackPrefixWaitGuard&) = delete;
+        WriteBackPrefixWaitGuard(WriteBackPrefixWaitGuard&& other) noexcept
+            : op_id_{other.op_id_}, waiters_{std::exchange(other.waiters_, nullptr)}, keys_{std::move(other.keys_)} {}
+        WriteBackPrefixWaitGuard& operator=(WriteBackPrefixWaitGuard&& other) noexcept {
+            if (this != &other) {
+                reset();
+                op_id_ = other.op_id_;
+                waiters_ = std::exchange(other.waiters_, nullptr);
+                keys_ = std::move(other.keys_);
+            }
+            return *this;
+        }
+        ~WriteBackPrefixWaitGuard() { reset(); }
+
+        void Add(const CacheKey& key) {
+            if (waiters_ == nullptr) {
+                return;
+            }
+            if (keys_.insert(key).second) {
+                (*waiters_)[key].push_back(op_id_);
+            }
+        }
+        bool Consume(const CacheKey& key) { return keys_.erase(key) > 0; }
+        void reset() noexcept {
+            if (waiters_ == nullptr) {
+                return;
+            }
+            for (const CacheKey& key : keys_) {
+                if (const auto it = waiters_->find(key); it != waiters_->end()) {
+                    std::erase(it->second, op_id_);
+                    if (it->second.empty()) {
+                        waiters_->erase(it);
+                    }
+                }
+            }
+            keys_.clear();
+            waiters_ = nullptr;
+        }
+
+    private:
+        std::uint32_t op_id_{0};
+        WriteBackPrefixWaiters* waiters_{nullptr};
+        std::unordered_set<CacheKey, CacheKeyHash> keys_;
+    };
+
     struct InFlightWriteBack {
         StoreSourceGuard guard;
         std::vector<StoreTicket> tickets;
+        // Resident closed prefix blocks pinned until this op publishes
+        // (local write-through under Host SLRU).
+        std::vector<CacheBlockRef> prefix_pins;
+        // The boundaries the tickets register at (Host SLRU), held so that
+        // they keep their place in the prefix tree when the Device drops the
+        // sources before the ACK.
+        std::vector<BoundaryTree::Hold> boundary_holds;
+        // Closed prefix keys still travelling on earlier write-backs; pinned
+        // into `prefix_pins` when those write-backs ACK.
+        WriteBackPrefixWaitGuard prefix_waiters;
         // Whether the ACK publishes the tickets. An eviction write-back's
         // publish through the segments that wait for this op instead, which
         // may wait for later ops or be cancelled.
@@ -389,6 +455,8 @@ private:
     InFlightHostBlocks inFlightHostBlocks() const;
 
     CacheCoordinator& coordinator_;
+    // Outlives write_backs_ so every WriteBackPrefixWaitGuard unregisters safely.
+    WriteBackPrefixWaiters write_back_prefix_waiters_;
     std::unordered_map<std::uint32_t, InFlightWriteBack> write_backs_;
     // In drain order. Each waits for at least one op of write_backs_: a
     // segment whose stores have all landed settles at that ACK.
@@ -403,6 +471,9 @@ private:
     std::array<WriteBackStats, 4> write_back_stats_;
     LoadBackStats prefix_load_stats_;
     LoadBackStats restore_load_stats_;
+    // Diagnostic counters for the last StartPendingStores drain under Host SLRU.
+    std::size_t last_pending_store_boundary_visits_{0};
+    std::size_t last_pending_store_pin_acquisitions_{0};
 };
 
 }  // namespace tokenspeed

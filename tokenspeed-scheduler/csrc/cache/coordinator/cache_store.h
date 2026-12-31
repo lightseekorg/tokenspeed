@@ -121,6 +121,7 @@ public:
         return use_pinned_entry_bound_ && boundary_tree_.RanksDeviceSegments();
     }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
+    bool UsesSlru() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kSlru; }
     PrefixMutationSink* PrefixMutations() const noexcept { return checkpoints_.PrefixMutations(); }
 
     std::vector<CacheGroup>& Groups() { return groups_; }
@@ -230,6 +231,14 @@ public:
         ForEachBoundaryKeyIn(boundary, tail_tokens, std::views::iota(std::size_t{0}, groups_.size()),
                              std::forward<Visit>(visit));
     }
+    // Visits every prefix-closed group's keys of a boundary node.
+    template <typename Visit>
+    void ForEachClosedBoundaryKey(const BoundaryTree::Node& node, Visit&& visit) const {
+        CacheKey boundary{.content_hash = node.hash};
+        ForEachBoundaryKeyIn(boundary, node.tail_tokens, metadata_.routing_history_groups, std::forward<Visit>(visit));
+    }
+    // The number of prefix-closed keys one boundary holds (ForEachClosedBoundaryKey).
+    std::int32_t NumClosedBoundaryKeys(std::int32_t tail_tokens) const;
 
     // One entry a BoundaryTree node holds on the tier of `pool`: in use when
     // anything beside the index holds its block.
@@ -353,6 +362,7 @@ public:
         // callbacks read. Entry RAII still releases residency afterward.
         checkpoints_.SetPrefixMutationSink(nullptr);
         boundary_tree_.SetDiskGdsObserver({});
+        boundary_tree_.SetHostLeafObserver({});
         checkpoints_.Clear();
         groups_.clear();
     }
@@ -397,29 +407,24 @@ private:
     friend class CacheCoordinator;
     friend class CacheEvictor;
     // Coordinator-only entry so store, evictor, and disk stay configured together.
-    void ConfigureEviction(PrefixCacheEvictionConfig config) {
-        _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
-        config.Validate();
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
-        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument(
-                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
-            (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
-            throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
-        _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
-                "GDS requires at least one State cache group");
-        eviction_config_ = std::move(config);
-        checkpoints_.SetGdsEnabled(UsesGds());
-        boundary_tree_.SetGdsEnabled(UsesGds());
-    }
+    void ConfigureEviction(PrefixCacheEvictionConfig config);
+
+    struct SlruPoolBudget {
+        std::vector<std::size_t> cached_groups;
+        std::vector<std::int64_t> group_weights;
+        std::int64_t max_protected_weight{0};
+    };
+    void configureHostSlru();
+    void disableHostSlru();
+    bool reserveHostSlruProtected(std::size_t group_index, std::uint64_t refresh_epoch);
+
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
     std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     bool write_back_evictions_;
     const bool use_pinned_entry_bound_;
     PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
+    SlruPoolBudget slru_pool_budget_;
     BlockPool& pool_;
     BlockPool* const host_pool_;
     BlockPool* const disk_pool_;

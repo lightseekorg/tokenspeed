@@ -404,10 +404,10 @@ TEST_CASE("CleaningTicketBuilderTest.FacadeRoutesGdsCandidatesWithGatesAndExclus
         .gates = gates,
         .max_blocks_hint = 8,
         .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
-        .repair_scan_resume_epoch = std::nullopt,
+        .repair_scan_resume_cursor = std::nullopt,
     };
     const CleaningScanResult scan = fix.coordinator.VisitHostCleaningBranches(query, builder);
-    CHECK_FALSE(scan.next_repair_scan_resume_epoch.has_value());
+    CHECK_FALSE(scan.next_repair_scan_resume_cursor.has_value());
 
     CleaningTicketBuilder::Result built = builder.Finish();
     REQUIRE(built.ticket.has_value());
@@ -445,10 +445,11 @@ TEST_CASE("CleaningTicketBuilderTest.FacadeRoutesLruRepairAndResetsResumeCursorA
             .gates = gates,
             .max_blocks_hint = 8,
             .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
-            .repair_scan_resume_epoch = 1,
+            .repair_scan_resume_cursor =
+                RepairScanResumeCursor{.rank = PrefixCacheIndex::EvictionRank{.slru_tier = 0, .epoch = 1}},
         };
         const CleaningScanResult scan = fix.coordinator.VisitHostCleaningBranches(query, builder);
-        CHECK_FALSE(scan.next_repair_scan_resume_epoch.has_value());
+        CHECK_FALSE(scan.next_repair_scan_resume_cursor.has_value());
         CHECK_FALSE(builder.Finish().ticket.has_value());
     }
 
@@ -460,7 +461,7 @@ TEST_CASE("CleaningTicketBuilderTest.FacadeRoutesLruRepairAndResetsResumeCursorA
             .gates = gates,
             .max_blocks_hint = 8,
             .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
-            .repair_scan_resume_epoch = std::nullopt,
+            .repair_scan_resume_cursor = std::nullopt,
         };
         fix.coordinator.VisitHostCleaningBranches(query, builder);
         CleaningTicketBuilder::Result built = builder.Finish();
@@ -494,7 +495,7 @@ TEST_CASE("CleaningTicketBuilderTest.FacadeRoutesHybridLruCheckpointsAndRepairsD
             .gates = gates,
             .max_blocks_hint = 3,
             .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
-            .repair_scan_resume_epoch = std::nullopt,
+            .repair_scan_resume_cursor = std::nullopt,
         };
         fix.coordinator.VisitHostCleaningBranches(query, builder);
         CleaningTicketBuilder::Result built = builder.Finish();
@@ -522,7 +523,7 @@ TEST_CASE("CleaningTicketBuilderTest.FacadeRoutesHybridLruCheckpointsAndRepairsD
             .gates = gates,
             .max_blocks_hint = 8,
             .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
-            .repair_scan_resume_epoch = std::nullopt,
+            .repair_scan_resume_cursor = std::nullopt,
         };
         fix.coordinator.VisitHostCleaningBranches(query, builder);
         CleaningTicketBuilder::Result built = builder.Finish();

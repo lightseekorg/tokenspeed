@@ -26,6 +26,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -119,6 +120,10 @@ private:
         std::vector<std::uint8_t> success;
         ContentHash tail_prior;
         std::optional<TailPublication> tail;
+        // A read under Host SLRU: the pages of the prefix it completes. They
+        // link before its blocks register, so that Host evicts the deepest
+        // page first.
+        std::vector<std::string> prefix_hashes;
         bool detached{false};
         bool quarantined{false};
         bool retained_after_clear{false};

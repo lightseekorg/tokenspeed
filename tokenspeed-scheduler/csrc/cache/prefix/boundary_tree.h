@@ -212,26 +212,50 @@ public:
         std::int32_t boundary_tokens{0};
         std::int32_t first_lcm_block_id{0};
         std::int32_t first_slot_index{0};
+        std::uint8_t slru_tier{0};
 
-        auto operator<=>(const HostStateKey&) const noexcept = default;
+        [[gnu::always_inline]] constexpr std::strong_ordering operator<=>(const HostStateKey& other) const noexcept {
+            if (slru_tier != other.slru_tier) [[unlikely]]
+                return slru_tier <=> other.slru_tier;
+            if (const auto cmp = state_epoch <=> other.state_epoch; cmp != 0) return cmp;
+            if (const auto cmp = boundary_tokens <=> other.boundary_tokens; cmp != 0) return cmp;
+            if (const auto cmp = first_lcm_block_id <=> other.first_lcm_block_id; cmp != 0) return cmp;
+            return first_slot_index <=> other.first_slot_index;
+        }
+        [[gnu::always_inline]] constexpr bool operator==(const HostStateKey&) const noexcept = default;
     };
+    static_assert(sizeof(HostStateKey) == 24);
 
-    // Cutoff-independent aged rank inside one HostStateBucket: deeper distance
-    // first (`-aged_distance`), then older State epoch and location tie-breaks.
+    // Cutoff-independent aged rank inside one HostStateBucket: SLRU tier first,
+    // then deeper distance (`-aged_distance`), older State epoch, and location
+    // tie-breaks.
     struct AgedHostStateKey {
-        std::int32_t neg_aged_distance{0};
         std::uint64_t state_epoch{0};
+        std::int32_t neg_aged_distance{0};
         std::int32_t boundary_tokens{0};
         std::int32_t first_lcm_block_id{0};
         std::int32_t first_slot_index{0};
+        std::uint8_t slru_tier{0};
 
-        auto operator<=>(const AgedHostStateKey&) const noexcept = default;
+        [[gnu::always_inline]] constexpr std::strong_ordering operator<=>(
+            const AgedHostStateKey& other) const noexcept {
+            if (slru_tier != other.slru_tier) [[unlikely]]
+                return slru_tier <=> other.slru_tier;
+            if (const auto cmp = neg_aged_distance <=> other.neg_aged_distance; cmp != 0) return cmp;
+            if (const auto cmp = state_epoch <=> other.state_epoch; cmp != 0) return cmp;
+            if (const auto cmp = boundary_tokens <=> other.boundary_tokens; cmp != 0) return cmp;
+            if (const auto cmp = first_lcm_block_id <=> other.first_lcm_block_id; cmp != 0) return cmp;
+            return first_slot_index <=> other.first_slot_index;
+        }
+        [[gnu::always_inline]] constexpr bool operator==(const AgedHostStateKey&) const noexcept = default;
     };
+    static_assert(sizeof(AgedHostStateKey) == 32);
 
     struct HostStateMember {
         const CacheBlockRef* block{nullptr};
         const std::uint64_t* epoch{nullptr};
         const bool* demoted{nullptr};
+        const std::uint8_t* slru_tier{nullptr};
         std::uint32_t group_id{0};
         bool on_disk{false};
     };
@@ -785,6 +809,11 @@ public:
     using DiskGdsObserver = std::function<void(const Node&, bool state_removed)>;
     void SetDiskGdsObserver(DiskGdsObserver observer) { disk_gds_observer_ = std::move(observer); }
     bool HasDiskGdsObserver() const noexcept { return static_cast<bool>(disk_gds_observer_); }
+    // Observer notified whenever a node enters or leaves the Host leaf set
+    // (`OnHost() && children_on_host == 0`). Empty when Host SLRU is disabled.
+    using HostLeafObserver = std::function<void(const Node&, bool is_host_leaf)>;
+    void SetHostLeafObserver(HostLeafObserver observer) { host_leaf_observer_ = std::move(observer); }
+    bool HasHostLeafObserver() const noexcept { return static_cast<bool>(host_leaf_observer_); }
     const Node* FirstDiskOrphan() const noexcept { return first_disk_orphan_; }
     // Nodes and holds point at the tree, and nodes and the index at each
     // other's storage: a copy or a move would leave them pointing at the
@@ -851,6 +880,14 @@ public:
         return acquire(*deepest, Hold::Kind::kPublication, kDevice, /*state=*/false, /*closed=*/false);
     }
 
+    // Holds `node`, and with it every boundary above it, for a store whose ACK
+    // registers Host blocks there: the Device may drop the store's sources
+    // meanwhile, and the blocks must land under the pages before them. The node
+    // counts no Host presence until they do.
+    Hold HoldForStore(Node& node) {
+        return acquire(node, Hold::Kind::kPublication, kDevice, /*state=*/false, /*closed=*/false);
+    }
+
     // A hint for dropping `hold`, a hold on this tree's node of `hash`: the
     // holder passes the hash, so neither the node nor an index slot is read
     // here. Prefetches the node and the index slot of its hash, which taking
@@ -869,6 +906,42 @@ public:
         const auto it = nodes_.Find(hash);
         return it == node_storage_.end() ? nullptr : &*it;
     }
+
+    // What a write-through drain under Host SLRU learned about a node by
+    // walking up from it, kept until it stops being true. Either kind reaches
+    // up without a hole: a verified node's parent is verified, and every node a
+    // jump passes has a jump of its own.
+    enum class HostClosedWalk : std::uint8_t {
+        // The node and every ancestor hold all their prefix-closed blocks on
+        // the Host.
+        kVerified,
+        // The node holds none, and has a jump to the nearest ancestor that held
+        // one when it was cached (null: none did). A jump outlives that block:
+        // the ancestor stays while the node does, and a walk goes on from it.
+        kGap,
+    };
+    bool IsHostClosedPrefixVerified(const Node& node) const noexcept {
+        return hasHostClosedWalk(node, HostClosedWalk::kVerified);
+    }
+    void MarkHostClosedPrefixVerified(Node& node) {
+        _assert(node.boundary_tokens > 0, "only linked boundaries can be marked host-prefix verified");
+        ensureHostClosedWalks()[&node] = HostClosedState{.walk = HostClosedWalk::kVerified};
+    }
+    bool HasHostClosedGap(const Node& node) const noexcept { return hasHostClosedWalk(node, HostClosedWalk::kGap); }
+    Node* HostClosedGapNext(const Node& node) const noexcept {
+        _assert(HasHostClosedGap(node), "HostClosedGapNext requires a valid gap mark");
+        return host_closed_walks_->find(&node)->second.gap_next;
+    }
+    void MarkHostClosedGap(Node& node, Node* next_closed_ancestor) {
+        _assert(node.closed_entries_[kHost] == 0, "only nodes without Host closed entries can be marked as gaps");
+        _assert(next_closed_ancestor != &node, "a gap jump must advance to a strict ancestor");
+        ensureHostClosedWalks()[&node] =
+            HostClosedState{.walk = HostClosedWalk::kGap, .gap_next = next_closed_ancestor};
+    }
+    // `node` may gain a Host closed block: no jump may pass it.
+    void InvalidateHostClosedGap(Node& node) noexcept { forgetHostClosedWalks(node, HostClosedWalk::kGap); }
+    // Drops cached Host SLRU closed-prefix walks (e.g. when leaving SLRU).
+    void ClearHostClosedWalks() noexcept { host_closed_walks_.reset(); }
 
     // The oldest root; next_sibling walks the rest.
     Node* FirstRoot() { return first_root_; }
@@ -1056,6 +1129,9 @@ public:
                     "a cleared cache leaves no Host State ranking state behind");
             host_state_ranking_->device_ckpts_seeded = false;
         }
+        if (host_closed_walks_ != nullptr) {
+            _assert(host_closed_walks_->empty(), "a cleared cache leaves no Host closed-prefix state behind");
+        }
         tails_.Clear();
         dead_candidates_.clear();
         if (!route_changes_.subtrees.empty()) route_changes_.subtrees.clear();
@@ -1064,6 +1140,8 @@ public:
     }
 
 private:
+    friend struct CacheCoordinatorTestAccess;
+
     static bool isHostLeaf(const Node& node) noexcept { return node.OnHost() && node.children_on_host == 0; }
     static bool isDiskOrphan(const Node& node) noexcept { return node.OnDisk() && !node.HasAnyCkptInSubtree(); }
     static bool unheld(const Node& node) noexcept {
@@ -1138,6 +1216,9 @@ private:
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
                 node.disk_host_pairs_ += hold.disk_paired_ ? delta : 0;
+                if (host_closed_walks_ != nullptr && hold.tier_ == kHost && hold.closed_) [[unlikely]] {
+                    onHostClosedEntryChanged(node, delta);
+                }
                 if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
@@ -1311,6 +1392,9 @@ private:
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : last_root_) = node.prev_sibling;
             node.prev_sibling = nullptr;
             node.next_sibling = nullptr;
+            if (host_closed_walks_ != nullptr) [[unlikely]] {
+                onHostClosedNodeReparented(node);
+            }
         }
         node.parent = parent;
         node.boundary_tokens = boundary_tokens;
@@ -1456,7 +1540,7 @@ private:
 
     // Appends `node` to the Host leaf list when it just became a Host leaf,
     // unlinks it when it just stopped being one.
-    void updateHostLeafList(Node& node, bool was_host_leaf) noexcept {
+    [[gnu::always_inline]] inline void updateHostLeafList(Node& node, bool was_host_leaf) noexcept {
         const bool is_host_leaf = isHostLeaf(node);
         if (is_host_leaf == was_host_leaf) {
             return;
@@ -1465,14 +1549,22 @@ private:
             node.prev_host_leaf = last_host_leaf_;
             (last_host_leaf_ != nullptr ? last_host_leaf_->next_host_leaf : first_host_leaf_) = &node;
             last_host_leaf_ = &node;
-            syncCheckpointlessHostLeaf(node);
-            return;
+        } else {
+            (node.prev_host_leaf != nullptr ? node.prev_host_leaf->next_host_leaf : first_host_leaf_) =
+                node.next_host_leaf;
+            (node.next_host_leaf != nullptr ? node.next_host_leaf->prev_host_leaf : last_host_leaf_) =
+                node.prev_host_leaf;
+            node.prev_host_leaf = nullptr;
+            node.next_host_leaf = nullptr;
         }
-        (node.prev_host_leaf != nullptr ? node.prev_host_leaf->next_host_leaf : first_host_leaf_) = node.next_host_leaf;
-        (node.next_host_leaf != nullptr ? node.next_host_leaf->prev_host_leaf : last_host_leaf_) = node.prev_host_leaf;
-        node.prev_host_leaf = nullptr;
-        node.next_host_leaf = nullptr;
         syncCheckpointlessHostLeaf(node);
+        if (host_leaf_observer_) [[unlikely]] {
+            notifyHostLeafObserver(node, is_host_leaf);
+        }
+    }
+
+    [[gnu::noinline]] void notifyHostLeafObserver(const Node& node, bool is_host_leaf) const noexcept {
+        host_leaf_observer_(node, is_host_leaf);
     }
 
     void syncCheckpointlessHostLeaf(Node& node) noexcept {
@@ -1500,11 +1592,21 @@ private:
 
     static std::pair<HostStateBucket, HostStateKey> computeHostStateRank(const HostStateState& state) noexcept {
         FatalCheck(!state.members.empty(), "a ranked Host State boundary has at least one member");
+        std::uint8_t state_slru_tier = 0;
         std::uint64_t state_epoch = 0;
         bool all_demoted = true;
         bool all_on_disk = true;
         for (const HostStateMember& member : state.members) {
-            state_epoch = std::max(state_epoch, *member.epoch);
+            const std::uint8_t member_tier = *member.slru_tier;
+            const std::uint64_t member_epoch = *member.epoch;
+            if (member_tier != state_slru_tier) [[unlikely]] {
+                if (member_tier > state_slru_tier) {
+                    state_slru_tier = member_tier;
+                    state_epoch = member_epoch;
+                }
+            } else {
+                state_epoch = std::max(state_epoch, member_epoch);
+            }
             all_demoted = all_demoted && *member.demoted;
             all_on_disk = all_on_disk && member.on_disk;
         }
@@ -1522,15 +1624,17 @@ private:
         return {bucket, HostStateKey{.state_epoch = state_epoch,
                                      .boundary_tokens = state.node->boundary_tokens,
                                      .first_lcm_block_id = first_loc.lcm_block_id,
-                                     .first_slot_index = first_loc.slot_index}};
+                                     .first_slot_index = first_loc.slot_index,
+                                     .slru_tier = state_slru_tier}};
     }
 
     static AgedHostStateKey makeAgedHostStateKey(std::int32_t aged_distance, const HostStateKey& key) noexcept {
-        return AgedHostStateKey{.neg_aged_distance = -aged_distance,
-                                .state_epoch = key.state_epoch,
+        return AgedHostStateKey{.state_epoch = key.state_epoch,
+                                .neg_aged_distance = -aged_distance,
                                 .boundary_tokens = key.boundary_tokens,
                                 .first_lcm_block_id = key.first_lcm_block_id,
-                                .first_slot_index = key.first_slot_index};
+                                .first_slot_index = key.first_slot_index,
+                                .slru_tier = key.slru_tier};
     }
 
     static void onCheckpointHostAgedDistance(void* context, const ContentHash& hash, std::int32_t distance) noexcept {
@@ -2177,6 +2281,9 @@ private:
         if (auto* sink = PrefixMutations()) {
             sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryErase, .hash = node.hash});
         }
+        if (host_closed_walks_ != nullptr) [[unlikely]] {
+            host_closed_walks_->erase(&node);
+        }
         // Erase by iterator: the node's own key must not be read after the
         // node is gone.
         const auto entry = nodes_.ExtractObject(node.hash, node);
@@ -2251,6 +2358,7 @@ private:
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
     DiskGdsObserver disk_gds_observer_;
+    HostLeafObserver host_leaf_observer_;
     bool gds_enabled_{false};
     bool invalidating_disk_entries_{false};
     bool track_routes_{false};
@@ -2283,6 +2391,63 @@ private:
     std::int32_t host_kv_duplicates_{0};
     // How many nodes currently satisfy isLocallyDeadOrGap.
     std::int32_t locally_dead_or_gap_nodes_{0};
+    // What Host SLRU's write-through drains learned (HostClosedWalk). Kept out
+    // of the nodes and allocated by the first Mark, so that default LRU keeps
+    // BoundaryTree::Node identical in size and avoids per-entry work.
+    struct HostClosedState {
+        HostClosedWalk walk{HostClosedWalk::kVerified};
+        Node* gap_next{nullptr};
+    };
+    using HostClosedWalks = std::unordered_map<const Node*, HostClosedState>;
+    HostClosedWalks& ensureHostClosedWalks() {
+        if (host_closed_walks_ == nullptr) {
+            host_closed_walks_ = std::make_unique<HostClosedWalks>();
+        }
+        return *host_closed_walks_;
+    }
+    bool hasHostClosedWalk(const Node& node, HostClosedWalk walk) const noexcept {
+        if (host_closed_walks_ == nullptr) {
+            return false;
+        }
+        const auto it = host_closed_walks_->find(&node);
+        return it != host_closed_walks_->end() && it->second.walk == walk;
+    }
+    // Forgets what `node` knows of this kind, and what the nodes under it
+    // learned through it: as neither kind has a hole, the search ends at the
+    // first node without one. Other branches keep theirs, and whatever a drain
+    // learned is forgotten at most once.
+    void forgetHostClosedWalks(Node& node, HostClosedWalk walk) noexcept {
+        const auto forget = [&](const Node& known) {
+            if (!hasHostClosedWalk(known, walk)) {
+                return false;
+            }
+            host_closed_walks_->erase(&known);
+            return true;
+        };
+        if (!forget(node)) {
+            return;
+        }
+        Node* current = node.first_child;
+        while (current != nullptr) {
+            if (forget(*current) && current->first_child != nullptr) {
+                current = current->first_child;
+                continue;
+            }
+            while (current != &node && current->next_sibling == nullptr) {
+                current = current->parent;
+            }
+            current = current == &node ? nullptr : current->next_sibling;
+        }
+    }
+    [[gnu::noinline]] void onHostClosedEntryChanged(Node& node, std::int32_t delta) noexcept {
+        forgetHostClosedWalks(node, delta > 0 ? HostClosedWalk::kGap : HostClosedWalk::kVerified);
+    }
+    [[gnu::noinline]] void onHostClosedNodeReparented(Node& node) noexcept {
+        forgetHostClosedWalks(node, HostClosedWalk::kVerified);
+        forgetHostClosedWalks(node, HostClosedWalk::kGap);
+    }
+
+    std::unique_ptr<HostClosedWalks> host_closed_walks_;
     TailTable tails_;
     std::deque<ContentHash> dead_candidates_;
 };

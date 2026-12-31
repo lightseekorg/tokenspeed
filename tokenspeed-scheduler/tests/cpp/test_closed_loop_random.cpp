@@ -91,6 +91,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -158,6 +159,17 @@ struct LoopKnobs {
     bool abort_retracting{false};
     std::optional<std::int32_t> force_retraction_interval;
     std::optional<std::int32_t> device_pages_override;
+    // Leave out the State groups and keep the sliding window on every seed.
+    bool history_and_window_only{false};
+    // Multiplies the drawn token limit of every request.
+    std::int32_t max_new_factor{1};
+    // An L3 store behind the Host: it keeps what the PUTs bring, and a GET
+    // misses an object now and then.
+    bool l3{false};
+    // Mirrored ranks under Host SLRU: before every call the second one forgets
+    // what its write-through drains remember of the Host prefixes they walked,
+    // so it walks them in full. The two must still plan and evict alike.
+    bool plain_host_walks{false};
 };
 
 struct ClosedLoop {
@@ -213,7 +225,7 @@ struct ClosedLoop {
     std::vector<std::vector<std::int32_t>> done;
     std::deque<ExecutionPlan> pending;
     // An unacknowledged cache op: the round its ACK is due, and its kind.
-    enum class Kind : std::uint8_t { kWriteBack, kLoad, kSnapshot, kRestore, kDiskWrite, kDiskRead };
+    enum class Kind : std::uint8_t { kWriteBack, kLoad, kSnapshot, kRestore, kDiskWrite, kDiskRead, kStorage };
     struct Ack {
         std::int32_t due;
         std::uint32_t op_id;
@@ -224,6 +236,13 @@ struct ClosedLoop {
     std::vector<std::string> just_retracted;
     std::uint64_t disk_writes{0};
     std::uint64_t disk_reads{0};
+    // The L3 store: its operations in flight, the objects it holds, and how
+    // many blocks its GETs brought.
+    std::map<std::uint32_t, StorageOperation> storage_operations;
+    std::unordered_set<CacheKey, CacheKeyHash> l3_objects;
+    std::uint64_t l3_read_blocks{0};
+    // By rank: the boundaries the write-through drains visited.
+    std::array<std::uint64_t, 2> host_walk_visits{};
     std::uint64_t retraction_aborts{0};
     std::int32_t next_id{0};
     std::int32_t next_token{5000};
@@ -396,7 +415,7 @@ struct ClosedLoop {
                                                     .transfer_policy = CacheTransferPolicy::FullSuffix,
                                                     .shard_count = kv_shards});
         for (const std::string group_id : {"linear_attention_0", "linear_attention_1"}) {
-            if (knobs.full_attention_only) {
+            if (knobs.full_attention_only || knobs.history_and_window_only) {
                 break;
             }
             cfg.cache_groups.push_back(CacheGroupConfig{.group_id = group_id,
@@ -408,14 +427,14 @@ struct ClosedLoop {
         }
         // Keep the existing random stream while covering ordinary and
         // replayable windows under both policies and mirrored rank plans.
-        if (seed % 3 == 0 && !knobs.full_attention_only && knobs.state_grain <= 1) {
+        if ((seed % 3 == 0 && !knobs.full_attention_only && knobs.state_grain <= 1) || knobs.history_and_window_only) {
             cfg.cache_groups.push_back(CacheGroupConfig{.group_id = "sliding",
                                                         .block_granularity = history_block,
                                                         .total_pages = (device_pages - 1) * 2 + 1,
                                                         .cache_blocks_per_lcm_block = 2,
                                                         .attn_kind = AttnKind::kSlidingWindow,
                                                         .sliding_window_tokens = 12,
-                                                        .replayable = seed % 5 == 0,
+                                                        .replayable = seed % 5 == 0 && !knobs.history_and_window_only,
                                                         .transfer_policy = CacheTransferPolicy::FullSuffix});
         }
         SetTestSnapshotPool(cfg);
@@ -447,6 +466,21 @@ struct ClosedLoop {
                 .ready_timeout_us = 1000,
             };
         }
+        if (knobs.l3) {
+            cfg.enable_l3_storage = true;
+            cfg.storage_config = StorageConfig{
+                .max_operations = 8,
+                .max_keys_per_operation = 64,
+                .max_host_blocks = std::min<std::int32_t>(32, (host_pages - 1) * packing),
+                .metadata_entries = 256,
+                .max_prefetch_tokens = 256,
+                .min_prefetch_tokens = 1,
+                .wait_timeout_us = 2000,
+                .ready_timeout_us = 2000,
+                .pressure_high = {8, 1048576, 1000},
+                .pressure_low = {4, 524288, 500},
+            };
+        }
         schedulers.push_back(std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg)));
         if (mirrored) {
             heap_perturbation.resize(256 * (seed + 1));
@@ -462,14 +496,58 @@ struct ClosedLoop {
         }
     }
 
+    void ForgetHostWalks() {
+        if (knobs.plain_host_walks) {
+            CacheCoordinatorTestAccess::ForgetHostClosedWalks(SchedulerTestAccess::Coordinator(*schedulers[1]));
+        }
+    }
+
     void Advance(const ExecutionEvent& event) {
+        ForgetHostWalks();
         for (const std::unique_ptr<Scheduler>& scheduler : schedulers) {
             scheduler->Advance(event);
         }
     }
 
+    // Every Host entry of a rank, in the index's order.
+    std::vector<std::pair<CacheKey, CacheBlockLocation>> HostEntries(std::size_t rank) const {
+        std::vector<std::pair<CacheKey, CacheBlockLocation>> entries;
+        const CacheStore& store = SchedulerTestAccess::Coordinator(std::as_const(*schedulers[rank])).Store();
+        for (const CacheGroup& group : store.Groups()) {
+            group.Index().ForEachEntry(*store.HostPool(),
+                                       [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot& block) {
+                                           entries.emplace_back(key, block.location);
+                                       });
+        }
+        return entries;
+    }
+
+    cache::StorageDone CompleteStorage(std::uint32_t op_id) {
+        const StorageOperation operation = storage_operations.at(op_id);
+        storage_operations.erase(op_id);
+        cache::StorageDone done{.op_id = op_id, .success = {}, .retired = true, .object_failures = {}};
+        if (const auto* query = std::get_if<StorageQueryOperation>(&operation)) {
+            for (const CacheKey& key : query->keys) {
+                done.success.push_back(l3_objects.contains(key) ? 1 : 0);
+                done.object_failures.push_back(0);
+            }
+        } else if (const auto* put = std::get_if<StoragePutOperation>(&operation)) {
+            l3_objects.insert(put->keys.begin(), put->keys.end());
+            done.success.assign(put->keys.size(), 1);
+            done.object_failures.assign(put->keys.size(), 0);
+        } else {
+            for (std::size_t i = 0; i < std::get<StorageGetOperation>(operation).keys.size(); ++i) {
+                const bool found = Uniform() >= 0.05;
+                l3_read_blocks += found ? 1 : 0;
+                done.success.push_back(found ? 1 : 0);
+                done.object_failures.push_back(found ? 0 : 1);
+            }
+        }
+        return done;
+    }
+
     void TickStorage() {
-        if (knobs.disk_pages <= 0) {
+        if (knobs.disk_pages <= 0 && !knobs.l3) {
             return;
         }
         storage_now_us += 250;
@@ -560,7 +638,7 @@ struct ClosedLoop {
                 tokens = systems[static_cast<std::size_t>(Rand(0, 3))];
                 tokens.insert(tokens.end(), user.begin(), user.end());
             }
-            const std::int32_t max_new = Rand(1, 10);
+            const std::int32_t max_new = Rand(1, 10) * knobs.max_new_factor;
             // Room for the output beside the prompt.
             const auto max_prompt_tokens =
                 static_cast<std::size_t>(std::max(1, schedulers[0]->MaxSingleRequestTokens() - max_new - 1));
@@ -748,12 +826,23 @@ struct ClosedLoop {
     // Each rank builds the round's plan; the plan's cache ops are checked and
     // their ACKs scheduled.
     ExecutionPlan NextPlan() {
+        ForgetHostWalks();
         ExecutionPlan plan = schedulers[0]->NextExecutionPlan(
             Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false});
         for (std::size_t rank = 1; rank < schedulers.size(); ++rank) {
             if (!(schedulers[rank]->NextExecutionPlan(
                       Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false}) == plan)) {
                 throw std::logic_error("the mirrored schedulers planned apart at round " + std::to_string(round));
+            }
+        }
+        if (knobs.plain_host_walks) {
+            if (HostEntries(0) != HostEntries(1)) {
+                throw std::logic_error("round " + std::to_string(round) +
+                                       ": the Host holds other blocks when every prefix is walked in full");
+            }
+            for (std::size_t rank = 0; rank < schedulers.size(); ++rank) {
+                host_walk_visits[rank] += TierTransferManagerTestAccess::LastPendingStoreBoundaryVisits(
+                    SchedulerTestAccess::TierTransfers(*schedulers[rank]));
             }
         }
         DrainKvEvents();
@@ -838,6 +927,14 @@ struct ClosedLoop {
                 } else {
                     ops.emplace_back(disk->op_id, Kind::kDiskRead);
                     ++disk_reads;
+                }
+            } else if (const auto* storage = std::get_if<StorageOperation>(cache_operation)) {
+                // A cancel completes nothing: the operation it names still does.
+                if (!std::holds_alternative<StorageCancelOperation>(*storage)) {
+                    const auto op_id =
+                        static_cast<std::uint32_t>(std::visit([](const auto& op) { return op.op_id; }, *storage));
+                    storage_operations.emplace(op_id, *storage);
+                    ops.emplace_back(op_id, Kind::kStorage);
                 }
             }
         }
@@ -963,7 +1060,7 @@ struct ClosedLoop {
         ExecutionEvent batch;
         for (const Ack& ack : due) {
             const bool disk_op = ack.kind == Kind::kDiskWrite || ack.kind == Kind::kDiskRead;
-            const int deliveries = !mirrored && !disk_op && Uniform() < 0.05 ? 2 : 1;
+            const int deliveries = !mirrored && !disk_op && ack.kind != Kind::kStorage && Uniform() < 0.05 ? 2 : 1;
             const bool disk_ok = !disk_op || everything || Uniform() >= 0.1;
             for (int delivery = 0; delivery < deliveries; ++delivery) {
                 ExecutionEvent single;
@@ -984,6 +1081,9 @@ struct ClosedLoop {
                     case Kind::kDiskWrite:
                     case Kind::kDiskRead:
                         event.With(cache::DiskDone{.op_id = ack.op_id, .success = disk_ok});
+                        break;
+                    case Kind::kStorage:
+                        event.With(CompleteStorage(ack.op_id));
                         break;
                 }
                 if (!mirrored) {
@@ -1158,6 +1258,12 @@ struct RoleWriteBackCase {
     const char* name{""};
     Role role{Role::kP};
     bool write_back{false};
+};
+
+struct HostSlruCase {
+    const char* name{""};
+    Role role{Role::kP};
+    LoopKnobs groups{};
 };
 
 namespace {
@@ -1916,4 +2022,64 @@ PARAMETERIZED_TEST_CASE(RetractionAbortPressureClosedLoopTest, NeverRaisesAndDra
     CHECK(kv_stored > 0u);
 }
 
+class HostSlruClosedLoopTest : public scheduler_test::Fixture, public scheduler_test::Parameter<HostSlruCase> {};
+
+const auto kHostSlruClosedLoopTestCases = scheduler_test::NamedCases<HostSlruClosedLoopTest::ParamType>(
+    std::array{HostSlruCase{"FusedFullAttention", Role::kFused, LoopKnobs{.full_attention_only = true}},
+               HostSlruCase{"FusedSlidingWindow", Role::kFused, LoopKnobs{.history_and_window_only = true}},
+               HostSlruCase{"FusedHybrid", Role::kFused, LoopKnobs{}},
+               HostSlruCase{"PrefillSlidingWindow", Role::kP, LoopKnobs{.history_and_window_only = true}}},
+    [](const HostSlruCase& param) { return std::string{param.name}; });
+
+// Host SLRU over an L3 store, with retractions, finishes and aborts, on two
+// ranks: one reuses what its write-through drains learned of the Host prefixes
+// they walked, the other walks every prefix in full. Reuse may only save
+// visits: the ranks plan alike and hold the same Host blocks. Every Host row
+// of a prefix-closed group is linked to the page before it
+// (scheduler_invariants_oracle.h), whichever path registered it.
+PARAMETERIZED_TEST_CASE(HostSlruClosedLoopTest, ReusedHostWalksChangeNoPlanAndNoEviction, "ClosedLoopRandomTest") {
+    const HostSlruCase param = GetParam();
+    std::uint64_t retraction_stores = 0;
+    std::uint64_t l3_read_blocks = 0;
+    std::uint64_t aborts = 0;
+    std::array<std::uint64_t, 2> visits{};
+    for (unsigned seed = 0; seed < 16; ++seed) {
+        LoopKnobs knobs = param.groups;
+        knobs.eviction_policy = "slru";
+        knobs.write_back = false;
+        knobs.max_new_factor = 6;
+        knobs.l3 = true;
+        knobs.plain_host_walks = true;
+        knobs.abort_retracting = true;
+        knobs.force_retraction_interval = std::array{0, 3, -3, 3}[seed % 4];
+        ClosedLoop loop(seed, param.role, /*mirrored_ranks=*/true, knobs);
+        INFO(param.name << " seed " << seed << " knob " << loop.force_retraction_interval << " shards "
+                        << loop.kv_shards << " hold " << loop.hold_plans << " plans " << loop.hold_blocks << " blocks");
+        try {
+            loop.Run();
+        } catch (const std::exception& error) {
+            FAIL_CHECK("raised: " << error.what());
+            continue;
+        }
+        for (const std::unique_ptr<Scheduler>& scheduler : loop.schedulers) {
+            CHECK(scheduler->HostPoolPinnedBlocks() == 0);
+            CHECK_FALSE(scheduler->StoragePending());
+        }
+        retraction_stores += loop.schedulers[0]->GetHostCacheStats().retraction_stores.ops;
+        l3_read_blocks += loop.l3_read_blocks;
+        aborts += loop.aborts;
+        for (std::size_t rank = 0; rank < visits.size(); ++rank) {
+            visits[rank] += loop.host_walk_visits[rank];
+        }
+    }
+    CHECK(l3_read_blocks > 0u);
+    CHECK(aborts > 0u);
+    {
+        INFO("the drains reused what earlier ones learned");
+        CHECK(visits[0] < visits[1]);
+    }
+    if (param.role != Role::kP) {
+        CHECK(retraction_stores > 0u);
+    }
+}
 }  // namespace tokenspeed::test

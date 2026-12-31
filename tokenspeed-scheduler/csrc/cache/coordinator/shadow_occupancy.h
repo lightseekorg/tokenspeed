@@ -133,6 +133,15 @@ public:
 
     std::size_t TouchedParents() const { return remaining_occupied_.size(); }
 
+    void CopyFrom(const ShadowOccupancy& other) {
+        _assert(&pool_ == &other.pool_ && groups_.size() == other.groups_.size(),
+                "ShadowOccupancy::CopyFrom requires matching pool and groups");
+        remaining_occupied_.CopyFrom(other.remaining_occupied_);
+        holes_by_bucket_ = other.holes_by_bucket_;
+        empty_parent_count_ = other.empty_parent_count_;
+        has_l1_mapped_host_ = other.has_l1_mapped_host_;
+    }
+
 private:
     void removeSlot(std::uint32_t group_id, CacheBlockLocation location) {
         auto& occupied =

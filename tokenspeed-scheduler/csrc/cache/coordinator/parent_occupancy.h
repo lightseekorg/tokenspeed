@@ -70,6 +70,12 @@ public:
 
     std::size_t size() const noexcept { return size_; }
 
+    void CopyFrom(const ParentOccupancy& other) {
+        slots_.assign(other.slots_.begin(), other.slots_.end());
+        size_ = other.size_;
+        mixed_hash_ = other.mixed_hash_;
+    }
+
 private:
     struct Slot {
         std::int32_t parent{0};

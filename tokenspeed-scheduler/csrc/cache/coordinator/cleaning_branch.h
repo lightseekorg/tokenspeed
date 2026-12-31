@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "cache/core/cache_types.h"
+#include "cache/prefix/prefix_index.h"
 
 namespace tokenspeed {
 
@@ -63,16 +64,36 @@ struct CleaningGates {
     bool require_reuse_for_cleaning{false};
 };
 
+// Resume position for bounded multi-tick repair fallback scans.
+// When `within_rank_after` is empty, the previous scan finished at least one
+// full rank and resumes strictly after `rank`. When present, the previous scan
+// exhausted its budget inside its first rank and resumes within `rank`
+// strictly after the recorded `CacheEvictionCandidates::Before()` tie-breakers.
+struct RepairScanResumeCursor {
+    struct CandidateTieBreaker {
+        std::uint8_t boundary_tier{0};
+        std::int64_t position_rank{0};
+        std::uint32_t group_id{0};
+        CacheBlockLocation location;
+    };
+
+    PrefixCacheIndex::EvictionRank rank;
+    std::optional<CandidateTieBreaker> within_rank_after;
+};
+
 struct CleaningCandidateQuery {
     CleaningGates gates;
     // Positive collection bounds for GDS upfront gathering.
     std::size_t max_blocks_hint{0};
     std::size_t max_branches_hint{0};
-    std::optional<std::uint64_t> repair_scan_resume_epoch;
+    std::optional<RepairScanResumeCursor> repair_scan_resume_cursor;
 };
 
 struct CleaningScanResult {
-    std::optional<std::uint64_t> next_repair_scan_resume_epoch;
+    std::optional<RepairScanResumeCursor> next_repair_scan_resume_cursor;
+    // Raw index entries visited by the bounded repair fallback scan on this
+    // tick (0 when the repair fallback did not run).
+    std::size_t repair_fallback_entries_visited{0};
 };
 
 struct CleaningFeedStatus {

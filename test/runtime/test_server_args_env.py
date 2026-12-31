@@ -406,7 +406,7 @@ def test_dp_local_cuda_graph_cli_reaches_runtime_and_resets():
         global_server_args_dict.update(original)
 
 
-@pytest.mark.parametrize("policy", ["lru", "gds"])
+@pytest.mark.parametrize("policy", ["lru", "slru", "gds"])
 def test_prefix_cache_eviction_keeps_explicit_cost(policy):
     flags = ["--model", "x", "--prefix-cache-evict-policy", policy]
     if policy == "gds":
@@ -480,7 +480,7 @@ def test_gds_disk_read_cost_survives_cli_resolution():
     assert args.prefix_cache_gds_disk_read_cost == [0.1, 0.000001]
 
 
-@pytest.mark.parametrize("policy", ["lru", "gds"])
+@pytest.mark.parametrize("policy", ["lru", "slru", "gds"])
 def test_unused_disk_cost_is_rejected(policy):
     with pytest.raises(ValueError, match="requires gds with a Disk tier"):
         ServerArgs(
@@ -488,6 +488,75 @@ def test_unused_disk_cost_is_rejected(policy):
             prefix_cache_evict_policy=policy,
             prefix_cache_gds_prefill_cost=[1, 0] if policy == "gds" else None,
             prefix_cache_gds_disk_read_cost=[0, 1],
+        )
+
+
+def test_slru_validation_rules():
+    """Verify SLRU requires Host L2 and prefix caching and rejects GDS cost."""
+    with pytest.raises(ValueError, match="Host L2"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disable-kvstore",
+                "--prefix-cache-evict-policy",
+                "slru",
+            ]
+        )
+    with pytest.raises(ValueError, match="slru requires prefix caching"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disable-prefix-caching",
+                "--disable-kvstore",
+                "--prefix-cache-evict-policy",
+                "slru",
+            ]
+        )
+    with pytest.raises(ValueError, match="slru requires prefix caching"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disaggregation-mode",
+                "encode",
+                "--prefix-cache-evict-policy",
+                "slru",
+            ]
+        )
+    with pytest.raises(ValueError, match="gds policy"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--prefix-cache-evict-policy",
+                "slru",
+                "--prefix-cache-gds-prefill-cost",
+                "1",
+                "0",
+            ]
+        )
+    shared_l2_json = (
+        '{"owner_address": "tcp://127.0.0.1:5555", '
+        '"device_names": ["mlx5_0"], '
+        '"read_workers": 1, "write_workers": 1, '
+        '"request_timeout_ms": 5000, "connect_timeout_ms": 5000, '
+        '"scheduler": {"max_writes_in_flight": 4, "max_keys_per_write": 64}}'
+    )
+    with pytest.raises(
+        ValueError, match="slru is not supported with --shared-l2-config"
+    ):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disable-kvstore",
+                "--shared-l2-config",
+                shared_l2_json,
+                "--prefix-cache-evict-policy",
+                "slru",
+            ]
         )
 
 

@@ -253,7 +253,14 @@ StorageLease StorageTransferManager::StartRead(const PromptPrefix& prompt, std::
                                    {},
                                    std::move(reservation.tail_prior),
                                    std::move(reservation.tail)});
-    operations_.at(id).recovery_metadata = coordinator_.TrackRecoveryMetadata(prompt, reservation.num_tokens);
+    Ticket& ticket = operations_.at(id);
+    ticket.recovery_metadata = coordinator_.TrackRecoveryMetadata(prompt, reservation.num_tokens);
+    if (coordinator_.Store().UsesSlru()) {
+        const auto full_pages =
+            static_cast<std::size_t>(reservation.num_tokens / coordinator_.Store().PrefixGranularity());
+        const auto pages = prompt.prefix_hashes.first(std::min(full_pages, prompt.prefix_hashes.size()));
+        ticket.prefix_hashes.assign(pages.begin(), pages.end());
+    }
     commands_.push_back(std::move(op));
     return StorageLease{*this, id};
 }
@@ -293,6 +300,13 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
     ticket.quarantined = !event.retired;
     const auto kind = ticket.kind;
     if (kind == StorageKind::kGet) {
+        BoundaryTree::Hold publication;
+        if (coordinator_.Store().UsesSlru() && event.retired && !ticket.detached &&
+            (!ticket.prefix_hashes.empty() || ticket.tail) &&
+            std::ranges::any_of(ticket.success, [](std::uint8_t ok) { return ok != 0; })) {
+            publication = coordinator_.Store().Boundaries().LinkPublication(
+                CompletedPages{.prefix_hashes = ticket.prefix_hashes, .tail = ticket.tail});
+        }
         for (std::size_t i = 0; i < ticket.success.size(); ++i) {
             if (!ticket.detached && event.object_failures[i]) {
                 rememberNegative(ticket.keys[i]);

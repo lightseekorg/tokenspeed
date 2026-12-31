@@ -1462,7 +1462,8 @@ private:
         }
         if (clean_cursor_exhausted_) return nullptr;
         if (!host_disk_clean_cursor_) {
-            host_disk_clean_cursor_ = std::make_unique<HostCopyCursor>(store_, /*disk_clean_only=*/true);
+            host_disk_clean_cursor_ = std::make_unique<HostCopyCursor>(store_, /*disk_clean_only=*/true,
+                                                                       /*auto_record_taken=*/true);
         }
         auto next = host_disk_clean_cursor_->Next();
         if (!next) {

@@ -497,14 +497,15 @@ It rechecks the reference count on reuse and clears the path on removal.
 A peer CLOSE releases the offer under the scheduler lock. The next scan
 can evict the subtree once no other owner holds its blocks.
 
-For Host L2 write-back placement on hybrid models under LRU eviction (disabled
-under GDS), `BoundaryTree` indexes Host State checkpoints by victim bucket and
-State LRU/aged rank alongside bounded lists for checkpointless Host leaves and
-the higher-priority dead and Device-covered classes. `HostCache::planHostSegments`
-seeds those priority classes and lazily pulls only the lowest-ranked remaining
-checkpoints it needs instead of scanning every Host State entry, keeping the
-same victim order as a full scan. `acquireHostPlacement` lazily suspends pinned
-Host State boundaries until their last external holder drops.
+For Host L2 write-back placement on hybrid models under LRU or SLRU eviction
+(disabled under GDS), `BoundaryTree` indexes Host State checkpoints by victim
+bucket and State SLRU/LRU/aged rank alongside bounded lists for checkpointless
+Host leaves and the higher-priority dead and Device-covered classes.
+`HostCache::planHostSegments` seeds those priority classes and lazily pulls
+only the lowest-ranked remaining checkpoints it needs instead of scanning every
+Host State entry, keeping the same victim order as a full scan.
+`acquireHostPlacement` lazily suspends pinned Host State boundaries until their
+last external holder drops.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
@@ -2112,6 +2113,47 @@ Its responsibilities:
   planner ranks dirty Host-only partial-page checkpoints before other dirty
   Host-only entries. Both classes keep their existing retention and access
   order. A tail can resume only a prompt that shares its partial page.
+  With `--prefix-cache-evict-policy slru`, a local Host L2 uses
+  scan-resistant 2-tier Segmented LRU across write-through and write-back
+  while Device L1 and Disk keep pure LRU. A shared L2 pool evicts by LRU only,
+  and a rank joined to one refuses `slru`. Newly written Host L2 entries enter
+  the Probationary tier (`slru_tier = 0`). A subsequent cache hit
+  (`AcquireMatched`, or a Device hit refreshing its Host copy) promotes the
+  entry to Protected (`slru_tier = 1`); republishing a key refreshes its Host
+  copy at its existing tier. The tier bit lives inside existing `CacheEntry`
+  and `EvictionMetadata` padding (keeping both structs' sizes unchanged), and
+  SLRU's secondary maps live in an optional per-tier `SlruState` that is null
+  under LRU so the LRU hot path stays unchanged (aside from one extra
+  `slru_tier` pointer on ranked `HostStateMember` entries). Under SLRU, cached
+  Host entries allocate additional map nodes in `SlruState` as needed:
+  `host_leaf_order` for closed Host leaves, `disk_clean_host_leaf_order` for
+  Disk-backed leaves and streamed non-closed groups (sliding-window or lone
+  State groups), `tie_order` when a Disk tier is attached or the group is
+  non-closed, and `protected_demotion_order` while an entry is Protected.
+
+  Protected occupancy is capped at 75% of Host L2 capacity (normalized by
+  LCM-parent fraction across cached groups sharing the pool). When a promotion
+  would exceed the cap, the oldest Protected entry (deepest logical block first
+  in O(log N)) demotes back to Probationary at the tier's newest epoch so
+  finished sessions age out smoothly without instant eviction.
+
+  Eviction (on segment placement, block placement, Disk-clean Host copies, and
+  Disk cleaning and repair scans) sweeps Probationary entries in LRU order
+  first—breaking equal-epoch ties by deepest logical block first so 1-shot
+  tails leave before prefix roots—before touching Protected entries. Closed
+  Host leaf indices store leaves in eviction tie order so strict prefix-tree
+  leaf closure streams lazily in O(log N) per evicted leaf even across
+  bulk-demoted ranks. L3 reads and write-back ACKs link their boundaries
+  before their blocks register, so a chain the Device no longer holds is still
+  evicted from its deepest page. Local write-through stores plan required
+  closed blocks together per boundary in prefix order (rolling back tentative
+  victims and releasing dependency pins exclusive to rejected subtrees so
+  independent placements can retry), reuse verified Host closed-prefix
+  coverage across drains by pinning the deepest complete resident boundary
+  through acknowledgement (relying on leaf eviction for its ancestors while
+  tracking gaps and in-flight dependencies explicitly), and preserve
+  independently streamed non-closed rows (such as sliding-window blocks during
+  decode) while protecting their resident closed dependencies.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
   Host segment planning uses the same lower bound on removals as Device
