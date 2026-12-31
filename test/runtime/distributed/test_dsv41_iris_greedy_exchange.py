@@ -518,11 +518,18 @@ def _stub_iris_kernels(monkeypatch):
 
 def test_greedy_exchange_target_then_draft_through_model_runner(monkeypatch):
     """ModelRunner prepares the target, then the draft on the same group."""
+    from tokenspeed_kernel import workspace
+
     from tokenspeed.runtime.distributed import comm_backend
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.execution.model_runner import ModelRunner
     from tokenspeed.runtime.models import deepseek_v41
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
+    # The runner registers its workspace region for the process: undo it at the end.
+    monkeypatch.setattr(workspace, "_workspace_region_factory", None)
     monkeypatch.setattr(deepseek_v41, "current_platform", lambda: _platform(True))
     _stub_iris_kernels(monkeypatch)
     monkeypatch.setattr(AutoBackend, "iris", property(lambda self: self._stub_iris))
@@ -537,6 +544,7 @@ def test_greedy_exchange_target_then_draft_through_model_runner(monkeypatch):
     def runner(model):
         return SimpleNamespace(
             expert_placement=None,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
             prepare_dp_linear_communication=lambda max_num_tokens: False,
             model=model,
         )

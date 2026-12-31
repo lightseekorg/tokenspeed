@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import torch
@@ -312,6 +312,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ba_config = quant_config
         if _gdn_group_unquantized(prefix, ("in_proj_b", "in_proj_a"), ba_config):
             ba_config = None
+        self.prefill_input: (
+            Callable[[torch.Tensor, ForwardContext], torch.Tensor | None] | None
+        ) = None
         self._split_in_proj = qkvz_config is not ba_config
         if self._split_in_proj:
             self.in_proj_qkvz = MergedColumnParallelLinear(
@@ -572,7 +575,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return proj.quant_method.static_fp8_input_scale(proj)
 
     def _forward_input_proj(
-        self, hidden_states: torch.Tensor, hidden_fp8: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor,
+        hidden_fp8: torch.Tensor | None,
+        ctx: ForwardContext,
     ):
         projection_input = hidden_states if hidden_fp8 is None else hidden_fp8
         if self._split_in_proj:
@@ -596,11 +602,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 and not method.batch_invariant
             ):
                 warmup_gdn_projection(projection_input, self.in_proj_qkvzba.weight)
-        projected_all, _ = self.in_proj_qkvzba(projection_input)
-        projected_states_qkvz, projected_states_ba = projected_all.split(
-            [self._qkvz_dim, self._ba_dim], dim=-1
-        )
-        return projected_states_qkvz, projected_states_ba
+        projected_all = None
+        if self.prefill_input is not None and hidden_fp8 is None:
+            projected_all = self.prefill_input(hidden_states, ctx)
+        if projected_all is None:
+            projected_all, _ = self.in_proj_qkvzba(projection_input)
+        return projected_all.split([self._qkvz_dim, self._ba_dim], dim=-1)
 
     def forward(
         self,
@@ -611,7 +618,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         seq_len, _ = hidden_states.shape
 
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
-            hidden_states, hidden_fp8
+            hidden_states, hidden_fp8, ctx
         )
 
         if self.num_v_heads % self.num_k_heads == 0 and not getattr(
@@ -1057,6 +1064,11 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """qkv_proj split into views; ``gate`` is ``None`` without ``attn_output_gate``."""
         qkv, _ = self.qkv_proj(hidden_states)
+        return self._split_qkv(qkv)
+
+    def _split_qkv(
+        self, qkv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if not self.attn_output_gate:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             return q, k, v, None

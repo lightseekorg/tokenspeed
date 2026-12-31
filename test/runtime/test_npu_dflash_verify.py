@@ -894,6 +894,8 @@ def test_adaptive_replay_without_history_masks_padding(provider, live, overlap):
     )
     runner.attn_backend = SimpleNamespace(
         requires_npu_graph_update=False,
+        arm_async_decode_prep=lambda: None,
+        wait_pending_decode_prep=lambda: None,
         refresh_decode_metadata=lambda *a, **kw: None,
         prepare_recurrent_state_acceptance=lambda *a, **kw: None,
         commit_state_after_acceptance=lambda *a, **kw: None,

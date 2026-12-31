@@ -227,6 +227,7 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     "Glm53FlashForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
     "GlmLoopForConditionalGeneration",
+    "GlmMoeDsaForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -259,6 +260,7 @@ DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
 DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
     "GlmLoopForConditionalGenerationNextN": ("GlmLoopForConditionalGeneration",),
+    "GlmMoeDsaForCausalLMNextN": ("GlmMoeDsaForCausalLM",),
     # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
     # draft's architecture to it).
     "Qwen4ExpForCausalLMNextN": (
@@ -761,6 +763,10 @@ class ServerArgs:
     kvstore_store_hold_max_blocks: int | None = None
     kvstore_evict_tail_checkpoints_first: bool = False
     # Optional L3 storage beneath the compact Host cache.
+    encoder_storage_backend: str | None = dataclasses.field(default=None, kw_only=True)
+    encoder_storage_backend_extra_config: str | None = dataclasses.field(
+        default=None, kw_only=True
+    )
     kvstore_storage_backend: str | None = None
     kvstore_storage_backend_extra_config: str | None = None
     # A paged L2 pool shared by every prefill rank, in place of their Host L2
@@ -3265,6 +3271,20 @@ class ServerArgs:
             self.enable_prefix_caching = False
 
     def _handle_kvstore(self):
+        if (
+            self.encoder_storage_backend is not None
+            and self.disaggregation_mode != "encode"
+        ):
+            raise ValueError(
+                "--encoder-storage-backend requires --disaggregation-mode encode"
+            )
+        if (
+            self.encoder_storage_backend_extra_config is not None
+            and self.encoder_storage_backend is None
+        ):
+            raise ValueError(
+                "--encoder-storage-backend-extra-config requires --encoder-storage-backend"
+            )
         if self.disaggregation_mode == "encode":
             self.enable_kvstore = False
             logger.info(
@@ -5157,6 +5177,17 @@ class ServerArgs:
             "docs/configuration/server.md.",
         )
         parser.add_argument(
+            "--encoder-storage-backend",
+            choices=["mooncake", "memory"],
+            default=ServerArgs.encoder_storage_backend,
+            help="Shared embedding storage for encode workers. Use memory for in-process tests.",
+        )
+        parser.add_argument(
+            "--encoder-storage-backend-extra-config",
+            default=ServerArgs.encoder_storage_backend_extra_config,
+            help="JSON with processor_id, storage connection settings and async limits.",
+        )
+        parser.add_argument(
             "--kvstore-storage-backend",
             type=str,
             choices=["mooncake", "memory"],
@@ -6166,7 +6197,8 @@ class ServerArgs:
                 "waited for there before the launch traps, so the record "
                 "outlives the process; a run without a stuck poll removes the "
                 "files at exit. Without it the records stay in pinned memory "
-                "and are logged when the failure reaches Python."
+                "and are logged when the failure reaches Python. GLM-5.3's "
+                "launches write no records, so its startup refuses the option."
             ),
         )
         parser.add_argument(

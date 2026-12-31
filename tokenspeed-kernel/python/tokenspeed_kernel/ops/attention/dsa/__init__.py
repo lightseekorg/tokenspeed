@@ -27,10 +27,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 import torch
-from tokenspeed_kernel.ops.attention._signature import (
-    attention_format_signature,
-    mxfp8_attention_format_signature,
-)
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     candidate_record_width,
 )
@@ -197,31 +194,6 @@ def dsa_interleave_rope(
         cos_sin_cache=cos_sin_cache,
         rope_dim=rope_dim,
     )
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)
@@ -1435,6 +1407,30 @@ class DSAIndexCandidatePlan:
     kernel_plan: KernelPlan
     pages: DSAIndexCandidatePages
     schedule: object | None
+
+    @property
+    def trt_overlap_sms(self) -> int:
+        """Overlap grid size, also available before allocating its schedule."""
+        assert isinstance(self.schedule, torch.Tensor)
+        # The ordinary schedule has one boundary per SM plus the end sentinel.
+        sm_count = self.schedule.shape[0] - 1
+        return sm_count - 2 if sm_count > 2 else sm_count
+
+    @functools.cached_property
+    def trt_schedule_for_overlap(self) -> torch.Tensor:
+        """Leave room for the concurrent query gather without changing the shared grid."""
+        from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _paged_schedule
+
+        assert isinstance(self.schedule, torch.Tensor)
+        num_sms = self.trt_overlap_sms
+        if num_sms == self.schedule.shape[0] - 1:
+            return self.schedule
+        return _paged_schedule(
+            self.pages.lengths.view(-1, self.pages.query_group_size),
+            skip_scoring_up_to=0,
+            out=None,
+            num_sms=num_sms,
+        )
 
 
 @dataclass(frozen=True)

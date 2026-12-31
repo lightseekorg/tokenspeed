@@ -478,7 +478,8 @@ def _gfx950_worker(rank, rendezvous, kvp):
                         leaf.forward_sparse_prefill(**inputs, local_partial=partial),
                     )
                 )
-                long = [rows] if groups == 1 else [n for n in extends if n >= 4096]
+                minimum = dsa._GFX950_ROW_SHARD_MIN_ROWS
+                long = [rows] if groups == 1 else [n for n in extends if n >= minimum]
                 assert exchanged == (long if split else [])
             if pair is not None:
                 repeat = results[0][1].view(torch.uint8).flatten()
@@ -492,14 +493,14 @@ def _gfx950_worker(rank, rendezvous, kvp):
                 # Histories too long for one gather, then a request much
                 # shorter than its neighbor; 8191 rows do not divide by 8.
                 for case in (
-                    ((49152, 49152), (5000, 3192), 2),
+                    ((49152, 49152), (5192, 3000), 2),
                     ((49152, 80), (8115, 76), 1),
                 ):
                     leaf = _leaf(
                         rank, heads=64, group=group, dtype=torch.bfloat16, kvp=kvp
                     )
                     check_requests(order, *case)
-            for rows in (8193, 8192):
+            for rows in (8193, 8192, dsa._GFX950_ROW_SHARD_MIN_ROWS):
                 # Both sides of DSA_KVP_HISTORY_TOKENS, which must not limit
                 # the gather here.
                 for keys in (65536, 196608) if kvp else (4096,):

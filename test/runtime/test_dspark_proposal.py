@@ -635,18 +635,52 @@ def test_greedy_markov_chain_records_the_full_vocab_winners(rows):
     assert not states.invalid_draft_rows(slots, actual[:, 1:]).any()
 
 
+def _dp_head_drafter(*, attn_tp_size: int, logit_scale: float | None) -> DSpark:
+    """Rank 0 of a two-way vocab-sharded head shared under attention DP."""
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    tp = {"tp_rank": 0, "tp_size": 2, "tp_group": (0, 1)}
+    drafter = _drafter(vocab=64)
+    drafter.markov_head = drafter.markov_head.to(torch.bfloat16)
+    drafter.lm_head = ParallelLMHead(
+        64, HIDDEN, params_dtype=torch.bfloat16, padding_size=1, **tp
+    )
+    drafter.logits_processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=64),
+        skip_all_gather=True,
+        logit_scale=logit_scale,
+        dp_lm_head_tp=True,
+        attn_tp_size=attn_tp_size,
+        **tp,
+    )
+    drafter._shares_dp_head = True
+    return drafter
+
+
 def test_point_proposals_need_the_tiled_draw_over_a_gathered_head(monkeypatch) -> None:
-    """The greedy walk replaces the tiled sampler's greedy draw only."""
+    """The greedy walk replaces the tiled sampler's greedy draw only, and on a
+    DP-shared head only where the shard walk takes it: a head within one
+    attention TP group whose shards tile the vocabulary."""
     drafter = _drafter()
     monkeypatch.setitem(global_server_args_dict, "numerics", "fast")
     assert drafter.supports_point_proposals()
-    drafter._shares_dp_head = True
-    assert not drafter.supports_point_proposals()
-    drafter._shares_dp_head = False
+    within = _dp_head_drafter(attn_tp_size=2, logit_scale=None)
+    assert within.logits_processor.head_rows_replicated
+    assert within.supports_point_proposals()
+    spanning = _dp_head_drafter(attn_tp_size=1, logit_scale=None)
+    assert not spanning.logits_processor.head_rows_replicated
+    assert not spanning.supports_point_proposals()
+    scaled = _dp_head_drafter(attn_tp_size=2, logit_scale=2.0)
+    assert scaled.logits_processor.head_rows_replicated
+    assert not scaled.supports_point_proposals()
     monkeypatch.setitem(
         global_server_args_dict, "numerics", next(iter(BITWISE_ENVELOPES))
     )
     assert not drafter.supports_point_proposals()
+    assert not within.supports_point_proposals()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU draft sampling")
@@ -768,7 +802,15 @@ def _sharded_point_drafter(
         "beam": lambda: BeamLogitsProcessor(config, mapping),
         "inkling2": lambda: Inkling2LogitsProcessor(config, mapping),
     }[processor]()
-    bind_greedy_block(drafter, rows, width, vocab, device, point_proposals=True)
+    bind_greedy_block(
+        drafter,
+        rows,
+        width,
+        vocab,
+        device,
+        point_proposals=True,
+        shares_dp_head=False,
+    )
     return drafter
 
 

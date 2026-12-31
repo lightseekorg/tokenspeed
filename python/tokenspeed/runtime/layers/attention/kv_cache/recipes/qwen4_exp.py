@@ -294,8 +294,14 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         ):
             raise ValueError("QSA sparse attention does not support MXFP8 KV cache")
         ratio = self._qsa_compress_ratio
-        fp8_index = envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX.get()
-        if fp8_index and (
+        fp8_all = envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX.get()
+        fp8_target_only = envs.TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX.get()
+        if fp8_all and fp8_target_only:
+            raise ValueError(
+                "TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX and "
+                "TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX are mutually exclusive"
+            )
+        if (fp8_all or fp8_target_only) and (
             not self.uses_flat_kv
             or self.server_args.decode_monokernel
             or self.server_args.numerics in BITWISE_ENVELOPES
@@ -303,7 +309,6 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             raise ValueError(
                 "FP8 QSA indexing requires FlatKV, ordinary decode and non-bitwise numerics"
             )
-        compressed_dtype = torch.float8_e4m3fn if fp8_index else torch.bfloat16
         compressed_fields = []
         recent_fields = []
         for unit, (layer_id, index_dim) in enumerate(self._qsa_layers):
@@ -328,6 +333,11 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                     ),
                 )
             )
+            # Each view has its own atom page table over the shared block stride.
+            fp8_index = fp8_all or (
+                fp8_target_only and layer_id < self.num_target_layers
+            )
+            compressed_dtype = torch.float8_e4m3fn if fp8_index else torch.bfloat16
             compressed_fields.append(
                 CacheFieldSpec(
                     qsa_compressed_field(layer_id),

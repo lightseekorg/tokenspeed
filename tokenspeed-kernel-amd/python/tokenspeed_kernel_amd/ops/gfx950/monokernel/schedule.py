@@ -197,6 +197,16 @@ def share_ctas(plan, first, second):
     return not ctas[0].isdisjoint(ctas[1])
 
 
+@gluon.constexpr_function
+def share_rounds(plan, once, rounds):
+    """Whether some CTA hosts a task of ``once`` and two or more of
+    ``rounds``, a stage of more tasks than CTAs."""
+    grid = plan.plan.grid
+    a, b = plan.plan.stage(once), plan.plan.stage(rounds)
+    more = {(b.base + i) % grid for i in range(max(b.tasks - grid, 0))}
+    return not more.isdisjoint((a.base + i) % grid for i in range(a.tasks))
+
+
 @gluon.jit
 def stage_task(plan: gl.constexpr, name: gl.constexpr):
     """``(task, active)``: this CTA's task of stage ``name``, a stage of at
@@ -270,6 +280,7 @@ __all__ = [
     "row_task",
     "rows",
     "share_ctas",
+    "share_rounds",
     "stage_base",
     "stage_event",
     "stage_rounds",
