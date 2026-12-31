@@ -15,8 +15,12 @@ Use the server script and cache settings for the CI run you want to reproduce.
 | GB200 PR and manual | [attn_tp4_moe_ep4_fp8kv.sh](tokenspeed/configs/attn_tp4_moe_ep4_fp8kv.sh) | FP8 E4M3 | 64 GB per rank, kernel transfers, write-back policy |
 
 The GB300 script shares the sparse indexer's top-k selection across MTP draft
-iterations with `index_share_for_mtp_iteration` and uses the ReplaySSM default.
-The GB200 script also reserves a separate 4 GB per rank for retraction snapshots.
+iterations with `index_share_for_mtp_iteration`, uses the ReplaySSM default, and
+leaves `--sampling-backend` on the NVIDIA default (`deepinfer`).
+The GB200 script also reserves a separate 4 GB per rank for retraction snapshots
+and pins `--sampling-backend greedy` because the SWE-Smith replay sends `top_k=1`
+greedy requests, avoiding DeepInfer's large-vocabulary (`V=248,320`) single-CTA
+low-batch overhead on the GB200 gate.
 
 The checkpoint mixes NVFP4 main-model experts with FP8 MTP experts and PLE
 embeddings. The server reads that precision layout from checkpoint metadata;

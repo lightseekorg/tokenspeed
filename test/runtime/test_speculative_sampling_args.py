@@ -236,9 +236,31 @@ def test_block_verification_refuses_unvalidated_execution_modes(changes):
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3"])
-def test_default_rejects_synthetic_acceptance(algorithm):
+def test_deepinfer_rejects_synthetic_acceptance(algorithm):
     with pytest.raises(ValueError, match="requires --sampling-backend greedy or sonic"):
-        _args(speculative_algorithm=algorithm, synthetic_acceptance_length=3.36)
+        _args(
+            speculative_algorithm=algorithm,
+            sampling_backend="deepinfer",
+            synthetic_acceptance_length=3.36,
+        )
+
+
+@pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3"])
+def test_amd_default_greedy_accepts_synthetic_acceptance(monkeypatch, algorithm):
+    from dataclasses import replace
+
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.sampling import registry
+
+    monkeypatch.setattr(
+        registry,
+        "current_platform",
+        lambda: replace(current_platform(), vendor="amd"),
+    )
+    args = _args(speculative_algorithm=algorithm, synthetic_acceptance_length=3.36)
+    assert args.sampling_backend == "greedy"
+    assert args.speculative_rejection_sample_method == "synthetic"
 
 
 @pytest.mark.parametrize("role", ["null", "prefill", "decode"])

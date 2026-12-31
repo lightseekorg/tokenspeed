@@ -29,6 +29,8 @@ export TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB=2048
 export TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION=cute_dsl_blackwell_qsa_sparse_attention
 
 # Aligned with InferenceX Qwen3.8-Flash-Next FP4 AgentX recipe, using TP4 + EP4 + FP8 KV.
+# Pins --sampling-backend greedy because the benchmark sends top_k=1 greedy requests
+# and avoids DeepInfer's single-CTA V=248k low-batch overhead on this greedy gate.
 exec ts serve \
     --model "$QWEN_MODEL_ID" \
     --revision "$QWEN_MODEL_REVISION" \

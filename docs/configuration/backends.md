@@ -57,8 +57,9 @@ Other built-in backends:
 DeepInfer does not support trees, sparse selector verification, adaptive
 DFlash, DP sampling, synthetic acceptance or `--speculative-greedy-drafts`.
 Use `greedy` or `triton` for trees, and `triton` for adaptive DFlash. Native
-DeepSeek V4.1 DSpark uses DeepInfer by default for both the Markov draft and
-target verification.
+DeepSeek V4.1 DSpark uses DeepInfer by default on NVIDIA and Ascend (`greedy`
+by default on AMD; pass `--sampling-backend deepinfer` explicitly on AMD) for
+both the Markov draft and target verification.
 Unsupported combinations fail at startup; no alternate sampler is selected
 automatically. Runtime plugins can register additional sampling backends.
 
@@ -77,9 +78,10 @@ deepinfer` on AMD to opt into DeepInfer. No built-in sampling backend supports
 `ascend_full`-only HF override `npu_sampling_top_p_top_k_cap` is no longer read
 because DeepInfer has no backend-specific top-k cap.
 
-For native DeepSeek V4.1 DSpark, omit the backend for DeepInfer, select
-`--sampling-backend sonic` for Sonic on NVIDIA or `--sampling-backend greedy`
-for argmax. For tree drafts,
+For native DeepSeek V4.1 DSpark, omit the backend on NVIDIA and Ascend for
+DeepInfer (or pass `--sampling-backend deepinfer` explicitly on AMD, which
+defaults to `greedy`), select `--sampling-backend sonic` for Sonic on NVIDIA or
+`--sampling-backend greedy` for argmax. For tree drafts,
 select `greedy` or `triton`; for adaptive DFlash or experimental block
 verification, select `triton`. On Ascend, model and attention support for packed queries is
 required in addition to the DSpark sampler. The [adaptive DFlash framework](../design/npu-adaptive-verify.md) has separate requirements.

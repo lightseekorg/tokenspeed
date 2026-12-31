@@ -2371,7 +2371,8 @@ buffer after the bias projection consumes it.
 The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
-V4.1 DSpark uses DeepInfer by default. Sampled drafters replicate the Markov
+V4.1 DSpark uses DeepInfer by default on NVIDIA and Ascend (`greedy` by default
+on AMD). Sampled drafters replicate the Markov
 projection on Prefill and Decode. Greedy loads attention TP shards. DeepInfer
 applies the Markov correction before sampling each step and stores the exact
 filtered FP32 law alongside its sampled ID. The next step uses that ID as its

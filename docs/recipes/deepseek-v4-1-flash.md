@@ -202,9 +202,11 @@ versions and block widths on both roles. The first block travels with its
 [proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
 so Decode can verify it on its first step.
 
-Omit the backend to use DeepInfer for the Markov draft and target sampling.
-Select `--sampling-backend sonic` explicitly for Sonic on NVIDIA, or
-`--sampling-backend greedy` for argmax. Fixed-width sampled DSpark supports
+Omit the backend on NVIDIA and Ascend to use DeepInfer for the Markov draft and
+target sampling. AMD defaults to `greedy` (which ignores per-request sampling
+parameters), so pass `--sampling-backend deepinfer` explicitly on AMD for
+sampled DSpark. Select `--sampling-backend sonic` explicitly for Sonic on
+NVIDIA, or `--sampling-backend greedy` for argmax. Fixed-width sampled DSpark supports
 attention TP greater than one. Adaptive sampled DSpark requires attention TP1.
 Triton sampling and experimental block verification are unsupported for this drafter.
 

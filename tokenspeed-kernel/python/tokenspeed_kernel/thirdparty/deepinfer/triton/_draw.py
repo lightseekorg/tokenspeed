@@ -184,8 +184,9 @@ def tree_kernel(
     s = tl.load(draws + row)
     ps = tl.load(pstar + row)
     valid = s >= 0
-    # Compare unsigned so invalid draws (-1) map to UINT64_MAX and never
-    # satisfy s < ps; avoids a scalar-SCC/vector-mask conjunction in tree_kernel.
+    # The AMD gfx950 compiler miscompiles `valid & (s < ps)` in this kernel.
+    # Compare as unsigned instead: an invalid draw (-1) becomes UINT64_MAX and
+    # never accepts, while non-negative draws keep the same ordering.
     accept = s.to(tl.uint64) < tl.maximum(ps, 0).to(tl.uint64)
     first = (x % GROUPS) * SLOTS
     leaf = first + x // GROUPS

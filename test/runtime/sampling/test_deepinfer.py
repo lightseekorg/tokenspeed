@@ -65,7 +65,7 @@ def device():
 
 
 def _backend(device, role, width, *, logprobs, order="torch"):
-    cls = resolve_sampling_backend_class(None)
+    cls = resolve_sampling_backend_class("deepinfer")
     return cls(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,

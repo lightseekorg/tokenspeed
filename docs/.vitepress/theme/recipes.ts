@@ -282,7 +282,7 @@ const glm53Amd = (id: string, gpus: number, args: string[], concurrency: Option)
   options: [concurrency],
   verify: readiness,
   notes: [
-    "Keep --sampling-backend triton to retain this recipe's selected sampler. Omitting it selects DeepInfer."
+    "Keep --sampling-backend triton to retain this recipe's selected sampler. AMD defaults to greedy (which ignores per-request sampling parameters); pass --sampling-backend triton or --sampling-backend deepinfer explicitly for sampling on AMD."
   ]
 });
 
@@ -382,7 +382,7 @@ const glm53FlashAmd = (id: string, weights: string, model: string, fp8: boolean)
   ],
   verify: readiness,
   notes: [
-    "Keep --sampling-backend triton to retain this recipe's selected sampler. Omitting it selects DeepInfer."
+    "Keep --sampling-backend triton to retain this recipe's selected sampler. AMD defaults to greedy (which ignores per-request sampling parameters); pass --sampling-backend triton or --sampling-backend deepinfer explicitly for sampling on AMD."
   ]
 });
 
@@ -1812,7 +1812,7 @@ export const recipes: Recipe[] = [
         verify: kimiK3Verify("kimi-k3"),
         notes: [
           "To raise --max-num-seqs, extend --cudagraph-capture-sizes and --max-cudagraph-capture-size with it.",
-          "DeepInfer is the default sampler, including on AMD. Select --sampling-backend greedy explicitly for argmax."
+          "AMD defaults to greedy, which ignores per-request sampling parameters. Pass --sampling-backend triton or --sampling-backend deepinfer explicitly for stochastic sampling on AMD."
         ]
       },
       {
