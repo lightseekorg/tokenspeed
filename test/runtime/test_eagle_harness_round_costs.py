@@ -24,12 +24,11 @@ the round timer (device)."""
 
 from __future__ import annotations
 
-import concurrent.futures
-import itertools
 import json
 import logging
 import os
 import random
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -191,11 +190,11 @@ def test_round_samples_tell_disturbed_rounds_per_file_by_decode_graphs() -> None
 
 
 def _slow(key: int) -> list[dict]:
-    """``key``'s rounds, all twice as slow (no spread to tell by)."""
+    """``key``'s records, every round's verify twice as slow (no spread to
+    tell by)."""
     return [
-        {**r, "cycle": r["cycle"] + _f(r["vw"], r["ctx"])}
+        {**r, "cycle": r["cycle"] + _f(r["vw"], r["ctx"])} if r.get("t") == "r" else r
         for r in _records(key)
-        if r.get("t") == "r"
     ]
 
 
@@ -224,23 +223,6 @@ def _flat(key: int) -> float:
 def _rising(key: int) -> float:
     """A cost per key, over the fixture's, rising linearly in the batch."""
     return 1.0 + key / 20.0
-
-
-def _fitted(scales: dict[int, float]) -> dict:
-    """A run's fit (:func:`fit_round_costs`) of each key's rounds
-    ``scales[key]`` times as long as the fixture's."""
-    return {
-        "config": _CONFIG,
-        "graph": {
-            str(key): {
-                "verify": {str(w): [s * _f(w, 0.0), s] for w in _CAPS},
-                "depth": [s * 0.5, s * 0.1],
-                "caps": {},
-                "samples": 360,
-            }
-            for key, s in scales.items()
-        },
-    }
 
 
 def test_fit_round_costs_trims_one_sided_slow_rounds() -> None:
@@ -272,7 +254,7 @@ def test_fit_round_costs_drops_a_key_off_its_neighbours(caplog) -> None:
     assert costs.verify(16, 2000, 8) == pytest.approx(_f(8, 2000))
     for key in ("8", "24", "32"):
         assert sorted(fitted["graph"][key]["verify"]) == ["16", "4", "8"]
-    dropped = [m for m in caplog.messages if "dropped key 16's width" in m]
+    dropped = [m for m in caplog.messages if "dropped batch size 16's width" in m]
     assert len(dropped) == 3
 
 
@@ -325,48 +307,49 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
             )
 
 
-def test_fit_round_costs_keeps_three_keys_off_each_other(caplog) -> None:
-    """Three keys, one of them off, cannot tell which one is: all are kept,
-    with a warning."""
+def test_fit_round_costs_drops_no_key_of_three_or_fewer(caplog) -> None:
+    """Of three keys, one off throws the other two off its line too: which
+    one is off cannot be told, so the fit refuses, naming all three. Two
+    keys are not checked."""
     for bad in (8, 16, 24):
-        caplog.clear()
         records = []
         for key in (8, 16, 24):
             records += _slow(key) if key == bad else _records(key)
-        with caplog.at_level(logging.WARNING):
-            fitted = fit_round_costs(records)
-        for entry in fitted["graph"].values():
-            assert sorted(entry["verify"], key=int) == ["4", "8", "16"]
-        assert any("cannot tell which: kept" in m for m in caplog.messages)
-        assert not any("dropped" in m for m in caplog.messages)
+        with pytest.raises(ValueError, match=r"measure batch sizes \[8, 16, 24\]"):
+            fit_round_costs(records)
+    with caplog.at_level(logging.WARNING):
+        fitted = fit_round_costs(_records(8) + _slow(16))
+    assert not caplog.messages
+    costs = RoundCosts({"version": 1, **fitted})
+    assert costs.verify(16, 2000, 8) == pytest.approx(2 * _f(8, 2000))
 
 
 @pytest.mark.parametrize(
     "keys, shape, slow, scale",
     [
+        (_EIGHT, _flat, (24, 32), 2.0),
+        (_EIGHT, _flat, (56, 64), 2.0),
         (_EIGHT, _flat, (24, 32, 40), 2.0),
-        (_EIGHT, _flat, (24, 32, 40), 2.5),
         (_EIGHT, _flat, (24, 32, 40), 3.0),
-        (_EIGHT, _rising, (8, 16, 24), 2.0),
-        (_EIGHT[:6], _flat, (24, 32), 1.5),
+        (_EIGHT, _rising, (16, 24), 2.0),
+        (_EIGHT, _rising, (32, 40, 48), 2.0),
+        (_LADDER, _flat, (8, 16, 24), 2.0),
     ],
 )
-def test_fit_round_costs_drops_disturbed_keys_side_by_side(
+def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
     keys, shape, slow, scale
 ) -> None:
-    """Keys side by side one run measured disturbed alike are on each
-    other's line, off the others': the fewest keys to drop for the rest to
-    be on each other's are those, and every clean key is kept."""
+    """Keys side by side one run measured disturbed alike: no one key's drop
+    leaves the rest on each other's lines, so the fit refuses, naming the
+    keys from the first off its neighbours' to the last, the disturbed ones
+    among them."""
     records = []
     for key in keys:
         records += _scaled(key, shape(key) * (scale if key in slow else 1.0))
-    fitted = fit_round_costs(records)
-    dropped = [int(k) for k, e in fitted["graph"].items() if not e["verify"]]
-    assert dropped == list(slow)
-    costs = RoundCosts({"version": 1, **fitted})
-    for key in keys:
-        if key not in slow:
-            assert costs.verify(key, 2000, 8) == pytest.approx(shape(key) * _f(8, 2000))
+    with pytest.raises(ValueError, match="again") as raised:
+        fit_round_costs(records)
+    named = re.search(r"measure batch sizes \[([\d, ]+)\] again", str(raised.value))
+    assert set(slow) <= {int(key) for key in named.group(1).split(", ")}
 
 
 def test_round_costs_interpolate_between_keys() -> None:
@@ -505,43 +488,64 @@ def test_fit_round_costs_reads_a_falling_line_as_flat() -> None:
     assert costs.verify(8, 32000, 16) == pytest.approx(_f(16, 0) - 0.425)
 
 
-def test_write_round_costs_merges_its_configs_rounds_and_loads(tmp_path) -> None:
-    """The file merges rounds of its own config alone, a server of another
-    config reads none of it (naming what differs), and a fit or a file
-    pricing no decode graph is refused."""
+def _file(time: float, *parts: list[dict]) -> list[dict]:
+    """One :class:`RoundTimer` file started at ``time``: a header and the
+    rounds of ``parts``."""
+    rounds = [r for part in parts for r in part if r.get("t") == "r"]
+    return [{"t": "h", "time": time, "config": _CONFIG}, *rounds]
+
+
+def test_fit_round_costs_reads_each_key_from_its_newest_file() -> None:
+    """A key in more than one file reads its newest file's rounds, of those
+    pricing it, whatever order the files are read in: batch 16 measured
+    again 1.05 times as long reads its new rounds, and batch 24's few new
+    rounds price nothing, so it reads its old ones."""
+    old = _file(1.0, *(_records(key) for key in (8, 16, 24, 32)))
+    new = _file(2.0, _scaled(16, 1.05), _scaled(24, 1.05)[1:6])
+    for records in (old + new, new + old):
+        costs = RoundCosts({"version": 1, **fit_round_costs(records)})
+        for key in (8, 16, 24, 32):
+            scale = 1.05 if key == 16 else 1.0
+            assert costs.verify(key, 2000, 8) == pytest.approx(scale * _f(8, 2000))
+            assert costs.depth(key, 2000) == pytest.approx(scale * _dep(2000))
+
+
+def test_fit_round_costs_refuses_rounds_of_no_or_mixed_configs() -> None:
+    """The fit reads files of one config, each from its header."""
+    other = {**_CONFIG, "window": 32}
+    with pytest.raises(ValueError, match="more than one config"):
+        fit_round_costs(_records(8) + _records(16, other))
+    for records in (_records(8)[1:], _records(8)[1:] + _records(16)):
+        with pytest.raises(ValueError, match="without a header"):
+            fit_round_costs(records)
+
+
+def test_write_round_costs_replaces_the_file_and_loads_its_config(tmp_path) -> None:
+    """A fit replaces the file, a server of another config reads none of it
+    (naming what differs), and a fit or a file pricing no decode graph is
+    refused."""
     cost_dir = str(tmp_path / "cost")
     path = os.path.join(cost_dir, ROUND_COSTS_FILE)
     assert load_round_costs(cost_dir, _CONFIG) is None
     write_round_costs(cost_dir, fit_round_costs(_records(8)))
-    # A fit of the same config as a server holds it (tuples) merges too.
-    tuples = {"window": 16, "widths": _CAPS}
-    write_round_costs(cost_dir, {**fit_round_costs(_records(16)), "config": tuples})
+    write_round_costs(cost_dir, fit_round_costs(_records(16)))
     with open(path) as f:
         data = json.load(f)
-    assert sorted(data["graph"]) == ["16", "8"] and data["config"] == _CONFIG
-    costs = load_round_costs(cost_dir, tuples)
-    assert costs.verify(8, 0, 16) == pytest.approx(_f(16, 0))
+    assert sorted(data["graph"]) == ["16"] and data["config"] == _CONFIG
+    # A server holds the config's lists as tuples.
+    costs = load_round_costs(cost_dir, {"window": 16, "widths": _CAPS})
+    assert costs.verify(16, 0, 16) == pytest.approx(_f(16, 0))
     with pytest.raises(ValueError, match=r"window=16, this server runs window=32"):
         load_round_costs(cost_dir, {**_CONFIG, "window": 32})
     with pytest.raises(ValueError, match="platform=None"):
         load_round_costs(cost_dir, {**_CONFIG, "platform": "amd:9.5"})
-    # Another config's rounds replace the file; mixed configs do not fit.
-    other = {**_CONFIG, "window": 32}
-    write_round_costs(cost_dir, fit_round_costs(_records(24, other)))
-    with open(path) as f:
-        data = json.load(f)
-    assert sorted(data["graph"]) == ["24"] and data["config"] == other
-    with pytest.raises(ValueError, match="more than one config"):
-        fit_round_costs(_records(8) + _records(16, other))
-    with pytest.raises(ValueError, match="without a header"):
-        fit_round_costs(_records(8)[1:])
     # Nothing priced: not written, and not loaded.
     with pytest.raises(ValueError, match="no decode graph"):
-        write_round_costs(cost_dir, {"config": other, "graph": {}})
+        write_round_costs(cost_dir, {"config": _CONFIG, "graph": {}})
     with open(path, "w") as f:
-        json.dump({"version": 1, "config": other, "graph": {}}, f)
+        json.dump({"version": 1, "config": _CONFIG, "graph": {}}, f)
     with pytest.raises(ValueError, match="prices no decode graph"):
-        load_round_costs(cost_dir, other)
+        load_round_costs(cost_dir, _CONFIG)
     # Samples round-trip through the JSON lines.
     path = tmp_path / "samples_1.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in _records()) + "\n")
@@ -561,226 +565,7 @@ def test_write_round_costs_leaves_the_file_whole_on_a_failed_write(tmp_path) -> 
         write_round_costs(cost_dir, fitted)
     with open(path) as f:
         assert f.read() == before
-    assert sorted(os.listdir(cost_dir)) == [
-        ROUND_COSTS_FILE,
-        f"{ROUND_COSTS_FILE}.lock",
-    ]
-
-
-def test_write_round_costs_writers_at_once_keep_every_key(tmp_path) -> None:
-    """Writers at once merge one at a time: every writer's key stays."""
-    cost_dir = str(tmp_path)
-    keys = [4, 8, 16, 24, 32, 40, 48, 56]
-    fits = [fit_round_costs(_records(key)) for key in keys]
-    with concurrent.futures.ThreadPoolExecutor(len(fits)) as pool:
-        list(pool.map(lambda fitted: write_round_costs(cost_dir, fitted), fits))
-    with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
-        assert sorted(json.load(f)["graph"], key=int) == [str(key) for key in keys]
-
-
-def test_write_round_costs_checks_merged_keys_against_their_neighbours(
-    tmp_path,
-) -> None:
-    """One run's fit checks its keys against each other alone; the file's
-    reader checks them all. A disturbed run of one key, written as it ran,
-    reads between the file's keys, as one run of them all reads it; a run
-    whose fit dropped a key's lines keeps the file's."""
-    header = {"t": "h", "time": 0.0, "config": _CONFIG}
-    widths = ["width 4", "width 8", "width 16"]
-    cost_dir = str(tmp_path / "split")
-    write_round_costs(
-        cost_dir, fit_round_costs(_records(8) + _records(24) + _records(32))
-    )
-    write_round_costs(cost_dir, fit_round_costs([header, *_slow(16)]))
-    with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
-        written = json.load(f)["graph"]["16"]["verify"]
-    assert sorted(written, key=int) == ["4", "8", "16"]
-    costs = load_round_costs(cost_dir, _CONFIG)
-    one = fit_round_costs(_records(8) + _slow(16) + _records(24) + _records(32))
-    once = RoundCosts({"version": 1, **one}).verify(16, 2000, 8)
-    assert costs.verify(16, 2000, 8) == pytest.approx(once)
-    assert once == pytest.approx(_f(8, 2000))
-    assert costs.passed_over == {16: widths}
-    cost_dir = str(tmp_path / "again")
-    clean = fit_round_costs(sum((_records(key) for key in (8, 16, 24, 32)), []))
-    write_round_costs(cost_dir, clean)
-    write_round_costs(cost_dir, one)
-    with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
-        assert json.load(f)["graph"]["16"]["verify"] == clean["graph"]["16"]["verify"]
-    assert sorted(clean["graph"]["16"]["verify"], key=int) == ["4", "8", "16"]
-    assert load_round_costs(cost_dir, _CONFIG).passed_over == {}
-
-
-def test_round_costs_read_a_key_measured_again_off_its_neighbours_as_before(
-    tmp_path,
-) -> None:
-    """A disturbed run of one key the file holds (too few keys to check
-    itself) is written as it ran, the lines it replaces kept as the key's
-    ``prev``: off their neighbours', its new lines read those. Disturbed
-    again, the key still reads its clean lines; measured again within its
-    neighbours', its new ones."""
-    cost_dir = str(tmp_path)
-    clean = fit_round_costs(sum((_records(key) for key in (8, 16, 24, 32)), []))
-    write_round_costs(cost_dir, clean)
-    for scale in (2.0, 3.0):
-        write_round_costs(cost_dir, fit_round_costs(_scaled(32, scale)))
-        with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
-            entry = json.load(f)["graph"]["32"]
-        assert entry["depth"] == pytest.approx([0.5 * scale, 0.1 * scale])
-        assert entry["prev"]["depth"] == pytest.approx([0.5, 0.1])
-        assert entry["prev"]["verify"] == clean["graph"]["32"]["verify"]
-        costs = load_round_costs(cost_dir, _CONFIG)
-        assert costs.verify(32, 2000, 8) == pytest.approx(_f(8, 2000))
-        assert costs.depth(32, 2000) == pytest.approx(_dep(2000))
-        assert costs.passed_over == {32: ["width 4", "width 8", "width 16", "depth"]}
-    write_round_costs(cost_dir, fit_round_costs(_scaled(32, 1.1)))
-    costs = load_round_costs(cost_dir, _CONFIG)
-    assert costs.verify(32, 2000, 8) == pytest.approx(1.1 * _f(8, 2000))
-    assert costs.passed_over == {}
-
-
-def test_round_costs_pass_over_disturbed_keys_side_by_side(tmp_path) -> None:
-    """Two disturbed keys side by side past the file's last: the first throws
-    the clean key beside it off, which is on its other neighbours' line, so
-    the disturbed ones are passed over, in one run's fit as in the file, and
-    the clean keys read their own costs."""
-    header = {"t": "h", "time": 0.0, "config": _CONFIG}
-    clean = sum((_records(key) for key in (8, 16, 24, 32)), [])
-    fitted = fit_round_costs(clean + _slow(40) + _slow(48))
-    assert fitted["graph"]["40"]["verify"] == fitted["graph"]["48"]["verify"] == {}
-    for key in ("8", "16", "24", "32"):
-        assert sorted(fitted["graph"][key]["verify"], key=int) == ["4", "8", "16"]
-    cost_dir = str(tmp_path)
-    write_round_costs(cost_dir, fit_round_costs(clean))
-    write_round_costs(cost_dir, fit_round_costs([header, *_slow(40), *_slow(48)]))
-    costs = load_round_costs(cost_dir, _CONFIG)
-    for key in (8, 16, 24, 32, 40, 48):
-        assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
-    widths = ["width 4", "width 8", "width 16"]
-    assert costs.passed_over == {40: widths, 48: widths}
-
-
-@pytest.mark.parametrize(
-    "keys, shape, slow, scale",
-    [
-        (_LADDER, _flat, (8, 16, 24), 2.0),
-        (_EIGHT, _rising, (8, 16, 24), 2.0),
-        (_EIGHT, _flat, (24, 32, 40), 2.5),
-        (_EIGHT, _flat, (32, 40, 48), 2.0),
-        (_EIGHT[:6], _flat, (24, 32), 2.0),
-    ],
-)
-def test_round_costs_read_a_disturbed_pass_over_keys_the_file_holds_as_before(
-    tmp_path, caplog, keys, shape, slow, scale
-) -> None:
-    """A disturbed pass over keys side by side the file holds is written as
-    it ran; its keys, on each other's line, are off the others': they read
-    their ``prev`` lines, and every other key its own."""
-    cost_dir = str(tmp_path)
-    clean = sum((_scaled(key, shape(key)) for key in keys), [])
-    write_round_costs(cost_dir, fit_round_costs(clean))
-    disturbed = sum((_scaled(key, scale * shape(key)) for key in slow), [])
-    write_round_costs(cost_dir, fit_round_costs(disturbed))
-    with caplog.at_level(logging.WARNING):
-        costs = load_round_costs(cost_dir, _CONFIG)
-    for key in keys:
-        assert costs.verify(key, 2000, 8) == pytest.approx(shape(key) * _f(8, 2000))
-        assert costs.depth(key, 2000) == pytest.approx(shape(key) * _dep(2000))
-    terms = ["width 4", "width 8", "width 16", "depth"]
-    assert costs.passed_over == {key: terms for key in slow}
-    assert not any("cannot tell" in m for m in caplog.messages)
-
-
-def test_round_costs_read_disturbed_keys_side_by_side_anywhere_as_before(
-    tmp_path,
-) -> None:
-    """A pass over one to four keys side by side anywhere on a ladder of 7
-    to 19 keys, flat or rising, disturbed 1.5 to 3 times as slow: every key
-    reads its clean lines, the pass's keys their ``prev``."""
-    terms = ["width 4", "width 8", "width 16", "depth"]
-    runs = itertools.product((32, 64, 128), (_flat, _rising), (1.5, 2.0, 3.0))
-    for n, (top, shape, scale) in enumerate(runs):
-        keys = [1, 2, 4, *range(8, top + 1, 8)]
-        clean = {key: shape(key) for key in keys}
-        for size, first in itertools.product(range(1, 5), range(len(keys))):
-            slow = keys[first : first + size]
-            if len(slow) < size:
-                continue
-            cost_dir = str(tmp_path / f"{n}_{size}_{first}")
-            write_round_costs(cost_dir, _fitted(clean))
-            write_round_costs(cost_dir, _fitted({k: scale * clean[k] for k in slow}))
-            costs = load_round_costs(cost_dir, _CONFIG)
-            for key in keys:
-                assert costs.verify(key, 2000, 8) == pytest.approx(
-                    clean[key] * _f(8, 2000)
-                )
-            assert costs.passed_over == {key: terms for key in slow}
-
-
-def test_round_costs_read_a_new_disturbed_key_beside_one_measured_again(
-    tmp_path,
-) -> None:
-    """A disturbed pass over a key new to the file (no ``prev``) and one it
-    holds: the new key reads between its neighbours, the other its
-    ``prev``."""
-    cost_dir = str(tmp_path)
-    clean = sum((_records(key) for key in _EIGHT if key != 24), [])
-    write_round_costs(cost_dir, fit_round_costs(clean))
-    write_round_costs(cost_dir, fit_round_costs(_scaled(24, 2.0) + _scaled(32, 2.0)))
-    costs = load_round_costs(cost_dir, _CONFIG)
-    for key in _EIGHT:
-        assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
-    assert sorted(costs.passed_over) == [24, 32]
-
-
-def test_write_round_costs_keeps_the_lines_read_as_prev(tmp_path) -> None:
-    """Keys the file reads their ``prev`` for, measured disturbed again, keep
-    it: the line a key measured again replaces is kept as its ``prev`` only
-    where the file read it."""
-    cost_dir = str(tmp_path)
-    keys = (8, 16, 24, 32)
-    clean = fit_round_costs(sum((_records(key) for key in keys), []))
-    write_round_costs(cost_dir, clean)
-    for scale in (2.0, 2.1):
-        pass_ = fit_round_costs(_scaled(24, scale) + _scaled(32, scale))
-        write_round_costs(cost_dir, pass_)
-        with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
-            graph = json.load(f)["graph"]
-        for key in ("24", "32"):
-            assert graph[key]["verify"] == pass_["graph"][key]["verify"]
-            assert graph[key]["prev"]["verify"] == clean["graph"][key]["verify"]
-        costs = load_round_costs(cost_dir, _CONFIG)
-        for key in keys:
-            assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
-        assert sorted(costs.passed_over) == [24, 32]
-
-
-def test_write_round_costs_keeps_a_ladder_measured_again_in_split_passes(
-    tmp_path,
-) -> None:
-    """Measured again 0.7 times as long (other software or another GPU of
-    the config), a ladder split into round passes keeps every key's new
-    lines, whatever order the passes write in."""
-    keys = [8, 16, 24, 32, 40, 48, 56, 64]
-    passes = [[8, 16, 24], [32, 40, 48], [56, 64]]
-    old = fit_round_costs(sum((_records(key) for key in keys), []))
-    new = [fit_round_costs(sum((_scaled(k, 0.7) for k in p), [])) for p in passes]
-    fitted = {k: e for n in new for k, e in n["graph"].items()}
-    for order in itertools.permutations(range(len(passes))):
-        cost_dir = str(tmp_path / "".join(map(str, order)))
-        write_round_costs(cost_dir, old)
-        for i in order:
-            write_round_costs(cost_dir, new[i])
-        with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
-            graph = json.load(f)["graph"]
-        for key in keys:
-            for term in ("verify", "depth"):
-                assert graph[str(key)][term] == fitted[str(key)][term]
-        costs = load_round_costs(cost_dir, _CONFIG)
-        assert costs.passed_over == {}
-        for key in keys:
-            assert costs.verify(key, 2000, 8) == pytest.approx(0.7 * _f(8, 2000))
-            assert costs.depth(key, 2000) == pytest.approx(0.7 * _dep(2000))
+    assert os.listdir(cost_dir) == [ROUND_COSTS_FILE]
 
 
 def test_round_timer_closes_its_file(tmp_path) -> None:

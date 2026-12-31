@@ -46,43 +46,37 @@ controller; the controller then measures those rounds as they ran.
     {"version": 1, "config": {...}, "graph": {"<bs>": entry, ...}}
 
     entry: {"verify": {"<w>": [a, b], ...}, "depth": [a, b] or null,
-            "prev": {"verify": {"<w>": [a, b], ...}, "depth": [a, b] or null},
             "caps": {"<C>": {"depth": mean depth, "mix": {"<w>": share}}},
             "samples": rounds fitted}
 
 ``config``: what the measuring server ran (window, models, draft shape,
 platform, TP, dtypes, backends, decode graphs; the sweep's :class:`RoundTimer`
-header holds it). A file merges only rounds of its own config, and a server
-of another config reads none of it. ``caps``: the measured rounds' depth and
-verify widths per verify cap, the controller's priors. ``prev``: the lines a
-later run of the key replaced.
+header holds it); a server of another config reads none of the file.
+``caps``: the measured rounds' depth and verify widths per verify cap, the
+controller's priors.
 
-A run merges into the file only the lines it fitted, a key it measures
-again keeping as its ``prev`` the line the file's reader read for it. A
-reader reads per key its own line, its ``prev`` or neither (reading between
-its neighbours): of the choices none of whose lines is off the others' (a
-roofline's knee is on both lines of the keys either side of it), the one
-reading the most keys, then the most own lines; where two do, each key its
-own, with a warning. A disturbed pass over keys the file holds reads their
-clean lines, whatever order the round passes of one sweep split across GPUs
-write in.
+One fit reads every sample file of one config and replaces the file: a key
+in more than one file reads its newest file's rounds (of those pricing it).
+Per line (a verify width's or the depth's), a key off its neighbours' lines
+(a roofline's knee is on both lines of the keys either side of it) was
+measured disturbed. If exactly one key's drop leaves the rest on each
+other's, that key's line is dropped (it reads between its neighbours);
+otherwise the fit refuses, naming the keys to measure again.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
 every installed module, so any code change misses it), and a server whose
 digest misses silently measures again. Round costs come from a separate
-sweep a server cannot redo at boot, merge several runs of one config, and
-keep that config in plain, so a server of another config is told what
-differs. The file is published as that cache publishes its own: a synced
-temporary file in the same directory, renamed over it.
+sweep a server cannot redo at boot, fit from every sample file of one
+config, and keep that config in plain, so a server of another config is
+told what differs. The file is published as that cache publishes its own: a
+synced temporary file in the same directory, renamed over it.
 """
 
 from __future__ import annotations
 
 import bisect
 import collections
-import copy
-import fcntl
 import json
 import logging
 import os
@@ -122,9 +116,8 @@ _MAX_GAP_MS = 5.0
 # disturbed (another job on the host or device): its depths run the same
 # kernels at one context.
 _DISTURBED_DEPTH = 1.3
-# A key's line further than this off the line across the keys read beside
-# it (at the anchor contexts, see _off_keys) was measured while disturbed:
-# passed over.
+# A key's line further than this off the line across the keys beside it (at
+# the anchor contexts, see _off_keys) was measured while disturbed.
 _OFF_NEIGHBOURS = 0.15
 _ANCHOR_CTX = (1000.0, 4000.0)
 
@@ -172,9 +165,7 @@ class RoundCosts:
     at that last key; with none held nearer the key, that last key's line.
     A reference width at or below zero there or at the key is passed over,
     and a width at or below zero at that last key reads that line unscaled:
-    no ratio turns a line pricing nothing into a cost. A key's line off its
-    neighbours' reads as :func:`_read_lines` tells; ``passed_over``: per key,
-    the terms (``"width <w>"``, ``"depth"``) whose own line it passes over."""
+    no ratio turns a line pricing nothing into a cost."""
 
     def __init__(self, data: dict) -> None:
         if data.get("version") != _VERSION:
@@ -184,12 +175,12 @@ class RoundCosts:
             )
         graph = data.get("graph", {})
         self._entries = {int(k): v for k, v in graph.items()}
-        # The lines each width and the depth read per key, and the keys
-        # holding them and each cap's priors, ascending: the entries never
-        # change, and a plan reads them many times.
-        lines, self.passed_over = _read_lines(graph)
-        self._verify = {int(t): v for t, v in lines.items() if t != "depth" and v}
-        self._depth = lines.get("depth", {})
+        # Each width's and the depth's lines per key, and the keys holding
+        # them and each cap's priors, ascending: the entries never change,
+        # and a plan reads them many times.
+        lines = {term: _lines(graph, term) for term in _terms(graph)}
+        self._depth = lines.pop("depth")
+        self._verify = {int(t): v for t, v in lines.items() if v}
         self._verify_held = {w: sorted(v) for w, v in self._verify.items()}
         self._depth_held = sorted(self._depth)
         priors = collections.defaultdict(list)
@@ -297,45 +288,9 @@ def load_round_costs(cost_dir: str, config: dict) -> RoundCosts | None:
     return costs
 
 
-def _merge_graph(old: dict[str, dict], new: dict[str, dict]) -> dict[str, dict]:
-    """``new``'s entries (a run's fit) merged into ``old``'s (the file's):
-    a key measured again takes each line the run fitted, keeping as its
-    ``prev`` the line the file's reader read for it (its own or its
-    ``prev``; with neither, its ``prev``, or its own if it has none), and
-    keeps the lines the run did not fit (off its neighbours'); the run's
-    caps' priors replace the file's."""
-    graph = copy.deepcopy(old)
-    read, _ = _read_lines(old, warn=False)
-    for key, entry in copy.deepcopy(new).items():
-        was = graph.get(key)
-        if was is None:
-            graph[key] = entry
-            continue
-        prev = was.get("prev") or {"verify": {}, "depth": None}
-        for term in _terms({key: entry}):
-            line, own = _get(entry, term), _get(was, term)
-            if not line:
-                continue
-            if own and own != line:
-                seen = read[term].get(int(key))
-                if seen or not _get(prev, term):
-                    _set(prev, term, seen or own)
-            _set(was, term, line)
-        if prev["verify"] or prev["depth"]:
-            was["prev"] = prev
-        was["caps"] = {**was.get("caps", {}), **entry.get("caps", {})}
-        if "samples" in entry:
-            was["samples"] = entry["samples"]
-    return graph
-
-
 def write_round_costs(cost_dir: str, fitted: dict) -> str:
-    """Write ``fitted`` (:func:`fit_round_costs`), merged into the existing
-    file of its config (:func:`_merge_graph`: a key measured again takes the
-    new lines, keeping as its ``prev`` the ones the file's reader read, and
-    the old ones its new rounds dropped); a file of another config is
-    replaced. Writers read, merge and write one at a time (an exclusive lock
-    on ``round_costs.json.lock``): each keeps the keys the others added.
+    """Write ``fitted`` (:func:`fit_round_costs`) as the round costs file,
+    replacing any there.
 
     Raises:
         ValueError: ``fitted`` prices no decode graph.
@@ -343,38 +298,20 @@ def write_round_costs(cost_dir: str, fitted: dict) -> str:
     if not fitted["graph"]:
         raise ValueError("EAGLE-Harness round costs: no decode graph's rounds fitted")
     path = os.path.join(cost_dir, ROUND_COSTS_FILE)
-    # As the file holds it: JSON has no tuples.
-    config = json.loads(json.dumps(fitted["config"]))
+    data = {"version": _VERSION, "config": fitted["config"], "graph": fitted["graph"]}
     os.makedirs(cost_dir, exist_ok=True)
-    # Released when the file closes.
-    with open(f"{path}.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        graph = {}
-        if os.path.exists(path):
-            with open(path) as f:
-                old = json.load(f)
-            if old.get("version") == _VERSION and old.get("config") == config:
-                graph = old["graph"]
-            else:
-                logger.warning(
-                    f"EAGLE-Harness round costs: replacing {path} of another config"
-                )
-        data = {
-            "version": _VERSION,
-            "config": config,
-            "graph": _merge_graph(graph, fitted["graph"]),
-        }
-        tmp = f"{path}.{os.getpid()}"
-        try:
-            with open(tmp, "w") as f:
-                json.dump(data, f, indent=1, sort_keys=True)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        finally:
-            # Gone once renamed; a failed write leaves none behind.
-            if os.path.exists(tmp):
-                os.remove(tmp)
+    # Writers in other containers or hosts may run under the same PID.
+    tmp = f"{path}.{uuid.uuid4().hex}"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        # Gone once renamed; a failed write leaves none behind.
+        if os.path.exists(tmp):
+            os.remove(tmp)
     return path
 
 
@@ -389,16 +326,17 @@ def read_round_samples(paths: Iterable[str]) -> list[dict]:
     return records
 
 
-def _runs(records: Iterable[dict]) -> list[list[dict]]:
-    """The rounds of each :class:`RoundTimer` file in ``records``, in timing
-    order: each file starts with its header."""
-    runs: list[list[dict]] = [[]]
+def _runs(records: Iterable[dict]) -> list[tuple[dict | None, list[dict]]]:
+    """Each :class:`RoundTimer` file's header and rounds in ``records``, in
+    timing order: each file starts with its header (None: rounds before
+    any header)."""
+    runs: list[tuple[dict | None, list[dict]]] = [(None, [])]
     for r in records:
         if r.get("t") == "h":
-            runs.append([])
+            runs.append((r, []))
         elif r.get("t") == "r":
-            runs[-1].append(r)
-    return [run for run in runs if run]
+            runs[-1][1].append(r)
+    return [run for run in runs if run[0] is not None or run[1]]
 
 
 def _disturbed(rounds: list[dict]) -> list[bool]:
@@ -432,7 +370,7 @@ def round_samples(records: Iterable[dict]) -> list[dict]:
     not disturbed (:func:`_disturbed`, per file: another run's rounds tell
     nothing), none entering or leaving W=0."""
     rounds, disturbed = [], []
-    for run in _runs(records):
+    for _, run in _runs(records):
         rounds += run
         disturbed += _disturbed(run)
     out = []
@@ -467,287 +405,176 @@ def round_samples(records: Iterable[dict]) -> list[dict]:
     return out
 
 
+def _entry(rows: list[dict]) -> dict | None:
+    """One key's entry (see the module) from its samples
+    (:func:`round_samples`): ``dep`` from every per-depth time, and ``F_w``
+    from each round's cycle less its depths (None: too few rounds)."""
+    dx = [s["ctx"] for s in rows for _ in s["ds"]]
+    dy = [d for s in rows for d in s["ds"]]
+    if len(dy) < _MIN_DEPTH_SAMPLES:
+        return None
+    entry = {"depth": list(_line(dx, dy)), "verify": {}, "caps": {}}
+    for width, n in collections.Counter(s["width"] for s in rows).items():
+        if n < _MIN_WIDTH_SAMPLES:
+            continue
+        sel = [s for s in rows if s["width"] == width]
+        entry["verify"][str(width)] = list(
+            _line(
+                [s["ctx"] for s in sel],
+                [s["cycle"] - sum(s["ds"]) for s in sel],
+            )
+        )
+    if not entry["verify"]:
+        return None
+    caps = collections.defaultdict(lambda: {"depths": [], "widths": []})
+    for s in rows:
+        if s["cap"]:
+            caps[s["cap"]]["depths"].append(s["depth"])
+        if s["vcap"]:
+            caps[s["vcap"]]["widths"].append(s["width"])
+    for cap, seen in caps.items():
+        if not seen["depths"] or not seen["widths"]:
+            continue
+        mix = collections.Counter(seen["widths"])
+        entry["caps"][str(cap)] = {
+            "depth": statistics.fmean(seen["depths"]),
+            "mix": {str(w): n / len(seen["widths"]) for w, n in mix.items()},
+        }
+    entry["samples"] = len(rows)
+    return entry
+
+
 def fit_round_costs(records: list[dict]) -> dict:
     """Fit round costs (the ``round_costs.json`` layout, see the module) from
-    :class:`RoundTimer` records: per key, ``dep`` from every per-depth time,
-    and ``F_w`` from each round's cycle less its depths; a key's line far off
-    its neighbours' (:func:`_drop_off_neighbours`) is dropped.
+    the records of :class:`RoundTimer` files of one config: each key from
+    the rounds of its newest file (by header time; of those pricing it,
+    :func:`_entry`), then each line's key off its neighbours' dropped
+    (:func:`_drop_one_off`).
 
     Raises:
-        ValueError: The records hold no header, or are of more than one
-            config (their headers').
+        ValueError: Rounds without a header; files of more than one config
+            (their headers'); or lines off their neighbours' that no one
+            key's drop leaves on each other's.
     """
-    configs = [r.get("config") for r in records if r.get("t") == "h"]
-    if not configs:
+    runs = _runs(records)
+    if not runs or runs[0][0] is None:
         raise ValueError("EAGLE-Harness round samples without a header (config)")
-    if any(c != configs[0] for c in configs):
+    config = runs[0][0].get("config")
+    if any(header.get("config") != config for header, _ in runs):
         raise ValueError("EAGLE-Harness round samples of more than one config")
-    samples = round_samples(records)
-    by_key = collections.defaultdict(list)
-    for s in samples:
-        by_key[s["key"]].append(s)
-    fitted = {"config": configs[0], "graph": {}}
-    for key, rows in sorted(by_key.items()):
-        dx = [s["ctx"] for s in rows for _ in s["ds"]]
-        dy = [d for s in rows for d in s["ds"]]
-        if len(dy) < _MIN_DEPTH_SAMPLES:
-            continue
-        entry = {"depth": list(_line(dx, dy)), "verify": {}, "caps": {}}
-        for width, n in collections.Counter(s["width"] for s in rows).items():
-            if n < _MIN_WIDTH_SAMPLES:
-                continue
-            sel = [s for s in rows if s["width"] == width]
-            entry["verify"][str(width)] = list(
-                _line(
-                    [s["ctx"] for s in sel],
-                    [s["cycle"] - sum(s["ds"]) for s in sel],
-                )
-            )
-        if not entry["verify"]:
-            continue
-        caps = collections.defaultdict(lambda: {"depths": [], "widths": []})
-        for s in rows:
-            if s["cap"]:
-                caps[s["cap"]]["depths"].append(s["depth"])
-            if s["vcap"]:
-                caps[s["vcap"]]["widths"].append(s["width"])
-        for cap, seen in caps.items():
-            if not seen["depths"] or not seen["widths"]:
-                continue
-            mix = collections.Counter(seen["widths"])
-            entry["caps"][str(cap)] = {
-                "depth": statistics.fmean(seen["depths"]),
-                "mix": {str(w): n / len(seen["widths"]) for w, n in mix.items()},
-            }
-        entry["samples"] = len(rows)
-        fitted["graph"][str(key)] = entry
-    _drop_off_neighbours(fitted["graph"])
+    # Newest first; of two files of one time, the later one.
+    order = sorted(range(len(runs)), key=lambda i: (runs[i][0]["time"], i))
+    graph = {}
+    for header, rounds in (runs[i] for i in reversed(order)):
+        by_key = collections.defaultdict(list)
+        for s in round_samples([header, *rounds]):
+            by_key[s["key"]].append(s)
+        for key, rows in by_key.items():
+            if key not in graph and (entry := _entry(rows)):
+                graph[key] = entry
+    fitted = {"config": config, "graph": {str(k): graph[k] for k in sorted(graph)}}
+    _drop_one_off(fitted["graph"])
     return fitted
 
 
-def _terms(*graphs: dict[str, dict]) -> list[str]:
-    """The line terms ``graphs``' entries hold: each verify width (its
+def _terms(graph: dict[str, dict]) -> list[str]:
+    """The line terms ``graph``'s entries hold: each verify width (its
     ``"<w>"``), ascending, then ``"depth"``."""
-    widths = {w for graph in graphs for e in graph.values() for w in e["verify"]}
+    widths = {w for e in graph.values() for w in e["verify"]}
     return sorted(widths, key=int) + ["depth"]
 
 
-def _name(term: str) -> str:
-    return term if term == "depth" else f"width {term}"
-
-
-def _get(entry: dict, term: str) -> list | None:
-    return entry.get("depth") if term == "depth" else entry["verify"].get(term)
-
-
-def _set(entry: dict, term: str, line: list | None) -> None:
-    if term == "depth":
-        entry["depth"] = line
-    elif line:
-        entry["verify"][term] = line
-    else:
-        entry["verify"].pop(term, None)
-
-
 def _lines(graph: dict[str, dict], term: str) -> dict[int, list]:
-    """``term``'s line (:func:`_terms`) per key of ``graph`` holding one."""
+    """``term``'s line (:func:`_terms`) per key of ``graph`` holding one,
+    ascending."""
     out = {}
-    for key, entry in graph.items():
-        line = _get(entry, term)
+    for key, entry in sorted(graph.items(), key=lambda item: int(item[0])):
+        line = entry.get("depth") if term == "depth" else entry["verify"].get(term)
         if line:
             out[int(key)] = line
     return out
 
 
 def _on(m: tuple, a: tuple, b: tuple) -> bool:
-    """Whether candidate ``m``'s line is within ``_OFF_NEIGHBOURS`` of the
-    line across ``a``'s and ``b``'s (past them too) at each anchor context;
-    a line at or below zero there (pricing nothing) holds none. Candidates
-    as :func:`_choose_lines` holds them: ``(place, key, values at the
-    anchor contexts, 1 if own else 0)``."""
-    t = (m[1] - a[1]) / (b[1] - a[1])
-    for ya, yb, ym in zip(a[2], b[2], m[2]):
+    """Whether ``m``'s line is within ``_OFF_NEIGHBOURS`` of the line across
+    ``a``'s and ``b``'s (past them too) at each anchor context; a line at or
+    below zero there (pricing nothing) holds none. Nodes as
+    :func:`_drop_one_off` holds them: ``(key, values at the anchor
+    contexts)``."""
+    t = (m[0] - a[0]) / (b[0] - a[0])
+    for ya, yb, ym in zip(a[1], b[1], m[1]):
         ref = (1 - t) * ya + t * yb
         if ref <= 0 or abs(ym / ref - 1) > _OFF_NEIGHBOURS:
             return False
     return True
 
 
-def _off_keys(path: list[tuple]) -> list[int]:
-    """The keys of ``path`` (candidates read, ascending) off the others
-    (:func:`_on`): of three or more, the first or last off the line of the
-    two beside it, or one between two off the line across theirs and not
-    on both lines of the two keys either side of it (a knee, where a
-    roofline turns)."""
+def _off_keys(nodes: list[tuple]) -> list[int]:
+    """The keys of ``nodes`` (ascending) off the others (:func:`_on`): of
+    three or more, the first or last off the line of the two beside it, or
+    one between two off the line across theirs and not on both lines of the
+    two keys either side of it (a knee, where a roofline turns)."""
     out = []
-    for j, m in enumerate(path if len(path) > 2 else ()):
+    for j, m in enumerate(nodes if len(nodes) > 2 else ()):
         if j == 0:
-            on = _on(m, *path[1:3])
-        elif j == len(path) - 1:
-            on = _on(m, *path[-3:-1])
+            on = _on(m, *nodes[1:3])
+        elif j == len(nodes) - 1:
+            on = _on(m, *nodes[-3:-1])
         else:
-            on = _on(m, path[j - 1], path[j + 1]) or (
-                2 <= j < len(path) - 2
-                and _on(m, *path[j - 2 : j])
-                and _on(m, *path[j + 1 : j + 3])
+            on = _on(m, nodes[j - 1], nodes[j + 1]) or (
+                2 <= j < len(nodes) - 2
+                and _on(m, *nodes[j - 2 : j])
+                and _on(m, *nodes[j + 1 : j + 3])
             )
         if not on:
-            out.append(m[1])
+            out.append(m[0])
     return out
 
 
-def _best_reads(nodes: list[tuple], places: int, bound: int) -> tuple | None:
-    """Of the paths through ``nodes`` (candidates ascending in place, one
-    per place at most) none of whose keys is off (:func:`_off_keys`) and
-    passing over at most ``bound`` of the ``places``, the best one's (the
-    most candidates, then own lines) count (1, or 2 for more) and
-    candidates (indices into ``nodes``); None: none passes over so few.
+def _drop_one_off(graph: dict[str, dict]) -> None:
+    """Per line term (:func:`_terms`) of ``graph`` with keys off their
+    neighbours' (:func:`_off_keys`), drop in place, with a warning, the line
+    of the one key whose drop leaves the rest on each other's (of four keys
+    or more): the key reads between its neighbours (a dropped depth is
+    ``None``).
 
-    A path's last two candidates ``u`` and ``v``, whether ``u`` must still
-    be on the line of ``v`` and the next (the first, or a knee: off the
-    line across its neighbours') and whether ``v`` is on the line of the
-    two before it (as a knee or the last must be) tell which candidates may
-    come next: the best paths to each such state extend to the best ones.
+    Raises:
+        ValueError: No one key's drop does, or more than one key's does:
+            names the keys to measure again.
     """
-
-    def better(have: list | None, score: tuple, count: int) -> bool:
-        # Whether ``score`` replaces ``have`` (``[score, count, ...]``); an
-        # equal one adds its count.
-        if have is None or score > have[0]:
-            return True
-        if score == have[0]:
-            have[1] = min(2, have[1] + count)
-        return False
-
-    # Per path end v: {(u, due, on_left): [score, count, back]}, back the
-    # state before (None: the path starts at u).
-    table: list[dict] = [{} for _ in nodes]
-    # The best path's score, count and end: its candidates (of one or two),
-    # or its last state.
-    best: list | None = None
-    for v, node in enumerate(nodes):
-        place = node[0]
-        if places - 1 <= bound and better(best, (1, node[3]), 1):
-            best = [(1, node[3]), 1, [v]]
-        for u in range(v) if place - 1 <= bound else ():
-            if nodes[u][0] == place:
-                continue
-            score = (2, nodes[u][3] + node[3])
-            if places - 2 <= bound and better(best, score, 1):
-                best = [score, 1, [u, v]]
-            if better(table[v].get((u, True, False)), score, 1):
-                table[v][(u, True, False)] = [score, 1, None]
-        for state, (score, count, _) in table[v].items():
-            u, due, on_left = state
-            passed = place + 1 - score[0]
-            if on_left and not due and passed + places - 1 - place <= bound:
-                if better(best, score, count):
-                    best = [score, count, (v, state)]
-            for w in range(v + 1, len(nodes)):
-                if nodes[w][0] == place:
-                    continue
-                if passed + nodes[w][0] - place - 1 > bound:
-                    break
-                if due and not _on(nodes[u], node, nodes[w]):
-                    continue
-                knee = not _on(node, nodes[u], nodes[w])
-                if knee and not on_left:
-                    continue
-                nxt = (v, knee, _on(nodes[w], nodes[u], node))
-                new = (score[0] + 1, score[1] + nodes[w][3])
-                if better(table[w].get(nxt), new, count):
-                    table[w][nxt] = [new, count, (v, state)]
-    if best is None:
-        return None
-    if isinstance(best[2], list):
-        return best[1], best[2]
-    v, state = best[2]
-    path = [v]
-    while state is not None:
-        path.append(state[0])
-        v, state = table[v][state][2] or (None, None)
-    return best[1], path[::-1]
-
-
-def _choose_lines(
-    own: dict[int, list], prev: dict[int, list], name: str, warn: bool = True
-) -> dict[int, list]:
-    """The lines of one term a reader reads, per key (``own``'s and
-    ``prev``'s): its own line, its ``prev`` or neither (the key reads
-    between its neighbours), as the choice of them none of whose lines is
-    off the others' (:func:`_off_keys`) reading the most keys, then the most
-    own lines. Where more than one does, the lines cannot tell which keys
-    are off: each key reads its own (with a warning, if ``warn``)."""
-    keys = sorted(own.keys() | prev.keys())
-    nodes = [
-        (i, key, tuple(line[0] + line[1] * c / 1000.0 for c in _ANCHOR_CTX), mine)
-        for i, key in enumerate(keys)
-        for line, mine in ((own.get(key), 1), (prev.get(key), 0))
-        if line
-    ]
-    off = _off_keys([node for node in nodes if node[3]])
-    if not off and len(own) == len(keys):
-        return dict(own)
-    # The keys passed over, bounded: the bound raised until a path passes
-    # over no more (a key on its own passes over all the others).
-    bound = 0
-    while (best := _best_reads(nodes, len(keys), bound)) is None:
-        bound = 2 * bound + 1
-    count, path = best
-    if count == 1:
-        return {nodes[i][1]: (own if nodes[i][3] else prev)[nodes[i][1]] for i in path}
-    if warn:
-        logger.warning(
-            f"EAGLE-Harness round costs: the {name} lines of keys {off or keys} "
-            "are off their neighbours', and more than one choice of keys to "
-            "pass over fits the rest, so cannot tell which: kept"
-        )
-    return dict(own)
-
-
-def _drop_off_neighbours(graph: dict[str, dict]) -> None:
-    """Drop from ``graph`` (one run's fit), in place and with a warning,
-    each term's lines a reader would pass over (:func:`_choose_lines`, of
-    the run's lines alone). A dropped key reads between its neighbours; a
-    dropped depth is ``None``."""
     for term in _terms(graph):
-        lines = _lines(graph, term)
-        kept = _choose_lines(lines, {}, _name(term))
-        for key in sorted(lines.keys() - kept.keys()):
-            logger.warning(
-                f"EAGLE-Harness round costs: dropped key {key}'s {_name(term)} "
-                "line, off its neighbours'"
+        name = term if term == "depth" else f"width {term}"
+        nodes = [
+            (key, tuple(line[0] + line[1] * c / 1000.0 for c in _ANCHOR_CTX))
+            for key, line in _lines(graph, term).items()
+        ]
+        off = _off_keys(nodes)
+        if not off:
+            continue
+        fits = [
+            node[0]
+            for i, node in enumerate(nodes if len(nodes) > 3 else ())
+            if not _off_keys(nodes[:i] + nodes[i + 1 :])
+        ]
+        if len(fits) != 1:
+            # From the first key off to the last: of keys side by side
+            # disturbed alike, the inner ones are on each other's lines.
+            again = [key for key, _ in nodes if off[0] <= key <= off[-1]]
+            raise ValueError(
+                f"EAGLE-Harness round costs: the {name} lines of batch sizes "
+                f"{off} are off their neighbours', and not exactly one batch "
+                "size's drop leaves the rest on each other's: measure batch sizes "
+                f"{again} again"
             )
-        for key, entry in graph.items():
-            _set(entry, term, kept.get(int(key)))
-
-
-def _read_lines(
-    graph: dict[str, dict], warn: bool = True
-) -> tuple[dict[str, dict[int, list]], dict[int, list[str]]]:
-    """The lines a reader of ``graph`` (a file's) reads: per term
-    (:func:`_terms`), per key its own line, its ``prev`` or none (the key
-    reading between its neighbours), as :func:`_choose_lines` chooses; and
-    per key, the terms (``"width <w>"``, ``"depth"``) whose own line it
-    passes over (with a warning, if ``warn``)."""
-    prevs = {k: e["prev"] for k, e in graph.items() if e.get("prev")}
-    read: dict[str, dict[int, list]] = {}
-    passed: dict[int, list[str]] = collections.defaultdict(list)
-    for term in _terms(graph, prevs):
-        name = _name(term)
-        own = _lines(graph, term)
-        lines = read[term] = _choose_lines(own, _lines(prevs, term), name, warn)
-        for key in sorted(own):
-            if lines.get(key) == own[key]:
-                continue
-            passed[key].append(name)
-            if warn:
-                logger.warning(
-                    f"EAGLE-Harness round costs: key {key}'s {name} line is off "
-                    "its neighbours': reading "
-                    + ("its previous one" if key in lines else "between them")
-                )
-    return read, dict(passed)
+        logger.warning(
+            f"EAGLE-Harness round costs: dropped batch size {fits[0]}'s {name} "
+            "line, off its neighbours'"
+        )
+        entry = graph[str(fits[0])]
+        if term == "depth":
+            entry["depth"] = None
+        else:
+            del entry["verify"][term]
 
 
 class RoundTimer:
