@@ -164,8 +164,6 @@ class _FP8Prefill:
     def __call__(
         self, hidden_states: torch.Tensor, ctx: ForwardContext
     ) -> torch.Tensor | None:
-        # Startup also uses a dummy batch. Warm the eager projection there,
-        # but keep graph preparation on the path that supports mixed batches.
         valid_rows = current_valid_rows()
         rows = hidden_states.shape[0] if valid_rows is None else valid_rows
         if (
@@ -175,7 +173,11 @@ class _FP8Prefill:
             and BreakableCapture.current() is None
             and not is_current_stream_capturing(hidden_states.device)
         ):
-            return self.project(hidden_states)
+            projected = self.project(hidden_states)
+            # A startup dummy only warms FP8. The regular projection must still
+            # run so FlashInfer can tune the BF16 GEMMs that decode uses.
+            if not ctx.is_prefill_graph_dummy:
+                return projected
         return None
 
 

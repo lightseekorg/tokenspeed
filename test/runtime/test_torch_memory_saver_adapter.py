@@ -4614,13 +4614,12 @@ def _check_fp8_prefill_on_cuda():
     helpers = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helpers)
 
-    # Startup and graph preparation use the same dummy batch.
+    # Startup warms FP8 but keeps the regular projection visible to tuning.
     dummy = _projection_ctx(8208, num_extends=1, num_decodes=0)
     dummy.is_prefill_graph_dummy = True
     pdl_enabled(False)
     with kernel_warmup(enabled=True):
-        check(dummy, fp8=True)
-    check(dummy, fp8=False)
+        check(dummy, fp8=False)
     with helpers.assert_no_triton_compile(_fp8_token_quantize_kernel):
         check(_projection_ctx(8193, num_extends=1, num_decodes=0), fp8=True)
     # DeviceHandle drains the BF16 projections' cuBLAS workspace before sleep.
