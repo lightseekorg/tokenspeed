@@ -24,6 +24,7 @@ the round timer (device)."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import os
@@ -168,6 +169,24 @@ def test_round_samples_leave_out_disturbed_rounds() -> None:
             one = _round(8, 1024, 4, 1, cap=4, vcap=4)
             slow.append({**one, "cycle": 3 * one["cycle"]})
     assert round_samples(_records() + slow) == round_samples(_records())
+
+
+def test_round_samples_tell_disturbed_rounds_per_file_by_decode_graphs() -> None:
+    """A disturbed round tells nothing of another file's rounds (another
+    run), and an eager or prefill round's depths (launched from the host)
+    spread on their own: the W=0 rounds beside either are kept. Within a
+    file, a decode graph round's spread still marks them."""
+    header = {"t": "h", "time": 0.0, "config": _CONFIG}
+    w0 = [_round(8, 1024, 1, 0, cap=0, vcap=0) for _ in range(30)]
+    disturbed = _round(8, 1024, 8, 5, cap=8, vcap=8)
+    disturbed["ds"][2] *= 3
+    assert len(round_samples([header, disturbed, header, *w0])) == 30
+    assert len(round_samples([header, *w0, header, disturbed])) == 30
+    for changed in ({"graph": False}, {"ext": 2}):
+        jittery = {**disturbed, **changed}
+        assert len(round_samples([header, jittery, *w0, jittery])) == 30
+    assert round_samples([header, disturbed, *w0]) == []
+    assert round_samples([header, *w0, disturbed]) == []
 
 
 def _slow(key: int) -> list[dict]:
@@ -317,6 +336,42 @@ def test_round_costs_scale_a_width_past_the_keys_holding_it() -> None:
     assert costs.verify(320, 0, 12) == pytest.approx(130.0 * 90.0 / 70.0)
 
 
+def test_round_costs_scale_no_line_below_zero_into_a_cost() -> None:
+    """Past the keys holding a width, a line at or below zero (a rising
+    line's negative intercept at a short context) is not scaled into a cost:
+    the width's own line below zero is read unscaled, and a reference width
+    below zero at the key is passed over for the next one held."""
+    # 16's line at 128 is -3 ms at context 500: read as is, though 8 is below
+    # zero at 256 too (their ratio would price 16 at +0.29 ms).
+    costs = RoundCosts(
+        {
+            "version": 1,
+            "graph": {
+                "128": {"verify": {"8": [10.0, 1.0], "16": [-4.0, 2.0]}},
+                "256": {"verify": {"8": [-2.0, 2.0]}},
+            },
+        }
+    )
+    assert costs.verify(256, 500, 16) == pytest.approx(-3.0)
+    # 8, the nearest width held at 256, is -1 ms there: 4 scales 16 instead.
+    costs = RoundCosts(
+        {
+            "version": 1,
+            "graph": {
+                "128": {
+                    "verify": {
+                        "4": [50.0, 1.0],
+                        "8": [70.0, 1.0],
+                        "16": [112.0, 1.0],
+                    }
+                },
+                "256": {"verify": {"4": [100.0, 1.0], "8": [-2.0, 2.0]}},
+            },
+        }
+    )
+    assert costs.verify(256, 500, 16) == pytest.approx(100.5 * 112.5 / 50.5)
+
+
 def test_fit_round_costs_reads_f1_off_w0_rounds() -> None:
     """A W=0 round drafts no depth: its cycle is ``F_1``, the one-row
     verify of the roots. The rounds entering W=0 (a drafted tree's verify,
@@ -420,7 +475,60 @@ def test_write_round_costs_leaves_the_file_whole_on_a_failed_write(tmp_path) -> 
         write_round_costs(cost_dir, fitted)
     with open(path) as f:
         assert f.read() == before
-    assert os.listdir(cost_dir) == [ROUND_COSTS_FILE]
+    assert sorted(os.listdir(cost_dir)) == [
+        ROUND_COSTS_FILE,
+        f"{ROUND_COSTS_FILE}.lock",
+    ]
+
+
+def test_write_round_costs_writers_at_once_keep_every_key(tmp_path) -> None:
+    """Writers at once merge one at a time: every writer's key stays."""
+    cost_dir = str(tmp_path)
+    keys = [4, 8, 16, 24, 32, 40, 48, 56]
+    fits = [fit_round_costs(_records(key)) for key in keys]
+    with concurrent.futures.ThreadPoolExecutor(len(fits)) as pool:
+        list(pool.map(lambda fitted: write_round_costs(cost_dir, fitted), fits))
+    with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
+        assert sorted(json.load(f)["graph"], key=int) == [str(key) for key in keys]
+
+
+def test_write_round_costs_checks_merged_keys_against_their_neighbours(
+    tmp_path,
+) -> None:
+    """One run's fit checks its keys against each other alone. Merged, a
+    disturbed run of one key is checked against the file's keys and reads
+    between them; a run whose fit dropped a key's lines keeps the file's."""
+    header = {"t": "h", "time": 0.0, "config": _CONFIG}
+    cost_dir = str(tmp_path / "split")
+    write_round_costs(
+        cost_dir, fit_round_costs(_records(8) + _records(24) + _records(32))
+    )
+    write_round_costs(cost_dir, fit_round_costs([header, *_slow(16)]))
+    with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
+        assert json.load(f)["graph"]["16"]["verify"] == {}
+    costs = load_round_costs(cost_dir, _CONFIG)
+    assert costs.verify(16, 2000, 8) == pytest.approx(_f(8, 2000))
+    cost_dir = str(tmp_path / "again")
+    clean = fit_round_costs(sum((_records(key) for key in (8, 16, 24, 32)), []))
+    write_round_costs(cost_dir, clean)
+    write_round_costs(
+        cost_dir,
+        fit_round_costs(_records(8) + _slow(16) + _records(24) + _records(32)),
+    )
+    with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
+        assert json.load(f)["graph"]["16"]["verify"] == clean["graph"]["16"]["verify"]
+    assert sorted(clean["graph"]["16"]["verify"], key=int) == ["4", "8", "16"]
+
+
+def test_round_timer_closes_its_file(tmp_path) -> None:
+    """Leaving a ``with`` block closes the timer's file, its header written;
+    closing it again does nothing."""
+    with RoundTimer(str(tmp_path), {"config": _CONFIG}) as timer:
+        pass
+    assert timer._file.closed
+    timer.close()
+    (header,) = read_round_samples([timer.path])
+    assert header["t"] == "h" and header["config"] == _CONFIG
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -452,6 +560,7 @@ def test_round_timer_writes_a_round_once_the_next_forward_started(tmp_path) -> N
     for _ in range(2):
         torch.cuda.synchronize()
         timer.forward(4, 4)
+    timer.close()
     header, *rounds = read_round_samples([timer.path])
     assert header["t"] == "h" and header["config"] == _CONFIG
     assert [(r["vw"], r["vcap"], r["cap"], len(r["ds"])) for r in rounds] == [

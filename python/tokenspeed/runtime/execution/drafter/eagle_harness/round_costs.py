@@ -69,6 +69,8 @@ from __future__ import annotations
 
 import bisect
 import collections
+import copy
+import fcntl
 import json
 import logging
 import os
@@ -153,7 +155,10 @@ class RoundCosts:
     verify the window: its device policy verifies narrower), the width
     reads another width the last key holding it holds, the one held nearest
     the key (on a tie, the nearest width), scaled by the two widths' ratio
-    at that last key; with none held nearer the key, that last key's line."""
+    at that last key; with none held nearer the key, that last key's line.
+    A reference width at or below zero there or at the key is passed over,
+    and a width at or below zero at that last key reads that line unscaled:
+    no ratio turns a line pricing nothing into a cost."""
 
     def __init__(self, data: dict) -> None:
         if data.get("version") != _VERSION:
@@ -210,6 +215,11 @@ class RoundCosts:
         if held[0] <= key <= held[-1]:
             return self._verify_line(key, ctx, width)
         edge = held[-1] if key > held[-1] else held[0]
+        # The edge's line, which the key reads unscaled; at or below zero it
+        # prices nothing, and no ratio to another width makes it.
+        at_edge = self._verify_line(edge, ctx, width)
+        if at_edge <= 0:
+            return at_edge
         # Per width the edge holds: how far short of the key its keys stop.
         short = {}
         for w in self._entries[edge]["verify"]:
@@ -219,11 +229,13 @@ class RoundCosts:
         for ref in sorted(short, key=lambda w: (short[w], abs(w - width))):
             if short[ref] >= abs(key - edge):
                 break
+            # A reference width scales the key only where it prices a round
+            # at both the edge and the key; else the next one held nearest.
             base = self._verify_line(edge, ctx, ref)
-            if base > 0:
-                ratio = self._verify_line(edge, ctx, width) / base
-                return self._verify_line(key, ctx, ref) * ratio
-        return self._verify_line(key, ctx, width)
+            at_key = self._verify_line(key, ctx, ref)
+            if base > 0 and at_key > 0:
+                return at_key * (at_edge / base)
+        return at_edge
 
     def depth(self, key: int, ctx: float) -> float | None:
         """One draft depth (ms) at mean context ``ctx``."""
@@ -270,10 +282,34 @@ def load_round_costs(cost_dir: str, config: dict) -> RoundCosts | None:
     return costs
 
 
+def _merge_graph(old: dict[str, dict], new: dict[str, dict]) -> dict[str, dict]:
+    """``new``'s entries merged into ``old``'s, line by line: a key measured
+    again takes its new verify widths' lines, depth line and caps' priors,
+    and keeps each old one its new rounds did not price (too few of them, or
+    off their neighbours). One run's fit checks its keys against each other
+    alone, so with any old key the merged graph is checked again
+    (:func:`_drop_off_neighbours`): a disturbed run of a few keys reads
+    between the others' instead."""
+    graph = copy.deepcopy(old)
+    for key, entry in copy.deepcopy(new).items():
+        prev = graph.get(key)
+        if prev is not None:
+            entry["verify"] = {**prev["verify"], **entry["verify"]}
+            entry["depth"] = entry.get("depth") or prev.get("depth")
+            entry["caps"] = {**prev.get("caps", {}), **entry.get("caps", {})}
+        graph[key] = entry
+    if old:
+        _drop_off_neighbours(graph)
+    return graph
+
+
 def write_round_costs(cost_dir: str, fitted: dict) -> str:
     """Write ``fitted`` (:func:`fit_round_costs`), merged into the existing
-    file of its config (a key measured again replaces its entry, the others
-    stay); a file of another config is replaced.
+    file of its config (:func:`_merge_graph`: a key measured again takes the
+    new lines, keeps the old ones its new rounds dropped, and the merged keys
+    are checked against their neighbours); a file of another config is
+    replaced. Writers read, merge and write one at a time (an exclusive lock
+    on ``round_costs.json.lock``): each keeps the keys the others added.
 
     Raises:
         ValueError: ``fitted`` prices no decode graph.
@@ -283,29 +319,36 @@ def write_round_costs(cost_dir: str, fitted: dict) -> str:
     path = os.path.join(cost_dir, ROUND_COSTS_FILE)
     # As the file holds it: JSON has no tuples.
     config = json.loads(json.dumps(fitted["config"]))
-    data = {"version": _VERSION, "config": config, "graph": {}}
-    if os.path.exists(path):
-        with open(path) as f:
-            old = json.load(f)
-        if old.get("version") == _VERSION and old.get("config") == config:
-            data = old
-        else:
-            logger.warning(
-                f"EAGLE-Harness round costs: replacing {path} of another config"
-            )
-    data["graph"].update(fitted["graph"])
     os.makedirs(cost_dir, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=1, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        # Gone once renamed; a failed write leaves none behind.
-        if os.path.exists(tmp):
-            os.remove(tmp)
+    # Released when the file closes.
+    with open(f"{path}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        graph = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                old = json.load(f)
+            if old.get("version") == _VERSION and old.get("config") == config:
+                graph = old["graph"]
+            else:
+                logger.warning(
+                    f"EAGLE-Harness round costs: replacing {path} of another config"
+                )
+        data = {
+            "version": _VERSION,
+            "config": config,
+            "graph": _merge_graph(graph, fitted["graph"]),
+        }
+        tmp = f"{path}.{os.getpid()}"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(data, f, indent=1, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            # Gone once renamed; a failed write leaves none behind.
+            if os.path.exists(tmp):
+                os.remove(tmp)
     return path
 
 
@@ -320,14 +363,28 @@ def read_round_samples(paths: Iterable[str]) -> list[dict]:
     return records
 
 
+def _runs(records: Iterable[dict]) -> list[list[dict]]:
+    """The rounds of each :class:`RoundTimer` file in ``records``, in timing
+    order: each file starts with its header."""
+    runs: list[list[dict]] = [[]]
+    for r in records:
+        if r.get("t") == "h":
+            runs.append([])
+        elif r.get("t") == "r":
+            runs[-1].append(r)
+    return [run for run in runs if run]
+
+
 def _disturbed(rounds: list[dict]) -> list[bool]:
-    """Per round in timing order: was it disturbed? A round of two or more
-    depths by their spread (``_DISTURBED_DEPTH``); a one-depth round if the
-    nearest such round on either side was."""
+    """Per round of one :class:`RoundTimer` file, in timing order: was it
+    disturbed? A decode graph round (no prefill) of two or more depths by
+    their spread (``_DISTURBED_DEPTH``); any other round if the nearest such
+    round on either side was. An eager or prefill round's depths, launched
+    from the host, spread on their own: they tell nothing."""
     own = [
         (
             max(r["ds"]) > _DISTURBED_DEPTH * statistics.median(r["ds"])
-            if len(r["ds"]) > 1
+            if len(r["ds"]) > 1 and r["graph"] and not r["ext"]
             else None
         )
         for r in rounds
@@ -346,11 +403,15 @@ def _disturbed(rounds: list[dict]) -> list[bool]:
 def round_samples(records: Iterable[dict]) -> list[dict]:
     """The timed rounds a cycle fit reads: decode graph rounds (no prefill)
     of their padded batch's live size whose host gap is short and that were
-    not disturbed (:func:`_disturbed`), none entering or leaving W=0."""
-    rounds = [r for r in records if r.get("t") == "r"]
+    not disturbed (:func:`_disturbed`, per file: another run's rounds tell
+    nothing), none entering or leaving W=0."""
+    rounds, disturbed = [], []
+    for run in _runs(records):
+        rounds += run
+        disturbed += _disturbed(run)
     out = []
-    for r, disturbed in zip(rounds, _disturbed(rounds)):
-        if disturbed or r["ext"] or not r["graph"] or r["bs"] != r["key"]:
+    for r, was_disturbed in zip(rounds, disturbed):
+        if was_disturbed or r["ext"] or not r["graph"] or r["bs"] != r["key"]:
             continue
         if r["bs"] == 0 or r["gap"] > _MAX_GAP_MS:
             continue
@@ -511,7 +572,8 @@ class RoundTimer:
     forward's start, from CUDA events read back once the next forward has
     started (``Event.query``, never a synchronization). Writes JSON lines to
     ``<directory>/samples_<pid>.jsonl``: a header (``"t": "h"``, the time and
-    the server's ``config``) and a round (``"r"``) per timed forward."""
+    the server's ``config``) and a round (``"r"``) per timed forward.
+    :meth:`close` (or leaving a ``with`` block) closes the file."""
 
     def __init__(self, directory: str, header: dict) -> None:
         os.makedirs(directory, exist_ok=True)
@@ -523,6 +585,22 @@ class RoundTimer:
         self._pool: list[torch.cuda.Event] = []
         self._pending: collections.deque[dict] = collections.deque()
         self._cur: dict | None = None
+
+    def __enter__(self) -> RoundTimer:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Write the rounds whose next forward has started (the last
+        forward's never has: it is not timed), then close the file."""
+        if self._file.closed:
+            return
+        self._flush()
+        self._file.close()
+        self._pending.clear()
+        self._cur = None
 
     def _write(self, record: dict) -> None:
         self._file.write(json.dumps(record, separators=(",", ":")) + "\n")
