@@ -698,22 +698,51 @@ def test_online_leaves_a_depth_below_zero_unpriced() -> None:
 
 
 def test_online_prices_a_cap_without_a_width_it_stopped_running() -> None:
-    """A width the cap's rounds no longer run (its share decayed to 0) is not
-    priced: its line falling below zero at a short context leaves the cap
-    priced, and the cheaper cap wins."""
+    """A width the cap's rounds no longer run (its share fell below a
+    thousandth of a round's weight) leaves the mix: its line falling below
+    zero at a short context leaves the cap priced, and the cheaper cap wins.
+    At the default alpha its share decays toward 0 without reaching it, and
+    the cap stays unpriced until the share leaves."""
     fitted = fit_round_costs(_records())
     fitted["graph"]["8"]["verify"]["8"] = [-2.0, 1.43]
     costs = RoundCosts({"version": 1, **fitted})
-    ctrl = _controller(costs, alpha=1.0, full_bs=10, dwell=0)
-    for width in (8, 16):
+    assert costs.verify(8, 32, 8) < 0
+    priced = pytest.approx(2.5 / (_f(16, 32) + 7 * _dep(32)))
+    band = size_band(10)
+
+    def run(ctrl: OnlineVerifyWidth, width: int) -> None:
         ctrl.start_round(16, 10)
         ctrl.observe_round(16, 7)
         ctrl.observe_width(16, width, 10)
         ctrl.observe(16, 10, [25, 25, 25])
-    assert ctrl.mix[(size_band(10), 16)] == {8: 0.0, 16: 1.0}
-    assert costs.verify(8, 32, 8) < 0
-    assert ctrl.rate(8, 32, 16, 10) == pytest.approx(2.5 / (_f(16, 32) + 7 * _dep(32)))
+
+    ctrl = _controller(costs, alpha=1.0, full_bs=10, dwell=0)
+    for width in (8, 16):
+        run(ctrl, width)
+    assert ctrl.mix[(band, 16)] == {16: 1.0}
+    assert ctrl.rate(8, 32, 16, 10) == priced
     assert ctrl.plan(8, 32, 10) == 4
+
+    # At alpha 0.3, 8's share after n rounds at 16 is 0.7 ** n: above
+    # 0.3 / 1000 for 22 rounds, below it from the 23rd.
+    ctrl = _controller(costs, full_bs=10, dwell=0)
+    run(ctrl, 8)
+    for _ in range(22):
+        run(ctrl, 16)
+    assert set(ctrl.mix[(band, 16)]) == {8, 16}
+    assert ctrl.rate(8, 32, 16, 10) is None
+    assert ctrl.plan(8, 32, 10) == 16
+    run(ctrl, 16)
+    assert ctrl.mix[(band, 16)] == {16: 1.0}
+    assert ctrl.rate(8, 32, 16, 10) == priced
+    assert ctrl.plan(8, 32, 10) == 4
+
+    # A stopped width's share goes to the widths still running.
+    ctrl = _controller(costs, full_bs=10, dwell=0)
+    for width in [4] + [8, 16] * 15:
+        run(ctrl, width)
+    mix = ctrl.mix[(band, 16)]
+    assert set(mix) == {8, 16} and sum(mix.values()) == pytest.approx(1.0)
 
 
 def test_online_prices_each_size_bands_verify_graph_widths() -> None:

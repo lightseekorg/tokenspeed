@@ -75,6 +75,13 @@ __all__ = ["AcceptCounts", "OnlineVerifyWidth", "SweepVerifyWidth", "size_band"]
 # lengths' (its noise about a square root of it lower).
 _DRIFT_SLOWER = 8
 
+# A verify width whose share of a cap's rounds fell below this fraction of
+# one round's weight (``alpha``) has stopped running: its share leaves the mix.
+# An EMA never decays to 0, so without it a width the cap last ran thousands of
+# rounds ago would still be priced. About 20 rounds after a width last ran at
+# the default alpha of 0.3.
+_STOPPED_SHARE = 1e-3
+
 
 def size_band(bs: int) -> int:
     """The batch size band of ``bs`` live requests: 1, 2-3, 4-7, 8-15, ..."""
@@ -287,9 +294,6 @@ class OnlineVerifyWidth:
             return None
         verify = 0.0
         for width, share in self._mix(key, cap, band).items():
-            if share <= 0:
-                # A width the cap's rounds stopped running costs nothing.
-                continue
             ms = costs.verify(key, ctx, width)
             if ms is None:
                 # A width the measured rounds ran too rarely to fit at any
@@ -479,7 +483,8 @@ class OnlineVerifyWidth:
 
     def observe_width(self, cap: int, width: int, bs: int) -> None:
         """A verify of ``bs`` requests' trees drafted under ``cap`` ran at
-        graph width ``width`` per request.
+        graph width ``width`` per request. A width whose share fell below
+        ``_STOPPED_SHARE`` of a round's weight leaves the mix.
 
         Raises:
             ValueError: ``cap`` is neither 0 nor one of ``caps``.
@@ -494,6 +499,15 @@ class OnlineVerifyWidth:
         for w in mix:
             mix[w] *= 1.0 - a
         mix[width] = mix.get(width, 0.0) + a
+        stopped = [w for w, s in mix.items() if s < _STOPPED_SHARE * a]
+        if stopped:
+            # The widths still running take the stopped ones' share, so the
+            # shares keep summing to 1.
+            for w in stopped:
+                del mix[w]
+            total = sum(mix.values())
+            for w in mix:
+                mix[w] /= total
 
     def summary(self) -> str:
         """A log line of the running cap, the accepted lengths, and the rounds
