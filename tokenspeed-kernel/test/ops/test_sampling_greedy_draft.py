@@ -341,6 +341,8 @@ _MARKOV_SOLUTIONS = [None, "triton_draft_markov_shard_keys"]
         (8, 512, [20480 * shard for shard in range(9)]),
         (48, 512, [0, 20480, 40960]),
         (129, 64, [0, 2048, 4096]),
+        # A rank of 32 times an odd number: one wave, tiles of 32.
+        (8, 96, [0, 2048, 4096]),
         # A one-column shard, and a last shard of three columns, two biased.
         (7, 64, [0, 1, 1024, 1027]),
     ],
