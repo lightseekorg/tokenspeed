@@ -361,7 +361,7 @@ def test_the_drafter_hooks_take_the_pool_and_drop_what_named_the_old_one(monkeyp
 def test_arming_draft_trees_tells_the_input_buffers_whether_the_drafter_reads_the_context(
     monkeypatch, reads
 ):
-    """The input buffers estimate a batch's mean cached length only for a
+    """The input buffers estimate a batch's mean context length only for a
     drafter that reads it (EAGLE-Harness online verify caps)."""
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cpu"
