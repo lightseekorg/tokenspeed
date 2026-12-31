@@ -97,6 +97,9 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         self._rep_pen_pool = torch.ones(
             (pool_rows,), dtype=torch.bfloat16, device=config.device
         )
+        self._has_logit_bias_pool = torch.zeros(
+            (pool_rows,), dtype=torch.int32, device=config.device
+        )
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         super()._reset_slot(pool_idx, sp)
@@ -109,7 +112,9 @@ class FullSamplingBackendBase(PooledSamplingBackend):
 
         bias_map = sp.logit_bias
         if not bias_map:
+            self._has_logit_bias_pool[pool_idx].fill_(0)
             return
+        self._has_logit_bias_pool[pool_idx].fill_(1)
         vocab = self._logit_bias.shape[1]
         raw_ids = [int(token_id) for token_id in bias_map]
         assert all(0 <= token_id < vocab for token_id in raw_ids), (
@@ -143,40 +148,37 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         candidates: torch.Tensor | None = None,
         source_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if source_rows is not None:
-            pool_indices = pool_indices.index_select(
-                0, source_rows // candidates.shape[1]
-            )
-        elif candidates is not None and candidates.shape[1] > 1:
-            pool_indices = torch.repeat_interleave(
-                pool_indices, candidates.shape[1], dim=0
-            )
+        from tokenspeed_kernel.ops.sampling.deepinfer import (
+            deepinfer_prepare_target_scores,
+        )
 
-        counts = counts_for_sampling_rows(
-            self._counts, pool_indices, candidates, source_rows
+        width = 1 if candidates is None else candidates.shape[1]
+        owners = local_cols = None
+        if source_rows is not None:
+            owners = source_rows // width
+            local_cols = source_rows % width
+            row_slots = pool_indices.index_select(0, owners)
+        elif width > 1:
+            row_slots = torch.repeat_interleave(pool_indices, width, dim=0)
+        else:
+            row_slots = pool_indices
+
+        scores = deepinfer_prepare_target_scores(
+            logits,
+            row_slots,
+            self._counts,
+            self._logit_bias,
+            self._rep_pen_pool,
+            self._freq_pen_pool,
+            self._pres_pen_pool,
+            self._has_logit_bias_pool,
+            candidates=candidates,
+            owners=owners,
+            local_cols=local_cols,
+            width=width,
+            sanitize=False,
         )
-        active = counts > 0
-        counts_f = counts.to(logits.dtype)
-        active_f = active.to(logits.dtype)
-        rep = (
-            self._rep_pen_pool.index_select(0, pool_indices)
-            .to(logits.dtype)
-            .unsqueeze(-1)
-        )
-        freq = (
-            self._freq_pen_pool.index_select(0, pool_indices)
-            .to(logits.dtype)
-            .unsqueeze(-1)
-        )
-        presence = (
-            self._pres_pen_pool.index_select(0, pool_indices)
-            .to(logits.dtype)
-            .unsqueeze(-1)
-        )
-        scales = torch.where(active, rep.expand_as(logits), torch.ones_like(logits))
-        logits = torch.where(logits > 0, logits / scales, logits * scales)
-        logits = logits - freq * counts_f - presence * active_f
-        return logits + self._logit_bias.index_select(0, pool_indices)
+        return scores if logits.dtype == torch.float32 else scores.to(logits.dtype)
 
     def _apply_penalties_and_bias(
         self,

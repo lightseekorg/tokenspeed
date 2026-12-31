@@ -2598,6 +2598,8 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
 def test_only_native_v41_prepares_coordinated_sharded_projections(
     head_tp, backend, extra, expected
 ):
+    if backend == "sonic" and not current_platform().is_nvidia:
+        pytest.skip("Sonic requires NVIDIA CUDA")
     from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkModel
 
     args = prepare_server_args(

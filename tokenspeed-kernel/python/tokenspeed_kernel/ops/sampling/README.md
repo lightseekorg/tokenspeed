@@ -58,6 +58,16 @@ large offsets, runtime EOS and the complete fractional exponential grid.
 large row offsets. Target-device validation is required for each toolchain;
 CPU collection or syntax checks do not establish numerical equivalence.
 
+The runtime pre/post wrappers around `deepinfer_sample` dispatch through
+portable registry ops in `sampling.deepinfer` (`triton` on NVIDIA/AMD in
+`ops/sampling/triton/deepinfer_ops.py`, `torch` fallback on Ascend/CPU in
+`ops/sampling/torch.py`): fused target score cast/penalties/bias/sanitize
+(skipping `counts` and `logit_bias` loads per row when inactive), verify
+metadata preparation, active-only draft probability gather, verify
+finalization/count accumulation, and fused draft logit preparation/publication.
+All batch/row/width/stride values are runtime parameters with 64-bit global
+offset arithmetic (`test/ops/test_sampling_deepinfer_ops.py`).
+
 ## Packed grammar masks on Ascend
 
 The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation

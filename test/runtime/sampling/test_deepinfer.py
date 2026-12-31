@@ -1195,6 +1195,161 @@ def test_graph_replay_refreshes_draft_and_target(device):
         assert (states.draft_probs[-1, :-1] == states.draft_probs_sentinel).all()
 
 
+def test_cuda_graph_penalties_bias_nan_and_dspark_5_1_6(device):
+    """Capture and replay one DSpark 5/1/6 graph across no-op, penalties, bias, NaN/+inf, and invalid drafts."""
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+    from tokenspeed.runtime.models.deepseek_v41_dspark import DeepseekV41DSparkModel
+    from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+        DSparkVanillaMarkov,
+        sample_dspark_block_deepinfer,
+    )
+
+    if device != "cuda":
+        pytest.skip("CUDA graph replay parity test requires CUDA")
+
+    bs, steps, width, rank = 4, 5, 6, 32
+    backend = _backend(device, "null", width, logprobs=False)
+    states = _state(device, width)
+    embedding = VocabParallelEmbedding(_VOCAB, rank, params_dtype=torch.bfloat16).to(
+        device
+    )
+    projection = ParallelLMHead(_VOCAB, rank, params_dtype=torch.bfloat16).to(device)
+    torch.manual_seed(2026)
+    embedding.weight.normal_(0, 0.05)
+    projection.weight.normal_(0, 0.05)
+    markov = DSparkVanillaMarkov(embedding, projection)
+    model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
+    torch.nn.Module.__init__(model)
+
+    slots = torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device)
+    write_slots = torch.tensor([1, 2, 3, _POOL], dtype=torch.int64, device=device)
+    start_pos = torch.tensor([12, 24, 36, 48], dtype=torch.int64, device=device)
+    info = _info(device, [1, 2, 3, 4], [12, 24, 36, 48])
+    info.draft_probs = states.draft_probs
+
+    base_logits = torch.randn((bs, steps, _VOCAB), dtype=torch.float32, device=device)
+    target_logits = torch.randn(
+        (bs * width, _VOCAB), dtype=torch.bfloat16, device=device
+    )
+    candidates = torch.zeros((bs, width), dtype=torch.int32, device=device)
+    draft_out = torch.empty((bs, steps), dtype=torch.int32, device=device)
+
+    def run_round():
+        sample_dspark_block_deepinfer(
+            base_logits,
+            candidates[:, 0],
+            markov,
+            slots,
+            write_slots,
+            start_pos,
+            states.draft_probs,
+            backend,
+            model.local_base_logits,
+            draft_out,
+        )
+        candidates[:, 1:].copy_(draft_out)
+        return backend.verify(
+            LogitsProcessorOutput(target_logits), info, candidates, tree=None
+        )
+
+    # Capture with default no-op penalties.
+    params_noop = [
+        SamplingParams(temperature=1.0, top_k=32, top_p=0.95, seed=10 + i)
+        for i in range(bs)
+    ]
+    backend.prepare_step([1, 2, 3, 4], [1, 2, 3, 4], params_noop, width)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run_round()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        cap_tokens, cap_lengths = run_round()
+
+    try:
+        # Scenario 1: no-op penalties, healthy logits + sink slot 4 untouched
+        # Scenario 2: active rep/freq/pres penalties + logit_bias + NaN/+inf/-inf logits + invalid draft row
+        scenarios = [
+            (
+                [11, 12, 13, 14],
+                params_noop,
+                False,
+            ),
+            (
+                [21, 22, 23, 24],
+                [
+                    SamplingParams(temperature=0.0, repetition_penalty=1.5, seed=1),
+                    SamplingParams(
+                        temperature=0.0,
+                        frequency_penalty=0.5,
+                        presence_penalty=0.25,
+                        seed=2,
+                    ),
+                    SamplingParams(temperature=0.0, logit_bias={"5": 40.0}, seed=3),
+                    SamplingParams(temperature=1.0, top_k=32, top_p=0.95, seed=4),
+                ],
+                True,
+            ),
+        ]
+        for adm_ids, params, inject_faults in scenarios:
+            torch.manual_seed(adm_ids[0])
+            base_logits.normal_()
+            base_logits[:, :, 7] += 10.0
+            target_logits.normal_()
+            target_logits[:, 7] += 10.0
+            if inject_faults:
+                base_logits[0, 1, 0] = float("nan")
+                base_logits[1, 2, 3] = float("inf")
+                base_logits[2, 0].fill_(-float("inf"))
+                target_logits[0, 0] = float("nan")
+                target_logits[width, 1] = float("inf")
+            candidates[:, 0] = torch.tensor(
+                [7, 7, 7, 7], dtype=torch.int32, device=device
+            )
+
+            # Eager reference run on fresh admission
+            states.draft_probs.fill_(DRAFT_REJECT_THRESHOLD + 1.0)
+            backend.prepare_step(adm_ids, [1, 2, 3, 4], params, width)
+            if inject_faults:
+                backend._counts[1, 7] = 3
+                backend._counts[2, 7] = 4
+            ref_tok, ref_len = (t.clone() for t in run_round())
+            ref_draft = draft_out.clone()
+            ref_counts = backend._counts.clone()
+            ref_table = states.draft_probs.clone()
+
+            # Replay captured graph on identical starting state
+            states.draft_probs.fill_(DRAFT_REJECT_THRESHOLD + 1.0)
+            backend.prepare_step(
+                [x + 100 for x in adm_ids], [1, 2, 3, 4], params, width
+            )
+            if inject_faults:
+                backend._counts[1, 7] = 3
+                backend._counts[2, 7] = 4
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(draft_out, ref_draft)
+            assert torch.equal(cap_tokens, ref_tok)
+            assert torch.equal(cap_lengths, ref_len)
+            assert torch.equal(backend._counts, ref_counts)
+            assert torch.equal(states.draft_probs, ref_table)
+            # Sink slot must remain untouched at the sentinel value.
+            assert (states.draft_probs[_POOL] == DRAFT_REJECT_THRESHOLD + 1.0).all()
+            if inject_faults:
+                # Request 2 had logit_bias={"5": 40.0} at T=0 -> must pick token 5!
+                assert cap_tokens.view(bs, width)[2, 0].item() == 5
+                # Invalid draft rows had zeroed probability rows in states.draft_probs
+                assert (states.draft_probs[1, 1] == 0.0).all()
+                assert (states.draft_probs[2, 2] == 0.0).all()
+                assert (states.draft_probs[3, 0] == 0.0).all()
+    finally:
+        graph.reset()
+
+
 def test_cuda_release_and_resume(device):
     """A fresh process owns every ordinary allocator segment in this check."""
     if device != "cuda" or torch.version.cuda is None:
@@ -1217,10 +1372,29 @@ def test_cuda_release_and_resume(device):
 def _release_resume():
     import gc
 
+    from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+        sample_dspark_block_deepinfer,
+    )
     from tokenspeed.runtime.plugins import ensure_loaded
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
+
+    class _StaticEmbedding:
+        def __init__(self, weight: torch.Tensor) -> None:
+            self.weight = weight
+
+        def __call__(self, indices: torch.Tensor) -> torch.Tensor:
+            return self.weight[indices]
+
+    class _StaticProjection:
+        def __init__(self, weight: torch.Tensor) -> None:
+            self.weight = weight
+
+    class _StaticMarkov:
+        def __init__(self, embed_w: torch.Tensor, proj_w: torch.Tensor) -> None:
+            self.embedding = _StaticEmbedding(embed_w)
+            self.projection = _StaticProjection(proj_w)
 
     ensure_loaded()
     saver = TorchMemorySaverAdapter.create(True, device="cuda")
@@ -1242,9 +1416,30 @@ def _release_resume():
         window = torch.zeros((1, 8), device="cuda", dtype=torch.int32)
         lengths = torch.ones(1, device="cuda", dtype=torch.int32)
         indptr = torch.tensor([0, 5], device="cuda", dtype=torch.int64)
+        markov = _StaticMarkov(
+            torch.zeros((_VOCAB, 16), device="cuda", dtype=torch.bfloat16),
+            torch.zeros((_VOCAB, 16), device="cuda", dtype=torch.bfloat16),
+        )
+        dspark_bias = torch.zeros((1, _VOCAB), device="cuda", dtype=torch.float32)
+        dspark_logits = _scores("cuda", 5, [1.0, 2.0, 3.0]).view(1, 5, _VOCAB)
+        dspark_slots = torch.tensor([1], device="cuda", dtype=torch.int64)
+        dspark_pos = torch.tensor([19], device="cuda", dtype=torch.int64)
+        dspark_out = torch.empty((1, 5), device="cuda", dtype=torch.int32)
     backend.prepare_step([19], [1], [SamplingParams(seed=815)], 8)
 
     def run():
+        sample_dspark_block_deepinfer(
+            dspark_logits,
+            window[:, 0],
+            markov,
+            dspark_slots,
+            dspark_slots,
+            dspark_pos,
+            states.draft_probs,
+            backend,
+            lambda _hidden, _weight: dspark_bias,
+            dspark_out,
+        )
         sampler.prepare_round(lengths, num_extends=0)
         sampler.propose(logits[:7].view(7, 1, -1), step=0, out=window[:, 1:])
         native = backend.verify(LogitsProcessorOutput(logits), info, window, tree=None)
@@ -1256,7 +1451,7 @@ def _release_resume():
             tree=None,
             query_start_loc=indptr,
         )
-        return tokens, counts, *packed
+        return tokens, counts, *packed, dspark_out.clone()
 
     expected = tuple(x.cpu() for x in run())
     assert expected[1].item() == 8
@@ -1272,7 +1467,7 @@ def _release_resume():
     graph = torch.cuda.CUDAGraph()
     with saver.cuda_graph(graph, pool=None, stream=torch.cuda.Stream(), tag="graph"):
         output = run()
-    for _ in range(2):
+    for _ in range(3):
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()

@@ -40,6 +40,10 @@ from tokenspeed_kernel.ops.sampling import (
     dspark_probs_scatter_filtered,
     single_stream_fused_topk_topp,
 )
+from tokenspeed_kernel.ops.sampling.deepinfer import (
+    deepinfer_prepare_draft_logits,
+    deepinfer_publish_draft_probs,
+)
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
     RNG_TAG_DRAFT,
@@ -121,18 +125,46 @@ def sample_dspark_block_deepinfer(
     previous = bonus_token_ids
     positions = start_pos.to(torch.int64) + 1
     write_rows = write_slots.long()
-    active = (write_rows != draft_probs.shape[0] - 1)[:, None]
+    temps, top_ks, top_ps, seeds, max_gaps = backend.gather_draft_params(slots)
+    step_logits = torch.empty(
+        (rows, vocab_size), dtype=torch.float32, device=base_logits.device
+    )
+    row_flags = torch.empty((rows,), dtype=torch.int32, device=base_logits.device)
+    step_positions = torch.empty((rows,), dtype=torch.int64, device=base_logits.device)
     for step in range(block):
         embedding = markov_head.embedding(previous.long().clamp(0, embed_limit))
         bias = project_logits(embedding, markov_head.projection.weight[:vocab_size])
-        logits = base_logits[:, step, :vocab_size].float() + bias
-        ids, probs = backend.sample_draft(
-            logits, slots, positions + (step + 1) * DRAFT_POS_HASH_MUL
+        deepinfer_prepare_draft_logits(
+            base_logits[:, step, :vocab_size],
+            bias=bias,
+            out_logits=step_logits,
+            row_flags=row_flags,
+            base_positions=positions,
+            step_positions=step_positions,
+            pos_delta=(step + 1) * DRAFT_POS_HASH_MUL,
         )
-        draft_probs[write_rows, step : step + 1] = torch.where(
-            active, probs, draft_probs[-1, step]
-        )[:, None, :]
-        output[:, step].copy_(ids)
+        ids, probs, _ = backend.plan.kernel(
+            step_logits,
+            temps,
+            top_ps,
+            top_ks,
+            seeds,
+            step_positions,
+            max_gaps=max_gaps,
+            draft_probs=None,
+            draft_ids=None,
+            verify=None,
+            eos_token_id=backend.eos_token_id,
+        )
+        deepinfer_publish_draft_probs(
+            probs,
+            row_flags,
+            write_rows,
+            draft_probs,
+            step_offset=step,
+            ids=ids,
+            out_ids=output[:, step],
+        )
         previous = ids
     return output
 

@@ -27,7 +27,18 @@ import math
 import msgspec
 import numpy as np
 import torch
-from tokenspeed_kernel.ops.sampling.deepinfer import plan_deepinfer
+from tokenspeed_kernel.ops.sampling.deepinfer import (
+    deepinfer_commit_counts,
+    deepinfer_finalize_verify,
+    deepinfer_gather_draft_probs,
+    deepinfer_gather_pool_params,
+    deepinfer_prepare_draft_logits,
+    deepinfer_prepare_target_scores,
+    deepinfer_prepare_verify_meta,
+    deepinfer_publish_draft_probs,
+    deepinfer_sanitize_draft_probs_inplace,
+    plan_deepinfer,
+)
 from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
 
 from tokenspeed.runtime.layers.logits_processor_output import (
@@ -127,6 +138,7 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
                 self._freq_pen_pool,
                 self._pres_pen_pool,
                 self._rep_pen_pool,
+                self._has_logit_bias_pool,
             )
         ]
         if self._pending_remote_anchor is not None:
@@ -166,21 +178,74 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             self, runtime_states, input_buffers, spec_num_tokens, vocab_map
         )
 
+    def gather_draft_params(
+        self, slots: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather per-request draft sampling scalars in one launch."""
+        return deepinfer_gather_pool_params(
+            self._temperature_pool,
+            self._top_k_pool,
+            self._top_p_pool,
+            self._seed_pool,
+            self._min_p_gap_pool,
+            slots,
+            seed_offset=_MTP_SEED_OFFSET,
+        )
+
+    def _prepare_target_scores(
+        self,
+        logits: torch.Tensor,
+        row_slots: torch.Tensor,
+        *,
+        candidates: torch.Tensor | None,
+        owners: torch.Tensor | None,
+        local_cols: torch.Tensor | None,
+        width: int,
+    ) -> torch.Tensor:
+        """Cast logits to FP32, apply active penalties/bias, and sanitize."""
+        return deepinfer_prepare_target_scores(
+            logits,
+            row_slots,
+            self._counts,
+            self._logit_bias,
+            self._rep_pen_pool,
+            self._freq_pen_pool,
+            self._pres_pen_pool,
+            self._has_logit_bias_pool,
+            candidates=candidates,
+            owners=owners,
+            local_cols=local_cols,
+            width=width,
+            sanitize=True,
+        )
+
     def _draw(self, logits, slots, positions, *, draft, draft_probs, draft_ids, verify):
-        temperatures = self._temperature_pool.index_select(0, slots)
-        top_k = self._top_k_pool.index_select(0, slots)
-        top_p = self._top_p_pool.index_select(0, slots)
-        seeds = self._seed_pool.index_select(0, slots)
-        if draft:
-            seeds = seeds + _MTP_SEED_OFFSET
-        max_gaps = self._min_p_gap_pool.index_select(0, slots)
+        temperatures, top_k, top_p, seeds, max_gaps = deepinfer_gather_pool_params(
+            self._temperature_pool,
+            self._top_k_pool,
+            self._top_p_pool,
+            self._seed_pool,
+            self._min_p_gap_pool,
+            slots,
+            seed_offset=_MTP_SEED_OFFSET if draft else 0,
+        )
+        row_flags = None
         if draft:
             # Keep a bad draft out of the integer draw. The host rejects its
             # zero recorded mass before the next target forward.
-            invalid = ~torch.isfinite(logits.amax(-1))
-            logits = logits.masked_fill(invalid[:, None], -torch.inf)
+            logits, row_flags = deepinfer_prepare_draft_logits(
+                logits,
+                bias=None,
+                out_logits=None,
+                row_flags=None,
+                base_positions=None,
+                step_positions=None,
+                pos_delta=0,
+            )
+        else:
+            logits = logits.contiguous()
         ids, probs, accepted = self.plan.kernel(
-            logits.contiguous(),
+            logits,
             temperatures,
             top_p,
             top_k,
@@ -196,7 +261,8 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             # The log-domain round trip can yield 1 + one ULP on a singleton.
             # The draw saturates at INT32_MAX, so clipping preserves its exact
             # weight and prevents the host from rejecting a valid P/D payload.
-            probs.clamp_max_(1.0).masked_fill_(invalid[:, None], 0.0)
+            assert row_flags is not None
+            deepinfer_sanitize_draft_probs_inplace(probs, row_flags)
         return ids, probs, accepted
 
     def sample_draft(
@@ -265,8 +331,7 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             raise ValueError("DeepInfer requires the request cache frontier")
         tokens = self._predict_buf[: bs * width]
         lengths = self._accept_length_buf[:bs]
-        columns = torch.arange(width, device=slots.device)
-        rows = slots.repeat_interleave(width)
+        owners = local = live = widths = None
         source_rows = output_rows = None
         if query_start_loc is not None:
             if query_start_loc.shape != (bs + 1,):
@@ -286,12 +351,14 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
                 query_start_loc, logits.shape[0]
             )
             widths = query_start_loc[1:] - query_start_loc[:-1]
-            source_rows = owners * width + local.clamp(0, width - 1)
-            output_rows = (
-                (query_start_loc[:-1, None] + columns)
-                .flatten()
-                .clamp_max(logits.shape[0] - 1)
-            )
+            if self.config.enable_output_logprobs:
+                columns = torch.arange(width, device=slots.device)
+                source_rows = owners * width + local.clamp(0, width - 1)
+                output_rows = (
+                    (query_start_loc[:-1, None] + columns)
+                    .flatten()
+                    .clamp_max(logits.shape[0] - 1)
+                )
         if info.vocab_mask is not None:
             logits = logits.float()
             info.apply_vocab_mask(logits=logits, vocab_mask=info.vocab_mask)
@@ -300,84 +367,102 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             # The peer emitted column zero once. Local subsequent anchors are
             # already in the committed history, including after retraction.
             anchor_slots = (
-                slots if source_rows is None else slots.masked_fill(widths == 0, 0)
+                slots if widths is None else slots.masked_fill(widths == 0, 0)
             )
             pending = self._pending_remote_anchor.index_select(0, anchor_slots)
             anchors = candidates[:, 0].clamp(0, self.config.vocab_size - 1)
             self._accumulate_counts(anchor_slots, anchors, pending)
             self._pending_remote_anchor.index_fill_(0, anchor_slots, 0)
-        row_slots = rows if source_rows is None else rows.index_select(0, source_rows)
-        scores = self._apply_penalties_and_bias_for_indices(
-            logits.float(), slots, candidates=candidates, source_rows=source_rows
+        (
+            row_slots,
+            temperatures,
+            top_k,
+            top_p,
+            seeds,
+            max_gaps,
+            positions,
+            draft_ids,
+            verify,
+        ) = deepinfer_prepare_verify_meta(
+            self._temperature_pool,
+            self._top_k_pool,
+            self._top_p_pool,
+            self._seed_pool,
+            self._min_p_gap_pool,
+            slots,
+            info.valid_cache_lengths,
+            extend_lengths=info.extend_lengths,
+            candidates=candidates,
+            table=table,
+            owners=owners,
+            local_cols=local,
+            live=live,
+            widths=widths,
+            rows=logits.shape[0],
+            width=width,
+            vocab_size=self.config.vocab_size,
         )
         # Penalties run after the model NaN audit. A very small positive
         # repetition penalty can overflow even on finite input. Saturate +inf
         # and exclude NaNs without touching the model scores used for logprobs.
-        scores.nan_to_num_(
-            nan=-torch.inf, posinf=torch.finfo(scores.dtype).max, neginf=-torch.inf
-        )
-        positions = info.valid_cache_lengths.index_select(0, slots).long() + 1
-        if info.extend_lengths is not None:
-            positions[: info.extend_lengths.numel()] += info.extend_lengths - 1
-        positions = (positions[:, None] + columns).flatten()
-        if source_rows is not None:
-            positions = positions.index_select(0, source_rows)
-        draft_probs = draft_ids = verify = None
-        if table is not None:
-            ids = torch.nn.functional.pad(candidates[:, 1:], (0, 1)).flatten().int()
-            if source_rows is None:
-                draft_probs = table.index_select(0, slots).flatten(0, 1)
-                verify = (columns + 1 < width).expand(bs, width).flatten()
-            else:
-                ids = ids.index_select(0, source_rows)
-                draft_probs = table.flatten(0, 1).index_select(
-                    0, row_slots * width + source_rows % width
-                )
-                # The shortened boundary is a fresh target draw, even when
-                # the following draft would have been accepted at full width.
-                verify = live & (local + 1 < widths.index_select(0, owners))
-            draft_ids = ids.clamp(0, self.config.vocab_size - 1)
-            mass = draft_probs.gather(1, draft_ids[:, None].long()).flatten()
-            # Unwritten slots have a sentinel > 1 and draw from the target.
-            verify = (
-                verify
-                & (row_slots != 0)
-                & (ids == draft_ids)
-                & (mass >= self.min_draft_mass)
-                & (mass <= 1)
-            )
-        ids, _, accepted = self._draw(
-            scores,
+        scores = self._prepare_target_scores(
+            logits,
             row_slots,
+            candidates=candidates,
+            owners=owners,
+            local_cols=local,
+            width=width,
+        )
+        draft_probs = None
+        if table is not None:
+            assert verify is not None
+            draft_probs = deepinfer_gather_draft_probs(
+                table,
+                row_slots,
+                verify,
+                local_cols=local,
+                width=width,
+            )
+        ids, _, accepted = self.plan.kernel(
+            scores,
+            temperatures,
+            top_p,
+            top_k,
+            seeds,
             positions,
-            draft=False,
+            max_gaps=max_gaps,
             draft_probs=draft_probs,
             draft_ids=draft_ids,
             verify=verify,
+            eos_token_id=self.eos_token_id,
         )
-        tokens.copy_(ids if output_rows is None else ids.index_select(0, output_rows))
+        deepinfer_finalize_verify(
+            ids,
+            accepted=accepted,
+            verify=verify,
+            query_start_loc=query_start_loc,
+            tokens_out=tokens,
+            lengths_out=lengths,
+            bs=bs,
+            width=width,
+        )
         if accepted is None:
-            lengths.fill_(1)
-            if output_rows is not None:
-                lengths.masked_fill_(widths == 0, 0)
             self.maybe_broadcast(tokens)
         else:
-            passed = accepted & verify
-            if output_rows is not None:
-                passed = passed.index_select(0, output_rows)
-            first_failure = torch.where(passed.view(bs, width), width, columns)
-            lengths.copy_(first_failure.amin(1) + 1)
-            if output_rows is not None:
-                lengths.masked_fill_(widths == 0, 0)
             self.broadcast_verify_outputs()
-        emitted = columns < lengths[:, None]
-        if output_rows is not None:
-            tokens.masked_fill_(~emitted.flatten(), 0)
-        if candidates is not None:
-            indices = torch.arange(bs * width, device=slots.device, dtype=torch.int32)
-            self._accept_index_buf[: bs * width].copy_(
-                indices.masked_fill(~emitted.flatten(), -1)
-            )
+        deepinfer_commit_counts(
+            self._counts,
+            slots,
+            tokens,
+            lengths,
+            self._sample_count_weights,
+            accept_index_out=(
+                self._accept_index_buf[: bs * width] if candidates is not None else None
+            ),
+            batch_row_offset=info.batch_row_offset,
+            width=width,
+            mask_unemitted_tokens=query_start_loc is not None,
+        )
         if self.config.enable_output_logprobs:
             # Determine support after bias and penalties. A forced EOS has
             # no model mass, even if the grammar itself allowed EOS.
@@ -398,13 +483,12 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             )
             logprobs.masked_fill_(empty, -torch.inf)
             if output_rows is not None:
+                columns = torch.arange(width, device=slots.device)
+                emitted = (columns < lengths[:, None]).flatten()
                 logprobs = logprobs.index_select(0, output_rows).masked_fill_(
-                    ~emitted.flatten(), 0
+                    ~emitted, 0
                 )
             output.next_token_logprobs = logprobs
-        start = info.batch_row_offset
-        weights = self._sample_count_weights[start : start + bs, None] * emitted
-        self._accumulate_counts(rows, tokens, weights.flatten() * (rows != 0))
         return tokens, lengths
 
 
@@ -471,32 +555,73 @@ class _DeepInferProposals:
             * DRAFT_POS_HASH_MUL
         )
         positions = (self._positions[:bs] + delta[:, None]).flatten()
-        scores = logits.float()
-        if bias is not None:
-            scores = scores + bias.float()
         if self._vocab_map is not None:
+            scores = logits.float()
+            if bias is not None:
+                scores = scores + bias.float()
             vocab = table.shape[2]
             full = scores.new_full((*scores.shape[:-1], vocab), -torch.inf)
             full.index_copy_(-1, self._vocab_map, scores)
-            scores = full
-        ids, probs = self._backend.sample_draft(
-            scores.reshape(-1, vocab), read.repeat(steps), positions
+            prepared, row_flags = deepinfer_prepare_draft_logits(
+                full.reshape(-1, vocab),
+                bias=None,
+                out_logits=None,
+                row_flags=None,
+                base_positions=None,
+                step_positions=None,
+                pos_delta=0,
+            )
+        else:
+            prepared, row_flags = deepinfer_prepare_draft_logits(
+                logits.reshape(-1, vocab),
+                bias=None if bias is None else bias.reshape(-1, vocab),
+                out_logits=None,
+                row_flags=None,
+                base_positions=None,
+                step_positions=None,
+                pos_delta=0,
+            )
+        temps, top_ks, top_ps, seeds, max_gaps = self._backend.gather_draft_params(
+            read if single else read.repeat(steps)
         )
-        ids = ids.view(steps, bs).t()
-        probs = probs.view(steps, bs, vocab).transpose(0, 1)
-        draft_ids = ids if self._inverse_map is None else self._inverse_map[ids.long()]
-        out.copy_(draft_ids[:, 0] if single else draft_ids)
+        ids, probs, _ = self._backend.plan.kernel(
+            prepared,
+            temps,
+            top_ps,
+            top_ks,
+            seeds,
+            positions,
+            max_gaps=max_gaps,
+            draft_probs=None,
+            draft_ids=None,
+            verify=None,
+            eos_token_id=self._backend.eos_token_id,
+        )
+        # Replayed padding shares the final write sink. Live rows are clamped,
+        # invalid rows zeroed, and sink rows skipped directly in the scatter.
+        deepinfer_publish_draft_probs(
+            probs,
+            row_flags,
+            write,
+            table,
+            step_offset=step,
+            ids=ids if self._inverse_map is None else None,
+            out_ids=out if self._inverse_map is None else None,
+        )
+        ids_2d = ids.view(steps, bs).t()
+        if self._inverse_map is not None:
+            draft_ids = self._inverse_map[ids_2d.long()]
+            out.copy_(draft_ids[:, 0] if single else draft_ids)
         if next_embedding is not None:
             embedding, dest = next_embedding
             # Added target tokens compete with zero Markov bias. Only the
             # embedding lookup is restricted to the Markov table's vocabulary.
             lookup = out.long().clamp(0, embedding.shape[0] - 1)
             dest.copy_(embedding.index_select(0, lookup))
-        # Replayed padding shares the final write sink. Preserve it even
-        # when several padded rows write the same address.
         active = (write != table.shape[0] - 1)[:, None]
         window = slice(step, step + steps)
-        table[write, window] = torch.where(active[:, :, None], probs, table[-1, window])
-        recorded = torch.where(active, ids, self._states.draft_sample_ids[-1, window])
+        recorded = torch.where(
+            active, ids_2d, self._states.draft_sample_ids[-1, window]
+        )
         self._states.record_draft_samples(write, recorded, step=step)
         return out
