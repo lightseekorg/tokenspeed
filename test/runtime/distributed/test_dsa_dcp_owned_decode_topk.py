@@ -39,9 +39,11 @@ and the rider change in place, must select what the eager merge selects
 for the new batch and gather the new riders. All of it holds again on CDNA4
 with the score gather pulling its input from an Iris pull exchange, and with
 the scores merged by the Iris gather-merge, the rider riding it, at bs 16.
-On NVIDIA with an owned-score region, bs 64 (256 rows) gathers only each
-rank's best scores and reads the ranks they cannot vouch for in place, with
-the same selection, rider and replays.
+On NVIDIA with an owned-score region, bs 64 (256 rows) at four ranks
+gathers only each rank's best scores and reads the ranks they cannot vouch
+for in place, with the same selection, rider and replays; at two ranks those
+best scores would be the whole top-k, so every score is gathered, and a
+quarter of the top-k sent per rank runs the same path on two GPUs.
 A logits budget that tiles the rows, the last tile one verify window, selects
 and gathers the same.
 """
@@ -214,7 +216,14 @@ def _assert_same_rows(slots: torch.Tensor, expected: torch.Tensor) -> None:
 
 
 def _worker(
-    rank, degree, rendezvous, pull_exchange, topk_merge, owned_topm, logits_dtype
+    rank,
+    degree,
+    rendezvous,
+    pull_exchange,
+    topk_merge,
+    owned_topm,
+    logits_dtype,
+    topm_sent=None,
 ):
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
@@ -240,6 +249,12 @@ def _worker(
         compact_owned_cache_slots,
     )
     from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    if topm_sent is not None:
+        from tokenspeed.runtime.layers.attention.dcp import indexer
+
+        # A smaller send than the runtime's, so two ranks take the top-m path.
+        indexer._owned_topm_sent = lambda topk, ranks: topm_sent
 
     device = torch.device("cuda", rank)
     dist.init_process_group(
@@ -363,8 +378,12 @@ def _worker(
             seq_lens = torch.tensor(seq_list, dtype=torch.int32, device=device)
             rows = bs * _Q_LEN
             # The best-scores leaves take FP32 scores only.
+            two_ranks_send_all = degree == 2 and topm_sent is None
             assert takes_owned_topm(rows, _TOPK, group, logits_dtype) == (
-                owned_topm and bs == 64 and logits_dtype == torch.float32
+                owned_topm
+                and bs == 64
+                and logits_dtype == torch.float32
+                and not two_ranks_send_all
             )
             # Seeded, so a failure reproduces; rank 0's draw is broadcast.
             torch.manual_seed(6900 + 1000 * degree + 13 * bs)
@@ -611,5 +630,35 @@ def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
             logits_dtype,
         ),
         nprocs=degree,
+        join=True,
+    )
+
+
+def test_two_ranks_reach_the_owned_topm_wiring_with_a_smaller_send(tmp_path):
+    """Two ranks' best scores are the whole top-k, so the runtime gathers every score;
+    a quarter of it sent per rank runs the owned-score region, the rider gather, the
+    in-place peer reads and the graph replay on two GPUs."""
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("requires 2 GPUs")
+    platform = current_platform()
+    if not (
+        platform.is_nvidia
+        and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 7)
+    ):
+        pytest.skip("owned-score regions run on SM100, SM103, and SM107")
+    mp.spawn(
+        _worker,
+        args=(
+            2,
+            f"file://{tmp_path / 'rendezvous'}",
+            False,
+            False,
+            True,
+            torch.float32,
+            _TOPK // 4,
+        ),
+        nprocs=2,
         join=True,
     )
