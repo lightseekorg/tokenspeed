@@ -50,6 +50,7 @@ from tokenspeed_kernel.thirdparty.cuda import (
     softplus_sqrt_topk_flash,
 )
 
+from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41TextConfig
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.execution.drafter.eagle import (
@@ -79,7 +80,6 @@ from tokenspeed.runtime.models.deepseek_v41_moe import (
     DeepseekV4MoE,
     DeepseekV4MoEGate,
     DeepseekV4TopK,
-    _deepseek_v4_mega_moe_max_num_tokens,
     _deepseek_v4_routed_expert_quant_config,
 )
 from tokenspeed.runtime.moe import expert_location
@@ -535,7 +535,7 @@ class TestDeepseekV4Config:
             is_gluon_petit=lambda: False,
             is_flashinfer_trtllm=lambda: False,
         )
-        config = SimpleNamespace(
+        config = DeepseekV41TextConfig(
             n_shared_experts=None,
             routed_scaling_factor=1.0,
             scoring_func="sqrtsoftplus",
@@ -546,16 +546,7 @@ class TestDeepseekV4Config:
             hidden_act="silu",
             norm_topk_prob=True,
         )
-        mapping = SimpleNamespace(
-            attn=SimpleNamespace(tp_size=1),
-            moe=SimpleNamespace(
-                ep_size=2,
-                tp_size=1,
-                tp_ep_size=2,
-                tp_rank=0,
-                ep_rank=0,
-            ),
-        )
+        mapping = Mapping(rank=0, world_size=2, attn_tp_size=1, moe_ep_size=2)
         gate = SimpleNamespace(e_score_correction_bias=None, tid2eid=None)
         placement = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
             torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 0, 1]], dtype=torch.int32),
@@ -572,9 +563,12 @@ class TestDeepseekV4Config:
                 patch.dict(
                     global_server_args_dict,
                     {
+                        "mapping": mapping,
                         "enable_eplb": True,
                         "ep_dispatch_algorithm": "static",
                         "moe_mxfp4_fp8_activation": False,
+                        "chunked_prefill_size": 128,
+                        "max_num_seqs": 16,
                     },
                 ),
                 patch.object(
@@ -585,11 +579,6 @@ class TestDeepseekV4Config:
                     deepseek_v4_model,
                     "_deepseek_v4_routed_expert_quant_config",
                     return_value=(None, False),
-                ),
-                patch.object(
-                    deepseek_v4_model,
-                    "_deepseek_v4_mega_moe_max_num_tokens",
-                    return_value=128,
                 ),
                 patch.object(deepseek_v4_model, "MoELayer", FakeExperts),
                 patch.object(
@@ -741,7 +730,7 @@ class TestDeepseekV4Config:
         backend = SimpleNamespace(
             is_mega_moe=lambda: mega_moe, is_gluon_petit=lambda: False
         )
-        config = SimpleNamespace(
+        config = DeepseekV41TextConfig(
             n_shared_experts=1,
             n_routed_experts=8,
             num_experts_per_tok=2,
@@ -754,7 +743,15 @@ class TestDeepseekV4Config:
         experts = SimpleNamespace(topk_weights_dtype=torch.bfloat16)
 
         with (
-            patch.dict(global_server_args_dict, {"moe_mxfp4_fp8_activation": False}),
+            patch.dict(
+                global_server_args_dict,
+                {
+                    "mapping": mapping,
+                    "moe_mxfp4_fp8_activation": False,
+                    "chunked_prefill_size": 128,
+                    "max_num_seqs": 16,
+                },
+            ),
             patch.object(deepseek_v4_model, "get_moe_backend", return_value=backend),
             patch.object(deepseek_v4_model, "DeepseekV4MoEGate", return_value=gate),
             patch.object(
@@ -1200,7 +1197,6 @@ class TestDeepseekV4Config:
 
     def test_deepseek_v4_server_args_cli_flags_round_trip(self):
         # Defaults match dataclass declaration
-        assert (ServerArgs.deepseek_v4_mega_moe_max_num_tokens) == (0)
         assert (ServerArgs.deepseek_v4_indexer_prefill_max_logits_mb) == (512)
         assert not (hasattr(ServerArgs, "deepseek_v4_prefix_state_policy"))
 
@@ -1217,47 +1213,19 @@ class TestDeepseekV4Config:
         ns = parser.parse_args(
             [
                 "--model=stub",
-                "--deepseek-v4-mega-moe-max-num-tokens=128",
                 "--deepseek-v4-indexer-prefill-max-logits-mb=256",
             ]
         )
         args = ServerArgs.from_cli_args(ns)
-        assert (args.deepseek_v4_mega_moe_max_num_tokens) == (128)
         assert (args.deepseek_v4_indexer_prefill_max_logits_mb) == (256)
 
         # Propagation into global_server_args_dict
         snapshot = dict(global_server_args_dict)
         try:
             global_server_args_dict_update(args)
-            assert (global_server_args_dict["deepseek_v4_mega_moe_max_num_tokens"]) == (
-                128
-            )
             assert (
                 global_server_args_dict["deepseek_v4_indexer_prefill_max_logits_mb"]
             ) == (256)
-        finally:
-            global_server_args_dict.clear()
-            global_server_args_dict.update(snapshot)
-
-    def test_deepseek_v4_mega_moe_max_num_tokens_uses_current_server_args(self):
-        snapshot = dict(global_server_args_dict)
-        try:
-            global_server_args_dict.update(
-                {
-                    "deepseek_v4_mega_moe_max_num_tokens": 0,
-                    "chunked_prefill_size": 16,
-                    "prefill_graph_max_tokens": 32,
-                    "max_cudagraph_capture_size": 64,
-                    "max_num_seqs": 128,
-                    "cuda_graph_max_bs": 4096,
-                    "cuda_graph_max_tokens": 4096,
-                    "max_running_requests": 4096,
-                }
-            )
-            assert (_deepseek_v4_mega_moe_max_num_tokens()) == (128)
-
-            global_server_args_dict["deepseek_v4_mega_moe_max_num_tokens"] = 256
-            assert (_deepseek_v4_mega_moe_max_num_tokens()) == (256)
         finally:
             global_server_args_dict.clear()
             global_server_args_dict.update(snapshot)

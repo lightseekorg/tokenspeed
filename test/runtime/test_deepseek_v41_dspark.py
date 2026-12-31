@@ -261,6 +261,40 @@ def _draft_config():
     return config
 
 
+@pytest.mark.parametrize("role,target_rows", [("prefill", 8192), ("decode", 16)])
+def test_dspark_mega_moe_capacity(monkeypatch, role, target_rows):
+    from tokenspeed_kernel.ops.moe import deep_gemm
+
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+
+    if not deep_gemm._HAS_DEEP_GEMM:
+        pytest.skip("Blackwell DeepGEMM registry required for MegaMoE planning")
+    mapping = v41.Mapping(0, 2, attn_dp_size=2, dense_tp_size=1, moe_ep_size=2)
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", moe_utils.MoeBackend.MEGA_MOE)
+    monkeypatch.setattr(v41.pg_manager, "get_device_process_group", lambda group: None)
+    for key, value in {
+        "mapping": mapping,
+        "disaggregation_mode": role,
+        "max_num_seqs": 8,
+        "chunked_prefill_size": 8192,
+        "speculative_algorithm": "DSPARK",
+        "speculative_num_draft_tokens": 4,
+    }.items():
+        monkeypatch.setitem(global_server_args_dict, key, value)
+    config = v41.DeepseekV41Config(text_config=vars(_draft_config())).text_config
+    config.hidden_size = config.moe_intermediate_size = 256
+    with set_default_torch_dtype(torch.bfloat16), torch.device("meta"):
+        draft = DeepseekV41DSparkModel(config, mapping, _quant(), "draft")
+        target = v41.DeepseekV41MoE(config, mapping, _quant(), 0, "target", None)
+
+    # Four requests per rank, three proposals each, despite a trained width of five.
+    for layer in draft.layers:
+        plan = layer.ffn.experts.plan
+        assert plan["apply_kernel_name"] == "deep_gemm_mxfp4_mega_moe_apply"
+        assert plan["persistent_max_num_tokens_per_gpu"] == 12
+    assert target.experts.plan["persistent_max_num_tokens_per_gpu"] == target_rows
+
+
 def _draft_checkpoint(model):
     config = model.config
     raw = _checkpoint(config)

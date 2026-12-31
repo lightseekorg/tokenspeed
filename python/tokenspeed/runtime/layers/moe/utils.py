@@ -38,31 +38,45 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def mega_moe_capacity(attn_dp_size: int) -> int:
-    """Bound prefill and speculative verify rows before allocating workspace."""
+def mega_moe_capacity(*, is_dspark_draft: bool) -> int:
+    """Return the largest per-rank input to MegaMoE for this worker's role."""
     from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.spec_block_geometry import resolve_draft_query_width
 
     args = global_server_args_dict
-    prefill = int(args.get("chunked_prefill_size") or 0)
-    if prefill <= 0:
+    if is_dspark_draft:
+        # V4.1 DSpark seeds context KV without running the draft experts.
+        max_bs = args["max_num_seqs"] // args["mapping"].attn.dp_size
+        return max_bs * resolve_draft_query_width(
+            args["speculative_num_draft_tokens"], sample_from_anchor=True
+        )
+
+    role = args["disaggregation_mode"]
+    decode_rows = 0
+    if role != "prefill":
+        # The decode graph ladder is capped at the rank's request limit.
+        decode_rows = decode_tokens_per_rank(
+            args["max_num_seqs"],
+            args["mapping"].attn.dp_size,
+            args["speculative_algorithm"],
+            args["speculative_num_draft_tokens"],
+        )
+    if role == "decode":
+        return decode_rows
+
+    # Mixed batches and padded prefill graphs fit within the chunk budget.
+    prefill_rows = args["chunked_prefill_size"] or 0
+    if prefill_rows <= 0:
         max_model_len = args["max_model_len"]
         if max_model_len is None or max_model_len <= 0:
             raise ValueError(
                 "MegaMoE requires a positive --max-model-len "
                 "when chunked prefill is disabled"
             )
-        prefill = args["max_prefill_tokens"] + max_model_len
-    verify_tokens = max(int(args.get("speculative_num_draft_tokens") or 1), 1)
-    per_dp_requests = int(args.get("max_num_seqs") or 0) // attn_dp_size
-    decode_batch = max(
-        per_dp_requests, int(args.get("max_cudagraph_capture_size") or 0)
-    )
-    return max(
-        prefill,
-        int(args.get("prefill_graph_max_tokens") or 0),
-        decode_batch * verify_tokens,
-        1,
-    )
+        prefill_rows = args["max_prefill_tokens"] + max_model_len
+        if not args["disable_prefill_graph"]:
+            prefill_rows = max(prefill_rows, args["prefill_graph_max_tokens"] or 0)
+    return max(prefill_rows, decode_rows)
 
 
 class RoutingMethodType(IntEnum):

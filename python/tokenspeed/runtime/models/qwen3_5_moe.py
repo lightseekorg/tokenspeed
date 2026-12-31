@@ -282,7 +282,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             },
             routing_mode="precomputed_topk" if self.use_mega_moe else None,
             persistent_max_num_tokens_per_gpu=(
-                mega_moe_capacity(mapping.attn.dp_size)
+                mega_moe_capacity(is_dspark_draft=False)
                 if self.use_mega_moe and isinstance(quant_config, Mxfp4Config)
                 else None
             ),

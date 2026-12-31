@@ -394,6 +394,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         if config.dspark_markov_rank < 1:
             raise ValueError("DSpark requires a positive Markov rank")
         draft = copy(config)
+        draft.is_draft = True
         draft.num_hidden_layers = stages
         draft.n_routed_experts = config.dspark_n_routed_experts
         draft.num_experts_per_tok = config.dspark_num_experts_per_tok

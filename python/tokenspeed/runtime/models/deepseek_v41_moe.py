@@ -58,7 +58,11 @@ from tokenspeed.runtime.layers.moe.topk import (
     simulated_router_logits,
     topk_ids_logical_to_physical,
 )
-from tokenspeed.runtime.layers.moe.utils import RoutingMethodType, get_moe_backend
+from tokenspeed.runtime.layers.moe.utils import (
+    RoutingMethodType,
+    get_moe_backend,
+    mega_moe_capacity,
+)
 from tokenspeed.runtime.layers.quantization import Fp8Config, Mxfp4Config
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
@@ -73,22 +77,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-
-
-def _deepseek_v4_mega_moe_max_num_tokens() -> int:
-    override = int(
-        global_server_args_dict.get("deepseek_v4_mega_moe_max_num_tokens", 0) or 0
-    )
-    if override > 0:
-        return override
-
-    candidates = [
-        global_server_args_dict.get("chunked_prefill_size", 0),
-        global_server_args_dict.get("prefill_graph_max_tokens", 0),
-        global_server_args_dict.get("max_cudagraph_capture_size", 0),
-        global_server_args_dict.get("max_num_seqs", 0),
-    ]
-    return max([int(value or 0) for value in candidates] + [1])
 
 
 def _random_expert_ids(
@@ -449,7 +437,9 @@ class DeepseekV4MoE(nn.Module):
                 "routing_method_type": RoutingMethodType.Renormalize,
             },
             persistent_max_num_tokens_per_gpu=(
-                _deepseek_v4_mega_moe_max_num_tokens() if self.use_mega_moe else None
+                mega_moe_capacity(is_dspark_draft=config.is_draft)
+                if self.use_mega_moe
+                else None
             ),
         )
         self.topk = DeepseekV4TopK(

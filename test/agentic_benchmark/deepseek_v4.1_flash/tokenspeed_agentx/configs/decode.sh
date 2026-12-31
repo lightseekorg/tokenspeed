@@ -99,7 +99,6 @@ exec python3 -m tokenspeed.cli serve --headless \
     --data-parallel-size "$DECODE_GPUS" \
     --ep-size "$DECODE_GPUS" \
     --moe-backend mega_moe \
-    --deepseek-v4-mega-moe-max-num-tokens 2560 \
     --chunked-prefill-size 2560 \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend mooncake \
