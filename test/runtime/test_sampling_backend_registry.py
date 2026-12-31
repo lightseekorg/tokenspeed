@@ -108,5 +108,29 @@ def test_dp_sampling_honors_plugin_backend_capability(monkeypatch, name, support
             )
 
 
+def test_dspark_policy_follows_resolved_backend_class(monkeypatch):
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+
+    class _DeepInferAlias(DeepInferSamplingBackend):
+        pass
+
+    class _CustomOverride(SamplingBackend):
+        pass
+
+    monkeypatch.setitem(registry._BACKEND_REGISTRY, "deepinfer_alias", _DeepInferAlias)
+    monkeypatch.setitem(registry._BACKEND_REGISTRY, "deepinfer", _CustomOverride)
+
+    alias_cls = registry.resolve_sampling_backend_class("deepinfer_alias")
+    assert alias_cls.dspark_adaptive_min_gain == 0.0
+    assert alias_cls.dspark_uses_latest_confidence is True
+    assert alias_cls.dspark_requires_fp32_base_logits is True
+
+    override_cls = registry.resolve_sampling_backend_class("deepinfer")
+    assert override_cls.dspark_adaptive_min_gain == 0.02
+    assert override_cls.dspark_uses_latest_confidence is False
+    assert override_cls.dspark_requires_fp32_base_logits is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

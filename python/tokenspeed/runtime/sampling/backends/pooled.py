@@ -43,9 +43,11 @@ if TYPE_CHECKING:
 class PooledSamplingBackend(SamplingBackend):
     """Pool-indexed scalars, graph-safe coins, packed outputs, and DP buffers.
 
-    This class deliberately contains no sampling kernel imports. CUDA and
-    Ascend backends share the state/lifecycle contract while selecting their
-    kernels at module import time.
+    This class deliberately contains no sampling kernel imports. Host coin
+    buffers, per-slot CPU generators, and Batch-DP verification hooks
+    (``_USES_HOST_COINS``, ``_SUPPORTS_DP_VERIFY``) are retained for runtime
+    plugin backends; built-in subclasses that do not need them opt out via
+    class attributes.
     """
 
     _HAS_POOL_STATE = True

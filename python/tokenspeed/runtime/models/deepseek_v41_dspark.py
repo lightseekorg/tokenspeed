@@ -82,10 +82,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     uses_sampled_dspark_proposals,
 )
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
-from tokenspeed.runtime.sampling.registry import (
-    resolve_sampling_backend_class,
-    resolve_sampling_backend_name,
-)
+from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -445,10 +442,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             # envelopes retain FP32; other paths halve logits memory traffic.
             if (
                 global_server_args_dict["numerics"] in BITWISE_ENVELOPES
-                or resolve_sampling_backend_name(
+                or resolve_sampling_backend_class(
                     global_server_args_dict["sampling_backend"]
-                )
-                == "deepinfer"
+                ).dspark_requires_fp32_base_logits
                 or flat.dtype != torch.bfloat16
             ):
                 logits = torch.mm(flat, head.T, out_dtype=torch.float32)

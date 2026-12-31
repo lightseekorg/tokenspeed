@@ -1644,9 +1644,9 @@ prefill. Triton uses separate streams for drafting, acceptance and residual
 sampling. A stochastic chain may therefore produce different fixed-seed tokens
 from plain decoding while preserving the target distribution.
 
-Each implementation declares `needs_tp_sync` locally. The common epilogue
-gathers DP-owned rows or broadcasts replicated TP outputs as required. It does
-not infer synchronization from random-stream policy or window width, and
+Each implementation invokes `broadcast_verify_outputs()` on its TP verify path
+when `enable_tp_sync` is set (and DP-capable plugins gather DP-owned rows). It
+does not infer synchronization from random-stream policy or window width, and
 per-request randomness alone does not make per-rank probabilities identical.
 
 `_pack_single_verify_result` only writes caller-owned output buffers (including

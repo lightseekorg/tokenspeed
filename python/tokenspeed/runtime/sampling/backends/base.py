@@ -224,6 +224,10 @@ class SamplingBackend(ABC):
     # Backends that can consume zero-copy 3-D untransposed decode logits
     # ``[rows, tp_size, vocab_shard]`` directly from all-to-all exchange.
     supports_untransposed_logits: bool = False
+    # Adaptive V4.1 DSpark policy attributes read from the resolved backend class.
+    dspark_adaptive_min_gain: float = 0.02
+    dspark_uses_latest_confidence: bool = False
+    dspark_requires_fp32_base_logits: bool = False
 
     # Subclasses that hold per-pool-idx state (scalars like temperature /
     # top_k, plus large rows like _counts / _logit_bias) flip this to True

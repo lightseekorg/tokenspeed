@@ -24,6 +24,7 @@ server:
     --trust-remote-code
     --reasoning-parser base
     --disable-kvstore
+    --sampling-backend greedy
     --host 127.0.0.1
     --port 8000
   ready:

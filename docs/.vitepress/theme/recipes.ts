@@ -1503,7 +1503,7 @@ export const recipes: Recipe[] = [
             label: "DSpark speculative decoding",
             help: "Same-checkpoint DSpark; no draft checkpoint is needed.",
             default: "off",
-            on: { set: ["--speculative-algorithm DSPARK", "--sampling-backend greedy"] }
+            on: { set: ["--speculative-algorithm DSPARK"] }
           },
           {
             id: "blacklist",

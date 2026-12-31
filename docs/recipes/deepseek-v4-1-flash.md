@@ -134,7 +134,7 @@ concurrent sessions:
   prefill chunk. A longer interval raises the running requests' tokens per
   second at the cost of a later first token for new requests.
 
-The command samples greedily, the AMD default, so requests' `temperature`,
+The command passes `--sampling-backend greedy`, so requests' `temperature`,
 `top_p`, and `top_k` are ignored.
 
 ## Prefix replay and prefill graphs

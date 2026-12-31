@@ -773,6 +773,7 @@ def _qwen_replay_verify_setup(
             if topk == 1
             else 1 + ceil((draft_tokens - topk - 1) / (topk * topk))
         ),
+        sampling_backend="triton",
         enable_replay_ssm=replay_enabled,
         enable_deferred_gdn_state=False,
         mamba_ssm_dtype=mamba_ssm_dtype,

@@ -500,6 +500,7 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     eval_server_tokens = shlex.split(eval_task["server"]["command"])
     agentic_server_tokens = shlex.split(agentic_task["server"]["command"])
     assert "--synthetic-acceptance-length" not in eval_server_tokens
+    assert flag_value(eval_server_tokens, "--sampling-backend") == "greedy"
     assert flag_value(agentic_server_tokens, "--sampling-backend") == "greedy"
     assert flag_value(agentic_server_tokens, "--synthetic-acceptance-length") == "3.81"
     for task in (eval_task, agentic_task):

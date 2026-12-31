@@ -68,6 +68,9 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
     _SUPPORTS_DP_VERIFY = False
     supports_packed_verify = True
     validates_local_drafts = True
+    dspark_adaptive_min_gain = 0.0
+    dspark_uses_latest_confidence = True
+    dspark_requires_fp32_base_logits = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     top_k_exclusive_max = None
     # The proposal draw floors q * 2**31 to integer mass.

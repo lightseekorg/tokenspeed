@@ -32,6 +32,7 @@ server:
     --kv-parallel-size 8
     --decode-context-parallel-size 8
     --speculative-algorithm DSPARK
+    --sampling-backend greedy
     --speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark
     --speculative-num-steps 5
     --drafter-attention-backend mha
