@@ -22,6 +22,8 @@
 
 from tokenspeed_kernel_amd._triton import gl
 
+GRID = 256  # a launch's CTAs, one a CU
+
 POST_EPS = gl.constexpr(1e-8)
 PRE_EPS = gl.constexpr(1e-5)
 

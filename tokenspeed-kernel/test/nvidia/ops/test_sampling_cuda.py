@@ -258,7 +258,7 @@ def test_top_p_retains_distant_ties_across_probability_scales(enable_pdl: bool) 
 def test_top_p_small_batch_adjacent_cutoffs(enable_pdl: bool) -> None:
     # Only the last radix digit separates the two 1/8-scale values.
     # Move the budget one FP32 step across an exact cumulative mass.
-    probs = torch.zeros((3, 163840), device="cuda")
+    probs = torch.zeros((4, 163840), device="cuda")
     ids = [0, 8192, 131072, 163839]
     probs[:2, ids] = torch.tensor(
         [0.5, 0.25 - 2**-20, 0.125 + 2**-20, 0.125], device="cuda"
@@ -270,8 +270,16 @@ def test_top_p_small_batch_adjacent_cutoffs(enable_pdl: bool) -> None:
     lane[0] = 0.5
     lane[1] = 0.5 - 2**-18
     lane[2:258] = 2**-26
-    ks = torch.full((3,), _TOP_K_DISABLED, dtype=torch.int32, device="cuda")
-    ps = torch.tensor([0.875, 0.875 + 2**-24, 1 - 2**-24], device="cuda")
+    # Three live words for the same warp: pair words 0 and 3, then visit 31.
+    # Interleaving the pair would add six small values before the first peak.
+    # Word 3 rounds away after the peaks, but word 31 adds its mass in one go.
+    words = probs[3, ::512].view(-1, 8)
+    words[0, 6] = 0.5
+    words[0, 7] = 0.5 - 2**-22
+    words[3] = 2**-26
+    words[31, 0] = 2**-23
+    ks = torch.full((4,), _TOP_K_DISABLED, dtype=torch.int32, device="cuda")
+    ps = torch.tensor([0.875, 0.875 + 2**-24, 1 - 2**-24, 1 - 2**-24], device="cuda")
     got = fused_topk_topp_renorm(
         probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
     )
@@ -282,6 +290,7 @@ def test_top_p_small_batch_adjacent_cutoffs(enable_pdl: bool) -> None:
         got[:2], expected / expected.sum(-1, keepdim=True), rtol=2e-6, atol=0
     )
     torch.testing.assert_close(got[2], probs[2] * (1 + 2**-18), rtol=0, atol=0)
+    torch.testing.assert_close(got[3], probs[3] * (1 + 2**-23), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
@@ -985,18 +994,30 @@ def test_chain_verify_tiled_triton_coin_selects_expected_token_across_tiles() ->
     assert torch.equal(predicts, p_ref)
 
 
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty:UserWarning")
-def test_cublaslt_gemm_nt_add_inplace_cuda_graph_and_workspace_region() -> None:
+def test_cublaslt_gemm_nt_add_inplace_cuda_graph_and_workspace_region(
+    out_dtype: torch.dtype,
+) -> None:
     """Verify cuBLASLt capture guards, workspace region use, and replay."""
     if not has_cublaslt_gemm_nt():
         pytest.skip("requires deep_gemm.cublaslt_gemm_nt")
 
     gen = torch.Generator(device="cuda").manual_seed(23)
     m, n, k = 16, 4096, 64
-    a = torch.randn((m, k), dtype=torch.bfloat16, device="cuda", generator=gen)
-    b = torch.randn((n, k), dtype=torch.bfloat16, device="cuda", generator=gen)
-    base = torch.randn((m, n), dtype=torch.float32, device="cuda", generator=gen)
+    a = (
+        torch.randint(-3, 4, (m, k), device="cuda", generator=gen).float() / 8.0
+    ).bfloat16()
+    b = (
+        torch.randint(-3, 4, (n, k), device="cuda", generator=gen).float() / 8.0
+    ).bfloat16()
+    base = torch.randn((m, n), dtype=out_dtype, device="cuda", generator=gen)
     out = torch.empty_like(base)
+
+    with pytest.raises(ValueError, match="FP32 or BF16"):
+        cublaslt_gemm_nt_add_inplace(a, b, base.half())
+    with pytest.raises(ValueError, match="BF16 operands"):
+        cublaslt_gemm_nt_add_inplace(a.float(), b, out)
 
     entered: list[bool] = []
 
@@ -1034,7 +1055,12 @@ def test_cublaslt_gemm_nt_add_inplace_cuda_graph_and_workspace_region() -> None:
         assert len(entered) == 1
 
         for _ in range(2):
-            a.normal_(std=0.25, generator=gen)
+            a.copy_(
+                (
+                    torch.randint(-3, 4, (m, k), device="cuda", generator=gen).float()
+                    / 8.0
+                ).bfloat16()
+            )
             base.normal_(generator=gen)
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
@@ -1046,6 +1072,9 @@ def test_cublaslt_gemm_nt_add_inplace_cuda_graph_and_workspace_region() -> None:
                 cublaslt_gemm_nt_add_inplace(a, b, eager)
             stream.synchronize()
             torch.testing.assert_close(out, eager, atol=0, rtol=0)
+            expected = (base.float() + a.float() @ b.float().T).to(out_dtype)
+            tol = 1e-5 if out_dtype == torch.float32 else 2e-2
+            torch.testing.assert_close(out, expected, atol=tol, rtol=tol)
         graph.reset()
     finally:
         register_workspace_region(None)
@@ -2780,3 +2809,142 @@ def test_chain_verify_deferred_zero_residual_falls_back_to_target_support() -> N
     assert drawn[0] in allowed
     assert drawn[1] == 17
     assert drawn[2] == vocab - 1
+
+
+def test_single_stream_fused_topk_topp_inside_if_node_graph() -> None:
+    """Verify single_stream_fused_topk_topp works in an IF node after renorm."""
+    from tokenspeed_kernel.ops.sampling import single_stream_fused_topk_topp
+    from tokenspeed_kernel.ops.sampling.cuda import (
+        fused_topk_topp_available,
+    )
+    from tokenspeed_kernel.ops.sampling.cuda import (
+        single_stream_fused_topk_topp as cuda_single_stream_fused_topk_topp,
+    )
+    from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (
+        _get_side_stream_handle,
+    )
+
+    if not fused_topk_topp_available:
+        pytest.skip("requires fused_topk_topp CUDA extension")
+    assert single_stream_fused_topk_topp is cuda_single_stream_fused_topk_topp
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    fused_topk_topp_prepare(device)
+    side_before = _get_side_stream_handle(device)
+    assert side_before != 0
+    with single_stream_fused_topk_topp():
+        assert _get_side_stream_handle(device) == 0
+        with single_stream_fused_topk_topp():
+            assert _get_side_stream_handle(device) == 0
+        assert _get_side_stream_handle(device) == 0
+    assert _get_side_stream_handle(device) == side_before
+
+    with pytest.raises(RuntimeError, match="unwind"):
+        with single_stream_fused_topk_topp():
+            assert _get_side_stream_handle(device) == 0
+            raise RuntimeError("unwind")
+    assert _get_side_stream_handle(device) == side_before
+
+    try:
+        _ = torch.cuda.CUDAGraph.begin_capture_to_if_node
+        _ = torch.cuda.CUDAGraph.end_capture_to_conditional_node
+    except AttributeError:
+        pytest.skip("requires PyTorch CUDA graph conditional IF-node API")
+
+    rows, vocab = 4, 8256
+    gen = torch.Generator(device=device).manual_seed(41)
+    src_outer = torch.softmax(
+        torch.randn((rows, vocab), device=device, generator=gen), dim=-1
+    )
+    src_inner = torch.softmax(
+        torch.randn((rows, vocab), device=device, generator=gen), dim=-1
+    )
+    outer_probs = torch.empty_like(src_outer)
+    inner_probs = torch.empty_like(src_inner)
+    ks = torch.tensor(
+        [16, _TOP_K_DISABLED, 1, _TOP_K_DISABLED], dtype=torch.int32, device=device
+    )
+    ps = torch.tensor([0.9, 0.85, 1.0, 1.0], dtype=torch.float32, device=device)
+    ws_outer = torch.empty(
+        (fused_topk_topp_workspace_size(rows, vocab),), dtype=torch.uint8, device=device
+    )
+    ws_inner = torch.empty_like(ws_outer)
+    pred = torch.tensor(True, dtype=torch.bool, device=device)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        outer_probs.copy_(src_outer)
+        fused_topk_topp_renorm(
+            outer_probs, ks, ps, workspace=ws_outer, out=outer_probs, in_place_skip=True
+        )
+        inner_probs.copy_(src_inner)
+        with single_stream_fused_topk_topp():
+            fused_topk_topp_renorm(
+                inner_probs,
+                ks,
+                ps,
+                workspace=ws_inner,
+                out=inner_probs,
+                in_place_skip=True,
+            )
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            outer_probs.copy_(src_outer)
+            fused_topk_topp_renorm(
+                outer_probs,
+                ks,
+                ps,
+                workspace=ws_outer,
+                out=outer_probs,
+                in_place_skip=True,
+            )
+            inner_probs.copy_(src_inner)
+            graph.begin_capture_to_if_node(pred)
+            try:
+                with single_stream_fused_topk_topp():
+                    fused_topk_topp_renorm(
+                        inner_probs,
+                        ks,
+                        ps,
+                        workspace=ws_inner,
+                        out=inner_probs,
+                        in_place_skip=True,
+                    )
+            finally:
+                graph.end_capture_to_conditional_node()
+
+        for run_inner in (False, True, False, True):
+            pred.fill_(run_inner)
+            src_outer.copy_(
+                torch.softmax(
+                    torch.randn((rows, vocab), device=device, generator=gen), dim=-1
+                )
+            )
+            src_inner.copy_(
+                torch.softmax(
+                    torch.randn((rows, vocab), device=device, generator=gen), dim=-1
+                )
+            )
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+
+            ref_outer = fused_topk_topp_renorm(
+                src_outer.clone(), ks, ps, in_place_skip=True
+            )
+            torch.testing.assert_close(outer_probs, ref_outer, atol=0, rtol=0)
+            if run_inner:
+                ref_inner = fused_topk_topp_renorm(
+                    src_inner.clone(), ks, ps, in_place_skip=True
+                )
+                torch.testing.assert_close(inner_probs, ref_inner, atol=0, rtol=0)
+            else:
+                torch.testing.assert_close(inner_probs, src_inner, atol=0, rtol=0)
+    finally:
+        stream.synchronize()
+        graph.reset()

@@ -20,14 +20,19 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "cache/coordinator/admission_candidates.h"
 #include "cache/coordinator/cache_store.h"
+#include "cache/coordinator/eviction_policy.h"
+#include "cache/coordinator/gds_trace.h"
 #include "cache/coordinator/planned_eviction.h"
 
 namespace tokenspeed {
@@ -50,6 +55,18 @@ struct TieredGdsPlan {
     GdsEvictionStats stats;
     GdsTrace trace;
 };
+
+// Commit data belongs to the whole selection, not to each physical victim.
+// Only GDS plans allocate it; abandoning a plan has no cache side effects.
+struct GdsEvictionCommit {
+    GdsEvictionStats stats;
+    GdsTrace trace;
+    std::vector<ContentHash> fresh_rejections;
+    std::shared_ptr<const TieredGdsPlan> tiered;
+};
+
+std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter> MakeGdsEvictionCommit(GdsEvictionCommit commit = {});
+
 struct TieredHostAllocation {
     std::shared_ptr<const TieredGdsPlan> plan;
     std::vector<bool> accepted;
@@ -76,11 +93,6 @@ std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
                                                         const AdmissionCandidateConstraints& constraints,
                                                         std::span<const BlockPlacementDemand> demands,
                                                         std::pmr::memory_resource* resource);
-// Compaction cannot choose an arbitrary logical victim to clear a fixed slot.
-// Only a duplicate or an orphan may be removed at that destination.
-std::optional<PlannedEviction> PlanTieredCompaction(const CacheStore& store,
-                                                    const AdmissionCandidateConstraints& constraints,
-                                                    const CacheKey& key, std::pmr::memory_resource* resource);
 // A segment ends at the given exclusive row. With prefix=false a rejected
 // segment does not prevent a later one, in another bucket, from being placed.
 TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, GdsRankWorker* ranker,

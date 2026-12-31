@@ -18,6 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "death_test.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -37,7 +38,7 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
@@ -70,34 +71,34 @@ std::vector<std::string> ContentHashesFor(const std::vector<std::vector<std::int
     return ComputePrefixHashes(spans, "");
 }
 
-TEST(ParentOccupancy, SparseParentsKeepZeroAndRestoredCountsAcrossGrowthAndUnwind) {
+TEST_CASE("ParentOccupancy.SparseParentsKeepZeroAndRestoredCountsAcrossGrowthAndUnwind") {
     // Every round's arena starts on the same buffer.
     std::vector<std::byte> buffer(64 * 1024);
     for (const std::int32_t stride : {4096, 104729}) {
         for (int round = 0; round < 3; ++round) {
             std::pmr::monotonic_buffer_resource arena{buffer.data(), buffer.size()};
             ParentOccupancy counts{&arena};
-            EXPECT_EQ(counts.Find(1), nullptr);
+            CHECK(counts.Find(1) == nullptr);
             for (int i = 1; i <= 16384; ++i) {
                 const auto parent = static_cast<std::int32_t>(static_cast<std::int64_t>(i) * stride);
                 counts.GetOrInsert(parent, i % 4 + 1) -= 1;
-                EXPECT_EQ(counts.GetOrInsert(parent, 99), i % 4);
+                CHECK(counts.GetOrInsert(parent, 99) == i % 4);
             }
-            EXPECT_EQ(counts.size(), 16384u);
+            CHECK(counts.size() == 16384u);
             for (int i = 16384; i > 0; --i) {
                 const auto parent = static_cast<std::int32_t>(static_cast<std::int64_t>(i) * stride);
                 auto* occupied = counts.Find(parent);
-                ASSERT_NE(occupied, nullptr);
-                EXPECT_EQ(*occupied, i % 4);
+                REQUIRE(occupied != nullptr);
+                CHECK(*occupied == i % 4);
                 ++*occupied;
-                EXPECT_EQ(counts.GetOrInsert(parent, 99), i % 4 + 1);
+                CHECK(counts.GetOrInsert(parent, 99) == i % 4 + 1);
             }
-            EXPECT_EQ(counts.Find(1), nullptr);
+            CHECK(counts.Find(1) == nullptr);
         }
     }
 }
 
-TEST(CacheEvictionCandidates, PrescanReplaysPolicyOrderAcrossPinnedEpochsAndSnapshotLimit) {
+TEST_CASE("CacheEvictionCandidates.PrescanReplaysPolicyOrderAcrossPinnedEpochsAndSnapshotLimit") {
     for (const std::size_t threshold : {16u, 9000u, 12000u}) {
         BlockPool pool(10032, {1, 1});
         std::vector<CacheGroup> groups;
@@ -119,7 +120,7 @@ TEST(CacheEvictionCandidates, PrescanReplaysPolicyOrderAcrossPinnedEpochsAndSnap
             seen += entries.size();
             return seen >= threshold;
         });
-        EXPECT_EQ(fits, threshold <= 10000);
+        CHECK(fits == (threshold <= 10000));
         CacheEvictionCandidates direct{groups, pool, CheckpointAging{}};
         using Key = std::tuple<std::uint32_t, std::int32_t, std::int32_t, std::uint64_t, std::int64_t>;
         const auto drain = [](CacheEvictionCandidates& candidates) {
@@ -132,18 +133,21 @@ TEST(CacheEvictionCandidates, PrescanReplaysPolicyOrderAcrossPinnedEpochsAndSnap
             }
             return result;
         };
-        EXPECT_EQ(direct.GroupScans(), 0u);
-        EXPECT_EQ(replay.GroupScans(), 0u) << "pre-scan snapshots do not start candidate selection";
+        CHECK(direct.GroupScans() == 0u);
+        {
+            INFO("pre-scan snapshots do not start candidate selection");
+            CHECK(replay.GroupScans() == 0u);
+        }
         const auto expected = drain(direct);
-        EXPECT_EQ(expected.size(), 10000u);
-        EXPECT_EQ(direct.GroupScans(), 2u);
-        EXPECT_EQ(drain(replay), expected);
-        EXPECT_EQ(replay.GroupScans(), 2u);
-        EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+        CHECK(expected.size() == 10000u);
+        CHECK(direct.GroupScans() == 2u);
+        CHECK(drain(replay) == expected);
+        CHECK(replay.GroupScans() == 2u);
+        CHECK(pool.NumEmptyLcmBlocks() == 0);
     }
 }
 
-TEST(CacheEvictionCandidates, RequestReleasesMergeWithCacheCandidatesWithoutDuplicates) {
+TEST_CASE("CacheEvictionCandidates.RequestReleasesMergeWithCacheCandidatesWithoutDuplicates") {
     BlockPool pool{5, {1}};
     const CacheGroupSpec spec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
     std::vector<CacheGroup> groups;
@@ -156,7 +160,7 @@ TEST(CacheEvictionCandidates, RequestReleasesMergeWithCacheCandidatesWithoutDupl
                                    i * 10, i, CacheBoundaryKind::kChunk, nullptr, nullptr);
     }
     const auto uncached = pool.AcquireBlock(0);
-    ASSERT_TRUE(uncached);
+    REQUIRE(uncached);
     std::vector<CacheEvictionCandidates::Candidate> request_candidates{
         CacheEvictionCandidates::MakeCandidate(groups[0], uncached->Location(), std::nullopt),
         CacheEvictionCandidates::MakeCandidate(groups[0], locations[1],
@@ -171,21 +175,24 @@ TEST(CacheEvictionCandidates, RequestReleasesMergeWithCacheCandidatesWithoutDupl
     const CacheEvictionCandidates::LocationSet no_exclusions{std::pmr::get_default_resource()};
     const auto first = candidates.Next(request_candidates, protected_locations, request_reclaim_locations,
                                        [](CacheBlockLocation) { return false; });
-    ASSERT_TRUE(first);
-    EXPECT_EQ(first->location, uncached->Location());
-    EXPECT_EQ(candidates.ScannedCandidates(), 0u) << "a request-only release precedes every cached epoch";
-    EXPECT_EQ(candidates.GroupScans(), 0u);
+    REQUIRE(first);
+    CHECK(first->location == uncached->Location());
+    {
+        INFO("a request-only release precedes every cached epoch");
+        CHECK(candidates.ScannedCandidates() == 0u);
+    }
+    CHECK(candidates.GroupScans() == 0u);
     std::vector<CacheBlockLocation> selected;
     while (const auto candidate = candidates.Next(request_candidates, protected_locations, request_reclaim_locations,
                                                   [](CacheBlockLocation) { return false; })) {
         selected.push_back(candidate->location);
     }
-    EXPECT_EQ(selected, (std::vector<CacheBlockLocation>{locations[0], locations[1], locations[3]}));
-    EXPECT_EQ(candidates.GroupScans(), 1u);
-    EXPECT_EQ(pool.NumOccupiedSlots(), 5);
+    CHECK(selected == (std::vector<CacheBlockLocation>{locations[0], locations[1], locations[3]}));
+    CHECK(candidates.GroupScans() == 1u);
+    CHECK(pool.NumOccupiedSlots() == 5);
 }
 
-TEST(CacheEvictionCandidates, ReplayedEpochsUseTheFiltersPassedToSelection) {
+TEST_CASE("CacheEvictionCandidates.ReplayedEpochsUseTheFiltersPassedToSelection") {
     BlockPool pool{3, {1}};
     const CacheGroupSpec spec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
     std::vector<CacheGroup> groups;
@@ -199,22 +206,22 @@ TEST(CacheEvictionCandidates, ReplayedEpochsUseTheFiltersPassedToSelection) {
     }
     CacheEvictionCandidates candidates{groups, pool, CheckpointAging{}};
     const CacheEvictionCandidates::LocationSet no_exclusions{std::pmr::get_default_resource()};
-    EXPECT_FALSE(candidates.PreScanUntil([](std::uint32_t, auto) { return false; }));
+    CHECK_FALSE(candidates.PreScanUntil([](std::uint32_t, auto) { return false; }));
     {
         CacheEvictionCandidates::LocationSet protected_locations{std::pmr::get_default_resource()};
         protected_locations.insert(locations[0]);
         const auto candidate =
             candidates.Next({}, protected_locations, no_exclusions, [](CacheBlockLocation) { return false; });
-        ASSERT_TRUE(candidate);
-        EXPECT_EQ(candidate->location, locations[1]);
+        REQUIRE(candidate);
+        CHECK(candidate->location == locations[1]);
     }
     CacheEvictionCandidates::LocationSet protected_locations{std::pmr::get_default_resource()};
     protected_locations.insert(locations[2]);
-    EXPECT_FALSE(candidates.Next({}, protected_locations, no_exclusions, [](CacheBlockLocation) { return false; }));
-    EXPECT_EQ(pool.NumOccupiedSlots(), 3);
+    CHECK_FALSE(candidates.Next({}, protected_locations, no_exclusions, [](CacheBlockLocation) { return false; }));
+    CHECK(pool.NumOccupiedSlots() == 3);
 }
 
-TEST(CacheEvictionCandidates, CheckpointRankingFollowsSelectedStateBlocksIncludingPartialRestores) {
+TEST_CASE("CacheEvictionCandidates.CheckpointRankingFollowsSelectedStateBlocksIncludingPartialRestores") {
     for (const std::uint32_t state_groups : {1u, 2u}) {
         BlockPool pool{static_cast<std::int32_t>(2 * state_groups + 1), std::vector<std::int32_t>(state_groups + 1, 1)};
         const CacheGroupSpec state{
@@ -231,8 +238,8 @@ TEST(CacheEvictionCandidates, CheckpointRankingFollowsSelectedStateBlocksIncludi
         std::vector<CacheBlockLocation> parents;
         std::vector<CacheBlockLocation> children;
         for (std::size_t i = 0; i < hashes.size(); ++i) {
-            ASSERT_TRUE(tree.Observe(std::span(tokens).first((i + 1) * 4), std::span(hashes).first(i + 1), std::nullopt,
-                                     i + 1));
+            REQUIRE(tree.Observe(std::span(tokens).first((i + 1) * 4), std::span(hashes).first(i + 1), std::nullopt,
+                                 i + 1));
             tree.Update(ContentHash{hashes[i]}, CheckpointTree::Residency{.complete = {true, false}, .held = true});
             for (std::uint32_t group = 0; group < state_groups; ++group) {
                 auto block = pool.AcquireBlock(group);
@@ -250,7 +257,7 @@ TEST(CacheEvictionCandidates, CheckpointRankingFollowsSelectedStateBlocksIncludi
                 pool, block, CacheKey{.group_id = state_groups, .content_hash = ContentHash{"history"}}, 20, 0,
                 CacheBoundaryKind::kChunk, nullptr, nullptr);
         }
-        ASSERT_EQ(tree.AgedDistance(ContentHash{hashes[0]}, CacheTier::kDevice), 1);
+        REQUIRE(tree.AgedDistance(ContentHash{hashes[0]}, CacheTier::kDevice) == 1);
         const CheckpointAging aging{.tree = &tree, .tier = CacheTier::kDevice, .cutoff_epoch = 10};
         CacheEvictionCandidates::LocationSet protected_locations{std::pmr::get_default_resource()};
         for (const auto location : children) protected_locations.insert(location);
@@ -279,17 +286,17 @@ TEST(CacheEvictionCandidates, CheckpointRankingFollowsSelectedStateBlocksIncludi
                     expected.push_back(history_location);
                 else
                     expected.insert(expected.begin(), history_location);
-                EXPECT_EQ(order, expected);
+                CHECK(order == expected);
             }
         }
-        EXPECT_EQ(pool.NumOccupiedSlots(), 2 * state_groups + 1);
+        CHECK(pool.NumOccupiedSlots() == 2 * state_groups + 1);
     }
 }
 
 // Whatever physical pages an epoch's entries sit on, they leave in the policy
 // order: equal-age prefix pages from the suffix, unproven chunk boundaries
 // before established ones, then by group and physical location.
-TEST(CacheEvictionCandidates, EpochsLeaveInPolicyOrderOnAnyPhysicalLayout) {
+TEST_CASE("CacheEvictionCandidates.EpochsLeaveInPolicyOrderOnAnyPhysicalLayout") {
     constexpr int kShuffledPages = 1100;
     constexpr int kAscendingPages = 600;
     BlockPool pool(kShuffledPages + kAscendingPages, {1, 1});
@@ -357,28 +364,28 @@ TEST(CacheEvictionCandidates, EpochsLeaveInPolicyOrderOnAnyPhysicalLayout) {
         });
         for (const Entry& entry : epoch) expected.push_back(entry.parent);
     }
-    EXPECT_EQ(expected.size(), static_cast<std::size_t>(kShuffledPages + kAscendingPages - 80));
+    CHECK(expected.size() == static_cast<std::size_t>(kShuffledPages + kAscendingPages - 80));
 
     // Read from the index directly, and replayed from a pre-scan's snapshots.
     for (const bool prescan : {false, true}) {
         CacheEvictionCandidates candidates{groups, pool, CheckpointAging{}};
         const CacheEvictionCandidates::LocationSet no_exclusions{std::pmr::get_default_resource()};
         if (prescan) {
-            EXPECT_FALSE(candidates.PreScanUntil([](std::uint32_t, auto) { return false; }));
+            CHECK_FALSE(candidates.PreScanUntil([](std::uint32_t, auto) { return false; }));
         }
         std::vector<std::int32_t> order;
         while (const auto candidate =
                    candidates.Next({}, no_exclusions, no_exclusions, [](CacheBlockLocation) { return false; })) {
             order.push_back(candidate->location.lcm_block_id);
         }
-        EXPECT_EQ(order, expected);
+        CHECK(order == expected);
     }
 }
 
 // Sort reaches the evictionKey order from any input: an epoch already in that
 // order or reversed, one in page order with scattered ranks, and inputs one
 // loaded epoch never forms (mixed epochs, groups, aged ranks, repeated pages).
-TEST(CacheEvictionCandidates, SortReachesTheKeyOrderFromAnyInput) {
+TEST_CASE("CacheEvictionCandidates.SortReachesTheKeyOrderFromAnyInput") {
     using Candidate = CacheEvictionCandidates::Candidate;
     using Tier = CacheEvictionCandidates::BoundaryTier;
     std::mt19937 random(97);
@@ -445,15 +452,15 @@ TEST(CacheEvictionCandidates, SortReachesTheKeyOrderFromAnyInput) {
     std::vector<Candidate> scratch(3, Candidate{.last_access_epoch = 1, .group_id = 7});
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         const std::vector<Candidate>& input = inputs[i];
-        SCOPED_TRACE(testing::Message() << "input " << i << ", size " << input.size());
+        INFO("input " << i << ", size " << input.size());
         std::vector<Candidate> expected = input;
         std::stable_sort(expected.begin(), expected.end(), CacheEvictionCandidates::Before);
         std::vector<Candidate> sorted = input;
         CacheEvictionCandidates::Sort(sorted);
-        EXPECT_TRUE(std::ranges::equal(sorted, expected, same));
+        CHECK(std::ranges::equal(sorted, expected, same));
         sorted = input;
         CacheEvictionCandidates::Sort(sorted, scratch);
-        EXPECT_TRUE(std::ranges::equal(sorted, expected, same));
+        CHECK(std::ranges::equal(sorted, expected, same));
     }
 }
 
@@ -486,7 +493,7 @@ SlotShape AllocatedListNode() {
     return recorder.allocations.back();
 }
 
-TEST(SlotShape, ListNodeOfIsTheShapeAListAllocatesPerElement) {
+TEST_CASE("SlotShape.ListNodeOfIsTheShapeAListAllocatesPerElement") {
     struct Odd {
         char bytes[3];
     };
@@ -496,22 +503,22 @@ TEST(SlotShape, ListNodeOfIsTheShapeAListAllocatesPerElement) {
     struct alignas(256) Aligned {
         int value;
     };
-    EXPECT_EQ(SlotShape::ListNodeOf<char>(), AllocatedListNode<char>());
-    EXPECT_EQ(SlotShape::ListNodeOf<Odd>(), AllocatedListNode<Odd>());
-    EXPECT_EQ(SlotShape::ListNodeOf<std::int64_t>(), AllocatedListNode<std::int64_t>());
-    EXPECT_EQ(SlotShape::ListNodeOf<std::string>(), AllocatedListNode<std::string>());
-    EXPECT_EQ(SlotShape::ListNodeOf<Wide>(), AllocatedListNode<Wide>());
-    EXPECT_EQ(SlotShape::ListNodeOf<Aligned>(), AllocatedListNode<Aligned>());
+    CHECK(SlotShape::ListNodeOf<char>() == AllocatedListNode<char>());
+    CHECK(SlotShape::ListNodeOf<Odd>() == AllocatedListNode<Odd>());
+    CHECK(SlotShape::ListNodeOf<std::int64_t>() == AllocatedListNode<std::int64_t>());
+    CHECK(SlotShape::ListNodeOf<std::string>() == AllocatedListNode<std::string>());
+    CHECK(SlotShape::ListNodeOf<Wide>() == AllocatedListNode<Wide>());
+    CHECK(SlotShape::ListNodeOf<Aligned>() == AllocatedListNode<Aligned>());
 }
 
 // The owner names the pooled shape, so a request of another shape made
 // first, here a vector's buffer, neither takes a slot nor keeps the nodes
 // from being pooled: four nodes take one chunk of four slots.
-TEST(FixedSlotResource, PoolsTheShapeItWasGivenWhateverIsAskedFirst) {
+TEST_CASE("FixedSlotResource.PoolsTheShapeItWasGivenWhateverIsAskedFirst") {
     RecordingResource upstream;
     const SlotShape node = SlotShape::ListNodeOf<std::int64_t>();
     const SlotShape buffer{5 * sizeof(std::int64_t), alignof(std::int64_t)};
-    ASSERT_NE(buffer, node);
+    REQUIRE(buffer != node);
     const SlotShape chunk{4 * node.bytes, node.alignment};
     {
         FixedSlotResource storage{node, 4, &upstream};
@@ -520,19 +527,24 @@ TEST(FixedSlotResource, PoolsTheShapeItWasGivenWhateverIsAskedFirst) {
             values.reserve(5);
             std::pmr::list<std::int64_t> nodes{&storage};
             for (std::int64_t i = 0; i < 4; ++i) nodes.push_back(i);
-            EXPECT_EQ(upstream.allocations, (std::vector<SlotShape>{buffer, chunk}));
+            CHECK(upstream.allocations == (std::vector<SlotShape>{buffer, chunk}));
             nodes.push_back(4);
-            EXPECT_EQ(upstream.allocations, (std::vector<SlotShape>{buffer, chunk, chunk}))
-                << "a fifth node takes a second chunk";
+            {
+                INFO("a fifth node takes a second chunk");
+                CHECK(upstream.allocations == (std::vector<SlotShape>{buffer, chunk, chunk}));
+            }
             std::int64_t expected = 0;
-            for (const std::int64_t value : nodes) EXPECT_EQ(value, expected++);
+            for (const std::int64_t value : nodes) CHECK(value == expected++);
         }
-        EXPECT_EQ(upstream.live, 2u) << "the chunks stay until the resource goes";
+        {
+            INFO("the chunks stay until the resource goes");
+            CHECK(upstream.live == 2u);
+        }
     }
-    EXPECT_EQ(upstream.live, 0u);
+    CHECK(upstream.live == 0u);
 }
 
-TEST(FixedSlotResource, AlignedNodesKeepTheirAddressAcrossGrowthAndReuse) {
+TEST_CASE("FixedSlotResource.AlignedNodesKeepTheirAddressAcrossGrowthAndReuse") {
     struct alignas(256) Value {
         int value;
     };
@@ -542,18 +554,18 @@ TEST(FixedSlotResource, AlignedNodesKeepTheirAddressAcrossGrowthAndReuse) {
     const auto* anchor = &values.front();
     for (int round = 0; round < 4; ++round) {
         for (int i = 0; i < 4096; ++i) values.push_back(Value{i});
-        EXPECT_EQ(&values.front(), anchor);
-        EXPECT_EQ(anchor->value, 73);
+        CHECK(&values.front() == anchor);
+        CHECK(anchor->value == 73);
         auto it = std::next(values.begin());
         for (int i = 0; i < 4096; ++i, ++it) {
-            EXPECT_EQ(it->value, i);
-            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(&*it) % alignof(Value), 0);
+            CHECK(it->value == i);
+            CHECK(reinterpret_cast<std::uintptr_t>(&*it) % alignof(Value) == 0);
         }
         values.erase(std::next(values.begin()), values.end());
     }
 }
 
-TEST(FixedSlotResource, RequestsOfAnotherShapeUseTheUpstreamResource) {
+TEST_CASE("FixedSlotResource.RequestsOfAnotherShapeUseTheUpstreamResource") {
     FixedSlotResource storage{SlotShape::ListNodeOf<std::int64_t>(), 4, std::pmr::new_delete_resource()};
     // The slots take the list's nodes; the vector's growing buffers never
     // match them.
@@ -564,25 +576,25 @@ TEST(FixedSlotResource, RequestsOfAnotherShapeUseTheUpstreamResource) {
         values.push_back(-i);
     }
     std::int64_t expected = 0;
-    for (const std::int64_t node : nodes) EXPECT_EQ(node, expected++);
-    for (std::int64_t i = 0; i < 64; ++i) EXPECT_EQ(values[static_cast<std::size_t>(i)], -i);
+    for (const std::int64_t node : nodes) CHECK(node == expected++);
+    for (std::int64_t i = 0; i < 64; ++i) CHECK(values[static_cast<std::size_t>(i)] == -i);
     // Another shape never took a slot: a freed node's slot is the next one
     // handed out, across a vector reallocation.
     const std::int64_t* freed = &nodes.back();
     nodes.pop_back();
-    ASSERT_EQ(values.size(), values.capacity());
+    REQUIRE(values.size() == values.capacity());
     values.push_back(64);
     nodes.push_back(99);
-    EXPECT_EQ(&nodes.back(), freed);
-    EXPECT_EQ(nodes.back(), 99);
-    EXPECT_EQ(values.back(), 64);
+    CHECK(&nodes.back() == freed);
+    CHECK(nodes.back() == 99);
+    CHECK(values.back() == 64);
 }
 
 // A free slot is poisoned until it is handed out again, so AddressSanitizer
 // reports a read through a stale pointer to a pooled node.
-TEST(FixedSlotResource, FreeSlotsArePoisonedUntilHandedOut) {
+TEST_CASE("FixedSlotResource.FreeSlotsArePoisonedUntilHandedOut") {
 #if !defined(TOKENSPEED_SCHEDULER_ADDRESS_SANITIZER)
-    GTEST_SKIP() << "needs AddressSanitizer";
+    SKIP("needs AddressSanitizer");
 #else
     FixedSlotResource storage{SlotShape::ListNodeOf<std::int64_t>(), 4, std::pmr::new_delete_resource()};
     std::pmr::list<std::int64_t> nodes{&storage};
@@ -591,23 +603,26 @@ TEST(FixedSlotResource, FreeSlotsArePoisonedUntilHandedOut) {
     const std::int64_t* kept = &nodes.front();
     const std::int64_t* freed = &nodes.back();
     nodes.pop_back();
-    EXPECT_TRUE(__asan_address_is_poisoned(freed));
-    EXPECT_FALSE(__asan_address_is_poisoned(kept));
+    CHECK(__asan_address_is_poisoned(freed));
+    CHECK_FALSE(__asan_address_is_poisoned(kept));
     nodes.push_back(3);
-    ASSERT_EQ(&nodes.back(), freed) << "the freed slot is the next one handed out";
-    EXPECT_FALSE(__asan_address_is_poisoned(freed));
-    EXPECT_EQ(nodes.back(), 3);
+    {
+        INFO("the freed slot is the next one handed out");
+        REQUIRE(&nodes.back() == freed);
+    }
+    CHECK_FALSE(__asan_address_is_poisoned(freed));
+    CHECK(nodes.back() == 3);
     // A slot of the chunk not handed out before is unpoisoned when it is.
     nodes.push_back(4);
     const std::int64_t* fresh = &nodes.back();
-    EXPECT_FALSE(__asan_address_is_poisoned(fresh));
+    CHECK_FALSE(__asan_address_is_poisoned(fresh));
     nodes.clear();
-    EXPECT_TRUE(__asan_address_is_poisoned(kept));
-    EXPECT_TRUE(__asan_address_is_poisoned(fresh));
+    CHECK(__asan_address_is_poisoned(kept));
+    CHECK(__asan_address_is_poisoned(fresh));
 #endif
 }
 
-TEST(AdmissionCandidateConstraints, ReturnedReclaimsRespectClaimsWithoutChangingTables) {
+TEST_CASE("AdmissionCandidateConstraints.ReturnedReclaimsRespectClaimsWithoutChangingTables") {
     BlockPool pool{8, {1}};
     const std::vector specs{CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
                                            .sliding_window = 4,
@@ -618,28 +633,28 @@ TEST(AdmissionCandidateConstraints, ReturnedReclaimsRespectClaimsWithoutChanging
                         /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/20));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/20));
     const PrefixProbe prefix = coordinator.Prober().ProbePrefix({});
     const std::vector<GroupDemand> demands{{.table = &tables[0], .extent = DenseGrowth{0}}};
     std::pmr::monotonic_buffer_resource resource;
     const auto all =
         BuildAdmissionCandidateConstraints(coordinator.Store(), demands, 20, prefix, {}, &resource, nullptr);
-    ASSERT_EQ(all.request_reclaim_candidates.size(), 4u);
+    REQUIRE(all.request_reclaim_candidates.size() == 4u);
     const CacheBlockLocation first = tables[0].Blocks()[0]->Location();
     const std::vector<std::pair<std::uint32_t, CacheBlockLocation>> claimed{{0, first}};
     const auto protected_first =
         BuildAdmissionCandidateConstraints(coordinator.Store(), demands, 20, prefix, claimed, &resource, nullptr);
-    EXPECT_TRUE(protected_first.protected_locations.contains(first));
-    EXPECT_FALSE(protected_first.request_reclaim_locations.contains(first));
-    EXPECT_EQ(protected_first.request_reclaim_candidates.size(), 3u);
-    EXPECT_TRUE(all.request_reclaim_locations.contains(first));
-    EXPECT_EQ(all.request_reclaim_candidates.size(), 4u);
-    EXPECT_EQ(tables[0].NumBlocks(), 5);
-    EXPECT_EQ(pool.NumOccupiedSlots(), 5);
+    CHECK(protected_first.protected_locations.contains(first));
+    CHECK_FALSE(protected_first.request_reclaim_locations.contains(first));
+    CHECK(protected_first.request_reclaim_candidates.size() == 3u);
+    CHECK(all.request_reclaim_locations.contains(first));
+    CHECK(all.request_reclaim_candidates.size() == 4u);
+    CHECK(tables[0].NumBlocks() == 5);
+    CHECK(pool.NumOccupiedSlots() == 5);
     coordinator.Free(tables);
 }
 
-TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThePool) {
+TEST_CASE("AdmissionPlanner.RepeatedPlansReturnIndependentDecisionsWithoutChangingThePool") {
     BlockPool pool{2, {1}};
     const std::vector specs{CacheGroupSpec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4}};
     auto coordinator =
@@ -647,11 +662,11 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
                         /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> cached(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, cached, /*num_tokens=*/8));
+    REQUIRE(AdmitForTest(coordinator, cached, /*num_tokens=*/8));
     const auto hashes = ContentHashesFor({{1, 2, 3, 4}, {5, 6, 7, 8}});
     CacheFullBlocksForTest(coordinator, cached, hashes);
     coordinator.Free(cached);
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
     std::vector<BlockTable> request(1);
     const PrefixProbe prefix = coordinator.Prober().ProbePrefix({});
     const std::vector<GroupDemand> demands{{.table = &request[0], .extent = DenseGrowth{4}}};
@@ -664,56 +679,56 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
     // Both cached blocks belong to this probe. The same eviction planner
     // must protect them here and release that constraint on the next call.
     const PrefixProbe hits = coordinator.Prober().ProbePrefix(hashes);
-    ASSERT_EQ(hits.device.num_common_tokens, 8);
+    REQUIRE(hits.device.num_common_tokens == 8);
     const AdmissionPlanner matched{coordinator.Store(), demands, std::nullopt, std::nullopt, hits, {}, {}, nullptr};
     std::pmr::monotonic_buffer_resource matched_resource;
-    EXPECT_FALSE(matched.Plan(evictions, &matched_resource).decisions);
+    CHECK_FALSE(matched.Plan(evictions, &matched_resource).decisions);
     auto second = planner.Plan(evictions, &second_resource).decisions;
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(second);
-    ASSERT_EQ(first->eviction.victims.size(), 1u);
-    ASSERT_EQ(second->eviction.victims.size(), 1u);
-    ASSERT_EQ(first->eviction.victims[0].members.size(), 1u);
-    ASSERT_EQ(second->eviction.victims[0].members.size(), 1u);
-    EXPECT_EQ(first->eviction.victims[0].members[0].location, second->eviction.victims[0].members[0].location);
+    REQUIRE(first);
+    REQUIRE(second);
+    REQUIRE(first->eviction.victims.size() == 1u);
+    REQUIRE(second->eviction.victims.size() == 1u);
+    REQUIRE(first->eviction.victims[0].members.size() == 1u);
+    REQUIRE(second->eviction.victims[0].members.size() == 1u);
+    CHECK(first->eviction.victims[0].members[0].location == second->eviction.victims[0].members[0].location);
     first->eviction.victims.clear();
-    EXPECT_EQ(second->eviction.victims[0].members.size(), 1u);
-    EXPECT_EQ(request[0].NumBlocks(), 0);
-    EXPECT_EQ(pool.NumOccupiedSlots(), 2);
+    CHECK(second->eviction.victims[0].members.size() == 1u);
+    CHECK(request[0].NumBlocks() == 0);
+    CHECK(pool.NumOccupiedSlots() == 2);
 }
 
-TEST(ShadowOccupancy, MixedPlacementDemandPreservesAllThreeConstraints) {
+TEST_CASE("ShadowOccupancy.MixedPlacementDemandPreservesAllThreeConstraints") {
     const CacheGroupSpec spec{.cache_blocks_per_lcm_block = 4, .block_granularity = 4};
     std::vector<CacheGroup> groups;
     groups.emplace_back(spec, std::make_unique<GroupAllocator>(4, 0, 2, 0), MakePrefixMatcher(spec));
     BlockPool pool{2, {4}};
     pool.RegisterGroup(0, 4, 2);
     const auto held = pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 2>{0, 1});
-    ASSERT_EQ(held.size(), 2u);
+    REQUIRE(held.size() == 2u);
     ShadowOccupancy shadow{pool, groups};
 
     // One hole in each bucket and one empty parent: six free slots in total.
     std::vector<BlockPlacementDemand> block_demands{
         {.blocks_by_bucket = {1, 1}, .any_bucket_blocks = 2, .same_bucket_pairs = 1}};
-    EXPECT_TRUE(shadow.Fits(block_demands));
+    CHECK(shadow.Fits(block_demands));
     ++block_demands[0].any_bucket_blocks;
-    EXPECT_FALSE(shadow.Fits(block_demands));
+    CHECK_FALSE(shadow.Fits(block_demands));
 
     // Six blocks still fail when a fixed bucket needs four of its three slots.
     block_demands[0] = {{4, 0}, 0, 1};
-    EXPECT_FALSE(shadow.Fits(block_demands));
+    CHECK_FALSE(shadow.Fits(block_demands));
 
     // All six slots can hold individual blocks, but three pairs need an extra
     // parent because each bucket has only three slots.
     block_demands[0] = {{0, 0}, 6, 0};
-    EXPECT_TRUE(shadow.Fits(block_demands));
+    CHECK(shadow.Fits(block_demands));
     block_demands[0] = {{0, 0}, 0, 3};
-    EXPECT_FALSE(shadow.Fits(block_demands));
-    EXPECT_EQ(pool.NumOccupiedSlots(), 2);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    CHECK_FALSE(shadow.Fits(block_demands));
+    CHECK(pool.NumOccupiedSlots() == 2);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
 }
 
-TEST(ShadowOccupancy, ConcurrentPlansHaveIndependentCapacity) {
+TEST_CASE("ShadowOccupancy.ConcurrentPlansHaveIndependentCapacity") {
     const CacheGroupSpec history{.cache_blocks_per_lcm_block = 2, .block_granularity = 4};
     std::vector<CacheGroup> groups;
     groups.emplace_back(history, std::make_unique<GroupAllocator>(2, 0, 1, 0), MakePrefixMatcher(history));
@@ -725,28 +740,28 @@ TEST(ShadowOccupancy, ConcurrentPlansHaveIndependentCapacity) {
         ShadowOccupancy first{pool, groups};
         ShadowOccupancy second{pool, groups};
         ShadowOccupancy third{pool, groups};
-        EXPECT_FALSE(first.Fits(block_demands));
-        EXPECT_FALSE(second.Fits(block_demands));
-        EXPECT_FALSE(third.Fits(block_demands));
+        CHECK_FALSE(first.Fits(block_demands));
+        CHECK_FALSE(second.Fits(block_demands));
+        CHECK_FALSE(third.Fits(block_demands));
         first.Remove(0, held[0]->Location());
         first.Remove(0, held[1]->Location());
-        EXPECT_TRUE(first.Fits(block_demands));
-        EXPECT_FALSE(second.Fits(block_demands));
+        CHECK(first.Fits(block_demands));
+        CHECK_FALSE(second.Fits(block_demands));
         second.Remove(0, held[2]->Location());
-        EXPECT_FALSE(second.Fits(block_demands));
+        CHECK_FALSE(second.Fits(block_demands));
         second.Remove(0, held[3]->Location());
-        EXPECT_TRUE(second.Fits(block_demands));
+        CHECK(second.Fits(block_demands));
         first.Restore(0, held[0]->Location());
-        EXPECT_FALSE(first.Fits(block_demands));
-        EXPECT_TRUE(second.Fits(block_demands));
-        EXPECT_FALSE(third.Fits(block_demands));
-        EXPECT_EQ(pool.NumOccupiedSlots(), 4);
+        CHECK_FALSE(first.Fits(block_demands));
+        CHECK(second.Fits(block_demands));
+        CHECK_FALSE(third.Fits(block_demands));
+        CHECK(pool.NumOccupiedSlots() == 4);
     }
 }
 
 // Shadows built side by side keep separate counts while each outgrows the
 // storage it starts in, their growth interleaved.
-TEST(ShadowOccupancy, ConcurrentPlansKeepSeparateCountsWhileTheyGrow) {
+TEST_CASE("ShadowOccupancy.ConcurrentPlansKeepSeparateCountsWhileTheyGrow") {
     constexpr std::int32_t kParents = 4096;
     const CacheGroupSpec history{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
     std::vector<CacheGroup> groups;
@@ -754,29 +769,29 @@ TEST(ShadowOccupancy, ConcurrentPlansKeepSeparateCountsWhileTheyGrow) {
     BlockPool pool{kParents, {1}};
     pool.RegisterGroup(0, 1, 1);
     const auto held = pool.AcquireBlocks(0, kParents);
-    ASSERT_EQ(held.size(), static_cast<std::size_t>(kParents));
+    REQUIRE(held.size() == static_cast<std::size_t>(kParents));
     ShadowOccupancy even{pool, groups};
     ShadowOccupancy odd{pool, groups};
     for (std::int32_t i = 0; i < kParents; i += 2) {
         even.Remove(0, held[i]->Location());
         odd.Remove(0, held[i + 1]->Location());
     }
-    EXPECT_EQ(even.TouchedParents(), static_cast<std::size_t>(kParents / 2));
-    EXPECT_EQ(odd.TouchedParents(), static_cast<std::size_t>(kParents / 2));
+    CHECK(even.TouchedParents() == static_cast<std::size_t>(kParents / 2));
+    CHECK(odd.TouchedParents() == static_cast<std::size_t>(kParents / 2));
     const std::vector<BlockPlacementDemand> half{{.blocks_by_bucket = {kParents / 2}}};
     const std::vector<BlockPlacementDemand> more{{.blocks_by_bucket = {kParents / 2 + 1}}};
     for (const ShadowOccupancy* shadow : {&even, &odd}) {
-        EXPECT_TRUE(shadow->Fits(half));
-        EXPECT_FALSE(shadow->Fits(more));
+        CHECK(shadow->Fits(half));
+        CHECK_FALSE(shadow->Fits(more));
     }
     for (std::int32_t i = 0; i < kParents; i += 4) {
         even.Restore(0, held[i]->Location());
     }
-    EXPECT_FALSE(even.Fits(half));
-    EXPECT_TRUE(even.Fits(std::vector<BlockPlacementDemand>{{.blocks_by_bucket = {kParents / 4}}}));
-    EXPECT_TRUE(odd.Fits(half));
-    EXPECT_FALSE(odd.Fits(more));
-    EXPECT_EQ(pool.NumOccupiedSlots(), kParents);
+    CHECK_FALSE(even.Fits(half));
+    CHECK(even.Fits(std::vector<BlockPlacementDemand>{{.blocks_by_bucket = {kParents / 4}}}));
+    CHECK(odd.Fits(half));
+    CHECK_FALSE(odd.Fits(more));
+    CHECK(pool.NumOccupiedSlots() == kParents);
 }
 
 // Two groups on one pool, some parents part full and some empty: a 4-slot
@@ -816,14 +831,14 @@ std::vector<std::vector<BlockPlacementDemand>> MixedDemands() {
 
 // A Remove lowers the shortfall by at most one parent and a Restore never
 // lowers it.
-TEST(ShadowOccupancy, ARemoveClosesAtMostOneParentOfTheShortfall) {
+TEST_CASE("ShadowOccupancy.ARemoveClosesAtMostOneParentOfTheShortfall") {
     MixedPackingPool setup;
     std::size_t removes_closing_one_parent = 0;
     const std::vector<std::vector<BlockPlacementDemand>> demands = MixedDemands();
     for (std::size_t d = 0; d < demands.size(); ++d) {
         const std::vector<BlockPlacementDemand>& block_demands = demands[d];
         for (std::uint32_t seed = 0; seed < 4; ++seed) {
-            SCOPED_TRACE(testing::Message() << "demand " << d << ", seed " << seed);
+            INFO("demand " << d << ", seed " << seed);
             std::vector<std::size_t> order(setup.held.size());
             std::iota(order.begin(), order.end(), 0);
             std::mt19937 random(seed);
@@ -832,38 +847,38 @@ TEST(ShadowOccupancy, ARemoveClosesAtMostOneParentOfTheShortfall) {
             const std::int64_t initial = shadow.ParentShortfall(block_demands);
             if (d == kFitsAsThePoolIs) {
                 // An empty parent takes the one bucket-0 block.
-                EXPECT_EQ(initial, 0);
+                CHECK(initial == 0);
             }
             std::int64_t shortfall = initial;
             for (const std::size_t i : order) {
                 shadow.Remove(setup.held[i].first, setup.held[i].second->Location());
                 const std::int64_t next = shadow.ParentShortfall(block_demands);
-                ASSERT_GE(next, std::max<std::int64_t>(shortfall - 1, 0));
+                REQUIRE(next >= std::max<std::int64_t>(shortfall - 1, 0));
                 removes_closing_one_parent += next == shortfall - 1 ? 1 : 0;
                 shortfall = next;
             }
             if (d == kMoreThanThePool) {
                 // 60 blocks of a 4-slot group need 15 parents; the pool has 12.
-                EXPECT_EQ(shortfall, 3);
+                CHECK(shortfall == 3);
             }
             std::ranges::shuffle(order, random);
             for (const std::size_t i : order) {
                 shadow.Restore(setup.held[i].first, setup.held[i].second->Location());
                 const std::int64_t next = shadow.ParentShortfall(block_demands);
-                ASSERT_GE(next, shortfall);
+                REQUIRE(next >= shortfall);
                 shortfall = next;
             }
             // Every block is back: the pool's own shortfall again.
-            EXPECT_EQ(shortfall, initial);
+            CHECK(shortfall == initial);
         }
     }
-    EXPECT_GT(removes_closing_one_parent, 0u);
-    EXPECT_EQ(setup.pool.NumOccupiedSlots(), 14);
+    CHECK(removes_closing_one_parent > 0u);
+    CHECK(setup.pool.NumOccupiedSlots() == 14);
 }
 
 // Selection stops after the first selection the demand fits after -- one
 // that removes no block, one or several -- and fails once they run out.
-TEST(CacheEvictionPlan, SelectionStopsAtTheFirstSelectionAfterWhichTheDemandFits) {
+TEST_CASE("CacheEvictionPlan.SelectionStopsAtTheFirstSelectionAfterWhichTheDemandFits") {
     MixedPackingPool setup;
     const std::vector<std::vector<std::size_t>> scripts{
         {1, 1, 0, 1, 1, 1, 2, 1, 1, 1, 1, 0, 1, 1, 1},
@@ -879,7 +894,7 @@ TEST(CacheEvictionPlan, SelectionStopsAtTheFirstSelectionAfterWhichTheDemandFits
         if (permutation == 3) std::ranges::stable_partition(order, [](std::size_t i) { return i % 2 == 0; });
         for (const std::vector<std::size_t>& removed_per_selection : scripts) {
             for (const std::vector<BlockPlacementDemand>& block_demands : MixedDemands()) {
-                SCOPED_TRACE(permutation);
+                INFO(permutation);
                 // Reference: ask the fit after every selection.
                 ShadowOccupancy reference{setup.pool, setup.groups};
                 std::optional<std::size_t> fits_after;
@@ -908,22 +923,25 @@ TEST(CacheEvictionPlan, SelectionStopsAtTheFirstSelectionAfterWhichTheDemandFits
                     ++selections;
                     return true;
                 });
-                EXPECT_EQ(fits, fits_after.has_value());
-                EXPECT_EQ(selections, fits_after.value_or(removed_per_selection.size()));
-                EXPECT_EQ(plan.Fits(block_demands), fits);
+                CHECK(fits == fits_after.has_value());
+                CHECK(selections == fits_after.value_or(removed_per_selection.size()));
+                CHECK(plan.Fits(block_demands) == fits);
             }
         }
     }
-    EXPECT_GT(stops.size(), 4u) << "the demands stop at many different selections";
+    {
+        INFO("the demands stop at many different selections");
+        CHECK(stops.size() > 4u);
+    }
 }
 
-TEST(ShadowOccupancy, OnlyRetainedTailsFundNewBlocksAndRestoringVictimsUndoesTheCredit) {
+TEST_CASE("ShadowOccupancy.OnlyRetainedTailsFundNewBlocksAndRestoringVictimsUndoesTheCredit") {
     const CacheGroupSpec history{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
     std::vector<CacheGroup> groups;
     groups.emplace_back(history, std::make_unique<GroupAllocator>(1, 0, 1, 0), MakePrefixMatcher(history));
     BlockPool host{2, {4}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 6}};
     const auto blocks = host.AcquireBlocks(0, 3);
-    ASSERT_EQ(blocks.size(), 3);
+    REQUIRE(blocks.size() == 3);
     std::vector<std::int32_t> ids;
     for (const auto& block : blocks) ids.push_back(host.ResolveCacheBlockId(0, block->Location()));
     const auto& tails = host.HostTails();
@@ -931,68 +949,69 @@ TEST(ShadowOccupancy, OnlyRetainedTailsFundNewBlocksAndRestoringVictimsUndoesThe
     tails->Commit(ids);
     const std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {3}}};
     CacheEvictionPlan plan{host, groups};
-    EXPECT_FALSE(plan.Fits(demand));
+    CHECK_FALSE(plan.Fits(demand));
     std::size_t next = 0;
-    ASSERT_TRUE(plan.SelectUntilFits(demand, [&] {
+    const bool fits = plan.SelectUntilFits(demand, [&] {
         if (next == blocks.size()) return false;
         plan.Remove(0, blocks[next++]->Location());
         return true;
-    }));
-    EXPECT_EQ(next, 3);
+    });
+    REQUIRE(fits);
+    CHECK(next == 3);
     plan.Restore(0, blocks[0]->Location());
-    EXPECT_TRUE(plan.Fits(demand));
+    CHECK(plan.Fits(demand));
     plan.Restore(0, blocks[1]->Location());
-    EXPECT_FALSE(plan.Fits(demand));
-    EXPECT_EQ(tails->Occupied(), 2);
+    CHECK_FALSE(plan.Fits(demand));
+    CHECK(tails->Occupied() == 2);
 }
 
-TEST(ShadowOccupancy, HostPlacementAndTrialAgreeAcrossSpillReuseAndRollback) {
+TEST_CASE("ShadowOccupancy.HostPlacementAndTrialAgreeAcrossSpillReuseAndRollback") {
     const CacheGroupSpec spec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
     std::vector<CacheGroup> groups;
     for (std::uint32_t group = 0; group < 2; ++group)
         groups.emplace_back(spec, std::make_unique<GroupAllocator>(1, group, 1, 0), MakePrefixMatcher(spec));
     BlockPool pool{4, {3, 1}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 4}};
     auto kv = pool.AcquireBlocks(0, 3);
-    ASSERT_EQ(kv.size(), 3u);
+    REQUIRE(kv.size() == 3u);
     auto other = pool.AcquireBlock(1);
-    ASSERT_TRUE(other);
+    REQUIRE(other);
     std::vector<std::int32_t> ids;
     for (const auto& ref : kv) ids.push_back(pool.ResolveCacheBlockId(0, ref->Location()));
     const auto& tails = pool.HostTails();
     tails->Report(tails->BeginWrite(ids), {1, 1, 1, 1, 1, 0});
     tails->Commit(ids);
-    ASSERT_EQ(pool.NumOccupiedBlocks(), 4);
-    ASSERT_EQ(pool.NumOccupiedSlots(), 9);
+    REQUIRE(pool.NumOccupiedBlocks() == 4);
+    REQUIRE(pool.NumOccupiedSlots() == 9);
 
     // The last KV owns the only spill in the second overflow parent.
     const std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {1}}, {.blocks_by_bucket = {0}}};
     const auto victim = kv.back()->Location();
     ShadowOccupancy shadow{pool, groups};
-    EXPECT_FALSE(shadow.Fits(demand));
+    CHECK_FALSE(shadow.Fits(demand));
     shadow.Remove(0, victim);
-    EXPECT_TRUE(shadow.Fits(demand));
+    CHECK(shadow.Fits(demand));
     shadow.Restore(0, victim);
-    EXPECT_FALSE(shadow.Fits(demand));
+    CHECK_FALSE(shadow.Fits(demand));
     const std::array<std::int32_t, 1> bucket{0};
-    EXPECT_TRUE(pool.AcquireBlocksInBuckets(0, bucket).empty());
+    CHECK(pool.AcquireBlocksInBuckets(0, bucket).empty());
     shadow.Remove(0, victim);
-    ASSERT_TRUE(shadow.Fits(demand));
+    REQUIRE(shadow.Fits(demand));
     kv.pop_back();
-    EXPECT_EQ(pool.NumAvailableSlots(0), 1);
+    CHECK(pool.NumAvailableSlots(0) == 1);
     auto next = pool.AcquireBlocksInBuckets(0, bucket);
-    ASSERT_EQ(next.size(), 1u);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
-    EXPECT_EQ(pool.NumOccupiedBlocks(), 4);
-    EXPECT_EQ(tails->Occupied(), 6u);
+    REQUIRE(next.size() == 1u);
+    CHECK(pool.NumEmptyLcmBlocks() == 0);
+    CHECK(pool.NumOccupiedBlocks() == 4);
+    CHECK(tails->Occupied() == 6u);
 }
 
-TEST(ShadowOccupancy, RemovingOneKvCanReleaseSeveralParentsAndUndoAllOfThem) {
+TEST_CASE("ShadowOccupancy.RemovingOneKvCanReleaseSeveralParentsAndUndoAllOfThem") {
     const CacheGroupSpec history{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
     std::vector<CacheGroup> groups;
     groups.emplace_back(history, std::make_unique<GroupAllocator>(1, 0, 1, 0), MakePrefixMatcher(history));
     BlockPool host{60, {1}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 1}};
     auto live = host.AcquireBlocks(0, 20);
-    ASSERT_EQ(live.size(), 20);
+    REQUIRE(live.size() == 20);
     std::vector<std::int32_t> ids;
     for (const auto& ref : live) ids.push_back(host.ResolveCacheBlockId(0, ref->Location()));
     const auto& tails = host.HostTails();
@@ -1000,33 +1019,34 @@ TEST(ShadowOccupancy, RemovingOneKvCanReleaseSeveralParentsAndUndoAllOfThem) {
     tails->Commit(ids);
     std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {1}}};
     ShadowOccupancy shadow{host, groups};
-    EXPECT_EQ(shadow.ParentShortfall(demand), 3);
-    EXPECT_EQ(shadow.RemovalShortfall(demand), 1);
+    CHECK(shadow.ParentShortfall(demand) == 3);
+    CHECK(shadow.RemovalShortfall(demand) == 1);
     shadow.Remove(0, live.front()->Location());
-    EXPECT_TRUE(shadow.Fits(demand));
+    CHECK(shadow.Fits(demand));
 
     CacheEvictionPlan plan{host, groups};
     std::size_t next = 0;
-    ASSERT_TRUE(plan.SelectUntilFits(demand, [&] {
+    const bool fits = plan.SelectUntilFits(demand, [&] {
         if (next == live.size()) return false;
         plan.Remove(0, live[next++]->Location());
         return true;
-    }));
-    EXPECT_EQ(next, 1);
+    });
+    REQUIRE(fits);
+    CHECK(next == 1);
     for (std::size_t i = next; i < live.size(); ++i) plan.Remove(0, live[i]->Location());
     demand[0].blocks_by_bucket[0] = 20;
-    EXPECT_TRUE(plan.Fits(demand));
+    CHECK(plan.Fits(demand));
     for (const auto& ref : live) {
         plan.Restore(0, ref->Location());
-        EXPECT_FALSE(plan.Fits(demand));
+        CHECK_FALSE(plan.Fits(demand));
         --demand[0].blocks_by_bucket[0];
-        EXPECT_TRUE(plan.Fits(demand));
+        CHECK(plan.Fits(demand));
     }
-    EXPECT_EQ(host.NumEmptyLcmBlocks(), 0);
-    EXPECT_EQ(tails->Occupied(), 40);
+    CHECK(host.NumEmptyLcmBlocks() == 0);
+    CHECK(tails->Occupied() == 40);
 }
 
-TEST(ShadowOccupancy, AReleasedHostParentCannotAlsoLeaveHistorySlotsBehind) {
+TEST_CASE("ShadowOccupancy.AReleasedHostParentCannotAlsoLeaveHistorySlotsBehind") {
     const CacheGroupSpec history{.cache_blocks_per_lcm_block = 6, .block_granularity = 4};
     const CacheGroupSpec state{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0};
     std::vector<CacheGroup> groups;
@@ -1036,20 +1056,20 @@ TEST(ShadowOccupancy, AReleasedHostParentCannotAlsoLeaveHistorySlotsBehind) {
     host.RegisterGroup(0, 8, 1);
     host.RegisterGroup(1, 1, 1);
     const CacheBlockRef held = host.AcquireBlock(0);
-    ASSERT_TRUE(held);
+    REQUIRE(held);
     ShadowOccupancy shadow{host, groups};
     shadow.Remove(0, held->Location());
 
     const std::vector<BlockPlacementDemand> mixed{{.blocks_by_bucket = {2}}, {.blocks_by_bucket = {1}}};
     const std::vector<BlockPlacementDemand> history_only{{.blocks_by_bucket = {8}}, {.blocks_by_bucket = {0}}};
     const std::vector<BlockPlacementDemand> state_only{{.blocks_by_bucket = {0}}, {.blocks_by_bucket = {1}}};
-    EXPECT_FALSE(shadow.Fits(mixed));
-    EXPECT_TRUE(shadow.Fits(history_only));
-    EXPECT_TRUE(shadow.Fits(state_only));
-    EXPECT_EQ(host.NumEmptyLcmBlocks(), 0);  // The plan has not mutated storage.
+    CHECK_FALSE(shadow.Fits(mixed));
+    CHECK(shadow.Fits(history_only));
+    CHECK(shadow.Fits(state_only));
+    CHECK(host.NumEmptyLcmBlocks() == 0);  // The plan has not mutated storage.
 }
 
-TEST(HostPacking, ABlockIdUsesTheOwningPoolsPacking) {
+TEST_CASE("HostPacking.ABlockIdUsesTheOwningPoolsPacking") {
     GroupAllocator allocator{4, 0, 2, 0};
     BlockPool device{2, {4}};
     BlockPool host{2, {6}};
@@ -1058,24 +1078,24 @@ TEST(HostPacking, ABlockIdUsesTheOwningPoolsPacking) {
     const std::vector<std::int32_t> buckets{0, 1, 0, 1, 0, 1, 0, 1};
     const auto device_blocks = device.AcquireBlocksInBuckets(0, std::span{buckets}.first(6));
     const auto host_blocks = host.AcquireBlocksInBuckets(0, buckets);
-    ASSERT_EQ(device_blocks.size(), 6);
-    ASSERT_EQ(host_blocks.size(), 8);
-    EXPECT_EQ(allocator.ResolveCacheBlockId(*device_blocks.back()), 6);
-    EXPECT_EQ(allocator.ResolveCacheBlockId(*host_blocks.back()), 8);
-    EXPECT_EQ(host_blocks.back()->Location().lcm_block_id, 2);
-    EXPECT_EQ(host_blocks.back()->Location().slot_index, 1);
-    EXPECT_EQ((allocator.ResolveCacheBlockId(*host_blocks.back()) - 1) % 2, 1);
+    REQUIRE(device_blocks.size() == 6);
+    REQUIRE(host_blocks.size() == 8);
+    CHECK(allocator.ResolveCacheBlockId(*device_blocks.back()) == 6);
+    CHECK(allocator.ResolveCacheBlockId(*host_blocks.back()) == 8);
+    CHECK(host_blocks.back()->Location().lcm_block_id == 2);
+    CHECK(host_blocks.back()->Location().slot_index == 1);
+    CHECK((allocator.ResolveCacheBlockId(*host_blocks.back()) - 1) % 2 == 1);
 
     // Both pools use parent 2, but their first child IDs differ. Holes and
     // a return to the Device pool must preserve every logical table slot.
     BlockTable table = BlockTable::FromBlocks(
         /*group_id=*/0, {device_blocks[4], device_blocks[5], {}, host_blocks[6], host_blocks[7], device_blocks[5]}, 0);
-    EXPECT_EQ(allocator.BlockTablePageIds(table), (std::vector<std::int32_t>{5, 6, 0, 7, 8, 6}));
+    CHECK(allocator.BlockTablePageIds(table) == (std::vector<std::int32_t>{5, 6, 0, 7, 8, 6}));
     allocator.ReclaimExpired(device, table, 2);
-    EXPECT_EQ(allocator.BlockTablePageIds(table), (std::vector<std::int32_t>{0, 0, 0, 7, 8, 6}));
+    CHECK(allocator.BlockTablePageIds(table) == (std::vector<std::int32_t>{0, 0, 0, 7, 8, 6}));
 }
 
-TEST(BlockTableAccounting, ReleasedPrefixesAndSharedParentsCountOnce) {
+TEST_CASE("BlockTableAccounting.ReleasedPrefixesAndSharedParentsCountOnce") {
     BlockPool device{4, {4}};
     const std::vector specs{CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
                                            .sliding_window = 4,
@@ -1086,20 +1106,23 @@ TEST(BlockTableAccounting, ReleasedPrefixesAndSharedParentsCountOnce) {
                         /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     const auto blocks = device.AcquireBlocks(0, 8);
-    ASSERT_EQ(blocks.size(), 8u);
+    REQUIRE(blocks.size() == 8u);
     std::vector<BlockTable> first{BlockTable::FromBlocks(/*group_id=*/0, {blocks.begin(), blocks.begin() + 7}, 0)};
     std::vector<BlockTable> second{
         BlockTable::FromBlocks(/*group_id=*/0, {blocks[0], {}, {}, {}, {}, {}, {}, blocks[7]}, 0)};
     const std::vector<std::span<const BlockTable>> requests{first, second};
     coordinator.Allocator(0).ReclaimExpired(device, first[0], 6);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(requests), 2);
+    CHECK(coordinator.CountActiveLcmBlocks(requests) == 2);
     coordinator.Allocator(0).ReclaimExpired(device, second[0], 7);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(requests), 1);
+    CHECK(coordinator.CountActiveLcmBlocks(requests) == 1);
     coordinator.Allocator(0).ReclaimExpired(device, first[0], 7);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(requests), 1);
+    CHECK(coordinator.CountActiveLcmBlocks(requests) == 1);
     coordinator.Allocator(0).ReclaimExpired(device, second[0], 8);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(requests), 0);
-    EXPECT_EQ(device.NumEmptyLcmBlocks(), 2) << "the retained copies still occupy the pool";
+    CHECK(coordinator.CountActiveLcmBlocks(requests) == 0);
+    {
+        INFO("the retained copies still occupy the pool");
+        CHECK(device.NumEmptyLcmBlocks() == 2);
+    }
 }
 
 // CacheCoordinator::NumActiveLcmBlocks() (the ActiveParents O(1) gauge) must
@@ -1107,7 +1130,7 @@ TEST(BlockTableAccounting, ReleasedPrefixesAndSharedParentsCountOnce) {
 // walk) over every request table set still live through the coordinator.
 // Each test below checks both against a hand-derived expectation.
 
-TEST(BlockTableAccounting, AdmissionCountsDistinctParentsAndFreeDropsThem) {
+TEST_CASE("BlockTableAccounting.AdmissionCountsDistinctParentsAndFreeDropsThem") {
     BlockPool pool(8, {1});
     const std::vector specs{CacheGroupSpec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4}};
     auto coordinator =
@@ -1115,17 +1138,17 @@ TEST(BlockTableAccounting, AdmissionCountsDistinctParentsAndFreeDropsThem) {
                         /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/12));  // 3 blocks, 3 distinct parents
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/12));  // 3 blocks, 3 distinct parents
     const std::vector<std::span<const BlockTable>> live{tables};
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 3);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live), 3);
+    CHECK(coordinator.NumActiveLcmBlocks() == 3);
+    CHECK(coordinator.CountActiveLcmBlocks(live) == 3);
 
     coordinator.Free(tables);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live), 0);
+    CHECK(coordinator.NumActiveLcmBlocks() == 0);
+    CHECK(coordinator.CountActiveLcmBlocks(live) == 0);
 }
 
-TEST(BlockTableAccounting, SharedPrefixParentsCountOnceAcrossRequests) {
+TEST_CASE("BlockTableAccounting.SharedPrefixParentsCountOnceAcrossRequests") {
     BlockPool pool(8, {1});
     const std::vector specs{CacheGroupSpec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4}};
     auto coordinator =
@@ -1135,33 +1158,37 @@ TEST(BlockTableAccounting, SharedPrefixParentsCountOnceAcrossRequests) {
     const std::vector<std::string> ch = ContentHashesFor({{0, 0, 0, 0}, {1, 1, 1, 1}});
 
     std::vector<BlockTable> a(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, a, /*num_tokens=*/8));  // 2 fresh blocks
+    REQUIRE(AdmitForTest(coordinator, a, /*num_tokens=*/8));  // 2 fresh blocks
     CacheFullBlocksForTest(coordinator, a, ch);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2);
+    CHECK(coordinator.NumActiveLcmBlocks() == 2);
 
     PrefixProbe prefix = coordinator.Prober().ProbePrefix(ch);
-    ASSERT_EQ(prefix.device.num_common_tokens, 8);
+    REQUIRE(prefix.device.num_common_tokens == 8);
     std::vector<BlockTable> b(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, b, std::move(prefix), GroupDemand{}));  // prefix hit, no new blocks
-    ASSERT_EQ(b[0].NumBlocks(), 2);
+    const bool admitted = AdmitForTest(coordinator, b, std::move(prefix), GroupDemand{}).has_value();
+    REQUIRE(admitted);  // prefix hit, no new blocks
+    REQUIRE(b[0].NumBlocks() == 2);
 
     // a and b share the same two cache blocks (hence the same two parents):
     // the gauge and the reference walk over both live tables must still
     // read 2, not 4.
     const std::vector<std::span<const BlockTable>> live_both{a, b};
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live_both), 2);
+    CHECK(coordinator.NumActiveLcmBlocks() == 2);
+    CHECK(coordinator.CountActiveLcmBlocks(live_both) == 2);
 
     coordinator.Free(a);
     const std::vector<std::span<const BlockTable>> live_b{b};
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2) << "b still owns the shared parents";
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live_b), 2);
+    {
+        INFO("b still owns the shared parents");
+        CHECK(coordinator.NumActiveLcmBlocks() == 2);
+    }
+    CHECK(coordinator.CountActiveLcmBlocks(live_b) == 2);
 
     coordinator.Free(b);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0);
+    CHECK(coordinator.NumActiveLcmBlocks() == 0);
 }
 
-TEST(BlockTableAccounting, PackedParentSharedByTwoRequestsCountsOnce) {
+TEST_CASE("BlockTableAccounting.PackedParentSharedByTwoRequestsCountsOnce") {
     // One LCM parent packs 2 cache blocks; two different requests each take
     // one, filling the parent between them.
     BlockPool pool(1, {2});
@@ -1171,23 +1198,29 @@ TEST(BlockTableAccounting, PackedParentSharedByTwoRequestsCountsOnce) {
                         /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> a(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, a, /*num_tokens=*/4));  // 1 block
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 1);
+    REQUIRE(AdmitForTest(coordinator, a, /*num_tokens=*/4));  // 1 block
+    CHECK(coordinator.NumActiveLcmBlocks() == 1);
 
     std::vector<BlockTable> b(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, b, /*num_tokens=*/4));  // the parent's other slot
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 1) << "the one parent is shared by a and b";
+    REQUIRE(AdmitForTest(coordinator, b, /*num_tokens=*/4));  // the parent's other slot
+    {
+        INFO("the one parent is shared by a and b");
+        CHECK(coordinator.NumActiveLcmBlocks() == 1);
+    }
     const std::vector<std::span<const BlockTable>> live{a, b};
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live), 1);
+    CHECK(coordinator.CountActiveLcmBlocks(live) == 1);
 
     coordinator.Free(a);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 1) << "b still occupies the parent";
+    {
+        INFO("b still occupies the parent");
+        CHECK(coordinator.NumActiveLcmBlocks() == 1);
+    }
 
     coordinator.Free(b);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0);
+    CHECK(coordinator.NumActiveLcmBlocks() == 0);
 }
 
-TEST(BlockTableAccounting, CoordinatorReclaimExpiredDropsSlidOutParents) {
+TEST_CASE("BlockTableAccounting.CoordinatorReclaimExpiredDropsSlidOutParents") {
     BlockPool pool(8, {1});
     const std::vector specs{CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
                                            .sliding_window = 4,
@@ -1198,22 +1231,22 @@ TEST(BlockTableAccounting, CoordinatorReclaimExpiredDropsSlidOutParents) {
                         /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/20));  // 5 blocks
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/20));  // 5 blocks
     const std::vector<std::span<const BlockTable>> live{tables};
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 5);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live), 5);
+    CHECK(coordinator.NumActiveLcmBlocks() == 5);
+    CHECK(coordinator.CountActiveLcmBlocks(live) == 5);
 
     // skipped = num_computed_tokens - sliding_window + 1 = 20 - 4 + 1 = 17;
     // 17 / block_granularity(4) = 4 pages expire, leaving 1 live block.
     coordinator.ReclaimExpired(tables, /*num_computed_tokens=*/20);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 1);
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live), 1);
+    CHECK(coordinator.NumActiveLcmBlocks() == 1);
+    CHECK(coordinator.CountActiveLcmBlocks(live) == 1);
 
     coordinator.Free(tables);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0);
+    CHECK(coordinator.NumActiveLcmBlocks() == 0);
 }
 
-TEST(BlockTableAccounting, CopyMoveAndScopeExitTrackActiveParents) {
+TEST_CASE("BlockTableAccounting.CopyMoveAndScopeExitTrackActiveParents") {
     // The pool must outlive every table built against it.
     BlockPool pool(8, {1});
     const std::vector specs{CacheGroupSpec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4}};
@@ -1222,27 +1255,38 @@ TEST(BlockTableAccounting, CopyMoveAndScopeExitTrackActiveParents) {
                         /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));  // 2 blocks
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2);
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));  // 2 blocks
+    CHECK(coordinator.NumActiveLcmBlocks() == 2);
 
     {
         std::vector<BlockTable> copy = tables;  // NOLINT(performance-unnecessary-copy-initialization)
-        EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2) << "a copy shares its source's parents, counted once";
+        {
+            INFO("a copy shares its source's parents, counted once");
+            CHECK(coordinator.NumActiveLcmBlocks() == 2);
+        }
     }
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2) << "dropping the copy leaves the original counted";
+    {
+        INFO("dropping the copy leaves the original counted");
+        CHECK(coordinator.NumActiveLcmBlocks() == 2);
+    }
 
     std::vector<BlockTable> moved = std::move(tables);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2) << "a move transfers the count, it does not change it";
+    {
+        INFO("a move transfers the count, it does not change it");
+        CHECK(coordinator.NumActiveLcmBlocks() == 2);
+    }
 
     {
         std::vector<BlockTable> scoped = std::move(moved);
-        EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2);
+        CHECK(coordinator.NumActiveLcmBlocks() == 2);
     }
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0)
-        << "a filled table going out of scope without Free still decrements the gauge";
+    {
+        INFO("a filled table going out of scope without Free still decrements the gauge");
+        CHECK(coordinator.NumActiveLcmBlocks() == 0);
+    }
 }
 
-TEST(BlockTableAccounting, FromBlocksTableCountsNowhere) {
+TEST_CASE("BlockTableAccounting.FromBlocksTableCountsNowhere") {
     BlockPool pool(8, {1});
     const std::vector specs{CacheGroupSpec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4}};
     auto coordinator =
@@ -1250,33 +1294,39 @@ TEST(BlockTableAccounting, FromBlocksTableCountsNowhere) {
                         /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     const auto blocks = pool.AcquireBlocks(0, 2);
-    ASSERT_EQ(blocks.size(), 2u);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0);
+    REQUIRE(blocks.size() == 2u);
+    CHECK(coordinator.NumActiveLcmBlocks() == 0);
     {
         BlockTable table = BlockTable::FromBlocks(/*group_id=*/0, blocks, 0);
-        EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0) << "a table built outside the allocator counts nowhere";
+        {
+            INFO("a table built outside the allocator counts nowhere");
+            CHECK(coordinator.NumActiveLcmBlocks() == 0);
+        }
     }
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0);
+    CHECK(coordinator.NumActiveLcmBlocks() == 0);
 }
 
-TEST(BlockTableAccounting, ATableIsBoundBeforeItHoldsABlock) {
+TEST_CASE("BlockTableAccounting.ATableIsBoundBeforeItHoldsABlock") {
     BlockPool pool(8, {1});
     ActiveParents parents{pool};
     const auto blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/2);
-    ASSERT_EQ(blocks.size(), 2u);
+    REQUIRE(blocks.size() == 2u);
     BlockTable table = BlockTable::FromBlocks(/*group_id=*/0, blocks, 0);
-    EXPECT_THROW(table.CountActiveParentsIn(&parents), std::runtime_error);
-    EXPECT_EQ(parents.Count(), 0) << "a rejected binding counts nothing";
+    CHECK_THROWS_AS(table.CountActiveParentsIn(&parents), std::runtime_error);
+    {
+        INFO("a rejected binding counts nothing");
+        CHECK(parents.Count() == 0);
+    }
 }
 
-TEST(BlockTableAccountingDeathTest, AParentRefRejectsABlockOfAnotherPool) {
+TEST_CASE("BlockTableAccountingDeathTest.AParentRefRejectsABlockOfAnotherPool") {
     BlockPool pool(8, {1});
     BlockPool other_pool(8, {1});
     ActiveParents parents{pool};
     const CacheBlockRef block = other_pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(block);
-    EXPECT_DEATH(
-        {
+    REQUIRE(block);
+    scheduler_test::CheckDeath(
+        [&] {
             // The default logger writes to stdout; the death test reads stderr.
             spdlog::set_default_logger(spdlog::stderr_color_mt("fatal-check-test"));
             [[maybe_unused]] const ParentRef ref(&parents, block);
@@ -1284,7 +1334,7 @@ TEST(BlockTableAccountingDeathTest, AParentRefRejectsABlockOfAnotherPool) {
         "a bound table holds a block of another pool");
 }
 
-TEST(BlockTableAccounting, PublicationDedupeReplacesLosingTableBlockInPlace) {
+TEST_CASE("BlockTableAccounting.PublicationDedupeReplacesLosingTableBlockInPlace") {
     // A and B are each admitted with their own fresh blocks for the same two
     // pages (AdmitForTest's num_tokens overload probes an empty hash list, so
     // neither gets a prefix hit). A publishes first and becomes canonical;
@@ -1301,32 +1351,50 @@ TEST(BlockTableAccounting, PublicationDedupeReplacesLosingTableBlockInPlace) {
     const std::vector<std::string> ch = ContentHashesFor({{0, 0, 0, 0}, {1, 1, 1, 1}});
 
     std::vector<BlockTable> a(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, a, /*num_tokens=*/8));  // 2 fresh blocks
+    REQUIRE(AdmitForTest(coordinator, a, /*num_tokens=*/8));  // 2 fresh blocks
     std::vector<BlockTable> b(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, b, /*num_tokens=*/8));  // 2 more fresh blocks, distinct from a's
+    REQUIRE(AdmitForTest(coordinator, b, /*num_tokens=*/8));  // 2 more fresh blocks, distinct from a's
 
     const std::vector<std::span<const BlockTable>> live{a, b};
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 4) << "a and b each hold 2 distinct fresh parents";
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live), 4);
+    {
+        INFO("a and b each hold 2 distinct fresh parents");
+        CHECK(coordinator.NumActiveLcmBlocks() == 4);
+    }
+    CHECK(coordinator.CountActiveLcmBlocks(live) == 4);
     const std::vector<std::int32_t> a_ids = coordinator.Allocator(0).BlockTablePageIds(a[0]);
     const std::vector<std::int32_t> b_ids_before = coordinator.Allocator(0).BlockTablePageIds(b[0]);
-    EXPECT_NE(a_ids, b_ids_before) << "a and b start on different physical blocks";
+    {
+        INFO("a and b start on different physical blocks");
+        CHECK(a_ids != b_ids_before);
+    }
     const std::int32_t empty_before = pool.NumEmptyLcmBlocks();
 
     CacheFullBlocksForTest(coordinator, a, ch);  // a's blocks become the canonical entries
     CacheFullBlocksForTest(coordinator, b, ch);  // b dedupes against a's canonical blocks
 
     const std::vector<std::int32_t> b_ids_after = coordinator.Allocator(0).BlockTablePageIds(b[0]);
-    ASSERT_EQ(b_ids_after, a_ids) << "the dedupe must have swapped b's slots onto a's blocks";
+    {
+        INFO("the dedupe must have swapped b's slots onto a's blocks");
+        REQUIRE(b_ids_after == a_ids);
+    }
 
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2) << "b's slots now share a's 2 parents instead of owning 2 more";
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live), 2);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), empty_before + 2) << "b's replaced fresh blocks returned to the pool";
+    {
+        INFO("b's slots now share a's 2 parents instead of owning 2 more");
+        CHECK(coordinator.NumActiveLcmBlocks() == 2);
+    }
+    CHECK(coordinator.CountActiveLcmBlocks(live) == 2);
+    {
+        INFO("b's replaced fresh blocks returned to the pool");
+        CHECK(pool.NumEmptyLcmBlocks() == empty_before + 2);
+    }
 
     coordinator.Free(a);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 2) << "b still holds the shared canonical parents";
+    {
+        INFO("b still holds the shared canonical parents");
+        CHECK(coordinator.NumActiveLcmBlocks() == 2);
+    }
     coordinator.Free(b);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0);
+    CHECK(coordinator.NumActiveLcmBlocks() == 0);
 }
 
 // Restore only binds the rebuilt tables to active_parents_ at the top of
@@ -1335,7 +1403,7 @@ TEST(BlockTableAccounting, PublicationDedupeReplacesLosingTableBlockInPlace) {
 // walks the live tables directly and does not depend on that binding. If the
 // binding loop were ever dropped, the gauge would read 0 after a restore
 // while the reference walk still read the real block count.
-TEST(BlockTableAccounting, RestoreRebindsTheRebuiltTablesToTheActiveParentsGauge) {
+TEST_CASE("BlockTableAccounting.RestoreRebindsTheRebuiltTablesToTheActiveParentsGauge") {
     BlockPool pool(8, {1});
     BlockPool host_pool(8, {1});
     BlockPool snapshot_pool(8, {1});
@@ -1345,33 +1413,42 @@ TEST(BlockTableAccounting, RestoreRebindsTheRebuiltTablesToTheActiveParentsGauge
                         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
                         /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/12));  // 3 blocks, 3 distinct parents
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 3);
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/12));  // 3 blocks, 3 distinct parents
+    CHECK(coordinator.NumActiveLcmBlocks() == 3);
 
     auto image = coordinator.TakeImage(tables, /*num_tokens=*/12, std::vector<std::vector<ImageSlot>>(1));
-    ASSERT_TRUE(image);
+    REQUIRE(image);
     image->store_pairs.clear();
     coordinator.Free(tables);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0) << "the retracted request's parents are released";
+    {
+        INFO("the retracted request's parents are released");
+        CHECK(coordinator.NumActiveLcmBlocks() == 0);
+    }
 
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{{.table = &restored[0], .extent = DenseGrowth{0}, .reserve_tokens = 0}};
     const AdmissionOutcome restore = coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt,
                                                          CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
-    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(restore));
-    ASSERT_EQ(restored[0].NumBlocks(), 3);
+    REQUIRE(std::holds_alternative<AdmissionResult>(restore));
+    REQUIRE(restored[0].NumBlocks() == 3);
 
     const std::vector<std::span<const BlockTable>> live{restored};
-    EXPECT_EQ(coordinator.CountActiveLcmBlocks(live), 3) << "the restored table really holds 3 distinct parents";
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 3)
-        << "Restore must rebind the rebuilt table's slots to active_parents_, "
-           "the same way Admit does, or the gauge drifts from the reference walk";
+    {
+        INFO("the restored table really holds 3 distinct parents");
+        CHECK(coordinator.CountActiveLcmBlocks(live) == 3);
+    }
+    {
+        INFO(
+            "Restore must rebind the rebuilt table's slots to active_parents_, "
+            "the same way Admit does, or the gauge drifts from the reference walk");
+        CHECK(coordinator.NumActiveLcmBlocks() == 3);
+    }
 
     coordinator.Free(restored);
-    EXPECT_EQ(coordinator.NumActiveLcmBlocks(), 0);
+    CHECK(coordinator.NumActiveLcmBlocks() == 0);
 }
 
-TEST(HostPacking, SnapshotAdmissionCountsTheSnapshotPoolsChildren) {
+TEST_CASE("HostPacking.SnapshotAdmissionCountsTheSnapshotPoolsChildren") {
     for (const std::int32_t host_packing : {2, 6}) {
         BlockPool device{2, {4}};
         BlockPool snapshots{1, {host_packing}};
@@ -1385,16 +1462,16 @@ TEST(HostPacking, SnapshotAdmissionCountsTheSnapshotPoolsChildren) {
         std::vector<BlockTable> tables{BlockTable::FromBlocks(/*group_id=*/0, device.AcquireBlocks(0, blocks), 0)};
         const std::vector<std::vector<ImageSlot>> host_slots(1);
         const bool fits = blocks <= host_packing;
-        EXPECT_EQ(coordinator.SnapshotPoolHolds(tables, tokens, host_slots), fits);
-        EXPECT_EQ(snapshots.NumEmptyLcmBlocks(), 1);
+        CHECK(coordinator.SnapshotPoolHolds(tables, tokens, host_slots) == fits);
+        CHECK(snapshots.NumEmptyLcmBlocks() == 1);
         auto image = coordinator.TakeImage(tables, tokens, host_slots);
-        ASSERT_EQ(image.has_value(), fits);
+        REQUIRE(image.has_value() == fits);
         if (fits) {
-            EXPECT_EQ(image->store_pairs.size(), blocks);
-            EXPECT_EQ(snapshots.NumOccupiedSlots(), blocks);
+            CHECK(std::ssize(image->store_pairs) == blocks);
+            CHECK(snapshots.NumOccupiedSlots() == blocks);
         } else {
-            EXPECT_EQ(snapshots.NumEmptyLcmBlocks(), 1);
-            EXPECT_EQ(snapshots.NumOccupiedSlots(), 0);
+            CHECK(snapshots.NumEmptyLcmBlocks() == 1);
+            CHECK(snapshots.NumOccupiedSlots() == 0);
         }
     }
 }

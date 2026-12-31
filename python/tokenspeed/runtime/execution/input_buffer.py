@@ -35,7 +35,10 @@ from tokenspeed_kernel.ops.metadata import (
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
-from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
+from tokenspeed.runtime.execution.cache_loc_kernel import (
+    fused_decode_input_prep,
+    gather_decode_input_ids,
+)
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
@@ -908,17 +911,25 @@ class InputBuffers:
             return
         positions_scratch = torch.zeros((1,), dtype=torch.int64, device=device)
         seq_lens_scratch = torch.zeros((1,), dtype=torch.int32, device=device)
+        req_pool_scratch = torch.zeros((1,), dtype=torch.int64, device=device)
         extend_seq_lens = torch.ones((1,), dtype=torch.int32, device=device)
-        # Bypass the tokenspeed-kernel registry: fill_input_buffers invokes
-        # these runtime-local Triton helpers directly (no registry op wraps
-        # them), so warmup compiles decode prep and both has_prefix position
-        # specializations here.
+        # Bypass the tokenspeed-kernel registry: fill_input_buffers and
+        # load_round_inputs invoke these runtime-local Triton helpers directly
+        # (no registry op wraps them), so warmup compiles decode prep, decode
+        # input gather, and both has_prefix position specializations here.
         fused_decode_input_prep(
             positions_scratch,
             seq_lens_scratch,
-            torch.zeros((1,), dtype=torch.int64, device=device),
+            req_pool_scratch,
             valid_cache_lengths,
             1,
+        )
+        gather_decode_input_ids(
+            torch.zeros((1, 1), dtype=torch.int32, device=device),
+            req_pool_scratch,
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            input_vocab_size=2,
+            vocab_size=2,
         )
         compute_position_triton(
             torch.zeros((0,), dtype=torch.int32, device=device),
@@ -1042,7 +1053,16 @@ class InputBuffers:
         raw_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """The inputs the previous draft round writes (decode ids, n-gram
-        inputs), after ``fill_input_buffers`` and once that round completes."""
+        inputs), after ``fill_input_buffers`` and once that round completes.
+
+        Contract: every decode row loads the full native draft width
+        ``W = runtime_states.future_input_map.shape[1]`` (so on pure decode
+        ``total_tokens == batch_size * W``, and on mixed batches
+        ``total_tokens == prefill_tokens + (batch_size - num_extends) * W``).
+        Any adaptive-verify prefix narrowing compacts the full-width input
+        buffer later inside the target forward (see
+        ``docs/design/adaptive-verify.md``).
+        """
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]
@@ -1065,6 +1085,23 @@ class InputBuffers:
                 decode_input_ids,
                 num_extends,
             )
+
+        if (
+            num_extends == 0
+            and batch_size > 0
+            and raw_ids is None
+            and ngram_inputs is None
+            and self.ngram_previous_tokens_buf is None
+            and self.input_ids_buf.is_cuda
+        ):
+            gather_decode_input_ids(
+                runtime_states.future_input_map,
+                req_pool_indices_device,
+                self.input_ids_buf[:total_tokens],
+                input_vocab_size=runtime_states.input_vocab_size,
+                vocab_size=runtime_states.vocab_size,
+            )
+            return invalid
 
         if num_extends > 0:
             prefill_token_count = sum(forward_op.input_lengths[:num_extends])

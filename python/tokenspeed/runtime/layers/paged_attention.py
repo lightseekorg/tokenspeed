@@ -354,6 +354,27 @@ class PagedAttention(nn.Module):
             return None
         return ctx.attn_backend.decode_kv_view(self, ctx.token_to_kv_pool)
 
+    def fp8_extend_target(self, ctx: ForwardContext, rows: int) -> HeadKVCache | None:
+        """Expose the unscaled FP8 write target when every input row has a local slot."""
+        backend = ctx.attn_backend
+        if not backend.can_prepare_cached_extend(self):
+            return None
+        if self.fp8_kv_scales is not None or backend.cache_placement(self) is not None:
+            return None
+        slots = backend.forward_write_locations(self, ctx.forward_mode)
+        if slots.shape != (rows,) or not slots.is_contiguous():
+            return None
+        cache = self._local_target(slots, ctx)
+        if (
+            not isinstance(cache, HeadKVCache)
+            or cache.scales is not None
+            or cache.format is not KVCacheFormat.FP8
+            or not cache.k_cache.is_contiguous()
+            or not cache.v_cache.is_contiguous()
+        ):
+            return None
+        return cache
+
     def prologue(
         self,
         q: torch.Tensor,
@@ -371,7 +392,7 @@ class PagedAttention(nn.Module):
             The prepared query, and the key/value rows unless the forward
             decodes (decode attention reads the cache).
         """
-        norm, rotary = self._steps(positions)
+        norm, rotary = self.head_steps(positions)
         return gqa_prologue(
             q,
             k,
@@ -395,7 +416,7 @@ class PagedAttention(nn.Module):
         ctx: ForwardContext,
     ) -> None:
         """The prologue's head steps, writing K/V to ``slots`` (0 for a padded row)."""
-        norm, rotary = self._steps(positions)
+        norm, rotary = self.head_steps(positions)
         gqa_prologue(
             q,
             k,
@@ -465,7 +486,7 @@ class PagedAttention(nn.Module):
             override=None,
         )
 
-    def _steps(
+    def head_steps(
         self, positions: torch.Tensor | None
     ) -> tuple[HeadNorm | None, Rotary | None]:
         norm = self.qk_norm

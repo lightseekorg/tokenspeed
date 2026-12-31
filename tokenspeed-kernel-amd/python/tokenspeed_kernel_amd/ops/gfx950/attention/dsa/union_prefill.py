@@ -38,7 +38,9 @@ membership bits, or, where the rows share few slots, the rows' own entries
 one after another. A row's keys then meet in an order, and in softmax
 tiles, that its neighbours shape, so the result depends on the neighbouring
 rows at FP8-probability rounding level: the kernel serves
-``--dsa-slot-order selection`` only. It is deterministic. The ops README
+``--dsa-slot-order selection`` only. It is deterministic. Where a request's
+blocks lie in the KV pool can change that rounding only for a group whose
+repeated slots are just below the limit between the two lists. The ops README
 describes the design.
 """
 
@@ -129,9 +131,10 @@ _UNION_TABLE_WORDS = 16384
 # Words of the union build's overlap sketch (8 KB of LDS; with the 64 KB
 # table, two programs still share a CU).
 _UNION_SKETCH_WORDS = 2048
-# One slot in this many, by hash, joins the overlap sketch: a sample large
-# enough to measure the overlap, small enough to leave the sketch's bits at
-# most 1/64 set (false repeats).
+# Every slot of a KV block that is a multiple of this joins the overlap
+# sketch: a sample large enough to measure the overlap, small enough to leave
+# the sketch's bits at most 1/32 set (false repeats). It must divide the
+# block size, so that a key is in the sample wherever its block lies.
 _UNION_SKETCH_SAMPLING = 8
 # A group deduplicates its union when more than one sampled entry in this
 # many repeats a slot. Deduplicating costs the build 3-8 ps an entry, a
@@ -222,15 +225,23 @@ def gluon_dsa_prefill_union_build_gfx950(
     A group whose rows share few slots skips that: its entries are the rows'
     live entries in row order, one bit each, and a slot two rows share
     appears twice (one gather more in the core). To choose, the entries
-    whose slot hashes into a sample of one in ``SKETCH_SAMPLING`` first set
-    the slot's bit in a sketch of ``2**SKETCH_BITS`` bits; those that find
-    it set (repeated slots, plus false repeats on bits at most 1/64 set)
-    decide: more than one sampled entry in ``DEDUP_RATIO`` deduplicates. The
-    count does not depend on the order of the updates, so the choice, and a
-    launch's output, are deterministic."""
+    whose slot is a multiple of ``SKETCH_SAMPLING`` first set the slot's bit
+    in a sketch of ``2**SKETCH_BITS`` bits; those that find it set (repeated
+    slots, plus false repeats on bits at most 1/32 set) decide: more than
+    one sampled entry in ``DEDUP_RATIO``, or more than ``MAX_SAMPLED``
+    sampled entries, deduplicates. The count does not depend on the order of
+    the updates, so the choice, and a launch's output, are deterministic.
+
+    A block moves in the pool as a whole, so the sample holds the same keys
+    in any blocks. Which slots share a bit does follow the blocks: the false
+    repeats can take a group over the limit in some blocks and not in others
+    if its true repeats are just below it, about 4% of the sampled entries or
+    more, as rows of two requests that share a cached prefix can have. They
+    never keep a group under the limit."""
     EMPTY: gl.constexpr = -1
     TABLE: gl.constexpr = 1 << TABLE_BITS
     SKETCH_WORDS: gl.constexpr = 1 << (SKETCH_BITS - 5)
+    MAX_SAMPLED: gl.constexpr = (1 << SKETCH_BITS) // 32
     W: gl.constexpr = gl.num_warps()
     LANES: gl.constexpr = 64 * W
     ENTRIES: gl.constexpr = ROWS * TOPK
@@ -279,11 +290,10 @@ def gluon_dsa_prefill_union_build_gfx950(
     # on a lattice of words that its strides keep landing on, and such a
     # group took hundreds of probes instead of about ten.
     index = ((slot.to(tl.uint32) * 2654435769) >> (32 - TABLE_BITS)).to(tl.int32)
-    # The sketch samples slots by the low bits of an independent hash and
-    # takes their bit from its high bits.
-    mixed = _mix(slot)
-    sampled = live & ((mixed & (SKETCH_SAMPLING - 1)) == 0)
-    sketch_bit = (mixed >> (32 - SKETCH_BITS)).to(tl.int32)
+    # The sketch samples slots by their place in the block and takes their
+    # bit from a hash independent of the table's.
+    sampled = live & ((slot & (SKETCH_SAMPLING - 1)) == 0)
+    sketch_bit = (_mix(slot) >> (32 - SKETCH_BITS)).to(tl.int32)
     sketch_mask = 1 << (sketch_bit & 31)
     # Gluon's barrier analysis does not see the extern library's raw-address
     # LDS accesses: the barriers here order them after the initialization,
@@ -299,7 +309,11 @@ def gluon_dsa_prefill_union_build_gfx950(
     # A use of the sketch after the reduction: its scratch stays off the
     # sketch, which other waves may still be updating.
     _lds_address(sketch)
-    if (counts >> 15) * DEDUP_RATIO > (counts & ((1 << 15) - 1)):
+    num_sampled = counts & ((1 << 15) - 1)
+    # False repeats alone can reach the limit in a sample far larger than
+    # evenly spread keys give: deduplicate above MAX_SAMPLED, at least twice
+    # that size.
+    if (num_sampled > MAX_SAMPLED) | ((counts >> 15) * DEDUP_RATIO > num_sampled):
         table.store(
             gl.full(
                 [TABLE],
