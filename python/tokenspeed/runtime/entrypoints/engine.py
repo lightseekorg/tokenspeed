@@ -140,7 +140,6 @@ def _set_envs_and_config(server_args: ServerArgs):
         # A hub id the local cache does not hold yet (a first launch): fetch
         # its config.json now, before any process starts.
         server_args.resolve_model_defaults(download=True)
-        server_args.resolve_decode_monokernel()
         if server_args._beam_checkpoint:
             # Beam's all-reduce fusion default across nodes reads the
             # checkpoint as well (ServerArgs.resolve_communication): resolve
