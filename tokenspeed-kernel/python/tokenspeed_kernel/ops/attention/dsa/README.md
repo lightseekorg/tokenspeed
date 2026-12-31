@@ -333,15 +333,17 @@ CuTe DSL and the same GVR output layout. LLExchange currently admits groups
 of 2, 4 or 8 ranks. The fused path uses single-tile MXFP4 scoring with BF16
 scores, 64-token pages, top-k 2048 and complete query groups supported by
 the scorer. Its GVR plan uses one 1024-thread CTA per row in the 32768-key
-bucket. At setup the group reserves enough rows for the smallest GVR wave
-among its ranks. Each launch uses only the live rows, with a fixed mailbox
-stride across graph replays.
+bucket. The group allocates the score mailbox only if every rank has an
+eligible target or draft layer. Ordinary float exchange stays independent.
+The mailbox fits the smallest GVR wave among ranks and keeps a fixed stride
+across graph replays.
 
 The query gather takes 16-byte-aligned row widths within the exchange's
 capacity and uses up to 64 CTAs. When it can overlap scoring, the tile caches
 a separate `sm_count - 2` CTA schedule for MQA. Without overlap, scoring
-reuses the full schedule. Decode warmup compiles both MQA grids and the
-ordinary owned selector, even when the warmup batch only takes one path.
+reuses the full schedule. Decode warmup compiles both MQA grids, the Triton
+candidate gather with global lengths and the ordinary owned selector, even
+when the warmup batch only takes one path.
 Unsupported shapes, DeepGEMM, split tiles and explicit overrides of either
 the candidate scorer or the owned selector use the ordinary exchange.
 

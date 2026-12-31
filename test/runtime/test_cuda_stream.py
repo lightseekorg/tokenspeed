@@ -65,7 +65,6 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
     fork = cuda_stream.StreamFork("aux")
     for _ in range(2):
         with fork.scope(enable=enable, overlap=overlap):
-            assert fork.overlap_enabled == (enable and overlap)
             with fork.branch():
                 fork.record_checkpoint()
             fork.join_checkpoint()
@@ -73,7 +72,6 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
             with fork.branch_after_main():
                 pass
             fork.join()
-    assert not fork.overlap_enabled
     assert not fork._active
     if not enable:
         assert calls == []
@@ -105,7 +103,7 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
     assert calls == expected
 
 
-@pytest.mark.parametrize("aux", [None, "aux"])
+@pytest.mark.parametrize("aux", [None, "main", "aux"])
 @pytest.mark.parametrize("enable", [False, True])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_branches_overlap_main_only_inside_an_enabled_overlapping_scope(
@@ -123,7 +121,7 @@ def test_branches_overlap_main_only_inside_an_enabled_overlapping_scope(
     fork = cuda_stream.StreamFork(aux)
     assert not fork.overlaps
     with fork.scope(enable=enable, overlap=overlap):
-        assert fork.overlaps == (aux is not None and enable and overlap)
+        assert fork.overlaps == (aux == "aux" and enable and overlap)
     assert not fork.overlaps
 
 
@@ -165,7 +163,7 @@ def test_hip_graph_capture_keeps_branches_on_main_unless_asked(
     )
     fork = cuda_stream.StreamFork("aux")
     with fork.scope(enable=True, fork_in_hip_graph=fork_in_hip_graph):
-        overlap = fork.overlap_enabled
+        overlap = fork.overlaps
         with fork.branch():
             branch_streams.append(streams[-1])
     folded = hip is not None and capturing and not fork_in_hip_graph

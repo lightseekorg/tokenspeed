@@ -39,7 +39,10 @@ def capture(forward, group):
 
 
 def check(group, device):
-    from tokenspeed_kernel.ops.attention.dsa.cute_dsl import create_multicast_selection
+    from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
+        create_multicast_selection,
+        multicast_selection_supported,
+    )
     from tokenspeed_kernel.ops.communication.cute_dsl import create_ll_exchange_state
     from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 
@@ -55,11 +58,18 @@ def check(group, device):
         eligible=True,
     )
     assert state is not None
+    # Even with a working float exchange, every rank must have a usable layer.
+    geometry = dict(index_heads=32, head_dim=128, topk=2048)
+    eligible = multicast_selection_supported(
+        **geometry, logits_dtype=torch.float32 if rank == 0 else torch.bfloat16
+    )
+    assert create_multicast_selection(group, state, eligible=eligible) is None
+    assert multicast_selection_supported(**geometry, logits_dtype=torch.bfloat16)
     # One rank without a multicast mapping must disable the path for everyone.
     multicast_ptr = 0 if rank == 0 else state.float_multicast_ptr
     with patch.object(state, "float_multicast_ptr", multicast_ptr):
-        assert create_multicast_selection(group, state) is None
-    selection = create_multicast_selection(group, state)
+        assert create_multicast_selection(group, state, eligible=True) is None
+    selection = create_multicast_selection(group, state, eligible=True)
     assert selection is not None
     torch.manual_seed(710 + rank)
     # Replay different grids against the same two mailbox parities and clock.
@@ -84,11 +94,15 @@ def _capture_case(group, device, selection, rows, q_len, heads):
     from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection import (
         cute_dsl_select_owned_from_gathered,
     )
+    from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
+        _gather_candidates,
+        gather_index_candidates,
+    )
     from tokenspeed_kernel.ops.communication.cute_dsl import (
         cute_dsl_ll_all_gather_floats,
     )
     from tokenspeed_kernel.selection import kernel_override
-    from utils import assert_no_cute_compile
+    from utils import assert_no_cute_compile, assert_no_triton_compile
 
     ranks, rank = group.size(), group.rank()
     width = 160 * 1024 // ranks
@@ -105,6 +119,7 @@ def _capture_case(group, device, selection, rows, q_len, heads):
     )
     physical = table[requests.long(), rank::ranks].contiguous()
     inverse = physical.argsort(dim=1)
+    positions = (pages * ranks + rank).expand(rows, -1).contiguous()
     gathered = logits.new_empty((ranks, rows, TOPK))
     query = torch.randint(255, (rows, heads * 576), device=device, dtype=torch.uint8)
     expected_query = query.new_empty((ranks, rows, query.shape[1]))
@@ -223,9 +238,24 @@ def _capture_case(group, device, selection, rows, q_len, heads):
         assert torch.equal(
             scores.sort(descending=True).values, expected.topk(TOPK).values
         )
-        # A mixed batch falls back to the ordinary owned selector.
-        with assert_no_cute_compile():
-            ref_out, ref_counts = select(scores, pos)
+        # The first mixed batch needs both the decode gather and the selector.
+        causal = lengths.clone()
+        dist.all_reduce(causal)
+        with assert_no_triton_compile(_gather_candidates), assert_no_cute_compile():
+            logical, local = gather_index_candidates(
+                offsets.int().masked_fill_(~valid, -1),
+                logits,
+                positions,
+                PAGE,
+                lengths=lengths,
+                global_lengths=causal,
+                scores_out=torch.empty_like(scores),
+            )
+            ref_out, ref_counts = select(local, logical)
+        assert torch.equal(logical, pos)
+        assert torch.equal(
+            local, scores.masked_fill(valid & (causal[:, None] <= TOPK), 0)
+        )
         assert torch.equal(out, ref_out) and torch.equal(counts, ref_counts), case
         assert selection.ctrl[1].item() == 0
         assert (selection.buffer[:-16] == 255).all()

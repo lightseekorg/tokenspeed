@@ -46,6 +46,7 @@ __all__ = [
     "DECODE_FRONT_MAX_ROWS",
     "create_multicast_selection",
     "decode_front_rows_supported",
+    "multicast_selection_supported",
 ]
 
 
@@ -76,7 +77,20 @@ def _ts_supported_arch() -> bool:
     return sm >= 100
 
 
-def create_multicast_selection(group, exchange):
+def multicast_selection_supported(
+    *, index_heads: int, head_dim: int, topk: int, logits_dtype: torch.dtype
+) -> bool:
+    """Whether an MXFP4 indexer can use multicast, before checking the group."""
+    return (
+        _fused_indexer is not None
+        and index_heads == _FUSED_HEADS
+        and head_dim == 128
+        and topk == 2 * _fused_indexer.SELECT_THREADS
+        and logits_dtype == torch.bfloat16
+    )
+
+
+def create_multicast_selection(group, exchange, *, eligible: bool):
     """Collectively prepare the DCP score path before KV sizing."""
     # LLExchange already agreed on the group size, capacities and fabric.
     if exchange.ranks <= 1 or not exchange.float_cap_bytes:
@@ -86,7 +100,8 @@ def create_multicast_selection(group, exchange):
 
     plan = None
     if (
-        exchange.float_multicast_ptr != 0
+        eligible
+        and exchange.float_multicast_ptr != 0
         and _paged_mqa is not None
         and has_gvr_topk()
         and pdl_enabled()

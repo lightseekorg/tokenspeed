@@ -20,12 +20,17 @@
 
 """GVR multicast and fused receive/owned selection for DCP decode."""
 
+import functools
+
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
+    gather_index_candidates,
+)
 from tokenspeed_kernel.ops.attention.dsa.gvr_topk import _gvr_host as host
 from tokenspeed_kernel.ops.attention.dsa.gvr_topk import _zero_row_starts, gvr_workspace
 from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _TRTLLM_DECODE_GEOMETRY
@@ -383,6 +388,24 @@ def compile_kernels(plan, ranks, rank_bytes):
     return send, receive
 
 
+@functools.cache
+def _warmup_decode_gather(device):
+    # Prefill has no global lengths and packs scores with positions. Warm
+    # the separate decode output on one empty row; no tensors are retained.
+    offsets = torch.full((1, TOPK), -1, dtype=torch.int32, device=device)
+    lengths = offsets.new_zeros(1)
+    logits = torch.empty((1, PAGE), dtype=torch.bfloat16, device=device)
+    gather_index_candidates(
+        offsets,
+        logits,
+        offsets.new_zeros((1, 1)),
+        PAGE,
+        lengths=lengths,
+        global_lengths=lengths,
+        scores_out=logits.new_empty(offsets.shape),
+    )
+
+
 class MulticastSelection:
     """A score mailbox separate from the query stream's LL slots and clock."""
 
@@ -428,7 +451,8 @@ class MulticastSelection:
             _trtllm_arch_tag,
         )
 
-        # Mixed batches have no query rider and need the ordinary selector.
+        # Mixed batches have no query rider and need the ordinary path.
+        _warmup_decode_gather(self.exchange.device)
         compile_owned_select(self.exchange.ranks, TOPK, PAGE, torch.bfloat16, True)
         arch = _trtllm_arch_tag()
         # A large warmup batch can exceed the mailbox or span multiple tiles.

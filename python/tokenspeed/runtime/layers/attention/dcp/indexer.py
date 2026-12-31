@@ -1004,7 +1004,7 @@ def select_owned_dsa_topk(
                 plan,
                 out,
                 lens_out,
-                query_overlap=rider_fork.overlap_enabled,
+                query_overlap=rider_fork.overlaps,
             )
             rider_fork.join()
             return out, lens_out, gathered_rider

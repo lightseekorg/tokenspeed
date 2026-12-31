@@ -2373,6 +2373,7 @@ def build_device_side(
         gather_group_value_weight,
         partials_merge_shape,
         prepare_decode_exchange,
+        prepare_decode_multicast,
         reserve_decode_exchange,
         streams_group_value_projection,
         takes_group_value_weight,
@@ -2542,6 +2543,7 @@ def build_device_side(
                     default=0,
                 ),
             )
+            prepare_decode_multicast(kvp_group, dsa_attentions)
             streams = streams_group_value_projection(kvp_group)
             for attention, weight in value_attentions:
                 attention.group_value_streams = streams

@@ -199,6 +199,9 @@ class CommBackend(ABC):
         """
         self.all_gather_single(output, input, group)
 
+    def prepare_multicast_selection(self, group: Group, *, eligible: bool) -> None:
+        """Vote on owned-score multicast after preparing the group's exchange."""
+
     def multicast_selection(self, group: Group):
         """Prepared owned-score multicast for this group, if available."""
         return None

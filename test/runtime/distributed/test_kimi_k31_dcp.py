@@ -167,6 +167,7 @@ def _prepare_value_tail(attention, heads: int):
     from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
     from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
@@ -188,6 +189,9 @@ def _prepare_value_tail(attention, heads: int):
         pull_bytes=0,
         score_pull_bytes=0,
     )
+    # This FP8 indexer needs the float exchange but not the score mailbox.
+    comm.prepare_decode_multicast(group, [attention])
+    assert get_global_backend().multicast_selection(group) is None
     weight = attention.owned_decode_value_weight()
     assert comm.takes_group_value_weight(group, weight)
     # The tail refuses values twice as wide as its own.
