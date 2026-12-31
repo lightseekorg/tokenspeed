@@ -35,6 +35,17 @@ entry:
   ret i32 %r
 }
 
+; This wave's index in its workgroup (64 lanes a wave), in an SGPR.
+declare i32 @llvm.amdgcn.workitem.id.x()
+
+define i32 @__tokenspeed_wave_index() alwaysinline {
+entry:
+  %id = call i32 @llvm.amdgcn.workitem.id.x()
+  %wave = lshr i32 %id, 6
+  %r = call i32 @llvm.amdgcn.readfirstlane.i32(i32 %wave)
+  ret i32 %r
+}
+
 ; 1 when %a == %b (ordered, as v_cmp_eq_f32) in every active lane of the wave,
 ; else 0; the same in every lane, in an SGPR: one compare into a lane mask
 ; (llvm.amdgcn.ballot) tested against the active lanes (EXEC).
@@ -47,6 +58,15 @@ entry:
   %active = call i64 @llvm.amdgcn.ballot.i64(i1 true)
   %all = icmp eq i64 %set, %active
   %r = zext i1 %all to i32
+  ret i32 %r
+}
+
+; %x of lane %lane, a wave-uniform number, in an SGPR.
+declare i32 @llvm.amdgcn.readlane.i32(i32, i32)
+
+define i32 @__tokenspeed_wave_readlane_i32(i32 %x, i32 %lane) alwaysinline {
+entry:
+  %r = call i32 @llvm.amdgcn.readlane.i32(i32 %x, i32 %lane)
   ret i32 %r
 }
 

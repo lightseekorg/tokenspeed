@@ -1256,8 +1256,9 @@ The forward stall check uses its own signal lane when async completion is enable
 A failed submission drains without acknowledging
 a partial copy.
 
-`HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
-in the memory saver's `cache_transfer` region. Each load copies ordinary
+`HuffmanPool` orders K/V pairs by consumer. Reads use bounded scratch in the
+memory saver's `cache_transfer` region. Only online calibration and staged
+writes require separate write scratch in that region. Each load copies ordinary
 fields first, using the transfer lane for its tracker index. This keeps
 in-flight block IDs separate while the codec reuses scratch in stream order.
 The load publishes each consumer after its last scatter, including consumers

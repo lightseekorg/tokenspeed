@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 # CPU-only test scheduled in runtime-1gpu because it imports the full runtime.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -578,6 +579,7 @@ def test_last_layer_is_tapped_at_the_final_norm(model_cls):
     # A backbone of the entry's class with 4 layers: the setter checks the ids.
     lm.model = object.__new__(model_cls.model_cls)
     nn.Module.__init__(lm.model)
+    lm.model.config = PretrainedConfig(decode_monokernel=False)
     lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
 
     lm.set_dflash_layers_to_capture([3, 1])

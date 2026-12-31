@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention.dsa.cute_dsl import multicast_selection_supported
 from tokenspeed_kernel.ops.attention.mla import mla_project_value, mla_project_value_fp8
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     combine_dcp_attention_partials,
@@ -46,6 +47,7 @@ from tokenspeed_kernel.ops.attention.mla.gluon import (
 from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather,
@@ -176,6 +178,24 @@ def partials_merge_shape(
         if weight is None or weight.shape[2] != DcpValueTail.value_dim:
             shapes.add((attention.num_local_heads, attention.kv_lora_rank))
     return shapes.pop() if len(shapes) == 1 else None
+
+
+def prepare_decode_multicast(group: tuple[int, ...], attentions) -> None:
+    """Vote on a score mailbox for target and draft after the ordinary exchange."""
+    eligible = any(
+        attention.owned_decode_topk
+        and attention.index_query_mxfp4
+        and attention.indexer is not None
+        and multicast_selection_supported(
+            index_heads=attention.indexer.index_n_heads,
+            head_dim=attention.indexer.index_head_dim,
+            topk=attention.index_topk,
+            logits_dtype=attention.indexer_logits_dtype,
+        )
+        for attention in attentions
+    )
+    # A negative vote is still collective. FP8/FP32 layers keep float exchange.
+    get_global_backend().prepare_multicast_selection(group, eligible=eligible)
 
 
 def _runtime_states_region():

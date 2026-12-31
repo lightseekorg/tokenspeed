@@ -138,12 +138,20 @@ from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3ForCausalLM,
     DeepseekV3Model,
 )
+from tokenspeed.runtime.models.glm5_monokernel import (
+    Glm5Monokernel,
+    Glm5MonokernelLayer,
+    launched_attention_layers,
+    launched_front_layers,
+)
 from tokenspeed.runtime.utils import add_prefix, set_weight_attrs
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.model.glm5.monokernel import Glm5IndexFrontOutputs
+
     from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 
@@ -423,6 +431,18 @@ class GlmDsaIndexer(nn.Module):
 
     def set_wk_weights_proj_loaded(self, loaded: bool = True) -> None:
         self._wk_weights_proj_loaded = bool(loaded)
+
+    def merge_wk_weights_proj(self) -> None:
+        """Fill the merged projection if the loader skipped ``load_weights``."""
+        if self._wk_weights_proj_loaded:
+            return
+        wk = self.wk.weight
+        if wk.dtype == torch.float8_e4m3fn:
+            block = self.wk.quant_method.quant_config.weight_block_size
+            wk = block_dequant(wk, self.wk.weight_scale_inv, block)
+        merged = torch.cat((wk.to(torch.bfloat16), self.weights_proj.weight))
+        self.wk_weights_proj.weight.data.copy_(merged)
+        self.set_wk_weights_proj_loaded()
 
     def _project(
         self,
@@ -881,15 +901,12 @@ class GlmDsaSparseAttentionMixin:
         *,
         logical_num_tokens: int | None = None,
         query_rider: torch.Tensor | None = None,
-        rider_ready: Callable[[], None] | None = None,
+        rider_fork: StreamFork | None = None,
     ) -> GlmDsaDecodeTopK | None:
-        """The decode rows' top-k. ``query_rider`` (the backend's
-        ``dcp_decode_query_rider``) rides an owned top-k's score gather,
-        every rank's rows coming back as ``gathered_query``; a top-k
-        selected otherwise leaves the query to its core's own gather.
-        ``rider_ready`` orders the current stream after the rider's producer
-        once the scores are enqueued, or is None when the rider is ordered or
-        absent."""
+        """The decode rows' top-k. Owned selection gathers ``query_rider``
+        and returns every rank's rows as ``gathered_query``. Other paths
+        leave the query gather to the decode core. ``rider_fork`` is the
+        fork producing the query, or None if already ordered or absent."""
         metadata = getattr(ctx.attn_backend, "forward_decode_metadata", None)
         if metadata is None or metadata.page_table is None:
             return None
@@ -929,7 +946,7 @@ class GlmDsaSparseAttentionMixin:
             num_decode_tokens=decode_window.num_tokens,
             topk=topk,
             query_rider=query_rider,
-            rider_ready=rider_ready,
+            rider_fork=rider_fork,
         )
 
     def _compute_decode_topk_indices_portable(
@@ -944,7 +961,7 @@ class GlmDsaSparseAttentionMixin:
         num_decode_tokens: int,
         topk: int,
         query_rider: torch.Tensor | None = None,
-        rider_ready: Callable[[], None] | None = None,
+        rider_fork: StreamFork | None = None,
     ) -> GlmDsaDecodeTopK:
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
         placement = ctx.attn_backend.cache_placement(self.attn_mqa)
@@ -1071,7 +1088,7 @@ class GlmDsaSparseAttentionMixin:
                     initial_tokens=0,
                     local_tokens=0,
                     rider=query_rider,
-                    rider_ready=rider_ready,
+                    rider_fork=rider_fork,
                     q_scales=q_scales,
                     out=topk_slice,
                     lens_out=topk_lens_slice,
@@ -2484,16 +2501,16 @@ class GlmDsaSparseAttentionMixin:
                     # After the index-K write; joined before attention reads it.
                     with self.decode_topk_fork.branch_after_main():
                         decode_topk = self._compute_decode_topk_indices(
-                            indexer_output, ctx, query_rider=None, rider_ready=None
+                            indexer_output, ctx, query_rider=None, rider_fork=None
                         )
                 else:
-                    # Beside the absorption; a rider joins it after scoring.
+                    # Owned selection can continue the gather on the absorption stream.
                     decode_topk = self._compute_decode_topk_indices(
                         indexer_output,
                         ctx,
                         query_rider=query_rider,
-                        rider_ready=(
-                            None if query_rider is None else self.decode_topk_fork.join
+                        rider_fork=(
+                            None if query_rider is None else self.decode_topk_fork
                         ),
                     )
                 if decode_topk is not None and decode_topk.gathered_query is not None:
@@ -3055,13 +3072,7 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         # Token-shaped, so it may run before the eager break.
         projected_q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
         # The value projection also quantizes o_proj's input.
-        output_fp8 = (
-            GroupFp8Rows.empty(
-                q_norm.shape[0], self.num_local_heads * self.v_head_dim, q_norm.device
-            )
-            if takes_group_fp8_rows(self.o_proj, q_norm.shape[0])
-            else None
-        )
+        output_fp8 = self._output_group_fp8(q_norm.shape[0], q_norm.device)
         attn_output = self._sparse_attention(
             positions,
             hidden_states,
@@ -3082,11 +3093,95 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
                     output_fp8.codes.index_select(0, ctx.gather_ids),
                     output_fp8.scales.index_select(0, ctx.gather_ids),
                 )
+        return self._project_output(attn_output, output_fp8)
+
+    def select_from_front(
+        self, front: Glm5IndexFrontOutputs, ctx: ForwardContext
+    ) -> None:
+        """The selection of a decode step after the layer's index front launch
+        (``glm5_monokernel``), which wrote the rows' keys into both caches.
+        Published as :meth:`forward_dsa_core` publishes its own."""
+        indexer_output = GlmDsaIndexerOutput(
+            query=front.index_query,
+            key=None,
+            weights=front.head_weights,
+            decode_topk_inputs=GlmDsaTopKInputs(
+                q=front.index_query,
+                q_scales=front.index_scales,
+                weights=front.head_weights,
+                softmax_scale=self.indexer.weights_softmax_scale,
+            ),
+        )
+        selection = self._compute_decode_topk_indices(indexer_output, ctx)
+        if selection is None:
+            raise RuntimeError("GLM DSA sparse decode requires computed top-k indices.")
+        ctx.attn_backend.sparse_topk.decode = selection
+
+    def selection_of_launch(
+        self, rows: int, ctx: ForwardContext
+    ) -> tuple[torch.Tensor, torch.Tensor, GlmDsaDecodeTopK]:
+        """For a decode step of ``rows`` rows whose launch selects this layer's
+        slots itself (``glm5_monokernel``): the keys of each request, its pages
+        of the index keys, and the selection that the launch writes, published
+        as :meth:`forward_dsa_core` publishes its own."""
+        backend = ctx.attn_backend
+        metadata = backend.forward_decode_metadata
+        window = self._resolve_decode_window(ctx, metadata, total_tokens=rows)
+        if window.start != 0 or ctx.num_extends:
+            raise RuntimeError("an index select launch serves decode steps only")
+        indices, lens = self._decode_topk_workspace(rows)
+        selection = GlmDsaDecodeTopK(
+            topk_indices=indices,
+            topk_lens=lens,
+            row_start=0,
+            dcp_q_len=window.q_len_per_req,
+        )
+        backend.sparse_topk.decode = selection
+        requests = slice(window.num_reqs)
+        return metadata.seq_lens_k[requests], metadata.page_table[requests], selection
+
+    def core_from_front(
+        self, front: Glm5IndexFrontOutputs, ctx: ForwardContext
+    ) -> torch.Tensor:
+        """The rest of the attention after the selection that follows an index
+        front (:meth:`select_from_front`, or the launch's own): the sparse core
+        and ``o_proj``. Returns this rank's rows, not yet reduced."""
+        rows = front.query.shape[0]
+        window = self._resolve_decode_window(
+            ctx, ctx.attn_backend.forward_decode_metadata, total_tokens=rows
+        )
+        topk_indices, topk_lens = self._slice_decode_topk(
+            ctx.attn_backend.sparse_topk.decode, window.start, window.end
+        )
+        attn_output = front.query.new_empty(
+            (rows, self.num_local_heads * self.v_head_dim), dtype=torch.bfloat16
+        )
+        output_fp8 = self._output_group_fp8(rows, attn_output.device)
+        self.forward_absorb_attn_v_proj(
+            front.query,
+            ctx,
+            attn_output,
+            topk_indices=topk_indices,
+            topk_lens=topk_lens,
+            output_fp8=output_fp8,
+        )
+        return self._project_output(attn_output, output_fp8)
+
+    def _output_group_fp8(self, rows: int, device: torch.device) -> GroupFp8Rows | None:
+        """Buffers for ``o_proj``'s input quantized by the value projection,
+        or None where ``o_proj`` takes BF16 rows."""
+        if not takes_group_fp8_rows(self.o_proj, rows):
+            return None
+        return GroupFp8Rows.empty(rows, self.num_local_heads * self.v_head_dim, device)
+
+    def _project_output(
+        self, attn_output: torch.Tensor, output_fp8: GroupFp8Rows | None
+    ) -> torch.Tensor:
+        """``o_proj`` of the attention output, or of its quantized rows."""
         if output_fp8 is not None:
             # A row-parallel linear: E4M3 rows with their scales give BF16.
             return self.o_proj(output_fp8.codes, output_fp8.scales)[0]
-        output, _ = self.o_proj(attn_output)
-        return output
+        return self.o_proj(attn_output)[0]
 
     @break_point
     def _sparse_attention(
@@ -3157,8 +3252,30 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
         capture_layer_input(self.comm_manager, hidden_states, ctx, aux_hidden_states)
 
 
+class GlmMoeDsaMonokernelDecoderLayer(Glm5MonokernelLayer, GlmMoeDsaDecoderLayer):
+    """A layer whose small decode steps run its parts as monokernel launches
+    (``--decode-monokernel``)."""
+
+
 class GlmMoeDsaModel(DeepseekV3Model):
     layer_cls = GlmMoeDsaDecoderLayer
+    # The layer class with --decode-monokernel.
+    monokernel_layer_cls = GlmMoeDsaMonokernelDecoderLayer
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        mapping: Mapping,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        if config.decode_monokernel:
+            # Set before the base constructor, whose resolve_layers() reads it.
+            self.layer_cls = self.monokernel_layer_cls
+        super().__init__(config, mapping, quant_config, prefix)
+
+    def _decode_monokernel(self) -> bool:
+        return self.config.decode_monokernel
 
 
 def pad_fused_qkv_a_proj_weight_for_fp8_blockscale(attn) -> None:
@@ -3283,6 +3400,8 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
             encoder_only=encoder_only,
         )
         self._init_indexer_pairing_state()
+        # The packed decode launches (--decode-monokernel), set after loading.
+        self.monokernel: Glm5Monokernel | None = None
 
     def _init_indexer_pairing_state(self) -> None:
         """Declare the indexer pairing caches (also for subclasses that skip
@@ -3369,8 +3488,45 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
                 )
 
         loaded |= super().load_weights(base_weights())
-        self._pad_fused_qkv_a_proj_for_fp8_blockscale()
         return loaded
+
+    def post_load_weights(self) -> None:
+        """Pad the fused QKV-A projections and derive the absorbed MLA weights.
+        Dummy weights come here without :meth:`load_weights`."""
+        self._pad_fused_qkv_a_proj_for_fp8_blockscale()
+        super().post_load_weights()
+
+    def post_quant_warmup(self) -> None:
+        """Pack the decode launches (``--decode-monokernel``) once the loaded
+        state is final."""
+        if not self.config.decode_monokernel:
+            return
+        if self.monokernel is None:
+            self.monokernel = self.build_monokernel()
+        self.monokernel.pack()
+
+    def build_monokernel(self) -> Glm5Monokernel:
+        """The decode launches of this model's layers."""
+        return Glm5Monokernel(
+            self.config,
+            dict(enumerate(self.model.layers)),
+            attention_layers=launched_attention_layers(self.config),
+            front_layers=launched_front_layers(self.config),
+            mapping=self.mapping,
+            tokens_per_request=self.config.decode_tokens_per_request,
+        )
+
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """Allocate the decode launches' words on the Iris heap, where packing
+        reserved them, and their state. The first step of a row count compiles
+        its launches."""
+        del max_num_tokens
+        if not self.config.decode_monokernel or not self.monokernel.launches():
+            return False
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.monokernel.prepare_communication(device)
+        self.monokernel.prepare_launches(device)
+        return True
 
     def _pad_fused_qkv_a_proj_for_fp8_blockscale(self) -> None:
         """Pad each decoder layer's fused QKV-A projection to a 128-multiple.

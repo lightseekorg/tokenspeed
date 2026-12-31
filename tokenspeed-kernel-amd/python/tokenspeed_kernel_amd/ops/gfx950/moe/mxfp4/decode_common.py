@@ -142,12 +142,15 @@ def _compact_mxfp4_scale_tile(expanded_layout, axis):
 
 
 @gluon.constexpr_function
-def _direct_mxfp4_mfma_layouts(m_dup, block_n, block_k_scale, num_warps):
+def _direct_mxfp4_mfma_layouts(
+    m_dup, block_n, block_k_scale, num_warps, tiles_per_warp=None
+):
     mfma = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 128],
         transposed=True,
         warps_per_cta=[1, num_warps],
+        tiles_per_warp=tiles_per_warp,
     )
     dot_a = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
     dot_b = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=16)
@@ -188,6 +191,7 @@ def _direct_mxfp4_load_tile(
     BLOCK_K_SCALE: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
     PAIR_SCALES: gl.constexpr,
+    PAIR_N: gl.constexpr,
 ):
     """Load one direct MXFP4xMXFP4 K tile into MFMA operand layouts."""
     a, a_scale = _direct_mxfp4_load_activation_tile(
@@ -228,8 +232,33 @@ def _direct_mxfp4_load_tile(
         BLOCK_K_SCALE,
         STREAM_WEIGHTS,
         PAIR_SCALES,
+        PAIR_N,
     )
     return a, b, a_scale, b_scale
+
+
+@gluon.jit
+def _direct_scale_words(
+    w_scale_ptr,
+    s_expert_off,
+    word_n,
+    kt,
+    word_k,
+    stride_snb: gl.constexpr,
+):
+    # The two 16-column fragments of each K step share a scale word.
+    offset = (
+        (s_expert_off >> 2)
+        + (word_n.to(gl.int64) >> 4) * (stride_snb // 4)
+        + kt * 64
+        + word_k * 16
+        + (word_n % 16)
+    )
+    words = gl.amd.cdna4.buffer_load(
+        ptr=w_scale_ptr.to(gl.pointer_type(gl.uint32), bitcast=True),
+        offsets=offset.to(gl.int32),
+    )
+    return words
 
 
 @gluon.jit
@@ -253,30 +282,55 @@ def _direct_mxfp4_load_weight_tile(
     BLOCK_K_SCALE: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
     PAIR_SCALES: gl.constexpr,
+    PAIR_N: gl.constexpr,
 ):
-    """Load one K tile of the gdot128-shuffled weight and its scales."""
+    """Load one K tile of the gdot128-shuffled weight and its scales.
+
+    PAIR_SCALES packs two K steps. PAIR_N also packs adjacent N fragments,
+    so n_cols_s and bsk index words instead of individual scales.
+    """
     k_pack_b = kt * BLOCK_K_PACKED + bk
-    k_scale_b = kt * BLOCK_K_SCALE + bsk
+    if PAIR_N:
+        # Start the scale load before the weight load so their latency can
+        # overlap. Delaying it until the unpack slows the single-job tile.
+        words = _direct_scale_words(
+            w_scale_ptr, s_expert_off, n_cols_s, kt, bsk, stride_snb
+        )
+    else:
+        k_scale_b = kt * BLOCK_K_SCALE + bsk
     b_off = _gluon_dot_preshuffled_w_offset(w_expert_off, k_pack_b, n_cols, N_PHYS)
-    b_scale_off = _cdna4_swizzled_mxfp4_scale_offset(
-        s_expert_off,
-        n_cols_s,
-        k_scale_b,
-        stride_slin,
-        stride_snb,
-    )
+    if not PAIR_N:
+        b_scale_off = _cdna4_swizzled_mxfp4_scale_offset(
+            s_expert_off,
+            n_cols_s,
+            k_scale_b,
+            stride_slin,
+            stride_snb,
+        )
     b = gl.amd.cdna4.buffer_load(
         ptr=w_ptr,
         offsets=b_off.to(gl.int32),
         mask=(n_cols < N_DIM) & (k_pack_b < K_PACKED),
         other=0,
-        # A route tile reads each weight tile about once a decode step, so it
-        # streams past the caches and leaves them to the activation rows every
-        # N tile re-reads. The direct decode reads an expert's weights once a
-        # route and keeps them cached for its other routes.
+        # Stream weights with little reuse to leave cache space for the
+        # activation rows every N tile reads.
         cache=".cs" if STREAM_WEIGHTS else None,
     )
-    if PAIR_SCALES:
+    if PAIR_N:
+        # The gate/up tile indexes one word for two neighboring N fragments.
+        gl.static_assert(PAIR_SCALES and BLOCK_K_SCALE == 8 and stride_slin == 1)
+        gl.static_assert(n_cols_s.shape[0] == 128 and n_cols.shape[1] == 256)
+        gl.static_assert(bsk.shape[1] == 4)
+        scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+            b.type.layout, [256, 8]
+        )
+        low = gl.join(words.to(gl.uint8), (words >> 8).to(gl.uint8))
+        high = gl.join((words >> 16).to(gl.uint8), (words >> 24).to(gl.uint8))
+        # The byte index selects N+16 and K+128, in that order.
+        scales = gl.join(low, high).reshape((8, 16, 4, 2, 2))
+        scales = gl.permute(scales, [0, 3, 1, 4, 2])
+        b_scale = gl.convert_layout(scales.reshape((256, 8)), scale_layout)
+    elif PAIR_SCALES:
         # A 256-wide K tile contains two 128-wide MFMA steps. Load the
         # first step's four scale columns and their partners at byte +2.
         gl.static_assert(BLOCK_K_SCALE == 8)
@@ -405,6 +459,7 @@ def _direct_mxfp4_k_loop(
     PREFETCH_TILES: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
     PAIR_SCALES: gl.constexpr,
+    PAIR_N: gl.constexpr,
 ):
     """Accumulate every K tile in order into ``acc``.
 
@@ -441,6 +496,7 @@ def _direct_mxfp4_k_loop(
                     BLOCK_K_SCALE,
                     STREAM_WEIGHTS,
                     PAIR_SCALES,
+                    PAIR_N,
                 ),
             )
         activations = ()
@@ -488,6 +544,7 @@ def _direct_mxfp4_k_loop(
                         BLOCK_K_SCALE,
                         STREAM_WEIGHTS,
                         PAIR_SCALES,
+                        PAIR_N,
                     ),
                 )
                 activations = activations + (
@@ -549,6 +606,7 @@ def _direct_mxfp4_k_loop(
             BLOCK_K_SCALE,
             STREAM_WEIGHTS,
             PAIR_SCALES,
+            PAIR_N,
         )
         for kt in range(0, NUM_KT - 1):
             next_a, next_b, next_a_scale, next_b_scale = _direct_mxfp4_load_tile(
@@ -582,6 +640,7 @@ def _direct_mxfp4_k_loop(
                 BLOCK_K_SCALE,
                 STREAM_WEIGHTS,
                 PAIR_SCALES,
+                PAIR_N,
             )
             acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
             a, b, a_scale, b_scale = next_a, next_b, next_a_scale, next_b_scale
@@ -619,6 +678,7 @@ def _direct_mxfp4_k_loop(
                 BLOCK_K_SCALE,
                 STREAM_WEIGHTS,
                 PAIR_SCALES,
+                PAIR_N,
             )
             acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
     return acc

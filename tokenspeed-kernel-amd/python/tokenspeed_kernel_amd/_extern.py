@@ -168,6 +168,28 @@ def sched_group(mask, size, _semantic):
     )
 
 
+@tl.core.extern
+def convergent_marker(_semantic):
+    """Keep LLVM from copying the code around this point into the two sides
+    of a branch. Emits no instruction and orders none.
+
+    Put it right before inline assembly that waits for a word of another
+    lane. Gluon does not mark such a call convergent, so LLVM may copy it into
+    both sides of a branch on the lane. One side then runs after the other,
+    and a wait in the first never sees what the second stores. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _call(
+        "isched",
+        "convergent_marker",
+        [],
+        (),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
 # Memory synchronization (_sync.ll).
 
 
@@ -242,6 +264,27 @@ def wait_stores(_semantic):
     return _wait("wait_stores", _semantic)
 
 
+@tl.core.extern
+def load_i32_agent(base, offset, _semantic):
+    """Load the int32 at int32 byte offset ``offset`` of the int64 global
+    address ``base`` past the caches that other CTAs' stores do not update
+    (agent scope, ``sc1``), as a relaxed ``gl.atomic_load`` does. Launch with
+    :func:`extern_compile_options`.
+
+    Unlike ``gl.atomic_load`` it brings no CTA barrier, and as for any load,
+    only the first use of the value waits for it.
+    """
+    return _call(
+        "sync",
+        "load_i32_agent",
+        [base, offset],
+        (tl.int64, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
 # Wave-level operations (_wave.ll).
 
 
@@ -260,6 +303,31 @@ def wave_uniform_i32(value, _semantic):
         "readfirstlane_i32",
         [value],
         (tl.int32,),
+        tl.int32,
+        is_pure=True,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
+def wave_index(_semantic):
+    """This wave's index in its CTA as an int32 scalar, wave-uniform (in an
+    SGPR): for addresses and buffer descriptors of a wave's own. ``gl.arange``
+    gives it only as a tensor. Launch with :func:`extern_compile_options`."""
+    return _call("wave", "index", [], (), tl.int32, is_pure=True, _semantic=_semantic)
+
+
+@tl.core.extern
+def wave_read_lane_i32(value, lane, _semantic):
+    """Return int32 ``value`` of lane ``lane``, wave-uniform (in an SGPR).
+    ``lane`` must be one number across the wave. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _call(
+        "wave",
+        "readlane_i32",
+        [value, lane],
+        (tl.int32, tl.int32),
         tl.int32,
         is_pure=True,
         _semantic=_semantic,
@@ -453,6 +521,23 @@ def shared_or_i32_masked(address, index, value, live, _semantic):
     return _call(
         "shared",
         "or_i32_masked",
+        [address, index, value, live],
+        (tl.int32, tl.int32, tl.int32, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
+def shared_add_i32_masked(address, index, value, live, _semantic):
+    """Atomically add ``value`` to a 32-bit LDS element in live lanes.
+    Workgroup scope, relaxed order. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "add_i32_masked",
         [address, index, value, live],
         (tl.int32, tl.int32, tl.int32, tl.int32),
         tl.int32,

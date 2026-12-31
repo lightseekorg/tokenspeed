@@ -1374,7 +1374,7 @@ def _check_compact_qsa_pages_on_cuda():
         qsa_compressed_field,
     )
 
-    os.environ["TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX"] = "1"
+    target_only = os.environ["TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX"] == "1"
     recipe = _qwen4_exp_recipe(
         flat=True,
         device="cuda",
@@ -1389,7 +1389,8 @@ def _check_compact_qsa_pages_on_cuda():
         backup_device_kv=True,
     )
     pages = [arena.field(qsa_compressed_field(layer))[0] for layer in (7, 9)]
-    assert all(page.dtype == torch.float8_e4m3fn for page in pages)
+    assert pages[0].dtype == torch.float8_e4m3fn
+    assert pages[1].dtype == (torch.bfloat16 if target_only else torch.float8_e4m3fn)
     addresses = [page.data_ptr() for page in pages]
     saver = arena.memory_saver_adapter
 
@@ -1445,7 +1446,12 @@ def _check_compact_qsa_pages_on_cuda():
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-def test_compact_qsa_pages_survive_repeated_release():
+@pytest.mark.parametrize("target_only", [False, True])
+def test_compact_qsa_pages_survive_repeated_release(monkeypatch, target_only):
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(int(not target_only)))
+    monkeypatch.setenv(
+        "TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX", str(int(target_only))
+    )
     _run_with_cuda_memory_saver(_check_compact_qsa_pages_on_cuda)
 
 
@@ -4528,6 +4534,23 @@ def test_deferred_qsa_slots_survive_sleep_and_new_forward():
     _run_with_cuda_memory_saver(_check_deferred_qsa_slots_on_cuda, timeout=300)
 
 
+def _projection_ctx(rows, *, num_extends, num_decodes):
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+    bs = num_extends + num_decodes
+    return ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=bs,
+        num_extends=num_extends,
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.from_num_extends(num_extends, bs),
+        output_layout=ForwardOutputLayout(num_extends, num_extends, num_decodes, 1),
+    )
+
+
 def _check_cublaslt_projection_on_cuda():
     from functools import partial
 
@@ -4558,10 +4581,11 @@ def _check_cublaslt_projection_on_cuda():
         weight = gdn.in_proj_qkvzba.weight
         weight.detach().zero_().diagonal().fill_(1)
         x = torch.randn((160, 2560), device="cuda", dtype=weight.dtype)
+    ctx = _projection_ctx(len(x), num_extends=0, num_decodes=len(x))
     pointers = (weight.data_ptr(), x.data_ptr())
     expected = x.cpu()
     with torch.no_grad(), kernel_warmup(enabled=True), gdn_projection_warmup([160]):
-        gdn._forward_input_proj(x, None)
+        gdn._forward_input_proj(x, None, ctx)
     assert {r[1] for r in torch.cuda.tunable.get_results()} == {
         "tn_16480_160_2560_ld_2560_2560_16480"
     }
@@ -4573,7 +4597,7 @@ def _check_cublaslt_projection_on_cuda():
         saver.resume(tag="weights")
         assert (weight.data_ptr(), x.data_ptr()) == pointers
         with torch.no_grad():
-            main, ba = (part.cpu() for part in gdn._forward_input_proj(x, None))
+            main, ba = (part.cpu() for part in gdn._forward_input_proj(x, None, ctx))
         assert torch.equal(main[:, :2560], expected)
         assert torch.count_nonzero(main[:, 2560:]) == torch.count_nonzero(ba) == 0
 
@@ -4585,6 +4609,131 @@ def _check_cublaslt_projection_on_cuda():
 def test_tuned_projection_survives_repeated_memory_release(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_CUBLASLT_TUNED", "1")
     _run_with_cuda_memory_saver(_check_cublaslt_projection_on_cuda)
+
+
+def _prepare_fp8_prefill_target(target):
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    target.post_quant_warmup()
+    assert target.weight_update_rejection(distributed=False) is None
+    target.model.config.enable_fp8_prefill = True
+    for key, value, error in (
+        ("numerics", "rl-bitwise", "auto numerics"),
+        ("batch_invariant_collectives", True, "--batch-invariant-collectives"),
+    ):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(global_server_args_dict, key, value)
+            with pytest.raises(ValueError, match=error):
+                target.post_quant_warmup()
+    target.post_quant_warmup()
+    for distributed in (False, True):
+        reason = target.weight_update_rejection(distributed=distributed)
+        assert reason and "FP8 prefill" in reason
+
+
+@torch.inference_mode()
+def _check_fp8_prefill_on_cuda():
+    import importlib.util
+
+    from tokenspeed_kernel.ops.quantization.triton import _fp8_token_quantize_kernel
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpForCausalLM
+
+    torch.cuda.set_device(0)
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    config = Qwen4ExpTextConfig(
+        vocab_size=128,
+        hidden_size=2560,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=24,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_num_key_heads=16,
+        linear_num_value_heads=48,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        layer_types=["linear_attention", "full_attention"],
+    )
+    with (
+        torch.device("cuda"),
+        set_default_torch_dtype(torch.bfloat16),
+        saver.region(tag="weights", enable_cpu_backup=True),
+    ):
+        target = Qwen4ExpForCausalLM(config, Mapping(rank=0, world_size=1))
+        first, attn = target.model.layers
+        gdn = first.linear_attn
+        weights = (gdn.in_proj_qkvzba.weight, attn.qkv_proj.weight)
+        # Single nonzero per output, with different magnitudes per channel.
+        for weight in weights:
+            n, k = weight.shape
+            i = torch.arange(n)
+            weight.zero_()[i, i % k] = (i % 7 + 1).to(weight.dtype)
+
+        _prepare_fp8_prefill_target(target)
+        x = torch.randint(-1, 2, (8208, config.hidden_size)).bfloat16()
+        # This channel rounds to zero only on the dynamic FP8 path.
+        x[:, 0] = 2**-20
+        x[:, 1] = 1
+        x.mul_(torch.arange(len(x)).remainder(5).add_(1)[:, None])
+
+    retained = [x]
+    for owner, weight in zip((gdn, attn), weights, strict=True):
+        projection = owner.prefill_input.project
+        retained.extend([weight, projection.weight.view(torch.uint8), projection.scale])
+
+    def check(ctx, *, fp8):
+        rows = ctx.input_num_tokens
+        qkvz, ba = gdn._forward_input_proj(x[:rows], None, ctx)
+        q, _, v, _ = attn._project_attention_input(x[:rows], ctx)
+        # The first head starts at channel zero. The tails land in BA and V.
+        head = x[:rows, :64] * (torch.arange(64, device=x.device) % 7 + 1)
+        if fp8:
+            head[:, 0] = 0
+        for result in (qkvz, q[:, 0]):
+            torch.testing.assert_close(result[:, :64], head, rtol=0, atol=0)
+        for result, weight in zip((ba, v), weights, strict=True):
+            cols = torch.arange(len(weight) - 64, len(weight), device=x.device)
+            tail = x[:rows, cols % x.shape[1]] * (cols % 7 + 1)
+            torch.testing.assert_close(result[:, -64:], tail, rtol=0, atol=0)
+
+    check(_projection_ctx(8192, num_extends=1, num_decodes=0), fp8=False)
+    check(_projection_ctx(8193, num_extends=1, num_decodes=1), fp8=False)
+    check(_projection_ctx(8193, num_extends=0, num_decodes=8193), fp8=False)
+
+    path = Path(__file__).resolve().parents[2] / "tokenspeed-kernel/test/utils.py"
+    spec = importlib.util.spec_from_file_location("kernel_test_utils", path)
+    helpers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helpers)
+
+    # Startup warms FP8 but keeps the regular projection visible to tuning.
+    dummy = _projection_ctx(8208, num_extends=1, num_decodes=0)
+    dummy.is_prefill_graph_dummy = True
+    pdl_enabled(False)
+    with kernel_warmup(enabled=True):
+        check(dummy, fp8=False)
+    with helpers.assert_no_triton_compile(_fp8_token_quantize_kernel):
+        check(_projection_ctx(8193, num_extends=1, num_decodes=0), fp8=True)
+    # DeviceHandle drains the BF16 projections' cuBLAS workspace before sleep.
+    torch.cuda.synchronize()
+    torch._C._cuda_clearCublasWorkspaces()
+    _assert_weights_release_keeps(saver, retained)
+    pdl_enabled(True)
+    check(_projection_ctx(8208, num_extends=1, num_decodes=0), fp8=True)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires FlashInfer FP8 linear and CUDA VMM memory-saver hooks",
+)
+def test_fp8_prefill_survives_repeated_memory_release():
+    _run_with_cuda_memory_saver(_check_fp8_prefill_on_cuda, timeout=300)
 
 
 def _check_kimi_throwaway_format_on_cuda(index_format):
