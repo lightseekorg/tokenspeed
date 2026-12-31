@@ -63,17 +63,20 @@ def resolve_speculative_num_tokens(
 
 def is_block_drafter(speculative_algorithm: str | None, is_draft: bool) -> bool:
     """A draft that proposes a whole block in one forward and writes its KV at
-    the target's cache locations (DFLASH / DSPARK)."""
-    return bool(is_draft and speculative_algorithm in ("DFLASH", "DSPARK"))
+    the target's cache locations (DFLASH / DSPARK / DFLY)."""
+    return bool(is_draft and speculative_algorithm in ("DFLASH", "DSPARK", "DFLY"))
 
 
 def block_draft_is_causal(hf_config) -> bool:
     """Whether a block draft's queries attend causally within their block.
 
-    The checkpoint loader supplies the declaration for native DSpark. Legacy
-    block drafters without a declaration attend the whole proposal block.
+    The checkpoint loader supplies the declaration for native DSpark. Hy4-flash
+    DFly2 uses ``attn_causal``. Legacy block drafters without a declaration
+    attend the whole proposal block.
     """
     causal = getattr(hf_config, "is_causal", None)
+    if causal is None:
+        causal = getattr(hf_config, "attn_causal", None)
     if causal is None:
         causal = (getattr(hf_config, "dflash_config", None) or {}).get("causal")
     native_dspark = getattr(hf_config, "architectures", None) == ["DSparkDraftModel"]
