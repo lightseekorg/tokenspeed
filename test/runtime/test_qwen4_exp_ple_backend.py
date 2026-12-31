@@ -166,7 +166,9 @@ def test_ple_capture_and_verify_use_own_stable_metadata(backend, monkeypatch):
     assert captured.query_lengths == [3] * 4
     assert captured.verify_width == 3
     assert backend._verify_commit_ctx is None
+    backend._ple_verify_output_blocks.fill_(9)
     _verify(backend)
+    assert backend._ple_verify_output_blocks.tolist() == [2, 5, -1, -1]
     assert backend.forward_metadata is captured
     assert captured.input_blocks.tolist() == [1, 4, -1, -1]
     assert captured.output_blocks.tolist() == [-1] * 4
@@ -244,6 +246,7 @@ def test_ple_idle_refresh_and_failed_refresh_disarm_verify(backend):
     )
     assert backend._verify_commit_ctx is None
     assert backend.forward_metadata.input_blocks.tolist() == [-1] * 4
+    assert backend._ple_verify_output_blocks.tolist() == [-1] * 4
     _verify(backend)
     with pytest.raises(RuntimeError, match="missing the PLE cache group"):
         backend.refresh_decode_metadata(

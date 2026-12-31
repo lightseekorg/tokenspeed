@@ -103,6 +103,30 @@ def _context(
     )
 
 
+@pytest.mark.parametrize("local", [False, True])
+def test_restored_decode_forces_eager_on_live_and_idle_peers(local):
+    from tokenspeed.runtime.execution.types import DpForwardMetadata
+
+    runner = _runner(local=local, capture_bs=[1, 2, 4, 8])
+    runner.in_graph_decode_refresh_enabled = True
+    sizes = [5, 3, 2, 0]
+    for rank, bs in enumerate(sizes):
+        metadata = DpForwardMetadata.from_ranks(
+            global_num_tokens=sizes,
+            global_batch_size=sizes,
+            global_num_extends=[0] * 4,
+            need_idle_forward=bs == 0,
+            prompt_logprob_ranks=frozenset(),
+            has_decode_override=True,
+        )
+        ctx = _context(bs, sizes)
+        if rank == 2:
+            ctx.decode_input_ids = [42, -1]
+        ctx.apply_dp_metadata(metadata, required=True)
+        assert not runner.can_run(bs, ctx)
+        assert runner.decode_padded_bs(bs, metadata) == bs
+
+
 def test_global_graph_padding_uses_max_dp_batch_for_every_rank():
     runner = _runner(local=False, capture_bs=[1, 2, 4, 8])
     global_bs = [8, 5, 2, 0]

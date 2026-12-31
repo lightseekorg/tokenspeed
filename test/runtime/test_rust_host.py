@@ -1722,7 +1722,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert (
         plane.execute(
             _plan_with_one_request("r1"),
-            ([0, 6], [0, 2], [0, 0], [], True),
+            ([0, 6], [0, 2], [0, 0], [], True, True),
             None,
             None,
             None,
@@ -1735,6 +1735,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     (metadata,) = executor.idle_forwards
     assert metadata.need_idle_forward
     assert metadata.global_num_decodes == [0, 2]
+    assert metadata.has_decode_override
     assert metadata.all_decode_or_idle
 
 

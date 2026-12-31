@@ -289,7 +289,8 @@ def test_ple_in_graph_refresh_parity_eos_stop_and_no_recompile(width: int) -> No
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_ple_in_graph_verify_commit_parity_zero_alloc_and_rebind() -> None:
+@pytest.mark.parametrize("dense", [False, True])
+def test_ple_in_graph_verify_commit_parity_zero_alloc_and_rebind(dense: bool) -> None:
     from utils import assert_no_triton_compile
 
     backend = _make_ple_backend(3, False, "cuda")
@@ -350,7 +351,23 @@ def test_ple_in_graph_verify_commit_parity_zero_alloc_and_rebind() -> None:
         ).to(torch.bfloat16)
     )
 
-    # Capture in-graph refresh + in-graph verify commit inside one CUDA graph.
+    # With page validation, refresh happens on the host before replay.
+    def refresh_dense(rows):
+        backend.refresh_decode_metadata(
+            4,
+            len(rows),
+            req_slots,
+            seq_lens,
+            forward_mode=ForwardMode.DECODE,
+            block_tables={
+                QWEN4_EXP_PLE_CACHE_GROUP: torch.tensor(
+                    rows, dtype=torch.int32, device="cuda"
+                )
+            },
+        )
+
+    if dense:
+        refresh_dense([[1, 3], [4, 5], [6, 7], [8, 9]])
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with assert_no_triton_compile(
@@ -359,12 +376,13 @@ def test_ple_in_graph_verify_commit_parity_zero_alloc_and_rebind() -> None:
         with torch.cuda.stream(stream):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                backend.refresh_decode_metadata_in_graph(
-                    padded_bs=4,
-                    actual_bs_dev=actual_bs_dev,
-                    req_pool_indices=req_slots,
-                    seq_lens=seq_lens,
-                )
+                if not dense:
+                    backend.refresh_decode_metadata_in_graph(
+                        padded_bs=4,
+                        actual_bs_dev=actual_bs_dev,
+                        req_pool_indices=req_slots,
+                        seq_lens=seq_lens,
+                    )
                 with commit.during_draft(accepted):
                     pass
     torch.cuda.current_stream().wait_stream(stream)
@@ -373,6 +391,8 @@ def test_ple_in_graph_verify_commit_parity_zero_alloc_and_rebind() -> None:
     ctx_field.fill_(-7)
     conv0.fill_(-3)
     conv2.fill_(-5)
+    if dense:
+        refresh_dense([[1, 2], [4, 5]])
     commit.prepare_replay()
     allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
     graph.replay()
@@ -392,7 +412,7 @@ def test_ple_in_graph_verify_commit_parity_zero_alloc_and_rebind() -> None:
     assert (conv0[5] == -3).all()
     assert (conv2[5] == -5).all()
     # Non-live pages untouched!
-    for page in (0, 1, 3, 4, 6):
+    for page in (0, 1, 3, 4, 6, 7, 9):
         assert (ctx_field[page] == -7).all()
 
     # Rebinding cache pool invalidates the captured commit handle.
@@ -499,8 +519,22 @@ def test_qsa_slot_tables_sliding_window_fast_path_and_dual_graph_counts(
         path=lambda counts: "logits" if max(counts) >= 4 else "tiled",
     )
     monkeypatch.setattr(indexer, "_topk_plan", lambda bs, q: fake_plan)
+    tables = BatchBlockTables({}, {}, slot_tables=st2)
+
+    def refresh_on_handoff():
+        indexer.refresh_decode_metadata(
+            2,
+            2,
+            torch.tensor([3, 7], device=device),
+            torch.tensor([8, 8], dtype=torch.int32, device=device),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=tables,
+        )
+
+    refresh_on_handoff()
     assert indexer.decode_graph_replay_variant("default", 2, 8) == "default:qsa_logits"
     indexer.prepare_incremental_decode_tables(op1, [101, 102])
+    refresh_on_handoff()
     assert indexer.decode_graph_replay_variant("default", 2, 8) == "default"
 
 

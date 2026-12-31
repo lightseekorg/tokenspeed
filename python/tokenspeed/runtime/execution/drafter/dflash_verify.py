@@ -144,7 +144,7 @@ def measure_dflash_profile(
 ):
     """Profile one captured tier, with one grammar batch per actual replay."""
     from tokenspeed.runtime.execution.drafter.verify_startup import (
-        measure_startup_graph,
+        measure_checked_startup_graph,
     )
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 
@@ -158,20 +158,17 @@ def measure_dflash_profile(
                 output_layout=ForwardOutputLayout(0, 0, batch_size, width),
             )
 
-    nan_guard.reset(batch_size)
     try:
-        timings = measure_startup_graph(
-            replay,
-            prepare_replay,
+        return measure_checked_startup_graph(
+            nan_guard=nan_guard,
+            batch_size=batch_size,
+            replay=replay,
+            prepare=prepare_replay,
             device=device,
             host_group=host_group,
             warmup=warmup,
             samples=samples,
         )
-        flags = nan_guard.flags_cpu
-        # flags_cpu initiates a fresh asynchronous copy after the timed replays.
-        torch.get_device_module(device).synchronize(device)
-        return timings, flags is None or not bool(flags.any())
     finally:
         if grammar is not None:
             torch.get_device_module(device).synchronize(device)
@@ -1122,7 +1119,7 @@ class DFlashVerifyState:
                                     )[:, 1:],
                                     step=0,
                                 )
-                                states.future_input_map[slots].copy_(
+                                states.future_input_map[:bs].copy_(
                                     ib.input_ids_buf[: bs * self.width].view(
                                         bs, self.width
                                     )

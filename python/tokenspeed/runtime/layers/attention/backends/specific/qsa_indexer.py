@@ -1037,6 +1037,13 @@ class QSAIndexerBackend(AttentionBackend):
         plan = self._topk_plan(bs, 4 * bs)
         if plan is None or not plan.needs_dual_decode_graph():
             return None
+        if (
+            not block_tables.spans
+            and QWEN4_EXP_QSA_CACHE_GROUP in block_tables.slot_tables
+        ):
+            # Slot-only views are reused. Incremental preparation refreshes
+            # counts for this batch even when an override forces eager decode.
+            return self._decode_page_counts
         spans = block_tables.spans[QWEN4_EXP_QSA_CACHE_GROUP]
         if spans.shape != (actual_bs, 2) or spans[:, 0].any():
             raise ValueError("QSA page spans must cover the full live cache history")

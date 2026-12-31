@@ -1107,6 +1107,8 @@ class ForwardStepRunner:
         if self.dp_size > 1:
             if dp_metadata is None or not dp_metadata.all_decode_or_idle:
                 return bs
+            if self.in_graph_decode_refresh_enabled and dp_metadata.has_decode_override:
+                return bs
             global_num_tokens = dp_metadata.global_num_tokens
             if not global_num_tokens:
                 return bs
@@ -1788,6 +1790,10 @@ class ForwardStepRunner:
             return False
         if self.dp_size > 1:
             if not ctx.all_decode_or_idle:
+                return False
+            # Every rank, including idle peers, uses the same scheduler vote
+            # before choosing collective sizes.
+            if self.in_graph_decode_refresh_enabled and ctx.has_decode_override:
                 return False
             global_bs = self._global_graph_bs(ctx)
             if global_bs is None or global_bs == 0:

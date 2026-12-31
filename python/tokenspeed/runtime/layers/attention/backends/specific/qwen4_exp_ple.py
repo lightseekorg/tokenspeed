@@ -844,13 +844,24 @@ class Qwen4ExpPLEBackend(AttentionBackend):
 
         metadata.input_blocks.fill_(-1)
         metadata.output_blocks.fill_(-1)
+        # Captured commits read these destinations even on dense refresh.
+        live_pages = None
+        if (
+            metadata.verify_width is not None
+            and self._ple_verify_output_blocks is not None
+        ):
+            live_pages = self._ple_verify_output_blocks[:bs]
+            live_pages[actual_bs:].fill_(-1)
         if actual_bs:
             rows = self._block_rows(block_tables)
             if metadata.verify_width is not None:
                 if self._ple_commit_rows is None:
                     raise RuntimeError("PLE verify workspace was not preallocated")
                 verify_state_blocks(
-                    rows, batch_size=actual_bs, pages_out=metadata.input_blocks
+                    rows,
+                    batch_size=actual_bs,
+                    pages_out=metadata.input_blocks,
+                    live_pages_out=live_pages,
                 )
                 if forward_mode.is_decode():
                     self._verify_commit_ctx = (rows, actual_bs, metadata.verify_width)

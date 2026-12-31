@@ -422,6 +422,7 @@ fn a_request_runs_from_prefill_to_finish() {
         .advance(&[event(ForwardEventKind::ExtendResult, "r1", vec![42])])
         .unwrap();
     let decode = scheduler.next_execution_plan(true, false);
+    assert!(!decode.has_decode_override());
     let batches = decode.forward_batches();
     assert_eq!(
         (batches[0].num_extends, batches[0].input_lengths.clone()),
@@ -611,7 +612,7 @@ fn a_forced_retraction_stores_and_restores_through_cache_events() {
         "cfg.num_snapshot_pages = 9\n\
          cfg.host_group_packing = [1]\n\
          cfg.max_retracted_requests = 4\n\
-         cfg.debug_force_retraction_interval = 1\n\
+         cfg.debug_force_retraction_interval = 4\n\
          result = ts.Scheduler(cfg)",
     );
     let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
@@ -739,6 +740,8 @@ assert actual == expected, (actual, expected)",
     assert!(restored, "the retracted request was never restored");
     let sizes = scheduler.sizes();
     assert_eq!((sizes.decoding, sizes.retracted), (1, 0));
+    let resumed = scheduler.next_execution_plan(true, false);
+    assert!(resumed.has_decode_override());
     assert_eq!(losses.take(), 0);
 }
 

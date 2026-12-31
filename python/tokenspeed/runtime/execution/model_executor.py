@@ -3369,6 +3369,7 @@ class ModelExecutor:
                 global_num_decodes=dp_metadata.global_num_decodes,
                 prompt_logprob_ranks=dp_metadata.prompt_logprob_ranks,
                 all_decode_or_idle=dp_metadata.all_decode_or_idle,
+                has_decode_override=dp_metadata.has_decode_override,
             )
             sampling_info = SamplingBatchInfo(
                 req_pool_indices=self.input_buffers.req_pool_indices_buf[:0],
@@ -4497,15 +4498,7 @@ class ModelExecutor:
                         )
                     if forward_logprobs is not None:
                         if d2h_stream is not None:
-                            for tensor in (
-                                forward_logprobs.input_token_logprobs,
-                                forward_logprobs.input_top_logprobs_val,
-                                forward_logprobs.input_top_logprobs_idx,
-                                forward_logprobs.output_top_logprobs_val,
-                                forward_logprobs.output_top_logprobs_idx,
-                                forward_logprobs.full_vocab_topk,
-                                forward_logprobs.full_vocab_logprobs,
-                            ):
+                            for tensor in vars(forward_logprobs).values():
                                 _record_stream_if_device(tensor, d2h_stream)
                         forward_logprobs = forward_logprobs.to_host()
                     else:

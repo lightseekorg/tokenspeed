@@ -775,7 +775,15 @@ def test_d2h_stream_record_stream_protects_non_slab_and_logprob_tensors():
             # and poison freed blocks if record_stream() were missing.
             with torch.cuda.stream(executor._d2h_stream):
                 torch.cuda._sleep(80_000)
-            return toks, lens, lps, cprobs, ForwardLogprobs(input_token_logprobs=in_lp)
+            return (
+                toks,
+                lens,
+                lps,
+                cprobs,
+                ForwardLogprobs(
+                    input_token_logprobs=in_lp, input_token_ids_logprobs=in_lp - 1
+                ),
+            )
 
     executor.forward_step = _ForwardStep()
 
@@ -838,6 +846,7 @@ def test_d2h_stream_record_stream_protects_non_slab_and_logprob_tensors():
                 res.output_token_cumulative_probs.tolist() == [float(step) + 0.5] * bs
             )
             assert res.input_token_logprobs.tolist() == [-float(step) - 0.125] * bs
+            assert res.input_token_ids_logprobs.tolist() == [-float(step) - 1.125] * bs
             expected_inv = [2 if step % 2 == 0 else 0, 0, 2, 0]
             assert res.output_nan_flags.tolist() == expected_inv
     finally:

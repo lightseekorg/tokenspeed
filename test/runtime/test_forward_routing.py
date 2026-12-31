@@ -394,11 +394,11 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         Event=_Event,
     )
     executor.execution_stream = SimpleNamespace(wait_stream=lambda _s: None)
-    executor.default_stream = object()
+    executor.default_stream = SimpleNamespace(query=lambda: True)
+    executor.log_step = 0
     executor._d2h_stream = None
     executor._outputs_ready_event = None
     executor._d2h_done_event = None
-    executor.log_step = 0
     executor._gather_decode_ids_in_forward = False
     executor._update_runtime_state_in_forward = False
     executor.config = SimpleNamespace(

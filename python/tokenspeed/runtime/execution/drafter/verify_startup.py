@@ -221,6 +221,7 @@ def measure_startup_graph(
     host_group: torch.distributed.ProcessGroup | None,
     warmup: int,
     samples: int,
+    after_replay: Callable[[], None] | None = None,
 ) -> tuple[float, ...]:
     """Measure complete replay wall time before serving, aligned across ranks.
 
@@ -244,6 +245,8 @@ def measure_startup_graph(
             replay()
             device_module.synchronize(device)
             elapsed_ms = (perf_counter() - start) * 1000
+            if after_replay is not None:
+                after_replay()
             if index >= warmup:
                 measurements.append(elapsed_ms)
         elapsed = torch.tensor(
@@ -265,6 +268,42 @@ def measure_startup_graph(
         if not valid.item():
             raise ValueError("non-finite or non-positive startup graph timing")
         return tuple(elapsed.tolist())
+
+
+def measure_checked_startup_graph(
+    replay: Callable[[], None],
+    prepare: Callable[[], None],
+    *,
+    nan_guard,
+    batch_size: int,
+    device: torch.device,
+    host_group: torch.distributed.ProcessGroup | None,
+    warmup: int,
+    samples: int,
+) -> tuple[tuple[float, ...], bool]:
+    """Check all warmups and samples without timing the guard's host copy."""
+    valid = True
+
+    def check_flags():
+        nonlocal valid
+        # The next replay clears the flags. Keep running even after a failure
+        # so peers execute the same number of collectives.
+        flags = nan_guard.flags_cpu
+        if flags is not None:
+            torch.get_device_module(device).synchronize(device)
+            valid = valid and not bool(flags.any())
+
+    nan_guard.reset(batch_size)
+    timings = measure_startup_graph(
+        replay,
+        prepare,
+        device=device,
+        host_group=host_group,
+        warmup=warmup,
+        samples=samples,
+        after_replay=check_flags,
+    )
+    return timings, valid
 
 
 def agree_startup_profile(

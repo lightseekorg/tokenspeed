@@ -242,6 +242,7 @@ def test_cold_startup_restores_costs_across_context_intervals(
         }
     )
     states = SimpleNamespace(
+        future_input_map=torch.full((1, 4), -1, dtype=torch.int32),
         **{
             name: torch.zeros(1, dtype=dtype)
             for name, dtype in (
@@ -251,7 +252,7 @@ def test_cold_startup_restores_costs_across_context_intervals(
                 ("stop_token_ids", torch.int32),
                 ("token_limits", torch.int32),
             )
-        }
+        },
     )
     runner = SimpleNamespace(
         disable=False,
@@ -283,6 +284,7 @@ def test_cold_startup_restores_costs_across_context_intervals(
     # cost validation, feedback lifecycle and scratch tensor restoration.
     def measure(replay, prepare, **kwargs):
         prepare()
+        assert torch.equal(states.future_input_map[0], buffers.input_ids_buf)
         return (1.0,) * kwargs["samples"]
 
     monkeypatch.setattr(verify_calibration, "STARTUP_CONTEXT_ENDPOINTS", (8, 16))

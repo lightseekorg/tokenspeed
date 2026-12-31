@@ -233,7 +233,9 @@ class DFlash(BaseDrafter):
         # during the target forward, so run() is disjoint from target state commit.
         from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
 
-        return type(self) in (DFlash, DFlash2)
+        # Startup calibration needs a writer-free graph at every capacity,
+        # including the native full-width tier.
+        return type(self) in (DFlash, DFlash2) and self._adaptive_verify is None
 
     def __init__(
         self,

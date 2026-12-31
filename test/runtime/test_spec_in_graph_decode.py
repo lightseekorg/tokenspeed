@@ -464,10 +464,12 @@ def test_drafter_in_graph_and_concurrent_commit_opt_ins():
     assert eagle_sub.supports_concurrent_state_commit is False
 
     dflash = DFlash.__new__(DFlash)
+    dflash._adaptive_verify = None
     assert dflash.supports_in_graph_decode_refresh is True
     assert dflash.supports_concurrent_state_commit is True
 
     dflash2 = DFlash2.__new__(DFlash2)
+    dflash2._adaptive_verify = None
     assert dflash2.supports_in_graph_decode_refresh is True
     assert dflash2.supports_concurrent_state_commit is True
 

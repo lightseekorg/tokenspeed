@@ -957,7 +957,13 @@ def test_profile_replays_current_npu_lengths(provider, monkeypatch, updates, cal
     )
     lengths = []
 
+    assert not drafter.supports_concurrent_state_commit
+
     def replay_graph():
+        assert torch.equal(
+            states.future_input_map[:2],
+            runner.input_buffers.input_ids_buf[:16].view(2, 8),
+        )
         assert lengths == ([[56, 56]] if updates and callbacks else [])
 
     graph = SimpleNamespace(

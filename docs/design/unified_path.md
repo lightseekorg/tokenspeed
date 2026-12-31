@@ -147,7 +147,11 @@ request-token history, eager grammar, or `TOKENSPEED_VALIDATE_PAGE_IDS`:
   `BatchBlockTables` view. Any step that cannot run in-graph refresh (such as a
   `decode_input_ids` handoff override or a dense fallback group) runs eager
   decode with pre-forward refresh so a captured in-graph-refresh graph never
-  reads stale control state.
+  reads stale control state. Attention DP shares the presence of explicit
+  decode IDs in the existing round all-gather. When a graph embeds refresh,
+  every rank including idle peers then selects eager execution before padding.
+  The QSA host refresh uses the current incremental page counts when the
+  shared slot-table view carries no spans.
 * For composite verified-state commits (`Qwen4ExpBackend`),
   `prepare_graph_state_commit(bs)` returns a composite `GraphStateCommit` that
   dispatches GDN, PLE, and QSA verified-state commits on a private auxiliary
@@ -155,7 +159,9 @@ request-token history, eager grammar, or `TOKENSPEED_VALIDATE_PAGE_IDS`:
   graph, overlapping state publication with `drafter.run(...)` on the main
   stream without dynamic allocations. All persistent slot-table and verify
   commit scratch buffers reside in `named_region("attention_state")` so CUDA
-  memory release preserves zero ordinary allocator occupancy.
+  memory release preserves zero ordinary allocator occupancy. Dense PLE
+  refresh also writes live destinations for the captured commit and marks
+  padding with `-1` when page validation bypasses slot tables.
 
 Its extend inputs are one required, keyword-only bundle on every node —
 runner-facing (`backends/base.py`: router, V4.1, Mamba/KDA, composites)
@@ -3669,7 +3675,8 @@ to a fresh host allocation if all ring slots are still live.
 On NVIDIA CUDA, `ModelExecutor` runs output D2H copies on a dedicated
 `_d2h_stream` ordered behind `execution_stream` via `_outputs_ready_event`,
 keeping D2H transfers off `execution_stream` (non-slab device tensors read by
-`_d2h_stream` call `record_stream(_d2h_stream)` so caching-allocator blocks
+`_d2h_stream`, including all prompt logprob tensors, call
+`record_stream(_d2h_stream)` so caching-allocator blocks
 cannot be reused early). To prevent write-after-read races
 across overlapped steps without stalling between graphs, `_d2h_stream` records
 an external CUDA event (`_d2h_done_event`, materialized in the completed state
