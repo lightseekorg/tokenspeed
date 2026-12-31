@@ -672,6 +672,7 @@ def test_flashinfer_small_k_auto_routing():
         verify_logits,
         num_tokens_per_req=width,
         draft_probs=states.draft_probs,
+        draft_q=None,
     )
     assert backend._fused_small_k_sample_warmed
     assert backend._fused_small_k_verify_warmed
@@ -896,6 +897,7 @@ def test_flashinfer_small_k_greedy_parity_with_unfiltered_peer():
             base_logits,
             num_tokens_per_req=width,
             draft_probs=states.draft_probs,
+            draft_q=None,
         )
 
         backend.prepare_step([1], [1], [sp_greedy], num_tokens_per_req=width)

@@ -315,6 +315,14 @@ class Eagle(HiddenStateDrafter):
         if isinstance(model, PrefillBoundaryDraft):
             model.warmup_prefill_boundaries(num_tokens)
 
+    @property
+    @override
+    def warms_prompt_rounds(self) -> bool:
+        """For a draft whose steps share the first one's selection. After a
+        prompt that has no row for each request, so the second step selects
+        again, at a row count at which no round after a verify selects."""
+        return self.spec_num_steps > 1 and self._model_shares_mtp_topk()
+
     def decode_overlap_ineligibility(self) -> str | None:
         """The draft tail's first unmet condition for releasing the execution stream early, or None."""
         model = self.draft_model_runner.model

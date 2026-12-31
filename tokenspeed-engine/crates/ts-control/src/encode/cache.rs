@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Exclusive per-rank embedding cache. Rust owns residency; the forward
+//! Per-rank embedding cache. Rust owns residency; the forward
 //! thread applies each plan in FIFO order on a single cache copy stream.
 
 use std::{
@@ -43,6 +43,11 @@ pub struct CachePlan {
     pub evictions: Vec<(u64, Vec<usize>)>,
     /// Forget the layouts of Host victims.
     pub discard: Vec<u64>,
+}
+
+pub(super) struct Change {
+    pub plan: CachePlan,
+    pub pins: Vec<Arc<HostEntry>>,
 }
 
 struct Lru<T> {
@@ -78,11 +83,12 @@ impl<T> Lru<T> {
     }
 }
 
-/// A page can be reassigned after its last read is planned. All reads and
-/// writes, including the next owner's first write, share one ordered stream.
-struct HostEntry {
-    bytes: u64,
-    pages: Vec<usize>,
+/// Storage workers run independently of the copy stream. Each outstanding
+/// transfer holds the entry until its last access to the pages retires.
+#[derive(Debug)]
+pub(super) struct HostEntry {
+    pub(super) bytes: u64,
+    pub(super) pages: Vec<usize>,
     free: Arc<Mutex<Vec<usize>>>,
 }
 
@@ -96,7 +102,8 @@ pub(super) struct EmbeddingCache {
     capacity: u64,
     used: u64,
     device: Lru<u64>,
-    host: Lru<HostEntry>,
+    host: Lru<Arc<HostEntry>>,
+    pub(super) shared: bool,
     page_count: usize,
     page_bytes: NonZeroU64,
     free: Arc<Mutex<Vec<usize>>>,
@@ -109,6 +116,7 @@ impl EmbeddingCache {
             used: 0,
             device: Lru::new(),
             host: Lru::new(),
+            shared: false,
             page_count,
             page_bytes,
             free: Arc::new(Mutex::new((0..page_count).rev().collect())),
@@ -121,7 +129,8 @@ impl EmbeddingCache {
 
     /// All hits refer to one snapshot. Repeated keys load once, and an
     /// eviction caused by a promotion cannot invalidate a later hit.
-    pub(super) fn lookup(&mut self, hits: Vec<(u64, u64)>) -> CachePlan {
+    pub(super) fn lookup(&mut self, hits: Vec<(u64, u64)>) -> Change {
+        let mut pins = Vec::new();
         let mut plan = CachePlan {
             hits,
             ..CachePlan::default()
@@ -132,20 +141,24 @@ impl EmbeddingCache {
                 None => {
                     let entry = self.host.remove(key).expect("agreed cache hit");
                     plan.loads.push((key, entry.pages.clone()));
+                    if self.shared {
+                        pins.push(entry.clone());
+                    }
                     self.used += entry.bytes;
                     entry.bytes
                 }
             };
             self.device.insert(key, bytes);
         }
-        self.trim(&mut plan);
-        plan
+        self.trim(&mut plan, &mut pins);
+        Change { plan, pins }
     }
 
-    pub(super) fn fill(&mut self, admission: u64, key: u64, bytes: u64) -> Option<CachePlan> {
+    pub(super) fn fill(&mut self, admission: u64, key: u64, bytes: u64) -> Option<Change> {
         if bytes == 0 || bytes > self.capacity {
             return None;
         }
+        let mut pins = Vec::new();
         let mut plan = CachePlan {
             fill: Some((admission, key)),
             ..CachePlan::default()
@@ -158,38 +171,83 @@ impl EmbeddingCache {
         }
         self.device.insert(key, bytes);
         self.used += bytes;
-        self.trim(&mut plan);
-        Some(plan)
+        self.trim(&mut plan, &mut pins);
+        Some(Change { plan, pins })
     }
 
-    fn trim(&mut self, plan: &mut CachePlan) {
+    fn trim(&mut self, plan: &mut CachePlan, pins: &mut Vec<Arc<HostEntry>>) {
         while self.used > self.capacity {
             let (key, bytes) = self.device.pop_oldest();
             self.used -= bytes;
-            let count = bytes.div_ceil(self.page_bytes.get()) as usize;
-            if count > self.page_count {
-                plan.evictions.push((key, Vec::new()));
-                continue;
-            }
-            while self.free.lock().len() < count {
-                let (victim, _) = self.host.pop_oldest();
-                plan.discard.push(victim);
-            }
-            let pages = {
-                let mut free = self.free.lock();
-                let start = free.len() - count;
-                free.split_off(start)
+            // A write-through fill can already have a Host copy.
+            let pages = if self.host.entries.contains_key(&key) {
+                Vec::new()
+            } else if let Some(entry) = self.reserve(bytes, plan) {
+                if self.shared {
+                    pins.push(entry.clone());
+                }
+                let pages = entry.pages.clone();
+                self.host.insert(key, entry);
+                pages
+            } else {
+                Vec::new()
             };
-            plan.evictions.push((key, pages.clone()));
-            self.host.insert(
-                key,
-                HostEntry {
-                    bytes,
-                    pages,
-                    free: self.free.clone(),
-                },
-            );
+            plan.evictions.push((key, pages));
         }
+        // Demoting one victim may reclaim a later victim's mirror.
+        // Its new store replaces the layout before Python runs discards.
+        plan.discard
+            .retain(|key| !self.host.entries.contains_key(key));
+    }
+
+    /// All ranks consume the agreed GET, even if a single rank retained
+    /// an older local copy. Python replaces its layout before the load.
+    pub(super) fn restore(&mut self, key: u64, entry: Arc<HostEntry>) {
+        if let Some(bytes) = self.device.remove(key) {
+            self.used -= bytes;
+        }
+        self.host.remove(key);
+        self.install(key, entry);
+    }
+
+    pub(super) fn install(&mut self, key: u64, entry: Arc<HostEntry>) {
+        self.host.insert(key, entry);
+    }
+
+    pub(super) fn reserve(&mut self, bytes: u64, plan: &mut CachePlan) -> Option<Arc<HostEntry>> {
+        let count = usize::try_from(bytes.div_ceil(self.page_bytes.get())).ok()?;
+        if count > self.page_count {
+            return None;
+        }
+        let mut available = self.free.lock().len();
+        if available < count {
+            // Don't evict anything if in-flight I/O prevents a complete allocation.
+            let mut victims = Vec::new();
+            for &key in self.host.order.values() {
+                let entry = &self.host.entries[&key].1;
+                if Arc::strong_count(entry) == 1 {
+                    victims.push(key);
+                    available += entry.pages.len();
+                    if available >= count {
+                        break;
+                    }
+                }
+            }
+            if available < count {
+                return None;
+            }
+            for key in victims {
+                self.host.remove(key);
+                plan.discard.push(key);
+            }
+        }
+        let mut free = self.free.lock();
+        let start = free.len() - count;
+        Some(Arc::new(HostEntry {
+            bytes,
+            pages: free.split_off(start),
+            free: self.free.clone(),
+        }))
     }
 }
 
@@ -214,25 +272,25 @@ mod tests {
         cache.fill(2, 2, 40).unwrap();
         cache.lookup(vec![(3, 1)]);
         assert!(cache.fill(4, 4, 101).is_none());
-        let plan = cache.fill(5, 5, 36).unwrap();
+        let plan = cache.fill(5, 5, 36).unwrap().plan;
         assert_eq!(plan.evictions, [(2, vec![])]);
         assert!(!cache.contains(2));
         cache.fill(6, 1, 28).unwrap();
-        assert!(cache.fill(7, 7, 36).unwrap().evictions.is_empty());
+        assert!(cache.fill(7, 7, 36).unwrap().plan.evictions.is_empty());
     }
 
     #[test]
     fn repeated_hits_load_once_before_a_full_arena_is_reused() {
         let mut cache = cache(100, 1);
         cache.fill(1, 11, 100).unwrap();
-        let store = cache.fill(2, 22, 100).unwrap();
+        let store = cache.fill(2, 22, 100).unwrap().plan;
         assert_eq!(store.evictions, [(11, vec![0])]);
         let hits = vec![(3, 11), (4, 22), (5, 11)];
-        let plan = cache.lookup(hits.clone());
+        let plan = cache.lookup(hits.clone()).plan;
         assert_eq!(plan.hits, hits);
         assert_eq!(plan.loads, [(11, vec![0])]);
         assert_eq!(plan.evictions, [(22, vec![0])]);
-        let next = cache.lookup(vec![(6, 22)]);
+        let next = cache.lookup(vec![(6, 22)]).plan;
         assert_eq!(next.loads, plan.evictions);
         assert_eq!(next.evictions, plan.loads);
     }
@@ -241,18 +299,57 @@ mod tests {
     fn host_pressure_reclaims_whole_objects_and_replacement_returns_pages() {
         let mut cache = cache(PAGE_BYTES + 1, 3);
         cache.fill(1, 1, PAGE_BYTES + 1).unwrap();
-        let first = cache.fill(2, 2, PAGE_BYTES).unwrap();
+        let first = cache.fill(2, 2, PAGE_BYTES).unwrap().plan;
         assert_eq!(first.evictions[0].1.len(), 2);
         cache.fill(3, 3, PAGE_BYTES + 1).unwrap();
-        let next = cache.fill(4, 4, PAGE_BYTES + 1).unwrap();
+        let next = cache.fill(4, 4, PAGE_BYTES + 1).unwrap().plan;
         assert_eq!(next.discard, [1]);
         assert!(!cache.contains(1));
         assert!(cache.contains(2));
         assert_eq!(next.evictions[0].1.len(), 2);
-        let replace = cache.fill(5, 3, PAGE_BYTES).unwrap();
+        let replace = cache.fill(5, 3, PAGE_BYTES).unwrap().plan;
         assert_eq!(replace.discard, [3]);
-        assert!(cache.lookup(vec![(6, 3)]).loads.is_empty());
-        assert_eq!(cache.lookup(vec![(7, 4)]).loads.len(), 1);
+        assert!(cache.lookup(vec![(6, 3)]).plan.loads.is_empty());
+        assert_eq!(cache.lookup(vec![(7, 4)]).plan.loads.len(), 1);
+    }
+
+    #[test]
+    fn demotion_can_replace_a_mirror_evicted_in_the_same_plan() {
+        let mut cache = cache(PAGE_BYTES, 2);
+        cache.shared = true;
+        let small = PAGE_BYTES / 4;
+        // A, B and C fit on device. Only B and C still have mirrors.
+        for key in 1..=3 {
+            let mut change = cache.fill(key, key, small).unwrap();
+            let entry = cache.reserve(small, &mut change.plan).unwrap();
+            cache.install(key, entry);
+        }
+        // Demoting A reclaims B's old mirror. B then takes C's page.
+        let change = cache.fill(4, 4, PAGE_BYTES).unwrap();
+        assert_eq!(
+            change.plan.evictions,
+            [(1, vec![1]), (2, vec![0]), (3, vec![])]
+        );
+        assert_eq!(change.plan.discard, [3]);
+        drop(change);
+        assert_eq!(cache.lookup(vec![(5, 2)]).plan.loads, [(2, vec![0])]);
+    }
+
+    #[test]
+    fn storage_cannot_overwrite_pages_until_the_copy_retires() {
+        let mut cache = cache(128, 2);
+        cache.shared = true;
+        cache.fill(1, 1, 128).unwrap();
+        let write = cache.fill(2, 2, 128).unwrap();
+        let mut plan = CachePlan::default();
+        assert!(cache.reserve(256, &mut plan).is_none());
+        assert!(cache.contains(1));
+        drop(write);
+        let read = cache.lookup(vec![(3, 1)]);
+        assert_ne!(read.plan.loads[0].1, read.plan.evictions[0].1);
+        assert!(cache.reserve(128, &mut plan).is_none());
+        drop(read);
+        assert!(cache.reserve(256, &mut plan).is_some());
     }
 
     #[test]
@@ -260,7 +357,7 @@ mod tests {
         let mut cache = cache(PAGE_BYTES + 1, 1);
         cache.fill(1, 1, 64).unwrap();
         cache.fill(2, 2, PAGE_BYTES + 1).unwrap();
-        let plan = cache.fill(3, 3, 64).unwrap();
+        let plan = cache.fill(3, 3, 64).unwrap().plan;
         assert_eq!(plan.evictions, [(2, vec![])]);
         assert!(cache.contains(1));
         assert!(!cache.contains(2));

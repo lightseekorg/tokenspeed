@@ -1341,6 +1341,8 @@ class _CpuExecutor:
 
     def __init__(self, *, output_token_cumulative_probs: torch.Tensor | None) -> None:
         self.device = "cpu"
+        self.default_stream = "default-stream"
+        self.execution_stream = "execution-stream"
         self.output_token_cumulative_probs: torch.Tensor | None = (
             output_token_cumulative_probs
         )
@@ -1433,7 +1435,7 @@ class _CpuExecutor:
         # No drafter: no round is ever pending, only the call recorded.
         self.settles += 1
 
-    def zero_cache_pages(self, pages) -> None:
+    def zero_cache_pages(self, pages, *, stream) -> None:
         pass
 
     def copy_cache_pages(self, copies) -> None:

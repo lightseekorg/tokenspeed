@@ -52,7 +52,15 @@ struct SchedulerTestAccess {
         scheduler.next_peer_lease_ = std::numeric_limits<std::uint32_t>::max();
     }
     static void FreezePeerTarget(Scheduler& scheduler, const PeerLeaseId& lease) {
-        scheduler.peer_frozen_targets_.insert(lease);
+        CacheBlockRef block = scheduler.host_pool_.AcquireBlock(0);
+        _assert(static_cast<bool>(block), "FreezePeerTarget requires a free Host block");
+        std::vector<CacheBlockRef> blocks;
+        blocks.push_back(std::move(block));
+        const std::string synthetic_request =
+            "__test_frozen_peer_target_" + lease.reader + "_" + std::to_string(lease.id);
+        scheduler.peer_target_leases_.TrackAttempt(synthetic_request, lease, std::move(blocks));
+        scheduler.peer_target_leases_.FinishAttempt(synthetic_request, lease,
+                                                    PeerTargetLeases::AttemptDisposition::kFreeze);
     }
     static void BackdateSubmission(Scheduler& scheduler, const std::string& id, std::int32_t seconds) {
         scheduler.findRequest(id)->submitted_at_ -= std::chrono::seconds(seconds);
@@ -116,7 +124,7 @@ inline void SetTestSnapshotPool(SchedulerConfig& cfg) {
     cfg.max_retracted_requests = std::max(cfg.max_batch_size, 1);
 }
 
-class SchedulerTestSuite : public ::testing::Test {
+class SchedulerTestSuite : public scheduler_test::Fixture {
 protected:
     // Subclasses can override this to customize the config.
     virtual SchedulerConfig MakeConfig() {
@@ -359,7 +367,10 @@ inline std::size_t CollectDisjointRealPages(const std::vector<std::vector<std::i
         for (std::int32_t id : row) {
             if (id > 0) {
                 ++real_entries;
-                EXPECT_TRUE(seen.insert(id).second) << context << ": page " << id << " handed out more than once";
+                {
+                    INFO(context << ": page " << id << " handed out more than once");
+                    CHECK(seen.insert(id).second);
+                }
             }
         }
     }

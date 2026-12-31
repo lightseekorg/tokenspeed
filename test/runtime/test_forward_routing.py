@@ -160,7 +160,7 @@ def test_decode_node_triggers_the_receive_from_the_plan_stream():
     executor.default_stream = SimpleNamespace(
         wait_stream=lambda stream: trace.append(("wait", stream))
     )
-    executor.zero_cache_pages = lambda pages: trace.append("zero")
+    executor.zero_cache_pages = lambda pages, *, stream: trace.append(("zero", stream))
     executor.device_module = SimpleNamespace(
         Event=lambda: SimpleNamespace(
             record=lambda stream: trace.append(("record", stream)),
@@ -178,7 +178,7 @@ def test_decode_node_triggers_the_receive_from_the_plan_stream():
     assert pending is None
     assert trace == [
         "settle",
-        "zero",
+        ("zero", executor.default_stream),
         ("wait", executor.execution_stream),
         ("record", executor.default_stream),
         ("slots", [3]),

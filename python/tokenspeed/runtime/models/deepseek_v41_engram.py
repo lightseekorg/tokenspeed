@@ -55,10 +55,9 @@ Integration contract:
   ``shared`` keeps one full copy per node and skips the lookup all-reduce.
   ``sharded`` keeps a host shard per attention-TP rank and retains the all-reduce.
   ``auto`` selects sharded when attention TP > 1. Output matches the GPU path.
-* Intercept embed.weight/scale BEFORE a generic GPU weight iterator. Open the
-  safetensors file on CPU, pass get_slice(name) to embed.load_sharded(), and mark
-  the corresponding runtime parameter name loaded. GPU and host-sharded tables
-  copy local rows; shared host tables copy every row on the writer rank.
+* Stream embed.weight/scale into local rows with FutureTensor on GPU or
+  pass a CPU safetensors slice to embed.load_sharded(). Shared host tables
+  copy every row on the writer rank.
   Do not cast the model wholesale to BF16: table codes/scales must stay bytes.
 * wkv uses the caller-selected V4.1 Linear method for checkpoint scale
   expansion, hardware storage and post-load preparation. Engram owns the

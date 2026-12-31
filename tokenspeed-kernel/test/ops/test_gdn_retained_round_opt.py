@@ -268,6 +268,13 @@ def test_gdn_retained_round_opt_no_recompile_across_batches():
         for _ in range(layers)
     ]
 
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_round_compact_tile_kernel,
+        gdn_retained_round_head_fold_kernel,
+        gdn_retained_round_kernel,
+        gdn_retained_round_select_kernel,
+    )
+
     for accept_mode in (False, True):
         _run_round_case(
             use_legacy_reference=False,
@@ -281,7 +288,12 @@ def test_gdn_retained_round_opt_no_recompile_across_batches():
             base_states=base_states,
             geometry=(H, HV, K, V),
         )
-    with assert_no_triton_compile():
+    with assert_no_triton_compile(
+        gdn_retained_round_select_kernel,
+        gdn_retained_round_head_fold_kernel,
+        gdn_retained_round_compact_tile_kernel,
+        gdn_retained_round_kernel,
+    ):
         for batch in (1, 16, 32, 70):
             for accept_mode in (False, True):
                 _run_round_case(

@@ -3162,6 +3162,9 @@ def moe_plan(
         "prepare_mega_moe_inputs": getattr(
             kernel.impl, "_tokenspeed_prepare_mega_moe_inputs", None
         ),
+        "can_split_expert_return": getattr(
+            kernel.impl, "_tokenspeed_can_split_expert_return", None
+        ),
         "warmup": getattr(kernel.impl, "_tokenspeed_warmup", None),
         "fuse_shared_expert": getattr(
             kernel.impl, "_tokenspeed_fuse_shared_expert", None

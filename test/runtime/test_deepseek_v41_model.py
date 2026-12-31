@@ -5633,6 +5633,32 @@ def test_checkpoint_requires_every_local_constituent(monkeypatch, missing, tmp_p
     assert not hasattr(model, "checkpoint_load_report")
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_futuretensor_loads_engram_table_shard(monkeypatch, tmp_path):
+    loading = pytest.importorskip("futuretensor._runtime.loading")
+    config = _loader_config()
+    with set_default_torch_dtype(torch.bfloat16):
+        model = _loader_model(monkeypatch, config, 1, "cuda")
+    weights = _checkpoint(config)
+    rest = _bind_engram_tables(model, weights, tmp_path)
+    embed = model.model.layers[1].engram.embed
+    # Exercise multiple parts with a shard starting inside a part.
+    monkeypatch.setattr(loading, "ROW_RANGE_PART_SIZE", 7 * config.engram_head_dim)
+    loader = loader_module.DefaultModelLoader(LoadConfig(load_format="futuretensor"))
+    tables = dict(
+        loader.get_checkpoint_weights(str(tmp_path), None, model, model.mapping)
+    )
+    assert tables.keys() == weights.keys() - rest.keys()
+    for name, local in tables.items():
+        expected = weights[name][embed.row_start : embed.row_end]
+        torch.testing.assert_close(
+            local.cpu().view(torch.uint8), expected.view(torch.uint8)
+        )
+    # Coverage must be complete without reopening the tables through get_slice.
+    (tmp_path / "engram.safetensors").unlink()
+    model.load_weights((rest | tables).items())
+
+
 def test_load_weights_rejects_engram_embed_in_iterator(monkeypatch):
     config = _loader_config()
     model = _loader_model(monkeypatch, config, 0, "cpu")
@@ -7674,6 +7700,10 @@ def test_v41_decode_capture_threads_live_token_mask_dspark(monkeypatch):
     draft.block_size = 4
     draft.noise_token_id = 0
     draft.random_decode_gate = False
+    draft.aux_stream = None
+    draft._workspace_device_module = None
+    draft._workspace_fork_event = None
+    draft._workspace_join_event = None
     draft.config = SimpleNamespace(hc_mult=4, hidden_size=256)
     draft.norm = v41.RMSNorm(256, eps=1e-5)
     draft.embed_tokens = lambda ids: torch.zeros(ids.numel(), 256, dtype=torch.bfloat16)

@@ -61,7 +61,10 @@ from tokenspeed_kernel.ops.sampling.triton.dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
     triton_dspark_markov_softmax,
+    triton_dspark_markov_softmax_inplace,
+    triton_dspark_probs_sample_direct,
     triton_dspark_probs_scatter_and_sample,
+    triton_dspark_probs_scatter_filtered,
 )
 from tokenspeed_kernel.ops.sampling.triton.generic import (
     gumbel_sample_from_pools_generic,
@@ -161,7 +164,10 @@ __all__ = [
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
     "triton_dspark_markov_softmax",
+    "triton_dspark_markov_softmax_inplace",
+    "triton_dspark_probs_sample_direct",
     "triton_dspark_probs_scatter_and_sample",
+    "triton_dspark_probs_scatter_filtered",
     "triton_large_vocab_softmax",
     "triton_large_vocab_softmax_deferred",
     "triton_sparse_large_vocab_softmax",
