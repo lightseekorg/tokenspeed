@@ -1313,7 +1313,6 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         assert "engram_hash_ids" not in vars(ctx)
         assert "engram_token_mask" not in vars(ctx)
         events.append("forward")
-        return SimpleNamespace(next_token_logits=None)
 
     class Model(nn.Module):
         def forward(self, ctx, input_ids, positions, **kwargs):
@@ -1335,7 +1334,6 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         context_len=context_len,
         physical_context_len=context_len,
         pp_size=1,
-        pp_rank=0,
         world_size=1,
         world_group=(),
         global_rank=0,
@@ -1371,12 +1369,10 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     executor.token_to_kv_pool = pg.token_to_kv_pool
     executor.draft_token_to_kv_pool = None
     executor.sampling_backend = SimpleNamespace(
-        warmup_sampling_offsets=lambda valid_cache_lengths: None,
-        warmup_prefill_sampling=lambda logits: None,
+        warmup_sampling_offsets=lambda valid_cache_lengths: None
     )
     executor.prefill_graph = pg
     executor.forward_step = SimpleNamespace(
-        disable=False,
         capture_query_sizes=lambda: (),
         max_decode_bs=2,
         warmup_decode_path=lambda **kwargs: events.append(("decode", kwargs)),

@@ -84,7 +84,15 @@ def _check_on_cuda():
                 bs * width, vocab, device="cuda", dtype=torch.bfloat16
             )
             verify_logits[:, 42] = 20.0
+            # Give slot 2 (request 1) a valid non-sentinel step-0 proposal on
+            # token 42 so replay exercises both accepted-draft and residual
+            # output positions alongside sentinel-rejected slots.
+            verify_logits[width + 1, 42] = -20.0
+            verify_logits[width + 1, 43] = 20.0
+            states.draft_probs[2, 0].zero_()
+            states.draft_probs[2, 0, 42] = 0.5
             candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
+            candidates[1, 1] = 42
             req_slots = torch.arange(1, bs + 1, dtype=torch.int64, device="cuda")
             req_slots_i32 = req_slots.to(torch.int32)
             sample_temps = torch.full((bs,), 0.7, dtype=torch.float32, device="cuda")
@@ -382,7 +390,9 @@ def _check_on_cuda():
         expected_vp = g_v_pred.cpu().clone()
         expected_vl = g_v_len.cpu().clone()
         assert expected_s.tolist() == [17] * bs
+        assert expected_vl.tolist() == [0, 1, 0, 0]
         assert expected_vp[0].item() == 42
+        assert expected_vp[width : width + 2].tolist() == [42, 43]
         retained = [
             states.draft_probs,
             sample_logits,
@@ -458,7 +468,9 @@ def _check_on_cuda():
             assert torch.equal(g_v_len.cpu(), expected_vl)
             got_vp = g_v_pred.cpu()
             for b in range(bs):
-                al = int(expected_vl[b].item())
+                # accept_token_num counts accepted drafts only; the residual or
+                # bonus token sits at index accept_token_num, so include it.
+                al = int(expected_vl[b].item()) + 1
                 assert torch.equal(
                     got_vp[b * width : b * width + al],
                     expected_vp[b * width : b * width + al],

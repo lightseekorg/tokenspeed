@@ -56,10 +56,6 @@ class PrefillSamplingState:
                     self._count_weights[row].zero_()
             self._incomplete = incomplete
 
-    @property
-    def has_incomplete(self) -> bool:
-        return bool(self._incomplete)
-
     def generator_for_row(
         self, row: int, generator: torch.Generator
     ) -> torch.Generator:
