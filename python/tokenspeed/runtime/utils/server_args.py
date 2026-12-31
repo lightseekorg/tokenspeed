@@ -526,7 +526,7 @@ class ServerArgs:
     trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
-    qsa_backend: str = "auto"
+    qsa_backend: str = dataclasses.field(default="auto", kw_only=True)
     kv_cache_quant_method: str = "none"
     quantization: str | None = None
     quantization_param_path: nullable_str = None

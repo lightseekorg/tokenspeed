@@ -24,6 +24,7 @@ from functools import partial
 
 import pytest
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.attention.qsa import (
     qsa_sparse_attention,
     select_qsa_sparse_attention_kernel,
@@ -42,6 +43,7 @@ pytestmark = pytest.mark.skipif(
 
 
 _TILELANG = "ppu_tilelang_sparse_qsa"
+_HAS_FLASH = has_optional_package("flash_attn_interface")
 _sparse = partial(
     qsa_sparse_attention,
     scale=256**-0.5,
@@ -160,7 +162,7 @@ def test_fp8_single_query_matches_fp32(rows, q_per_kv, width):
     expected = torch.cat(expected, dim=1)
     # On one tile both PPU kernels round the same probabilities to E4M3.
     # Require exact agreement there, and independently check the full FP32 reference.
-    if width <= 32:
+    if width <= 32 and _HAS_FLASH:
         sail = run(override="ppu_flash_attention_qsa_fp8")
         torch.testing.assert_close(output, sail, rtol=0, atol=0)
     else:
@@ -237,6 +239,8 @@ def test_union_large_physical_addresses(pool):
     ],
 )
 def test_physical_slot_dispatch(dtype, query_width, stride, scales, expected):
+    if expected != _TILELANG and not _HAS_FLASH:
+        pytest.skip("requires SAIL FlashAttention")
 
     q = torch.empty((8, 24, 256), device="cuda", dtype=torch.bfloat16)
     k = q.new_empty((256, 2, 256), dtype=dtype)
@@ -381,6 +385,8 @@ def test_grouped_slots_preserve_each_query_multiset(block_size):
     [(16, 2, "ppu_tilelang_sparse_qsa"), (24, 2, "ppu_flash_attention_qsa_fp8")],
 )
 def test_ragged_prefill_provider_with_groupable_slots(heads, kv_heads, expected):
+    if expected != _TILELANG and not _HAS_FLASH:
+        pytest.skip("requires SAIL FlashAttention")
 
     rows, block_size, topk = 1024, 4, 512
     q = torch.empty((rows, heads, 256), device="cuda", dtype=torch.bfloat16)
@@ -494,7 +500,11 @@ def test_only_prelaunch_compile_errors_use_sail(monkeypatch, stage):
     try:
         op._cached_build.cache_clear()
         monkeypatch.setattr(module, factory, fail_build)
-        torch.testing.assert_close(forward(True), torch.ones_like(q))
+        if _HAS_FLASH:
+            torch.testing.assert_close(forward(True), torch.ones_like(q))
+        else:
+            with pytest.raises(op.TileLangCompileError, match="injected build failure"):
+                forward(True)
         with pytest.raises(op.TileLangCompileError, match="injected build failure"):
             forward(False)
         assert attempts == 1

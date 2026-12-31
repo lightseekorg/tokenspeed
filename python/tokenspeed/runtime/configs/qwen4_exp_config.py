@@ -77,9 +77,9 @@ class Qwen4ExpTextConfig(Qwen3_5TextConfig):
         rope_parameters: dict | None = None,
         num_experts: int | None = None,
         decode_monokernel: bool = False,
-        quantize_dense_fp8: bool = False,
         draft_moe_quantization: str = "none",
         ple_table_layout: str = "global_sharded",
+        quantize_dense_fp8: bool = False,
         **kwargs,
     ) -> None:
         if hc_count <= 1:

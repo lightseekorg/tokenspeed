@@ -28,6 +28,7 @@ from __future__ import annotations
 import functools
 
 import torch as _torch
+from tokenspeed_kernel._triton import _IS_PPU
 from tokenspeed_kernel.ops.sampling._argmax_mask import (
     _mask_argmax_result,
     _validate_argmax_mask,
@@ -1175,7 +1176,6 @@ import tokenspeed_kernel.ops.sampling.cuda_full_vocab  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.torch  # noqa: E402,F401
-import tokenspeed_kernel.ops.sampling.triton.argmax  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.canonical_draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.draft  # noqa: E402,F401
@@ -1187,3 +1187,6 @@ import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_shard_draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_topk  # noqa: E402,F401
+
+if _IS_PPU:
+    import tokenspeed_kernel.ops.sampling.triton.argmax  # noqa: E402,F401

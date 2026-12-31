@@ -130,7 +130,6 @@ def _qsa_config(*, max_bs: int, is_draft: bool, device: str) -> AttnConfig:
         components=(
             spec,
             QSAConfig(
-                backend="auto",
                 index_n_heads=4,
                 index_head_dim=128,
                 block_topk=512,

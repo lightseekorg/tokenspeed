@@ -3,6 +3,7 @@
 import logging
 import os
 from functools import cache, lru_cache, wraps
+from importlib.util import find_spec
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
@@ -324,7 +325,7 @@ def run_sparse_attention(
             zeroed_state=zeroed_state,
         )
     except TileLangCompileError:
-        if not allow_compile_fallback:
+        if not allow_compile_fallback or find_spec("flash_attn_interface") is None:
             raise
         return flash_attention(
             q,

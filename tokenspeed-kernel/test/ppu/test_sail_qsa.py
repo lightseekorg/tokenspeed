@@ -25,6 +25,7 @@ from functools import partial
 
 import pytest
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.numerics.torch.attention.qsa import torch_qsa_selected_attention
 from tokenspeed_kernel.ops.attention.qsa import (
     qsa_sparse_attention,
@@ -41,7 +42,8 @@ if current_platform().is_ppu:
     )
 
 pytestmark = pytest.mark.skipif(
-    not current_platform().is_ppu, reason="T-HEAD PPU required"
+    not current_platform().is_ppu or not has_optional_package("flash_attn_interface"),
+    reason="requires SAIL FlashAttention on PPU",
 )
 
 

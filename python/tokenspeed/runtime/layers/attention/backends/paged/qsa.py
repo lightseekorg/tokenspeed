@@ -108,8 +108,9 @@ class QSAAttnBackend(MHAAttnBackend):
         self.supports_packed_verify = False
         self._metadata_capacity_rows = 0
         indexer = config.component(QSAConfig)
+        backend = indexer.backend_name if indexer is not None else None
         self._qsa_kernel_override = resolve_ppu_qsa_backend(
-            indexer.backend if indexer is not None else "auto", self.kv_cache_dtype
+            backend or "auto", self.kv_cache_dtype
         )
         self._qsa_workspace = QSAWorkspace()
         self._fp8_query = (
