@@ -113,6 +113,8 @@ def _exercise(
     from tempfile import TemporaryDirectory
 
     import numpy as np
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.registry import KernelRegistry
 
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
@@ -260,6 +262,11 @@ def _exercise(
         cache_observation_capacity=32,
         huffman_config=config,
     )
+    if channels == 64 and KernelRegistry.get().get_for_operator(
+        "kvcache", "plan_huffman_write", platform=current_platform()
+    ):
+        # With a saved codebook, only the direct writer omits staged buffers.
+        assert executor._prefix._pool.writer is None
     handle = DeviceHandle(
         pool,
         host_cache_executor=executor,

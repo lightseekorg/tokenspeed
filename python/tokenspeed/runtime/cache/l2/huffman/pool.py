@@ -241,6 +241,10 @@ class HuffmanPool:
         if self.calibrator is not None or self._direct_write is None:
             with memory_saver.named_region("cache_transfer"):
                 self.writer = scratch()
+        logger.info(
+            f"Host Huffman writer={'staged' if self._direct_write is None else 'direct'} "
+            f"staged_buffers={self.writer is not None}"
+        )
         if isinstance(calibration, HuffmanTables):
             self._install(_Codebook.build(calibration))
 

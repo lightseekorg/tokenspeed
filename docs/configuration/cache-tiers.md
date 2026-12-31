@@ -270,7 +270,9 @@ configuration is
   `"chunk_blocks"` from 9 to 64 adds about 358 MiB for reads, including slots
   and tails. Online calibration or staged writes require the same amount
   again for writes. A saved codebook with direct writes needs only the read
-  buffers. The whole write still reserves its tails up front.
+  buffers. The `Host Huffman writer` startup log reports the selected writer
+  and whether staged buffers were allocated. The whole write still reserves
+  its tails up front.
 - Choose exactly one codebook source. `online` learns from the first
   `target_pages` codec pages on each start. All pages written during calibration and
   background table construction use raw storage and retain their tails.
