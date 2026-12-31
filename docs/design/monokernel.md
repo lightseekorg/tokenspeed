@@ -15,7 +15,7 @@ contents:
 
 | Layer | Path | Holds |
 |---|---|---|
-| Kernel boundary | `tokenspeed-kernel/python/tokenspeed_kernel/ops/model/<model>/monokernel/` (see its `README.md`) | The ops that a model calls: `prepare_*` and `*_decode`, through `select_kernel`. `prepare_*` packs a layer once after loading and returns `None` when no kernel serves the layer. The README gives the API, the steps to add a model, and links to each vendor's README. |
+| Kernel boundary | `tokenspeed-kernel/python/tokenspeed_kernel/ops/model/<model>/monokernel/` (see its `README.md`) | The ops that a model calls: `prepare_*` and `*_decode`, through `select_kernel`. `prepare_*` packs a layer once after loading and returns `None`, or raises, when no kernel serves the layer. The README gives the API, the steps to add a model, and links to each vendor's README. |
 | Vendor kernels | The vendor's kernel package, under `ops/<arch>/monokernel/` | The building blocks that every model's kernels share (plans, mailboxes, GEMVs, trace), and one directory for each model's stages and layer kernels. Its README describes the files, the rules for writing a stage, and the performance workflow. |
 | Runtime seam | `python/tokenspeed/runtime/models/monokernel.py`, and `<model>_monokernel.py` next to it | The shared part: the layer mixin that selects the launch or the regular layer's code, the state that all launches share (the scratch and the step counter), and the startup error. For each model: its monokernel layer classes (subclasses of the regular layers), the packing from the model's modules with the reasons of a layer that cannot be packed, and the launches. |
 
@@ -105,6 +105,19 @@ regular code, and how the peer copies alternate when a step's count of
 launches is odd (the regular layers' collectives between the last launch of
 a step and the first of the next keep the ranks within one launch).
 
+GLM-5.3 launches a fixed subset of parts this way. The boundary is a layer's
+complete rows without the next norm, which the regular all-reduce also returns.
+So a launch after a regular part needs no other kernel, and a regular part
+after a launch starts with one RMSNorm. Two neighboring parts may be joined in
+one launch, for the hand-over between them: it gives the results of the two
+launches it replaces. Every kind of launch has launch state of its own, because
+the number of a launch, which each CTA counts on the device, selects its copy of
+the words. Only the kinds that some layer runs get state and binaries. A part
+without a launch on so many ranks, or at a step's row count, keeps the regular
+code; the kernels' table of row counts decides that before a layer is packed.
+The model's kernel README names the parts, the joined launches and the launches
+of the MTP draft. A draft whose steps no launch serves keeps the regular code.
+
 **Same caches, same layouts.** A monokernel reads and writes the KV cache,
 the recurrent state pages, and the other per-request caches exactly as the
 regular decode path does. Prefill, the regular decode path, and the monokernel
@@ -139,7 +152,7 @@ when a layer other than a boundary layer cannot be packed after loading. The
 switch never serves such a layer without its kernel. A draft model with
 monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
-Spark target, the MTP drafts of Qwen3.8 and GLM Loop targets) and follows the
+Spark target, the MTP drafts of Qwen3.8, GLM Loop and GLM-5.3 targets) and follows the
 same rule: when a piece of it cannot be packed, startup fails and names each
 piece and why. Every other draft keeps the regular path. The model's layer loop is the
 same with and without the switch.
@@ -159,6 +172,11 @@ launches; the CTA that draws the last ticket resets it. A ticket's work must
 not depend on the CTA that draws it: every CTA derives it from the same
 published inputs with the same arithmetic (GLM-5.3-Flash's experts group the
 routes into units this way, each CTA building the same table).
+
+Two stages may also take turns on a CTA: GLM-5.3 runs the down projection of
+the first experts between the up projections of later ones. The rule then
+holds for the turns instead of the stages: every CTA runs the same list of
+turns in the same order, and a turn waits only for results of earlier ones.
 
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as
@@ -226,6 +244,30 @@ count. The rules for the stages that write, read and zero them are in one
 place, "Zero-sentinel words" in the monokernel package's `README.md`, with
 what the plan checks and what a stage's author must make sure of.
 
+**With two copies, no stage has to zero the words.** The hand-offs of a GLM-5.3
+launch are zero-sentinel words of 64 bits in regions of two copies. (Not those
+inside the index selection, which their one reader zeroes after the read, nor
+those of the draft's head, which are tagged.) A launch writes and reads one copy
+and zeroes the other, which the launch before it used. Nothing waits for these
+zeros: the last launch has ended on this rank, and no writer of the next one has
+started, since a rank can be one launch ahead of another but not two. Only the
+zeros of a peer region have an order: they land before this rank sends the part
+that lets its peers finish the launch. One region needs none: the only reader of
+the ranks' parts of an FFN's result zeroes the copy that it has just read, which
+a peer writes again two launches later. The copy follows from a count of the
+launches that each CTA keeps in device memory, so no host value enters it. The
+launches that share a buffer therefore share its counters and its regions: a
+launch with other regions, such as one half of a joined launch, has a buffer and
+counters of its own.
+
+**What a launch writes reaches its readers as words.** Plain cached loads merge
+the reads of a value that many CTAs need, but no cache is coherent within a
+launch: a CTA that loaded a line before the write keeps seeing the old bytes.
+So no stage relies on a cached load for a value that the same launch writes,
+such as a new key in the KV cache: the writer sends the value as a word, too. A
+zero-sentinel word itself may be loaded through the caches, because it shows
+when it was read too early: the reader then polls it past them.
+
 **A step starts and ends in the model.** One step is one forward. The model
 calls `start_step()` on its monokernel state before its layers and
 `finish_step()` after them. The values that cross layers within a step live in
@@ -255,12 +297,24 @@ both: two polls in a row cost a round trip on its critical path.
 after a bounded wait, which is far longer than a launch. A deadlock or a
 missing producer then gives a GPU error and the process stops, instead of a
 hang. The bound is time, not a retry count: in a tensor-parallel group, a rank
-whose host submits a launch seconds late must only stall its peers. Given a
-stuck-poll record buffer, a poll that gives up first writes what it waited for
-(the tag, the pair, what it saw, the clocks) where the host can read it after
-the process stops. A stall leaves records on every CTA downstream of it; the
-decoder groups them by wait and prints the earliest stage in plan order first,
-which by the deadlock rule is the one whose producer is missing.
+whose host submits a launch seconds late must only stall its peers. A cold
+compile can be later than that, and the ranks' compile times differ, so no
+launch may wait for one: every rank compiles a launch, then the ranks meet on
+the host before the first one runs. GLM-5.3 does so before every launch of the
+first step of a row count, as regular kernels compile between two launches of
+that step, and again once the cache has another size, as the startup warms up
+on a small cache before the served one and the binary depends on the size.
+Those steps are the warm-up steps of the decode graphs, so only the row counts
+of the graphs launch: a draft round after a prompt has one row for each prompt
+that ended, and another count would compile while serving. A worker that only
+prefills has no such graphs, and nothing launches there. With
+`--enforce-eager` there are no graphs either: every row count that a kernel
+serves then launches, and compiles at its first step. Given a stuck-poll record
+buffer, a poll that gives up first writes what it waited for (the tag, the
+pair, what it saw, the clocks) where the host can read it after the process
+stops. A stall leaves records on every CTA downstream of it; the decoder groups
+them by wait and prints the earliest stage in plan order first, which by the
+deadlock rule is the one whose producer is missing.
 
 **A launch first reads its own code.** A layer kernel's code can be larger
 than the instruction cache, and the weights that stream through the caches
@@ -306,11 +360,14 @@ Spark's full layer gives each attention task two of a request's key splits,
 one a key group, so its attention runs in one round of the grid. From
 `WIDE_KEYS` cached keys a split is a contiguous range of keys and uses both
 key groups, and the cached lengths decide which task runs it (the model's
-gfx950 README). Each request's attention sums there differ in order from
-those of a launch of fewer rows. They do not depend on the other request: a
-request keeps its 128 splits when two share the launch. Its tests check those
-rows against the regular path's math, and against the request's own launch
-(the model's gfx950 README).
+gfx950 README). Each request's attention sums there differ in order from those
+of a launch of fewer rows. They do not depend on the other request: a request
+keeps its 128 splits when two share the launch. From `LONG_SPLIT_KEYS` cached
+keys in an FP8 cache, a launch of one request already has contiguous splits.
+It cuts its keys at other places than a launch of two, and adds in another
+order. Its tests check those rows against the regular path's math, and against
+the request's own launch, or against a launch of the request twice where the
+orders differ (the model's gfx950 README).
 
 **A speculative verify is a chain of rows, not a mode.** The plan's chain
 length is the number of consecutive rows that are one request's tokens (1 in

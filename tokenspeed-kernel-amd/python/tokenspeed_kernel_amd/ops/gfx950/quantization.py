@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 cdna4 = gl.amd.cdna4
 
@@ -49,6 +50,7 @@ def _quantize_metadata(grid, kernel, args):
     }
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_quantize_metadata, do_not_specialize=("num_groups",))
 def gluon_quantize_fp8_group32_ue8m0_gfx950(
     x,

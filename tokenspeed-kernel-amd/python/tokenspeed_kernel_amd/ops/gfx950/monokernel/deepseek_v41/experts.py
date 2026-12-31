@@ -1183,6 +1183,7 @@ def up_stage_half(
                     KS,
                     True,
                     PAIR_SCALES=False,
+                    PAIR_N=False,
                 ),
             )
         if xs is None:
@@ -1233,6 +1234,7 @@ def up_stage_half(
                         KS,
                         True,
                         PAIR_SCALES=False,
+                        PAIR_N=False,
                     ),
                 )
             a = (
@@ -1486,6 +1488,7 @@ def _up_stage_route(
                 KS,
                 False,
                 PAIR_SCALES=False,
+                PAIR_N=False,
             ),
         )
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
@@ -1531,6 +1534,7 @@ def _up_stage_route(
                     KS,
                     False,
                     PAIR_SCALES=False,
+                    PAIR_N=False,
                 ),
             )
         a = a_smem.slice(kt * M_DUP, M_DUP, 0).load(dot_a)

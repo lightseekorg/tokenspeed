@@ -30,6 +30,12 @@ import torch
 from tokenspeed_kernel.ops.layernorm import nextn_input_rmsnorm
 from torch import nn
 
+from tokenspeed.runtime.distributed.comm_manager import CommManager
+from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_all_reduce_outputs,
+    all_reduce,
+    can_acquire_all_reduce_outputs,
+)
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
     ForwardContext,
@@ -54,6 +60,7 @@ from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3ForCausalLM,
     absorb_mla_kv_b_proj,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
@@ -74,6 +81,96 @@ _STACKED_PARAMS_MAPPING = (
     ("gate_up_proj", "gate_proj", 0),
     ("gate_up_proj", "up_proj", 1),
 )
+
+
+def nextn_zero_residual(mapping: Mapping, hidden_size: int) -> torch.Tensor | None:
+    """The residual that ``project_nextn_input`` hands over with a partial
+    projection: zero rows for as many rows as an all-reduce fuses with the
+    norm after it (``--comm-fusion-max-num-tokens``), or None where none does.
+    A draft registers it as a buffer, so it stays with the weights."""
+    rows = global_server_args_dict["comm_fusion_max_num_tokens"]
+    if mapping.attn.tp_size == 1 or rows <= 0:
+        return None
+    return torch.zeros((rows, hidden_size))
+
+
+def project_nextn_input(
+    eh_proj: RowParallelLinear,
+    window: torch.Tensor,
+    zero_residual: torch.Tensor | None,
+    comm_manager: CommManager,
+    *,
+    ctx: ForwardContext | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Project a NextN draft's input and start its decoder layer.
+
+    Args:
+        eh_proj: The row-parallel projection, without its reduction
+            (``reduce_results=False``).
+        window: The input columns ``[rows, width]`` of this rank's shard.
+        zero_residual: ``nextn_zero_residual`` of the draft.
+        comm_manager: The decoder layer's, whose opening norm takes the rows.
+        ctx: The forward, as that norm gets it.
+
+    Returns:
+        ``(hidden_states, residual)`` for the decoder layer: the projected
+        rows and None, or, where the opening norm fuses the all-reduce, this
+        rank's partial rows and a zero residual for it to complete.
+    """
+    rows = window.shape[0]
+    if eh_proj.tp_size == 1:
+        return eh_proj(window)[0], None
+    if (
+        zero_residual is not None
+        and rows <= zero_residual.shape[0]
+        and comm_manager.should_fuse_input(rows, ctx=ctx)
+    ):
+        return eh_proj(window)[0], zero_residual[:rows]
+    return _project_and_reduce(eh_proj, window), None
+
+
+def _project_and_reduce(
+    eh_proj: RowParallelLinear, window: torch.Tensor
+) -> torch.Tensor:
+    """The projected rows, summed by an all-reduce of their own."""
+    group, shape = eh_proj.tp_group, (window.shape[0], eh_proj.output_size)
+    if can_acquire_all_reduce_outputs((shape,), window, group):
+        # The projection writes its partial rows into the reduction's producer
+        # memory, which the reduction reads in place.
+        (partial,) = acquire_all_reduce_outputs((shape,), window, group)
+        eh_proj(window, out=partial)
+        return all_reduce((partial,), group)[0]
+    return all_reduce(eh_proj(window)[0], group)
+
+
+def warm_nextn_projection(
+    eh_proj: RowParallelLinear,
+    zero_residual: torch.Tensor | None,
+    comm_manager: CommManager,
+    num_tokens: int,
+) -> None:
+    """Compile the all-reduces of a prompt's projected rows during startup.
+
+    The rows of a decode round go into the opening norm, so its warm-up runs no
+    all-reduce of the projection. A prompt with more rows than the norm takes
+    needs one, whose kernel depends on the payload: the row counts double from
+    there to a whole prefill chunk, or from one row where the norm takes none.
+
+    Args:
+        eh_proj: The draft's projection, as in ``project_nextn_input``.
+        zero_residual: ``nextn_zero_residual`` of the draft.
+        comm_manager: The decoder layer's, as in ``project_nextn_input``.
+        num_tokens: Rows of the largest prefill chunk.
+    """
+    if eh_proj.tp_size == 1:
+        return
+    fuses = zero_residual is not None and comm_manager.should_fuse_input(1, ctx=None)
+    rows = zero_residual.shape[0] + 1 if fuses else 1
+    while rows <= num_tokens:
+        _project_and_reduce(
+            eh_proj, eh_proj.weight.new_zeros((rows, eh_proj.input_size_per_partition))
+        )
+        rows *= 2
 
 
 class DeepseekV3DraftDecoderLayer(DeepseekV3DecoderLayer):
@@ -130,14 +227,15 @@ class DeepseekModelNextN(nn.Module):
 
         # Row-parallel over the attention TP group: each rank reads its
         # 1 / tp_size of the [hidden, 2 * hidden] BF16 weight and builds only
-        # the input columns it multiplies (eh_proj_input); the all-reduce
-        # returns the whole projection, replicated as the decoder's rows are.
+        # the input columns it multiplies (eh_proj_input); the group's sum of
+        # the partial rows (project_nextn_input) is the whole projection,
+        # replicated as the decoder's rows are.
         self.eh_proj = RowParallelLinear(
             2 * config.hidden_size,
             config.hidden_size,
             bias=False,
             input_is_parallel=True,
-            reduce_results=True,
+            reduce_results=False,
             quant_config=None,
             tp_rank=self.mapping.attn.tp_rank,
             tp_size=self.mapping.attn.tp_size,
@@ -161,6 +259,11 @@ class DeepseekModelNextN(nn.Module):
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.register_buffer(
+            "zero_residual",
+            nextn_zero_residual(mapping, config.hidden_size),
+            persistent=False,
+        )
 
     def forward(
         self,
@@ -181,9 +284,7 @@ class DeepseekModelNextN(nn.Module):
                 raise ValueError("DeepSeek NextN requires captured_hidden_states.")
             fused = self.eh_proj_input(input_ids, None, captured_hidden_states)
 
-        hidden_states, _ = self.eh_proj(fused)
-
-        residual = None
+        hidden_states, residual = self.project_input(fused, ctx)
         hidden_states, residual = self.decoder(
             positions,
             hidden_states,
@@ -196,6 +297,19 @@ class DeepseekModelNextN(nn.Module):
                 hidden_states, residual, ctx, self.shared_head.norm
             )
         return hidden_states, None
+
+    def project_input(
+        self, window: torch.Tensor, ctx: ForwardContext
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The decoder's ``(hidden_states, residual)`` from ``eh_proj_input``'s
+        rows (``project_nextn_input``)."""
+        return project_nextn_input(
+            self.eh_proj,
+            window,
+            self.zero_residual,
+            self.decoder.comm_manager,
+            ctx=ctx,
+        )
 
     def eh_proj_input(
         self,
@@ -493,6 +607,15 @@ class DeepseekV3ForCausalLMNextN(DeepseekNextNWeights, DeepseekV3ForCausalLM):
             return self.logits_processor(
                 input_ids, hidden_states, self.lm_head, logits_metadata
             )
+
+    def warmup_prefill_boundaries(self, num_tokens: int) -> None:
+        """Warm the all-reduce between a prompt's projection and its layer."""
+        warm_nextn_projection(
+            self.model.eh_proj,
+            self.model.zero_residual,
+            self.model.decoder.comm_manager,
+            num_tokens,
+        )
 
     def get_hot_token_id(self):
         # MTP drafts every vocab token; the hot-token-id mechanism is an

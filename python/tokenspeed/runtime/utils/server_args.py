@@ -227,6 +227,7 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     "Glm53FlashForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
     "GlmLoopForConditionalGeneration",
+    "GlmMoeDsaForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -259,6 +260,7 @@ DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
 DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
     "GlmLoopForConditionalGenerationNextN": ("GlmLoopForConditionalGeneration",),
+    "GlmMoeDsaForCausalLMNextN": ("GlmMoeDsaForCausalLM",),
     # The same-checkpoint DSpark draft of a DeepSeek V4.1 target.
     "DeepseekV41ForCausalLMDSpark": ("DeepseekV41ForCausalLM",),
     # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
@@ -6197,7 +6199,8 @@ class ServerArgs:
                 "waited for there before the launch traps, so the record "
                 "outlives the process; a run without a stuck poll removes the "
                 "files at exit. Without it the records stay in pinned memory "
-                "and are logged when the failure reaches Python."
+                "and are logged when the failure reaches Python. GLM-5.3's "
+                "launches write no records, so its startup refuses the option."
             ),
         )
         parser.add_argument(

@@ -28,6 +28,7 @@ import torch
 from utils import (
     assert_no_triton_compile,
     is_amd,
+    is_cdna4,
     launched_constexpr,
     recorded_kernel_launches,
     recorded_triton_launches,
@@ -36,8 +37,24 @@ from utils import (
 if not is_amd():
     pytest.skip("AMD GPU is required", allow_module_level=True)
 
+from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
+    _silu_and_mul_kernel,
+    silu_and_mul,
+)
+from tokenspeed_kernel.ops.quantization.triton import (  # noqa: E402
+    _silu_and_mul_fp8_group32_ue8m0,
+    triton_silu_and_mul_fp8_group32_ue8m0,
+)
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton  # noqa: E402
 from tokenspeed_kernel_amd.launch_cache import cached_launch  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.quantization import (  # noqa: E402
+    gluon_quantize_fp8_group32_ue8m0_gfx950,
+    launch_gluon_quantize_fp8_group32_ue8m0_gfx950,
+)
+from tokenspeed_kernel_amd.ops.gfx950.transform.hadamard import (  # noqa: E402
+    gluon_hadamard_transform_128_gfx950,
+    launch_gluon_hadamard_transform_128_gfx950,
+)
 
 
 @cached_launch
@@ -276,6 +293,46 @@ def test_recorded_launches_name_the_selected_binary():
     assert launched_constexpr(_scaled_copy_kernel, launched[0], "FLAG") is False
     assert launched_constexpr(_scaled_copy_kernel, launched[2], "FLAG") is True
     assert launched[0].metadata.num_warps == 4
+
+
+def _hadamard(x):
+    return launch_gluon_hadamard_transform_128_gfx950(x, scale=0.5)
+
+
+def _silu_and_mul_fp8(x):
+    return triton_silu_and_mul_fp8_group32_ue8m0(x, limit=None)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="GFX950 kernels")
+@pytest.mark.parametrize(
+    ("op", "kernel"),
+    [
+        (
+            launch_gluon_quantize_fp8_group32_ue8m0_gfx950,
+            gluon_quantize_fp8_group32_ue8m0_gfx950,
+        ),
+        (_hadamard, gluon_hadamard_transform_128_gfx950),
+        (_silu_and_mul_fp8, _silu_and_mul_fp8_group32_ue8m0),
+        (silu_and_mul, _silu_and_mul_kernel),
+    ],
+)
+def test_prefill_kernels_repeat_the_first_launch(op, kernel):
+    """A prefill op's repeat launch selects the binary of its first launch and
+    returns the same bits, also after a launch on other rows."""
+    x = torch.randn(64, 1024, dtype=torch.bfloat16, device="cuda")
+    other = torch.randn(64, 1024, dtype=torch.bfloat16, device="cuda")
+    kernel.device_caches.clear()  # the first launch takes Triton's run
+    with recorded_kernel_launches(kernel) as (launched,):
+        first, between, repeat = op(x), op(other), op(x)
+    assert len(launched) == 3
+    # The launches took the cached path, which builds the binder.
+    assert kernel._bind is not None
+    assert launched[1] is launched[0] and launched[2] is launched[0]
+    if isinstance(first, torch.Tensor):
+        first, between, repeat = (first,), (between,), (repeat,)
+    for a, b in zip(first, repeat, strict=True):
+        torch.testing.assert_close(b, a, atol=0, rtol=0)
+    assert not torch.equal(between[0], first[0])
 
 
 def test_cleared_device_caches_retire_cached_launches():

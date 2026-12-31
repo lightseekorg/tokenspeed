@@ -28,6 +28,7 @@ from unittest import mock
 import pytest
 import tokenspeed_kernel.ops.gemm as gemm
 import torch
+from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import (
     KernelRegistry,
     KernelSpec,
@@ -756,6 +757,10 @@ class TestSelectKernel:
         checks = []
 
         def spec(name, head_dim):
+            def available():
+                checks.append(name)
+                return True
+
             return KernelSpec(
                 name=name,
                 family="trait_op",
@@ -764,7 +769,7 @@ class TestSelectKernel:
                 priority=10,
                 format_signatures=frozenset({INPUT_BF16}),
                 traits={"head_dim": frozenset({head_dim})},
-                availability=lambda: checks.append(name) is None,
+                availability=available,
             )
 
         def select():
@@ -1223,6 +1228,113 @@ class TestSetPolicy:
 
 
 class TestExplainSelection:
+    @staticmethod
+    def _register_mm(name, **kwargs):
+        spec = KernelSpec(
+            name=name,
+            family="gemm",
+            mode="mm",
+            format_signatures=frozenset({GEMM_BF16}),
+            **kwargs,
+        )
+        KernelRegistry.get().register(spec, torch.mm)
+
+    @pytest.mark.parametrize(
+        ("traits", "reason"),
+        [
+            ({"m": 2, "k": 7}, "m=2 (supported: {1})"),
+            ({"m": 1, "n": 2, "k": 7}, "k=7 (k_align: {4})"),
+            ({"m": 1, "n": 2}, "k=<missing> (k_align: {4})"),
+            ({"m": 1, "n": 2, "k": 4.0}, "k=4.0 (expected integer)"),
+            ({"m": 1.0, "n": 2, "k": 4}, "m=1.0 (expected integer)"),
+            ({"m": 1, "n": 2.0, "k": 4}, "n=2.0 (expected integer)"),
+            ({"m": 1, "k": 4}, "mnk_problem_filter (m=1, n=<missing>, k=4)"),
+            ({"hidden": 96}, "hidden=96 (hidden_alignment: {64})"),
+            ({"hidden": None}, "hidden=None (expected integer)"),
+            ({"m": 1, "n": 8, "k": 8}, "mnk_problem_filter (m=1, n=8, k=8)"),
+        ],
+    )
+    def test_first_failed_trait(self, h100_platform, traits, reason):
+        self._register_mm(
+            "specialized",
+            traits={
+                "m": frozenset({1}),
+                "hidden_alignment": frozenset({64}),
+                "mnk_problem_filter": frozenset({lambda m, n, k: m * n < k}),
+            },
+            traits_factory=lambda: {"k_align": frozenset({4})},
+        )
+        args = ("gemm", "mm", GEMM_BF16)
+        with pytest.raises(NoKernelFoundError):
+            select_kernel(*args, traits=traits, platform=h100_platform)
+        explanation = explain_selection(*args, traits=traits, platform=h100_platform)
+        assert f"specialized: trait mismatch: {reason}" in explanation
+
+    def test_invalid_size_with_exact_constraint(self, h100_platform):
+        self._register_mm("pinned", traits={"hidden": frozenset({5120})})
+        args = ("gemm", "mm", GEMM_BF16)
+        explanation = explain_selection(
+            *args, traits={"hidden": None}, platform=h100_platform
+        )
+        assert "pinned: trait mismatch: hidden=None (expected integer)" in explanation
+        selected = select_kernel(
+            *args, traits={"hidden": "5120"}, platform=h100_platform
+        )
+        assert selected.name == "pinned"
+
+    def test_override_explains_the_ordinary_filter_once(self, h100_platform):
+        checks = 0
+
+        def fits(*, rows, heads):
+            nonlocal checks
+            checks += 1
+            return rows * heads <= 16
+
+        predicate = traits_problem_filter(fits, "rows", "heads")
+        self._register_mm("small", traits={"problem_filter": frozenset({predicate})})
+        args = ("gemm", "mm", GEMM_BF16)
+        traits = {"rows": 3, "heads": 8}
+        with kernel_override("gemm", "mm", "small"):
+            forced = select_kernel(*args, traits=traits, platform=h100_platform)
+            assert forced.name == "small"
+            assert checks == 0
+            explanation = explain_selection(
+                *args, traits=traits, platform=h100_platform
+            )
+        assert checks == 1
+        assert "Override selects small" in explanation
+        assert "small: trait mismatch: problem_filter" in explanation
+
+    def test_distinguishes_early_exclusions_from_traits(self, a100_platform):
+        features = frozenset({"batch_invariant"})
+        requires_tma = CapabilityRequirement(
+            required_features=frozenset({"memory:tma"})
+        )
+        restricted = {"m": frozenset({2})}
+        self._register_mm("match", features=features)
+        self._register_mm("ordinary", traits=restricted)
+        self._register_mm(
+            "unavailable",
+            features=features,
+            traits=restricted,
+            availability=lambda: False,
+        )
+        self._register_mm(
+            "needs_tma", features=features, traits=restricted, capability=requires_tma
+        )
+        explanation = explain_selection(
+            "gemm",
+            "mm",
+            GEMM_BF16,
+            platform=a100_platform,
+            features=features,
+            traits={"m": 1, "extra": 0},
+        )
+        assert "match  [SELECTED]" in explanation
+        assert "ordinary: missing operator features: batch_invariant" in explanation
+        assert "needs_tma: missing features: memory:tma" in explanation
+        assert "trait mismatch" not in explanation
+
     def test_output_contains_expected_sections(self, sample_specs, h100_platform):
         reg = KernelRegistry.get()
         register_all_samples(reg, sample_specs)
@@ -1349,6 +1461,7 @@ class TestExplainSelection:
                 [
                     "Override does not resolve: Override 'triton_decode'",
                     "required feature(s) ['unpaged']",
+                    "triton_decode: missing operator features: unpaged",
                 ],
             ),
             (
