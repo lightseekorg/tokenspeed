@@ -201,6 +201,13 @@ class BaseDrafter:
         inside ``kernel_warmup``. The default has none.
         """
 
+    @property
+    def warms_prompt_rounds(self) -> bool:
+        """Whether the startup also drafts after dummy prompts. The decode
+        warmups draft after a verify, which is enough for a drafter that runs
+        the same steps after a prompt."""
+        return False
+
     @classmethod
     def decode_projection_capacities(cls, args: ServerArgs) -> tuple[int, int] | None:
         """Return target and draft graph row capacities, zero for an unused head."""

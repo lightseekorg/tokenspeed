@@ -143,7 +143,17 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
             packed_page_bits=self.packed_page_bits,
         )
 
-    def prepare(self, slots, request_slots, read_pages, write_pages, *, actual_bs):
+    def prepare(
+        self,
+        slots,
+        request_slots,
+        read_pages,
+        write_pages,
+        *,
+        actual_bs,
+        async_fold: bool,
+    ):
+        del async_fold
         batch = slots.numel()
         self.decode_slots[:batch].copy_(slots)
         self.live_pages = write_pages

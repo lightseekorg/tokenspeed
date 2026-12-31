@@ -22,8 +22,9 @@
 adjacent rows' selections with per-row membership bits.
 
 The union build must list every live (slot, row) pair exactly once, in a
-deterministic order; the attention must match an FP32 reference of each
-row's own selection, whatever its neighbours selected."""
+deterministic order that the blocks' place in the pool does not change; the
+attention must match an FP32 reference of each row's own selection, whatever
+its neighbours selected."""
 
 from __future__ import annotations
 
@@ -193,14 +194,15 @@ def test_union_of_strided_selections(rows: int) -> None:
     row an arithmetic progression of its own step over a 131K-token prefix
     (the kernel benchmark's extend selections; adjacent rows share 1-2% of
     their slots, so the groups do not deduplicate), and every 64th slot with
-    pairs of rows sharing their slots (deduplicated)."""
+    pairs of rows sharing their slots (deduplicated, which only the table
+    can do), at places in the block that the overlap sample takes."""
     topk, prefix, tokens = 2048, 131072, 4 * rows
     t = torch.arange(tokens, dtype=torch.int64)[:, None]
     c = torch.arange(topk, dtype=torch.int64)[None, :]
     lens = torch.full((tokens,), topk, device="cuda", dtype=torch.int32)
     for sel, deduplicated in (
         ((c * 1_000_003 + t * 7_919) % (prefix + t + 1), False),
-        (c * 64 + t // 2, True),
+        (c * 64 + t // 2 * union_prefill._UNION_SKETCH_SAMPLING, True),
     ):
         sel = sel.to(torch.int32).cuda()
         entries, union_lens = union_prefill.build_union_selection(sel, lens, rows=rows)
@@ -242,6 +244,62 @@ def test_union_deduplicates_rows_sharing_enough_slots(
         _assert_union(sel, lens, rows, entries, union_lens, deduplicated=deduplicated)
 
 
+@pytest.mark.parametrize("rows", (2, 4))
+def test_union_is_the_same_list_in_any_blocks(rows: int) -> None:
+    """Groups that repeat up to half of the limit between the two lists, or
+    from just above it to twice as much, must list the same keys in the same
+    order wherever their blocks lie. (Just below the limit, slots that share a
+    bit of the overlap sketch in some blocks can still change the list.)"""
+    topk, blocks, groups = 2048, 512, 32
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    # Keys that every row of a group must share to repeat one entry in
+    # ``_UNION_DEDUP_RATIO``.
+    limit = topk * rows / (union_prefill._UNION_DEDUP_RATIO * (rows - 1))
+    below = torch.linspace(0, limit / 2, groups // 2, device="cuda")
+    above = torch.linspace(1.05 * limit, 2 * limit, groups // 2, device="cuda")
+    shared = torch.cat([below, above]).long()[:, None, None]
+    # Row r's keys are positions [r * topk, (r + 1) * topk), but for the
+    # shared ones, which are row 0's.
+    positions = torch.arange(topk * rows, device="cuda").view(1, rows, topk)
+    positions = positions.where(positions % topk >= shared, positions % topk)
+    order = torch.rand((groups, rows, topk), device="cuda", generator=generator)
+    positions = positions.gather(2, order.argsort(dim=2)).view(-1, topk)
+    lens = torch.full((groups * rows,), topk, device="cuda", dtype=torch.int32)
+
+    def union(block_table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        slots = block_table[positions // _PAGE] * _PAGE + positions % _PAGE
+        entries, union_lens = union_prefill.build_union_selection(
+            slots.int(), lens, rows=rows
+        )
+        listed = torch.arange(entries.shape[1], device="cuda") < union_lens[:, None]
+        slots, bits = entries >> rows, entries & ((1 << rows) - 1)
+        slots = slots.where(listed, 0)
+        keys = block_table.argsort()[slots // _PAGE] * _PAGE + slots % _PAGE
+        return ((keys << rows) | bits).where(listed, -1), union_lens
+
+    want, want_lens = union(torch.arange(blocks, device="cuda"))
+    for _ in range(8):
+        table = torch.randperm(blocks, device="cuda", generator=generator)
+        keys, union_lens = union(table)
+        assert torch.equal(union_lens, want_lens) and torch.equal(keys, want)
+
+
+def test_union_of_sampled_slots_is_the_same_list_in_any_blocks() -> None:
+    """Every key lies on a slot of the overlap sample and few repeat: the false
+    repeats alone pass the limit in the first blocks and not in the second."""
+    rows, topk = 4, 2048
+    row = torch.arange(rows, device="cuda")[:, None]
+    column = torch.arange(topk, device="cuda")
+    keys = union_prefill._UNION_SKETCH_SAMPLING * ((topk - 4) * row + column)
+    lens = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    lists = []
+    for block in (1, 64):
+        sel = (keys + block * _PAGE).int()
+        entries, union_lens = union_prefill.build_union_selection(sel, lens, rows=rows)
+        lists.append(entries[0, : union_lens[0]] - (block * _PAGE << rows))
+    assert torch.equal(*lists)
+
+
 def test_union_resolves_colliding_slots() -> None:
     """Slots that all take one first table word (their Fibonacci hash)
     probe past each other."""
@@ -276,6 +334,33 @@ def test_union_prefill_matches_reference(tokens, heads, return_lse) -> None:
     assert torch.all(out[empty] == 0)
     if return_lse:
         torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-5)
+
+
+@pytest.mark.parametrize("heads", (8, 16))
+def test_short_prompt_gives_the_same_bits_in_any_blocks(heads: int) -> None:
+    """A new prompt of 34 tokens, whose rows select every position up to their
+    own, with its block elsewhere in the pool, as after other requests."""
+    generator = torch.Generator(device="cuda").manual_seed(heads)
+    tokens, topk, blocks = 34, 2048, 512
+    positions = torch.arange(topk, device="cuda").expand(tokens, -1)
+    lens = torch.arange(1, tokens + 1, device="cuda", dtype=torch.int32)
+    keys = torch.randn((_PAGE, _DIM), device="cuda", generator=generator)
+    q = torch.randn((tokens, heads, _DIM), device="cuda", generator=generator)
+    keys, q = (keys * 0.5).to(torch.float8_e4m3fn), (q * 0.5).to(torch.float8_e4m3fn)
+
+    def run(block: int) -> tuple[torch.Tensor, torch.Tensor]:
+        pool = torch.zeros((blocks, _PAGE, _DIM), device="cuda").to(keys)
+        pool[block] = keys
+        slots = (block * _PAGE + positions).where(positions < lens[:, None], -1)
+        out, lse = _launch(q, pool.view(-1, _DIM), slots.int(), lens, return_lse=True)
+        return out.view(torch.int16), lse.view(torch.int32)
+
+    want_out, want_lse = run(0)
+    for block in torch.randperm(blocks, device="cuda", generator=generator)[
+        :16
+    ].tolist():
+        out, lse = run(block)
+        assert torch.equal(out, want_out) and torch.equal(lse, want_lse)
 
 
 def test_union_prefill_e5m2_and_output_buffer() -> None:

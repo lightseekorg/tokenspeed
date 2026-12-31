@@ -110,6 +110,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
     supports_packed_verify_filters = False
 
     _SUPPORTS_DP_VERIFY = False
+    _SUPPORTS_FUSED_SMALL_K = False
 
     def reads_sparse_draft_q(self) -> bool:
         """CUDA ``flashinfer_full`` chain verify reads sparse ``DraftTreeQ`` rows."""

@@ -27,7 +27,13 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
-from tokenspeed_kernel._triton import TensorDescriptor, libdevice, tl, triton
+from tokenspeed_kernel._triton import (
+    TensorDescriptor,
+    cached_launch,
+    libdevice,
+    tl,
+    triton,
+)
 from tokenspeed_kernel.ops.communication.mailbox import MAILBOX_ROWS, MailboxTarget
 from tokenspeed_kernel.ops.gemm.triton_skinny import _prefetch_weight_rows
 from tokenspeed_kernel.ops.moe._triton.common import (
@@ -493,6 +499,7 @@ def _store_row_amax(Amax, WAmax, WDen, row, expert, amax, ROW_MAP: tl.constexpr)
         tl.store(Amax + row, amax)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["layout"])
 def _swiglu_quantize(
     GateUp,
@@ -775,6 +782,7 @@ def _quantized_buffers(
     return values, scales, amax
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["num_routes"])
 def _route_and_block_quantize(
     Ids,
@@ -1350,6 +1358,7 @@ def _swiglu_quantize_routes(
         )
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["tokens"])
 def _fold_routes_kernel(
     Rows,

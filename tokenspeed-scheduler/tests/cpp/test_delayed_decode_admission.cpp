@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "parameterized_test.h"
+#include <array>
 #include <map>
 #include <memory>
 
@@ -66,182 +68,191 @@ protected:
     }
 };
 
-TEST_F(DeferredAllocationTest, APromptComputesWithoutPeerAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.APromptComputesWithoutPeerAdmission") {
     SubmitPrompt("r", 4);
-    EXPECT_EQ(scheduler_->BootstrappingSize(), 0u);
-    ASSERT_EQ(FindForwardBatch(PlanOnce())->request_ids, std::vector<std::string>{"r"});
+    CHECK(scheduler_->BootstrappingSize() == 0u);
+    REQUIRE(FindForwardBatch(PlanOnce())->request_ids == std::vector<std::string>{"r"});
     SendForwardDone("r", {42});
-    EXPECT_EQ(scheduler_->AwaitingDestinationSize(), 1u);
-    EXPECT_FALSE(PlanOnce().remote_decode.has_value());
+    CHECK(scheduler_->AwaitingDestinationSize() == 1u);
+    CHECK_FALSE(PlanOnce().remote_decode.has_value());
 
     Grant("r");
     const auto send = PlanOnce();
-    ASSERT_TRUE(send.remote_decode.has_value());
-    EXPECT_EQ(send.remote_decode->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(send.remote_decode.has_value());
+    CHECK(send.remote_decode->request_ids == std::vector<std::string>{"r"});
     Ack("r");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
-TEST_F(DeferredAllocationTest, FinalResultRetainsEveryGroupUntilGrant) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.FinalResultRetainsEveryGroupUntilGrant") {
     SubmitPrompt("r", 6);
     const auto first = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(first)->input_lengths, std::vector<std::int32_t>{4});
+    REQUIRE(FindForwardBatch(first)->input_lengths == std::vector<std::int32_t>{4});
     SendForwardDone("r");
     const auto last = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(last)->input_lengths, std::vector<std::int32_t>{2});
+    REQUIRE(FindForwardBatch(last)->input_lengths == std::vector<std::int32_t>{2});
     const auto source_blocks = FindForwardBatch(last)->BlockTables().at("full_attention").front();
-    EXPECT_FALSE(last.remote_decode.has_value());
+    CHECK_FALSE(last.remote_decode.has_value());
     PlanOnce();
 
     scheduler_->Advance(ExecutionEvent{}.With(
         forward::ExtendResult{.request_id = "r", .tokens = {42}, .spec_candidate_ids = {42, 43, 44}}));
     const auto ready = PlanOnce();
-    EXPECT_FALSE(ready.remote_decode.has_value());
-    EXPECT_EQ(scheduler_->AwaitingDestinationSize(), 1u);
-    EXPECT_EQ(scheduler_->AwaitingDestinationLcmBlocks(), scheduler_->ActiveLcmBlocks());
-    EXPECT_TRUE(scheduler_->PdTransferPinned("r"));
-    EXPECT_FALSE(scheduler_->ClearCache());
+    CHECK_FALSE(ready.remote_decode.has_value());
+    CHECK(scheduler_->AwaitingDestinationSize() == 1u);
+    CHECK(scheduler_->AwaitingDestinationLcmBlocks() == scheduler_->ActiveLcmBlocks());
+    CHECK(scheduler_->PdTransferPinned("r"));
+    CHECK_FALSE(scheduler_->ClearCache());
     const auto held = scheduler_->ActiveLcmBlocks();
     for (int i = 0; i < 3; ++i) {
         const auto wait = PlanOnce();
-        EXPECT_FALSE(wait.remote_decode.has_value());
-        EXPECT_EQ(scheduler_->ActiveLcmBlocks(), held);
+        CHECK_FALSE(wait.remote_decode.has_value());
+        CHECK(scheduler_->ActiveLcmBlocks() == held);
     }
     Grant("r");
     Grant("r");
     const auto send = PlanOnce();
-    ASSERT_TRUE(send.remote_decode.has_value());
-    EXPECT_EQ(send.remote_decode->request_ids, std::vector<std::string>{"r"});
-    EXPECT_EQ(send.remote_decode->decode_input_ids, std::vector<std::int32_t>{42});
-    EXPECT_EQ(send.remote_decode->spec_candidate_ids.front(), (std::vector<std::int32_t>{42, 43, 44}));
-    EXPECT_EQ(send.remote_decode->BlockTables().at("full_attention").front(), source_blocks);
+    REQUIRE(send.remote_decode.has_value());
+    CHECK(send.remote_decode->request_ids == std::vector<std::string>{"r"});
+    CHECK(send.remote_decode->decode_input_ids == std::vector<std::int32_t>{42});
+    CHECK(send.remote_decode->spec_candidate_ids.front() == (std::vector<std::int32_t>{42, 43, 44}));
+    CHECK(send.remote_decode->BlockTables().at("full_attention").front() == source_blocks);
     // The remote decode takes no block: the Decode node allocated on that.
-    EXPECT_LE(scheduler_->ActiveLcmBlocks(), held);
-    EXPECT_EQ(scheduler_->AwaitingDestinationSize(), 0u);
-    EXPECT_TRUE(scheduler_->PdTransferPinned("r"));
-    for (const auto& [group, blocks] : send.pages_to_zero) EXPECT_TRUE(blocks.empty());
+    CHECK(scheduler_->ActiveLcmBlocks() <= held);
+    CHECK(scheduler_->AwaitingDestinationSize() == 0u);
+    CHECK(scheduler_->PdTransferPinned("r"));
+    for (const auto& [group, blocks] : send.pages_to_zero) CHECK(blocks.empty());
     Ack("r");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_TRUE(scheduler_->ClearCache());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->ClearCache());
 }
 
 // A computed prompt waiting for its destination holds its pages and request
 // slot, as one awaiting its transfer does: both count as running.
-TEST_F(DeferredAllocationTest, AComputedPromptWaitingForItsDestinationIsRunning) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.AComputedPromptWaitingForItsDestinationIsRunning") {
     SubmitPrompt("r", 4);
-    EXPECT_EQ(scheduler_->RunningSize(), 0u);
+    CHECK(scheduler_->RunningSize() == 0u);
     PlanOnce();
     SendForwardDone("r", {42});
-    ASSERT_EQ(scheduler_->AwaitingDestinationSize(), 1u);
-    EXPECT_EQ(scheduler_->RunningSize(), 1u);
+    REQUIRE(scheduler_->AwaitingDestinationSize() == 1u);
+    CHECK(scheduler_->RunningSize() == 1u);
     Grant("r");
-    EXPECT_EQ(scheduler_->AwaitingDestinationSize(), 0u);
-    EXPECT_EQ(scheduler_->RunningSize(), 1u);
-    ASSERT_TRUE(PlanOnce().remote_decode.has_value());
+    CHECK(scheduler_->AwaitingDestinationSize() == 0u);
+    CHECK(scheduler_->RunningSize() == 1u);
+    REQUIRE(PlanOnce().remote_decode.has_value());
     Ack("r");
-    EXPECT_EQ(scheduler_->RunningSize(), 0u);
+    CHECK(scheduler_->RunningSize() == 0u);
 }
 
 // A prompt that holds no pages yet, admitted or not, ends at once.
-TEST_F(DeferredAllocationTest, CancellingBeforeTheFirstChunkHoldsNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.CancellingBeforeTheFirstChunkHoldsNothing") {
     SubmitPrompt("held", 4);
     SubmitPrompt("admitted", 4, 100);
     SendAbortEvent("held");
     SendAbortEvent("admitted");
-    EXPECT_EQ(scheduler_->BootstrappingSize(), 0u);
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u);
+    CHECK(scheduler_->BootstrappingSize() == 0u);
+    CHECK(scheduler_->WaitingSize() == 0u);
     Grant("held");
     Grant("admitted");
     const auto cancelled = PlanOnce();
-    EXPECT_TRUE(FindForwardBatch(cancelled)->request_ids.empty());
-    EXPECT_FALSE(cancelled.remote_decode.has_value());
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(FindForwardBatch(cancelled)->request_ids.empty());
+    CHECK_FALSE(cancelled.remote_decode.has_value());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
 // A client abort cancels the transfer, whose retirement fails the request.
-TEST_F(DeferredAllocationTest, CancellationIgnoresLateGrant) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.CancellationIgnoresLateGrant") {
     SubmitPrompt("r", 4);
     PlanOnce();
     SendForwardDone("r", {42});
     Fail("r");
     Grant("r");
     const auto cancelled = PlanOnce();
-    EXPECT_FALSE(cancelled.remote_decode.has_value());
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AwaitingDestinationSize(), 0u);
+    CHECK_FALSE(cancelled.remote_decode.has_value());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->AwaitingDestinationSize() == 0u);
 }
 
 // A forward abort on the P role waits for the transfer to retire.
-TEST_F(DeferredAllocationTest, CancellingWhileWaitingReleasesResourcesWithoutTransfer) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.CancellingWhileWaitingReleasesResourcesWithoutTransfer") {
     SubmitPrompt("r", 4);
     PlanOnce();
     SendForwardDone("r", {42});
     PlanOnce();
     const auto held = scheduler_->ActiveLcmBlocks();
     SendAbortEvent("r");
-    EXPECT_FALSE(PlanOnce().remote_decode.has_value());
-    EXPECT_TRUE(scheduler_->PdTransferPinned("r"));
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), held);
-    EXPECT_EQ(scheduler_->AwaitingDestinationSize(), 0u);
+    CHECK_FALSE(PlanOnce().remote_decode.has_value());
+    CHECK(scheduler_->PdTransferPinned("r"));
+    CHECK(scheduler_->ActiveLcmBlocks() == held);
+    CHECK(scheduler_->AwaitingDestinationSize() == 0u);
     Fail("r");
     const auto cancelled = PlanOnce();
-    EXPECT_FALSE(cancelled.remote_decode.has_value());
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK_FALSE(cancelled.remote_decode.has_value());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
     Grant("r");
-    EXPECT_FALSE(PlanOnce().remote_decode.has_value());
+    CHECK_FALSE(PlanOnce().remote_decode.has_value());
 }
 
 // The cancellation retires while the final forward is still out: the pages
 // stay until its result lands, and a grant in between sends nothing.
-TEST_F(DeferredAllocationTest, CancellingDuringTheFinalForwardReleasesOnceItsResultLands) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.CancellingDuringTheFinalForwardReleasesOnceItsResultLands") {
     SubmitPrompt("r", 4);
-    ASSERT_EQ(FindForwardBatch(PlanOnce())->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(FindForwardBatch(PlanOnce())->request_ids == std::vector<std::string>{"r"});
     Fail("r");
-    EXPECT_TRUE(scheduler_->PdTransferPinned("r"));
+    CHECK(scheduler_->PdTransferPinned("r"));
     Grant("r");
-    EXPECT_FALSE(PlanOnce().remote_decode.has_value());
+    CHECK_FALSE(PlanOnce().remote_decode.has_value());
     SendForwardDone("r", {42});
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_FALSE(PlanOnce().remote_decode.has_value());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK_FALSE(PlanOnce().remote_decode.has_value());
 }
 
 // Once its KV is being sent, a cancelled prompt keeps its pages until the
 // transfer stopped, as under early allocation.
-TEST_F(DeferredAllocationTest, CancellingAGrantedPromptWaitsForItsTransferToStop) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.CancellingAGrantedPromptWaitsForItsTransferToStop") {
     SubmitPrompt("r", 4);
     PlanOnce();
     SendForwardDone("r", {42});
     Grant("r");
-    ASSERT_TRUE(PlanOnce().remote_decode.has_value());
+    REQUIRE(PlanOnce().remote_decode.has_value());
     const auto held = scheduler_->ActiveLcmBlocks();
     SendAbortEvent("r");
-    EXPECT_TRUE(scheduler_->PdTransferPinned("r"));
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), held);
+    CHECK(scheduler_->PdTransferPinned("r"));
+    CHECK(scheduler_->ActiveLcmBlocks() == held);
     SendTransferStopped("r");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
-TEST_F(DeferredAllocationTest, EarlyGrantIsRememberedWithoutSendingUncomputedKv) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.EarlyGrantIsRememberedWithoutSendingUncomputedKv") {
     SubmitPrompt("r", 6);
     Grant("r");
     Grant("r");
     const auto first = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(first)->input_lengths, std::vector<std::int32_t>{4});
-    EXPECT_FALSE(first.remote_decode.has_value());
+    REQUIRE(FindForwardBatch(first)->input_lengths == std::vector<std::int32_t>{4});
+    CHECK_FALSE(first.remote_decode.has_value());
     SendForwardDone("r");
     const auto last = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(last)->input_lengths, std::vector<std::int32_t>{2});
-    EXPECT_FALSE(last.remote_decode.has_value());
+    REQUIRE(FindForwardBatch(last)->input_lengths == std::vector<std::int32_t>{2});
+    CHECK_FALSE(last.remote_decode.has_value());
     SendForwardDone("r", {42});
-    EXPECT_EQ(scheduler_->AwaitingDestinationSize(), 0u);
+    CHECK(scheduler_->AwaitingDestinationSize() == 0u);
     const auto send = PlanOnce();
-    ASSERT_TRUE(send.remote_decode.has_value());
-    EXPECT_EQ(send.remote_decode->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(send.remote_decode.has_value());
+    CHECK(send.remote_decode->request_ids == std::vector<std::string>{"r"});
     Ack("r");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
-class DeferredAllocationFullPoolTest : public DeferredAllocationTest, public ::testing::WithParamInterface<bool> {
+class DeferredAllocationFullPoolTest : public DeferredAllocationTest, public scheduler_test::Parameter<bool> {
 protected:
     SchedulerConfig MakeConfig() override {
         auto cfg = DeferredAllocationTest::MakeConfig();
@@ -254,67 +265,72 @@ protected:
     }
 };
 
-TEST_P(DeferredAllocationFullPoolTest, GrantDrainsCompletedPromptAndUnblocksPartialPromptInAFullPool) {
+const auto kDeferredAllocationFullPoolTestCases =
+    scheduler_test::NumberedCases<DeferredAllocationFullPoolTest::ParamType>(std::array{false, true});
+
+PARAMETERIZED_TEST_CASE(DeferredAllocationFullPoolTest, GrantDrainsCompletedPromptAndUnblocksPartialPromptInAFullPool,
+                        "HistoryAndState") {
     SubmitPrompt("first", 4);
     SubmitPrompt("partial", 6, 100);
     const auto compute = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(compute)->request_ids, (std::vector<std::string>{"first", "partial"}));
-    EXPECT_EQ(FindForwardBatch(compute)->input_lengths, (std::vector<std::int32_t>{4, 4}));
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+    REQUIRE(FindForwardBatch(compute)->request_ids == (std::vector<std::string>{"first", "partial"}));
+    CHECK(FindForwardBatch(compute)->input_lengths == (std::vector<std::int32_t>{4, 4}));
+    CHECK(scheduler_->EmptyLcmBlocks() == 0);
     SendForwardDone("first", {42});
     SendForwardDone("partial");
     const auto ready = PlanOnce();
-    EXPECT_TRUE(FindForwardBatch(ready)->request_ids.empty());
+    CHECK(FindForwardBatch(ready)->request_ids.empty());
     Grant("first");
     const auto held = scheduler_->ActiveLcmBlocks();
     const auto send = PlanOnce();
-    ASSERT_TRUE(send.remote_decode.has_value());
-    EXPECT_EQ(send.remote_decode->request_ids, std::vector<std::string>{"first"});
-    EXPECT_TRUE(send.pages_to_zero.at("full_attention").empty());
-    EXPECT_LE(scheduler_->ActiveLcmBlocks(), held);
+    REQUIRE(send.remote_decode.has_value());
+    CHECK(send.remote_decode->request_ids == std::vector<std::string>{"first"});
+    CHECK(send.pages_to_zero.at("full_attention").empty());
+    CHECK(scheduler_->ActiveLcmBlocks() <= held);
     Ack("first");
     const auto resume = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(resume)->request_ids, std::vector<std::string>{"partial"});
-    EXPECT_EQ(FindForwardBatch(resume)->input_lengths, std::vector<std::int32_t>{2});
+    REQUIRE(FindForwardBatch(resume)->request_ids == std::vector<std::string>{"partial"});
+    CHECK(FindForwardBatch(resume)->input_lengths == std::vector<std::int32_t>{2});
     SendForwardDone("partial", {43});
     PlanOnce();
     Grant("partial");
-    ASSERT_TRUE(PlanOnce().remote_decode.has_value());
+    REQUIRE(PlanOnce().remote_decode.has_value());
     Ack("partial");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
-INSTANTIATE_TEST_SUITE_P(HistoryAndState, DeferredAllocationFullPoolTest, ::testing::Bool());
-
-TEST_F(DeferredAllocationTest, GrantDuringFinalForwardSendsAsSoonAsItsResultLands) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.GrantDuringFinalForwardSendsAsSoonAsItsResultLands") {
     SubmitPrompt("r", 4);
     PlanOnce();
     Grant("r");
-    EXPECT_FALSE(PlanOnce().remote_decode.has_value());
+    CHECK_FALSE(PlanOnce().remote_decode.has_value());
     SendForwardDone("r", {42});
     const auto send = PlanOnce();
-    ASSERT_TRUE(send.remote_decode.has_value());
-    EXPECT_EQ(send.remote_decode->decode_input_ids, std::vector<std::int32_t>{42});
+    REQUIRE(send.remote_decode.has_value());
+    CHECK(send.remote_decode->decode_input_ids == std::vector<std::int32_t>{42});
     Ack("r");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
-TEST_F(DeferredAllocationTest, DecodeFailureWhileAwaitingGrantReleasesAllSourceGroups) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.DecodeFailureWhileAwaitingGrantReleasesAllSourceGroups") {
     SubmitPrompt("r", 4);
     PlanOnce();
     SendForwardDone("r", {42});
     PlanOnce();
     Fail("r");
     const auto failed = PlanOnce();
-    EXPECT_FALSE(failed.remote_decode.has_value());
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK_FALSE(failed.remote_decode.has_value());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
 // Under early allocation the one event admits the prompt with its
 // destination allocated: its KV is sent as soon as it is computed, and the
 // destination's own event changes nothing. A config without a policy, as a
 // caller built before the policy existed sends it, is early.
-TEST_F(DeferredAllocationTest, EarlyPolicySendsWithoutASeparateDestinationGrant) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.EarlyPolicySendsWithoutASeparateDestinationGrant") {
     using Policy = SchedulerConfig::DecodeAllocationPolicy;
     for (const std::optional<Policy> policy : {std::optional{Policy::kEarly}, std::optional<Policy>{}}) {
         auto cfg = MakeConfig();
@@ -323,18 +339,19 @@ TEST_F(DeferredAllocationTest, EarlyPolicySendsWithoutASeparateDestinationGrant)
         const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
         early.SubmitRequests({RequestSpec{.request_id = "r", .tokens = {1, 2, 3, 4}, .max_new_tokens = 8}});
         early.Advance(ExecutionEvent{}.With(pd::DestinationReadyEvent{"r"}));
-        EXPECT_TRUE(FindForwardBatch(early.NextExecutionPlan(options))->request_ids.empty());
-        EXPECT_EQ(early.BootstrappingSize(), 1u);
+        CHECK(FindForwardBatch(early.NextExecutionPlan(options))->request_ids.empty());
+        CHECK(early.BootstrappingSize() == 1u);
         early.Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"r"}));
-        ASSERT_EQ(FindForwardBatch(early.NextExecutionPlan(options))->request_ids, std::vector<std::string>{"r"});
+        REQUIRE(FindForwardBatch(early.NextExecutionPlan(options))->request_ids == std::vector<std::string>{"r"});
         early.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r", .tokens = {42}}));
-        EXPECT_EQ(early.AwaitingDestinationSize(), 0u);
+        CHECK(early.AwaitingDestinationSize() == 0u);
         const auto send = early.NextExecutionPlan(options);
-        EXPECT_TRUE(send.remote_decode.has_value());
+        CHECK(send.remote_decode.has_value());
     }
 }
 
-TEST_F(DeferredAllocationTest, DecodeAllocatesWithoutWaitingForPrefillCompletion) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.DecodeAllocatesWithoutWaitingForPrefillCompletion") {
     auto cfg = MakeConfig();
     cfg.role = Role::kD;
     cfg.decode_allocation_policy.reset();
@@ -344,18 +361,19 @@ TEST_F(DeferredAllocationTest, DecodeAllocatesWithoutWaitingForPrefillCompletion
     decode.SubmitRequests({RequestSpec{.request_id = "r", .tokens = {1, 2, 3, 4}, .max_new_tokens = 8}});
     for (int i = 0; i < 3; ++i) {
         const auto plan = decode.NextExecutionPlan(options);
-        EXPECT_FALSE(plan.remote_prefill.has_value());
-        EXPECT_EQ(decode.ActiveLcmBlocks(), 0);
-        EXPECT_EQ(decode.BootstrappingSize(), 1u);
+        CHECK_FALSE(plan.remote_prefill.has_value());
+        CHECK(decode.ActiveLcmBlocks() == 0);
+        CHECK(decode.BootstrappingSize() == 1u);
     }
     decode.Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"r"}));
     const auto receive = decode.NextExecutionPlan(options);
-    ASSERT_TRUE(receive.remote_prefill.has_value());
-    EXPECT_GT(decode.ActiveLcmBlocks(), 0);
-    EXPECT_EQ(decode.RemotePrefillSize(), 1u);
+    REQUIRE(receive.remote_prefill.has_value());
+    CHECK(decode.ActiveLcmBlocks() > 0);
+    CHECK(decode.RemotePrefillSize() == 1u);
 }
 
-TEST_F(DeferredAllocationTest, DecodeAdmissionPressureDoesNotBlockPrefillComputation) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.DecodeAdmissionPressureDoesNotBlockPrefillComputation") {
     auto cfg = MakeConfig();
     cfg.role = Role::kD;
     cfg.decode_allocation_policy.reset();
@@ -368,37 +386,38 @@ TEST_F(DeferredAllocationTest, DecodeAdmissionPressureDoesNotBlockPrefillComputa
                            RequestSpec{.request_id = "later", .tokens = {101, 102, 103, 104}, .max_new_tokens = 8}});
     decode.Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"first"}).With(pd::BootstrappedEvent{"later"}));
     const auto first = decode.NextExecutionPlan(options);
-    ASSERT_TRUE(first.remote_prefill.has_value());
-    EXPECT_EQ(first.remote_prefill->request_ids, std::vector<std::string>{"first"});
-    EXPECT_FALSE(decode.NextExecutionPlan(options).remote_prefill.has_value());
-    EXPECT_EQ(decode.WaitingSize(), 1u);
+    REQUIRE(first.remote_prefill.has_value());
+    CHECK(first.remote_prefill->request_ids == std::vector<std::string>{"first"});
+    CHECK_FALSE(decode.NextExecutionPlan(options).remote_prefill.has_value());
+    CHECK(decode.WaitingSize() == 1u);
 
     SubmitPrompt("later", 4, 100);
-    ASSERT_EQ(FindForwardBatch(PlanOnce())->input_lengths, std::vector<std::int32_t>{4});
+    REQUIRE(FindForwardBatch(PlanOnce())->input_lengths == std::vector<std::int32_t>{4});
     SendForwardDone("later", {43});
-    EXPECT_EQ(scheduler_->AwaitingDestinationSize(), 1u);
-    EXPECT_FALSE(PlanOnce().remote_decode.has_value());
-    EXPECT_FALSE(decode.NextExecutionPlan(options).remote_prefill.has_value());
+    CHECK(scheduler_->AwaitingDestinationSize() == 1u);
+    CHECK_FALSE(PlanOnce().remote_decode.has_value());
+    CHECK_FALSE(decode.NextExecutionPlan(options).remote_prefill.has_value());
 
     decode.Advance(ExecutionEvent{}.With(pd::RemotePrefillDoneEvent{"first", 42}));
     decode.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "first"}));
     const auto later = decode.NextExecutionPlan(options);
-    ASSERT_TRUE(later.remote_prefill.has_value());
-    EXPECT_EQ(later.remote_prefill->request_ids, std::vector<std::string>{"later"});
+    REQUIRE(later.remote_prefill.has_value());
+    CHECK(later.remote_prefill->request_ids == std::vector<std::string>{"later"});
     Grant("later");
-    ASSERT_TRUE(PlanOnce().remote_decode.has_value());
+    REQUIRE(PlanOnce().remote_decode.has_value());
     Ack("later");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
-TEST_F(DeferredAllocationTest, AllocationPolicyIsForPrefillOnly) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.AllocationPolicyIsForPrefillOnly") {
     for (const auto role : {Role::kD, Role::kFused}) {
         auto cfg = MakeConfig();
         cfg.role = role;
         SetTestSnapshotPool(cfg);
-        EXPECT_THROW(Scheduler{WithHostPackingFromDevice(cfg)}, std::invalid_argument);
+        CHECK_THROWS_AS(Scheduler{WithHostPackingFromDevice(cfg)}, std::invalid_argument);
         cfg.decode_allocation_policy.reset();
-        EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(cfg)});
+        CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(cfg)});
     }
 }
 
@@ -486,7 +505,7 @@ protected:
             }
 
             const auto prefill_plan = prefill.NextExecutionPlan(options);
-            EXPECT_TRUE(prefill_plan.aborts.empty());
+            CHECK(prefill_plan.aborts.empty());
             const ForwardBatch& chunks = *FindForwardBatch(prefill_plan);
             for (std::size_t row = 0; row < chunks.request_ids.size(); ++row) {
                 const std::string& id = chunks.request_ids[row];
@@ -509,7 +528,7 @@ protected:
             for (std::size_t destination = 0; destination < decodes.size(); ++destination) {
                 Scheduler& decode = *decodes[destination];
                 const auto decode_plan = decode.NextExecutionPlan(options);
-                EXPECT_TRUE(decode_plan.aborts.empty());
+                CHECK(decode_plan.aborts.empty());
                 // A retraction's image and its restore land at once.
                 for (const CacheOperation& op : ExtractCacheOpsOfKind<SnapshotStoreBatch>(decode_plan)) {
                     for (const std::uint32_t op_id : std::get<SnapshotStoreBatch>(op).op_ids) {
@@ -537,10 +556,10 @@ protected:
         }
         if (finished.size() == prompts.size()) {
             prefill.NextExecutionPlan(options);
-            EXPECT_EQ(prefill.ActiveLcmBlocks(), 0);
+            CHECK(prefill.ActiveLcmBlocks() == 0);
             for (const auto& decode : decodes) {
                 decode->NextExecutionPlan(options);
-                EXPECT_EQ(decode->ActiveLcmBlocks(), 0);
+                CHECK(decode->ActiveLcmBlocks() == 0);
             }
         }
         return finished;
@@ -553,7 +572,8 @@ protected:
 // P cannot compute beside X, and never has the 11 pages X waits for: each
 // node waits for the other. If D learns of a prompt only once P holds all
 // its pages, D allocates only what P can send.
-TEST_F(PrefillDecodeOrderTest, TheConvoyCompletesWhenDecodeAllocatesOnlyPromptsWhosePagesPrefillHolds) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeOrderTest>,
+                 "PrefillDecodeOrderTest.TheConvoyCompletesWhenDecodeAllocatesOnlyPromptsWhosePagesPrefillHolds") {
     const std::vector<Prompt> prompts{
         {.id = "Z", .tokens = 8, .max_new_tokens = 10, .decode_rounds = 8, .arrival = 0, .destination = 0},
         {.id = "X", .tokens = 20, .max_new_tokens = 2, .decode_rounds = 1, .arrival = 3, .destination = 0},
@@ -566,20 +586,21 @@ TEST_F(PrefillDecodeOrderTest, TheConvoyCompletesWhenDecodeAllocatesOnlyPromptsW
                 .chunk_tokens = 64,
                 .yield_tokens = 0,
                 .notice = Notice::kPagesComplete};
-    EXPECT_EQ(Run(setup, prompts, 200).size(), prompts.size());
+    CHECK(Run(setup, prompts, 200).size() == prompts.size());
 
     setup.notice = Notice::kAtArrival;
     const auto stalled = Run(setup, prompts, 200);
-    EXPECT_TRUE(stalled.contains("Z"));
-    EXPECT_FALSE(stalled.contains("X"));
-    EXPECT_FALSE(stalled.contains("Y1"));
+    CHECK(stalled.contains("Z"));
+    CHECK_FALSE(stalled.contains("X"));
+    CHECK_FALSE(stalled.contains("Y1"));
 }
 
 // A long prompt of several chunks and short prompts P carries beside them.
 // If D may allocate at arrival, the long prompt's destination takes D's pool
 // while the short prompts, computed, fill P's: the long prompt's last chunk
 // and the short prompts' destinations wait for each other.
-TEST_F(PrefillDecodeOrderTest, ALongPromptAndCarriedShortPromptsComplete) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeOrderTest>,
+                 "PrefillDecodeOrderTest.ALongPromptAndCarriedShortPromptsComplete") {
     std::vector<Prompt> prompts{
         {.id = "Z", .tokens = 40, .max_new_tokens = 4, .decode_rounds = 2, .arrival = 0, .destination = 0}};
     for (int i = 0; i < 6; ++i) {
@@ -596,13 +617,13 @@ TEST_F(PrefillDecodeOrderTest, ALongPromptAndCarriedShortPromptsComplete) {
                 .chunk_tokens = 16,
                 .yield_tokens = 8,
                 .notice = Notice::kPagesComplete};
-    EXPECT_EQ(Run(setup, prompts, 200).size(), prompts.size());
+    CHECK(Run(setup, prompts, 200).size() == prompts.size());
 
     setup.notice = Notice::kAtArrival;
-    EXPECT_FALSE(Run(setup, prompts, 200).contains("Z"));
+    CHECK_FALSE(Run(setup, prompts, 200).contains("Z"));
 }
 
-TEST(MaxRemoteAdmissionsTest, DecodeAdmitsMultipleSubmittedRequestsUpToConfiguredLimit) {
+TEST_CASE("MaxRemoteAdmissionsTest.DecodeAdmitsMultipleSubmittedRequestsUpToConfiguredLimit") {
     auto base_cfg = [] {
         SchedulerConfig cfg{};
         cfg.role = Role::kD;
@@ -628,10 +649,10 @@ TEST(MaxRemoteAdmissionsTest, DecodeAdmitsMultipleSubmittedRequestsUpToConfigure
 
     SchedulerConfig bad_zero = base_cfg();
     bad_zero.max_remote_admissions_per_round = 0;
-    EXPECT_THROW(bad_zero.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(bad_zero.Validate(), std::invalid_argument);
     SchedulerConfig bad_role = base_cfg();
     bad_role.role = Role::kFused;
-    EXPECT_THROW(bad_role.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(bad_role.Validate(), std::invalid_argument);
 
     Scheduler scheduler{WithHostPackingFromDevice(base_cfg())};
     for (int i = 0; i < 4; ++i) {
@@ -646,12 +667,12 @@ TEST(MaxRemoteAdmissionsTest, DecodeAdmitsMultipleSubmittedRequestsUpToConfigure
 
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     const ExecutionPlan p1 = scheduler.NextExecutionPlan(options);
-    ASSERT_TRUE(p1.remote_prefill.has_value());
-    EXPECT_EQ(p1.remote_prefill->request_ids, (std::vector<std::string>{"r0", "r1", "r2"}));
+    REQUIRE(p1.remote_prefill.has_value());
+    CHECK(p1.remote_prefill->request_ids == (std::vector<std::string>{"r0", "r1", "r2"}));
 
     const ExecutionPlan p2 = scheduler.NextExecutionPlan(options);
-    ASSERT_TRUE(p2.remote_prefill.has_value());
-    EXPECT_EQ(p2.remote_prefill->request_ids, (std::vector<std::string>{"r3"}));
+    REQUIRE(p2.remote_prefill.has_value());
+    CHECK(p2.remote_prefill->request_ids == (std::vector<std::string>{"r3"}));
 }
 
 }  // namespace tokenspeed::test

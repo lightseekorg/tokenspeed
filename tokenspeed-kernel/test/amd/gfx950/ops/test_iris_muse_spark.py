@@ -962,6 +962,7 @@ def _muse_pull_warmup_worker(rank, world_size, device):
 
 def _muse_owned_packet_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+        gluon_rmsnorm_mxfp4_packet_gfx950,
         iris_pack_moe_inputs,
         iris_pull_allgather_moe_inputs,
     )
@@ -973,6 +974,9 @@ def _muse_owned_packet_worker(rank, world_size, device):
 
     state = _muse_state(rank, device, 8192, True)
     norm_weight = torch.linspace(-0.25, 0.25, 4096, device=device).bfloat16()
+
+    norm = (norm_weight, 1e-8, 1.0)
+    state.warmup_owned_rows(packet_norm=norm)
 
     def make_inputs(rows):
         local_rows = (rows + world_size - 1) // world_size
@@ -1014,18 +1018,18 @@ def _muse_owned_packet_worker(rank, world_size, device):
             branch, payload="bf16", exit_wait=True
         )
         retained = state.all_gather_owned_rows(reduced, rows, True, exit_wait=True)
-        quantized = rmsnorm_mxfp4_quant(local, norm_weight, 1e-8, 1.0)
         # Pull peers may still read scratch when this rank starts packet packing.
         generic = state.all_reduce.acquire_outputs(((129, 8192),))[0]
         generic.copy_(branch[:1])
         generic_output = state.reduce_outputs((generic,))[0]
         packed_result = state.gather_owned_moe_inputs(
-            quantized,
+            local,
             ids,
             weights,
             rows,
             valid_rows,
             exit_wait=True,
+            packet_norm=norm,
         )
         bf16_result = state.gather_owned_moe_inputs(
             local,
@@ -1034,15 +1038,30 @@ def _muse_owned_packet_worker(rank, world_size, device):
             rows,
             valid_rows,
             exit_wait=True,
+            packet_norm=None,
         )
+        packets = [packed_result]
+        if state.can_skip_owned_exit_waits(rows):
+            packets.append(
+                state.gather_owned_moe_inputs(
+                    local,
+                    ids,
+                    weights,
+                    rows,
+                    valid_rows,
+                    exit_wait=False,
+                    packet_norm=norm,
+                )
+            )
         generic_snapshot = generic_output.clone()
-        # The next scatter overwrites packet staging before outputs are checked.
+        # The next scatter's entry closes the direct packet before its reuse.
         state.reduce_scatter_owned_rows(branch, payload="bf16", exit_wait=True)
-        return retained, packed_result, bf16_result, generic_snapshot
+        return retained, packets, bf16_result, generic_snapshot
 
-    for item in inputs:
-        update(item, 0)
-        one(item)
+    with assert_no_triton_compile(gluon_rmsnorm_mxfp4_packet_gfx950):
+        for item in inputs:
+            update(item, 0)
+            one(item)
     state.row_gather_flags.fill_(2**32 - 2)
     state.row_scatter_flags.fill_(2**32 - 2)
     torch.cuda.synchronize()
@@ -1057,7 +1076,7 @@ def _muse_owned_packet_worker(rank, world_size, device):
         graph.replay()
         for item, result, reference in zip(inputs, outputs, expected):
             rows = item[0]
-            retained, packed_result, bf16_result, generic = result
+            retained, packets, bf16_result, generic = result
             full, full_ids, full_weights = reference
             torch.testing.assert_close(
                 generic,
@@ -1073,16 +1092,18 @@ def _muse_owned_packet_worker(rank, world_size, device):
             valid_scale_mask = swizzle_cdna4_mxfp4_scale(
                 torch.ones((rows, 128), device=device, dtype=torch.uint8)
             )[0].bool()
-            actual_packed, actual_scales = packed_result[0]
-            torch.testing.assert_close(actual_packed, expected_packed, atol=0, rtol=0)
-            torch.testing.assert_close(
-                actual_scales[valid_scale_mask],
-                expected_scales[valid_scale_mask],
-                atol=0,
-                rtol=0,
-            )
+            for (actual_packed, actual_scales), _, _ in packets:
+                torch.testing.assert_close(
+                    actual_packed, expected_packed, atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    actual_scales[valid_scale_mask],
+                    expected_scales[valid_scale_mask],
+                    atol=0,
+                    rtol=0,
+                )
             torch.testing.assert_close(bf16_result[0], full, atol=0, rtol=0)
-            for _, actual_ids, actual_weights in (packed_result, bf16_result):
+            for _, actual_ids, actual_weights in (*packets, bf16_result):
                 assert actual_ids.is_contiguous() and actual_weights.is_contiguous()
                 torch.testing.assert_close(actual_ids, full_ids, atol=0, rtol=0)
                 torch.testing.assert_close(actual_weights, full_weights, atol=0, rtol=0)
@@ -1094,10 +1115,15 @@ def _muse_owned_packet_worker(rank, world_size, device):
                 atol=0,
                 rtol=0,
             )
-    with assert_no_triton_compile(iris_pack_moe_inputs, iris_pull_allgather_moe_inputs):
-        item = make_inputs(2049)
-        update(item, 7)
-        one(item)
+    with assert_no_triton_compile(
+        iris_pack_moe_inputs,
+        iris_pull_allgather_moe_inputs,
+        gluon_rmsnorm_mxfp4_packet_gfx950,
+    ):
+        for rows in (2048, 2049):
+            item = make_inputs(rows)
+            update(item, 7)
+            one(item)
     torch.cuda.synchronize()
 
 
@@ -1190,7 +1216,7 @@ def _muse_owned_fused_rmsnorm_mxfp4_topk_worker(rank, world_size, device):
     for item in inputs:
         update(item, 0)
         one(item)
-    state.warmup_owned_exit_free()
+    state.warmup_owned_rows(packet_norm=None)
     state.row_gather_flags.fill_(2**32 - 2)
     torch.cuda.synchronize()
     dist.barrier()
@@ -2927,7 +2953,13 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             ids_in = torch.zeros((local_reg, 8), dtype=torch.int32, device=device)
             w_in = torch.full((local_reg, 8), 0.125, dtype=torch.float32, device=device)
             state.gather_owned_moe_inputs(
-                x_in, ids_in, w_in, reg_rows, local_reg, exit_wait=False
+                x_in,
+                ids_in,
+                w_in,
+                reg_rows,
+                local_reg,
+                exit_wait=False,
+                packet_norm=None,
             )
             reg_routes = torch.randn(
                 (reg_rows * 8, 4096), dtype=torch.bfloat16, device=device
@@ -5247,7 +5279,13 @@ def _muse_intermediate_exchange_worker(rank, world_size, device):
     results = []
     for exit_wait in (True, False):
         moe_rows, _, _ = state.gather_owned_moe_inputs(
-            moe_input, moe_ids, moe_scores, rows, valid, exit_wait=exit_wait
+            moe_input,
+            moe_ids,
+            moe_scores,
+            rows,
+            valid,
+            exit_wait=exit_wait,
+            packet_norm=None,
         )
         columns = fill(rows, routes, 31 * rank + 5)
         full, full_scales = state.gather_expert_intermediate(routes, rows)
@@ -5405,7 +5443,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
     assert not state.can_skip_owned_exit_waits(640)
     # As serving startup does: the eager exit-free layers below then compile
     # no collective variant on the forward thread.
-    state.warmup_owned_exit_free()
+    state.warmup_owned_rows(packet_norm=None)
     nan = float("nan")
     generator = torch.Generator(device=device).manual_seed(11)
     post_weight = torch.randn(8192, device=device, generator=generator).bfloat16() * 0.1
@@ -5533,6 +5571,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
                 rows,
                 valid_rows,
                 exit_wait=exit_wait,
+                packet_norm=None,
             )
             # The attention source, closed by the MoE-input gather's entry.
             producer[: rows * 8192].fill_(nan)
@@ -5700,6 +5739,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
         192,
         valid_rows,
         exit_wait=False,
+        packet_norm=None,
     )
     with pytest.raises(RuntimeError, match="skipped its exit wait"):
         state.acquire_owned_post_expert_output(192, 8192)
@@ -5711,6 +5751,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
             192,
             valid_rows,
             exit_wait=True,
+            packet_norm=None,
         )
     with pytest.raises(ValueError, match="without its exit wait"):
         state.all_gather_owned_rows(
@@ -5994,7 +6035,7 @@ def _muse_owned_mlp_boundary_allgather_worker(
         over_rows,
     )
 
-    state.warmup_owned_exit_free()
+    state.warmup_owned_rows(packet_norm=None)
 
     def make_case(rows: int):
         local_rows = (rows + world_size - 1) // world_size
@@ -6128,7 +6169,7 @@ def _muse_owned_layer_fusions_worker(
       then a final layer without a next input norm and its waiting gather.
     - Short prefills with exit waits: both fused up to 64 rows a rank, only the
       MoE input gather up to 128 rows a rank, and neither above that.
-    - No compilation after warmup_owned_exit_free() at any row count.
+    - No compilation after warmup_owned_rows() at any row count.
     - The exact valid_rows check, epoch wrap and rank skew.
     """
     from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
@@ -6190,7 +6231,7 @@ def _muse_owned_layer_fusions_worker(
         )
 
     # 2. Startup warmup compiles both exit-wait variants of both kernels.
-    state.warmup_owned_exit_free()
+    state.warmup_owned_rows(packet_norm=(moe_norm_w, 1e-6, 1.0))
 
     def make_inputs(rows: int):
         local_rows = (rows + world_size - 1) // world_size
@@ -6334,7 +6375,6 @@ def _muse_owned_layer_fusions_worker(
                     exit_wait=True,
                 )
             else:
-                q_loc = rmsnorm_mxfp4_quant(item["moe_in"], moe_norm_w, 1e-6, 1.0)
                 w_loc, ids_loc = moe_topk(
                     router_logits=item["logits"],
                     top_k=topk,
@@ -6353,7 +6393,13 @@ def _muse_owned_layer_fusions_worker(
                     bias_space="score",
                 )
                 gathered = state.gather_owned_moe_inputs(
-                    q_loc, ids_loc, w_loc, rows, item["valid_rows"], exit_wait=True
+                    item["moe_in"],
+                    ids_loc,
+                    w_loc,
+                    rows,
+                    item["valid_rows"],
+                    exit_wait=True,
+                    packet_norm=(moe_norm_w, 1e-6, 1.0),
                 )
             check_gather(gathered, ref_gather(full_moe, full_logits, rows))
 

@@ -24,12 +24,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.attention.prologue import (
+    fp8_projection_prologue,
+    fp8_projection_prologue_folds,
+)
 from tokenspeed_kernel.ops.gemm import (
     fp32_router_gemv_counters,
     fp32_router_gemv_execute,
@@ -1353,6 +1358,7 @@ class MuseSparkAttention(nn.Module):
                 return self._project_owned_heads(output, owner_gate, owned_global_rows)
             gated = False
         else:
+            fused = None
             if gathered:
                 owned = self.owned_projections
                 qkv_gate = owned.gather_mm(
@@ -1376,6 +1382,9 @@ class MuseSparkAttention(nn.Module):
                         payload=_collective_payload(ctx.forward_mode),
                         gate=not heads_to_owners,
                     )
+                    if is_warming_up():
+                        # Smaller decodes own no rows and take the merged launch.
+                        self._fp8_projection_prologue(qkv_gate, None, positions, ctx)
                     if heads_to_owners:
                         q, k, v = qkv_gate.split(
                             (self.q_size, self.kv_size, self.kv_size), dim=-1
@@ -1403,14 +1412,22 @@ class MuseSparkAttention(nn.Module):
             elif normalized.shape[0] == 0:
                 return normalized.new_empty((0, self.hidden_size)), None, 1
             else:
-                qkv_gate = (
-                    self.qkv_proj.forward_rows(normalized, normalized_fp8)
-                    if _fp8_projections(ctx.forward_mode)
-                    else self.qkv_proj(normalized)[0]
+                fused = self._fp8_projection_prologue(
+                    normalized, normalized_fp8, positions, ctx
                 )
-            q, k, v, output_gate = qkv_gate.split(
-                (self.q_size, self.kv_size, self.kv_size, self.q_size), dim=-1
-            )
+                if fused is None:
+                    qkv_gate = (
+                        self.qkv_proj.forward_rows(normalized, normalized_fp8)
+                        if _fp8_projections(ctx.forward_mode)
+                        else self.qkv_proj(normalized)[0]
+                    )
+            if fused is not None:
+                # K/V are in the cache and the query is prepared.
+                (q, output_gate), k, v = fused, None, None
+            else:
+                q, k, v, output_gate = qkv_gate.split(
+                    (self.q_size, self.kv_size, self.kv_size, self.q_size), dim=-1
+                )
             # Attention gates its own output (in the decode kernel's store
             # where it can); a single row keeps it for the output GEMV below.
             gated = q.shape[0] > 1
@@ -1471,6 +1488,73 @@ class MuseSparkAttention(nn.Module):
             # No QKVG exchange ran (all rows projected here): gated already.
             return self._project_owned_heads(output, None, heads_to_owners_rows)
         return self._project(output)
+
+    def _fp8_projection_prologue(
+        self,
+        normalized: torch.Tensor,
+        normalized_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Decode rows' FP8 projection and prologue in two launches: the prepared
+        query and the output gate, with K/V written. None where the regular
+        projection and prologue run."""
+        rows = normalized.shape[0]
+        projection = self.qkv_proj.dense_fp8
+        # The fused launch replaces the FP8 GEMM and the GQA prologue, so a
+        # numerics policy or an override of either keeps them apart.
+        if (
+            not ctx.forward_mode.is_decode()
+            or not _fp8_projections(ctx.forward_mode)
+            or projection.weight is None
+            or _gemm_dispatch_required()
+            or resolve_kernel_override("attention", "gqa_prologue", None) is not None
+        ):
+            return None
+        serves = projection.applies(rows)
+        if rows == 0 or not (serves or is_warming_up()):
+            return None
+        request = self.attn.prologue_request(normalized, positions, ctx)
+        if not serves:
+            # A startup decode outside the window may be the only one before
+            # serving, so it compiles the window's binaries without running
+            # them. Nothing reads the stand-in rows, slots or positions.
+            rows = projection.max_rows
+            normalized_fp8 = (
+                normalized.new_empty(
+                    (rows, self.hidden_size), dtype=torch.float8_e4m3fn
+                ),
+                normalized.new_empty((rows,), dtype=torch.float32),
+            )
+            cache, rotary = request["cache"], request["rotary"]
+            request["cache"] = replace(cache, slots=cache.slots.new_empty(rows))
+            if rotary is not None:
+                request["rotary"] = replace(
+                    rotary,
+                    positions=rotary.positions.new_empty(
+                        (*rotary.positions.shape[:-1], rows)
+                    ),
+                )
+        if not fp8_projection_prologue_folds(
+            rows, projection.weight, **request, solution=None, override=None
+        ):
+            return None
+        codes, scales = (
+            normalized_fp8
+            if normalized_fp8 is not None
+            else _quantize_rows_fp8(normalized)
+        )
+        prepared = fp8_projection_prologue(
+            codes,
+            scales,
+            projection.weight,
+            projection.scale,
+            **request,
+            solution=None,
+            override=None,
+            compile_only=not serves,
+        )
+        return prepared if serves else None
 
     def _project_owned_heads(
         self, heads: torch.Tensor, gate: torch.Tensor | None, rows: int
@@ -2054,6 +2138,7 @@ class MuseSparkMoE(nn.Module):
             raise ValueError("Muse Spark runs Gluon Petit only under attention DP")
         # The fused decode router reuses the selected backend's per-layer metadata.
         self.prepared_routing: dict[int, _PreparedExpertRouting | None] = {}
+        self.expert_return: tuple[int, torch.cuda.Stream] | None = None
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -2299,6 +2384,7 @@ class MuseSparkMoE(nn.Module):
         *,
         payload: str,
         exit_wait: bool,
+        return_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         """Run the experts and complete sharded routes before normalization.
 
@@ -2327,6 +2413,33 @@ class MuseSparkMoE(nn.Module):
             deferred_out = self._acquire_route_destination(
                 topk_ids.shape[0], owned_rows
             )
+        split = None
+        if (
+            return_stream is not None
+            and owned_rows
+            and iris is not None
+            and payload == "bf16"
+            and exit_wait
+            and isinstance(compressed, tuple)
+            and prepared is None
+            and norm_weight is not None
+            and num_global_tokens == topk_ids.shape[0]
+        ):
+            norm = self.post_expert_norm
+            split = iris.split_routed_sum(
+                topk_weights,
+                norm_weight,
+                norm.eps,
+                norm.weight_offset,
+                return_stream,
+                compile_only=False,
+            )
+        if (
+            return_stream is not None
+            and split is None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError("cannot prepare the agreed split expert return")
         gemm2_out, _, expanded_idx = self.experts(
             hidden_states=compressed,
             topk_output=StandardTopKOutput(topk_weights, topk_ids, router_logits),
@@ -2334,7 +2447,7 @@ class MuseSparkMoE(nn.Module):
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=False,
             x_quantized=compressed_quantized,
-            routing_prepared=prepared,
+            routing_prepared=split if split is not None else prepared,
             deferred_out=deferred_out,
             routing_staged=False,
         )
@@ -2342,6 +2455,12 @@ class MuseSparkMoE(nn.Module):
             assert gemm2_out.data_ptr() == deferred_out.data_ptr()
         if prepared is None:
             self._prepare_routing(compressed_quantized, topk_ids, topk_weights)
+        if split is not None:
+            if split.output is None:
+                raise RuntimeError(
+                    "the expert layout changed after ranks agreed on a split"
+                )
+            return split.output
         # Map-less routes are in token order with every row defined.
         if expanded_idx is None:
             gemm2_out = gemm2_out.view(*topk_ids.shape, norm_weight.shape[0])
@@ -2670,6 +2789,16 @@ class MuseSparkMoE(nn.Module):
             bias_space="score",
         )
 
+    def _owned_packet_norm(self) -> tuple[torch.Tensor, float, float] | None:
+        """Select the packet producer when top-k runs separately."""
+        if (
+            self.expert_quant_kind == "mxfp4"
+            and self.experts.supports_prequantized_input
+        ):
+            norm = self.pre_expert_norm
+            return norm.weight, norm.eps, norm.weight_offset
+        return None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2682,6 +2811,7 @@ class MuseSparkMoE(nn.Module):
         payload: str,
         exit_wait: bool,
         decode: bool,
+        return_stream: torch.cuda.Stream | None = None,
     ) -> tuple[torch.Tensor, int | None]:
         """Route BF16 ``hidden_states`` (router reads the FP32 ``router_input``) through the experts.
 
@@ -2702,6 +2832,7 @@ class MuseSparkMoE(nn.Module):
                 max_num_tokens_per_gpu,
                 owned_global_rows,
             )
+        packet_norm = None
         routed = (
             self._route_and_quantize_inputs(hidden_states, router_input, decode)
             if owned_global_rows is None
@@ -2750,20 +2881,13 @@ class MuseSparkMoE(nn.Module):
                         # One launch normalizes, quantizes, selects the experts
                         # and gathers the rows after the router.
                         fused_owned_gather = True
-                        compressed_quantized = None
-                    elif (
-                        self.expert_quant_kind == "mxfp4"
-                        and self.experts.supports_prequantized_input
-                    ):
-                        compressed_quantized = rmsnorm_mxfp4_quant(
-                            compressed,
-                            norm_weight,
-                            self.pre_expert_norm.eps,
-                            self.pre_expert_norm.weight_offset,
-                        )
                     else:
-                        compressed = self.pre_expert_norm(compressed, compressed.dtype)
-                        compressed_quantized = None
+                        packet_norm = self._owned_packet_norm()
+                        if packet_norm is None:
+                            compressed = self.pre_expert_norm(
+                                compressed, compressed.dtype
+                            )
+                    compressed_quantized = None
                 elif (
                     self.expert_quant_kind == "mxfp4"
                     and self.experts.supports_prequantized_input
@@ -2841,20 +2965,15 @@ class MuseSparkMoE(nn.Module):
                     )
                 )
             else:
-                expert_input = (
-                    compressed_quantized
-                    if compressed_quantized is not None
-                    else compressed
-                )
                 compressed, topk_ids, topk_weights = iris.gather_owned_moe_inputs(
-                    expert_input,
+                    compressed,
                     topk_ids,
                     topk_weights,
                     owned_global_rows,
                     valid_rows,
                     exit_wait=exit_wait,
+                    packet_norm=packet_norm,
                 )
-            compressed_quantized = None
             router_logits = None
         combined = self._experts_combined(
             (
@@ -2870,6 +2989,7 @@ class MuseSparkMoE(nn.Module):
             max_num_tokens_per_gpu,
             prepared,
             owned_global_rows is not None,
+            return_stream=return_stream,
             payload=payload,
             exit_wait=exit_wait,
         )
@@ -3435,6 +3555,20 @@ class MuseSparkDecoderLayer(nn.Module):
                 max_num_tokens_per_gpu,
                 owned_global_rows,
                 project=not project_in_boundary,
+                return_stream=(
+                    self.mlp.expert_return[1]
+                    if self.mlp.expert_return is not None
+                    and num_global_tokens
+                    == owned_global_rows
+                    == ctx.input_num_tokens
+                    == self.mlp.expert_return[0]
+                    and not ctx.is_prefill_graph_dummy
+                    and not is_warming_up()
+                    and ctx.forward_mode.is_extend()
+                    and not get_is_cuda_graph_phase()
+                    and not get_is_capture_mode()
+                    else None
+                ),
                 payload=_collective_payload(ctx.forward_mode),
                 exit_wait=exit_wait,
                 decode=ctx.forward_mode.is_decode(),
@@ -4154,6 +4288,65 @@ def shard_expert_projection(
     return loaded_weight.narrow(dim, tp_rank * width, width)
 
 
+def _prepare_expert_return(
+    layers: nn.ModuleList, iris: MuseIrisState, group: tuple[int, ...], rows: int
+) -> None:
+    """Warm a full prefill chunk and agree on each layer before any peer waits."""
+    device = iris.all_reduce.device
+    stream = torch.cuda.Stream(device=device, priority=-1)
+    scores = torch.full((rows, 8), 0.125, device=device, dtype=torch.float32)
+    ids = (
+        torch.arange(rows * 8, device=device, dtype=torch.int32)
+        .remainder_(256)
+        .view(rows, 8)
+    )
+    codes = torch.zeros((rows, 2048), device=device, dtype=torch.uint8)
+    scales = torch.full((rows // 32, 4096), 127, device=device, dtype=torch.uint8).T
+    eligible = []
+    for layer in layers:
+        mlp = layer.mlp
+        experts = mlp.experts
+        norm = mlp.post_expert_norm
+        can_split = experts.plan.get("can_split_expert_return")
+        split = None
+        if (
+            mlp.expert_quant_kind == "mxfp4"
+            and norm.weight is not None
+            and can_split is not None
+            and experts._weights_processed
+            and can_split(experts)
+        ):
+            split = iris.split_routed_sum(
+                scores,
+                norm.weight,
+                norm.eps,
+                norm.weight_offset,
+                stream,
+                compile_only=True,
+            )
+            if split is not None:
+                experts(
+                    hidden_states=(codes, scales),
+                    topk_output=StandardTopKOutput(scores, ids, None),
+                    num_global_tokens=rows,
+                    max_num_tokens_per_gpu=rows // 4,
+                    do_finalize=False,
+                    routing_prepared=split,
+                    routing_staged=False,
+                )
+        eligible.append(split is not None and split.output is not None)
+
+    # A decline on any rank keeps that layer on the original single pull.
+    mask = torch.tensor(eligible, device="cpu", dtype=torch.int32)
+    dist.all_reduce(
+        mask,
+        op=dist.ReduceOp.MIN,
+        group=process_group_manager.get_process_group("gloo", group),
+    )
+    for layer, active in zip(layers, mask.tolist(), strict=True):
+        layer.mlp.expert_return = (rows, stream) if active else None
+
+
 def _iris_unprepared(mapping: Mapping, backend, group) -> str | None:
     """Why Muse's Iris collectives cannot be prepared for ``group`` on
     ``backend``, or None when they can."""
@@ -4439,6 +4632,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         # few rows (MuseSparkMoE's gather, RMSNorm and top-k path); compile
         # that launch for every row count it serves, once a weight shape.
         router_mm_shapes = set()
+        packet_norm = None
         for layer in self.model.layers:
             mlp = layer.mlp
             projection = mlp.pre_expert_proj
@@ -4448,6 +4642,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 or projection.workspace is None
             ):
                 continue
+            if packet_norm is None:
+                packet_norm = mlp._owned_packet_norm()
             weight = projection._local_weight()
             shape = (
                 tuple(mlp.gate.weight.shape),
@@ -4478,10 +4674,20 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             for projection in (layer.mlp.pre_expert_proj, layer.mlp.post_expert_proj):
                 if isinstance(projection, _MuseGatheredLinear):
                     projection.iris_state = state
+        if (
+            mapping.attn.tp_size == mapping.moe.ep_size == 4
+            and mapping.moe.tp_size == 1
+            and global_server_args_dict["disable_prefill_graph"]
+            and global_server_args_dict["prefill_collective_payload"] == "bf16"
+            and mapping.pp_size == 1
+            and owned_rows == global_server_args_dict["chunked_prefill_size"]
+            and owned_rows in (16384, 24576)
+        ):
+            _prepare_expert_return(self.model.layers, state, group, owned_rows)
+        state.warmup_owned_rows(packet_norm=packet_norm)
         if state.can_skip_owned_exit_waits(MUSE_OWNED_ROWS_MIN_TOKENS):
             # Only decode layers in the owned-row window skip their exit
             # waits, and decode capture may not reach that window.
-            state.warmup_owned_exit_free()
             layers = self.model.layers
             _warm_exit_free_boundaries(
                 [
@@ -4788,6 +4994,10 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             # Its FP8 weight copies are made once, after loading.
             raise RuntimeError("live weight updates do not support --dense-fp8-small-m")
         super().begin_weight_update()
+        # The ranks agreed on the old weight aliases. Return to one pull
+        # until communication preparation checks the replacement banks.
+        for layer in self.model.layers:
+            layer.mlp.expert_return = None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())

@@ -164,6 +164,9 @@ class Eagle4(Eagle):
             max_bs,
             self.device,
             slides="sliding_attention" in layer_types,
+            allocation_region=functools.partial(
+                self.memory_saver_adapter.named_region, "runtime_states"
+            ),
         )
 
     @override

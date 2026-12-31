@@ -300,6 +300,25 @@ def try_verify_softmax(
     )
 
 
+def verify_softmax_deferred_supports(logits: torch.Tensor) -> bool:
+    """Return whether ``try_verify_softmax_deferred`` accepts ``logits``.
+
+    Args:
+        logits: Verify logits tensor to inspect.
+
+    Returns:
+        True when ``logits`` is a contiguous 2D CUDA FP16/BF16/FP32 tensor
+        with vocabulary width at least ``_IN_PLACE_VERIFY_MIN_VOCAB``.
+    """
+    return (
+        logits.is_cuda
+        and logits.ndim == 2
+        and logits.is_contiguous()
+        and logits.shape[1] >= _IN_PLACE_VERIFY_MIN_VOCAB
+        and logits.dtype in _SUPPORTED_SOFTMAX_DTYPES
+    )
+
+
 def try_verify_softmax_deferred(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
@@ -325,13 +344,7 @@ def try_verify_softmax_deferred(
         descriptors for uncut and greedy rows, or ``None`` when the regular
         materialized path is required.
     """
-    if (
-        not logits.is_cuda
-        or logits.ndim != 2
-        or not logits.is_contiguous()
-        or logits.shape[1] < _IN_PLACE_VERIFY_MIN_VOCAB
-        or logits.dtype not in _SUPPORTED_SOFTMAX_DTYPES
-    ):
+    if not verify_softmax_deferred_supports(logits):
         return None
     kernel = select_kernel(
         "sampling",
@@ -361,4 +374,5 @@ __all__ = [
     "top_p_renorm_probs",
     "try_verify_softmax",
     "try_verify_softmax_deferred",
+    "verify_softmax_deferred_supports",
 ]

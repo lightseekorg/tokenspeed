@@ -20,7 +20,7 @@
 
 """``--decode-monokernel`` at launch: a model without decode monokernels fails
 startup instead of serving without them, and a model with them reads the
-switch from its config; GLM-5.3-Flash's launches also learn from it how many
+switch from its config; the GLM-5.3 launches also learn from it how many
 tokens a request each decode step carries. CPU only."""
 
 from __future__ import annotations
@@ -208,3 +208,27 @@ def test_glm53_flash_verify_launches_take_the_draft_tokens(tmp_path) -> None:
     tokens = model_config(args).hf_text_config.decode_tokens_per_request
     assert tokens == 6
     assert served_rows(tokens) == (6, 12)
+
+
+def test_glm5_verify_launches_take_the_draft_tokens(tmp_path) -> None:
+    """GLM-5.3's config is a Transformers one: ModelConfig hands it the switch
+    and a step's rows a request, too. With one row a request instead, a verify
+    step's rows would not wait for each other's keys."""
+    config = {
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "model_type": "glm_moe_dsa",
+        "torch_dtype": "bfloat16",
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = server_args(
+        tmp_path,
+        decode_monokernel=True,
+        speculative_algorithm="MTP",
+        draft_model_path_use_base=True,
+        speculative_num_steps=3,
+        speculative_num_draft_tokens=4,
+        speculative_eagle_topk=1,
+    )
+    text_config = model_config(args).hf_text_config
+    assert text_config.decode_monokernel
+    assert text_config.decode_tokens_per_request == 4
