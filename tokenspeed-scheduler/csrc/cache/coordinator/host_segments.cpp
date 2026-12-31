@@ -361,35 +361,6 @@ struct HostCopyCursor::State {
 
     void EnableLivePinChecks() noexcept { live_pin_checks_ = true; }
 
-    void NotifyUnpinned(std::uint32_t group_id, CacheBlockLocation location) {
-        if (!disk_pool_ || !host_pool_ || seen_.contains(location)) {
-            return;
-        }
-        if (stage_ == Stage::kDone) {
-            stage_ = Stage::kDiskClean;
-        }
-        const CacheGroup& group = store_.Groups()[group_id];
-        const auto key = group.Index().KeyOf(*host_pool_, location);
-        if (!key) {
-            return;
-        }
-        const auto entry = group.Index().Inspect(*host_pool_, *key);
-        if (!entry || entry->pinned || !entry->has_disk_peer) {
-            return;
-        }
-        if (!in_disk_clean_unlocked_.insert(entry->location)) {
-            return;
-        }
-        const std::int32_t pos = entry->metadata.eviction.logical_block_index;
-        disk_clean_unlocked_.push_back(HostCopyVictim{
-            .epoch = entry->metadata.eviction.last_access_epoch,
-            .members = {{group.Id(), entry->location}},
-            .slru_tier = entry->metadata.eviction.slru_tier,
-            .position_rank = (use_slru_ && !store_.GroupIsState(group_id) && pos >= 0) ? -pos : 0,
-        });
-        std::ranges::push_heap(disk_clean_unlocked_, HostCopyAfter);
-    }
-
     std::size_t ScannedDiskCleanCandidates() const noexcept { return scanned_disk_clean_candidates_; }
 
     std::optional<HostCopyVictim> Next() {
@@ -447,6 +418,7 @@ struct HostCopyCursor::State {
                 }
                 case Stage::kDiskClean: {
                     if (auto victim = nextDiskCleanVictim()) {
+                        victim->is_disk_clean = true;
                         recordVictimTaken(*victim);
                         return victim;
                     }
@@ -947,12 +919,6 @@ std::optional<HostCopyVictim> HostCopyCursor::Next() {
 void HostCopyCursor::NotifyTaken(std::uint32_t group_id, CacheBlockLocation location) {
     if (state_) {
         state_->NotifyTaken(group_id, location);
-    }
-}
-
-void HostCopyCursor::NotifyUnpinned(std::uint32_t group_id, CacheBlockLocation location) {
-    if (state_) {
-        state_->NotifyUnpinned(group_id, location);
     }
 }
 
@@ -2053,57 +2019,109 @@ HostCache::HostPlacementPlan HostCache::planPureKvSlruHostSegments(std::span<con
         return leaf;
     };
 
+    // Device-covered Host leaf queue (`kCoveredByDevice`, `duplicate`), shared
+    // across Stage 1 and parents exposed in Stages 2–4 so newly exposed
+    // Device-complete parents always precede Disk-clean and dirty leaves.
+    struct DeviceCoveredLeaf {
+        const BoundaryTree::Node* node{nullptr};
+        std::uint64_t inv_device_epoch{0};
+        std::int32_t boundary_tokens{0};
+        CacheBlockLocation first_location;
+    };
+    const auto dev_after = [](const DeviceCoveredLeaf& lhs, const DeviceCoveredLeaf& rhs) {
+        return std::tuple{lhs.inv_device_epoch, -lhs.boundary_tokens, lhs.first_location.lcm_block_id,
+                          lhs.first_location.slot_index} > std::tuple{rhs.inv_device_epoch, -rhs.boundary_tokens,
+                                                                      rhs.first_location.lcm_block_id,
+                                                                      rhs.first_location.slot_index};
+    };
+    std::priority_queue<DeviceCoveredLeaf, std::pmr::vector<DeviceCoveredLeaf>, decltype(dev_after)> device_covered_pq{
+        dev_after, std::pmr::vector<DeviceCoveredLeaf>{&scratch}};
+    FlatHashSet<const BoundaryTree::Node*> seen_device_leaves{&scratch};
+    const auto try_enqueue_device_covered = [&](const BoundaryTree::Node* node) -> bool {
+        if (node == nullptr || !node->OnHost() || !node->OnDevice() || pages_taken.contains(node)) {
+            return false;
+        }
+        if (store_.DeviceBoundaryResidency(CacheKey{.content_hash = node->hash}, node->tail_tokens) !=
+            CacheStore::BoundaryResidency::kComplete) {
+            return false;
+        }
+        if (!seen_device_leaves.insert(node)) {
+            return true;
+        }
+        std::uint64_t dev_epoch = 0;
+        std::optional<CacheBlockLocation> first_host_loc;
+        store_.ForEachClosedBoundaryKey(*node, [&](std::size_t g, const CacheKey& key) {
+            if (const auto dev = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key)) {
+                dev_epoch = std::max(dev_epoch, dev->metadata.eviction.last_access_epoch);
+            }
+            if (!first_host_loc) {
+                if (const auto host = store_.Groups()[g].Index().Inspect(*host_pool, key)) {
+                    if (!taken.contains(host->location)) {
+                        first_host_loc = host->location;
+                    }
+                }
+            }
+        });
+        if (!first_host_loc) {
+            return false;
+        }
+        device_covered_pq.push(DeviceCoveredLeaf{
+            .node = node,
+            .inv_device_epoch = ~dev_epoch,
+            .boundary_tokens = node->boundary_tokens,
+            .first_location = *first_host_loc,
+        });
+        return true;
+    };
+    const auto route_exposed_device_covered = [&](std::vector<const BoundaryTree::Node*>& non_dev_out) {
+        for (const BoundaryTree::Node* parent : newly_exposed_parents) {
+            if (parent == nullptr || pages_taken.contains(parent)) {
+                continue;
+            }
+            if (!try_enqueue_device_covered(parent)) {
+                non_dev_out.push_back(parent);
+            }
+        }
+        newly_exposed_parents.clear();
+    };
+    const auto drain_device_covered = [&](HostCopyCursor* clean_cursor_opt,
+                                          std::vector<const BoundaryTree::Node*>& non_dev_out) {
+        while (!fits_after_removals() && !device_covered_pq.empty()) {
+            const DeviceCoveredLeaf item = device_covered_pq.top();
+            device_covered_pq.pop();
+            if (pages_taken.contains(item.node)) {
+                continue;
+            }
+            auto leaf = build_leaf_victim(*item.node, /*require_all_on_disk=*/false);
+            if (!leaf) {
+                continue;
+            }
+            Victim victim{
+                .members = std::move(leaf->members),
+                .node_with_page_taken = leaf->node,
+                .nearest_untaken_page = leaf->node->parent,
+                .reason = &CacheEvictor::HostEvictionStats::duplicate,
+            };
+            pages_taken.insert(leaf->node);
+            for (const auto& [g, loc] : victim.members) {
+                taken.insert(loc);
+                take_location(g, loc);
+                if (clean_cursor_opt != nullptr) {
+                    clean_cursor_opt->NotifyTaken(g, loc);
+                } else if (disk_pool != nullptr) {
+                    taken_before_clean.emplace_back(g, loc);
+                }
+                record_taken_location(g, loc);
+            }
+            victims.push_back(std::move(victim));
+            route_exposed_device_covered(non_dev_out);
+        }
+    };
+
     // Stage 1: Host leaves complete on Device (`kCoveredByDevice`), discovered
     // from Device-Host common entries in O(#common_entries) instead of walking
     // every Host leaf in BoundaryTree::FirstHostLeaf().
     {
-        struct DeviceCoveredLeaf {
-            const BoundaryTree::Node* node{nullptr};
-            std::uint64_t inv_device_epoch{0};
-            std::int32_t boundary_tokens{0};
-            CacheBlockLocation first_location;
-        };
-        const auto dev_after = [](const DeviceCoveredLeaf& lhs, const DeviceCoveredLeaf& rhs) {
-            return std::tuple{lhs.inv_device_epoch, -lhs.boundary_tokens, lhs.first_location.lcm_block_id,
-                              lhs.first_location.slot_index} > std::tuple{rhs.inv_device_epoch, -rhs.boundary_tokens,
-                                                                          rhs.first_location.lcm_block_id,
-                                                                          rhs.first_location.slot_index};
-        };
-        std::priority_queue<DeviceCoveredLeaf, std::pmr::vector<DeviceCoveredLeaf>, decltype(dev_after)>
-            device_covered_pq{dev_after, std::pmr::vector<DeviceCoveredLeaf>{&scratch}};
-        FlatHashSet<const BoundaryTree::Node*> seen_device_leaves{&scratch};
-        const auto try_enqueue_device_covered = [&](const BoundaryTree::Node* node) {
-            if (node == nullptr || !node->OnHost() || !node->OnDevice() || !seen_device_leaves.insert(node)) {
-                return;
-            }
-            if (store_.DeviceBoundaryResidency(CacheKey{.content_hash = node->hash}, node->tail_tokens) !=
-                CacheStore::BoundaryResidency::kComplete) {
-                return;
-            }
-            std::uint64_t dev_epoch = 0;
-            std::optional<CacheBlockLocation> first_host_loc;
-            store_.ForEachClosedBoundaryKey(*node, [&](std::size_t g, const CacheKey& key) {
-                if (const auto dev = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key)) {
-                    dev_epoch = std::max(dev_epoch, dev->metadata.eviction.last_access_epoch);
-                }
-                if (!first_host_loc) {
-                    if (const auto host = store_.Groups()[g].Index().Inspect(*host_pool, key)) {
-                        if (!taken.contains(host->location)) {
-                            first_host_loc = host->location;
-                        }
-                    }
-                }
-            });
-            if (!first_host_loc) {
-                return;
-            }
-            device_covered_pq.push(DeviceCoveredLeaf{
-                .node = node,
-                .inv_device_epoch = ~dev_epoch,
-                .boundary_tokens = node->boundary_tokens,
-                .first_location = *first_host_loc,
-            });
-        };
         std::size_t total_common = 0;
         std::size_t total_leaves = 0;
         for (const auto& group : store_.Groups()) {
@@ -2137,40 +2155,7 @@ HostCache::HostPlacementPlan HostCache::planPureKvSlruHostSegments(std::span<con
             }
         }
         std::vector<const BoundaryTree::Node*> non_dev_exposed_parents;
-        while (!fits_after_removals() && !device_covered_pq.empty()) {
-            const DeviceCoveredLeaf item = device_covered_pq.top();
-            device_covered_pq.pop();
-            auto leaf = build_leaf_victim(*item.node, /*require_all_on_disk=*/false);
-            if (!leaf) {
-                continue;
-            }
-            Victim victim{
-                .members = std::move(leaf->members),
-                .node_with_page_taken = leaf->node,
-                .nearest_untaken_page = leaf->node->parent,
-                .reason = &CacheEvictor::HostEvictionStats::duplicate,
-            };
-            pages_taken.insert(leaf->node);
-            for (const auto& [g, loc] : victim.members) {
-                taken.insert(loc);
-                take_location(g, loc);
-                if (disk_pool != nullptr) {
-                    taken_before_clean.emplace_back(g, loc);
-                }
-                record_taken_location(g, loc);
-            }
-            victims.push_back(std::move(victim));
-            for (const BoundaryTree::Node* parent : newly_exposed_parents) {
-                if (parent->OnDevice() &&
-                    store_.DeviceBoundaryResidency(CacheKey{.content_hash = parent->hash}, parent->tail_tokens) ==
-                        CacheStore::BoundaryResidency::kComplete) {
-                    try_enqueue_device_covered(parent);
-                } else {
-                    non_dev_exposed_parents.push_back(parent);
-                }
-            }
-            newly_exposed_parents.clear();
-        }
+        drain_device_covered(/*clean_cursor_opt=*/nullptr, non_dev_exposed_parents);
         newly_exposed_parents.insert(newly_exposed_parents.end(), non_dev_exposed_parents.begin(),
                                      non_dev_exposed_parents.end());
     }
@@ -2191,10 +2176,19 @@ HostCache::HostPlacementPlan HostCache::planPureKvSlruHostSegments(std::span<con
             }
             return !fits_after_removals();
         });
+        if (!fits_after_removals() && !newly_exposed_parents.empty()) {
+            std::vector<const BoundaryTree::Node*> non_dev_exposed_parents;
+            route_exposed_device_covered(non_dev_exposed_parents);
+            drain_device_covered(/*clean_cursor_opt=*/nullptr, non_dev_exposed_parents);
+            newly_exposed_parents.insert(newly_exposed_parents.end(), non_dev_exposed_parents.begin(),
+                                         non_dev_exposed_parents.end());
+        }
     }
 
     // Stage 3: Disk-clean Host leaves (`kClean`), streamed lazily from
-    // `SlruState::disk_clean_host_leaf_order` via `HostCopyCursor`.
+    // `SlruState::disk_clean_host_leaf_order` via `HostCopyCursor`. Any parent
+    // exposed here that is complete on Device is drained as `duplicate` before
+    // the next Disk-clean leaf.
     if (!fits_after_removals() && disk_pool != nullptr) {
         bool any_disk_common = false;
         for (const auto& group : store_.Groups()) {
@@ -2210,7 +2204,15 @@ HostCache::HostPlacementPlan HostCache::planPureKvSlruHostSegments(std::span<con
             }
             FlatHashMap<const BoundaryTree::Node*, DeferredLeafEntry> deferred_clean_map{&scratch};
             std::vector<LeafVictim> deferred_clean_leaves;
+            std::vector<const BoundaryTree::Node*> non_dev_exposed_parents;
             while (!fits_after_removals()) {
+                if (!newly_exposed_parents.empty()) {
+                    route_exposed_device_covered(non_dev_exposed_parents);
+                }
+                if (!device_covered_pq.empty()) {
+                    drain_device_covered(&clean_cursor, non_dev_exposed_parents);
+                    continue;
+                }
                 const auto copy = clean_cursor.Next();
                 if (!copy) {
                     break;
@@ -2242,13 +2244,15 @@ HostCache::HostPlacementPlan HostCache::planPureKvSlruHostSegments(std::span<con
                 }
                 victims.push_back(std::move(victim));
             }
+            newly_exposed_parents.insert(newly_exposed_parents.end(), non_dev_exposed_parents.begin(),
+                                         non_dev_exposed_parents.end());
         }
     }
 
     // Stage 4: Dirty Host-only leaves (`kHostOnly`), streamed lazily in
     // O(K log N) from `SlruState::host_leaf_order` with lazy parent exposure.
-    // A parent exposed by a dirty victim whose whole page is Disk-backed is
-    // routed to `unlocked_clean` and offered before the next dirty victim.
+    // Exposed parents complete on Device drain first as `duplicate`, followed
+    // by Disk-backed exposed parents as `clean`, before the next dirty leaf.
     if (!fits_after_removals()) {
         CacheEvictionCandidates leaf_candidates =
             CacheEvictionCandidates::ForHostLeaves(store_.Groups(), *host_pool, CheckpointAging{});
@@ -2264,8 +2268,13 @@ HostCache::HostPlacementPlan HostCache::planPureKvSlruHostSegments(std::span<con
         while (!fits_after_removals()) {
             if (!newly_exposed_parents.empty()) {
                 for (const BoundaryTree::Node* parent : newly_exposed_parents) {
-                    if (parent == nullptr || pages_taken.contains(parent) || !parent->OnHost() ||
-                        !pushed_unlocked.insert(parent)) {
+                    if (parent == nullptr || pages_taken.contains(parent) || !parent->OnHost()) {
+                        continue;
+                    }
+                    if (try_enqueue_device_covered(parent)) {
+                        continue;
+                    }
+                    if (!pushed_unlocked.insert(parent)) {
                         continue;
                     }
                     if (auto leaf = build_leaf_victim(*parent, /*require_all_on_disk=*/false)) {
@@ -2279,6 +2288,29 @@ HostCache::HostPlacementPlan HostCache::planPureKvSlruHostSegments(std::span<con
                     }
                 }
                 newly_exposed_parents.clear();
+            }
+            while (!device_covered_pq.empty() && pages_taken.contains(device_covered_pq.top().node)) {
+                device_covered_pq.pop();
+            }
+            if (!device_covered_pq.empty()) {
+                const DeviceCoveredLeaf item = device_covered_pq.top();
+                device_covered_pq.pop();
+                if (auto leaf = build_leaf_victim(*item.node, /*require_all_on_disk=*/false)) {
+                    Victim victim{
+                        .members = std::move(leaf->members),
+                        .node_with_page_taken = leaf->node,
+                        .nearest_untaken_page = leaf->node->parent,
+                        .reason = &CacheEvictor::HostEvictionStats::duplicate,
+                    };
+                    pages_taken.insert(leaf->node);
+                    for (const auto& [g, loc] : victim.members) {
+                        taken.insert(loc);
+                        take_location(g, loc);
+                        record_taken_location(g, loc);
+                    }
+                    victims.push_back(std::move(victim));
+                }
+                continue;
             }
             while (!unlocked_clean.empty() && pages_taken.contains(unlocked_clean.front().node)) {
                 std::ranges::pop_heap(unlocked_clean, leaf_after);

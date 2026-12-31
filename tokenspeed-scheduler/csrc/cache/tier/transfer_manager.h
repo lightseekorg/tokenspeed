@@ -367,7 +367,7 @@ private:
         StoreSourceGuard guard;
         std::vector<StoreTicket> tickets;
         // Resident closed prefix blocks pinned until this op publishes
-        // (local write-through under Host SLRU).
+        // (local write-through and retraction stores under Host SLRU).
         std::vector<CacheBlockRef> prefix_pins;
         // The boundaries the tickets register at (Host SLRU), held so that
         // they keep their place in the prefix tree when the Device drops the

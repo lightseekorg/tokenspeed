@@ -2134,8 +2134,9 @@ Its responsibilities:
   Protected occupancy is capped at 75% of Host L2 capacity (normalized by
   LCM-parent fraction across cached groups sharing the pool). When a promotion
   would exceed the cap, the oldest Protected entry (deepest logical block first
-  in O(log N)) demotes back to Probationary at the tier's newest epoch so
-  finished sessions age out smoothly without instant eviction.
+  in O(log N)) demotes back to Probationary at the tier's newest epoch (or
+  epoch 0 if its session has already been demoted) so active prefixes age out
+  smoothly without delaying ended sessions' eviction.
 
   Eviction (on segment placement, block placement, Disk-clean Host copies, and
   Disk cleaning and repair scans) sweeps Probationary entries in LRU order
@@ -2153,7 +2154,10 @@ Its responsibilities:
   through acknowledgement (relying on leaf eviction for its ancestors while
   tracking gaps and in-flight dependencies explicitly), and preserve
   independently streamed non-closed rows (such as sliding-window blocks during
-  decode) while protecting their resident closed dependencies.
+  decode) while protecting their resident closed dependencies. Retraction
+  write-backs under Host SLRU likewise attach closed-prefix pins and in-flight
+  waiters to their `InFlightWriteBack` so aborting or finishing a retracted
+  request before its write-back acknowledges cannot leave a closed-prefix gap.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
   Host segment planning uses the same lower bound on removals as Device

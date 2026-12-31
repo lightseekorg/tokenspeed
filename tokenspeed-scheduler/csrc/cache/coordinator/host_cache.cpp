@@ -295,12 +295,6 @@ HostCache::HostAllocationBatch HostCache::AcquireHostCopies(std::span<const std:
 
 HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::uint32_t> group_ids,
                                                            std::span<const std::int32_t> buckets,
-                                                           std::span<const HostPlacementUnit> units) {
-    return AcquireHostUnits(group_ids, buckets, units, /*pin_hooks=*/nullptr);
-}
-
-HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::uint32_t> group_ids,
-                                                           std::span<const std::int32_t> buckets,
                                                            std::span<const HostPlacementUnit> units,
                                                            const HostUnitPinHooks* pin_hooks) {
     _assert(store_.HostPool() != nullptr, "AcquireHostUnits requires a host pool");

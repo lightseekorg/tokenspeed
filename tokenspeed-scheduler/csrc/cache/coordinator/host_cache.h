@@ -202,10 +202,9 @@ public:
     // (used by local Host SLRU write-through across mixed chains and buckets).
     // Tries the whole batch first; on partial fit, rolls back any failed unit's
     // tentative victims, skips only units whose `parent_unit` failed, and keeps
-    // placing independent units in other chains or buckets.
-    HostAllocationBatch AcquireHostUnits(std::span<const std::uint32_t> group_ids,
-                                         std::span<const std::int32_t> buckets,
-                                         std::span<const HostPlacementUnit> units);
+    // placing independent units in other chains or buckets. When `pin_hooks` is
+    // non-null, coordinates temporary resident-dependency pins across rejections
+    // and retries.
     HostAllocationBatch AcquireHostUnits(std::span<const std::uint32_t> group_ids,
                                          std::span<const std::int32_t> buckets,
                                          std::span<const HostPlacementUnit> units, const HostUnitPinHooks* pin_hooks);

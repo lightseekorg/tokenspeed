@@ -154,27 +154,48 @@ public:
         _assert(!rolled_back_, "Fit cannot follow RollbackVictimsTo on the same planner");
         const CacheEvictionCandidates::LocationSet no_request_reclaims{&scratch_};
         return plan_.SelectUntilFits(block_demands, [&] {
-            while (const auto copy = nextCopy()) {
+            const auto take_copy = [&](const HostCopyVictim& copy) {
                 const std::size_t undo_before = closure_undo_.size();
                 VictimSet set;
-                for (const auto& [group, location] : copy->members) {
+                for (const auto& [group, location] : copy.members) {
                     if (taken_.contains(location)) continue;
                     takeLocation(group, location, /*record_undo=*/true);
+                    if (copy_cursor_) {
+                        copy_cursor_->NotifyTaken(group, location);
+                    }
                     set.members.push_back({group, location});
                 }
-                if (set.members.empty()) continue;
+                if (set.members.empty()) return false;
                 victims_.push_back(std::move(set));
                 victim_meta_.push_back(VictimMeta{.closure_undo_before = undo_before, .from_copy_cursor = true});
                 return true;
-            }
-            if (const auto clean = nextUnlockedClean(skip_victim)) {
-                const std::size_t undo_before = closure_undo_.size();
-                VictimSet set;
-                takeLocation(clean->group_id, clean->location, /*record_undo=*/true);
-                set.members.push_back({clean->group_id, clean->location});
-                victims_.push_back(std::move(set));
-                victim_meta_.push_back(VictimMeta{.closure_undo_before = undo_before, .from_copy_cursor = false});
-                return true;
+            };
+            if (!enforce_host_prefix_closure_ && unlocked_clean_.empty()) {
+                while (const auto copy = nextCopy()) {
+                    if (take_copy(*copy)) {
+                        return true;
+                    }
+                }
+            } else {
+                const CacheEvictionCandidates::Candidate* clean_head = peekUnlockedClean(skip_victim);
+                const HostCopyVictim* copy_head = peekCopy();
+                if (copy_head != nullptr && (!copy_head->is_disk_clean || clean_head == nullptr ||
+                                             hostCopyBeforeCandidate(*copy_head, *clean_head, host_slru_))) {
+                    const HostCopyVictim copy = std::move(*peeked_copy_);
+                    peeked_copy_.reset();
+                    if (take_copy(copy)) {
+                        return true;
+                    }
+                } else if (clean_head != nullptr) {
+                    const CacheEvictionCandidates::Candidate clean = popUnlockedClean();
+                    const std::size_t undo_before = closure_undo_.size();
+                    VictimSet set;
+                    takeLocation(clean.group_id, clean.location, /*record_undo=*/true);
+                    set.members.push_back({clean.group_id, clean.location});
+                    victims_.push_back(std::move(set));
+                    victim_meta_.push_back(VictimMeta{.closure_undo_before = undo_before, .from_copy_cursor = false});
+                    return true;
+                }
             }
             while (const auto candidate = nextCandidate(no_request_reclaims, skip_victim)) {
                 if (taken_.contains(candidate->location)) continue;
@@ -350,10 +371,7 @@ public:
                 return false;
             }
             if (entry->has_disk_peer) {
-                ensureCopyCursor();
-                if (copy_cursor_) {
-                    copy_cursor_->NotifyUnpinned(group_id, location);
-                }
+                enqueueCandidate(group, *entry, /*disk_clean_heap=*/true);
                 return true;
             }
         }
@@ -563,24 +581,42 @@ private:
         enqueueCandidate(group, *entry, disk_clean);
     }
 
-    std::optional<CacheEvictionCandidates::Candidate> nextUnlockedClean(const VictimSkipPredicate& skip_victim) {
-        if (!enforce_host_prefix_closure_ && unlocked_clean_.empty()) {
-            return std::nullopt;
-        }
+    static bool hostCopyBeforeCandidate(const HostCopyVictim& copy, const CacheEvictionCandidates::Candidate& clean,
+                                        bool host_slru) noexcept {
+        const std::int64_t clean_pos_rank = host_slru ? clean.position_rank : 0;
+        return std::tuple{copy.slru_tier,
+                          copy.epoch,
+                          static_cast<std::int64_t>(copy.position_rank),
+                          copy.members.front().first,
+                          copy.members.front().second.lcm_block_id,
+                          copy.members.front().second.slot_index} <
+               std::tuple{clean.slru_tier, clean.last_access_epoch,     clean_pos_rank,
+                          clean.group_id,  clean.location.lcm_block_id, clean.location.slot_index};
+    }
+
+    const CacheEvictionCandidates::Candidate* peekUnlockedClean(const VictimSkipPredicate& skip_victim) {
         drainNewlyExposedParents();
         while (!unlocked_clean_.empty()) {
-            std::ranges::pop_heap(unlocked_clean_, candidateAfter);
-            const CacheEvictionCandidates::Candidate chosen = unlocked_clean_.back();
-            unlocked_clean_.pop_back();
-            in_unlocked_.Erase(chosen.location);
-            if (taken_.contains(chosen.location) || isLocationPinned(chosen.group_id, chosen.location) ||
-                !isShadowClosedLeaf(chosen.group_id, chosen.location) ||
-                (skip_victim && skip_victim(chosen.group_id, chosen.location))) {
+            const CacheEvictionCandidates::Candidate& top = unlocked_clean_.front();
+            if (taken_.contains(top.location) || isLocationPinned(top.group_id, top.location) ||
+                !isShadowClosedLeaf(top.group_id, top.location) ||
+                (skip_victim && skip_victim(top.group_id, top.location))) {
+                in_unlocked_.Erase(top.location);
+                std::ranges::pop_heap(unlocked_clean_, candidateAfter);
+                unlocked_clean_.pop_back();
                 continue;
             }
-            return chosen;
+            return &top;
         }
-        return std::nullopt;
+        return nullptr;
+    }
+
+    CacheEvictionCandidates::Candidate popUnlockedClean() {
+        std::ranges::pop_heap(unlocked_clean_, candidateAfter);
+        const CacheEvictionCandidates::Candidate chosen = unlocked_clean_.back();
+        unlocked_clean_.pop_back();
+        in_unlocked_.Erase(chosen.location);
+        return chosen;
     }
 
     void takeLocation(std::uint32_t group_id, CacheBlockLocation location, bool record_undo) {
@@ -686,7 +722,7 @@ private:
         copies_initialized_ = true;
         if (tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr) {
             copy_cursor_ = std::make_unique<HostCopyCursor>(store_, /*disk_clean_only=*/false,
-                                                            /*auto_record_taken=*/true);
+                                                            /*auto_record_taken=*/false);
             if (check_live_pins_) {
                 copy_cursor_->EnableLivePinChecks();
             }
@@ -696,34 +732,41 @@ private:
         }
     }
 
-    bool hasNextCopy() {
+    const HostCopyVictim* peekCopy() {
         ensureCopyCursor();
-        if (peeked_copy_.has_value()) return true;
-        if (!copy_cursor_) return false;
-        peeked_copy_ = copy_cursor_->Next();
-        return peeked_copy_.has_value();
-    }
-
-    std::optional<HostCopyVictim> nextCopy() {
-        ensureCopyCursor();
-        if (peeked_copy_.has_value()) {
-            auto copy = std::move(peeked_copy_);
-            peeked_copy_.reset();
+        while (true) {
+            if (!peeked_copy_.has_value()) {
+                if (!copy_cursor_) return nullptr;
+                peeked_copy_ = copy_cursor_->Next();
+                if (!peeked_copy_.has_value()) return nullptr;
+            }
+            bool any_untaken = false;
             bool any_pinned = false;
-            if (check_live_pins_) {
-                for (const auto& [group_id, location] : copy->members) {
-                    if (isLocationPinned(group_id, location)) {
-                        any_pinned = true;
-                        break;
-                    }
+            for (const auto& [group_id, location] : peeked_copy_->members) {
+                if (check_live_pins_ && isLocationPinned(group_id, location)) {
+                    any_pinned = true;
+                    break;
+                }
+                if (!taken_.contains(location)) {
+                    any_untaken = true;
                 }
             }
-            if (!any_pinned) {
-                return copy;
+            if (!any_pinned && any_untaken) {
+                return &*peeked_copy_;
             }
+            peeked_copy_.reset();
         }
-        if (!copy_cursor_) return std::nullopt;
-        return copy_cursor_->Next();
+    }
+
+    bool hasNextCopy() { return peekCopy() != nullptr; }
+
+    std::optional<HostCopyVictim> nextCopy() {
+        if (peekCopy() == nullptr) {
+            return std::nullopt;
+        }
+        auto copy = std::move(peeked_copy_);
+        peeked_copy_.reset();
+        return copy;
     }
 
     const CacheStore& store_;

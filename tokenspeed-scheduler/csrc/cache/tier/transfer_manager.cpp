@@ -1560,12 +1560,20 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
     _assert(!split.shortfall, "a retraction takes only an image its split holds");
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kRetraction)];
     // The split's Host slots: Host entries, or the blocks of stores in flight.
-    for (const std::vector<ImageSlot>& slots : split.host_slots) {
-        for (const ImageSlot& slot : slots) {
+    const bool track_slru_closed_prefix =
+        coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups() && !split.slots.empty();
+    std::vector<CacheKey> pre_existing_closed_keys;
+    for (std::size_t g = 0; g < split.host_slots.size(); ++g) {
+        const bool closed_group =
+            track_slru_closed_prefix && coordinator_.GroupMatcher(static_cast<std::int32_t>(g)).IsPrefixClosed();
+        for (const ImageSlot& slot : split.host_slots[g]) {
             if (coordinator_.Host().ContainsHostCachedBlock(slot.key)) {
                 ++stats.host_cached;
             } else {
                 ++stats.in_flight;
+            }
+            if (closed_group) {
+                pre_existing_closed_keys.push_back(slot.key);
             }
         }
     }
@@ -1623,15 +1631,21 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
             transfers[i].page_offset = host_store_pairs[i].key.page_offset;
             ++stats.blocks[transfers[i].group_id];
         }
+        std::vector<CacheBlockRef> prefix_pins;
         std::vector<BoundaryTree::Hold> boundary_holds;
+        WriteBackPrefixWaitGuard prefix_waiters;
         if (coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
+            bool has_closed_ticket = false;
             BoundaryTree& boundaries = coordinator_.Store().Boundaries();
             for (const StoreTicket& ticket : tickets) {
+                const bool closed_ticket =
+                    coordinator_.GroupMatcher(static_cast<std::int32_t>(ticket.key.group_id)).IsPrefixClosed();
+                has_closed_ticket = has_closed_ticket || closed_ticket;
                 BoundaryTree::Node* node = boundaries.Find(ticket.key.content_hash);
                 if (node == nullptr) {
                     continue;
                 }
-                if (coordinator_.GroupMatcher(static_cast<std::int32_t>(ticket.key.group_id)).IsPrefixClosed()) {
+                if (closed_ticket) {
                     boundaries.InvalidateHostClosedGap(*node);
                 }
                 // One hold per boundary, whose tickets are adjacent.
@@ -1639,11 +1653,23 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
                     boundary_holds.push_back(boundaries.HoldForStore(*node));
                 }
             }
+            if (has_closed_ticket && !pre_existing_closed_keys.empty()) {
+                prefix_waiters = WriteBackPrefixWaitGuard{op_id, write_back_prefix_waiters_};
+                for (const CacheKey& key : pre_existing_closed_keys) {
+                    if (CacheBlockRef cached = coordinator_.Store().AcquireHostCachedBlock(key)) {
+                        prefix_pins.push_back(std::move(cached));
+                    } else {
+                        prefix_waiters.Add(key);
+                    }
+                }
+            }
         }
         const auto [record, inserted] =
             write_backs_.emplace(op_id, InFlightWriteBack{.guard = StoreSourceGuard::kStreamOrdered,
                                                           .tickets = std::move(tickets),
+                                                          .prefix_pins = std::move(prefix_pins),
                                                           .boundary_holds = std::move(boundary_holds),
+                                                          .prefix_waiters = std::move(prefix_waiters),
                                                           .publishes_at_ack = true});
         _assert(inserted, "duplicate store op id");
         image_stores.push_back(StoreWait{.op_id = op_id, .in_flight = record->second.in_flight});

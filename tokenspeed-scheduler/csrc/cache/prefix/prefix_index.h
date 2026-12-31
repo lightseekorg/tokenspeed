@@ -3095,6 +3095,9 @@ private:
                                           SlruTouch slru_touch, bool demotion_cleared) {
         SlruState& slru = *cache_index.slru;
         const bool session_demoted = entry.session && entry.session->demoted;
+        if (session_demoted) {
+            access_epoch = 0;
+        }
         slru.max_epoch = std::max(slru.max_epoch, access_epoch);
         const std::uint64_t previous_epoch = entry.last_access_epoch;
         const std::uint8_t previous_tier = entry.slru_tier;
