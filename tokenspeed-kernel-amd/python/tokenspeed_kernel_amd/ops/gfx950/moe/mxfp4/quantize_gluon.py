@@ -160,6 +160,53 @@ def _mxfp4_store_cdna4_scale(
 
 
 @gluon.jit
+def _normalize_rms_row(values, width: gl.constexpr, eps):
+    variance = gl.sum(values * values, axis=0) / width
+    return values * gl.rsqrt(variance + eps)
+
+
+@gluon.jit
+def _quantize_weighted_mxfp4_row(values, weight):
+    values *= weight
+    return _mxfp4_quantize_tile_in_layout(values.reshape((1, values.shape[0])))
+
+
+@gluon.jit
+def _rmsnorm_mxfp4_row(
+    x_ptr,
+    weight_ptr,
+    width: gl.constexpr,
+    eps: gl.constexpr,
+    weight_offset: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    row = gl.program_id(0)
+    layout: gl.constexpr = scaled_downcast_layout(1, BLOCK_K, gl.num_warps())
+    offsets = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, layout))
+    valid = offsets < width
+    values = gl.load(
+        x_ptr + row.to(gl.int64) * width + offsets,
+        mask=valid,
+        other=0.0,
+    ).to(gl.float32)
+    values = _normalize_rms_row(values, width, eps)
+    weight = gl.load(weight_ptr + offsets, mask=valid, other=0.0).to(gl.float32)
+    weight = (weight + weight_offset).to(gl.bfloat16).to(gl.float32)
+    packed, scale_byte = _quantize_weighted_mxfp4_row(values, weight)
+    packed_rows = gl.arange(
+        0,
+        1,
+        layout=gl.SliceLayout(1, packed.type.layout),
+    )
+    packed_offsets = gl.arange(
+        0,
+        BLOCK_K // 2,
+        layout=gl.SliceLayout(0, packed.type.layout),
+    )
+    return row, packed, scale_byte, packed_rows, packed_offsets
+
+
+@gluon.jit
 def _rmsnorm_mxfp4_quantize_kernel(
     x_ptr,
     weight_ptr,
@@ -172,32 +219,8 @@ def _rmsnorm_mxfp4_quantize_kernel(
     stride_scale_mblock,
     BLOCK_K: gl.constexpr,
 ):
-    row = gl.program_id(0)
-    layout: gl.constexpr = scaled_downcast_layout(1, BLOCK_K, gl.num_warps())
-    offsets = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, layout))
-    valid = offsets < width
-    values = gl.load(
-        x_ptr + row.to(gl.int64) * width + offsets,
-        mask=valid,
-        other=0.0,
-    ).to(gl.float32)
-    variance = gl.sum(values * values, axis=0) / width
-    values *= gl.rsqrt(variance + eps)
-    weight = gl.load(weight_ptr + offsets, mask=valid, other=0.0).to(gl.float32)
-    weight = (weight + weight_offset).to(gl.bfloat16).to(gl.float32)
-    values *= weight
-
-    values = values.reshape((1, BLOCK_K))
-    packed, scale_byte = _mxfp4_quantize_tile_in_layout(values)
-    packed_rows = gl.arange(
-        0,
-        1,
-        layout=gl.SliceLayout(1, packed.type.layout),
-    )
-    packed_offsets = gl.arange(
-        0,
-        BLOCK_K // 2,
-        layout=gl.SliceLayout(0, packed.type.layout),
+    row, packed, scale_byte, packed_rows, packed_offsets = _rmsnorm_mxfp4_row(
+        x_ptr, weight_ptr, width, eps, weight_offset, BLOCK_K
     )
     gl.store(
         out_ptr

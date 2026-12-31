@@ -57,7 +57,9 @@ __all__ = [
     "dspark_markov_sample_workspace",
     "triton_dspark_markov_softmax",
     "triton_dspark_markov_softmax_inplace",
+    "triton_dspark_probs_sample_direct",
     "triton_dspark_probs_scatter_and_sample",
+    "triton_dspark_probs_scatter_filtered",
 ]
 
 _LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
@@ -152,6 +154,7 @@ def _store_block_mass(
         "anchor_ptr",
         "slots_ptr",
         "embedding_ptr",
+        "any_filtered_ptr",
     ],
 )
 def _dspark_markov_init_kernel(
@@ -167,6 +170,7 @@ def _dspark_markov_init_kernel(
     out_top_k_ptr,
     out_top_p_ptr,
     out_seed_ptr,
+    any_filtered_ptr,
     rows,
     embed_vocab,
     rank,
@@ -175,16 +179,24 @@ def _dspark_markov_init_kernel(
     embed_row_stride,
     out_embed_row_stride,
     COPY_K: tl.constexpr,
+    max_top_k: tl.constexpr,
+    track_any_filtered: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
     zero64 = tl.zeros((), dtype=tl.int64)
     slot = tl.load(slots_ptr + row * (zero64 + slots_stride)).to(tl.int64)
+    top_k = tl.load(top_k_pool_ptr + slot)
+    top_p = tl.load(top_p_pool_ptr + slot)
     tl.store(out_temp_ptr + row, tl.load(temperature_pool_ptr + slot))
-    tl.store(out_top_k_ptr + row, tl.load(top_k_pool_ptr + slot))
-    tl.store(out_top_p_ptr + row, tl.load(top_p_pool_ptr + slot))
+    tl.store(out_top_k_ptr + row, top_k)
+    tl.store(out_top_p_ptr + row, top_p)
     tl.store(out_seed_ptr + row, tl.load(seed_pool_ptr + slot))
+    if track_any_filtered:
+        needs_filter = ~_record_direct(top_k, top_p, max_top_k)
+        if needs_filter:
+            tl.store(any_filtered_ptr, needs_filter)
 
     anchor = tl.load(anchor_ptr + row * (zero64 + anchor_stride)).to(tl.int32)
     # Graph padding rows may carry out-of-range anchors; clamp before indexing.
@@ -403,7 +415,7 @@ def _dspark_markov_stage1_triton_dot_kernel(
     blk_sum = tl.full((ROWS,), 0.0, dtype=tl.float32)
     blk_idx = tl.full((ROWS,), vocab_size, dtype=tl.int32)
 
-    for sub in tl.static_range(0, BLOCK_V, SUB_V):
+    for sub in range(0, BLOCK_V, SUB_V):
         if block_start + sub < vocab_size:
             col_offs = block_start + sub + tl.arange(0, SUB_V)
             col_mask = col_offs < vocab_size
@@ -477,13 +489,14 @@ def _dspark_markov_stage1_triton_dot_kernel(
     tl.store(partial_idx_ptr + out_offs, blk_idx, mask=row_mask)
 
 
+# Keep ``base_row_stride``, ``base_step_stride``, ``vocab_size``, and
+# ``base_ptr`` alignment-specialized so Triton emits 128-bit vectorized loads
+# for BF16/FP32 base logits (aligned by the readonly-path precondition).
 @triton.jit(
     do_not_specialize=[
         "rows",
         "step",
         "partial_stride",
-        "base_row_stride",
-        "base_step_stride",
     ],
 )
 def _dspark_markov_stage1_readonly_kernel(
@@ -501,7 +514,7 @@ def _dspark_markov_stage1_readonly_kernel(
     block_v: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    """Reduce in-place biased FP32 logits without touching workspace probs."""
+    """Reduce in-place biased FP32 or BF16 logits without workspace probs."""
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
     block_id = tl.program_id(0)
@@ -554,8 +567,6 @@ def _dspark_markov_stage1_readonly_kernel(
         "num_blocks",
         "partial_stride",
         "write_slots_stride",
-        "src_row_stride",
-        "src_step_stride",
     ],
     do_not_specialize_on_alignment=[
         "write_slots_ptr",
@@ -647,9 +658,19 @@ def _dspark_markov_stage2_norm_kernel(
             & (global_max != float("-inf"))
             & (total_sum > 0.0)
         )
-        p_out = tl.where(
-            valid, tl.exp2((logits - global_max) * inv_temp_log2e) / total_sum, 0.0
-        )
+        if record_uncut:
+            inv_total = tl.where(total_sum > 0.0, 1.0 / total_sum, 0.0)
+            p_out = tl.where(
+                valid,
+                tl.exp2((logits - global_max) * inv_temp_log2e) * inv_total,
+                0.0,
+            )
+        else:
+            p_out = tl.where(
+                valid,
+                tl.exp2((logits - global_max) * inv_temp_log2e) / total_sum,
+                0.0,
+            )
 
     if record_uncut:
         top_p = tl.load(top_ps_ptr + row)
@@ -796,15 +817,14 @@ def _dspark_scatter_filtered_kernel(
     )
 
 
+# Keep ``draft_probs_ptr``, its row/step strides, and ``vocab_size``
+# alignment-specialized so winning-tile CDF loads vectorize to 128-bit reads.
 @triton.jit(
     do_not_specialize=[
         "step",
-        "vocab_size",
         "embed_vocab",
         "rank",
         "num_blocks",
-        "draft_probs_slot_stride",
-        "draft_probs_step_stride",
         "write_slots_stride",
         "mass_stride",
         "seeds_stride",
@@ -817,7 +837,6 @@ def _dspark_scatter_filtered_kernel(
         "out_embed_row_stride",
     ],
     do_not_specialize_on_alignment=[
-        "draft_probs_ptr",
         "write_slots_ptr",
         "seeds_ptr",
         "positions_ptr",
@@ -1071,21 +1090,22 @@ def _run_dspark_markov_stage1(
 
     Returns:
         Tuple ``(src_tensor, src_row_stride, src_step_stride)`` naming the
-        biased FP32 logit buffer stage 2 should read.
+        biased FP32 or BF16 logit buffer stage 2 should read.
     """
     pdl_kw = {"launch_pdl": True} if use_pdl else {}
     base_step = base_logits[:rows, step, :vocab_size]
+    base_row_align = 16 // base_logits.element_size()
     if (
         mutate_logits
         and workspace.draw_stats is not None
         and embedding.dtype == torch.bfloat16
-        and base_logits.dtype == torch.float32
+        and base_logits.dtype in (torch.float32, torch.bfloat16)
         and embedding.is_cuda
         and torch.version.hip is None
         and vocab_size % 16 == 0
         and rank % 8 == 0
         and _has_disjoint_step_slices(base_logits, rows, block, vocab_size)
-        and base_logits.stride(0) % 4 == 0
+        and base_logits.stride(0) % base_row_align == 0
         and base_logits.data_ptr() % 16 == 0
         and base_step.data_ptr() % 16 == 0
         and workspace.markov_embed.data_ptr() % 16 == 0
@@ -1252,7 +1272,13 @@ def _dspark_markov_softmax_impl(
         return workspace.probs[:0]
 
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
+    track_any_filtered = (
+        workspace.draw_stats is not None and workspace.any_filtered is not None
+    )
     if prepare_step_inputs:
+        if track_any_filtered:
+            assert workspace.any_filtered is not None
+            workspace.any_filtered.zero_()
         _dspark_markov_init_kernel[(rows,)](
             anchor_ids,
             slots,
@@ -1266,6 +1292,7 @@ def _dspark_markov_softmax_impl(
             workspace.top_ks,
             workspace.top_ps,
             workspace.seeds,
+            workspace.any_filtered if track_any_filtered else workspace.top_ks,
             rows,
             embedding.shape[0],
             rank,
@@ -1274,6 +1301,8 @@ def _dspark_markov_softmax_impl(
             embedding.stride(0),
             workspace.markov_embed.stride(0),
             COPY_K=_COPY_K,
+            max_top_k=FUSED_TOPK_TOPP_MAX_K,
+            track_any_filtered=track_any_filtered,
         )
 
     use_pdl = (
@@ -1488,6 +1517,320 @@ def triton_dspark_markov_softmax_inplace(
     )
 
 
+def _launch_dspark_probs_scatter(
+    probs: torch.Tensor,
+    write_slots: torch.Tensor,
+    draft_probs: torch.Tensor,
+    step: int,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    rows: int,
+    num_blocks: int,
+    direct: bool,
+) -> None:
+    """Launch the probability scatter and block-mass reduction kernel.
+
+    Writes normalized probabilities from ``probs`` into
+    ``draft_probs[write_slots, step, :vocab_size]`` and updates per-block draw
+    statistics in ``workspace.draw_stats`` (when ``direct`` is True) or
+    ``workspace.partial_*`` (otherwise).
+
+    Args:
+        probs: ``[rows, vocab_size]`` contiguous FP32 probabilities.
+        write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` FP32 proposal table.
+        step: Block step column written in ``draft_probs``.
+        workspace: Static batch-sized workspace holding draw statistics.
+        vocab_size: Normalized vocabulary width.
+        rows: Active batch row count.
+        num_blocks: Vocabulary tile count for ``workspace.block_size_v``.
+        direct: Skip greedy and unfiltered rows already written by stage 2.
+    """
+    mass_max, mass_sum, mass_idx = workspace.draw_stats or (
+        workspace.partial_max,
+        workspace.partial_sum,
+        workspace.partial_idx,
+    )
+    # The ordinary kernel keeps its original scalar reduction layout.
+    # The filtered-only wrapper can vectorize aligned loads and stores.
+    scatter = _dspark_scatter_and_mass_kernel
+    filters = {}
+    if direct:
+        scatter = _dspark_scatter_filtered_kernel
+        filters = {
+            "top_ks_ptr": workspace.top_ks,
+            "top_ps_ptr": workspace.top_ps,
+            "max_top_k": FUSED_TOPK_TOPP_MAX_K,
+        }
+    scatter[(num_blocks, rows)](
+        probs,
+        write_slots,
+        draft_probs,
+        mass_max,
+        mass_sum,
+        mass_idx,
+        step,
+        vocab_size,
+        probs.stride(0),
+        draft_probs.stride(0),
+        draft_probs.stride(1),
+        write_slots.stride(0),
+        mass_sum.stride(0),
+        BLOCK_V=workspace.block_size_v,
+        num_warps=8 if workspace.block_size_v >= 4096 else 4,
+        **filters,
+    )
+
+
+def _launch_dspark_select_and_embed(
+    probs: torch.Tensor,
+    write_slots: torch.Tensor,
+    draft_probs: torch.Tensor,
+    step: int,
+    seeds: torch.Tensor,
+    base_positions: torch.Tensor,
+    position_delta: int,
+    rng_tag: int,
+    embedding: torch.Tensor,
+    next_tokens_out: torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    rows: int,
+    num_blocks: int,
+    rank: int,
+    direct: bool,
+    gather_next_embed: bool,
+) -> None:
+    """Draw step tokens from recorded block statistics and prefetch embeddings.
+
+    Reads per-block masses and maxima from ``workspace.draw_stats`` (when
+    ``direct`` is True) or ``workspace.partial_*`` (otherwise), samples one
+    token per row into ``next_tokens_out[:, step]``, and optionally prefetches
+    the sampled tokens' bigram embeddings into ``workspace.markov_embed``.
+
+    Args:
+        probs: ``[rows, vocab_size]`` FP32 probabilities (used when ``direct``
+            is False).
+        write_slots: ``[rows]`` pool rows in ``draft_probs`` (used when
+            ``direct`` is True).
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` FP32 proposal table.
+        step: Block step column in ``draft_probs`` and ``next_tokens_out``.
+        seeds: ``[rows]`` int64 Philox seeds.
+        base_positions: ``[rows]`` int64 base positions.
+        position_delta: Additive step offset applied modulo ``2**64``.
+        rng_tag: Philox counter namespace tag.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        next_tokens_out: ``[rows, > step]`` int32 destination token table.
+        workspace: Static batch-sized workspace.
+        vocab_size: Normalized vocabulary width.
+        rows: Active batch row count.
+        num_blocks: Vocabulary tile count for ``workspace.block_size_v``.
+        rank: Markov bigram embedding rank.
+        direct: Sample from ``draft_probs[write_slots, step]`` and
+            ``workspace.draw_stats`` instead of ``probs``.
+        gather_next_embed: Prefetch sampled tokens' embeddings for step + 1.
+    """
+    mass_max, mass_sum, mass_idx = workspace.draw_stats or (
+        workspace.partial_max,
+        workspace.partial_sum,
+        workspace.partial_idx,
+    )
+    # Only the slot table holds all final rows when softmax writes directly.
+    _dspark_select_and_embed_kernel[(rows,)](
+        draft_probs if direct else probs,
+        write_slots if direct else None,
+        mass_max,
+        mass_sum,
+        mass_idx,
+        seeds,
+        base_positions,
+        next_tokens_out,
+        embedding,
+        workspace.markov_embed,
+        step,
+        vocab_size,
+        embedding.shape[0],
+        rank,
+        num_blocks,
+        draft_probs.stride(0) if direct else probs.stride(0),
+        draft_probs.stride(1) if direct else 0,
+        write_slots.stride(0) if direct else 0,
+        mass_sum.stride(0),
+        seeds.stride(0),
+        base_positions.stride(0),
+        position_delta,
+        rng_tag,
+        next_tokens_out.stride(0),
+        next_tokens_out.stride(1),
+        embedding.stride(0),
+        workspace.markov_embed.stride(0),
+        BLOCK_V=workspace.block_size_v,
+        BLOCK_P=workspace.block_p,
+        COPY_K=_COPY_K,
+        GATHER_EMBED=gather_next_embed,
+        num_warps=8 if workspace.block_size_v >= 4096 else 4,
+    )
+
+
+@register_kernel(
+    "sampling",
+    "dspark_probs_scatter_filtered",
+    name="triton_dspark_probs_scatter_filtered",
+    solution="triton",
+    signatures=frozenset({format_signature(probs=dense_tensor_format(torch.float32))}),
+    priority=Priority.PORTABLE,
+)
+def triton_dspark_probs_scatter_filtered(
+    probs: torch.Tensor,
+    write_slots: torch.Tensor,
+    draft_probs: torch.Tensor,
+    step: int,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+) -> None:
+    """Scatter filtered proposal rows and draw statistics into ``draft_probs``.
+
+    Paired with :func:`triton_dspark_probs_sample_direct` so a CUDA graph
+    conditional node can wrap filtering plus scatter while keeping final token
+    selection unconditional.
+
+    Args:
+        probs: ``[rows, vocab_size]`` contiguous FP32 filtered probabilities.
+        write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` FP32 proposal table.
+        step: Block step column written in ``draft_probs``.
+        workspace: Direct-recording workspace with allocated ``draw_stats``.
+        vocab_size: Normalized vocabulary width matching ``workspace``.
+    """
+    if workspace.draw_stats is None:
+        raise ValueError("dspark_probs_scatter_filtered requires direct recording")
+    if probs.ndim != 2 or probs.dtype != torch.float32 or probs.stride(1) != 1:
+        raise ValueError("probs must be 2D FP32 with contiguous vocabulary axis")
+    rows, width = probs.shape
+    if width != vocab_size:
+        raise ValueError(f"probs width {width} must equal vocab_size {vocab_size}")
+    _validate_draft_probs(draft_probs, step, vocab_size)
+    if rows == 0:
+        return
+    if write_slots.shape != (rows,):
+        raise ValueError("write_slots must have shape (rows,)")
+    num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
+    if (
+        workspace.probs.shape[0] < rows
+        or not 0 < num_blocks <= workspace.block_p
+        or workspace.vocab_size != vocab_size
+    ):
+        raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
+    _launch_dspark_probs_scatter(
+        probs,
+        write_slots,
+        draft_probs,
+        step,
+        workspace,
+        vocab_size,
+        rows=rows,
+        num_blocks=num_blocks,
+        direct=True,
+    )
+
+
+@register_kernel(
+    "sampling",
+    "dspark_probs_sample_direct",
+    name="triton_dspark_probs_sample_direct",
+    solution="triton",
+    signatures=frozenset(
+        {format_signature(draft_probs=dense_tensor_format(torch.float32))}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_dspark_probs_sample_direct(
+    write_slots: torch.Tensor,
+    draft_probs: torch.Tensor,
+    step: int,
+    seeds: torch.Tensor,
+    base_positions: torch.Tensor,
+    position_delta: int,
+    rng_tag: int,
+    embedding: torch.Tensor,
+    next_tokens_out: torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    gather_next_embed: bool,
+) -> None:
+    """Sample one DSpark Markov token from direct-recorded ``draft_probs``.
+
+    Args:
+        write_slots: ``[rows]`` pool rows holding recorded step distributions.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` FP32 proposal table.
+        step: Block step column read from ``draft_probs`` and written in
+            ``next_tokens_out``.
+        seeds: ``[rows]`` int64 Philox seeds.
+        base_positions: ``[rows]`` int64 per-row base positions.
+        position_delta: Additive step offset applied modulo ``2**64``.
+        rng_tag: Philox counter namespace tag.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        next_tokens_out: ``[rows, > step]`` int32 destination token table.
+        workspace: Direct-recording workspace populated with ``draw_stats``.
+        vocab_size: Normalized vocabulary width matching ``workspace``.
+        gather_next_embed: Prefetch sampled tokens' embeddings for step + 1.
+    """
+    if workspace.draw_stats is None:
+        raise ValueError("dspark_probs_sample_direct requires direct recording")
+    _validate_draft_probs(draft_probs, step, vocab_size)
+    rows = write_slots.shape[0]
+    if rows == 0:
+        return
+    if (
+        write_slots.ndim != 1
+        or seeds.shape != (rows,)
+        or base_positions.shape != (rows,)
+    ):
+        raise ValueError(
+            "write_slots, seeds, and base_positions must have shape (rows,)"
+        )
+    if (
+        next_tokens_out.ndim != 2
+        or next_tokens_out.shape[0] != rows
+        or next_tokens_out.shape[1] <= step
+    ):
+        raise ValueError("next_tokens_out shape does not cover (rows, step)")
+    if embedding.ndim != 2 or embedding.stride(1) != 1:
+        raise ValueError("embedding must be 2D with contiguous rank axis")
+    rank = embedding.shape[1]
+    if workspace.rank != rank or workspace.markov_embed.dtype != embedding.dtype:
+        raise ValueError("workspace embedding shape/dtype mismatch")
+    num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
+    if (
+        workspace.probs.shape[0] < rows
+        or not 0 < num_blocks <= workspace.block_p
+        or workspace.vocab_size != vocab_size
+    ):
+        raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
+    _launch_dspark_select_and_embed(
+        draft_probs,
+        write_slots,
+        draft_probs,
+        step,
+        seeds,
+        base_positions,
+        position_delta,
+        rng_tag,
+        embedding,
+        next_tokens_out,
+        workspace,
+        vocab_size,
+        rows=rows,
+        num_blocks=num_blocks,
+        rank=rank,
+        direct=True,
+        gather_next_embed=gather_next_embed,
+    )
+
+
 @register_kernel(
     "sampling",
     "dspark_probs_scatter_and_sample",
@@ -1551,73 +1894,33 @@ def triton_dspark_probs_scatter_and_sample(
         or (direct and workspace.vocab_size != vocab_size)
     ):
         raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
-    mass_max, mass_sum, mass_idx = workspace.draw_stats or (
-        workspace.partial_max,
-        workspace.partial_sum,
-        workspace.partial_idx,
-    )
-    # The ordinary kernel keeps its original scalar reduction layout.
-    # The filtered-only wrapper can vectorize aligned loads and stores.
-    scatter = _dspark_scatter_and_mass_kernel
-    filters = {}
-    if direct:
-        scatter = _dspark_scatter_filtered_kernel
-        filters = {
-            "top_ks_ptr": workspace.top_ks,
-            "top_ps_ptr": workspace.top_ps,
-            "max_top_k": FUSED_TOPK_TOPP_MAX_K,
-        }
-    scatter[(num_blocks, rows)](
+    _launch_dspark_probs_scatter(
         probs,
         write_slots,
         draft_probs,
-        mass_max,
-        mass_sum,
-        mass_idx,
         step,
+        workspace,
         vocab_size,
-        probs.stride(0),
-        draft_probs.stride(0),
-        draft_probs.stride(1),
-        write_slots.stride(0),
-        mass_sum.stride(0),
-        BLOCK_V=workspace.block_size_v,
-        num_warps=8 if workspace.block_size_v >= 4096 else 4,
-        **filters,
+        rows=rows,
+        num_blocks=num_blocks,
+        direct=direct,
     )
-
-    # Only the slot table holds all final rows when softmax writes directly.
-    _dspark_select_and_embed_kernel[(rows,)](
-        draft_probs if direct else probs,
-        write_slots if direct else None,
-        mass_max,
-        mass_sum,
-        mass_idx,
+    _launch_dspark_select_and_embed(
+        probs,
+        write_slots,
+        draft_probs,
+        step,
         seeds,
         base_positions,
-        next_tokens_out,
-        embedding,
-        workspace.markov_embed,
-        step,
-        vocab_size,
-        embedding.shape[0],
-        rank,
-        num_blocks,
-        draft_probs.stride(0) if direct else probs.stride(0),
-        draft_probs.stride(1) if direct else 0,
-        write_slots.stride(0) if direct else 0,
-        mass_sum.stride(0),
-        seeds.stride(0),
-        base_positions.stride(0),
         position_delta,
         rng_tag,
-        next_tokens_out.stride(0),
-        next_tokens_out.stride(1),
-        embedding.stride(0),
-        workspace.markov_embed.stride(0),
-        BLOCK_V=workspace.block_size_v,
-        BLOCK_P=workspace.block_p,
-        COPY_K=_COPY_K,
-        GATHER_EMBED=gather_next_embed,
-        num_warps=4,
+        embedding,
+        next_tokens_out,
+        workspace,
+        vocab_size,
+        rows=rows,
+        num_blocks=num_blocks,
+        rank=rank,
+        direct=direct,
+        gather_next_embed=gather_next_embed,
     )

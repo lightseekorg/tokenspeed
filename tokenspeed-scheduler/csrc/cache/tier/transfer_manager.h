@@ -34,11 +34,17 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/host_segment_rows.h"
+#include "cache/coordinator/pinned_store_sources.h"
+#include "cache/core/block_table.h"
+#include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_types.h"
 #include "cache/tier/transfer.h"
 #include "resource/allocator/req_pool_allocator.h"
 
 namespace tokenspeed {
+
+class CacheCoordinator;
 
 // Which call drained a Host L2 store (not which code queued its candidates):
 // boundary publication or finish through StartPendingStores, a retraction
@@ -62,6 +68,11 @@ class TierTransferManager {
 
 public:
     explicit TierTransferManager(CacheCoordinator& coordinator);
+    TierTransferManager(const TierTransferManager&) = delete;
+    TierTransferManager& operator=(const TierTransferManager&) = delete;
+    TierTransferManager(TierTransferManager&&) = delete;
+    TierTransferManager& operator=(TierTransferManager&&) = delete;
+    ~TierTransferManager();
 
     // Drains the coordinator's pending store candidates into one write-back
     // op. `guard` says how the Device sources are protected while the copy is
@@ -91,7 +102,7 @@ public:
     // Only take queued keys whose Device blocks the finished request pinned
     // before deduplication. These writes need no further forward fence.
     std::vector<SharedL2WriteOperation> StartEarlySharedL2Writes(const SharedL2Config& limits,
-                                                                 CacheCoordinator::PinnedStoreSources pinned_sources);
+                                                                 PinnedStoreSources pinned_sources);
     // The runtime committed the write: its Device sources are let go. Throws
     // std::invalid_argument for a write that is not in flight.
     void CompleteSharedL2Write(const cache::SharedL2WriteDone& event);
@@ -150,7 +161,7 @@ public:
         std::vector<ImageSlot> slots;
         // The rows by boundary, one per content hash with every group's rows
         // at it, the shallowest first.
-        std::vector<HostCache::HostSegmentRows> boundaries;
+        std::vector<HostSegmentRows> boundaries;
         // The Host takes the rows of the first num_host_boundaries
         // (HostCache::NumHostBoundariesThatFit), the snapshot pool every
         // later one.
@@ -310,11 +321,9 @@ private:
     // An eviction write-back's segment between its drain and its last ACK:
     // every member carries the Host block it publishes, and `stores` names
     // the ops carrying its members (its own drain's, and earlier ones it
-    // borrowed a member from).
-    struct InFlightSegment {
-        CacheEvictor::EvictedSegment segment;
-        std::vector<StoreWait> stores;
-    };
+    // borrowed a member from). Defined in transfer_manager.cpp so this header
+    // stays independent of CacheEvictor.
+    struct InFlightSegment;
 
     // A tail store pins its snapshot-pool destinations and the blob slot it
     // exports into until the ACK (the image pins them too, for longer); a
@@ -351,11 +360,11 @@ private:
     // request's pin only after the key passes the duplicate check.
     CacheBlockRef acquireStoreSource(const CacheKey& key, WriteBackStats& stats,
                                      std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
-                                     CacheCoordinator::PinnedStoreSources* pinned_sources) const;
+                                     PinnedStoreSources* pinned_sources) const;
     void appendStoreSource(StoreSources& batch, const CacheKey& key, CacheBlockRef source) const;
     SharedL2WriteOperation startSharedL2Write(StoreSources sources);
     std::vector<SharedL2WriteOperation> startSharedL2WriteBatches(const SharedL2Config& limits,
-                                                                  CacheCoordinator::PinnedStoreSources* pinned_sources);
+                                                                  PinnedStoreSources* pinned_sources);
     // Wraps by design: an id only tells in-flight ops apart, and none stays in
     // flight across 2^32 later ops. The width is the wire format's.
     std::uint32_t nextOpId() {

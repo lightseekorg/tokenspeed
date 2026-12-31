@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <array>
@@ -52,7 +52,7 @@ PromptPrefix StoragePrompt(std::span<const std::string> hashes, std::int32_t gra
 static_assert(std::is_aggregate_v<WriteBackOperation>);
 static_assert(std::is_aggregate_v<LoadBackOperation>);
 
-TEST(CacheOperationTest, WriteBackFlattensOpsInOrderWithPerOpGuard) {
+TEST_CASE("CacheOperationTest.WriteBackFlattensOpsInOrderWithPerOpGuard") {
     WriteBackOperation op;
     op.op_id = 7;
     op.transfers = {CacheTransfer{0, 1, 11}, CacheTransfer{0, 2, 22}};
@@ -63,17 +63,19 @@ TEST(CacheOperationTest, WriteBackFlattensOpsInOrderWithPerOpGuard) {
 
     WriteBackBatch batch({op, pinned});
 
-    ASSERT_EQ(batch.op_ids, std::vector<std::uint32_t>({7, 8}));
-    EXPECT_EQ(batch.group_ids[0], std::vector<std::uint32_t>({0, 0}));
-    EXPECT_EQ(batch.src_pages[0], std::vector<std::int32_t>({1, 2}));
-    EXPECT_EQ(batch.dst_pages[0], std::vector<std::int32_t>({11, 22}));
-    EXPECT_EQ(batch.src_pages[1], std::vector<std::int32_t>({3}));
-    EXPECT_EQ(batch.dst_pages[1], std::vector<std::int32_t>({33}));
-    EXPECT_EQ(batch.source_pinned, std::vector<bool>({false, true}))
-        << "the guard travels per op; an unset op reads as stream-ordered";
+    REQUIRE(batch.op_ids == std::vector<std::uint32_t>({7, 8}));
+    CHECK(batch.group_ids[0] == std::vector<std::uint32_t>({0, 0}));
+    CHECK(batch.src_pages[0] == std::vector<std::int32_t>({1, 2}));
+    CHECK(batch.dst_pages[0] == std::vector<std::int32_t>({11, 22}));
+    CHECK(batch.src_pages[1] == std::vector<std::int32_t>({3}));
+    CHECK(batch.dst_pages[1] == std::vector<std::int32_t>({33}));
+    {
+        INFO("the guard travels per op; an unset op reads as stream-ordered");
+        CHECK(batch.source_pinned == std::vector<bool>({false, true}));
+    }
 }
 
-TEST(CacheOperationTest, RepeatedTransferWithinOnePlanIsASchedulerBug) {
+TEST_CASE("CacheOperationTest.RepeatedTransferWithinOnePlanIsASchedulerBug") {
     // A store skips keys already in flight and a load targets freshly acquired
     // pages, so the same (group, source, destination) cannot legitimately
     // appear twice in one plan -- neither within an op nor across ops. The
@@ -82,7 +84,7 @@ TEST(CacheOperationTest, RepeatedTransferWithinOnePlanIsASchedulerBug) {
     WriteBackOperation within;
     within.op_id = 7;
     within.transfers = {CacheTransfer{0, 1, 11}, CacheTransfer{0, 1, 11}};
-    EXPECT_THROW(WriteBackBatch{{within}}, std::runtime_error);
+    CHECK_THROWS_AS(WriteBackBatch{{within}}, std::runtime_error);
 
     WriteBackOperation first;
     first.op_id = 7;
@@ -90,15 +92,15 @@ TEST(CacheOperationTest, RepeatedTransferWithinOnePlanIsASchedulerBug) {
     WriteBackOperation second;
     second.op_id = 8;
     second.transfers = {CacheTransfer{0, 2, 22}};
-    EXPECT_THROW(WriteBackBatch({first, second}), std::runtime_error);
+    CHECK_THROWS_AS(WriteBackBatch({first, second}), std::runtime_error);
 
     LoadBackOperation load;
     load.op_id = 9;
     load.transfers = {CacheTransfer{0, 10, 20}, CacheTransfer{0, 10, 20}};
-    EXPECT_THROW(LoadBackBatch{{load}}, std::runtime_error);
+    CHECK_THROWS_AS(LoadBackBatch{{load}}, std::runtime_error);
 }
 
-TEST(CacheOperationTest, PackedPageStridesSpreadAcrossTransferIndexSlots) {
+TEST_CASE("CacheOperationTest.PackedPageStridesSpreadAcrossTransferIndexSlots") {
     // At half capacity a well-distributed hash reaches about 400 distinct
     // starting slots. Fixed low bits collapse these rows into 64 or fewer.
     for (const std::int32_t stride : {64, 128, 256}) {
@@ -107,41 +109,44 @@ TEST(CacheOperationTest, PackedPageStridesSpreadAcrossTransferIndexSlots) {
             const CacheTransfer row{.group_id = 1, .source_page = i * stride, .destination_page = (i + 1) * stride};
             used[CacheTransferHash{}(row) & (used.size() - 1)] = true;
         }
-        EXPECT_GT(std::ranges::count(used, true), 256) << "stride " << stride;
+        {
+            INFO("stride " << stride);
+            CHECK(std::ranges::count(used, true) > 256);
+        }
     }
 }
 
-TEST(CacheOperationTest, TransferHashesSurviveMovingColumnsAndDuplicateChecksAcrossOps) {
+TEST_CASE("CacheOperationTest.TransferHashesSurviveMovingColumnsAndDuplicateChecksAcrossOps") {
     const std::string hash(64, 'b');
     WriteBackOperation store{.op_id = 7, .transfers = {{1, 2, 3, hash, 4}}};
     WriteBackOperation other{.op_id = 8, .transfers = {{1, 4, 5, hash, 5}}};
     std::vector<WriteBackOperation> stores{store, other};
     WriteBackBatch batch{std::move(stores)};
-    EXPECT_EQ(batch.content_hashes.at(0).at(0), hash);
-    EXPECT_EQ(batch.content_hashes.at(1).at(0), hash);
-    EXPECT_EQ(batch.page_offsets.at(1).at(0), 5);
-    EXPECT_THROW(WriteBackBatch({store, other, store}), std::runtime_error);
+    CHECK(batch.content_hashes.at(0).at(0) == hash);
+    CHECK(batch.content_hashes.at(1).at(0) == hash);
+    CHECK(batch.page_offsets.at(1).at(0) == 5);
+    CHECK_THROWS_AS(WriteBackBatch({store, other, store}), std::runtime_error);
 
     LoadBackOperation load{.op_id = 9, .transfers = store.transfers, .request_id = "request"};
     LoadBackOperation next{.op_id = 10, .transfers = other.transfers, .request_id = "next"};
     LoadBackBatch loads({load, next});
-    EXPECT_EQ(loads.request_ids.at(1), "next");
-    EXPECT_EQ(loads.content_hashes, batch.content_hashes);
-    EXPECT_EQ(loads.page_offsets, batch.page_offsets);
-    EXPECT_THROW(LoadBackBatch({load, next, load}), std::runtime_error);
+    CHECK(loads.request_ids.at(1) == "next");
+    CHECK(loads.content_hashes == batch.content_hashes);
+    CHECK(loads.page_offsets == batch.page_offsets);
+    CHECK_THROWS_AS(LoadBackBatch({load, next, load}), std::runtime_error);
 }
 
-TEST(CacheOperationTest, OpWithoutTransfersIsASchedulerBug) {
+TEST_CASE("CacheOperationTest.OpWithoutTransfersIsASchedulerBug") {
     WriteBackOperation store;
     store.op_id = 7;
-    EXPECT_THROW(WriteBackBatch{{store}}, std::runtime_error);
+    CHECK_THROWS_AS(WriteBackBatch{{store}}, std::runtime_error);
 
     LoadBackOperation load;
     load.op_id = 9;
-    EXPECT_THROW(LoadBackBatch{{load}}, std::runtime_error);
+    CHECK_THROWS_AS(LoadBackBatch{{load}}, std::runtime_error);
 }
 
-TEST(CacheOperationTest, SnapshotStoreMayCarryNoPageRowsButNeverADuplicate) {
+TEST_CASE("CacheOperationTest.SnapshotStoreMayCarryNoPageRowsButNeverADuplicate") {
     // The tail leg always rides the plan for its slot-state blob, so an op
     // with no page row is legal; a repeated (group, source, destination) is a
     // scheduler bug, within and across ops.
@@ -152,24 +157,24 @@ TEST(CacheOperationTest, SnapshotStoreMayCarryNoPageRowsButNeverADuplicate) {
                                  .snapshot_slot = 2,
                                  .transfers = {CacheTransfer{0, 5, 7}, CacheTransfer{1, 5, 7}}};
     SnapshotStoreBatch batch({blob_only, pages});
-    ASSERT_EQ(batch.op_ids, std::vector<std::uint32_t>({3, 4}));
-    EXPECT_EQ(batch.request_ids, std::vector<std::string>({"r", "s"}));
-    EXPECT_EQ(batch.request_pool_indices, std::vector<std::int32_t>({2, 3}));
-    EXPECT_EQ(batch.snapshot_slots, std::vector<std::int32_t>({1, 2}));
-    EXPECT_TRUE(batch.src_pages[0].empty());
-    EXPECT_EQ(batch.group_ids[1], std::vector<std::uint32_t>({0, 1}));
-    EXPECT_EQ(batch.src_pages[1], std::vector<std::int32_t>({5, 5}));
-    EXPECT_EQ(batch.dst_pages[1], std::vector<std::int32_t>({7, 7}));
+    REQUIRE(batch.op_ids == std::vector<std::uint32_t>({3, 4}));
+    CHECK(batch.request_ids == std::vector<std::string>({"r", "s"}));
+    CHECK(batch.request_pool_indices == std::vector<std::int32_t>({2, 3}));
+    CHECK(batch.snapshot_slots == std::vector<std::int32_t>({1, 2}));
+    CHECK(batch.src_pages[0].empty());
+    CHECK(batch.group_ids[1] == std::vector<std::uint32_t>({0, 1}));
+    CHECK(batch.src_pages[1] == std::vector<std::int32_t>({5, 5}));
+    CHECK(batch.dst_pages[1] == std::vector<std::int32_t>({7, 7}));
 
     SnapshotStoreOperation repeated = pages;
     repeated.op_id = 5;
-    EXPECT_THROW(SnapshotStoreBatch({pages, repeated}), std::runtime_error);
+    CHECK_THROWS_AS(SnapshotStoreBatch({pages, repeated}), std::runtime_error);
     SnapshotStoreOperation unslotted = blob_only;
     unslotted.snapshot_slot = -1;
-    EXPECT_THROW(SnapshotStoreBatch({unslotted}), std::runtime_error);
+    CHECK_THROWS_AS(SnapshotStoreBatch({unslotted}), std::runtime_error);
 }
 
-TEST(CacheOperationTest, SnapshotRestoreRowsNameTheirSourceTierAndCarryL2Keys) {
+TEST_CASE("CacheOperationTest.SnapshotRestoreRowsNameTheirSourceTierAndCarryL2Keys") {
     SnapshotRestoreOperation op{
         .op_id = 9,
         .request_id = "r",
@@ -183,27 +188,30 @@ TEST(CacheOperationTest, SnapshotRestoreRowsNameTheirSourceTierAndCarryL2Keys) {
     };
     SnapshotRestoreOperation blob_only{.op_id = 10, .request_id = "s", .request_pool_index = 5, .snapshot_slot = 2};
     SnapshotRestoreBatch batch({op, blob_only});
-    ASSERT_EQ(batch.op_ids, std::vector<std::uint32_t>({9, 10}));
-    EXPECT_EQ(batch.request_pool_indices, std::vector<std::int32_t>({4, 5}));
-    EXPECT_EQ(batch.src_pages[0], std::vector<std::int32_t>({10, 11}));
-    EXPECT_EQ(batch.dst_pages[0], std::vector<std::int32_t>({20, 21}));
-    EXPECT_EQ(batch.content_hashes[0], std::vector<std::string>({"h0", ""}));
-    EXPECT_EQ(batch.page_offsets[0], std::vector<std::int32_t>({3, 0}));
-    EXPECT_EQ(batch.source_tiers[0], std::vector<std::uint8_t>({0, 1}));
-    EXPECT_TRUE(batch.src_pages.at(1).empty());
-    EXPECT_TRUE(batch.content_hashes.at(1).empty());
-    EXPECT_TRUE(batch.page_offsets.at(1).empty());
-    EXPECT_TRUE(batch.source_tiers.at(1).empty());
+    REQUIRE(batch.op_ids == std::vector<std::uint32_t>({9, 10}));
+    CHECK(batch.request_pool_indices == std::vector<std::int32_t>({4, 5}));
+    CHECK(batch.src_pages[0] == std::vector<std::int32_t>({10, 11}));
+    CHECK(batch.dst_pages[0] == std::vector<std::int32_t>({20, 21}));
+    CHECK(batch.content_hashes[0] == std::vector<std::string>({"h0", ""}));
+    CHECK(batch.page_offsets[0] == std::vector<std::int32_t>({3, 0}));
+    CHECK(batch.source_tiers[0] == std::vector<std::uint8_t>({0, 1}));
+    CHECK(batch.src_pages.at(1).empty());
+    CHECK(batch.content_hashes.at(1).empty());
+    CHECK(batch.page_offsets.at(1).empty());
+    CHECK(batch.source_tiers.at(1).empty());
 
     SnapshotRestoreOperation untiered = op;
     untiered.source_tier.pop_back();
-    EXPECT_THROW(SnapshotRestoreBatch({untiered}), std::runtime_error) << "every row names its source tier";
+    {
+        INFO("every row names its source tier");
+        CHECK_THROWS_AS(SnapshotRestoreBatch({untiered}), std::runtime_error);
+    }
     SnapshotRestoreOperation repeated = op;
     repeated.op_id = 10;
-    EXPECT_THROW(SnapshotRestoreBatch({op, repeated}), std::runtime_error);
+    CHECK_THROWS_AS(SnapshotRestoreBatch({op, repeated}), std::runtime_error);
 }
 
-TEST(CacheOperationTest, EveryTierTransferPairsBlocksOfEqualResidue) {
+TEST_CASE("CacheOperationTest.EveryTierTransferPairsBlocksOfEqualResidue") {
     // Under page-cyclic sharding the rank that owns one end of a copy must own
     // the other: a Host block in another bucket than its Device source is
     // refused when the op is built.
@@ -223,7 +231,7 @@ TEST(CacheOperationTest, EveryTierTransferPairsBlocksOfEqualResidue) {
     std::vector<CacheBlockRef> device = device_pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{0});
     std::vector<CacheBlockRef> same_bucket = host_pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{0});
     std::vector<CacheBlockRef> other_bucket = host_pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{1});
-    ASSERT_EQ(device.size() + same_bucket.size() + other_bucket.size(), 3u);
+    REQUIRE(device.size() + same_bucket.size() + other_bucket.size() == 3u);
     const CacheKey key{.group_id = 0, .content_hash = ContentHash{"h0"}};
     coordinator.Host().CacheHostBlock(same_bucket.front(), key, std::nullopt);
     coordinator.Host().CacheHostBlock(other_bucket.front(), CacheKey{.group_id = 0, .content_hash = ContentHash{"h1"}},
@@ -232,17 +240,17 @@ TEST(CacheOperationTest, EveryTierTransferPairsBlocksOfEqualResidue) {
     std::vector<BlockTransfer> ok;
     ok.push_back(
         BlockTransfer{.group_id = 0, .source = same_bucket.front(), .destination = device.front(), .key = key});
-    EXPECT_NO_THROW(transfers.StartPrefixLoad(std::move(ok)));
+    CHECK_NOTHROW(transfers.StartPrefixLoad(std::move(ok)));
 
     std::vector<BlockTransfer> crossed;
     crossed.push_back(BlockTransfer{.group_id = 0,
                                     .source = other_bucket.front(),
                                     .destination = device.front(),
                                     .key = CacheKey{.group_id = 0, .content_hash = ContentHash{"h1"}}});
-    EXPECT_THROW(transfers.StartPrefixLoad(std::move(crossed)), std::runtime_error);
+    CHECK_THROWS_AS(transfers.StartPrefixLoad(std::move(crossed)), std::runtime_error);
 }
 
-TEST(CacheOperationTest, ALoadExportsEachTiersBlockIdWithItsOwnPacking) {
+TEST_CASE("CacheOperationTest.ALoadExportsEachTiersBlockIdWithItsOwnPacking") {
     BlockPool device_pool{2, {4}};
     BlockPool host_pool{2, {6}};
     const std::array specs{CacheGroupSpec{
@@ -259,20 +267,20 @@ TEST(CacheOperationTest, ALoadExportsEachTiersBlockIdWithItsOwnPacking) {
     const std::array<std::int32_t, 8> buckets{0, 1, 0, 1, 0, 1, 0, 1};
     const auto device = device_pool.AcquireBlocksInBuckets(0, std::span{buckets}.first(6));
     auto host = host_pool.AcquireBlocksInBuckets(0, buckets);
-    ASSERT_EQ(device.size(), 6);
-    ASSERT_EQ(host.size(), 8);
+    REQUIRE(device.size() == 6);
+    REQUIRE(host.size() == 8);
     const CacheKey key{.group_id = 0, .content_hash = ContentHash{"compact-host"}};
     coordinator.Host().CacheHostBlock(host.back(), key, std::nullopt);
     std::vector<BlockTransfer> rows;
     rows.push_back(BlockTransfer{.group_id = 0, .source = host.back(), .destination = device.back(), .key = key});
     const auto load = manager.StartPrefixLoad(std::move(rows));
-    ASSERT_EQ(load.transfers.size(), 1);
-    EXPECT_EQ(load.transfers.front().source_page, 8);
-    EXPECT_EQ(load.transfers.front().destination_page, 6);
+    REQUIRE(load.transfers.size() == 1);
+    CHECK(load.transfers.front().source_page == 8);
+    CHECK(load.transfers.front().destination_page == 6);
     manager.CompleteLoadBack(load.op_id);
 }
 
-TEST(CacheOperationTest, SamePagesInDifferentGroupsAreDistinctTransfers) {
+TEST_CASE("CacheOperationTest.SamePagesInDifferentGroupsAreDistinctTransfers") {
     WriteBackOperation op;
     op.op_id = 10;
     op.transfers = {
@@ -282,12 +290,12 @@ TEST(CacheOperationTest, SamePagesInDifferentGroupsAreDistinctTransfers) {
 
     WriteBackBatch batch({op});
 
-    EXPECT_EQ(batch.group_ids[0], std::vector<std::uint32_t>({0, 1}));
-    EXPECT_EQ(batch.src_pages[0], std::vector<std::int32_t>({1, 1}));
-    EXPECT_EQ(batch.dst_pages[0], std::vector<std::int32_t>({11, 11}));
+    CHECK(batch.group_ids[0] == std::vector<std::uint32_t>({0, 1}));
+    CHECK(batch.src_pages[0] == std::vector<std::int32_t>({1, 1}));
+    CHECK(batch.dst_pages[0] == std::vector<std::int32_t>({11, 11}));
 }
 
-TEST(CacheOperationTest, LoadBackPreservesTransferOrder) {
+TEST_CASE("CacheOperationTest.LoadBackPreservesTransferOrder") {
     LoadBackOperation op;
     op.op_id = 9;
     op.transfers = {
@@ -297,17 +305,17 @@ TEST(CacheOperationTest, LoadBackPreservesTransferOrder) {
 
     LoadBackBatch batch({op});
 
-    ASSERT_EQ(batch.op_ids, std::vector<std::uint32_t>({9}));
-    EXPECT_EQ(batch.group_ids[0], std::vector<std::uint32_t>({0, 0}));
-    EXPECT_EQ(batch.src_pages[0], std::vector<std::int32_t>({10, 30}));
-    EXPECT_EQ(batch.dst_pages[0], std::vector<std::int32_t>({20, 40}));
+    REQUIRE(batch.op_ids == std::vector<std::uint32_t>({9}));
+    CHECK(batch.group_ids[0] == std::vector<std::uint32_t>({0, 0}));
+    CHECK(batch.src_pages[0] == std::vector<std::int32_t>({10, 30}));
+    CHECK(batch.dst_pages[0] == std::vector<std::int32_t>({20, 40}));
 }
 
 // Ordinary Device prefix entries feed Host L2 only under the write-through
 // policy and never on the D role, whose Host tier holds retraction images
 // only; a Host tier that is absent (the null page alone) or disabled feeds
 // nothing whatever the policy says.
-TEST(CacheOperationTest, HostWritePolicySelectsWhatFeedsHost) {
+TEST_CASE("CacheOperationTest.HostWritePolicySelectsWhatFeedsHost") {
     using Policy = SchedulerConfig::HostWritePolicy;
     using Case = std::tuple<Role, Policy, std::int32_t, bool>;  // host pages, disable_l2_cache
     std::vector<Case> streaming;
@@ -320,7 +328,7 @@ TEST(CacheOperationTest, HostWritePolicySelectsWhatFeedsHost) {
                     config.host_write_policy = policy;
                     config.host_allocator.total_pages = host_pages;
                     config.disable_l2_cache = disable_l2_cache;
-                    EXPECT_EQ(config.HasHostCache(), host_pages == 2 && !disable_l2_cache);
+                    CHECK(config.HasHostCache() == (host_pages == 2 && !disable_l2_cache));
                     if (config.StreamsDeviceCacheToHost()) {
                         streaming.emplace_back(role, policy, host_pages, disable_l2_cache);
                     }
@@ -332,10 +340,10 @@ TEST(CacheOperationTest, HostWritePolicySelectsWhatFeedsHost) {
         {Role::kFused, Policy::kWriteThrough, 2, false},
         {Role::kP, Policy::kWriteThrough, 2, false},
     };
-    EXPECT_EQ(streaming, expected);
+    CHECK(streaming == expected);
 }
 
-TEST(CacheOperationTest, DecodeCanStartWithoutHostL2) {
+TEST_CASE("CacheOperationTest.DecodeCanStartWithoutHostL2") {
     const auto make_config = [] {
         SchedulerConfig config;
         config.prefix_granularity = 2;
@@ -360,15 +368,15 @@ TEST(CacheOperationTest, DecodeCanStartWithoutHostL2) {
     SchedulerConfig disabled = make_config();
     disabled.disable_l2_cache = true;
     SetTestSnapshotPool(disabled);
-    EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(std::move(disabled))});
+    CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(std::move(disabled))});
 
     SchedulerConfig empty = make_config();
     empty.host_allocator.total_pages = 1;
     SetTestSnapshotPool(empty);
-    EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(std::move(empty))});
+    CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(std::move(empty))});
 }
 
-TEST(CacheOperationTest, DeviceRequestLimitDoesNotDependOnHostCapacity) {
+TEST_CASE("CacheOperationTest.DeviceRequestLimitDoesNotDependOnHostCapacity") {
     const auto make_config = [](std::int32_t host_pages) {
         SchedulerConfig config;
         config.prefix_granularity = 2;
@@ -393,10 +401,10 @@ TEST(CacheOperationTest, DeviceRequestLimitDoesNotDependOnHostCapacity) {
     Scheduler small_host{make_config(/*host_pages=*/2)};
     Scheduler large_host{make_config(/*host_pages=*/64)};
 
-    EXPECT_EQ(small_host.MaxSingleRequestTokens(), large_host.MaxSingleRequestTokens());
+    CHECK(small_host.MaxSingleRequestTokens() == large_host.MaxSingleRequestTokens());
 }
 
-TEST(CacheOperationTest, EarlySharedL2WriteKeepsOwnedSourceAcrossDeduplication) {
+TEST_CASE("CacheOperationTest.EarlySharedL2WriteKeepsOwnedSourceAcrossDeduplication") {
     BlockPool device_pool{4, {1}};
     BlockPool host_pool{4, {1}};
     const std::array specs{CacheGroupSpec{
@@ -418,16 +426,16 @@ TEST(CacheOperationTest, EarlySharedL2WriteKeepsOwnedSourceAcrossDeduplication) 
     auto* own_admission = std::get_if<AdmissionResult>(&own_outcome);
     auto* canonical_admission = std::get_if<AdmissionResult>(&canonical_outcome);
     auto* other_admission = std::get_if<AdmissionResult>(&other_outcome);
-    ASSERT_NE(own_admission, nullptr);
-    ASSERT_NE(canonical_admission, nullptr);
-    ASSERT_NE(other_admission, nullptr);
+    REQUIRE(own_admission != nullptr);
+    REQUIRE(canonical_admission != nullptr);
+    REQUIRE(other_admission != nullptr);
     const auto source_id = [&](const std::vector<BlockTable>& tables) {
         return coordinator.Allocator(0).ResolveCacheBlockId(*tables[0].Blocks()[0]);
     };
     const auto owned_source = source_id(completed);
     const auto canonical_source = source_id(canonical);
     const auto unrelated_source = source_id(unrelated);
-    ASSERT_NE(owned_source, canonical_source);
+    REQUIRE(owned_source != canonical_source);
     const std::array<std::string, 1> hashes{"ready"}, other_hashes{"pending"};
     coordinator.CacheFullBlocks(canonical, hashes, canonical_admission->access_epoch, 0, CacheBoundaryKind::kChunk);
     coordinator.CacheFullBlocks(unrelated, other_hashes, other_admission->access_epoch, 0, CacheBoundaryKind::kChunk);
@@ -444,33 +452,33 @@ TEST(CacheOperationTest, EarlySharedL2WriteKeepsOwnedSourceAcrossDeduplication) 
     };
     const auto free_before_pin = device_pool.NumEmptyLcmBlocks();
     auto sources = coordinator.PinCompletedBlocksForStore(completed, progress, /*first_store_page=*/0);
-    ASSERT_EQ(sources.size(), 1u);
+    REQUIRE(sources.size() == 1u);
     coordinator.CacheCompletedBlocks(completed, progress, own_admission->access_epoch);
-    EXPECT_EQ(source_id(completed), canonical_source);
+    CHECK(source_id(completed) == canonical_source);
     coordinator.Host().QueueCachedBlocksForStore(other_hashes);
     coordinator.Host().QueueCachedBlocksForStore(hashes);
     const SharedL2Config limits{.max_writes_in_flight = 1, .max_keys_per_write = 8};
     auto early_writes = transfers.StartEarlySharedL2Writes(limits, std::move(sources));
-    ASSERT_EQ(early_writes.size(), 1u);
-    EXPECT_EQ(early_writes[0].device_blocks, (std::vector<std::int32_t>{owned_source}));
-    EXPECT_EQ(early_writes[0].keys.front().content_hash, ContentHash{"ready"});
-    EXPECT_TRUE(coordinator.Host().HasPendingStores());
-    EXPECT_TRUE(transfers.StartSharedL2Writes(limits).empty());
+    REQUIRE(early_writes.size() == 1u);
+    CHECK(early_writes[0].device_blocks == (std::vector<std::int32_t>{owned_source}));
+    CHECK(early_writes[0].keys.front().content_hash == ContentHash{"ready"});
+    CHECK(coordinator.Host().HasPendingStores());
+    CHECK(transfers.StartSharedL2Writes(limits).empty());
     // Deduplication replaced the request's block. Only the write holds it until the ACK.
-    EXPECT_EQ(device_pool.NumEmptyLcmBlocks(), free_before_pin);
+    CHECK(device_pool.NumEmptyLcmBlocks() == free_before_pin);
     transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{early_writes[0].op_id});
-    EXPECT_EQ(device_pool.NumEmptyLcmBlocks(), free_before_pin + 1);
+    CHECK(device_pool.NumEmptyLcmBlocks() == free_before_pin + 1);
     auto ordinary = transfers.StartSharedL2Writes(limits);
-    ASSERT_EQ(ordinary.size(), 1u);
-    EXPECT_EQ(ordinary[0].device_blocks, (std::vector<std::int32_t>{unrelated_source}));
-    EXPECT_EQ(ordinary[0].keys.front().content_hash, ContentHash{"pending"});
+    REQUIRE(ordinary.size() == 1u);
+    CHECK(ordinary[0].device_blocks == (std::vector<std::int32_t>{unrelated_source}));
+    CHECK(ordinary[0].keys.front().content_hash == ContentHash{"pending"});
     transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{ordinary[0].op_id});
     coordinator.Free(completed);
     coordinator.Free(canonical);
     coordinator.Free(unrelated);
 }
 
-TEST(CacheOperationTest, PinnedStoreSourcesIncludeLocallyCachedPrefixPages) {
+TEST_CASE("CacheOperationTest.PinnedStoreSourcesIncludeLocallyCachedPrefixPages") {
     BlockPool device_pool{8, {1}};
     BlockPool host_pool{8, {1}};
     const std::array specs{CacheGroupSpec{
@@ -485,7 +493,7 @@ TEST(CacheOperationTest, PinnedStoreSourcesIncludeLocallyCachedPrefixPages) {
     auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {}, std::nullopt,
                                      std::nullopt, {}, {});
     auto* admission = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admission, nullptr);
+    REQUIRE(admission != nullptr);
     const std::array<std::string, 2> hashes{"p0", "p1"};
     const RequestProgress progress{
         .completed_pages =
@@ -503,21 +511,21 @@ TEST(CacheOperationTest, PinnedStoreSourcesIncludeLocallyCachedPrefixPages) {
     coordinator.CacheFullBlocks(tables, std::span<const std::string>{hashes}.first(1), admission->access_epoch, 0,
                                 CacheBoundaryKind::kChunk);
     auto sources = coordinator.PinCompletedBlocksForStore(tables, progress, /*first_store_page=*/0);
-    ASSERT_EQ(sources.size(), 2u);
+    REQUIRE(sources.size() == 2u);
     coordinator.CacheCompletedBlocks(tables, progress, admission->access_epoch);
     coordinator.Host().QueueCachedBlocksForStore(hashes);
     const SharedL2Config limits{.max_writes_in_flight = 1, .max_keys_per_write = 8};
     auto early_writes = transfers.StartEarlySharedL2Writes(limits, std::move(sources));
-    ASSERT_EQ(early_writes.size(), 1u);
-    ASSERT_EQ(early_writes[0].keys.size(), 2u);
-    EXPECT_EQ(early_writes[0].keys[0].content_hash, ContentHash{"p0"});
-    EXPECT_EQ(early_writes[0].keys[1].content_hash, ContentHash{"p1"});
-    EXPECT_FALSE(coordinator.Host().HasPendingStores());
+    REQUIRE(early_writes.size() == 1u);
+    REQUIRE(early_writes[0].keys.size() == 2u);
+    CHECK(early_writes[0].keys[0].content_hash == ContentHash{"p0"});
+    CHECK(early_writes[0].keys[1].content_hash == ContentHash{"p1"});
+    CHECK_FALSE(coordinator.Host().HasPendingStores());
     transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{early_writes[0].op_id});
     coordinator.Free(tables);
 }
 
-TEST(CacheOperationTest, StartEarlySharedL2WritesTopsUpBatchPastInFlightCandidates) {
+TEST_CASE("CacheOperationTest.StartEarlySharedL2WritesTopsUpBatchPastInFlightCandidates") {
     BlockPool device_pool{8, {1}};
     BlockPool host_pool{8, {1}};
     const std::array specs{CacheGroupSpec{
@@ -532,7 +540,7 @@ TEST(CacheOperationTest, StartEarlySharedL2WritesTopsUpBatchPastInFlightCandidat
     auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {}, std::nullopt,
                                      std::nullopt, {}, {});
     auto* admission = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admission, nullptr);
+    REQUIRE(admission != nullptr);
     const std::array<std::string, 5> hashes{"k0", "k1", "k2", "k3", "k4"};
     const RequestProgress progress{
         .completed_pages =
@@ -546,35 +554,35 @@ TEST(CacheOperationTest, StartEarlySharedL2WritesTopsUpBatchPastInFlightCandidat
         .num_computed_tokens = 10,
     };
     auto sources = coordinator.PinCompletedBlocksForStore(tables, progress, /*first_store_page=*/0);
-    ASSERT_EQ(sources.size(), 5u);
+    REQUIRE(sources.size() == 5u);
     coordinator.CacheCompletedBlocks(tables, progress, admission->access_epoch);
     // Start a write for k0 so the early writes must skip it.
     coordinator.Host().QueueCachedBlocksForStore(std::span<const std::string>{hashes}.first(1));
     const SharedL2Config seed_limits{.max_writes_in_flight = 2, .max_keys_per_write = 1};
     auto in_flight = transfers.StartSharedL2Writes(seed_limits);
-    ASSERT_EQ(in_flight.size(), 1u);
-    EXPECT_EQ(in_flight[0].keys.front().content_hash, ContentHash{"k0"});
+    REQUIRE(in_flight.size() == 1u);
+    CHECK(in_flight[0].keys.front().content_hash == ContentHash{"k0"});
 
     // Neither the in-flight key nor a duplicate consumes a slot in either batch.
     const std::array<std::string, 6> pending{"k0", "k1", "k2", "k1", "k3", "k4"};
     coordinator.Host().QueueCachedBlocksForStore(pending);
     const SharedL2Config batch_limits{.max_writes_in_flight = 3, .max_keys_per_write = 2};
     auto early_writes = transfers.StartEarlySharedL2Writes(batch_limits, std::move(sources));
-    ASSERT_EQ(early_writes.size(), 2u);
-    ASSERT_EQ(early_writes[0].keys.size(), 2u);
-    EXPECT_EQ(early_writes[0].keys[0].content_hash, ContentHash{"k1"});
-    EXPECT_EQ(early_writes[0].keys[1].content_hash, ContentHash{"k2"});
-    ASSERT_EQ(early_writes[1].keys.size(), 2u);
-    EXPECT_EQ(early_writes[1].keys[0].content_hash, ContentHash{"k3"});
-    EXPECT_EQ(early_writes[1].keys[1].content_hash, ContentHash{"k4"});
-    EXPECT_FALSE(coordinator.Host().HasPendingStores());
+    REQUIRE(early_writes.size() == 2u);
+    REQUIRE(early_writes[0].keys.size() == 2u);
+    CHECK(early_writes[0].keys[0].content_hash == ContentHash{"k1"});
+    CHECK(early_writes[0].keys[1].content_hash == ContentHash{"k2"});
+    REQUIRE(early_writes[1].keys.size() == 2u);
+    CHECK(early_writes[1].keys[0].content_hash == ContentHash{"k3"});
+    CHECK(early_writes[1].keys[1].content_hash == ContentHash{"k4"});
+    CHECK_FALSE(coordinator.Host().HasPendingStores());
     transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{in_flight[0].op_id});
     transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{early_writes[0].op_id});
     transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{early_writes[1].op_id});
     coordinator.Free(tables);
 }
 
-TEST(CacheOperationTest, EarlyWriteLimitLeavesRemainingStoresInQueueOrder) {
+TEST_CASE("CacheOperationTest.EarlyWriteLimitLeavesRemainingStoresInQueueOrder") {
     BlockPool device_pool{8, {1}};
     BlockPool host_pool{8, {1}};
     const std::array specs{CacheGroupSpec{
@@ -586,7 +594,7 @@ TEST(CacheOperationTest, EarlyWriteLimitLeavesRemainingStoresInQueueOrder) {
     TierTransferManager transfers{coordinator};
     std::vector<BlockTable> tables(1);
     const auto admission = AdmitForTest(coordinator, tables, 8);
-    ASSERT_TRUE(admission);
+    REQUIRE(admission);
     const std::array<std::string, 4> hashes{"a", "b", "c", "d"};
     coordinator.CacheFullBlocks(tables, hashes, admission->access_epoch, 0, CacheBoundaryKind::kChunk);
     coordinator.Host().QueueCachedBlocksForStore(hashes);
@@ -598,20 +606,20 @@ TEST(CacheOperationTest, EarlyWriteLimitLeavesRemainingStoresInQueueOrder) {
     }
     const SharedL2Config limits{.max_writes_in_flight = 1, .max_keys_per_write = 1};
     const auto early = transfers.StartEarlySharedL2Writes(limits, std::move(pinned_sources));
-    ASSERT_EQ(early.size(), 1u);
-    ASSERT_EQ(early[0].keys.size(), 1u);
-    EXPECT_EQ(early[0].keys[0].content_hash, ContentHash{"b"});
+    REQUIRE(early.size() == 1u);
+    REQUIRE(early[0].keys.size() == 1u);
+    CHECK(early[0].keys[0].content_hash == ContentHash{"b"});
     transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{early[0].op_id});
 
     const auto pending = coordinator.Host().TakePendingStores();
-    ASSERT_EQ(pending.size(), 3u);
-    EXPECT_EQ(pending[0].key.content_hash, ContentHash{"a"});
-    EXPECT_EQ(pending[1].key.content_hash, ContentHash{"c"});
-    EXPECT_EQ(pending[2].key.content_hash, ContentHash{"d"});
+    REQUIRE(pending.size() == 3u);
+    CHECK(pending[0].key.content_hash == ContentHash{"a"});
+    CHECK(pending[1].key.content_hash == ContentHash{"c"});
+    CHECK(pending[2].key.content_hash == ContentHash{"d"});
     coordinator.Free(tables);
 }
 
-TEST(CacheOperationTest, EarlySharedL2WritesSkipEndedSessionsWithoutUsingWriteCredit) {
+TEST_CASE("CacheOperationTest.EarlySharedL2WritesSkipEndedSessionsWithoutUsingWriteCredit") {
     BlockPool device_pool{4, {1}};
     BlockPool host_pool{4, {1}};
     const std::array specs{CacheGroupSpec{
@@ -630,8 +638,8 @@ TEST(CacheOperationTest, EarlySharedL2WritesSkipEndedSessionsWithoutUsingWriteCr
     auto live_outcome = admit(live_tables, "live-session");
     auto* ended_admitted = std::get_if<AdmissionResult>(&ended_outcome);
     auto* live_admitted = std::get_if<AdmissionResult>(&live_outcome);
-    ASSERT_NE(ended_admitted, nullptr);
-    ASSERT_NE(live_admitted, nullptr);
+    REQUIRE(ended_admitted != nullptr);
+    REQUIRE(live_admitted != nullptr);
     const std::array<std::string, 1> ended_hash{"ended"}, live_hash{"live"};
     coordinator.CacheFullBlocks(ended_tables, ended_hash, ended_admitted->access_epoch, 0, CacheBoundaryKind::kChunk);
     coordinator.CacheFullBlocks(live_tables, live_hash, live_admitted->access_epoch, 0, CacheBoundaryKind::kChunk);
@@ -647,10 +655,10 @@ TEST(CacheOperationTest, EarlySharedL2WritesSkipEndedSessionsWithoutUsingWriteCr
                     live_tables[0].Blocks()[0]);
     const SharedL2Config limits{.max_writes_in_flight = 1, .max_keys_per_write = 1};
     auto early_writes = transfers.StartEarlySharedL2Writes(limits, std::move(sources));
-    ASSERT_EQ(early_writes.size(), 1u);
-    ASSERT_EQ(early_writes[0].keys.size(), 1u);
-    EXPECT_EQ(early_writes[0].keys[0].content_hash, ContentHash{"live"});
-    EXPECT_FALSE(coordinator.Host().HasPendingStores());
+    REQUIRE(early_writes.size() == 1u);
+    REQUIRE(early_writes[0].keys.size() == 1u);
+    CHECK(early_writes[0].keys[0].content_hash == ContentHash{"live"});
+    CHECK_FALSE(coordinator.Host().HasPendingStores());
     transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{early_writes[0].op_id});
 
     coordinator.Free(ended_tables);
@@ -659,7 +667,7 @@ TEST(CacheOperationTest, EarlySharedL2WritesSkipEndedSessionsWithoutUsingWriteCr
     live_admitted->session_access = {};
 }
 
-TEST(CacheOperationTest, StreamOrderedStorePinsNoDeviceSource) {
+TEST_CASE("CacheOperationTest.StreamOrderedStorePinsNoDeviceSource") {
     BlockPool device_pool{2, {1}};
     BlockPool host_pool{1, {1}};
     const std::array specs{CacheGroupSpec{
@@ -679,31 +687,34 @@ TEST(CacheOperationTest, StreamOrderedStorePinsNoDeviceSource) {
                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                                      /*session_id=*/{}, /*cache_group_id=*/{});
     auto* admission = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admission, nullptr);
+    REQUIRE(admission != nullptr);
     const std::array<std::string, 1> hashes{"h0"};
     coordinator.CacheFullBlocks(tables, hashes, admission->access_epoch, /*first_prefix_page=*/0,
                                 CacheBoundaryKind::kChunk);
 
     coordinator.Host().QueueCachedBlocksForStore(hashes);
     auto write_back = transfers.StartPendingStores(StoreSourceGuard::kStreamOrdered, HostStoreCause::kPublication);
-    ASSERT_TRUE(write_back);
-    EXPECT_FALSE(write_back->source_pinned);
-    EXPECT_FALSE(transfers.HasPinnedStoresInFlight());
+    REQUIRE(write_back);
+    CHECK_FALSE(write_back->source_pinned);
+    CHECK_FALSE(transfers.HasPinnedStoresInFlight());
     coordinator.Free(tables);
     // The ticket pins no Device source: the runtime orders the D2H copy on
     // the forward thread's stream ahead of any reuse, so the cache stays clearable.
-    EXPECT_TRUE(coordinator.ClearDeviceCache());
-    EXPECT_EQ(coordinator.Host().StoreCandidatesDroppedByFlush(), 0u) << "the drain took the only candidate";
+    CHECK(coordinator.ClearDeviceCache());
+    {
+        INFO("the drain took the only candidate");
+        CHECK(coordinator.Host().StoreCandidatesDroppedByFlush() == 0u);
+    }
 
     transfers.CompleteWriteBack(write_back->op_id);
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{"h0"}}));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{"h0"}}));
     const TierTransferManager::WriteBackStats& publication_stores =
         transfers.WriteBackStatsFor(HostStoreCause::kPublication);
-    EXPECT_EQ(publication_stores.ops, 1u);
-    EXPECT_EQ(publication_stores.blocks, (std::vector<std::uint64_t>{1}));
+    CHECK(publication_stores.ops == 1u);
+    CHECK(publication_stores.blocks == (std::vector<std::uint64_t>{1}));
 }
 
-TEST(CacheOperationTest, PinnedStoreHoldsDeviceSourceUntilAck) {
+TEST_CASE("CacheOperationTest.PinnedStoreHoldsDeviceSourceUntilAck") {
     BlockPool device_pool{1, {1}};
     BlockPool host_pool{1, {1}};
     const std::array specs{CacheGroupSpec{
@@ -723,41 +734,48 @@ TEST(CacheOperationTest, PinnedStoreHoldsDeviceSourceUntilAck) {
                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                                      /*session_id=*/{}, /*cache_group_id=*/{});
     auto* admission = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admission, nullptr);
+    REQUIRE(admission != nullptr);
     const std::array<std::string, 1> hashes{"h0"};
     coordinator.CacheFullBlocks(tables, hashes, admission->access_epoch, /*first_prefix_page=*/0,
                                 CacheBoundaryKind::kChunk);
 
     coordinator.Host().QueueCachedBlocksForStore(hashes);
     auto write_back = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish);
-    ASSERT_TRUE(write_back);
-    EXPECT_TRUE(write_back->source_pinned);
-    EXPECT_TRUE(transfers.HasPinnedStoresInFlight());
-    EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kFinish).blocks, (std::vector<std::uint64_t>{1}));
-    EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kPublication).ops, 0u) << "the cause picks the counters";
+    REQUIRE(write_back);
+    CHECK(write_back->source_pinned);
+    CHECK(transfers.HasPinnedStoresInFlight());
+    CHECK(transfers.WriteBackStatsFor(HostStoreCause::kFinish).blocks == (std::vector<std::uint64_t>{1}));
+    {
+        INFO("the cause picks the counters");
+        CHECK(transfers.WriteBackStatsFor(HostStoreCause::kPublication).ops == 0u);
+    }
     coordinator.Free(tables);
     // The owner is gone, but the ticket still holds the Device source: it is
     // neither evictable nor clearable until the runtime acknowledges the copy.
-    EXPECT_FALSE(coordinator.ClearDeviceCache());
+    CHECK_FALSE(coordinator.ClearDeviceCache());
     std::vector<BlockTable> newcomer(1);
     std::vector<GroupDemand> newcomer_demands{{.table = &newcomer[0], .extent = DenseGrowth{2}}};
-    EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
-        coordinator.Admit(coordinator.Prober().ProbePrefix({}), newcomer_demands, RequestProgress{},
-                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                          /*session_id=*/{}, /*cache_group_id=*/{})))
-        << "the only Device block is pinned by the in-flight store";
+    {
+        INFO("the only Device block is pinned by the in-flight store");
+        CHECK(std::holds_alternative<AdmissionShortfall>(
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), newcomer_demands, RequestProgress{},
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
+    }
 
     transfers.CompleteWriteBack(write_back->op_id);
-    EXPECT_FALSE(transfers.HasPinnedStoresInFlight());
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{"h0"}}));
-    EXPECT_TRUE(std::holds_alternative<AdmissionResult>(
-        coordinator.Admit(coordinator.Prober().ProbePrefix({}), newcomer_demands, RequestProgress{},
-                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                          /*session_id=*/{}, /*cache_group_id=*/{})))
-        << "the ACK released the pin; the block is evictable again";
+    CHECK_FALSE(transfers.HasPinnedStoresInFlight());
+    CHECK(coordinator.Host().ContainsHostCachedBlock(CacheKey{.group_id = 0, .content_hash = ContentHash{"h0"}}));
+    {
+        INFO("the ACK released the pin; the block is evictable again");
+        CHECK(std::holds_alternative<AdmissionResult>(
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), newcomer_demands, RequestProgress{},
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
+    }
 }
 
-TEST(CacheOperationTest, HostDestinationCannotBeReusedBeforeWriteBackAck) {
+TEST_CASE("CacheOperationTest.HostDestinationCannotBeReusedBeforeWriteBackAck") {
     BlockPool device_pool{2, {1}};
     BlockPool host_pool{1, {1}};
     const std::array specs{CacheGroupSpec{
@@ -772,7 +790,7 @@ TEST(CacheOperationTest, HostDestinationCannotBeReusedBeforeWriteBackAck) {
     TierTransferManager transfers{coordinator};
     const auto cache_device = [&](const CacheKey& key) {
         CacheBlockRef block = device_pool.AcquireBlock(key.group_id);
-        ASSERT_TRUE(block);
+        REQUIRE(block);
         coordinator.GroupPrefixIndex(static_cast<std::int32_t>(key.group_id))
             .Register(device_pool, block, key, /*access_epoch=*/1, /*logical_block_index=*/-1,
                       CacheBoundaryKind::kChunk,
@@ -784,37 +802,39 @@ TEST(CacheOperationTest, HostDestinationCannotBeReusedBeforeWriteBackAck) {
     const std::array first_hashes{first_key.content_hash.ToString()};
     coordinator.Host().QueueCachedBlocksForStore(first_hashes);
     auto first = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
-    ASSERT_TRUE(first);
-    ASSERT_EQ(first->transfers.size(), 1u);
+    REQUIRE(first);
+    REQUIRE(first->transfers.size() == 1u);
     const std::int32_t destination = first->transfers.front().destination_page;
 
     const CacheKey second_key{.group_id = 0, .content_hash = ContentHash{"second"}};
     cache_device(second_key);
     const std::array second_hashes{second_key.content_hash.ToString()};
     coordinator.Host().QueueCachedBlocksForStore(second_hashes);
-    EXPECT_FALSE(transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication));
+    CHECK_FALSE(transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication));
     const TierTransferManager::WriteBackStats& publication_stores =
         transfers.WriteBackStatsFor(HostStoreCause::kPublication);
-    EXPECT_EQ(publication_stores.no_placement, 1u)
-        << "the only Host block is the in-flight ticket's unpublished destination";
-    EXPECT_EQ(publication_stores.ops, 1u);
+    {
+        INFO("the only Host block is the in-flight ticket's unpublished destination");
+        CHECK(publication_stores.no_placement == 1u);
+    }
+    CHECK(publication_stores.ops == 1u);
 
     transfers.CompleteWriteBack(first->op_id);
     coordinator.Host().QueueCachedBlocksForStore(second_hashes);
     auto second = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
-    ASSERT_TRUE(second);
-    ASSERT_EQ(second->transfers.size(), 1u);
-    EXPECT_EQ(second->transfers.front().destination_page, destination);
+    REQUIRE(second);
+    REQUIRE(second->transfers.size() == 1u);
+    CHECK(second->transfers.front().destination_page == destination);
     transfers.CompleteWriteBack(second->op_id);
     // Three drained candidates, each in one outcome: two stored, one unplaced.
-    EXPECT_EQ(publication_stores.ops, 2u);
-    EXPECT_EQ(publication_stores.blocks, (std::vector<std::uint64_t>{2}));
-    EXPECT_EQ(publication_stores.host_cached + publication_stores.in_flight + publication_stores.evicted_before_drain +
-                  publication_stores.no_placement + publication_stores.blocks[0],
-              3u);
+    CHECK(publication_stores.ops == 2u);
+    CHECK(publication_stores.blocks == (std::vector<std::uint64_t>{2}));
+    CHECK(publication_stores.host_cached + publication_stores.in_flight + publication_stores.evicted_before_drain +
+              publication_stores.no_placement + publication_stores.blocks[0] ==
+          3u);
 }
 
-TEST(CacheOperationTest, RetractionStoreSkipsWhenHostHasNoPlacement) {
+TEST_CASE("CacheOperationTest.RetractionStoreSkipsWhenHostHasNoPlacement") {
     BlockPool device_pool{2, {1}};
     BlockPool host_pool{1, {1}};
     const std::array specs{CacheGroupSpec{
@@ -829,30 +849,32 @@ TEST(CacheOperationTest, RetractionStoreSkipsWhenHostHasNoPlacement) {
     TierTransferManager transfers{coordinator};
 
     CacheBlockRef host_pin = host_pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(host_pin);
+    REQUIRE(host_pin);
     std::vector<BlockTable> tables(1);
     std::vector<GroupDemand> demands{{.table = &tables[0], .extent = DenseGrowth{2}}};
     auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                                      /*session_id=*/{}, /*cache_group_id=*/{});
     auto* admission = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admission, nullptr);
+    REQUIRE(admission != nullptr);
     const std::array<std::string, 1> hashes{"h0"};
     coordinator.CacheFullBlocks(tables, hashes, admission->access_epoch, /*first_prefix_page=*/0,
                                 CacheBoundaryKind::kChunk);
 
     coordinator.Host().QueueCachedBlocksForStore(hashes);
-    EXPECT_FALSE(transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish));
+    CHECK_FALSE(transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish));
     const TierTransferManager::WriteBackStats& finish_stores = transfers.WriteBackStatsFor(HostStoreCause::kFinish);
-    EXPECT_EQ(finish_stores.no_placement, 1u);
-    EXPECT_EQ(finish_stores.ops, 0u);
-    EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback, 0u)
-        << "a drain is no retraction attempt";
+    CHECK(finish_stores.no_placement == 1u);
+    CHECK(finish_stores.ops == 0u);
+    {
+        INFO("a drain is no retraction attempt");
+        CHECK(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).snapshot_fallback == 0u);
+    }
     coordinator.Free(tables);
-    EXPECT_TRUE(coordinator.ClearDeviceCache());
+    CHECK(coordinator.ClearDeviceCache());
 }
 
-TEST(CacheOperationTest, PendingStoresAllocateInCandidateOrderAcrossGroups) {
+TEST_CASE("CacheOperationTest.PendingStoresAllocateInCandidateOrderAcrossGroups") {
     BlockPool device_pool{3, {2, 1}};
     BlockPool host_pool{1, {2, 1}};
     const std::array specs{
@@ -876,7 +898,7 @@ TEST(CacheOperationTest, PendingStoresAllocateInCandidateOrderAcrossGroups) {
     const auto cache_block = [&](BlockPool& pool, const CacheKey& key) {
         GroupAllocator& allocator = coordinator.Allocator(static_cast<std::int32_t>(key.group_id));
         CacheBlockRef block = pool.AcquireBlock(key.group_id);
-        EXPECT_TRUE(block);
+        CHECK(block);
         const std::int32_t page = allocator.ResolveDeviceCacheBlockId(block->Location());
         coordinator.GroupPrefixIndex(static_cast<std::int32_t>(key.group_id))
             .Register(pool, block, key, /*access_epoch=*/1, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
@@ -903,30 +925,30 @@ TEST(CacheOperationTest, PendingStoresAllocateInCandidateOrderAcrossGroups) {
 
     auto write_back = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
 
-    ASSERT_TRUE(write_back);
+    REQUIRE(write_back);
     // The first candidate reclaims the old parent across groups. Its new
     // destination is pinned until the ACK, so the later stores cannot take it.
-    ASSERT_EQ(write_back->transfers.size(), 1u);
-    EXPECT_EQ(write_back->transfers[0].group_id, 1u);
-    EXPECT_EQ(write_back->transfers[0].source_page, group_one_source);
+    REQUIRE(write_back->transfers.size() == 1u);
+    CHECK(write_back->transfers[0].group_id == 1u);
+    CHECK(write_back->transfers[0].source_page == group_one_source);
     // Group 0's parent went whole to group 1; group 0's own two found no placement.
     const TierTransferManager::WriteBackStats& publication_stores =
         transfers.WriteBackStatsFor(HostStoreCause::kPublication);
-    EXPECT_EQ(publication_stores.blocks, (std::vector<std::uint64_t>{0, 1}));
-    EXPECT_EQ(publication_stores.no_placement, 2u);
-    EXPECT_EQ(publication_stores.host_cached + publication_stores.in_flight + publication_stores.evicted_before_drain,
-              0u);
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, 2u);
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.device_resident, 0u);
+    CHECK(publication_stores.blocks == (std::vector<std::uint64_t>{0, 1}));
+    CHECK(publication_stores.no_placement == 2u);
+    CHECK(publication_stores.host_cached + publication_stores.in_flight + publication_stores.evicted_before_drain ==
+          0u);
+    CHECK(coordinator.Evictor().HostEvictions().lru.blocks == 2u);
+    CHECK(coordinator.Evictor().HostEvictions().lru.device_resident == 0u);
 
     transfers.CompleteWriteBack(write_back->op_id);
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(group_one));
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(group_zero_first));
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(group_zero_second));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(group_one));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(group_zero_first));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(group_zero_second));
 }
 
 // Every candidate a drain takes lands in exactly one outcome.
-TEST(CacheOperationTest, PendingStoreDrainCountsEachCandidateOnce) {
+TEST_CASE("CacheOperationTest.PendingStoreDrainCountsEachCandidateOnce") {
     BlockPool device_pool{4, {1}};
     BlockPool host_pool{4, {1}};
     const std::array specs{CacheGroupSpec{
@@ -945,7 +967,7 @@ TEST(CacheOperationTest, PendingStoreDrainCountsEachCandidateOnce) {
     const CacheKey evicted{.group_id = 0, .content_hash = ContentHash{"evicted"}};
     for (const CacheKey& key : {on_host, stored, travelling, evicted}) {
         CacheBlockRef block = device_pool.AcquireBlock(0);
-        ASSERT_TRUE(block);
+        REQUIRE(block);
         coordinator.GroupPrefixIndex(0).Register(device_pool, block, key, /*access_epoch=*/1,
                                                  /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
                                                  /*newly_cached=*/nullptr, /*session=*/nullptr);
@@ -956,32 +978,35 @@ TEST(CacheOperationTest, PendingStoreDrainCountsEachCandidateOnce) {
 
     coordinator.Host().QueueCachedBlocksForStore(std::array{travelling.content_hash.ToString()});
     const auto earlier = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish);
-    ASSERT_TRUE(earlier);
+    REQUIRE(earlier);
 
     coordinator.Host().QueueCachedBlocksForStore(
         std::array{on_host.content_hash.ToString(), stored.content_hash.ToString(), stored.content_hash.ToString(),
                    travelling.content_hash.ToString(), evicted.content_hash.ToString()});
     const CacheBlockLocation evicted_location = coordinator.GroupPrefixIndex(0).Find(device_pool, evicted)->Location();
-    ASSERT_TRUE(coordinator.GroupPrefixIndex(0).Evict(device_pool, evicted_location));
+    REQUIRE(coordinator.GroupPrefixIndex(0).Evict(device_pool, evicted_location));
     const auto store = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
-    ASSERT_TRUE(store);
-    ASSERT_EQ(store->transfers.size(), 1u);
-    EXPECT_EQ(store->transfers.front().content_hash, stored.content_hash.ToString());
+    REQUIRE(store);
+    REQUIRE(store->transfers.size() == 1u);
+    CHECK(store->transfers.front().content_hash == stored.content_hash.ToString());
 
     const TierTransferManager::WriteBackStats& publication_stores =
         transfers.WriteBackStatsFor(HostStoreCause::kPublication);
-    EXPECT_EQ(publication_stores.host_cached, 1u);
-    EXPECT_EQ(publication_stores.in_flight, 2u) << "queued twice in the drain, and carried by the earlier store";
-    EXPECT_EQ(publication_stores.evicted_before_drain, 1u);
-    EXPECT_EQ(publication_stores.no_placement, 0u);
-    EXPECT_EQ(publication_stores.blocks, (std::vector<std::uint64_t>{1}));
-    EXPECT_EQ(publication_stores.ops, 1u);
-    EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kFinish).blocks, (std::vector<std::uint64_t>{1}));
+    CHECK(publication_stores.host_cached == 1u);
+    {
+        INFO("queued twice in the drain, and carried by the earlier store");
+        CHECK(publication_stores.in_flight == 2u);
+    }
+    CHECK(publication_stores.evicted_before_drain == 1u);
+    CHECK(publication_stores.no_placement == 0u);
+    CHECK(publication_stores.blocks == (std::vector<std::uint64_t>{1}));
+    CHECK(publication_stores.ops == 1u);
+    CHECK(transfers.WriteBackStatsFor(HostStoreCause::kFinish).blocks == (std::vector<std::uint64_t>{1}));
     transfers.CompleteWriteBack(store->op_id);
     transfers.CompleteWriteBack(earlier->op_id);
 }
 
-TEST(CacheOperationTest, RetractionReleaseEstimateExcludesBlocksOwnedByAnotherRequest) {
+TEST_CASE("CacheOperationTest.RetractionReleaseEstimateExcludesBlocksOwnedByAnotherRequest") {
     BlockPool device_pool{2, {1}};
     const std::array specs{CacheGroupSpec{
         .attn_kind = AttnKind::kFull,
@@ -1001,18 +1026,18 @@ TEST(CacheOperationTest, RetractionReleaseEstimateExcludesBlocksOwnedByAnotherRe
                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                                      /*session_id=*/{}, /*cache_group_id=*/{});
     auto* admission = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admission, nullptr);
+    REQUIRE(admission != nullptr);
     const std::array<std::string, 2> hashes{"h0", "h1"};
     coordinator.CacheFullBlocks(tables, hashes, admission->access_epoch, /*first_prefix_page=*/0,
                                 CacheBoundaryKind::kChunk);
 
     CacheBlockRef other_request_ref = tables[0].Blocks()[1];
-    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).shared_lcm_blocks, 1);
+    CHECK(coordinator.EstimateReleasableCapacity(tables).shared_lcm_blocks == 1);
     other_request_ref.reset();
-    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).shared_lcm_blocks, 2);
+    CHECK(coordinator.EstimateReleasableCapacity(tables).shared_lcm_blocks == 2);
 }
 
-TEST(CacheOperationTest, DecodeRejectsRequestWhoseMaximumExtentCannotFitDevice) {
+TEST_CASE("CacheOperationTest.DecodeRejectsRequestWhoseMaximumExtentCannotFitDevice") {
     SchedulerConfig config;
     config.prefix_granularity = 2;
     config.device_allocator.total_pages = 4;
@@ -1031,17 +1056,17 @@ TEST(CacheOperationTest, DecodeRejectsRequestWhoseMaximumExtentCannotFitDevice) 
     });
     SetTestSnapshotPool(config);
     Scheduler scheduler{WithHostPackingFromDevice(std::move(config))};
-    ASSERT_EQ(scheduler.MaxSingleRequestTokens(), 6);
+    REQUIRE(scheduler.MaxSingleRequestTokens() == 6);
     RequestSpec spec{
         .request_id = "too-large-for-device",
         .tokens = {1, 2, 3, 4},
         .max_new_tokens = 4,
     };
 
-    EXPECT_THROW(scheduler.SubmitRequests({spec}), std::invalid_argument);
+    CHECK_THROWS_AS(scheduler.SubmitRequests({spec}), std::invalid_argument);
 }
 
-TEST(CacheOperationTest, PrefillAcceptsPromptThatFitsWithoutReservingDecodeTokens) {
+TEST_CASE("CacheOperationTest.PrefillAcceptsPromptThatFitsWithoutReservingDecodeTokens") {
     SchedulerConfig config;
     config.prefix_granularity = 2;
     config.device_allocator.total_pages = 5;
@@ -1062,22 +1087,22 @@ TEST(CacheOperationTest, PrefillAcceptsPromptThatFitsWithoutReservingDecodeToken
     Scheduler scheduler{WithHostPackingFromDevice(std::move(config))};
     // Four usable blocks: three for the prompt and the decode width the P
     // reserves for its drafter, one for a tail changing hands.
-    ASSERT_EQ(scheduler.MaxSingleRequestTokens(), 6);
+    REQUIRE(scheduler.MaxSingleRequestTokens() == 6);
     RequestSpec spec{
         .request_id = "prefill-only-capacity",
         .tokens = {1, 2, 3, 4, 5, 6},
         .max_new_tokens = 100,
     };
 
-    EXPECT_NO_THROW(scheduler.SubmitRequests({spec}));
+    CHECK_NOTHROW(scheduler.SubmitRequests({spec}));
 }
 
 // A State group's slot 1 is published only at a natural checkpoint
 // (publish_state) and then streams to Host like any other entry; an ordinary
 // chunk end leaves it request-private.
-TEST(CacheOperationTest, StateCheckpointStreamsOnlyWhenPublished) {
+TEST_CASE("CacheOperationTest.StateCheckpointStreamsOnlyWhenPublished") {
     for (const auto guard : {StoreSourceGuard::kPinnedUntilAck, StoreSourceGuard::kStreamOrdered}) {
-        SCOPED_TRACE(static_cast<int>(guard));
+        INFO(static_cast<int>(guard));
         BlockPool pool(2, {1});
         BlockPool host_pool(2, {1});
         const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kState, .block_granularity = 0}};
@@ -1092,29 +1117,34 @@ TEST(CacheOperationTest, StateCheckpointStreamsOnlyWhenPublished) {
             BlockTable::FromBlocks(/*group_id=*/0, {pool.AcquireBlock(0), pool.AcquireBlock(0)}, 0)};
         CacheCompletedBlocksForTest(coordinator, tables, hashes, 1, 0, 2, CacheBoundaryKind::kChunk, true,
                                     /*publish_state=*/false);
-        EXPECT_FALSE(coordinator.GroupPrefixIndex(0).Contains(pool, key));
-        EXPECT_FALSE(transfers.StartPendingStores(guard, HostStoreCause::kPublication));
+        CHECK_FALSE(coordinator.GroupPrefixIndex(0).Contains(pool, key));
+        CHECK_FALSE(transfers.StartPendingStores(guard, HostStoreCause::kPublication));
         CacheCompletedBlocksForTest(coordinator, tables, hashes, 2, 0, 2, CacheBoundaryKind::kEndpoint, true,
                                     /*publish_state=*/true);
-        EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, key));
-        EXPECT_EQ(coordinator.GroupPrefixIndex(0).Find(pool, key), tables[0].Blocks()[1]) << "slot 1 is the checkpoint";
+        CHECK(coordinator.GroupPrefixIndex(0).Contains(pool, key));
+        {
+            INFO("slot 1 is the checkpoint");
+            CHECK(coordinator.GroupPrefixIndex(0).Find(pool, key) == tables[0].Blocks()[1]);
+        }
         const auto store = transfers.StartPendingStores(guard, HostStoreCause::kPublication);
-        ASSERT_TRUE(store);
-        ASSERT_EQ(store->transfers.size(), 1u);
-        EXPECT_EQ(store->source_pinned, guard == StoreSourceGuard::kPinnedUntilAck);
-        EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kPublication).blocks, (std::vector<std::uint64_t>{1}))
-            << "the State group's checkpoint, once published";
+        REQUIRE(store);
+        REQUIRE(store->transfers.size() == 1u);
+        CHECK(store->source_pinned == (guard == StoreSourceGuard::kPinnedUntilAck));
+        {
+            INFO("the State group's checkpoint, once published");
+            CHECK(transfers.WriteBackStatsFor(HostStoreCause::kPublication).blocks == (std::vector<std::uint64_t>{1}));
+        }
         coordinator.Free(tables);
-        EXPECT_EQ(coordinator.ClearDeviceCache(), guard == StoreSourceGuard::kStreamOrdered);
-        EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(key));
+        CHECK(coordinator.ClearDeviceCache() == (guard == StoreSourceGuard::kStreamOrdered));
+        CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(key));
         transfers.CompleteWriteBack(store->op_id);
-        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key));
-        EXPECT_FALSE(transfers.HasAnyInFlight());
-        EXPECT_TRUE(coordinator.ClearDeviceCache());
+        CHECK(coordinator.Host().ContainsHostCachedBlock(key));
+        CHECK_FALSE(transfers.HasAnyInFlight());
+        CHECK(coordinator.ClearDeviceCache());
     }
 }
 
-TEST(CacheOperationTest, HostRestoredStateCheckpointRemainsCachedAfterLoadAckAndWorkingRelease) {
+TEST_CASE("CacheOperationTest.HostRestoredStateCheckpointRemainsCachedAfterLoadAckAndWorkingRelease") {
     BlockPool pool(1, {1});
     BlockPool host_pool(1, {1});
     const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kState, .block_granularity = 0}};
@@ -1125,7 +1155,7 @@ TEST(CacheOperationTest, HostRestoredStateCheckpointRemainsCachedAfterLoadAckAnd
     const std::vector<std::string> hashes{"restored-state"};
     const CacheKey key{.group_id = 0, .content_hash = ContentHash{hashes[0]}};
     CacheBlockRef source = coordinator.Host().AcquireHostBlock(0, /*bucket=*/0);
-    ASSERT_TRUE(source);
+    REQUIRE(source);
     coordinator.Host().CacheHostBlock(source, key, std::nullopt);
     CacheBlockRef destination = pool.AcquireBlock(0);
     const auto location = destination->Location();
@@ -1136,20 +1166,23 @@ TEST(CacheOperationTest, HostRestoredStateCheckpointRemainsCachedAfterLoadAckAnd
     pairs.push_back(BlockTransfer{.source = std::move(source), .destination = tables[0].Blocks()[0]});
     const auto load = transfers.StartPrefixLoad(std::move(pairs));
     coordinator.Free(tables);
-    EXPECT_FALSE(coordinator.ClearDeviceCache()) << "load completion still owns the destination";
+    {
+        INFO("load completion still owns the destination");
+        CHECK_FALSE(coordinator.ClearDeviceCache());
+    }
     transfers.CompleteLoadBack(load.op_id);
-    EXPECT_FALSE(transfers.HasAnyInFlight());
-    EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, key));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key));
+    CHECK_FALSE(transfers.HasAnyInFlight());
+    CHECK(coordinator.GroupPrefixIndex(0).Contains(pool, key));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(key));
     const auto metadata = coordinator.GroupPrefixIndex(0).MetadataFor(pool, location);
-    ASSERT_TRUE(metadata);
-    EXPECT_EQ(metadata->eviction.boundary_kind, CacheBoundaryKind::kEndpoint);
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).device.num_common_tokens, 2);
-    EXPECT_TRUE(coordinator.ClearDeviceCache());
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    REQUIRE(metadata);
+    CHECK(metadata->eviction.boundary_kind == CacheBoundaryKind::kEndpoint);
+    CHECK(coordinator.Prober().ProbePrefix(hashes).device.num_common_tokens == 2);
+    CHECK(coordinator.ClearDeviceCache());
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
 }
 
-TEST(CacheOperationTest, L3StorageRequiresHostCache) {
+TEST_CASE("CacheOperationTest.L3StorageRequiresHostCache") {
     SchedulerConfig config;
     config.prefix_granularity = 2;
     config.device_allocator.total_pages = 4;
@@ -1165,10 +1198,10 @@ TEST(CacheOperationTest, L3StorageRequiresHostCache) {
         .attn_kind = AttnKind::kFull,
     });
     SetTestSnapshotPool(config);
-    EXPECT_THROW(Scheduler{WithHostPackingFromDevice(std::move(config))}, std::invalid_argument);
+    CHECK_THROWS_AS(Scheduler{WithHostPackingFromDevice(std::move(config))}, std::invalid_argument);
 }
 
-TEST(CacheOperationTest, L3StorageAcceptsHostCache) {
+TEST_CASE("CacheOperationTest.L3StorageAcceptsHostCache") {
     SchedulerConfig config;
     config.prefix_granularity = 2;
     config.device_allocator.total_pages = 4;
@@ -1187,10 +1220,10 @@ TEST(CacheOperationTest, L3StorageAcceptsHostCache) {
     SetTestSnapshotPool(config);
     config.storage_config = StorageConfig{
         8, 32, 4, 32, 16, 2, 100, 100, StoragePressure{8, 1048576, 1000}, StoragePressure{4, 524288, 500}};
-    EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(std::move(config))});
+    CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(std::move(config))});
 }
 
-TEST(CacheOperationTest, HostHitsLoadWithoutKeys) {
+TEST_CASE("CacheOperationTest.HostHitsLoadWithoutKeys") {
     BlockPool device_pool{4, {1}};
     BlockPool host_pool{4, {1}};
     const std::array specs{CacheGroupSpec{
@@ -1203,16 +1236,16 @@ TEST(CacheOperationTest, HostHitsLoadWithoutKeys) {
                                                    /*snapshot_pool=*/nullptr,
                                                    /*stream_device_cache_to_host=*/false,
                                                    /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
-    ASSERT_FALSE(coordinator.Storage().Enabled());
+    REQUIRE_FALSE(coordinator.Storage().Enabled());
 
     CacheBlockRef host_block = host_pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(host_block);
+    REQUIRE(host_block);
     const CacheKey key{.group_id = 0, .content_hash = ContentHash{"h0"}};
     coordinator.Host().CacheHostBlock(host_block, key, std::nullopt);
     host_block.reset();
 
     auto probe = coordinator.Prober().ProbePrefix(std::array<std::string, 1>{"h0"});
-    EXPECT_EQ(probe.host.num_common_tokens, 2);
+    CHECK(probe.host.num_common_tokens == 2);
 
     std::vector<BlockTable> tables(1);
     std::vector<GroupDemand> demands{{.table = &tables[0], .extent = DenseGrowth{2}}};
@@ -1220,18 +1253,18 @@ TEST(CacheOperationTest, HostHitsLoadWithoutKeys) {
                                      /*copy_in_point=*/std::nullopt,
                                      /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
     auto* admission = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admission, nullptr);
-    ASSERT_EQ(admission->load_pairs.size(), 1u);
-    EXPECT_TRUE(admission->load_pairs[0].key.content_hash.empty());
+    REQUIRE(admission != nullptr);
+    REQUIRE(admission->load_pairs.size() == 1u);
+    CHECK(admission->load_pairs[0].key.content_hash.empty());
 
     TierTransferManager transfers(coordinator);
     LoadBackOperation op = transfers.StartPrefixLoad(std::move(admission->load_pairs));
-    EXPECT_EQ(transfers.PrefixLoadStats().ops, 1u);
-    EXPECT_EQ(transfers.PrefixLoadStats().blocks, (std::vector<std::uint64_t>{1}));
+    CHECK(transfers.PrefixLoadStats().ops == 1u);
+    CHECK(transfers.PrefixLoadStats().blocks == (std::vector<std::uint64_t>{1}));
     transfers.CompleteLoadBack(op.op_id);
 }
 
-TEST(CacheOperationTest, ExpandPrefixKeysCoversGroupsAndOffsets) {
+TEST_CASE("CacheOperationTest.ExpandPrefixKeysCoversGroupsAndOffsets") {
     BlockPool device_pool{4, {1}};
     BlockPool host_pool{4, {1}};
     const std::array specs{CacheGroupSpec{
@@ -1244,13 +1277,13 @@ TEST(CacheOperationTest, ExpandPrefixKeysCoversGroupsAndOffsets) {
         /*snapshot_pool=*/nullptr,
         /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     const std::vector<CacheKey> keys = coordinator.Store().ExpandPrefixKeys(std::array<std::string, 1>{"h0"});
-    ASSERT_EQ(keys.size(), 2u);
-    EXPECT_EQ(keys[0].content_hash, ContentHash{"h0"});
-    EXPECT_EQ(keys[0].page_offset, 0);
-    EXPECT_EQ(keys[1].page_offset, 1);
+    REQUIRE(keys.size() == 2u);
+    CHECK(keys[0].content_hash == ContentHash{"h0"});
+    CHECK(keys[0].page_offset == 0);
+    CHECK(keys[1].page_offset == 1);
 }
 
-TEST(CacheOperationTest, WriteBackBatchCarriesStorageKeys) {
+TEST_CASE("CacheOperationTest.WriteBackBatchCarriesStorageKeys") {
     WriteBackOperation op;
     op.op_id = 3;
     op.transfers = {CacheTransfer{
@@ -1263,11 +1296,11 @@ TEST(CacheOperationTest, WriteBackBatchCarriesStorageKeys) {
 
     WriteBackBatch batch({op});
 
-    ASSERT_EQ(batch.content_hashes[0], std::vector<std::string>({"h0"}));
-    ASSERT_EQ(batch.page_offsets[0], std::vector<std::int32_t>({0}));
+    REQUIRE(batch.content_hashes[0] == std::vector<std::string>({"h0"}));
+    REQUIRE(batch.page_offsets[0] == std::vector<std::int32_t>({0}));
 }
 
-TEST(CacheOperationTest, AdmissionLoadPairsKeepHostPinnedAfterTableFree) {
+TEST_CASE("CacheOperationTest.AdmissionLoadPairsKeepHostPinnedAfterTableFree") {
     BlockPool device_pool{8, {1}};
     BlockPool host_pool{2, {1}};
     const std::array specs{CacheGroupSpec{
@@ -1283,30 +1316,32 @@ TEST(CacheOperationTest, AdmissionLoadPairsKeepHostPinnedAfterTableFree) {
     const CacheKey key_h1{.group_id = 0, .content_hash = ContentHash{"h1"}};
     for (const CacheKey& key : {key_h0, key_h1}) {
         CacheBlockRef host_block = coordinator.Host().AcquireHostBlock(/*group_id=*/0, /*bucket=*/0);
-        ASSERT_TRUE(host_block);
+        REQUIRE(host_block);
         coordinator.Host().CacheHostBlock(host_block, key, std::nullopt);
     }
 
     auto probe = coordinator.Prober().ProbePrefix(std::array<std::string, 2>{"h0", "h1"});
-    ASSERT_EQ(probe.host.num_common_tokens, 4);
+    REQUIRE(probe.host.num_common_tokens == 4);
     std::vector<BlockTable> tables(1);
     std::vector<GroupDemand> demands{{.table = &tables[0], .extent = DenseGrowth{2}}};
     auto outcome = coordinator.Admit(std::move(probe), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                                      /*copy_in_point=*/std::nullopt,
                                      /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
     auto* admission = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admission, nullptr);
-    ASSERT_FALSE(admission->load_pairs.empty());
-    EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 2);
+    REQUIRE(admission != nullptr);
+    REQUIRE_FALSE(admission->load_pairs.empty());
+    CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 2);
 
     coordinator.Free(tables);
-    EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 2)
-        << "Host sources in load_pairs stay pinned after Free(tables); retry must reset admission";
+    {
+        INFO("Host sources in load_pairs stay pinned after Free(tables); retry must reset admission");
+        CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 2);
+    }
     outcome = AdmissionShortfall{};
-    EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 0);
 }
 
-class AsyncStorageTransactionTest : public ::testing::Test {
+class AsyncStorageTransactionTest : public scheduler_test::Fixture {
 protected:
     BlockPool device{16, {1}};
     BlockPool host{4, {1}};
@@ -1320,7 +1355,7 @@ protected:
     CacheKey key(const std::string& hash) { return CacheKey{.group_id = 0, .content_hash = ContentHash{hash}}; }
 };
 
-class AsyncStorageTailTest : public ::testing::Test {
+class AsyncStorageTailTest : public scheduler_test::Fixture {
 protected:
     BlockPool device{64, {2, 2, 1}};
     BlockPool host{64, {2, 2, 1}};
@@ -1355,102 +1390,108 @@ protected:
     }
 };
 
-TEST_F(AsyncStorageTailTest, RetiredGetPublishesTailForOrdinaryMatching) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.RetiredGetPublishesTailForOrdinaryMatching") {
     const auto prefix = prompt(11, true);
     const auto query = coordinator.Storage().MissingStorageKeys(prefix, 64);
-    ASSERT_EQ(query.max_tokens, 11);
-    ASSERT_EQ(coordinator.NumTailEntries(), 0u);
+    REQUIRE(query.max_tokens == 11);
+    REQUIRE(coordinator.NumTailEntries() == 0u);
     StorageLease read = storage.StartRead(prefix, query.keys);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto id = read.OperationId();
     const auto commands = storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
+    REQUIRE(commands.size() == 1u);
     const auto& op = std::get<StorageGetOperation>(commands[0]);
     // Six full-history blocks, the two SWA lookback blocks and one state.
-    ASSERT_EQ(op.keys.size(), 9u);
-    EXPECT_EQ(coordinator.Prober().ProbePromptPrefix(prompt(11, false)).host.num_common_tokens, 0);
+    REQUIRE(op.keys.size() == 9u);
+    CHECK(coordinator.Prober().ProbePromptPrefix(prompt(11, false)).host.num_common_tokens == 0);
     storage.Complete(cache::StorageDone{id, std::vector<std::uint8_t>(9, 1), true, std::vector<std::uint8_t>(9, 0)});
     const auto ordinary = coordinator.Prober().ProbePromptPrefix(prompt(11, false));
-    ASSERT_EQ(ordinary.host.num_common_tokens, 11);
-    ASSERT_TRUE(ordinary.host.tail);
-    EXPECT_EQ(ordinary.host.tail->hash, prefix.tail->hash);
-    EXPECT_EQ(coordinator.NumTailEntries(), 1u);
+    REQUIRE(ordinary.host.num_common_tokens == 11);
+    REQUIRE(ordinary.host.tail);
+    CHECK(ordinary.host.tail->hash == prefix.tail->hash);
+    CHECK(coordinator.NumTailEntries() == 1u);
     for (std::size_t i = 0; i < op.keys.size(); ++i) {
         const auto& key = op.keys[i];
         if (key.group_id == 2 || key.content_hash != prefix.tail->hash) continue;
         const auto block = coordinator.Store().AcquireHostCachedBlock(key);
-        ASSERT_TRUE(block);
-        EXPECT_EQ(coordinator.Allocator(key.group_id).BucketOf(block->Location()), key.page_offset % 2);
+        REQUIRE(block);
+        CHECK(coordinator.Allocator(key.group_id).BucketOf(block->Location()) == key.page_offset % 2);
     }
     read.reset();
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
+    CHECK(storage.NumHeldBlocks() == 0u);
 }
 
-TEST_F(AsyncStorageTailTest, QueryHitTokensCountEachGroupsActualTailSpan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.QueryHitTokensCountEachGroupsActualTailSpan") {
     auto missing = coordinator.Storage().MissingStorageKeys(prompt(3, true), 64);
-    ASSERT_EQ(missing.keys.size(), 5u);
+    REQUIRE(missing.keys.size() == 5u);
     auto query = storage.StartQuery(std::move(missing.keys), std::move(missing.key_tokens));
-    ASSERT_TRUE(query);
+    REQUIRE(query);
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{query.OperationId(), {1, 1, 1, 1, 1}, true, {0, 0, 0, 0, 0}});
-    EXPECT_EQ(storage.RecordQueryHits(query.OperationId()).size(), 5u);
+    CHECK(storage.RecordQueryHits(query.OperationId()).size() == 5u);
     // Full history and SWA each cover 2 + 1 tokens; the state covers all three.
-    EXPECT_EQ(storage.QueryHitTokens(), 9u);
+    CHECK(storage.QueryHitTokens() == 9u);
 }
 
-TEST_F(AsyncStorageTailTest, FirstPageTailNeedsNoFullPageHash) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.FirstPageTailNeedsNoFullPageHash") {
     const auto prefix = prompt(3, true);
     const auto query = coordinator.Storage().MissingStorageKeys(prefix, 64);
-    ASSERT_EQ(query.max_tokens, 3);
-    ASSERT_TRUE(prefix.prefix_hashes.empty());
+    REQUIRE(query.max_tokens == 3);
+    REQUIRE(prefix.prefix_hashes.empty());
     const StorageLease read = storage.StartRead(prefix, query.keys);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto op = std::get<StorageGetOperation>(storage.TakeCommands()[0]);
     storage.Complete(cache::StorageDone{read.OperationId(), std::vector<std::uint8_t>(op.keys.size(), 1), true,
                                         std::vector<std::uint8_t>(op.keys.size(), 0)});
-    EXPECT_EQ(coordinator.Prober().ProbePromptPrefix(prompt(3, false)).host.num_common_tokens, 3);
+    CHECK(coordinator.Prober().ProbePromptPrefix(prompt(3, false)).host.num_common_tokens == 3);
 }
 
-TEST_F(AsyncStorageTailTest, QueryBudgetKeepsTailGroupsTogether) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.QueryBudgetKeepsTailGroupsTogether") {
     const auto prefix = prompt(11, true);
     // The tail needs nine objects, while the preceding aligned boundary
     // needs seven. Eight credits must not include a partial tail group set.
     const auto query = coordinator.Storage().MissingStorageKeys(prefix, 8);
-    EXPECT_EQ(query.max_tokens, 8);
-    EXPECT_EQ(query.keys.size(), 7u);
-    EXPECT_TRUE(
-        std::ranges::none_of(query.keys, [&](const auto& key) { return key.content_hash == prefix.tail->hash; }));
+    CHECK(query.max_tokens == 8);
+    CHECK(query.keys.size() == 7u);
+    CHECK(std::ranges::none_of(query.keys, [&](const auto& key) { return key.content_hash == prefix.tail->hash; }));
 }
 
-TEST_F(AsyncStorageTailTest, QueryBudgetPrioritizesTheCompleteTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.QueryBudgetPrioritizesTheCompleteTail") {
     const auto prefix = prompt(11, true);
     const auto query = coordinator.Storage().MissingStorageKeys(prefix, 12);
-    EXPECT_EQ(query.max_tokens, 11);
-    EXPECT_LE(query.keys.size(), 12u);
+    CHECK(query.max_tokens == 11);
+    CHECK(query.keys.size() <= 12u);
     const auto reservation = coordinator.Storage().ReserveStoragePrefix(prefix, query.keys, 9);
-    ASSERT_TRUE(reservation.tail);
-    EXPECT_EQ(reservation.tail->hash, prefix.tail->hash);
-    EXPECT_EQ(reservation.blocks.size(), 9u);
+    REQUIRE(reservation.tail);
+    CHECK(reservation.tail->hash == prefix.tail->hash);
+    CHECK(reservation.blocks.size() == 9u);
 }
 
-TEST_F(AsyncStorageTailTest, HostBudgetRetriesTheImmediatelyPrecedingAlignedBoundary) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.HostBudgetRetriesTheImmediatelyPrecedingAlignedBoundary") {
     const auto prefix = prompt(11, true);
     const auto query = coordinator.Storage().MissingStorageKeys(prefix, 64);
     const auto reservation = coordinator.Storage().ReserveStoragePrefix(prefix, query.keys, 8);
     // T=11 needs nine references; T=8 needs seven. Subtracting a full
     // prefix granularity from 11 would incorrectly skip this boundary.
-    EXPECT_EQ(reservation.blocks.size(), 7u);
-    EXPECT_FALSE(reservation.tail);
-    EXPECT_EQ(std::ranges::count_if(reservation.keys, [](const auto& key) { return key.group_id == 2; }), 1);
-    EXPECT_TRUE(
+    CHECK(reservation.blocks.size() == 7u);
+    CHECK_FALSE(reservation.tail);
+    CHECK((std::ranges::count_if(reservation.keys, [](const auto& key) { return key.group_id == 2; })) == 1);
+    CHECK(
         std::ranges::none_of(reservation.keys, [&](const auto& key) { return key.content_hash == prefix.tail->hash; }));
 }
 
-TEST_F(AsyncStorageTailTest, PartialGetCannotResumeWithoutItsExactState) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.PartialGetCannotResumeWithoutItsExactState") {
     const auto prefix = prompt(11, true);
     const auto query = coordinator.Storage().MissingStorageKeys(prefix, 64);
     const StorageLease read = storage.StartRead(prefix, query.keys);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto op = std::get<StorageGetOperation>(storage.TakeCommands()[0]);
     std::vector<std::uint8_t> success, failures;
     for (const auto& key : op.keys) {
@@ -1458,29 +1499,30 @@ TEST_F(AsyncStorageTailTest, PartialGetCannotResumeWithoutItsExactState) {
         failures.push_back(key.group_id == 2);
     }
     storage.Complete(cache::StorageDone{read.OperationId(), success, true, failures});
-    EXPECT_EQ(coordinator.Prober().ProbePromptPrefix(prompt(11, false)).host.num_common_tokens, 0);
-    EXPECT_EQ(coordinator.NumTailEntries(), 1u);
+    CHECK(coordinator.Prober().ProbePromptPrefix(prompt(11, false)).host.num_common_tokens == 0);
+    CHECK(coordinator.NumTailEntries() == 1u);
 }
 
-TEST_F(AsyncStorageTailTest, DetachedGetNeverPublishesTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>, "AsyncStorageTailTest.DetachedGetNeverPublishesTail") {
     const auto prefix = prompt(11, true);
     const auto query = coordinator.Storage().MissingStorageKeys(prefix, 64);
     StorageLease read = storage.StartRead(prefix, query.keys);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto id = read.OperationId();
     const auto op = std::get<StorageGetOperation>(storage.TakeCommands()[0]);
     read.reset();
     storage.Complete(cache::StorageDone{id, std::vector<std::uint8_t>(op.keys.size(), 1), true,
                                         std::vector<std::uint8_t>(op.keys.size(), 0)});
-    EXPECT_EQ(coordinator.NumTailEntries(), 0u);
-    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
+    CHECK(coordinator.NumTailEntries() == 0u);
+    CHECK(coordinator.Host().NumHostCachedBlocks() == 0);
+    CHECK(storage.NumHeldBlocks() == 0u);
 }
 
-TEST_F(AsyncStorageTailTest, KnownTailBelowTheRequestBoundCanBeRestored) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.KnownTailBelowTheRequestBoundCanBeRestored") {
     const auto known = prompt(7, true);
     auto state = coordinator.Host().AcquireHostBlock(2, 0);
-    ASSERT_TRUE(state);
+    REQUIRE(state);
     coordinator.Host().CacheHostBlock(state, {.group_id = 2, .content_hash = known.tail->hash}, std::nullopt);
     coordinator.Host().CacheHostTail(ContentHash{hashes[0]}, *known.tail);
     state.reset();
@@ -1493,155 +1535,174 @@ TEST_F(AsyncStorageTailTest, KnownTailBelowTheRequestBoundCanBeRestored) {
         }
     }
     const StorageLease read = storage.StartRead(longer, hits);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto op = std::get<StorageGetOperation>(storage.TakeCommands()[0]);
-    ASSERT_EQ(op.keys.size(), 6u);
-    EXPECT_EQ(storage.NumHeldBlocks(), 6u) << "only new GET destinations hold I/O credits";
+    REQUIRE(op.keys.size() == 6u);
+    {
+        INFO("only new GET destinations hold I/O credits");
+        CHECK(storage.NumHeldBlocks() == 6u);
+    }
     storage.Complete(
         cache::StorageDone{read.OperationId(), std::vector<std::uint8_t>(6, 1), true, std::vector<std::uint8_t>(6, 0)});
-    EXPECT_EQ(coordinator.Prober().ProbePromptPrefix(prompt(11, false)).host.num_common_tokens, 7);
+    CHECK(coordinator.Prober().ProbePromptPrefix(prompt(11, false)).host.num_common_tokens == 7);
 }
 
-TEST_F(AsyncStorageTailTest, DifferentTokensUnderTheSamePriorDoNotQueryTheKnownTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.DifferentTokensUnderTheSamePriorDoNotQueryTheKnownTail") {
     const auto known = prompt(7, true);
     auto state = coordinator.Host().AcquireHostBlock(2, 0);
     coordinator.Host().CacheHostBlock(state, {.group_id = 2, .content_hash = known.tail->hash}, std::nullopt);
     coordinator.Host().CacheHostTail(ContentHash{hashes[0]}, *known.tail);
     tokens[6] = 100;
     const auto query = coordinator.Storage().MissingStorageKeys(prompt(7, true), 64);
-    EXPECT_TRUE(
-        std::ranges::none_of(query.keys, [&](const auto& key) { return key.content_hash == known.tail->hash; }));
-    EXPECT_EQ(coordinator.Prober().ProbePromptPrefix(prompt(7, false)).host.num_common_tokens, 0);
+    CHECK(std::ranges::none_of(query.keys, [&](const auto& key) { return key.content_hash == known.tail->hash; }));
+    CHECK(coordinator.Prober().ProbePromptPrefix(prompt(7, false)).host.num_common_tokens == 0);
 }
 
-TEST_F(AsyncStorageTailTest, UnknownRetirementDoesNotPublishTailMetadata) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.UnknownRetirementDoesNotPublishTailMetadata") {
     const auto prefix = prompt(11, true);
     const auto query = coordinator.Storage().MissingStorageKeys(prefix, 64);
     const StorageLease read = storage.StartRead(prefix, query.keys);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto op = std::get<StorageGetOperation>(storage.TakeCommands()[0]);
     storage.Complete(cache::StorageDone{read.OperationId(), std::vector<std::uint8_t>(op.keys.size(), 1), false,
                                         std::vector<std::uint8_t>(op.keys.size(), 0)});
-    EXPECT_EQ(coordinator.NumTailEntries(), 0u);
-    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
-    EXPECT_EQ(storage.NumQuarantined(), 1u);
-    EXPECT_EQ(storage.NumHeldBlocks(), op.keys.size());
+    CHECK(coordinator.NumTailEntries() == 0u);
+    CHECK(coordinator.Host().NumHostCachedBlocks() == 0);
+    CHECK(storage.NumQuarantined() == 1u);
+    CHECK(storage.NumHeldBlocks() == op.keys.size());
 }
 
-TEST_F(AsyncStorageTransactionTest, ReadReservesHostWithoutDeviceAllocation) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.ReadReservesHostWithoutDeviceAllocation") {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
-    ASSERT_TRUE(read);
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
-    EXPECT_EQ(device.NumEmptyLcmBlocks(), 16);
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 0);
+    REQUIRE(read);
+    CHECK(storage.NumHeldBlocks() == 3u);
+    CHECK(device.NumEmptyLcmBlocks() == 16);
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 0);
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{read.OperationId(), {1, 1, 1}, true, {0, 0, 0}});
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 6);
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 6);
     read.reset();
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
+    CHECK(storage.NumHeldBlocks() == 0u);
 }
 
-TEST_F(AsyncStorageTransactionTest, PartialGetPublishesOnlyCompleteObjects) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.PartialGetPublishesOnlyCompleteObjects") {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{read.OperationId(), {1, 0, 1}, true, {0, 1, 0}});
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 2);
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(key("h1")));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key("h2")));
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 2);
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(key("h1")));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(key("h2")));
     read.reset();
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
+    CHECK(storage.NumHeldBlocks() == 0u);
 }
 
-TEST_F(AsyncStorageTransactionTest, UnknownRetirementKeepsTargetsQuarantined) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.UnknownRetirementKeepsTargetsQuarantined") {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{read.OperationId(), {0, 0, 0}, false, {0, 0, 0}});
     read.reset();
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
-    EXPECT_EQ(storage.NumQuarantined(), 1u);
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 0);
-    EXPECT_THROW(storage.ClearMetadata(), std::logic_error);
+    CHECK(storage.NumHeldBlocks() == 3u);
+    CHECK(storage.NumQuarantined() == 1u);
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 0);
+    CHECK_THROWS_AS(storage.ClearMetadata(), std::logic_error);
 }
 
-TEST_F(AsyncStorageTransactionTest, CancellationBeforeDispatchReleasesReservation) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.CancellationBeforeDispatchReleasesReservation") {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     read.reset();
-    EXPECT_TRUE(storage.TakeCommands().empty());
-    EXPECT_FALSE(storage.HasPending());
-    EXPECT_EQ(host.NumEmptyLcmBlocks(), 4);
+    CHECK(storage.TakeCommands().empty());
+    CHECK_FALSE(storage.HasPending());
+    CHECK(host.NumEmptyLcmBlocks() == 4);
 }
 
-TEST_F(AsyncStorageTransactionTest, ValidatesTokenSpansOnlyForQueriesThatCanStart) {
-    EXPECT_FALSE(storage.StartQuery({}, {2}));
-    EXPECT_THROW(storage.StartQuery({key("h0")}, {}), std::runtime_error);
-    EXPECT_TRUE(storage.TakeCommands().empty());
-    EXPECT_FALSE(storage.HasPending());
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.ValidatesTokenSpansOnlyForQueriesThatCanStart") {
+    CHECK_FALSE(storage.StartQuery({}, {2}));
+    CHECK_THROWS_AS(storage.StartQuery({key("h0")}, {}), std::runtime_error);
+    CHECK(storage.TakeCommands().empty());
+    CHECK_FALSE(storage.HasPending());
 }
 
 // Whoever holds the lease holds the operation: a move hands it on without
 // detaching, and assigning over a live lease detaches the operation it held.
-TEST_F(AsyncStorageTransactionTest, MovingALeaseHandsTheOperationOn) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.MovingALeaseHandsTheOperationOn") {
     StorageLease query = storage.StartQuery(std::vector<CacheKey>{key("h0")}, {2});
-    ASSERT_TRUE(query);
+    REQUIRE(query);
     const std::uint64_t query_id = query.OperationId();
     StorageLease held = std::move(query);
     // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
-    EXPECT_FALSE(query);
-    EXPECT_EQ(held.OperationId(), query_id);
-    EXPECT_EQ(storage.NumOperations(), 1u) << "the move detached nothing";
+    CHECK_FALSE(query);
+    CHECK(held.OperationId() == query_id);
+    {
+        INFO("the move detached nothing");
+        CHECK(storage.NumOperations() == 1u);
+    }
     const auto issued = storage.TakeCommands();
-    ASSERT_EQ(issued.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<StorageQueryOperation>(issued[0]));
+    REQUIRE(issued.size() == 1u);
+    REQUIRE(std::holds_alternative<StorageQueryOperation>(issued[0]));
 
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const std::uint64_t read_id = read.OperationId();
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
+    CHECK(storage.NumHeldBlocks() == 3u);
     held = std::move(read);
-    EXPECT_EQ(held.OperationId(), read_id);
+    CHECK(held.OperationId() == read_id);
     // The issued query is cancelled; the GET, still queued, stays.
     const auto commands = storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 2u);
-    EXPECT_EQ(std::get<StorageGetOperation>(commands[0]).op_id, read_id);
-    EXPECT_EQ(std::get<StorageCancelOperation>(commands[1]).op_id, query_id);
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
+    REQUIRE(commands.size() == 2u);
+    CHECK(std::get<StorageGetOperation>(commands[0]).op_id == read_id);
+    CHECK(std::get<StorageCancelOperation>(commands[1]).op_id == query_id);
+    CHECK(storage.NumHeldBlocks() == 3u);
     { const StorageLease last = std::move(held); }
     // Leaving scope detaches the issued GET as reset() would: it is
     // cancelled and keeps its destinations until the runtime retires it.
     const auto cancel = storage.TakeCommands();
-    ASSERT_EQ(cancel.size(), 1u);
-    EXPECT_EQ(std::get<StorageCancelOperation>(cancel[0]).op_id, read_id);
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
+    REQUIRE(cancel.size() == 1u);
+    CHECK(std::get<StorageCancelOperation>(cancel[0]).op_id == read_id);
+    CHECK(storage.NumHeldBlocks() == 3u);
     storage.Complete(cache::StorageDone{read_id, {1, 1, 1}, true, {0, 0, 0}});
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 0) << "a detached GET publishes nothing";
+    CHECK(storage.NumHeldBlocks() == 0u);
+    {
+        INFO("a detached GET publishes nothing");
+        CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 0);
+    }
 }
 
-TEST_F(AsyncStorageTransactionTest, HostPublicationDoesNotProveRemoteExistence) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.HostPublicationDoesNotProveRemoteExistence") {
     auto ref = host.AcquireBlock(0);
     coordinator.Host().CacheHostBlock(ref, key("h0"), std::nullopt);
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key("h0")));
-    EXPECT_EQ(storage.NumOperations(), 0u);
-    EXPECT_TRUE(storage.TakeCommands().empty());
+    CHECK(coordinator.Host().ContainsHostCachedBlock(key("h0")));
+    CHECK(storage.NumOperations() == 0u);
+    CHECK(storage.TakeCommands().empty());
 }
 
-TEST_F(AsyncStorageTransactionTest, PutPinsOnlyAtDispatchAndFailureKeepsL2) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.PutPinsOnlyAtDispatchAndFailureKeepsL2") {
     auto ref = host.AcquireBlock(0);
     coordinator.Host().CacheHostBlock(ref, key("h0"), std::nullopt);
     ref.reset();
     storage.QueueBackups(std::array{key("h0")});
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
+    CHECK(storage.NumHeldBlocks() == 0u);
     storage.StartBackups();
     auto commands = storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
-    EXPECT_TRUE(std::holds_alternative<StoragePutOperation>(commands[0]));
-    EXPECT_EQ(storage.NumHeldBlocks(), 1u);
+    REQUIRE(commands.size() == 1u);
+    CHECK(std::holds_alternative<StoragePutOperation>(commands[0]));
+    CHECK(storage.NumHeldBlocks() == 1u);
     storage.Complete(cache::StorageDone{std::get<StoragePutOperation>(commands[0]).op_id, {0}, true, {0}});
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key("h0")));
+    CHECK(storage.NumHeldBlocks() == 0u);
+    CHECK(coordinator.Host().ContainsHostCachedBlock(key("h0")));
 }
 
-TEST_F(AsyncStorageTransactionTest, SlowBackupsLeaveHostCreditsForAnUnrelatedRead) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.SlowBackupsLeaveHostCreditsForAnUnrelatedRead") {
     StorageTransferManager transfers{
         coordinator, StorageConfig{4, 16, 4, 16, 32, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}}};
     std::vector<CacheKey> backup_keys;
@@ -1654,32 +1715,35 @@ TEST_F(AsyncStorageTransactionTest, SlowBackupsLeaveHostCreditsForAnUnrelatedRea
     transfers.QueueBackups(backup_keys);
     transfers.StartBackups();
     const auto puts = transfers.TakeCommands();
-    ASSERT_EQ(puts.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<StoragePutOperation>(puts[0]));
+    REQUIRE(puts.size() == 1u);
+    REQUIRE(std::holds_alternative<StoragePutOperation>(puts[0]));
     // The PUT remains in flight while a different prefix needs Host targets.
     StorageLease read = transfers.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto gets = transfers.TakeCommands();
-    ASSERT_EQ(gets.size(), 1u);
-    EXPECT_EQ(std::get<StorageGetOperation>(gets[0]).keys.size(), 2u);
-    EXPECT_EQ(transfers.NumHeldBlocks(), 4u);
+    REQUIRE(gets.size() == 1u);
+    CHECK(std::get<StorageGetOperation>(gets[0]).keys.size() == 2u);
+    CHECK(transfers.NumHeldBlocks() == 4u);
     transfers.Complete(cache::StorageDone{read.OperationId(), {1, 1}, true, {0, 0}});
     read.reset();
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 4);
-    EXPECT_EQ(transfers.NumHeldBlocks(), std::get<StoragePutOperation>(puts[0]).keys.size());
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 4);
+    CHECK(transfers.NumHeldBlocks() == std::get<StoragePutOperation>(puts[0]).keys.size());
     transfers.Complete(
         cache::StorageDone{std::get<StoragePutOperation>(puts[0]).op_id,
                            std::vector<std::uint8_t>(std::get<StoragePutOperation>(puts[0]).keys.size(), 1), true,
                            std::vector<std::uint8_t>(std::get<StoragePutOperation>(puts[0]).keys.size(), 0)});
-    EXPECT_EQ(transfers.NumHeldBlocks(), 0u);
+    CHECK(transfers.NumHeldBlocks() == 0u);
     transfers.StartBackups();
-    EXPECT_TRUE(transfers.TakeCommands().empty());
-    EXPECT_EQ(transfers.NumUnavailableDroppedBackups(), 2u)
-        << "the unrelated read evicted the nonowning queued sources";
-    EXPECT_EQ(transfers.NumBackupCandidates(), 0u);
+    CHECK(transfers.TakeCommands().empty());
+    {
+        INFO("the unrelated read evicted the nonowning queued sources");
+        CHECK(transfers.NumUnavailableDroppedBackups() == 2u);
+    }
+    CHECK(transfers.NumBackupCandidates() == 0u);
 }
 
-TEST_F(AsyncStorageTransactionTest, TemporaryWriteCreditExhaustionRetainsResidentCandidates) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.TemporaryWriteCreditExhaustionRetainsResidentCandidates") {
     for (const auto& hash : hashes) {
         auto ref = host.AcquireBlock(0);
         coordinator.Host().CacheHostBlock(ref, key(hash), std::nullopt);
@@ -1687,64 +1751,67 @@ TEST_F(AsyncStorageTransactionTest, TemporaryWriteCreditExhaustionRetainsResiden
     storage.QueueBackups(coordinator.Store().ExpandPrefixKeys(hashes));
     storage.StartBackups();
     auto commands = storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
-    ASSERT_EQ(std::get<StoragePutOperation>(commands[0]).keys.size(), 2u);
+    REQUIRE(commands.size() == 1u);
+    REQUIRE(std::get<StoragePutOperation>(commands[0]).keys.size() == 2u);
     const auto first = std::get<StoragePutOperation>(commands[0]).op_id;
     for (int round = 0; round < 3; ++round) {
         storage.StartBackups();
-        EXPECT_TRUE(storage.TakeCommands().empty());
-        EXPECT_EQ(storage.NumBackupCandidates(), 1u);
-        EXPECT_EQ(storage.NumHeldBlocks(), 2u);
+        CHECK(storage.TakeCommands().empty());
+        CHECK(storage.NumBackupCandidates() == 1u);
+        CHECK(storage.NumHeldBlocks() == 2u);
     }
     storage.Complete(cache::StorageDone{first, {1, 1}, true, {0, 0}});
     storage.StartBackups();
     commands = storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
-    EXPECT_EQ(std::get<StoragePutOperation>(commands[0]).keys, std::vector<CacheKey>{key("h2")});
-    EXPECT_EQ(storage.NumBackupCandidates(), 0u);
+    REQUIRE(commands.size() == 1u);
+    CHECK(std::get<StoragePutOperation>(commands[0]).keys == std::vector<CacheKey>{key("h2")});
+    CHECK(storage.NumBackupCandidates() == 0u);
     storage.Complete(cache::StorageDone{std::get<StoragePutOperation>(commands[0]).op_id, {1}, true, {0}});
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 6);
+    CHECK(storage.NumHeldBlocks() == 0u);
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 6);
 }
 
-TEST_F(AsyncStorageTransactionTest, ReadCreditsDelayBackupsWithoutDroppingCandidates) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.ReadCreditsDelayBackupsWithoutDroppingCandidates") {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{read.OperationId(), {1, 1, 1}, true, {0, 0, 0}});
     storage.QueueBackups(coordinator.Store().ExpandPrefixKeys(hashes));
     storage.StartBackups();
     auto commands = storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
-    ASSERT_EQ(std::get<StoragePutOperation>(commands[0]).keys.size(), 1u);
+    REQUIRE(commands.size() == 1u);
+    REQUIRE(std::get<StoragePutOperation>(commands[0]).keys.size() == 1u);
     storage.StartBackups();
-    EXPECT_EQ(storage.NumBackupCandidates(), 2u);
-    EXPECT_EQ(storage.NumHeldBlocks(), 4u);
+    CHECK(storage.NumBackupCandidates() == 2u);
+    CHECK(storage.NumHeldBlocks() == 4u);
     storage.Complete(cache::StorageDone{std::get<StoragePutOperation>(commands[0]).op_id, {1}, true, {0}});
     read.reset();
     storage.StartBackups();
     commands = storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
-    EXPECT_EQ(std::get<StoragePutOperation>(commands[0]).keys.size(), 2u);
-    EXPECT_EQ(storage.NumBackupCandidates(), 0u);
+    REQUIRE(commands.size() == 1u);
+    CHECK(std::get<StoragePutOperation>(commands[0]).keys.size() == 2u);
+    CHECK(storage.NumBackupCandidates() == 0u);
 }
 
-TEST_F(AsyncStorageTransactionTest, BackupQueueIsBoundedAndCleanupCountsOnlyQueuedCandidates) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.BackupQueueIsBoundedAndCleanupCountsOnlyQueuedCandidates") {
     storage.QueueBackups(std::array{key("h0"), key("h1"), key("h2"), key("h3")});
-    EXPECT_EQ(storage.NumBackupCandidates(), 3u);
-    EXPECT_EQ(storage.NumOverflowDroppedBackups(), 1u);
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
+    CHECK(storage.NumBackupCandidates() == 3u);
+    CHECK(storage.NumOverflowDroppedBackups() == 1u);
+    CHECK(storage.NumHeldBlocks() == 0u);
     storage.DropBackups();
     storage.DropBackups();
-    EXPECT_EQ(storage.NumCleanupDroppedBackups(), 3u);
-    EXPECT_EQ(storage.NumBackupCandidates(), 0u);
+    CHECK(storage.NumCleanupDroppedBackups() == 3u);
+    CHECK(storage.NumBackupCandidates() == 0u);
     storage.QueueBackups(std::array{key("h0")});
     storage.ClearMetadata();
-    EXPECT_EQ(storage.NumCleanupDroppedBackups(), 4u);
-    EXPECT_EQ(storage.NumOverflowDroppedBackups(), 1u);
-    EXPECT_EQ(storage.NumPressureDroppedBackups(), 0u);
+    CHECK(storage.NumCleanupDroppedBackups() == 4u);
+    CHECK(storage.NumOverflowDroppedBackups() == 1u);
+    CHECK(storage.NumPressureDroppedBackups() == 0u);
 }
 
-TEST_F(AsyncStorageTransactionTest, SlowBackupsLeaveOperationCreditsForQueries) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.SlowBackupsLeaveOperationCreditsForQueries") {
     StorageTransferManager transfers{
         coordinator, StorageConfig{4, 16, 16, 16, 32, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}}};
     for (int i = 0; i < 4; ++i) {
@@ -1757,11 +1824,12 @@ TEST_F(AsyncStorageTransactionTest, SlowBackupsLeaveOperationCreditsForQueries) 
         transfers.TakeCommands();
     }
     const StorageLease query = transfers.StartQuery(coordinator.Store().ExpandPrefixKeys(hashes), {2, 2, 2});
-    EXPECT_TRUE(query);
-    EXPECT_LE(transfers.NumHeldBlocks(), 2u);
+    CHECK(query);
+    CHECK(transfers.NumHeldBlocks() <= 2u);
 }
 
-TEST_F(AsyncStorageTransactionTest, AOneCreditBudgetStillAllowsReads) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.AOneCreditBudgetStillAllowsReads") {
     StorageTransferManager transfers{
         coordinator, StorageConfig{1, 16, 1, 16, 32, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}}};
     auto ref = host.AcquireBlock(0);
@@ -1769,102 +1837,115 @@ TEST_F(AsyncStorageTransactionTest, AOneCreditBudgetStillAllowsReads) {
     ref.reset();
     transfers.QueueBackups(std::array{key("backup")});
     transfers.StartBackups();
-    EXPECT_TRUE(transfers.TakeCommands().empty());
-    EXPECT_EQ(transfers.NumHeldBlocks(), 0u);
-    EXPECT_EQ(transfers.NumBackupCandidates(), 0u);
-    EXPECT_EQ(transfers.NumDisabledDroppedBackups(), 1u);
+    CHECK(transfers.TakeCommands().empty());
+    CHECK(transfers.NumHeldBlocks() == 0u);
+    CHECK(transfers.NumBackupCandidates() == 0u);
+    CHECK(transfers.NumDisabledDroppedBackups() == 1u);
     StorageLease query = transfers.StartQuery(coordinator.Store().ExpandPrefixKeys(hashes), {2, 2, 2});
-    ASSERT_TRUE(query);
+    REQUIRE(query);
     transfers.Complete(cache::StorageDone{query.OperationId(), {1, 1, 1}, true, {0, 0, 0}});
     query.reset();
-    EXPECT_TRUE(transfers.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes)));
+    CHECK(transfers.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes)));
 }
 
-TEST_F(AsyncStorageTransactionTest, EitherZeroWriteBudgetRejectsCandidatesImmediately) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.EitherZeroWriteBudgetRejectsCandidatesImmediately") {
     for (const auto& [operations, blocks] : std::array{std::pair{1, 4}, std::pair{4, 1}}) {
         StorageTransferManager transfers{
             coordinator,
             StorageConfig{operations, 16, blocks, 3, 32, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}}};
         transfers.QueueBackups(coordinator.Store().ExpandPrefixKeys(hashes));
         transfers.StartBackups();
-        EXPECT_EQ(transfers.NumBackupCandidates(), 0u);
-        EXPECT_EQ(transfers.NumDisabledDroppedBackups(), 3u);
-        EXPECT_EQ(transfers.NumHeldBlocks(), 0u);
-        EXPECT_TRUE(transfers.TakeCommands().empty());
+        CHECK(transfers.NumBackupCandidates() == 0u);
+        CHECK(transfers.NumDisabledDroppedBackups() == 3u);
+        CHECK(transfers.NumHeldBlocks() == 0u);
+        CHECK(transfers.TakeCommands().empty());
     }
 }
 
-TEST_F(AsyncStorageTransactionTest, PressureGateDropsBackupsAndRequiresAllLowWatermarks) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.PressureGateDropsBackupsAndRequiresAllLowWatermarks") {
     auto ref = host.AcquireBlock(0);
     coordinator.Host().CacheHostBlock(ref, key("backup"), std::nullopt);
     ref.reset();
     storage.QueueBackups(std::array{key("backup")});
     storage.UpdatePressure({8, 0, 0});
-    EXPECT_TRUE(storage.PressureGateClosed());
-    EXPECT_EQ(storage.NumBackupCandidates(), 0u);
+    CHECK(storage.PressureGateClosed());
+    CHECK(storage.NumBackupCandidates() == 0u);
     storage.QueueBackups(std::array{key("backup")});
     storage.StartBackups();
-    EXPECT_EQ(storage.NumPressureDroppedBackups(), 2u);
-    EXPECT_FALSE(storage.StartQuery(coordinator.Store().ExpandPrefixKeys(hashes), {2, 2, 2}));
-    EXPECT_FALSE(storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes)));
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
-    EXPECT_TRUE(storage.TakeCommands().empty());
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key("backup")));
+    CHECK(storage.NumPressureDroppedBackups() == 2u);
+    CHECK_FALSE(storage.StartQuery(coordinator.Store().ExpandPrefixKeys(hashes), {2, 2, 2}));
+    CHECK_FALSE(storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes)));
+    CHECK(storage.NumHeldBlocks() == 0u);
+    CHECK(storage.TakeCommands().empty());
+    CHECK(coordinator.Host().ContainsHostCachedBlock(key("backup")));
     for (const auto pressure :
          std::array{StoragePressure{5, 0, 0}, StoragePressure{0, 524289, 0}, StoragePressure{0, 0, 501}}) {
         storage.UpdatePressure(pressure);
-        EXPECT_TRUE(storage.PressureGateClosed());
+        CHECK(storage.PressureGateClosed());
     }
     storage.UpdatePressure({4, 524288, 500});
-    EXPECT_FALSE(storage.PressureGateClosed());
+    CHECK_FALSE(storage.PressureGateClosed());
     storage.StartBackups();
-    EXPECT_TRUE(storage.TakeCommands().empty()) << "dropped backups must not burst on recovery";
-    EXPECT_TRUE(storage.StartQuery(coordinator.Store().ExpandPrefixKeys(hashes), {2, 2, 2}));
+    {
+        INFO("dropped backups must not burst on recovery");
+        CHECK(storage.TakeCommands().empty());
+    }
+    CHECK(storage.StartQuery(coordinator.Store().ExpandPrefixKeys(hashes), {2, 2, 2}));
 }
 
-TEST_F(AsyncStorageTransactionTest, QueuedBytesAndStalledNativeWorkCanClosePressureGate) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.QueuedBytesAndStalledNativeWorkCanClosePressureGate") {
     for (const auto pressure : std::array{StoragePressure{0, 1048576, 0}, StoragePressure{0, 0, 1000}}) {
         storage.UpdatePressure(pressure);
-        EXPECT_TRUE(storage.PressureGateClosed());
+        CHECK(storage.PressureGateClosed());
         storage.UpdatePressure({0, 0, 0});
-        EXPECT_FALSE(storage.PressureGateClosed());
+        CHECK_FALSE(storage.PressureGateClosed());
     }
 }
 
-TEST_F(AsyncStorageTransactionTest, PressureDoesNotRetireActiveReadOrPreventItsPublication) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.PressureDoesNotRetireActiveReadOrPreventItsPublication") {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
     storage.UpdatePressure({0, 0, 1000});
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
-    EXPECT_TRUE(storage.TakeCommands().empty());
+    CHECK(storage.NumHeldBlocks() == 3u);
+    CHECK(storage.TakeCommands().empty());
     storage.Complete(cache::StorageDone{read.OperationId(), {1, 1, 1}, true, {0, 0, 0}});
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 6);
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u) << "Ready data still holds its references";
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 6);
+    {
+        INFO("Ready data still holds its references");
+        CHECK(storage.NumHeldBlocks() == 3u);
+    }
     read.reset();
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
+    CHECK(storage.NumHeldBlocks() == 0u);
 }
 
-TEST_F(AsyncStorageTransactionTest, PressureRecoveryCannotClearQuarantine) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.PressureRecoveryCannotClearQuarantine") {
     const StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
     storage.UpdatePressure({0, 0, 1000});
     storage.Complete(cache::StorageDone{read.OperationId(), {0, 0, 0}, false, {0, 0, 0}});
     storage.UpdatePressure({0, 0, 0});
-    EXPECT_FALSE(storage.PressureGateClosed());
-    EXPECT_FALSE(storage.CanStart());
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
-    EXPECT_EQ(storage.NumQuarantined(), 1u);
+    CHECK_FALSE(storage.PressureGateClosed());
+    CHECK_FALSE(storage.CanStart());
+    CHECK(storage.NumHeldBlocks() == 3u);
+    CHECK(storage.NumQuarantined() == 1u);
 }
 
-TEST_F(AsyncStorageTransactionTest, HostCreditExhaustionRejectsQueryBeforeBackendWork) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.HostCreditExhaustionRejectsQueryBeforeBackendWork") {
     hashes.push_back("h3");
     const StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
-    ASSERT_TRUE(read);
-    ASSERT_EQ(storage.NumHeldBlocks(), 4u);
-    EXPECT_FALSE(storage.StartQuery(std::vector<CacheKey>{key("new")}, {2}));
+    REQUIRE(read);
+    REQUIRE(storage.NumHeldBlocks() == 4u);
+    CHECK_FALSE(storage.StartQuery(std::vector<CacheKey>{key("new")}, {2}));
 }
 
-TEST_F(AsyncStorageTransactionTest, NegativeMetadataRemainsBoundedAfterRetirement) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.NegativeMetadataRemainsBoundedAfterRetirement") {
     for (int i = 0; i < 20; ++i) {
         std::vector<std::string> unique{std::to_string(i)};
         StorageLease read = storage.StartRead(StoragePrompt(unique, 2), coordinator.Store().ExpandPrefixKeys(unique));
@@ -1872,14 +1953,14 @@ TEST_F(AsyncStorageTransactionTest, NegativeMetadataRemainsBoundedAfterRetiremen
         storage.Complete(cache::StorageDone{read.OperationId(), {0}, true, {1}});
         read.reset();
     }
-    EXPECT_EQ(storage.NumNegativeKeys(), 3u);
-    EXPECT_FALSE(storage.HasPending());
-    EXPECT_EQ(host.NumEmptyLcmBlocks(), 4);
+    CHECK(storage.NumNegativeKeys() == 3u);
+    CHECK_FALSE(storage.HasPending());
+    CHECK(host.NumEmptyLcmBlocks() == 4);
 }
 
-TEST(CacheOperationTest, ShardedL3PartialReadUsesOrdinaryOwnerPreservingAdmission) {
+TEST_CASE("CacheOperationTest.ShardedL3PartialReadUsesOrdinaryOwnerPreservingAdmission") {
     for (const std::int32_t shards : {2, 4}) {
-        SCOPED_TRACE(shards);
+        INFO(shards);
         BlockPool device{16, {4, 1}};
         BlockPool host{16, {4, 1}};
         const std::array specs{
@@ -1896,25 +1977,28 @@ TEST(CacheOperationTest, ShardedL3PartialReadUsesOrdinaryOwnerPreservingAdmissio
             coordinator, StorageConfig{4, 32, 16, 16, 32, 1, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}}};
         const std::array<std::string, 3> hashes{"h0", "h1", "h2"};
         StorageLease read = storage.StartRead(StoragePrompt(hashes, 4), coordinator.Store().ExpandPrefixKeys(hashes));
-        ASSERT_TRUE(read);
+        REQUIRE(read);
         const auto commands = storage.TakeCommands();
-        ASSERT_EQ(commands.size(), 1u);
+        REQUIRE(commands.size() == 1u);
         const auto& get = std::get<StorageGetOperation>(commands[0]);
-        ASSERT_EQ(get.keys.size(), 9u);
-        EXPECT_EQ(device.NumEmptyLcmBlocks(), 16) << "L3 reads hold no Device capacity";
+        REQUIRE(get.keys.size() == 9u);
+        {
+            INFO("L3 reads hold no Device capacity");
+            CHECK(device.NumEmptyLcmBlocks() == 16);
+        }
         std::vector<std::uint8_t> successes;
         std::vector<std::uint8_t> failures;
         for (std::size_t i = 0; i < get.keys.size(); ++i) {
             const auto& key = get.keys[i];
             const auto page = std::find(hashes.begin(), hashes.end(), key.content_hash.ToString()) - hashes.begin();
             const auto bucket = key.group_id == 0 ? (page * 2 + key.page_offset) % shards : 0;
-            EXPECT_EQ((get.host_blocks[i] - 1) % specs[key.group_id].shard_count, bucket);
+            CHECK((get.host_blocks[i] - 1) % specs[key.group_id].shard_count == bucket);
             successes.push_back(key.content_hash != ContentHash{"h2"});
             failures.push_back(key.content_hash == ContentHash{"h2"});
         }
         storage.Complete(cache::StorageDone{read.OperationId(), successes, true, failures});
-        EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 8);
-        EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 6);
+        CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 8);
+        CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 6);
         std::vector<BlockTable> tables(2);
         std::vector<GroupDemand> demands{
             {.table = &tables[0], .extent = DenseGrowth{12}},
@@ -1925,23 +2009,23 @@ TEST(CacheOperationTest, ShardedL3PartialReadUsesOrdinaryOwnerPreservingAdmissio
                               /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
                               /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
         auto* admission = std::get_if<AdmissionResult>(&outcome);
-        ASSERT_NE(admission, nullptr);
-        EXPECT_EQ(admission->host_prefix_tokens, 8);
-        ASSERT_EQ(admission->load_pairs.size(), 6u);
+        REQUIRE(admission != nullptr);
+        CHECK(admission->host_prefix_tokens == 8);
+        REQUIRE(admission->load_pairs.size() == 6u);
         for (const auto& pair : admission->load_pairs) {
             const auto& allocator = coordinator.Allocator(pair.group_id);
-            EXPECT_EQ(allocator.BucketOf(pair.source->Location()), allocator.BucketOf(pair.destination->Location()));
+            CHECK(allocator.BucketOf(pair.source->Location()) == allocator.BucketOf(pair.destination->Location()));
         }
         read.reset();
         TierTransferManager transfers(coordinator);
         auto load = transfers.StartPrefixLoad(std::move(admission->load_pairs));
         transfers.CompleteLoadBack(load.op_id);
-        EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+        CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 0);
         coordinator.Free(tables);
     }
 }
 
-TEST(CacheOperationTest, ShardedL3ReservationRespectsBucketPressureAndExistingHostPrefix) {
+TEST_CASE("CacheOperationTest.ShardedL3ReservationRespectsBucketPressureAndExistingHostPrefix") {
     BlockPool device{4, {4}};
     BlockPool host{1, {4}};
     const std::array specs{CacheGroupSpec{
@@ -1957,25 +2041,25 @@ TEST(CacheOperationTest, ShardedL3ReservationRespectsBucketPressureAndExistingHo
     warm.clear();
     const auto prompt = StoragePrompt(hashes, 2);
     const auto query = coordinator.Storage().MissingStorageKeys(prompt, 16);
-    ASSERT_EQ(query.keys.size(), 3u);
+    REQUIRE(query.keys.size() == 3u);
     // Bucket 2 cannot accept h2, so only the shorter complete prefix fits.
     auto short_read = coordinator.Storage().ReserveStoragePrefix(prompt, query.keys, 4);
-    ASSERT_EQ(short_read.keys.size(), 1u);
-    EXPECT_EQ(short_read.keys[0].content_hash, ContentHash{"h1"});
-    EXPECT_EQ(coordinator.Allocator(0).BucketOf(short_read.blocks[0]->Location()), 1);
+    REQUIRE(short_read.keys.size() == 1u);
+    CHECK(short_read.keys[0].content_hash == ContentHash{"h1"});
+    CHECK(coordinator.Allocator(0).BucketOf(short_read.blocks[0]->Location()) == 1);
     short_read.blocks.clear();
     pinned.clear();
     const auto full_read = coordinator.Storage().ReserveStoragePrefix(prompt, query.keys, 4);
-    ASSERT_EQ(full_read.keys.size(), 3u);
+    REQUIRE(full_read.keys.size() == 3u);
     for (std::size_t i = 0; i < full_read.keys.size(); ++i) {
-        EXPECT_EQ(full_read.keys[i].content_hash, ContentHash{hashes[i + 1]});
-        EXPECT_EQ(coordinator.Allocator(0).BucketOf(full_read.blocks[i]->Location()), static_cast<std::int32_t>(i + 1));
+        CHECK(full_read.keys[i].content_hash == ContentHash{hashes[i + 1]});
+        CHECK(coordinator.Allocator(0).BucketOf(full_read.blocks[i]->Location()) == static_cast<std::int32_t>(i + 1));
     }
-    EXPECT_EQ(device.NumEmptyLcmBlocks(), 4);
-    EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(device.NumEmptyLcmBlocks() == 4);
+    CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 0);
 }
 
-TEST(CacheOperationTest, StorageReservationPinsAllWarmHitsBeforeEviction) {
+TEST_CASE("CacheOperationTest.StorageReservationPinsAllWarmHitsBeforeEviction") {
     BlockPool device{4, {1}};
     BlockPool host{2, {1}};
     std::array specs{
@@ -1994,16 +2078,17 @@ TEST(CacheOperationTest, StorageReservationPinsAllWarmHitsBeforeEviction) {
     const std::array hashes{std::string{"h0"}, std::string{"h1"}};
     auto reservation = coordinator.Storage().ReserveStoragePrefix(
         StoragePrompt(hashes, 2), std::array{CacheKey{.group_id = 0, .content_hash = ContentHash{"h0"}}}, 2);
-    ASSERT_EQ(reservation.blocks.size(), 1u);
-    EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 0);
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(later));
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(unrelated));
+    REQUIRE(reservation.blocks.size() == 1u);
+    CHECK(coordinator.Host().NumPinnedHostCachedBlocks() == 0);
+    CHECK(coordinator.Host().ContainsHostCachedBlock(later));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(unrelated));
     auto reused = coordinator.Host().AcquireHostBlock(0, 0);
-    ASSERT_TRUE(reused);
-    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(later));
+    REQUIRE(reused);
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(later));
 }
 
-TEST_F(AsyncStorageTransactionTest, AnIndependentPutStillProtectsAWarmGetDependency) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.AnIndependentPutStillProtectsAWarmGetDependency") {
     auto warm = coordinator.Host().AcquireHostBlock(0, 0);
     coordinator.Host().CacheHostBlock(warm, key("h0"), std::nullopt);
     const auto location = warm->Location();
@@ -2011,307 +2096,325 @@ TEST_F(AsyncStorageTransactionTest, AnIndependentPutStillProtectsAWarmGetDepende
     storage.QueueBackups(std::array{key("h0")});
     storage.StartBackups();
     const auto writes = storage.TakeCommands();
-    ASSERT_EQ(writes.size(), 1u);
+    REQUIRE(writes.size() == 1u);
     const auto put = std::get<StoragePutOperation>(writes[0]);
     const StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto reads = storage.TakeCommands();
-    ASSERT_EQ(reads.size(), 1u);
+    REQUIRE(reads.size() == 1u);
     const auto get = std::get<StorageGetOperation>(reads[0]);
-    EXPECT_EQ(storage.NumHeldBlocks(), put.keys.size() + get.keys.size());
-    EXPECT_FALSE(coordinator.GroupPrefixIndex(0).Evict(host, location));
+    CHECK(storage.NumHeldBlocks() == put.keys.size() + get.keys.size());
+    CHECK_FALSE(coordinator.GroupPrefixIndex(0).Evict(host, location));
     storage.Complete(cache::StorageDone{put.op_id, {1}, true, {0}});
-    ASSERT_TRUE(coordinator.GroupPrefixIndex(0).Evict(host, location));
-    EXPECT_EQ(storage.NumHeldBlocks(), get.keys.size());
+    REQUIRE(coordinator.GroupPrefixIndex(0).Evict(host, location));
+    CHECK(storage.NumHeldBlocks() == get.keys.size());
     storage.Complete(cache::StorageDone{read.OperationId(), {1, 1}, true, {0, 0}});
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 0);
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 0);
 }
 
-TEST_F(AsyncStorageTransactionTest, AllFailedQueryIsCompleteAndDuplicateResultsStayIgnored) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.AllFailedQueryIsCompleteAndDuplicateResultsStayIgnored") {
     auto query = storage.StartQuery({key("h0")}, {2});
-    ASSERT_TRUE(query);
+    REQUIRE(query);
     const auto id = query.OperationId();
-    ASSERT_EQ(storage.TakeCommands().size(), 1u);
-    EXPECT_FALSE(storage.Completed(id));
+    REQUIRE(storage.TakeCommands().size() == 1u);
+    CHECK_FALSE(storage.Completed(id));
 
-    EXPECT_THROW(storage.Complete(cache::StorageDone{id, {}, true, {}}), std::invalid_argument);
-    EXPECT_FALSE(storage.Completed(id));
+    CHECK_THROWS_AS(storage.Complete(cache::StorageDone{id, {}, true, {}}), std::invalid_argument);
+    CHECK_FALSE(storage.Completed(id));
     storage.Complete(cache::StorageDone{id, {0}, true, {0}});
-    EXPECT_TRUE(storage.Completed(id));
-    EXPECT_TRUE(storage.RecordQueryHits(id).empty());
+    CHECK(storage.Completed(id));
+    CHECK(storage.RecordQueryHits(id).empty());
 
     storage.Complete(cache::StorageDone{id, {1}, true, {0}});
-    EXPECT_TRUE(storage.Completed(id));
-    EXPECT_TRUE(storage.RecordQueryHits(id).empty());
-    EXPECT_EQ(storage.QueryHitTokens(), 0u);
+    CHECK(storage.Completed(id));
+    CHECK(storage.RecordQueryHits(id).empty());
+    CHECK(storage.QueryHitTokens() == 0u);
     query.reset();
-    EXPECT_EQ(storage.NumOperations(), 0u);
+    CHECK(storage.NumOperations() == 0u);
 }
 
-TEST_F(AsyncStorageTransactionTest, RejectedReadDoesNotPoisonObjectsAndCanRetry) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RejectedReadDoesNotPoisonObjectsAndCanRetry") {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{read.OperationId(), {0, 0, 0}, true, {0, 0, 0}});
-    EXPECT_EQ(storage.NumNegativeKeys(), 0u);
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 0);
+    CHECK(storage.NumNegativeKeys() == 0u);
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 0);
     read.reset();
-    EXPECT_EQ(storage.NumHeldBlocks(), 0u);
+    CHECK(storage.NumHeldBlocks() == 0u);
     auto missing = coordinator.Storage().MissingStorageKeys(StoragePrompt(hashes, 2), 3);
     StorageLease query = storage.StartQuery(std::move(missing.keys), std::move(missing.key_tokens));
-    ASSERT_TRUE(query);
+    REQUIRE(query);
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{query.OperationId(), {1, 1, 1}, true, {0, 0, 0}});
     const auto hits = storage.RecordQueryHits(query.OperationId());
-    EXPECT_EQ(storage.QueryHitTokens(), 6u);
-    EXPECT_EQ(storage.RecordQueryHits(query.OperationId()), hits);
-    EXPECT_EQ(storage.QueryHitTokens(), 6u);
-    EXPECT_EQ(hits.size(), 3u);
+    CHECK(storage.QueryHitTokens() == 6u);
+    CHECK(storage.RecordQueryHits(query.OperationId()) == hits);
+    CHECK(storage.QueryHitTokens() == 6u);
+    CHECK(hits.size() == 3u);
     query.reset();
     read = storage.StartRead(StoragePrompt(hashes, 2), hits);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{read.OperationId(), {1, 1, 1}, true, {0, 0, 0}});
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 6);
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 6);
 }
 
-TEST_F(AsyncStorageTransactionTest, OnlyConfirmedObjectFailuresEnterNegativeCache) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.OnlyConfirmedObjectFailuresEnterNegativeCache") {
     const StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{read.OperationId(), {0, 0, 1}, true, {0, 1, 0}});
-    EXPECT_EQ(storage.NumNegativeKeys(), 1u);
-    EXPECT_FALSE(storage.IsNegative(key("h0")));
-    EXPECT_TRUE(storage.IsNegative(key("h1")));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key("h2")));
+    CHECK(storage.NumNegativeKeys() == 1u);
+    CHECK_FALSE(storage.IsNegative(key("h0")));
+    CHECK(storage.IsNegative(key("h1")));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(key("h2")));
 }
 
-TEST_F(AsyncStorageTransactionTest, MalformedObjectFactsCannotCompleteOrReleaseRead) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.MalformedObjectFactsCannotCompleteOrReleaseRead") {
     const StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     const auto id = read.OperationId();
     storage.TakeCommands();
-    EXPECT_THROW(storage.Complete(cache::StorageDone{id, {1, 1, 1}, true, {0}}), std::invalid_argument);
-    EXPECT_THROW(storage.Complete(cache::StorageDone{id, {1, 1, 1}, true, {0, 1, 0}}), std::invalid_argument);
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
-    EXPECT_FALSE(storage.Completed(id));
-    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 0);
+    CHECK_THROWS_AS(storage.Complete(cache::StorageDone{id, {1, 1, 1}, true, {0}}), std::invalid_argument);
+    CHECK_THROWS_AS(storage.Complete(cache::StorageDone{id, {1, 1, 1}, true, {0, 1, 0}}), std::invalid_argument);
+    CHECK(storage.NumHeldBlocks() == 3u);
+    CHECK_FALSE(storage.Completed(id));
+    CHECK(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens == 0);
     storage.Complete(cache::StorageDone{id, {1, 1, 1}, true, {0, 0, 0}});
 }
 
-TEST_F(AsyncStorageTransactionTest, RetainingClearRejectsUnindexedNonStorageHostAndDeviceOwners) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RetainingClearRejectsUnindexedNonStorageHostAndDeviceOwners") {
     auto private_host = host.AcquireBlock(0);
-    ASSERT_TRUE(private_host);
-    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
-    EXPECT_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
-    EXPECT_EQ(host.NumOccupiedSlots(), 1);
+    REQUIRE(private_host);
+    CHECK(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
+    CHECK_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    CHECK(host.NumOccupiedSlots() == 1);
     private_host.reset();
     auto private_device = device.AcquireBlock(0);
-    ASSERT_TRUE(private_device);
-    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
-    EXPECT_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    REQUIRE(private_device);
+    CHECK(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
+    CHECK_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
     private_device.reset();
-    EXPECT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    CHECK(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
 }
 
-TEST_F(AsyncStorageTransactionTest, RetainingClearRejectsAPeerExportSharingAnUnsafeHostSource) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RetainingClearRejectsAPeerExportSharingAnUnsafeHostSource") {
     auto source = host.AcquireBlock(0);
-    ASSERT_TRUE(source);
+    REQUIRE(source);
     coordinator.Host().CacheHostBlock(source, key("h0"), std::nullopt);
     source.reset();
     storage.QueueBackups(std::array{key("h0")});
     storage.StartBackups();
     const auto put = std::get<StoragePutOperation>(storage.TakeCommands().front());
     storage.Complete(cache::StorageDone{put.op_id, {0}, false, {0}});
-    ASSERT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    REQUIRE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
 
     auto peer = coordinator.ExportPrefix(coordinator.Prober().ProbePrefix(std::span{hashes}.first(1)));
-    ASSERT_EQ(peer.num_tokens, 2);
-    ASSERT_EQ(peer.blocks.size(), 1u);
-    EXPECT_EQ(peer.blocks.front().tier, CacheTier::kHost);
-    EXPECT_EQ(peer.blocks.front().block.operator->(), storage.HeldBlockRefs().front()->operator->());
-    EXPECT_FALSE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
-    EXPECT_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key("h0")));
+    REQUIRE(peer.num_tokens == 2);
+    REQUIRE(peer.blocks.size() == 1u);
+    CHECK(peer.blocks.front().tier == CacheTier::kHost);
+    CHECK(peer.blocks.front().block.operator->() == storage.HeldBlockRefs().front()->operator->());
+    CHECK_FALSE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
+    CHECK_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(key("h0")));
     peer.blocks.clear();
-    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
-    EXPECT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    CHECK(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
+    CHECK(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
 }
 
-TEST_F(AsyncStorageTransactionTest, RetainingClearRejectsAPeerExportOfTheDevicePrefix) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RetainingClearRejectsAPeerExportOfTheDevicePrefix") {
     auto source = device.AcquireBlock(0);
-    ASSERT_TRUE(source);
+    REQUIRE(source);
     coordinator.Store().Groups()[0].Index().Register(device, source, key("h0"), 1, -1, CacheBoundaryKind::kChunk,
                                                      nullptr, {});
     source.reset();
-    ASSERT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    REQUIRE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
 
     auto peer = coordinator.ExportPrefix(coordinator.Prober().ProbePrefix(std::span{hashes}.first(1)));
-    ASSERT_EQ(peer.num_tokens, 2);
-    ASSERT_EQ(peer.blocks.size(), 1u);
-    EXPECT_EQ(peer.blocks.front().tier, CacheTier::kDevice);
-    EXPECT_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
-    EXPECT_EQ(device.NumOccupiedSlots(), 1);
+    REQUIRE(peer.num_tokens == 2);
+    REQUIRE(peer.blocks.size() == 1u);
+    CHECK(peer.blocks.front().tier == CacheTier::kDevice);
+    CHECK_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    CHECK(device.NumOccupiedSlots() == 1);
     peer.blocks.clear();
-    EXPECT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    CHECK(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
 }
 
-TEST_F(AsyncStorageTransactionTest, RetainedPendingGetRetiresWithoutPublishingIntoTheClearedCache) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RetainedPendingGetRetiresWithoutPublishingIntoTheClearedCache") {
     auto read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto id = read.OperationId();
-    ASSERT_EQ(storage.TakeCommands().size(), 1u);
-    EXPECT_FALSE(storage.CanRetainForClear({})) << "an attached lease must be reset by its actual owner";
-    EXPECT_TRUE(storage.CanRetainForClear(std::array{id}));
-    EXPECT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    REQUIRE(storage.TakeCommands().size() == 1u);
+    {
+        INFO("an attached lease must be reset by its actual owner");
+        CHECK_FALSE(storage.CanRetainForClear({}));
+    }
+    CHECK(storage.CanRetainForClear(std::array{id}));
+    CHECK(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
     read.reset();
     storage.CancelBackups();
     const auto epoch = storage.PublicationEpoch();
     storage.RetainForClear();
     coordinator.ClearCacheRetainingStorage();
-    EXPECT_TRUE(storage.HasRetainedOperations());
-    EXPECT_EQ(storage.PublicationEpoch(), epoch + 1);
-    EXPECT_EQ(host.NumOccupiedSlots(), 3);
-    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
+    CHECK(storage.HasRetainedOperations());
+    CHECK(storage.PublicationEpoch() == epoch + 1);
+    CHECK(host.NumOccupiedSlots() == 3);
+    CHECK(coordinator.Host().NumHostCachedBlocks() == 0);
     storage.Complete(cache::StorageDone{id, {1, 1, 1}, true, {0, 0, 0}});
-    EXPECT_EQ(host.NumOccupiedSlots(), 0);
-    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
-    EXPECT_EQ(storage.NumPublishedKeys(), 0u);
-    EXPECT_FALSE(storage.HasRetainedOperations());
-    EXPECT_TRUE(storage.CanStart());
+    CHECK(host.NumOccupiedSlots() == 0);
+    CHECK(coordinator.Host().NumHostCachedBlocks() == 0);
+    CHECK(storage.NumPublishedKeys() == 0u);
+    CHECK_FALSE(storage.HasRetainedOperations());
+    CHECK(storage.CanStart());
     auto next_query = storage.StartQuery({key("new")}, {2});
-    EXPECT_TRUE(next_query);
+    CHECK(next_query);
 }
 
-TEST_F(AsyncStorageTransactionTest, RetainedUnsafeGetLeavesRemainingSpaceForNewQueryGetAndPut) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RetainedUnsafeGetLeavesRemainingSpaceForNewQueryGetAndPut") {
     auto old_read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
-    ASSERT_TRUE(old_read);
+    REQUIRE(old_read);
     const auto old_id = old_read.OperationId();
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{old_id, {0, 0, 0}, false, {0, 0, 0}});
     std::vector<CacheBlockLocation> old_locations;
     for (const auto* ref : storage.HeldBlockRefs()) old_locations.push_back((*ref)->Location());
-    ASSERT_EQ(old_locations.size(), 3u);
-    ASSERT_FALSE(storage.CanStart());
-    ASSERT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    REQUIRE(old_locations.size() == 3u);
+    REQUIRE_FALSE(storage.CanStart());
+    REQUIRE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
     old_read.reset();
     storage.CancelBackups();
     storage.RetainForClear();
     coordinator.ClearCacheRetainingStorage();
-    ASSERT_TRUE(storage.CanStart());
-    EXPECT_EQ(storage.NumQuarantined(), 1u);
-    EXPECT_EQ(storage.NumBlockingQuarantined(), 0u);
+    REQUIRE(storage.CanStart());
+    CHECK(storage.NumQuarantined() == 1u);
+    CHECK(storage.NumBlockingQuarantined() == 0u);
 
     auto query = storage.StartQuery({key("new")}, {2});
-    ASSERT_TRUE(query);
-    ASSERT_EQ(storage.TakeCommands().size(), 1u);
+    REQUIRE(query);
+    REQUIRE(storage.TakeCommands().size() == 1u);
     storage.Complete(cache::StorageDone{query.OperationId(), {1}, true, {0}});
     query.reset();
     std::array<std::string, 1> new_hashes{"new"};
     auto next = storage.StartRead(StoragePrompt(new_hashes, 2), coordinator.Store().ExpandPrefixKeys(new_hashes));
-    ASSERT_TRUE(next);
+    REQUIRE(next);
     const auto get = std::get<StorageGetOperation>(storage.TakeCommands().front());
-    ASSERT_EQ(get.keys.size(), 1u);
-    ASSERT_EQ(storage.HeldBlockRefs().size(), 4u);
+    REQUIRE(get.keys.size() == 1u);
+    REQUIRE(storage.HeldBlockRefs().size() == 4u);
     const auto new_location = (*storage.HeldBlockRefs().back())->Location();
-    EXPECT_EQ(std::ranges::find(old_locations, new_location), old_locations.end());
+    CHECK(std::ranges::find(old_locations, new_location) == old_locations.end());
     storage.Complete(cache::StorageDone{next.OperationId(), {1}, true, {0}});
     next.reset();
-    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key("new")));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(key("new")));
     storage.QueueBackups(std::array{key("new")});
     storage.StartBackups();
     const auto put = std::get<StoragePutOperation>(storage.TakeCommands().front());
     storage.Complete(cache::StorageDone{put.op_id, {1}, true, {0}});
-    EXPECT_EQ(storage.NumHeldBlocks(), 3u);
-    EXPECT_TRUE(storage.WasPublished(key("new")));
-    for (const auto location : old_locations) EXPECT_TRUE(host.IsOccupied(location));
-    EXPECT_TRUE(storage.CanStart());
+    CHECK(storage.NumHeldBlocks() == 3u);
+    CHECK(storage.WasPublished(key("new")));
+    for (const auto location : old_locations) CHECK(host.IsOccupied(location));
+    CHECK(storage.CanStart());
 
     // A new, non-retained unknown completion must still close admission.
     std::array<std::string, 1> later_hashes{"later"};
     auto later = storage.StartRead(StoragePrompt(later_hashes, 2), coordinator.Store().ExpandPrefixKeys(later_hashes));
-    ASSERT_TRUE(later);
+    REQUIRE(later);
     storage.TakeCommands();
     storage.Complete(cache::StorageDone{later.OperationId(), {0}, false, {0}});
-    EXPECT_EQ(storage.NumBlockingQuarantined(), 1u);
-    EXPECT_FALSE(storage.CanStart());
+    CHECK(storage.NumBlockingQuarantined() == 1u);
+    CHECK_FALSE(storage.CanStart());
 }
 
-TEST_F(AsyncStorageTransactionTest, RetainedTicketsStillConsumeTheGlobalOperationBudget) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RetainedTicketsStillConsumeTheGlobalOperationBudget") {
     auto limits = storage.Config();
     limits.max_operations = 2;
     StorageTransferManager bounded{coordinator, limits};
     auto first = bounded.StartQuery({key("first")}, {2});
     auto second = bounded.StartQuery({key("second")}, {2});
-    ASSERT_TRUE(first && second);
+    REQUIRE((first && second));
     const auto first_id = first.OperationId();
     bounded.TakeCommands();
     first.reset();
     second.reset();
     bounded.TakeCommands();
     bounded.RetainForClear();
-    EXPECT_TRUE(bounded.HasRetainedOperations());
-    EXPECT_FALSE(bounded.HasCurrentPending());
-    EXPECT_EQ(bounded.NumRetainedOperations(), 2u);
-    EXPECT_EQ(bounded.NumRetainedHostBlocks(), 0u);
+    CHECK(bounded.HasRetainedOperations());
+    CHECK_FALSE(bounded.HasCurrentPending());
+    CHECK(bounded.NumRetainedOperations() == 2u);
+    CHECK(bounded.NumRetainedHostBlocks() == 0u);
     bounded.UpdateRetainedCapacityWarning();
-    EXPECT_TRUE(bounded.RetainedCapacityExhausted());
-    EXPECT_EQ(bounded.NumRetainedCapacityWarnings(), 1u);
+    CHECK(bounded.RetainedCapacityExhausted());
+    CHECK(bounded.NumRetainedCapacityWarnings() == 1u);
     bounded.UpdateRetainedCapacityWarning();
-    EXPECT_EQ(bounded.NumRetainedCapacityWarnings(), 1u);
-    EXPECT_FALSE(bounded.CanStart());
-    EXPECT_FALSE(bounded.StartQuery({key("third")}, {2}));
+    CHECK(bounded.NumRetainedCapacityWarnings() == 1u);
+    CHECK_FALSE(bounded.CanStart());
+    CHECK_FALSE(bounded.StartQuery({key("third")}, {2}));
     bounded.Complete(cache::StorageDone{first_id, {0}, true, {0}});
     bounded.UpdateRetainedCapacityWarning();
-    EXPECT_FALSE(bounded.RetainedCapacityExhausted());
-    EXPECT_TRUE(bounded.CanStart());
+    CHECK_FALSE(bounded.RetainedCapacityExhausted());
+    CHECK(bounded.CanStart());
     auto third = bounded.StartQuery({key("third")}, {2});
-    EXPECT_TRUE(third);
-    EXPECT_TRUE(bounded.HasCurrentPending());
+    CHECK(third);
+    CHECK(bounded.HasCurrentPending());
     bounded.UpdateRetainedCapacityWarning();
-    EXPECT_TRUE(bounded.RetainedCapacityExhausted());
-    EXPECT_EQ(bounded.NumRetainedCapacityWarnings(), 2u);
+    CHECK(bounded.RetainedCapacityExhausted());
+    CHECK(bounded.NumRetainedCapacityWarnings() == 2u);
 }
 
-TEST_F(AsyncStorageTransactionTest, RetainedHostCreditsWarnOnlyWhenCapacityBecomesExhausted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RetainedHostCreditsWarnOnlyWhenCapacityBecomesExhausted") {
     auto limits = storage.Config();
     limits.max_host_blocks = 2;
     StorageTransferManager bounded{coordinator, limits};
     const auto prompt = StoragePrompt(std::span{hashes}.first(1), 2);
     auto first = bounded.StartRead(prompt, std::array{key("h0")});
     auto second = bounded.StartRead(prompt, std::array{key("h0")});
-    ASSERT_TRUE(first && second);
+    REQUIRE((first && second));
     const auto first_id = first.OperationId();
     bounded.TakeCommands();
     first.reset();
     second.reset();
     bounded.TakeCommands();
     bounded.RetainForClear();
-    EXPECT_EQ(bounded.NumRetainedOperations(), 2u);
-    EXPECT_EQ(bounded.NumRetainedHostBlocks(), 2u);
-    EXPECT_EQ(bounded.NumHeldBlocks(), 2u);
-    EXPECT_FALSE(bounded.HasCurrentPending());
+    CHECK(bounded.NumRetainedOperations() == 2u);
+    CHECK(bounded.NumRetainedHostBlocks() == 2u);
+    CHECK(bounded.NumHeldBlocks() == 2u);
+    CHECK_FALSE(bounded.HasCurrentPending());
     bounded.UpdateRetainedCapacityWarning();
-    EXPECT_TRUE(bounded.RetainedCapacityExhausted());
+    CHECK(bounded.RetainedCapacityExhausted());
     for (int round = 0; round < 3; ++round) bounded.UpdateRetainedCapacityWarning();
-    EXPECT_EQ(bounded.NumRetainedCapacityWarnings(), 1u);
+    CHECK(bounded.NumRetainedCapacityWarnings() == 1u);
 
     bounded.Complete(cache::StorageDone{first_id, {0}, true, {0}});
     bounded.UpdateRetainedCapacityWarning();
-    EXPECT_FALSE(bounded.RetainedCapacityExhausted());
-    EXPECT_EQ(bounded.NumRetainedHostBlocks(), 1u);
+    CHECK_FALSE(bounded.RetainedCapacityExhausted());
+    CHECK(bounded.NumRetainedHostBlocks() == 1u);
     auto current = bounded.StartRead(prompt, std::array{key("h0")});
-    ASSERT_TRUE(current);
+    REQUIRE(current);
     const auto current_id = current.OperationId();
     bounded.TakeCommands();
     bounded.UpdateRetainedCapacityWarning();
-    EXPECT_TRUE(bounded.RetainedCapacityExhausted());
-    EXPECT_EQ(bounded.NumRetainedCapacityWarnings(), 2u);
-    EXPECT_EQ(bounded.NumRetainedHostBlocks(), 1u);
-    EXPECT_EQ(bounded.NumHeldBlocks(), 2u);
+    CHECK(bounded.RetainedCapacityExhausted());
+    CHECK(bounded.NumRetainedCapacityWarnings() == 2u);
+    CHECK(bounded.NumRetainedHostBlocks() == 1u);
+    CHECK(bounded.NumHeldBlocks() == 2u);
     bounded.Complete(cache::StorageDone{current_id, {0}, false, {0}});
-    EXPECT_TRUE(bounded.HasCurrentPending()) << "current unknown retirement must still block clear draining";
-    EXPECT_EQ(bounded.NumBlockingQuarantined(), 1u);
+    {
+        INFO("current unknown retirement must still block clear draining");
+        CHECK(bounded.HasCurrentPending());
+    }
+    CHECK(bounded.NumBlockingQuarantined() == 1u);
 }
 
-TEST_F(AsyncStorageTransactionTest, RetainingClearCountsInvalidatedHostEntriesAsFlushAndKeepsUnsafeSources) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTransactionTest>,
+                 "AsyncStorageTransactionTest.RetainingClearCountsInvalidatedHostEntriesAsFlushAndKeepsUnsafeSources") {
     for (const auto& hash : hashes) {
         auto ref = host.AcquireBlock(0);
         coordinator.Host().CacheHostBlock(ref, key(hash), std::nullopt);
@@ -2321,20 +2424,20 @@ TEST_F(AsyncStorageTransactionTest, RetainingClearCountsInvalidatedHostEntriesAs
     const auto put = std::get<StoragePutOperation>(storage.TakeCommands().front());
     storage.CancelBackups();
     storage.RetainForClear();
-    ASSERT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    REQUIRE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
     coordinator.ClearCacheRetainingStorage();
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().flush.blocks, 3u);
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().flush.device_resident, 0u);
-    EXPECT_EQ(host.NumOccupiedSlots(), 1);
-    EXPECT_EQ(storage.NumRetainedHostBlocks(), 1u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(host), 0);
+    CHECK(coordinator.Evictor().HostEvictions().flush.blocks == 3u);
+    CHECK(coordinator.Evictor().HostEvictions().flush.device_resident == 0u);
+    CHECK(host.NumOccupiedSlots() == 1);
+    CHECK(storage.NumRetainedHostBlocks() == 1u);
+    CHECK(coordinator.GroupPrefixIndex(0).NumEntries(host) == 0);
     coordinator.ClearCacheRetainingStorage();
-    EXPECT_EQ(coordinator.Evictor().HostEvictions().flush.blocks, 3u);
+    CHECK(coordinator.Evictor().HostEvictions().flush.blocks == 3u);
     storage.Complete(cache::StorageDone{put.op_id, {0}, true, {0}});
-    EXPECT_EQ(host.NumOccupiedSlots(), 0);
+    CHECK(host.NumOccupiedSlots() == 0);
 }
 
-TEST(CacheOperationTest, RetainingClearKeepsMixedPackingIoLocationsIdenticalAcrossMirrors) {
+TEST_CASE("CacheOperationTest.RetainingClearKeepsMixedPackingIoLocationsIdenticalAcrossMirrors") {
     struct Replica {
         BlockPool device{8, {2, 1}};
         BlockPool host{8, {2, 1}};
@@ -2363,10 +2466,10 @@ TEST(CacheOperationTest, RetainingClearKeepsMixedPackingIoLocationsIdenticalAcro
             auto source = host.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{0}).front();
             auto sibling = host.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{1}).front();
             auto other = host.AcquireBlock(1);
-            ASSERT_TRUE(source && sibling && other);
+            REQUIRE((source && sibling && other));
             put_location = source->Location();
             free_sibling = sibling->Location();
-            ASSERT_EQ(put_location.lcm_block_id, free_sibling.lcm_block_id);
+            REQUIRE(put_location.lcm_block_id == free_sibling.lcm_block_id);
             coordinator.Host().CacheHostBlock(source, put_key, std::nullopt);
             coordinator.Host().CacheHostBlock(
                 sibling, CacheKey{.group_id = 0, .content_hash = ContentHash{"free"}, .page_offset = 1}, std::nullopt);
@@ -2379,73 +2482,73 @@ TEST(CacheOperationTest, RetainingClearKeepsMixedPackingIoLocationsIdenticalAcro
             coordinator.Store().Groups()[0].Index().Register(device, device_copy, put_key, 1, -1,
                                                              CacheBoundaryKind::kChunk, nullptr, {});
             const auto device_parents = coordinator.Store().Groups()[0].Index().EntriesByParent(device);
-            ASSERT_FALSE(device_parents.empty());
-            EXPECT_EQ(device_parents[device_copy->Location().lcm_block_id].count, 1);
+            REQUIRE_FALSE(device_parents.empty());
+            CHECK(device_parents[device_copy->Location().lcm_block_id].count == 1);
             device_copy.reset();
             storage.QueueBackups(std::array{put_key});
             storage.StartBackups();
             auto puts = storage.TakeCommands();
-            ASSERT_EQ(puts.size(), 1u);
+            REQUIRE(puts.size() == 1u);
             const auto put = std::get<StoragePutOperation>(puts.front());
             std::array<std::string, 1> hashes{"get"};
             read = storage.StartRead(StoragePrompt(hashes, 4), coordinator.Store().ExpandPrefixKeys(hashes));
-            ASSERT_TRUE(read);
+            REQUIRE(read);
             auto gets = storage.TakeCommands();
-            ASSERT_EQ(gets.size(), 1u);
+            REQUIRE(gets.size() == 1u);
             const auto get = std::get<StorageGetOperation>(gets.front());
-            ASSERT_EQ(get.keys.size(), 3u);
+            REQUIRE(get.keys.size() == 3u);
             storage.Complete(cache::StorageDone{put.op_id, {0}, false, {0}});
             storage.Complete(cache::StorageDone{read.OperationId(), {0, 0, 0}, false, {0, 0, 0}});
             for (const auto* ref : storage.HeldBlockRefs()) retained_locations.push_back((*ref)->Location());
-            ASSERT_EQ(retained_locations.size(), 4u);
+            REQUIRE(retained_locations.size() == 4u);
         }
 
         void ClearAndAllocate() {
-            ASSERT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+            REQUIRE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
             read.reset();
             storage.CancelBackups();
             storage.RetainForClear();
             coordinator.ClearCacheRetainingStorage();
-            EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
-            EXPECT_EQ(device.NumOccupiedSlots(), 0);
+            CHECK(coordinator.Host().NumHostCachedBlocks() == 0);
+            CHECK(device.NumOccupiedSlots() == 0);
             for (const auto& group : coordinator.Store().Groups()) {
                 for (const auto& parent : group.Index().EntriesByParent(device)) {
-                    EXPECT_EQ(parent.count, 0);
-                    EXPECT_EQ(parent.count_at_newest, 0);
-                    EXPECT_EQ(parent.newest_access_epoch, 0u);
+                    CHECK(parent.count == 0);
+                    CHECK(parent.count_at_newest == 0);
+                    CHECK(parent.newest_access_epoch == 0u);
                 }
             }
-            EXPECT_EQ(host.NumOccupiedSlots(), 4);
-            for (const auto location : retained_locations) EXPECT_TRUE(host.IsOccupied(location));
+            CHECK(host.NumOccupiedSlots() == 4);
+            for (const auto location : retained_locations) CHECK(host.IsOccupied(location));
             // A retained child keeps its mixed-packing parent bound, while the
             // unheld sibling slot becomes available to that same group.
-            EXPECT_EQ(host.BoundGroup(put_location.lcm_block_id), std::optional<std::uint32_t>{0});
+            CHECK(host.BoundGroup(put_location.lcm_block_id) == std::optional<std::uint32_t>{0});
             for (const auto& [group, bucket] : std::array<std::pair<std::uint32_t, std::int32_t>, 4>{
                      std::pair{0u, 1}, std::pair{1u, 0}, std::pair{0u, 0}, std::pair{0u, 1}}) {
                 auto block = coordinator.Host().AcquireHostBlock(group, bucket);
-                ASSERT_TRUE(block);
+                REQUIRE(block);
                 const auto location = block->Location();
-                EXPECT_EQ(std::ranges::find(retained_locations, location), retained_locations.end());
+                CHECK(std::ranges::find(retained_locations, location) == retained_locations.end());
                 new_locations.push_back(location);
                 new_blocks.push_back(std::move(block));
             }
-            ASSERT_FALSE(new_locations.empty());
-            EXPECT_EQ(new_locations.front(), free_sibling);
-            EXPECT_TRUE(storage.CanStart());
-            EXPECT_TRUE(storage.HasRetainedOperations());
-            EXPECT_EQ(storage.NumBlockingQuarantined(), 0u);
+            REQUIRE_FALSE(new_locations.empty());
+            CHECK(new_locations.front() == free_sibling);
+            CHECK(storage.CanStart());
+            CHECK(storage.HasRetainedOperations());
+            CHECK(storage.NumBlockingQuarantined() == 0u);
             // The old namespace's PUT uses the same logical CacheKey but must
             // not suppress a write of that key from a fresh physical block.
             coordinator.Host().CacheHostBlock(new_blocks.front(), put_key, std::nullopt);
             storage.QueueBackups(std::array{put_key});
             storage.StartBackups();
             auto commands = storage.TakeCommands();
-            ASSERT_EQ(commands.size(), 1u);
+            REQUIRE(commands.size() == 1u);
             const auto put = std::get<StoragePutOperation>(commands.front());
-            ASSERT_EQ(put.keys, std::vector<CacheKey>{put_key});
+            REQUIRE(put.keys == std::vector<CacheKey>{put_key});
             storage.Complete(cache::StorageDone{put.op_id, {1}, true, {0}});
-            EXPECT_TRUE(storage.WasPublished(put_key));
-            EXPECT_EQ(storage.NumHeldBlocks(), 4u);
+            CHECK(storage.WasPublished(put_key));
+            CHECK(storage.NumHeldBlocks() == 4u);
         }
     };
 
@@ -2453,46 +2556,49 @@ TEST(CacheOperationTest, RetainingClearKeepsMixedPackingIoLocationsIdenticalAcro
     Replica second;
     first.Prepare();
     second.Prepare();
-    EXPECT_EQ(first.retained_locations, second.retained_locations);
+    CHECK(first.retained_locations == second.retained_locations);
     auto private_pin = first.coordinator.Store().AcquireHostCachedBlock(first.put_key);
-    ASSERT_TRUE(private_pin);
-    EXPECT_FALSE(first.coordinator.CacheIsClearableRetainingStorage(first.storage.HeldBlockRefs()))
-        << "being allowlisted does not permit an additional request/private owner";
-    EXPECT_TRUE(second.coordinator.CacheIsClearableRetainingStorage(second.storage.HeldBlockRefs()));
-    EXPECT_EQ(first.coordinator.Host().NumHostCachedBlocks(), second.coordinator.Host().NumHostCachedBlocks());
+    REQUIRE(private_pin);
+    {
+        INFO("being allowlisted does not permit an additional request/private owner");
+        CHECK_FALSE(first.coordinator.CacheIsClearableRetainingStorage(first.storage.HeldBlockRefs()));
+    }
+    CHECK(second.coordinator.CacheIsClearableRetainingStorage(second.storage.HeldBlockRefs()));
+    CHECK(first.coordinator.Host().NumHostCachedBlocks() == second.coordinator.Host().NumHostCachedBlocks());
     private_pin.reset();
     first.ClearAndAllocate();
     second.ClearAndAllocate();
-    EXPECT_EQ(first.new_locations, second.new_locations);
+    CHECK(first.new_locations == second.new_locations);
 }
 
-TEST_F(AsyncStorageTailTest, RetainingClearDropsTailAndBoundaryMetadataWithoutDroppingUnsafeSource) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AsyncStorageTailTest>,
+                 "AsyncStorageTailTest.RetainingClearDropsTailAndBoundaryMetadataWithoutDroppingUnsafeSource") {
     const auto prefix = prompt(11, true);
     const auto keys = coordinator.Storage().MissingStorageKeys(prefix, 64).keys;
     auto read = storage.StartRead(prefix, keys);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto get = std::get<StorageGetOperation>(storage.TakeCommands().front());
     storage.Complete(cache::StorageDone{read.OperationId(), std::vector<std::uint8_t>(get.keys.size(), 1), true,
                                         std::vector<std::uint8_t>(get.keys.size(), 0)});
     read.reset();
-    ASSERT_EQ(coordinator.NumTailEntries(), 1u);
+    REQUIRE(coordinator.NumTailEntries() == 1u);
     storage.QueueBackups(std::array{get.keys.front()});
     storage.StartBackups();
     const auto put = std::get<StoragePutOperation>(storage.TakeCommands().front());
     storage.Complete(cache::StorageDone{put.op_id, {0}, false, {0}});
-    ASSERT_EQ(storage.NumHeldBlocks(), 1u);
+    REQUIRE(storage.NumHeldBlocks() == 1u);
     const auto retained = (*storage.HeldBlockRefs().front())->Location();
-    ASSERT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    REQUIRE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
     storage.CancelBackups();
     storage.RetainForClear();
     coordinator.ClearCacheRetainingStorage();
-    EXPECT_EQ(coordinator.NumTailEntries(), 0u);
-    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
-    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
-    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
-    EXPECT_EQ(host.NumOccupiedSlots(), 1);
-    EXPECT_TRUE(host.IsOccupied(retained));
-    EXPECT_EQ(storage.NumPublishedKeys(), 0u);
+    CHECK(coordinator.NumTailEntries() == 0u);
+    CHECK(coordinator.Store().Boundaries().Size() == 0u);
+    CHECK(coordinator.Store().Checkpoints().Size() == 0u);
+    CHECK(coordinator.Host().NumHostCachedBlocks() == 0);
+    CHECK(host.NumOccupiedSlots() == 1);
+    CHECK(host.IsOccupied(retained));
+    CHECK(storage.NumPublishedKeys() == 0u);
 }
 
 }  // namespace tokenspeed::test

@@ -297,6 +297,10 @@ class CachePoolBinding:
         """Return logical-slot ownership, or None for local/replicated storage."""
         return None
 
+    def can_prepare_cached_extend(self, layer: PagedAttention) -> bool:
+        """Whether to prepare a query-only cached extend, including its warmup."""
+        return False
+
     def decode_kv_view(
         self, layer: PagedAttention, token_to_kv_pool
     ) -> DecodeKVView | None:
@@ -912,6 +916,16 @@ class AttentionBackend(CachePoolBinding, ABC):
         raise NotImplementedError(
             f"{type(self).__name__} must implement refresh_decode_metadata"
         )
+
+    def arm_async_decode_prep(self) -> None:
+        """Allow the next ``refresh_decode_metadata`` to overlap async prep work.
+
+        The caller must join the work with ``wait_pending_decode_prep`` before
+        launching the decode forward or starting a CUDA graph capture.
+        """
+
+    def wait_pending_decode_prep(self) -> None:
+        """Join any asynchronous decode metadata/state preparation onto the current stream."""
 
     def init_forward_metadata_capture_cuda_graph(
         self,

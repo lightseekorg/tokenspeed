@@ -26,7 +26,10 @@
 // slots; and the dead prompt ends and finishes the in-forward checkpoint
 // skips, with the short prompt ends the P role may drop beside them.
 
-#include <gtest/gtest.h>
+#include <iostream>
+#include "parameterized_test.h"
+#include <array>
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -44,12 +47,6 @@
 
 namespace tokenspeed::test {
 
-#define ASSERT_TRUE_OR_RETURN(cond, ret) \
-    do {                                 \
-        EXPECT_TRUE(cond);               \
-        if (!(cond)) return ret;         \
-    } while (false)
-
 class StateCheckpointSuite : public SchedulerTestSuite {
 protected:
     static constexpr std::int32_t kP = 4;
@@ -64,7 +61,7 @@ protected:
             scheduler_->Advance(std::move(event));
         }
         DrainForwardResults(id);
-        EXPECT_FALSE(scheduler_->PdTransferPinned(id));
+        CHECK_FALSE(scheduler_->PdTransferPinned(id));
     }
 
     SchedulerConfig MakeConfig() override {
@@ -118,7 +115,7 @@ protected:
     static std::vector<std::int32_t> StateRow(const ForwardBatch& batch, const std::string& group,
                                               const std::string& id) {
         const auto it = std::ranges::find(batch.request_ids, id);
-        ASSERT_TRUE_OR_RETURN(it != batch.request_ids.end(), {});
+        REQUIRE(it != batch.request_ids.end());
         return batch.BlockTables().at(group).at(static_cast<std::size_t>(it - batch.request_ids.begin()));
     }
 
@@ -128,7 +125,7 @@ protected:
         ExecutionPlan plan = PlanOnce();
         AckWriteBacks(plan);
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_TRUE_OR_RETURN(batch != nullptr, {});
+        REQUIRE(batch != nullptr);
         std::vector<std::int32_t> row = StateRow(*batch, "state0", id);
         if (plan_out != nullptr) {
             *plan_out = std::move(plan);
@@ -194,7 +191,8 @@ protected:
     }
 };
 
-TEST_F(AlignedStateCheckpointSuite, FullPromptAlwaysRecomputesTheLastSegmentAndNeverHitsATail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.FullPromptAlwaysRecomputesTheLastSegmentAndNeverHitsATail") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestWithTokens("seed", MakeTokens(8192)));
     std::map<std::int32_t, std::int32_t> checkpoints;
@@ -202,14 +200,14 @@ TEST_F(AlignedStateCheckpointSuite, FullPromptAlwaysRecomputesTheLastSegmentAndN
         ExecutionPlan plan;
         auto state = PlanAndStateRow("seed", &plan);
         const auto* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr);
-        ASSERT_EQ(batch->extend_prefix_lens.size(), 1u);
-        EXPECT_EQ(batch->extend_prefix_lens[0], 0);
-        EXPECT_EQ(batch->input_lengths[0], 8192);
-        ASSERT_EQ(state.size(), 3u);
-        EXPECT_NE(state[2], state[0]);
-        EXPECT_NE(state[2], state[1]);
-        EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("state0"), state[2]), 1);
+        REQUIRE(batch != nullptr);
+        REQUIRE(batch->extend_prefix_lens.size() == 1u);
+        CHECK(batch->extend_prefix_lens[0] == 0);
+        CHECK(batch->input_lengths[0] == 8192);
+        REQUIRE(state.size() == 3u);
+        CHECK(state[2] != state[0]);
+        CHECK(state[2] != state[1]);
+        CHECK(std::ranges::count(plan.pages_to_zero.at("state0"), state[2]) == 1);
         checkpoints[4096] = state.at(2);
         checkpoints[8192] = state.at(1);
         SendForwardDone("seed", {99});
@@ -220,16 +218,20 @@ TEST_F(AlignedStateCheckpointSuite, FullPromptAlwaysRecomputesTheLastSegmentAndN
     for (const auto& [length, expected] : std::vector<std::pair<int, int>>{
              {4096, 0}, {4097, 4096}, {8191, 4096}, {8192, 4096}, {8193, 8192}, {12288, 8192}}) {
         const Resume hit = Probe("probe-" + std::to_string(length), MakeTokens(length));
-        EXPECT_EQ(hit.prefix_tokens, expected) << "prompt=" << length;
+        {
+            INFO("prompt=" << length);
+            CHECK(hit.prefix_tokens == expected);
+        }
         if (expected != 0) {
-            EXPECT_EQ(hit.state_row.at(0), checkpoints.at(expected));
+            CHECK(hit.state_row.at(0) == checkpoints.at(expected));
         }
     }
 }
 
-TEST_F(AlignedStateCheckpointSuite, OnlyTheLastSegmentEntranceIsPublishedBeforeThePromptEnd) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.OnlyTheLastSegmentEntranceIsPublishedBeforeThePromptEnd") {
     for (const std::int32_t budget : {4096, 16384, 32768}) {
-        SCOPED_TRACE(budget);
+        INFO(budget);
         config_ = MakeConfig();
         config_.max_scheduled_tokens = budget;
         config_.device_allocator.total_pages = 1025;
@@ -245,10 +247,10 @@ TEST_F(AlignedStateCheckpointSuite, OnlyTheLastSegmentEntranceIsPublishedBeforeT
             ExecutionPlan plan;
             const auto state = PlanAndStateRow("seed", &plan);
             const auto* batch = FindForwardBatch(plan);
-            ASSERT_NE(batch, nullptr);
-            EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{begin});
+            REQUIRE(batch != nullptr);
+            CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{begin});
             const std::int32_t length = std::min(budget, 16385 - begin);
-            EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{length});
+            CHECK(batch->input_lengths == std::vector<std::int32_t>{length});
             begin += length;
             if (begin >= 16384 && saved_state < 0) {
                 saved_state = state.at(begin == 16384 ? 1 : 2);
@@ -260,15 +262,19 @@ TEST_F(AlignedStateCheckpointSuite, OnlyTheLastSegmentEntranceIsPublishedBeforeT
         for (const auto& [length, expected] : std::vector<std::pair<int, int>>{
                  {4097, 0}, {8193, 0}, {12289, 0}, {16384, 0}, {16385, 16384}, {20480, 16384}}) {
             const Resume hit = Probe("probe-" + std::to_string(length), MakeTokens(length));
-            EXPECT_EQ(hit.prefix_tokens, expected) << "prompt=" << length;
+            {
+                INFO("prompt=" << length);
+                CHECK(hit.prefix_tokens == expected);
+            }
             if (expected != 0) {
-                EXPECT_EQ(hit.state_row.at(0), saved_state);
+                CHECK(hit.state_row.at(0) == saved_state);
             }
         }
     }
 }
 
-TEST_F(AlignedStateCheckpointSuite, A4097TokenRequestSavesItsInteriorCheckpointInOneForward) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.A4097TokenRequestSavesItsInteriorCheckpointInOneForward") {
     config_ = MakeConfig();
     config_.max_scheduled_tokens = 8192;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
@@ -276,10 +282,13 @@ TEST_F(AlignedStateCheckpointSuite, A4097TokenRequestSavesItsInteriorCheckpointI
     Submit(RequestWithTokens("b", MakeTokens(4097, 100000)));
     const ExecutionPlan first = PlanOnce();
     const auto* batch = FindForwardBatch(first);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, std::vector<std::string>({"a", "b"}));
-    EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>({1808, 4097}));
-    EXPECT_LE(StateRow(*batch, "state0", "a").at(2), 0) << "padding is not an allocated checkpoint";
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == std::vector<std::string>({"a", "b"}));
+    CHECK(batch->input_lengths == std::vector<std::int32_t>({1808, 4097}));
+    {
+        INFO("padding is not an allocated checkpoint");
+        CHECK(StateRow(*batch, "state0", "a").at(2) <= 0);
+    }
     const auto checkpoint = StateRow(*batch, "state0", "b").at(2);
     SendForwardDone("a", {99});
     SendFinish("a");
@@ -287,11 +296,12 @@ TEST_F(AlignedStateCheckpointSuite, A4097TokenRequestSavesItsInteriorCheckpointI
     SendFinish("b");
     PlanOnce();
     const Resume hit = Probe("probe", MakeTokens(4097, 100000));
-    EXPECT_EQ(hit.prefix_tokens, 4096);
-    EXPECT_EQ(hit.state_row.at(0), checkpoint);
+    CHECK(hit.prefix_tokens == 4096);
+    CHECK(hit.state_row.at(0) == checkpoint);
 }
 
-TEST_F(AlignedStateCheckpointSuite, RejectsGdsWithoutPrefixCacheBeforeBuildingPools) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.RejectsGdsWithoutPrefixCacheBeforeBuildingPools") {
     auto cfg = MakeConfig();
     cfg.state_checkpoint_in_forward = false;
     cfg.disable_prefix_cache = true;
@@ -299,100 +309,115 @@ TEST_F(AlignedStateCheckpointSuite, RejectsGdsWithoutPrefixCacheBeforeBuildingPo
     cfg.prefix_cache_gds_prefill_cost = std::array<double, 2>{1, 0};
     try {
         Scheduler scheduler{cfg};
-        FAIL() << "GDS cannot retain unpublished prefixes";
+        FAIL("GDS cannot retain unpublished prefixes");
     } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string{error.what()}.find("gds requires prefix caching"), std::string::npos);
+        CHECK(std::string{error.what()}.find("gds requires prefix caching") != std::string::npos);
     }
 }
 
-TEST_F(AlignedStateCheckpointSuite, RejectsBudgetSmallerThanOneSegment) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.RejectsBudgetSmallerThanOneSegment") {
     auto cfg = MakeConfig();
     cfg.max_scheduled_tokens = 4095;
-    EXPECT_THROW(Scheduler{cfg}, std::invalid_argument);
+    CHECK_THROWS_AS(Scheduler{cfg}, std::invalid_argument);
 }
 
-TEST_F(AlignedStateCheckpointSuite, InteriorCheckpointSurvivesRotationAndHostOffload) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.InteriorCheckpointSurvivesRotationAndHostOffload") {
     for (const bool host_cache : {false, true}) {
         Reset(host_cache, /*decode_width=*/1);
         Submit(RequestWithTokens("seed", MakeTokens(8192)));
         ExecutionPlan plan;
         const auto first = PlanAndStateRow("seed", &plan);
-        ASSERT_EQ(first.size(), 3u);
+        REQUIRE(first.size() == 3u);
         SendForwardDone("seed", {99});
         const auto decode = PlanAndStateRow("seed", &plan);
-        ASSERT_EQ(decode.size(), 2u) << "the transient output leaves the request after publication";
-        EXPECT_EQ(decode[0], first[1]);
-        EXPECT_NE(decode[1], first[2]) << "the published checkpoint is immutable";
+        {
+            INFO("the transient output leaves the request after publication");
+            REQUIRE(decode.size() == 2u);
+        }
+        CHECK(decode[0] == first[1]);
+        {
+            INFO("the published checkpoint is immutable");
+            CHECK(decode[1] != first[2]);
+        }
         SendForwardDone("seed", {100});
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
         if (host_cache) {
-            ASSERT_TRUE(scheduler_->ClearL1Cache());
+            REQUIRE(scheduler_->ClearL1Cache());
         }
         const Resume hit = Probe("hit", MakeTokens(8192));
-        EXPECT_EQ(hit.prefix_tokens, 4096);
+        CHECK(hit.prefix_tokens == 4096);
         if (host_cache) {
-            EXPECT_GE(hit.load_rows, 32 + 3) << "KV pages plus the interior state of every group";
+            {
+                INFO("KV pages plus the interior state of every group");
+                CHECK(hit.load_rows >= 32 + 3);
+            }
         } else {
-            EXPECT_EQ(hit.state_row.at(0), first[2]);
+            CHECK(hit.state_row.at(0) == first[2]);
         }
     }
 }
 
-TEST_F(AlignedStateCheckpointSuite, AbortDoesNotPublishTheInteriorOutput) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.AbortDoesNotPublishTheInteriorOutput") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const auto empty = scheduler_->EmptyLcmBlocks();
     Submit(RequestWithTokens("seed", MakeTokens(8192)));
-    ASSERT_EQ(PlanAndStateRow("seed").size(), 3u);
+    REQUIRE(PlanAndStateRow("seed").size() == 3u);
     SendForwardDone("seed", {99});
     AbortAndRetire("seed");
     PlanOnce();
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), empty);
-    EXPECT_EQ(Probe("miss", MakeTokens(8192)).prefix_tokens, 0);
+    CHECK(scheduler_->EmptyLcmBlocks() == empty);
+    CHECK(Probe("miss", MakeTokens(8192)).prefix_tokens == 0);
 }
 
-TEST_F(AlignedStateCheckpointSuite, PrefillResultsDoNotPublishWithoutAFollowingAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.PrefillResultsDoNotPublishWithoutAFollowingAdmission") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestWithTokens("seed", MakeTokens(8192)));
-    ASSERT_EQ(PlanAndStateRow("seed").size(), 3u);
+    REQUIRE(PlanAndStateRow("seed").size() == 3u);
     SendForwardDone("seed", {8193});
     // A result advances the request, but publication remains in admission.
     // Abort before the next admission drops the still-private checkpoint.
     AbortAndRetire("seed");
     PlanOnce();
-    EXPECT_EQ(Probe("miss", MakeTokens(8193)).prefix_tokens, 0);
+    CHECK(Probe("miss", MakeTokens(8193)).prefix_tokens == 0);
 }
 
-TEST_F(AlignedStateCheckpointSuite, FirstDecodeAdmissionDeliversThePrecedingPrefillCheckpoints) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.FirstDecodeAdmissionDeliversThePrecedingPrefillCheckpoints") {
     for (const bool prefill_landed : {false, true}) {
-        SCOPED_TRACE(prefill_landed);
+        INFO(prefill_landed);
         Reset(/*host_cache=*/false, /*decode_width=*/1);
         Submit(RequestWithTokens("seed", MakeTokens(8192)));
         const auto prefill_state = PlanAndStateRow("seed");
-        ASSERT_EQ(prefill_state.size(), 3u);
+        REQUIRE(prefill_state.size() == 3u);
         if (prefill_landed) {
             SendForwardDone("seed", {8193});
         }
         const auto decode_state = PlanAndStateRow("seed");
-        ASSERT_EQ(decode_state.size(), 2u);
-        EXPECT_EQ(decode_state[0], prefill_state[1]);
-        EXPECT_NE(decode_state[1], prefill_state[1]);
+        REQUIRE(decode_state.size() == 2u);
+        CHECK(decode_state[0] == prefill_state[1]);
+        CHECK(decode_state[1] != prefill_state[1]);
         // Stream order permits publication of the previous plan's outputs
         // before its CPU result lands. No checkpoint travels on that result.
         AbortAndRetire("seed");
         PlanOnce();
         const Resume interior = Probe("interior", MakeTokens(8192));
-        EXPECT_EQ(interior.prefix_tokens, 4096);
-        ASSERT_FALSE(interior.state_row.empty());
-        EXPECT_EQ(interior.state_row[0], prefill_state[2]);
+        CHECK(interior.prefix_tokens == 4096);
+        REQUIRE_FALSE(interior.state_row.empty());
+        CHECK(interior.state_row[0] == prefill_state[2]);
         const Resume endpoint = Probe("endpoint", MakeTokens(8193));
-        EXPECT_EQ(endpoint.prefix_tokens, 8192);
-        ASSERT_FALSE(endpoint.state_row.empty());
-        EXPECT_EQ(endpoint.state_row[0], prefill_state[1]);
+        CHECK(endpoint.prefix_tokens == 8192);
+        REQUIRE_FALSE(endpoint.state_row.empty());
+        CHECK(endpoint.state_row[0] == prefill_state[1]);
     }
 }
 
-TEST_F(AlignedStateCheckpointSuite, DecodeRoleDoesNotPublishTheTransferredPromptState) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.DecodeRoleDoesNotPublishTheTransferredPromptState") {
     config_ = MakeConfig();
     config_.role = Role::kD;
     for (auto& group : config_.cache_groups) {
@@ -404,11 +429,11 @@ TEST_F(AlignedStateCheckpointSuite, DecodeRoleDoesNotPublishTheTransferredPrompt
     ExecutionEvent bootstrap;
     bootstrap.With(pd::BootstrappedEvent{"seed"});
     scheduler_->Advance(std::move(bootstrap));
-    ASSERT_TRUE(PlanOnce().remote_prefill.has_value());
+    REQUIRE(PlanOnce().remote_prefill.has_value());
     ExecutionEvent remote_done;
     remote_done.With(pd::RemotePrefillDoneEvent{"seed", 8193});
     scheduler_->Advance(std::move(remote_done));
-    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);
     SendForwardDone("seed", {8194});
     SendFinish("seed");
     PlanOnce();
@@ -417,18 +442,18 @@ TEST_F(AlignedStateCheckpointSuite, DecodeRoleDoesNotPublishTheTransferredPrompt
     probe_bootstrap.With(pd::BootstrappedEvent{"probe"});
     scheduler_->Advance(std::move(probe_bootstrap));
     const ExecutionPlan probe = PlanOnce();
-    ASSERT_TRUE(probe.remote_prefill.has_value());
+    REQUIRE(probe.remote_prefill.has_value());
     // D may still reuse KV pages. A cached prompt-end State would instead
     // appear in slot 0 and cause that group's transfer to be omitted.
-    EXPECT_LE(StateRow(*probe.remote_prefill, "state0", "probe").at(0), 0);
+    CHECK(StateRow(*probe.remote_prefill, "state0", "probe").at(0) <= 0);
 }
 
-TEST_F(AlignedStateCheckpointSuite, DecodeCannotPublishAnAlignedFrontierAtFinish) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.DecodeCannotPublishAnAlignedFrontierAtFinish") {
     for (const bool host_cache : {false, true}) {
         for (const bool finish_in_flight : {false, true}) {
             for (const std::int32_t prompt : {4095, 8191}) {
-                SCOPED_TRACE(::testing::Message()
-                             << "host=" << host_cache << " in_flight=" << finish_in_flight << " prompt=" << prompt);
+                INFO("host=" << host_cache << " in_flight=" << finish_in_flight << " prompt=" << prompt);
                 config_ = MakeConfig();
                 config_.disable_l2_cache = !host_cache;
                 config_.enable_mixed_prefill_decode = true;
@@ -436,7 +461,7 @@ TEST_F(AlignedStateCheckpointSuite, DecodeCannotPublishAnAlignedFrontierAtFinish
                 scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
                 Submit(RequestWithTokens("seed", MakeTokens(prompt)));
                 const ExecutionPlan prefill = PlanOnce();
-                ASSERT_NE(FindForwardBatch(prefill), nullptr);
+                REQUIRE(FindForwardBatch(prefill) != nullptr);
                 SendForwardDone("seed", {prompt + 1});
                 AckWriteBacks(PlanOnce());  // may publish the preceding prefill checkpoint only
                 if (finish_in_flight) {
@@ -448,16 +473,19 @@ TEST_F(AlignedStateCheckpointSuite, DecodeCannotPublishAnAlignedFrontierAtFinish
                 }
                 AckWriteBacks(PlanOnce());
                 if (host_cache) {
-                    ASSERT_TRUE(scheduler_->ClearL1Cache());
+                    REQUIRE(scheduler_->ClearL1Cache());
                 }
-                EXPECT_EQ(Probe("hit", MakeTokens(prompt + 2)).prefix_tokens, prompt / 4096 * 4096)
-                    << "only the prefill-created entrance may be reused, not the aligned decode state";
+                {
+                    INFO("only the prefill-created entrance may be reused, not the aligned decode state");
+                    CHECK(Probe("hit", MakeTokens(prompt + 2)).prefix_tokens == prompt / 4096 * 4096);
+                }
             }
         }
     }
 }
 
-TEST_F(AlignedStateCheckpointSuite, RetractedDecodeStateRestoresPrivatelyWithoutBecomingAPrefixHit) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.RetractedDecodeStateRestoresPrivatelyWithoutBecomingAPrefixHit") {
     config_ = MakeConfig();
     config_.disable_l2_cache = false;
     config_.debug_force_retraction_interval = 3;
@@ -465,33 +493,39 @@ TEST_F(AlignedStateCheckpointSuite, RetractedDecodeStateRestoresPrivatelyWithout
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     Submit(RequestWithTokens("seed", MakeTokens(4095)));
     const ExecutionPlan prefill = PlanOnce();  // plan 1: prefill
-    ASSERT_NE(FindForwardBatch(prefill), nullptr);
+    REQUIRE(FindForwardBatch(prefill) != nullptr);
     AckWriteBacks(prefill);
     SendForwardDone("seed", {4096});
     const ExecutionPlan decode = PlanOnce();  // plan 2: decode consumes token 4096
-    ASSERT_NE(FindForwardBatch(decode), nullptr);
+    REQUIRE(FindForwardBatch(decode) != nullptr);
     AckWriteBacks(decode);
     SendForwardDone("seed", {4097});
     const ExecutionPlan retraction = PlanOnce();  // plan 3: frontier 4096
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
-    ASSERT_NE(FindSnapshotStore(retraction), nullptr);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
+    REQUIRE(FindSnapshotStore(retraction) != nullptr);
     AckImageStores(retraction);
     const ExecutionPlan readmit = PlanOnce();
-    ASSERT_NE(FindRestore(readmit), nullptr);
+    REQUIRE(FindRestore(readmit) != nullptr);
     AckRestores(readmit);
     const auto restored_state = PlanAndStateRow("seed");
-    ASSERT_GT(restored_state.at(1), 0) << "the request can still resume its private decode state";
+    {
+        INFO("the request can still resume its private decode state");
+        REQUIRE(restored_state.at(1) > 0);
+    }
     SendForwardDone("seed", {4098});
     AbortAndRetire("seed");
-    EXPECT_EQ(Probe("miss", MakeTokens(4097)).prefix_tokens, 0)
-        << "the decode image is not a canonical prefill checkpoint";
+    {
+        INFO("the decode image is not a canonical prefill checkpoint");
+        CHECK(Probe("miss", MakeTokens(4097)).prefix_tokens == 0);
+    }
 }
 
-TEST_F(AlignedStateCheckpointSuite, AFinalTailDoesNotAlignTheNextRequestsPackedOffset) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AlignedStateCheckpointSuite>,
+                 "AlignedStateCheckpointSuite.AFinalTailDoesNotAlignTheNextRequestsPackedOffset") {
     for (const bool resumed : {false, true}) {
         for (const std::int32_t budget : {4096, 8192}) {
             for (const std::int32_t tail : {1, 63, 64, 65, 1808, 4095, 4096}) {
-                SCOPED_TRACE(::testing::Message() << "resumed=" << resumed << " budget=" << budget << " tail=" << tail);
+                INFO("resumed=" << resumed << " budget=" << budget << " tail=" << tail);
                 config_ = MakeConfig();
                 config_.max_scheduled_tokens = budget;
                 scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
@@ -499,9 +533,9 @@ TEST_F(AlignedStateCheckpointSuite, AFinalTailDoesNotAlignTheNextRequestsPackedO
                     Submit(RequestWithTokens("seed", MakeTokens(4096)));
                     const ExecutionPlan first = PlanOnce();
                     const auto* batch = FindForwardBatch(first);
-                    ASSERT_NE(batch, nullptr);
-                    EXPECT_EQ(batch->request_ids, std::vector<std::string>{"seed"});
-                    EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{4096});
+                    REQUIRE(batch != nullptr);
+                    CHECK(batch->request_ids == std::vector<std::string>{"seed"});
+                    CHECK(batch->input_lengths == std::vector<std::int32_t>{4096});
                     SendForwardDone("seed", {99});
                     SendFinish("seed");
                     PlanOnce();
@@ -510,25 +544,27 @@ TEST_F(AlignedStateCheckpointSuite, AFinalTailDoesNotAlignTheNextRequestsPackedO
                 Submit(RequestWithTokens("b", MakeTokens(8193, 100000)));
                 const ExecutionPlan plan = PlanOnce();
                 const auto* batch = FindForwardBatch(plan);
-                ASSERT_NE(batch, nullptr);
+                REQUIRE(batch != nullptr);
                 const bool b_fits = budget - tail >= 4096;
-                EXPECT_EQ(batch->request_ids,
-                          b_fits ? std::vector<std::string>({"a", "b"}) : std::vector<std::string>({"a"}));
-                EXPECT_EQ(batch->input_lengths,
-                          b_fits ? std::vector<std::int32_t>({tail, 4096}) : std::vector<std::int32_t>({tail}));
-                EXPECT_EQ(batch->extend_prefix_lens, b_fits ? std::vector<std::int32_t>({resumed ? 4096 : 0, 0})
-                                                            : std::vector<std::int32_t>({resumed ? 4096 : 0}));
+                CHECK(batch->request_ids ==
+                      (b_fits ? std::vector<std::string>({"a", "b"}) : std::vector<std::string>({"a"})));
+                CHECK(batch->input_lengths ==
+                      (b_fits ? std::vector<std::int32_t>({tail, 4096}) : std::vector<std::int32_t>({tail})));
+                CHECK(batch->extend_prefix_lens == (b_fits ? std::vector<std::int32_t>({resumed ? 4096 : 0, 0})
+                                                           : std::vector<std::int32_t>({resumed ? 4096 : 0})));
                 auto expected_ids = MakeTokens(tail, resumed ? 4097 : 1);
                 if (b_fits) {
                     const auto b_ids = MakeTokens(4096, 100000);
                     expected_ids.insert(expected_ids.end(), b_ids.begin(), b_ids.end());
                 }
-                EXPECT_EQ(batch->input_ids, expected_ids);
+                CHECK(batch->input_ids == expected_ids);
                 const std::string key = std::string(resumed ? "resumed" : "cold") + "_budget_" +
                                         std::to_string(budget) + "_tail_" + std::to_string(tail);
-                RecordProperty(key, b_fits ? "a=" + std::to_string(tail) +
-                                                 ",b=4096,b_packed_offset=" + std::to_string(tail) + ",b_prefix=0"
-                                           : "a=" + std::to_string(tail) + ",b=wait");
+                std::cout << key << "="
+                          << (b_fits ? "a=" + std::to_string(tail) + ",b=4096,b_packed_offset=" + std::to_string(tail) +
+                                           ",b_prefix=0"
+                                     : "a=" + std::to_string(tail) + ",b=wait")
+                          << '\n';
                 // There is no batch padding after A. B waits only when its
                 // complete next segment cannot fit in the remaining budget.
                 SendForwardDone("a", {99});
@@ -538,12 +574,12 @@ TEST_F(AlignedStateCheckpointSuite, AFinalTailDoesNotAlignTheNextRequestsPackedO
                 }
                 const ExecutionPlan next = PlanOnce();
                 const auto* next_batch = FindForwardBatch(next);
-                ASSERT_NE(next_batch, nullptr);
-                EXPECT_EQ(next_batch->request_ids, std::vector<std::string>{"b"});
+                REQUIRE(next_batch != nullptr);
+                CHECK(next_batch->request_ids == std::vector<std::string>{"b"});
                 const std::int32_t next_length = b_fits && budget == 8192 ? 4097 : (budget == 8192 ? 8192 : 4096);
-                EXPECT_EQ(next_batch->input_lengths, std::vector<std::int32_t>{next_length});
-                EXPECT_EQ(next_batch->extend_prefix_lens, std::vector<std::int32_t>{b_fits ? 4096 : 0});
-                EXPECT_EQ(next_batch->input_ids, MakeTokens(next_length, b_fits ? 104096 : 100000));
+                CHECK(next_batch->input_lengths == std::vector<std::int32_t>{next_length});
+                CHECK(next_batch->extend_prefix_lens == (std::vector<std::int32_t>{b_fits ? 4096 : 0}));
+                CHECK(next_batch->input_ids == (MakeTokens(next_length, b_fits ? 104096 : 100000)));
                 AbortAndRetire("b");
                 PlanOnce();
             }
@@ -551,59 +587,85 @@ TEST_F(AlignedStateCheckpointSuite, AFinalTailDoesNotAlignTheNextRequestsPackedO
     }
 }
 
-TEST_F(StateCheckpointSuite, TwoSlotsRotateThroughChunksTheFirstDecodeAndLaterDecodes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.TwoSlotsRotateThroughChunksTheFirstDecodeAndLaterDecodes") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     // A 10-token prompt under an 8-token chunk: chunk [0, 8), chunk [8, 10),
     // then decode steps.
     Submit(RequestWithTokens("r", MakeTokens(10)));
     ExecutionPlan plan;
     const std::vector<std::int32_t> chunk1 = PlanAndStateRow("r", &plan);
-    ASSERT_EQ(chunk1.size(), 2u);
-    EXPECT_EQ(chunk1[0], 0) << "no checkpoint: the first chunk leaves slot 0 null (zero state)";
-    EXPECT_GT(chunk1[1], 0);
-    EXPECT_EQ(plan.pages_to_zero.at("state0"), std::vector<std::int32_t>{chunk1[1]})
-        << "only the live slot is allocated on cold start";
+    REQUIRE(chunk1.size() == 2u);
+    {
+        INFO("no checkpoint: the first chunk leaves slot 0 null (zero state)");
+        CHECK(chunk1[0] == 0);
+    }
+    CHECK(chunk1[1] > 0);
+    {
+        INFO("only the live slot is allocated on cold start");
+        CHECK(plan.pages_to_zero.at("state0") == std::vector<std::int32_t>{chunk1[1]});
+    }
     SendForwardDone("r");
 
     // An ordinary intermediate chunk evolves slot 1 in place (kRelease) without
     // allocating a second State block.
     const std::vector<std::int32_t> chunk2 = PlanAndStateRow("r", &plan);
-    EXPECT_EQ(chunk2, (std::vector<std::int32_t>{0, chunk1[1]}))
-        << "an ordinary intermediate chunk evolves slot 1 in place";
-    EXPECT_TRUE(plan.pages_to_zero.at("state0").empty());
-    EXPECT_TRUE(plan.pages_to_copy.at("full").empty()) << "an ordinary chunk end publishes nothing";
-    EXPECT_EQ(scheduler_->TailEntries(), 0u);
+    {
+        INFO("an ordinary intermediate chunk evolves slot 1 in place");
+        CHECK(chunk2 == (std::vector<std::int32_t>{0, chunk1[1]}));
+    }
+    CHECK(plan.pages_to_zero.at("state0").empty());
+    {
+        INFO("an ordinary chunk end publishes nothing");
+        CHECK(plan.pages_to_copy.at("full").empty());
+    }
+    CHECK(scheduler_->TailEntries() == 0u);
     SendForwardDone("r", {101});
 
     // The first decode is the prompt end: the state the second chunk wrote
     // is published and rotated into slot 0, the decode writes a fresh slot
     // 1, and the partial KV page is published with a copy-in.
     const std::vector<std::int32_t> decode1 = PlanAndStateRow("r", &plan);
-    EXPECT_EQ(decode1[0], chunk2[1]) << "the prompt-end state is the first decode's input";
-    EXPECT_GT(decode1[1], 0);
-    EXPECT_NE(decode1[1], decode1[0]);
-    EXPECT_EQ(plan.pages_to_copy.at("full").size(), 1u) << "the partial page [8, 10) moves to a private copy";
-    EXPECT_TRUE(plan.pages_to_copy.at("state0").empty()) << "a state block is never copied";
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    {
+        INFO("the prompt-end state is the first decode's input");
+        CHECK(decode1[0] == chunk2[1]);
+    }
+    CHECK(decode1[1] > 0);
+    CHECK(decode1[1] != decode1[0]);
+    {
+        INFO("the partial page [8, 10) moves to a private copy");
+        CHECK(plan.pages_to_copy.at("full").size() == 1u);
+    }
+    {
+        INFO("a state block is never copied");
+        CHECK(plan.pages_to_copy.at("state0").empty());
+    }
+    CHECK(scheduler_->TailEntries() == 1u);
     SendForwardDone("r", {102});
 
     // Every later decode writes slot 1 in place; slot 0 is released.
     const std::vector<std::int32_t> decode2 = PlanAndStateRow("r", &plan);
-    EXPECT_EQ(decode2, (std::vector<std::int32_t>{0, decode1[1]}));
-    EXPECT_TRUE(plan.pages_to_zero.at("state0").empty());
+    CHECK(decode2 == (std::vector<std::int32_t>{0, decode1[1]}));
+    CHECK(plan.pages_to_zero.at("state0").empty());
     SendForwardDone("r", {103});
-    EXPECT_EQ(PlanAndStateRow("r"), decode2);
+    CHECK(PlanAndStateRow("r") == decode2);
     SendForwardDone("r", {104});
 
     // Another prompt sharing the ten prompt tokens resumes at the published
     // prompt-end state; one sharing only the first chunk finds no
     // checkpoint at 8 and starts over (with the junction at 8).
     const Resume at_prompt_end = Probe("hit", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 77, 78});
-    EXPECT_EQ(at_prompt_end.prefix_tokens, 10);
-    EXPECT_EQ(at_prompt_end.state_row.at(0), decode1[0]) << "resumes from the published checkpoint";
+    CHECK(at_prompt_end.prefix_tokens == 10);
+    {
+        INFO("resumes from the published checkpoint");
+        CHECK(at_prompt_end.state_row.at(0) == decode1[0]);
+    }
     const Resume at_chunk_end = Probe("miss", {1, 2, 3, 4, 5, 6, 7, 8, 77, 78, 79, 80});
-    EXPECT_EQ(at_chunk_end.prefix_tokens, 0);
-    EXPECT_NE(at_chunk_end.state_row.at(0), decode1[0]) << "a fresh zero state, not a checkpoint";
+    CHECK(at_chunk_end.prefix_tokens == 0);
+    {
+        INFO("a fresh zero state, not a checkpoint");
+        CHECK(at_chunk_end.state_row.at(0) != decode1[0]);
+    }
 
     // The two probes above each planned a decode of r; both land before the
     // finish, which publishes the frontier (15 computed tokens: the prompt
@@ -612,12 +674,17 @@ TEST_F(StateCheckpointSuite, TwoSlotsRotateThroughChunksTheFirstDecodeAndLaterDe
     SendForwardDone("r", {106});
     SendFinish("r");
     PlanOnce();
-    EXPECT_EQ(scheduler_->TailEntries(), 2u);
+    CHECK(scheduler_->TailEntries() == 2u);
     const Resume at_finish = Probe("finish-hit", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 101, 102, 103, 104, 105, 77});
-    EXPECT_EQ(at_finish.prefix_tokens, 15);
-    EXPECT_EQ(at_finish.state_row.at(0), decode1[1]) << "the live slot published at finish";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-        << "every block is cache-only or free";
+    CHECK(at_finish.prefix_tokens == 15);
+    {
+        INFO("the live slot published at finish");
+        CHECK(at_finish.state_row.at(0) == decode1[1]);
+    }
+    {
+        INFO("every block is cache-only or free");
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+    }
 }
 
 // The in-forward State checkpoint (SchedulerConfig::state_checkpoint_in_forward):
@@ -653,7 +720,7 @@ protected:
         for (int round = 0; scheduled < prompt_tokens && round < 16; ++round) {
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            ASSERT_TRUE_OR_RETURN(batch != nullptr && batch->request_ids == std::vector<std::string>{id}, chunks);
+            REQUIRE((batch != nullptr && batch->request_ids == std::vector<std::string>{id}));
             Chunk chunk{.prefix_tokens = batch->extend_prefix_lens.at(0),
                         .tokens = batch->input_lengths.at(0),
                         .checkpoint_len = batch->extend_state_checkpoint_lens.at(0),
@@ -705,9 +772,10 @@ protected:
 // conversation resumes. With the in-forward checkpoint that finish, past the
 // prompt end, publishes no tail and no state (a dead checkpoint), so the
 // prompt resumes at the checkpoint 384 instead.
-TEST_F(ReservedDecodeCheckpointSuite, ReservedStepsKeepGeneratedHashesAndTheFinalStateReusable) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ReservedDecodeCheckpointSuite>,
+                 "ReservedDecodeCheckpointSuite.ReservedStepsKeepGeneratedHashesAndTheFinalStateReusable") {
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         config_ = WithHostPackingFromDevice(MakeConfig());
         config_.state_checkpoint_in_forward = in_forward;
         scheduler_ = std::make_unique<Scheduler>(config_);
@@ -716,15 +784,15 @@ TEST_F(ReservedDecodeCheckpointSuite, ReservedStepsKeepGeneratedHashesAndTheFina
         owner.max_new_tokens = 512;
         Submit(owner);
         const auto chunks = RunPrefill("owner", 385);
-        ASSERT_EQ(chunks.size(), 2u);
-        EXPECT_EQ(chunks.back().checkpoint_len, in_forward ? 128 : 0);
+        REQUIRE(chunks.size() == 2u);
+        CHECK(chunks.back().checkpoint_len == (in_forward ? 128 : 0));
         tokens.push_back(900);
 
         std::int32_t live_state = 0;
         for (std::int32_t round = 0; round < 80; ++round) {
             const auto row = PlanAndStateRow("owner");
-            ASSERT_EQ(row.size(), 2u);
-            ASSERT_GT(row[1], 0);
+            REQUIRE(row.size() == 2u);
+            REQUIRE(row[1] > 0);
             live_state = row[1];
             const std::vector<std::int32_t> accepted{1000 + 2 * round, 1001 + 2 * round};
             SendForwardDone("owner", accepted);
@@ -736,10 +804,10 @@ TEST_F(ReservedDecodeCheckpointSuite, ReservedStepsKeepGeneratedHashesAndTheFina
         const auto computed_tokens = static_cast<std::int32_t>(tokens.size()) - 1;
         tokens.push_back(2000);
         const auto resumed = Probe("reuse", tokens);
-        EXPECT_EQ(resumed.prefix_tokens, in_forward ? 384 : computed_tokens);
-        ASSERT_EQ(resumed.state_row.size(), 2u);
-        EXPECT_EQ(resumed.state_row[0], in_forward ? chunks.back().state_rows[0].at(2) : live_state);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+        CHECK(resumed.prefix_tokens == (in_forward ? 384 : computed_tokens));
+        REQUIRE(resumed.state_row.size() == 2u);
+        CHECK(resumed.state_row[0] == (in_forward ? chunks.back().state_rows[0].at(2) : live_state));
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
     }
 }
 
@@ -749,45 +817,57 @@ TEST_F(ReservedDecodeCheckpointSuite, ReservedStepsKeepGeneratedHashesAndTheFina
 // finish publishes it, so the same prompt sent again, or one that changes
 // only its last page, resumes at 20 -- by default both start over, like the
 // "miss" probe of TwoSlotsRotateThroughChunksTheFirstDecodeAndLaterDecodes.
-TEST_F(StateCheckpointInForwardSuite, ALongPromptWritesItsCheckpointInsideTheForwardThatSpansIt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardSuite>,
+                 "StateCheckpointInForwardSuite.ALongPromptWritesItsCheckpointInsideTheForwardThatSpansIt") {
     for (const bool host_cache : {false, true}) {
-        SCOPED_TRACE(host_cache);
+        INFO(host_cache);
         Reset(host_cache, /*decode_width=*/1);
         std::vector<std::int32_t> tokens = MakeTokens(22);
         Submit(RequestWithTokens("seed", tokens));
         const std::vector<Chunk> chunks = RunPrefill("seed", 22);
-        ASSERT_EQ(chunks.size(), 3u) << "no extra chunk";
-        EXPECT_EQ(chunks[0].tokens, 8);
-        EXPECT_EQ(chunks[1].tokens, 8);
-        EXPECT_EQ(chunks[2].tokens, 6);
-        for (std::size_t i = 0; i < 2; ++i) {
-            EXPECT_EQ(chunks[i].checkpoint_len, 0);
-            EXPECT_EQ(chunks[i].state_rows[0].size(), 2u);
+        {
+            INFO("no extra chunk");
+            REQUIRE(chunks.size() == 3u);
         }
-        EXPECT_EQ(chunks[2].checkpoint_len, 4) << "the state after position 16 + 4";
+        CHECK(chunks[0].tokens == 8);
+        CHECK(chunks[1].tokens == 8);
+        CHECK(chunks[2].tokens == 6);
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK(chunks[i].checkpoint_len == 0);
+            CHECK(chunks[i].state_rows[0].size() == 2u);
+        }
+        {
+            INFO("the state after position 16 + 4");
+            CHECK(chunks[2].checkpoint_len == 4);
+        }
         std::vector<std::int32_t> checkpoint_blocks;
         for (const std::vector<std::int32_t>& row : chunks[2].state_rows) {
-            ASSERT_EQ(row.size(), 3u);
-            EXPECT_GT(row[2], 0);
-            EXPECT_NE(row[2], row[0]);
-            EXPECT_NE(row[2], row[1]);
+            REQUIRE(row.size() == 3u);
+            CHECK(row[2] > 0);
+            CHECK(row[2] != row[0]);
+            CHECK(row[2] != row[1]);
             checkpoint_blocks.push_back(row[2]);
         }
-        EXPECT_EQ(std::ranges::count(chunks[2].zeroed_state0, checkpoint_blocks[0]), 1);
+        CHECK(std::ranges::count(chunks[2].zeroed_state0, checkpoint_blocks[0]) == 1);
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
 
         const Resume resent = Probe("resent", tokens);
-        EXPECT_EQ(resent.prefix_tokens, 20);
-        EXPECT_EQ(resent.state_row.at(0), checkpoint_blocks[0]) << "resumes from the in-forward checkpoint";
+        CHECK(resent.prefix_tokens == 20);
+        {
+            INFO("resumes from the in-forward checkpoint");
+            CHECK(resent.state_row.at(0) == checkpoint_blocks[0]);
+        }
         tokens[20] = 991;
         tokens[21] = 992;
         const Resume changed = Probe("changed", tokens);
-        EXPECT_EQ(changed.prefix_tokens, 20);
-        EXPECT_EQ(changed.state_row.at(0), checkpoint_blocks[0]);
+        CHECK(changed.prefix_tokens == 20);
+        CHECK(changed.state_row.at(0) == checkpoint_blocks[0]);
         if (!host_cache) {
-            EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-                << "every block is cache-only or free";
+            {
+                INFO("every block is cache-only or free");
+                CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+            }
         }
     }
 }
@@ -818,24 +898,31 @@ protected:
     }
 };
 
-TEST_F(RetainedCheckpointRetrySuite, DecodeAdmissionDropsAnOptionalCheckpointHoldWhenCapacityIsTight) {
+TEST_CASE_METHOD(scheduler_test::Prepared<RetainedCheckpointRetrySuite>,
+                 "RetainedCheckpointRetrySuite.DecodeAdmissionDropsAnOptionalCheckpointHoldWhenCapacityIsTight") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     RequestSpec request = RequestWithTokens("r", MakeTokens(9));
     request.max_new_tokens = 0;
     Submit(request);
 
     const std::vector<Chunk> chunks = RunPrefill("r", 9);
-    ASSERT_EQ(chunks.size(), 2u);
-    EXPECT_EQ(chunks[0].tokens, 8);
-    EXPECT_EQ(chunks[1].prefix_tokens, 8);
-    EXPECT_EQ(chunks[1].tokens, 1);
-    EXPECT_LE(scheduler_->AvailableLcmBlocks(), 6)
-        << "the prompt and its one-token decode reserve leave at most six blocks free; the checkpoint at 8 makes "
-           "the prompt end 9 dead, so no admission holds a copy-in block for it";
+    REQUIRE(chunks.size() == 2u);
+    CHECK(chunks[0].tokens == 8);
+    CHECK(chunks[1].prefix_tokens == 8);
+    CHECK(chunks[1].tokens == 1);
+    {
+        INFO(
+            "the prompt and its one-token decode reserve leave at most six blocks free; the checkpoint at 8 makes "
+            "the prompt end 9 dead, so no admission holds a copy-in block for it");
+        CHECK(scheduler_->AvailableLcmBlocks() <= 6);
+    }
     const ExecutionPlan first_decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(first_decode), nullptr);
-    ASSERT_EQ(FindForwardBatch(first_decode)->request_ids, (std::vector<std::string>{"r"}));
-    EXPECT_EQ(scheduler_->TailEntries(), 0u) << "the first decode publishes no tail at the dead prompt end";
+    REQUIRE(FindForwardBatch(first_decode) != nullptr);
+    REQUIRE(FindForwardBatch(first_decode)->request_ids == (std::vector<std::string>{"r"}));
+    {
+        INFO("the first decode publishes no tail at the dead prompt end");
+        CHECK(scheduler_->TailEntries() == 0u);
+    }
     SendForwardDone("r", {901});
 
     // The checkpoint's three State blocks are the cache the decodes reclaim;
@@ -848,7 +935,7 @@ TEST_F(RetainedCheckpointRetrySuite, DecodeAdmissionDropsAnOptionalCheckpointHol
         if (decode == nullptr || decode->empty()) {
             continue;
         }
-        ASSERT_EQ(decode->request_ids, (std::vector<std::string>{"r"}));
+        REQUIRE(decode->request_ids == (std::vector<std::string>{"r"}));
         const std::uint64_t evicted_now = scheduler_->GetHostCacheStats().device_evictions.admission.blocks;
         if (evicted_now - evicted >= 3) {
             retried_after_releasing_checkpoint = true;
@@ -858,8 +945,10 @@ TEST_F(RetainedCheckpointRetrySuite, DecodeAdmissionDropsAnOptionalCheckpointHol
         evicted = evicted_now;
         SendForwardDone("r", {902 + round});
     }
-    ASSERT_TRUE(retried_after_releasing_checkpoint)
-        << "the optional checkpoint hold must be dropped before a tight decode allocation can reclaim its cache";
+    {
+        INFO("the optional checkpoint hold must be dropped before a tight decode allocation can reclaim its cache");
+        REQUIRE(retried_after_releasing_checkpoint);
+    }
 
     SendFinish("r");
     PlanOnce();
@@ -870,9 +959,11 @@ TEST_F(RetainedCheckpointRetrySuite, DecodeAdmissionDropsAnOptionalCheckpointHol
     Submit(changed_request);
     const ExecutionPlan probe = PlanOnce();
     const ForwardBatch* probe_batch = FindForwardBatch(probe);
-    ASSERT_NE(probe_batch, nullptr);
-    EXPECT_LT(probe_batch->extend_prefix_lens.at(0), 8)
-        << "the evicted optional checkpoint is not retained as a reusable input";
+    REQUIRE(probe_batch != nullptr);
+    {
+        INFO("the evicted optional checkpoint is not retained as a reusable input");
+        CHECK(probe_batch->extend_prefix_lens.at(0) < 8);
+    }
     AbortAndRetire("changed");
     PlanOnce();
 }
@@ -915,16 +1006,17 @@ protected:
 // Running the block-by-block pass with the hold still on (the order before)
 // would admit the first such decode by writing back the checkpoint at 12 and
 // keeping the one at 8.
-TEST_F(LoneRetainedCheckpointSuite, ALoneDecodeReleasesItsRetainedCheckpointBeforeEvictingBlockByBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoneRetainedCheckpointSuite>,
+                 "LoneRetainedCheckpointSuite.ALoneDecodeReleasesItsRetainedCheckpointBeforeEvictingBlockByBlock") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
-    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 15);
+    REQUIRE(scheduler_->MaxSingleRequestTokens() == 15);
     RequestSpec request = RequestWithTokens("r", MakeTokens(12));
     request.max_new_tokens = 0;
     Submit(request);
     const std::vector<Chunk> chunks = RunPrefill("r", 12);
-    ASSERT_EQ(chunks.size(), 2u);
-    ASSERT_EQ(chunks[1].prefix_tokens, 8);
-    ASSERT_EQ(chunks[1].tokens, 4);
+    REQUIRE(chunks.size() == 2u);
+    REQUIRE(chunks[1].prefix_tokens == 8);
+    REQUIRE(chunks[1].tokens == 4);
     // The second chunk reads the checkpoint at 8 from slot 0 and writes the
     // state at 12 into slot 1.
     using Rows = std::vector<std::pair<std::string, std::int32_t>>;
@@ -932,7 +1024,7 @@ TEST_F(LoneRetainedCheckpointSuite, ALoneDecodeReleasesItsRetainedCheckpointBefo
     Rows checkpoint_at_8;
     Rows checkpoint_at_12;
     for (std::size_t g = 0; g < chunks[1].state_rows.size(); ++g) {
-        ASSERT_EQ(chunks[1].state_rows[g].size(), 2u);
+        REQUIRE(chunks[1].state_rows[g].size() == 2u);
         checkpoint_at_8.emplace_back(group_names[g + 1], chunks[1].state_rows[g][0]);
         checkpoint_at_12.emplace_back(group_names[g + 1], chunks[1].state_rows[g][1]);
     }
@@ -952,41 +1044,57 @@ TEST_F(LoneRetainedCheckpointSuite, ALoneDecodeReleasesItsRetainedCheckpointBefo
         }
         AckWriteBacks(plan);
         const ForwardBatch* decode = FindForwardBatch(plan);
-        ASSERT_TRUE(decode != nullptr && decode->request_ids == std::vector<std::string>{"r"})
-            << "r's decode is admitted in round " << round;
+        {
+            INFO("r's decode is admitted in round " << round);
+            REQUIRE((decode != nullptr && decode->request_ids == std::vector<std::string>{"r"}));
+        }
         SendForwardDone("r", {901 + round});
         if (!rows.empty()) {
             written_back.push_back(std::move(rows));
         }
     }
-    ASSERT_EQ(written_back.size(), 2u) << "the decodes fill the pool twice";
-    EXPECT_EQ(written_back[0], checkpoint_at_8)
-        << "the released checkpoint at 8 leaves first, not the checkpoint at 12 a block-by-block pass takes";
-    EXPECT_EQ(written_back[1], checkpoint_at_12) << "the checkpoint at 12 stayed until the pool filled again";
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 6u)
-        << "the two checkpoints are all the decodes evict";
+    {
+        INFO("the decodes fill the pool twice");
+        REQUIRE(written_back.size() == 2u);
+    }
+    {
+        INFO("the released checkpoint at 8 leaves first, not the checkpoint at 12 a block-by-block pass takes");
+        CHECK(written_back[0] == checkpoint_at_8);
+    }
+    {
+        INFO("the checkpoint at 12 stayed until the pool filled again");
+        CHECK(written_back[1] == checkpoint_at_12);
+    }
+    {
+        INFO("the two checkpoints are all the decodes evict");
+        CHECK(scheduler_->GetHostCacheStats().device_evictions.admission.blocks == 6u);
+    }
 }
 
 // A 26-token prompt's boundary 24 is a budget chunk end already: that chunk
 // leaves the state in slot 1 and the next chunk's admission publishes it as
 // a natural checkpoint. No forward carries a third block.
-TEST_F(StateCheckpointInForwardSuite, ABoundaryAtAChunkEndIsPublishedFromTheLiveSlot) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardSuite>,
+                 "StateCheckpointInForwardSuite.ABoundaryAtAChunkEndIsPublishedFromTheLiveSlot") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> tokens = MakeTokens(26);
     Submit(RequestWithTokens("seed", tokens));
     const std::vector<Chunk> chunks = RunPrefill("seed", 26);
-    ASSERT_EQ(chunks.size(), 4u);
+    REQUIRE(chunks.size() == 4u);
     for (const Chunk& chunk : chunks) {
-        EXPECT_EQ(chunk.checkpoint_len, 0);
-        EXPECT_EQ(chunk.state_rows[0].size(), 2u);
+        CHECK(chunk.checkpoint_len == 0);
+        CHECK(chunk.state_rows[0].size() == 2u);
     }
-    EXPECT_EQ(chunks[3].prefix_tokens, 24);
+    CHECK(chunks[3].prefix_tokens == 24);
     SendFinish("seed");
     AckWriteBacks(PlanOnce());
 
     const Resume resent = Probe("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 24);
-    EXPECT_EQ(resent.state_row.at(0), chunks[2].state_rows[0][1]) << "the live slot of the chunk ending at 24";
+    CHECK(resent.prefix_tokens == 24);
+    {
+        INFO("the live slot of the chunk ending at 24");
+        CHECK(resent.state_row.at(0) == chunks[2].state_rows[0][1]);
+    }
 }
 
 // Multi-turn traffic where each turn keeps all but the previous prompt's
@@ -995,7 +1103,8 @@ TEST_F(StateCheckpointInForwardSuite, ABoundaryAtAChunkEndIsPublishedFromTheLive
 // and its rest takes one 6-token forward that also writes turn2's own
 // checkpoint at 28. Its first decode publishes that (and not the prompt end
 // 30, which it covers), so turn3 resumes at 28 while turn2 is still decoding.
-TEST_F(StateCheckpointInForwardSuite, EachTurnResumesAtThePreviousPromptsLastFullPage) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardSuite>,
+                 "StateCheckpointInForwardSuite.EachTurnResumesAtThePreviousPromptsLastFullPage") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> seed = MakeTokens(26);
     Submit(RequestWithTokens("seed", seed));
@@ -1009,11 +1118,17 @@ TEST_F(StateCheckpointInForwardSuite, EachTurnResumesAtThePreviousPromptsLastFul
     }
     Submit(RequestWithTokens("turn2", turn2));
     const std::vector<Chunk> chunks = RunPrefill("turn2", 30);
-    ASSERT_EQ(chunks.size(), 1u) << "one forward";
-    EXPECT_EQ(chunks[0].prefix_tokens, 24) << "turn2 resumes at the seed's last full page";
-    EXPECT_EQ(chunks[0].tokens, 6);
-    EXPECT_EQ(chunks[0].checkpoint_len, 4);
-    ASSERT_EQ(chunks[0].state_rows[0].size(), 3u);
+    {
+        INFO("one forward");
+        REQUIRE(chunks.size() == 1u);
+    }
+    {
+        INFO("turn2 resumes at the seed's last full page");
+        CHECK(chunks[0].prefix_tokens == 24);
+    }
+    CHECK(chunks[0].tokens == 6);
+    CHECK(chunks[0].checkpoint_len == 4);
+    REQUIRE(chunks[0].state_rows[0].size() == 3u);
     const std::int32_t checkpoint_block = chunks[0].state_rows[0][2];
 
     ExecutionPlan plan;
@@ -1024,15 +1139,20 @@ TEST_F(StateCheckpointInForwardSuite, EachTurnResumesAtThePreviousPromptsLastFul
         turn3.push_back(700 + i);
     }
     const Resume resumed = Probe("turn3", turn3);
-    EXPECT_EQ(resumed.prefix_tokens, 28) << "turn3 resumes at turn2's last full page";
-    EXPECT_EQ(resumed.state_row.at(0), checkpoint_block);
+    {
+        INFO("turn3 resumes at turn2's last full page");
+        CHECK(resumed.prefix_tokens == 28);
+    }
+    CHECK(resumed.state_row.at(0) == checkpoint_block);
 
     // The probe planned a second decode of turn2; it lands before the finish.
     SendForwardDone("turn2", {902});
     SendFinish("turn2");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-        << "every block is cache-only or free";
+    {
+        INFO("every block is cache-only or free");
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+    }
 }
 
 // A chunk that starts inside a page -- a hit on a published prompt-end tail
@@ -1042,7 +1162,8 @@ TEST_F(StateCheckpointInForwardSuite, EachTurnResumesAtThePreviousPromptsLastFul
 // The 14-token prompt's first chunk would span its boundary 12 from 6, so it
 // ends there instead, as a cut: the next chunk's admission publishes its live
 // slot at 12.
-TEST_F(StateCheckpointInForwardSuite, AChunkSpanningTheBoundaryFromInsideAPageEndsAtIt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardSuite>,
+                 "StateCheckpointInForwardSuite.AChunkSpanningTheBoundaryFromInsideAPageEndsAtIt") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> seed = MakeTokens(6);
     Submit(RequestWithTokens("seed", seed));
@@ -1056,20 +1177,29 @@ TEST_F(StateCheckpointInForwardSuite, AChunkSpanningTheBoundaryFromInsideAPageEn
     }
     Submit(RequestWithTokens("longer", longer));
     const std::vector<Chunk> chunks = RunPrefill("longer", 14);
-    ASSERT_EQ(chunks.size(), 2u);
-    EXPECT_EQ(chunks[0].prefix_tokens, 6) << "resumes at the seed's prompt-end tail";
-    EXPECT_EQ(chunks[0].tokens, 6) << "ends at the boundary";
-    EXPECT_EQ(chunks[1].tokens, 2);
+    REQUIRE(chunks.size() == 2u);
+    {
+        INFO("resumes at the seed's prompt-end tail");
+        CHECK(chunks[0].prefix_tokens == 6);
+    }
+    {
+        INFO("ends at the boundary");
+        CHECK(chunks[0].tokens == 6);
+    }
+    CHECK(chunks[1].tokens == 2);
     for (const Chunk& chunk : chunks) {
-        EXPECT_EQ(chunk.checkpoint_len, 0);
-        EXPECT_EQ(chunk.state_rows[0].size(), 2u);
+        CHECK(chunk.checkpoint_len == 0);
+        CHECK(chunk.state_rows[0].size() == 2u);
     }
     SendFinish("longer");
     AckWriteBacks(PlanOnce());
 
     const Resume resent = Probe("resent", longer);
-    EXPECT_EQ(resent.prefix_tokens, 12);
-    EXPECT_EQ(resent.state_row.at(0), chunks[0].state_rows[0][1]) << "the live slot of the chunk ending at 12";
+    CHECK(resent.prefix_tokens == 12);
+    {
+        INFO("the live slot of the chunk ending at 12");
+        CHECK(resent.state_row.at(0) == chunks[0].state_rows[0][1]);
+    }
 }
 
 // The P role computes prompts for a remote decode and publishes at its
@@ -1091,28 +1221,32 @@ protected:
     }
 };
 
-TEST_F(StateCheckpointInForwardPrefillRoleSuite, TheNextPromptResumesAtTheCheckpointTheRemoteDecodePublished) {
+TEST_CASE_METHOD(
+    scheduler_test::Prepared<StateCheckpointInForwardPrefillRoleSuite>,
+    "StateCheckpointInForwardPrefillRoleSuite.TheNextPromptResumesAtTheCheckpointTheRemoteDecodePublished") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> tokens = MakeTokens(22);
     Submit(RequestWithTokens("seed", tokens));
     SendBootstrapped("seed");
     const std::vector<Chunk> chunks = RunPrefill("seed", 22);
-    ASSERT_EQ(chunks.size(), 3u);
-    EXPECT_EQ(chunks[2].checkpoint_len, 4);
-    ASSERT_EQ(chunks[2].state_rows[0].size(), 3u);
+    REQUIRE(chunks.size() == 3u);
+    CHECK(chunks[2].checkpoint_len == 4);
+    REQUIRE(chunks[2].state_rows[0].size() == 3u);
     const ExecutionPlan handoff = PlanOnce();
-    ASSERT_TRUE(handoff.remote_decode.has_value());
+    REQUIRE(handoff.remote_decode.has_value());
     AckWriteBacks(handoff);
 
     Submit(RequestWithTokens("resent", tokens));
     SendBootstrapped("resent");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"resent"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{20});
-    EXPECT_EQ(StateRow(*batch, "state0", "resent").at(0), chunks[2].state_rows[0][2])
-        << "resumes from the in-forward checkpoint before the seed's PD ACK";
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"resent"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{20});
+    {
+        INFO("resumes from the in-forward checkpoint before the seed's PD ACK");
+        CHECK(StateRow(*batch, "state0", "resent").at(0) == chunks[2].state_rows[0][2]);
+    }
     AckWriteBacks(plan);
     SendPdSucceeded("seed");
     AckWriteBacks(PlanOnce());
@@ -1164,29 +1298,33 @@ protected:
 // longer prompt resumes at the checkpoint. Without the in-forward checkpoint
 // no forward writes the state at 20, and the end is a tail the longer prompt
 // resumes at.
-TEST_F(DropDeadCheckpointsPrefillRoleSuite, APromptEndInsideTheCheckpointsPageIsNotPublished) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsPrefillRoleSuite>,
+                 "DropDeadCheckpointsPrefillRoleSuite.APromptEndInsideTheCheckpointsPageIsNotPublished") {
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         ResetWith(in_forward);
         const std::vector<std::int32_t> tokens = MakeTokens(22);
         const std::vector<Chunk> chunks = PrefillSeed("seed", tokens);
-        ASSERT_EQ(chunks.size(), 3u);
-        EXPECT_EQ(chunks[2].checkpoint_len, in_forward ? 4 : 0);
+        REQUIRE(chunks.size() == 3u);
+        CHECK(chunks[2].checkpoint_len == (in_forward ? 4 : 0));
         const ExecutionPlan handoff = PlanOnce();
-        ASSERT_TRUE(handoff.remote_decode.has_value());
+        REQUIRE(handoff.remote_decode.has_value());
         AckWriteBacks(handoff);
         SendPdSucceeded("seed");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 0u : 1u);
+        CHECK(scheduler_->TailEntries() == (in_forward ? 0u : 1u));
 
         std::vector<std::int32_t> longer = tokens;
         for (std::int32_t i = 0; i < 8; ++i) {
             longer.push_back(600 + i);
         }
         const Resume resumed = ProbeResume("longer", longer);
-        EXPECT_EQ(resumed.prefix_tokens, in_forward ? 20 : 22);
+        CHECK(resumed.prefix_tokens == (in_forward ? 20 : 22));
         if (in_forward) {
-            EXPECT_EQ(resumed.state_row.at(0), chunks[2].state_rows[0][2]) << "resumes from the in-forward checkpoint";
+            {
+                INFO("resumes from the in-forward checkpoint");
+                CHECK(resumed.state_row.at(0) == chunks[2].state_rows[0][2]);
+            }
         }
     }
 }
@@ -1194,19 +1332,23 @@ TEST_F(DropDeadCheckpointsPrefillRoleSuite, APromptEndInsideTheCheckpointsPageIs
 // The ACK overtakes the remote decode's admission, so the checkpoint the
 // final forward wrote is still pending at the finish: it counts as held, and
 // the finish publishes it without the prompt end.
-TEST_F(DropDeadCheckpointsPrefillRoleSuite, ACheckpointStillPendingAtTheFinishCountsAsHeld) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsPrefillRoleSuite>,
+                 "DropDeadCheckpointsPrefillRoleSuite.ACheckpointStillPendingAtTheFinishCountsAsHeld") {
     ResetWith(/*in_forward=*/true);
     const std::vector<std::int32_t> tokens = MakeTokens(22);
     const std::vector<Chunk> chunks = PrefillSeed("seed", tokens);
-    ASSERT_EQ(chunks.size(), 3u);
-    ASSERT_EQ(chunks[2].checkpoint_len, 4);
+    REQUIRE(chunks.size() == 3u);
+    REQUIRE(chunks[2].checkpoint_len == 4);
     SendPdSucceeded("seed");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->TailEntries(), 0u);
+    CHECK(scheduler_->TailEntries() == 0u);
 
     const Resume resent = ProbeResume("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 20);
-    EXPECT_EQ(resent.state_row.at(0), chunks[2].state_rows[0][2]) << "the finish published the pending checkpoint";
+    CHECK(resent.prefix_tokens == 20);
+    {
+        INFO("the finish published the pending checkpoint");
+        CHECK(resent.state_row.at(0) == chunks[2].state_rows[0][2]);
+    }
 }
 
 // Dead checkpoints on the fused role. The 22-token prompt's end lies inside
@@ -1257,7 +1399,8 @@ protected:
 // first decode spends the block; after it the request holds nothing outside
 // its table but, at the dead prompt end, its hold on the checkpoint (one
 // block per State group).
-TEST_F(DropDeadCheckpointsSuite, OnlyAPromptEndTheFirstDecodePublishesHoldsACopyInBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.OnlyAPromptEndTheFirstDecodePublishesHoldsACopyInBlock") {
     struct Case {
         const char* name;
         bool in_forward;
@@ -1267,7 +1410,7 @@ TEST_F(DropDeadCheckpointsSuite, OnlyAPromptEndTheFirstDecodePublishesHoldsACopy
     for (const Case& c :
          {Case{"without the in-forward checkpoint", false, 8, false},
           Case{"covered by the checkpoint at 20", true, 8, true}, Case{"one chunk, no checkpoint", true, 32, false}}) {
-        SCOPED_TRACE(c.name);
+        INFO(c.name);
         ResetWith(c.in_forward, /*host_cache=*/false);
         config_.max_scheduled_tokens = c.budget;
         scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
@@ -1275,30 +1418,37 @@ TEST_F(DropDeadCheckpointsSuite, OnlyAPromptEndTheFirstDecodePublishesHoldsACopy
         Submit(RequestWithTokens("seed", tokens));
         const ExecutionPlan admission = PlanOnce();
         const ForwardBatch* first_chunk = FindForwardBatch(admission);
-        ASSERT_NE(first_chunk, nullptr);
-        EXPECT_EQ(first_chunk->input_lengths.at(0), c.budget == 8 ? 8 : 22);
-        EXPECT_EQ(HeldOutsideTables(), c.dead ? 0 : 1) << "the copy-in block of the partial page [20, 24)";
+        REQUIRE(first_chunk != nullptr);
+        CHECK(first_chunk->input_lengths.at(0) == (c.budget == 8 ? 8 : 22));
+        {
+            INFO("the copy-in block of the partial page [20, 24)");
+            CHECK(HeldOutsideTables() == (c.dead ? 0 : 1));
+        }
         AckWriteBacks(admission);
         if (c.budget == 8) {
             SendForwardDone("seed");
             const std::vector<Chunk> rest = RunPrefill("seed", 22);
-            ASSERT_EQ(rest.size(), 2u);
-            EXPECT_EQ(rest[1].checkpoint_len, c.in_forward ? 4 : 0);
+            REQUIRE(rest.size() == 2u);
+            CHECK(rest[1].checkpoint_len == (c.in_forward ? 4 : 0));
         } else {
             SendForwardDone("seed", {900});
         }
 
         const ExecutionPlan first = Decode("seed", 1);
         const ForwardBatch* batch = FindForwardBatch(first);
-        ASSERT_NE(batch, nullptr);
-        EXPECT_EQ(first.pages_to_copy.at("full").size(), c.dead ? 0u : 1u)
-            << "the owner moves off a published prompt end's partial page";
-        EXPECT_EQ(scheduler_->TailEntries(), c.dead ? 0u : 1u);
-        EXPECT_EQ(HeldOutsideTables(), c.dead ? 3 : 0);
+        REQUIRE(batch != nullptr);
+        {
+            INFO("the owner moves off a published prompt end's partial page");
+            CHECK(first.pages_to_copy.at("full").size() == (c.dead ? 0u : 1u));
+        }
+        CHECK(scheduler_->TailEntries() == (c.dead ? 0u : 1u));
+        CHECK(HeldOutsideTables() == (c.dead ? 3 : 0));
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-            << "every block is cache-only or free";
+        {
+            INFO("every block is cache-only or free");
+            CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+        }
     }
 }
 
@@ -1310,58 +1460,75 @@ TEST_F(DropDeadCheckpointsSuite, OnlyAPromptEndTheFirstDecodePublishesHoldsACopy
 // nothing is written at 20, the first decode publishes the prompt end and the
 // finish its frontier: the longer prompt resumes at 22, the repeat at 25 and
 // the same prompt starts over.
-TEST_F(DropDeadCheckpointsSuite, NoTailOrStateIsCachedAtACoveredPromptEndOrAtTheFinish) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.NoTailOrStateIsCachedAtACoveredPromptEndOrAtTheFinish") {
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         ResetWith(in_forward, /*host_cache=*/false);
         const std::int32_t empty = scheduler_->EmptyLcmBlocks();
         const std::vector<std::int32_t> tokens = MakeTokens(22);
         Submit(RequestWithTokens("seed", tokens));
         const std::vector<Chunk> chunks = RunPrefill("seed", 22);
-        ASSERT_EQ(chunks.size(), 3u);
-        ASSERT_EQ(chunks[2].checkpoint_len, in_forward ? 4 : 0);
+        REQUIRE(chunks.size() == 3u);
+        REQUIRE(chunks[2].checkpoint_len == (in_forward ? 4 : 0));
         const std::int32_t live = chunks[2].state_rows[0][1];
         const std::int32_t checkpoint = in_forward ? chunks[2].state_rows[0].at(2) : 0;
         const std::int32_t partial = chunks[2].full_row.at(5);  // [20, 24)
 
         const ExecutionPlan first = Decode("seed", 3);
         const ForwardBatch* batch = FindForwardBatch(first);
-        ASSERT_NE(batch, nullptr);
+        REQUIRE(batch != nullptr);
         const std::vector<std::int32_t> state_row = StateRow(*batch, "state0", "seed");
         const std::int32_t decode_partial = batch->BlockTables().at("full").at(0).at(5);
         if (in_forward) {
-            EXPECT_EQ(state_row, (std::vector<std::int32_t>{0, live})) << "slot 0 released, the live slot kept";
-            EXPECT_EQ(decode_partial, partial) << "the partial page stays the owner's";
-            EXPECT_TRUE(first.pages_to_copy.at("full").empty());
-            EXPECT_TRUE(first.pages_to_zero.at("state0").empty()) << "no fresh live slot";
+            {
+                INFO("slot 0 released, the live slot kept");
+                CHECK(state_row == (std::vector<std::int32_t>{0, live}));
+            }
+            {
+                INFO("the partial page stays the owner's");
+                CHECK(decode_partial == partial);
+            }
+            CHECK(first.pages_to_copy.at("full").empty());
+            {
+                INFO("no fresh live slot");
+                CHECK(first.pages_to_zero.at("state0").empty());
+            }
         } else {
-            EXPECT_EQ(state_row.at(0), live) << "the published prompt-end state rotates into slot 0";
-            EXPECT_EQ(first.pages_to_copy.at("full"),
-                      (std::vector<std::pair<std::int32_t, std::int32_t>>{{partial, decode_partial}}))
-                << "the owner moves off the published partial page";
+            {
+                INFO("the published prompt-end state rotates into slot 0");
+                CHECK(state_row.at(0) == live);
+            }
+            {
+                INFO("the owner moves off the published partial page");
+                CHECK(first.pages_to_copy.at("full") ==
+                      (std::vector<std::pair<std::int32_t, std::int32_t>>{{partial, decode_partial}}));
+            }
         }
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 0u : 1u);
+        CHECK(scheduler_->TailEntries() == (in_forward ? 0u : 1u));
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 0u : 2u);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-            << "every block is cache-only or free";
+        CHECK(scheduler_->TailEntries() == (in_forward ? 0u : 2u));
+        {
+            INFO("every block is cache-only or free");
+            CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+        }
         // Six pages and, with the in-forward checkpoint, the checkpoint at 20
         // in each State group; without it the tail blocks at 22 and 25 and the
         // states published there.
-        EXPECT_EQ(empty - scheduler_->EmptyLcmBlocks(), in_forward ? 6 + 3 : 6 + 2 + 2 * 3);
+        CHECK(empty - scheduler_->EmptyLcmBlocks() == (in_forward ? 6 + 3 : 6 + 2 + 2 * 3));
 
         const Resume resent = Probe("resent", tokens);
-        EXPECT_EQ(resent.prefix_tokens, in_forward ? 20 : 0);
+        CHECK(resent.prefix_tokens == (in_forward ? 20 : 0));
         if (in_forward) {
-            EXPECT_EQ(resent.state_row.at(0), checkpoint);
+            CHECK(resent.state_row.at(0) == checkpoint);
         }
         const Resume longer = Probe("longer", Extended(tokens, {600, 601, 602, 603}));
-        EXPECT_EQ(longer.prefix_tokens, in_forward ? 20 : 22);
-        EXPECT_EQ(longer.state_row.at(0), in_forward ? checkpoint : live);
+        CHECK(longer.prefix_tokens == (in_forward ? 20 : 22));
+        CHECK(longer.state_row.at(0) == (in_forward ? checkpoint : live));
         const Resume continued = Probe("continued", Extended(tokens, {900, 901, 902, 77, 78}));
-        EXPECT_EQ(continued.prefix_tokens, in_forward ? 20 : 25);
-        EXPECT_EQ(continued.state_row.at(0), in_forward ? checkpoint : state_row.at(1));
+        CHECK(continued.prefix_tokens == (in_forward ? 20 : 25));
+        CHECK(continued.state_row.at(0) == (in_forward ? checkpoint : state_row.at(1)));
     }
 }
 
@@ -1370,9 +1537,10 @@ TEST_F(DropDeadCheckpointsSuite, NoTailOrStateIsCachedAtACoveredPromptEndOrAtThe
 // checkpoint its finish past the prompt end is dead all the same, and a
 // prompt repeating the reply resumes at the prompt end; without it, at the
 // finish.
-TEST_F(DropDeadCheckpointsSuite, AnUncoveredPromptEndIsCachedButNotTheFinish) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.AnUncoveredPromptEndIsCachedButNotTheFinish") {
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         config_ = MakeConfig();
         config_.max_scheduled_tokens = 32;
         config_.decode_input_tokens = 1;
@@ -1381,36 +1549,43 @@ TEST_F(DropDeadCheckpointsSuite, AnUncoveredPromptEndIsCachedButNotTheFinish) {
         const std::vector<std::int32_t> tokens = MakeTokens(22);
         Submit(RequestWithTokens("seed", tokens));
         const std::vector<Chunk> chunks = RunPrefill("seed", 22);
-        ASSERT_EQ(chunks.size(), 1u);
-        EXPECT_EQ(chunks[0].checkpoint_len, 0);
+        REQUIRE(chunks.size() == 1u);
+        CHECK(chunks[0].checkpoint_len == 0);
         const ExecutionPlan first = Decode("seed", 3);
-        EXPECT_EQ(first.pages_to_copy.at("full").size(), 1u) << "the prompt end is published";
-        EXPECT_EQ(scheduler_->TailEntries(), 1u);
+        {
+            INFO("the prompt end is published");
+            CHECK(first.pages_to_copy.at("full").size() == 1u);
+        }
+        CHECK(scheduler_->TailEntries() == 1u);
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 1u : 2u);
-        EXPECT_EQ(Probe("continued", Extended(tokens, {900, 901, 902, 77, 78})).prefix_tokens, in_forward ? 22 : 25);
+        CHECK(scheduler_->TailEntries() == (in_forward ? 1u : 2u));
+        CHECK(Probe("continued", Extended(tokens, {900, 901, 902, 77, 78})).prefix_tokens == (in_forward ? 22 : 25));
     }
 }
 
 // A request that finishes on its prefill's token publishes its prompt end at
 // the finish: with the in-forward checkpoint, which covers it, the finish
 // publishes the still-pending checkpoint instead; without it the prompt end.
-TEST_F(DropDeadCheckpointsSuite, AFinishAtThePromptEndDropsItOnlyWhenCovered) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.AFinishAtThePromptEndDropsItOnlyWhenCovered") {
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         ResetWith(in_forward, /*host_cache=*/false);
         const std::vector<std::int32_t> tokens = MakeTokens(22);
         Submit(RequestWithTokens("seed", tokens));
         const std::vector<Chunk> chunks = RunPrefill("seed", 22);
-        ASSERT_EQ(chunks.size(), 3u);
+        REQUIRE(chunks.size() == 3u);
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 0u : 1u);
+        CHECK(scheduler_->TailEntries() == (in_forward ? 0u : 1u));
         const Resume longer = Probe("longer", Extended(tokens, {600, 601, 602, 603}));
-        EXPECT_EQ(longer.prefix_tokens, in_forward ? 20 : 22);
+        CHECK(longer.prefix_tokens == (in_forward ? 20 : 22));
         if (in_forward) {
-            EXPECT_EQ(longer.state_row.at(0), chunks[2].state_rows[0][2]) << "the finish published the checkpoint";
+            {
+                INFO("the finish published the checkpoint");
+                CHECK(longer.state_row.at(0) == chunks[2].state_rows[0][2]);
+            }
         }
     }
 }
@@ -1421,7 +1596,8 @@ TEST_F(DropDeadCheckpointsSuite, AFinishAtThePromptEndDropsItOnlyWhenCovered) {
 // and two more -- resumes at 20, publishes its prompt end 22 at its first
 // decode and its frontier 25 at its finish, where a prompt repeating the
 // reply resumes.
-TEST_F(DropDeadCheckpointsSuite, WithoutTheInForwardCheckpointACachedBoundaryDropsNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.WithoutTheInForwardCheckpointACachedBoundaryDropsNothing") {
     ResetWith(/*in_forward=*/false, /*host_cache=*/false);
     const std::vector<std::int32_t> aligned = MakeTokens(20);
     Submit(RequestWithTokens("aligned", aligned));
@@ -1432,15 +1608,21 @@ TEST_F(DropDeadCheckpointsSuite, WithoutTheInForwardCheckpointACachedBoundaryDro
     const std::vector<std::int32_t> tokens = Extended(aligned, {500, 501});
     Submit(RequestWithTokens("seed", tokens));
     const std::vector<Chunk> chunks = RunPrefill("seed", 22);
-    ASSERT_EQ(chunks.size(), 1u);
-    EXPECT_EQ(chunks[0].prefix_tokens, 20) << "resumes at the state `aligned` published";
+    REQUIRE(chunks.size() == 1u);
+    {
+        INFO("resumes at the state `aligned` published");
+        CHECK(chunks[0].prefix_tokens == 20);
+    }
     const ExecutionPlan first = Decode("seed", 3);
-    EXPECT_EQ(first.pages_to_copy.at("full").size(), 1u) << "the prompt end is published";
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    {
+        INFO("the prompt end is published");
+        CHECK(first.pages_to_copy.at("full").size() == 1u);
+    }
+    CHECK(scheduler_->TailEntries() == 1u);
     SendFinish("seed");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->TailEntries(), 2u);
-    EXPECT_EQ(Probe("continued", Extended(tokens, {900, 901, 902, 77})).prefix_tokens, 25);
+    CHECK(scheduler_->TailEntries() == 2u);
+    CHECK(Probe("continued", Extended(tokens, {900, 901, 902, 77})).prefix_tokens == 25);
 }
 
 // Multi-turn traffic whose next turn keeps all but the previous prompt's
@@ -1453,21 +1635,22 @@ TEST_F(DropDeadCheckpointsSuite, WithoutTheInForwardCheckpointACachedBoundaryDro
 // it the second turn starts over, cutting a junction at the seed's KV
 // boundary 24 where the third turn resumes, and the cache keeps a prompt end
 // and a finish per turn that no turn resumes at.
-TEST_F(DropDeadCheckpointsSuite, ReRenderedTurnsResumeAtTheCheckpointsWithNoTailCached) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.ReRenderedTurnsResumeAtTheCheckpointsWithNoTailCached") {
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         ResetWith(in_forward, /*host_cache=*/false);
         std::vector<std::int32_t> prompt = MakeTokens(26);
         const std::vector<std::vector<std::int32_t>> next_tokens{{500, 501, 502, 503, 504}, {700, 701}};
         const std::vector<std::int32_t> resumes =
             in_forward ? std::vector<std::int32_t>{0, 24, 28} : std::vector<std::int32_t>{0, 0, 24};
         for (std::size_t turn = 0; turn < resumes.size(); ++turn) {
-            SCOPED_TRACE(turn);
+            INFO(turn);
             const std::string id = "turn" + std::to_string(turn);
             Submit(RequestWithTokens(id, prompt));
             const std::vector<Chunk> chunks = RunPrefill(id, static_cast<std::int32_t>(prompt.size()));
-            ASSERT_FALSE(chunks.empty());
-            EXPECT_EQ(chunks.front().prefix_tokens, resumes[turn]);
+            REQUIRE_FALSE(chunks.empty());
+            CHECK(chunks.front().prefix_tokens == resumes[turn]);
             Decode(id, 3);
             SendFinish(id);
             AckWriteBacks(PlanOnce());
@@ -1476,8 +1659,8 @@ TEST_F(DropDeadCheckpointsSuite, ReRenderedTurnsResumeAtTheCheckpointsWithNoTail
                 prompt.insert(prompt.end(), next_tokens[turn].begin(), next_tokens[turn].end());
             }
         }
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 0u : 6u);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+        CHECK(scheduler_->TailEntries() == (in_forward ? 0u : 6u));
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
     }
 }
 
@@ -1488,7 +1671,8 @@ TEST_F(DropDeadCheckpointsSuite, ReRenderedTurnsResumeAtTheCheckpointsWithNoTail
 // that tail 25, past its own checkpoint 24: although the state at 24 is
 // cached, its first decode publishes its prompt end 27, where a longer prompt
 // resumes.
-TEST_F(DropDeadCheckpointsSuite, ARequestThatResumedPastItsCheckpointKeepsItsPromptEnd) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.ARequestThatResumedPastItsCheckpointKeepsItsPromptEnd") {
     config_ = MakeConfig();
     config_.disable_l2_cache = true;
     config_.decode_input_tokens = 1;
@@ -1499,28 +1683,37 @@ TEST_F(DropDeadCheckpointsSuite, ARequestThatResumedPastItsCheckpointKeepsItsPro
     RunPrefill("aligned", 24);
     SendFinish("aligned");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->TailEntries(), 0u) << "a page-aligned prompt end has no tail";
+    {
+        INFO("a page-aligned prompt end has no tail");
+        CHECK(scheduler_->TailEntries() == 0u);
+    }
 
     const std::vector<std::int32_t> short_prompt = MakeTokens(25);
     Submit(RequestWithTokens("short", short_prompt));
     const std::vector<Chunk> short_chunks = RunPrefill("short", 25);
-    ASSERT_EQ(short_chunks.size(), 1u);
-    EXPECT_EQ(short_chunks[0].prefix_tokens, 20);
+    REQUIRE(short_chunks.size() == 1u);
+    CHECK(short_chunks[0].prefix_tokens == 20);
     SendFinish("short");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
 
     const std::vector<std::int32_t> next = Extended(short_prompt, {600, 601});
     Submit(RequestWithTokens("next", next));
     const std::vector<Chunk> next_chunks = RunPrefill("next", 27);
-    ASSERT_EQ(next_chunks.size(), 1u);
-    EXPECT_EQ(next_chunks[0].prefix_tokens, 25) << "resumes at short's prompt-end tail";
+    REQUIRE(next_chunks.size() == 1u);
+    {
+        INFO("resumes at short's prompt-end tail");
+        CHECK(next_chunks[0].prefix_tokens == 25);
+    }
     const ExecutionPlan first = Decode("next", 1);
-    EXPECT_EQ(first.pages_to_copy.at("full").size(), 1u) << "the prompt end is published";
-    EXPECT_EQ(scheduler_->TailEntries(), 2u);
+    {
+        INFO("the prompt end is published");
+        CHECK(first.pages_to_copy.at("full").size() == 1u);
+    }
+    CHECK(scheduler_->TailEntries() == 2u);
     SendFinish("next");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(Probe("longer", Extended(next, {602, 603, 604})).prefix_tokens, 27);
+    CHECK(Probe("longer", Extended(next, {602, 603, 604})).prefix_tokens == 27);
 }
 
 // A finish at the prompt end publishes in place, so it skips the prompt end
@@ -1537,12 +1730,13 @@ TEST_F(DropDeadCheckpointsSuite, ARequestThatResumedPastItsCheckpointKeepsItsPro
 // token then publishes the prompt end, where the longer prompt resumes; a
 // first decode still publishes nothing, having no copy-in block to move off
 // the prompt end's partial page into, and the longer prompt starts over.
-TEST_F(DropDeadCheckpointsSuite, AnEvictedCheckpointRevivesOnlyAPromptEndPublishedInPlace) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.AnEvictedCheckpointRevivesOnlyAPromptEndPublishedInPlace") {
     constexpr std::int32_t kPrompt = 23;
     const std::vector<std::int32_t> tokens = MakeTokens(kPrompt);
     for (const bool evict_checkpoint : {false, true}) {
         for (const bool decodes : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "evict_checkpoint " << evict_checkpoint << ", decodes " << decodes);
+            INFO("evict_checkpoint " << evict_checkpoint << ", decodes " << decodes);
             config_ = MakeConfig();
             // 22 usable blocks hold seed (14 prepaid KV + 3 live State = 17)
             // plus checkpoint 20 (3 State = 20 total, 2 free) and also fit
@@ -1568,9 +1762,12 @@ TEST_F(DropDeadCheckpointsSuite, AnEvictedCheckpointRevivesOnlyAPromptEndPublish
                 }
                 const ExecutionPlan plan = PlanOnce();
                 const ForwardBatch* batch = FindForwardBatch(plan);
-                ASSERT_NE(batch, nullptr) << "round " << round;
+                {
+                    INFO("round " << round);
+                    REQUIRE(batch != nullptr);
+                }
                 const auto it = std::ranges::find(batch->request_ids, "seed");
-                ASSERT_NE(it, batch->request_ids.end());
+                REQUIRE(it != batch->request_ids.end());
                 const auto row = static_cast<std::size_t>(it - batch->request_ids.begin());
                 Chunk chunk{
                     .prefix_tokens = batch->extend_prefix_lens[row],
@@ -1592,23 +1789,32 @@ TEST_F(DropDeadCheckpointsSuite, AnEvictedCheckpointRevivesOnlyAPromptEndPublish
             if (evict_checkpoint) {
                 SendAbortEvent("contender");
             }
-            ASSERT_EQ(chunks.size(), 12u);
-            EXPECT_EQ(chunks[10].prefix_tokens, 20);
-            EXPECT_EQ(chunks[10].state_rows[0].at(0), chunks[9].state_rows[0].at(1)) << "the live slot published at 20";
-            EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, evict_checkpoint ? 3u : 0u)
-                << "the checkpoint's block in each State group";
+            REQUIRE(chunks.size() == 12u);
+            CHECK(chunks[10].prefix_tokens == 20);
+            {
+                INFO("the live slot published at 20");
+                CHECK(chunks[10].state_rows[0].at(0) == chunks[9].state_rows[0].at(1));
+            }
+            {
+                INFO("the checkpoint's block in each State group");
+                CHECK(scheduler_->GetHostCacheStats().device_evictions.admission.blocks ==
+                      (evict_checkpoint ? 3u : 0u));
+            }
 
             if (decodes) {
                 const ExecutionPlan first = Decode("seed", 1);
-                EXPECT_TRUE(first.pages_to_copy.at("full").empty()) << "the partial page stays the owner's";
-                EXPECT_EQ(scheduler_->TailEntries(), 0u);
+                {
+                    INFO("the partial page stays the owner's");
+                    CHECK(first.pages_to_copy.at("full").empty());
+                }
+                CHECK(scheduler_->TailEntries() == 0u);
             }
             SendFinish("seed");
             AckWriteBacks(PlanOnce());
             const bool published = evict_checkpoint && !decodes;
-            EXPECT_EQ(scheduler_->TailEntries(), published ? 1u : 0u);
-            EXPECT_EQ(Probe("longer", Extended(tokens, {600})).prefix_tokens,
-                      published ? kPrompt : (evict_checkpoint ? 0 : 20));
+            CHECK(scheduler_->TailEntries() == (published ? 1u : 0u));
+            CHECK(Probe("longer", Extended(tokens, {600})).prefix_tokens ==
+                  (published ? kPrompt : (evict_checkpoint ? 0 : 20)));
         }
     }
 }
@@ -1617,9 +1823,9 @@ TEST_F(DropDeadCheckpointsSuite, AnEvictedCheckpointRevivesOnlyAPromptEndPublish
 // holds the six pages and the checkpoint, and a longer prompt resumes from it
 // at the checkpoint. Without the in-forward checkpoint Host holds the tails
 // at 22 and 25 and their states instead, and the longer prompt resumes at 22.
-TEST_F(DropDeadCheckpointsSuite, NeitherReachesHost) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>, "DropDeadCheckpointsSuite.NeitherReachesHost") {
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         ResetWith(in_forward, /*host_cache=*/true);
         const std::vector<std::int32_t> tokens = MakeTokens(22);
         Submit(RequestWithTokens("seed", tokens));
@@ -1627,12 +1833,15 @@ TEST_F(DropDeadCheckpointsSuite, NeitherReachesHost) {
         Decode("seed", 3);
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
-        ASSERT_TRUE(scheduler_->ClearL1Cache());
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 0u : 2u);
-        EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), in_forward ? 6 + 3 : 6 + 2 + 2 * 3);
+        REQUIRE(scheduler_->ClearL1Cache());
+        CHECK(scheduler_->TailEntries() == (in_forward ? 0u : 2u));
+        CHECK(scheduler_->HostPoolCachedBlocks() == (in_forward ? 6 + 3 : 6 + 2 + 2 * 3));
         const Resume longer = Probe("longer", Extended(tokens, {600, 601, 602, 603}));
-        EXPECT_EQ(longer.prefix_tokens, in_forward ? 20 : 22);
-        EXPECT_GT(longer.load_rows, 0) << "a Host hit";
+        CHECK(longer.prefix_tokens == (in_forward ? 20 : 22));
+        {
+            INFO("a Host hit");
+            CHECK(longer.load_rows > 0);
+        }
     }
 }
 
@@ -1643,9 +1852,10 @@ TEST_F(DropDeadCheckpointsSuite, NeitherReachesHost) {
 // keeps writing its own partial page. A finish on its prefill token instead
 // asks whether the checkpoint is still cached, Host answers, and that prompt
 // end stays out of the cache as well: a longer prompt resumes at 20, not 23.
-TEST_F(DropDeadCheckpointsSuite, ACheckpointOnlyHostHoldsCoversThePromptEnd) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSuite>,
+                 "DropDeadCheckpointsSuite.ACheckpointOnlyHostHoldsCoversThePromptEnd") {
     for (const bool decodes : {true, false}) {
-        SCOPED_TRACE(decodes);
+        INFO(decodes);
         ResetWith(/*in_forward=*/true, /*host_cache=*/true);
         const std::vector<std::int32_t> tokens = MakeTokens(22);
         Submit(RequestWithTokens("seed", tokens));
@@ -1653,16 +1863,16 @@ TEST_F(DropDeadCheckpointsSuite, ACheckpointOnlyHostHoldsCoversThePromptEnd) {
         Decode("seed", 1);
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
-        ASSERT_TRUE(scheduler_->ClearL1Cache());
+        REQUIRE(scheduler_->ClearL1Cache());
 
         std::vector<std::int32_t> second(tokens.begin(), tokens.begin() + 20);
         second.insert(second.end(), {700, 701, 702});
         Submit(RequestWithTokens("second", second));
         const ExecutionPlan prefill = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(prefill);
-        ASSERT_NE(batch, nullptr);
-        EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{20});
-        EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{3});
+        REQUIRE(batch != nullptr);
+        CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{20});
+        CHECK(batch->input_lengths == std::vector<std::int32_t>{3});
         bool loads = false;
         for (const CacheOperation& operation : ExtractCacheOpsOfKind<LoadBackBatch>(prefill)) {
             for (const std::uint32_t id : std::get<LoadBackBatch>(operation).op_ids) {
@@ -1670,21 +1880,30 @@ TEST_F(DropDeadCheckpointsSuite, ACheckpointOnlyHostHoldsCoversThePromptEnd) {
                 loads = true;
             }
         }
-        EXPECT_TRUE(loads) << "a Host hit";
+        {
+            INFO("a Host hit");
+            CHECK(loads);
+        }
         AckWriteBacks(prefill);
         SendForwardDone("second", {900});
 
         const std::size_t tails = scheduler_->TailEntries();
         if (decodes) {
             const ExecutionPlan first = Decode("second", 1);
-            EXPECT_TRUE(first.pages_to_copy.at("full").empty()) << "the partial page stays the owner's";
-            EXPECT_EQ(scheduler_->TailEntries(), tails);
+            {
+                INFO("the partial page stays the owner's");
+                CHECK(first.pages_to_copy.at("full").empty());
+            }
+            CHECK(scheduler_->TailEntries() == tails);
         }
         SendFinish("second");
         AckWriteBacks(PlanOnce());
         if (!decodes) {
-            EXPECT_EQ(scheduler_->TailEntries(), tails) << "the finish at the prompt end publishes no tail";
-            EXPECT_EQ(Probe("longer", Extended(second, {600})).prefix_tokens, 20);
+            {
+                INFO("the finish at the prompt end publishes no tail");
+                CHECK(scheduler_->TailEntries() == tails);
+            }
+            CHECK(Probe("longer", Extended(second, {600})).prefix_tokens == 20);
         }
     }
 }
@@ -1709,21 +1928,22 @@ protected:
     }
 };
 
-TEST_F(DropDeadCheckpointsSlidingWindowSuite, EveryTurnResumesAtTheCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsSlidingWindowSuite>,
+                 "DropDeadCheckpointsSlidingWindowSuite.EveryTurnResumesAtTheCheckpoint") {
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         ResetWith(in_forward, /*host_cache=*/false);
         const std::vector<std::int32_t> tokens = MakeTokens(22);
         Submit(RequestWithTokens("seed", tokens));
-        ASSERT_EQ(RunPrefill("seed", 22).size(), 3u);
+        REQUIRE(RunPrefill("seed", 22).size() == 3u);
         Decode("seed", 3);
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 0u : 2u);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
-        EXPECT_EQ(Probe("resent", tokens).prefix_tokens, in_forward ? 20 : 0);
-        EXPECT_EQ(Probe("longer", Extended(tokens, {600, 601, 602, 603})).prefix_tokens, in_forward ? 20 : 22);
-        EXPECT_EQ(Probe("continued", Extended(tokens, {900, 901, 902, 77, 78})).prefix_tokens, in_forward ? 20 : 25);
+        CHECK(scheduler_->TailEntries() == (in_forward ? 0u : 2u));
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+        CHECK(Probe("resent", tokens).prefix_tokens == (in_forward ? 20 : 0));
+        CHECK(Probe("longer", Extended(tokens, {600, 601, 602, 603})).prefix_tokens == (in_forward ? 20 : 22));
+        CHECK(Probe("continued", Extended(tokens, {900, 901, 902, 77, 78})).prefix_tokens == (in_forward ? 20 : 25));
     }
 }
 
@@ -1739,7 +1959,8 @@ protected:
     }
 };
 
-TEST_F(DropDeadCheckpointsFullOnlySuite, AModelWithoutStateGroupsKeepsItsTails) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsFullOnlySuite>,
+                 "DropDeadCheckpointsFullOnlySuite.AModelWithoutStateGroupsKeepsItsTails") {
     config_ = MakeConfig();
     config_.decode_input_tokens = 1;
     config_.state_checkpoint_in_forward = true;
@@ -1750,13 +1971,16 @@ TEST_F(DropDeadCheckpointsFullOnlySuite, AModelWithoutStateGroupsKeepsItsTails) 
     PlanOnce();  // first decode: the prompt end [4, 6) is published as a tail
     SendForwardDone("r", {102});
     SendFinish("r");  // the frontier 7: the tail [4, 7)
-    EXPECT_EQ(scheduler_->TailEntries(), 2u);
+    CHECK(scheduler_->TailEntries() == 2u);
 
     Submit(RequestWithTokens("hit", {1, 2, 3, 4, 5, 6, 101, 77}));
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{7}) << "resumes at the finish's tail";
+    REQUIRE(batch != nullptr);
+    {
+        INFO("resumes at the finish's tail");
+        CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{7});
+    }
 }
 
 // Dead checkpoints beside aligned State checkpoints (a grain of 4096 over
@@ -1770,7 +1994,8 @@ TEST_F(DropDeadCheckpointsFullOnlySuite, AModelWithoutStateGroupsKeepsItsTails) 
 // covered: its state is published, and a longer prompt resumes there.
 class DropDeadCheckpointsAlignedSuite : public AlignedStateCheckpointSuite {};
 
-TEST_F(DropDeadCheckpointsAlignedSuite, NoAlignedCheckpointIsSkipped) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropDeadCheckpointsAlignedSuite>,
+                 "DropDeadCheckpointsAlignedSuite.NoAlignedCheckpointIsSkipped") {
     struct Case {
         std::int32_t prompt;
         std::int32_t decodes;
@@ -1779,33 +2004,38 @@ TEST_F(DropDeadCheckpointsAlignedSuite, NoAlignedCheckpointIsSkipped) {
     };
     for (const Case& c : {Case{4100, 2, 0, 4096}, Case{4100, 0, 0, 4096}, Case{4300, 2, 1, 4096},
                           Case{4300, 0, 1, 4096}, Case{8192, 2, 0, 8192}, Case{8192, 0, 0, 8192}}) {
-        SCOPED_TRACE(::testing::Message() << "prompt=" << c.prompt << " decodes=" << c.decodes);
+        INFO("prompt=" << c.prompt << " decodes=" << c.decodes);
         Reset(/*host_cache=*/false, /*decode_width=*/1);
         const std::vector<std::int32_t> tokens = MakeTokens(c.prompt);
         Submit(RequestWithTokens("seed", tokens));
-        ASSERT_EQ(PlanAndStateRow("seed").size(), 3u) << "the forward writes the entrance 4096";
+        {
+            INFO("the forward writes the entrance 4096");
+            REQUIRE(PlanAndStateRow("seed").size() == 3u);
+        }
         SendForwardDone("seed", {900});
         for (std::int32_t step = 0; step < c.decodes; ++step) {
             ExecutionPlan plan;
             PlanAndStateRow("seed", &plan);
             if (step == 0) {
                 const bool publishes_tail = c.prompt == 4300;
-                EXPECT_EQ(plan.pages_to_copy.at("full").size(), publishes_tail ? 1u : 0u)
-                    << "the owner moves off a published partial page";
+                {
+                    INFO("the owner moves off a published partial page");
+                    CHECK(plan.pages_to_copy.at("full").size() == (publishes_tail ? 1u : 0u));
+                }
             }
             SendForwardDone("seed", {901 + step});
         }
         SendFinish("seed");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->TailEntries(), c.tails);
+        CHECK(scheduler_->TailEntries() == c.tails);
 
-        EXPECT_EQ(Probe("resent", tokens).prefix_tokens, 4096);
+        CHECK(Probe("resent", tokens).prefix_tokens == 4096);
         std::vector<std::int32_t> longer = tokens;
         longer.insert(longer.end(), {600, 601, 602, 603});
-        EXPECT_EQ(Probe("longer", longer).prefix_tokens, c.longer_resumes);
+        CHECK(Probe("longer", longer).prefix_tokens == c.longer_resumes);
         std::vector<std::int32_t> continued = tokens;
         continued.insert(continued.end(), {900, 901, 77});
-        EXPECT_EQ(Probe("continued", continued).prefix_tokens, c.longer_resumes);
+        CHECK(Probe("continued", continued).prefix_tokens == c.longer_resumes);
     }
 }
 
@@ -1868,7 +2098,7 @@ protected:
             if (batch == nullptr || batch->request_ids.empty()) {
                 continue;
             }
-            EXPECT_EQ(batch->request_ids, std::vector<std::string>{id});
+            CHECK(batch->request_ids == std::vector<std::string>{id});
             if (first_prefix < 0) {
                 first_prefix = batch->extend_prefix_lens.at(0);
             }
@@ -1883,7 +2113,7 @@ protected:
     // the plan carrying the finish's stores.
     void HandOff(const std::string& id) {
         const ExecutionPlan handoff = PlanOnce();
-        EXPECT_TRUE(handoff.remote_decode.has_value());
+        CHECK(handoff.remote_decode.has_value());
         AckWriteBacks(handoff);
         SendPdSucceeded(id);
         AckWriteBacks(PlanOnce());
@@ -1918,17 +2148,22 @@ protected:
 // A 6-token prompt ends inside its second page. Without the flag its finish
 // publishes the tail [4, 6) and its state, and streams both to Host; with it
 // only the first page, so a longer prompt repeating the 6 tokens starts over.
-TEST_F(DropShortPromptEndsSuite, AShortPromptEndIsNotPublished) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropShortPromptEndsSuite>,
+                 "DropShortPromptEndsSuite.AShortPromptEndIsNotPublished") {
     for (const bool drop : {false, true}) {
-        SCOPED_TRACE(drop);
+        INFO(drop);
         ResetWith(drop);
-        EXPECT_EQ(Turn("short", MakeTokens(6)), 0);
-        EXPECT_EQ(scheduler_->TailEntries(), drop ? 0u : 1u);
-        EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), drop ? 1 : 1 + 1 + 3)
-            << "the page; or the page, the tail's KV block and three states";
-        EXPECT_EQ(Probe("longer", Extend(MakeTokens(6), 70, 4)).prefix_tokens, drop ? 0 : 6);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-            << "every block is cache-only or free";
+        CHECK(Turn("short", MakeTokens(6)) == 0);
+        CHECK(scheduler_->TailEntries() == (drop ? 0u : 1u));
+        {
+            INFO("the page; or the page, the tail's KV block and three states");
+            CHECK(scheduler_->HostPoolCachedBlocks() == (drop ? 1 : 1 + 1 + 3));
+        }
+        CHECK(Probe("longer", Extend(MakeTokens(6), 70, 4)).prefix_tokens == (drop ? 0 : 6));
+        {
+            INFO("every block is cache-only or free");
+            CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+        }
     }
 }
 
@@ -1936,25 +2171,32 @@ TEST_F(DropShortPromptEndsSuite, AShortPromptEndIsNotPublished) {
 // it, the admission reserves no copy-in block for the prompt end, which no
 // first decode publishes on this role, and the remote decode that hands the
 // prompt off publishes no tail. Only the ACK's publication differs.
-TEST_F(DropShortPromptEndsSuite, OnlyThePdAckDecidesAShortPromptEnd) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropShortPromptEndsSuite>,
+                 "DropShortPromptEndsSuite.OnlyThePdAckDecidesAShortPromptEnd") {
     for (const bool drop : {false, true}) {
-        SCOPED_TRACE(drop);
+        INFO(drop);
         ResetWith(drop);
         Submit(RequestWithTokens("short", MakeTokens(6)));
         SendBootstrapped("short");
         const ExecutionPlan prefill = PlanOnce();
-        ASSERT_NE(FindForwardBatch(prefill), nullptr);
-        EXPECT_EQ(HeldOutsideTables(), 0) << "no copy-in block";
+        REQUIRE(FindForwardBatch(prefill) != nullptr);
+        {
+            INFO("no copy-in block");
+            CHECK(HeldOutsideTables() == 0);
+        }
         AckWriteBacks(prefill);
         SendForwardDone("short", {900});
         const ExecutionPlan handoff = PlanOnce();
-        ASSERT_TRUE(handoff.remote_decode.has_value());
-        EXPECT_EQ(scheduler_->TailEntries(), 0u) << "the hand-off publishes no tail";
-        EXPECT_EQ(HeldOutsideTables(), 0);
+        REQUIRE(handoff.remote_decode.has_value());
+        {
+            INFO("the hand-off publishes no tail");
+            CHECK(scheduler_->TailEntries() == 0u);
+        }
+        CHECK(HeldOutsideTables() == 0);
         AckWriteBacks(handoff);
         SendPdSucceeded("short");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->TailEntries(), drop ? 0u : 1u);
+        CHECK(scheduler_->TailEntries() == (drop ? 0u : 1u));
     }
 }
 
@@ -1965,46 +2207,64 @@ TEST_F(DropShortPromptEndsSuite, OnlyThePdAckDecidesAShortPromptEnd) {
 // tail at 6 with its states, over the first page -- written back whole, so a
 // longer prompt still resumes at 6, from the Host. With it the lone page has
 // no checkpoint at or under it: it leaves as a dead entry, never written back.
-TEST_F(DropShortPromptEndsSuite, UnderWriteBackADroppedShortPromptEndWritesNothingBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropShortPromptEndsSuite>,
+                 "DropShortPromptEndsSuite.UnderWriteBackADroppedShortPromptEndWritesNothingBack") {
     device_pages_ = 10;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteBack;
     for (const bool drop : {false, true}) {
-        SCOPED_TRACE(drop);
+        INFO(drop);
         ResetWith(drop);
         Turn("short", MakeTokens(6));
-        EXPECT_EQ(scheduler_->TailEntries(), drop ? 0u : 1u);
-        EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "nothing is stored at publication";
+        CHECK(scheduler_->TailEntries() == (drop ? 0u : 1u));
+        {
+            INFO("nothing is stored at publication");
+            CHECK(scheduler_->HostPoolCachedBlocks() == 0);
+        }
         Turn("contender", MakeTokens(20, 9000));
         const HostCacheStats stats = scheduler_->GetHostCacheStats();
-        EXPECT_EQ(stats.eviction_stores.blocks.at(0), drop ? 0u : 2u) << "the page and the tail's KV block";
-        for (std::size_t group = 1; group < 4; ++group) {
-            EXPECT_EQ(stats.eviction_stores.blocks.at(group), drop ? 0u : 1u) << "the tail's state";
+        {
+            INFO("the page and the tail's KV block");
+            CHECK(stats.eviction_stores.blocks.at(0) == (drop ? 0u : 2u));
         }
-        EXPECT_EQ(stats.dead_entries_not_written_back, drop ? 1u : 0u) << "the lone page";
+        for (std::size_t group = 1; group < 4; ++group) {
+            {
+                INFO("the tail's state");
+                CHECK(stats.eviction_stores.blocks.at(group) == (drop ? 0u : 1u));
+            }
+        }
+        {
+            INFO("the lone page");
+            CHECK(stats.dead_entries_not_written_back == (drop ? 1u : 0u));
+        }
         const Resume longer = Probe("longer", Extend(MakeTokens(6), 70, 1));
-        EXPECT_EQ(longer.prefix_tokens, drop ? 0 : 6);
-        EXPECT_EQ(longer.load_rows, drop ? 0 : 5) << "the page, the tail's KV block and three states";
+        CHECK(longer.prefix_tokens == (drop ? 0 : 6));
+        {
+            INFO("the page, the tail's KV block and three states");
+            CHECK(longer.load_rows == (drop ? 0 : 5));
+        }
     }
 }
 
 // A page-aligned short prompt end is a chain boundary a longer prompt resumes
 // from: the 8-token prompt keeps its state at 8.
-TEST_F(DropShortPromptEndsSuite, AnAlignedShortPromptEndKeepsItsState) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropShortPromptEndsSuite>,
+                 "DropShortPromptEndsSuite.AnAlignedShortPromptEndKeepsItsState") {
     ResetWith(/*drop=*/true);
     Turn("aligned", MakeTokens(8));
-    EXPECT_EQ(Probe("longer", Extend(MakeTokens(8), 70, 4)).prefix_tokens, 8);
+    CHECK(Probe("longer", Extend(MakeTokens(8), 70, 4)).prefix_tokens == 8);
 }
 
 // A prompt long enough for a pre-tail checkpoint is the dead-checkpoint
 // rule's alone: the 22-token prompt's end is covered by its checkpoint 20
 // either way, and a longer prompt resumes there.
-TEST_F(DropShortPromptEndsSuite, ALongPromptIsUnchanged) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropShortPromptEndsSuite>,
+                 "DropShortPromptEndsSuite.ALongPromptIsUnchanged") {
     for (const bool drop : {false, true}) {
-        SCOPED_TRACE(drop);
+        INFO(drop);
         ResetWith(drop);
         Turn("long", MakeTokens(22));
-        EXPECT_EQ(scheduler_->TailEntries(), 0u);
-        EXPECT_EQ(Probe("longer", Extend(MakeTokens(22), 70, 4)).prefix_tokens, 20);
+        CHECK(scheduler_->TailEntries() == 0u);
+        CHECK(Probe("longer", Extend(MakeTokens(22), 70, 4)).prefix_tokens == 20);
     }
 }
 
@@ -2021,16 +2281,20 @@ protected:
     }
 };
 
-TEST_F(DropShortPromptEndsFullOnlySuite, AModelWithoutStateGroupsKeepsItsShortPromptEnds) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropShortPromptEndsFullOnlySuite>,
+                 "DropShortPromptEndsFullOnlySuite.AModelWithoutStateGroupsKeepsItsShortPromptEnds") {
     ResetWith(/*drop=*/true);
     Turn("short", MakeTokens(6));
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
     Submit(RequestWithTokens("longer", Extend(MakeTokens(6), 70, 4)));
     SendBootstrapped("longer");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{6}) << "resumes at the prompt end's tail";
+    REQUIRE(batch != nullptr);
+    {
+        INFO("resumes at the prompt end's tail");
+        CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{6});
+    }
 }
 
 // The superseded-input mark stands for a long turn. Under a 2-token replay
@@ -2041,25 +2305,31 @@ TEST_F(DropShortPromptEndsFullOnlySuite, AModelWithoutStateGroupsKeepsItsShortPr
 // superseded, with the flag or without it, under either Host write policy.
 // The contender's first chunk needs the room of one tail: the marked one
 // leaves, as t2's reclaim, and a prompt continuing t2 resumes at 28.
-TEST_F(DropShortPromptEndsSuite, ALongTurnStillSupersedesTheTailItResumedFrom) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropShortPromptEndsSuite>,
+                 "DropShortPromptEndsSuite.ALongTurnStillSupersedesTheTailItResumedFrom") {
     replay_tokens_ = 2;
     device_pages_ = 23;
     for (const auto policy :
          {SchedulerConfig::HostWritePolicy::kWriteThrough, SchedulerConfig::HostWritePolicy::kWriteBack}) {
         for (const bool drop : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "policy " << static_cast<int>(policy) << ", drop " << drop);
+            INFO("policy " << static_cast<int>(policy) << ", drop " << drop);
             write_policy_ = policy;
             ResetWith(drop);
             const std::vector<std::int32_t> t1 = MakeTokens(25);
-            EXPECT_EQ(Turn("t1", t1), 0);
-            EXPECT_EQ(scheduler_->TailEntries(), 1u) << "the uncovered prompt end at 25";
+            CHECK(Turn("t1", t1) == 0);
+            {
+                INFO("the uncovered prompt end at 25");
+                CHECK(scheduler_->TailEntries() == 1u);
+            }
             const std::vector<std::int32_t> t2 = Extend(t1, 100, 3);
-            EXPECT_EQ(Turn("t2", t2), 25);
-            EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 0u);
+            CHECK(Turn("t2", t2) == 25);
+            CHECK(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks == 0u);
             Turn("contender", MakeTokens(8, 9000));
-            EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 4u)
-                << "the tail at 25: its KV block and three states";
-            EXPECT_EQ(Probe("t2-next", Extend(t2, 200, 3)).prefix_tokens, 28);
+            {
+                INFO("the tail at 25: its KV block and three states");
+                CHECK(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks == 4u);
+            }
+            CHECK(Probe("t2-next", Extend(t2, 200, 3)).prefix_tokens == 28);
         }
     }
 }
@@ -2119,22 +2389,26 @@ protected:
     }
 };
 
-TEST_F(DropShortPromptEndsL3Suite, ADroppedShortPromptEndSupersedesNoInput) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DropShortPromptEndsL3Suite>,
+                 "DropShortPromptEndsL3Suite.ADroppedShortPromptEndSupersedesNoInput") {
     device_pages_ = 10;
     for (const bool drop : {false, true}) {
-        SCOPED_TRACE(drop);
+        INFO(drop);
         ResetWith(drop);
         Submit(RequestWithTokens("s1", Extend(MakeTokens(6), 70, 1)));
         SendBootstrapped("s1");
         Tick(1, /*allow_forward=*/false, /*allow_storage=*/true);
         const std::vector<StorageOperation> queries = StorageOps(PlanOnce());
-        ASSERT_EQ(queries.size(), 1u);
+        REQUIRE(queries.size() == 1u);
         const auto& query = std::get<StorageQueryOperation>(queries.front());
         StorageDone(query.op_id, std::vector<std::uint8_t>(query.keys.size(), 1));
         const std::vector<StorageOperation> gets = StorageOps(PlanOnce());
-        ASSERT_EQ(gets.size(), 1u);
+        REQUIRE(gets.size() == 1u);
         const auto& get = std::get<StorageGetOperation>(gets.front());
-        ASSERT_EQ(get.keys.size(), 5u) << "the page, the tail's KV block and three states";
+        {
+            INFO("the page, the tail's KV block and three states");
+            REQUIRE(get.keys.size() == 5u);
+        }
         std::vector<std::uint8_t> read;
         for (const CacheKey& key : get.keys) {
             read.push_back(key.group_id == 0 ? 1 : 0);  // the state objects fail
@@ -2143,23 +2417,41 @@ TEST_F(DropShortPromptEndsL3Suite, ADroppedShortPromptEndSupersedesNoInput) {
         Tick(2, /*allow_forward=*/true, /*allow_storage=*/false);
         const ExecutionPlan first = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(first);
-        ASSERT_NE(batch, nullptr);
-        ASSERT_EQ(batch->extend_prefix_lens.at(0), 0) << "no state to resume at";
-        ASSERT_EQ(batch->input_lengths.at(0), 6) << "cut at the KV junction";
+        REQUIRE(batch != nullptr);
+        {
+            INFO("no state to resume at");
+            REQUIRE(batch->extend_prefix_lens.at(0) == 0);
+        }
+        {
+            INFO("cut at the KV junction");
+            REQUIRE(batch->input_lengths.at(0) == 6);
+        }
         AckLoads(first);
         AckWriteBacks(first);
         SendForwardDone("s1");
-        EXPECT_EQ(Prefill("s1", 7), 6);
+        CHECK(Prefill("s1", 7) == 6);
         HandOff("s1");
-        ASSERT_EQ(scheduler_->TailEntries(), drop ? 1u : 2u) << "the junction at 6; s1's own end at 7 without the flag";
+        {
+            INFO("the junction at 6; s1's own end at 7 without the flag");
+            REQUIRE(scheduler_->TailEntries() == (drop ? 1u : 2u));
+        }
 
         std::int32_t s2_load_rows = 0;
-        ASSERT_EQ(Turn("s2", Extend(MakeTokens(6), 80, 1), &s2_load_rows), 6) << "the tail at 6";
-        EXPECT_EQ(s2_load_rows, 1) << "the tail's KV block, from the Host";
+        {
+            INFO("the tail at 6");
+            REQUIRE(Turn("s2", Extend(MakeTokens(6), 80, 1), &s2_load_rows) == 6);
+        }
+        {
+            INFO("the tail's KV block, from the Host");
+            CHECK(s2_load_rows == 1);
+        }
         Turn("contender", MakeTokens(8, 9000));
         const CacheEvictor::DeviceEvictionStats evictions = scheduler_->GetHostCacheStats().device_evictions;
-        EXPECT_EQ(evictions.request_reclaim.blocks, drop ? 0u : 3u) << "the tail at 6: its three states";
-        EXPECT_GT(evictions.admission.blocks, 0u);
+        {
+            INFO("the tail at 6: its three states");
+            CHECK(evictions.request_reclaim.blocks == (drop ? 0u : 3u));
+        }
+        CHECK(evictions.admission.blocks > 0u);
     }
 }
 
@@ -2193,9 +2485,8 @@ protected:
             }
         }
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_TRUE_OR_RETURN(batch != nullptr && std::ranges::find(batch->request_ids, id) != batch->request_ids.end(),
-                              {});
-        EXPECT_TRUE(CompletingPrefillsFormAPrefix(*batch));
+        REQUIRE((batch != nullptr && std::ranges::find(batch->request_ids, id) != batch->request_ids.end()));
+        CHECK(CompletingPrefillsFormAPrefix(*batch));
         std::pair<std::pair<std::int32_t, std::int32_t>, std::int32_t> chunk;
         for (std::size_t row = 0; row < batch->NumExtends(); ++row) {
             const std::int32_t end = batch->extend_prefix_lens[row] + batch->input_lengths[row];
@@ -2203,7 +2494,10 @@ protected:
             if (batch->request_ids[row] == id) {
                 chunk = {{batch->extend_prefix_lens[row], end}, batch->extend_state_checkpoint_lens[row]};
             } else {
-                EXPECT_TRUE(complete) << batch->request_ids[row] << " is carried whole";
+                {
+                    INFO(batch->request_ids[row] << " is carried whole");
+                    CHECK(complete);
+                }
             }
             SendForwardDone(batch->request_ids[row],
                             complete ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
@@ -2215,7 +2509,8 @@ protected:
     }
 };
 
-TEST_F(StateCheckpointInForwardYieldSuite, TheChunkAfterOneThatGaveWayStillWritesTheCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardYieldSuite>,
+                 "StateCheckpointInForwardYieldSuite.TheChunkAfterOneThatGaveWayStillWritesTheCheckpoint") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> tokens = MakeTokens(22);
     Submit(RequestWithTokens("seed", tokens));
@@ -2237,21 +2532,24 @@ TEST_F(StateCheckpointInForwardYieldSuite, TheChunkAfterOneThatGaveWayStillWrite
             checkpoint_block = StateRow(*FindForwardBatch(plan), "state0", "seed").at(2);
         }
     }
-    EXPECT_EQ(chunks, (std::vector<std::pair<std::int32_t, std::int32_t>>{{0, 4}, {4, 12}, {12, 16}, {16, 22}}));
-    EXPECT_EQ(checkpoint_lens, (std::vector<std::int32_t>{0, 0, 0, 4}));
-    ASSERT_GT(checkpoint_block, 0);
+    CHECK(chunks == (std::vector<std::pair<std::int32_t, std::int32_t>>{{0, 4}, {4, 12}, {12, 16}, {16, 22}}));
+    CHECK(checkpoint_lens == (std::vector<std::int32_t>{0, 0, 0, 4}));
+    REQUIRE(checkpoint_block > 0);
     const ExecutionPlan handoff = PlanOnce();
-    ASSERT_TRUE(handoff.remote_decode.has_value());
+    REQUIRE(handoff.remote_decode.has_value());
     AckWriteBacks(handoff);
 
     Submit(RequestWithTokens("resent", tokens));
     SendBootstrapped("resent");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"resent"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{20});
-    EXPECT_EQ(StateRow(*batch, "state0", "resent").at(0), checkpoint_block) << "resumes from the in-forward checkpoint";
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"resent"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{20});
+    {
+        INFO("resumes from the in-forward checkpoint");
+        CHECK(StateRow(*batch, "state0", "resent").at(0) == checkpoint_block);
+    }
     AckWriteBacks(plan);
 }
 
@@ -2283,7 +2581,8 @@ protected:
     }
 };
 
-TEST_F(StateCheckpointInForwardServingYieldSuite, ChunksThatGiveWayEndOnPagesBeforeTheCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardServingYieldSuite>,
+                 "StateCheckpointInForwardServingYieldSuite.ChunksThatGiveWayEndOnPagesBeforeTheCheckpoint") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> tokens = MakeTokens(40960);
     Submit(RequestWithTokens("first", tokens));
@@ -2300,25 +2599,30 @@ TEST_F(StateCheckpointInForwardServingYieldSuite, ChunksThatGiveWayEndOnPagesBef
         chunks.push_back(chunk);
         checkpoint_lens.push_back(checkpoint_len);
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr);
+        REQUIRE(batch != nullptr);
         batches.push_back(batch->request_ids);
     }
-    EXPECT_EQ(chunks, (std::vector<std::pair<std::int32_t, std::int32_t>>{{0, 15360}, {15360, 30720}, {30720, 40960}}));
-    EXPECT_EQ(checkpoint_lens, (std::vector<std::int32_t>{0, 0, 40704 - 30720}));
-    EXPECT_EQ(batches,
-              (std::vector<std::vector<std::string>>{{"short0", "first"}, {"short1", "first"}, {"first", "short2"}}))
-        << "every round's prompt runs in the same forward";
+    CHECK(chunks == (std::vector<std::pair<std::int32_t, std::int32_t>>{{0, 15360}, {15360, 30720}, {30720, 40960}}));
+    CHECK(checkpoint_lens == (std::vector<std::int32_t>{0, 0, 40704 - 30720}));
+    {
+        INFO("every round's prompt runs in the same forward");
+        CHECK(batches ==
+              (std::vector<std::vector<std::string>>{{"short0", "first"}, {"short1", "first"}, {"first", "short2"}}));
+    }
     const ExecutionPlan handoff = PlanOnce();
-    ASSERT_TRUE(handoff.remote_decode.has_value());
+    REQUIRE(handoff.remote_decode.has_value());
     AckWriteBacks(handoff);
 
     Submit(RequestWithTokens("resent", tokens));
     SendBootstrapped("resent");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"resent"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{40704}) << "resumes from the in-forward checkpoint";
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"resent"});
+    {
+        INFO("resumes from the in-forward checkpoint");
+        CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{40704});
+    }
     AckWriteBacks(plan);
 }
 
@@ -2350,10 +2654,10 @@ protected:
         for (std::int32_t round = 0; round < 12; ++round) {
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            ASSERT_TRUE_OR_RETURN(batch != nullptr && batch->request_ids.size() == 2u, out);
+            REQUIRE((batch != nullptr && batch->request_ids.size() == 2u));
             const auto row =
                 static_cast<std::size_t>(std::ranges::find(batch->request_ids, id) - batch->request_ids.begin());
-            ASSERT_TRUE_OR_RETURN(row < 2u, out);
+            REQUIRE(row < 2u);
             const std::int32_t start = batch->extend_prefix_lens.at(row);
             const std::int32_t end = start + batch->input_lengths.at(row);
             out.chunks.emplace_back(start, end);
@@ -2376,21 +2680,24 @@ protected:
 // boundary 20 from inside a page and write nothing. A chunk ending within a
 // chunk of the boundary ends on a page instead -- [7, 12), [12, 16) -- so the
 // chunk [16, 22) writes the checkpoint 4 tokens in.
-TEST_F(StateCheckpointInForwardMixedSuite, ChunksNearTheBoundaryEndOnAPageUnderABudgetCutShort) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardMixedSuite>,
+                 "StateCheckpointInForwardMixedSuite.ChunksNearTheBoundaryEndOnAPageUnderABudgetCutShort") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     StartDecoding();
     const std::vector<std::int32_t> tokens = MakeTokens(22);
     Submit(RequestWithTokens("seed", tokens));
     const MixedPrefill prefill = RunPrefillBesideTheDecode("seed", 22);
-    EXPECT_EQ(prefill.chunks,
-              (std::vector<std::pair<std::int32_t, std::int32_t>>{{0, 7}, {7, 12}, {12, 16}, {16, 22}}));
-    EXPECT_EQ(prefill.checkpoint_len, 4);
+    CHECK(prefill.chunks == (std::vector<std::pair<std::int32_t, std::int32_t>>{{0, 7}, {7, 12}, {12, 16}, {16, 22}}));
+    CHECK(prefill.checkpoint_len == 4);
     SendFinish("seed");
     AckWriteBacks(PlanOnce());
 
     const Resume resent = Probe("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 20);
-    EXPECT_EQ(resent.state_row.at(0), prefill.checkpoint_block) << "resumes from the in-forward checkpoint";
+    CHECK(resent.prefix_tokens == 20);
+    {
+        INFO("resumes from the in-forward checkpoint");
+        CHECK(resent.state_row.at(0) == prefill.checkpoint_block);
+    }
 }
 
 // A junction before the boundary fixes where a later chunk starts: the
@@ -2398,7 +2705,8 @@ TEST_F(StateCheckpointInForwardMixedSuite, ChunksNearTheBoundaryEndOnAPageUnderA
 // state checkpoint below them, so it resumes at 0 with the junction at 16.
 // [7, 14) keeps its budget rather than end on the page at 12, the junction
 // cuts [14, 16), and the chunk [16, 22) writes the checkpoint.
-TEST_F(StateCheckpointInForwardMixedSuite, AJunctionBeforeTheBoundaryLeavesTheChunksBeforeItWhole) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardMixedSuite>,
+                 "StateCheckpointInForwardMixedSuite.AJunctionBeforeTheBoundaryLeavesTheChunksBeforeItWhole") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> cached = MakeTokens(24);
     Submit(RequestWithTokens("cached", cached));
@@ -2413,9 +2721,8 @@ TEST_F(StateCheckpointInForwardMixedSuite, AJunctionBeforeTheBoundaryLeavesTheCh
     }
     Submit(RequestWithTokens("seed", tokens));
     const MixedPrefill prefill = RunPrefillBesideTheDecode("seed", 22);
-    EXPECT_EQ(prefill.chunks,
-              (std::vector<std::pair<std::int32_t, std::int32_t>>{{0, 7}, {7, 14}, {14, 16}, {16, 22}}));
-    EXPECT_EQ(prefill.checkpoint_len, 4);
+    CHECK(prefill.chunks == (std::vector<std::pair<std::int32_t, std::int32_t>>{{0, 7}, {7, 14}, {14, 16}, {16, 22}}));
+    CHECK(prefill.checkpoint_len == 4);
 }
 
 // The checkpoint's block is an extra the pool may not hold right now. When a
@@ -2441,7 +2748,8 @@ protected:
     }
 };
 
-TEST_F(StateCheckpointInForwardTightPoolSuite, AChunkEndsAtTheBoundaryWhenTheCheckpointBlockDoesNotFit) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardTightPoolSuite>,
+                 "StateCheckpointInForwardTightPoolSuite.AChunkEndsAtTheBoundaryWhenTheCheckpointBlockDoesNotFit") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestWithTokens("prefix", MakeTokens(8)));
     RunPrefill("prefix", 8);
@@ -2451,20 +2759,26 @@ TEST_F(StateCheckpointInForwardTightPoolSuite, AChunkEndsAtTheBoundaryWhenTheChe
     const std::vector<std::int32_t> tokens = MakeTokens(14);
     Submit(RequestWithTokens("seed", tokens));
     const std::vector<Chunk> chunks = RunPrefill("seed", 14);
-    ASSERT_EQ(chunks.size(), 2u) << "no room for the checkpoint's block: a cut at 12";
-    EXPECT_EQ(chunks[0].prefix_tokens, 8);
-    EXPECT_EQ(chunks[0].tokens, 4);
-    EXPECT_EQ(chunks[1].tokens, 2);
+    {
+        INFO("no room for the checkpoint's block: a cut at 12");
+        REQUIRE(chunks.size() == 2u);
+    }
+    CHECK(chunks[0].prefix_tokens == 8);
+    CHECK(chunks[0].tokens == 4);
+    CHECK(chunks[1].tokens == 2);
     for (const Chunk& chunk : chunks) {
-        EXPECT_EQ(chunk.checkpoint_len, 0);
-        EXPECT_EQ(chunk.state_rows[0].size(), 2u);
+        CHECK(chunk.checkpoint_len == 0);
+        CHECK(chunk.state_rows[0].size() == 2u);
     }
     SendFinish("seed");
     AckWriteBacks(PlanOnce());
 
     const Resume resent = Probe("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 12);
-    EXPECT_EQ(resent.state_row.at(0), chunks[0].state_rows[0][1]) << "the live slot of the chunk ending at 12";
+    CHECK(resent.prefix_tokens == 12);
+    {
+        INFO("the live slot of the chunk ending at 12");
+        CHECK(resent.state_row.at(0) == chunks[0].state_rows[0][1]);
+    }
 }
 
 // A retraction right after the forward that wrote the checkpoint is the
@@ -2482,7 +2796,8 @@ protected:
     }
 };
 
-TEST_F(StateCheckpointInForwardRetractionSuite, ARetractionPublishesTheCheckpointAndHoldsNoDeviceBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardRetractionSuite>,
+                 "StateCheckpointInForwardRetractionSuite.ARetractionPublishesTheCheckpointAndHoldsNoDeviceBlock") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> tokens = MakeTokens(26);
     Submit(RequestWithTokens("seed", tokens));
@@ -2490,73 +2805,90 @@ TEST_F(StateCheckpointInForwardRetractionSuite, ARetractionPublishesTheCheckpoin
     for (const std::int32_t end : {8, 16, 24}) {
         const ExecutionPlan plan = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr);
-        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"seed"});
-        ASSERT_EQ(batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0), end);
+        REQUIRE(batch != nullptr);
+        REQUIRE(batch->request_ids == std::vector<std::string>{"seed"});
+        REQUIRE(batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0) == end);
         if (end == 24) {
-            EXPECT_EQ(batch->extend_state_checkpoint_lens.at(0), 4) << "the state after position 16 + 4";
+            {
+                INFO("the state after position 16 + 4");
+                CHECK(batch->extend_state_checkpoint_lens.at(0) == 4);
+            }
             const std::vector<std::int32_t> row = StateRow(*batch, "state0", "seed");
-            ASSERT_EQ(row.size(), 3u);
+            REQUIRE(row.size() == 3u);
             checkpoint_block = row[2];
         }
         SendForwardDone("seed");
     }
 
     const ExecutionPlan retraction = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     AckImageStores(retraction);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-        << "the suspended request holds no Device block; the index keeps the checkpoint";
+    {
+        INFO("the suspended request holds no Device block; the index keeps the checkpoint");
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+    }
 
     const ExecutionPlan readmit = PlanOnce();
-    ASSERT_NE(FindRestore(readmit), nullptr);
+    REQUIRE(FindRestore(readmit) != nullptr);
     AckRestores(readmit);
     const ExecutionPlan last = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(last);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{24});
-    EXPECT_EQ(batch->extend_state_checkpoint_lens, std::vector<std::int32_t>{0});
+    REQUIRE(batch != nullptr);
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{24});
+    CHECK(batch->extend_state_checkpoint_lens == std::vector<std::int32_t>{0});
     SendForwardDone("seed", {900});
     SendFinish("seed");
     AckWriteBacks(PlanOnce());
 
     const Resume resent = Probe("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 20);
-    EXPECT_EQ(resent.state_row.at(0), checkpoint_block) << "resumes from the checkpoint the retraction published";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-        << "every block is cache-only or free";
+    CHECK(resent.prefix_tokens == 20);
+    {
+        INFO("resumes from the checkpoint the retraction published");
+        CHECK(resent.state_row.at(0) == checkpoint_block);
+    }
+    {
+        INFO("every block is cache-only or free");
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+    }
 }
 
 // A request that finishes right after its prefill (a one-token budget) never
 // rotates: finish publishes slot 1 as the prefill wrote it -- the state after
 // the prompt -- and the partial KV block in place, and a longer prompt resumes
 // from exactly those blocks.
-TEST_F(StateCheckpointSuite, FinishRightAfterPrefillPublishesThePrefillsLiveSlotInPlace) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.FinishRightAfterPrefillPublishesThePrefillsLiveSlotInPlace") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestSpec{.request_id = "r", .tokens = MakeTokens(7), .max_new_tokens = 1});
     const ExecutionPlan prefill = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(prefill);
-    ASSERT_NE(batch, nullptr);
+    REQUIRE(batch != nullptr);
     const std::vector<std::int32_t> state_row = StateRow(*batch, "state0", "r");
     const std::vector<std::int32_t> full_row = batch->BlockTables().at("full").at(0);
-    ASSERT_EQ(state_row.size(), 2u);
-    ASSERT_EQ(full_row.size(), 2u);  // [0,4) [4,8): seven prompt tokens and the decode slot
+    REQUIRE(state_row.size() == 2u);
+    REQUIRE(full_row.size() == 2u);  // [0,4) [4,8): seven prompt tokens and the decode slot
     SendForwardDone("r", {101});
     SendFinish("r");  // no decode step ran: computed tokens 7, frontier inside block 1
     PlanOnce();
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
 
     // [1..7, 77] resumes at 7: slot 0 is the block the prefill wrote as its
     // live slot, and the KV tail copy is made from the prefill's own block.
     Submit(RequestWithTokens("hit", {1, 2, 3, 4, 5, 6, 7, 77}));
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* hit = FindForwardBatch(plan);
-    ASSERT_NE(hit, nullptr);
-    EXPECT_EQ(hit->extend_prefix_lens, std::vector<std::int32_t>{7});
-    EXPECT_EQ(StateRow(*hit, "state0", "hit").at(0), state_row.at(1)) << "the prefill's live slot, not its input";
-    ASSERT_EQ(plan.pages_to_copy.at("full").size(), 1u);
-    EXPECT_EQ(plan.pages_to_copy.at("full").front().first, full_row.at(1)) << "the partial block as written";
-    EXPECT_EQ(hit->BlockTables().at("full").at(0).at(0), full_row.at(0));
+    REQUIRE(hit != nullptr);
+    CHECK(hit->extend_prefix_lens == std::vector<std::int32_t>{7});
+    {
+        INFO("the prefill's live slot, not its input");
+        CHECK(StateRow(*hit, "state0", "hit").at(0) == state_row.at(1));
+    }
+    REQUIRE(plan.pages_to_copy.at("full").size() == 1u);
+    {
+        INFO("the partial block as written");
+        CHECK(plan.pages_to_copy.at("full").front().first == full_row.at(1));
+    }
+    CHECK(hit->BlockTables().at("full").at(0).at(0) == full_row.at(0));
 }
 
 // A finish lands on the sampled token while, under the overlap schedule, the
@@ -2566,47 +2898,63 @@ TEST_F(StateCheckpointSuite, FinishRightAfterPrefillPublishesThePrefillsLiveSlot
 // consumed, 103 the unconsumed sample) and the request settles there in the
 // same advance: the state the decode wrote, the KV tail [8, 9), the pages
 // released.
-TEST_F(StateCheckpointSuite, FinishWithAForwardInFlightSettlesAtTheFrontierThatForwardLands) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.FinishWithAForwardInFlightSettlesAtTheFrontierThatForwardLands") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestSpec{.request_id = "r", .tokens = MakeTokens(7), .max_new_tokens = 8});
-    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);
     SendForwardDone("r", {101});
-    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);  // first decode: publishes the state at 7, rotates
+    REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);  // first decode: publishes the state at 7, rotates
     SendForwardDone("r", {102});
     const ExecutionPlan second = PlanOnce();  // second decode, in flight: writes slot 1 in place
     const ForwardBatch* batch = FindForwardBatch(second);
-    ASSERT_NE(batch, nullptr);
+    REQUIRE(batch != nullptr);
     const std::vector<std::int32_t> live = StateRow(*batch, "state0", "r");
     const std::int32_t held = scheduler_->AvailableLcmBlocks();
     SendFinish("r");  // decided on 102, which the decode in flight consumes
     PlanOnce();
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), held) << "the pages stay held while a forward is out";
-    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "only the prompt end's tail; nothing published at 8";
+    {
+        INFO("the pages stay held while a forward is out");
+        CHECK(scheduler_->AvailableLcmBlocks() == held);
+    }
+    {
+        INFO("only the prompt end's tail; nothing published at 8");
+        CHECK(scheduler_->TailEntries() == 1u);
+    }
 
     SendForwardDone("r", {103});  // lands: the request settles at 9
-    EXPECT_EQ(scheduler_->TailEntries(), 2u);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-        << "every block is cache-only or free";
+    CHECK(scheduler_->TailEntries() == 2u);
+    {
+        INFO("every block is cache-only or free");
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+    }
     const Resume resume = Probe("hit", {1, 2, 3, 4, 5, 6, 7, 101, 102, 77});
-    EXPECT_EQ(resume.prefix_tokens, 9);
-    EXPECT_EQ(resume.state_row.at(0), live.at(1)) << "the live slot the in-flight decode wrote";
+    CHECK(resume.prefix_tokens == 9);
+    {
+        INFO("the live slot the in-flight decode wrote");
+        CHECK(resume.state_row.at(0) == live.at(1));
+    }
 }
 
 // A finish with no forward out settles with the Finish event itself, as it
 // always did: the frontier's tail and state are published and the pages
 // released before the next plan.
-TEST_F(StateCheckpointSuite, AQuiescentFinishSettlesWithTheFinishEvent) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.AQuiescentFinishSettlesWithTheFinishEvent") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestWithTokens("r", MakeTokens(6)));
     PlanOnce();
     SendForwardDone("r", {101});
     PlanOnce();  // first decode
     SendForwardDone("r", {102});
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
     SendFinish("r");
-    EXPECT_EQ(scheduler_->TailEntries(), 2u) << "the frontier's tail";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
-    EXPECT_EQ(Probe("hit", {1, 2, 3, 4, 5, 6, 101, 77}).prefix_tokens, 7);
+    {
+        INFO("the frontier's tail");
+        CHECK(scheduler_->TailEntries() == 2u);
+    }
+    CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+    CHECK(Probe("hit", {1, 2, 3, 4, 5, 6, 101, 77}).prefix_tokens == 7);
 }
 
 // Mixed batches under the overlap schedule, in a pool small enough for a long
@@ -2639,27 +2987,34 @@ protected:
 // a long prompt pressures the cache, but b keeps the shared checkpoint pinned
 // until its padded decode lands. Its finish publishes slot 0, so the next
 // prompt resumes from the prompt-end state, not an unwritten slot 1.
-TEST_F(PaddedFirstDecodeSuite, AFinishBehindAPaddedFirstDecodePublishesThePromptEndFromSlotZero) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PaddedFirstDecodeSuite>,
+                 "PaddedFirstDecodeSuite.AFinishBehindAPaddedFirstDecodePublishesThePromptEndFromSlotZero") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::vector<std::int32_t> prompt = MakeTokens(6);
     Submit(RequestSpec{.request_id = "a", .tokens = prompt, .max_new_tokens = 8});
     Submit(RequestSpec{.request_id = "b", .tokens = prompt, .max_new_tokens = 1});
-    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);  // both prefills
+    REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);  // both prefills
     const ExecutionPlan first_decodes = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(first_decodes);
-    ASSERT_NE(batch, nullptr);
+    REQUIRE(batch != nullptr);
     const std::vector<std::int32_t> a_row = StateRow(*batch, "state0", "a");
     const std::vector<std::int32_t> b_row = StateRow(*batch, "state0", "b");
-    ASSERT_GT(b_row.at(0), 0) << "b's prompt-end state, rotated into slot 0";
-    ASSERT_EQ(b_row.at(0), a_row.at(0)) << "both requests pin the canonical prompt-end checkpoint";
+    {
+        INFO("b's prompt-end state, rotated into slot 0");
+        REQUIRE(b_row.at(0) > 0);
+    }
+    {
+        INFO("both requests pin the canonical prompt-end checkpoint");
+        REQUIRE(b_row.at(0) == a_row.at(0));
+    }
     SendForwardDone("a", {101});
     SendForwardDone("b", {102});
     SendFinish("b");  // its first token reached its limit; its first decode is out
     Submit(RequestSpec{.request_id = "long", .tokens = MakeTokens(12, 100), .max_new_tokens = 1});
     const ExecutionPlan evicting = PlanOnce();  // a's second decode and the long prompt
     batch = FindForwardBatch(evicting);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, (std::vector<std::string>{"long", "a"}));
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == (std::vector<std::string>{"long", "a"}));
     SendForwardDone("a", {103});
     SendForwardDone("b");  // the padding row keeps no token: b settles at the prompt end
     SendForwardDone("long", {104});
@@ -2669,13 +3024,16 @@ TEST_F(PaddedFirstDecodeSuite, AFinishBehindAPaddedFirstDecodePublishesThePrompt
     std::vector<std::int32_t> next = prompt;
     next.push_back(77);
     const Resume resume = Probe("next", next);
-    EXPECT_EQ(resume.prefix_tokens, 6);
-    EXPECT_EQ(resume.state_row.at(0), b_row.at(0))
-        << "b publishes the prompt-end checkpoint, not the fresh slot " << b_row.at(1) << " no forward wrote";
+    CHECK(resume.prefix_tokens == 6);
+    {
+        INFO("b publishes the prompt-end checkpoint, not the fresh slot " << b_row.at(1) << " no forward wrote");
+        CHECK(resume.state_row.at(0) == b_row.at(0));
+    }
 }
 
 // An abort of a finishing request releases its pages without publishing.
-TEST_F(StateCheckpointSuite, AnAbortWhileFinishingPublishesNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.AnAbortWhileFinishingPublishesNothing") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestWithTokens("r", MakeTokens(6)));
     PlanOnce();
@@ -2683,12 +3041,16 @@ TEST_F(StateCheckpointSuite, AnAbortWhileFinishingPublishesNothing) {
     PlanOnce();  // decode in flight
     SendFinish("r");
     AbortAndRetire("r");
-    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "the prompt end only";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
-    EXPECT_EQ(Probe("miss", {1, 2, 3, 4, 5, 6, 101, 77}).prefix_tokens, 6);
+    {
+        INFO("the prompt end only");
+        CHECK(scheduler_->TailEntries() == 1u);
+    }
+    CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+    CHECK(Probe("miss", {1, 2, 3, 4, 5, 6, 101, 77}).prefix_tokens == 6);
 }
 
-TEST_F(StateCheckpointSuite, AbortReleasesBothSlotsAndPublishesNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.AbortReleasesBothSlotsAndPublishesNothing") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const std::int32_t empty = scheduler_->EmptyLcmBlocks();
     Submit(RequestWithTokens("r", MakeTokens(6)));
@@ -2701,18 +3063,22 @@ TEST_F(StateCheckpointSuite, AbortReleasesBothSlotsAndPublishesNothing) {
     PlanOnce();
     // Only the published entries stay: page [1 2 3 4], the tail [5 6] in the
     // full group, and the prompt-end state in each state group.
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), empty - 2 - 3);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), empty) << "all of them evictable";
+    CHECK(scheduler_->EmptyLcmBlocks() == empty - 2 - 3);
+    {
+        INFO("all of them evictable");
+        CHECK(scheduler_->AvailableLcmBlocks() == empty);
+    }
 }
 
-TEST_F(StateCheckpointSuite, SpeculativeDecodeWritesTheLiveSlotInPlace) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.SpeculativeDecodeWritesTheLiveSlotInPlace") {
     Reset(/*host_cache=*/false, /*decode_width=*/3);
     Submit(RequestWithTokens("r", MakeTokens(6)));
     PlanOnce();
     SendForwardDone("r", {101});
     const std::vector<std::int32_t> first = PlanAndStateRow("r");
-    ASSERT_GT(first[0], 0);
-    ASSERT_GT(first[1], 0);
+    REQUIRE(first[0] > 0);
+    REQUIRE(first[1] > 0);
     std::int32_t token = 102;
     for (const std::int32_t accepted : {3, 1, 2, 3}) {
         std::vector<std::int32_t> tokens;
@@ -2724,12 +3090,15 @@ TEST_F(StateCheckpointSuite, SpeculativeDecodeWritesTheLiveSlotInPlace) {
         reserve.With(
             forward::UpdateReserveNumTokens{.request_id = "r", .reserve_num_tokens_in_next_schedule_event = 3});
         scheduler_->Advance(reserve);
-        EXPECT_EQ(PlanAndStateRow("r"), (std::vector<std::int32_t>{0, first[1]}))
-            << "verify widths grow the KV table, never the state table";
+        {
+            INFO("verify widths grow the KV table, never the state table");
+            CHECK(PlanAndStateRow("r") == (std::vector<std::int32_t>{0, first[1]}));
+        }
     }
 }
 
-TEST_F(StateCheckpointSuite, AStateCheckpointLeavesWithItsKvTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.AStateCheckpointLeavesWithItsKvTail") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestWithTokens("r", MakeTokens(6)));
     PlanOnce();
@@ -2738,8 +3107,8 @@ TEST_F(StateCheckpointSuite, AStateCheckpointLeavesWithItsKvTail) {
     SendForwardDone("r", {102});
     SendFinish("r");
     PlanOnce();
-    ASSERT_EQ(scheduler_->TailEntries(), 2u);
-    EXPECT_EQ(Probe("hit", {1, 2, 3, 4, 5, 6, 77}).prefix_tokens, 6);
+    REQUIRE(scheduler_->TailEntries() == 2u);
+    CHECK(Probe("hit", {1, 2, 3, 4, 5, 6, 77}).prefix_tokens == 6);
 
     // Flooding the pool evicts the tails' KV blocks; the states published
     // with them go too, so nothing orphaned is ever matched.
@@ -2755,11 +3124,15 @@ TEST_F(StateCheckpointSuite, AStateCheckpointLeavesWithItsKvTail) {
         SendFinish(id);
         PlanOnce();
     }
-    EXPECT_EQ(scheduler_->TailEntries(), 0u) << "r's tails were evicted with their blocks";
-    EXPECT_EQ(Probe("miss", {1, 2, 3, 4, 5, 6, 77}).prefix_tokens, 0);
+    {
+        INFO("r's tails were evicted with their blocks");
+        CHECK(scheduler_->TailEntries() == 0u);
+    }
+    CHECK(Probe("miss", {1, 2, 3, 4, 5, 6, 77}).prefix_tokens == 0);
 }
 
-TEST_F(StateCheckpointSuite, AHostCheckpointLoadsIntoSlotZero) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.AHostCheckpointLoadsIntoSlotZero") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     Submit(RequestWithTokens("r", MakeTokens(6)));
     AckWriteBacks(PlanOnce());
@@ -2768,16 +3141,19 @@ TEST_F(StateCheckpointSuite, AHostCheckpointLoadsIntoSlotZero) {
     SendForwardDone("r", {102});
     SendFinish("r");
     AckWriteBacks(PlanOnce());
-    EXPECT_GE(scheduler_->HostPoolCachedBlocks(), 1 + 1 + 3);
-    ASSERT_TRUE(scheduler_->ClearL1Cache());
+    CHECK(scheduler_->HostPoolCachedBlocks() >= 1 + 1 + 3);
+    REQUIRE(scheduler_->ClearL1Cache());
 
     // The Host tier matches the prompt-end checkpoint: the state loads into a
     // fresh slot 0 and the KV tail into private pages.
     const Resume host_hit = Probe("hit", {1, 2, 3, 4, 5, 6, 77});
-    EXPECT_EQ(host_hit.prefix_tokens, 6);
-    EXPECT_GT(host_hit.state_row.at(0), 0);
-    EXPECT_GT(host_hit.state_row.at(1), 0);
-    EXPECT_EQ(host_hit.load_rows, 1 + 1 + 3) << "page, tail block and one state per group";
+    CHECK(host_hit.prefix_tokens == 6);
+    CHECK(host_hit.state_row.at(0) > 0);
+    CHECK(host_hit.state_row.at(1) > 0);
+    {
+        INFO("page, tail block and one state per group");
+        CHECK(host_hit.load_rows == 1 + 1 + 3);
+    }
 }
 
 // The Host-suffix rule (a hit is a Device KV prefix plus a Host suffix) through
@@ -2787,7 +3163,8 @@ TEST_F(StateCheckpointSuite, AHostCheckpointLoadsIntoSlotZero) {
 // and loads only the three checkpoints -- the Device's pages are claimed, not
 // reloaded -- and counts as a Host win that loads no KV and gains the whole
 // hit.
-TEST_F(StateCheckpointSuite, ADeviceKvHitLoadsOnlyTheHostCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.ADeviceKvHitLoadsOnlyTheHostCheckpoint") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     Submit(RequestWithTokens("r", MakeTokens(8)));
     AckWriteBacks(PlanOnce());
@@ -2796,29 +3173,36 @@ TEST_F(StateCheckpointSuite, ADeviceKvHitLoadsOnlyTheHostCheckpoint) {
     SendForwardDone("r", {102});
     SendFinish("r");
     AckWriteBacks(PlanOnce());
-    ASSERT_TRUE(scheduler_->ClearL1Cache());
+    REQUIRE(scheduler_->ClearL1Cache());
 
     std::vector<std::int32_t> prompt = MakeTokens(8);
     prompt.push_back(77);
     const Resume warm = Probe("warm", prompt);
-    EXPECT_EQ(warm.prefix_tokens, 8);
-    EXPECT_EQ(warm.load_rows, 2 + 3) << "two pages and one state per group";
+    CHECK(warm.prefix_tokens == 8);
+    {
+        INFO("two pages and one state per group");
+        CHECK(warm.load_rows == 2 + 3);
+    }
     const HostCacheStats before = scheduler_->GetHostCacheStats();
     const Resume hit = Probe("hit", prompt);
     const HostCacheStats after = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(hit.prefix_tokens, 8);
-    EXPECT_GT(hit.state_row.at(0), 0);
-    EXPECT_EQ(hit.load_rows, 3) << "one state per group";
-    EXPECT_EQ(after.prefix_loads.ops - before.prefix_loads.ops, 1u);
-    EXPECT_EQ(after.prefix_hits.host_hit_tokens - before.prefix_hits.host_hit_tokens, 0u);
-    EXPECT_EQ(after.prefix_hits.host_gain_tokens - before.prefix_hits.host_gain_tokens, 8u);
+    CHECK(hit.prefix_tokens == 8);
+    CHECK(hit.state_row.at(0) > 0);
+    {
+        INFO("one state per group");
+        CHECK(hit.load_rows == 3);
+    }
+    CHECK(after.prefix_loads.ops - before.prefix_loads.ops == 1u);
+    CHECK(after.prefix_hits.host_hit_tokens - before.prefix_hits.host_hit_tokens == 0u);
+    CHECK(after.prefix_hits.host_gain_tokens - before.prefix_hits.host_gain_tokens == 8u);
 }
 
 // A Host hit publishes its extension pages on the Device; the next prompt
 // resumes on them and loads only the Host pages and checkpoints beyond them
 // (BoundaryTreeCoordinatorTest.AHostExtensionKeepsItsPagesLinkedToTheirParents
 // checks the tree nodes they leave).
-TEST_F(StateCheckpointSuite, AHostHitResumesOnAnEarlierHostHitsPages) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointSuite>,
+                 "StateCheckpointSuite.AHostHitResumesOnAnEarlierHostHitsPages") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     // r1's prompt end publishes pages 0 and 1 with the checkpoint at 8; r2
     // resumes there and its prompt end publishes pages 2 and 3 with the
@@ -2833,19 +3217,22 @@ TEST_F(StateCheckpointSuite, AHostHitResumesOnAnEarlierHostHitsPages) {
         SendFinish(id);
         AckWriteBacks(PlanOnce());
     }
-    ASSERT_TRUE(scheduler_->ClearL1Cache());
+    REQUIRE(scheduler_->ClearL1Cache());
 
     // A Host hit at 8 brings pages 0 and 1 back to the Device; the next
     // prompt resumes at 16 on them plus the Host's pages 2 and 3, which its
     // admission publishes on the Device.
     std::vector<std::int32_t> prompt = MakeTokens(8);
     prompt.push_back(77);
-    ASSERT_EQ(Probe("warm", prompt).prefix_tokens, 8);
+    REQUIRE(Probe("warm", prompt).prefix_tokens == 8);
     prompt = MakeTokens(16);
     prompt.push_back(77);
     const Resume hit = Probe("hit", prompt);
-    EXPECT_EQ(hit.prefix_tokens, 16);
-    EXPECT_EQ(hit.load_rows, 2 + 3) << "pages 2 and 3 and one state per group";
+    CHECK(hit.prefix_tokens == 16);
+    {
+        INFO("pages 2 and 3 and one state per group");
+        CHECK(hit.load_rows == 2 + 3);
+    }
 }
 
 class StateOnlySuite : public StateCheckpointSuite {
@@ -2860,24 +3247,27 @@ protected:
 // A model with no KV group has no KV boundary to cut at: a prompt a page
 // boundary could be matched at is not a junction, and the first chunk runs
 // to the budget.
-TEST_F(StateOnlySuite, NoKvGroupMeansNoJunctionCut) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateOnlySuite>, "StateOnlySuite.NoKvGroupMeansNoJunctionCut") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     Submit(RequestWithTokens("r", MakeTokens(7)));
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{7});
+    REQUIRE(batch != nullptr);
+    CHECK(batch->input_lengths == std::vector<std::int32_t>{7});
     const std::vector<std::int32_t> row = StateRow(*batch, "state0", "r");
-    EXPECT_EQ(row.at(0), 0) << "a cold-start chunk leaves slot 0 null";
-    EXPECT_EQ(plan.pages_to_zero.at("state0"), std::vector<std::int32_t>{row.at(1)});
+    {
+        INFO("a cold-start chunk leaves slot 0 null");
+        CHECK(row.at(0) == 0);
+    }
+    CHECK(plan.pages_to_zero.at("state0") == std::vector<std::int32_t>{row.at(1)});
     SendForwardDone("r", {101});
     SendFinish("r");
     PlanOnce();
 
     // The prompt-end checkpoint at 7 is the only one: a longer prompt sharing
     // the seven tokens resumes there, one sharing fewer resumes at zero.
-    EXPECT_EQ(Probe("hit", {1, 2, 3, 4, 5, 6, 7, 88, 89}).prefix_tokens, 7);
-    EXPECT_EQ(Probe("shorter", {1, 2, 3, 4, 5, 66, 67}).prefix_tokens, 0);
+    CHECK(Probe("hit", {1, 2, 3, 4, 5, 6, 7, 88, 89}).prefix_tokens == 7);
+    CHECK(Probe("shorter", {1, 2, 3, 4, 5, 66, 67}).prefix_tokens == 0);
 }
 
 // A pool sized at two blocks per State group per live request: four one-page
@@ -2900,7 +3290,8 @@ protected:
 // Admission back-pressures instead of wedging: the zero state is a block the
 // request already holds, so the first decode's rotation needs nothing from
 // the pool, and every request runs to its end.
-TEST_F(StateCapacitySuite, PromptsFillingThePoolNeverWedgeAtTheirFirstDecode) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCapacitySuite>,
+                 "StateCapacitySuite.PromptsFillingThePoolNeverWedgeAtTheirFirstDecode") {
     constexpr std::int32_t kRequests = 6;
     constexpr std::int32_t kMaxNewTokens = 4;
     std::vector<RequestSpec> specs;
@@ -2930,11 +3321,14 @@ TEST_F(StateCapacitySuite, PromptsFillingThePoolNeverWedgeAtTheirFirstDecode) {
             }
         }
     }
-    EXPECT_EQ(finished.size(), specs.size()) << "every request finished";
+    {
+        INFO("every request finished");
+        CHECK(finished.size() == specs.size());
+    }
     PlanOnce();
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u);
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->WaitingSize() == 0u);
+    CHECK(scheduler_->DecodingSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
 class StateRetractionSuite : public StateCheckpointSuite {
@@ -2947,7 +3341,8 @@ protected:
     }
 };
 
-TEST_F(StateRetractionSuite, TheImageCarriesBothSlotsAndRestoresTheLiveOneAsACopy) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateRetractionSuite>,
+                 "StateRetractionSuite.TheImageCarriesBothSlotsAndRestoresTheLiveOneAsACopy") {
     Submit(RequestWithTokens("r", MakeTokens(6)));
     AckWriteBacks(PlanOnce());  // plan 1: prefill
     SendForwardDone("r", {101});
@@ -2955,7 +3350,7 @@ TEST_F(StateRetractionSuite, TheImageCarriesBothSlotsAndRestoresTheLiveOneAsACop
     const std::vector<std::int32_t> first = PlanAndStateRow("r", &plan);  // plan 2: first decode
     SendForwardDone("r", {102});
     const std::vector<std::int32_t> second = PlanAndStateRow("r", &plan);  // plan 3: slot 0 released
-    EXPECT_EQ(second, (std::vector<std::int32_t>{0, first[1]}));
+    CHECK(second == (std::vector<std::int32_t>{0, first[1]}));
     SendForwardDone("r", {103});
 
     // Plan 4 retracts r = [1..6, 101, 102, 103], frontier 8: the page
@@ -2963,16 +3358,16 @@ TEST_F(StateRetractionSuite, TheImageCarriesBothSlotsAndRestoresTheLiveOneAsACop
     // checkpoint at 8 and rides L2 like the KV pages; the pool carries only
     // the blob.
     const ExecutionPlan retraction = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     const SnapshotStoreBatch* store = FindSnapshotStore(retraction);
-    ASSERT_NE(store, nullptr);
-    EXPECT_TRUE(store->src_pages.at(0).empty());
+    REQUIRE(store != nullptr);
+    CHECK(store->src_pages.at(0).empty());
     AckImageStores(retraction);
 
     const ExecutionPlan readmit = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->request_ids == std::vector<std::string>{"r"});
     // Every state row is slot 1 restored as a private copy: an unkeyed L2
     // row, since the resumed request keeps writing it.
     std::int32_t state_rows = 0;
@@ -2981,19 +3376,25 @@ TEST_F(StateRetractionSuite, TheImageCarriesBothSlotsAndRestoresTheLiveOneAsACop
             continue;
         }
         ++state_rows;
-        EXPECT_EQ(restore->source_tiers.at(0)[i], static_cast<std::uint8_t>(HostTier::kL2));
-        EXPECT_TRUE(restore->content_hashes.at(0)[i].empty());
+        CHECK(restore->source_tiers.at(0)[i] == static_cast<std::uint8_t>(HostTier::kL2));
+        CHECK(restore->content_hashes.at(0)[i].empty());
     }
-    EXPECT_EQ(state_rows, 3);
+    CHECK(state_rows == 3);
     AckRestores(readmit);
     const std::vector<std::int32_t> resumed = PlanAndStateRow("r");
-    EXPECT_EQ(resumed[0], 0);
-    EXPECT_GT(resumed[1], 0);
-    EXPECT_NE(resumed[1], first[1]) << "a fresh block, not the published one";
+    CHECK(resumed[0] == 0);
+    CHECK(resumed[1] > 0);
+    {
+        INFO("a fresh block, not the published one");
+        CHECK(resumed[1] != first[1]);
+    }
     SendForwardDone("r", {104});
-    EXPECT_EQ(PlanAndStateRow("r"), resumed);
+    CHECK(PlanAndStateRow("r") == resumed);
     SendForwardDone("r", {105});
-    EXPECT_EQ(Probe("hit", {1, 2, 3, 4, 5, 6, 101, 102, 77}).prefix_tokens, 8) << "the retraction's checkpoint";
+    {
+        INFO("the retraction's checkpoint");
+        CHECK(Probe("hit", {1, 2, 3, 4, 5, 6, 101, 102, 77}).prefix_tokens == 8);
+    }
 }
 
 // A restore whose planned victim is a tail block cascades to the state
@@ -3019,7 +3420,8 @@ protected:
     }
 };
 
-TEST_F(StateRestoreClaimSuite, TheRestoreClaimsTheCheckpointBeforeEvictingItsTailCompanions) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateRestoreClaimSuite>,
+                 "StateRestoreClaimSuite.TheRestoreClaimsTheCheckpointBeforeEvictingItsTailCompanions") {
     Reset(/*host_cache=*/true, /*decode_width=*/2);
     // r = [1..6]: plan 1 prefills; plan 2 (the first decode) publishes the tail
     // at 6 and the checkpoint at 6, which rotates into slot 0 while the tail's
@@ -3034,14 +3436,19 @@ TEST_F(StateRestoreClaimSuite, TheRestoreClaimsTheCheckpointBeforeEvictingItsTai
     SendForwardDone("r", {101});
     ExecutionPlan plan;
     const std::vector<std::int32_t> first = PlanAndStateRow("r", &plan);
-    ASSERT_GT(first[0], 0) << "the checkpoint at 6 is the first decode's input";
+    {
+        INFO("the checkpoint at 6 is the first decode's input");
+        REQUIRE(first[0] > 0);
+    }
     SendForwardDone("r", {102});
     const ExecutionPlan retraction = PlanOnce();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     AckImageStores(retraction);
-    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 1);
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 6)
-        << "five cache-only entries: page 0, the two tails' full blocks, the two checkpoints";
+    REQUIRE(scheduler_->EmptyLcmBlocks() == 1);
+    {
+        INFO("five cache-only entries: page 0, the two tails' full blocks, the two checkpoints");
+        REQUIRE(scheduler_->AvailableLcmBlocks() == 6);
+    }
 
     // The restore claims page 0 and the checkpoint at 6 and needs fresh blocks
     // for the tail copy, the full group's growth and the live slot: more than
@@ -3052,8 +3459,8 @@ TEST_F(StateRestoreClaimSuite, TheRestoreClaimsTheCheckpointBeforeEvictingItsTai
     // Host load the plan never counted a block for.
     const ExecutionPlan readmit = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->request_ids == std::vector<std::string>{"r"});
     std::int32_t keyed_state_rows = 0;
     std::int32_t unkeyed_state_rows = 0;
     for (std::size_t i = 0; i < restore->group_ids.at(0).size(); ++i) {
@@ -3062,22 +3469,31 @@ TEST_F(StateRestoreClaimSuite, TheRestoreClaimsTheCheckpointBeforeEvictingItsTai
         }
         (restore->content_hashes.at(0)[i].empty() ? unkeyed_state_rows : keyed_state_rows) += 1;
     }
-    EXPECT_EQ(unkeyed_state_rows, 1) << "slot 1 is a private copy";
-    EXPECT_EQ(keyed_state_rows, 0) << "slot 0 was claimed on the Device, not loaded";
-    EXPECT_EQ(restore->group_ids.at(0).size(), 2u) << "the tail copy and the live slot";
+    {
+        INFO("slot 1 is a private copy");
+        CHECK(unkeyed_state_rows == 1);
+    }
+    {
+        INFO("slot 0 was claimed on the Device, not loaded");
+        CHECK(keyed_state_rows == 0);
+    }
+    {
+        INFO("the tail copy and the live slot");
+        CHECK(restore->group_ids.at(0).size() == 2u);
+    }
     // Three blocks count as a restore's: the full group's tail block at 6,
     // whose claimed checkpoint stays and is not counted, the State group's
     // checkpoint at 7, and the tail block at 7 it takes along. The stream to
     // Host and the image's L2 leg left Host holding all three.
     const CacheEvictor::DeviceEvictionCounts restored = scheduler_->GetHostCacheStats().device_evictions.restore;
-    EXPECT_EQ(restored.blocks, 3u);
-    EXPECT_EQ(restored.host_resident, 3u);
+    CHECK(restored.blocks == 3u);
+    CHECK(restored.host_resident == 3u);
     AckRestores(readmit);
     // The resumed decode releases the claimed slot 0 and writes its copy of
     // slot 1 in place.
     const std::vector<std::int32_t> resumed = PlanAndStateRow("r");
-    EXPECT_EQ(resumed[0], 0);
-    EXPECT_GT(resumed[1], 0);
+    CHECK(resumed[0] == 0);
+    CHECK(resumed[1] > 0);
 }
 
 // The same geometry under Host write-back, where a victim set leaves whole,
@@ -3091,7 +3507,8 @@ TEST_F(StateRestoreClaimSuite, TheRestoreClaimsTheCheckpointBeforeEvictingItsTai
 // nothing could leave. The restore claims nothing then: every slot comes back
 // as a copy and r's own cache leaves whole. r then runs to its end, and
 // nothing is left pinned or in flight.
-TEST_F(StateRestoreClaimSuite, ARetractionAtAPageBoundaryRestoresUnderWriteBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateRestoreClaimSuite>,
+                 "StateRestoreClaimSuite.ARetractionAtAPageBoundaryRestoresUnderWriteBack") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
     // Nine usable blocks: the startup bound charges r's history, a tail
@@ -3109,21 +3526,31 @@ TEST_F(StateRestoreClaimSuite, ARetractionAtAPageBoundaryRestoresUnderWriteBack)
     AckWriteBacks(PlanOnce());  // plan 2: the first decode publishes the tail at 7 and its checkpoints
     SendForwardDone("r", {102});
     const ExecutionPlan retraction = PlanOnce();  // plan 3: the knob retracts r at frontier 8
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     AckImageStores(retraction);
-    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 2);
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 9);
+    REQUIRE(scheduler_->EmptyLcmBlocks() == 2);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 9);
 
     const HostCacheStats before = scheduler_->GetHostCacheStats();
     const ExecutionPlan readmit = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr) << "the restore fits";
-    EXPECT_EQ(restore->group_ids.at(0).size(), 6u)
-        << "both pages and both slots of each State group: nothing is claimed";
+    {
+        INFO("the restore fits");
+        REQUIRE(restore != nullptr);
+    }
+    {
+        INFO("both pages and both slots of each State group: nothing is claimed");
+        CHECK(restore->group_ids.at(0).size() == 6u);
+    }
     const HostCacheStats after = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(after.device_evictions.restore.blocks - before.device_evictions.restore.blocks, 6u)
-        << "r's own cache leaves";
-    EXPECT_EQ(after.eviction_stores.ops, before.eviction_stores.ops + 1) << "what the image left on the Device alone";
+    {
+        INFO("r's own cache leaves");
+        CHECK(after.device_evictions.restore.blocks - before.device_evictions.restore.blocks == 6u);
+    }
+    {
+        INFO("what the image left on the Device alone");
+        CHECK(after.eviction_stores.ops == before.eviction_stores.ops + 1);
+    }
     AckWriteBacks(readmit);
     AckRestores(readmit);
 
@@ -3142,9 +3569,9 @@ TEST_F(StateRestoreClaimSuite, ARetractionAtAPageBoundaryRestoresUnderWriteBack)
         }
     }
     AckImageStores(PlanOnce());
-    EXPECT_EQ(scheduler_->RequestTokenSize("r"), -1);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
-    EXPECT_TRUE(scheduler_->CanClearCache());
+    CHECK(scheduler_->RequestTokenSize("r") == -1);
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
+    CHECK(scheduler_->CanClearCache());
 }
 
 // The same geometry with the KV-event feed on, drained after every plan as
@@ -3174,14 +3601,19 @@ protected:
             if (const auto* removed = std::get_if<KvBlockRemovedEvent>(&event)) {
                 if (removed->medium != KvEventMedium::kDevice) continue;
                 for (const std::uint64_t hash : removed->block_hashes) {
-                    EXPECT_EQ(stored_.erase(hash), 1u) << "a removal names a boundary never stored";
+                    {
+                        INFO("a removal names a boundary never stored");
+                        CHECK(stored_.erase(hash) == 1u);
+                    }
                 }
                 continue;
             }
             const auto& stored = std::get<KvBlockStoredEvent>(event);
             if (stored.medium != KvEventMedium::kDevice) continue;
-            EXPECT_TRUE(stored_.emplace(stored.block_hashes.front(), stored.token_ids).second)
-                << "a boundary is stored twice";
+            {
+                INFO("a boundary is stored twice");
+                CHECK(stored_.emplace(stored.block_hashes.front(), stored.token_ids).second);
+            }
         }
     }
     ExecutionPlan PlanAndDrain() {
@@ -3200,11 +3632,11 @@ protected:
         AckWriteBacks(PlanAndDrain());
         SendForwardDone("r", {101});
         AckWriteBacks(PlanAndDrain());
-        EXPECT_TRUE(Stored({5, 6, 7}));
+        CHECK(Stored({5, 6, 7}));
         SendForwardDone("r", {102});
         ExecutionPlan retraction = PlanAndDrain();
-        EXPECT_EQ(scheduler_->RetractedSize(), 1u);
-        EXPECT_TRUE(Stored({5, 6, 7, 101}));
+        CHECK(scheduler_->RetractedSize() == 1u);
+        CHECK(Stored({5, 6, 7, 101}));
         return retraction;
     }
     // Whether the restore copies a State row back from L2 under its key:
@@ -3226,36 +3658,41 @@ protected:
 // back from L2 and its ACK republishes the checkpoint under the tail's hash,
 // which no page of r's chain names: the retraction kept the tail's boundary
 // from its descriptor, and the restore registers it with the chain.
-TEST_F(StateRestoreKvEventsSuite, TheRestoreRegistersTheTailItsCheckpointIsKeyedUnder) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateRestoreKvEventsSuite>,
+                 "StateRestoreKvEventsSuite.TheRestoreRegistersTheTailItsCheckpointIsKeyedUnder") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     const ExecutionPlan retraction = RetractAtEight();
     Submit(RequestSpec{.request_id = "o", .tokens = MakeTokens(8, 200), .max_new_tokens = 1});
     AckWriteBacks(PlanAndDrain());  // plan 4: o's prefill
-    ASSERT_FALSE(Stored({5, 6, 7})) << "o's admission evicted the tail's blocks";
+    {
+        INFO("o's admission evicted the tail's blocks");
+        REQUIRE_FALSE(Stored({5, 6, 7}));
+    }
     AckImageStores(retraction);
     SendForwardDone("o", {300});
     SendFinish("o");
     AckWriteBacks(PlanAndDrain());  // plan 5: o's finish streams its pages, pinned until this ACK
     const ExecutionPlan readmit = PlanAndDrain();
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_TRUE(RestoresAKeyedStateRow(*restore));
+    REQUIRE(restore != nullptr);
+    REQUIRE(RestoresAKeyedStateRow(*restore));
     AckRestores(readmit);
     Drain();
 
-    ASSERT_EQ(FindForwardBatch(PlanAndDrain())->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(FindForwardBatch(PlanAndDrain())->request_ids == std::vector<std::string>{"r"});
     SendForwardDone("r", {103});
     SendFinish("r");
     AckWriteBacks(PlanAndDrain());
-    EXPECT_EQ(scheduler_->RequestTokenSize("r"), -1);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
+    CHECK(scheduler_->RequestTokenSize("r") == -1);
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
 }
 
 // Under write-back the restore claims nothing (see the write-back test of
 // StateRestoreClaimSuite, whose geometry this takes: nine usable blocks and a
 // second State group), so its own admission evicts the tail at 7 before the
 // ACK republishes slot 0 there.
-TEST_F(StateRestoreKvEventsSuite, AWriteBackRestoreRegistersTheTailItEvictedFirst) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateRestoreKvEventsSuite>,
+                 "StateRestoreKvEventsSuite.AWriteBackRestoreRegistersTheTailItEvictedFirst") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
     config_.device_allocator.total_pages = 10;
@@ -3268,13 +3705,16 @@ TEST_F(StateRestoreKvEventsSuite, AWriteBackRestoreRegistersTheTailItEvictedFirs
     AckImageStores(RetractAtEight());
     const ExecutionPlan readmit = PlanAndDrain();
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_TRUE(RestoresAKeyedStateRow(*restore));
-    ASSERT_FALSE(Stored({5, 6, 7})) << "the restore evicted the tail's blocks";
+    REQUIRE(restore != nullptr);
+    REQUIRE(RestoresAKeyedStateRow(*restore));
+    {
+        INFO("the restore evicted the tail's blocks");
+        REQUIRE_FALSE(Stored({5, 6, 7}));
+    }
     AckWriteBacks(readmit);
     AckRestores(readmit);
     Drain();
-    ASSERT_EQ(FindForwardBatch(PlanAndDrain())->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(FindForwardBatch(PlanAndDrain())->request_ids == std::vector<std::string>{"r"});
 }
 
 // Without a Host pool the image rides the snapshot pool whole: the restore
@@ -3287,34 +3727,43 @@ TEST_F(StateRestoreKvEventsSuite, AWriteBackRestoreRegistersTheTailItEvictedFirs
 // descriptor. The knob retracts r again before it decodes (plan 6), at
 // frontier 8 once more: no page is new, but the State checkpoint lands on the
 // deepest page [5 6 7 101], whose descriptor that retraction registers.
-TEST_F(StateRestoreKvEventsSuite, ARetractionAfterAPoolRestoreRegistersThePageItsCheckpointLandsOn) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateRestoreKvEventsSuite>,
+                 "StateRestoreKvEventsSuite.ARetractionAfterAPoolRestoreRegistersThePageItsCheckpointLandsOn") {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
     const ExecutionPlan retraction = RetractAtEight();
     Submit(RequestSpec{.request_id = "o", .tokens = MakeTokens(4, 200), .max_new_tokens = 1});
     PlanAndDrain();  // plan 4: o's prefill; the image's store has not landed
-    ASSERT_TRUE(Stored({5, 6, 7, 101})) << "evicting State alone preserves the full-history page event";
+    {
+        INFO("evicting State alone preserves the full-history page event");
+        REQUIRE(Stored({5, 6, 7, 101}));
+    }
     SendForwardDone("o", {300});
     SendFinish("o");
     AckImageStores(retraction);
     const ExecutionPlan readmit = PlanAndDrain();  // plan 5
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
+    REQUIRE(restore != nullptr);
     for (const std::string& hash : restore->content_hashes.at(0)) {
-        EXPECT_TRUE(hash.empty()) << "every row is a private copy";
+        {
+            INFO("every row is a private copy");
+            CHECK(hash.empty());
+        }
     }
-    ASSERT_EQ(scheduler_->GetHostCacheStats().device_evictions.restore.blocks, 3u)
-        << "the restore evicted r's pages and checkpoint";
+    {
+        INFO("the restore evicted r's pages and checkpoint");
+        REQUIRE(scheduler_->GetHostCacheStats().device_evictions.restore.blocks == 3u);
+    }
     AckRestores(readmit);
     Drain();
 
     const ExecutionPlan again = PlanAndDrain();  // plan 6
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     AckImageStores(again);
     const ExecutionPlan resumed = PlanAndDrain();
-    ASSERT_NE(FindRestore(resumed), nullptr);
+    REQUIRE(FindRestore(resumed) != nullptr);
     AckRestores(resumed);
     Drain();
-    ASSERT_EQ(FindForwardBatch(PlanAndDrain())->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(FindForwardBatch(PlanAndDrain())->request_ids == std::vector<std::string>{"r"});
 }
 
 // Retraction after the forward that wrote the in-forward checkpoint, before
@@ -3391,11 +3840,11 @@ protected:
     // Every Device and snapshot block is free or an unpinned cache entry, and
     // no Host entry is pinned.
     void ExpectEveryBlockFreeOrCacheOnly() {
-        EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-        EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
-        EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), config_.snapshot_allocator.NumUsableBlocks());
-        EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
+        CHECK(scheduler_->RetractedSize() == 0u);
+        CHECK(scheduler_->ActiveLcmBlocks() == 0);
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+        CHECK(scheduler_->SnapshotPoolFreeBlocks() == config_.snapshot_allocator.NumUsableBlocks());
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
     }
 
     std::int32_t pool_pages_{257};
@@ -3410,39 +3859,45 @@ protected:
 // the checkpoint at 20 -- and [24, 30). Plan 4 retracts it in Prefilling after
 // [16, 24), so the retraction publishes the checkpoint; the restore resumes it
 // at 24.
-TEST_F(StateCheckpointInForwardRetractionPoolSuite, APrefillingVictimHoldsNoDeviceBlockWhileRetracted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardRetractionPoolSuite>,
+                 "StateCheckpointInForwardRetractionPoolSuite.APrefillingVictimHoldsNoDeviceBlockWhileRetracted") {
     for (const bool host_cache : {false, true}) {
-        SCOPED_TRACE(host_cache);
+        INFO(host_cache);
         Reset(host_cache, /*decode_width=*/1);
         Submit(RequestWithTokens("r", MakeTokens(30)));
         for (std::int32_t chunk = 0; chunk < 3; ++chunk) {
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            ASSERT_NE(batch, nullptr);
-            ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r"});
-            EXPECT_EQ(batch->extend_prefix_lens.at(0), 8 * chunk);
-            EXPECT_EQ(batch->input_lengths.at(0), 8);
-            EXPECT_EQ(batch->extend_state_checkpoint_lens.at(0), chunk == 2 ? 4 : 0);
+            REQUIRE(batch != nullptr);
+            REQUIRE(batch->request_ids == std::vector<std::string>{"r"});
+            CHECK(batch->extend_prefix_lens.at(0) == 8 * chunk);
+            CHECK(batch->input_lengths.at(0) == 8);
+            CHECK(batch->extend_state_checkpoint_lens.at(0) == (chunk == 2 ? 4 : 0));
             AckWriteBacks(plan);
             SendForwardDone("r");
         }
 
         const ExecutionPlan retraction = PlanOnce();
-        ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "plan 4 retracts r in Prefilling";
+        {
+            INFO("plan 4 retracts r in Prefilling");
+            REQUIRE(scheduler_->RetractedSize() == 1u);
+        }
         AckImageStores(retraction);
-        EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-            << "a Retracted request holds no Device block, so every one is cache-only or free";
+        CHECK(scheduler_->ActiveLcmBlocks() == 0);
+        {
+            INFO("a Retracted request holds no Device block, so every one is cache-only or free");
+            CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+        }
 
         const ExecutionPlan readmit = PlanOnce();
-        ASSERT_NE(FindRestore(readmit), nullptr);
+        REQUIRE(FindRestore(readmit) != nullptr);
         AckRestores(readmit);
         const ExecutionPlan resumed = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(resumed);
-        ASSERT_NE(batch, nullptr);
-        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r"});
-        EXPECT_EQ(batch->extend_prefix_lens.at(0), 24);
-        EXPECT_EQ(batch->input_lengths.at(0), 6);
+        REQUIRE(batch != nullptr);
+        REQUIRE(batch->request_ids == std::vector<std::string>{"r"});
+        CHECK(batch->extend_prefix_lens.at(0) == 24);
+        CHECK(batch->input_lengths.at(0) == 6);
         AckWriteBacks(resumed);
         SendForwardDone("r", {900});
         AckWriteBacks(PlanOnce());
@@ -3453,24 +3908,28 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, APrefillingVictimHoldsNoDevi
 
         std::vector<std::int32_t> changed = MakeTokens(30);
         changed[24] = 991;
-        EXPECT_EQ(Probe("changed", changed).prefix_tokens, 20) << "the retraction published the checkpoint";
+        {
+            INFO("the retraction published the checkpoint");
+            CHECK(Probe("changed", changed).prefix_tokens == 20);
+        }
     }
 }
 
 // A Decoding victim: the 22-token prompt's last chunk [16, 22) writes the
 // checkpoint at 20, the first decode publishes it, and plan 5 retracts r.
-TEST_F(StateCheckpointInForwardRetractionPoolSuite, ADecodingVictimHoldsNoDeviceBlockWhileRetracted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardRetractionPoolSuite>,
+                 "StateCheckpointInForwardRetractionPoolSuite.ADecodingVictimHoldsNoDeviceBlockWhileRetracted") {
     prefix_replay_tokens_ = 0;
     force_retraction_interval_ = 5;
     for (const bool host_cache : {false, true}) {
-        SCOPED_TRACE(host_cache);
+        INFO(host_cache);
         Reset(host_cache, /*decode_width=*/1);
         Submit(RequestWithTokens("r", MakeTokens(22)));
         for (std::int32_t chunk = 0; chunk < 3; ++chunk) {
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            ASSERT_NE(batch, nullptr);
-            EXPECT_EQ(batch->extend_state_checkpoint_lens.at(0), chunk == 2 ? 4 : 0);
+            REQUIRE(batch != nullptr);
+            CHECK(batch->extend_state_checkpoint_lens.at(0) == (chunk == 2 ? 4 : 0));
             AckWriteBacks(plan);
             SendForwardDone("r", chunk == 2 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
         }
@@ -3478,14 +3937,19 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, ADecodingVictimHoldsNoDevice
         SendForwardDone("r", {901});
 
         const ExecutionPlan retraction = PlanOnce();
-        ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "plan 5 retracts r in Decoding";
+        {
+            INFO("plan 5 retracts r in Decoding");
+            REQUIRE(scheduler_->RetractedSize() == 1u);
+        }
         AckImageStores(retraction);
-        EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
-            << "a Retracted request holds no Device block, so every one is cache-only or free";
+        CHECK(scheduler_->ActiveLcmBlocks() == 0);
+        {
+            INFO("a Retracted request holds no Device block, so every one is cache-only or free");
+            CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+        }
 
         const ExecutionPlan readmit = PlanOnce();
-        ASSERT_NE(FindRestore(readmit), nullptr);
+        REQUIRE(FindRestore(readmit) != nullptr);
         AckRestores(readmit);
         AckWriteBacks(PlanOnce());
         SendForwardDone("r", {902});
@@ -3495,7 +3959,7 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, ADecodingVictimHoldsNoDevice
 
         std::vector<std::int32_t> changed = MakeTokens(22);
         changed[21] = 991;
-        EXPECT_EQ(Probe("changed", changed).prefix_tokens, 20);
+        CHECK(Probe("changed", changed).prefix_tokens == 20);
     }
 }
 
@@ -3504,31 +3968,39 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, ADecodingVictimHoldsNoDevice
 // frontier 23 as ever, and the finish at 24 after the restore publishes the
 // page [20, 24) but no state. A prompt repeating the reply resumes at the
 // retraction's 23, one changed in its last page at the checkpoint 20.
-TEST_F(StateCheckpointInForwardRetractionPoolSuite, ADecodingVictimWithADroppedPromptEndRestoresAndFinishes) {
+TEST_CASE_METHOD(
+    scheduler_test::Prepared<StateCheckpointInForwardRetractionPoolSuite>,
+    "StateCheckpointInForwardRetractionPoolSuite.ADecodingVictimWithADroppedPromptEndRestoresAndFinishes") {
     prefix_replay_tokens_ = 0;
     force_retraction_interval_ = 5;
     for (const bool host_cache : {false, true}) {
-        SCOPED_TRACE(host_cache);
+        INFO(host_cache);
         Reset(host_cache, /*decode_width=*/1);
         const std::vector<std::int32_t> tokens = MakeTokens(22);
         Submit(RequestWithTokens("r", tokens));
         for (std::int32_t chunk = 0; chunk < 3; ++chunk) {
             const ExecutionPlan plan = PlanOnce();
-            ASSERT_NE(FindForwardBatch(plan), nullptr);
+            REQUIRE(FindForwardBatch(plan) != nullptr);
             AckWriteBacks(plan);
             SendForwardDone("r", chunk == 2 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
         }
-        EXPECT_EQ(PlanAndStateRow("r").at(0), 0) << "the first decode releases slot 0";
-        EXPECT_EQ(scheduler_->TailEntries(), 0u);
+        {
+            INFO("the first decode releases slot 0");
+            CHECK(PlanAndStateRow("r").at(0) == 0);
+        }
+        CHECK(scheduler_->TailEntries() == 0u);
         SendForwardDone("r", {901});
 
         const ExecutionPlan retraction = PlanOnce();
-        ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "plan 5 retracts r in Decoding";
+        {
+            INFO("plan 5 retracts r in Decoding");
+            REQUIRE(scheduler_->RetractedSize() == 1u);
+        }
         AckImageStores(retraction);
-        EXPECT_EQ(scheduler_->TailEntries(), 1u);
+        CHECK(scheduler_->TailEntries() == 1u);
 
         const ExecutionPlan readmit = PlanOnce();
-        ASSERT_NE(FindRestore(readmit), nullptr);
+        REQUIRE(FindRestore(readmit) != nullptr);
         AckRestores(readmit);
         AckWriteBacks(PlanOnce());
         SendForwardDone("r", {902});
@@ -3538,10 +4010,10 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, ADecodingVictimWithADroppedP
 
         std::vector<std::int32_t> continued = tokens;
         continued.insert(continued.end(), {900, 901, 77, 78});
-        EXPECT_EQ(Probe("continued", continued).prefix_tokens, 23);
+        CHECK(Probe("continued", continued).prefix_tokens == 23);
         std::vector<std::int32_t> changed = tokens;
         changed[21] = 991;
-        EXPECT_EQ(Probe("changed", changed).prefix_tokens, 20);
+        CHECK(Probe("changed", changed).prefix_tokens == 20);
     }
 }
 
@@ -3553,45 +4025,57 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, ADecodingVictimWithADroppedP
 // [16, 22) then writes the checkpoint at 20 with the in-forward checkpoint,
 // and the first decode publishes the prompt end and spends the block only
 // without it.
-TEST_F(StateCheckpointInForwardRetractionPoolSuite, ARestoreReservesNoCopyInBlockForADeadPromptEnd) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardRetractionPoolSuite>,
+                 "StateCheckpointInForwardRetractionPoolSuite.ARestoreReservesNoCopyInBlockForADeadPromptEnd") {
     prefix_replay_tokens_ = 0;
     force_retraction_interval_ = -3;
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(in_forward);
+        INFO(in_forward);
         in_forward_ = in_forward;
         Reset(/*host_cache=*/false, /*decode_width=*/1);
         Submit(RequestWithTokens("r", MakeTokens(22)));
         for (std::int32_t chunk = 0; chunk < 2; ++chunk) {
             const ExecutionPlan plan = PlanOnce();
-            ASSERT_NE(FindForwardBatch(plan), nullptr);
-            EXPECT_EQ(HeldOutsideTables(), in_forward ? 0 : 1);
+            REQUIRE(FindForwardBatch(plan) != nullptr);
+            CHECK(HeldOutsideTables() == (in_forward ? 0 : 1));
             AckWriteBacks(plan);
             SendForwardDone("r");
         }
 
         const ExecutionPlan retraction = PlanOnce();
-        ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "plan 3 retracts r in Prefilling";
+        {
+            INFO("plan 3 retracts r in Prefilling");
+            REQUIRE(scheduler_->RetractedSize() == 1u);
+        }
         AckImageStores(retraction);
-        EXPECT_EQ(HeldOutsideTables(), 0) << "the retraction released the copy-in block";
+        {
+            INFO("the retraction released the copy-in block");
+            CHECK(HeldOutsideTables() == 0);
+        }
         const ExecutionPlan readmit = PlanOnce();
-        ASSERT_NE(FindRestore(readmit), nullptr);
+        REQUIRE(FindRestore(readmit) != nullptr);
         AckRestores(readmit);
-        EXPECT_EQ(HeldOutsideTables(), in_forward ? 0 : 1) << "the copy-in block of the partial page [20, 24)";
+        {
+            INFO("the copy-in block of the partial page [20, 24)");
+            CHECK(HeldOutsideTables() == (in_forward ? 0 : 1));
+        }
 
         const ExecutionPlan last_chunk = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(last_chunk);
-        ASSERT_NE(batch, nullptr);
-        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r"});
-        EXPECT_EQ(batch->extend_prefix_lens.at(0), 16);
-        EXPECT_EQ(batch->input_lengths.at(0), 6);
-        EXPECT_EQ(batch->extend_state_checkpoint_lens.at(0), in_forward ? 4 : 0);
+        REQUIRE(batch != nullptr);
+        REQUIRE(batch->request_ids == std::vector<std::string>{"r"});
+        CHECK(batch->extend_prefix_lens.at(0) == 16);
+        CHECK(batch->input_lengths.at(0) == 6);
+        CHECK(batch->extend_state_checkpoint_lens.at(0) == (in_forward ? 4 : 0));
         AckWriteBacks(last_chunk);
         SendForwardDone("r", {900});
         const ExecutionPlan first_decode = PlanOnce();
-        ASSERT_NE(FindForwardBatch(first_decode), nullptr);
-        EXPECT_EQ(first_decode.pages_to_copy.at("full").size(), in_forward ? 0u : 1u)
-            << "the owner moves off a published prompt end's partial page";
-        EXPECT_EQ(scheduler_->TailEntries(), in_forward ? 0u : 1u);
+        REQUIRE(FindForwardBatch(first_decode) != nullptr);
+        {
+            INFO("the owner moves off a published prompt end's partial page");
+            CHECK(first_decode.pages_to_copy.at("full").size() == (in_forward ? 0u : 1u));
+        }
+        CHECK(scheduler_->TailEntries() == (in_forward ? 0u : 1u));
         AckWriteBacks(first_decode);
         SendForwardDone("r", {901});
         SendFinish("r");
@@ -3607,11 +4091,13 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, ARestoreReservesNoCopyInBloc
 // budget, the first admission leaves room for the checkpoint's three blocks
 // beside the chunk [16, 24), and plan 4 retracts r after that chunk. Nothing
 // else lives, so its restore must follow, with the checkpoint as without it.
-TEST_F(StateCheckpointInForwardRetractionPoolSuite, ARetractedVictimIsRestoredInTheSmallestPoolThatAdmitsIt) {
+TEST_CASE_METHOD(
+    scheduler_test::Prepared<StateCheckpointInForwardRetractionPoolSuite>,
+    "StateCheckpointInForwardRetractionPoolSuite.ARetractedVictimIsRestoredInTheSmallestPoolThatAdmitsIt") {
     constexpr std::int32_t kPrompt = 30;
     constexpr std::int32_t kBudget = 4108;
     for (const bool in_forward : {false, true}) {
-        SCOPED_TRACE(testing::Message() << "in_forward " << in_forward);
+        INFO("in_forward " << in_forward);
         in_forward_ = in_forward;
         for (pool_pages_ = (kPrompt + kBudget) / kP;; ++pool_pages_) {
             Reset(/*host_cache=*/false, /*decode_width=*/1);
@@ -3622,15 +4108,17 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, ARetractedVictimIsRestoredIn
         const Outcome out =
             DriveOne(RequestSpec{.request_id = "r", .tokens = MakeTokens(kPrompt), .max_new_tokens = kBudget},
                      /*finish_after=*/2);
-        EXPECT_EQ(out.wrote_checkpoint, in_forward);
-        EXPECT_EQ(out.retractions, 1);
-        EXPECT_FALSE(out.stalled) << "r is Retracted (RetractedSize " << scheduler_->RetractedSize()
-                                  << ") and no request holds Device pages (ActiveLcmBlocks "
-                                  << scheduler_->ActiveLcmBlocks() << "), yet only " << scheduler_->AvailableLcmBlocks()
-                                  << " of " << config_.device_allocator.NumUsableBlocks()
-                                  << " blocks are available to its restore";
-        EXPECT_EQ(out.restores, 1);
-        EXPECT_TRUE(out.finished);
+        CHECK(out.wrote_checkpoint == in_forward);
+        CHECK(out.retractions == 1);
+        {
+            INFO("r is Retracted (RetractedSize "
+                 << scheduler_->RetractedSize() << ") and no request holds Device pages (ActiveLcmBlocks "
+                 << scheduler_->ActiveLcmBlocks() << "), yet only " << scheduler_->AvailableLcmBlocks() << " of "
+                 << config_.device_allocator.NumUsableBlocks() << " blocks are available to its restore");
+            CHECK_FALSE(out.stalled);
+        }
+        CHECK(out.restores == 1);
+        CHECK(out.finished);
         ExpectEveryBlockFreeOrCacheOnly();
     }
 }
@@ -3676,7 +4164,7 @@ protected:
         SendBootstrapped(id);
         RunPrefill(id, static_cast<std::int32_t>(tokens.size()));
         ExecutionPlan handoff = PlanOnce();
-        EXPECT_TRUE(handoff.remote_decode.has_value());
+        CHECK(handoff.remote_decode.has_value());
         AckWriteBacks(handoff);
         SendPdSucceeded(id);
         return handoff;
@@ -3698,12 +4186,10 @@ protected:
 // The cases that hold under any shard count, with the full group's pages dealt
 // over 1, 2 and 4 KV-parallel shards.
 class StateCheckpointPrefillHostShardSuite : public StateCheckpointPrefillHostSuite,
-                                             public ::testing::WithParamInterface<std::int32_t> {
+                                             public scheduler_test::Parameter<std::int32_t> {
 protected:
     StateCheckpointPrefillHostShardSuite() { kv_shard_count_ = GetParam(); }
 };
-
-INSTANTIATE_TEST_SUITE_P(KvShards, StateCheckpointPrefillHostShardSuite, ::testing::Values(1, 2, 4));
 
 // The fused role under Host write-back: the geometry of
 // StateCheckpointPrefillHostSuite (4-token pages, the full group packed four
@@ -3720,10 +4206,16 @@ protected:
 // everything it published, the checkpoints first -- leaves the Device and is
 // copied to the Host in the plan that evicts it, stream-ordered, its blocks
 // already granted to f1. Its Host entries appear at the ACK.
-TEST_P(StateCheckpointPrefillHostShardSuite, EvictionWritesBackInTheSamePlan) {
+const auto kStateCheckpointPrefillHostShardSuiteCases =
+    scheduler_test::NumberedCases<StateCheckpointPrefillHostShardSuite::ParamType>(std::array{1, 2, 4});
+
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, EvictionWritesBackInTheSamePlan, "KvShards") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     CompleteSession("s1", MakeTokens(22));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "nothing streams at publication";
+    {
+        INFO("nothing streams at publication");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 0);
+    }
 
     // Two 4-token prompts fit the 8-token chunk budget and together need 6
     // State parents (> 3 empty), evicting s1 in the same plan.
@@ -3733,33 +4225,39 @@ TEST_P(StateCheckpointPrefillHostShardSuite, EvictionWritesBackInTheSamePlan) {
     SendBootstrapped("f2");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     const WriteBackBatch& store = std::get<WriteBackBatch>(stores.front());
-    ASSERT_EQ(store.op_ids.size(), 1u);
-    EXPECT_EQ(store.source_pinned, std::vector<bool>{false});
+    REQUIRE(store.op_ids.size() == 1u);
+    CHECK(store.source_pinned == std::vector<bool>{false});
     std::map<std::uint32_t, std::int32_t> rows_by_group;
     for (const std::uint32_t group : store.group_ids[0]) {
         ++rows_by_group[group];
     }
-    EXPECT_EQ(rows_by_group, (std::map<std::uint32_t, std::int32_t>{{0, 6}, {1, 1}, {2, 1}, {3, 1}}));
+    CHECK(rows_by_group == (std::map<std::uint32_t, std::int32_t>{{0, 6}, {1, 1}, {2, 1}, {3, 1}}));
     const std::array<std::string, 4> group_names{"full", "state0", "state1", "state2"};
     std::int32_t reused = 0;
     for (std::size_t row = 0; row < store.src_pages[0].size(); ++row) {
         reused += static_cast<std::int32_t>(
             std::ranges::count(plan.pages_to_zero.at(group_names[store.group_ids[0][row]]), store.src_pages[0][row]));
     }
-    EXPECT_GE(reused, 2) << "the parents s1's checkpoints left hold fresh blocks in the same plan";
+    {
+        INFO("the parents s1's checkpoints left hold fresh blocks in the same plan");
+        CHECK(reused >= 2);
+    }
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.publication_stores.ops + stats.finish_stores.ops, 0u);
-    EXPECT_EQ(stats.eviction_stores.ops, 1u);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "published at the ACK, not before";
+    CHECK(stats.publication_stores.ops + stats.finish_stores.ops == 0u);
+    CHECK(stats.eviction_stores.ops == 1u);
+    {
+        INFO("published at the ACK, not before");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 0);
+    }
     AckWriteBacks(plan);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 9);
 }
 
 // After the write-back lands, the session resumes from the Host alone: its
 // pages, its tail and its three checkpoints load back.
-TEST_P(StateCheckpointPrefillHostShardSuite, AWrittenBackSessionResumesFromHost) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, AWrittenBackSessionResumesFromHost, "KvShards") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
@@ -3768,15 +4266,18 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AWrittenBackSessionResumesFromHost)
     Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
     SendBootstrapped("f2");
     AckWriteBacks(PlanOnce());
-    ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
+    REQUIRE(scheduler_->HostPoolCachedBlocks() == 9);
     AbortAndRetire("f1");
     AbortAndRetire("f2");
     AckWriteBacks(PlanOnce());
 
     tokens.push_back(77);
     const Resume resumed = Probe("s1-next", tokens);
-    EXPECT_EQ(resumed.prefix_tokens, 22);
-    EXPECT_EQ(resumed.load_rows, 9) << "five pages, the tail block and one checkpoint per State group";
+    CHECK(resumed.prefix_tokens == 22);
+    {
+        INFO("five pages, the tail block and one checkpoint per State group");
+        CHECK(resumed.load_rows == 9);
+    }
 }
 
 // A and B share an 8-token prompt S; B, published after A, keeps S's pages
@@ -3785,7 +4286,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AWrittenBackSessionResumesFromHost)
 // checkpoint boundaries still read: only A's own pages, tail and checkpoints go
 // to the Host, and A's next turn claims S and the checkpoint at 8 on the Device
 // and loads the rest.
-TEST_P(StateCheckpointPrefillHostShardSuite, ASharedPromptStaysOnDeviceWhileItsSessionGoesToHost) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, ASharedPromptStaysOnDeviceWhileItsSessionGoesToHost,
+                        "KvShards") {
     device_pages_ = 14;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> a = MakeTokens(22);
@@ -3800,15 +4302,18 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASharedPromptStaysOnDeviceWhileItsS
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     const WriteBackBatch& store = std::get<WriteBackBatch>(stores.front());
-    ASSERT_EQ(store.op_ids.size(), 1u);
-    EXPECT_EQ(store.src_pages[0].size(), 7u) << "three pages, the tail block and three checkpoints";
+    REQUIRE(store.op_ids.size() == 1u);
+    {
+        INFO("three pages, the tail block and three checkpoints");
+        CHECK(store.src_pages[0].size() == 7u);
+    }
     for (const std::string& hash : store.content_hashes[0]) {
-        EXPECT_NE(hash, a_pages[0]);
-        EXPECT_NE(hash, a_pages[1]);
+        CHECK(hash != a_pages[0]);
+        CHECK(hash != a_pages[1]);
         for (const std::string& b_page : b_pages) {
-            EXPECT_NE(hash, b_page);
+            CHECK(hash != b_page);
         }
     }
     AckWriteBacks(plan);
@@ -3817,49 +4322,55 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASharedPromptStaysOnDeviceWhileItsS
 
     a.push_back(77);
     const Resume resumed = Probe("a-next", a);
-    EXPECT_EQ(resumed.prefix_tokens, 22);
-    EXPECT_EQ(resumed.load_rows, 7) << "S is claimed on the Device; the rest loads";
+    CHECK(resumed.prefix_tokens == 22);
+    {
+        INFO("S is claimed on the Device; the rest loads");
+        CHECK(resumed.load_rows == 7);
+    }
 }
 
 // A Device-only clear drops what only the Device held: the session never
 // reaches the Host, and nothing resumes it.
-TEST_P(StateCheckpointPrefillHostShardSuite, ClearL1CacheDropsDeviceOnlyContent) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, ClearL1CacheDropsDeviceOnlyContent, "KvShards") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
-    ASSERT_TRUE(scheduler_->ClearL1Cache());
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0);
+    REQUIRE(scheduler_->ClearL1Cache());
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
+    CHECK(scheduler_->HostPoolCachedBlocks() == 0);
     tokens.push_back(77);
-    EXPECT_EQ(Probe("s1-next", tokens).prefix_tokens, 0);
+    CHECK(Probe("s1-next", tokens).prefix_tokens == 0);
 }
 
 // While the write-back is out, the tail's hint stays, so the ACK publishes a
 // tail the probe can still enumerate.
-TEST_P(StateCheckpointPrefillHostShardSuite, TailHintSurvivesTheWriteBackWindow) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, TailHintSurvivesTheWriteBackWindow, "KvShards") {
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
-    ASSERT_EQ(scheduler_->TailEntries(), 1u);
+    REQUIRE(scheduler_->TailEntries() == 1u);
     Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
     SendBootstrapped("f1");
     Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
     SendBootstrapped("f2");
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
-    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "no tier holds the tail now, but a store is bringing it";
+    REQUIRE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size() == 1u);
+    {
+        INFO("no tier holds the tail now, but a store is bringing it");
+        CHECK(scheduler_->TailEntries() == 1u);
+    }
     AckWriteBacks(plan);
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
     AbortAndRetire("f1");
     AbortAndRetire("f2");
     AckWriteBacks(PlanOnce());
     tokens.push_back(77);
-    EXPECT_EQ(Probe("s1-next", tokens).prefix_tokens, 22);
+    CHECK(Probe("s1-next", tokens).prefix_tokens == 22);
 }
 
 // Each plan drains what its own admissions evicted: f1's first chunk evicts
 // s1, f2's s2, and no batch after the first carries any of s1's keys.
-TEST_P(StateCheckpointPrefillHostShardSuite, NoEvictionRecordCrossesAPlan) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, NoEvictionRecordCrossesAPlan, "KvShards") {
     device_pages_ = 13;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     CompleteSession("s1", MakeTokens(22));
@@ -3890,10 +4401,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, NoEvictionRecordCrossesAPlan) {
             plan_and_ack();
             SendForwardDone(id, chunk == 2 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
         }
-        ASSERT_TRUE(plan_and_ack().remote_decode.has_value());
+        REQUIRE(plan_and_ack().remote_decode.has_value());
         SendPdSucceeded(id);
     }
-    EXPECT_EQ(rows_by_plan, (std::vector<std::pair<std::int32_t, std::int32_t>>{{5, 0}, {0, 5}}));
+    CHECK(rows_by_plan == (std::vector<std::pair<std::int32_t, std::int32_t>>{{5, 0}, {0, 5}}));
 }
 
 // h resumes at s1's checkpoint on the Device and prefills [22, 38) in two
@@ -3901,7 +4412,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, NoEvictionRecordCrossesAPlan) {
 // other room in the pool the admission reclaims it -- with its tail's KV
 // block, the request's own copy of which it keeps. Its published checkpoint
 // remains reusable and is written back as the request releases it.
-TEST_P(StateCheckpointPrefillHostShardSuite, RequestReclaimedCheckpointIsWrittenBack) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, RequestReclaimedCheckpointIsWrittenBack, "KvShards") {
     device_pages_ = 10;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.max_scheduled_tokens = 14;
@@ -3914,15 +4425,15 @@ TEST_P(StateCheckpointPrefillHostShardSuite, RequestReclaimedCheckpointIsWritten
     Submit(RequestWithTokens("h", tokens));
     SendBootstrapped("h");
     const std::vector<Chunk> chunks = RunPrefill("h", 44);
-    ASSERT_EQ(chunks.size(), 2u);
-    EXPECT_EQ(chunks[0].prefix_tokens, 22);
+    REQUIRE(chunks.size() == 2u);
+    CHECK(chunks[0].prefix_tokens == 22);
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.eviction_stores.ops, 1u);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 4);
+    CHECK(stats.eviction_stores.ops == 1u);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 4);
     // The tail's KV block and its three checkpoints.
-    EXPECT_EQ(stats.device_evictions.request_reclaim.blocks, 4u);
-    EXPECT_EQ(stats.device_evictions.request_reclaim_for_write_back, 4u);
-    EXPECT_EQ(stats.device_evictions.admission.blocks, 0u);
+    CHECK(stats.device_evictions.request_reclaim.blocks == 4u);
+    CHECK(stats.device_evictions.request_reclaim_for_write_back == 4u);
+    CHECK(stats.device_evictions.admission.blocks == 0u);
 }
 
 // A single-chunk turn: h resumes at s1's checkpoint at 22 and computes
@@ -3930,7 +4441,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, RequestReclaimedCheckpointIsWritten
 // at 27, which supersedes that checkpoint. It stays cached while the Device
 // has room, so the same prompt sent again -- a retry -- still resumes at 22,
 // on the Device.
-TEST_P(StateCheckpointPrefillHostShardSuite, AnIdenticalResendResumesAtTheSupersededInput) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, AnIdenticalResendResumesAtTheSupersededInput,
+                        "KvShards") {
     device_pages_ = 16;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> tokens = MakeTokens(22);
@@ -3939,12 +4451,15 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnIdenticalResendResumesAtTheSupers
         tokens.push_back(600 + i);
     }
     CompleteSession("h", tokens);
-    EXPECT_EQ(scheduler_->TailEntries(), 2u) << "s1's tail at 22 and h's at 27";
+    {
+        INFO("s1's tail at 22 and h's at 27");
+        CHECK(scheduler_->TailEntries() == 2u);
+    }
     const Resume resent = Probe("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 22);
-    EXPECT_EQ(resent.load_rows, 0);
+    CHECK(resent.prefix_tokens == 22);
+    CHECK(resent.load_rows == 0);
     const CacheEvictor::DeviceEvictionStats evictions = scheduler_->GetHostCacheStats().device_evictions;
-    EXPECT_EQ(evictions.admission.blocks + evictions.request_reclaim.blocks, 0u);
+    CHECK(evictions.admission.blocks + evictions.request_reclaim.blocks == 0u);
 }
 
 // o, then s1 and its next turn h, leave three of the Device's 16 parents
@@ -3955,12 +4470,12 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnIdenticalResendResumesAtTheSupers
 // Under write-back it is written back nowhere, so the same prompt as h no
 // longer resumes at 22; under write-through its finish stored it on the Host,
 // so that prompt loads it back from there.
-TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim, "KvShards") {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
     device_pages_ = 15;
     for (const auto policy :
          {SchedulerConfig::HostWritePolicy::kWriteBack, SchedulerConfig::HostWritePolicy::kWriteThrough}) {
-        SCOPED_TRACE(static_cast<int>(policy));
+        INFO(static_cast<int>(policy));
         const bool write_back = policy == SchedulerConfig::HostWritePolicy::kWriteBack;
         write_policy_ = policy;
         Reset(/*host_cache=*/true, /*decode_width=*/1);
@@ -3973,18 +4488,21 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim)
         }
         CompleteSession("h", tokens);
         // f1's admission, not h's finish, takes the marked checkpoint.
-        EXPECT_EQ(scheduler_->TailEntries(), 3u) << "o's and s1's tails at 22 and h's at 27";
+        {
+            INFO("o's and s1's tails at 22 and h's at 27");
+            CHECK(scheduler_->TailEntries() == 3u);
+        }
 
         Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
         SendBootstrapped("f1");
         const ExecutionPlan plan = PlanOnce();
-        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        REQUIRE(FindForwardBatch(plan) != nullptr);
         const HostCacheStats stats = scheduler_->GetHostCacheStats();
         // The checkpoint's tail: its KV block and three checkpoints.
-        EXPECT_EQ(stats.device_evictions.request_reclaim.blocks, 4u);
-        EXPECT_EQ(stats.device_evictions.admission.blocks, 0u);
+        CHECK(stats.device_evictions.request_reclaim.blocks == 4u);
+        CHECK(stats.device_evictions.admission.blocks == 0u);
         if (write_back) {
-            EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
+            CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
         }
         AckWriteBacks(plan);
         AbortAndRetire("f1");
@@ -3992,16 +4510,19 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim)
 
         o.push_back(77);
         const Resume o_next = Probe("o-next", o);
-        EXPECT_EQ(o_next.prefix_tokens, 22);
-        EXPECT_EQ(o_next.load_rows, 0);
+        CHECK(o_next.prefix_tokens == 22);
+        CHECK(o_next.load_rows == 0);
         std::vector<std::int32_t> next = tokens;
         next.push_back(77);
         const Resume h_next = Probe("h-next", next);
-        EXPECT_EQ(h_next.prefix_tokens, 27);
-        EXPECT_EQ(h_next.load_rows, 0);
+        CHECK(h_next.prefix_tokens == 27);
+        CHECK(h_next.load_rows == 0);
         const Resume resent = Probe("resent", tokens);
-        EXPECT_EQ(resent.prefix_tokens, write_back ? 0 : 22);
-        EXPECT_EQ(resent.load_rows, write_back ? 0 : 4) << "the tail block and one checkpoint per State group";
+        CHECK(resent.prefix_tokens == (write_back ? 0 : 22));
+        {
+            INFO("the tail block and one checkpoint per State group");
+            CHECK(resent.load_rows == (write_back ? 0 : 4));
+        }
     }
 }
 
@@ -4010,7 +4531,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim)
 // finish needs Host room, the Host drops s1's before o's older entries. f1
 // still takes the Device's copy as h's reclaim, and o and h still resume on
 // the Device, but the same prompt as h no longer resumes at 22.
-TEST_P(StateCheckpointPrefillHostShardSuite, TheHostDropsACheckpointALaterTurnExtends) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, TheHostDropsACheckpointALaterTurnExtends, "KvShards") {
     device_pages_ = 15;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
@@ -4026,26 +4547,26 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheHostDropsACheckpointALaterTurnEx
     Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
+    REQUIRE(FindForwardBatch(plan) != nullptr);
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.device_evictions.request_reclaim.blocks, 4u);
-    EXPECT_EQ(stats.device_evictions.admission.blocks, 0u);
+    CHECK(stats.device_evictions.request_reclaim.blocks == 4u);
+    CHECK(stats.device_evictions.admission.blocks == 0u);
     AckWriteBacks(plan);
     AbortAndRetire("f1");
     AckWriteBacks(PlanOnce());
 
     o.push_back(77);
     const Resume o_next = Probe("o-next", o);
-    EXPECT_EQ(o_next.prefix_tokens, 22);
-    EXPECT_EQ(o_next.load_rows, 0);
+    CHECK(o_next.prefix_tokens == 22);
+    CHECK(o_next.load_rows == 0);
     std::vector<std::int32_t> next = tokens;
     next.push_back(77);
     const Resume h_next = Probe("h-next", next);
-    EXPECT_EQ(h_next.prefix_tokens, 27);
-    EXPECT_EQ(h_next.load_rows, 0);
+    CHECK(h_next.prefix_tokens == 27);
+    CHECK(h_next.load_rows == 0);
     const Resume resent = Probe("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 0);
-    EXPECT_EQ(resent.load_rows, 0);
+    CHECK(resent.prefix_tokens == 0);
+    CHECK(resent.load_rows == 0);
 }
 
 // The tie the mark breaks: h acquires s1's checkpoint at 22 and publishes its
@@ -4058,12 +4579,13 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheHostDropsACheckpointALaterTurnEx
 // 27 on the Device. (Unmarked, the end state at 27 leaves: that turn loads
 // it back from the Host, or without one resumes at 22.) The finish's own
 // store lands first: it pins the end state until then.
-TEST_F(StateCheckpointPrefillHostSuite, TheEndStateOutlivesTheInputItSupersedesUnderWriteThrough) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointPrefillHostSuite>,
+                 "StateCheckpointPrefillHostSuite.TheEndStateOutlivesTheInputItSupersedesUnderWriteThrough") {
     device_pages_ = 12;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
     for (const auto& [host_cache, shards] :
          {std::pair{true, 1}, std::pair{false, 1}, std::pair{true, 2}, std::pair{false, 2}}) {
-        SCOPED_TRACE(testing::Message() << "host " << host_cache << ", KV shards " << shards);
+        INFO("host " << host_cache << ", KV shards " << shards);
         kv_shard_count_ = shards;
         Reset(host_cache, /*decode_width=*/1);
         std::vector<std::int32_t> tokens = MakeTokens(22);
@@ -4077,19 +4599,19 @@ TEST_F(StateCheckpointPrefillHostSuite, TheEndStateOutlivesTheInputItSupersedesU
         Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
         SendBootstrapped("f1");
         const ExecutionPlan plan = PlanOnce();
-        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        REQUIRE(FindForwardBatch(plan) != nullptr);
         const CacheEvictor::DeviceEvictionStats evictions = scheduler_->GetHostCacheStats().device_evictions;
         // The input's tail: its KV block and three checkpoints.
-        EXPECT_EQ(evictions.request_reclaim.blocks, 4u);
-        EXPECT_EQ(evictions.admission.blocks, 0u);
+        CHECK(evictions.request_reclaim.blocks == 4u);
+        CHECK(evictions.admission.blocks == 0u);
         AckWriteBacks(plan);
         AbortAndRetire("f1");
         AckWriteBacks(PlanOnce());
 
         tokens.push_back(77);
         const Resume next = Probe("h-next", tokens);
-        EXPECT_EQ(next.prefix_tokens, 27);
-        EXPECT_EQ(next.load_rows, 0);
+        CHECK(next.prefix_tokens == 27);
+        CHECK(next.load_rows == 0);
     }
 }
 
@@ -4113,7 +4635,8 @@ TEST_F(StateCheckpointPrefillHostSuite, TheEndStateOutlivesTheInputItSupersedesU
 // any cache: a prompt that leaves s1 there loads it back from the Host. Plain
 // LRU and the default checkpoint retention agree: h's two tails are one
 // request's checkpoints, so neither ages the other.
-TEST_F(StateCheckpointFusedHostSuite, TheFusedRoleMarksTheInputAheadOfBothTailsOfTheTurn) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointFusedHostSuite>,
+                 "StateCheckpointFusedHostSuite.TheFusedRoleMarksTheInputAheadOfBothTailsOfTheTurn") {
     device_pages_ = 17;
     for (const std::optional<std::int64_t> retention :
          {std::optional<std::int64_t>{0}, std::optional<std::int64_t>{}}) {
@@ -4122,9 +4645,8 @@ TEST_F(StateCheckpointFusedHostSuite, TheFusedRoleMarksTheInputAheadOfBothTailsO
                                                  std::pair{SchedulerConfig::HostWritePolicy::kWriteThrough, false},
                                                  std::pair{SchedulerConfig::HostWritePolicy::kWriteBack, true}}) {
             for (const bool as_generated : {true, false}) {
-                SCOPED_TRACE(testing::Message()
-                             << "retention " << retention.value_or(-1) << ", policy " << static_cast<int>(policy)
-                             << ", host " << host_cache << ", reply as generated " << as_generated);
+                INFO("retention " << retention.value_or(-1) << ", policy " << static_cast<int>(policy) << ", host "
+                                  << host_cache << ", reply as generated " << as_generated);
                 write_policy_ = policy;
                 Reset(host_cache, /*decode_width=*/1);
                 const std::vector<std::int32_t> s1 = MakeTokens(22);
@@ -4138,8 +4660,14 @@ TEST_F(StateCheckpointFusedHostSuite, TheFusedRoleMarksTheInputAheadOfBothTailsO
                 for (const auto& [id, tokens] : {std::pair{"s1", s1}, std::pair{"h", h}}) {
                     Submit(RequestWithTokens(id, tokens));
                     const std::vector<Chunk> chunks = RunPrefill(id, static_cast<std::int32_t>(tokens.size()));
-                    ASSERT_FALSE(chunks.empty()) << id;
-                    EXPECT_EQ(chunks[0].prefix_tokens, std::string{id} == "h" ? (as_generated ? 23 : 22) : 0) << id;
+                    {
+                        INFO(id);
+                        REQUIRE_FALSE(chunks.empty());
+                    }
+                    {
+                        INFO(id);
+                        CHECK(chunks[0].prefix_tokens == (std::string{id} == "h" ? (as_generated ? 23 : 22) : 0));
+                    }
                     AckWriteBacks(PlanOnce());
                     SendForwardDone(id, {901});
                     SendFinish(id);
@@ -4148,17 +4676,17 @@ TEST_F(StateCheckpointFusedHostSuite, TheFusedRoleMarksTheInputAheadOfBothTailsO
 
                 Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
                 const ExecutionPlan plan = PlanOnce();
-                ASSERT_NE(FindForwardBatch(plan), nullptr);
+                REQUIRE(FindForwardBatch(plan) != nullptr);
                 // Each tail leaves with its KV block and three checkpoints: the
                 // input as h's reclaim, s1's other tail as an admission victim.
                 const HostCacheStats stats = scheduler_->GetHostCacheStats();
-                EXPECT_EQ(stats.device_evictions.request_reclaim.blocks, 4u);
-                EXPECT_EQ(stats.device_evictions.admission.blocks, 4u);
+                CHECK(stats.device_evictions.request_reclaim.blocks == 4u);
+                CHECK(stats.device_evictions.admission.blocks == 4u);
                 std::uint64_t written_back = 0;
                 for (const std::uint64_t blocks : stats.eviction_stores.blocks) {
                     written_back += blocks;
                 }
-                EXPECT_EQ(written_back, policy == SchedulerConfig::HostWritePolicy::kWriteBack ? 4u : 0u);
+                CHECK(written_back == (policy == SchedulerConfig::HostWritePolicy::kWriteBack ? 4u : 0u));
                 AckWriteBacks(plan);
                 AbortAndRetire("f1");
                 AckWriteBacks(PlanOnce());
@@ -4167,20 +4695,23 @@ TEST_F(StateCheckpointFusedHostSuite, TheFusedRoleMarksTheInputAheadOfBothTailsO
                 next.push_back(900);
                 next.push_back(77);
                 const Resume resumed = Probe("h-next", next);
-                EXPECT_EQ(resumed.prefix_tokens, 29);
-                EXPECT_EQ(resumed.load_rows, 0);
+                CHECK(resumed.prefix_tokens == 29);
+                CHECK(resumed.load_rows == 0);
                 std::vector<std::int32_t> branch = h;
                 branch.push_back(555);
                 const Resume branched = Probe("branch", branch);
-                EXPECT_EQ(branched.prefix_tokens, 28);
-                EXPECT_EQ(branched.load_rows, 0);
+                CHECK(branched.prefix_tokens == 28);
+                CHECK(branched.load_rows == 0);
                 if (policy == SchedulerConfig::HostWritePolicy::kWriteBack) {
                     std::vector<std::int32_t> other = s1;
                     other.push_back(as_generated ? 555 : 900);
                     other.push_back(77);
                     const Resume left = Probe("other", other);
-                    EXPECT_EQ(left.prefix_tokens, as_generated ? 22 : 23);
-                    EXPECT_EQ(left.load_rows, 4) << "the tail block and three checkpoints";
+                    CHECK(left.prefix_tokens == (as_generated ? 22 : 23));
+                    {
+                        INFO("the tail block and three checkpoints");
+                        CHECK(left.load_rows == 4);
+                    }
                 }
             }
         }
@@ -4199,7 +4730,8 @@ TEST_F(StateCheckpointFusedHostSuite, TheFusedRoleMarksTheInputAheadOfBothTailsO
 // generated, resumes at 28 on the Device. (Unmarked, the input ranks level
 // with h's prompt end, and both leave as admission victims: that turn starts
 // over.)
-TEST_F(StateCheckpointFusedHostSuite, AFinishThatPublishesNoEndStateStillMarksTheInput) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointFusedHostSuite>,
+                 "StateCheckpointFusedHostSuite.AFinishThatPublishesNoEndStateStillMarksTheInput") {
     device_pages_ = 14;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
     in_forward_ = true;
@@ -4217,21 +4749,33 @@ TEST_F(StateCheckpointFusedHostSuite, AFinishThatPublishesNoEndStateStillMarksTh
     for (const auto& [id, tokens] : {std::pair{"s1", s1}, std::pair{"h", h}}) {
         Submit(RequestWithTokens(id, tokens));
         const std::vector<Chunk> chunks = RunPrefill(id, static_cast<std::int32_t>(tokens.size()));
-        ASSERT_FALSE(chunks.empty()) << id;
-        EXPECT_EQ(chunks[0].prefix_tokens, std::string{id} == "h" ? 22 : 0) << id;
+        {
+            INFO(id);
+            REQUIRE_FALSE(chunks.empty());
+        }
+        {
+            INFO(id);
+            CHECK(chunks[0].prefix_tokens == (std::string{id} == "h" ? 22 : 0));
+        }
         AckWriteBacks(PlanOnce());
         SendForwardDone(id, {901});
         SendFinish(id);
         AckWriteBacks(PlanOnce());
     }
-    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "s1's prompt end only";
+    {
+        INFO("s1's prompt end only");
+        CHECK(scheduler_->TailEntries() == 1u);
+    }
 
     Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
+    REQUIRE(FindForwardBatch(plan) != nullptr);
     const CacheEvictor::DeviceEvictionStats evictions = scheduler_->GetHostCacheStats().device_evictions;
-    EXPECT_EQ(evictions.request_reclaim.blocks, 4u) << "the input: its KV block and three checkpoints";
-    EXPECT_EQ(evictions.admission.blocks, 0u);
+    {
+        INFO("the input: its KV block and three checkpoints");
+        CHECK(evictions.request_reclaim.blocks == 4u);
+    }
+    CHECK(evictions.admission.blocks == 0u);
     AckWriteBacks(plan);
     AbortAndRetire("f1");
     AckWriteBacks(PlanOnce());
@@ -4240,19 +4784,19 @@ TEST_F(StateCheckpointFusedHostSuite, AFinishThatPublishesNoEndStateStillMarksTh
     next.push_back(900);
     next.push_back(77);
     const Resume resumed = Probe("h-next", next);
-    EXPECT_EQ(resumed.prefix_tokens, 28);
-    EXPECT_EQ(resumed.load_rows, 0);
+    CHECK(resumed.prefix_tokens == 28);
+    CHECK(resumed.load_rows == 0);
 }
 
 // Only an admission's eviction counts a superseded input as the reclaim of
 // the request that superseded it: a clear counts it as flushed, as every
 // other entry -- s1's five pages and the tail block at 22, h's page at 20
 // and the tail block at 27, and the two tails' checkpoints.
-TEST_P(StateCheckpointPrefillHostShardSuite, AClearFlushesTheSupersededInputLikeAnyEntry) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, AClearFlushesTheSupersededInputLikeAnyEntry, "KvShards") {
     device_pages_ = 16;
     for (const auto policy :
          {SchedulerConfig::HostWritePolicy::kWriteBack, SchedulerConfig::HostWritePolicy::kWriteThrough}) {
-        SCOPED_TRACE(static_cast<int>(policy));
+        INFO(static_cast<int>(policy));
         write_policy_ = policy;
         Reset(/*host_cache=*/true, /*decode_width=*/1);
         std::vector<std::int32_t> tokens = MakeTokens(22);
@@ -4262,10 +4806,13 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AClearFlushesTheSupersededInputLike
         }
         CompleteSession("h", tokens);
         AckWriteBacks(PlanOnce());
-        ASSERT_TRUE(scheduler_->ClearL1Cache());
+        REQUIRE(scheduler_->ClearL1Cache());
         const CacheEvictor::DeviceEvictionStats evictions = scheduler_->GetHostCacheStats().device_evictions;
-        EXPECT_EQ(evictions.flush.blocks, 14u) << "eight KV blocks and two tails' three checkpoints";
-        EXPECT_EQ(evictions.request_reclaim.blocks, 0u);
+        {
+            INFO("eight KV blocks and two tails' three checkpoints");
+            CHECK(evictions.flush.blocks == 14u);
+        }
+        CHECK(evictions.request_reclaim.blocks == 0u);
     }
 }
 
@@ -4274,7 +4821,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AClearFlushesTheSupersededInputLike
 // o, chosen next, makes the room alone. The plan keeps only the victims it
 // needs, so the checkpoint stays: o is written back whole, nothing is
 // dropped, and the same prompt as h still resumes at 22 on the Device.
-TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputStaysWhenTheNextVictimMakesTheRoomAlone) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, TheSupersededInputStaysWhenTheNextVictimMakesTheRoomAlone,
+                        "KvShards") {
     device_pages_ = 15;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.max_scheduled_tokens = 28;
@@ -4291,30 +4839,33 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputStaysWhenTheNextV
     Submit(RequestWithTokens("f1", MakeTokens(28, 1000)));
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
+    REQUIRE(FindForwardBatch(plan) != nullptr);
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     std::map<std::uint32_t, std::int32_t> rows_by_group;
     for (const std::uint32_t group : std::get<WriteBackBatch>(stores.front()).group_ids[0]) {
         ++rows_by_group[group];
     }
-    EXPECT_EQ(rows_by_group, (std::map<std::uint32_t, std::int32_t>{{0, 6}, {1, 1}, {2, 1}, {3, 1}}));
+    CHECK(rows_by_group == (std::map<std::uint32_t, std::int32_t>{{0, 6}, {1, 1}, {2, 1}, {3, 1}}));
     // The admission's evictions: o's five pages and tail block, and its three
     // checkpoints.
     const CacheEvictor::DeviceEvictionStats evictions = scheduler_->GetHostCacheStats().device_evictions;
-    EXPECT_EQ(evictions.admission.blocks, 9u);
-    EXPECT_EQ(evictions.request_reclaim.blocks, 0u);
+    CHECK(evictions.admission.blocks == 9u);
+    CHECK(evictions.request_reclaim.blocks == 0u);
     AckWriteBacks(plan);
     AbortAndRetire("f1");
     AckWriteBacks(PlanOnce());
 
     const Resume resent = Probe("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 22);
-    EXPECT_EQ(resent.load_rows, 0);
+    CHECK(resent.prefix_tokens == 22);
+    CHECK(resent.load_rows == 0);
     o.push_back(77);
     const Resume o_next = Probe("o-next", o);
-    EXPECT_EQ(o_next.prefix_tokens, 22);
-    EXPECT_EQ(o_next.load_rows, 9) << "five pages, the tail block and one checkpoint per State group";
+    CHECK(o_next.prefix_tokens == 22);
+    {
+        INFO("five pages, the tail block and one checkpoint per State group");
+        CHECK(o_next.load_rows == 9);
+    }
 }
 
 // A single-chunk turn on a full Device: h resumes at s1's checkpoint at 22,
@@ -4325,7 +4876,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputStaysWhenTheNextV
 // written back without it. The climb from 27 stops below s1's five pages,
 // which the checkpoint at 22 still hangs under while the plan is chosen, so
 // they stay on the Device: h's next turn resumes on them and loads the rest.
-TEST_F(StateCheckpointPrefillHostSuite, TheSupersededInputOfASingleChunkTurnIsDroppedWhenEvicted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointPrefillHostSuite>,
+                 "StateCheckpointPrefillHostSuite.TheSupersededInputOfASingleChunkTurnIsDroppedWhenEvicted") {
     // h's 27 tokens: the startup bound charges a tail handover and the
     // copy-in blocks beside it.
     device_pages_ = 10;
@@ -4338,31 +4890,39 @@ TEST_F(StateCheckpointPrefillHostSuite, TheSupersededInputOfASingleChunkTurnIsDr
         tokens.push_back(600 + i);
     }
     CompleteSession("h", tokens);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 0u);
-    EXPECT_EQ(scheduler_->TailEntries(), 2u);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks == 0u);
+    CHECK(scheduler_->TailEntries() == 2u);
 
     Submit(RequestWithTokens("f1", MakeTokens(32, 1000)));
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     const WriteBackBatch& store = std::get<WriteBackBatch>(stores.front());
     std::map<std::uint32_t, std::int32_t> rows_by_group;
     for (const std::uint32_t group : store.group_ids[0]) {
         ++rows_by_group[group];
     }
-    EXPECT_EQ(rows_by_group, (std::map<std::uint32_t, std::int32_t>{{0, 2}, {1, 1}, {2, 1}, {3, 1}}));
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 4u)
-        << "the checkpoint's tail: its KV block and three checkpoints";
+    CHECK(rows_by_group == (std::map<std::uint32_t, std::int32_t>{{0, 2}, {1, 1}, {2, 1}, {3, 1}}));
+    {
+        INFO("the checkpoint's tail: its KV block and three checkpoints");
+        CHECK(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks == 4u);
+    }
     AckWriteBacks(plan);
-    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "only h's tail at 27";
+    {
+        INFO("only h's tail at 27");
+        CHECK(scheduler_->TailEntries() == 1u);
+    }
     AbortAndRetire("f1");
     AckWriteBacks(PlanOnce());
 
     tokens.push_back(77);
     const Resume next = Probe("h-next", tokens);
-    EXPECT_EQ(next.prefix_tokens, 27);
-    EXPECT_EQ(next.load_rows, 5) << "h's page at 20, its tail block and one checkpoint per State group";
+    CHECK(next.prefix_tokens == 27);
+    {
+        INFO("h's page at 20, its tail block and one checkpoint per State group");
+        CHECK(next.load_rows == 5);
+    }
 }
 
 // A two-chunk turn: h resumes at s1's checkpoint at 22 and prefills
@@ -4372,7 +4932,8 @@ TEST_F(StateCheckpointPrefillHostSuite, TheSupersededInputOfASingleChunkTurnIsDr
 // checkpoint goes first, with its tail's KV block, and is enough. Nothing is
 // written back, and a prompt that leaves h's turn after s1's 22 tokens finds
 // no checkpoint to resume at any more.
-TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputOfATwoChunkTurnIsMarkedAtItsFinish) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, TheSupersededInputOfATwoChunkTurnIsMarkedAtItsFinish,
+                        "KvShards") {
     device_pages_ = 11;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     const std::vector<std::int32_t> s1 = MakeTokens(22);
@@ -4384,29 +4945,40 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputOfATwoChunkTurnIs
     Submit(RequestWithTokens("h", tokens));
     SendBootstrapped("h");
     const std::vector<Chunk> chunks = RunPrefill("h", 38);
-    ASSERT_EQ(chunks.size(), 2u);
-    EXPECT_EQ(chunks[0].prefix_tokens, 22);
+    REQUIRE(chunks.size() == 2u);
+    CHECK(chunks[0].prefix_tokens == 22);
     const ExecutionPlan handoff = PlanOnce();
-    ASSERT_TRUE(handoff.remote_decode.has_value());
+    REQUIRE(handoff.remote_decode.has_value());
     AckWriteBacks(handoff);
     SendPdSucceeded("h");
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 0u) << "nothing needed its room";
-    EXPECT_EQ(scheduler_->TailEntries(), 2u) << "s1's tail at 22 and h's at 38";
+    {
+        INFO("nothing needed its room");
+        CHECK(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks == 0u);
+    }
+    {
+        INFO("s1's tail at 22 and h's at 38");
+        CHECK(scheduler_->TailEntries() == 2u);
+    }
 
     Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 4u)
-        << "the checkpoint's tail: its KV block and three checkpoints";
-    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "only h's tail at 38";
+    REQUIRE(FindForwardBatch(plan) != nullptr);
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
+    {
+        INFO("the checkpoint's tail: its KV block and three checkpoints");
+        CHECK(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks == 4u);
+    }
+    {
+        INFO("only h's tail at 38");
+        CHECK(scheduler_->TailEntries() == 1u);
+    }
     AckWriteBacks(plan);
     AbortAndRetire("f1");
     AckWriteBacks(PlanOnce());
     std::vector<std::int32_t> other = s1;
     other.push_back(77);
-    EXPECT_EQ(Probe("other", other).prefix_tokens, 0);
+    CHECK(Probe("other", other).prefix_tokens == 0);
 }
 
 // As in TheSupersededInputIsTheFirstVictim, h's finish marks s1's
@@ -4419,11 +4991,12 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputOfATwoChunkTurnIs
 // finished resend's first chunk is cut at the junction 24, where h's page at
 // 20 ends, and the checkpoint it publishes there -- whose room evicts o --
 // is no tail and stays.)
-TEST_F(StateCheckpointPrefillHostSuite, AHitUnmarksTheSupersededInputUntilTheHitterFinishes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointPrefillHostSuite>,
+                 "StateCheckpointPrefillHostSuite.AHitUnmarksTheSupersededInputUntilTheHitterFinishes") {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
     device_pages_ = 17;
     for (const bool resend_finishes : {false, true}) {
-        SCOPED_TRACE(resend_finishes);
+        INFO(resend_finishes);
         Reset(/*host_cache=*/true, /*decode_width=*/1);
         CompleteSession("o", MakeTokens(22, 3000));
         std::vector<std::int32_t> tokens = MakeTokens(22);
@@ -4436,15 +5009,15 @@ TEST_F(StateCheckpointPrefillHostSuite, AHitUnmarksTheSupersededInputUntilTheHit
             Submit(RequestWithTokens("resent", tokens));
             SendBootstrapped("resent");
             const std::vector<Chunk> chunks = RunPrefill("resent", 27);
-            ASSERT_EQ(chunks.size(), 2u);
-            EXPECT_EQ(chunks[0].prefix_tokens, 22);
-            EXPECT_EQ(chunks[1].prefix_tokens, 24);
+            REQUIRE(chunks.size() == 2u);
+            CHECK(chunks[0].prefix_tokens == 22);
+            CHECK(chunks[1].prefix_tokens == 24);
             const ExecutionPlan handoff = PlanOnce();
-            ASSERT_TRUE(handoff.remote_decode.has_value());
+            REQUIRE(handoff.remote_decode.has_value());
             AckWriteBacks(handoff);
             SendPdSucceeded("resent");
         } else {
-            EXPECT_EQ(Probe("resent", tokens).prefix_tokens, 22);
+            CHECK(Probe("resent", tokens).prefix_tokens == 22);
         }
         const HostCacheStats before = scheduler_->GetHostCacheStats();
 
@@ -4453,34 +5026,34 @@ TEST_F(StateCheckpointPrefillHostSuite, AHitUnmarksTheSupersededInputUntilTheHit
         Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
         SendBootstrapped("f2");
         const ExecutionPlan plan = PlanOnce();
-        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        REQUIRE(FindForwardBatch(plan) != nullptr);
         const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
         const HostCacheStats stats = scheduler_->GetHostCacheStats();
         if (resend_finishes) {
-            EXPECT_TRUE(stores.empty());
+            CHECK(stores.empty());
             const CacheEvictor::DeviceEvictionStats& now = stats.device_evictions;
             const CacheEvictor::DeviceEvictionStats& then = before.device_evictions;
-            EXPECT_EQ(now.admission.blocks, then.admission.blocks);
+            CHECK(now.admission.blocks == then.admission.blocks);
             // The checkpoint's tail, its KV block and three checkpoints, and
             // nothing before.
-            EXPECT_EQ(then.request_reclaim.blocks, 0u);
-            EXPECT_EQ(now.request_reclaim.blocks - then.request_reclaim.blocks, 4u);
+            CHECK(then.request_reclaim.blocks == 0u);
+            CHECK(now.request_reclaim.blocks - then.request_reclaim.blocks == 4u);
         } else {
-            ASSERT_EQ(stores.size(), 1u);
+            REQUIRE(stores.size() == 1u);
             std::map<std::uint32_t, std::int32_t> rows_by_group;
             for (const std::uint32_t group : std::get<WriteBackBatch>(stores.front()).group_ids[0]) {
                 ++rows_by_group[group];
             }
-            EXPECT_EQ(rows_by_group, (std::map<std::uint32_t, std::int32_t>{{0, 6}, {1, 1}, {2, 1}, {3, 1}}));
-            EXPECT_EQ(stats.device_evictions.request_reclaim.blocks, 0u);
+            CHECK(rows_by_group == (std::map<std::uint32_t, std::int32_t>{{0, 6}, {1, 1}, {2, 1}, {3, 1}}));
+            CHECK(stats.device_evictions.request_reclaim.blocks == 0u);
         }
         AckWriteBacks(plan);
         AbortAndRetire("f1");
         AbortAndRetire("f2");
         AckWriteBacks(PlanOnce());
         const Resume again = Probe("again", tokens);
-        EXPECT_EQ(again.prefix_tokens, resend_finishes ? 24 : 22);
-        EXPECT_EQ(again.load_rows, 0);
+        CHECK(again.prefix_tokens == (resend_finishes ? 24 : 22));
+        CHECK(again.load_rows == 0);
     }
 }
 
@@ -4489,7 +5062,8 @@ TEST_F(StateCheckpointPrefillHostSuite, AHitUnmarksTheSupersededInputUntilTheHit
 // resumed from stays an ordinary cache entry. When f1 needs the room, s1's
 // whole chain, the checkpoint included, is written back, and the turn tried
 // again resumes there from the Host.
-TEST_F(StateCheckpointPrefillHostSuite, AFailedTransferMarksNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointPrefillHostSuite>,
+                 "StateCheckpointPrefillHostSuite.AFailedTransferMarksNothing") {
     // h's 27 tokens: the startup bound charges a tail handover and the
     // copy-in blocks beside it.
     device_pages_ = 10;
@@ -4505,7 +5079,7 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedTransferMarksNothing) {
     SendBootstrapped("h");
     RunPrefill("h", 27);
     const ExecutionPlan handoff = PlanOnce();
-    ASSERT_TRUE(handoff.remote_decode.has_value());
+    REQUIRE(handoff.remote_decode.has_value());
     AckWriteBacks(handoff);
     ExecutionEvent failed;
     failed.With(pd::FailedEvent{"h"});
@@ -4516,19 +5090,22 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedTransferMarksNothing) {
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     std::map<std::uint32_t, std::int32_t> rows_by_group;
     for (const std::uint32_t group : std::get<WriteBackBatch>(stores.front()).group_ids[0]) {
         ++rows_by_group[group];
     }
-    EXPECT_EQ(rows_by_group, (std::map<std::uint32_t, std::int32_t>{{0, 6}, {1, 1}, {2, 1}, {3, 1}}));
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 0u);
+    CHECK(rows_by_group == (std::map<std::uint32_t, std::int32_t>{{0, 6}, {1, 1}, {2, 1}, {3, 1}}));
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks == 0u);
     AckWriteBacks(plan);
     AbortAndRetire("f1");
     AckWriteBacks(PlanOnce());
     const Resume again = Probe("h-again", tokens);
-    EXPECT_EQ(again.prefix_tokens, 22);
-    EXPECT_EQ(again.load_rows, 9) << "five pages, the tail block and one checkpoint per State group";
+    CHECK(again.prefix_tokens == 22);
+    {
+        INFO("five pages, the tail block and one checkpoint per State group");
+        CHECK(again.load_rows == 9);
+    }
 }
 
 // h and g, two next turns of s1, both resume at its checkpoint at 22, g
@@ -4544,7 +5121,8 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedTransferMarksNothing) {
 // while g's input is unmarked, and the checkpoint at 22 as well, as g's
 // reclaim, once g finished -- the same prompt as g then loads it back from
 // the Host, or without one starts over.
-TEST_P(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersInputUnmarked) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersInputUnmarked,
+                        "KvShards") {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
     device_pages_ = 14;
     host_pages_ = 32;  // Keep Host LRU pressure out of this Device input-lifetime test.
@@ -4552,8 +5130,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersI
                                              std::pair{SchedulerConfig::HostWritePolicy::kWriteThrough, true},
                                              std::pair{SchedulerConfig::HostWritePolicy::kWriteThrough, false}}) {
         for (const bool g_finishes : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "policy " << static_cast<int>(policy) << ", host " << host_cache
-                                            << ", g finishes " << g_finishes);
+            INFO("policy " << static_cast<int>(policy) << ", host " << host_cache << ", g finishes " << g_finishes);
             write_policy_ = policy;
             const bool write_back = policy == SchedulerConfig::HostWritePolicy::kWriteBack;
             Reset(host_cache, /*decode_width=*/1);
@@ -4571,10 +5148,19 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersI
                 Submit(RequestWithTokens(id, tokens));
                 SendBootstrapped(id);
                 const std::vector<Chunk> chunks = RunPrefill(id, 27);
-                ASSERT_EQ(chunks.size(), 1u) << id;
-                EXPECT_EQ(chunks[0].prefix_tokens, 22) << id;
+                {
+                    INFO(id);
+                    REQUIRE(chunks.size() == 1u);
+                }
+                {
+                    INFO(id);
+                    CHECK(chunks[0].prefix_tokens == 22);
+                }
                 const ExecutionPlan handoff = PlanOnce();
-                ASSERT_TRUE(handoff.remote_decode.has_value()) << id;
+                {
+                    INFO(id);
+                    REQUIRE(handoff.remote_decode.has_value());
+                }
                 AckWriteBacks(handoff);
             }
             SendPdSucceeded("h");
@@ -4593,26 +5179,32 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersI
             Submit(RequestWithTokens("f1", MakeTokens(36, 1000)));
             SendBootstrapped("f1");
             const ExecutionPlan plan = PlanOnce();
-            ASSERT_NE(FindForwardBatch(plan), nullptr);
+            REQUIRE(FindForwardBatch(plan) != nullptr);
             const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-            ASSERT_EQ(stores.size(), write_back ? 1u : 0u);
+            REQUIRE(stores.size() == (write_back ? 1u : 0u));
             const std::uint64_t reclaimed = scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks;
-            EXPECT_EQ(reclaimed, g_finishes ? 4u : 0u) << "the tail's KV block and three checkpoints";
+            {
+                INFO("the tail's KV block and three checkpoints");
+                CHECK(reclaimed == (g_finishes ? 4u : 0u));
+            }
             if (write_back && !g_finishes) {
                 std::map<std::uint32_t, std::int32_t> rows_by_group;
                 for (const std::uint32_t group : std::get<WriteBackBatch>(stores.front()).group_ids[0]) {
                     ++rows_by_group[group];
                 }
-                EXPECT_EQ(rows_by_group, (std::map<std::uint32_t, std::int32_t>{{0, 2}, {1, 1}, {2, 1}, {3, 1}}));
+                CHECK(rows_by_group == (std::map<std::uint32_t, std::int32_t>{{0, 2}, {1, 1}, {2, 1}, {3, 1}}));
             }
             AckWriteBacks(plan);
             AbortAndRetire("f1");
             AckWriteBacks(PlanOnce());
-            EXPECT_EQ(scheduler_->GetHostCacheStats().host_evictions.lru.blocks, 0u);
+            CHECK(scheduler_->GetHostCacheStats().host_evictions.lru.blocks == 0u);
             const Resume again = Probe("g-again", g);
             const bool from_host = g_finishes && !write_back && host_cache;
-            EXPECT_EQ(again.prefix_tokens, g_finishes && !from_host ? 0 : 22);
-            EXPECT_EQ(again.load_rows, from_host ? 4 : 0) << "the tail block and one checkpoint per State group";
+            CHECK(again.prefix_tokens == (g_finishes && !from_host ? 0 : 22));
+            {
+                INFO("the tail block and one checkpoint per State group");
+                CHECK(again.load_rows == (from_host ? 4 : 0));
+            }
         }
     }
 }
@@ -4628,14 +5220,15 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersI
 // resumes at 22 on the Device. o's next turn loads its checkpoints back from
 // the Host (its whole session under write-back), or without one starts over.
 // (Marked, the checkpoint at 22 would leave first, as h's reclaim.)
-TEST_P(StateCheckpointPrefillHostShardSuite, AnOlderPublicationLeavesALaterHittersInputUnmarked) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, AnOlderPublicationLeavesALaterHittersInputUnmarked,
+                        "KvShards") {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
     device_pages_ = 24;
     host_pages_ = 40;
     for (const auto& [policy, host_cache] : {std::pair{SchedulerConfig::HostWritePolicy::kWriteBack, true},
                                              std::pair{SchedulerConfig::HostWritePolicy::kWriteThrough, true},
                                              std::pair{SchedulerConfig::HostWritePolicy::kWriteThrough, false}}) {
-        SCOPED_TRACE(testing::Message() << "policy " << static_cast<int>(policy) << ", host " << host_cache);
+        INFO("policy " << static_cast<int>(policy) << ", host " << host_cache);
         write_policy_ = policy;
         const bool write_back = policy == SchedulerConfig::HostWritePolicy::kWriteBack;
         Reset(host_cache, /*decode_width=*/1);
@@ -4657,10 +5250,19 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnOlderPublicationLeavesALaterHitte
             Submit(RequestWithTokens(id, tokens));
             SendBootstrapped(id);
             const std::vector<Chunk> chunks = RunPrefill(id, static_cast<std::int32_t>(tokens.size()));
-            ASSERT_FALSE(chunks.empty()) << id;
-            EXPECT_EQ(chunks[0].prefix_tokens, std::string{id} == "x" ? 0 : 22) << id;
+            {
+                INFO(id);
+                REQUIRE_FALSE(chunks.empty());
+            }
+            {
+                INFO(id);
+                CHECK(chunks[0].prefix_tokens == (std::string{id} == "x" ? 0 : 22));
+            }
             const ExecutionPlan handoff = PlanOnce();
-            ASSERT_TRUE(handoff.remote_decode.has_value()) << id;
+            {
+                INFO(id);
+                REQUIRE(handoff.remote_decode.has_value());
+            }
             AckWriteBacks(handoff);
         }
         SendPdSucceeded("x");
@@ -4674,22 +5276,22 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnOlderPublicationLeavesALaterHitte
 
         Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
         SendBootstrapped("f1");
-        ASSERT_EQ(RunPrefill("f1", 22).size(), 3u);
+        REQUIRE(RunPrefill("f1", 22).size() == 3u);
         // o's tail: its KV block and three checkpoints, and under write-back
         // the rest of o's segment, its five pages.
         const CacheEvictor::DeviceEvictionStats evictions = scheduler_->GetHostCacheStats().device_evictions;
-        EXPECT_EQ(evictions.admission.blocks, write_back ? 9u : 4u);
-        EXPECT_EQ(evictions.request_reclaim.blocks, 0u);
+        CHECK(evictions.admission.blocks == (write_back ? 9u : 4u));
+        CHECK(evictions.request_reclaim.blocks == 0u);
         AckWriteBacks(PlanOnce());
         AbortAndRetire("f1");
         AckWriteBacks(PlanOnce());
         const Resume again = Probe("g-again", g);
-        EXPECT_EQ(again.prefix_tokens, 22);
-        EXPECT_EQ(again.load_rows, 0);
+        CHECK(again.prefix_tokens == 22);
+        CHECK(again.load_rows == 0);
         o.push_back(77);
         const Resume o_next = Probe("o-next", o);
-        EXPECT_EQ(o_next.prefix_tokens, host_cache ? 22 : 0);
-        EXPECT_EQ(o_next.load_rows, write_back ? 9 : host_cache ? 4 : 0);
+        CHECK(o_next.prefix_tokens == (host_cache ? 22 : 0));
+        CHECK(o_next.load_rows == (write_back ? 9 : host_cache ? 4 : 0));
     }
 }
 
@@ -4703,7 +5305,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnOlderPublicationLeavesALaterHitte
 // Device. (Dated as a later request's hit, the input would stay unmarked and
 // outrank h's tails: f1 would evict two older tails instead, h's end state
 // among them, and that turn would load its checkpoints back from the Host.)
-TEST_F(StateCheckpointPrefillHostSuite, ARestoredInputIsStillMarkedByItsOwnFinish) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointPrefillHostSuite>,
+                 "StateCheckpointPrefillHostSuite.ARestoredInputIsStillMarkedByItsOwnFinish") {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
     device_pages_ = 15;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
@@ -4713,7 +5316,7 @@ TEST_F(StateCheckpointPrefillHostSuite, ARestoredInputIsStillMarkedByItsOwnFinis
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     const std::vector<std::int32_t> s1 = MakeTokens(22);
     Submit(RequestWithTokens("s1", s1));
-    ASSERT_EQ(RunPrefill("s1", 22).size(), 3u);  // plans 1-3
+    REQUIRE(RunPrefill("s1", 22).size() == 3u);  // plans 1-3
     AckWriteBacks(PlanOnce());                   // plan 4: the first decode
     SendForwardDone("s1", {901});
     SendFinish("s1");
@@ -4726,27 +5329,30 @@ TEST_F(StateCheckpointPrefillHostSuite, ARestoredInputIsStillMarkedByItsOwnFinis
     Submit(RequestWithTokens("h", h));
     const ExecutionPlan first = PlanOnce();  // plan 6
     const ForwardBatch* chunk = FindForwardBatch(first);
-    ASSERT_NE(chunk, nullptr);
-    EXPECT_EQ(chunk->extend_prefix_lens, std::vector<std::int32_t>{23});
+    REQUIRE(chunk != nullptr);
+    CHECK(chunk->extend_prefix_lens == std::vector<std::int32_t>{23});
     AckWriteBacks(first);
     SendForwardDone("h");
 
     Submit(RequestWithTokens("f0", MakeTokens(30, 1000)));
     const ExecutionPlan retraction = PlanOnce();  // plan 7
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
-    ASSERT_NE(FindForwardBatch(retraction), nullptr) << "f0's first chunk";
+    REQUIRE(scheduler_->RetractedSize() == 1u);
+    {
+        INFO("f0's first chunk");
+        REQUIRE(FindForwardBatch(retraction) != nullptr);
+    }
     AckImageStores(retraction);
     AckWriteBacks(retraction);
     SendForwardDone("f0");
     AbortAndRetire("f0");
     const ExecutionPlan readmit = PlanOnce();
-    ASSERT_NE(FindRestore(readmit), nullptr);
+    REQUIRE(FindRestore(readmit) != nullptr);
     AckRestores(readmit);
     AckWriteBacks(readmit);
     const ExecutionPlan second = PlanOnce();
     chunk = FindForwardBatch(second);
-    ASSERT_NE(chunk, nullptr);
-    EXPECT_EQ(chunk->extend_prefix_lens, std::vector<std::int32_t>{31});
+    REQUIRE(chunk != nullptr);
+    CHECK(chunk->extend_prefix_lens == std::vector<std::int32_t>{31});
     AckWriteBacks(second);
     SendForwardDone("h", {900});
     AckWriteBacks(PlanOnce());
@@ -4757,11 +5363,11 @@ TEST_F(StateCheckpointPrefillHostSuite, ARestoredInputIsStillMarkedByItsOwnFinis
     const HostCacheStats before = scheduler_->GetHostCacheStats();
     Submit(RequestWithTokens("f1", MakeTokens(4, 2000)));
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
+    REQUIRE(FindForwardBatch(plan) != nullptr);
     // In f1's plan alone: the input's three checkpoints, as h's reclaim.
     const HostCacheStats after = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(after.device_evictions.admission.blocks - before.device_evictions.admission.blocks, 0u);
-    EXPECT_EQ(after.device_evictions.request_reclaim.blocks - before.device_evictions.request_reclaim.blocks, 3u);
+    CHECK(after.device_evictions.admission.blocks - before.device_evictions.admission.blocks == 0u);
+    CHECK(after.device_evictions.request_reclaim.blocks - before.device_evictions.request_reclaim.blocks == 3u);
     AckWriteBacks(plan);
     AbortAndRetire("f1");
     AckWriteBacks(PlanOnce());
@@ -4770,8 +5376,8 @@ TEST_F(StateCheckpointPrefillHostSuite, ARestoredInputIsStillMarkedByItsOwnFinis
     next.push_back(900);
     next.push_back(77);
     const Resume resumed = Probe("h-next", next);
-    EXPECT_EQ(resumed.prefix_tokens, 40);
-    EXPECT_EQ(resumed.load_rows, 0);
+    CHECK(resumed.prefix_tokens == 40);
+    CHECK(resumed.load_rows == 0);
 }
 
 // A junction checkpoint is no superseded input: other prompts resume there.
@@ -4782,7 +5388,8 @@ TEST_F(StateCheckpointPrefillHostSuite, ARestoredInputIsStillMarkedByItsOwnFinis
 // turn's tail -- so when f1 needs room the Device evicts by recency, B's own
 // page and tail (C read the junction after B), nothing is dropped, and the
 // next prompt sharing the 8 tokens still resumes at 8 on the Device.
-TEST_P(StateCheckpointPrefillHostShardSuite, AJunctionCheckpointOutlivesTheHandOffsThatReadIt) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, AJunctionCheckpointOutlivesTheHandOffsThatReadIt,
+                        "KvShards") {
     device_pages_ = 16;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     const std::vector<std::int32_t> a = MakeTokens(22);
@@ -4793,40 +5400,40 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AJunctionCheckpointOutlivesTheHandO
     };
     CompleteSession("a", a);
     CompleteSession("b", sharing(500));
-    EXPECT_EQ(Probe("after-b", sharing(700)).prefix_tokens, 8);
+    CHECK(Probe("after-b", sharing(700)).prefix_tokens == 8);
     CompleteSession("c", sharing(900));
-    EXPECT_EQ(Probe("after-c", sharing(1100)).prefix_tokens, 8);
+    CHECK(Probe("after-c", sharing(1100)).prefix_tokens == 8);
 
     Submit(RequestWithTokens("f1", MakeTokens(4, 2000)));
     SendBootstrapped("f1");
     Submit(RequestWithTokens("f2", MakeTokens(4, 3000)));
     SendBootstrapped("f2");
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
+    REQUIRE(FindForwardBatch(plan) != nullptr);
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     const WriteBackBatch& store = std::get<WriteBackBatch>(stores.front());
     std::map<std::uint32_t, std::int32_t> rows_by_group;
     for (const std::uint32_t group : store.group_ids[0]) {
         ++rows_by_group[group];
     }
-    EXPECT_EQ(rows_by_group, (std::map<std::uint32_t, std::int32_t>{{0, 2}, {1, 1}, {2, 1}, {3, 1}}));
-    EXPECT_EQ(std::ranges::count(store.content_hashes[0], scheduler_->PrefixHashesForTokens(sharing(500)).back()), 1);
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 0u);
+    CHECK(rows_by_group == (std::map<std::uint32_t, std::int32_t>{{0, 2}, {1, 1}, {2, 1}, {3, 1}}));
+    CHECK(std::ranges::count(store.content_hashes[0], scheduler_->PrefixHashesForTokens(sharing(500)).back()) == 1);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks == 0u);
     AckWriteBacks(plan);
     AbortAndRetire("f1");
     AbortAndRetire("f2");
     AckWriteBacks(PlanOnce());
     const Resume after = Probe("after-f1", sharing(1300));
-    EXPECT_EQ(after.prefix_tokens, 8);
-    EXPECT_EQ(after.load_rows, 0);
+    CHECK(after.prefix_tokens == 8);
+    CHECK(after.load_rows == 0);
 }
 
 // The Host is s1's alone and a load of it is in flight: the segment f2's
 // admission evicts from the Device cannot be placed without evicting a
 // pinned entry, so it is dropped whole -- no copy, no Host eviction, its tail
 // hint dropped -- and the admission proceeds.
-TEST_P(StateCheckpointPrefillHostShardSuite, ASegmentHostCannotPlaceIsDroppedWhole) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, ASegmentHostCannotPlaceIsDroppedWhole, "KvShards") {
     host_pages_ = 6;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> tokens = MakeTokens(22);
@@ -4836,27 +5443,36 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASegmentHostCannotPlaceIsDroppedWho
     Submit(RequestWithTokens("f2", MakeTokens(4, 1500)));
     SendBootstrapped("f2");
     AckWriteBacks(PlanOnce());
-    ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
-    ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 0);
+    REQUIRE(scheduler_->HostPoolCachedBlocks() == 9);
+    REQUIRE(scheduler_->HostPoolFreeBlocks() == 0);
     AbortAndRetire("f1");
     AbortAndRetire("f2");
     AckWriteBacks(PlanOnce());
     CompleteSession("s2", MakeTokens(22, 2000));
-    ASSERT_EQ(scheduler_->TailEntries(), 2u);
+    REQUIRE(scheduler_->TailEntries() == 2u);
 
     tokens.push_back(77);
     Submit(RequestWithTokens("h", tokens));
     SendBootstrapped("h");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{22}) << "the admission proceeds";
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
+    REQUIRE(batch != nullptr);
+    {
+        INFO("the admission proceeds");
+        CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{22});
+    }
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.eviction_stores.no_placement, 9u);
-    EXPECT_EQ(stats.eviction_stores.ops, 1u) << "s1's only";
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
-    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "s2's tail hint left with its blocks";
+    CHECK(stats.eviction_stores.no_placement == 9u);
+    {
+        INFO("s1's only");
+        CHECK(stats.eviction_stores.ops == 1u);
+    }
+    CHECK(scheduler_->HostPoolCachedBlocks() == 9);
+    {
+        INFO("s2's tail hint left with its blocks");
+        CHECK(scheduler_->TailEntries() == 1u);
+    }
     for (const CacheOperation& operation : ExtractCacheOpsOfKind<LoadBackBatch>(plan)) {
         for (const std::uint32_t id : std::get<LoadBackBatch>(operation).op_ids) {
             SendLoadBackDone(id);
@@ -4868,7 +5484,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASegmentHostCannotPlaceIsDroppedWho
 // Device again while the Host keeps them. Evicted after h's finish, only what
 // h added is copied -- its page at 20, its tail at 26 and its checkpoints --
 // and s1's five pages ride as the Host entries they already are.
-TEST_P(StateCheckpointPrefillHostShardSuite, ASessionResumedFromHostIsNotCopiedAgain) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, ASessionResumedFromHostIsNotCopiedAgain, "KvShards") {
     // h's 26 tokens: the startup bound charges a tail handover and the
     // copy-in blocks beside it.
     device_pages_ = 10;
@@ -4897,10 +5513,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASessionResumedFromHostIsNotCopiedA
             SendLoadBackDone(std::get<LoadBackBatch>(operation).op_ids[i]);
         }
     }
-    ASSERT_EQ(load_rows, 9);
+    REQUIRE(load_rows == 9);
     AckWriteBacks(first);
     SendForwardDone("h", {900});
-    ASSERT_TRUE(PlanOnce().remote_decode.has_value());
+    REQUIRE(PlanOnce().remote_decode.has_value());
     SendPdSucceeded("h");
     const std::uint64_t host_cached_before = scheduler_->GetHostCacheStats().eviction_stores.host_cached;
 
@@ -4910,31 +5526,31 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASessionResumedFromHostIsNotCopiedA
     SendBootstrapped("f2b");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     const WriteBackBatch& store = std::get<WriteBackBatch>(stores.front());
     std::map<std::uint32_t, std::int32_t> rows_by_group;
     for (const std::uint32_t group : store.group_ids[0]) {
         ++rows_by_group[group];
     }
-    EXPECT_EQ(rows_by_group, (std::map<std::uint32_t, std::int32_t>{{0, 2}, {1, 1}, {2, 1}, {3, 1}}));
-    EXPECT_EQ(scheduler_->GetHostCacheStats().eviction_stores.host_cached - host_cached_before, 5u);
+    CHECK(rows_by_group == (std::map<std::uint32_t, std::int32_t>{{0, 2}, {1, 1}, {2, 1}, {3, 1}}));
+    CHECK(scheduler_->GetHostCacheStats().eviction_stores.host_cached - host_cached_before == 5u);
     AckWriteBacks(plan);
 }
 
 // KV events follow each medium: a written-back boundary leaves the Device's
 // stream when it leaves the Device, and joins the Host's once its write-back
 // lands there.
-TEST_P(StateCheckpointPrefillHostShardSuite, KvEventsFollowEachMedium) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, KvEventsFollowEachMedium, "KvShards") {
     kv_events_ = true;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     CompleteSession("s1", MakeTokens(22));
     const std::vector<KvCacheEvent> stored = scheduler_->DrainKvEvents();
     // History pages precede the tail even though only the tail has State.
-    ASSERT_EQ(stored.size(), 6u);
+    REQUIRE(stored.size() == 6u);
     std::set<std::uint64_t> stored_hashes;
     for (const auto& event : stored) {
         const auto& block = std::get<KvBlockStoredEvent>(event);
-        EXPECT_EQ(block.medium, KvEventMedium::kDevice);
+        CHECK(block.medium == KvEventMedium::kDevice);
         stored_hashes.insert(block.block_hashes.begin(), block.block_hashes.end());
     }
     Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
@@ -4942,25 +5558,28 @@ TEST_P(StateCheckpointPrefillHostShardSuite, KvEventsFollowEachMedium) {
     Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
     SendBootstrapped("f2");
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
+    REQUIRE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size() == 1u);
     const std::vector<KvCacheEvent> removed = scheduler_->DrainKvEvents();
-    ASSERT_EQ(removed.size(), stored.size()) << "the Host copies are not there yet";
+    {
+        INFO("the Host copies are not there yet");
+        REQUIRE(removed.size() == stored.size());
+    }
     std::set<std::uint64_t> removed_hashes;
     for (const auto& event : removed) {
         const auto& block = std::get<KvBlockRemovedEvent>(event);
-        EXPECT_EQ(block.medium, KvEventMedium::kDevice);
+        CHECK(block.medium == KvEventMedium::kDevice);
         removed_hashes.insert(block.block_hashes.begin(), block.block_hashes.end());
     }
-    EXPECT_EQ(removed_hashes, stored_hashes);
+    CHECK(removed_hashes == stored_hashes);
     AckWriteBacks(plan);
     std::set<std::uint64_t> host_hashes;
     for (const auto& event : scheduler_->DrainKvEvents()) {
         const auto& block = std::get<KvBlockStoredEvent>(event);
-        EXPECT_EQ(block.medium, KvEventMedium::kHost);
+        CHECK(block.medium == KvEventMedium::kHost);
         host_hashes.insert(block.block_hashes.begin(), block.block_hashes.end());
     }
-    EXPECT_EQ(host_hashes, stored_hashes);
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    CHECK(host_hashes == stored_hashes);
+    CHECK(scheduler_->DrainKvEvents().empty());
 }
 
 // s1's prompt is handed off and its KV transfer is out: its table pins its
@@ -4974,7 +5593,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, KvEventsFollowEachMedium) {
 // junction and s2's suffix extends both, so the junction's checkpoints rank
 // first, by distance: f1's next chunk writes them back, and the plan after it
 // s1's prompt end and s1's pages with it.
-TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictims) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictims, "KvShards") {
     device_pages_ = 14;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.max_scheduled_tokens = 36;
@@ -4984,7 +5603,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
     SendBootstrapped("s1");
     RunPrefill("s1", 22);
     const ExecutionPlan handoff = PlanOnce();
-    ASSERT_TRUE(handoff.remote_decode.has_value());
+    REQUIRE(handoff.remote_decode.has_value());
     AckWriteBacks(handoff);
     std::vector<std::int32_t> s2 = MakeTokens(22);
     s2.insert(s2.end(), {500, 501, 502, 503});
@@ -4992,13 +5611,13 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
     SendBootstrapped("s2");
     const std::vector<Chunk> s2_chunks = RunPrefill("s2", 26);
     const ExecutionPlan s2_handoff = PlanOnce();
-    ASSERT_TRUE(s2_handoff.remote_decode.has_value());
+    REQUIRE(s2_handoff.remote_decode.has_value());
     AckWriteBacks(s2_handoff);
     SendPdSucceeded("s2");
     // s2's first chunk ends at the junction: the next chunk's admission
     // publishes its live State blocks there.
-    ASSERT_EQ(s2_chunks.size(), 2u);
-    ASSERT_EQ(s2_chunks[0].prefix_tokens + s2_chunks[0].tokens, 20);
+    REQUIRE(s2_chunks.size() == 2u);
+    REQUIRE(s2_chunks[0].prefix_tokens + s2_chunks[0].tokens == 20);
     // Each hand-off's block table by group: the full group's pages and tail
     // block, each State group's end state in slot 1.
     std::map<std::string, std::vector<std::int32_t>> s1_table;
@@ -5007,19 +5626,24 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
         s1_table[group] = handoff.remote_decode->BlockTables().at(group).at(0);
         s2_table[group] = s2_handoff.remote_decode->BlockTables().at(group).at(0);
     }
-    ASSERT_EQ(s1_table["full"].size(), 6u);
-    ASSERT_EQ(s2_table["full"].size(), 7u);
+    REQUIRE(s1_table["full"].size() == 6u);
+    REQUIRE(s2_table["full"].size() == 7u);
     // s1 publishes no State checkpoint before its finish, so s2 recomputes
     // s1's five pages from the start. They stay s2's private duplicates
     // through its publications, so its hand-off reads the very blocks its
     // chunks wrote and exported.
-    ASSERT_EQ(s2_chunks[0].prefix_tokens, 0);
-    ASSERT_GE(s2_chunks[0].full_row.size(), 5u);
+    REQUIRE(s2_chunks[0].prefix_tokens == 0);
+    REQUIRE(s2_chunks[0].full_row.size() >= 5u);
     for (std::size_t page = 0; page < 5; ++page) {
-        EXPECT_NE(s2_table["full"][page], s1_table["full"][page]) << "page " << page << " is s2's own";
+        {
+            INFO("page " << page << " is s2's own");
+            CHECK(s2_table["full"][page] != s1_table["full"][page]);
+        }
     }
-    EXPECT_TRUE(std::equal(s2_chunks[0].full_row.begin(), s2_chunks[0].full_row.begin() + 5, s2_table["full"].begin()))
-        << "publication leaves s2 on the blocks its chunks exported";
+    {
+        INFO("publication leaves s2 on the blocks its chunks exported");
+        CHECK(std::equal(s2_chunks[0].full_row.begin(), s2_chunks[0].full_row.begin() + 5, s2_table["full"].begin()));
+    }
 
     // By plan: the requests that run, and the rows written back as (group,
     // Device page).
@@ -5033,7 +5657,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
             Submit(RequestWithTokens(id, MakeTokens(80, 1000 * (step + 1))));
             SendBootstrapped(id);
         } else if (step == 2) {
-            EXPECT_TRUE(scheduler_->PdTransferPinned("s1"));
+            CHECK(scheduler_->PdTransferPinned("s1"));
             SendPdSucceeded("s1");
         }
         const ExecutionPlan plan = PlanOnce();
@@ -5057,7 +5681,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
         }
         AckWriteBacks(plan);
     }
-    EXPECT_EQ(ran, (std::vector<std::vector<std::string>>{{"f1"}, {}, {"f1"}, {"f1", "f2"}}));
+    CHECK(ran == (std::vector<std::vector<std::string>>{{"f1"}, {}, {"f1"}, {"f1", "f2"}}));
     // A segment's checkpoints first, a tail's KV block leaving with the first
     // of them, then its pages from the deepest up.
     const Rows s2_suffix{{"state0", s2_table["state0"][1]},
@@ -5072,8 +5696,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
         {"state0", s1_table["state0"][1]}, {"full", s1_table["full"][5]}, {"state1", s1_table["state1"][1]},
         {"state2", s1_table["state2"][1]}, {"full", s1_table["full"][4]}, {"full", s1_table["full"][3]},
         {"full", s1_table["full"][2]},     {"full", s1_table["full"][1]}, {"full", s1_table["full"][0]}};
-    EXPECT_EQ(written_back, (std::vector<Rows>{s2_suffix, {}, junction, s1_prompt_end}))
-        << "s1's pages leave only once its transfer finished";
+    {
+        INFO("s1's pages leave only once its transfer finished");
+        CHECK(written_back == (std::vector<Rows>{s2_suffix, {}, junction, s1_prompt_end}));
+    }
 }
 
 // s1's 8-token session leaves its prompt-end checkpoint at 8. big sends s1's
@@ -5086,7 +5712,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
 // once, written back -- the pages big holds stay, and big runs to its hand-off
 // with no idle round. The checkpoint lands on the Host, where s1's next turn
 // resumes from it over the Device's KV.
-TEST_F(StateCheckpointPrefillHostSuite, APromptAloneEvictsTheCheckpointOnItsOwnPathBlockByBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointPrefillHostSuite>,
+                 "StateCheckpointPrefillHostSuite.APromptAloneEvictsTheCheckpointOnItsOwnPathBlockByBlock") {
     device_pages_ = 12;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> s1 = MakeTokens(8);
@@ -5120,27 +5747,35 @@ TEST_F(StateCheckpointPrefillHostSuite, APromptAloneEvictsTheCheckpointOnItsOwnP
             break;
         }
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_TRUE(batch != nullptr && batch->request_ids == std::vector<std::string>{"big"})
-            << "big waits at " << computed << " of " << prompt << " tokens";
+        {
+            INFO("big waits at " << computed << " of " << prompt << " tokens");
+            REQUIRE((batch != nullptr && batch->request_ids == std::vector<std::string>{"big"}));
+        }
         if (resumed_at < 0) {
             resumed_at = batch->extend_prefix_lens[0];
         }
         computed = batch->extend_prefix_lens[0] + batch->input_lengths[0];
         SendForwardDone("big", computed == prompt ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
     }
-    ASSERT_TRUE(handoff.has_value());
-    EXPECT_EQ(resumed_at, 8);
+    REQUIRE(handoff.has_value());
+    CHECK(resumed_at == 8);
     const Rows checkpoint{{"state0", s1_handoff.remote_decode->BlockTables().at("state0").at(0)[1]},
                           {"state1", s1_handoff.remote_decode->BlockTables().at("state1").at(0)[1]},
                           {"state2", s1_handoff.remote_decode->BlockTables().at("state2").at(0)[1]}};
-    EXPECT_EQ(written_back, checkpoint) << "only the checkpoint at 8 leaves";
+    {
+        INFO("only the checkpoint at 8 leaves");
+        CHECK(written_back == checkpoint);
+    }
     SendPdSucceeded("big");
     AckWriteBacks(PlanOnce());
 
     s1.push_back(77);
     const Resume resumed = Probe("s1-next", s1);
-    EXPECT_EQ(resumed.prefix_tokens, 8);
-    EXPECT_EQ(resumed.load_rows, 3) << "the three checkpoints load from the Host";
+    CHECK(resumed.prefix_tokens == 8);
+    {
+        INFO("the three checkpoints load from the Host");
+        CHECK(resumed.load_rows == 3);
+    }
 }
 
 // a's prompt is handed off and its transfer is out while s1, s2 and then b
@@ -5153,7 +5788,8 @@ TEST_F(StateCheckpointPrefillHostSuite, APromptAloneEvictsTheCheckpointOnItsOwnP
 // of s2, evicted and written back by a stream-ordered store in that same
 // plan, which reads the parents of s2's group-1 and group-2 checkpoints
 // while f1 and f2 are granted them. The plan after carries no record.
-TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPagesForTheSamePlansWriteBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointPrefillHostSuite>,
+                 "StateCheckpointPrefillHostSuite.AFailedAndAnAbortedHandOffFreeTheirPagesForTheSamePlansWriteBack") {
     device_pages_ = 15;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.max_batch_size = 3;
@@ -5174,15 +5810,16 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPages
             const ExecutionPlan plan = PlanOnce();
             for (const CacheOperation& operation : ExtractCacheOpsOfKind<WriteBackBatch>(plan)) {
                 const WriteBackBatch& store = std::get<WriteBackBatch>(operation);
-                ASSERT_EQ(store.op_ids.size(), 1u);
+                REQUIRE(store.op_ids.size() == 1u);
                 for (std::size_t row = 0; row < store.src_pages[0].size(); ++row) {
                     written_back.push_back(store.src_pages[0][row]);
                     if (pinned.contains("a")) {
-                        EXPECT_TRUE(scheduler_->PdTransferPinned("a"));
-                        EXPECT_EQ(std::ranges::count(pinned["a"][group_names[store.group_ids[0][row]]],
-                                                     store.src_pages[0][row]),
-                                  0)
-                            << "b's admission writes back a page a's transfer pins";
+                        CHECK(scheduler_->PdTransferPinned("a"));
+                        {
+                            INFO("b's admission writes back a page a's transfer pins");
+                            CHECK(std::ranges::count(pinned["a"][group_names[store.group_ids[0][row]]],
+                                                     store.src_pages[0][row]) == 0);
+                        }
                     }
                 }
             }
@@ -5190,28 +5827,40 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPages
             AckWriteBacks(plan);
         }
         const ExecutionPlan handoff = PlanOnce();
-        ASSERT_TRUE(handoff.remote_decode.has_value());
+        REQUIRE(handoff.remote_decode.has_value());
         for (const std::string& group : group_names) {
             pinned[id][group] = handoff.remote_decode->BlockTables().at(group).at(0);
         }
         AckWriteBacks(handoff);
-        EXPECT_EQ(written_back.size(), std::string(id) == "a" ? 0u : 9u) << "b's prefill writes s1 back";
+        {
+            INFO("b's prefill writes s1 back");
+            CHECK(written_back.size() == (std::string(id) == "a" ? 0u : 9u));
+        }
     }
-    EXPECT_EQ(pinned["a"]["full"].size(), 6u);
-    EXPECT_EQ(pinned["b"]["full"].size(), 6u);
-    EXPECT_EQ(scheduler_->PdTransferSize(), 2u);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+    CHECK(pinned["a"]["full"].size() == 6u);
+    CHECK(pinned["b"]["full"].size() == 6u);
+    CHECK(scheduler_->PdTransferSize() == 2u);
+    CHECK(scheduler_->EmptyLcmBlocks() == 0);
 
     ExecutionEvent failed;
     failed.With(pd::FailedEvent{"a"});
     scheduler_->Advance(std::move(failed));
     SendAbortEvent("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 2u) << "both ended, their transfers still stopping";
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0) << "the pages wait for the transport";
+    {
+        INFO("both ended, their transfers still stopping");
+        CHECK(scheduler_->PdTransferSize() == 2u);
+    }
+    {
+        INFO("the pages wait for the transport");
+        CHECK(scheduler_->EmptyLcmBlocks() == 0);
+    }
     SendTransferStopped("a");
     SendTransferStopped("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 6) << "each frees its three State parents";
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    {
+        INFO("each frees its three State parents");
+        CHECK(scheduler_->EmptyLcmBlocks() == 6);
+    }
 
     for (const auto& [id, start] : {std::pair{"f1", 1000}, std::pair{"f2", 2000}, std::pair{"f3", 3000}}) {
         Submit(RequestWithTokens(id, MakeTokens(2, start)));
@@ -5219,47 +5868,71 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPages
     }
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"f1", "f2", "f3"}));
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == (std::vector<std::string>{"f1", "f2", "f3"}));
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     const WriteBackBatch& store = std::get<WriteBackBatch>(stores.front());
-    ASSERT_EQ(store.op_ids.size(), 1u);
-    EXPECT_EQ(store.source_pinned, std::vector<bool>{false});
-    EXPECT_EQ(store.group_ids[0], (std::vector<std::uint32_t>{1, 0, 2, 3, 0, 0, 0, 0, 0}));
-    EXPECT_EQ(store.src_pages[0].size(), 9u) << "s2: its three checkpoints and six KV blocks";
+    REQUIRE(store.op_ids.size() == 1u);
+    CHECK(store.source_pinned == std::vector<bool>{false});
+    CHECK(store.group_ids[0] == (std::vector<std::uint32_t>{1, 0, 2, 3, 0, 0, 0, 0, 0}));
+    {
+        INFO("s2: its three checkpoints and six KV blocks");
+        CHECK(store.src_pages[0].size() == 9u);
+    }
     // Every State block is a parent of its own, so a page id names the
     // parent whichever State group takes it.
     std::set<std::int32_t> state_zeroed;
     for (const std::string group : {"state0", "state1", "state2"}) {
         state_zeroed.insert(plan.pages_to_zero.at(group).begin(), plan.pages_to_zero.at(group).end());
     }
-    EXPECT_EQ(state_zeroed.size(), 9u);
+    CHECK(state_zeroed.size() == 9u);
     for (const std::string id : {"a", "b"}) {
-        EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("full"), pinned[id]["full"].back()), 1) << id;
+        {
+            INFO(id);
+            CHECK(std::ranges::count(plan.pages_to_zero.at("full"), pinned[id]["full"].back()) == 1);
+        }
         for (const std::string group : {"state0", "state1", "state2"}) {
-            EXPECT_EQ(pinned[id][group].at(0), 0) << id << " " << group;
-            EXPECT_TRUE(state_zeroed.contains(pinned[id][group].at(1))) << id << " " << group;
+            {
+                INFO(id << " " << group);
+                CHECK(pinned[id][group].at(0) == 0);
+            }
+            {
+                INFO(id << " " << group);
+                CHECK(state_zeroed.contains(pinned[id][group].at(1)));
+            }
         }
     }
-    EXPECT_TRUE(state_zeroed.contains(store.src_pages[0][0])) << "s2's group-1 checkpoint";
-    EXPECT_TRUE(state_zeroed.contains(store.src_pages[0][2])) << "s2's group-2 checkpoint";
-    EXPECT_TRUE(state_zeroed.contains(store.src_pages[0][3])) << "s2's group-3 checkpoint";
+    {
+        INFO("s2's group-1 checkpoint");
+        CHECK(state_zeroed.contains(store.src_pages[0][0]));
+    }
+    {
+        INFO("s2's group-2 checkpoint");
+        CHECK(state_zeroed.contains(store.src_pages[0][2]));
+    }
+    {
+        INFO("s2's group-3 checkpoint");
+        CHECK(state_zeroed.contains(store.src_pages[0][3]));
+    }
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.eviction_stores.ops, 2u);
-    EXPECT_EQ(stats.eviction_stores.no_placement, 0u);
+    CHECK(stats.eviction_stores.ops == 2u);
+    CHECK(stats.eviction_stores.no_placement == 0u);
     AckWriteBacks(plan);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 18) << "s1 and s2, nine blocks each";
+    {
+        INFO("s1 and s2, nine blocks each");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 18);
+    }
 
     const ExecutionPlan next = PlanOnce();
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(next).empty());
-    EXPECT_EQ(scheduler_->GetHostCacheStats().eviction_stores.ops, 2u);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 18);
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(next).empty());
+    CHECK(scheduler_->GetHostCacheStats().eviction_stores.ops == 2u);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 18);
 }
 
 // Two schedulers fed the same sessions and events build the same write-back
 // batches, byte for byte: every decision rests on scheduler state alone.
-TEST_P(StateCheckpointPrefillHostShardSuite, WriteBackPlansMatchOnMirroredSchedulers) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, WriteBackPlansMatchOnMirroredSchedulers, "KvShards") {
     device_pages_ = 16;
     const auto run = [&] {
         Reset(/*host_cache=*/true, /*decode_width=*/1);
@@ -5288,16 +5961,16 @@ TEST_P(StateCheckpointPrefillHostShardSuite, WriteBackPlansMatchOnMirroredSchedu
     const std::vector<WriteBackBatch> second = run();
     // P retains private transfer pages instead of deduplicating the source
     // tables; this fixture now produces two write-back batches.
-    ASSERT_EQ(first.size(), 2u);
-    ASSERT_EQ(second.size(), first.size());
+    REQUIRE(first.size() == 2u);
+    REQUIRE(second.size() == first.size());
     for (std::size_t i = 0; i < first.size(); ++i) {
-        EXPECT_EQ(second[i].op_ids, first[i].op_ids);
-        EXPECT_EQ(second[i].group_ids, first[i].group_ids);
-        EXPECT_EQ(second[i].src_pages, first[i].src_pages);
-        EXPECT_EQ(second[i].dst_pages, first[i].dst_pages);
-        EXPECT_EQ(second[i].content_hashes, first[i].content_hashes);
-        EXPECT_EQ(second[i].page_offsets, first[i].page_offsets);
-        EXPECT_EQ(second[i].source_pinned, first[i].source_pinned);
+        CHECK(second[i].op_ids == first[i].op_ids);
+        CHECK(second[i].group_ids == first[i].group_ids);
+        CHECK(second[i].src_pages == first[i].src_pages);
+        CHECK(second[i].dst_pages == first[i].dst_pages);
+        CHECK(second[i].content_hashes == first[i].content_hashes);
+        CHECK(second[i].page_offsets == first[i].page_offsets);
+        CHECK(second[i].source_pinned == first[i].source_pinned);
     }
 }
 
@@ -5308,14 +5981,14 @@ TEST_P(StateCheckpointPrefillHostShardSuite, WriteBackPlansMatchOnMirroredSchedu
 // every turn after the first lap resumes exactly where its session's
 // previous turn ended, while write-through misses every one of them: its
 // Host keeps the newest sessions, a copy of what the Device holds.
-TEST_P(StateCheckpointPrefillHostShardSuite, WriteBackHoldsMoreSessionsThanEitherTier) {
+PARAMETERIZED_TEST_CASE(StateCheckpointPrefillHostShardSuite, WriteBackHoldsMoreSessionsThanEitherTier, "KvShards") {
     constexpr std::int32_t kSessions = 6;
     constexpr std::int32_t kLaps = 4;
     device_pages_ = 23;
     host_pages_ = 19;
     for (const auto policy :
          {SchedulerConfig::HostWritePolicy::kWriteBack, SchedulerConfig::HostWritePolicy::kWriteThrough}) {
-        SCOPED_TRACE(static_cast<int>(policy));
+        INFO(static_cast<int>(policy));
         write_policy_ = policy;
         Reset(/*host_cache=*/true, /*decode_width=*/1);
         std::vector<std::vector<std::int32_t>> prompts;
@@ -5352,8 +6025,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, WriteBackHoldsMoreSessionsThanEithe
                         break;
                     }
                     const ForwardBatch* batch = FindForwardBatch(plan);
-                    ASSERT_NE(batch, nullptr);
-                    ASSERT_EQ(batch->request_ids, std::vector<std::string>{id});
+                    REQUIRE(batch != nullptr);
+                    REQUIRE(batch->request_ids == std::vector<std::string>{id});
                     hit = hit.value_or(batch->extend_prefix_lens.at(0));
                     const bool completes =
                         batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0) == batch->prefill_lengths.at(0);
@@ -5368,9 +6041,9 @@ TEST_P(StateCheckpointPrefillHostShardSuite, WriteBackHoldsMoreSessionsThanEithe
             }
         }
         if (policy == SchedulerConfig::HostWritePolicy::kWriteBack) {
-            EXPECT_EQ(hits, previous_ends);
+            CHECK(hits == previous_ends);
         } else {
-            EXPECT_EQ(hits, std::vector<std::int32_t>(hits.size(), 0));
+            CHECK(hits == std::vector<std::int32_t>(hits.size(), 0));
         }
     }
 }
@@ -5381,7 +6054,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, WriteBackHoldsMoreSessionsThanEithe
 // one mixed batch, takes their room: the plan that evicts the tail copies it
 // to the Host, stream-ordered, and the ACK publishes its four blocks there. A
 // prompt that leaves s1 at 22 loads them back.
-TEST_F(StateCheckpointFusedHostSuite, ThePromptEndTheFirstDecodePublishesLeavesWithItsWriteBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointFusedHostSuite>,
+                 "StateCheckpointFusedHostSuite.ThePromptEndTheFirstDecodePublishesLeavesWithItsWriteBack") {
     device_pages_ = 15;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.enable_mixed_prefill_decode = true;
@@ -5390,28 +6064,37 @@ TEST_F(StateCheckpointFusedHostSuite, ThePromptEndTheFirstDecodePublishesLeavesW
     Submit(RequestWithTokens("s1", s1));
     RunPrefill("s1", 22);
     const ExecutionPlan first_decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(first_decode), nullptr);
-    ASSERT_EQ(FindForwardBatch(first_decode)->request_ids, std::vector<std::string>{"s1"});
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(first_decode).empty()) << "nothing streams at publication";
+    REQUIRE(FindForwardBatch(first_decode) != nullptr);
+    REQUIRE(FindForwardBatch(first_decode)->request_ids == std::vector<std::string>{"s1"});
+    {
+        INFO("nothing streams at publication");
+        CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(first_decode).empty());
+    }
     SendForwardDone("s1", {901});
 
     Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
     const ExecutionPlan plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
-    EXPECT_EQ(FindForwardBatch(plan)->request_ids, (std::vector<std::string>{"f1", "s1"}));
+    REQUIRE(FindForwardBatch(plan) != nullptr);
+    CHECK(FindForwardBatch(plan)->request_ids == (std::vector<std::string>{"f1", "s1"}));
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
-    ASSERT_EQ(stores.size(), 1u);
+    REQUIRE(stores.size() == 1u);
     const WriteBackBatch& store = std::get<WriteBackBatch>(stores.front());
-    ASSERT_EQ(store.op_ids.size(), 1u);
-    EXPECT_EQ(store.source_pinned, std::vector<bool>{false});
-    EXPECT_EQ(store.group_ids[0], (std::vector<std::uint32_t>{1, 0, 2, 3})) << "the tail block and its checkpoints";
+    REQUIRE(store.op_ids.size() == 1u);
+    CHECK(store.source_pinned == std::vector<bool>{false});
+    {
+        INFO("the tail block and its checkpoints");
+        CHECK(store.group_ids[0] == (std::vector<std::uint32_t>{1, 0, 2, 3}));
+    }
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.publication_stores.ops + stats.finish_stores.ops, 0u);
-    EXPECT_EQ(stats.eviction_stores.ops, 1u);
-    EXPECT_EQ(stats.device_evictions.admission.blocks, 4u);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "published at the ACK, not before";
+    CHECK(stats.publication_stores.ops + stats.finish_stores.ops == 0u);
+    CHECK(stats.eviction_stores.ops == 1u);
+    CHECK(stats.device_evictions.admission.blocks == 4u);
+    {
+        INFO("published at the ACK, not before");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 0);
+    }
     AckWriteBacks(plan);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 4);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 4);
 
     SendForwardDone("s1", {902});
     SendForwardDone("f1", {903});
@@ -5421,8 +6104,8 @@ TEST_F(StateCheckpointFusedHostSuite, ThePromptEndTheFirstDecodePublishesLeavesW
     std::vector<std::int32_t> branch = s1;
     branch.push_back(77);
     const Resume resumed = Probe("branch", branch);
-    EXPECT_EQ(resumed.prefix_tokens, 22);
-    EXPECT_EQ(resumed.load_rows, 4);
+    CHECK(resumed.prefix_tokens == 22);
+    CHECK(resumed.load_rows == 4);
 }
 
 // A decoding request holds the KV pages under its prompt end. s1's prompt ends
@@ -5433,7 +6116,8 @@ TEST_F(StateCheckpointFusedHostSuite, ThePromptEndTheFirstDecodePublishesLeavesW
 // which leaves instead; once s1 finishes, f2's first chunk takes the three
 // checkpoints at s1's prompt end, with s1's end-state tail, and writes them
 // back; the prompt's KV pages stay.
-TEST_F(StateCheckpointFusedHostSuite, APageAlignedPromptEndLeavesOnlyAfterItsRequestFinishes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointFusedHostSuite>,
+                 "StateCheckpointFusedHostSuite.APageAlignedPromptEndLeavesOnlyAfterItsRequestFinishes") {
     device_pages_ = 20;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     const std::vector<std::int32_t> s1 = MakeTokens(20);
@@ -5479,16 +6163,25 @@ TEST_F(StateCheckpointFusedHostSuite, APageAlignedPromptEndLeavesOnlyAfterItsReq
     };
     Submit(RequestWithTokens("s0", MakeTokens(6, 500)));
     run(4);
-    ASSERT_EQ(scheduler_->RequestTokenSize("s0"), -1);
+    REQUIRE(scheduler_->RequestTokenSize("s0") == -1);
     const HostCacheStats before = scheduler_->GetHostCacheStats();
     Submit(RequestWithTokens("f1", MakeTokens(8, 1000)));
-    EXPECT_EQ(run(2), 0) << "s1 decodes on the pages its checkpoints need";
+    {
+        INFO("s1 decodes on the pages its checkpoints need");
+        CHECK(run(2) == 0);
+    }
     const HostCacheStats after = scheduler_->GetHostCacheStats();
-    EXPECT_GT(after.eviction_stores.ops, before.eviction_stores.ops) << "f1 took s0's room instead";
+    {
+        INFO("f1 took s0's room instead");
+        CHECK(after.eviction_stores.ops > before.eviction_stores.ops);
+    }
     finish_on_token = {"s1", "f1"};
     run(1);
     Submit(RequestWithTokens("f2", MakeTokens(30, 2000)));
-    EXPECT_EQ(run(1), 3) << "s1's prompt left with its three checkpoints";
+    {
+        INFO("s1's prompt left with its three checkpoints");
+        CHECK(run(1) == 3);
+    }
 }
 
 // A clear refuses while an eviction write-back is out -- its Host blocks are
@@ -5497,7 +6190,8 @@ TEST_F(StateCheckpointFusedHostSuite, APageAlignedPromptEndLeavesOnlyAfterItsReq
 // yet: the Host holds it, and s1's next turn resumes there, loading it. The
 // clear drops s1's prompt, which only the Device held, so the Host tail
 // continues a prefix no probe reaches and the next turn starts over.
-TEST_F(StateCheckpointFusedHostSuite, AClearWaitsForTheEvictionWriteBackInFlight) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointFusedHostSuite>,
+                 "StateCheckpointFusedHostSuite.AClearWaitsForTheEvictionWriteBackInFlight") {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
     device_pages_ = 15;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
@@ -5513,38 +6207,48 @@ TEST_F(StateCheckpointFusedHostSuite, AClearWaitsForTheEvictionWriteBackInFlight
     // state at 23 as f1's victim rather than relying on block-id tie-breaking.
     std::vector<std::int32_t> prompt_branch = s1;
     prompt_branch.push_back(555);
-    ASSERT_EQ(Probe("touch-prompt-end", prompt_branch).prefix_tokens, 22);
+    REQUIRE(Probe("touch-prompt-end", prompt_branch).prefix_tokens == 22);
 
     Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
     const ExecutionPlan eviction = PlanOnce();
-    ASSERT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(eviction).size(), 1u);
+    REQUIRE(ExtractCacheOpsOfKind<WriteBackBatch>(eviction).size() == 1u);
     SendForwardDone("f1");
     AbortAndRetire("f1");
     const ExecutionPlan after_abort = PlanOnce();
-    EXPECT_FALSE(scheduler_->CanClearCache());
-    EXPECT_FALSE(scheduler_->ClearL1Cache()) << "the eviction write-back is in flight";
+    CHECK_FALSE(scheduler_->CanClearCache());
+    {
+        INFO("the eviction write-back is in flight");
+        CHECK_FALSE(scheduler_->ClearL1Cache());
+    }
     AckWriteBacks(eviction);
     AckWriteBacks(after_abort);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 4) << "the tail block and three checkpoints";
+    {
+        INFO("the tail block and three checkpoints");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 4);
+    }
     std::vector<std::int32_t> next = s1;
     next.push_back(900);
     next.push_back(77);
     const Resume before_clear = Probe("s1-next", next);
-    EXPECT_EQ(before_clear.prefix_tokens, 23);
-    EXPECT_EQ(before_clear.load_rows, 4);
+    CHECK(before_clear.prefix_tokens == 23);
+    CHECK(before_clear.load_rows == 4);
 
-    EXPECT_TRUE(scheduler_->ClearL1Cache());
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 4) << "a Device-only clear leaves the Host as it is";
+    CHECK(scheduler_->ClearL1Cache());
+    {
+        INFO("a Device-only clear leaves the Host as it is");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 4);
+    }
     const Resume after_clear = Probe("s1-next-again", next);
-    EXPECT_EQ(after_clear.prefix_tokens, 0);
-    EXPECT_EQ(after_clear.load_rows, 0);
+    CHECK(after_clear.prefix_tokens == 0);
+    CHECK(after_clear.load_rows == 0);
 }
 
 // A request as long as the Device holds, behind a finished session's cache:
 // its admissions evict that cache, written back plan by plan, and it runs to
 // its last token without a retraction or an abort; then nothing is pinned
 // or in flight.
-TEST_F(StateCheckpointFusedHostSuite, ARequestTheSizeOfTheDeviceRunsToItsEnd) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointFusedHostSuite>,
+                 "StateCheckpointFusedHostSuite.ARequestTheSizeOfTheDeviceRunsToItsEnd") {
     device_pages_ = 16;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     Submit(RequestWithTokens("s1", MakeTokens(22)));
@@ -5560,12 +6264,15 @@ TEST_F(StateCheckpointFusedHostSuite, ARequestTheSizeOfTheDeviceRunsToItsEnd) {
     std::int32_t generated = 0;
     for (std::int32_t round = 0; round < 64 && generated < 32; ++round) {
         const ExecutionPlan plan = PlanOnce();
-        EXPECT_TRUE(plan.aborts.empty());
-        EXPECT_EQ(FindSnapshotStore(plan), nullptr) << "nothing is retracted";
+        CHECK(plan.aborts.empty());
+        {
+            INFO("nothing is retracted");
+            CHECK(FindSnapshotStore(plan) == nullptr);
+        }
         AckWriteBacks(plan);
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr);
-        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"big"});
+        REQUIRE(batch != nullptr);
+        REQUIRE(batch->request_ids == std::vector<std::string>{"big"});
         if (batch->NumExtends() == 1 &&
             batch->extend_prefix_lens[0] + batch->input_lengths[0] < batch->prefill_lengths[0]) {
             SendForwardDone("big");
@@ -5576,12 +6283,12 @@ TEST_F(StateCheckpointFusedHostSuite, ARequestTheSizeOfTheDeviceRunsToItsEnd) {
             SendFinish("big");
         }
     }
-    EXPECT_EQ(generated, 32);
+    CHECK(generated == 32);
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->RequestTokenSize("big"), -1);
-    EXPECT_GT(scheduler_->GetHostCacheStats().eviction_stores.ops, 0u);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
-    EXPECT_TRUE(scheduler_->CanClearCache());
+    CHECK(scheduler_->RequestTokenSize("big") == -1);
+    CHECK(scheduler_->GetHostCacheStats().eviction_stores.ops > 0u);
+    CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
+    CHECK(scheduler_->CanClearCache());
 }
 
 // The in-forward checkpoint's block is optional, and alone under write-back
@@ -5596,7 +6303,8 @@ TEST_F(StateCheckpointFusedHostSuite, ARequestTheSizeOfTheDeviceRunsToItsEnd) {
 // be the checkpoint at 24, whose segment holds big's pages under it: the
 // chunk ends at 44, nothing more leaves, and a prompt continuing s0's still
 // resumes at 24 on the Device.
-TEST_F(StateCheckpointFusedHostSuite, AnInForwardCheckpointNeverEvictsBlockByBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointFusedHostSuite>,
+                 "StateCheckpointFusedHostSuite.AnInForwardCheckpointNeverEvictsBlockByBlock") {
     in_forward_ = true;
     device_pages_ = 12;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
@@ -5615,19 +6323,26 @@ TEST_F(StateCheckpointFusedHostSuite, AnInForwardCheckpointNeverEvictsBlockByBlo
     for (const Chunk& chunk : chunks) {
         shapes.push_back({chunk.prefix_tokens, chunk.tokens, chunk.checkpoint_len});
     }
-    EXPECT_EQ(shapes, (std::vector<std::array<std::int32_t, 3>>{{24, 8, 0}, {32, 8, 0}, {40, 4, 0}, {44, 2, 0}}))
-        << "{prefix, tokens, checkpoint} per chunk: a cut at 44";
+    {
+        INFO("{prefix, tokens, checkpoint} per chunk: a cut at 44");
+        CHECK(shapes == (std::vector<std::array<std::int32_t, 3>>{{24, 8, 0}, {32, 8, 0}, {40, 4, 0}, {44, 2, 0}}));
+    }
     const HostCacheStats after = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(after.eviction_stores.ops - before.eviction_stores.ops, 1u);
-    EXPECT_EQ(after.device_evictions.admission.blocks - before.device_evictions.admission.blocks, 3u)
-        << "the checkpoint at 20";
+    CHECK(after.eviction_stores.ops - before.eviction_stores.ops == 1u);
+    {
+        INFO("the checkpoint at 20");
+        CHECK(after.device_evictions.admission.blocks - before.device_evictions.admission.blocks == 3u);
+    }
     AbortAndRetire("big");
     AckWriteBacks(PlanOnce());
 
     s0.push_back(77);
     const Resume resumed = Probe("s0-next", s0);
-    EXPECT_EQ(resumed.prefix_tokens, 24);
-    EXPECT_EQ(resumed.load_rows, 0) << "the checkpoint at 24 stayed on the Device";
+    CHECK(resumed.prefix_tokens == 24);
+    {
+        INFO("the checkpoint at 24 stayed on the Device");
+        CHECK(resumed.load_rows == 0);
+    }
 }
 
 // A restore that evicts cache only the Device holds writes it back in its own
@@ -5636,7 +6351,8 @@ TEST_F(StateCheckpointFusedHostSuite, AnInForwardCheckpointNeverEvictsBlockByBlo
 // (every fifth plan) and its image held; s's session finishes while r is
 // out, leaving Device-only cache, and q runs. When r's image lands, r's
 // restore takes s's pages beside q's decode.
-TEST_F(StateCheckpointFusedHostSuite, ARestoresEvictionStoreRunsBeforeTheRestoreInTheSamePlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointFusedHostSuite>,
+                 "StateCheckpointFusedHostSuite.ARestoresEvictionStoreRunsBeforeTheRestoreInTheSamePlan") {
     device_pages_ = 16;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.debug_force_retraction_interval = 5;
@@ -5652,7 +6368,10 @@ TEST_F(StateCheckpointFusedHostSuite, ARestoresEvictionStoreRunsBeforeTheRestore
             Submit(RequestWithTokens("q", MakeTokens(4, 900)));
         }
         if (round == 11) {
-            ASSERT_TRUE(image.has_value()) << "the knob retracted r";
+            {
+                INFO("the knob retracted r");
+                REQUIRE(image.has_value());
+            }
             AckImageStores(*image);
         }
         const HostCacheStats before = scheduler_->GetHostCacheStats();
@@ -5669,20 +6388,20 @@ TEST_F(StateCheckpointFusedHostSuite, ARestoresEvictionStoreRunsBeforeTheRestore
             }
         }
         if (FindSnapshotStore(plan) != nullptr) {
-            ASSERT_EQ(FindSnapshotStore(plan)->request_ids, std::vector<std::string>{"r"});
+            REQUIRE(FindSnapshotStore(plan)->request_ids == std::vector<std::string>{"r"});
             image = std::move(plan);
             continue;
         }
         AckWriteBacks(plan);
         if (FindRestore(plan) != nullptr) {
             const HostCacheStats after = scheduler_->GetHostCacheStats();
-            EXPECT_GT(after.device_evictions.restore.blocks, before.device_evictions.restore.blocks);
-            EXPECT_EQ(after.eviction_stores.ops, before.eviction_stores.ops + 1);
+            CHECK(after.device_evictions.restore.blocks > before.device_evictions.restore.blocks);
+            CHECK(after.eviction_stores.ops == before.eviction_stores.ops + 1);
             restore = std::move(plan);
         }
     }
-    ASSERT_TRUE(restore.has_value());
-    EXPECT_EQ(FindRestore(*restore)->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(restore.has_value());
+    CHECK(FindRestore(*restore)->request_ids == std::vector<std::string>{"r"});
     std::optional<std::size_t> store_at;
     std::optional<std::size_t> restore_at;
     for (std::size_t i = 0; i < restore->Operations().size(); ++i) {
@@ -5694,11 +6413,11 @@ TEST_F(StateCheckpointFusedHostSuite, ARestoresEvictionStoreRunsBeforeTheRestore
             }
         }
     }
-    ASSERT_TRUE(store_at.has_value() && restore_at.has_value());
-    EXPECT_LT(*store_at, *restore_at);
+    REQUIRE((store_at.has_value() && restore_at.has_value()));
+    CHECK(*store_at < *restore_at);
     const WriteBackBatch& store = std::get<WriteBackBatch>(std::get<CacheOperation>(restore->Operations()[*store_at]));
-    ASSERT_EQ(store.op_ids.size(), 1u);
-    EXPECT_EQ(store.source_pinned, std::vector<bool>{false});
+    REQUIRE(store.op_ids.size() == 1u);
+    CHECK(store.source_pinned == std::vector<bool>{false});
     // Some restored page is one the store reads.
     std::set<std::pair<std::uint32_t, std::int32_t>> read;
     for (std::size_t row = 0; row < store.src_pages[0].size(); ++row) {
@@ -5709,7 +6428,7 @@ TEST_F(StateCheckpointFusedHostSuite, ARestoresEvictionStoreRunsBeforeTheRestore
     for (std::size_t row = 0; row < restored.dst_pages[0].size(); ++row) {
         reused = reused || read.contains({restored.group_ids[0][row], restored.dst_pages[0][row]});
     }
-    EXPECT_TRUE(reused);
+    CHECK(reused);
 }
 
 class ActiveInputCheckpointSuite : public StateCheckpointSuite {
@@ -5740,13 +6459,14 @@ protected:
     }
 };
 
-TEST_F(ActiveInputCheckpointSuite, AnInteriorCheckpointPublishesItsOwnRecentWindow) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ActiveInputCheckpointSuite>,
+                 "ActiveInputCheckpointSuite.AnInteriorCheckpointPublishesItsOwnRecentWindow") {
     for (const bool host_cache : {false, true}) {
         for (const std::int32_t grain : {1, kP, 2 * kP}) {
             for (const std::int32_t prompt_tokens : {1, 4, 5, 8, 31, 32, 35, 37, 40}) {
-                SCOPED_TRACE(host_cache);
-                SCOPED_TRACE(grain);
-                SCOPED_TRACE(prompt_tokens);
+                INFO(host_cache);
+                INFO(grain);
+                INFO(prompt_tokens);
                 config_ = WithHostPackingFromDevice(MakeConfig());
                 config_.disable_l2_cache = !host_cache;
                 config_.host_write_policy = host_cache ? SchedulerConfig::HostWritePolicy::kWriteBack
@@ -5764,15 +6484,15 @@ TEST_F(ActiveInputCheckpointSuite, AnInteriorCheckpointPublishesItsOwnRecentWind
                     const ExecutionPlan plan = PlanOnce();
                     AckWriteBacks(plan);
                     const ForwardBatch* batch = FindForwardBatch(plan);
-                    ASSERT_NE(batch, nullptr);
-                    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"live"});
+                    REQUIRE(batch != nullptr);
+                    REQUIRE(batch->request_ids == std::vector<std::string>{"live"});
                     const bool prefill_left =
                         batch->NumExtends() > 0 &&
                         batch->extend_prefix_lens[0] + batch->input_lengths[0] < batch->prefill_lengths[0];
                     SendForwardDone("live",
                                     prefill_left ? std::vector<std::int32_t>{} : std::vector<std::int32_t>{900});
                 }
-                ASSERT_EQ(scheduler_->DecodingSize(), 1u);
+                REQUIRE(scheduler_->DecodingSize() == 1u);
                 SendFinish("live");
                 PlanOnce();
                 // Diverging in the last input page needs the interior
@@ -5786,20 +6506,22 @@ TEST_F(ActiveInputCheckpointSuite, AnInteriorCheckpointPublishesItsOwnRecentWind
                 const std::int32_t expected = grain == 1 && prompt_tokens <= config_.max_scheduled_tokens
                                                   ? 0
                                                   : (prompt_tokens - 1) / boundary_grain * boundary_grain;
-                EXPECT_EQ(Probe("next", std::move(next)).prefix_tokens, expected);
-                EXPECT_EQ(scheduler_->GetHostCacheStats().host_evictions.lru.blocks, 0u);
-                EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
-                EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
+                const auto prefix_tokens = Probe("next", std::move(next)).prefix_tokens;
+                CHECK(prefix_tokens == expected);
+                CHECK(scheduler_->GetHostCacheStats().host_evictions.lru.blocks == 0u);
+                CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+                CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
             }
         }
     }
 }
 
-TEST_F(ActiveInputCheckpointSuite, ALongDecodeKeepsAnInputCheckpointForTheNextTurn) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ActiveInputCheckpointSuite>,
+                 "ActiveInputCheckpointSuite.ALongDecodeKeepsAnInputCheckpointForTheNextTurn") {
     // The 31-token prompt writes its checkpoint inside a forward; the
     // 35-token prompt reaches the boundary at a prefill chunk end instead.
     for (const std::int32_t prompt_tokens : {31, 32, 35, 36}) {
-        SCOPED_TRACE(prompt_tokens);
+        INFO(prompt_tokens);
         Reset(/*host_cache=*/true, /*decode_width=*/1);
         const std::vector<std::int32_t> prompt = MakeTokens(prompt_tokens);
         Submit(RequestSpec{.request_id = "live", .tokens = prompt, .max_new_tokens = 192});
@@ -5824,23 +6546,23 @@ TEST_F(ActiveInputCheckpointSuite, ALongDecodeKeepsAnInputCheckpointForTheNextTu
                     }
                 }
             }
-            EXPECT_EQ(scheduler_->RetractedSize(), 0u);
+            CHECK(scheduler_->RetractedSize() == 0u);
         };
         for (std::int32_t i = 0; i < 4; ++i) {
             run_step();
         }
-        ASSERT_GT(scheduler_->RequestTokenSize("live"), prompt_tokens);
+        REQUIRE(scheduler_->RequestTokenSize("live") > prompt_tokens);
         for (std::int32_t i = 0; i < 80; ++i) {
-            SCOPED_TRACE(i);
+            INFO(i);
             const std::string id = "pressure-" + std::to_string(i);
             Submit(RequestWithTokens(id, MakeTokens(12, 1000 + i * 32)));
             for (std::int32_t step = 0; step < 8 && scheduler_->RequestTokenSize(id) >= 0; ++step) {
                 run_step();
             }
-            ASSERT_EQ(scheduler_->RequestTokenSize(id), -1);
+            REQUIRE(scheduler_->RequestTokenSize(id) == -1);
         }
-        ASSERT_GT(scheduler_->GetHostCacheStats().host_evictions.lru.blocks, 0u);
-        ASSERT_GT(scheduler_->RequestTokenSize("live"), prompt_tokens + 20);
+        REQUIRE(scheduler_->GetHostCacheStats().host_evictions.lru.blocks > 0u);
+        REQUIRE(scheduler_->RequestTokenSize("live") > prompt_tokens + 20);
         SendFinish("live");
         run_step();
         for (std::int32_t i = 0; i < 2; ++i) {
@@ -5849,18 +6571,19 @@ TEST_F(ActiveInputCheckpointSuite, ALongDecodeKeepsAnInputCheckpointForTheNextTu
             for (std::int32_t step = 0; step < 8 && scheduler_->RequestTokenSize(id) >= 0; ++step) {
                 run_step();
             }
-            ASSERT_EQ(scheduler_->RequestTokenSize(id), -1);
+            REQUIRE(scheduler_->RequestTokenSize(id) == -1);
         }
         std::vector<std::int32_t> next = prompt;
         next.back() = 777;
         next.push_back(778);
-        EXPECT_EQ(Probe("next", next).prefix_tokens, (prompt_tokens - 1) / kP * kP);
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
-        EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0);
+        CHECK(Probe("next", next).prefix_tokens == (prompt_tokens - 1) / kP * kP);
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
     }
 }
 
-TEST_F(StateCheckpointInForwardRetractionPoolSuite, RetainingAnInputCannotBlockItsOwnersGeneration) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateCheckpointInForwardRetractionPoolSuite>,
+                 "StateCheckpointInForwardRetractionPoolSuite.RetainingAnInputCannotBlockItsOwnersGeneration") {
     // The smallest pool the startup bound admits r on: its 54-token limit in
     // the full group, a tail handover and the copy-in block beside it, and
     // two slots per State group.
@@ -5868,21 +6591,21 @@ TEST_F(StateCheckpointInForwardRetractionPoolSuite, RetainingAnInputCannotBlockI
     prefix_replay_tokens_ = 0;
     force_retraction_interval_ = 0;
     for (const bool host_cache : {false, true}) {
-        SCOPED_TRACE(host_cache);
+        INFO(host_cache);
         Reset(host_cache, /*decode_width=*/1);
         const Outcome out = DriveOne(RequestWithTokens("r", MakeTokens(22)), /*finish_after=*/32);
-        EXPECT_TRUE(out.finished);
-        EXPECT_FALSE(out.stalled);
-        EXPECT_EQ(out.retractions, 0);
+        CHECK(out.finished);
+        CHECK_FALSE(out.stalled);
+        CHECK(out.retractions == 0);
         ExpectEveryBlockFreeOrCacheOnly();
     }
 }
 
-TEST(InputCheckpointRetention, HoldsCompleteDependenciesAcrossTiersAndReleasesIncompleteOnes) {
+TEST_CASE("InputCheckpointRetention.HoldsCompleteDependenciesAcrossTiersAndReleasesIncompleteOnes") {
     // The cached window crosses a prefix boundary. The replayable group has
     // no cached blocks and must not prevent retaining the complete input.
     for (const std::int32_t missing : {-1, 0, 4}) {
-        SCOPED_TRACE(missing);
+        INFO(missing);
         BlockPool device(16, {1, 1, 1, 1, 1});
         BlockPool host(16, {1, 1, 1, 1, 1});
         const std::vector<CacheGroupSpec> specs{
@@ -5910,7 +6633,7 @@ TEST(InputCheckpointRetention, HoldsCompleteDependenciesAcrossTiersAndReleasesIn
             }
             BlockPool& pool = i % 2 == 0 ? device : host;
             auto blocks = pool.AcquireBlocks(keys[i].group_id, 1);
-            ASSERT_EQ(blocks.size(), 1u);
+            REQUIRE(blocks.size() == 1u);
             if (&pool == &device) {
                 coordinator.CacheDeviceBlock(blocks[0], keys[i], 1, CacheBoundaryKind::kEndpoint, 0);
             } else {
@@ -5921,7 +6644,7 @@ TEST(InputCheckpointRetention, HoldsCompleteDependenciesAcrossTiersAndReleasesIn
                                  ->metadata.eviction.last_access_epoch);
         }
         auto retained = coordinator.RetainInputCheckpoint(hashes, 8);
-        EXPECT_EQ(retained.size(), missing == -1 ? keys.size() : 0u);
+        CHECK(retained.size() == (missing == -1 ? keys.size() : 0u));
         coordinator.RefreshRetainedCheckpoint(retained, /*request_access_epoch=*/0);
         for (std::size_t i = 0; i < keys.size(); ++i) {
             if (static_cast<std::int32_t>(i) == missing) {
@@ -5929,26 +6652,29 @@ TEST(InputCheckpointRetention, HoldsCompleteDependenciesAcrossTiersAndReleasesIn
             }
             const BlockPool& pool = i % 2 == 0 ? device : host;
             const auto entry = coordinator.GroupPrefixIndex(keys[i].group_id).Inspect(pool, keys[i]);
-            ASSERT_TRUE(entry);
-            EXPECT_EQ(entry->pinned, missing == -1);
-            EXPECT_FALSE(entry->metadata.eviction.was_acquired) << "retention is not a prefix hit";
+            REQUIRE(entry);
+            CHECK(entry->pinned == (missing == -1));
+            {
+                INFO("retention is not a prefix hit");
+                CHECK_FALSE(entry->metadata.eviction.was_acquired);
+            }
             if (missing == -1) {
-                EXPECT_GT(entry->metadata.eviction.last_access_epoch, epochs[i]);
+                CHECK(entry->metadata.eviction.last_access_epoch > epochs[i]);
             } else {
-                EXPECT_EQ(entry->metadata.eviction.last_access_epoch, epochs[i]);
+                CHECK(entry->metadata.eviction.last_access_epoch == epochs[i]);
             }
         }
         retained.clear();
         for (std::size_t i = 0; i < keys.size(); ++i) {
             if (static_cast<std::int32_t>(i) != missing) {
                 const BlockPool& pool = i % 2 == 0 ? device : host;
-                EXPECT_FALSE(coordinator.GroupPrefixIndex(keys[i].group_id).Inspect(pool, keys[i])->pinned);
+                CHECK_FALSE(coordinator.GroupPrefixIndex(keys[i].group_id).Inspect(pool, keys[i])->pinned);
             }
         }
     }
 }
 
-TEST(InputCheckpointRetention, RefreshPreservesSessionOwnershipAcrossTiers) {
+TEST_CASE("InputCheckpointRetention.RefreshPreservesSessionOwnershipAcrossTiers") {
     BlockPool device(16, {1, 1});
     BlockPool host(16, {1, 1});
     const std::vector<CacheGroupSpec> specs{
@@ -5966,7 +6692,7 @@ TEST(InputCheckpointRetention, RefreshPreservesSessionOwnershipAcrossTiers) {
                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, "session",
                                      /*cache_group_id=*/{});
     auto* admitted = std::get_if<AdmissionResult>(&outcome);
-    ASSERT_NE(admitted, nullptr);
+    REQUIRE(admitted != nullptr);
     const std::vector<std::string> hashes{"checkpoint"};
     const CacheKey device_key{.group_id = 0, .content_hash = ContentHash{hashes[0]}};
     const CacheKey host_key{.group_id = 1, .content_hash = ContentHash{hashes[0]}};
@@ -5978,18 +6704,18 @@ TEST(InputCheckpointRetention, RefreshPreservesSessionOwnershipAcrossTiers) {
         coordinator.Host().CacheHostBlock(host_block, host_key, metadata);
     }
     auto retained = coordinator.RetainInputCheckpoint(hashes, 4);
-    ASSERT_EQ(retained.size(), 2u);
+    REQUIRE(retained.size() == 2u);
     coordinator.RefreshRetainedCheckpoint(retained, admitted->access_epoch);
     coordinator.Free(tables);
     admitted->session_access = {};
     // A retained checkpoint remains pinned until the finishing request drops
     // its hold, then the same session hint must age both cache tiers.
-    EXPECT_EQ(coordinator.DemoteSession("session", false), 0u);
+    CHECK(coordinator.DemoteSession("session", false) == 0u);
     retained.clear();
-    EXPECT_EQ(coordinator.DemoteSession("session", false), 2u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(0).Inspect(device, device_key)->metadata.eviction.last_access_epoch, 0u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(1).Inspect(host, host_key)->metadata.eviction.last_access_epoch, 0u);
-    EXPECT_EQ(coordinator.DemoteSession("session", false), 0u);
+    CHECK(coordinator.DemoteSession("session", false) == 2u);
+    CHECK(coordinator.GroupPrefixIndex(0).Inspect(device, device_key)->metadata.eviction.last_access_epoch == 0u);
+    CHECK(coordinator.GroupPrefixIndex(1).Inspect(host, host_key)->metadata.eviction.last_access_epoch == 0u);
+    CHECK(coordinator.DemoteSession("session", false) == 0u);
 }
 
 // A State group that defers its decode state (CacheGroupConfig::
@@ -6017,9 +6743,9 @@ protected:
     // `plan`'s batch: what its retraction lists for the fold.
     Folds LiveBlocks(const ExecutionPlan& plan, const std::string& id) const {
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_TRUE_OR_RETURN(batch != nullptr, {});
+        REQUIRE(batch != nullptr);
         const auto it = std::ranges::find(batch->request_ids, id);
-        ASSERT_TRUE_OR_RETURN(it != batch->request_ids.end(), {});
+        REQUIRE(it != batch->request_ids.end());
         const auto row = static_cast<std::size_t>(it - batch->request_ids.begin());
         const auto tables = batch->BlockTables();
         Folds folds;
@@ -6035,25 +6761,26 @@ protected:
     }
 };
 
-TEST_F(StateFoldSuite, ARetractionListsTheDecodingVictimsLiveBlocksToFold) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateFoldSuite>,
+                 "StateFoldSuite.ARetractionListsTheDecodingVictimsLiveBlocksToFold") {
     for (const bool deferred : {false, true}) {
-        SCOPED_TRACE(::testing::Message() << "deferred=" << deferred);
+        INFO("deferred=" << deferred);
         Start(deferred, /*snapshot_pages=*/0, /*force_retraction_interval=*/1);
         Submit(RequestWithTokens("r", MakeTokens(6)));
         PlanOnce();
         SendForwardDone("r", {101});
         const Folds live = LiveBlocks(PlanOnce(), "r");
-        EXPECT_EQ(live.size(), deferred ? 3u : 0u);
+        CHECK(live.size() == (deferred ? 3u : 0u));
         SendForwardDone("r", {102});
         std::optional<ExecutionPlan> retraction;
         for (int round = 0; round < 3 && scheduler_->RetractedSize() == 0; ++round) {
             retraction = PlanOnce();
         }
-        ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+        REQUIRE(scheduler_->RetractedSize() == 1u);
         // The image reads these blocks; no peer is configured, and the fold
         // does not depend on one.
-        EXPECT_EQ(retraction->state_folds, live);
-        EXPECT_FALSE(retraction->state_commit_fence.has_value());
+        CHECK(retraction->state_folds == live);
+        CHECK_FALSE(retraction->state_commit_fence.has_value());
     }
 }
 
@@ -6061,31 +6788,36 @@ TEST_F(StateFoldSuite, ARetractionListsTheDecodingVictimsLiveBlocksToFold) {
 // plans after the publication cannot be held, so the victim is aborted, but
 // its publication stands and a later prompt resumes from its endpoint. The
 // plan still lists the block for the fold, which completes that endpoint.
-TEST_F(StateFoldSuite, ARefusedImageStillFoldsTheEndpointItsRetractionPublished) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateFoldSuite>,
+                 "StateFoldSuite.ARefusedImageStillFoldsTheEndpointItsRetractionPublished") {
     Start(/*deferred=*/true, /*snapshot_pages=*/2, /*force_retraction_interval=*/0);
     Submit(RequestWithTokens("r", MakeTokens(6)));
     PlanOnce();
     SendForwardDone("r", {101});
     const Folds live = LiveBlocks(PlanOnce(), "r");
-    ASSERT_EQ(live.size(), 3u);
+    REQUIRE(live.size() == 3u);
     SendForwardDone("r", {102});
 
     ExecutionPlan plan;
-    ASSERT_TRUE(SchedulerTestAccess::RetractVictim(*scheduler_, "r", plan).has_value());
-    ASSERT_EQ(plan.aborts.size(), 1u);
-    EXPECT_EQ(plan.aborts.front().request_id, "r");
-    EXPECT_EQ(plan.state_folds, live);
+    REQUIRE(SchedulerTestAccess::RetractVictim(*scheduler_, "r", plan).has_value());
+    REQUIRE(plan.aborts.size() == 1u);
+    CHECK(plan.aborts.front().request_id == "r");
+    CHECK(plan.state_folds == live);
 
     const Resume hit = Probe("hit", {1, 2, 3, 4, 5, 6, 101, 77});
-    EXPECT_EQ(hit.prefix_tokens, 7);
-    EXPECT_EQ(hit.state_row.at(0), live.at("state0").front().page) << "the hit reads the folded block";
+    CHECK(hit.prefix_tokens == 7);
+    {
+        INFO("the hit reads the folded block");
+        CHECK(hit.state_row.at(0) == live.at("state0").front().page);
+    }
 }
 
 // "a" finishes at 9 computed tokens and publishes that endpoint; "b" extends
 // the same tokens to the same point and is retracted there. b's publication
 // swaps its live blocks for a's equal entries, which hold the complete state,
 // so nothing is folded into them.
-TEST_F(StateFoldSuite, ABlockThePublicationSwappedForAnEqualEntryIsNotFolded) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateFoldSuite>,
+                 "StateFoldSuite.ABlockThePublicationSwappedForAnEqualEntryIsNotFolded") {
     Start(/*deferred=*/true, /*snapshot_pages=*/2, /*force_retraction_interval=*/0);
     Submit(RequestWithTokens("a", MakeTokens(6)));
     PlanOnce();
@@ -6100,18 +6832,19 @@ TEST_F(StateFoldSuite, ABlockThePublicationSwappedForAnEqualEntryIsNotFolded) {
     Submit(RequestWithTokens("b", {1, 2, 3, 4, 5, 6, 101, 102}));
     PlanOnce();
     SendForwardDone("b", {103});
-    ASSERT_EQ(LiveBlocks(PlanOnce(), "b").size(), 3u);
+    REQUIRE(LiveBlocks(PlanOnce(), "b").size() == 3u);
     SendForwardDone("b", {104});
 
     ExecutionPlan plan;
-    ASSERT_TRUE(SchedulerTestAccess::RetractVictim(*scheduler_, "b", plan).has_value());
-    EXPECT_TRUE(plan.state_folds.empty());
+    REQUIRE(SchedulerTestAccess::RetractVictim(*scheduler_, "b", plan).has_value());
+    CHECK(plan.state_folds.empty());
 }
 
 // On Role::kD with extra residents, a victim's request row can differ from its
 // decode permit. Retraction folds the permit (column 3) and the same plan
 // regrants that permit to the waiting request as fresh.
-TEST_F(StateFoldSuite, ADecodeRoleRetractionFoldsThePermitAndRegrantsItFresh) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateFoldSuite>,
+                 "StateFoldSuite.ADecodeRoleRetractionFoldsThePermitAndRegrantsItFresh") {
     config_ = MakeConfig();
     config_.role = Role::kD;
     config_.max_batch_size = 1;
@@ -6128,7 +6861,7 @@ TEST_F(StateFoldSuite, ADecodeRoleRetractionFoldsThePermitAndRegrantsItFresh) {
     Submit(RequestWithTokens("victim", MakeTokens(4, 100)));
     for (const std::string id : {"next", "victim"}) {
         SendBootstrapped(id);
-        ASSERT_TRUE(PlanOnce().remote_prefill.has_value());  // plans 1, 2
+        REQUIRE(PlanOnce().remote_prefill.has_value());  // plans 1, 2
     }
     auto send_ready = [&](const std::string& id) {
         ExecutionEvent event;
@@ -6138,52 +6871,53 @@ TEST_F(StateFoldSuite, ADecodeRoleRetractionFoldsThePermitAndRegrantsItFresh) {
     send_ready("victim");
     const ExecutionPlan first = PlanOnce();  // plan 3: victim gets permit 1
     const ForwardBatch* first_batch = FindForwardBatch(first);
-    ASSERT_NE(first_batch, nullptr);
-    EXPECT_EQ(first_batch->request_ids, (std::vector<std::string>{"victim"}));
-    EXPECT_EQ(first_batch->request_pool_indices, (std::vector<std::int32_t>{2}));
-    EXPECT_EQ(first_batch->execution_slots, (std::vector<std::int32_t>{1}));
-    EXPECT_EQ(first_batch->execution_slot_fresh, (std::vector<bool>{true}));
+    REQUIRE(first_batch != nullptr);
+    CHECK(first_batch->request_ids == (std::vector<std::string>{"victim"}));
+    CHECK(first_batch->request_pool_indices == (std::vector<std::int32_t>{2}));
+    CHECK(first_batch->execution_slots == (std::vector<std::int32_t>{1}));
+    CHECK(first_batch->execution_slot_fresh == (std::vector<bool>{true}));
     SendForwardDone("victim", {43});
     const Folds live = LiveBlocks(PlanOnce(), "victim");  // plan 4
-    ASSERT_EQ(live.size(), 3u);
+    REQUIRE(live.size() == 3u);
     SendForwardDone("victim", {44});
     send_ready("next");
 
     const ExecutionPlan retract = PlanOnce();  // plan 5
-    EXPECT_EQ(retract.state_folds, live);
+    CHECK(retract.state_folds == live);
     const ForwardBatch* regranted = FindForwardBatch(retract);
-    ASSERT_NE(regranted, nullptr);
-    EXPECT_EQ(regranted->request_ids, (std::vector<std::string>{"next"}));
-    EXPECT_EQ(regranted->execution_slots, (std::vector<std::int32_t>{1}));
-    EXPECT_EQ(regranted->execution_slot_fresh, (std::vector<bool>{true}));
+    REQUIRE(regranted != nullptr);
+    CHECK(regranted->request_ids == (std::vector<std::string>{"next"}));
+    CHECK(regranted->execution_slots == (std::vector<std::int32_t>{1}));
+    CHECK(regranted->execution_slot_fresh == (std::vector<bool>{true}));
 }
 
 // A restored request's live block already holds its folded state, while its
 // execution slot has not run a forward for it yet (and may still hold another
 // owner's records). Retracting it before that first resumed forward must emit
 // no fold.
-TEST_F(StateFoldSuite, ARestoredVictimRetractedBeforeItsFirstResumedForwardIsNotFolded) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateFoldSuite>,
+                 "StateFoldSuite.ARestoredVictimRetractedBeforeItsFirstResumedForwardIsNotFolded") {
     Start(/*deferred=*/true, /*snapshot_pages=*/0, /*force_retraction_interval=*/1);
     Submit(RequestWithTokens("r", MakeTokens(6)));
     PlanOnce();
     SendForwardDone("r", {101});
     const Folds live = LiveBlocks(PlanOnce(), "r");
-    ASSERT_EQ(live.size(), 3u);
+    REQUIRE(live.size() == 3u);
     SendForwardDone("r", {102});
     std::optional<ExecutionPlan> retraction;
     for (int round = 0; round < 3 && scheduler_->RetractedSize() == 0; ++round) {
         retraction = PlanOnce();
     }
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
-    EXPECT_EQ(retraction->state_folds, live);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
+    CHECK(retraction->state_folds == live);
     AckImageStores(*retraction);
     const ExecutionPlan restore = PlanOnce();
-    ASSERT_NE(FindRestore(restore), nullptr);
+    REQUIRE(FindRestore(restore) != nullptr);
     AckRestores(restore);
 
     ExecutionPlan before_forward;
-    ASSERT_FALSE(SchedulerTestAccess::RetractVictim(*scheduler_, "r", before_forward).has_value());
-    EXPECT_TRUE(before_forward.state_folds.empty());
+    REQUIRE_FALSE(SchedulerTestAccess::RetractVictim(*scheduler_, "r", before_forward).has_value());
+    CHECK(before_forward.state_folds.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -6222,7 +6956,8 @@ protected:
     }
 };
 
-TEST_F(StateSingleSlotSuite, ColdStartAllocatesOneStateSlotAndIntermediateChunksEvolveInPlace) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.ColdStartAllocatesOneStateSlotAndIntermediateChunksEvolveInPlace") {
     config_ = MakeTightConfig(/*total_pages=*/257, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/false);
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
 
@@ -6230,20 +6965,26 @@ TEST_F(StateSingleSlotSuite, ColdStartAllocatesOneStateSlotAndIntermediateChunks
     const std::vector<std::int32_t> first_prompt = MakeTokens(20);
     Submit(RequestSpec{.request_id = "cold", .tokens = first_prompt, .max_new_tokens = 4});
     const std::vector<Chunk> cold_chunks = RunPrefill("cold", 20);
-    ASSERT_EQ(cold_chunks.size(), 3u);
+    REQUIRE(cold_chunks.size() == 3u);
 
     // Cold-start first chunk: slot 0 is null, slot 1 is freshly allocated and
     // zeroed; 6 KV pages (20 + 4) + 3 State live blocks = 9 total blocks.
     const std::int32_t live = cold_chunks[0].state_rows[0].at(1);
-    EXPECT_EQ(cold_chunks[0].state_rows[0], (std::vector<std::int32_t>{0, live}));
-    EXPECT_GT(live, 0);
-    EXPECT_EQ(cold_chunks[0].zeroed_state0, (std::vector<std::int32_t>{live}));
-    EXPECT_EQ(empty_before - scheduler_->EmptyLcmBlocks(), 6 + 3);
+    CHECK(cold_chunks[0].state_rows[0] == (std::vector<std::int32_t>{0, live}));
+    CHECK(live > 0);
+    CHECK(cold_chunks[0].zeroed_state0 == (std::vector<std::int32_t>{live}));
+    CHECK(empty_before - scheduler_->EmptyLcmBlocks() == 6 + 3);
 
     // Non-publishing intermediate chunks keep slot 0 null and evolve slot 1 in place.
     for (std::size_t i = 1; i < cold_chunks.size(); ++i) {
-        EXPECT_EQ(cold_chunks[i].state_rows[0], (std::vector<std::int32_t>{0, live})) << "chunk " << i;
-        EXPECT_TRUE(cold_chunks[i].zeroed_state0.empty()) << "chunk " << i;
+        {
+            INFO("chunk " << i);
+            CHECK(cold_chunks[i].state_rows[0] == (std::vector<std::int32_t>{0, live}));
+        }
+        {
+            INFO("chunk " << i);
+            CHECK(cold_chunks[i].zeroed_state0.empty());
+        }
     }
     SendFinish("cold");
     AckWriteBacks(PlanOnce());
@@ -6253,50 +6994,57 @@ TEST_F(StateSingleSlotSuite, ColdStartAllocatesOneStateSlotAndIntermediateChunks
     const std::vector<std::int32_t> extended = MakeTokens(36);
     Submit(RequestSpec{.request_id = "hit", .tokens = extended, .max_new_tokens = 4});
     const std::vector<Chunk> hit_chunks = RunPrefill("hit", 36);
-    ASSERT_EQ(hit_chunks.size(), 2u);
-    EXPECT_EQ(hit_chunks[0].prefix_tokens, 20);
-    EXPECT_EQ(hit_chunks[0].state_rows[0].at(0), live) << "reads cold's published checkpoint";
+    REQUIRE(hit_chunks.size() == 2u);
+    CHECK(hit_chunks[0].prefix_tokens == 20);
+    {
+        INFO("reads cold's published checkpoint");
+        CHECK(hit_chunks[0].state_rows[0].at(0) == live);
+    }
     const std::int32_t hit_live = hit_chunks[0].state_rows[0].at(1);
-    EXPECT_GT(hit_live, 0);
-    EXPECT_NE(hit_live, live);
-    EXPECT_EQ(hit_chunks[0].zeroed_state0, (std::vector<std::int32_t>{hit_live}));
-    EXPECT_EQ(hit_chunks[1].state_rows[0], (std::vector<std::int32_t>{0, hit_live}))
-        << "chunk 1 releases slot 0 and evolves slot 1 in place";
-    EXPECT_TRUE(hit_chunks[1].zeroed_state0.empty());
+    CHECK(hit_live > 0);
+    CHECK(hit_live != live);
+    CHECK(hit_chunks[0].zeroed_state0 == (std::vector<std::int32_t>{hit_live}));
+    {
+        INFO("chunk 1 releases slot 0 and evolves slot 1 in place");
+        CHECK(hit_chunks[1].state_rows[0] == (std::vector<std::int32_t>{0, hit_live}));
+    }
+    CHECK(hit_chunks[1].zeroed_state0.empty());
     SendFinish("hit");
     AckWriteBacks(PlanOnce());
 }
 
-TEST_F(StateSingleSlotSuite, InForwardCheckpointRidesInPlaceIntermediateChunk) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.InForwardCheckpointRidesInPlaceIntermediateChunk") {
     config_ = MakeTightConfig(/*total_pages=*/257, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/true);
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
 
     const std::vector<std::int32_t> tokens = MakeTokens(22);
     Submit(RequestSpec{.request_id = "r", .tokens = tokens, .max_new_tokens = 4});
     const std::vector<Chunk> chunks = RunPrefill("r", 22);
-    ASSERT_EQ(chunks.size(), 3u);
+    REQUIRE(chunks.size() == 3u);
     const std::int32_t live = chunks[0].state_rows[0].at(1);
-    EXPECT_EQ(chunks[0].state_rows[0], (std::vector<std::int32_t>{0, live}));
-    EXPECT_EQ(chunks[1].state_rows[0], (std::vector<std::int32_t>{0, live}));
+    CHECK(chunks[0].state_rows[0] == (std::vector<std::int32_t>{0, live}));
+    CHECK(chunks[1].state_rows[0] == (std::vector<std::int32_t>{0, live}));
     // Chunk 2 [16, 22) spans boundary 20 on an in-place kRelease step and
     // materializes the checkpoint into slot 2 without rotating slot 1.
-    ASSERT_EQ(chunks[2].state_rows[0].size(), 3u);
-    EXPECT_EQ(chunks[2].state_rows[0].at(0), 0);
-    EXPECT_EQ(chunks[2].state_rows[0].at(1), live);
+    REQUIRE(chunks[2].state_rows[0].size() == 3u);
+    CHECK(chunks[2].state_rows[0].at(0) == 0);
+    CHECK(chunks[2].state_rows[0].at(1) == live);
     const std::int32_t checkpoint = chunks[2].state_rows[0].at(2);
-    EXPECT_GT(checkpoint, 0);
-    EXPECT_NE(checkpoint, live);
-    EXPECT_EQ(chunks[2].checkpoint_len, 4);
-    EXPECT_EQ(chunks[2].zeroed_state0, (std::vector<std::int32_t>{checkpoint}));
+    CHECK(checkpoint > 0);
+    CHECK(checkpoint != live);
+    CHECK(chunks[2].checkpoint_len == 4);
+    CHECK(chunks[2].zeroed_state0 == (std::vector<std::int32_t>{checkpoint}));
     SendFinish("r");
     AckWriteBacks(PlanOnce());
 
     const Resume resumed = Probe("next", tokens);
-    EXPECT_EQ(resumed.prefix_tokens, 20);
-    EXPECT_EQ(resumed.state_row.at(0), checkpoint);
+    CHECK(resumed.prefix_tokens == 20);
+    CHECK(resumed.state_row.at(0) == checkpoint);
 }
 
-TEST_F(StateSingleSlotSuite, ChunkEndRotationDegradesToInPlaceWhenNoSpareStateBlockExists) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.ChunkEndRotationDegradesToInPlaceWhenNoSpareStateBlockExists") {
     // 14 usable blocks:
     //  * earlier (12 tokens) caches 3 KV + 3 State = 6 blocks (evictable).
     //  * peer (4 tokens, max_new=2 -> 2 KV + 3 live State = 5 blocks) runs
@@ -6328,12 +7076,18 @@ TEST_F(StateSingleSlotSuite, ChunkEndRotationDegradesToInPlaceWhenNoSpareStateBl
 
     const ExecutionPlan p0 = PlanOnce();
     const ForwardBatch* b0 = FindForwardBatch(p0);
-    ASSERT_NE(b0, nullptr);
-    ASSERT_EQ(b0->request_ids, (std::vector<std::string>{"peer", "holder"}));
-    EXPECT_EQ(b0->input_lengths, (std::vector<std::int32_t>{4, 8})) << "holder cut at junction 8";
+    REQUIRE(b0 != nullptr);
+    REQUIRE(b0->request_ids == (std::vector<std::string>{"peer", "holder"}));
+    {
+        INFO("holder cut at junction 8");
+        CHECK(b0->input_lengths == (std::vector<std::int32_t>{4, 8}));
+    }
     const std::int32_t holder_live = StateRow(*b0, "state0", "holder").at(1);
-    EXPECT_EQ(StateRow(*b0, "state0", "holder"), (std::vector<std::int32_t>{0, holder_live}));
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0) << "both active requests fill every usable block";
+    CHECK(StateRow(*b0, "state0", "holder") == (std::vector<std::int32_t>{0, holder_live}));
+    {
+        INFO("both active requests fill every usable block");
+        CHECK(scheduler_->EmptyLcmBlocks() == 0);
+    }
     AckWriteBacks(p0);
     SendForwardDone("peer", {901});
     SendForwardDone("holder");
@@ -6341,27 +7095,33 @@ TEST_F(StateSingleSlotSuite, ChunkEndRotationDegradesToInPlaceWhenNoSpareStateBl
     // Next plan: holder [8, 20) starts at junction 8 with 0 spare State blocks;
     // it degrades from kRotate to in-place kRelease instead of stalling.
     const ExecutionPlan p1 = PlanOnce();
-    EXPECT_EQ(FindSnapshotStore(p1), nullptr) << "no retraction needed";
+    {
+        INFO("no retraction needed");
+        CHECK(FindSnapshotStore(p1) == nullptr);
+    }
     const ForwardBatch* b1 = FindForwardBatch(p1);
-    ASSERT_NE(b1, nullptr);
+    REQUIRE(b1 != nullptr);
     const auto holder_it = std::ranges::find(b1->request_ids, "holder");
-    ASSERT_NE(holder_it, b1->request_ids.end());
+    REQUIRE(holder_it != b1->request_ids.end());
     const auto holder_row = static_cast<std::size_t>(holder_it - b1->request_ids.begin());
-    EXPECT_EQ(b1->extend_prefix_lens[holder_row], 8);
-    EXPECT_EQ(b1->input_lengths[holder_row], 12);
-    EXPECT_EQ(StateRow(*b1, "state0", "holder"), (std::vector<std::int32_t>{0, holder_live}))
-        << "junction rotation degraded to in-place kRelease";
-    EXPECT_TRUE(p1.pages_to_zero.at("state0").empty());
+    CHECK(b1->extend_prefix_lens[holder_row] == 8);
+    CHECK(b1->input_lengths[holder_row] == 12);
+    {
+        INFO("junction rotation degraded to in-place kRelease");
+        CHECK(StateRow(*b1, "state0", "holder") == (std::vector<std::int32_t>{0, holder_live}));
+    }
+    CHECK(p1.pages_to_zero.at("state0").empty());
     AckWriteBacks(p1);
     SendForwardDone("holder", {902});
     SendForwardDone("peer", {903});
     SendFinish("holder");
     SendFinish("peer");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+    CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
 }
 
-TEST_F(StateSingleSlotSuite, FirstDecodeDegradesToInPlaceWhenConcurrentRequestsFillStateSlots) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.FirstDecodeDegradesToInPlaceWhenConcurrentRequestsFillStateSlots") {
     // Two unaligned 6-token prompts (max_new=2 -> 2 KV pages + 1 prompt-end
     // copy-in block + 3 live State blocks = 6 blocks each, 12 total).
     //  * extra_state == 0 (12 usable blocks, pure 1x State): both requests
@@ -6372,7 +7132,7 @@ TEST_F(StateSingleSlotSuite, FirstDecodeDegradesToInPlaceWhenConcurrentRequestsF
     //    the first request rotates and publishes its prompt end while the
     //    second degrades to in-place.
     for (const std::int32_t extra_state : {0, 3}) {
-        SCOPED_TRACE(testing::Message() << "extra_state=" << extra_state);
+        INFO("extra_state=" << extra_state);
         config_ =
             MakeTightConfig(/*total_pages=*/13 + extra_state, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/false);
         config_.max_scheduled_tokens = 16;
@@ -6383,35 +7143,54 @@ TEST_F(StateSingleSlotSuite, FirstDecodeDegradesToInPlaceWhenConcurrentRequestsF
 
         const ExecutionPlan prefill = PlanOnce();
         const ForwardBatch* pb = FindForwardBatch(prefill);
-        ASSERT_NE(pb, nullptr);
-        ASSERT_EQ(pb->request_ids, (std::vector<std::string>{"r1", "r2"}))
-            << "pure 1x State capacity admits both requests concurrently";
+        REQUIRE(pb != nullptr);
+        {
+            INFO("pure 1x State capacity admits both requests concurrently");
+            REQUIRE(pb->request_ids == (std::vector<std::string>{"r1", "r2"}));
+        }
         const std::int32_t r1_live = StateRow(*pb, "state0", "r1").at(1);
         const std::int32_t r2_live = StateRow(*pb, "state0", "r2").at(1);
-        EXPECT_EQ(HeldOutsideTables(), 2) << "one reserved prompt-end copy-in block per request";
+        {
+            INFO("one reserved prompt-end copy-in block per request");
+            CHECK(HeldOutsideTables() == 2);
+        }
         AckWriteBacks(prefill);
         SendForwardDone("r1", {901});
         SendForwardDone("r2", {902});
 
         const ExecutionPlan d1 = PlanOnce();
-        EXPECT_EQ(FindSnapshotStore(d1), nullptr) << "no retraction";
-        const ForwardBatch* db1 = FindForwardBatch(d1);
-        ASSERT_NE(db1, nullptr);
-        ASSERT_EQ(db1->request_ids, (std::vector<std::string>{"r1", "r2"}));
-        if (extra_state == 0) {
-            EXPECT_EQ(StateRow(*db1, "state0", "r1"), (std::vector<std::int32_t>{0, r1_live}));
-            EXPECT_EQ(StateRow(*db1, "state0", "r2"), (std::vector<std::int32_t>{0, r2_live}));
-            EXPECT_TRUE(d1.pages_to_copy.at("full").empty()) << "no prompt-end tail published";
-            EXPECT_EQ(scheduler_->TailEntries(), 0u);
-        } else {
-            EXPECT_EQ(StateRow(*db1, "state0", "r1").at(0), r1_live) << "r1 rotated into the spare State block";
-            EXPECT_NE(StateRow(*db1, "state0", "r1").at(1), r1_live);
-            EXPECT_EQ(StateRow(*db1, "state0", "r2"), (std::vector<std::int32_t>{0, r2_live}))
-                << "r2 degraded cleanly after r1 took the spare State block";
-            EXPECT_EQ(d1.pages_to_copy.at("full").size(), 1u);
-            EXPECT_EQ(scheduler_->TailEntries(), 1u);
+        {
+            INFO("no retraction");
+            CHECK(FindSnapshotStore(d1) == nullptr);
         }
-        EXPECT_EQ(HeldOutsideTables(), 0) << "unused copy-in blocks were released immediately";
+        const ForwardBatch* db1 = FindForwardBatch(d1);
+        REQUIRE(db1 != nullptr);
+        REQUIRE(db1->request_ids == (std::vector<std::string>{"r1", "r2"}));
+        if (extra_state == 0) {
+            CHECK(StateRow(*db1, "state0", "r1") == (std::vector<std::int32_t>{0, r1_live}));
+            CHECK(StateRow(*db1, "state0", "r2") == (std::vector<std::int32_t>{0, r2_live}));
+            {
+                INFO("no prompt-end tail published");
+                CHECK(d1.pages_to_copy.at("full").empty());
+            }
+            CHECK(scheduler_->TailEntries() == 0u);
+        } else {
+            {
+                INFO("r1 rotated into the spare State block");
+                CHECK(StateRow(*db1, "state0", "r1").at(0) == r1_live);
+            }
+            CHECK(StateRow(*db1, "state0", "r1").at(1) != r1_live);
+            {
+                INFO("r2 degraded cleanly after r1 took the spare State block");
+                CHECK(StateRow(*db1, "state0", "r2") == (std::vector<std::int32_t>{0, r2_live}));
+            }
+            CHECK(d1.pages_to_copy.at("full").size() == 1u);
+            CHECK(scheduler_->TailEntries() == 1u);
+        }
+        {
+            INFO("unused copy-in blocks were released immediately");
+            CHECK(HeldOutsideTables() == 0);
+        }
         AckWriteBacks(d1);
         SendForwardDone("r1", {903});
         SendForwardDone("r2", {904});
@@ -6420,21 +7199,22 @@ TEST_F(StateSingleSlotSuite, FirstDecodeDegradesToInPlaceWhenConcurrentRequestsF
         const std::int32_t r1_d1_live = StateRow(*db1, "state0", "r1").at(1);
         const ExecutionPlan d2 = PlanOnce();
         const ForwardBatch* db2 = FindForwardBatch(d2);
-        ASSERT_NE(db2, nullptr);
-        ASSERT_EQ(db2->request_ids, (std::vector<std::string>{"r1", "r2"}));
-        EXPECT_EQ(StateRow(*db2, "state0", "r1"), (std::vector<std::int32_t>{0, r1_d1_live}));
-        EXPECT_EQ(StateRow(*db2, "state0", "r2"), (std::vector<std::int32_t>{0, r2_live}));
+        REQUIRE(db2 != nullptr);
+        REQUIRE(db2->request_ids == (std::vector<std::string>{"r1", "r2"}));
+        CHECK(StateRow(*db2, "state0", "r1") == (std::vector<std::int32_t>{0, r1_d1_live}));
+        CHECK(StateRow(*db2, "state0", "r2") == (std::vector<std::int32_t>{0, r2_live}));
         AckWriteBacks(d2);
         SendForwardDone("r1", {905});
         SendForwardDone("r2", {906});
         SendFinish("r1");
         SendFinish("r2");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
     }
 }
 
-TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartOnPrefixHit) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.LoneRequestOnOneStateBlockPoolFallsBackToColdStartOnPrefixHit") {
     // Fused role on the smallest pool that admits a 16-token request (12
     // prompt + 4 budget = 16 -> 4 KV + 1 handover + 1 copy-in + 3 State = 9
     // usable blocks, total_pages = 10). After r1 finishes, its cached prompt
@@ -6445,12 +7225,12 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
         config_ = MakeTightConfig(/*total_pages=*/10, Role::kFused, /*max_batch_size=*/1, /*in_forward=*/false);
         config_.max_scheduled_tokens = 16;
         scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
-        ASSERT_GE(scheduler_->MaxSingleRequestTokens(), 16);
+        REQUIRE(scheduler_->MaxSingleRequestTokens() >= 16);
 
         const std::vector<std::int32_t> p1 = MakeTokens(12);
         Submit(RequestSpec{.request_id = "r1", .tokens = p1, .max_new_tokens = 4});
         const ExecutionPlan p1_plan = PlanOnce();
-        ASSERT_NE(FindForwardBatch(p1_plan), nullptr);
+        REQUIRE(FindForwardBatch(p1_plan) != nullptr);
         AckWriteBacks(p1_plan);
         SendForwardDone("r1", {901});
         SendFinish("r1");
@@ -6460,18 +7240,21 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
         p2.push_back(77);
         Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 3});
         const ExecutionPlan p2_plan = PlanOnce();
-        EXPECT_TRUE(p2_plan.aborts.empty());
+        CHECK(p2_plan.aborts.empty());
         const ForwardBatch* b2 = FindForwardBatch(p2_plan);
-        ASSERT_NE(b2, nullptr);
-        ASSERT_EQ(b2->request_ids, std::vector<std::string>{"r2"});
-        EXPECT_EQ(b2->extend_prefix_lens, std::vector<std::int32_t>{0}) << "fell back to cold start";
-        EXPECT_EQ(StateRow(*b2, "state0", "r2").at(0), 0);
-        EXPECT_GT(StateRow(*b2, "state0", "r2").at(1), 0);
+        REQUIRE(b2 != nullptr);
+        REQUIRE(b2->request_ids == std::vector<std::string>{"r2"});
+        {
+            INFO("fell back to cold start");
+            CHECK(b2->extend_prefix_lens == std::vector<std::int32_t>{0});
+        }
+        CHECK(StateRow(*b2, "state0", "r2").at(0) == 0);
+        CHECK(StateRow(*b2, "state0", "r2").at(1) > 0);
         AckWriteBacks(p2_plan);
         SendForwardDone("r2", {902});
         SendFinish("r2");
         AckWriteBacks(PlanOnce());
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
     }
 
     // D role on the smallest pool that admits a 12-token request (8 prompt +
@@ -6485,17 +7268,17 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
         config_ = MakeTightConfig(/*total_pages=*/7, Role::kD, /*max_batch_size=*/1, /*in_forward=*/false);
         config_.max_scheduled_tokens = 16;
         scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
-        ASSERT_GE(scheduler_->MaxSingleRequestTokens(), 12);
+        REQUIRE(scheduler_->MaxSingleRequestTokens() >= 12);
 
         const std::vector<std::int32_t> prompt = MakeTokens(8);
         Submit(RequestSpec{.request_id = "d1", .tokens = prompt, .max_new_tokens = 4});
         SendBootstrapped("d1");
         const ExecutionPlan land1 = PlanOnce();
-        ASSERT_TRUE(land1.remote_prefill.has_value());
+        REQUIRE(land1.remote_prefill.has_value());
         ExecutionEvent ready1;
         ready1.With(pd::RemotePrefillDoneEvent{"d1", 901});
         scheduler_->Advance(std::move(ready1));
-        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+        REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);
         SendForwardDone("d1", {902});
         SendFinish("d1");
         PlanOnce();
@@ -6503,24 +7286,87 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
         Submit(RequestSpec{.request_id = "d2", .tokens = prompt, .max_new_tokens = 4});
         SendBootstrapped("d2");
         const ExecutionPlan land2 = PlanOnce();
-        EXPECT_TRUE(land2.aborts.empty());
-        ASSERT_TRUE(land2.remote_prefill.has_value());
-        EXPECT_EQ(StateRow(*land2.remote_prefill, "state0", "d2").at(0), 0)
-            << "cold-start fallback omits the cached prompt-end state input";
-        EXPECT_GT(StateRow(*land2.remote_prefill, "state0", "d2").at(1), 0);
-        EXPECT_TRUE(land2.pages_to_copy.at("state0").empty());
+        CHECK(land2.aborts.empty());
+        REQUIRE(land2.remote_prefill.has_value());
+        {
+            INFO("cold-start fallback omits the cached prompt-end state input");
+            CHECK(StateRow(*land2.remote_prefill, "state0", "d2").at(0) == 0);
+        }
+        CHECK(StateRow(*land2.remote_prefill, "state0", "d2").at(1) > 0);
+        CHECK(land2.pages_to_copy.at("state0").empty());
         ExecutionEvent ready2;
         ready2.With(pd::RemotePrefillDoneEvent{"d2", 903});
         scheduler_->Advance(std::move(ready2));
-        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+        REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);
         SendForwardDone("d2", {904});
         SendFinish("d2");
         PlanOnce();
-        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+        CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
     }
 }
 
-TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFailedAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.LoneColdStartFallbackClearsHostPrefixStatsAndSkipsLoadBack") {
+    // Fused role on a 1-State-block pool (9 usable Device blocks) with Host L2
+    // enabled. r1 warms both tiers, then Device L1 is cleared so r2 matches
+    // r1's 12-token prefix purely on Host L2 (which would need 4 KV + 6 State
+    // = 10 > 9 usable blocks). Lone cold-start fallback must admit r2 at
+    // prefix 0 without emitting a LoadBackBatch or charging Host/Device hit
+    // stats from the discarded probe.
+    config_ = MakeTightConfig(/*total_pages=*/10, Role::kFused, /*max_batch_size=*/1, /*in_forward=*/false);
+    config_.max_scheduled_tokens = 16;
+    config_.disable_l2_cache = false;
+    config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    config_.host_allocator.total_pages = 20;
+    config_.enable_kv_cache_events = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+    REQUIRE(scheduler_->MaxSingleRequestTokens() >= 16);
+
+    const std::vector<std::int32_t> p1 = MakeTokens(12, 300);
+    Submit(RequestSpec{.request_id = "r1", .tokens = p1, .max_new_tokens = 4});
+    const ExecutionPlan p1_plan = PlanOnce();
+    REQUIRE(FindForwardBatch(p1_plan) != nullptr);
+    AckWriteBacks(p1_plan);
+    SendForwardDone("r1", {901});
+    SendFinish("r1");
+    AckWriteBacks(PlanOnce());
+    REQUIRE(scheduler_->HostPoolCachedBlocks() > 0);
+    REQUIRE(scheduler_->ClearL1Cache());
+
+    const PrefixHitStats hits_before = scheduler_->GetHostCacheStats().prefix_hits;
+    std::vector<std::int32_t> p2 = p1;
+    p2.push_back(77);
+    Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 3});
+    const ExecutionPlan p2_plan = PlanOnce();
+    CHECK(p2_plan.aborts.empty());
+    {
+        INFO("cold-start fallback must not emit a Host load-back from the discarded probe");
+        CHECK(ExtractCacheOpsOfKind<LoadBackBatch>(p2_plan).empty());
+    }
+    const ForwardBatch* b2 = FindForwardBatch(p2_plan);
+    REQUIRE(b2 != nullptr);
+    REQUIRE(b2->request_ids == std::vector<std::string>{"r2"});
+    CHECK(b2->extend_prefix_lens == std::vector<std::int32_t>{0});
+    CHECK(b2->input_lengths == std::vector<std::int32_t>{static_cast<std::int32_t>(p2.size())});
+    CHECK(StateRow(*b2, "state0", "r2").at(0) == 0);
+    CHECK(StateRow(*b2, "state0", "r2").at(1) > 0);
+
+    const PrefixHitStats hits_after = scheduler_->GetHostCacheStats().prefix_hits;
+    CHECK(hits_after.prompt_tokens - hits_before.prompt_tokens == p2.size());
+    CHECK(hits_after.device_hit_tokens == hits_before.device_hit_tokens);
+    CHECK(hits_after.host_hit_tokens == hits_before.host_hit_tokens);
+    CHECK(hits_after.host_gain_tokens == hits_before.host_gain_tokens);
+    CHECK(hits_after.unresumable_kv_tokens == hits_before.unresumable_kv_tokens);
+
+    AckWriteBacks(p2_plan);
+    SendForwardDone("r2", {902});
+    SendFinish("r2");
+    AckWriteBacks(PlanOnce());
+    CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
+}
+
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFailedAdmission") {
     // Two decoding residents r1 (older access_epoch) and r2 (newer), each with
     // a 22-token prompt and an optional retained_input_checkpoint at 20 (3
     // State blocks each). By the time r3 arrives on the mixed batch, r1 (8 KV
@@ -6542,7 +7388,7 @@ TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFaile
         for (int round = 0; round < 8 && computed < 22; ++round) {
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            ASSERT_NE(batch, nullptr);
+            REQUIRE(batch != nullptr);
             AckWriteBacks(plan);
             for (std::size_t row = 0; row < batch->request_ids.size(); ++row) {
                 const std::string& rid = batch->request_ids[row];
@@ -6558,23 +7404,37 @@ TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFaile
         // it as an optional retained_input_checkpoint.
         const ExecutionPlan decode = PlanOnce();
         const ForwardBatch* db = FindForwardBatch(decode);
-        ASSERT_NE(db, nullptr);
+        REQUIRE(db != nullptr);
         AckWriteBacks(decode);
         for (const std::string& rid : db->request_ids) {
             SendForwardDone(rid, {902});
         }
     }
-    EXPECT_EQ(HeldOutsideTables(), 6) << "r1 and r2 each hold their 3-block retained checkpoint";
+    {
+        INFO("r1 and r2 each hold their 3-block retained checkpoint");
+        CHECK(HeldOutsideTables() == 6);
+    }
 
     Submit(RequestSpec{.request_id = "r3", .tokens = MakeTokens(4, 900), .max_new_tokens = 1});
     const ExecutionPlan mixed = PlanOnce();
-    EXPECT_EQ(FindSnapshotStore(mixed), nullptr) << "no retraction";
+    {
+        INFO("no retraction");
+        CHECK(FindSnapshotStore(mixed) == nullptr);
+    }
     const ForwardBatch* mb = FindForwardBatch(mixed);
-    ASSERT_NE(mb, nullptr);
-    EXPECT_NE(std::ranges::find(mb->request_ids, "r3"), mb->request_ids.end()) << "r3 admitted";
-    EXPECT_EQ(HeldOutsideTables(), 3) << "r2's hold was restored; only r1's was lost";
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 3u)
-        << "only r1's checkpoint at 20 was evicted";
+    REQUIRE(mb != nullptr);
+    {
+        INFO("r3 admitted");
+        CHECK(std::ranges::find(mb->request_ids, "r3") != mb->request_ids.end());
+    }
+    {
+        INFO("r2's hold was restored; only r1's was lost");
+        CHECK(HeldOutsideTables() == 3);
+    }
+    {
+        INFO("only r1's checkpoint at 20 was evicted");
+        CHECK(scheduler_->GetHostCacheStats().device_evictions.admission.blocks == 3u);
+    }
     AckWriteBacks(mixed);
     for (const std::string& rid : mb->request_ids) {
         SendForwardDone(rid, {903});
@@ -6584,11 +7444,18 @@ TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFaile
     }
     AckWriteBacks(PlanOnce());
 
-    EXPECT_EQ(Probe("p2-check", p2).prefix_tokens, 20) << "r2's newer checkpoint survived on Device";
-    EXPECT_EQ(Probe("p1-check", p1).prefix_tokens, 0) << "r1's older checkpoint was evicted";
+    {
+        INFO("r2's newer checkpoint survived on Device");
+        CHECK(Probe("p2-check", p2).prefix_tokens == 20);
+    }
+    {
+        INFO("r1's older checkpoint was evicted");
+        CHECK(Probe("p1-check", p1).prefix_tokens == 0);
+    }
 }
 
-TEST_F(StateSingleSlotSuite, LoneColdStartFallbackWaitsWhilePinnedStoreIsInFlight) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.LoneColdStartFallbackWaitsWhilePinnedStoreIsInFlight") {
     // P role on 10 usable blocks with WriteThrough L2 and 4-token chunks.
     // r0 (4 tokens) finishes and leaves a pinned WriteThrough store holding 4
     // Device blocks (1 KV + 3 State). r1 (8 tokens) then runs in the remaining
@@ -6617,7 +7484,7 @@ TEST_F(StateSingleSlotSuite, LoneColdStartFallbackWaitsWhilePinnedStoreIsInFligh
         for (int round = 0; round < 8 && computed < static_cast<std::int32_t>(tokens.size()); ++round) {
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            EXPECT_NE(batch, nullptr);
+            CHECK(batch != nullptr);
             if (batch == nullptr) {
                 return unacked;
             }
@@ -6631,7 +7498,7 @@ TEST_F(StateSingleSlotSuite, LoneColdStartFallbackWaitsWhilePinnedStoreIsInFligh
                                                                                      : std::vector<std::int32_t>{});
         }
         const ExecutionPlan handoff = PlanOnce();
-        EXPECT_TRUE(handoff.remote_decode.has_value());
+        CHECK(handoff.remote_decode.has_value());
         if (ack_write_backs) {
             AckWriteBacks(handoff);
         } else {
@@ -6650,9 +7517,11 @@ TEST_F(StateSingleSlotSuite, LoneColdStartFallbackWaitsWhilePinnedStoreIsInFligh
     };
 
     const std::vector<ExecutionPlan> r0_unacked = run_p_request("r0", MakeTokens(4, 500), /*ack_write_backs=*/false);
-    ASSERT_TRUE(std::ranges::any_of(r0_unacked, [](const ExecutionPlan& p) {
-        return !ExtractCacheOpsOfKind<WriteBackBatch>(p).empty();
-    })) << "r0 left a pinned WriteThrough store in flight";
+    {
+        INFO("r0 left a pinned WriteThrough store in flight");
+        REQUIRE(std::ranges::any_of(
+            r0_unacked, [](const ExecutionPlan& p) { return !ExtractCacheOpsOfKind<WriteBackBatch>(p).empty(); }));
+    }
 
     const std::vector<std::int32_t> p1 = MakeTokens(8, 100);
     run_p_request("r1", p1, /*ack_write_backs=*/true);
@@ -6664,8 +7533,10 @@ TEST_F(StateSingleSlotSuite, LoneColdStartFallbackWaitsWhilePinnedStoreIsInFligh
 
     const ExecutionPlan while_pinned = PlanOnce();
     const ForwardBatch* blocked_batch = FindForwardBatch(while_pinned);
-    EXPECT_TRUE(blocked_batch == nullptr || blocked_batch->empty())
-        << "lone cold-start fallback must wait while a pinned store is in flight";
+    {
+        INFO("lone cold-start fallback must wait while a pinned store is in flight");
+        CHECK((blocked_batch == nullptr || blocked_batch->empty()));
+    }
 
     for (const ExecutionPlan& plan : r0_unacked) {
         AckWriteBacks(plan);
@@ -6673,13 +7544,16 @@ TEST_F(StateSingleSlotSuite, LoneColdStartFallbackWaitsWhilePinnedStoreIsInFligh
 
     const ExecutionPlan after_ack = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(after_ack);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r2"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{8})
-        << "r2 kept its full 8-token prefix hit once the pinned store ACKed";
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"r2"});
+    {
+        INFO("r2 kept its full 8-token prefix hit once the pinned store ACKed");
+        CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{8});
+    }
 }
 
-TEST_F(StateSingleSlotSuite, QueuedAdmissionFailurePreservesPeerRetainedInputCheckpoints) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.QueuedAdmissionFailurePreservesPeerRetainedInputCheckpoints") {
     // Two decoding residents r1 and r2 each hold a 3-block optional
     // retained_input_checkpoint (6 held blocks, 2 free blocks). A queued prompt
     // r3 needing more blocks than free + all peer holds fails admission and
@@ -6696,7 +7570,7 @@ TEST_F(StateSingleSlotSuite, QueuedAdmissionFailurePreservesPeerRetainedInputChe
         for (int round = 0; round < 8 && computed < 22; ++round) {
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            ASSERT_NE(batch, nullptr);
+            REQUIRE(batch != nullptr);
             AckWriteBacks(plan);
             for (std::size_t row = 0; row < batch->request_ids.size(); ++row) {
                 const std::string& rid = batch->request_ids[row];
@@ -6710,22 +7584,28 @@ TEST_F(StateSingleSlotSuite, QueuedAdmissionFailurePreservesPeerRetainedInputChe
         }
         const ExecutionPlan decode = PlanOnce();
         const ForwardBatch* db = FindForwardBatch(decode);
-        ASSERT_NE(db, nullptr);
+        REQUIRE(db != nullptr);
         AckWriteBacks(decode);
         for (const std::string& rid : db->request_ids) {
             SendForwardDone(rid, {902});
         }
     }
-    ASSERT_EQ(HeldOutsideTables(), 6);
+    REQUIRE(HeldOutsideTables() == 6);
 
     // 32-token prompt + 1 decode -> 9 KV + 3 State = 12 blocks > 2 free + 6 held.
     Submit(RequestSpec{.request_id = "r3", .tokens = MakeTokens(32, 900), .max_new_tokens = 1});
     const ExecutionPlan blocked = PlanOnce();
     const ForwardBatch* bb = FindForwardBatch(blocked);
-    ASSERT_NE(bb, nullptr);
-    EXPECT_EQ(std::ranges::find(bb->request_ids, "r3"), bb->request_ids.end()) << "r3 stays queued";
-    EXPECT_EQ(HeldOutsideTables(), 6) << "failed queued admission must not drop peers' optional retained holds";
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 0u);
+    REQUIRE(bb != nullptr);
+    {
+        INFO("r3 stays queued");
+        CHECK(std::ranges::find(bb->request_ids, "r3") == bb->request_ids.end());
+    }
+    {
+        INFO("failed queued admission must not drop peers' optional retained holds");
+        CHECK(HeldOutsideTables() == 6);
+    }
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.admission.blocks == 0u);
     AckWriteBacks(blocked);
     for (const std::string& rid : bb->request_ids) {
         SendForwardDone(rid, {903});
@@ -6736,11 +7616,18 @@ TEST_F(StateSingleSlotSuite, QueuedAdmissionFailurePreservesPeerRetainedInputChe
     }
     AckWriteBacks(PlanOnce());
 
-    EXPECT_EQ(Probe("p1-check", p1).prefix_tokens, 20) << "r1's checkpoint survived queued admission failure";
-    EXPECT_EQ(Probe("p2-check", p2).prefix_tokens, 20) << "r2's checkpoint survived queued admission failure";
+    {
+        INFO("r1's checkpoint survived queued admission failure");
+        CHECK(Probe("p1-check", p1).prefix_tokens == 20);
+    }
+    {
+        INFO("r2's checkpoint survived queued admission failure");
+        CHECK(Probe("p2-check", p2).prefix_tokens == 20);
+    }
 }
 
-TEST_F(StateSingleSlotSuite, OptionalFirstDecodeRotationReleasesPeerRetainedHoldBeforeDegrading) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.OptionalFirstDecodeRotationReleasesPeerRetainedHoldBeforeDegrading") {
     // r1 decodes with a 3-block optional retained_input_checkpoint at 20.
     // r2 (unaligned 6-token prompt, max_new=2) prefills into the remaining 6
     // blocks, leaving 0 free blocks. On r2's first decode, prompt-end rotation
@@ -6755,33 +7642,51 @@ TEST_F(StateSingleSlotSuite, OptionalFirstDecodeRotationReleasesPeerRetainedHold
     RunPrefill("r1", 22);
     // r1's first decode publishes and retains its in-forward checkpoint at 20.
     const ExecutionPlan r1_d1 = PlanOnce();
-    ASSERT_NE(FindForwardBatch(r1_d1), nullptr);
+    REQUIRE(FindForwardBatch(r1_d1) != nullptr);
     AckWriteBacks(r1_d1);
     SendForwardDone("r1", {901});
-    ASSERT_EQ(HeldOutsideTables(), 3) << "r1 holds its 3-block retained checkpoint";
+    {
+        INFO("r1 holds its 3-block retained checkpoint");
+        REQUIRE(HeldOutsideTables() == 3);
+    }
 
     Submit(RequestSpec{.request_id = "r2", .tokens = MakeTokens(6, 500), .max_new_tokens = 2});
     const ExecutionPlan r2_prefill = PlanOnce();
     const ForwardBatch* pb = FindForwardBatch(r2_prefill);
-    ASSERT_NE(pb, nullptr);
-    ASSERT_NE(std::ranges::find(pb->request_ids, "r2"), pb->request_ids.end());
+    REQUIRE(pb != nullptr);
+    REQUIRE(std::ranges::find(pb->request_ids, "r2") != pb->request_ids.end());
     const std::int32_t r2_live = StateRow(*pb, "state0", "r2").at(1);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0) << "pool is full; only r1's optional hold can fund r2's rotation";
+    {
+        INFO("pool is full; only r1's optional hold can fund r2's rotation");
+        CHECK(scheduler_->EmptyLcmBlocks() == 0);
+    }
     AckWriteBacks(r2_prefill);
     for (const std::string& rid : pb->request_ids) {
         SendForwardDone(rid, {902});
     }
 
     const ExecutionPlan r2_d1 = PlanOnce();
-    EXPECT_EQ(FindSnapshotStore(r2_d1), nullptr) << "no retraction";
+    {
+        INFO("no retraction");
+        CHECK(FindSnapshotStore(r2_d1) == nullptr);
+    }
     const ForwardBatch* db = FindForwardBatch(r2_d1);
-    ASSERT_NE(db, nullptr);
-    ASSERT_NE(std::ranges::find(db->request_ids, "r2"), db->request_ids.end());
-    EXPECT_EQ(StateRow(*db, "state0", "r2").at(0), r2_live) << "r2 rotated instead of degrading";
-    EXPECT_NE(StateRow(*db, "state0", "r2").at(1), r2_live);
-    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "r2 published its prompt-end tail";
-    EXPECT_EQ(HeldOutsideTables(), 0) << "r1's optional retained hold was released to fund the rotation";
-    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 3u);
+    REQUIRE(db != nullptr);
+    REQUIRE(std::ranges::find(db->request_ids, "r2") != db->request_ids.end());
+    {
+        INFO("r2 rotated instead of degrading");
+        CHECK(StateRow(*db, "state0", "r2").at(0) == r2_live);
+    }
+    CHECK(StateRow(*db, "state0", "r2").at(1) != r2_live);
+    {
+        INFO("r2 published its prompt-end tail");
+        CHECK(scheduler_->TailEntries() == 1u);
+    }
+    {
+        INFO("r1's optional retained hold was released to fund the rotation");
+        CHECK(HeldOutsideTables() == 0);
+    }
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.admission.blocks == 3u);
     AckWriteBacks(r2_d1);
     for (const std::string& rid : db->request_ids) {
         SendForwardDone(rid, {903});
@@ -6789,7 +7694,7 @@ TEST_F(StateSingleSlotSuite, OptionalFirstDecodeRotationReleasesPeerRetainedHold
     SendFinish("r1");
     SendFinish("r2");
     AckWriteBacks(PlanOnce());
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+    CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
 }
 
 }  // namespace tokenspeed::test

@@ -61,6 +61,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     EXPERTS,
     GATE_ROW,
+    GRID,
     HIDDEN,
     OWNED,
     QKVG,
@@ -232,7 +233,9 @@ HANDED_ON_HEAD_BASE = 128
 # request) run after their gate task from CTA 64: off one request's attn
 # tasks' CTAs and off the code tasks' CTAs 0 .. 63. The code tasks keep
 # CTAs 0 .. 63 also when the launch reads a handed-on projection: there
-# HANDED_ON_FULL_CODE's CTAs run attn tasks.
+# HANDED_ON_FULL_CODE's CTAs run attn tasks. One request's attn_wide tasks run
+# on CTAs 0 .. 127 after the gate and head tasks, from attention.WIDE_KEYS
+# cached keys.
 PAIRED_HEAD_BASE = 64
 
 
@@ -335,8 +338,7 @@ CODE_TASKS = 64
 HANDED_ON_FULL_CODE = (64, 192)
 
 
-# The launch's grid (CTAs) and waves a CTA (num_warps).
-GRID = 256
+# Waves a CTA (num_warps).
 WAVES = 8
 # Rows of a launch's stuck-poll record buffer: a record per wave of the
 # layer's CTAs, then the header.
@@ -472,7 +474,7 @@ def layer_plan(
         # would start only at a head task's end. Up to 2 rows they stay
         # before.
         front = {**front, "head": front["attn"] + int(attention.KV_HEADS) * splits}
-    head, attn, merge = attention.stages(
+    head, *attn, merge = attention.stages(
         front,
         splits,
         rows,
@@ -489,7 +491,7 @@ def layer_plan(
         + qkvg.stages(
             _bases(rows, nq, "qkvg", "gate", wide_only=wide_only), own_qkvg, gate_halves
         )
-        + ((attn, head, merge) if head_last else (head, attn, merge))
+        + ((*attn, head, merge) if head_last else (head, *attn, merge))
         + attn_tail.stages(_bases(rows, nq, "oproj", "tail", wide_only=wide_only), rows)
         + moe_route.stages(
             _bases(rows, nq, "router", "topk", wide_only=wide_only), rows
@@ -550,7 +552,7 @@ def _launch_metadata(grid, kernel, args):
     # Unpacked as gluon_muse_spark_layer_gfx950 unpacks them.
     w_qkvg, w_o = attn_ops[0], attn_ops[8]
     router_w, w_pool, w13, w13s = moe_ops[0], moe_ops[2], moe_ops[3], moe_ops[4]
-    w2, w2s, w_post = moe_ops[9], moe_ops[10], moe_ops[17]
+    w2, w2s, w_post = moe_ops[9], moe_ops[10], moe_ops[16]
     qkvg_rows, qkv_rows, all_experts = int(QKVG), int(GATE_ROW), int(EXPERTS)
     # The gate rows, and the q | k | v rows when the launch projects them.
     rows_read = qkvg_rows if plan.has_stage("qkvg") else qkvg_rows - qkv_rows
@@ -619,10 +621,10 @@ def gluon_muse_spark_layer_gfx950(
     ``table_stride``: the page-table row stride, passed separately so changing
     request lengths cannot specialize the kernel.
     ``moe_ops``: (router columns, router bias, pooler rows, w13, w13 scales,
-    their 4 strides, w2, w2 scales, their 4 strides, pre-expert gain,
-    post-expert gain, post-expert projection rows, post-FFN gain, FFN gate
-    ``alpha``, ``beta`` (all 8192 columns), next input gain (all 8192
-    columns), residual output, next attention input).
+    their 4 strides, w2, w2 scales, their strides but the scales' middle one
+    (1), pre-expert gain, post-expert gain, post-expert projection rows,
+    post-FFN gain, FFN gate ``alpha``, ``beta`` (all 8192 columns), next
+    input gain (all 8192 columns), residual output, next attention input).
     ``tap``, ``tap_col``, ``tap_row``: with ``TAP``, where the residual
     after the layer also goes, BF16 whole rows on each rank
     (``moe_tail.out_stage``).
@@ -685,7 +687,6 @@ def gluon_muse_spark_layer_gfx950(
         w2s,
         s2_we,
         s2_se,
-        s2_lin,
         s2_nb,
         pre_exp_gain,
         pen_gain,
@@ -703,6 +704,9 @@ def gluon_muse_spark_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "qkvg")
         if active:
             qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN, "qkvg")
+    # Loaded early, so that they are there when the head and gate tasks end.
+    pair = attention.paired_lengths(PLAN, seq_len, SPLITS)
+    length = gl.load(seq_len)
     # With gate split over every CTA (_gate_halves) gate shares the head's
     # CTAs. Without its own qkvg the head is ready at once and every
     # attention task waits on it: it runs before gate. Otherwise (its own
@@ -729,13 +733,16 @@ def gluon_muse_spark_layer_gfx950(
                 mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN
             )
     if attention.has_paired_splits(PLAN, SPLITS):
-        # Two splits an attn task (_paired_splits): one task a CTA, in one round.
-        task, active = schedule.stage_task(PLAN, "attn")
+        # Two splits an attn task (_paired_splits): one task a CTA, in one
+        # round. attn_stage divides the splits of two requests by length.
+        task, half, active = attention.attn_task(PLAN, length)
         if active:
             attention.attn_stage(
                 mb,
                 task,
+                half,
                 seq_len,
+                pair,
                 page_table,
                 table_stride,
                 k_cache,
@@ -756,7 +763,9 @@ def gluon_muse_spark_layer_gfx950(
             attention.attn_stage(
                 mb,
                 attn_task + i * G,
+                0,
                 seq_len,
+                pair,
                 page_table,
                 table_stride,
                 k_cache,
@@ -863,7 +872,7 @@ def gluon_muse_spark_layer_gfx950(
         if active:
             moe_experts.exr_stage(mb, task, union, "exr")
     loads2 = moe_experts.ex2_issue(
-        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, "ex2"
+        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_nb, "ex2"
     )
     if active2:
         moe_experts.ex2_finish(
@@ -876,7 +885,6 @@ def gluon_muse_spark_layer_gfx950(
             w2s,
             s2_we,
             s2_se,
-            s2_lin,
             s2_nb,
             RANK,
             "ex2",

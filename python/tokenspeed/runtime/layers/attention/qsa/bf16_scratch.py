@@ -93,6 +93,10 @@ class QSABf16ScratchPlan:
     max_rows: int
     reads_fp8_cache: bool
 
+    def supports_rows(self, rows: int) -> bool:
+        """Whether this call fits the planned prefill range."""
+        return MIN_ROWS <= rows <= self.max_rows
+
     @property
     def nbytes(self) -> int:
         """Bytes of BF16 K and V, the int32 remapped slots and the BF16 output."""
@@ -339,7 +343,7 @@ class QSABf16PrefillScratch:
         if (
             lengths is None
             or lengths.rows != rows
-            or not MIN_ROWS <= rows <= plan.max_rows
+            or not plan.supports_rows(rows)
             or not q.is_contiguous()
             or (q.is_cuda and torch.cuda.is_current_stream_capturing())
         ):

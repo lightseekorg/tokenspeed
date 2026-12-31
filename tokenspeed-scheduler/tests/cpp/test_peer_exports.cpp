@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <array>
 #include <cstdint>
@@ -69,7 +69,7 @@ cache::PeerLookup Lookup(std::uint64_t id, const std::vector<std::int32_t>& toke
 
 // A holder with one KV group and one State group, the Host as large as the
 // Device, under the write-back policy.
-class PeerExportsTest : public ::testing::Test {
+class PeerExportsTest : public scheduler_test::Fixture {
 protected:
     static constexpr std::array kSpecs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kP},
@@ -90,7 +90,7 @@ protected:
                                /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                                /*session_id=*/{}, /*cache_group_id=*/{});
         const auto* admitted = std::get_if<AdmissionResult>(&outcome);
-        ASSERT_NE(admitted, nullptr);
+        REQUIRE(admitted != nullptr);
         const std::vector<std::string> hashes = PageHashes(tokens);
         coordinator_.CacheCompletedBlocks(
             tables,
@@ -124,77 +124,81 @@ protected:
     PeerExports exports_{Config()};
 };
 
-TEST_F(PeerExportsTest, ALookupIsAnsweredWithItsPagesAtTheirSlotsWithoutHoldingThem) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PeerExportsTest>,
+                 "PeerExportsTest.ALookupIsAnsweredWithItsPagesAtTheirSlotsWithoutHoldingThem") {
     const std::vector<std::int32_t> tokens = MakeTokens(3 * kP);
     Publish({tokens.begin(), tokens.begin() + 2 * kP});
     const std::vector<std::string> hashes = PageHashes(tokens);
 
     const PeerAnswer answer = PeerExports::AnswerLookup(coordinator_, Lookup(1, tokens, 3 * kP), /*include_disk=*/true);
-    EXPECT_EQ(answer.num_tokens, 2 * kP);
-    EXPECT_EQ(
-        answer.pages,
-        (std::vector<PeerPage>{
-            {.group_id = kFull, .slot = 0, .tier = CacheTier::kDevice, .block_id = DeviceBlockId(kFull, hashes[0])},
-            {.group_id = kFull, .slot = 1, .tier = CacheTier::kDevice, .block_id = DeviceBlockId(kFull, hashes[1])},
-            {.group_id = kState,
-             .slot = kPeerStateSlot,
-             .tier = CacheTier::kDevice,
-             .block_id = DeviceBlockId(kState, hashes[1])},
-        }));
-    EXPECT_TRUE(coordinator_.ClearCache());
+    CHECK(answer.num_tokens == 2 * kP);
+    CHECK(answer.pages ==
+          (std::vector<PeerPage>{
+              {.group_id = kFull, .slot = 0, .tier = CacheTier::kDevice, .block_id = DeviceBlockId(kFull, hashes[0])},
+              {.group_id = kFull, .slot = 1, .tier = CacheTier::kDevice, .block_id = DeviceBlockId(kFull, hashes[1])},
+              {.group_id = kState,
+               .slot = kPeerStateSlot,
+               .tier = CacheTier::kDevice,
+               .block_id = DeviceBlockId(kState, hashes[1])},
+          }));
+    CHECK(coordinator_.ClearCache());
 }
 
-TEST_F(PeerExportsTest, APinHoldsExactlyTheAnsweredPagesUntilTheRelease) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PeerExportsTest>,
+                 "PeerExportsTest.APinHoldsExactlyTheAnsweredPagesUntilTheRelease") {
     const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
     Publish(tokens);
     const auto checkpoint = Lookup(1, tokens, 2 * kP);
     const PeerAnswer answer = LookUp(checkpoint);
-    ASSERT_TRUE(exports_.Pin(coordinator_, checkpoint, answer));
-    EXPECT_EQ(exports_.NumPinnedBlocks(), 3u);
-    EXPECT_FALSE(coordinator_.ClearCache()) << "the pin holds the blocks";
+    REQUIRE(exports_.Pin(coordinator_, checkpoint, answer));
+    CHECK(exports_.NumPinnedBlocks() == 3u);
+    {
+        INFO("the pin holds the blocks");
+        CHECK_FALSE(coordinator_.ClearCache());
+    }
 
     exports_.Release(answer.lease);
-    EXPECT_TRUE(coordinator_.ClearCache());
+    CHECK(coordinator_.ClearCache());
 }
 
-TEST_F(PeerExportsTest, APinOfPagesThatChangedHoldsNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PeerExportsTest>, "PeerExportsTest.APinOfPagesThatChangedHoldsNothing") {
     const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
     Publish(tokens);
     const auto checkpoint = Lookup(1, tokens, 2 * kP);
     PeerAnswer answer = LookUp(checkpoint);
-    ASSERT_FALSE(answer.pages.empty());
+    REQUIRE_FALSE(answer.pages.empty());
     answer.pages.back().block_id += 1;  // not what the cache holds
-    EXPECT_FALSE(exports_.Pin(coordinator_, checkpoint, answer));
-    EXPECT_TRUE(coordinator_.ClearCache());
+    CHECK_FALSE(exports_.Pin(coordinator_, checkpoint, answer));
+    CHECK(coordinator_.ClearCache());
 }
 
-TEST_F(PeerExportsTest, OnlyTheExactOfferedCheckpointCanPin) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PeerExportsTest>, "PeerExportsTest.OnlyTheExactOfferedCheckpointCanPin") {
     const auto tokens = MakeTokens(2 * kP);
     Publish(tokens);
     const auto checkpoint = Lookup(1, tokens, 2 * kP);
     const auto answer = LookUp(checkpoint);
-    ASSERT_EQ(answer.num_tokens, 2 * kP);
+    REQUIRE(answer.num_tokens == 2 * kP);
 
     auto truncated = checkpoint;
     truncated.tokens.pop_back();
-    EXPECT_EQ(LookUp(truncated).num_tokens, 0);
-    EXPECT_FALSE(exports_.Pin(coordinator_, truncated, answer));
+    CHECK(LookUp(truncated).num_tokens == 0);
+    CHECK_FALSE(exports_.Pin(coordinator_, truncated, answer));
     auto missing_hash = checkpoint;
     missing_hash.prefix_hashes.pop_back();
-    EXPECT_EQ(LookUp(missing_hash).num_tokens, 0);
-    EXPECT_FALSE(exports_.Pin(coordinator_, missing_hash, answer));
+    CHECK(LookUp(missing_hash).num_tokens == 0);
+    CHECK_FALSE(exports_.Pin(coordinator_, missing_hash, answer));
     auto different_lease = checkpoint;
     ++different_lease.lease.id;
-    EXPECT_FALSE(exports_.Pin(coordinator_, different_lease, answer));
-    EXPECT_EQ(exports_.NumLeases(), 0u);
-    EXPECT_EQ(exports_.NumPinnedBlocks(), 0u);
-    EXPECT_TRUE(exports_.Pin(coordinator_, checkpoint, answer));
+    CHECK_FALSE(exports_.Pin(coordinator_, different_lease, answer));
+    CHECK(exports_.NumLeases() == 0u);
+    CHECK(exports_.NumPinnedBlocks() == 0u);
+    CHECK(exports_.Pin(coordinator_, checkpoint, answer));
     exports_.Release(answer.lease);
 }
 
 // A holder with one KV group: the Device holds the prompt's first page, the
 // Host its second, which a pin exports after the Device's hits.
-TEST(PeerExportsHostTest, AHostSuffixIsExportedAfterTheDevicesHits) {
+TEST_CASE("PeerExportsHostTest.AHostSuffixIsExportedAfterTheDevicesHits") {
     static constexpr std::array kSpecs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kP},
     };
@@ -209,7 +213,7 @@ TEST(PeerExportsHostTest, AHostSuffixIsExportedAfterTheDevicesHits) {
     const std::vector<std::string> hashes = PageHashes(tokens);
 
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{kP}}));
+    REQUIRE(AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{kP}}));
     const std::vector<std::int32_t> first_page(tokens.begin(), tokens.begin() + kP);
     coordinator.CacheCompletedBlocks(
         tables,
@@ -222,50 +226,53 @@ TEST(PeerExportsHostTest, AHostSuffixIsExportedAfterTheDevicesHits) {
     const std::array groups{kFull};
     const std::array buckets{0};
     CacheBlockRef host_block = std::move(coordinator.Host().AcquireHostBlocks(groups, buckets).blocks.front());
-    ASSERT_TRUE(host_block);
+    REQUIRE(host_block);
     const std::int32_t host_block_id = coordinator.Allocator(0).ResolveCacheBlockId(*host_block);
     coordinator.Host().CacheHostBlock(host_block, CacheKey{.group_id = kFull, .content_hash = ContentHash{hashes[1]}},
                                       std::nullopt);
     host_block.reset();
 
     const PeerAnswer answer = PeerExports::AnswerLookup(coordinator, Lookup(1, tokens, 2 * kP), /*include_disk=*/true);
-    ASSERT_EQ(answer.num_tokens, 2 * kP);
-    ASSERT_EQ(answer.pages.size(), 2u);
-    EXPECT_EQ(answer.pages[0].slot, 0);
-    EXPECT_EQ(answer.pages[0].tier, CacheTier::kDevice);
-    EXPECT_EQ(answer.pages[1],
-              (PeerPage{.group_id = kFull, .slot = 1, .tier = CacheTier::kHost, .block_id = host_block_id}));
+    REQUIRE(answer.num_tokens == 2 * kP);
+    REQUIRE(answer.pages.size() == 2u);
+    CHECK(answer.pages[0].slot == 0);
+    CHECK(answer.pages[0].tier == CacheTier::kDevice);
+    CHECK(answer.pages[1] ==
+          (PeerPage{.group_id = kFull, .slot = 1, .tier = CacheTier::kHost, .block_id = host_block_id}));
     // The pin acquires the same pages the answer listed.
-    ASSERT_TRUE(exports.Pin(coordinator, Lookup(1, tokens, 2 * kP), answer));
+    REQUIRE(exports.Pin(coordinator, Lookup(1, tokens, 2 * kP), answer));
     exports.Release(answer.lease);
 }
 
-TEST(PeerConfigTest, EveryLimitMustBePositiveAndTheNameSet) {
-    EXPECT_NO_THROW(Config().Validate());
+TEST_CASE("PeerConfigTest.EveryLimitMustBePositiveAndTheNameSet") {
+    CHECK_NOTHROW(Config().Validate());
     PeerConfig unnamed = Config();
     unnamed.name.clear();
-    EXPECT_THROW(unnamed.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(unnamed.Validate(), std::invalid_argument);
     PeerConfig no_leases = Config();
     no_leases.max_leases = 0;
-    EXPECT_THROW(no_leases.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(no_leases.Validate(), std::invalid_argument);
     PeerConfig no_timeout = Config();
     no_timeout.lookup_timeout_us = 0;
-    EXPECT_THROW(no_timeout.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(no_timeout.Validate(), std::invalid_argument);
     PeerConfig no_minimum = Config();
     no_minimum.min_fetch_tokens = 0;
-    EXPECT_THROW(no_minimum.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(no_minimum.Validate(), std::invalid_argument);
 }
 
-TEST(PeerConfigTest, TheIncarnationIsANonzero32BitValue) {
+TEST_CASE("PeerConfigTest.TheIncarnationIsANonzero32BitValue") {
     PeerConfig widest = Config();
     widest.incarnation = std::numeric_limits<std::uint32_t>::max();
-    EXPECT_NO_THROW(widest.Validate());
+    CHECK_NOTHROW(widest.Validate());
     PeerConfig wider = Config();
     wider.incarnation = std::uint64_t{1} << 32;
-    EXPECT_THROW(wider.Validate(), std::invalid_argument) << "its high bits would not reach the lease ids";
+    {
+        INFO("its high bits would not reach the lease ids");
+        CHECK_THROWS_AS(wider.Validate(), std::invalid_argument);
+    }
     PeerConfig unset = Config();
     unset.incarnation = 0;
-    EXPECT_THROW(unset.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(unset.Validate(), std::invalid_argument);
 }
 
 }  // namespace
