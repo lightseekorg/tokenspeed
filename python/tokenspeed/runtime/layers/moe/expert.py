@@ -32,7 +32,6 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 )
 from tokenspeed_kernel.ops.moe import (
     MegaMoEStagingBuffers,
-    default_mxfp4_moe_activation,
 )
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
@@ -332,21 +331,14 @@ class MoELayer(torch.nn.Module):
                 "the flashinfer_trtllm NVFP4 weight layout accepts it",
             )
         if self._quant_kind == "mxfp4":
-            if self.quant_config.is_w4a8_fp8:
+            if isinstance(self.quant_config, Mxfp4Config):
+                internal_activation_dtype, activation_scale_calculation_mode = (
+                    self.quant_config.moe_activation()
+                )
+            elif self.quant_config.is_w4a8_fp8:
                 internal_activation_dtype = "fp8"
             elif getattr(self.quant_config, "use_dynamic_mxfp4_activations", False):
                 internal_activation_dtype = "mxfp4"
-                if isinstance(self.quant_config, Mxfp4Config):
-                    activation_scale_calculation_mode = (
-                        self.quant_config.activation_scale_calculation_mode
-                    )
-            elif (
-                isinstance(self.quant_config, Mxfp4Config)
-                and self.quant_config.quant_method == "mxfp4"
-            ):
-                internal_activation_dtype, activation_scale_calculation_mode = (
-                    default_mxfp4_moe_activation()
-                )
         # --moe-mxfp4-fp8-activation: FP8 activations for every MXFP4 routed
         # expert layer in the model. "fp8" matches only the FlashInfer cutlass
         # W4A8 registration, so the flag fails closed where that kernel is

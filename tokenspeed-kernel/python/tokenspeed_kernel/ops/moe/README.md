@@ -1569,40 +1569,19 @@ AttnRes) has added its feed-forward row, so drafter captures are taken there.
 
 ## T-HEAD PPU experts
 
-The local `deep_gemm` backend uses packed E2M1 weights and group32 MXFP4
-activations with round-up E8M0 scales (`activation_scale_calculation_mode="ceil"`).
-For local BF16 experts, `auto` prefers `deep_gemm` over `triton`. Both
-consume precomputed global top-k IDs for a contiguous local expert shard.
-Deferred finalization returns unweighted rows and a route-to-row map with
-`-1` for nonlocal routes. DeepGEMM leaves rows in expert order. The caller
-owns the reduction across EP ranks.
+- Local `deep_gemm` supports BF16 and MXFP4 experts with precomputed top-k
+  IDs. The caller reduces partial results across EP ranks.
+- `--all2all-backend deepep` with `auto` or `deep_gemm` sends BF16 rows to
+  BF16 or MXFP4 experts. Normal dispatch uses variable-sized batches and
+  low-latency dispatch uses masked grouped GEMMs. Auto selects per round.
+- `--moe-backend mega_moe` uses native DeepGEMM dispatch and combine for
+  MXFP4 experts. Use MoE TP1, scattered rows and `--all2all-backend none`.
 
-For small MXFP4 batches, compatible grouped GEMMs use a 16-row tile.
-The tile choice preserves the BF16 and MXFP4 rounding boundaries.
-For up to 16 rows and 256 local experts, the DeepGEMM provider fuses
-input quantization and local routing when using this tile.
+Both communication backends require memory saving to be disabled.
 
-### DeepEP
+## Qwen4 MXFP4 MegaMoE
 
-Use `--all2all-backend deepep` with `--moe-backend auto` or `deep_gemm` for
-MXFP4 or BF16 experts. DeepEP dispatches and combines local token rows.
-Normal mode uses variable-size batches, while low-latency mode uses masked
-grouped GEMMs. Both modes require the SDK's DeepEP and DeepGEMM packages.
-Keep memory saving disabled because the SDK buffers cannot pause and resume.
-
-### Native MegaMoE
-
-With `--moe-backend mega_moe`, DeepGEMM owns dispatch, W4A4 expert
-computation and combine. Use scattered token rows, MoE TP1 and
-`--all2all-backend none`. The backend supports standard unclamped SiLU/SwiGLU
-without expert bias and uses round-up activation scales. Keep memory saving
-disabled because the SDK communication buffers do not support pause/resume.
-For a local BF16 draft, set `--draft-moe-backend deep_gemm` and keep
-`--all2all-backend none` for both models.
-
-## Qwen4 MXFP4 MegaMoE on NVIDIA
-
-On NVIDIA, Qwen4 MXFP4 checkpoints can use `--moe-backend mega_moe` (or its
+Qwen4 MXFP4 checkpoints can use `--moe-backend mega_moe` (or its
 `deep_gemm_mega_moe` alias) with the `tokenspeed-deepgemm` package.
 No SGLang fork is needed: this is the FP8-activation / MXFP4-weight
 kernel, not W4A4. Standard SiLU and standard SwiGLU select the same fused

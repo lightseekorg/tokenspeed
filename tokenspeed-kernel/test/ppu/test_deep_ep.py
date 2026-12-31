@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.communication.deep_ep import (
     DeepEPBuffer,
     DeepEPDispatcher,
     DeepEPMode,
+    prepare_deepep_buffer,
 )
 from tokenspeed_kernel.platform import current_platform
 
@@ -59,6 +60,13 @@ def geometry():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(seconds=90))
     config = Geometry(dist.group.WORLD, dist.get_world_size())
+    prepare_deepep_buffer(
+        group=config.group,
+        hidden_size=config.hidden_size,
+        num_experts=config.num_experts,
+        deepep_mode="auto",
+        max_dispatch_tokens_per_rank=config.low_latency_max_num_tokens_per_gpu,
+    )
     yield config
     dist.barrier()
     dist.destroy_process_group()
@@ -86,15 +94,13 @@ def test_dispatch_combine_and_graph(geometry, low_latency, empty_owner):
         use_fp8=False,
     )
     rows = 0 if empty_owner and dist.get_rank() == 0 else 8
-    x, ids, weights = _inputs(geometry, rows)
 
-    def run():
+    def run(x, ids, weights):
         recv, recv_ids, recv_weights, _, _, _, _ = dispatcher.dispatch(
             x, ids, weights, low_latency=low_latency
         )
         if low_latency:
-            output = recv.clone()
-            return dispatcher.combine(output, ids, weights, low_latency=True)
+            return dispatcher.combine(recv.clone(), ids, weights, low_latency=True)
         output = recv * torch.where(recv_ids >= 0, recv_weights, 0).sum(
             -1, keepdim=True
         )
@@ -102,15 +108,26 @@ def test_dispatch_combine_and_graph(geometry, low_latency, empty_owner):
             output.to(recv.dtype), recv_ids, recv_weights, low_latency=False
         )
 
+    x, ids, weights = _inputs(geometry, rows)
     expected = x * geometry.top_k
-    for _ in range(2):
-        actual = run()
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     if not low_latency:
+        # The dispatcher must not retain per-request storage after combine.
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_allocated()
+        for _ in range(2):
+            torch.testing.assert_close(
+                run(*_inputs(geometry, rows)), expected, rtol=0, atol=0
+            )
+            gc.collect()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated() == before
         return
+
+    for _ in range(2):
+        torch.testing.assert_close(run(x, ids, weights), expected, rtol=0, atol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = run()
+        actual = run(x, ids, weights)
     for shift in (1, 3):
         x.add_(0.125)
         ids.copy_((ids + shift) % geometry.num_experts)
@@ -131,7 +148,6 @@ class Experts(torch.nn.Module):
         self.top_k = config.top_k
         self.w13_input_layout = "concatenated"
         self.intermediate = intermediate
-        self.mxfp4 = mxfp4
         torch.manual_seed(731)
         self.reference = None
         if mxfp4:
@@ -140,37 +156,21 @@ class Experts(torch.nn.Module):
             )
             full = dict(self.reference.named_parameters())
         else:
+            shape = (config.num_experts, 2 * intermediate, config.hidden_size)
+            down = (config.num_experts, config.hidden_size, intermediate)
             full = {
-                "w13_weight": torch.randn(
-                    config.num_experts,
-                    2 * intermediate,
-                    config.hidden_size,
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                )
-                * 0.02,
-                "w2_weight": torch.randn(
-                    config.num_experts,
-                    config.hidden_size,
-                    intermediate,
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                )
-                * 0.02,
+                name: torch.randn(size, device="cuda", dtype=torch.bfloat16) * 0.02
+                for name, size in (("w13_weight", shape), ("w2_weight", down))
             }
         self.full_weights = full
-        local = config.num_experts // config.world_size
         for name, value in full.items():
+            shard = value.chunk(config.world_size)[self.ep_rank].clone()
             self.register_parameter(
-                name,
-                torch.nn.Parameter(
-                    value[self.ep_rank * local : (self.ep_rank + 1) * local].clone(),
-                    False,
-                ),
+                name, torch.nn.Parameter(shard, requires_grad=False)
             )
 
     def expected(self, x, ids, scores):
-        if self.mxfp4:
+        if self.reference is not None:
             return self.reference.expected(x, ids, scores)[0]
         output = torch.zeros_like(x, dtype=torch.float32)
         for expert in range(self.num_experts):
@@ -178,18 +178,14 @@ class Experts(torch.nn.Module):
             if not rows.numel():
                 continue
             gate_up = (
-                (x[rows].float() @ self.full_weights["w13_weight"][expert].float().t())
-                .bfloat16()
-                .float()
+                x[rows].float() @ self.full_weights["w13_weight"][expert].float().t()
             )
-            gate, up = gate_up.chunk(2, -1)
+            gate, up = gate_up.bfloat16().float().chunk(2, -1)
             activated = (torch.nn.functional.silu(gate) * up).bfloat16().float()
-            result = (
-                (activated @ self.full_weights["w2_weight"][expert].float().t())
-                .bfloat16()
-                .float()
+            result = activated @ self.full_weights["w2_weight"][expert].float().t()
+            output.index_add_(
+                0, rows, result.bfloat16().float() * scores[rows, slots, None]
             )
-            output.index_add_(0, rows, result * scores[rows, slots, None])
         return output.bfloat16()
 
 
@@ -271,40 +267,3 @@ def test_dispatched_experts_match_reference(geometry, low_latency, mxfp4):
             rtol=0.025,
             atol=0.003 if mxfp4 else 2e-4,
         )
-
-
-def test_normal_dispatch_does_not_retain_request_storage(geometry):
-    DeepEPBuffer.get_deepep_buffer(
-        geometry.group,
-        geometry.hidden_size,
-        2,
-        DeepEPMode.auto,
-        geometry.low_latency_max_num_tokens_per_gpu,
-        geometry.num_experts,
-    )
-    dispatcher = DeepEPDispatcher(
-        geometry,
-        deepep_mode=DeepEPMode.auto,
-        async_finish=False,
-        return_recv_hook=True,
-        use_fp8=False,
-    )
-    torch.cuda.synchronize()
-    before = torch.cuda.memory_allocated()
-
-    def roundtrip():
-        x, ids, weights = _inputs(geometry, 8)
-        recv, local_ids, local_weights, _, _, _, _ = dispatcher.dispatch(
-            x, ids, weights, low_latency=False
-        )
-        output = (
-            recv * torch.where(local_ids >= 0, local_weights, 0).sum(-1, keepdim=True)
-        ).bfloat16()
-        actual = dispatcher.combine(output, local_ids, local_weights, low_latency=False)
-        torch.testing.assert_close(actual, x * geometry.top_k, rtol=0, atol=0)
-
-    for _ in range(2):
-        roundtrip()
-        gc.collect()
-        torch.cuda.synchronize()
-        assert torch.cuda.memory_allocated() == before

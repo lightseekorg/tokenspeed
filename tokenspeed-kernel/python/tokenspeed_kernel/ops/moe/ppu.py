@@ -85,20 +85,34 @@ def _mxfp4_routes(x, w, topk_ids, offset, experts):
     return routes, inverse, ids
 
 
-_LOCAL_TRAITS = {
+PPU_MOE_CAPABILITY = CapabilityRequirement(
+    vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
+)
+
+_COMMON_TRAITS = {
     "activation": frozenset({"silu", "swiglu"}),
     "swiglu_form": frozenset({"standard"}),
     "activation_clamped": frozenset({False}),
     "routing_mode": frozenset({"precomputed_topk"}),
     "supports_ep": frozenset({True, False}),
     "supports_all_to_all_ep": frozenset({False}),
-    "supports_deferred_finalize": frozenset({True, False}),
-    "deferred_finalize_is_slot_sum": frozenset({True}),
     "combine_order": frozenset({"rank"}),
     "supports_bias": frozenset({False}),
+}
+MXFP4_TRAITS = {
+    **_COMMON_TRAITS,
+    "weight_dtype": frozenset({"mxfp4"}),
+    "activation_scale_calculation_mode": frozenset({"ceil"}),
+    "internal_activation_dtype": frozenset({"mxfp4"}),
+    "expert_id_repeats": frozenset({False}),
+}
+_LOCAL_TRAITS = {
+    "supports_deferred_finalize": frozenset({True, False}),
+    "deferred_finalize_is_slot_sum": frozenset({True}),
     "ispp_alignment": frozenset({32}),
 }
 _BF16_TRAITS = {
+    **_COMMON_TRAITS,
     **_LOCAL_TRAITS,
     "weight_dtype": frozenset({"unquant"}),
     "internal_activation_dtype": frozenset({"input"}),
@@ -112,9 +126,7 @@ _BF16_TRAITS = {
     "apply",
     name="deep_gemm_ppu_bf16_precomputed_moe_apply",
     solution="deep_gemm",
-    capability=CapabilityRequirement(
-        vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
-    ),
+    capability=PPU_MOE_CAPABILITY,
     signatures=format_signatures("x", "dense", {torch.bfloat16}),
     traits=_BF16_TRAITS,
     features={"cuda_graph"},
@@ -126,16 +138,11 @@ _BF16_TRAITS = {
     "apply",
     name="ppu_mxfp4_precomputed_moe_apply",
     solution="deep_gemm",
-    capability=CapabilityRequirement(
-        vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
-    ),
+    capability=PPU_MOE_CAPABILITY,
     signatures=format_signatures("x", "dense", {torch.bfloat16}),
     traits={
+        **MXFP4_TRAITS,
         **_LOCAL_TRAITS,
-        "weight_dtype": frozenset({"mxfp4"}),
-        "activation_scale_calculation_mode": frozenset({"ceil"}),
-        "internal_activation_dtype": frozenset({"mxfp4"}),
-        "expert_id_repeats": frozenset({False}),
         "hidden_alignment": frozenset({32}),
     },
     features={"cuda_graph"},
@@ -208,9 +215,7 @@ def triton_bf16_routes(x, w, ids, *, expert_offset: int):
     "apply",
     name="ppu_bf16_precomputed_moe_apply",
     solution="triton",
-    capability=CapabilityRequirement(
-        vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
-    ),
+    capability=PPU_MOE_CAPABILITY,
     signatures=format_signatures("x", "dense", {torch.bfloat16}),
     traits=_BF16_TRAITS,
     features={"cuda_graph"},

@@ -73,7 +73,6 @@ __all__ = [
     "mega_gate_warmup_token_counts",
     "moe_apply",
     "moe_plan",
-    "default_mxfp4_moe_activation",
     "moe_prepare_input_buffers",
     "moe_prepare_mega_moe_staging_buffers",
     "moe_process_weights",
@@ -2210,15 +2209,6 @@ def _router_topk_kernel(
         solution=solution,
     )
     return kernel, traits
-
-
-def default_mxfp4_moe_activation() -> tuple[str, str | None]:
-    """Return the activation dtype and scale rounding for MXFP4 experts
-    when the checkpoint only specifies the weight format.
-    """
-    if current_platform().is_ppu:
-        return "mxfp4", "ceil"
-    return "input", None
 
 
 def _normalize_weight_dtype(weight_dtype: str) -> str:

@@ -91,20 +91,13 @@ def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return codes, scales
 
 
-def quantize_masked_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Preserve DeepEP's [expert, capacity] axes in the packed inputs and scales."""
-    experts, capacity, hidden = x.shape
-    values, scales = quantize_mxfp4(x.reshape(-1, hidden))
-    return values.view(experts, capacity, -1), scales.view(experts, capacity, -1)
-
-
 def mxfp4_expert_weights(w: torch.nn.Module):
     """Pair each packed projection with its preprocessed E8M0 scales."""
     return (w.w13_weight, w.w13_weight_scale), (w.w2_weight, w.w2_weight_scale)
 
 
 def use_m16_tiles(rows: int, packed_w2: torch.Tensor) -> bool:
-    """Select the small DeepGEMM schedule shared by local and dispatched rows."""
+    """Select the small DeepGEMM schedule for local experts."""
     hidden, intermediate = packed_w2.shape[1], packed_w2.shape[2] * 2
     return (
         rows <= 32

@@ -27,10 +27,10 @@ from weakref import WeakSet
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.moe.deep_gemm import (
+    _warmup_m_values,
     mega_moe_live_requests,
-    mega_moe_warmup_token_counts,
 )
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
+from tokenspeed_kernel.ops.moe.ppu import MXFP4_TRAITS, PPU_MOE_CAPABILITY
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.thirdparty import sail_mega_moe
@@ -89,25 +89,12 @@ def ppu_mega_moe_process_weights(plan: dict, w: torch.nn.Module) -> None:
     "apply",
     name="ppu_mxfp4_mega_moe_apply",
     solution="mega_moe",
-    capability=CapabilityRequirement(
-        vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
-    ),
+    capability=PPU_MOE_CAPABILITY,
     signatures=format_signatures("x", "dense", {torch.bfloat16}),
     traits={
-        "weight_dtype": frozenset({"mxfp4"}),
-        "activation": frozenset({"silu", "swiglu"}),
-        "swiglu_form": frozenset({"standard"}),
-        "activation_clamped": frozenset({False}),
-        "activation_scale_calculation_mode": frozenset({"ceil"}),
-        "internal_activation_dtype": frozenset({"mxfp4"}),
-        "routing_mode": frozenset({"precomputed_topk"}),
-        "supports_ep": frozenset({True, False}),
-        "supports_all_to_all_ep": frozenset({False}),
+        **MXFP4_TRAITS,
         "supports_deferred_finalize": frozenset({False}),
         "persistent_workspace": frozenset({True}),
-        "combine_order": frozenset({"rank"}),
-        "expert_id_repeats": frozenset({False}),
-        "supports_bias": frozenset({False}),
         "hidden_alignment": frozenset({512}),
         "ispp_alignment": frozenset({64}),
     },
@@ -179,7 +166,7 @@ def warmup_ppu_mega_moe(plan: dict, w: torch.nn.Module) -> None:
     scores = torch.full(
         (capacity, w.top_k), 1 / w.top_k, device=device, dtype=torch.float32
     )
-    for rows in (0, *mega_moe_warmup_token_counts(capacity)):
+    for rows in (0, *_warmup_m_values(capacity)):
         ppu_mxfp4_mega_moe_apply(plan, x[:rows], w, None, scores[:rows], ids[:rows])
     _warmed_buffers.add(buffer)
 

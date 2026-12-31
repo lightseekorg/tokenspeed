@@ -88,26 +88,7 @@ def mxfp4_moe(
             x[0], w13[0], local_ids, perchannel_quant=False, config=config
         )
     )
-    alignment = counts, expert_blocks, token_ids, num_blocks, experts
-    output = _aligned_experts(
-        x, w13, w2, alignment, config, rows=local_ids.numel(), small_tiles=small_tiles
-    )
-    return output, inverse
-
-
-def aligned_mxfp4_moe(x, w13, w2, alignment, *, rows: int):
-    """Consume local M16 descriptors without modifying either grouped GEMM."""
-    import deep_gemm
-
-    _initialize_runtime(x[0].device.index)
-    config = (deep_gemm.get_num_sms(), 16, 64, 256, 16, 32, 2)
-    return _aligned_experts(x, w13, w2, alignment, config, rows=rows, small_tiles=True)
-
-
-def _aligned_experts(x, w13, w2, alignment, config, *, rows: int, small_tiles: bool):
-    import deep_gemm
-
-    counts, expert_blocks, token_ids, num_blocks, experts = alignment
+    rows = local_ids.numel()
     intermediate = torch.empty(
         (rows, w13[0].shape[1]), dtype=torch.bfloat16, device=x[0].device
     )
@@ -132,7 +113,7 @@ def _aligned_experts(x, w13, w2, alignment, config, *, rows: int, small_tiles: b
     deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_nopad(
         activated, w2, None, output, experts, counts, configs=down_config
     )
-    return output
+    return output, inverse
 
 
 def bf16_moe(

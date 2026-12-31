@@ -100,12 +100,10 @@ class _MissingBuffer(metaclass=_MissingBufferMeta):
         _raise_deepep_unavailable()
 
 
-if current_platform().is_nvidia and has_optional_package("deep_ep"):
+if (current_platform().is_nvidia or current_platform().is_ppu) and has_optional_package(
+    "deep_ep"
+):
     from deep_ep import Buffer
-elif current_platform().is_ppu and has_optional_package("deep_ep"):
-    from tokenspeed_kernel.thirdparty.sail_deep_ep import get_buffer_class
-
-    Buffer = get_buffer_class()
 else:
     Buffer = _MissingBuffer
 

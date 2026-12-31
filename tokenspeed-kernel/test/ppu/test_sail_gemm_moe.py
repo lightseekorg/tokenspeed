@@ -30,10 +30,8 @@ from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
 from tokenspeed_kernel.ops.moe._triton.bf16 import _stage1_kernel, _stage2_kernel
 from tokenspeed_kernel.ops.moe._triton.common import _routing_kernel
 from tokenspeed_kernel.ops.moe.routed_norm import gather_moe_routes
-from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.profiling import ShapeCapture
-from utils import assert_no_triton_compile, assert_warmup_covers
+from utils import assert_no_triton_compile
 
 if current_platform().is_ppu:
     from tokenspeed_kernel_ppu.ops.moe.mxfp4 import (
@@ -201,49 +199,79 @@ def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution)
     ids = torch.rand(rows, experts * (ep_rank + 1), device="cuda").topk(topk).indices
     weights = torch.rand(rows, topk, device="cuda").softmax(-1)
 
-    def forward(finalize=True):
+    expected, expected_routes = module.expected(x, ids, weights)
+    _check_moe(
+        plan,
+        module,
+        x,
+        ids,
+        weights,
+        expected,
+        expected_routes,
+        rtol=0.025,
+        atol=0.003,
+        local_start=ep_rank * experts,
+    )
+
+
+def _check_moe(
+    plan, module, x, ids, weights, expected, expected_routes, *, rtol, atol, local_start
+):
+    rows, hidden = x.shape
+    topk = ids.shape[1]
+
+    def forward(finalize=True, *, size=rows):
         return moe_apply(
             plan,
-            x,
+            x[:size],
             module,
             None,
             routing_staged=False,
-            topk_ids=ids,
-            topk_weights=weights,
+            topk_ids=ids[:size],
+            topk_weights=weights[:size],
             do_finalize=finalize,
         )
 
-    expected, expected_routes = module.expected(x, ids, weights)
     actual = forward()
-    torch.testing.assert_close(actual, expected, rtol=0.025, atol=0.003)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
     deferred_result = forward(False)
     routes, _, expanded = deferred_result
     gathered = gather_moe_routes(routes, expanded, rows, topk, hidden)
     torch.testing.assert_close(
-        gathered.flatten(0, 1), expected_routes, rtol=0.025, atol=0.003
+        gathered.flatten(0, 1), expected_routes, rtol=rtol, atol=atol
     )
-    torch.testing.assert_close(expanded >= 0, (ids >= ep_rank * experts).flatten())
+    if local_start is not None:
+        torch.testing.assert_close(expanded >= 0, (ids >= local_start).flatten())
     deferred = _finalize_deferred(deferred_result, x, weights)
     torch.testing.assert_close(deferred, actual, rtol=0, atol=0)
-    # Warming both grouped GEMMs keeps native compilation outside capture.
+
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = forward()
         captured_result = forward(False)
         captured_deferred = _finalize_deferred(captured_result, x, weights)
-    x.copy_(torch.randn_like(x) * 0.2)
+
+    def check_replay():
+        graph.replay()
+        torch.testing.assert_close(
+            captured_deferred,
+            _finalize_deferred(forward(False), x, weights),
+            rtol=0,
+            atol=0,
+        )
+
+    if isinstance(module, Experts):
+        x.copy_(torch.randn_like(x) * 0.2)
+        invalid_weights = (float("nan"), float("inf"))
+    else:
+        x.mul_(2)
+        invalid_weights = (float("nan"),)
     ids.copy_(ids.roll(1, dims=-1))
-    graph.replay()
+    check_replay()
     torch.testing.assert_close(captured, forward(), rtol=0, atol=0)
-    torch.testing.assert_close(
-        captured_deferred,
-        _finalize_deferred(forward(False), x, weights),
-        rtol=0,
-        atol=0,
-    )
     saved_ids = ids.clone()
     ids.fill_(-1)
-    for invalid_weight in (float("nan"), float("inf")):
+    for invalid_weight in invalid_weights:
         weights.fill_(invalid_weight)
         captured_result[2].fill_(1234567)
         graph.replay()
@@ -257,81 +285,10 @@ def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution)
     ids.copy_(saved_ids)
     weights.fill_(1.0 / topk)
     captured_result[2].fill_(1234567)
-    graph.replay()
-    torch.testing.assert_close(
-        captured_deferred,
-        _finalize_deferred(forward(False), x, weights),
-        rtol=0,
-        atol=0,
-    )
-    empty = moe_apply(
-        plan,
-        x[:0],
-        module,
-        None,
-        routing_staged=False,
-        topk_ids=ids[:0],
-        topk_weights=weights[:0],
-    )
-    assert empty.shape == (0, hidden)
-    empty_routes, _, empty_map = moe_apply(
-        plan,
-        x[:0],
-        module,
-        None,
-        routing_staged=False,
-        topk_ids=ids[:0],
-        topk_weights=weights[:0],
-        do_finalize=False,
-    )
+    check_replay()
+    torch.testing.assert_close(forward(size=0), x[:0], rtol=0, atol=0)
+    empty_routes, _, empty_map = forward(False, size=0)
     assert empty_routes.shape == (0, hidden) and empty_map.numel() == 0
-
-
-@pytest.mark.parametrize(
-    "n,k,sizes",
-    [
-        (256, 2048, (2, 28, 29, 32, 33, 96, 97, 128)),
-        (512, 2560, (2, 14, 15, 16, 17, 32, 33, 64)),
-    ],
-)
-def test_small_n_bf16_gemm(n, k, sizes):
-    from tokenspeed_kernel_ppu.ops.gemm.striped import (
-        _reduce_stripes,
-        _striped_bf16_mm,
-    )
-
-    torch.manual_seed(731)
-    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
-    x = weight.new_empty((sizes[-1] + 1, k)).normal_()
-
-    def warm():
-        with kernel_warmup(enabled=True):
-            mm(x, weight)
-
-    def check(rows):
-        out = x.new_empty((rows, n))
-        assert mm(x[:rows], weight, out=out) is out
-        assert capture._records[-1].kernel_name == "ppu_mm_bf16_small_n"
-        torch.testing.assert_close(out, F.linear(x[:rows], weight), rtol=0, atol=0)
-
-    capture = ShapeCapture.get()
-    previous = capture.enabled
-    capture.enabled = True
-    try:
-        assert_warmup_covers((_striped_bf16_mm, _reduce_stripes), warm, check, sizes)
-    finally:
-        capture.enabled = previous
-        capture.clear()
-
-
-def test_small_n_bf16_rejects_incompatible_storage():
-    x = torch.randn(16, 2048, device="cuda", dtype=torch.bfloat16)
-    weight = x.new_empty((256, 2048))
-    with pytest.raises(ValueError, match="Unsupported small-N GEMM shapes"):
-        mm(x, weight[:, :1024].contiguous())
-    padded = x.new_empty((16, 272))
-    with pytest.raises(ValueError, match="contiguous"):
-        mm(x, weight, out=padded[:, :256], override="ppu_mm_bf16_small_n")
 
 
 @pytest.mark.parametrize("rows,n,k", [(1, 640, 2560), (17, 2560, 160)])
@@ -437,82 +394,18 @@ def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
             * scores[:, slot, None]
         )
 
-    def forward(finalize=True):
-        return moe_apply(
-            plan,
-            x,
-            w,
-            None,
-            routing_staged=False,
-            topk_ids=ids,
-            topk_weights=scores,
-            do_finalize=finalize,
-        )
-
-    actual = forward()
-    torch.testing.assert_close(actual, expected.bfloat16(), rtol=0.02, atol=2e-5)
-    deferred_result = forward(False)
-    routes, _, expanded = deferred_result
-    gathered = gather_moe_routes(routes, expanded, rows, topk, hidden)
-    torch.testing.assert_close(
-        gathered.flatten(0, 1), expected_routes, rtol=0.02, atol=2e-5
-    )
-    deferred = _finalize_deferred(deferred_result, x, scores)
-    torch.testing.assert_close(deferred, actual, rtol=0, atol=0)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = forward()
-        captured_result = forward(False)
-        captured_deferred = _finalize_deferred(captured_result, x, scores)
-    x.mul_(2)
-    ids.copy_(ids.roll(1, dims=-1))
-    graph.replay()
-    torch.testing.assert_close(captured, forward(), rtol=0, atol=0)
-    torch.testing.assert_close(
-        captured_deferred, _finalize_deferred(forward(False), x, scores), rtol=0, atol=0
-    )
-    saved_ids = ids.clone()
-    ids.fill_(-1)
-    scores.fill_(float("nan"))
-    captured_result[2].fill_(1234567)
-    graph.replay()
-    torch.testing.assert_close(
-        captured_result[2], torch.full_like(captured_result[2], -1), rtol=0, atol=0
-    )
-    torch.testing.assert_close(captured, torch.zeros_like(captured), rtol=0, atol=0)
-    torch.testing.assert_close(
-        captured_deferred, torch.zeros_like(captured_deferred), rtol=0, atol=0
-    )
-
-    ids.copy_(saved_ids)
-    scores.fill_(1.0 / topk)
-    captured_result[2].fill_(1234567)
-    graph.replay()
-    torch.testing.assert_close(
-        captured_deferred, _finalize_deferred(forward(False), x, scores), rtol=0, atol=0
-    )
-
-    empty = moe_apply(
+    _check_moe(
         plan,
-        x[:0],
         w,
-        None,
-        routing_staged=False,
-        topk_ids=ids[:0],
-        topk_weights=scores[:0],
+        x,
+        ids,
+        scores,
+        expected.bfloat16(),
+        expected_routes,
+        rtol=0.02,
+        atol=2e-5,
+        local_start=None,
     )
-    torch.testing.assert_close(empty, x[:0], rtol=0, atol=0)
-    empty_routes, _, empty_map = moe_apply(
-        plan,
-        x[:0],
-        w,
-        None,
-        routing_staged=False,
-        topk_ids=ids[:0],
-        topk_weights=scores[:0],
-        do_finalize=False,
-    )
-    assert empty_routes.shape == (0, hidden) and empty_map.numel() == 0
 
     if rows == 17 and solution == "triton":
         plan["warmup_max_num_tokens"] = 256

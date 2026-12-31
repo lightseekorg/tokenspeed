@@ -538,6 +538,18 @@ class Mxfp4Config(QuantizationConfig):
             )
         return True
 
+    def moe_activation(self) -> tuple[str, str | None]:
+        """Resolve routed-expert activation dtype and scale rounding."""
+        if self.is_w4a8_fp8:
+            return "fp8", None
+        if self.use_dynamic_mxfp4_activations:
+            return "mxfp4", self.activation_scale_calculation_mode
+        # Weight-only MXFP4 checkpoints use dynamic W4A4 on PPU for experts
+        # only. Dense layers retain their own activation policy.
+        if self.quant_method == "mxfp4" and current_platform().is_ppu:
+            return "mxfp4", "ceil"
+        return "input", None
+
     def get_moe_quant_config(self, prefix: str) -> QuantizationConfig:
         """Block-FP8 routed experts use the block-FP8 MoE path."""
         if self._moe_experts_are_fp8_block(prefix):
