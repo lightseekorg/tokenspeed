@@ -45,7 +45,6 @@ from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32, warmup_fp8_projection
 from tokenspeed_kernel.ops.moe import MEGA_GATE_MIN_TOKENS
 from tokenspeed_kernel.ops.quantization import (
     plan_rmsnorm_quantize_fp8_group32,
-    quantize_fp8,
     quantize_fp8_group32_packed_concat,
     rmsnorm_quantize_fp8_group32,
 )
@@ -617,7 +616,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         """Return whether ``main_proj`` uses packed-scale ``fp8_projection``."""
         return (
             sample.is_cuda
-            and sample.dtype in (torch.bfloat16, torch.float16)
+            and sample.dtype == torch.bfloat16
             and sample.stride(-1) == 1
             and self.hidden_size > 0
             and self.hidden_size % 128 == 0
@@ -647,31 +646,17 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         if isinstance(captured, torch.Tensor):
             if captured.shape[-1] != expected_width:
                 raise ValueError("V4.1 DSpark capture width does not match target taps")
-            flat = captured.reshape(-1, expected_width)
-            if self._uses_packed_main_proj(flat):
-                codes, scales = quantize_fp8(
-                    flat,
-                    granularity="token_group",
-                    group_size=32,
-                    scale_encoding="packed_ue8m0",
-                    enable_pdl=pdl_enabled(),
-                )
-                projected, _ = self.main_proj(
-                    codes,
-                    block_scale=scales,
-                    output_dtype=flat.dtype,
-                )
-                return projected
-            projected, _ = self.main_proj(flat, block_scale=None, output_dtype=None)
-            return projected
-
-        taps = tuple(captured)
-        if len(taps) != len(self.target_layer_ids):
-            raise ValueError("V4.1 DSpark capture count does not match target taps")
-        rows = taps[0].shape[0]
-        for tap in taps:
-            if tap.ndim != 2 or tap.shape != (rows, self.hidden_size):
-                raise ValueError("V4.1 DSpark capture width does not match target taps")
+            taps: tuple[torch.Tensor, ...] = (captured.reshape(-1, expected_width),)
+        else:
+            taps = tuple(captured)
+            if len(taps) != len(self.target_layer_ids):
+                raise ValueError("V4.1 DSpark capture count does not match target taps")
+            rows = taps[0].shape[0]
+            for tap in taps:
+                if tap.ndim != 2 or tap.shape != (rows, self.hidden_size):
+                    raise ValueError(
+                        "V4.1 DSpark capture width does not match target taps"
+                    )
         if all(self._uses_packed_main_proj(tap) for tap in taps):
             codes, scales = quantize_fp8_group32_packed_concat(
                 taps,
