@@ -33,6 +33,7 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
 )
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnPendingReplay,
+    gdn_chain_verify,
     gdn_decode_mtp,
     gdn_pending_replay_supported,
 )
@@ -346,3 +347,52 @@ def test_deferred_registry_dispatch(hgcc_chain, tmp_path):
     with pytest.raises(ValueError, match="HGCC"):
         launch(q, override=hgcc, use_qk_l2norm=False)
     assert torch.equal(state, original)
+
+
+@pytest.mark.parametrize(
+    ("width", "dimension"), [(1, 128), (3, 128), (4, 128), (4, 256)]
+)
+def test_chain_verify_short_rows_preserve_results_across_value_tiles(
+    device, width, dimension
+):
+    """A whole batch and its two halves read the same pages across the large tier."""
+    batch = 16
+    heads, value_heads = 8, 24
+    generator = torch.Generator(device=device).manual_seed(31)
+
+    def random_tensor(shape, dtype):
+        return torch.randn(shape, dtype=dtype, device=device, generator=generator)
+
+    q, k = [
+        random_tensor((batch, width, heads, dimension), torch.bfloat16)
+        for _ in range(2)
+    ]
+    v = random_tensor((batch, width, value_heads, dimension), torch.bfloat16)
+    a, b = [random_tensor((batch, width, value_heads), torch.float32) for _ in range(2)]
+    A_log, dt_bias = [random_tensor((value_heads,), torch.float32) for _ in range(2)]
+    pool = random_tensor((batch + 1, value_heads, dimension, dimension), torch.bfloat16)
+    pages = (
+        torch.randperm(batch, device=device, dtype=torch.int32, generator=generator) + 1
+    )
+    pages[2] = -1
+
+    def run(rows):
+        return gdn_chain_verify(
+            q[rows],
+            k[rows],
+            v[rows],
+            a=a[rows],
+            b=b[rows],
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=pool,
+            num_householder=1,
+            decay_lower_bound=None,
+            initial_state_indices=pages[rows],
+            scale=None,
+            use_qk_l2norm=True,
+            solution="triton",
+        )
+
+    halves = torch.cat([run(slice(0, 8)), run(slice(8, 16))])
+    assert torch.equal(run(slice(None)), halves)

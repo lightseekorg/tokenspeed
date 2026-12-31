@@ -124,7 +124,7 @@ def _chain_ancestors(q: torch.Tensor) -> torch.Tensor:
     "gdn_chunk_prefill",
     name="triton_gdn_chunk_prefill",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
@@ -629,6 +629,9 @@ def _launch_fused_gdn_decode_update(
     BK, BV = triton.next_power_of_2(K), min(
         triton.next_power_of_2(V), 8 if tree_ancestors is not None else 32
     )
+    if T == 1 and tree_ancestors is None and current_platform().is_ppu:
+        # Limit each warp to about 1024 FP32 state elements.
+        BV = min(BV, max(8, 1024 // BK))
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
 
@@ -714,7 +717,7 @@ def _launch_fused_gdn_decode_update(
     "gdn_decode_step",
     name="triton_gdn_decode_step",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
@@ -1222,7 +1225,7 @@ def _launch_gdn_tree_verify_chunked(
     "gdn_decode_mtp",
     name="triton_gdn_decode_mtp",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
@@ -1460,97 +1463,6 @@ def triton_gdn_decode_mtp_retained(
         replay_payload=None,
         retained=pending_replay,
         compile_only=False,
-    )
-
-
-@register_kernel(
-    "attention",
-    "gdn_decode_mtp",
-    name="triton_gdn_deferred_mtp",
-    solution="triton",
-    capability=CapabilityRequirement(
-        vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
-    ),
-    signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
-    # A solution-wide "triton" override skips platform and trait filters.
-    # Keep the ordinary chain first and gate deferred replay by its own trait.
-    priority=Priority.SPECIALIZED,
-    traits={
-        "head_dim": frozenset({64, 128}),
-        "value_head_dim": frozenset({64, 128}),
-        "verify_tokens": frozenset(range(2, 9)),
-        "num_householder": frozenset({1}),
-        "decay_lower_bound": frozenset({False}),
-        "output_only": frozenset({True}),
-        "tree": frozenset({False}),
-        "varlen": frozenset({False}),
-        "pending_replay": frozenset({True}),
-        "replay_payload": frozenset({False}),
-        "output_norm": frozenset({False}),
-        "strided_qkv": frozenset({False, True}),
-        "strided_state": frozenset({False, True}),
-    },
-)
-def triton_gdn_deferred_mtp(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    A_log: torch.Tensor,
-    a: torch.Tensor,
-    dt_bias: torch.Tensor,
-    b: torch.Tensor,
-    initial_state: torch.Tensor,
-    initial_state_indices: torch.Tensor,
-    scale: float | None,
-    disable_state_update: bool,
-    use_qk_l2norm: bool,
-    intermediate_states_buffer: torch.Tensor | None,
-    output_state_indices: torch.Tensor | None,
-    output_state: torch.Tensor | None,
-    tree_ancestors: torch.Tensor | None,
-    replay_payload: torch.Tensor | None,
-    pending_replay=None,
-    num_householder: int,
-    decay_lower_bound: float | None,
-) -> torch.Tensor:
-    """Replay the accepted prefix into its live page while verifying the next chain."""
-    if pending_replay is None or not current_platform().is_ppu:
-        raise ValueError("deferred Triton replay requires a pending PPU chain")
-    if num_householder != 1 or decay_lower_bound is not None:
-        raise ValueError(
-            "deferred replay requires num_householder=1 and decay_lower_bound=None"
-        )
-    if not disable_state_update or any(
-        x is not None
-        for x in (
-            intermediate_states_buffer,
-            output_state_indices,
-            output_state,
-            tree_ancestors,
-            replay_payload,
-        )
-    ):
-        raise ValueError("deferred replay requires output-only chains")
-    from tokenspeed_kernel_ppu.ops.attention.gdn.deferred_verify import (
-        launch_gdn_deferred_verify,
-    )
-
-    return launch_gdn_deferred_verify(
-        q,
-        k,
-        v,
-        pending=pending_replay,
-        sm_count=current_platform().sm_count,
-        warmup=is_warming_up(),
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state=initial_state,
-        initial_state_indices=initial_state_indices,
-        scale=scale,
-        use_qk_l2norm=use_qk_l2norm,
     )
 
 
