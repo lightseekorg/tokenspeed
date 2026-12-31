@@ -112,7 +112,7 @@ def _decode_round(
 
     received = []
 
-    def compute_decode_topk(indexer_output, ctx, *, query_rider, rider_ready):
+    def compute_decode_topk(indexer_output, ctx, *, query_rider, rider_fork):
         received.append(indexer_output)
         return None
 

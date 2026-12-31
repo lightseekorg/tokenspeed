@@ -139,6 +139,26 @@ def _muse_boundary_norms(device):
     return post_norm, pre_norm
 
 
+def _muse_routed_norm(device):
+    """A Muse layer's norm of the routed expert outputs, on device in BF16."""
+    from tokenspeed.runtime.models.muse_spark import (
+        ZERO_CENTERED_GAIN_OFFSET,
+        MuseSparkRMSNorm,
+    )
+
+    norm = MuseSparkRMSNorm(
+        hidden_size=4096,
+        eps=1e-6,
+        has_weight=True,
+        weight_offset=ZERO_CENTERED_GAIN_OFFSET,
+    ).to(device=device, dtype=torch.bfloat16)
+    # Equal on every rank, without moving the caller's random stream.
+    generator = torch.Generator(device=device).manual_seed(9)
+    with torch.no_grad():
+        norm.weight.normal_(std=0.1, generator=generator)
+    return norm
+
+
 def test_cached_fp8_exchange_warmup(monkeypatch):
     pytest.importorskip("iris")
     from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
@@ -189,17 +209,19 @@ def _prepare_muse_backend(
     backend = initialize_comm_backend()
     if projection is None:
         projection = SimpleNamespace(iris_state=None)
+    device = torch.device("cuda", torch.cuda.current_device())
     if moe is None:
         moe = SimpleNamespace(
             iris_state=None,
             pre_expert_proj=None,
             post_expert_proj=None,
             down_columns=None,
+            post_expert_norm=_muse_routed_norm(device),
         )
-    # Preparation warms the attention boundary with the first layer's norms.
-    post_norm, pre_norm = _muse_boundary_norms(
-        torch.device("cuda", torch.cuda.current_device())
-    )
+    # Preparation warms the attention boundary with the first layer's norms and
+    # the MLP boundary with its post-feedforward norm and the next layer's input
+    # norm. Both have a weight, like the pre-feedforward norm.
+    post_norm, pre_norm = _muse_boundary_norms(device)
     layer = SimpleNamespace(
         iris_state=None,
         self_attn=SimpleNamespace(
@@ -208,6 +230,8 @@ def _prepare_muse_backend(
         mlp=moe,
         post_attention_layernorm=post_norm,
         pre_feedforward_layernorm=pre_norm,
+        post_feedforward_layernorm=pre_norm,
+        input_layernorm=pre_norm,
     )
     owner = SimpleNamespace(
         mapping=SimpleNamespace(
@@ -225,7 +249,7 @@ def _prepare_muse_backend(
         # The model's config says whether its monokernels share the heap.
         model=SimpleNamespace(
             iris_state=None,
-            layers=[layer],
+            layers=[layer, SimpleNamespace(**vars(layer))],
             config=SimpleNamespace(decode_monokernel=False),
             owned_projections=None,
         ),
@@ -863,6 +887,7 @@ def _muse_tp_owned_forward_worker(
     down_columns: bool,
     expert_ep_size: int,
     chunk_size: int,
+    sizes: tuple[int, ...] = (192, 193, 1029),
 ):
     """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
 
@@ -1066,7 +1091,14 @@ def _muse_tp_owned_forward_worker(
         assert bool((flags == 4).all())
         dist.barrier()
 
-    sizes = (192, 193, 1029)
+    if quantized:
+        from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+            gluon_rmsnorm_mxfp4_packet_gfx950,
+            iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs,
+        )
+
+        packet = gluon_rmsnorm_mxfp4_packet_gfx950
+        fused = iris_fused_rmsnorm_mxfp4_topk_allgather_moe_inputs
     if down_columns:
         # Exercise the wider sort and a partial last shard beyond 8192 rows.
         sizes += (capacity - 1,)
@@ -1126,7 +1158,11 @@ def _muse_tp_owned_forward_worker(
             if rows > 8192:
                 # Large prefills wait at exit and exchange sorted intermediates.
                 flags = state.intermediate_gather_flags.clone()
-                actual = run_owned(exit_wait=True)
+                with assert_no_triton_compile(
+                    packet
+                ), _utils.recorded_triton_launches() as launches:
+                    actual = run_owned(exit_wait=True)
+                assert launches.count(packet.fn.__name__) == 1
                 assert not torch.equal(flags, state.intermediate_gather_flags)
                 torch.testing.assert_close(
                     actual[:valid], expected, atol=2**-7, rtol=2**-7
@@ -1138,7 +1174,16 @@ def _muse_tp_owned_forward_worker(
             # and the route reduce-scatter's (or, with down_columns, the MoE
             # input gather's ahead of the waiting column-split exchange).
             assert state.can_skip_owned_exit_waits(rows)
-            exit_free = run_owned(exit_wait=False).clone()
+            if quantized:
+                # EP4 folds top-k into the gather up to 128 rows per rank.
+                producer = fused if world_size == 4 and rows <= 512 else packet
+                with assert_no_triton_compile(
+                    producer
+                ), _utils.recorded_triton_launches() as launches:
+                    exit_free = run_owned(exit_wait=False).clone()
+                assert launches.count(producer.fn.__name__) == 1
+            else:
+                exit_free = run_owned(exit_wait=False).clone()
             # The waiting run's first collective also closes whatever source
             # the exit-free run left open.
             record = expert_ep_size == 4 and rows == 192 and step == 0
@@ -1154,8 +1199,10 @@ def _muse_tp_owned_forward_worker(
                     assert direct not in launches, launches
             actual = actual.clone()
             repeat = run_owned(exit_wait=True)
-            if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
-                # Only waits differ, so a run that repeats its bits keeps them.
+            if expert_ep_size > 1 or torch.equal(
+                repeat.view(torch.int16), actual.view(torch.int16)
+            ):
+                # Changing the exit wait must preserve every bit.
                 assert torch.equal(
                     exit_free.view(torch.int16), actual.view(torch.int16)
                 )
@@ -1499,7 +1546,13 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         ) % 256
         weights = ids.float() / 256
         packet, all_ids, all_weights = state.gather_owned_moe_inputs(
-            moe_rows, ids, weights, rows, valid, exit_wait=True
+            moe_rows,
+            ids,
+            weights,
+            rows,
+            valid,
+            exit_wait=True,
+            packet_norm=None,
         )
         torch.testing.assert_close(
             bits(packet), bits(hidden[:, :4096].contiguous()), atol=0, rtol=0
@@ -1640,7 +1693,13 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
         local_rows = (rows + world_size - 1) // world_size
         valid = max(0, min(local_rows, rows - rank * local_rows))
         packet, _, _ = state.gather_owned_moe_inputs(
-            case["packet"], case["ids"], case["scores"], rows, valid, exit_wait=True
+            case["packet"],
+            case["ids"],
+            case["scores"],
+            rows,
+            valid,
+            exit_wait=True,
+            packet_norm=None,
         )
         if rank == rows % world_size:
             torch.cuda._sleep(20000)
@@ -1971,6 +2030,13 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
         iris_fused_lamport_allreduce_muse_attntail,
     )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
+        iris_columns_lamport_allgather_muse_moetail,
+    )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
+        iris_fused_lamport_allreduce_routed_rmsnorm_sum,
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
+    )
     from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
         triton_post_norm_residual_pre_norm,
     )
@@ -2038,6 +2104,58 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
                 atol=1e-5 if got.dtype == torch.float32 else 0.015625,
                 rtol=2e-5 if got.dtype == torch.float32 else 0.008,
             )
+    if world_size == 8:
+        # Preparation also compiles the column-sharded MLP boundary, with the
+        # next layer's input norm and in the last layer's form without one.
+        weight = torch.randn(8192, 4096, device=device).bfloat16()
+        torch.cuda.synchronize()
+        dist.barrier()
+        with assert_no_triton_compile(iris_columns_lamport_allgather_muse_moetail):
+            for rows in (9, 24, 33, 64):
+                x = torch.randn(rows, 4096, device=device).bfloat16()
+                stream = torch.randn(rows, 8192, device=device)
+                for next_norm in (pre_norm, None):
+                    args = (
+                        pre_norm.weight,
+                        alpha,
+                        beta,
+                        None if next_norm is None else next_norm.weight,
+                    )
+                    assert state.can_gemv_all_gather_boundary(
+                        rows, weight, stream, *args
+                    )
+                    state.gemv_all_gather_boundary(
+                        x,
+                        weight,
+                        stream,
+                        *args,
+                        pre_norm.eps,
+                        pre_norm.weight_offset,
+                        0.0 if next_norm is None else next_norm.eps,
+                        0.0 if next_norm is None else next_norm.weight_offset,
+                    )
+        torch.cuda.synchronize()
+        dist.barrier()
+    # And both routed sums past 16 rows: the one-shot kernel takes another form
+    # there, up to 23 rows at TP8 and 43 at TP4, and the two-shot starts above.
+    norm = _muse_routed_norm(device)
+    with assert_no_triton_compile(
+        iris_fused_lamport_allreduce_routed_rmsnorm_sum,
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
+    ):
+        for rows in (17, 23, 24, 64) if world_size == 8 else (17, 43, 44):
+            args = (
+                torch.randn(rows * 8, 4096, device=device).bfloat16(),
+                torch.arange(rows * 8, dtype=torch.int32, device=device),
+                rows,
+                8,
+                torch.rand(rows, 8, device=device),
+                norm.weight,
+            )
+            assert state.can_all_reduce_routed_rmsnorm_sum(*args, norm.weight_offset)
+            state.all_reduce_routed_rmsnorm_sum(*args, norm.eps, norm.weight_offset)
+    torch.cuda.synchronize()
+    dist.barrier()
     # Exit-free decode layers write their next input into the row gather's
     # source, a boundary variant no warm forward reaches; preparation compiles
     # it from each layer's norms, so owned decode rows compile nothing.
@@ -2226,10 +2344,32 @@ def test_muse_ep4_owned_a4w4_forward():
                 down_columns=False,
                 expert_ep_size=4,
                 chunk_size=8192,
+                # The first row count above the wide range leaves three pad rows.
+                sizes=(192, 193, 257, 1029),
             ),
             "nccl",
         ),
         4,
+    )
+
+
+def test_muse_ep8_owned_a4w4_forward():
+    _skip_if_unsupported(8, "Muse EP8 A4W4 owned forward")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            8,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=8,
+                chunk_size=8192,
+            ),
+            "nccl",
+        ),
+        8,
     )
 
 

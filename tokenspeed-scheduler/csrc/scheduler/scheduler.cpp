@@ -221,15 +221,10 @@ void Scheduler::CancelStorageForClear() {
             if (const auto* prefetch = request->GetIf<fsm::Prefetching>();
                 prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_)) {
                 request->Apply(fsm::FinishPrefetchEvent{std::nullopt});
-                request->peer_local_reason = "landing_cache_cleared";
+                request->AdmissionResourcesPtr()->peer_local_reason = "landing_cache_cleared";
             }
-            if (auto* admission = request->AdmissionResourcesPtr();
-                admission != nullptr && admission->storage_hold &&
-                admission->storage_hold->lease.IssuedBy(*peer_host_landings_)) {
-                admission->storage_hold.reset();
-                if (admission->peer_landing) {
-                    admission->peer_landing->cache_cleared = true;
-                }
+            if (auto* admission = request->AdmissionResourcesPtr(); admission && admission->peer.Ready()) {
+                admission->peer.Clear();
             }
         }
     }
@@ -277,15 +272,14 @@ bool Scheduler::CanClearCacheRetainingStorage() const {
     std::vector<const CacheBlockRef*> retained;
     if (storage_transfers_) {
         std::vector<std::uint64_t> leases;
+        // Operation IDs are unique only within their issuing manager.
+        const auto collect_l3_lease = [&](const StorageLease& lease) {
+            if (lease.IssuedBy(*storage_transfers_)) leases.push_back(lease.OperationId());
+        };
         for (const auto& request : requests_) {
-            if (const auto* prefetch = request->GetIf<fsm::Prefetching>(); prefetch && prefetch->lease) {
-                leases.push_back(prefetch->lease.OperationId());
-            }
-            if (const auto* admission = request->AdmissionResourcesPtr(); admission && admission->storage_hold) {
-                leases.push_back(admission->storage_hold->lease.OperationId());
-            }
-            if (const auto* admission = request->AdmissionResourcesPtr(); admission && admission->storage_base_hold) {
-                leases.push_back(admission->storage_base_hold->lease.OperationId());
+            if (const auto* prefetch = request->GetIf<fsm::Prefetching>()) collect_l3_lease(prefetch->lease);
+            if (const auto* admission = request->AdmissionResourcesPtr()) {
+                if (const auto* ready = admission->storage.Ready()) collect_l3_lease(ready->lease);
             }
         }
         if (!storage_transfers_->CanRetainForClear(leases)) return false;
@@ -300,8 +294,8 @@ bool Scheduler::ClearCacheRetainingStorage() {
     if (storage_transfers_) storage_transfers_->RetainForClear();
     coordinator_.ClearCacheRetainingStorage();
     for (auto& request : requests_) {
-        if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
-            admission->peer_landing->cache_cleared = true;
+        if (auto* admission = request->AdmissionResourcesPtr()) {
+            admission->peer.Clear();
         }
     }
     kv_events_.ClearUndescribedLowerTier();
@@ -348,8 +342,8 @@ bool Scheduler::clearCache(bool include_host) {
     ++plan_calls_;
     if (include_host) {
         for (auto& request : requests_) {
-            if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
-                admission->peer_landing->cache_cleared = true;
+            if (auto* admission = request->AdmissionResourcesPtr()) {
+                admission->peer.Clear();
             }
         }
         kv_events_.ClearUndescribedLowerTier();
@@ -816,8 +810,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // With a shared L2 pool a waiting prompt waits for its lookup to be
         // settled, so a prefix the pool holds is not recomputed.
         if (const auto* waiting = request->GetIf<fsm::Submitted>();
-            waiting != nullptr && shared_l2_proxy_ &&
-            waiting->admission.shared_l2_lookup_state != fsm::SharedL2LookupState::kSettled) {
+            waiting != nullptr && shared_l2_proxy_ && !waiting->admission.shared_l2.IsSettled()) {
             continue;
         }
         if (request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::RemotePrefilling, fsm::PrefillDone, fsm::Decoding,

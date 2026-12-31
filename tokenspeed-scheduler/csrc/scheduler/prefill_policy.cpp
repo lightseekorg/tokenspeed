@@ -246,7 +246,7 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         std::int32_t yield_tokens = 0;
         if (config.prefill_chunk_yield_tokens > 0 &&
             (config.role == Role::kP || (resident && budget.request_slots > 0 && budget.batch_slots > 1)) &&
-            request->PrefillRoundsGivenWay() < config.prefill_chunk_yield_max_rounds &&
+            request->PrefillPacing().rounds_given_way < config.prefill_chunk_yield_max_rounds &&
             (resident ? request->UnscheduledPrefillSize() : request->PrefillSize()) > budget.tokens) {
             const std::int64_t holder_end =
                 resident ? std::int64_t{request->PrefillSize() - request->UnscheduledPrefillSize()} + budget.tokens
@@ -268,7 +268,8 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         if (result.status == PrefillAdmissionStatus::kCapacityBlocked && resident) return false;
         if (result.status != PrefillAdmissionStatus::kScheduled || !result.incomplete) continue;
         const auto carry = carryWholePrompts(context, carried);
-        if (carry.admitted > 0 || result.chunk_gave_way) request->NotePrefillGaveWay();
+        if (carry.admitted > 0 || result.chunk_gave_way)
+            ++request->GetIf<fsm::Prefilling>()->prefill.pacing.rounds_given_way;
         if (config.role == Role::kP && !carry.stopped && !context.Budget().stopped) {
             new_prompts.Fill(context, whole_prompts, from);
         }

@@ -26,10 +26,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention._signature import (
-    attention_format_signature,
-    mxfp8_attention_format_signature,
-)
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
@@ -39,31 +36,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)
@@ -2165,6 +2137,11 @@ def gdn_retained_round(
     state_dtype: torch.dtype,
     verify_width: int,
     taps: int,
+    fold_stream: torch.cuda.Stream | None = None,
+    fold_ready_event: torch.cuda.Event | None = None,
+    fold_done_event: torch.cuda.Event | None = None,
+    round_scratch: torch.Tensor | None = None,
+    round_count: torch.Tensor | None = None,
 ) -> None:
     """Prepare or commit a retained round across layers.
 
@@ -2205,6 +2182,11 @@ def gdn_retained_round(
         state_dtype=state_dtype,
         verify_width=verify_width,
         taps=taps,
+        fold_stream=fold_stream,
+        fold_ready_event=fold_ready_event,
+        fold_done_event=fold_done_event,
+        round_scratch=round_scratch,
+        round_count=round_count,
     )
 
 

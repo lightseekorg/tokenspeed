@@ -270,7 +270,7 @@ class safe_open:  # pylint: disable=invalid-name
                  device_buffer_size: Optional[int] = None,
                  keep_transfer_window: bool = False):
         self._native_loader = None
-        self._transport = None
+        self._transport = self._reader = None
         self._closed = self._iteration_started = False
         self._borrowed_stream = None
         self._keep_transfer_window = bool(keep_transfer_window)
@@ -356,7 +356,6 @@ class safe_open:  # pylint: disable=invalid-name
         sizes = None
         if kept is not None:
             # Release is collective, so all ranks must make the same adoption decision.
-            del _kept_transfer_windows[self._communicator_address]
             if requested_device_buffer_size in (None, kept.size):
                 try:
                     # The retained window is already charged to this rank.
@@ -365,6 +364,7 @@ class safe_open:  # pylint: disable=invalid-name
                 except ValueError:
                     pass
             if self._adopted_window is None:
+                del _kept_transfer_windows[self._communicator_address]
                 kept.release()
         if sizes is None:
             sizes = resolve(device_budget=budget.allow_gpu, device_buffer_size=requested_device_buffer_size)
@@ -499,8 +499,17 @@ class safe_open:  # pylint: disable=invalid-name
     @on_loader_device
     def _open(self):
         """Start loading. A rank that fails says so in each collective, so that all ranks leave it and fail."""
+        handed_over = None
         try:
+            error = _failure_of(self._connect)
+            if self._process_group is not None:
+                # The kept window leaves the cache only once every rank's control channel and reader are ready.
+                handed_over = self._adopted_window = self._claim_kept_window(error)
+            elif error is not None:
+                raise error
             self._raise_if_any_rank_failed(_failure_of(self._create_native_loader), "Fail to init distributed loader")
+            # Every rank's native loader now owns the window.
+            handed_over = None
             if self._transport is None:
                 return
             try:
@@ -510,13 +519,20 @@ class safe_open:  # pylint: disable=invalid-name
                 # Window registration is collective even if transport startup fails.
                 self._native_loader.start_transfers()
         except BaseException as open_error:
+            returned = handed_over if self._native_loader is None else None
             try:
                 if self._native_loader is not None:
                     self._native_loader.cancel_open()
+                    if handed_over is not None:
+                        # A cancelled open gives the adopted window back.
+                        returned = self._native_loader.take_kept_window()
             except BaseException as error:  # pylint: disable=broad-exception-caught
                 open_error.add_note(f"Fail to cancel the native loader: {error}")
             finally:
                 self._native_loader = None
+                if returned is not None:
+                    # No rank's loader took the window for good, so every rank caches it again.
+                    _kept_transfer_windows[self._communicator_address] = returned
                 if self._transport is not None:
                     try:
                         self._transport.close()
@@ -524,16 +540,38 @@ class safe_open:  # pylint: disable=invalid-name
                         open_error.add_note(f"Fail to close the transport: {error}")
             raise
 
-    def _create_native_loader(self):
-        communicator = 0
+    def _connect(self):
+        """Set up this rank's control channel and Store reader, which the native loader takes."""
         if self._world_size > 1:
             self._transport = ControlChannel(self._process_group, self._device)
-            communicator = self._transport.communicator
-        reader = None
         if isinstance(self.backend, MooncakeBackend):
-            reader = self.backend.reader(self._paths, self._mooncake_records)
-        if self._transport is not None or reader is not None:
+            self._reader = self.backend.reader(self._paths, self._mooncake_records)
+        if self._transport is not None or self._reader is not None:
             _open_distributed_loaders.add(self)
+
+    def _claim_kept_window(self, error):
+        """Agree on every rank's setup and kept window; take it at the device buffer size, else release it."""
+        kept = _kept_transfer_windows.get(self._communicator_address)
+        words = struct.Struct("!qq")
+        record = words.pack(int(error is None), 0 if kept is None else kept.size)
+        ready, sizes = zip(*map(words.unpack, collect_records(record, self._process_group, self._device)))
+        if error is not None:
+            raise error
+        if not all(ready):
+            raise RuntimeError("Fail to init distributed loader on another rank")
+        if len(set(sizes)) > 1:
+            raise ValueError("Kept transfer window sizes differ across ranks")
+        if kept is None:
+            return None
+        del _kept_transfer_windows[self._communicator_address]
+        if kept.size == self.device_buffer_size:
+            return kept
+        # Every rank holds a window of this size, so all of them release it together.
+        self._raise_if_any_rank_failed(_failure_of(kept.release), "Fail to release the kept transfer window")
+        return None
+
+    def _create_native_loader(self):
+        communicator = 0 if self._transport is None else self._transport.communicator
         self._native_loader = _C.Loader(self._plan,
                                         self._device.index,
                                         self._rank,
@@ -547,8 +585,8 @@ class safe_open:  # pylint: disable=invalid-name
                                         self.backend.value,
                                         adopted_window=self._adopted_window,
                                         keep_window=self._keep_transfer_window and self._world_size > 1,
-                                        mooncake_reader=reader)
-        self._adopted_window = None
+                                        mooncake_reader=self._reader)
+        self._adopted_window = self._reader = None
 
     def __enter__(self) -> "safe_open":
         if self._native_loader is None:
@@ -589,6 +627,10 @@ class safe_open:  # pylint: disable=invalid-name
                 if self._keep_transfer_window and self._communicator_address is not None:
                     kept = self._native_loader.take_kept_window()
                     if kept is not None:
+                        # A loader that opened after this one may have kept its window first.
+                        replaced = _kept_transfer_windows.pop(self._communicator_address, None)
+                        if replaced is not None:
+                            replaced.release()
                         _kept_transfer_windows[self._communicator_address] = kept
             except BaseException as close_error:
                 self._finish_close(close_error)

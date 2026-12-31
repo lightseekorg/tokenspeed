@@ -176,20 +176,21 @@ std::vector<GroupDemand> makeFirstChunkDemands(const CacheCoordinator& coordinat
 
 void recordPeerLandingReuse(Request& request, std::int32_t hit_tokens, std::int32_t max_cacheable_tokens,
                             std::int32_t prefix_granularity) {
-    const auto& landed = request.GetIf<fsm::Submitted>()->admission.peer_landing;
+    auto& admission = request.GetIf<fsm::Submitted>()->admission;
+    const auto& landed = admission.peer.Landing();
     if (!landed) {
         return;
     }
     if (hit_tokens >= landed->end_tokens) {
-        request.peer_local_reason = nullptr;
+        admission.peer_local_reason = nullptr;
         return;
     }
     const char* miss_reason = nullptr;
     const char* detail = nullptr;
-    if (landed->cache_cleared) {
+    if (landed->ReleasedBy(fsm::PeerLandingOutcome::Released::kCleared)) {
         miss_reason = "landing_cache_cleared";
         detail = "cache_cleared";
-    } else if (landed->ready_hold_expired) {
+    } else if (landed->ReleasedBy(fsm::PeerLandingOutcome::Released::kExpired)) {
         miss_reason = "landing_ready_hold_expired";
         detail = "ready_hold_expired";
     } else if (max_cacheable_tokens < landed->end_tokens) {
@@ -203,21 +204,22 @@ void recordPeerLandingReuse(Request& request, std::int32_t hit_tokens, std::int3
         miss_reason = "landing_evicted";
         detail = "base_evicted";
     }
-    request.peer_local_reason = miss_reason;
+    admission.peer_local_reason = miss_reason;
     spdlog::debug("[Peer] rid={} Host landing [{}, {}) reused {} tokens at admission (reason={}, detail={})",
                   request.Id(), landed->begin_tokens, landed->end_tokens, hit_tokens, miss_reason, detail);
 }
 
 void recordColdStartPeerLandingMiss(Request& request) {
-    const auto& landed = request.GetIf<fsm::Submitted>()->admission.peer_landing;
+    auto& admission = request.GetIf<fsm::Submitted>()->admission;
+    const auto& landed = admission.peer.Landing();
     if (!landed) {
         return;
     }
     if (landed->end_tokens <= 0) {
-        request.peer_local_reason = nullptr;
+        admission.peer_local_reason = nullptr;
         return;
     }
-    request.peer_local_reason = "landing_admission_fallback";
+    admission.peer_local_reason = "landing_admission_fallback";
     spdlog::debug(
         "[Peer] rid={} Host landing [{}, {}) reused 0 tokens at admission "
         "(reason=landing_admission_fallback, detail=cold_start_fallback)",
@@ -446,8 +448,10 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
     // any rank, resumes. The proxy mirrors only the hit, so the reach comes
     // from the lookup's answer, which lies within the probe bound
     // (ApplySharedL2Answers).
-    match.probe.host.kv_tokens =
-        std::max(match.probe.host.kv_tokens, request->GetIf<fsm::Submitted>()->admission.shared_l2_kv_tokens);
+    if (shared_l2_proxy_) {
+        const auto& hit = request->GetIf<fsm::Submitted>()->admission.shared_l2.SettledHit();
+        match.probe.host.kv_tokens = std::max(match.probe.host.kv_tokens, hit.kv_tokens);
+    }
     request->GetIf<fsm::Submitted>()->admission.cached_prefix_tokens =
         std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
     if (config_.role != Role::kD && coordinator_.Prober().EvictionStoresExtendPrefix(prompt, match.probe)) {
@@ -653,7 +657,7 @@ Scheduler::FirstChunkOutcome Scheduler::finalizeFirstChunkAdmission(
     }
     kv_events_.RegisterUndescribedLowerTierPages(request, candidate_prefix_hashes);
     const std::int32_t shared_l2_hit_prefix_pages =
-        shared_l2_proxy_ ? request.GetIf<fsm::Submitted>()->admission.shared_l2_hit_prefix_pages : 0;
+        shared_l2_proxy_ ? request.GetIf<fsm::Submitted>()->admission.shared_l2.SettledHit().prefix_pages : 0;
     _assert(shared_l2_hit_prefix_pages >= 0, "shared L2 hit prefix pages must be non-negative");
     _assert(admitted.prefix_hashes.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
             "matched prefix hashes size overflows int32");
@@ -661,7 +665,7 @@ Scheduler::FirstChunkOutcome Scheduler::finalizeFirstChunkAdmission(
     // kMaxTailsPerPrior before first admission, shrinking the actual match.
     const std::int32_t shared_l2_covered_prefix_pages =
         std::min(shared_l2_hit_prefix_pages, static_cast<std::int32_t>(admitted.prefix_hashes.size()));
-    fsm::CacheProgress cache_progress{
+    fsm::CacheProgress cache_progress{fsm::CacheHistory{
         .prefix_hashes = std::vector<std::string>(admitted.prefix_hashes.begin(), admitted.prefix_hashes.end()),
         .access_epoch = admitted.admission.access_epoch,
         .junction_tokens = admitted.admission.junction_tokens,
@@ -670,7 +674,7 @@ Scheduler::FirstChunkOutcome Scheduler::finalizeFirstChunkAdmission(
                                  : std::nullopt,
         .resume_tokens = admitted.hit_tokens,
         .shared_l2_covered_prefix_pages = shared_l2_covered_prefix_pages,
-    };
+    }};
     // Checkpoint demotion counts the first admissions that resume at each
     // page boundary: one more than a conversation's own makes it shared
     // (demoteSupersededCheckpoint).
@@ -854,11 +858,10 @@ bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& pl
 // not imply that a full-page checkpoint or its sliding window survived.
 bool Scheduler::repairLostDeviceCoverage(Request& request, const AdmissionMatch& match, std::int32_t hit_tokens) {
     auto& waiting = request.GetIf<fsm::Submitted>()->admission;
-    const auto& landed = waiting.peer_landing;
-    if (!landed || waiting.peer_repair_attempted || landed->cache_cleared || landed->ready_hold_expired ||
-        !waiting.storage_hold || !peer_host_landings_ || !waiting.storage_hold->lease.IssuedBy(*peer_host_landings_) ||
-        !peer_frozen_targets_.empty() || match.max_cacheable_tokens < landed->end_tokens ||
-        hit_tokens >= landed->end_tokens || landed->end_tokens - hit_tokens < config_.peer_config->min_fetch_tokens) {
+    const auto& landed = waiting.peer.Landing();
+    if (!waiting.peer.CanRepair() || peer_target_leases_.HasFrozenTargets() ||
+        match.max_cacheable_tokens < landed->end_tokens || hit_tokens >= landed->end_tokens ||
+        landed->end_tokens - hit_tokens < config_.peer_config->min_fetch_tokens) {
         return false;
     }
     const auto grain = coordinator_.PrefixGranularity();
@@ -878,14 +881,9 @@ bool Scheduler::repairLostDeviceCoverage(Request& request, const AdmissionMatch&
 
     // Keep both holds until a lookup actually starts. A local hit or an
     // exhausted lease space must allow this same plan to admit the request.
-    waiting.peer_repair_attempted = true;
-    waiting.peer_prepared = false;
+    waiting.peer.Retry();
     preparePeer(request, /*planning_forward=*/true);
-    auto* looking = request.GetIf<fsm::PeerLooking>();
-    if (!looking) return false;
-    auto& admission = looking->admission;
-    admission.storage_hold = std::exchange(admission.storage_base_hold, std::nullopt);
-    return true;
+    return request.Is<fsm::PeerLooking>();
 }
 
 Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback,
@@ -1467,7 +1465,9 @@ DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::Sc
     const bool needs_explicit_token = needs_bootstrap_token || request->ResumedByRestore();
     const std::int32_t explicit_token = needs_explicit_token ? request->LastToken() : -1;
     std::vector<std::int32_t> spec_candidate_ids =
-        config_.role == Role::kP && needs_bootstrap_token ? request->TakeSpecCandidates() : std::vector<std::int32_t>{};
+        config_.role == Role::kP && needs_bootstrap_token
+            ? std::move(request->GetIf<fsm::PrefillDone>()->spec_candidate_ids)
+            : std::vector<std::int32_t>{};
     // The event builds a fresh Decoding, so the restore marker is consumed here.
     DecodeOperation operation = applyDecodeEvent(*request, std::move(event), config_.role, config_.decode_input_tokens,
                                                  coordinator_, cache_group_ids_);
@@ -1498,7 +1498,7 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPla
     FirstChunkOutcome outcome = schedulePrefillFirstChunk(plan, feedback, request, token_budget, decode_reserve,
                                                           kv_token_limit, yield_tokens, must_complete);
     if (outcome.event) {
-        const auto* reason = std::exchange(request->peer_local_reason, nullptr);
+        const auto* reason = request->GetIf<fsm::Submitted>()->admission.peer_local_reason;
         if (reason) plan.peer_local_choices.emplace_back(request->Id(), reason);
         PrefillOperation operation = applyEventAndBuildOperation(request, std::move(*outcome.event), load_backs);
         operation.state_prefix_cached = outcome.state_prefix_cached;
@@ -1539,10 +1539,10 @@ bool Scheduler::canCarryFusedPrompt(const Request& holder, const Request& prompt
 
 std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Request* resident_holder,
                                                          bool has_state_group) {
-    const auto& ready = request.GetIf<fsm::Submitted>()->admission.storage_hold;
+    const auto* ready = request.GetIf<fsm::Submitted>()->admission.peer.Ready();
     std::int32_t hit_tokens = 0;
     if (config_.prefill_chunk_yield_tokens > 0 && ready && peer_host_landings_) {
-        const auto landed = peer_host_landings_->PublishedPrefixTokens(ready->lease);
+        const auto landed = peer_host_landings_->PublishedPrefixTokens(ready->hold.lease);
         if (landed > 0 && landed <= cacheablePrefixTokens(request) &&
             request.PrefillSize() - landed + coordinator_.ReplayTokens(landed) <= config_.prefill_chunk_yield_tokens) {
             // Only size the carry here. Complete-only admission probes the current
@@ -1788,7 +1788,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
                     ++ready_decoding_count;
                 } else if (request->IsAnyOf<fsm::Submitted, fsm::Prefilling>()) {
                     waiting_prefill.push_back(request);
-                    if (!has_overdue_prefill && pacer_.IsPrefillOverdue(request->PrefillDeferredRounds())) {
+                    if (!has_overdue_prefill && pacer_.IsPrefillOverdue(request->PrefillPacing().deferred_rounds)) {
                         has_overdue_prefill = true;
                     }
                 }
@@ -1796,7 +1796,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
         } else if (pacer_.CanSuspendWithOverduePrefill()) {
             has_overdue_prefill = std::ranges::any_of(candidates, [this](const Request* request) {
                 return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>() &&
-                       pacer_.IsPrefillOverdue(request->PrefillDeferredRounds());
+                       pacer_.IsPrefillOverdue(request->PrefillPacing().deferred_rounds);
             });
         }
         interval_owes_decodes = pacer_.OwesDecodeRound(PrefillDecodePacer::RoundState{
@@ -1853,7 +1853,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     }
     for (Request* request : waiting_prefill) {
         if (build.prefilled.contains(request)) {
-            request->ResetPrefillDeferred();
+            if (auto* chunk = request->GetIf<fsm::Prefilling>()) chunk->prefill.pacing.deferred_rounds = 0;
         }
     }
     if (pacer_.Enabled()) {

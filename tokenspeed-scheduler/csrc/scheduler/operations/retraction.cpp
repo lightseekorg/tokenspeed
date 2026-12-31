@@ -198,11 +198,9 @@ void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& 
             withholdUncommittedState(victim, progress.completed_pages->state_slot, live_state);
         }
     }
-    // A suspended request holds no Device block: the index keeps the
-    // in-forward State checkpoint this publication may have just published.
-    cache_progress.published_state_checkpoint_blocks.clear();
-    cache_progress.retained_input_checkpoint.clear();
-    victim.CacheProgressRef() = std::move(cache_progress);
+    // Release resident pins before placing the image. Even a failed placement
+    // keeps the publication history until the caller aborts the victim.
+    victim.CacheProgressRef() = fsm::CacheProgress{std::move(cache_progress).TakeHistory()};
 }
 
 Scheduler::StateCommitPages Scheduler::liveDeferredStatePages(const Request& request) const {
