@@ -24,10 +24,7 @@ import math
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention._signature import (
-    attention_format_signature,
-    mxfp8_attention_format_signature,
-)
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.gemm import bmm as gemm_bmm
 from tokenspeed_kernel.ops.gemm.flashinfer import autotune_bf16_gemm
 from tokenspeed_kernel.platform import current_platform
@@ -99,31 +96,6 @@ def mla_prolog(*args, **kwargs) -> tuple[torch.Tensor, torch.Tensor] | None:
     from tokenspeed_kernel_npu.ops.mla_prolog import mla_prolog as npu_mla_prolog
 
     return npu_mla_prolog(*args, **kwargs)
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)

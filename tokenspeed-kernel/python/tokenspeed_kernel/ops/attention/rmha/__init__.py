@@ -26,7 +26,7 @@ import torch
 from tokenspeed_kernel.ops.attention._signature import (
     MXFP8_ATTENTION_BLOCK_SCALE,
     attention_format_signature,
-    mxfp8_attention_format_signature,
+    blockscaled_attention_signature_and_scales,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -55,14 +55,7 @@ def _blockscaled_signature_and_scales(
     k_scale/v_scale alone describe an MXFP8 K/V cache read with a dense query.
     Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
     """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    elif k_scale is not None or v_scale is not None:
+    if q_scale is None and (k_scale is not None or v_scale is not None):
         assert (
             k_scale is not None and v_scale is not None
         ), "an MXFP8 K/V cache requires k_scale and v_scale together"
@@ -75,9 +68,10 @@ def _blockscaled_signature_and_scales(
                 for role, cache in (("k_cache", k_cache), ("v_cache", v_cache))
             },
         )
-    else:
-        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+        return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return blockscaled_attention_signature_and_scales(
+        q, k_cache, v_cache, q_scale, k_scale, v_scale
+    )
 
 
 LSE_LN = math.log2(math.e)
