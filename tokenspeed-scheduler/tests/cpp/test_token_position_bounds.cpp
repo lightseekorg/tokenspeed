@@ -24,7 +24,7 @@
 // the end of the page that holds its last token, all pass 2^31 before the
 // result is back in range.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <array>
 #include <cstdint>
@@ -54,7 +54,7 @@ std::vector<std::string> PageHashes(std::int32_t pages) {
     return hashes;
 }
 
-TEST(TokenPositionBoundsTest, ASlidingWindowNearInt32MaxEndsAtItsLastBlock) {
+TEST_CASE("TokenPositionBoundsTest.ASlidingWindowNearInt32MaxEndsAtItsLastBlock") {
     BlockPool pool(4, {1});
     const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
                                           .sliding_window = 4096,
@@ -64,18 +64,18 @@ TEST(TokenPositionBoundsTest, ASlidingWindowNearInt32MaxEndsAtItsLastBlock) {
         MakeCoordinator(specs, 1024, pool, false, nullptr, /*disk_pool=*/nullptr, nullptr, false, false, 0);
     // T = 2^31 - 1001: rows [T - 4095, T) lie in blocks 2097147 to 2097151.
     const CacheStore::BlockRange window = coordinator.Store().SlidingWindowBlocks(0, kInt32Max - 1000);
-    EXPECT_EQ(window.first, 2097147);
-    EXPECT_EQ(window.past_end, 2097152);
+    CHECK(window.first == 2097147);
+    CHECK(window.past_end == 2097152);
     // The 23-token tail at T copies into the window's last block.
     const CacheStore::BlockRange copy_in = coordinator.Store().CopyInSlots(0, kInt32Max - 1000);
-    EXPECT_EQ(copy_in.first, 2097151);
-    EXPECT_EQ(copy_in.past_end, 2097152);
+    CHECK(copy_in.first == 2097151);
+    CHECK(copy_in.past_end == 2097152);
 }
 
 // One request spanning INT32_MAX - 1000 tokens of a full group whose blocks
 // and prefix pages are 49152 tokens: 43691 blocks, 2^31 + 16384 tokens of
 // capacity, with its 43690 full pages published.
-class LongestRequestTest : public ::testing::Test {
+class LongestRequestTest : public scheduler_test::Fixture {
 protected:
     static constexpr std::int32_t kPage = 49152;
     static constexpr std::int32_t kTokens = kInt32Max - 1000;
@@ -90,9 +90,9 @@ protected:
                                /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
                                /*cache_group_id=*/{});
         const auto* admitted = std::get_if<AdmissionResult>(&outcome);
-        ASSERT_NE(admitted, nullptr);
-        ASSERT_EQ(tables[0].NumBlocks(), kBlocks);
-        ASSERT_EQ(tables[0].AvailableTokens(), kBlocks * std::int64_t{kPage} - kTokens);
+        REQUIRE(admitted != nullptr);
+        REQUIRE(tables[0].NumBlocks() == kBlocks);
+        REQUIRE(tables[0].AvailableTokens() == kBlocks * std::int64_t{kPage} - kTokens);
         coordinator_.CacheFullBlocks(tables, hashes_, admitted->access_epoch, 0, CacheBoundaryKind::kChunk);
     }
 
@@ -111,26 +111,33 @@ protected:
     std::optional<std::array<BlockTable, 1>> tables_;
 };
 
-TEST_F(LongestRequestTest, ItsImageCoversEveryBlockUpToItsLastToken) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LongestRequestTest>,
+                 "LongestRequestTest.ItsImageCoversEveryBlockUpToItsLastToken") {
     const std::vector<std::vector<ImageSlot>> published = coordinator_.PublishedDataSlots(*tables_, kTokens);
-    ASSERT_EQ(published.size(), 1u);
-    EXPECT_EQ(published[0].size(), static_cast<std::size_t>(kFullPages)) << "every full page, not its partial tail";
-    EXPECT_EQ(coordinator_.PublishedDataSlots(*tables_, kInt32Max)[0].size(), static_cast<std::size_t>(kFullPages))
-        << "INT32_MAX itself lies in the last block";
+    REQUIRE(published.size() == 1u);
+    {
+        INFO("every full page, not its partial tail");
+        CHECK(published[0].size() == static_cast<std::size_t>(kFullPages));
+    }
+    {
+        INFO("INT32_MAX itself lies in the last block");
+        CHECK(coordinator_.PublishedDataSlots(*tables_, kInt32Max)[0].size() == static_cast<std::size_t>(kFullPages));
+    }
 }
 
-TEST_F(LongestRequestTest, AProbeMatchesItsWholePublishedPrefix) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LongestRequestTest>,
+                 "LongestRequestTest.AProbeMatchesItsWholePublishedPrefix") {
     coordinator_.Free(*tables_);
     tables_.reset();
     // The page after the hit ends at 2^31 + 16384, past INT32_MAX.
-    EXPECT_EQ(coordinator_.Prober().ProbePrefix(hashes_).device.num_common_tokens, kFullPages * kPage);
+    CHECK(coordinator_.Prober().ProbePrefix(hashes_).device.num_common_tokens == kFullPages * kPage);
     // One page more would end past INT32_MAX.
     std::vector<std::string> longer = hashes_;
     longer.push_back("page-past-the-limit");
-    EXPECT_THROW((void)coordinator_.Prober().ProbePrefix(longer), std::runtime_error);
+    CHECK_THROWS_AS((void)coordinator_.Prober().ProbePrefix(longer), std::runtime_error);
 }
 
-TEST(TokenPositionBoundsTest, AnInt32MaxWindowsLookbackRoundsUpToWholeBlocks) {
+TEST_CASE("TokenPositionBoundsTest.AnInt32MaxWindowsLookbackRoundsUpToWholeBlocks") {
     // Its lookback, INT32_MAX - 1 tokens, rounds up to 2^31 / 1024 blocks.
     const std::unique_ptr<PrefixMatcher> matcher = MakePrefixMatcher(CacheGroupSpec{
         .attn_kind = AttnKind::kSlidingWindow,
@@ -138,7 +145,7 @@ TEST(TokenPositionBoundsTest, AnInt32MaxWindowsLookbackRoundsUpToWholeBlocks) {
         .cache_blocks_per_lcm_block = 1,
         .block_granularity = 1024,
     });
-    EXPECT_EQ(matcher->BoundaryLookbackBlocks(), 2097152);
+    CHECK(matcher->BoundaryLookbackBlocks() == 2097152);
 }
 
 }  // namespace

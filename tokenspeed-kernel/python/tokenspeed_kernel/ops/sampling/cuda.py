@@ -18,6 +18,8 @@
 """CUDA sampling kernels."""
 
 import os as _os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch
 from tokenspeed_kernel.ops.sampling._deferred_target import (
@@ -45,6 +47,24 @@ deferred_chain_verify_supports = lambda *_args, **_kwargs: False  # noqa: E731
 fused_topk_topp_prepare = lambda *_args, **_kwargs: None  # noqa: E731
 fused_topk_topp_renorm = error_fn
 fused_topk_topp_workspace_size = error_fn
+
+
+@contextmanager
+def _noop_single_stream_fused_topk_topp() -> Iterator[None]:
+    """No-op fallback when the CUDA ``fused_topk_topp`` extension is absent."""
+    yield
+
+
+def _noop_capturing_cuda_graph_for_if_node(
+    device: torch.device,
+) -> torch.cuda.CUDAGraph | None:
+    """Return ``None`` when the CUDA ``fused_topk_topp`` extension is absent."""
+    del device
+    return None
+
+
+capturing_cuda_graph_for_if_node = _noop_capturing_cuda_graph_for_if_node
+single_stream_fused_topk_topp = _noop_single_stream_fused_topk_topp
 verify_chain_greedy = error_fn
 
 # One availability decision for every sampler backend. The 2026-07-14
@@ -1068,11 +1088,15 @@ if current_platform().is_nvidia:
 
     try:
         from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (
+            capturing_cuda_graph_for_if_node,
             fused_topk_topp_renorm,
             fused_topk_topp_workspace_size,
         )
         from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (
             prepare_for_device as fused_topk_topp_prepare,
+        )
+        from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (
+            single_stream_fused_topk_topp,
         )
 
         fused_topk_topp_available = (
@@ -1139,6 +1163,7 @@ if current_platform().is_nvidia:
 
 __all__ = [
     "block_speculative_sampling_sparse_q",
+    "capturing_cuda_graph_for_if_node",
     "chain_speculative_sampling_sparse_q",
     "chain_speculative_sampling_target_only",
     "deferred_chain_verify_supports",
@@ -1146,6 +1171,7 @@ __all__ = [
     "fused_topk_topp_prepare",
     "fused_topk_topp_renorm",
     "fused_topk_topp_workspace_size",
+    "single_stream_fused_topk_topp",
     "sparse_speculative_sampling_available",
     "verify_chain_greedy",
 ]
