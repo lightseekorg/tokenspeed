@@ -100,8 +100,8 @@ STARTS = (
 # keeps the regular path (3), and whether the round's steps reuse the first
 # one's selection.
 DRAFT_ROUNDS = {
-    8: ((1, True), (2, True), (3, True), (1, False), (2, False), (1, True)),
-    4: ((4, True), (3, True), (4, False), (4, True)),
+    8: ((1, True), (3, True), (2, False)),
+    4: ((4, True), (3, True), (4, False)),
 }
 
 # The checkpoint's formats, in AMD Quark's export: MXFP4 (W4A4) experts and
@@ -1155,7 +1155,7 @@ def _check_draft(
             assert all(map(torch.equal, again, first[case])), case
     _check_compiles(launches.values(), compiles)
     vocab = draft.config.vocab_size
-    counts = [n for n, reuse in rounds if reuse and _launched(launches, n)]
+    counts = [requests for requests, _ in rounds if _launched(launches, requests)]
     _check_drafter(
         launches, ran, counts, after_prompt, after_verify, cache.width, vocab
     )

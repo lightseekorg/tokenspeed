@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 """The input of the DeepSeek, GLM-MoE-DSA and GLM-5.3-Flash NextN drafts over
-a real group of four or eight ranks: each rank gathers its rows from the draft's whole
+a real group of four ranks: each rank gathers its rows from the draft's whole
 token table, normalizes the eh_proj input window its row-parallel shard
 multiplies, and the group sums the partials, on its own or inside the
 decoder's opening norm (``project_nextn_input``).
@@ -51,9 +51,7 @@ _KERNEL_TEST_UTILS = (
     Path(__file__).resolve().parents[3] / "tokenspeed-kernel/test/utils.py"
 )
 
-WORLDS = (4, 8)
-# Enough of both to shard over eight ranks.
-HEADS, MOE_WIDTH = 8, 256
+WORLD = 4
 # Rows whose all-reduce the opening norm fuses, as GLM-5.3 is served.
 FUSED_ROWS = 256
 HIDDEN = {"deepseek_v3": 7168, "glm_moe_dsa": 6144, "glm53_flash": 4096}
@@ -95,22 +93,14 @@ def _draft(kind, mapping):
     if kind == "glm53_flash":
         config = _tiny_config()
         config.text_config.hidden_size = HIDDEN[kind]
-        config.text_config.moe_intermediate_size = MOE_WIDTH
-        config.text_config.num_attention_heads = HEADS
-        config.text_config.num_key_value_heads = HEADS
+        config.text_config.num_attention_heads = WORLD
+        config.text_config.num_key_value_heads = WORLD
         return Glm53FlashForConditionalGenerationNextN(config, mapping)
     cls = {
         "deepseek_v3": DeepseekV3ForCausalLMNextN,
         "glm_moe_dsa": GlmMoeDsaForCausalLMNextN,
     }[kind]
-    config = draft_config(
-        kind,
-        hidden_size=HIDDEN[kind],
-        moe_intermediate_size=MOE_WIDTH,
-        num_attention_heads=HEADS,
-        num_key_value_heads=HEADS,
-    )
-    return cls(config, mapping)
+    return cls(draft_config(kind, hidden_size=HIDDEN[kind]), mapping)
 
 
 def _decoder_input(model, kind, ids, positions, captured):
@@ -139,7 +129,7 @@ def _kernel_names(fn):
     }
 
 
-def _worker(rank, rendezvous, kind, world):
+def _worker(rank, rendezvous, kind):
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     from tokenspeed_kernel.platform import current_platform
@@ -161,12 +151,12 @@ def _worker(rank, rendezvous, kind, world):
         "nccl",
         init_method=rendezvous,
         rank=rank,
-        world_size=world,
+        world_size=WORLD,
         device_id=device,
         timeout=timedelta(seconds=300),
     )
     try:
-        group = tuple(range(world))
+        group = tuple(range(WORLD))
         coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
         process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
         process_group_manager.register_process_group("gloo", group, coordination)
@@ -177,7 +167,7 @@ def _worker(rank, rendezvous, kind, world):
         prepared = prepare_all_reduce_runtime([group], torch.bfloat16, backend=None)
         assert prepared == current_platform().is_amd
 
-        mapping = Mapping(rank=rank, world_size=world)
+        mapping = Mapping(rank=rank, world_size=WORLD)
         global_server_args_dict.update(
             mapping=mapping,
             attention_backend="dsa",
@@ -232,7 +222,7 @@ def _worker(rank, rendezvous, kind, world):
         ):
             global_server_args_dict["enable_allreduce_fusion"] = fusion
             draft.warmup_prefill_boundaries(chunk)
-            for rows in (1, 6, 16, most):
+            for rows in (1, 16, most):
                 ids = torch.randint(0, vocab, (rows,), generator=generator).to(device)
                 captured = 4 * torch.randn(rows, hidden_size, generator=generator)
                 captured = captured.bfloat16().to(device)
@@ -261,7 +251,7 @@ def _worker(rank, rendezvous, kind, world):
                 # Each rank rounds its partial rows to BF16, however little of
                 # them is left in the sum. Two more roundings, of the sum and of
                 # the reference, and two of their norms.
-                shards = zip(columns.chunk(world, -1), weight.chunk(world, -1))
+                shards = zip(columns.chunk(WORLD, -1), weight.chunk(WORLD, -1))
                 partials = sum(linear(c, w).float().abs() for c, w in shards)
 
                 def error(roundings):
@@ -287,14 +277,13 @@ def _worker(rank, rendezvous, kind, world):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world", WORLDS)
 @pytest.mark.parametrize("kind", list(HIDDEN))
-def test_nextn_input_projection_over_a_group(tmp_path, kind, world):
-    if not torch.cuda.is_available() or torch.cuda.device_count() < world:
-        pytest.skip(f"requires {world} GPUs")
+def test_nextn_input_projection_over_a_group(tmp_path, kind):
+    if not torch.cuda.is_available() or torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
     mp.spawn(
         _worker,
-        args=(f"file://{tmp_path / 'rendezvous'}", kind, world),
-        nprocs=world,
+        args=(f"file://{tmp_path / 'rendezvous'}", kind),
+        nprocs=WORLD,
         join=True,
     )

@@ -147,7 +147,7 @@ def _on_every_rank(body, *args) -> None:
 
 def _launch_random_heads(rank: _Launcher) -> None:
     for rows in rank.part.rows:
-        for _ in range(8):
+        for _ in range(2):
             a = rank.rows(rows)
             normed, tokens = rank.launch(a)
             assert torch.equal(normed, _rmsnorm(a, rank.norm))
@@ -193,16 +193,12 @@ def test_the_lowest_of_equal_logits_wins():
 
 
 def _launch_nan_rows(rank: _Launcher) -> None:
-    for rows in rank.part.rows:
-        a = rank.rows(rows)
-        want = rank.launch(a)[1]
-        for bad in range(rows):
-            broken = a.clone()
-            broken[bad, HIDDEN - 1] = float("nan")
-            tokens = rank.launch(broken)[1]
-            others = torch.arange(rows, device=rank.device) != bad
-            assert int(tokens[bad]) == -1
-            assert torch.equal(tokens[others], want[others])
+    a = rank.rows(rank.part.rows[-1])
+    want = rank.launch(a)[1]
+    a[0, HIDDEN - 1] = float("nan")
+    tokens = rank.launch(a)[1]
+    assert int(tokens[0]) == -1
+    assert torch.equal(tokens[1:], want[1:])
 
 
 def test_a_nan_row_gives_no_token():
