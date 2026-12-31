@@ -49,15 +49,22 @@ can share a packed history. Each BF16 logits tile still fits
 `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` (10 GiB by default).
 
 On Blackwell, DeepSelect reads only the visible prefix of each row, with
-invalid pages masked in place. The scorer releases each logits matrix before
-allocating the next tile. DeepGEMM distributes work by visible key ranges
-at 16,384 columns for multiple histories or 131,072 columns for one history.
-Shorter histories and shapes that exceed the scheduler's shared memory or
-32-bit cost limits use grid-stride scoring. Warmup compiles both paths.
-Within one forward, Full layers share the visible ranges and schedule
-for each query tile and SM count. Each layer still gathers its own keys.
-Graph capture records the range and schedule producers so replay uses the
-current page table and lengths.
+invalid pages masked in place. When the packed history buffer covers the
+aligned width, `_dense_scores` rounds `max_seqlen_k` up to DeepSelect's row
+stride alignment and slices back to the logical capacity so `_prepared_picks`
+and `prepare_native_dense_scores` borrow the score view without copying. When a
+copy is still required (unaligned pointers, strided inputs, or single histories
+narrower than the aligned stride), `_prepare_dense` uses vectorized 128-bit
+loads and stores with `evict_first` hints, skips loads on future tiles, and
+stops after each row's final aligned live segment for native selection. The
+scorer releases each logits matrix before allocating the next tile. DeepGEMM
+distributes work by visible key ranges at 16,384 columns for multiple histories
+or 131,072 columns for one history. Shorter histories and shapes that exceed
+the scheduler's shared memory or 32-bit cost limits use grid-stride scoring.
+Warmup compiles both paths. Within one forward, Full layers share the visible
+ranges and schedule for each query tile and SM count. Each layer still gathers
+its own keys. Graph capture records the range and schedule producers so replay
+uses the current page table and lengths.
 
 The AMD Gluon gfx950 scorer instead tiles each call's FP32 logits: the same
 `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` bounds one live `[query rows, history]`
@@ -140,7 +147,10 @@ physical slots immediately and queues candidate block reduction
 (`block_max_from_logits` or `prepare_native_block_scores`), block Top-K, and
 `finish_write_candidates` onto `collector` so the model can join row picks for
 core attention and run candidate extraction asynchronously on `aux_stream`
-before Reindex geometry preparation reads the published blocks. Native sparse
+before Reindex geometry preparation reads the published blocks. That overlaps
+the layer's FFN, whose expert kernel waits for the reduction's last program, so
+`prepare_native_block_scores` splits each row over enough programs to fill the
+GPU instead of leaving the longest context to a few. Native sparse
 Reindex skips the candidate mask: rows whose candidate pool fits the selection
 width were not scored, and the kernel takes such a pool whole, as the mask's
 equal 0.0 scores did; scored rows are read only on [0, end). DeepSelect and
@@ -368,8 +378,13 @@ general byte-strided `_gather_kernel` for FP32, V4, unpack (`slots=None`), or
 unaligned views. Both vectorized kernels specialize cache and output pointer
 alignment, pass the page stride in 16-byte units, tile eight rows per four-warp
 CTA, mark large output stores `evict_first`, and support programmatic
-dependent launch. On Blackwell, the global KV path converts E2M1 pairs to FP16
-in hardware before scaling and packing the BF16 output.
+dependent launch. `snapshot_swa_prefix` applies the same 32-bit vectorized FP8
+and UE8M0 decode inside `_snapshot_swa_prefix` for 16-byte-aligned `swa` caches
+(four rows per four-warp CTA across a persistent grid, with `evict_first`
+stores, 64-bit page offsets, a runtime 4-byte output-alignment guard, and
+programmatic dependent launch), falling back to `_gather_kernel` for `swa_v4`
+or unaligned caches. On Blackwell, the global KV path converts E2M1 pairs to
+FP16 in hardware before scaling and packing the BF16 output.
 
 `dspark_workspace` splits the history copy (`_dspark_workspace_kernel`) from
 current-block normalization, RoPE, and SWA encoding

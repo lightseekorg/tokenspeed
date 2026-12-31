@@ -26,6 +26,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
 from tokenspeed_kernel.ops.attention.dsv41 import deep_gemm as impl
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _block_maxima_kernel,
+    _reduce_blocks,
     block_maxima,
     clean_logits,
     clean_logits_for_selection,
@@ -497,6 +498,49 @@ def test_native_block_scores_width_changes_do_not_recompile():
         # Cross the first grid stride with two more eight-token blocks.
         for width in (2048, 32768, 65536, 65536 + 16):
             run_bf16_aligned(width)
+
+
+def test_native_block_scores_uneven_batches_match_and_do_not_recompile():
+    """Verify uneven batch sizes match reference without Triton recompiles.
+
+    One long row among short ones, at batch sizes on both sides of the point
+    where a row no longer gets a program per tile.
+    """
+    width, block_size, alignment = 65536, 8, 256
+    generator = torch.Generator(device="cuda").manual_seed(64)
+
+    def run(rows):
+        values = torch.randn(
+            (rows, width), dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        lengths = torch.randint(
+            0, 4096, (rows,), dtype=torch.int32, device="cuda", generator=generator
+        )
+        lengths[rows // 2] = width - 3
+        actual, counts = prepare_native_block_scores(
+            values, lengths, block_size, alignment
+        )
+        columns = torch.arange(width, device="cuda")
+        live = values.float().masked_fill(columns >= lengths[:, None], -torch.inf)
+        expected = torch_dsv41_block_maxima(live, lengths).to(torch.bfloat16)
+        assert torch.equal(counts, (lengths + block_size - 1) // block_size)
+        initialized = (counts + alignment - 1) // alignment * alignment
+        read = torch.arange(actual.shape[1], device="cuda") < initialized[:, None]
+        assert torch.equal(actual[read], expected[read])
+
+    run(3)
+    with assert_no_triton_compile(_reduce_blocks):
+        for rows in (1, 144, 222, 675, 1776):
+            run(rows)
+
+
+def test_native_block_scores_empty_width():
+    """Verify prepare_native_block_scores handles width == 0 cleanly."""
+    values = torch.empty((4, 0), dtype=torch.bfloat16, device="cuda")
+    lengths = torch.tensor([0, 1, 8, -1], dtype=torch.int32, device="cuda")
+    scores, counts = prepare_native_block_scores(values, lengths, 8, 64)
+    assert scores.shape == (4, 0)
+    assert torch.equal(counts, torch.zeros(4, dtype=torch.int32, device="cuda"))
 
 
 def test_native_block_scores_bf16_nan_and_pinning():
