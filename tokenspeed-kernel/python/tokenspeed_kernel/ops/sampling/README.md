@@ -40,11 +40,16 @@ inclusive FP32 threshold, preserving all ties. The bitmap reuses the last-pass
 output buffer. Unaligned inputs, incomplete 4096-value words and
 uncut rows are processed without pruning.
 
-One 128-thread block per Top-P row computes the normalization factor, skipping
-only groups proved empty. Separate blocks then write every output position,
-including zeros. Both kernels use the same row predicate. The reduction
-preserves per-thread FP32 addition order even when summing small retained
-values first would change the denominator.
+During refinement each warp checks 32 successive iterations of its
+grid-stride loop in one ballot and visits only the marked groups. The grid
+targets at least four blocks per row when enough tiles are available to
+spread uneven boundary hits across blocks.
+
+One 128-thread block per Top-P row computes the normalization factor. Each
+warp loads probabilities for up to two active bitmap words at a time, but
+sums the first word before the second to preserve per-thread FP32 rounding.
+Separate blocks then write every output position, including zeros. Both
+kernels use the same row predicate.
 
 Top-K uses the per-row rank and a fixed output stride of 128. Keys are
 ordered by descending FP32 probability then ascending token ID. Each of 256
@@ -65,7 +70,11 @@ a thread can clear the two aligned vectors it just consumed. For a tail or
 an unaligned tile, all threads finish reading before any thread clears it.
 The main stream owns Top-K rows through scatter, and the side stream owns
 Top-P-only rows through writeback. Both wait for initialization and join
-before the next consumer. Greedy and uncut rows remain untouched in place.
+before the next consumer. Inside CUDA graph conditional-node capture
+(`begin_capture_to_if_node`), `single_stream_fused_topk_topp` passes a null
+side-stream handle so both paths stay on the active stream rather than forking
+onto a side stream already captured by the enclosing graph. Greedy and uncut
+rows remain untouched in place.
 Out-of-place output must not overlap the input. Empty batches are a no-op.
 The vocabulary must be nonempty.
 
@@ -76,6 +85,49 @@ candidate writes and checks each iteration for delayed writes, candidate
 bounds, stable IDs, values and adjacent Top-P pointers. In
 `test_sampling_topk_pdl.py`, a producer signals before replacing stale peaks
 that would otherwise make the sampled bound exclude fresh winners.
+
+## Direct-from-logits fused small-K sampling and chain verify
+
+`fused_small_k_sample` and `fused_small_k_chain_verify`
+(`tokenspeed_kernel.ops.sampling.fused_small_k`) avoid full-vocabulary FP32
+probability materialization when rows use finite small Top-K
+(`1 <= top_k <= 128`) on large vocabularies (`16384 <= vocab_size < 2**24`):
+
+* **Candidate selection**: A disjoint stripe pass (`_small_k_bounds_kernel`)
+  establishes a safe inclusive lower bound per row, followed by one vectorized
+  `evict_first` scan (`_small_k_scan_kernel`) over BF16/FP16/FP32 logits into a
+  compact per-row candidate buffer.
+* **Exact `sample()` joint semantics**: `_small_k_scan_kernel` simultaneously
+  reduces per-tile `(row_max, sum_exp)` so `_small_k_merge_joint_sample_kernel`
+  computes exact full-vocabulary `(gmax, Z_full)` and evaluates
+  `filter_apply_order="joint"` (`count(p > p_i) < k` and `sum(p > p_i) < p`)
+  against true full-vocabulary probabilities (never substituting a
+  candidate-only denominator). Surviving candidates are sorted by ascending
+  token ID and sampled with Philox4x32-10.
+* **Exact `verify()` Top-K-first then Top-P + sparse chain rejection**:
+  `_small_k_verify_merge_renorm_kernel` applies Top-K first (lowest-index
+  tie-broken, canonical one-hot for `top_k == 1`, selecting the maximum raw
+  logit when `greedy_raw_logit_argmax=True` to match deferred large-vocabulary
+  verification or FP32 probabilities otherwise) then Top-P renormalization
+  over the `<= 128` candidates. `_small_k_sparse_chain_verify_kernel` checks
+  acceptance and draws the residual `max(p - q, 0)` or bonus token using
+  either dense `draft_probs` (`<= K` scalar 64-bit gathers) or sparse
+  `DraftTreeQ` tables (`draft_q`, `draft_q_ids`, `draft_q_slot`,
+  `draft_q_pos`, matching `chain_speculative_sampling_sparse_q` including its
+  degenerate zero-residual target fallback), sorted in ascending token-ID
+  order to match `_triton_chain_verify_sample`.
+* **Zero-sync conditional fallback**: Rows with `top_k > 128` (including pure
+  Top-P and unfiltered rows), tie overflow, or non-finite inputs set a
+  per-row/per-request device flag handled by a single-CTA streaming fallback
+  kernel without host synchronization, extra CUDA graphs, or `[rows, vocab]`
+  FP32 scratch. All intermediate scratch tensors are fresh per-call allocations
+  (graph-owned under capture, 0 bytes retained after memory release).
+* Automatically routed in `FlashInferSamplingBackend`: batches where every
+  request is greedy or uses `1 <= top_k <= 128` run the fused small-K path
+  (including its dedicated `flashinfer_small_k` CUDA graph variant), while
+  batches containing pure Top-P (`top_k == -1`), unfiltered, or `top_k > 128`
+  requests route to the `default` unfused FlashInfer path with zero fallback
+  overhead.
 
 ## Pool-indexed verification
 
@@ -278,23 +330,30 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   writes `next_tokens_out[:, step]` and prefetches the next bigram embedding.
 
 For direct recording (`record_uncut_rows=True`) on the CUDA matrix-multiply
-path, `dspark_markov_sample_workspace` selects 4096-token vocabulary blocks
-(`num_warps=8` on stage 1, stage 2, and scatter) and enables PDL handoffs
-between stage 1, stage 2, and the following filter. Callers that own
-`base_logits` can opt into `dspark_markov_softmax_inplace`: on aligned BF16
-embeddings and FP32 `base_logits` with pairwise-disjoint step slices and
-DeepGEMM available, it accumulates the bigram bias into
+path, `dspark_markov_sample_workspace` uses 2048-token vocabulary blocks
+(`num_warps=4` with 128-bit vectorized loads on aligned BF16/FP32 logits and
+proposal tables, and reciprocal multiplication in stage 2), allocates a
+scalar boolean `any_filtered` flag populated during step-0 metadata gather, and
+enables PDL handoffs between stage 1, stage 2, and the following filter.
+Callers that own `base_logits` can opt into `dspark_markov_softmax_inplace`: on
+aligned BF16 embeddings and FP32 or BF16 `base_logits` with pairwise-disjoint
+step slices and DeepGEMM available, it accumulates the bigram bias into
 `base_logits[:rows, step, :vocab_size]` in place via `cublaslt_gemm_nt` and
-runs a read-only stage-1 reduction directly over `base_logits`, eliminating the
-intermediate logit write to `workspace.probs`. Because DeepGEMM caches one
-persistent cuBLASLt workspace per CUDA stream, each capture stream must run an
-uncaptured launch first so that workspace lands in
-`persistent_workspace_region()`. The read-only
-`dspark_markov_softmax` entry (and overlapping layouts) keeps `base_logits`
-unmodified via `torch.mm`. Workspaces without direct recording (bitwise and
-non-fused calls) retain the original 2048-token block geometry, `num_warps=4`,
-and reduction layout. Large-vocab streaming loads and direct-recording stores
-use `evict_first` so intermediate probability buffers do not thrash L2.
+runs a read-only stage-1 reduction directly over `base_logits` (with FP32
+accumulation in stage 1 and stage 2), eliminating the intermediate logit write
+to `workspace.probs`. Because DeepGEMM caches one persistent cuBLASLt workspace
+per CUDA stream, each capture stream must run an uncaptured launch first so
+that workspace lands in `persistent_workspace_region()`. For native CUDA graph
+conditional-node capture (`begin_capture_to_if_node`), direct-recording callers
+can split `dspark_probs_scatter_filtered` (inside the `any_filtered` branch
+with in-place Top-K/Top-P renorm) from `dspark_probs_sample_direct` (after the
+branch) so uncut batches skip filtering and scatter on GPU without host
+synchronization or extra graphs. The read-only `dspark_markov_softmax` entry
+(and overlapping layouts) keeps `base_logits` unmodified via `torch.mm`.
+Workspaces without direct recording (bitwise and non-fused calls) retain the
+original 2048-token block geometry, `num_warps=4`, and reduction layout.
+Large-vocab streaming loads and direct-recording stores use `evict_first` so
+intermediate probability buffers do not thrash L2.
 
 ## Synthetic verify outputs
 

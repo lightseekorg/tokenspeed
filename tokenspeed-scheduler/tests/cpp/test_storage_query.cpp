@@ -18,7 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "parameterized_test.h"
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <array>
@@ -109,17 +110,17 @@ public:
     void Warm(std::span<const CacheKey> keys) {
         for (const auto& key : keys) {
             auto block = coordinator.Host().AcquireHostBlock(key.group_id, 0);
-            ASSERT_TRUE(block);
+            REQUIRE(block);
             coordinator.Host().CacheHostBlock(block, key, std::nullopt);
         }
     }
 
     std::vector<CacheKey> Restore(const PromptPrefix& prefix, std::span<const CacheKey> hits) {
         const StorageLease read = storage.StartRead(prefix, hits);
-        EXPECT_TRUE(read);
+        CHECK(read);
         if (!read) return {};
         const auto commands = storage.TakeCommands();
-        EXPECT_EQ(commands.size(), 1u);
+        CHECK(commands.size() == 1u);
         if (commands.size() != 1 || !std::holds_alternative<StorageGetOperation>(commands[0])) return {};
         const auto operation = std::get<StorageGetOperation>(commands[0]);
         storage.Complete(cache::StorageDone{read.OperationId(), std::vector<std::uint8_t>(operation.keys.size(), 1),
@@ -137,7 +138,7 @@ bool Has(std::span<const CacheKey> keys, const CacheKey& key) {
     return std::ranges::find(keys, key) != keys.end();
 }
 
-TEST(PeerYieldHintTest, ReturnsTheAbsoluteEndOnlyWhileTheSuccessfulLandingIsHeld) {
+TEST_CASE("PeerYieldHintTest.ReturnsTheAbsoluteEndOnlyWhileTheSuccessfulLandingIsHeld") {
     QueryCache cache(4, FullAndStates(4, 4, 0), 32);
     QueryPrompt prompt(20, 4);
     PeerConfig config{};
@@ -149,45 +150,46 @@ TEST(PeerYieldHintTest, ReturnsTheAbsoluteEndOnlyWhileTheSuccessfulLandingIsHeld
     cache.Warm(cache.coordinator.Storage().SharedPrefixKeys(base, 32).keys);
     const auto prefix = prompt.Prefix(16, false);
     auto failed = landings.Start(prefix, "failed", {}, "holder", 4);
-    ASSERT_TRUE(failed);
-    EXPECT_EQ(landings.PublishedPrefixTokens(failed->lease), 0);
-    EXPECT_EQ(landings.Finish("failed", 4), 0);
-    EXPECT_EQ(landings.PublishedPrefixTokens(failed->lease), 0);
+    REQUIRE(failed);
+    CHECK(landings.PublishedPrefixTokens(failed->lease) == 0);
+    CHECK(landings.Finish("failed", 4) == 0);
+    CHECK(landings.PublishedPrefixTokens(failed->lease) == 0);
 
     auto ready = landings.Start(prefix, "ready", {}, "holder", 4);
-    ASSERT_TRUE(ready);
-    EXPECT_EQ(landings.Finish("ready", 16), 12);
-    EXPECT_EQ(landings.PublishedPrefixTokens(ready->lease), 16);
+    REQUIRE(ready);
+    CHECK(landings.Finish("ready", 16) == 12);
+    CHECK(landings.PublishedPrefixTokens(ready->lease) == 16);
     PeerHostLandings other(cache.coordinator, config);
-    EXPECT_EQ(other.PublishedPrefixTokens(ready->lease), 0);
+    CHECK(other.PublishedPrefixTokens(ready->lease) == 0);
     ready->lease.reset();
-    EXPECT_EQ(landings.PublishedPrefixTokens(ready->lease), 0);
+    CHECK(landings.PublishedPrefixTokens(ready->lease) == 0);
 }
 
-class StorageQueryHighestTest : public ::testing::TestWithParam<std::size_t> {};
+class StorageQueryHighestTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::size_t> {};
 
-TEST_P(StorageQueryHighestTest, RestoresTheHighestCheckpointWithinTheActualKeyBudget) {
+const auto kStorageQueryHighestTestCases =
+    scheduler_test::NumberedCases<StorageQueryHighestTest::ParamType>(std::array{40u, 256u});
+
+PARAMETERIZED_TEST_CASE(StorageQueryHighestTest, RestoresTheHighestCheckpointWithinTheActualKeyBudget, "KeyBudgets") {
     QueryCache cache(128, FullAndStates(128, 128, 7), 256);
     QueryPrompt prompt(4097, 128);
     const auto prefix = prompt.Prefix(4097, true);
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, GetParam());
-    EXPECT_EQ(query.max_tokens, 4097);
-    EXPECT_LE(query.keys.size(), GetParam());
+    CHECK(query.max_tokens == 4097);
+    CHECK(query.keys.size() <= GetParam());
     for (std::uint32_t group = 1; group < 8; ++group) {
-        EXPECT_TRUE(Has(query.keys, {.group_id = group, .content_hash = prefix.tail->hash}));
+        CHECK(Has(query.keys, {.group_id = group, .content_hash = prefix.tail->hash}));
     }
     const auto restored = cache.Restore(prefix, query.keys);
     // Thirty-two Full pages plus its partial page and seven exact states.
-    EXPECT_EQ(restored.size(), 40u);
-    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 4097);
+    CHECK(restored.size() == 40u);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 4097);
 }
-
-INSTANTIATE_TEST_SUITE_P(KeyBudgets, StorageQueryHighestTest, ::testing::Values(40u, 256u));
 
 // A hybrid prompt's one checkpoint sits at its end, so its GET holds every KV
 // page under it: with four KV pages packed per Host parent, more blocks than
 // the Host has parents. Credits counted in parents could never restore it.
-TEST(StorageQueryTest, AHybridGetHoldsMoreBlocksThanTheHostHasParents) {
+TEST_CASE("StorageQueryTest.AHybridGetHoldsMoreBlocksThanTheHostHasParents") {
     // Twelve parents: the 32 KV blocks fill eight, the checkpoint takes one.
     constexpr std::int32_t kParents = 12;
     const auto specs = FullAndStates(128, 32, 1);
@@ -196,20 +198,26 @@ TEST(StorageQueryTest, AHybridGetHoldsMoreBlocksThanTheHostHasParents) {
     // The store holds the prompt with the one checkpoint at its end.
     const auto stored = [&](const QueryCache& cache) {
         const StorageQuery boundary = cache.coordinator.Storage().SharedPrefixKeys(prefix, 256);
-        EXPECT_EQ(boundary.max_tokens, 1024);
-        EXPECT_EQ(boundary.keys.size(), 33u) << "32 KV blocks and the checkpoint";
+        CHECK(boundary.max_tokens == 1024);
+        {
+            INFO("32 KV blocks and the checkpoint");
+            CHECK(boundary.keys.size() == 33u);
+        }
         return boundary.keys;
     };
     {
         QueryCache parents_only(128, specs, kParents);
-        EXPECT_FALSE(parents_only.storage.StartRead(prefix, stored(parents_only))) << "33 blocks exceed 12 credits";
+        {
+            INFO("33 blocks exceed 12 credits");
+            CHECK_FALSE(parents_only.storage.StartRead(prefix, stored(parents_only)));
+        }
     }
     QueryCache blocks(128, specs, kParents, /*host_credits=*/kParents * 4);
-    EXPECT_EQ(blocks.Restore(prefix, stored(blocks)).size(), 33u);
-    EXPECT_EQ(blocks.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 1024);
+    CHECK(blocks.Restore(prefix, stored(blocks)).size() == 33u);
+    CHECK(blocks.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 1024);
 }
 
-TEST(SharedPrefixPublicationTest, DependenciesIncludeLocalFullHistoryStateAndWindow) {
+TEST_CASE("SharedPrefixPublicationTest.DependenciesIncludeLocalFullHistoryStateAndWindow") {
     auto specs = FullAndStates(4, 2, 2);
     specs.push_back({.attn_kind = AttnKind::kSlidingWindow,
                      .sliding_window = 4,
@@ -219,19 +227,19 @@ TEST(SharedPrefixPublicationTest, DependenciesIncludeLocalFullHistoryStateAndWin
     const QueryPrompt prompt(11, 4);
     const auto prefix = prompt.Prefix(11, true);
     const auto required = cache.coordinator.Storage().SharedPrefixKeys(prefix, 256);
-    ASSERT_EQ(required.max_tokens, 11);
+    REQUIRE(required.max_tokens == 11);
     // Full: four full blocks + two tail blocks; two endpoint states;
     // window [8,11): two blocks under the tail hash.
-    EXPECT_EQ(required.keys.size(), 10u);
+    CHECK(required.keys.size() == 10u);
     cache.Warm(required.keys);
     cache.coordinator.Host().CacheHostTail(ContentHash{prompt.hashes.back()}, *prefix.tail);
-    EXPECT_TRUE(cache.coordinator.Storage().MissingStorageKeys(prefix, 256).keys.empty());
-    EXPECT_EQ(cache.coordinator.Storage().SharedPrefixKeys(prefix, 256).keys, required.keys);
-    EXPECT_EQ(cache.coordinator.Storage().SharedPrefixKeys(prefix, 9).max_tokens, -1);
-    for (const auto& key : required.keys) EXPECT_FALSE(cache.storage.WasPublished(key));
+    CHECK(cache.coordinator.Storage().MissingStorageKeys(prefix, 256).keys.empty());
+    CHECK(cache.coordinator.Storage().SharedPrefixKeys(prefix, 256).keys == required.keys);
+    CHECK(cache.coordinator.Storage().SharedPrefixKeys(prefix, 9).max_tokens == -1);
+    for (const auto& key : required.keys) CHECK_FALSE(cache.storage.WasPublished(key));
 }
 
-TEST(SharedPrefixPublicationTest, RequestLocalHintsDiscoverRemoteTailsWithoutInventingHits) {
+TEST_CASE("SharedPrefixPublicationTest.RequestLocalHintsDiscoverRemoteTailsWithoutInventingHits") {
     QueryCache producer(4, FullAndStates(4, 2, 1), 32);
     QueryCache consumer(4, FullAndStates(4, 2, 1), 32);
     const QueryPrompt short_prompt(7, 4);
@@ -240,36 +248,36 @@ TEST(SharedPrefixPublicationTest, RequestLocalHintsDiscoverRemoteTailsWithoutInv
     const CacheKey checkpoint{.group_id = 1, .content_hash = producer_prefix.tail->hash, .page_offset = 0};
     QueryPrompt long_prompt(13, 4);
     auto prefix = long_prompt.Prefix(12, false);
-    EXPECT_FALSE(Has(consumer.coordinator.Storage().MissingStorageKeys(prefix, 256).keys, checkpoint));
+    CHECK_FALSE(Has(consumer.coordinator.Storage().MissingStorageKeys(prefix, 256).keys, checkpoint));
     const std::array<std::int32_t, 1> hints{7};
     prefix.shared_prefix_tokens = hints;
     const auto candidates = consumer.coordinator.Storage().MissingStorageKeys(prefix, 256);
-    EXPECT_TRUE(Has(candidates.keys, checkpoint));
-    EXPECT_EQ(consumer.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 0);
+    CHECK(Has(candidates.keys, checkpoint));
+    CHECK(consumer.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 0);
     std::vector<CacheKey> hits;
     for (const auto& key : candidates.keys)
         if (Has(objects, key)) hits.push_back(key);
     consumer.Restore(prefix, hits);
-    EXPECT_EQ(consumer.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 7);
-    EXPECT_TRUE(consumer.storage.WasPublished(checkpoint));
+    CHECK(consumer.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 7);
+    CHECK(consumer.storage.WasPublished(checkpoint));
 
     QueryCache divergent(4, FullAndStates(4, 2, 1), 32);
     long_prompt.tokens[6] = 999;
-    EXPECT_FALSE(Has(divergent.coordinator.Storage().MissingStorageKeys(prefix, 256).keys, checkpoint));
+    CHECK_FALSE(Has(divergent.coordinator.Storage().MissingStorageKeys(prefix, 256).keys, checkpoint));
 }
 
-TEST(SharedPrefixPublicationTest, RespectsRestrictedCheckpointGeometry) {
+TEST_CASE("SharedPrefixPublicationTest.RespectsRestrictedCheckpointGeometry") {
     auto specs = FullAndStates(4, 2, 1);
     specs.back().checkpoint_granularity = 4;
     QueryCache cache(4, specs, 16);
     const QueryPrompt prompt(11, 4);
-    EXPECT_EQ(cache.coordinator.Storage().SharedPrefixKeys(prompt.Prefix(11, true), 256).max_tokens, 0);
-    EXPECT_EQ(cache.coordinator.Storage().SharedPrefixKeys(prompt.Prefix(8, false), 256).max_tokens, 8);
+    CHECK(cache.coordinator.Storage().SharedPrefixKeys(prompt.Prefix(11, true), 256).max_tokens == 0);
+    CHECK(cache.coordinator.Storage().SharedPrefixKeys(prompt.Prefix(8, false), 256).max_tokens == 8);
 }
 
-TEST(SharedPrefixPublicationTest, RestrictedStateHintsSkipUnalignedCandidates) {
+TEST_CASE("SharedPrefixPublicationTest.RestrictedStateHintsSkipUnalignedCandidates") {
     for (const std::int32_t checkpoint_grain : {4, 8}) {
-        SCOPED_TRACE(checkpoint_grain);
+        INFO(checkpoint_grain);
         auto specs = FullAndStates(4, 2, 2);
         specs.back().checkpoint_granularity = checkpoint_grain;
         QueryCache cache(4, specs, 64);
@@ -281,16 +289,16 @@ TEST(SharedPrefixPublicationTest, RestrictedStateHintsSkipUnalignedCandidates) {
         const std::array<std::int32_t, 4> hints{3, 7, 8, 11};
         prefix.shared_prefix_tokens = hints;
         const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 256);
-        EXPECT_EQ(query.max_tokens, 12 / checkpoint_grain * checkpoint_grain);
-        EXPECT_EQ(query.max_tokens, without_hints.max_tokens);
-        EXPECT_EQ(query.keys, without_hints.keys);
-        EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 0);
+        CHECK(query.max_tokens == 12 / checkpoint_grain * checkpoint_grain);
+        CHECK(query.max_tokens == without_hints.max_tokens);
+        CHECK(query.keys == without_hints.keys);
+        CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 0);
         cache.Restore(prefix, query.keys);
-        EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, query.max_tokens);
+        CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == query.max_tokens);
     }
 }
 
-TEST(SharedPrefixPublicationTest, OnlySuccessfulRetiredPutsCreateReceiptsAndFlushClearsThem) {
+TEST_CASE("SharedPrefixPublicationTest.OnlySuccessfulRetiredPutsCreateReceiptsAndFlushClearsThem") {
     QueryCache cache(4, FullAndStates(4, 4, 0), 16);
     const QueryPrompt prompt(8, 4);
     const auto keys = cache.coordinator.Storage().SharedPrefixKeys(prompt.Prefix(8, false), 256).keys;
@@ -298,52 +306,52 @@ TEST(SharedPrefixPublicationTest, OnlySuccessfulRetiredPutsCreateReceiptsAndFlus
     cache.storage.QueueBackups(keys);
     cache.storage.StartBackups();
     const auto commands = cache.storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
+    REQUIRE(commands.size() == 1u);
     const auto put = std::get<StoragePutOperation>(commands[0]);
-    ASSERT_EQ(put.keys.size(), 2u);
-    EXPECT_FALSE(cache.storage.WasPublished(keys[0]));
+    REQUIRE(put.keys.size() == 2u);
+    CHECK_FALSE(cache.storage.WasPublished(keys[0]));
     cache.storage.Complete({put.op_id, {1, 0}, true, {0, 0}});
-    EXPECT_TRUE(cache.storage.WasPublished(put.keys[0]));
-    EXPECT_FALSE(cache.storage.WasPublished(put.keys[1]));
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
+    CHECK(cache.storage.WasPublished(put.keys[0]));
+    CHECK_FALSE(cache.storage.WasPublished(put.keys[1]));
+    CHECK(cache.storage.NumHeldBlocks() == 0u);
     const auto epoch = cache.storage.PublicationEpoch();
     cache.storage.ClearMetadata();
-    EXPECT_FALSE(cache.storage.WasPublished(put.keys[0]));
-    EXPECT_GT(cache.storage.PublicationEpoch(), epoch);
+    CHECK_FALSE(cache.storage.WasPublished(put.keys[0]));
+    CHECK(cache.storage.PublicationEpoch() > epoch);
 
     cache.storage.QueueBackups(keys);
     cache.storage.StartBackups();
     const auto unretired = std::get<StoragePutOperation>(cache.storage.TakeCommands()[0]);
     cache.storage.Complete({unretired.op_id, {1, 1}, false, {0, 0}});
-    EXPECT_FALSE(cache.storage.WasPublished(keys[0]));
-    EXPECT_FALSE(cache.storage.WasPublished(keys[1]));
-    EXPECT_EQ(cache.storage.NumQuarantined(), 1u);
+    CHECK_FALSE(cache.storage.WasPublished(keys[0]));
+    CHECK_FALSE(cache.storage.WasPublished(keys[1]));
+    CHECK(cache.storage.NumQuarantined() == 1u);
 }
 
-TEST(SharedPrefixPublicationTest, CancellingUndispatchedBackupsReleasesTheirHostReferences) {
+TEST_CASE("SharedPrefixPublicationTest.CancellingUndispatchedBackupsReleasesTheirHostReferences") {
     QueryCache cache(4, FullAndStates(4, 4, 0), 16);
     const QueryPrompt prompt(8, 4);
     const auto keys = cache.coordinator.Storage().SharedPrefixKeys(prompt.Prefix(8, false), 256).keys;
     cache.Warm(keys);
     cache.storage.QueueBackups(keys);
     cache.storage.StartBackups();
-    ASSERT_EQ(cache.storage.NumOperations(), 1u);
-    ASSERT_EQ(cache.storage.NumHeldBlocks(), keys.size());
+    REQUIRE(cache.storage.NumOperations() == 1u);
+    REQUIRE(cache.storage.NumHeldBlocks() == keys.size());
     // Candidates that have not acquired references must be dropped too.
     cache.storage.QueueBackups(keys);
-    ASSERT_EQ(cache.storage.NumBackupCandidates(), keys.size());
+    REQUIRE(cache.storage.NumBackupCandidates() == keys.size());
 
     cache.storage.CancelBackups();
     cache.storage.CancelBackups();
-    EXPECT_TRUE(cache.storage.TakeCommands().empty());
-    EXPECT_FALSE(cache.storage.HasPending());
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
-    EXPECT_EQ(cache.storage.NumBackupCandidates(), 0u);
-    EXPECT_EQ(cache.storage.NumPublishedKeys(), 0u);
-    EXPECT_NO_THROW(cache.storage.ClearMetadata());
+    CHECK(cache.storage.TakeCommands().empty());
+    CHECK_FALSE(cache.storage.HasPending());
+    CHECK(cache.storage.NumHeldBlocks() == 0u);
+    CHECK(cache.storage.NumBackupCandidates() == 0u);
+    CHECK(cache.storage.NumPublishedKeys() == 0u);
+    CHECK_NOTHROW(cache.storage.ClearMetadata());
 }
 
-TEST(SharedPrefixPublicationTest, CancellingDispatchedBackupsWaitsForRetirementAndDiscardsLateReceipts) {
+TEST_CASE("SharedPrefixPublicationTest.CancellingDispatchedBackupsWaitsForRetirementAndDiscardsLateReceipts") {
     QueryCache cache(4, FullAndStates(4, 4, 0), 16);
     const QueryPrompt prompt(8, 4);
     const auto keys = cache.coordinator.Storage().SharedPrefixKeys(prompt.Prefix(8, false), 256).keys;
@@ -351,29 +359,29 @@ TEST(SharedPrefixPublicationTest, CancellingDispatchedBackupsWaitsForRetirementA
     cache.storage.QueueBackups(keys);
     cache.storage.StartBackups();
     const auto issued = cache.storage.TakeCommands();
-    ASSERT_EQ(issued.size(), 1u);
+    REQUIRE(issued.size() == 1u);
     const auto put = std::get<StoragePutOperation>(issued[0]);
 
     cache.storage.CancelBackups();
     cache.storage.CancelBackups();
     const auto cancel = cache.storage.TakeCommands();
-    ASSERT_EQ(cancel.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<StorageCancelOperation>(cancel[0]));
-    EXPECT_EQ(std::get<StorageCancelOperation>(cancel[0]).op_id, put.op_id);
-    EXPECT_TRUE(cache.storage.HasPending());
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), keys.size());
-    EXPECT_THROW(cache.storage.ClearMetadata(), std::logic_error);
+    REQUIRE(cancel.size() == 1u);
+    REQUIRE(std::holds_alternative<StorageCancelOperation>(cancel[0]));
+    CHECK(std::get<StorageCancelOperation>(cancel[0]).op_id == put.op_id);
+    CHECK(cache.storage.HasPending());
+    CHECK(cache.storage.NumHeldBlocks() == keys.size());
+    CHECK_THROWS_AS(cache.storage.ClearMetadata(), std::logic_error);
 
     cache.storage.Complete({put.op_id, {1, 1}, true, {0, 0}});
-    EXPECT_FALSE(cache.storage.HasPending());
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
-    EXPECT_EQ(cache.storage.NumPublishedKeys(), 0u);
+    CHECK_FALSE(cache.storage.HasPending());
+    CHECK(cache.storage.NumHeldBlocks() == 0u);
+    CHECK(cache.storage.NumPublishedKeys() == 0u);
     cache.storage.CancelBackups();
-    EXPECT_TRUE(cache.storage.TakeCommands().empty());
-    EXPECT_NO_THROW(cache.storage.ClearMetadata());
+    CHECK(cache.storage.TakeCommands().empty());
+    CHECK_NOTHROW(cache.storage.ClearMetadata());
 }
 
-TEST(SharedPrefixPublicationTest, CancellingBackupsDoesNotReleaseUnretiredSources) {
+TEST_CASE("SharedPrefixPublicationTest.CancellingBackupsDoesNotReleaseUnretiredSources") {
     QueryCache cache(4, FullAndStates(4, 4, 0), 16);
     const QueryPrompt prompt(8, 4);
     const auto keys = cache.coordinator.Storage().SharedPrefixKeys(prompt.Prefix(8, false), 256).keys;
@@ -385,58 +393,58 @@ TEST(SharedPrefixPublicationTest, CancellingBackupsDoesNotReleaseUnretiredSource
     cache.storage.TakeCommands();
     cache.storage.Complete({put.op_id, {1, 1}, false, {0, 0}});
 
-    EXPECT_TRUE(cache.storage.HasPending());
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), keys.size());
-    EXPECT_EQ(cache.storage.NumQuarantined(), 1u);
-    EXPECT_EQ(cache.storage.NumPublishedKeys(), 0u);
+    CHECK(cache.storage.HasPending());
+    CHECK(cache.storage.NumHeldBlocks() == keys.size());
+    CHECK(cache.storage.NumQuarantined() == 1u);
+    CHECK(cache.storage.NumPublishedKeys() == 0u);
     cache.storage.CancelBackups();
-    EXPECT_TRUE(cache.storage.TakeCommands().empty());
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), keys.size());
-    EXPECT_THROW(cache.storage.ClearMetadata(), std::logic_error);
+    CHECK(cache.storage.TakeCommands().empty());
+    CHECK(cache.storage.NumHeldBlocks() == keys.size());
+    CHECK_THROWS_AS(cache.storage.ClearMetadata(), std::logic_error);
 }
 
-TEST(SharedPrefixPublicationTest, CancellingBackupsLeavesQueriesAndReadsAttached) {
+TEST_CASE("SharedPrefixPublicationTest.CancellingBackupsLeavesQueriesAndReadsAttached") {
     QueryCache cache(4, FullAndStates(4, 4, 0), 16);
     const QueryPrompt prompt(8, 4);
     const auto prefix = prompt.Prefix(8, false);
     const auto keys = cache.coordinator.Storage().SharedPrefixKeys(prefix, 256).keys;
     auto query = cache.storage.StartQuery(keys, {4, 4});
     auto read = cache.storage.StartRead(prefix, keys);
-    ASSERT_TRUE(query);
-    ASSERT_TRUE(read);
+    REQUIRE(query);
+    REQUIRE(read);
     const auto issued = cache.storage.TakeCommands();
-    ASSERT_EQ(issued.size(), 2u);
+    REQUIRE(issued.size() == 2u);
 
     cache.storage.CancelBackups();
     cache.storage.CancelBackups();
-    EXPECT_TRUE(cache.storage.TakeCommands().empty());
-    EXPECT_EQ(cache.storage.NumOperations(), 2u);
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), keys.size());
+    CHECK(cache.storage.TakeCommands().empty());
+    CHECK(cache.storage.NumOperations() == 2u);
+    CHECK(cache.storage.NumHeldBlocks() == keys.size());
     cache.storage.Complete({query.OperationId(), {1, 1}, true, {0, 0}});
     cache.storage.Complete({read.OperationId(), {1, 1}, true, {0, 0}});
-    EXPECT_EQ(cache.storage.NumPublishedKeys(), keys.size());
+    CHECK(cache.storage.NumPublishedKeys() == keys.size());
     query.reset();
     read.reset();
-    EXPECT_FALSE(cache.storage.HasPending());
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
+    CHECK_FALSE(cache.storage.HasPending());
+    CHECK(cache.storage.NumHeldBlocks() == 0u);
 }
 
-TEST(SharedPrefixPublicationTest, DetachedOrUnretiredGetsCannotConfirmSharedObjects) {
+TEST_CASE("SharedPrefixPublicationTest.DetachedOrUnretiredGetsCannotConfirmSharedObjects") {
     for (const bool detached : {false, true}) {
         QueryCache cache(4, FullAndStates(4, 4, 0), 16);
         const QueryPrompt prompt(4, 4);
         const auto prefix = prompt.Prefix(4, false);
         const auto keys = cache.coordinator.Storage().SharedPrefixKeys(prefix, 256).keys;
         auto lease = cache.storage.StartRead(prefix, keys);
-        ASSERT_TRUE(lease);
+        REQUIRE(lease);
         const auto operation = std::get<StorageGetOperation>(cache.storage.TakeCommands()[0]);
         if (detached) lease.reset();
         cache.storage.Complete({operation.op_id, {1}, detached, {0}});
-        EXPECT_FALSE(cache.storage.WasPublished(keys[0]));
+        CHECK_FALSE(cache.storage.WasPublished(keys[0]));
     }
 }
 
-TEST(SharedPrefixPublicationTest, ReceiptMetadataRemainsBoundedAfterHostEviction) {
+TEST_CASE("SharedPrefixPublicationTest.ReceiptMetadataRemainsBoundedAfterHostEviction") {
     QueryCache cache(4, FullAndStates(4, 4, 0), 8);
     const CacheKey oldest{.group_id = 0, .content_hash = ContentHash{"receipt-0"}, .page_offset = 0};
     for (int i = 0; i < 300; ++i) {
@@ -446,17 +454,17 @@ TEST(SharedPrefixPublicationTest, ReceiptMetadataRemainsBoundedAfterHostEviction
         cache.storage.QueueBackups(std::span{&key, 1});
         cache.storage.StartBackups();
         const auto commands = cache.storage.TakeCommands();
-        ASSERT_EQ(commands.size(), 1u);
+        REQUIRE(commands.size() == 1u);
         const auto put = std::get<StoragePutOperation>(commands[0]);
         cache.storage.Complete({put.op_id, {1}, true, {0}});
-        EXPECT_LE(cache.storage.NumPublishedKeys(), 256u);
-        EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
+        CHECK(cache.storage.NumPublishedKeys() <= 256u);
+        CHECK(cache.storage.NumHeldBlocks() == 0u);
     }
-    EXPECT_FALSE(cache.storage.WasPublished(oldest));
-    EXPECT_EQ(cache.storage.NumPublishedKeys(), 256u);
+    CHECK_FALSE(cache.storage.WasPublished(oldest));
+    CHECK(cache.storage.NumPublishedKeys() == 256u);
 }
 
-TEST(SharedPrefixPublicationTest, SwaWithSinkRequiresSinkAndWindowBlocksInSharedPrefixKeys) {
+TEST_CASE("SharedPrefixPublicationTest.SwaWithSinkRequiresSinkAndWindowBlocksInSharedPrefixKeys") {
     // Prefix granularity = 4, SWA block granularity = 2 (2 SWA blocks/page),
     // sliding_window = 4 (last 2 SWA blocks), sink_tokens = 2 (logical block 0).
     // For a 12-token prompt (3 pages = 6 SWA blocks: 0..5):
@@ -474,17 +482,17 @@ TEST(SharedPrefixPublicationTest, SwaWithSinkRequiresSinkAndWindowBlocksInShared
     const QueryPrompt prompt(12, 4);
     const auto prefix = prompt.Prefix(12, false);
     const auto query = cache.coordinator.Storage().SharedPrefixKeys(prefix, 256);
-    ASSERT_EQ(query.max_tokens, 12);
+    REQUIRE(query.max_tokens == 12);
 
     const CacheKey sink_key{.group_id = 1, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 0};
     const CacheKey mid_key{.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0};
     const CacheKey win_key0{.group_id = 1, .content_hash = ContentHash{prompt.hashes[2]}, .page_offset = 0};
     const CacheKey win_key1{.group_id = 1, .content_hash = ContentHash{prompt.hashes[2]}, .page_offset = 1};
-    EXPECT_TRUE(Has(query.keys, sink_key));
-    EXPECT_FALSE(Has(query.keys, mid_key));
-    EXPECT_TRUE(Has(query.keys, win_key0));
-    EXPECT_TRUE(Has(query.keys, win_key1));
-    EXPECT_EQ(query.keys.size(), 6u);
+    CHECK(Has(query.keys, sink_key));
+    CHECK_FALSE(Has(query.keys, mid_key));
+    CHECK(Has(query.keys, win_key0));
+    CHECK(Has(query.keys, win_key1));
+    CHECK(query.keys.size() == 6u);
 
     // L3 publication check (`SharedPrefixPublication`) must not report all
     // dependencies published until the sink block is also published.
@@ -498,23 +506,23 @@ TEST(SharedPrefixPublicationTest, SwaWithSinkRequiresSinkAndWindowBlocksInShared
     const auto put1 = std::get<StoragePutOperation>(cache.storage.TakeCommands()[0]);
     cache.storage.Complete({put1.op_id, std::vector<std::uint8_t>(non_sink.size(), 1), true,
                             std::vector<std::uint8_t>(non_sink.size(), 0)});
-    EXPECT_FALSE(std::ranges::all_of(query.keys, [&](const auto& k) { return cache.storage.WasPublished(k); }));
+    CHECK_FALSE(std::ranges::all_of(query.keys, [&](const auto& k) { return cache.storage.WasPublished(k); }));
 
     cache.storage.QueueBackups(std::span{&sink_key, 1});
     cache.storage.StartBackups();
     const auto put2 = std::get<StoragePutOperation>(cache.storage.TakeCommands()[0]);
     cache.storage.Complete({put2.op_id, {1}, true, {0}});
-    EXPECT_TRUE(std::ranges::all_of(query.keys, [&](const auto& k) { return cache.storage.WasPublished(k); }));
+    CHECK(std::ranges::all_of(query.keys, [&](const auto& k) { return cache.storage.WasPublished(k); }));
 }
 
-TEST(StorageQueryTest, ReservationRetriesClearKeysTailAndWarmReferences) {
+TEST_CASE("StorageQueryTest.ReservationRetriesClearKeysTailAndWarmReferences") {
     QueryCache cache(4, FullAndStates(4, 4, 1), 64);
     QueryPrompt prompt(14, 4);
     const auto prefix = prompt.Prefix(14, true);
     const CacheKey warm{.group_id = 0, .content_hash = ContentHash{prompt.hashes[0]}};
     cache.Warm(std::span{&warm, 1});
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 100);
-    ASSERT_EQ(query.max_tokens, 14);
+    REQUIRE(query.max_tokens == 14);
 
     // The tail at 14 costs five references and the page at 12 costs four.
     // Three credits must select 8: one warm Full block, one new Full block,
@@ -525,14 +533,14 @@ TEST(StorageQueryTest, ReservationRetriesClearKeysTailAndWarmReferences) {
         {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}},
         {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}},
     };
-    EXPECT_EQ(reservation.keys, expected);
-    EXPECT_EQ(reservation.blocks.size(), expected.size());
-    EXPECT_FALSE(reservation.tail);
-    EXPECT_EQ(reservation.tail_prior, ContentHash{});
-    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(reservation.keys == expected);
+    CHECK(reservation.blocks.size() == expected.size());
+    CHECK_FALSE(reservation.tail);
+    CHECK(reservation.tail_prior == ContentHash{});
+    CHECK(cache.coordinator.Host().NumPinnedHostCachedBlocks() == 0);
 }
 
-TEST(StorageQueryTest, ReservationBudgetIncludesWarmReferencesAndPreservesWarmNoOp) {
+TEST_CASE("StorageQueryTest.ReservationBudgetIncludesWarmReferencesAndPreservesWarmNoOp") {
     QueryCache cache(4, FullAndStates(4, 4, 2), 64);
     QueryPrompt prompt(8, 4);
     const auto prefix = prompt.Prefix(8, false);
@@ -543,16 +551,16 @@ TEST(StorageQueryTest, ReservationBudgetIncludesWarmReferencesAndPreservesWarmNo
     };
     cache.Warm(warm);
     const std::vector<CacheKey> remote{{.group_id = 2, .content_hash = ContentHash{prompt.hashes[1]}}};
-    EXPECT_TRUE(cache.coordinator.Storage().ReserveStoragePrefix(prefix, remote, 3).keys.empty());
-    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(cache.coordinator.Storage().ReserveStoragePrefix(prefix, remote, 3).keys.empty());
+    CHECK(cache.coordinator.Host().NumPinnedHostCachedBlocks() == 0);
     {
         auto reservation = cache.coordinator.Storage().ReserveStoragePrefix(prefix, remote, 4);
-        EXPECT_EQ(reservation.keys, remote);
-        EXPECT_EQ(reservation.blocks.size(), 1u);
-        EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+        CHECK(reservation.keys == remote);
+        CHECK(reservation.blocks.size() == 1u);
+        CHECK(cache.coordinator.Host().NumPinnedHostCachedBlocks() == 0);
     }
-    EXPECT_TRUE(cache.coordinator.Storage().ReserveStoragePrefix(prefix, remote, 0).keys.empty());
-    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(cache.coordinator.Storage().ReserveStoragePrefix(prefix, remote, 0).keys.empty());
+    CHECK(cache.coordinator.Host().NumPinnedHostCachedBlocks() == 0);
     cache.Warm(remote);
     const std::vector<CacheKey> shorter_remote{
         {.group_id = 1, .content_hash = ContentHash{prompt.hashes[0]}},
@@ -560,13 +568,13 @@ TEST(StorageQueryTest, ReservationBudgetIncludesWarmReferencesAndPreservesWarmNo
     };
     // A wholly warm longer hit needs no read, even when its reference count
     // exceeds the quota. Do not turn it into an unnecessary shorter read.
-    EXPECT_TRUE(cache.coordinator.Storage().ReserveStoragePrefix(prefix, shorter_remote, 3).keys.empty());
-    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+    CHECK(cache.coordinator.Storage().ReserveStoragePrefix(prefix, shorter_remote, 3).keys.empty());
+    CHECK(cache.coordinator.Host().NumPinnedHostCachedBlocks() == 0);
 }
 
-TEST(StorageQueryTest, PreparedQueryKeysRespectShorterBoundAndKeyBudget) {
+TEST_CASE("StorageQueryTest.PreparedQueryKeysRespectShorterBoundAndKeyBudget") {
     for (const bool warm_cache : {false, true}) {
-        SCOPED_TRACE(warm_cache);
+        INFO(warm_cache);
         QueryCache cache(4, FullAndStates(4, 1, 2), 64);
         QueryPrompt tokens(14, 4);
         if (warm_cache) {
@@ -581,17 +589,17 @@ TEST(StorageQueryTest, PreparedQueryKeysRespectShorterBoundAndKeyBudget) {
                 const auto fresh = cache.coordinator.Storage().MissingStorageKeys(prompt, budget);
                 prompt.prepared_keys = keys;
                 const auto reused = cache.coordinator.Storage().MissingStorageKeys(prompt, budget);
-                EXPECT_EQ(reused.max_tokens, fresh.max_tokens);
-                EXPECT_EQ(reused.keys, fresh.keys);
+                CHECK(reused.max_tokens == fresh.max_tokens);
+                CHECK(reused.keys == fresh.keys);
                 prompt.prepared_keys.reset();
             }
         }
     }
 }
 
-TEST(StorageQueryTest, PreparedReservationMatchesFreshKeysAcrossBudgets) {
+TEST_CASE("StorageQueryTest.PreparedReservationMatchesFreshKeysAcrossBudgets") {
     for (const bool warm_cache : {false, true}) {
-        SCOPED_TRACE(warm_cache);
+        INFO(warm_cache);
         QueryCache cache(4, FullAndStates(4, 4, 2), 64);
         QueryPrompt tokens(14, 4);
         if (warm_cache) {
@@ -605,19 +613,19 @@ TEST(StorageQueryTest, PreparedReservationMatchesFreshKeysAcrossBudgets) {
         for (std::size_t budget = 0; budget <= 8; ++budget) {
             auto fresh = cache.coordinator.Storage().ReserveStoragePrefix(plain, query.keys, budget);
             auto reused = cache.coordinator.Storage().ReserveStoragePrefix(prepared, query.keys, budget);
-            EXPECT_EQ(reused.keys, fresh.keys);
-            EXPECT_EQ(reused.blocks.size(), fresh.blocks.size());
-            EXPECT_EQ(reused.tail_prior, fresh.tail_prior);
-            ASSERT_EQ(reused.tail.has_value(), fresh.tail.has_value());
+            CHECK(reused.keys == fresh.keys);
+            CHECK(reused.blocks.size() == fresh.blocks.size());
+            CHECK(reused.tail_prior == fresh.tail_prior);
+            REQUIRE(reused.tail.has_value() == fresh.tail.has_value());
             if (fresh.tail) {
-                EXPECT_EQ(reused.tail->tail_tokens, fresh.tail->tail_tokens);
-                EXPECT_EQ(reused.tail->hash, fresh.tail->hash);
+                CHECK(reused.tail->tail_tokens == fresh.tail->tail_tokens);
+                CHECK(reused.tail->hash == fresh.tail->hash);
             }
         }
     }
 }
 
-TEST(StorageQueryTest, PreparedReservationObservesCacheChanges) {
+TEST_CASE("StorageQueryTest.PreparedReservationObservesCacheChanges") {
     QueryCache cache(4, FullAndStates(4, 4, 1), 64);
     QueryPrompt tokens(8, 4);
     auto prompt = tokens.Prefix(8, false);
@@ -629,49 +637,49 @@ TEST(StorageQueryTest, PreparedReservationObservesCacheChanges) {
     };
     cache.Warm(std::span{&first, 1});
     prompt.prepared_keys = cache.coordinator.Prober().ProbePromptPrefix(prompt).group_keys;
-    ASSERT_TRUE(cache.coordinator.ClearCache());
+    REQUIRE(cache.coordinator.ClearCache());
     {
         auto reservation = cache.coordinator.Storage().ReserveStoragePrefix(prompt, remote, 3);
-        EXPECT_EQ(reservation.keys, remote);
+        CHECK(reservation.keys == remote);
     }
     cache.Warm(std::span{&first, 1});
     {
         auto reservation = cache.coordinator.Storage().ReserveStoragePrefix(prompt, remote, 3);
-        EXPECT_EQ(reservation.keys.size(), 2u);
-        EXPECT_FALSE(Has(reservation.keys, first));
+        CHECK(reservation.keys.size() == 2u);
+        CHECK_FALSE(Has(reservation.keys, first));
     }
 }
 
-TEST(StorageQueryTest, MissingHighestStateFallsBackToTheNextCompleteCheckpoint) {
+TEST_CASE("StorageQueryTest.MissingHighestStateFallsBackToTheNextCompleteCheckpoint") {
     QueryCache cache(4, FullAndStates(4, 4, 1), 64);
     QueryPrompt prompt(11, 4);
     const auto prefix = prompt.Prefix(11, true);
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 5);
-    ASSERT_EQ(query.max_tokens, 11);
-    ASSERT_TRUE(Has(query.keys, {.group_id = 1, .content_hash = prefix.tail->hash}));
-    ASSERT_TRUE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}}));
+    REQUIRE(query.max_tokens == 11);
+    REQUIRE(Has(query.keys, {.group_id = 1, .content_hash = prefix.tail->hash}));
+    REQUIRE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}}));
     std::vector<CacheKey> hits;
     for (const auto& key : query.keys) {
         if (key.group_id != 1 || key.content_hash != prefix.tail->hash) hits.push_back(key);
     }
     const auto restored = cache.Restore(prefix, hits);
-    EXPECT_EQ(restored.size(), 3u);
-    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 8);
+    CHECK(restored.size() == 3u);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 8);
 }
 
-TEST(StorageQueryTest, OversizedHighestCandidateStillAllowsACompleteLowerBoundary) {
+TEST_CASE("StorageQueryTest.OversizedHighestCandidateStillAllowsACompleteLowerBoundary") {
     QueryCache cache(4, FullAndStates(4, 4, 1), 64);
     QueryPrompt prompt(11, 4);
     const auto prefix = prompt.Prefix(11, true);
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 3);
     // T=11 needs four objects; T=8 fits exactly, without the T=4 state.
-    EXPECT_EQ(query.max_tokens, 8);
-    EXPECT_EQ(query.keys.size(), 3u);
-    EXPECT_TRUE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}}));
-    EXPECT_FALSE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[0]}}));
-    EXPECT_FALSE(Has(query.keys, {.group_id = 1, .content_hash = prefix.tail->hash}));
+    CHECK(query.max_tokens == 8);
+    CHECK(query.keys.size() == 3u);
+    CHECK(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}}));
+    CHECK_FALSE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[0]}}));
+    CHECK_FALSE(Has(query.keys, {.group_id = 1, .content_hash = prefix.tail->hash}));
     cache.Restore(prefix, query.keys);
-    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 8);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 8);
 }
 
 // The query under the Host-suffix rule (a hit is a Device KV prefix plus a Host
@@ -679,7 +687,7 @@ TEST(StorageQueryTest, OversizedHighestCandidateStillAllowsACompleteLowerBoundar
 // complete restore at 12 is its three checkpoints alone -- never the KV the
 // Device already has. (Asking from page 0, every boundary would cost its pages
 // too and none would fit three keys.)
-TEST(StorageQueryTest, ADeviceKvPrefixQueriesOnlyTheMissingCheckpoint) {
+TEST_CASE("StorageQueryTest.ADeviceKvPrefixQueriesOnlyTheMissingCheckpoint") {
     QueryCache cache(4, FullAndStates(4, 4, 3), 64);
     QueryPrompt prompt(14, 4);
     for (std::size_t page = 0; page < 3; ++page) {
@@ -690,21 +698,21 @@ TEST(StorageQueryTest, ADeviceKvPrefixQueriesOnlyTheMissingCheckpoint) {
     }
     const auto prefix = prompt.Prefix(13, false);
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 3);
-    EXPECT_EQ(query.max_tokens, 12);
+    CHECK(query.max_tokens == 12);
     const std::vector<CacheKey> checkpoints{{.group_id = 1, .content_hash = ContentHash{prompt.hashes[2]}},
                                             {.group_id = 2, .content_hash = ContentHash{prompt.hashes[2]}},
                                             {.group_id = 3, .content_hash = ContentHash{prompt.hashes[2]}}};
-    EXPECT_EQ(query.keys, checkpoints);
-    EXPECT_EQ(cache.Restore(prefix, query.keys), checkpoints);
+    CHECK(query.keys == checkpoints);
+    CHECK(cache.Restore(prefix, query.keys) == checkpoints);
     const auto probe = cache.coordinator.Prober().ProbePromptPrefix(prefix);
-    EXPECT_EQ(probe.device.full_page_tokens, 12);
-    EXPECT_EQ(probe.host.num_common_tokens, 12);
+    CHECK(probe.device.full_page_tokens == 12);
+    CHECK(probe.host.num_common_tokens == 12);
 }
 
 // The reservation fetches only the Host suffix above the Device's KV: with
 // the Device holding h0-h2 and L3 h3, h4 and the checkpoints at 20, exactly
 // those five keys, none of the Device's pages.
-TEST(StorageQueryTest, ADeviceKvPrefixReservesOnlyItsHostSuffix) {
+TEST_CASE("StorageQueryTest.ADeviceKvPrefixReservesOnlyItsHostSuffix") {
     QueryCache cache(4, FullAndStates(4, 4, 3), 64);
     QueryPrompt prompt(22, 4);
     for (std::size_t page = 0; page < 3; ++page) {
@@ -720,15 +728,15 @@ TEST(StorageQueryTest, ADeviceKvPrefixReservesOnlyItsHostSuffix) {
                                      {.group_id = 2, .content_hash = ContentHash{prompt.hashes[4]}},
                                      {.group_id = 3, .content_hash = ContentHash{prompt.hashes[4]}}};
     const auto reservation = cache.coordinator.Storage().ReserveStoragePrefix(prefix, hits, 64);
-    EXPECT_EQ(reservation.keys, hits);
-    EXPECT_EQ(reservation.blocks.size(), 5u);
-    EXPECT_FALSE(reservation.tail);
+    CHECK(reservation.keys == hits);
+    CHECK(reservation.blocks.size() == 5u);
+    CHECK_FALSE(reservation.tail);
 }
 
 // A shorter checkpoint under longer Device KV, in a reservation: the Device's
 // KV reaches 16 and L3 holds only the checkpoints at 8, so the restore resumes
 // at 8 under the Device's KV and fetches just those three.
-TEST(StorageQueryTest, AReservationResumesBelowTheDeviceKvCoverage) {
+TEST_CASE("StorageQueryTest.AReservationResumesBelowTheDeviceKvCoverage") {
     QueryCache cache(4, FullAndStates(4, 4, 3), 64);
     QueryPrompt prompt(18, 4);
     for (std::size_t page = 0; page < 4; ++page) {
@@ -741,16 +749,19 @@ TEST(StorageQueryTest, AReservationResumesBelowTheDeviceKvCoverage) {
     const std::vector<CacheKey> hits{{.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}},
                                      {.group_id = 2, .content_hash = ContentHash{prompt.hashes[1]}},
                                      {.group_id = 3, .content_hash = ContentHash{prompt.hashes[1]}}};
-    EXPECT_EQ(cache.Restore(prefix, hits), hits);
+    CHECK(cache.Restore(prefix, hits) == hits);
     const auto probe = cache.coordinator.Prober().ProbePromptPrefix(prefix);
-    EXPECT_EQ(probe.device.kv_tokens, 16);
-    EXPECT_EQ(probe.device.full_page_tokens, 8);
-    EXPECT_EQ(probe.host.num_common_tokens, 8);
+    CHECK(probe.device.kv_tokens == 16);
+    CHECK(probe.device.full_page_tokens == 8);
+    CHECK(probe.host.num_common_tokens == 8);
 }
 
-class StorageQueryWindowTest : public ::testing::TestWithParam<std::int32_t> {};
+class StorageQueryWindowTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::int32_t> {};
 
-TEST_P(StorageQueryWindowTest, AShorterCheckpointQueriesItsOwnSlidingWindow) {
+const auto kStorageQueryWindowTestCases =
+    scheduler_test::NumberedCases<StorageQueryWindowTest::ParamType>(std::array{4, 8});
+
+PARAMETERIZED_TEST_CASE(StorageQueryWindowTest, AShorterCheckpointQueriesItsOwnSlidingWindow, "WindowSizes") {
     const std::vector<CacheGroupSpec> specs{{.attn_kind = AttnKind::kSlidingWindow,
                                              .sliding_window = GetParam(),
                                              .cache_blocks_per_lcm_block = 2,
@@ -761,21 +772,19 @@ TEST_P(StorageQueryWindowTest, AShorterCheckpointQueriesItsOwnSlidingWindow) {
     const auto prefix = prompt.Prefix(11, true);
     // W=8 needs five objects at each boundary, with eight in their union.
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 8);
-    ASSERT_EQ(query.max_tokens, 11);
-    ASSERT_TRUE(Has(query.keys, {.group_id = 1, .content_hash = prefix.tail->hash}));
-    ASSERT_TRUE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}}));
-    ASSERT_TRUE(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0}));
+    REQUIRE(query.max_tokens == 11);
+    REQUIRE(Has(query.keys, {.group_id = 1, .content_hash = prefix.tail->hash}));
+    REQUIRE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}}));
+    REQUIRE(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0}));
     std::vector<CacheKey> hits;
     for (const auto& key : query.keys) {
         if (key.group_id != 1 || key.content_hash != prefix.tail->hash) hits.push_back(key);
     }
     cache.Restore(prefix, hits);
-    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 8);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 8);
 }
 
-INSTANTIATE_TEST_SUITE_P(WindowSizes, StorageQueryWindowTest, ::testing::Values(4, 8));
-
-TEST(StorageQueryTest, AnOversizedMiddleFallbackDoesNotHideASmallerCompleteOne) {
+TEST_CASE("StorageQueryTest.AnOversizedMiddleFallbackDoesNotHideASmallerCompleteOne") {
     const std::vector<CacheGroupSpec> specs{{.attn_kind = AttnKind::kSlidingWindow,
                                              .sliding_window = 4,
                                              .cache_blocks_per_lcm_block = 2,
@@ -788,22 +797,22 @@ TEST(StorageQueryTest, AnOversizedMiddleFallbackDoesNotHideASmallerCompleteOne) 
     const auto prefix = prompt.Prefix(11, true);
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 5);
     // T=11 costs three. T=8 needs three more, but warm T=4 needs only two.
-    ASSERT_EQ(query.max_tokens, 11);
-    ASSERT_EQ(query.keys.size(), 5u);
-    EXPECT_FALSE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}}));
-    EXPECT_FALSE(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0}));
-    EXPECT_FALSE(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 1}));
-    EXPECT_TRUE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[0]}}));
+    REQUIRE(query.max_tokens == 11);
+    REQUIRE(query.keys.size() == 5u);
+    CHECK_FALSE(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[1]}}));
+    CHECK_FALSE(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0}));
+    CHECK_FALSE(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 1}));
+    CHECK(Has(query.keys, {.group_id = 1, .content_hash = ContentHash{prompt.hashes[0]}}));
     std::vector<CacheKey> hits;
     for (const auto& key : query.keys) {
         if (key.group_id != 1 || key.content_hash != prefix.tail->hash) hits.push_back(key);
     }
     const auto restored = cache.Restore(prefix, hits);
-    EXPECT_EQ(restored.size(), 2u);
-    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 4);
+    CHECK(restored.size() == 2u);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 4);
 }
 
-TEST(StorageQueryTest, EvictedWarmObjectsCannotBeAssumedPresentByTheReadReservation) {
+TEST_CASE("StorageQueryTest.EvictedWarmObjectsCannotBeAssumedPresentByTheReadReservation") {
     QueryCache cache(4, FullAndStates(4, 2, 0), 64);
     QueryPrompt prompt(8, 4);
     const std::vector<CacheKey> warm{{.group_id = 0, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 0},
@@ -811,23 +820,23 @@ TEST(StorageQueryTest, EvictedWarmObjectsCannotBeAssumedPresentByTheReadReservat
     cache.Warm(warm);
     const auto prefix = prompt.Prefix(8, false);
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 2);
-    ASSERT_EQ(query.max_tokens, 8);
-    ASSERT_EQ(query.keys.size(), 2u);
+    REQUIRE(query.max_tokens == 8);
+    REQUIRE(query.keys.size() == 2u);
     for (const auto& key : warm) {
         auto block = cache.coordinator.Store().AcquireHostCachedBlock(key);
-        ASSERT_TRUE(block);
+        REQUIRE(block);
         const auto location = block->Location();
         block.reset();
-        ASSERT_TRUE(cache.coordinator.GroupPrefixIndex(0).Evict(cache.host, location));
+        REQUIRE(cache.coordinator.GroupPrefixIndex(0).Evict(cache.host, location));
     }
-    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 0);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 0);
     const auto reservation = cache.coordinator.Storage().ReserveStoragePrefix(prefix, query.keys, 64);
-    EXPECT_TRUE(reservation.keys.empty());
-    EXPECT_TRUE(reservation.blocks.empty());
-    EXPECT_EQ(cache.device.NumEmptyLcmBlocks(), 64);
+    CHECK(reservation.keys.empty());
+    CHECK(reservation.blocks.empty());
+    CHECK(cache.device.NumEmptyLcmBlocks() == 64);
 }
 
-TEST(StorageQueryTest, APartialHostBoundaryUsesAlignedQueryFloorAndDeviceReservationFloor) {
+TEST_CASE("StorageQueryTest.APartialHostBoundaryUsesAlignedQueryFloorAndDeviceReservationFloor") {
     QueryCache cache(4, FullAndStates(4, 2, 1), 64);
     QueryPrompt prompt(11, 4);
     const auto warm_prefix = prompt.Prefix(7, true);
@@ -840,21 +849,21 @@ TEST(StorageQueryTest, APartialHostBoundaryUsesAlignedQueryFloorAndDeviceReserva
     cache.coordinator.Host().CacheHostTail(ContentHash{prompt.hashes[0]}, *warm_prefix.tail);
     const auto prefix = prompt.Prefix(11, true);
     const auto local = cache.coordinator.Prober().ProbePromptPrefix(prefix);
-    ASSERT_EQ(local.host.num_common_tokens, 7);
-    ASSERT_EQ(local.host.full_page_tokens, 4);
-    ASSERT_EQ(local.device.num_common_tokens, 0);
+    REQUIRE(local.host.num_common_tokens == 7);
+    REQUIRE(local.host.full_page_tokens == 4);
+    REQUIRE(local.device.num_common_tokens == 0);
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 5);
-    ASSERT_EQ(query.max_tokens, 11);
-    ASSERT_EQ(query.keys.size(), 5u);
-    EXPECT_TRUE(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0}));
-    EXPECT_TRUE(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 1}));
+    REQUIRE(query.max_tokens == 11);
+    REQUIRE(query.keys.size() == 5u);
+    CHECK(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0}));
+    CHECK(Has(query.keys, {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 1}));
     const auto reservation = cache.coordinator.Storage().ReserveStoragePrefix(prefix, query.keys, 64);
-    EXPECT_EQ(reservation.keys.size(), 5u);
-    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
-    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 7);
+    CHECK(reservation.keys.size() == 5u);
+    CHECK(cache.coordinator.Host().NumPinnedHostCachedBlocks() == 0);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 7);
 }
 
-TEST(StorageQuerySwaFloorTest, QuerySkipsBelowHostFloorAndWarmPinsEndWithReservation) {
+TEST_CASE("StorageQuerySwaFloorTest.QuerySkipsBelowHostFloorAndWarmPinsEndWithReservation") {
     const std::vector<CacheGroupSpec> specs{
         {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
         {.attn_kind = AttnKind::kState, .block_granularity = 0},
@@ -878,10 +887,10 @@ TEST(StorageQuerySwaFloorTest, QuerySkipsBelowHostFloorAndWarmPinsEndWithReserva
     cache.coordinator.Host().CacheHostTail(ContentHash{prompt.hashes[0]}, *warm_prefix.tail);
     const auto prefix = prompt.Prefix(9, true);
     const auto local = cache.coordinator.Prober().ProbePromptPrefix(prefix);
-    ASSERT_EQ(local.host.num_common_tokens, 7);
-    ASSERT_EQ(local.host.full_page_tokens, 4);
-    ASSERT_EQ(local.device.num_common_tokens, 0);
-    ASSERT_EQ(local.device.full_page_tokens, 0);
+    REQUIRE(local.host.num_common_tokens == 7);
+    REQUIRE(local.host.full_page_tokens == 4);
+    REQUIRE(local.device.num_common_tokens == 0);
+    REQUIRE(local.device.full_page_tokens == 0);
     const auto pool_facts = [](const BlockPool& pool) {
         return std::array{pool.NumEmptyLcmBlocks(), pool.NumFreeSlots(0), pool.NumFreeSlots(1), pool.NumFreeSlots(2)};
     };
@@ -890,12 +899,12 @@ TEST(StorageQuerySwaFloorTest, QuerySkipsBelowHostFloorAndWarmPinsEndWithReserva
     const auto cached_before = cache.coordinator.Host().NumHostCachedBlocks();
     const auto pinned_before = cache.coordinator.Host().NumPinnedHostCachedBlocks();
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 7);
-    EXPECT_EQ(pool_facts(cache.device), device_before);
-    EXPECT_EQ(pool_facts(cache.host), host_before);
-    EXPECT_EQ(cache.coordinator.Host().NumHostCachedBlocks(), cached_before);
-    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), pinned_before);
-    ASSERT_EQ(query.max_tokens, 9);
-    ASSERT_EQ(query.keys.size(), 7u);
+    CHECK(pool_facts(cache.device) == device_before);
+    CHECK(pool_facts(cache.host) == host_before);
+    CHECK(cache.coordinator.Host().NumHostCachedBlocks() == cached_before);
+    CHECK(cache.coordinator.Host().NumPinnedHostCachedBlocks() == pinned_before);
+    REQUIRE(query.max_tokens == 9);
+    REQUIRE(query.keys.size() == 7u);
     const std::vector<CacheKey> expected_query{
         {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0},
         {.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 1},
@@ -904,33 +913,45 @@ TEST(StorageQuerySwaFloorTest, QuerySkipsBelowHostFloorAndWarmPinsEndWithReserva
         {.group_id = 2, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 0},
         {.group_id = 2, .content_hash = ContentHash{prompt.hashes[1]}, .page_offset = 1},
         {.group_id = 2, .content_hash = prefix.tail->hash, .page_offset = 0}};
-    for (const auto& key : expected_query) EXPECT_TRUE(Has(query.keys, key));
-    EXPECT_FALSE(Has(query.keys, {.group_id = 2, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 0}));
-    EXPECT_FALSE(Has(query.keys, {.group_id = 2, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 1}));
+    for (const auto& key : expected_query) CHECK(Has(query.keys, key));
+    CHECK_FALSE(Has(query.keys, {.group_id = 2, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 0}));
+    CHECK_FALSE(Has(query.keys, {.group_id = 2, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 1}));
 
     const auto reservation = cache.coordinator.Storage().ReserveStoragePrefix(prefix, query.keys, 64);
-    EXPECT_EQ(pool_facts(cache.device), device_before);
-    ASSERT_EQ(reservation.keys.size(), 7u);
-    ASSERT_EQ(reservation.blocks.size(), 7u);
-    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), pinned_before);
+    CHECK(pool_facts(cache.device) == device_before);
+    REQUIRE(reservation.keys.size() == 7u);
+    REQUIRE(reservation.blocks.size() == 7u);
+    CHECK(cache.coordinator.Host().NumPinnedHostCachedBlocks() == pinned_before);
     const std::vector<CacheKey> expected_warm{
         {.group_id = 0, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 0},
         {.group_id = 0, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 1},
         // T=9, W=8 needs [2, 9): this block is below Query's F=4.
         {.group_id = 2, .content_hash = ContentHash{prompt.hashes[0]}, .page_offset = 1}};
     for (const auto& key : expected_warm) {
-        EXPECT_TRUE(cache.coordinator.Host().ContainsHostCachedBlock(key));
+        CHECK(cache.coordinator.Host().ContainsHostCachedBlock(key));
     }
-    for (const auto& key : expected_query) EXPECT_TRUE(Has(reservation.keys, key));
+    for (const auto& key : expected_query) CHECK(Has(reservation.keys, key));
     // Reserving unfilled destinations is not Host publication.
-    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 7);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 7);
 }
 
 enum class WarmReadStage { kRunning, kReady, kDetached, kQuarantined, kDetachBeforeQuarantine };
 
-class StorageWarmLifetimeTest : public ::testing::TestWithParam<std::tuple<std::uint32_t, WarmReadStage>> {};
+class StorageWarmLifetimeTest : public scheduler_test::Fixture,
+                                public scheduler_test::Parameter<std::tuple<std::uint32_t, WarmReadStage>> {};
 
-TEST_P(StorageWarmLifetimeTest, ExistingDependenciesRemainEvictableAcrossTheGetLifetime) {
+const auto kStorageWarmLifetimeTestCases = scheduler_test::NumberedCases<StorageWarmLifetimeTest::ParamType>(
+    std::array{std::tuple{0u, WarmReadStage::kRunning}, std::tuple{0u, WarmReadStage::kReady},
+               std::tuple{0u, WarmReadStage::kDetached}, std::tuple{0u, WarmReadStage::kQuarantined},
+               std::tuple{0u, WarmReadStage::kDetachBeforeQuarantine}, std::tuple{1u, WarmReadStage::kRunning},
+               std::tuple{1u, WarmReadStage::kReady}, std::tuple{1u, WarmReadStage::kDetached},
+               std::tuple{1u, WarmReadStage::kQuarantined}, std::tuple{1u, WarmReadStage::kDetachBeforeQuarantine},
+               std::tuple{2u, WarmReadStage::kRunning}, std::tuple{2u, WarmReadStage::kReady},
+               std::tuple{2u, WarmReadStage::kDetached}, std::tuple{2u, WarmReadStage::kQuarantined},
+               std::tuple{2u, WarmReadStage::kDetachBeforeQuarantine}});
+
+PARAMETERIZED_TEST_CASE(StorageWarmLifetimeTest, ExistingDependenciesRemainEvictableAcrossTheGetLifetime,
+                        "FullStateAndWindow") {
     const std::vector<CacheGroupSpec> specs{
         {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
         {.attn_kind = AttnKind::kState, .block_granularity = 0},
@@ -947,12 +968,12 @@ TEST_P(StorageWarmLifetimeTest, ExistingDependenciesRemainEvictableAcrossTheGetL
     cache.Warm(warm);
     const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 64);
     StorageLease read = cache.storage.StartRead(prefix, query.keys);
-    ASSERT_TRUE(read);
+    REQUIRE(read);
     const auto id = read.OperationId();
     const auto commands = cache.storage.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
+    REQUIRE(commands.size() == 1u);
     const auto op = std::get<StorageGetOperation>(commands[0]);
-    EXPECT_EQ(cache.storage.NumHeldBlocks(), op.keys.size());
+    CHECK(cache.storage.NumHeldBlocks() == op.keys.size());
     const auto [group, stage] = GetParam();
     const auto complete = [&](bool retired) {
         cache.storage.Complete(cache::StorageDone{id, std::vector<std::uint8_t>(op.keys.size(), 1), retired,
@@ -960,7 +981,7 @@ TEST_P(StorageWarmLifetimeTest, ExistingDependenciesRemainEvictableAcrossTheGetL
     };
     if (stage == WarmReadStage::kReady) {
         complete(true);
-        ASSERT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 8);
+        REQUIRE(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 8);
     } else if (stage == WarmReadStage::kDetached || stage == WarmReadStage::kDetachBeforeQuarantine) {
         read.reset();
         if (stage == WarmReadStage::kDetachBeforeQuarantine) complete(false);
@@ -972,29 +993,23 @@ TEST_P(StorageWarmLifetimeTest, ExistingDependenciesRemainEvictableAcrossTheGetL
     // The old dependency is not an I/O destination, even when its group is
     // needed to resume at T=8. Its eviction must shorten the next real probe.
     auto block = cache.coordinator.Store().AcquireHostCachedBlock(warm[group]);
-    ASSERT_TRUE(block);
+    REQUIRE(block);
     const auto location = block->Location();
     block.reset();
-    ASSERT_TRUE(cache.coordinator.GroupPrefixIndex(group).Evict(cache.host, location));
+    REQUIRE(cache.coordinator.GroupPrefixIndex(group).Evict(cache.host, location));
     if (stage == WarmReadStage::kRunning || stage == WarmReadStage::kDetached) complete(true);
-    EXPECT_LT(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 8);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens < 8);
     if (stage == WarmReadStage::kDetached) {
-        EXPECT_FALSE(cache.storage.HasPending());
-        EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
+        CHECK_FALSE(cache.storage.HasPending());
+        CHECK(cache.storage.NumHeldBlocks() == 0u);
     } else {
-        EXPECT_EQ(cache.storage.NumHeldBlocks(), op.keys.size());
+        CHECK(cache.storage.NumHeldBlocks() == op.keys.size());
     }
     if (stage == WarmReadStage::kQuarantined || stage == WarmReadStage::kDetachBeforeQuarantine) {
-        EXPECT_EQ(cache.storage.NumQuarantined(), 1u);
-        EXPECT_FALSE(cache.storage.CanStart());
+        CHECK(cache.storage.NumQuarantined() == 1u);
+        CHECK_FALSE(cache.storage.CanStart());
     }
 }
-
-INSTANTIATE_TEST_SUITE_P(FullStateAndWindow, StorageWarmLifetimeTest,
-                         ::testing::Combine(::testing::Values(0u, 1u, 2u),
-                                            ::testing::Values(WarmReadStage::kRunning, WarmReadStage::kReady,
-                                                              WarmReadStage::kDetached, WarmReadStage::kQuarantined,
-                                                              WarmReadStage::kDetachBeforeQuarantine)));
 
 }  // namespace
 }  // namespace tokenspeed::test

@@ -938,12 +938,27 @@ def per_sample(low_count: int, high_count: int, low: int, high: int) -> float:
     return (high_count - low_count) / (high - low)
 
 
-def _run(command: Sequence[str], log: Path) -> str:
-    completed = subprocess.run(list(command), capture_output=True, text=True)
+def _run(command: Sequence[str], log: Path, env: Mapping[str, str] | None) -> str:
+    """Runs ``command`` and returns its stdout; ``env`` None inherits ours."""
+    completed = subprocess.run(list(command), capture_output=True, text=True, env=env)
     log.write_text(f"$ {' '.join(command)}\n{completed.stderr}", encoding="utf-8")
     if completed.returncode != 0:
         raise GuardError(f"{command[0]} exited {completed.returncode}; see {log}")
     return completed.stdout
+
+
+def callgrind_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """Returns ``environ`` with the largest glibc thread cache bins.
+
+    A thread cache bin keeps few chunks by default. Whether it is full after a
+    benchmark's setup depends on the heap layout, and then every measured
+    allocation takes malloc's slow path. An unrelated change in setup can flip
+    that and move a count by more than the budget. With a large bin, all
+    allocations take the same path, and an added allocation still counts. 65535
+    chunks per bin is the most that glibc accepts.
+    """
+    tunables = [environ.get("GLIBC_TUNABLES", ""), "glibc.malloc.tcache_count=65535"]
+    return {**environ, "GLIBC_TUNABLES": ":".join(filter(None, tunables))}
 
 
 def measure_instructions(
@@ -960,10 +975,15 @@ def measure_instructions(
             f"--callgrind-out-file={out}",
             *case.command(bin_dir, samples),
         ]
-        _run(command, work / f"{case.name}-{samples}.log")
+        _run(
+            command,
+            work / f"{case.name}-{samples}.log",
+            env=callgrind_environment(os.environ),
+        )
         annotated = _run(
             [annotate, "--inclusive=yes", "--threshold=100", str(out)],
             work / f"{case.name}-{samples}.annotate.log",
+            env=None,
         )
         totals_text = out.read_text(encoding="utf-8", errors="replace")
         counts[samples] = {
@@ -1111,7 +1131,7 @@ def missing_required_symbols(
 
 def _defined_code_symbols(binary_path: Path, nm: str, log: Path) -> set[str]:
     return parse_defined_code_symbols(
-        _run([nm, "-C", "--defined-only", str(binary_path)], log)
+        _run([nm, "-C", "--defined-only", str(binary_path)], log, env=None)
     )
 
 
@@ -1233,6 +1253,7 @@ def run_timing(args: argparse.Namespace) -> int:
                 stdout = _run(
                     [*pin, str(bin_dir / case.binary), *case.args],
                     output / f"{side}-{case.name}-r{round_index}.log",
+                    env=None,
                 )
                 result = json.loads(stdout)
                 for metric in case.metrics:

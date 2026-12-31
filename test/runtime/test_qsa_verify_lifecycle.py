@@ -117,19 +117,31 @@ def _runner(
         attention_backend=(
             HybridLinearAttnBackend(
                 full_backend,
-                SimpleNamespace(commit_state_after_acceptance=commit_recurrent),
+                SimpleNamespace(
+                    commit_state_after_acceptance=commit_recurrent,
+                    arm_async_decode_prep=lambda: None,
+                    wait_pending_decode_prep=lambda: None,
+                ),
                 [1, 3],
             )
             if "recurrent" in consumers
             else full_backend
         ),
         ple_backend=(
-            SimpleNamespace(commit_verified_state=commit_ple)
+            SimpleNamespace(
+                commit_verified_state=commit_ple,
+                arm_async_decode_prep=lambda: None,
+                wait_pending_decode_prep=lambda: None,
+            )
             if "ple" in consumers
             else None
         ),
         indexer_backend=(
-            SimpleNamespace(commit_after_mtp_verify=commit_qsa)
+            SimpleNamespace(
+                commit_after_mtp_verify=commit_qsa,
+                arm_async_decode_prep=lambda: None,
+                wait_pending_decode_prep=lambda: None,
+            )
             if "qsa" in consumers
             else None
         ),
@@ -778,6 +790,12 @@ def test_state_commit_belongs_to_the_selected_graph():
         def __init__(self):
             self.pending = None
             self.published = []
+
+        def arm_async_decode_prep(self):
+            pass
+
+        def wait_pending_decode_prep(self):
+            pass
 
         def prepare_recurrent_state_acceptance(self, stopped, frontier, *, allow_defer):
             assert self.pending is None

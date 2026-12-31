@@ -118,6 +118,7 @@ EXPECTED_TEST_NAMES = (
     "a_tenant_sees_only_its_own_objects",
     "objects_outlive_their_writer",
     "objects_round_trip_through_the_master",
+    "short_final_block_does_not_transfer_padding",
     "the_backend_recovers_once_a_restarted_master_serves",
 )
 

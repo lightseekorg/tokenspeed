@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <chrono>
 #include <cstdint>
@@ -47,13 +47,14 @@ std::int64_t UnixNs() {
         .count();
 }
 
-class ProfileSpanTest : public ::testing::Test {
+class ProfileSpanTest : public scheduler_test::Fixture {
 protected:
     void SetUp() override { recorded.clear(); }
     void TearDown() override { SetProfileSpanSink(nullptr); }
 };
 
-TEST_F(ProfileSpanTest, ASpanReportsItsLifetimeInUnixTimeToTheSink) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ProfileSpanTest>,
+                 "ProfileSpanTest.ASpanReportsItsLifetimeInUnixTimeToTheSink") {
     SetProfileSpanSink(&Record);
     const std::int64_t before = UnixNs();
     {
@@ -61,29 +62,30 @@ TEST_F(ProfileSpanTest, ASpanReportsItsLifetimeInUnixTimeToTheSink) {
         { ProfileSpan inner{"inner"}; }
     }
     const std::int64_t after = UnixNs();
-    ASSERT_EQ(recorded.size(), 2U);
-    EXPECT_EQ(recorded[0].name, "inner");
-    EXPECT_EQ(recorded[1].name, "outer");
-    EXPECT_LE(before, recorded[1].begin_ns);
-    EXPECT_LE(recorded[1].begin_ns, recorded[0].begin_ns);
-    EXPECT_LE(recorded[0].end_ns, recorded[1].end_ns);
-    EXPECT_LE(recorded[1].end_ns, after);
+    REQUIRE(recorded.size() == 2U);
+    CHECK(recorded[0].name == "inner");
+    CHECK(recorded[1].name == "outer");
+    CHECK(before <= recorded[1].begin_ns);
+    CHECK(recorded[1].begin_ns <= recorded[0].begin_ns);
+    CHECK(recorded[0].end_ns <= recorded[1].end_ns);
+    CHECK(recorded[1].end_ns <= after);
 }
 
-TEST_F(ProfileSpanTest, NothingIsReportedWithoutASink) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ProfileSpanTest>, "ProfileSpanTest.NothingIsReportedWithoutASink") {
     { ProfileSpan span{"unrecorded"}; }
-    EXPECT_TRUE(recorded.empty());
+    CHECK(recorded.empty());
 }
 
-TEST_F(ProfileSpanTest, ASpanOpenAcrossTheSinksRemovalReportsToItsOwn) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ProfileSpanTest>,
+                 "ProfileSpanTest.ASpanOpenAcrossTheSinksRemovalReportsToItsOwn") {
     SetProfileSpanSink(&Record);
     {
         ProfileSpan open{"open"};
         SetProfileSpanSink(nullptr);
         { ProfileSpan after_removal{"after_removal"}; }
     }
-    ASSERT_EQ(recorded.size(), 1U);
-    EXPECT_EQ(recorded[0].name, "open");
+    REQUIRE(recorded.size() == 1U);
+    CHECK(recorded[0].name == "open");
 }
 
 }  // namespace

@@ -44,7 +44,9 @@
 //      tree, request slot, storage lease, peer pin, and frozen target returns
 //      to zero on both Holder and Reader.
 
-#include <gtest/gtest.h>
+#include "parameterized_test.h"
+#include <ranges>
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <array>
@@ -2101,9 +2103,15 @@ std::vector<PeerDualScenario> DiskPeerScenarios() {
     };
 }
 
-class PeerDualSchedulerClosedLoopTest : public ::testing::TestWithParam<std::size_t> {};
+class PeerDualSchedulerClosedLoopTest : public scheduler_test::Fixture,
+                                        public scheduler_test::Parameter<std::size_t> {};
 
-TEST_P(PeerDualSchedulerClosedLoopTest, UpholdsPeerInvariantsAndDrains) {
+const auto kPeerDualSchedulerClosedLoopTestCases =
+    scheduler_test::NamedCases<PeerDualSchedulerClosedLoopTest::ParamType>(
+        std::views::iota(std::size_t{0}, CorePeerScenarios().size()),
+        [](const std::size_t& param) { return CorePeerScenarios()[param].name; });
+
+PARAMETERIZED_TEST_CASE(PeerDualSchedulerClosedLoopTest, UpholdsPeerInvariantsAndDrains, "PeerClosedLoopRandom") {
     const PeerDualScenario scenario = CorePeerScenarios()[GetParam()];
     std::uint64_t lookups = 0;
     std::uint64_t pins = 0;
@@ -2115,9 +2123,8 @@ TEST_P(PeerDualSchedulerClosedLoopTest, UpholdsPeerInvariantsAndDrains) {
     std::uint64_t flushes = 0;
     for (unsigned seed = 0; seed < scenario.num_seeds; ++seed) {
         PeerDualLoop loop(seed + 100U * static_cast<unsigned>(GetParam()), scenario.knobs);
-        SCOPED_TRACE(::testing::Message()
-                     << scenario.name << " seed=" << seed << (loop.write_back ? " write-back" : " write-through"));
-        ASSERT_NO_THROW(loop.Run());
+        INFO(scenario.name << " seed=" << seed << (loop.write_back ? " write-back" : " write-through"));
+        REQUIRE_NOTHROW(loop.Run());
         lookups += loop.lookups_issued;
         pins += loop.pin_successes;
         landed += loop.landed_tokens;
@@ -2127,27 +2134,26 @@ TEST_P(PeerDualSchedulerClosedLoopTest, UpholdsPeerInvariantsAndDrains) {
         aborts += loop.holder.aborts + loop.reader.aborts;
         flushes += loop.holder.flushes + loop.reader.flushes;
     }
-    EXPECT_GT(lookups, 0u);
-    EXPECT_GT(pins, 0u);
-    EXPECT_GT(landed, 0u);
-    EXPECT_GT(restarts, 0u);
-    EXPECT_GT(aborts, 0u);
-    EXPECT_GT(flushes, 0u);
+    CHECK(lookups > 0u);
+    CHECK(pins > 0u);
+    CHECK(landed > 0u);
+    CHECK(restarts > 0u);
+    CHECK(aborts > 0u);
+    CHECK(flushes > 0u);
     if (scenario.knobs.versioned_shards) {
-        EXPECT_GT(freezes, 0u);
-        EXPECT_GT(recoveries, 0u);
+        CHECK(freezes > 0u);
+        CHECK(recoveries > 0u);
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(PeerClosedLoopRandom, PeerDualSchedulerClosedLoopTest,
-                         ::testing::Range<std::size_t>(0, CorePeerScenarios().size()),
-                         [](const ::testing::TestParamInfo<std::size_t>& param_info) {
-                             return CorePeerScenarios()[param_info.param].name;
-                         });
+class PeerDiskTierDualClosedLoopTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::size_t> {};
 
-class PeerDiskTierDualClosedLoopTest : public ::testing::TestWithParam<std::size_t> {};
+const auto kPeerDiskTierDualClosedLoopTestCases = scheduler_test::NamedCases<PeerDiskTierDualClosedLoopTest::ParamType>(
+    std::views::iota(std::size_t{0}, DiskPeerScenarios().size()),
+    [](const std::size_t& param) { return DiskPeerScenarios()[param].name; });
 
-TEST_P(PeerDiskTierDualClosedLoopTest, UpholdsMultiTierDiskPeerInvariantsAndDrains) {
+PARAMETERIZED_TEST_CASE(PeerDiskTierDualClosedLoopTest, UpholdsMultiTierDiskPeerInvariantsAndDrains,
+                        "PeerClosedLoopRandom") {
     const PeerDualScenario scenario = DiskPeerScenarios()[GetParam()];
     std::uint64_t device_pins = 0;
     std::uint64_t host_pins = 0;
@@ -2161,8 +2167,8 @@ TEST_P(PeerDiskTierDualClosedLoopTest, UpholdsMultiTierDiskPeerInvariantsAndDrai
     std::uint64_t restarts = 0;
     for (unsigned seed = 0; seed < scenario.num_seeds; ++seed) {
         PeerDualLoop loop(seed + 500U * static_cast<unsigned>(GetParam()), scenario.knobs);
-        SCOPED_TRACE(::testing::Message() << scenario.name << " seed=" << seed);
-        ASSERT_NO_THROW(loop.Run());
+        INFO(scenario.name << " seed=" << seed);
+        REQUIRE_NOTHROW(loop.Run());
         device_pins += loop.device_pinned_pages;
         host_pins += loop.host_pinned_pages;
         disk_pins += loop.disk_pinned_pages;
@@ -2174,27 +2180,30 @@ TEST_P(PeerDiskTierDualClosedLoopTest, UpholdsMultiTierDiskPeerInvariantsAndDrai
         recoveries += loop.post_unfreeze_recoveries;
         restarts += loop.holder_restarts;
     }
-    EXPECT_GT(holder_disk_writes, 0u);
-    EXPECT_GT(reader_disk_writes, 0u);
-    EXPECT_GT(reader_disk_reads, 0u);
-    EXPECT_GT(device_pins, 0u) << "Holder must export and pin Device-tier peer pages";
-    EXPECT_GT(host_pins, 0u) << "Holder must export and pin Host-tier peer pages";
-    EXPECT_GT(disk_pins, 0u) << "Holder must export and pin Disk-tier peer pages";
-    EXPECT_GT(landed, 0u);
-    EXPECT_GT(freezes, 0u);
-    EXPECT_GT(recoveries, 0u);
-    EXPECT_GT(restarts, 0u);
+    CHECK(holder_disk_writes > 0u);
+    CHECK(reader_disk_writes > 0u);
+    CHECK(reader_disk_reads > 0u);
+    {
+        INFO("Holder must export and pin Device-tier peer pages");
+        CHECK(device_pins > 0u);
+    }
+    {
+        INFO("Holder must export and pin Host-tier peer pages");
+        CHECK(host_pins > 0u);
+    }
+    {
+        INFO("Holder must export and pin Disk-tier peer pages");
+        CHECK(disk_pins > 0u);
+    }
+    CHECK(landed > 0u);
+    CHECK(freezes > 0u);
+    CHECK(recoveries > 0u);
+    CHECK(restarts > 0u);
 }
-
-INSTANTIATE_TEST_SUITE_P(PeerClosedLoopRandom, PeerDiskTierDualClosedLoopTest,
-                         ::testing::Range<std::size_t>(0, DiskPeerScenarios().size()),
-                         [](const ::testing::TestParamInfo<std::size_t>& param_info) {
-                             return DiskPeerScenarios()[param_info.param].name;
-                         });
 
 // Deterministic targeted test for Disk slot_gen ABA protection and Holder
 // source integrity under ClearCache / Disk eviction pressure.
-TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinnedSlotIntact) {
+TEST_CASE("PeerInvariantsTargetedTest.HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinnedSlotIntact") {
     SchedulerConfig holder_cfg =
         BuildNodeConfig("holder", Role::kFused, /*incarnation=*/1, /*hybrid=*/false, /*gds=*/false,
                         /*write_back=*/true, /*enable_disk=*/true, /*versioned_shards=*/true,
@@ -2222,14 +2231,14 @@ TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinn
             holder.Acknowledge(step, rng, /*everything=*/true);
             holder.Reap(corpus, rng);
         }
-        ASSERT_FALSE(holder.live.contains(id));
+        REQUIRE_FALSE(holder.live.contains(id));
     };
 
     const std::vector<std::int32_t> target_prefix = MakeAlignedTokens(3, kP, 100);
     finish_on_holder(target_prefix);
     // Pressure Device and Host with fresh prompts until Disk cleaning persists all 3 pages of target_prefix.
     const auto target_hashes = holder.scheduler->PrefixHashesForTokens(MakeAlignedTokens(4, kP, 100));
-    ASSERT_GE(target_hashes.size(), 3u);
+    REQUIRE(target_hashes.size() >= 3u);
     auto target_on_disk = [&] {
         const CacheCoordinator& coord = SchedulerTestAccess::Coordinator(*holder.scheduler);
         for (std::size_t p = 0; p < 3; ++p) {
@@ -2243,9 +2252,12 @@ TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinn
     for (int i = 0; i < 24 && !target_on_disk(); ++i) {
         finish_on_holder(MakeAlignedTokens(3, kP, 1000 + i * 100));
     }
-    ASSERT_TRUE(target_on_disk()) << "target_prefix was not cleaned to Disk";
-    ASSERT_TRUE(holder.scheduler->CanClearL1Cache());
-    ASSERT_TRUE(holder.scheduler->ClearL1Cache());
+    {
+        INFO("target_prefix was not cleaned to Disk");
+        REQUIRE(target_on_disk());
+    }
+    REQUIRE(holder.scheduler->CanClearL1Cache());
+    REQUIRE(holder.scheduler->ClearL1Cache());
 
     // Evict target_prefix from Host if still present so it resides strictly on Disk.
     {
@@ -2263,15 +2275,15 @@ TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinn
     reader.SubmitPrompt(probe_prompt, /*max_new=*/1, /*peer_holder=*/"holder");
     reader.scheduler->NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false});
     const auto lookups = reader.scheduler->TakePeerLookups();
-    ASSERT_EQ(lookups.size(), 1u);
+    REQUIRE(lookups.size() == 1u);
 
     const PeerOffer disk_offer =
         MakePeerOffer(*holder.scheduler, lookups[0], /*pending_new_leases=*/0, /*include_disk=*/true, 1);
-    ASSERT_EQ(disk_offer.answer.num_tokens, static_cast<std::int32_t>(target_prefix.size()));
-    ASSERT_FALSE(disk_offer.answer.pages.empty());
-    ASSERT_TRUE(std::ranges::any_of(disk_offer.answer.pages, [](const PeerPage& page) {
+    REQUIRE(disk_offer.answer.num_tokens == static_cast<std::int32_t>(target_prefix.size()));
+    REQUIRE_FALSE(disk_offer.answer.pages.empty());
+    REQUIRE((std::ranges::any_of(disk_offer.answer.pages, [](const PeerPage& page) {
         return page.tier == CacheTier::kDisk && page.slot_gen > 0;
-    }));
+    })));
 
     // 1. Tampering with slot_gen (ABA mismatch) must cause PinPeerOffer to reject cleanly.
     PeerOffer stale_gen = disk_offer;
@@ -2281,14 +2293,14 @@ TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinn
             break;
         }
     }
-    EXPECT_FALSE(holder.scheduler->PinPeerOffer(stale_gen.checkpoint, stale_gen.answer, holder.peer_now_us));
-    EXPECT_EQ(holder.scheduler->GetPeerStats().leases, 0u);
+    CHECK_FALSE(holder.scheduler->PinPeerOffer(stale_gen.checkpoint, stale_gen.answer, holder.peer_now_us));
+    CHECK(holder.scheduler->GetPeerStats().leases == 0u);
 
     // 2. Exact Disk offer pins cleanly, blocks ClearCache, and survives real Disk LRU eviction pressure.
-    ASSERT_TRUE(holder.scheduler->PinPeerOffer(disk_offer.checkpoint, disk_offer.answer, holder.peer_now_us));
-    EXPECT_EQ(holder.scheduler->GetPeerStats().leases, 1u);
-    EXPECT_FALSE(holder.scheduler->CanClearCache());
-    EXPECT_FALSE(holder.scheduler->ClearCache());
+    REQUIRE(holder.scheduler->PinPeerOffer(disk_offer.checkpoint, disk_offer.answer, holder.peer_now_us));
+    CHECK(holder.scheduler->GetPeerStats().leases == 1u);
+    CHECK_FALSE(holder.scheduler->CanClearCache());
+    CHECK_FALSE(holder.scheduler->ClearCache());
 
     const CacheCoordinator& holder_coord = SchedulerTestAccess::Coordinator(*holder.scheduler);
     const CacheStore& store = holder_coord.Store();
@@ -2305,13 +2317,13 @@ TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinn
         }
         const CacheBlockLocation loc = LocationFromBlockId(*store.DiskPool(), page.group_id, page.block_id);
         const std::optional<CacheKey> key = store.Groups()[page.group_id].Index().KeyOf(*store.DiskPool(), loc);
-        ASSERT_TRUE(key.has_value());
-        ASSERT_LT(static_cast<std::size_t>(page.slot), target_hashes.size());
-        EXPECT_EQ(key->content_hash, ContentHash{target_hashes[static_cast<std::size_t>(page.slot)]});
+        REQUIRE(key.has_value());
+        REQUIRE(static_cast<std::size_t>(page.slot) < target_hashes.size());
+        CHECK(key->content_hash == ContentHash{target_hashes[static_cast<std::size_t>(page.slot)]});
         const CacheBlock* block = store.Groups()[page.group_id].Index().PeekBlock(*store.DiskPool(), *key);
-        ASSERT_NE(block, nullptr);
-        ASSERT_EQ(block->Location(), loc);
-        ASSERT_EQ(block->Generation(), page.slot_gen);
+        REQUIRE(block != nullptr);
+        REQUIRE(block->Location() == loc);
+        REQUIRE(block->Generation() == page.slot_gen);
         expected_disk_pages.push_back(PinnedDiskExpectation{
             .group_id = page.group_id,
             .location = loc,
@@ -2319,46 +2331,48 @@ TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinn
             .slot_gen = page.slot_gen,
         });
     }
-    ASSERT_FALSE(expected_disk_pages.empty());
+    REQUIRE_FALSE(expected_disk_pages.empty());
 
     const std::uint64_t disk_lru_before = holder_coord.Evictor().DiskEvictions().lru.blocks;
     for (int i = 0; i < 40 && holder_coord.Evictor().DiskEvictions().lru.blocks == disk_lru_before; ++i) {
         finish_on_holder(MakeAlignedTokens(3, kP, 5000 + i * 100));
     }
-    ASSERT_GT(holder_coord.Evictor().DiskEvictions().lru.blocks, disk_lru_before)
-        << "Disk churn while offer is pinned must trigger Disk LRU eviction";
+    {
+        INFO("Disk churn while offer is pinned must trigger Disk LRU eviction");
+        REQUIRE(holder_coord.Evictor().DiskEvictions().lru.blocks > disk_lru_before);
+    }
 
     for (const PinnedDiskExpectation& expected : expected_disk_pages) {
-        ASSERT_TRUE(store.DiskPool()->IsOccupied(expected.location));
-        EXPECT_EQ(store.DiskPool()->BoundGroup(expected.location.lcm_block_id), expected.group_id);
+        REQUIRE(store.DiskPool()->IsOccupied(expected.location));
+        CHECK(store.DiskPool()->BoundGroup(expected.location.lcm_block_id) == expected.group_id);
         const PrefixCacheIndex& index = store.Groups()[expected.group_id].Index();
         const std::optional<CacheKey> key = index.KeyOf(*store.DiskPool(), expected.location);
-        ASSERT_TRUE(key.has_value());
-        EXPECT_EQ(*key, expected.key);
+        REQUIRE(key.has_value());
+        CHECK(*key == expected.key);
         const CacheBlock* block = index.PeekBlock(*store.DiskPool(), expected.key);
-        ASSERT_NE(block, nullptr);
-        EXPECT_EQ(block->Location(), expected.location);
-        EXPECT_EQ(block->Generation(), expected.slot_gen);
+        REQUIRE(block != nullptr);
+        CHECK(block->Location() == expected.location);
+        CHECK(block->Generation() == expected.slot_gen);
         const auto snapshot = index.Inspect(*store.DiskPool(), expected.key);
-        ASSERT_TRUE(snapshot.has_value());
-        EXPECT_TRUE(snapshot->pinned);
+        REQUIRE(snapshot.has_value());
+        CHECK(snapshot->pinned);
     }
-    EXPECT_TRUE(SchedulerInvariantViolations(*holder.scheduler).empty());
+    CHECK(SchedulerInvariantViolations(*holder.scheduler).empty());
 
     // 3. Releasing the Disk offer restores ClearCache and leaves zero leaks.
-    ASSERT_TRUE(holder.scheduler->ClosePeerOffer(disk_offer.answer.lease, holder.peer_now_us));
-    EXPECT_EQ(holder.scheduler->GetPeerStats().leases, 0u);
-    ASSERT_TRUE(holder.scheduler->CanClearCache());
-    ASSERT_TRUE(holder.scheduler->ClearCache());
-    EXPECT_TRUE(ClearedCacheViolations(*holder.scheduler).empty());
+    REQUIRE(holder.scheduler->ClosePeerOffer(disk_offer.answer.lease, holder.peer_now_us));
+    CHECK(holder.scheduler->GetPeerStats().leases == 0u);
+    REQUIRE(holder.scheduler->CanClearCache());
+    REQUIRE(holder.scheduler->ClearCache());
+    CHECK(ClearedCacheViolations(*holder.scheduler).empty());
     // Stale offer after clear cannot re-pin.
-    EXPECT_FALSE(holder.scheduler->PinPeerOffer(disk_offer.checkpoint, disk_offer.answer, holder.peer_now_us));
+    CHECK_FALSE(holder.scheduler->PinPeerOffer(disk_offer.checkpoint, disk_offer.answer, holder.peer_now_us));
 }
 
 // Deterministic targeted test proving frozen target Isolation across ClearCache,
 // Abort, PeerTick, spurious retirements, and Host pressure, followed by Finality
 // recovery and Conservation on real PeerTargetRetired.
-TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousRetireUntilRealRetire) {
+TEST_CASE("PeerInvariantsTargetedTest.FrozenTargetSurvivesClearCacheAbortAndSpuriousRetireUntilRealRetire") {
     SchedulerConfig cfg =
         BuildNodeConfig("reader", Role::kFused, /*incarnation=*/5, /*hybrid=*/true, /*gds=*/false,
                         /*write_back=*/false, /*enable_disk=*/false, /*versioned_shards=*/true,
@@ -2372,7 +2386,7 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
     const std::string rid = reader.SubmitPrompt(prompt, /*max_new=*/1, /*peer_holder=*/"holder");
     reader.scheduler->NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false});
     const auto lookups = reader.scheduler->TakePeerLookups();
-    ASSERT_EQ(lookups.size(), 1u);
+    REQUIRE(lookups.size() == 1u);
     const PeerLeaseId lease = lookups[0].lease;
 
     ExecutionEvent answered;
@@ -2380,14 +2394,14 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
     reader.scheduler->Advance(answered);
     const ExecutionPlan land_plan =
         reader.scheduler->NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false});
-    ASSERT_EQ(land_plan.peer_fetches.size(), 1u);
+    REQUIRE(land_plan.peer_fetches.size() == 1u);
     const PeerFetchOperation fetch = land_plan.peer_fetches.front();
-    ASSERT_FALSE(fetch.destinations.empty());
+    REQUIRE_FALSE(fetch.destinations.empty());
 
     const CacheStore& store = SchedulerTestAccess::Coordinator(*reader.scheduler).Store();
     std::vector<TargetSlot> frozen_slots;
     for (const PeerPage& dest : fetch.destinations) {
-        ASSERT_EQ(dest.tier, CacheTier::kHost);
+        REQUIRE(dest.tier == CacheTier::kHost);
         frozen_slots.push_back(TargetSlot{
             .group_id = dest.group_id,
             .block_id = dest.block_id,
@@ -2401,7 +2415,7 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
     freeze_and_abort.With(forward::Abort{.request_id = rid});
     reader.scheduler->Advance(freeze_and_abort);
     reader.live.erase(rid);
-    ASSERT_EQ(reader.scheduler->GetPeerStats().frozen_targets, 1u);
+    REQUIRE(reader.scheduler->GetPeerStats().frozen_targets == 1u);
 
     // Advance clocks, deliver spurious retirements, run ClearL1Cache + ClearCache,
     // and pump unrelated Host write-through traffic: frozen slots must stay occupied
@@ -2412,13 +2426,13 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
     ExecutionEvent bogus;
     bogus.With(cache::PeerTargetRetired{.lease = wrong});
     reader.scheduler->Advance(bogus);
-    EXPECT_EQ(reader.scheduler->GetPeerStats().frozen_targets, 1u);
+    CHECK(reader.scheduler->GetPeerStats().frozen_targets == 1u);
 
-    ASSERT_TRUE(reader.scheduler->CanClearL1Cache());
-    ASSERT_TRUE(reader.scheduler->ClearL1Cache());
-    ASSERT_TRUE(reader.scheduler->CanClearCache());
-    ASSERT_TRUE(reader.scheduler->ClearCache());
-    EXPECT_TRUE(SchedulerInvariantViolations(*reader.scheduler).empty());
+    REQUIRE(reader.scheduler->CanClearL1Cache());
+    REQUIRE(reader.scheduler->ClearL1Cache());
+    REQUIRE(reader.scheduler->CanClearCache());
+    REQUIRE(reader.scheduler->ClearCache());
+    CHECK(SchedulerInvariantViolations(*reader.scheduler).empty());
 
     for (int i = 0; i < 4; ++i) {
         const std::string local_id =
@@ -2426,8 +2440,11 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
         for (int step = 0; step < 8 && reader.live.contains(local_id); ++step) {
             ExecutionPlan plan =
                 reader.scheduler->NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false});
-            EXPECT_TRUE(reader.scheduler->TakePeerLookups().empty()) << "frozen Reader must suppress new lookups";
-            EXPECT_TRUE(plan.peer_fetches.empty());
+            {
+                INFO("frozen Reader must suppress new lookups");
+                CHECK(reader.scheduler->TakePeerLookups().empty());
+            }
+            CHECK(plan.peer_fetches.empty());
             for (const Operation& op : plan.Operations()) {
                 if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
                     if (const auto* wb = std::get_if<WriteBackBatch>(cache_op)) {
@@ -2440,8 +2457,10 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
                                                                     wb->dst_pages[b][row]),
                                 };
                                 for (const TargetSlot& slot : frozen_slots) {
-                                    EXPECT_FALSE(HostSlotsOverlap(slot, dst))
-                                        << "WriteBackBatch aliased frozen peer target slot";
+                                    {
+                                        INFO("WriteBackBatch aliased frozen peer target slot");
+                                        CHECK_FALSE(HostSlotsOverlap(slot, dst));
+                                    }
                                 }
                             }
                         }
@@ -2455,8 +2474,8 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
             reader.Reap(corpus, rng);
         }
         for (const TargetSlot& slot : frozen_slots) {
-            EXPECT_TRUE(store.HostPool()->IsOccupied(slot.location));
-            EXPECT_FALSE(store.Groups()[slot.group_id].Index().Contains(*store.HostPool(), slot.location));
+            CHECK(store.HostPool()->IsOccupied(slot.location));
+            CHECK_FALSE(store.Groups()[slot.group_id].Index().Contains(*store.HostPool(), slot.location));
         }
     }
 
@@ -2464,17 +2483,17 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
     ExecutionEvent retire;
     retire.With(cache::PeerTargetRetired{.lease = lease});
     reader.scheduler->Advance(retire);
-    EXPECT_EQ(reader.scheduler->GetPeerStats().frozen_targets, 0u);
-    EXPECT_EQ(reader.scheduler->GetPeerStats().frozen_blocks, 0u);
+    CHECK(reader.scheduler->GetPeerStats().frozen_targets == 0u);
+    CHECK(reader.scheduler->GetPeerStats().frozen_blocks == 0u);
 
-    ASSERT_TRUE(reader.scheduler->CanClearCache());
-    ASSERT_TRUE(reader.scheduler->ClearCache());
-    EXPECT_TRUE(ClearedCacheViolations(*reader.scheduler).empty());
+    REQUIRE(reader.scheduler->CanClearCache());
+    REQUIRE(reader.scheduler->ClearCache());
+    CHECK(ClearedCacheViolations(*reader.scheduler).empty());
 
     // Finality: a new peer-hinted request now emits a PeerLookupRequest again.
     reader.SubmitPrompt(MakeAlignedTokens(4, kP, 9000), /*max_new=*/1, /*peer_holder=*/"holder");
     reader.scheduler->NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false});
-    EXPECT_EQ(reader.scheduler->TakePeerLookups().size(), 1u);
+    CHECK(reader.scheduler->TakePeerLookups().size() == 1u);
 }
 
 }  // namespace

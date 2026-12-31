@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
 import torch
@@ -1485,7 +1486,20 @@ def _launch_mxfp4_route_tiles(
             BLOCK_M=block_m,
             num_warps=4,
         )
-    gluon_mxfp4_moe_stage1_route_tiles_gfx950[(2048,)](
+    pair_scales = config.stage1.pair_scales and _can_load_scale_pairs(w13_scale)
+    single_job = config.single_job and pair_scales
+    programs = 2048
+    if single_job:
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
+            _max_padded_route_capacity,
+        )
+
+        max_rows_padded = _max_padded_route_capacity(
+            n_tokens * top_k, num_local_experts, block_m
+        )
+        max_groups = max_rows_padded // block_m
+        programs = max_groups * (2 * inter_dim // config.stage1.block_n)
+    gluon_mxfp4_moe_stage1_route_tiles_gfx950[(programs,)](
         q_hidden,
         q_hidden_scale,
         w13_runtime,
@@ -1518,7 +1532,9 @@ def _launch_mxfp4_route_tiles(
         NUM_EXPERTS=num_local_experts,
         MAX_ROWS=max_rows,
         PREGROUPED=pregrouped,
-        PAIR_SCALES=config.stage1.pair_scales and _can_load_scale_pairs(w13_scale),
+        PAIR_SCALES=pair_scales,
+        SINGLE_JOB=single_job,
+        PACK_MEMBERS=config.pack_members,
         num_warps=config.stage1.num_warps,
     )
     gluon_mxfp4_moe_stage2_route_tiles_gfx950[
@@ -1751,7 +1767,7 @@ def _maybe_precomputed_mxfp4_direct_mfma_decode(
             expert_start=expert_start,
             top_k=top_k,
             config=route_tile_config,
-            # As many persistent programs as stage 1 launches.
+            # Stage 2 still strides over the device-side group count.
             stage2_programs=2048,
             stage2_single_round_jobs=_select_route_tile_stage2_single_round_jobs(
                 n_tokens,
@@ -2322,6 +2338,22 @@ def warm_gluon_mxfp4_situ_prefill_rows(
     _WARMED_SITU_PREFILL_GEOMETRIES.add(geometry)
 
 
+@dataclass
+class SplitRoutePlan:
+    """Produce the late half of each owner's routes on a second stream.
+
+    The caller prepares a fresh plan for one deferred forward. The consumer
+    reads only its half of each owner's rows from the canonical route buffer.
+    Both passes write the same borrowed output, in disjoint row ranges.
+    """
+
+    rank: int
+    rows: int
+    stream: torch.cuda.Stream
+    consume: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]
+    output: torch.Tensor | None = field(init=False, default=None)
+
+
 def _maybe_gluon_package_mxfp4_prefill(
     hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     router_logits: torch.Tensor,
@@ -2346,6 +2378,7 @@ def _maybe_gluon_package_mxfp4_prefill(
     do_finalize: bool,
     x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
     prefer_wide: bool,
+    split: SplitRoutePlan | None = None,
     situ_linear_beta: float | None = None,
     expert_start: int = 0,
     global_num_experts: int | None = None,
@@ -2531,6 +2564,16 @@ def _maybe_gluon_package_mxfp4_prefill(
         local_route_map = torch.empty(
             n_tokens * top_k, device=device, dtype=torch.int32
         )
+    if split is not None and not (
+        config.wide_tiles
+        and config.block_m == 64
+        and local_route_map is None
+        and b_layout == B_LAYOUT_GDOT128.value
+        and not fuse_scale
+        and activation_format == "e2m1"
+        and _package_stage2_k(package_w2_scale) == 4096
+    ):
+        split = None
     destination = out
     routes, q_inter, stage2_scale, out = _package_prefill_gate_up(
         hidden_states,
@@ -2552,6 +2595,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         output_k=_package_stage2_k(package_w2_scale),
         deterministic_order=False,
         local_route_map=local_route_map,
+        owner_rows=n_tokens // 4 if split is not None else None,
         out=out,
         fuse_scale=fuse_scale,
         zero_out=zero_out,
@@ -2578,7 +2622,43 @@ def _maybe_gluon_package_mxfp4_prefill(
         logical_k=inter_dim,
         out_initialized=zero_out or accumulate,
         weight_nt=config.weight_nt,
+        owner_half=0 if split is not None else None,
     )
+    if split is not None:
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
+            gluon_local_route_map,
+        )
+
+        # The side stream projects the remaining tiles from the gate/up output.
+        # Both pulls stay on the main stream so the first exits before reuse.
+        main = torch.cuda.current_stream(device)
+        split.stream.wait_stream(main)
+        local_route_map = gluon_local_route_map(topk_ids, expert_start, n_experts)
+        try:
+            with torch.cuda.stream(split.stream):
+                _package_prefill_down(
+                    q_inter,
+                    stage2_scale,
+                    routes,
+                    package_w2,
+                    package_w2_scale,
+                    out,
+                    b_layout=b_layout,
+                    deferred_out=stage2_out,
+                    do_finalize=do_finalize,
+                    force_reduce=force_reduce,
+                    initialize_unowned_routes=False,
+                    activation_format=activation_format,
+                    logical_k=inter_dim,
+                    out_initialized=zero_out or accumulate,
+                    weight_nt=config.weight_nt,
+                    owner_half=1,
+                )
+            split.consume(stage2_out, local_route_map, 0)
+        finally:
+            # All side-stream operands belong to the main stream.
+            main.wait_stream(split.stream)
+        split.output = split.consume(stage2_out, local_route_map, 1)
     if out_addend is not None and not accumulate:
         out.add_(out_addend(None))
     if not do_finalize:
@@ -2646,6 +2726,7 @@ def _package_prefill_gate_up(
     out: torch.Tensor | None,
     fuse_scale: bool,
     zero_out: bool,
+    owner_rows: int | None,
 ) -> tuple[MXFP4SortedRoutes, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sort routes and run the gate/up GEMM into sorted block-scaled rows.
 
@@ -2688,6 +2769,7 @@ def _package_prefill_gate_up(
             model_dim,
             out_dtype,
             sort_block_m,
+            owner_rows=owner_rows,
             use_minimum_route_chunks=config.use_minimum_route_chunks,
             runtime_rows=config.runtime_rows,
             deterministic_order=deterministic_order,
@@ -2832,6 +2914,7 @@ def _package_prefill_down(
     logical_k: int,
     out_initialized: bool,
     weight_nt: bool | None = None,
+    owner_half: int | None,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
 
@@ -2872,6 +2955,7 @@ def _package_prefill_down(
         a_format=activation_format,
         out_initialized=out_initialized,
         weight_nt=weight_nt,
+        owner_half=owner_half,
         wide_tile=_stage2_wide_tile(
             routes.wide_tiles,
             routes.block_m,
@@ -3034,6 +3118,7 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
         out=None,
         fuse_scale=False,
         zero_out=False,
+        owner_rows=None,
     )
     return routes
 
@@ -3100,6 +3185,7 @@ def gluon_mxfp4_sorted_down_gfx950(
         activation_format="e2m1",
         logical_k=k,
         out_initialized=False,
+        owner_half=None,
     )
 
 
@@ -3412,6 +3498,7 @@ def _apply_precomputed_mxfp4(
     w2_weight: torch.Tensor,
     *,
     assume_concentrated_routes: bool,
+    split: SplitRoutePlan | None = None,
     w13_mx_scale: torch.Tensor,
     w2_mx_scale: torch.Tensor,
     expert_start: int,
@@ -3501,6 +3588,24 @@ def _apply_precomputed_mxfp4(
             torch.empty((0,), dtype=torch.int32, device=device),
         )
 
+    if split is not None and not (
+        not do_finalize
+        and (n_tokens, hidden_dim, num_experts, global_num_experts, top_k)
+        == (split.rows, 4096, 64, 256, 8)
+        and expert_start == split.rank * 64
+        and isinstance(hidden_states, tuple)
+        and input_dtype == out_dtype == torch.bfloat16
+        and topk_ids.dtype == torch.int32
+        and topk_ids.is_contiguous()
+        and topk_weights.dtype == torch.float32
+        and topk_weights.is_contiguous()
+        and (swiglu_alpha, swiglu_limit, swiglu_beta) == (1.0, 0.0, 0.0)
+        and hidden_states[1].shape == (4096, n_tokens // 32)
+        and hidden_states[1].stride() == (1, 4096)
+        and hidden_states[1].data_ptr() % 4 == 0
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        split = None
     shape = (hidden_dim, w13_raw.shape[2] // 2, num_experts, global_num_experts, top_k)
     packed_input = hidden_states if isinstance(hidden_states, tuple) else x_quantized
     prefer_wide = (
@@ -3551,6 +3656,7 @@ def _apply_precomputed_mxfp4(
         w13_weight,
         w2_weight,
         prefer_wide=prefer_wide,
+        split=split,
         w13_mx_scale=w13_mx_scale,
         w2_mx_scale=w2_mx_scale,
         top_k=int(top_k),
