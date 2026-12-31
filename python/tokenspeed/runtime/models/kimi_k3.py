@@ -4169,7 +4169,9 @@ class KimiLinearMoE(nn.Module):
                 routed_input, topk_ids, received_weights = self.moe_alltoall.dispatch(
                     routed_input, topk_ids, topk_weights.float(), max_tokens
                 )
-                topk_weights = received_weights.to(self.topk.topk_config.topk_weights_dtype)
+                topk_weights = received_weights.to(
+                    self.topk.topk_config.topk_weights_dtype
+                )
             else:
                 prequantized = isinstance(routed_input, tuple)
                 payloads = (
