@@ -70,7 +70,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=750, suite="runtime-8gpu", exclusive_group="process-groups")
+register_cuda_ci(est_time=900, suite="runtime-8gpu", exclusive_group="process-groups")
 
 HIDDEN, EXPERTS, TOP_K, INDEX_TOPK = 6144, 256, 8, 2048
 PAGE = 64
@@ -1189,7 +1189,8 @@ class _Startup:
         ones = [1] * bs
         self.prepare(ones, [0] * bs, torch.ones(bs, dtype=torch.int64))
         return ForwardContext(
-            attn_backend=None,
+            # Holds no token selection now, like a target that made none.
+            attn_backend=backend,
             token_to_kv_pool=None,
             bs=bs,
             num_extends=bs,
@@ -1301,7 +1302,9 @@ def _served_rounds(draft, cache: _Cache, tokens, hidden, accepted):
 
 @torch.no_grad()
 def _check_first_prompts(startup: _Startup, after_prompt) -> None:
-    """After the startup's rounds the first prompts compile nothing."""
+    """After the startup's rounds the draft steps behind the first prompts
+    compile nothing. The draft's pass over a prompt itself may: a server runs it
+    in a prefill graph and with the target's selection, which this test has not."""
     from tokenspeed_kernel.compile_monitor import (
         compile_stats,
         install_compile_monitor,
@@ -1312,15 +1315,27 @@ def _check_first_prompts(startup: _Startup, after_prompt) -> None:
 
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
 
+    runner = startup.drafter.draft_model_runner
+    run = runner.forward
+
+    def forward(ctx, *args, **kwargs):
+        if ctx.forward_mode.is_decode():
+            return run(ctx, *args, **kwargs)
+        reopen_startup(())
+        output = run(ctx, *args, **kwargs)
+        mark_serving()
+        return output
+
     install_compile_monitor(on_violation="warn")
     try:
         assert startup.drafter.warms_prompt_rounds
         ModelExecutor._warm_prompt_rounds(startup)
         assert compile_stats().startup_compiles > 0
         mark_serving()
-        for requests in startup.capture_bs:
-            after_prompt(requests)
-            assert compile_stats().serving_compiles == 0, requests
+        with patch.object(runner, "forward", forward):
+            for requests in startup.capture_bs:
+                after_prompt(requests)
+                assert compile_stats().serving_compiles == 0, requests
     finally:
         reopen_startup(())
         uninstall_compile_monitor()
