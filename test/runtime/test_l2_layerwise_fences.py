@@ -82,6 +82,7 @@ def host_cache(request, io_backend):
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
         cache_recipe,
     )
+    from tokenspeed.runtime.utils.launcher import HostPoolPinning
 
     class WriteBackOp:
         # A stream-ordered store of page ``src`` of each group to ``dst``.
@@ -292,6 +293,7 @@ def host_cache(request, io_backend):
         l2_tier=True,
         host_ratio=1.0,
         host_size_gb=0,
+        host_pool_pinning=HostPoolPinning.ALLOCATOR,
         snapshot_pool=RetractionPoolRequest(
             host_gb=0.0,
             ratio=0.0,

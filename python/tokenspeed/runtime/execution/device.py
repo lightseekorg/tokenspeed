@@ -2948,6 +2948,7 @@ def build_device_side(
             release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
             release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,
+            host_pool_pinning=server_args.host_pool_pinning,
             snapshot_pool=snapshot_pool,
             slot_state_exporters=executor.slot_state_exporters(),
             io_backend=server_args.kvstore_io_backend,

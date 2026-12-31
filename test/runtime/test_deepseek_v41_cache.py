@@ -2364,6 +2364,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
     from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
     from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
+    from tokenspeed.runtime.utils.launcher import HostPoolPinning
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -2390,6 +2391,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         l2_tier=True,
         host_ratio=1.0,
         host_size_gb=0,
+        host_pool_pinning=HostPoolPinning.ALLOCATOR,
         snapshot_pool=RetractionPoolRequest(
             host_gb=0.0,
             ratio=0.0,

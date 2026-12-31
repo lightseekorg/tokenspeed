@@ -162,7 +162,13 @@ Where an MI355X command sets the following settings, they mean the same:
   kernel's compaction cannot suspend the GPU queues to revalidate them (see
   [pinned-memory registration](../configuration/scheduler-memory.md#pinned-memory-registration)).
   The pool is about half the node's memory, so keep the sum of the GPUs'
-  `--kvstore-size` below it.
+  `--kvstore-size` below it: with the variable set, the default
+  `--host-pinned-memory auto` keeps that placement and checks nothing. To have
+  startup check the pools, replace the variable with
+  `--host-pinned-memory gtt`, which takes the same pool and stops startup when
+  the pools do not fit. Without the variable, `auto` takes GTT memory where
+  the Host pools fit in it and registers them where they do not, on hosts that
+  meet its conditions.
 
 ## All recipes
 

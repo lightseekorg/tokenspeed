@@ -1489,6 +1489,7 @@ def kimi_host_cache():
         HybridLinearAttnBackend,
     )
     from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
+    from tokenspeed.runtime.utils.launcher import HostPoolPinning
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -1527,6 +1528,7 @@ def kimi_host_cache():
         l2_tier=True,
         host_ratio=1.0,
         host_size_gb=0,
+        host_pool_pinning=HostPoolPinning.ALLOCATOR,
         snapshot_pool=RetractionPoolRequest(
             host_gb=0.0,
             ratio=0.0,

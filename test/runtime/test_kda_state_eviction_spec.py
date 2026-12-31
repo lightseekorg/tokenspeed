@@ -897,6 +897,7 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
     from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
     from tokenspeed.runtime.cache.transfer.ops import RestoreOp, SnapshotOp
     from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
+    from tokenspeed.runtime.utils.launcher import HostPoolPinning
 
     usable_pages = 16
     pool = _transfer_kda_pool(usable_pages, recurrent_dtype)
@@ -918,6 +919,7 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
         l2_tier=False,
         host_ratio=0,
         host_size_gb=0,
+        host_pool_pinning=HostPoolPinning.ALLOCATOR,
         snapshot_pool=RetractionPoolRequest(
             host_gb=0, ratio=1, max_retracted_requests=1, tail_lcm_blocks_per_request=0
         ),

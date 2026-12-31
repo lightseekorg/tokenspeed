@@ -57,6 +57,7 @@ from tokenspeed.runtime.multimodal.inputs import (  # noqa: E402
     Modality,
     MultimodalDataItem,
 )
+from tokenspeed.runtime.utils.env import envs  # noqa: E402
 
 HIDDEN = 8
 
@@ -657,6 +658,64 @@ def test_external_encoder_receive_budget(monkeypatch, mode, external, active, ex
     monkeypatch.setenv("TOKENSPEED_EPD_RECV_POOL_SLOTS", "2")
     monkeypatch.setenv("TOKENSPEED_EPD_RECV_POOL_SLOT_MB", "1")
     assert recv_pool.recv_pool_bytes(args, active) == expected
+
+
+@pytest.mark.parametrize("slots", [2, 0])
+@pytest.mark.parametrize(
+    "mode, external",
+    [
+        ("prefill", False),
+        ("null", True),
+        ("null", False),
+        ("decode", False),
+        ("encode", False),
+    ],
+)
+@pytest.mark.parametrize("transport", [None, "rdma", "http"])
+def test_receive_pools_on_host_matches_the_receive_pools(
+    monkeypatch, transport, mode, external, slots
+):
+    # The launcher reads it to choose how ROCm pins Host memory, before any
+    # rank builds its receive. A multimodal model's first stage builds the
+    # pools; the meta device stands in for the accelerator, which the pools
+    # leave only for Host memory.
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution.device import EncoderModelFacts
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    field = envs.TOKENSPEED_EPD_RVQ_TRANSPORT
+    if transport is None:
+        monkeypatch.delenv(field.name, raising=False)
+    else:
+        monkeypatch.setenv(field.name, transport)
+    monkeypatch.setenv("TOKENSPEED_EPD_RECV_POOL_SLOTS", str(slots))
+    monkeypatch.setenv("TOKENSPEED_EPD_RECV_POOL_SLOT_MB", "1")
+    # An aggregated receive over RDMA names its transfer library.
+    monkeypatch.setenv("TOKENSPEED_MOONCAKE_LIBRARY", "libtransfer_engine.so")
+    # Only the receive's arguments; no model loads here.
+    args = ServerArgs.__new__(ServerArgs)
+    args.disaggregation_mode = mode
+    args.enable_external_encoder = external
+    args.mapping = Mapping(rank=0, world_size=1)
+    facts = EncoderModelFacts(
+        device="meta", hidden=16, num_deepstack=0, dtype=torch.int32
+    )
+
+    receive = build_epd_receive(
+        args,
+        model_config=SimpleNamespace(is_multimodal_active=True),
+        encoder_model_facts=lambda: facts,
+        mapping=args.mapping,
+        attn_tp_rank=0,
+        attn_tp_size=1,
+        attn_tp_cpu_group=None,
+        pg_manager=None,
+    )
+
+    pools = receive.publisher._pools if receive is not None else None
+    assert recv_pool.receive_pools_on_host(mode, external) == (
+        pools is not None and pools.buffer.device.type == "cpu"
+    )
 
 
 def test_npu_receive_publishes_rows_before_releasing_slot():

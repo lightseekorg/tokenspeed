@@ -42,7 +42,10 @@ from collections.abc import Callable
 import psutil
 from tokenspeed_engine import BootstrapServer
 
+from tokenspeed.runtime.cache.embedding_cache import encoder_host_cache_enabled
+from tokenspeed.runtime.cache.l3.config import l3_registers_host_pool_over_rdma
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.configs.qwen4_exp_config import ple_offload_enabled
 from tokenspeed.runtime.engine.rust_host import (
     host_binary,
     rust_host_refusals,
@@ -54,6 +57,8 @@ from tokenspeed.runtime.engine.supervision import (
 from tokenspeed.runtime.engine.supervision import (
     supervise_schedulers as _supervise_schedulers,
 )
+from tokenspeed.runtime.epd.encode_host import encode_send_ring_on_host
+from tokenspeed.runtime.epd.recv_pool import receive_pools_on_host
 from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.relay import MetricsRelay
 from tokenspeed.runtime.metrics.service import metrics_service
@@ -68,6 +73,7 @@ from tokenspeed.runtime.utils import (
     set_ulimit,
 )
 from tokenspeed.runtime.utils.launcher import (
+    HostPoolPinning,
     interface_for_host,
     prepare_worker_start_context,
     set_pinned_allocator_default,
@@ -122,12 +128,14 @@ def _force_env(owner: str, key: str, value: str) -> None:
 
 
 def _set_envs_and_config(server_args: ServerArgs):
-    """Configure the launcher while preserving explicit CUDA allocator and loading choices."""
+    """Configure the launcher while preserving explicit CUDA loading choices.
+
+    The pinned Host allocator's default follows once the model's path
+    resolves (``_set_pinned_host_default``).
+    """
     # Set global environments
     if server_args.device == "cuda":
-        set_pinned_allocator_default()
         set_rocm_tool_registration_default()
-        warn_rocm_numa_balancing()
     os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
     if server_args.disable_symm_mem:
         os.environ.setdefault("NCCL_CUMEM_ENABLE", "0")
@@ -193,6 +201,43 @@ def _set_envs_and_config(server_args: ServerArgs):
 
     # Set mp start method
     mp.set_start_method("spawn", force=True)
+
+
+def _set_pinned_host_default(server_args: ServerArgs) -> HostPoolPinning:
+    """Default the ranks' pinned Host allocator from the large buffers they
+    pin whole (``set_pinned_allocator_default``), and warn when NUMA
+    balancing can move ROCm's pinned memory (``warn_rocm_numa_balancing``).
+
+    Call it once ``--model`` names what the ranks load (a ModelScope id is
+    downloaded first): ROCm's ``auto`` may read the model's config.
+
+    Returns:
+        How the ranks page-lock their Host pools.
+    """
+    pinning = set_pinned_allocator_default(
+        server_args.host_pinned_memory,
+        encoder_host_cache=encoder_host_cache_enabled(server_args.disaggregation_mode),
+        encode_send_ring=encode_send_ring_on_host(server_args.disaggregation_mode),
+        receive_pools=receive_pools_on_host(
+            server_args.disaggregation_mode, server_args.enable_external_encoder
+        ),
+        kv_offload=server_args.kv_offload_config is not None,
+        memory_saver=server_args.enable_memory_saver,
+        # Peer prefix sharing registers the Host pool for RDMA, as does a
+        # Mooncake L3 over RDMA; the Disk tier reads and writes it directly.
+        host_pool_external_dma=server_args.peer_prefix_port is not None
+        or server_args.disk_tier_paths is not None
+        or l3_registers_host_pool_over_rdma(
+            server_args.kvstore_storage_backend,
+            server_args.kvstore_storage_backend_extra_config,
+        ),
+        ple_offload=lambda: ple_offload_enabled(server_args),
+        node_headroom_bytes=server_args.mapping.nprocs_per_node
+        * server_args.kvstore_host_headroom_gib
+        * 1024**3,
+    )
+    warn_rocm_numa_balancing()
+    return pinning
 
 
 def _scheduler_ranks(server_args: ServerArgs) -> range:
@@ -410,6 +455,8 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
             server_args.model, server_args.tokenizer = prepare_model_and_tokenizer(
                 server_args.model, server_args.tokenizer
             )
+        if server_args.device == "cuda":
+            server_args.host_pool_pinning = _set_pinned_host_default(server_args)
 
         # Install before spawning so a signal in the launch window is not lost;
         # an unhandled SIGUSR1 would kill this supervisor without cleanup.

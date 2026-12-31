@@ -27,6 +27,7 @@ import logging
 import torch
 
 from tokenspeed.runtime.cache.l2.embedding import Embedding, HostEmbeddingStorage
+from tokenspeed.runtime.utils.env import envs
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,26 @@ def _cache_tensor(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.untyped_storage().nbytes() > tensor.nbytes:
         return tensor.clone()
     return tensor
+
+
+def encoder_host_cache_enabled(disaggregation_mode: str) -> bool:
+    """Whether a server's encode ranks keep a Host embedding cache, which each
+    pins whole at startup (``HostEmbeddingStorage``). ``EmbeddingStorage``
+    keeps one only behind a device cache.
+
+    Args:
+        disaggregation_mode: ``--disaggregation-mode``.
+
+    Returns:
+        True on an encode server whose device and Host embedding cache
+        budgets (``TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB`` and
+        ``TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB``) are both positive.
+    """
+    return (
+        disaggregation_mode == "encode"
+        and envs.TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB.get() > 0
+        and envs.TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB.get() > 0
+    )
 
 
 class EmbeddingStorage:
