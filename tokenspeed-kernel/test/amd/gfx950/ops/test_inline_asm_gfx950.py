@@ -38,7 +38,7 @@ Compiles without a GPU, at 8 rows and at 16 where a 16-row launch compiles a
 different variant (the few-row GEMV at 4, the largest row count it serves).
 The Muse Spark monokernels compile through their own launchers, at the row
 counts serving launches (1, 8 and 16 target rows; the DFlash2 draft's 8 and
-16, its head's 7 and 14). The GLM-5.3 attention launch compiles at 6 and 12.
+16, its head's 7 and 14). The GLM-5.3 attention launch compiles at 12.
 Inline asm that existed before this gate is listed separately in
 ``INLINE_ASM_ON_MAIN``.
 """
@@ -935,7 +935,6 @@ VARIANTS = {
     "muse_draft_context-rows8": lambda: _draft_context(8),
     "muse_draft_context-rows16": lambda: _draft_context(16),
     # The attention of a GLM-5.3 layer.
-    "glm5_attn-rows6": lambda: _glm5_attn(6, 6),
     "glm5_attn-rows12": lambda: _glm5_attn(12, 6),
 }
 

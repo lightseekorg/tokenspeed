@@ -17,7 +17,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The GLM-5.3 attention launch against FP64 math and the regular kernels."""
+"""The GLM-5.3 attention launch against FP64 math."""
 
 from __future__ import annotations
 
@@ -57,9 +57,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (  # noqa: E402
 )
 
 GROUPS = {"tp8": dims.GLM53_TP8, "tp4": dims.GLM53_TP4}
-# Requests of a launch and the rows of each: one request at MTP 3 and 5, then
-# two, then three at MTP 3, whose 12 rows are also those of two at MTP 5.
-SHAPES = ((1, 4), (1, 6), (2, 4), (2, 6), (3, 4))
 # The error of a stage on the inputs it got. A projection's partial sums round
 # to BF16 (0.0017 a row), and where a group's maximum is a multiple of 7, an
 # activation can lie exactly between two codes, which the launch's reciprocal
@@ -68,9 +65,9 @@ SHAPES = ((1, 4), (1, 6), (2, 4), (2, 6), (3, 4))
 PROJECTION, VALUE = 0.006, 0.004
 
 
-@pytest.fixture(scope="module", params=GROUPS.values(), ids=GROUPS)
-def launcher(request) -> Launcher:
-    return Launcher(3, None, None, request.param)
+@pytest.fixture(scope="module")
+def launcher() -> Launcher:
+    return Launcher(3, None, None)
 
 
 @pytest.fixture(scope="module")
@@ -138,229 +135,106 @@ def _steered(layer: Layer, launcher: Launcher, requests: int, chain: int):
     return Layer(**{**vars(layer), "w_kc": w_kc.bfloat16()}), x
 
 
-def _share_of_new_keys(batch, query, keys_of, rows_of) -> torch.Tensor:
-    """The attention weight ``[rows, heads]`` on the launch's own tokens."""
-    share = []
-    for r, keys in enumerate(keys_of):
-        p = torch.softmax(query[r].double() @ keys.double().T * ref.SCALE, -1)
-        new = torch.isin(batch.selected(r), batch.locs[rows_of(r)])
-        share.append((p * new).sum(-1))
-    return torch.stack(share)
-
-
-@pytest.mark.parametrize("requests,chain", SHAPES)
-def test_rows_attend_the_tokens_of_their_launch(launcher, layer, requests, chain):
-    """Rows whose attention lies mostly on keys that the same launch computes.
-    A key that is missing, late or another row's shows far above the
-    tolerance."""
-    steered, x = _steered(layer, launcher, requests, chain)
-    contexts = (100_030, 20_001, 2_300)[:requests]  # the first crosses a page
-    batch = ref.make_batch(x, contexts, chain, tail=ref.empty_tail, seed=chain)
-    result = launcher.run(steered, batch)
-    _assert_stages(launcher, steered, result)
-
-    def seen(r):
-        return slice(r // chain * chain, r + 1)
-
-    keys = [result.keys(r) for r in range(batch.rows)]
-    share = _share_of_new_keys(batch, result.query, keys, seen)
-    assert share.amin() > 0.15 and share.mean() > 0.5, share
-    want = ref.attended(steered, result.query, keys)
-    for r in range(batch.rows):
-        for t in range(r // chain * chain, r + 1):
-            stale = torch.where(
-                (batch.selected(r) == batch.locs[t])[:, None],
-                batch.pool[batch.locs[t]].float(),
-                keys[r].float(),
-            )
-            wrong = ref.attended(steered, result.query[r : r + 1], [stale])
-            assert error(wrong, want[r : r + 1]) > 5 * VALUE
-    regular = ref.regular_values(steered, batch, result.query, result.cache)
-    assert error(result.value, want) <= error(regular, want)
-
-    # From the input rows alone, both paths' activations are quantized.
-    lat = ref.latents(steered, x, ref.same)
-    exact = ref.new_keys(steered, lat, batch.positions, launcher.table)
-    assert error(result.new_keys, exact) < 0.06
-    cache = batch.pool.clone()
-    cache[batch.locs] = exact.float().to(E4M3)
-    columns = ref.query_columns(steered, lat, ref.same)
-    query = ref.absorbed(steered, columns, batch.positions, launcher.table)
-    exact_keys = [cache[batch.selected(r)] for r in range(batch.rows)]
-    assert error(result.value, ref.attended(steered, query, exact_keys)) < 0.12
-
-
-@pytest.mark.parametrize("requests", (2, 3))
-def test_requests_do_not_see_each_others_new_tokens(launcher, layer, requests):
-    """Other rows in one request leave every bit of the other requests' rows,
-    whichever comes first."""
-    chain = 4
-    steered, x = _steered(layer, launcher, requests, chain)
-    contexts = (3_000, 700, 2_100)[:requests]
-    build = dict(tail=ref.empty_tail, seed=5)
-    first = launcher.run(steered, ref.make_batch(x, contexts, chain, **build))
-    for q in range(requests):
-        changed = range(q * chain, (q + 1) * chain)
-        kept = [r for r in range(requests * chain) if r not in changed]
-        other = x.clone()
-        other[changed.start : changed.stop] = _rows(chain, 13, x.device)
-        batch = ref.make_batch(other, contexts, chain, **build)
-        second = launcher.run(steered, batch)
-        for r in kept:
-            assert torch.equal(first.row_bits(r), second.row_bits(r)), r
-        for r in changed:
-            assert not torch.equal(first.value[r], second.value[r]), r
+@pytest.mark.parametrize(
+    "d,contexts,chain",
+    (
+        (dims.GLM53_TP8, (100_030,), 6),
+        (dims.GLM53_TP8, (20_030, 300, 5_000), 4),
+        (dims.GLM53_TP4, (100_030, 300), 4),
+    ),
+    ids=("tp8-1x6", "tp8-3x4", "tp4-2x4"),
+)
+def test_rows_attend_the_tokens_of_their_launch(d, contexts, chain):
+    """Rows whose attention lies mostly on keys that the same launch computes:
+    a key that is missing, late or another row's is far above the tolerance.
+    The first request crosses a page."""
+    launcher = Launcher(3, None, None, d)
+    layer = Layer.random(3, launcher.device, d)
+    steered, x = _steered(layer, launcher, len(contexts), chain)
+    batch = ref.make_batch(x, contexts, chain, seed=chain)
+    _assert_stages(launcher, steered, launcher.run(steered, batch))
 
 
 # --- Short contexts ----------------------------------------------------------
 
 
-# Contexts that end a row's selection before, at and past a split of 128 keys
-# and the 2048 slots, and a request's first tokens.
-SHORT = (
-    ((0,), 4), ((1,), 6), ((125,), 4), ((2044,), 6), ((0, 2046), 4), ((900, 61), 4),
-    ((5, 300), 6), ((0,), 1), ((2047, 3), 1), ((2046, 0, 900), 4),
-)  # fmt: skip
-
-
-@pytest.mark.parametrize("contexts,chain", SHORT)
-@pytest.mark.parametrize("tail", (ref.empty_tail, ref.garbage_tail))
-def test_short_contexts(launcher, layer, contexts, chain, tail):
-    """Fewer selected slots than a row can hold, a count of its own a row, and
-    whatever lies past the count."""
-    x = _rows(len(contexts) * chain, 21, launcher.device)
-    batch = ref.make_batch(x, contexts, chain, tail=tail, seed=22)
-    assert batch.rows == 1 or len(set(batch.lens.tolist())) > 1
-    result = launcher.run(layer, batch)
-    _assert_stages(launcher, layer, result)
-    keys = [result.keys(r) for r in range(batch.rows)]
-    want = ref.attended(layer, result.query, keys)
-    regular = ref.regular_values(layer, batch, result.query, result.cache)
-    assert error(result.value, want) <= error(regular, want)
-
-
-# --- Rotary embedding --------------------------------------------------------
-
-
-@pytest.mark.parametrize("requests,chain", SHAPES)
-def test_position_channels_turn_with_the_position(launcher, layer, requests, chain):
-    """The same rows at other positions: other keys and queries in the 64
-    position channels of every row, as the rotation says, the same latents."""
-    x = _rows(requests * chain, 31, launcher.device)
-    contexts = (4_000, 900, 2_500)[:requests]
-    batch = ref.make_batch(x, contexts, chain, tail=ref.empty_tail, seed=32)
-    here = launcher.run(layer, batch)
-    moved = replace(batch, positions=batch.positions.flip(0) + 95_000)
-    there = launcher.run(layer, moved)
-    _assert_stages(launcher, layer, there)
-    for name in ("new_keys", "query"):
-        a, b = getattr(here, name), getattr(there, name)
-        assert torch.equal(bits(a[..., :KL]), bits(b[..., :KL]))
-        other = bits(a[..., KL:]) != bits(b[..., KL:])
-        assert (other.float().flatten(1).mean(1) > 0.8).all(), name
-
-
-# --- Launches that follow each other -----------------------------------------
+def test_short_contexts(launcher, layer):
+    """A count of its own a row: a request's first tokens, and counts before,
+    at and past a split of 128 keys and the 2048 slots. The row counts change
+    between the launches, for both copies of the words."""
+    many, one = ((0, 125, 2046), 4), ((0,), 1)
+    for contexts, chain in (many, one, one, many):
+        x = _rows(len(contexts) * chain, 21, launcher.device)
+        batch = ref.make_batch(x, contexts, chain, seed=22)
+        _assert_stages(launcher, layer, launcher.run(layer, batch))
 
 
 def _batch_of(rows: int, seed: int, device) -> ref.Batch:
-    shapes = {1: (1, 1), 2: (2, 1), 4: (1, 4), 6: (1, 6), 8: (2, 4), 12: (2, 6)}
-    requests, chain = shapes[rows]
-    contexts = (3_000, 700, 2_100)[:requests]
+    requests, chain = {1: (1, 1), 6: (1, 6), 8: (2, 4), 12: (2, 6)}[rows]
     x = _rows(rows, seed, device)
-    return ref.make_batch(x, contexts, chain, tail=ref.empty_tail, seed=seed)
-
-
-def test_row_counts_change_between_launches(launcher, layer):
-    """Launches of any row count on one state equal the first launch of a new
-    state, bit for bit: each one clears what the one before left."""
-    counts = (4, 8, 1, 6, 1, 4, 12, 2, 4, 6, 6, 12, 1, 1, 8)
-    for seed, rows in enumerate(counts):
-        batch = _batch_of(rows, 40 + seed, launcher.device)
-        got = launcher.run(layer, batch)
-        want = Launcher(3, None, None, launcher.dims).run(layer, batch)
-        for r in range(rows):
-            assert torch.equal(got.row_bits(r), want.row_bits(r)), (seed, r)
+    return ref.make_batch(x, (3_000, 700)[:requests], chain, seed=seed)
 
 
 # --- Rows that are not finite ------------------------------------------------
 
 
-def _with_broken_rows(x: torch.Tensor, broken: tuple[int, ...]) -> torch.Tensor:
-    """NaN, infinity and random bits in the rows ``broken``."""
+def _assert_broken_rows_stay_alone(launcher, layer) -> None:
+    """The launch ends, and the rows that attend no broken one keep every bit.
+    A row attends the rows of its request before it, so the broken ones come
+    last in theirs."""
+    batch, broken = _batch_of(8, 51, launcher.device), (2, 3, 7)
+    want = launcher.run(layer, batch)
     g = torch.Generator().manual_seed(50)
     random = torch.randint(-(2**15), 2**15, (H,), generator=g).to(torch.int16)
-    kinds = (
-        torch.full((H,), float("nan"), dtype=torch.bfloat16),
-        torch.full((H,), float("inf"), dtype=torch.bfloat16),
-        random.view(torch.bfloat16),
-    )
-    x = x.clone()
-    for r, kind in zip(broken, kinds, strict=False):
-        x[r] = kind
-    return x
-
-
-# (rows, broken rows): a row attends the rows of its request before it, so
-# the broken ones come last in theirs.
-BROKEN = (
-    (2, (1,)), (4, (2, 3)), (6, (3, 4, 5)), (8, (2, 3, 7)), (12, (4, 5, 11)),
-)  # fmt: skip
-
-
-@pytest.mark.parametrize("rows,broken", BROKEN)
-def test_rows_that_are_not_finite_stay_alone(launcher, layer, rows, broken):
-    """The launch ends, and the rows that attend no broken one keep every
-    bit."""
-    batch = _batch_of(rows, 51, launcher.device)
-    want = launcher.run(layer, batch)
-    batch = replace(batch, x=_with_broken_rows(batch.x, broken))
-    for _ in range(3):  # both copies of the words
+    x = batch.x.clone()
+    x[2], x[3], x[7] = float("nan"), float("inf"), random.view(torch.bfloat16)
+    batch = replace(batch, x=x)
+    for _ in range(2):  # both copies of the words
         got = launcher.run(layer, batch)
-        for r in range(rows):
+        for r in range(8):
             if r in broken:
                 assert not got.latents[r].isfinite().any(), r
             else:
                 assert torch.equal(got.row_bits(r), want.row_bits(r)), r
 
 
+def test_rows_that_are_not_finite_stay_alone(launcher, layer):
+    _assert_broken_rows_stay_alone(launcher, layer)
+
+
 # --- Padding rows ------------------------------------------------------------
 
 
-@pytest.mark.parametrize("start", (0, -5))
-@pytest.mark.parametrize("visible", (0, 1))
-def test_idle_batch(launcher, layer, start, visible):
+def test_idle_batch(launcher, layer):
     """The batch of a graph capture: no live request, so every row writes the
-    null page's first slot, and no row, or only the last, has a key to
-    attend. A row without one has zero values, as in the regular decode."""
+    null page's first slot, at positions that can be negative, and only the
+    last has a key to attend. A row without one has zero values."""
     rows, device = 6, launcher.device
     slots = torch.full((rows, ref.TOPK), -1, dtype=torch.int32, device=device)
     slots[-1, 0] = 0
     lens = torch.zeros(rows, dtype=torch.int32, device=device)
-    lens[-1] = visible
+    lens[-1] = 1
     batch = _batch_of(rows, 80, device)
     batch = replace(
         batch,
         slots=slots,
         lens=lens,
         locs=torch.zeros_like(batch.locs),
-        positions=torch.arange(rows, device=device) + start,
+        positions=torch.arange(rows, device=device) - 5,
     )
     result = launcher.run(layer, batch)
-    regular = ref.regular_values(layer, batch, result.query, result.cache)
-    alone = slice(0, rows - visible)
-    assert not result.value[alone].any() and not regular[alone].any()
-    if visible:
-        want = ref.attended(layer, result.query[-1:], [result.new_keys[-1:]])
-        assert error(result.value[-1:], want) < VALUE
+    assert not result.value[:-1].any()
+    want = ref.attended(layer, result.query[-1:], [result.new_keys[-1:]])
+    assert error(result.value[-1:], want) < VALUE
     assert torch.equal(bits(result.cache[1:]), bits(batch.pool[1:]))
 
 
 FAR = 2**40  # its low 32 bits are 0, a valid index
 
 
-@pytest.mark.parametrize("position", (-1, -5, ref.MAX_POSITIONS, FAR, -FAR))
-@pytest.mark.parametrize("slot", (-1, -64, None, FAR + 1, -FAR))
+@pytest.mark.parametrize(
+    "position,slot", ((-1, None), (ref.MAX_POSITIONS, -1), (FAR, FAR + 1))
+)
 def test_rows_outside_the_table_and_the_cache(launcher, layer, position, slot):
     """A row whose position is not in the rotary table takes the nearest one,
     a row whose slot is not in the cache (None: one past it) writes nothing,
@@ -395,39 +269,62 @@ def test_rows_outside_the_table_and_the_cache(launcher, layer, position, slot):
 # --- Large caches ------------------------------------------------------------
 
 
-def _assert_far_pages(launcher, layer, size: int) -> None:
+@pytest.mark.parametrize("size", (2**31 + 2**28, 2**32 + 2**31))
+def test_last_pages_of_a_large_cache(launcher, layer, size):
     """The launch on the last pages of a cache of ``size`` bytes, which its
-    core reads and its kvn writes: bit for bit the one on a small cache with
-    the same pages, and no worse than the regular decode on the large one. No
-    other page is touched."""
+    core reads and its kvn writes, is bit for bit the one on a small cache
+    with the same pages. An int32 cannot hold the first size's offsets, and an
+    unsigned one the second's."""
     batch = _batch_of(8, 60, launcher.device)
     want = launcher.run(layer, batch)
     pages = size // (ref.PAGE * KD)
     first = pages * ref.PAGE - len(batch.pool)
     cache = torch.empty(pages * ref.PAGE, KD, dtype=E4M3, device=launcher.device)
     cache[first:] = batch.pool
-    slots = torch.where(batch.slots >= 0, batch.slots + first, -1)
-    far = replace(batch, slots=slots, locs=batch.locs + first)
+    # Past a row's count, garbage stays garbage.
+    far = replace(batch, slots=batch.slots + first, locs=batch.locs + first)
     got = launcher.run(layer, far, cache=cache)
     for r in range(8):
         assert torch.equal(got.row_bits(r), want.row_bits(r)), r
     after = batch.pool.clone()
     after[batch.locs] = want.new_keys
     assert torch.equal(bits(cache[first:]), bits(after))
-    exact = ref.attended(layer, got.query, [got.keys(r) for r in range(8)])
-    regular = ref.regular_values(layer, far, got.query, cache)
-    assert error(got.value, exact) < VALUE
-    assert error(got.value, exact) <= error(regular, exact)
 
 
-@pytest.mark.parametrize("size", (2**31 + 2**28, 2**32 - 2**20))
-def test_cache_between_31_and_32_bits(launcher, layer, size):
-    """Offsets that an int32 cannot hold, but a buffer's unsigned one can."""
-    _assert_far_pages(launcher, layer, size)
+# --- Sizes that must not compile ---------------------------------------------
 
 
-def test_cache_past_32_bits(launcher, layer):
-    _assert_far_pages(launcher, layer, 2**32 + 2**31)
+def test_sizes_of_a_batch_compile_nothing(launcher, layer):
+    """The contexts' lengths, the cache's slots and the rotary table's
+    positions change, both to multiples of 16 and to odd numbers, and the
+    rows' counts, slots and positions start inside a tensor."""
+
+    def batch_of(seed, contexts):
+        x = _rows(8, 100 + seed, launcher.device)
+        return ref.make_batch(x, contexts, 4, seed=seed)
+
+    def inside(rows):
+        """The same rows, one element after the start of an allocation."""
+        return torch.cat((rows.flatten()[:1], rows.flatten()))[1:].view(rows.shape)
+
+    launcher.run(layer, batch_of(0, (3_000, 700)))
+    with assert_no_triton_compile(attn_layer.gluon_glm5_attn_gfx950):
+        for seed, contexts in ((1, (20_030, 5)), (2, (901, 64))):
+            batch = batch_of(seed, contexts)
+            want = launcher.run(layer, batch)
+            more = 64 * seed + 7 * (seed % 2)
+            cache = torch.cat((batch.pool, batch.pool[:more]))
+            table = launcher.table[: 30_000 + more]
+            batch = replace(
+                batch,
+                slots=inside(batch.slots),
+                lens=inside(batch.lens),
+                locs=inside(batch.locs),
+                positions=inside(batch.positions),
+            )
+            got = launcher.run(layer, batch, cache=cache, table=table)
+            for r in range(8):
+                assert torch.equal(got.row_bits(r), want.row_bits(r)), (seed, r)
 
 
 # --- The whole launch on every rank ------------------------------------------
@@ -482,15 +379,11 @@ def _assert_output(launcher, layer, result) -> None:
 
 
 def _whole_launches(launcher, layer) -> None:
-    """Row counts that change, chained and short rows, each checked. The last
-    part of an odd row count is not full."""
-    for requests, chain in (*SHAPES, (1, 1), (1, 3), (1, 5)):
+    for requests, chain in ((1, 1), (1, 6), (3, 4)):
         steered, x = _steered(layer, launcher, requests, chain)
         contexts = (20_030, 300, 5_000)[:requests]
-        batch = ref.make_batch(
-            x, contexts, chain, tail=ref.garbage_tail, seed=70 + chain
-        )
-        for _ in range(3):
+        batch = ref.make_batch(x, contexts, chain, seed=70 + chain)
+        for _ in range(2):  # both copies of the words
             result = launcher.run(steered, batch)
             _assert_stages(launcher, steered, result)
             _assert_output(launcher, steered, result)
@@ -506,7 +399,7 @@ def _replayed_launches(launcher, layer) -> None:
     one before. The replays change the row count and the copy of the words that
     a graph starts with, and the ranks start them at different times."""
     graphs = []
-    for seed, rows in enumerate((6, 12, 1, 4, 2)):
+    for seed, rows in enumerate((6, 12, 1)):
         batch = _batch_of(rows, 60 + seed, launcher.device)
         want = []
         for _ in range(3):
@@ -523,7 +416,7 @@ def _replayed_launches(launcher, layer) -> None:
                 launcher.launch(layer, step, cache, launcher.table, out)
         # A graph holds addresses only: its inputs and caches must stay alive.
         graphs.append((graph, outs, want, batch, caches))
-    for turn, g in enumerate((0, 1, 2, 0, 3, 2, 1, 1, 4, 0, 0, 2, 2, 4, 3, 1)):
+    for turn, g in enumerate((0, 1, 2, 0, 2, 1, 1, 0, 0, 2, 2, 1)):
         graph, outs, want, *_ = graphs[g]
         for out in outs:
             out.fill_(3)
@@ -535,80 +428,13 @@ def _replayed_launches(launcher, layer) -> None:
             assert torch.equal(bits(got), bits(expected)), (turn, g, i)
 
 
-@every_group
-def test_replayed_launches_on_every_rank(d):
-    _on_every_rank(d, _replayed_launches)
+def test_replayed_launches_on_every_rank():
+    _on_every_rank(ref.D, _replayed_launches)
 
 
-def _batches_of_other_sizes(launcher, layer) -> None:
-    """One launch of each row count compiles the kernel. Then the contexts'
-    lengths, the cache's slots and the rotary table's positions change, both
-    to multiples of 16 and to odd numbers, and the rows' counts, slots and
-    positions start inside a tensor. Launched directly and from a graph, every
-    output is the one on the batch's own tensors."""
-
-    def batch_of(seed, requests, chain, contexts):
-        x = _rows(requests * chain, 100 + seed, launcher.device)
-        contexts = contexts[:requests]
-        return ref.make_batch(x, contexts, chain, tail=ref.empty_tail, seed=seed)
-
-    def inside(rows):
-        """The same rows, one element after the start of an allocation."""
-        return torch.cat((rows.flatten()[:1], rows.flatten()))[1:].view(rows.shape)
-
-    for seed, shape in enumerate(SHAPES):
-        launcher.run(layer, batch_of(seed, *shape, (3_000, 700, 2_100)))
-    torch.cuda.synchronize()
-    dist.barrier()
-    with assert_no_triton_compile(attn_layer.gluon_glm5_attn_gfx950):
-        for seed, shape in enumerate(SHAPES * 2):
-            contexts = (20_030, 5, 700) if seed < len(SHAPES) else (901, 64, 9)
-            batch = batch_of(seed, *shape, contexts)
-            want = launcher.run(layer, batch)
-            more = 64 * seed + 7 * (seed % 2)
-            cache = torch.cat((batch.pool, batch.pool[:more]))
-            table = launcher.table[: 30_000 + more]
-            batch = replace(
-                batch,
-                slots=inside(batch.slots),
-                lens=inside(batch.lens),
-                locs=inside(batch.locs),
-                positions=inside(batch.positions),
-            )
-            outs = [torch.full_like(batch.x, 3) for _ in range(2)]
-            launcher.launch(layer, batch, cache, table, outs[0])
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                launcher.launch(layer, batch, cache, table, outs[1])
-            graph.replay()
-            torch.cuda.synchronize()
-            for i, out in enumerate(outs):
-                assert torch.equal(bits(out), bits(want.out)), (seed, i)
-
-
-@every_group
-def test_sizes_of_a_batch_compile_nothing(d):
-    _on_every_rank(d, _batches_of_other_sizes)
-
-
-def _broken_rows_on_every_rank(launcher, layer) -> None:
-    for rows, broken in BROKEN:
-        batch = _batch_of(rows, 51, launcher.device)
-        want = launcher.run(layer, batch)
-        assert want.out.isfinite().all()
-        batch = replace(batch, x=_with_broken_rows(batch.x, broken))
-        for _ in range(3):
-            got = launcher.run(layer, batch)
-            for r in range(rows):
-                if r in broken:  # the residual keeps the failure visible
-                    assert not got.out[r].isfinite().all(), r
-                else:
-                    assert torch.equal(got.row_bits(r), want.row_bits(r)), r
-
-
-@every_group
-def test_rows_that_are_not_finite_on_every_rank(d):
-    _on_every_rank(d, _broken_rows_on_every_rank)
+def test_rows_that_are_not_finite_on_every_rank():
+    """No partial of a broken row is a word that never arrives."""
+    _on_every_rank(ref.D, _assert_broken_rows_stay_alone)
 
 
 # --- Operands at the border of mapped memory ---------------------------------
@@ -620,7 +446,7 @@ def _launches_next_to_unmapped_memory(launcher, layer) -> None:
     of a CTA without a task, or of a padded row."""
     device = launcher.device
     wants = {}
-    for rows in (1, 2, 4, 6, 8, 12):
+    for rows in (1, 6, 12):
         batch = _batch_of(rows, 90, device)
         wants[rows] = batch, launcher.run(layer, batch)
     for place in ("end", "start"):

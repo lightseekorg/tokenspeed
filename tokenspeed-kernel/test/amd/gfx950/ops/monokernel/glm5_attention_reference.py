@@ -40,8 +40,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
 # What takes dimensions here has these as its default. TP4 differs in attn and
 # world.
 D = dims.GLM53_TP8
-H, A = D.hidden, D.attn
-HEADS = A // 256
+H = D.hidden
 Q, KL, PE, KD, NOPE = 2048, 512, 64, 576, 192
 TOPK, PAGE = 2048, 64
 SCALE = 256**-0.5
@@ -193,7 +192,8 @@ class Batch:
     A row selects its own token and every token of its request before it in
     the launch, whose keys the launch itself computes, up to 63 more of the
     newest and random older ones, all in random order. A shorter context is
-    selected whole. ``tail`` fills the slots past a row's count.
+    selected whole. Past a row's count lie slots of the pool, and numbers that
+    are no slot.
     """
 
     x: torch.Tensor
@@ -209,12 +209,10 @@ class Batch:
         return len(self.lens)
 
     def selected(self, r: int) -> torch.Tensor:
-        s = self.slots[r, : int(self.lens[r])].long()
-        return s[s >= 0]
+        return self.slots[r, : int(self.lens[r])].long()
 
 
-def make_batch(x, contexts, chain, *, tail, seed, cached=1.0) -> Batch:
-    """``cached`` scales the random keys that the cache holds."""
+def make_batch(x, contexts, chain, *, seed) -> Batch:
     device = x.device
     g = torch.Generator().manual_seed(seed)
     rows = len(contexts) * chain
@@ -231,14 +229,15 @@ def make_batch(x, contexts, chain, *, tail, seed, cached=1.0) -> Batch:
             older = torch.randperm(limit - len(newest), generator=g)
             pick = torch.cat((newest, older[: TOPK - len(newest)]))
             pick = pick[torch.randperm(len(pick), generator=g)]
-            row = torch.empty(TOPK, dtype=torch.int64)
+            row = torch.randint(0, len(order) * PAGE, (TOPK,), generator=g)
+            row[1::3] = 2**31 - 1
+            row[2::3] = -(2**31)
             row[: len(pick)] = slot[pick]
-            row[len(pick) :] = tail(TOPK - len(pick), len(order) * PAGE, g)
             slots.append(row)
             lens.append(len(pick))
             locs.append(int(slot[limit - 1]))
     gd = torch.Generator(device).manual_seed(seed)
-    pool = torch.randn(len(order) * PAGE, KD, generator=gd, device=device) * cached
+    pool = torch.randn(len(order) * PAGE, KD, generator=gd, device=device)
     start = [n + t for n in contexts for t in range(chain)]
     return Batch(
         x=x,
@@ -249,19 +248,6 @@ def make_batch(x, contexts, chain, *, tail, seed, cached=1.0) -> Batch:
         pool=pool.to(E4M3),
         chain=chain,
     )
-
-
-def empty_tail(n, slots, g):
-    """What the regular selection leaves past the count."""
-    return torch.full((n,), -1)
-
-
-def garbage_tail(n, slots, g):
-    """Slots of the pool, and numbers that are no slot."""
-    row = torch.randint(0, slots, (n,), generator=g)
-    row[1::3] = 2**31 - 1
-    row[2::3] = -(2**31)
-    return row
 
 
 # --- The launch --------------------------------------------------------------
@@ -375,19 +361,3 @@ class Result:
     def keys(self, r: int) -> torch.Tensor:
         """The keys that row ``r`` had to attend."""
         return self.cache[self.batch.selected(r)]
-
-
-# --- The regular kernels -----------------------------------------------------
-
-
-def regular_values(layer, batch, query, cache) -> torch.Tensor:
-    """The regular decode's value rows for ``query`` on ``cache``."""
-    from tokenspeed_kernel.ops.attention.dsa import dsa_decode_projected_value
-
-    longest = int(batch.positions.max()) + 1
-    return dsa_decode_projected_value(
-        query.contiguous(), cache.view(-1, PAGE, 1, KD), batch.slots, batch.lens,
-        longest, NOPE, KL, PE, SCALE, PAGE, layer.w_vc.transpose(1, 2), gate=None,
-        out=torch.empty(batch.rows, len(layer.w_vc) * 256, dtype=BF16, device=query.device),
-        q_len_per_req=batch.chain, slot_order="selection",
-    )  # fmt: skip

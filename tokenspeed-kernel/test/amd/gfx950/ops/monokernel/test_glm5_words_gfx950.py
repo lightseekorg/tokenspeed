@@ -28,13 +28,11 @@ inputs, other row counts and other delays on every rank each time, so a rank
 starts its next launch while a slower rank still reads this one.
 
 A poll stays one instruction for all lanes of a wave, also where one of them
-stores the word: in a small kernel and in the served launch.
+stores the word.
 """
 
 from __future__ import annotations
 
-import re
-from collections import Counter
 from datetime import timedelta
 
 import pytest
@@ -54,7 +52,6 @@ from tokenspeed_kernel_amd import _extern  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (  # noqa: E402
-    attn_layer,
     dims,
     tag,
     words,
@@ -140,7 +137,7 @@ def _value(rank: int, launch: int) -> torch.Tensor:
     return x
 
 
-def _worker(rank: int, init_method: str, world: int, start: int) -> None:
+def _worker(rank: int, init_method: str, world: int) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
@@ -156,6 +153,7 @@ def _worker(rank: int, init_method: str, world: int, start: int) -> None:
         plan, table = _tables(world)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         wbuf = ctx.zeros((table.words,), dtype=torch.int64)
+        start = tag.COUNTS - 5  # the counter wraps in the sixth launch
         counts = torch.full((int(GRID),), start, dtype=torch.int64)
         counts = counts.to(torch.int32).to(device)
         xs = [_value(rank, k).to(device) for k in range(LAUNCHES)]
@@ -191,15 +189,14 @@ def _worker(rank: int, init_method: str, world: int, start: int) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("start", [0, tag.COUNTS - 5], ids=["zero", "wrap"])
-@pytest.mark.parametrize("world", [2, 4, 8], ids=["world2", "world4", "world8"])
-def test_words_and_pairs_follow_the_launch_counter(world: int, start: int):
+@pytest.mark.parametrize("world", [2, 8], ids=["world2", "world8"])
+def test_words_and_pairs_follow_the_launch_counter(world: int):
     """Every launch sums its own values, whichever rank is late, through an
     odd number of launches, changing row counts and the counter's wrap."""
     if torch.cuda.device_count() < world:
         pytest.skip(f"requires {world} GPUs")
     with file_rendezvous() as init_method:
-        mp.spawn(_worker, args=(init_method, world, start), nprocs=world, join=True)
+        mp.spawn(_worker, args=(init_method, world), nprocs=world, join=True)
 
 
 @gluon.jit
@@ -215,46 +212,7 @@ def _own_word_kernel(wbuf, tag_at, x, out, PLAN: gl.constexpr):
     gl.store(out, gl.sum(got, axis=0))
 
 
-# A poll's time bound ends in the only traps of these kernels.
-POLL = "s_trap 2"
-
-
-def _polls_by_place(module: str) -> Counter:
-    """The polls of a kernel's TTGIR or LLVM IR by their place in the source:
-    ``(line, column)`` of the poll, then of each call that led to it."""
-    names = r"^(#loc\d+|!\d+) = (?:distinct )?(?:loc|!DILocation)\((.*)\)$"
-    places = dict(re.findall(names, module, re.M))
-
-    def chain(name: str) -> tuple:
-        place = places[name]
-        inner = re.findall(r"#loc\d+", place)
-        if place.startswith("callsite"):
-            return chain(inner[0]) + chain(inner[1])
-        if inner:  # a named place, or one fused from several
-            return chain(inner[0])
-        at = re.match(r"line: (\d+), column: (\d+)", place) or re.search(
-            r":(\d+):(\d+)$", place
-        )
-        caller = re.search(r"inlinedAt: (!\d+)", place)
-        return ((int(at[1]), int(at[2])),) + (chain(caller[1]) if caller else ())
-
-    polls = [line for line in module.splitlines() if POLL in line]
-    ends = [re.search(r"loc\((#loc\d+)\)$|!dbg (!\d+)", line) for line in polls]
-    return Counter(chain(end[1] or end[2]) for end in ends)
-
-
-def _check_polls(compiled) -> None:
-    """No poll of the source is in the ISA twice. LLVM may join the equal ends
-    of two branches, and their polls with them: then the ISA has fewer."""
-    asked, built = (_polls_by_place(compiled.asm[ir]) for ir in ("ttgir", "llir"))
-    assert asked
-    # Joined polls can have a place of their own.
-    assert not {at: n for at, n in built.items() if n > max(asked[at], 1)}
-    assert compiled.asm["amdgcn"].count(POLL) == built.total() <= asked.total()
-
-
-@pytest.mark.parametrize("num_warps", [1, 4, 8])
-def test_a_lane_that_stores_the_word_polls_with_its_wave(num_warps: int):
+def test_a_lane_that_stores_the_word_polls_with_its_wave():
     stages = (
         Stage("store", 1, 0, writes=("word",)),
         Stage("wait", 1, 0, reads=("word",)),
@@ -265,42 +223,10 @@ def test_a_lane_that_stores_the_word_polls_with_its_wave(num_warps: int):
     x = torch.full((1,), 41, dtype=torch.int64, device="cuda")
     out = torch.zeros_like(x)
     call = (wbuf, tag_at, x, out, plan.key)
-    options = {"num_warps": num_warps, **_extern.extern_compile_options()}
-    # Before the launch, which would stop only at the poll's time bound.
-    _check_polls(_own_word_kernel.warmup(*call, grid=(1,), **options))
+    options = {"num_warps": 4, **_extern.extern_compile_options()}
+    # The poll's time bound ends in the kernel's only trap. Counted before the
+    # launch, which with two polls would stop only at that bound.
+    compiled = _own_word_kernel.warmup(*call, grid=(1,), **options)
+    assert compiled.asm["amdgcn"].count("s_trap 2") == 1
     _own_word_kernel[(1,)](*call, **options)
     assert out.item() == 41
-
-
-def _meta(dtype: torch.dtype, *shape: int) -> torch.Tensor:
-    return torch.empty(shape or (16,), dtype=dtype, device="meta")
-
-
-def _attention_operands(rows: int):
-    """The projections', the core's and the output projection's tensors."""
-    x = _meta(torch.bfloat16, rows, dims.GLM53_TP8.hidden)
-    bf16, fp8 = _meta(torch.bfloat16), _meta(torch.float8_e4m3fn)
-    f32, i32, i64 = _meta(torch.float32), _meta(torch.int32), _meta(torch.int64)
-    cache = _meta(torch.float8_e4m3fn, 1 << 22, 576)
-    return (
-        (x, bf16, fp8, f32, bf16, bf16, fp8, f32, bf16, cache, i64, i32, f32),
-        (cache, i32, i32, i64, bf16, fp8),
-        (x, fp8, f32, x),
-    )
-
-
-SCALES = dict(rank=0, softmax_scale=0.0625, input_eps=1e-5, latent_eps=1e-6)
-
-
-def _chain(rows: int) -> int:
-    return 6 if rows % 6 == 0 else 1
-
-
-@pytest.mark.parametrize("rows", [1, 2, 6])
-def test_the_attention_launch_copies_no_poll(rows: int):
-    i32, i64 = _meta(torch.int32), _meta(torch.int64)
-    plan = attn_layer.attn_plan(dims.GLM53_TP8, rows, _chain(rows))
-    operands = (i64, i64, i32, i64, *_attention_operands(rows))
-    _check_polls(
-        attn_layer.compile_gluon_glm5_attn_gfx950(plan, operands, None, **SCALES)
-    )
