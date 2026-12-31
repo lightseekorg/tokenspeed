@@ -58,6 +58,23 @@ if TYPE_CHECKING:
 logger = get_colorful_logger(__name__)
 
 
+def is_uniform_decode(
+    bs: int, num_extends: int, input_lengths, total_tokens: int
+) -> bool:
+    """Whether all rows belong to a single fixed-width decode batch."""
+    return (
+        num_extends == 0
+        and bs > 0
+        and total_tokens == bs * input_lengths[0]
+        and all(length == input_lengths[0] for length in input_lengths)
+    )
+
+
+def has_decode_override(decode_input_ids) -> bool:
+    """The scheduler marks rows without explicit input tokens with -1."""
+    return decode_input_ids is not None and any(x != -1 for x in decode_input_ids)
+
+
 class InputBuffers:
     """
     ForwardContext tensor data source, read-only after fill. Holds only
@@ -455,6 +472,11 @@ class InputBuffers:
         self._padded_decode_state = None
         self._steady_row_slots_key = None
 
+    def can_gather_decode_ids(self, grammar_backend: str, capturable_grammar) -> bool:
+        return self.ngram_previous_tokens_buf is None and (
+            grammar_backend == "none" or capturable_grammar is not None
+        )
+
     def invalidate_steady_row_slots(self) -> None:
         """Force the next decode step to re-upload ``_row_slots``."""
         self._steady_row_slots_key = None
@@ -478,8 +500,9 @@ class InputBuffers:
         if (
             not self.positions_buf.is_cuda
             or (self._dirty_mrope_tokens != 0 and not in_graph_mrope)
-            or self._steady_row_slots_key
-            != (req_pool_indices_host, execution_slots_host)
+            or not self.steady_row_slots_match(
+                req_pool_indices_host, execution_slots_host
+            )
         ):
             return False
         self.req_pool_indices_host = req_pool_indices_host
@@ -618,7 +641,7 @@ class InputBuffers:
         # CPU-side fast path: when the scheduler always emits a decode_input_ids
         # list (even though every entry is -1, meaning "no override").
         decode_input_ids = forward_op.decode_input_ids
-        if decode_input_ids is not None and all(x == -1 for x in decode_input_ids):
+        if not has_decode_override(decode_input_ids):
             decode_input_ids = None
         execution_slots = forward_op.execution_slots
         fresh_execution_slots = list(
@@ -626,12 +649,9 @@ class InputBuffers:
         )
         packed_extend = num_extends > 0 and stages_packed_prefill_inputs(self.device)
         uniform_pure_decode = (
-            num_extends == 0
-            and batch_size > 0
-            and last_token_rows is None
+            last_token_rows is None
             and not runtime_states.has_request_token_history
-            and total_tokens == batch_size * input_lengths[0]
-            and all(length == input_lengths[0] for length in input_lengths)
+            and is_uniform_decode(batch_size, num_extends, input_lengths, total_tokens)
         )
         if not packed_extend:
             if uniform_pure_decode:
@@ -640,8 +660,9 @@ class InputBuffers:
                     skip_row_slots_upload
                     and self.positions_buf.is_cuda
                     and not fresh_execution_slots
-                    and self._steady_row_slots_key
-                    == (self.req_pool_indices_host, execution_slots_tuple)
+                    and self.steady_row_slots_match(
+                        self.req_pool_indices_host, execution_slots_tuple
+                    )
                 )
                 if can_skip_row_slots:
                     self._fresh_execution_slots = self._row_slots[0, :0]

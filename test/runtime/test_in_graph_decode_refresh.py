@@ -54,7 +54,11 @@ from tokenspeed.runtime.execution.cache_loc_kernel import (  # noqa: E402
     gather_decode_input_ids_kernel,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
-from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
+from tokenspeed.runtime.execution.input_buffer import (  # noqa: E402
+    InputBuffers,
+    has_decode_override,
+    is_uniform_decode,
+)
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (  # noqa: E402
     CacheBatchMetadata,
@@ -74,6 +78,17 @@ class _NonCopyOnlyLeaf(_StubLeaf):
     def decode_buffer_targets(self, bs: int):
         del bs
         return None
+
+
+def test_uniform_decode_and_explicit_token_handoff():
+    assert is_uniform_decode(2, 0, [4, 4], 8)
+    assert not is_uniform_decode(2, 0, [4, 3], 7)
+    assert not is_uniform_decode(3, 0, [4, 3, 5], 12)
+    assert not is_uniform_decode(2, 1, [4, 4], 8)
+    assert not is_uniform_decode(0, 0, [], 0)
+    assert not has_decode_override(None)
+    assert not has_decode_override([-1, -1])
+    assert has_decode_override([-1, 0])
 
 
 def test_supports_in_graph_decode_refresh_gating():

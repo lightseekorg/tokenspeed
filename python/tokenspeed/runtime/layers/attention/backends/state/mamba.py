@@ -27,10 +27,8 @@ import logging
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnFlashInferReplay,
@@ -107,9 +105,8 @@ from tokenspeed.runtime.layers.attention.backends.base import (
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     BatchBlockTables,
 )
+from tokenspeed.runtime.layers.attention.backends.slot_tables import StateSlotTables
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
-    STATE_INPUT_SLOT,
-    STATE_LIVE_SLOT,
     STATE_TABLE_SLOTS,
     InForwardStateCheckpoints,
     compute_group_state_block_indices,
@@ -447,14 +444,7 @@ class MambaAttnBackend(AttentionBackend):
         self._verify_copy_tables: dict[str, torch.Tensor | int | None] | None = None
         self._request_stopped: torch.Tensor | None = None
         self._slot_state_tables: torch.Tensor | None = None
-        self._slot_state_table_views: tuple[torch.Tensor, ...] = ()
-        self._slot_state_table_objs: tuple[SlotBlockTable, ...] = ()
-        self._all_slot_tables_result: Mapping[str, SlotBlockTable] = MappingProxyType(
-            {}
-        )
-        self._slot_table_fast_cache: tuple[Any, ...] | None = None
-        self._slot_state_host: np.ndarray | None = None
-        self._slot_state_adm: np.ndarray | None = None
+        self._slot_mirror: StateSlotTables | None = None
         self._verify_commit_rows: torch.Tensor | None = None
         self._verify_commit_write_buf: torch.Tensor | None = None
         self._verify_commit_steps_buf: torch.Tensor | None = None
@@ -579,12 +569,7 @@ class MambaAttnBackend(AttentionBackend):
         self._replay_state_tapes = {}
         self.forward_metadata = None
         self._slot_state_tables = None
-        self._slot_state_table_views = ()
-        self._slot_state_table_objs = ()
-        self._all_slot_tables_result = MappingProxyType({})
-        self._slot_table_fast_cache = None
-        self._slot_state_host = None
-        self._slot_state_adm = None
+        self._slot_mirror = None
         self._verify_commit_rows = None
         self._verify_commit_write_buf = None
         self._verify_commit_steps_buf = None
@@ -623,250 +608,35 @@ class MambaAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=self.device,
             )
-        self._slot_state_table_views = tuple(
-            self._slot_state_tables[g] for g in range(num_groups)
+        self._slot_mirror = StateSlotTables(
+            self._state_group_ids, self._slot_state_tables, self.pad_slot_id
         )
-        self._slot_state_table_objs = tuple(
-            SlotBlockTable(
-                slot_table=self._slot_state_table_views[g],
-                row_slots=None,
-                row_pages=None,
-                columns=STATE_TABLE_SLOTS,
-            )
-            for g in range(num_groups)
-        )
-        self._all_slot_tables_result = MappingProxyType(
-            {
-                gid: self._slot_state_table_objs[g]
-                for g, gid in enumerate(self._state_group_ids)
-            }
-        )
-        self._slot_table_fast_cache = None
-        self._slot_state_host = np.full(shape, self.pad_slot_id, dtype=np.int32)
-        self._slot_state_adm = np.full((num_groups, int(num_slots)), -1, dtype=np.int64)
 
     def reset_incremental_slot_tables(self) -> None:
         """Invalidate the host mirror so subsequent decodes re-upload live slots."""
-        self._slot_table_fast_cache = None
-        if self._slot_state_adm is not None:
-            self._slot_state_adm.fill(-1)
+        if self._slot_mirror is not None:
+            self._slot_mirror.reset()
 
     def import_slot_state(
         self, slot: int, src: torch.Tensor, stream, *, admission_id: int
     ) -> None:
         """Restore slot state and invalidate cached slot-state mirrors."""
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
-        self._slot_table_fast_cache = None
-        if (
-            self._slot_state_adm is not None
-            and 0 <= slot < self._slot_state_adm.shape[1]
-        ):
-            self._slot_state_adm[:, slot] = -1
+        if self._slot_mirror is not None:
+            self._slot_mirror.invalidate_slot(slot)
 
     def prepare_incremental_decode_tables(
         self, forward_op, admission_ids
     ) -> Mapping[str, SlotBlockTable]:
-        """Incrementally upload changed state block-table entries into slots.
-
-        Unchanged steady-state decode steps issue zero pinned allocations, zero
-        H2D copies, and zero scatter kernels. Changed, newly admitted, rotated,
-        or restored slots upload in one small pinned H2D copy and apply in one
-        ``update_slot_state_tables`` launch.
-        """
         if (
-            self._slot_state_tables is None
-            or admission_ids is None
+            self._slot_mirror is None
             or not self.state_paging_active
             or cache_debug_enabled()
         ):
             return {}
-        device = torch.device(self.device)
-        if device.type not in ("cuda", "cpu"):
-            return {}
-        slots_raw = forward_op.request_pool_indices
-        bs = len(slots_raw)
-        if bs == 0 or len(admission_ids) != bs:
-            return {}
-        slots_tuple = (
-            tuple(slots_raw)
-            if type(slots_raw) is list
-            else tuple(int(s) for s in slots_raw)
+        result, _ = self._slot_mirror.update(
+            self._slot_state_tables, forward_op, admission_ids
         )
-        adms_tuple = (
-            tuple(admission_ids)
-            if type(admission_ids) in (list, tuple)
-            else tuple(int(a) for a in admission_ids)
-        )
-
-        windows_raw = forward_op.block_table_windows()
-        spans_raw = forward_op.block_table_spans()
-
-        # Zero-delta steady-state fast path via contiguous buffer memcmp.
-        fast_cache = self._slot_table_fast_cache
-        if (
-            fast_cache is not None
-            and slots_tuple == fast_cache[0]
-            and adms_tuple == fast_cache[1]
-        ):
-            all_unchanged = True
-            for gid, (
-                prev_cols,
-                prev_arr_shape,
-                prev_spans_shape,
-                prev_spans_mv,
-                prev_arr_mv,
-            ) in zip(self._state_group_ids, fast_cache[2], strict=True):
-                win_entry = windows_raw.get(gid)
-                spans = spans_raw.get(gid)
-                if win_entry is None or spans is None:
-                    all_unchanged = False
-                    break
-                arr, columns = win_entry
-                if (
-                    columns != prev_cols
-                    or not isinstance(arr, np.ndarray)
-                    or not isinstance(spans, np.ndarray)
-                    or arr.dtype != np.int32
-                    or spans.dtype != np.int32
-                    or arr.shape != prev_arr_shape
-                    or spans.shape != prev_spans_shape
-                    or not arr.flags.c_contiguous
-                    or not spans.flags.c_contiguous
-                    or memoryview(spans).cast("B") != prev_spans_mv
-                    or memoryview(arr).cast("B") != prev_arr_mv
-                ):
-                    all_unchanged = False
-                    break
-            if all_unchanged:
-                return self._all_slot_tables_result
-
-        num_slots = int(self._slot_state_tables.shape[1])
-        if bs == 1:
-            if slots_tuple[0] < 0 or slots_tuple[0] >= num_slots:
-                return {}
-        else:
-            if min(slots_tuple) < 0 or max(slots_tuple) >= num_slots:
-                return {}
-            if len(set(slots_tuple)) != bs:
-                return {}
-
-        windows_map = (
-            windows_raw
-            if all(isinstance(k, str) for k in windows_raw)
-            else {str(k): v for k, v in windows_raw.items()}
-        )
-        spans_map = (
-            spans_raw
-            if all(isinstance(k, str) for k in spans_raw)
-            else {str(k): v for k, v in spans_raw.items()}
-        )
-
-        updates: list[tuple[int, int, int, int]] = []
-        result: dict[str, SlotBlockTable] = {}
-        next_sigs: list[tuple[Any, ...]] = []
-        can_cache = True
-
-        for g, gid in enumerate(self._state_group_ids):
-            win_entry = windows_map.get(gid)
-            spans = spans_map.get(gid)
-            if win_entry is None or spans is None:
-                can_cache = False
-                continue
-            arr, columns = win_entry
-            if (
-                not isinstance(arr, np.ndarray)
-                or arr.dtype != np.int32
-                or arr.ndim != 2
-                or arr.shape[0] != bs
-                or type(columns) is not int
-                or columns < STATE_TABLE_SLOTS
-                or arr.shape[1] > columns
-                or not isinstance(spans, np.ndarray)
-                or spans.dtype != np.int32
-                or spans.shape != (bs, 2)
-            ):
-                can_cache = False
-                continue
-            width = int(arr.shape[1])
-            spans_list = spans.tolist()
-            if any(
-                cur_lo < 0
-                or cur_lo > cur_hi
-                or cur_hi > columns
-                or (cur_hi - cur_lo) > width
-                for cur_lo, cur_hi in spans_list
-            ):
-                can_cache = False
-                continue
-
-            host_mirror = self._slot_state_host[g]
-            adm_arr = self._slot_state_adm[g]
-
-            for row, (cur_lo, cur_hi) in enumerate(spans_list):
-                slot = slots_tuple[row]
-                adm = adms_tuple[row]
-                first = max(cur_hi - width, 0)
-                if cur_lo == 0 and cur_hi >= STATE_TABLE_SLOTS and first == 0:
-                    s0 = int(arr[row, STATE_INPUT_SLOT])
-                    s1 = int(arr[row, STATE_LIVE_SLOT])
-                else:
-                    s0 = (
-                        0
-                        if STATE_INPUT_SLOT < cur_lo
-                        else (
-                            -1
-                            if STATE_INPUT_SLOT >= cur_hi
-                            else int(arr[row, STATE_INPUT_SLOT - first])
-                        )
-                    )
-                    s1 = (
-                        0
-                        if STATE_LIVE_SLOT < cur_lo
-                        else (
-                            -1
-                            if STATE_LIVE_SLOT >= cur_hi
-                            else int(arr[row, STATE_LIVE_SLOT - first])
-                        )
-                    )
-                if (
-                    int(adm_arr[slot]) != adm
-                    or int(host_mirror[slot, STATE_INPUT_SLOT]) != s0
-                    or int(host_mirror[slot, STATE_LIVE_SLOT]) != s1
-                ):
-                    updates.append((g, slot, s0, s1))
-                    host_mirror[slot, STATE_INPUT_SLOT] = s0
-                    host_mirror[slot, STATE_LIVE_SLOT] = s1
-                    adm_arr[slot] = adm
-
-            result[gid] = self._slot_state_table_objs[g]
-            if can_cache and arr.flags.c_contiguous and spans.flags.c_contiguous:
-                next_sigs.append(
-                    (
-                        columns,
-                        arr.shape,
-                        spans.shape,
-                        memoryview(spans.tobytes()),
-                        memoryview(arr.tobytes()),
-                    )
-                )
-            else:
-                can_cache = False
-
-        if updates:
-            is_cuda = device.type == "cuda"
-            staged = torch.empty(
-                (len(updates), 4), dtype=torch.int32, pin_memory=is_cuda
-            )
-            staged.numpy()[:] = updates
-            uploaded = (
-                staged.to(self.device, non_blocking=is_cuda) if is_cuda else staged
-            )
-            update_slot_state_tables(self._slot_state_tables, uploaded)
-
-        if can_cache and len(next_sigs) == len(self._state_group_ids):
-            self._slot_table_fast_cache = (slots_tuple, adms_tuple, tuple(next_sigs))
-            return self._all_slot_tables_result
-        self._slot_table_fast_cache = None
         return result
 
     def supports_in_graph_decode_refresh(self) -> bool:
@@ -2532,10 +2302,10 @@ class MambaAttnBackend(AttentionBackend):
         )
         if (
             self._slot_state_tables is not None
-            and len(self._slot_state_table_views) == len(gids)
+            and len(self._slot_mirror.views) == len(gids)
             and all(
                 slot_tables[gid].slot_table.data_ptr()
-                == self._slot_state_table_views[g].data_ptr()
+                == self._slot_mirror.views[g].data_ptr()
                 for g, gid in enumerate(gids)
             )
         ):

@@ -246,7 +246,7 @@ def test_state_slot_tables_zero_h2d_on_unchanged_and_delta_updates(device: str) 
     # Unchanged steady-state decode: 0 pinned allocs, 0 H2D copies, 0 scatter kernels!
     with (
         patch(
-            "tokenspeed.runtime.layers.attention.backends.state.mamba.update_slot_state_tables",
+            "tokenspeed.runtime.layers.attention.backends.slot_tables.update_slot_state_tables",
             side_effect=AssertionError("scatter kernel should not launch"),
         ),
         patch.object(
@@ -280,7 +280,7 @@ def test_state_slot_tables_zero_h2d_on_unchanged_and_delta_updates(device: str) 
         real_update(slot_tables, updates)
 
     with patch(
-        "tokenspeed.runtime.layers.attention.backends.state.mamba.update_slot_state_tables",
+        "tokenspeed.runtime.layers.attention.backends.slot_tables.update_slot_state_tables",
         side_effect=_spy_update,
     ):
         backend.prepare_incremental_decode_tables(op2, [101, 102])
@@ -306,7 +306,7 @@ def test_state_slot_tables_zero_h2d_on_unchanged_and_delta_updates(device: str) 
     )
     seen_updates.clear()
     with patch(
-        "tokenspeed.runtime.layers.attention.backends.state.mamba.update_slot_state_tables",
+        "tokenspeed.runtime.layers.attention.backends.slot_tables.update_slot_state_tables",
         side_effect=_spy_update,
     ):
         backend.prepare_incremental_decode_tables(op3, [101, 102])
@@ -315,7 +315,7 @@ def test_state_slot_tables_zero_h2d_on_unchanged_and_delta_updates(device: str) 
     # Slot reuse with a new admission_id re-uploads even if page IDs happen to match.
     seen_updates.clear()
     with patch(
-        "tokenspeed.runtime.layers.attention.backends.state.mamba.update_slot_state_tables",
+        "tokenspeed.runtime.layers.attention.backends.slot_tables.update_slot_state_tables",
         side_effect=_spy_update,
     ):
         backend.prepare_incremental_decode_tables(op3, [101, 999])
@@ -325,11 +325,27 @@ def test_state_slot_tables_zero_h2d_on_unchanged_and_delta_updates(device: str) 
     backend.reset_incremental_slot_tables()
     seen_updates.clear()
     with patch(
-        "tokenspeed.runtime.layers.attention.backends.state.mamba.update_slot_state_tables",
+        "tokenspeed.runtime.layers.attention.backends.slot_tables.update_slot_state_tables",
         side_effect=_spy_update,
     ):
         backend.prepare_incremental_decode_tables(op3, [101, 999])
     assert seen_updates == [4]
+
+
+def test_state_empty_window_evicted_and_unallocated_slots():
+    backend, _ = _make_mamba_backend("cpu", num_groups=1, max_bs=4, num_slots=16)
+    spans = np.array([[1, 1]], dtype=np.int32)
+    op = _StateForwardOp(
+        slots=[2],
+        windows={STATE_G0: (np.empty((1, 0), dtype=np.int32), 2)},
+        spans={STATE_G0: spans},
+    )
+    tables = backend.prepare_incremental_decode_tables(op, [5])
+    assert tables[STATE_G0].slot_table[2].tolist() == [0, -1]
+    assert backend.prepare_incremental_decode_tables(op, [5]) is tables
+    spans[0] = (2, 2)
+    backend.prepare_incremental_decode_tables(op, [5])
+    assert tables[STATE_G0].slot_table[2].tolist() == [0, 0]
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -351,7 +367,7 @@ def test_set_cache_pool_rebind_rebuilds_slot_state_tables(device: str) -> None:
     new_pool = _make_state_pool(device, num_groups=1)
     backend.set_cache_pool(new_pool)
     assert backend._slot_state_tables is None
-    assert backend._slot_state_adm is None
+    assert not backend.prepare_incremental_decode_tables(op, [1])
 
     backend.init_cuda_graph_state(4, incremental_slot_count=16)
     assert backend._slot_state_tables is not None
@@ -1228,7 +1244,6 @@ def test_hybrid_gdn_mha_executor_in_graph_decode_refresh_after_build_and_rebind(
     executor._validate_page_ids = False
     executor._in_graph_decode_refresh_enabled = False
     executor._update_runtime_state_in_forward = False
-    executor._batch_state_epoch = 0
     executor._steady_decode_key = None
     executor._cached_slot_tables_src = None
     executor._cached_slot_block_tables = None

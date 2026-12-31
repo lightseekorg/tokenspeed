@@ -104,9 +104,12 @@ paged leaves, CUDA `MambaAttnBackend`/`GdnAttnBackend` or `Qwen4ExpPLEBackend`
 with persistent slot-indexed state tables and initialized graph tables,
 `QSAIndexerBackend` with persistent slot-indexed compressed/recent block tables,
 or composites such as `HybridLinearAttnBackend` and `Qwen4ExpBackend`
-delegating to such children) and the configuration has no distinct draft
-backend, adaptive verify, `DecodeGraphOverlap`, draft tree, Engram,
-request-token history, eager grammar, or `TOKENSPEED_VALIDATE_PAGE_IDS`:
+delegating to such children), a distinct draft backend must also opt in.
+`ForwardStepRunner` checks the same backend capabilities for automatic draft
+overlap selection and executor initialization. Refresh requires in-forward ID
+gather and excludes adaptive verify, `DecodeGraphOverlap`, draft trees, Engram,
+request-token history, eager grammar, and `TOKENSPEED_VALIDATE_PAGE_IDS`.
+The following rules govern eligible batches.
 
 * Pure-decode input preparation (`fused_decode_input_prep_padded`),
   slot-indexed metadata refresh (`refresh_decode_metadata_in_graph`), and
@@ -138,11 +141,13 @@ request-token history, eager grammar, or `TOKENSPEED_VALIDATE_PAGE_IDS`:
 * When pure-decode batch membership (`admission_ids`, `req_pool_indices`,
   `execution_slots`, `padded_bs`) is unchanged with no fresh execution slots,
   no `decode_input_ids` override, and no intervening non-steady transition,
-  `ModelExecutor` and `InputBuffers` elide the `_stage_row_slots` H2D copy,
-  each slot-table owner (`CacheGroupRouter`, `MambaAttnBackend`,
-  `Qwen4ExpPLEBackend`, `QSAIndexerBackend`) detects zero-delta tables via
-  contiguous buffer comparison returning a cached `MappingProxyType`,
-  composites (`HybridLinearAttnBackend`, `Qwen4ExpBackend`) cache their merged
+  `ModelExecutor` and `InputBuffers` elide the `_stage_row_slots` H2D copy.
+  Each backend retains ownership of its persistent device tables.
+  `PagedSlotTables` (router and QSA) and `StateSlotTables` (Mamba/GDN and PLE)
+  compare scheduler windows and spans against independent CPU snapshots.
+  They reuse the same read-only mapping on a match. Restoring a slot
+  invalidates its admission while preserving the bounds needed to clear stale
+  pages. Composites (`HybridLinearAttnBackend`, `Qwen4ExpBackend`) cache their merged
   view by child identity, and the executor reuses the validated all-slot
   `BatchBlockTables` view. Steps with explicit `decode_input_ids` (such as a
   disaggregated first decode or a restored request after retraction) skip

@@ -100,7 +100,11 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     ForwardMode,
 )
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
-from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.input_buffer import (
+    InputBuffers,
+    has_decode_override,
+    is_uniform_decode,
+)
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
 from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.multimodal_runtime import MultimodalRuntime
@@ -787,7 +791,6 @@ class ModelExecutor:
     # Class-level defaults for __new__-constructed unit-test stubs; __init__
     # declares and initializes every instance field explicitly.
     _in_graph_decode_refresh_enabled: bool = False
-    _batch_state_epoch: int = 0
     _steady_decode_key: tuple | None = None
     _published_group_ids: tuple[str, ...] = ()
     _state_group_ids_cached: tuple[str, ...] = ()
@@ -1090,16 +1093,13 @@ class ModelExecutor:
 
         self._active_multimodal_context = None
         self._active_positions_override = None
-        self._gather_decode_ids_in_forward: bool = (
-            torch.device(self.device).type == "cuda"
-            and self.input_buffers.ngram_previous_tokens_buf is None
-            and not (
-                config.grammar_backend != "none" and self.capturable_grammar is None
-            )
+        self._gather_decode_ids_in_forward: bool = torch.device(
+            self.device
+        ).type == "cuda" and self.input_buffers.can_gather_decode_ids(
+            config.grammar_backend, self.capturable_grammar
         )
         self._update_runtime_state_in_forward: bool = False
         self._in_graph_decode_refresh_enabled: bool = False
-        self._batch_state_epoch: int = 0
         self._steady_decode_key: tuple | None = None
         self._published_group_ids: tuple[str, ...] = tuple(
             spec.group_id for spec in self._cache_runtime_contract.group_specs
@@ -1281,8 +1281,7 @@ class ModelExecutor:
     def _invalidate_steady_decode_state(
         self, *, drop_slot_table_cache: bool = False
     ) -> None:
-        """Bump batch epoch and drop steady-state decode host caches."""
-        self._batch_state_epoch += 1
+        """Invalidate batch identity and optionally the pool-bound table views."""
         self._steady_decode_key = None
         if drop_slot_table_cache:
             self._cached_slot_tables_src = None
@@ -1438,16 +1437,10 @@ class ModelExecutor:
         self._in_graph_decode_refresh_enabled = (
             self._gather_decode_ids_in_forward
             and not self.config.prefill_only
-            and not self._validate_page_ids
-            and not self.config.enable_adaptive_verify
-            and (self.drafter is None or self.drafter.supports_in_graph_decode_refresh)
-            and self.tree_spec is None
-            and not self.runtime_states.has_request_token_history
             and self.forward_step.draft_overlap is None
-            and self.attn_backend.supports_in_graph_decode_refresh()
-            and (
-                self.draft_attn_backend in (None, self.attn_backend)
-                or self.draft_attn_backend.supports_in_graph_decode_refresh()
+            and self.forward_step.supports_in_graph_decode_refresh(
+                validate_page_ids=self._validate_page_ids,
+                draft_tree=self.tree_spec is not None,
             )
         )
         self.forward_step.in_graph_decode_refresh_enabled = (
@@ -4042,76 +4035,58 @@ class ModelExecutor:
                         rebound_slots, stream=self.execution_stream
                     )
             else:
-                decode_padded_bs = (
-                    self.forward_step.decode_padded_bs(bs, dp_metadata)
-                    if num_extends == 0 and bs > 0
-                    else None
-                )
-                decode_padding_slot = (
-                    self.forward_step.decode_padding_slot
-                    if num_extends == 0 and bs > 0
-                    else 0
-                )
+                decode_padded_bs = None
+                decode_padding_slot = 0
+                if num_extends == 0 and bs > 0:
+                    decode_padded_bs = self.forward_step.decode_padded_bs(
+                        bs, dp_metadata
+                    )
+                    decode_padding_slot = self.forward_step.decode_padding_slot
+
                 uniform_decode = (
-                    num_extends == 0
-                    and bs > 0
+                    request_history_seeds is None
                     and total_tokens > 0
-                    and total_tokens == bs * input_lengths[0]
-                    and all(length == input_lengths[0] for length in input_lengths)
+                    and is_uniform_decode(bs, num_extends, input_lengths, total_tokens)
                 )
-                steady_state_decode = False
-                staged_via_steady_noop = False
-                if uniform_decode and request_history_seeds is None:
-                    raw_decode_ids = getattr(forward_op, "decode_input_ids", None)
-                    has_decode_override = raw_decode_ids is not None and any(
-                        x != -1 for x in raw_decode_ids
+                # Explicit tokens need handoff staging but can still use graph refresh.
+                in_graph_decode_refresh = (
+                    uniform_decode
+                    and all_slot_tables
+                    and input_lengths[0] == self.config.output_length
+                )
+                in_graph_mrope = in_graph_decode_refresh and self.config.model_is_mrope
+                reuse_rows = False
+                # Both staging paths recheck row residency before skipping an upload.
+                if uniform_decode and not has_decode_override(
+                    forward_op.decode_input_ids
+                ):
+                    req_slots = tuple(req_pool_indices)
+                    exec_slots = tuple(forward_op.execution_slots)
+                    key = (
+                        tuple(admission_ids),
+                        req_slots,
+                        exec_slots,
+                        decode_padded_bs,
+                        decode_padding_slot,
+                        input_lengths[0],
                     )
-                    exec_slots = getattr(forward_op, "execution_slots", None)
-                    exec_fresh = getattr(forward_op, "execution_slot_fresh", None)
-                    has_fresh_slots = exec_fresh is not None and any(exec_fresh)
-                    in_graph_decode_refresh = (
-                        self._in_graph_decode_refresh_enabled
-                        and all_slot_tables
-                        and input_lengths[0] == self.config.output_length
+                    reuse_rows = key == self._steady_decode_key and not any(
+                        forward_op.execution_slot_fresh
                     )
-                    if exec_slots is not None and not has_decode_override:
-                        req_slots_tuple = tuple(req_pool_indices)
-                        exec_slots_tuple = tuple(exec_slots)
-                        steady_key = (
-                            self._batch_state_epoch,
-                            tuple(admission_ids),
-                            req_slots_tuple,
-                            exec_slots_tuple,
-                            decode_padded_bs,
-                            decode_padding_slot,
-                            input_lengths[0],
-                        )
-                        if (
-                            not has_fresh_slots
-                            and self._steady_decode_key == steady_key
-                            and self.input_buffers.steady_row_slots_match(
-                                req_slots_tuple, exec_slots_tuple
-                            )
-                        ):
-                            steady_state_decode = True
-                            if in_graph_decode_refresh:
-                                staged_via_steady_noop = (
-                                    self.input_buffers.stage_steady_decode_noop(
-                                        req_pool_indices_host=req_slots_tuple,
-                                        execution_slots_host=exec_slots_tuple,
-                                        in_graph_mrope=self.config.model_is_mrope,
-                                    )
-                                )
-                        else:
-                            self._steady_decode_key = steady_key
-                    else:
-                        self._steady_decode_key = None
+                    self._steady_decode_key = key
                 else:
                     self._steady_decode_key = None
 
-                if staged_via_steady_noop:
-                    decode_input_ids = None
-                elif in_graph_decode_refresh or steady_state_decode:
+                decode_input_ids = None
+                if not (
+                    reuse_rows
+                    and in_graph_decode_refresh
+                    and self.input_buffers.stage_steady_decode_noop(
+                        req_pool_indices_host=req_slots,
+                        execution_slots_host=exec_slots,
+                        in_graph_mrope=in_graph_mrope,
+                    )
+                ):
                     decode_input_ids = self.input_buffers.fill_input_buffers(
                         forward_op,
                         self.runtime_states,
@@ -4120,19 +4095,8 @@ class ModelExecutor:
                         req_pool_padding_slot=decode_padding_slot,
                         defer_decode_input_gather=self._gather_decode_ids_in_forward,
                         defer_decode_input_prep=in_graph_decode_refresh,
-                        skip_row_slots_upload=steady_state_decode,
-                        in_graph_mrope=(
-                            in_graph_decode_refresh and self.config.model_is_mrope
-                        ),
-                    )
-                else:
-                    decode_input_ids = self.input_buffers.fill_input_buffers(
-                        forward_op,
-                        self.runtime_states,
-                        total_tokens,
-                        padded_bs=decode_padded_bs,
-                        req_pool_padding_slot=decode_padding_slot,
-                        defer_decode_input_gather=self._gather_decode_ids_in_forward,
+                        skip_row_slots_upload=reuse_rows,
+                        in_graph_mrope=in_graph_mrope,
                     )
             fresh_execution_slots = self.input_buffers.fresh_execution_slots()
             if fresh_execution_slots.numel():

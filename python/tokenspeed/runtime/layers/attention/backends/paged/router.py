@@ -47,10 +47,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 from tokenspeed_kernel.ops.kvcache.triton import compact_window_rows
 from tokenspeed_kernel.ops.metadata.decode_tables import update_slot_block_tables
@@ -77,6 +75,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GROUP_WRITE_SLOT_DTYPE,
     GroupTableSpec,
     GroupTableStacks,
+)
+from tokenspeed.runtime.layers.attention.backends.slot_tables import (
+    PagedSlotTables,
+    paged_slot_capacity,
 )
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 
@@ -239,16 +241,7 @@ class CacheGroupRouter(AttentionBackend):
         # Persistent slot-indexed block tables ([G, num_slots, max_blocks])
         # and their host mirrors for incremental delta decode uploads.
         self._slot_block_tables: torch.Tensor | None = None
-        self._slot_table_views: tuple[torch.Tensor, ...] = ()
-        self._slot_table_objs: tuple[SlotBlockTable, ...] = ()
-        self._all_slot_tables_result: Mapping[str, SlotBlockTable] = MappingProxyType(
-            {}
-        )
-        self._slot_table_fast_cache: tuple | None = None
-        self._slot_table_host: np.ndarray | None = None
-        self._slot_table_adm: np.ndarray | None = None
-        self._slot_table_dirty_lo: np.ndarray | None = None
-        self._slot_table_dirty_hi: np.ndarray | None = None
+        self._slot_mirror: PagedSlotTables | None = None
 
     def _check_routable(
         self, geometry: CacheGroupGeometry, group_ids: tuple[str, ...]
@@ -466,26 +459,15 @@ class CacheGroupRouter(AttentionBackend):
         if device_type not in ("cuda", "cpu") or num_slots <= 0 or not self.leaves:
             return
         specs = self._table_specs()
-        tokens_per_req = max(
-            int(
+        max_blocks = paged_slot_capacity(
+            specs,
+            tokens_per_req=(
                 self.spec_num_tokens
                 if max_tokens_per_req is None
                 else max_tokens_per_req
             ),
-            1,
+            overlap_schedule_depth=overlap_schedule_depth,
         )
-        horizon = (max(int(overlap_schedule_depth), 0) + 1) * tokens_per_req
-        max_blocks = max(
-            max(
-                1,
-                -(-spec.max_num_pages // spec.ratio)
-                + -(-horizon // spec.block_granularity),
-            )
-            for spec in specs
-        )
-        # Align row width to 16 int32s (64 B) for coalesced slot loads and
-        # constant stride alignment in Triton's decode-table kernel.
-        max_blocks = ((max_blocks + 15) // 16) * 16
         num_groups = len(specs)
         if self._slot_block_tables is not None and tuple(
             self._slot_block_tables.shape
@@ -494,283 +476,24 @@ class CacheGroupRouter(AttentionBackend):
         self._slot_block_tables = torch.zeros(
             (num_groups, num_slots, max_blocks), dtype=torch.int32, device=self.device
         )
-        self._slot_table_views = tuple(
-            self._slot_block_tables[g] for g in range(num_groups)
-        )
-        self._slot_table_objs = tuple(
-            SlotBlockTable(
-                slot_table=self._slot_table_views[g],
-                row_slots=None,
-                row_pages=None,
-                columns=max_blocks,
-            )
-            for g in range(num_groups)
-        )
-        self._all_slot_tables_result = MappingProxyType(
-            dict(zip(self.group_ids, self._slot_table_objs, strict=True))
-        )
-        self._slot_table_fast_cache = None
-        self._slot_table_host = np.zeros(
-            (num_groups, num_slots, max_blocks), dtype=np.int32
-        )
-        self._slot_table_adm = np.full((num_groups, num_slots), -1, dtype=np.int64)
-        self._slot_table_dirty_lo = np.zeros((num_groups, num_slots), dtype=np.int32)
-        self._slot_table_dirty_hi = np.zeros((num_groups, num_slots), dtype=np.int32)
+        self._slot_mirror = PagedSlotTables(self.group_ids, self._slot_block_tables)
 
     def import_slot_state(
         self, slot: int, src: torch.Tensor, stream, *, admission_id: int
     ) -> None:
         """Restore slot state and invalidate cached slot-table mirrors."""
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
-        self._slot_table_fast_cache = None
-        if (
-            self._slot_table_adm is not None
-            and 0 <= slot < self._slot_table_adm.shape[1]
-        ):
-            # Keep dirty_lo/dirty_hi intact so stale device tail columns past
-            # the restored request's length are still zeroed on the next decode.
-            self._slot_table_adm[:, slot] = -1
+        if self._slot_mirror is not None:
+            self._slot_mirror.invalidate_slot(slot)
 
     def prepare_incremental_decode_tables(
         self, forward_op, admission_ids
     ) -> Mapping[str, SlotBlockTable]:
-        """Incrementally upload changed paged block-table entries into slots.
-
-        Unchanged steady-state decode steps issue zero pinned allocations, zero
-        H2D copies, and zero scatter kernels. Changed, newly admitted, sliding,
-        or shrunk rows across all routed groups upload in one pinned H2D copy
-        and apply in one ``update_slot_block_tables`` launch.
-        """
-        if self._slot_block_tables is None or admission_ids is None:
+        if self._slot_mirror is None:
             return {}
-        device = torch.device(self.device)
-        if device.type not in ("cuda", "cpu"):
-            return {}
-        slots_raw = forward_op.request_pool_indices
-        bs = len(slots_raw)
-        if bs == 0 or len(admission_ids) != bs:
-            return {}
-        slots_tuple = (
-            tuple(slots_raw)
-            if type(slots_raw) is list
-            else tuple(int(s) for s in slots_raw)
+        result, _ = self._slot_mirror.update(
+            self._slot_block_tables, forward_op, admission_ids
         )
-        adms_tuple = (
-            tuple(admission_ids)
-            if type(admission_ids) in (list, tuple)
-            else tuple(int(a) for a in admission_ids)
-        )
-
-        windows_raw = forward_op.block_table_windows()
-        spans_raw = forward_op.block_table_spans()
-
-        # Zero-delta steady-state fast path: compare contiguous C buffers via
-        # memoryview equality (single memcmp per group) and reuse the immutable
-        # SlotBlockTable mapping without per-row NumPy/dict/set allocations.
-        fast_cache = self._slot_table_fast_cache
-        if (
-            fast_cache is not None
-            and slots_tuple == fast_cache[0]
-            and adms_tuple == fast_cache[1]
-        ):
-            all_unchanged = True
-            for (
-                gid,
-                prev_cols,
-                prev_arr_shape,
-                prev_spans_shape,
-                prev_spans_mv,
-                prev_arr_mv,
-            ) in fast_cache[2]:
-                win_entry = windows_raw.get(gid)
-                spans = spans_raw.get(gid)
-                if win_entry is None or spans is None:
-                    all_unchanged = False
-                    break
-                arr, columns = win_entry
-                if (
-                    columns != prev_cols
-                    or not isinstance(arr, np.ndarray)
-                    or not isinstance(spans, np.ndarray)
-                    or arr.dtype != np.int32
-                    or spans.dtype != np.int32
-                    or arr.shape != prev_arr_shape
-                    or spans.shape != prev_spans_shape
-                    or not arr.flags.c_contiguous
-                    or not spans.flags.c_contiguous
-                    or memoryview(spans).cast("B") != prev_spans_mv
-                    or memoryview(arr).cast("B") != prev_arr_mv
-                ):
-                    all_unchanged = False
-                    break
-            if all_unchanged:
-                return self._all_slot_tables_result
-
-        num_slots = self._slot_block_tables.shape[1]
-        max_blocks = self._slot_block_tables.shape[2]
-        if bs == 1:
-            s0 = slots_tuple[0]
-            if s0 < 0 or s0 >= num_slots:
-                return {}
-        else:
-            if min(slots_tuple) < 0 or max(slots_tuple) >= num_slots:
-                return {}
-            if len(set(slots_tuple)) != bs:
-                return {}
-
-        windows_map = (
-            windows_raw
-            if all(gid in windows_raw for gid in self.group_ids)
-            else {str(k): v for k, v in windows_raw.items()}
-        )
-        spans_map = (
-            spans_raw
-            if all(gid in spans_raw for gid in self.group_ids)
-            else {str(k): v for k, v in spans_raw.items()}
-        )
-
-        runs: list[tuple[int, int, int, int, int]] = []
-        val_segments: list[np.ndarray] = []
-        total_vals = 0
-        result: dict[str, SlotBlockTable] = {}
-        fast_entries: list[tuple] = []
-        can_fast_cache = True
-
-        for g, gid in enumerate(self.group_ids):
-            win_entry = windows_map.get(gid)
-            spans = spans_map.get(gid)
-            if win_entry is None or spans is None:
-                can_fast_cache = False
-                continue
-            arr, columns = win_entry
-            if (
-                not isinstance(arr, np.ndarray)
-                or arr.dtype != np.int32
-                or arr.ndim != 2
-                or arr.shape[0] != bs
-                or type(columns) is not int
-                or columns <= 0
-                or arr.shape[1] > columns
-                or columns > max_blocks
-                or not isinstance(spans, np.ndarray)
-                or spans.dtype != np.int32
-                or spans.shape != (bs, 2)
-            ):
-                can_fast_cache = False
-                continue
-            width = int(arr.shape[1])
-            spans_list = spans.tolist()
-            if any(
-                cur_lo < 0
-                or cur_lo > cur_hi
-                or cur_hi > columns
-                or (cur_hi - cur_lo) > width
-                for cur_lo, cur_hi in spans_list
-            ):
-                can_fast_cache = False
-                continue
-
-            host_mirror = self._slot_table_host[g]
-            adm_arr = self._slot_table_adm[g]
-            dirty_lo = self._slot_table_dirty_lo[g]
-            dirty_hi = self._slot_table_dirty_hi[g]
-
-            for row, (cur_lo, cur_hi) in enumerate(spans_list):
-                slot = slots_tuple[row]
-                adm = adms_tuple[row]
-                prev_lo = int(dirty_lo[slot])
-                prev_hi = int(dirty_hi[slot])
-                same_adm = int(adm_arr[slot]) == adm
-
-                # Clear any previously non-zero columns outside [cur_lo, cur_hi).
-                if prev_lo < prev_hi:
-                    if cur_lo >= cur_hi:
-                        runs.append((g, slot, prev_lo, prev_hi - prev_lo, -1))
-                        host_mirror[slot, prev_lo:prev_hi] = 0
-                    else:
-                        if cur_lo > prev_lo:
-                            c1_end = min(prev_hi, cur_lo)
-                            if c1_end > prev_lo:
-                                runs.append((g, slot, prev_lo, c1_end - prev_lo, -1))
-                                host_mirror[slot, prev_lo:c1_end] = 0
-                        if cur_hi < prev_hi:
-                            c2_start = max(prev_lo, cur_hi)
-                            if prev_hi > c2_start:
-                                runs.append((g, slot, c2_start, prev_hi - c2_start, -1))
-                                host_mirror[slot, c2_start:prev_hi] = 0
-
-                if cur_lo < cur_hi:
-                    first = max(cur_hi - width, 0)
-                    live_slice = arr[row, cur_lo - first : cur_hi - first]
-                    if same_adm:
-                        mir_slice = host_mirror[slot, cur_lo:cur_hi]
-                        if not np.array_equal(live_slice, mir_slice):
-                            diff = np.flatnonzero(live_slice != mir_slice)
-                            d0 = int(diff[0])
-                            d1 = int(diff[-1]) + 1
-                            seg = live_slice[d0:d1]
-                            runs.append((g, slot, cur_lo + d0, d1 - d0, total_vals))
-                            val_segments.append(seg)
-                            total_vals += d1 - d0
-                            host_mirror[slot, cur_lo + d0 : cur_lo + d1] = seg
-                    else:
-                        count = cur_hi - cur_lo
-                        runs.append((g, slot, cur_lo, count, total_vals))
-                        val_segments.append(live_slice)
-                        total_vals += count
-                        host_mirror[slot, cur_lo:cur_hi] = live_slice
-                    dirty_lo[slot] = cur_lo
-                    dirty_hi[slot] = cur_hi
-                else:
-                    dirty_lo[slot] = 0
-                    dirty_hi[slot] = 0
-                adm_arr[slot] = adm
-
-            result[gid] = self._slot_table_objs[g]
-            if can_fast_cache and arr.flags.c_contiguous and spans.flags.c_contiguous:
-                fast_entries.append(
-                    (
-                        gid,
-                        columns,
-                        arr.shape,
-                        spans.shape,
-                        memoryview(spans.tobytes()),
-                        memoryview(arr.tobytes()),
-                    )
-                )
-            else:
-                can_fast_cache = False
-
-        if runs:
-            num_runs = len(runs)
-            meta_len = num_runs * 5
-            is_cuda = device.type == "cuda"
-            staged = torch.empty(
-                meta_len + total_vals, dtype=torch.int32, pin_memory=is_cuda
-            )
-            staged_np = staged.numpy()
-            staged_np[:meta_len].reshape(num_runs, 5)[:] = runs
-            if total_vals > 0:
-                cursor = meta_len
-                for seg in val_segments:
-                    n = int(seg.shape[0])
-                    staged_np[cursor : cursor + n] = seg
-                    cursor += n
-            uploaded = (
-                staged.to(self.device, non_blocking=is_cuda) if is_cuda else staged
-            )
-            runs_dev = uploaded[:meta_len].view(num_runs, 5)
-            values_dev = uploaded[meta_len:]
-            update_slot_block_tables(self._slot_block_tables, runs_dev, values_dev)
-
-        if len(result) == len(self.group_ids):
-            self._slot_table_fast_cache = (
-                (slots_tuple, adms_tuple, tuple(fast_entries))
-                if can_fast_cache and len(fast_entries) == len(self.group_ids)
-                else None
-            )
-            return self._all_slot_tables_result
-        self._slot_table_fast_cache = None
         return result
 
     def warmup_decode_kernels(self) -> None:
@@ -798,7 +521,7 @@ class CacheGroupRouter(AttentionBackend):
                     {},
                     {
                         gid: SlotBlockTable(
-                            slot_table=self._slot_table_views[g],
+                            slot_table=self._slot_mirror.views[g],
                             row_slots=None,
                             row_pages=None,
                             columns=max_blocks,
@@ -1324,7 +1047,7 @@ class CacheGroupRouter(AttentionBackend):
         self.stacks.fill_decode_from_slot_tables(
             padded_bs,
             actual_bs_dev,
-            self._slot_table_views,
+            self._slot_mirror.views,
             req_pool_indices[:padded_bs],
             seq_lens[:padded_bs],
             self._decode_tokens_per_req,

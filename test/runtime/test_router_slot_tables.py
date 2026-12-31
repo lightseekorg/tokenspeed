@@ -344,15 +344,15 @@ def test_zero_h2d_unchanged_and_exact_delta_upload_lifecycle(device):
     slot_router.warmup_decode_kernels()
 
     recorded_runs: list[tuple[list[list[int]], list[int]]] = []
-    from tokenspeed.runtime.layers.attention.backends.paged import router as router_mod
+    from tokenspeed.runtime.layers.attention.backends import slot_tables as slot_mod
 
-    orig_update = router_mod.update_slot_block_tables
+    orig_update = slot_mod.update_slot_block_tables
 
     def spy_update(slot_tables, runs, values):
         recorded_runs.append((runs.cpu().tolist(), values.cpu().tolist()))
         return orig_update(slot_tables, runs, values)
 
-    with patch.object(router_mod, "update_slot_block_tables", side_effect=spy_update):
+    with patch.object(slot_mod, "update_slot_block_tables", side_effect=spy_update):
         # Step 1: initial admission of two requests in slots 3 and 11.
         op1 = _SlotForwardOp(
             slots=[3, 11],
@@ -557,6 +557,30 @@ def test_zero_h2d_unchanged_and_exact_delta_upload_lifecycle(device):
         ]
 
 
+def test_empty_windows_and_reused_scheduler_arrays():
+    router, _ = _make_router("cpu", max_bs=4, num_slots=12, specs=_two_group_specs())
+    spans = np.zeros((1, 2), dtype=np.int32)
+    windows = {gid: (np.empty((1, 0), dtype=np.int32), 3) for gid in (FULL, SWA)}
+    op = _SlotForwardOp([3], windows, {FULL: spans, SWA: spans})
+    tables = router.prepare_incremental_decode_tables(op, [17])
+    assert set(tables) == {FULL, SWA}
+    assert router.prepare_incremental_decode_tables(op, [17]) is tables
+
+    for gid in windows:
+        windows[gid] = (np.array([[11, 12]], dtype=np.int32), 3)
+    spans[0] = (1, 3)
+    router.prepare_incremental_decode_tables(op, [17])
+    assert tables[FULL].slot_table[3, :3].tolist() == [0, 11, 12]
+    windows[FULL][0][0, 1] = 29
+    router.prepare_incremental_decode_tables(op, [17])
+    assert tables[FULL].slot_table[3, :3].tolist() == [0, 11, 29]
+    assert tables[SWA].slot_table[3, :3].tolist() == [0, 11, 12]
+
+    spans[0] = (2, 2)
+    router.prepare_incremental_decode_tables(op, [17])
+    assert tables[FULL].slot_table[3, :3].tolist() == [0, 0, 0]
+
+
 def test_router_slot_tables_rebind_and_shared_draft_init():
     """Rebind drops old slot tables with zero aliases; shared draft keeps them."""
     specs = _two_group_specs()
@@ -577,7 +601,6 @@ def test_router_slot_tables_rebind_and_shared_draft_init():
     pool2 = _StubPool(specs, {FULL: 2, SWA: 1})
     router.set_cache_pool(pool2)
     assert router._slot_block_tables is None
-    assert router._slot_table_host is None
     router.init_cuda_graph_state(
         4, incremental_slot_count=12, max_tokens_per_req=2, overlap_schedule_depth=1
     )

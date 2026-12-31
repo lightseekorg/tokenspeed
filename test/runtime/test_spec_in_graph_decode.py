@@ -229,7 +229,6 @@ def _make_stub_executor(
     executor._published_group_ids = published_group_ids
     executor._target_group_ids = target_group_ids
     executor._draft_group_ids = draft_group_ids
-    executor._batch_state_epoch = 0
     executor._steady_decode_key = None
     executor._cached_slot_tables_src = None
     executor._cached_slot_block_tables = None
@@ -379,7 +378,7 @@ def test_incremental_decode_slot_tables_target_and_draft_merge_and_cache():
         draft_group_ids=frozenset({FULL, DRAFT_ONLY}),
     )
     assert shared_only_exec._incremental_decode_slot_tables(op, (100, 101)) is None
-    assert (fresh_target_router._slot_table_adm == -1).all()
+    assert not fresh_target_router._slot_block_tables.count_nonzero().item()
 
 
 def _separate_target_draft_pools() -> tuple[MHATokenToKVPool, MHATokenToKVPool]:

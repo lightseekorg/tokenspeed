@@ -157,7 +157,7 @@ def test_ple_slot_tables_zero_delta_fast_path_and_debug_fallback(
     # zero scatter kernel launches and zero H2D .to() calls.
     with (
         patch(
-            "tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp_ple.update_slot_state_tables",
+            "tokenspeed.runtime.layers.attention.backends.slot_tables.update_slot_state_tables",
             side_effect=AssertionError("unexpected PLE scatter launch"),
         ),
         patch.object(
@@ -471,7 +471,7 @@ def test_qsa_slot_tables_sliding_window_fast_path_and_dual_graph_counts(
     # and still keeps host _decode_page_counts populated.
     with (
         patch(
-            "tokenspeed.runtime.layers.attention.backends.specific.qsa_indexer.update_slot_block_tables",
+            "tokenspeed.runtime.layers.attention.backends.slot_tables.update_slot_block_tables",
             side_effect=AssertionError("unexpected QSA scatter launch"),
         ),
         patch.object(

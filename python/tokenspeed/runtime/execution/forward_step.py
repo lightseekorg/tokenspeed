@@ -686,43 +686,47 @@ class ForwardStepRunner:
         if self.drafter is not None:
             self.drafter.decode_overlap = self.draft_overlap
 
+    def supports_in_graph_decode_refresh(
+        self, *, validate_page_ids: bool, draft_tree: bool
+    ) -> bool:
+        """Shared eligibility after target and draft graph state initialization."""
+        return (
+            not validate_page_ids
+            and not draft_tree
+            and not self.config.enable_adaptive_verify
+            and (
+                self.runtime_states is None
+                or not self.runtime_states.has_request_token_history
+            )
+            and (self.drafter is None or self.drafter.supports_in_graph_decode_refresh)
+            and self.attn_backend.supports_in_graph_decode_refresh()
+            and (
+                self.draft_attn_backend in (None, self.attn_backend)
+                or self.draft_attn_backend.supports_in_graph_decode_refresh()
+            )
+        )
+
     def _can_use_full_in_graph_decode_zero_gap(self) -> bool:
-        """Whether full in-graph decode refresh and state commit cover this
-        speculative runner's decode step, superseding auto-enabled draft overlap."""
-        if (
-            self.disable
-            or self.drafter is None
-            or not self.drafter.supports_in_graph_decode_refresh
-            or not self.drafter.supports_concurrent_state_commit
-            or self.config.enable_adaptive_verify
-            or self.config.spec_draft_tree
-            or envs.TOKENSPEED_VALIDATE_PAGE_IDS.get()
-            or not isinstance(self.attn_backend, AttentionBackend)
-            or (
-                self.draft_attn_backend not in (None, self.attn_backend)
-                and not isinstance(self.draft_attn_backend, AttentionBackend)
+        """Auto-disable draft overlap only when state commit is covered too."""
+        return (
+            not self.disable
+            and self.drafter is not None
+            and self.drafter.supports_concurrent_state_commit
+            and isinstance(self.attn_backend, AttentionBackend)
+            and (
+                self.draft_attn_backend in (None, self.attn_backend)
+                or isinstance(self.draft_attn_backend, AttentionBackend)
             )
-            or not isinstance(self.input_buffers, InputBuffers)
-            or self.input_buffers.ngram_previous_tokens_buf is not None
-            or (
-                self.config.grammar_backend != "none"
-                and self.capturable_grammar is None
+            and isinstance(self.input_buffers, InputBuffers)
+            and self.input_buffers.can_gather_decode_ids(
+                self.config.grammar_backend, self.capturable_grammar
             )
-            or (
-                self.runtime_states is not None
-                and self.runtime_states.has_request_token_history
+            and self.supports_in_graph_decode_refresh(
+                validate_page_ids=envs.TOKENSPEED_VALIDATE_PAGE_IDS.get(),
+                draft_tree=bool(self.config.spec_draft_tree),
             )
-            or self.attn_backend.replay_retirement_enabled()
-        ):
-            return False
-        if not self.attn_backend.supports_in_graph_decode_refresh():
-            return False
-        if (
-            self.draft_attn_backend not in (None, self.attn_backend)
-            and not self.draft_attn_backend.supports_in_graph_decode_refresh()
-        ):
-            return False
-        return True
+            and not self.attn_backend.replay_retirement_enabled()
+        )
 
     @property
     def last_graph_bs(self) -> int | None:
