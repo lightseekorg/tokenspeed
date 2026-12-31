@@ -24,12 +24,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "cache/coordinator/recovery_route.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -127,92 +130,234 @@ StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::s
     return result;
 }
 
+namespace {
+
+using BlockRange = CacheStore::BlockRange;
+
+// A Host run of full-page blocks shared between successive candidates. The
+// split can move either way, but the end (the sink end or the last full page)
+// never increases. After selection only blocks below the run can be new.
+struct QueryRun {
+    BlockRange active;
+    std::int32_t covered_from{std::numeric_limits<std::int32_t>::max()};
+
+    template <typename Add, typename Remove>
+    void Update(BlockRange required, const Add& add, const Remove& remove) {
+        required.past_end = std::min(required.past_end, covered_from);
+        if (required.first >= required.past_end) required = {};
+        const auto difference = [](BlockRange a, BlockRange b, const auto& visit) {
+            for (auto j = a.first; j < std::min(a.past_end, b.first); ++j) visit(j);
+            for (auto j = std::max(a.first, b.past_end); j < a.past_end; ++j) visit(j);
+        };
+        difference(active, required, remove);
+        difference(required, active, add);
+        active = required;
+    }
+
+    BlockRange TakePending() {
+        if (active.first < active.past_end) covered_from = active.first;
+        return std::exchange(active, {});
+    }
+};
+
+struct QueryGroup {
+    QueryRun sink;
+    QueryRun history;
+    BlockRange device_prefix;
+    BlockRange device_window;
+
+    // The sink starts at zero and the window moves left. Keep their
+    // consecutive Device hits separate so neither scan evicts the other's
+    // overlap. Once the window reaches zero it includes the sink.
+    template <typename Contains>
+    std::int32_t FirstWindowMiss(std::int32_t first, std::int32_t past_end, const Contains& contains) {
+        auto& hits = first == 0 ? device_prefix : device_window;
+        auto block = first;
+        while (block < past_end) {
+            if (hits.first <= block && block < hits.past_end) {
+                block = hits.past_end;
+            } else if (contains(block)) {
+                ++block;
+            } else {
+                break;
+            }
+        }
+        hits = {first, block};
+        return std::min(block, past_end);
+    }
+};
+
+struct HostRanges {
+    BlockRange sink;
+    BlockRange history;
+    BlockRange endpoint;  // A State checkpoint or the KV tail.
+};
+
+// A key costs one credit across the whole query. Pending keys count the
+// blocks that still need them, since different blocks can name the same key.
+// A selected key keeps its credit even after all its blocks leave the range.
+class QueryKeys {
+public:
+    explicit QueryKeys(const HostCache& host) : host_{host} {}
+
+    void Add(const CacheKey& key) {
+        if (host_.ContainsHostCachedBlock(key)) return;
+        const auto [it, inserted] = counts_.try_emplace(key, 1);
+        if (!inserted && it->second != kSelected) ++it->second;
+    }
+
+    void Remove(const CacheKey& key) {
+        const auto it = counts_.find(key);
+        if (it == counts_.end() || it->second == kSelected) return;
+        --it->second;
+        if (it->second == 0) counts_.erase(it);
+    }
+
+    bool Fits(std::size_t max_keys) const { return counts_.size() <= max_keys; }
+
+    bool Select(const CacheKey& key) {
+        const auto it = counts_.find(key);
+        if (it == counts_.end() || it->second == kSelected) return false;
+        it->second = kSelected;
+        return true;
+    }
+
+private:
+    static constexpr std::size_t kSelected = 0;
+    const HostCache& host_;
+    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> counts_;
+};
+
+}  // namespace
+
 StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std::size_t max_keys) const {
+    return missingStorageKeysImpl<false>(prompt, max_keys, nullptr);
+}
+
+template <bool TrackStats>
+StorageQuery StorageQueries::missingStorageKeysImpl(const PromptPrefix& prompt, std::size_t max_keys,
+                                                    QueryStats* stats) const {
     _assert(prompt.max_tokens >= 0 &&
                 static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity()) <= prompt.prefix_hashes.size(),
             "storage query bound exceeds the supplied prefix hashes");
     const PrefixProbe local = prober_.ProbePromptPrefix(prompt);
     StorageQuery query;
     const auto local_tokens = std::max(local.device.num_common_tokens, local.host.num_common_tokens);
-    const auto floor = std::max(local.device.full_page_tokens, local.host.full_page_tokens);
+    const auto floor_tokens = std::max(local.device.full_page_tokens, local.host.full_page_tokens);
     query.max_tokens = local_tokens;
     if (max_keys == 0 || prompt.max_tokens <= local_tokens) return query;
-    struct Candidate {
-        std::int32_t full_tokens;
-        std::int32_t tail_tokens;
-        ContentHash hash;
-    };
-    std::vector<Candidate> candidates;
-    prober_.ForEachCandidateBoundary(prompt, floor, prompt.max_tokens,
-                                     [&](std::int32_t full_tokens, std::int32_t tail_tokens, const ContentHash& hash) {
-                                         if (full_tokens + tail_tokens <= local_tokens) return true;
-                                         candidates.push_back({full_tokens, tail_tokens, hash});
-                                         return true;
-                                     });
 
-    // Temporary assumptions let the ordinary matcher enumerate a complete
-    // candidate's Full history, SWA window and endpoint State. They never
-    // become published hits or acquire any Host references. They cover every
-    // page: the Device decides where a candidate's Host suffix starts, and the
-    // matcher consults them only from there on.
-    std::unordered_set<CacheKey, CacheKeyHash> possible;
-    for (const std::size_t i : store_.MatchOrder()) {
-        const auto per_prefix = store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
-        const auto end = static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity()) *
-                         static_cast<std::size_t>(per_prefix);
-        for (std::size_t j = 0; j < end; ++j) possible.insert((*local.group_keys)[i][j]);
-        for (const auto& candidate : candidates) {
-            if (candidate.tail_tokens > 0) {
-                for (const auto& key : store_.TailKeysForGroup(i, candidate.hash, candidate.tail_tokens))
-                    possible.insert(key);
+    std::vector<QueryGroup> groups(store_.Groups().size());
+    std::vector<HostRanges> required(groups.size());
+    const auto block_tokens = [&](std::size_t i) {
+        return store_.GroupIsState(i) ? store_.PrefixGranularity() : store_.Geometry()[i].BlockGranularity();
+    };
+    const auto count_visit = [&](std::size_t i) {
+        if constexpr (TrackStats) {
+            ++stats->key_visits;
+            if (store_.Groups()[i].Matcher().IsPrefixClosed()) ++stats->full_visits;
+        }
+    };
+    const auto page_key = [&](std::size_t i, std::int32_t block) -> const CacheKey& {
+        count_visit(i);
+        return (*local.group_keys)[i][block];
+    };
+
+    QueryKeys missing(host_);
+    const auto visit = [&](std::int32_t full_tokens, std::int32_t tail_tokens, const ContentHash& hash) {
+        const auto boundary_tokens = full_tokens + tail_tokens;
+        if (boundary_tokens <= local_tokens) return true;
+        if constexpr (TrackStats) ++stats->candidates;
+        const auto checkpoint_page = (boundary_tokens - 1) / store_.PrefixGranularity();
+        const auto key_at = [&](std::size_t i, std::int32_t block) {
+            const auto full_blocks = full_tokens / block_tokens(i);
+            if (block < full_blocks) return page_key(i, block);
+            count_visit(i);
+            return CacheKey{
+                .group_id = store_.Groups()[i].Id(), .content_hash = hash, .page_offset = block - full_blocks};
+        };
+        // Optimistically supply the entire Host suffix. ResolveRecoveryRanges
+        // still chooses the actual Device prefix, whole KV tail and checkpoints.
+        const auto first_missing = [&](std::size_t i, std::int32_t first, std::int32_t end, CacheTier tier) {
+            if (tier == CacheTier::kHost || first == end) return end;
+            const auto& group = store_.Groups()[i];
+            const auto on_device = [&](std::int32_t block) {
+                return group.Index().Contains(store_.DevicePool(), key_at(i, block));
+            };
+            if (store_.GroupIsState(i)) return on_device(checkpoint_page) ? end : first;
+            if (first >= full_tokens / block_tokens(i)) {
+                while (first < end && on_device(first)) ++first;
+                return first;
+            }
+            // Every closed group shares the aligned bound from the local probe.
+            if (group.Matcher().IsPrefixClosed()) return std::min(end, local.device.closed_kv_tokens / block_tokens(i));
+            return groups[i].FirstWindowMiss(first, end, on_device);
+        };
+        const auto route =
+            ResolveRecoveryRanges(store_, boundary_tokens, /*allow_host=*/true, /*include_state=*/true, first_missing);
+        _assert(route.has_value(), "an optimistic candidate must match completely");
+        std::ranges::fill(required, HostRanges{});
+        for (const auto& range : route->dependencies) {
+            if (range.tier != CacheTier::kHost) continue;
+            const auto i = range.group;
+            const auto full_blocks = full_tokens / block_tokens(i);
+            if (store_.GroupIsState(i)) {
+                required[i].endpoint = {checkpoint_page, checkpoint_page + 1};
+            } else if (range.first >= full_blocks) {
+                required[i].endpoint = {range.first, range.past_end};
+            } else if (range.past_end == full_blocks) {
+                required[i].history = {range.first, range.past_end};
+            } else {
+                required[i].sink = {range.first, range.past_end};
             }
         }
-    }
 
-    // Each candidate above the local hit resumes at the Device's KV prefix
-    // plus a Host suffix: only the suffix's keys missing from Host are asked
-    // for, never a Device-resident checkpoint or KV page below the split.
-    std::unordered_set<CacheKey, CacheKeyHash> selected;
-    for (const auto& boundary : candidates) {
-        auto candidate = prompt;
-        candidate.max_tokens = boundary.full_tokens + boundary.tail_tokens;
-        candidate.tail =
-            boundary.tail_tokens > 0
-                ? std::optional{TailPublication{.tail_tokens = boundary.tail_tokens, .hash = boundary.hash}}
-                : std::nullopt;
-        const auto suffix = prober_.ProbeHostSuffix(candidate, *local.group_keys, store_.MatchOrder(), local_tokens,
-                                                    &possible, local.device);
-        const PrefixProbe::Tier& probe = suffix.host;
-        _assert(probe.num_common_tokens == candidate.max_tokens, "an optimistic candidate must match completely");
-        std::vector<CacheKey> additional;
-        std::vector<std::int32_t> additional_tokens;
-        std::unordered_set<CacheKey, CacheKeyHash> distinct;
-        bool fits = true;
-        forEachStorageDependency(
-            probe, *local.group_keys, suffix.device.full_page_tokens,
-            [&](const CacheKey& key, std::int32_t logical_block) {
-                if (!fits || host_.ContainsHostCachedBlock(key) || selected.contains(key) ||
-                    !distinct.insert(key).second)
-                    return;
-                if (additional.size() == max_keys - query.keys.size()) {
-                    fits = false;
-                    return;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            // Departing blocks can lie past this candidate's full pages.
+            // Always use the prepared page key, even beside a new tail.
+            const auto enter = [&](std::int32_t j) { missing.Add(page_key(i, j)); };
+            const auto leave = [&](std::int32_t j) { missing.Remove(page_key(i, j)); };
+            groups[i].sink.Update(required[i].sink, enter, leave);
+            groups[i].history.Update(required[i].history, enter, leave);
+            const auto endpoint = required[i].endpoint;
+            for (auto j = endpoint.first; j < endpoint.past_end; ++j) missing.Add(key_at(i, j));
+        }
+
+        if (!missing.Fits(max_keys)) {
+            // Only the endpoint expires. The next Update retains the
+            // overlap with this candidate's unselected history.
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                const auto endpoint = required[i].endpoint;
+                for (auto j = endpoint.first; j < endpoint.past_end; ++j) missing.Remove(key_at(i, j));
+            }
+            return true;
+        }
+
+        // Emit in group/block order, independent of the matcher's order.
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto emit = [&](BlockRange range) {
+                for (auto j = range.first; j < range.past_end; ++j) {
+                    const auto key = key_at(i, j);
+                    if (!missing.Select(key)) continue;
+                    query.keys.push_back(key);
+                    // Every block starts strictly below the int32 token bound.
+                    query.key_tokens.push_back(std::min(block_tokens(i), boundary_tokens - j * block_tokens(i)));
                 }
-                additional.push_back(key);
-                const auto grain = store_.GroupIsState(key.group_id)
-                                       ? store_.PrefixGranularity()
-                                       : store_.Geometry()[key.group_id].BlockGranularity();
-                additional_tokens.push_back(std::min(grain, candidate.max_tokens - logical_block * grain));
-            });
-        if (!fits) continue;
-        query.max_tokens = std::max(query.max_tokens, candidate.max_tokens);
-        selected.insert(additional.begin(), additional.end());
-        query.keys.insert(query.keys.end(), additional.begin(), additional.end());
-        query.key_tokens.insert(query.key_tokens.end(), additional_tokens.begin(), additional_tokens.end());
-        if (query.keys.size() == max_keys) break;
-    }
+            };
+            emit(groups[i].sink.TakePending());
+            emit(groups[i].history.TakePending());
+            emit(required[i].endpoint);
+        }
+        query.max_tokens = std::max(query.max_tokens, boundary_tokens);
+        return query.keys.size() < max_keys;
+    };
+    prober_.ForEachCandidateBoundary(prompt, floor_tokens, prompt.max_tokens, visit);
     return query;
 }
+
+#ifdef TOKENSPEED_SCHEDULER_TESTING
+template StorageQuery StorageQueries::missingStorageKeysImpl<true>(const PromptPrefix&, std::size_t, QueryStats*) const;
+#endif
 
 StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks) {

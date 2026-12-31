@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -38,6 +39,7 @@
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/tier/peer_host_landings.h"
 #include "cache/tier/storage_manager.h"
+#include "cache_test_access.h"
 
 namespace tokenspeed::test {
 namespace {
@@ -648,6 +650,180 @@ TEST_CASE("StorageQueryTest.PreparedReservationObservesCacheChanges") {
         CHECK(reservation.keys.size() == 2u);
         CHECK_FALSE(Has(reservation.keys, first));
     }
+}
+
+TEST_CASE("StorageQueryTest.FullHistoryWorkStaysLinearWithSpareOrInsufficientCredits") {
+    constexpr std::int32_t grain = 128;
+    auto specs = FullAndStates(grain, grain, 3);
+    specs.push_back({.attn_kind = AttnKind::kSlidingWindow, .sliding_window = 4096, .block_granularity = grain});
+    QueryCache cache(grain, specs, 32);
+    const auto& storage = cache.coordinator.Storage();
+    for (const std::int32_t pages : {512, 1024}) {
+        QueryPrompt prompt(pages * grain, grain);
+        const auto prefix = prompt.Prefix(pages * grain, false);
+        CacheCoordinatorTestAccess::QueryStats stats;
+        const auto plan = [&](std::size_t cap) {
+            auto query = CacheCoordinatorTestAccess::MissingStorageKeysWithStats(storage, prefix, cap, stats);
+            CHECK(stats.full_visits <= 2u * pages);
+            CHECK(stats.key_visits <= 16u * pages);
+            return query;
+        };
+        // The longest boundary needs 32 window blocks and three checkpoints.
+        // Each shorter boundary adds one window block and three checkpoints.
+        const auto cap = static_cast<std::size_t>(pages) + 35 + 4 * 16;
+        const auto exact = plan(cap);
+        REQUIRE(exact.keys.size() == cap);
+        REQUIRE(exact.max_tokens == prefix.max_tokens);
+        for (const std::size_t spare : {1u, 2u, 3u}) {
+            const auto query = plan(cap + spare);
+            CHECK(query.keys == exact.keys);
+            CHECK(query.key_tokens == exact.key_tokens);
+            CHECK(query.max_tokens == exact.max_tokens);
+        }
+        // Reject half the candidates before accepting the first one.
+        const auto shorter = plan(static_cast<std::size_t>(pages) / 2 + 35);
+        CHECK(shorter.max_tokens == pages / 2 * grain);
+        CHECK(storage.ResumableStorageTokens(prefix, shorter.keys) == shorter.max_tokens);
+    }
+}
+
+TEST_CASE("StorageQueryTest.WarmWindowAndSinkSkipTheGapWhenOneCheckpointFillsTheBudget") {
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kSlidingWindow, .sliding_window = 8, .sink_tokens = 4, .block_granularity = 4},
+        {.attn_kind = AttnKind::kState, .block_granularity = 0}};
+    for (const std::int32_t pages : {64, 1024}) {
+        QueryCache cache(4, specs, 32);
+        QueryPrompt prompt(pages * 4, 4);
+        const auto prefix = prompt.Prefix(pages * 4, false);
+        for (const auto page : {0, pages - 2, pages - 1}) {
+            auto block = cache.device.AcquireBlock(0);
+            const CacheKey key{.group_id = 0, .content_hash = ContentHash{prompt.hashes[page]}};
+            cache.coordinator.CacheDeviceBlock(block, key, page, CacheBoundaryKind::kChunk, 1);
+        }
+        const auto& storage = cache.coordinator.Storage();
+        CacheCoordinatorTestAccess::QueryStats stats;
+        const auto query = CacheCoordinatorTestAccess::MissingStorageKeysWithStats(storage, prefix, 1, stats);
+        const std::vector<CacheKey> expected{{.group_id = 1, .content_hash = ContentHash{prompt.hashes.back()}}};
+        CHECK(query.keys == expected);
+        CHECK(query.max_tokens == prefix.max_tokens);
+        CHECK(storage.ResumableStorageTokens(prefix, query.keys) == prefix.max_tokens);
+        CHECK(stats.key_visits <= 16u);
+    }
+}
+
+TEST_CASE("StorageQueryTest.OverlappingWarmWindowsReuseDeviceHitsAcrossCheckpoints") {
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kSlidingWindow, .sliding_window = 512, .sink_tokens = 128, .block_granularity = 4},
+        {.attn_kind = AttnKind::kState, .block_granularity = 0}};
+    constexpr std::int32_t pages = 256;
+    QueryCache cache(4, specs, pages);
+    QueryPrompt prompt(pages * 4, 4);
+    const auto prefix = prompt.Prefix(pages * 4, false);
+    for (std::int32_t page = 0; page < pages; ++page) {
+        auto block = cache.device.AcquireBlock(0);
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{prompt.hashes[page]}};
+        cache.coordinator.CacheDeviceBlock(block, key, page, CacheBoundaryKind::kChunk, 1);
+    }
+    // Every boundary needs just its checkpoint, including when the window
+    // grows into the sink. Rescanning each entire window would be quadratic.
+    const auto& storage = cache.coordinator.Storage();
+    CacheCoordinatorTestAccess::QueryStats stats;
+    const auto query = CacheCoordinatorTestAccess::MissingStorageKeysWithStats(storage, prefix, pages, stats);
+    REQUIRE(query.keys.size() == static_cast<std::size_t>(pages));
+    CHECK(storage.ResumableStorageTokens(prefix, query.keys) == prefix.max_tokens);
+    CHECK(storage.ResumableStorageTokens(prefix, std::span{query.keys}.last(1)) == 4);
+    CHECK(stats.key_visits <= 8u * pages);
+}
+
+TEST_CASE("StorageQueryTest.ASinkAndOverlappingWindowsShareOnlyTheirCoveredBlocks") {
+    const std::vector<CacheGroupSpec> specs{{.attn_kind = AttnKind::kSlidingWindow,
+                                             .sliding_window = 512,
+                                             .sink_tokens = 128,
+                                             .cache_blocks_per_lcm_block = 2,
+                                             .block_granularity = 2},
+                                            {.attn_kind = AttnKind::kState, .block_granularity = 0}};
+    QueryCache cache(4, specs, 32);
+    QueryPrompt prompt(1024, 4);
+    const auto prefix = prompt.Prefix(1024, false);
+    const auto& storage = cache.coordinator.Storage();
+    // 64 sink blocks, 256 window blocks and a checkpoint. Two spare
+    // credits cannot add two window blocks and a checkpoint. Once the
+    // window reaches the sink, the shorter checkpoints can fit again only
+    // if their other blocks are available.
+    CacheCoordinatorTestAccess::QueryStats stats;
+    const auto query = CacheCoordinatorTestAccess::MissingStorageKeysWithStats(storage, prefix, 323, stats);
+    CHECK(stats.key_visits <= 16u * 512);
+    CHECK(query.max_tokens == 1024);
+    CHECK(storage.ResumableStorageTokens(prefix, query.keys) == 1024);
+    REQUIRE(query.keys.size() == 323u);
+    const auto shorter = std::span{query.keys}.first(64);
+    std::vector<CacheKey> hits(shorter.begin(), shorter.end());
+    hits.insert(hits.end(), query.keys.end() - 2, query.keys.end());
+    CHECK(storage.ResumableStorageTokens(prefix, hits) == 128);
+}
+
+TEST_CASE("StorageQueryTest.AShorterWindowCanMoveTheHostSplitBelowSelectedDevicePages") {
+    // Group id order differs from the match order (Full first).
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kState, .block_granularity = 0},
+        {.attn_kind = AttnKind::kSlidingWindow, .sliding_window = 4, .block_granularity = 4},
+        {.attn_kind = AttnKind::kFull, .block_granularity = 4}};
+    QueryCache cache(4, specs, 64);
+    QueryPrompt prompt(17, 4);
+    const auto prefix = prompt.Prefix(17, true);
+    const auto page_key = [&](std::uint32_t group, std::int32_t page) {
+        return CacheKey{.group_id = group, .content_hash = ContentHash{prompt.hashes[page]}};
+    };
+    const auto device = [&](std::uint32_t group, std::int32_t page) {
+        auto block = cache.device.AcquireBlock(group);
+        cache.coordinator.CacheDeviceBlock(block, page_key(group, page), page, CacheBoundaryKind::kEndpoint, 1);
+    };
+    for (std::int32_t page = 0; page < 4; ++page) device(2, page);
+    device(1, 3);
+    device(0, 1);
+    cache.Warm(std::array{page_key(1, 1)});
+
+    // T=17 takes the tail, T=16 one State. T=12 needs three keys.
+    // T=8 has State on Device and its window on Host, moving the split to
+    // T=4. Its Full block must come from Host despite the Device copy.
+    const auto& storage = cache.coordinator.Storage();
+    const auto query = storage.MissingStorageKeys(prefix, 5);
+    const std::vector<CacheKey> expected{{.group_id = 0, .content_hash = prefix.tail->hash},
+                                         {.group_id = 1, .content_hash = prefix.tail->hash},
+                                         {.group_id = 2, .content_hash = prefix.tail->hash},
+                                         page_key(0, 3),
+                                         page_key(2, 1)};
+    CHECK(query.keys == expected);
+    CHECK(query.key_tokens == (std::vector<std::int32_t>{1, 1, 1, 4, 4}));
+    CHECK(query.max_tokens == 17);
+    CHECK(storage.ResumableStorageTokens(prefix, query.keys) == 17);
+    const std::vector fallback{page_key(2, 1)};
+    CHECK(storage.ResumableStorageTokens(prefix, fallback) == 8);
+    CHECK(cache.Restore(prefix, fallback) == fallback);
+    CHECK(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens == 8);
+}
+
+TEST_CASE("StorageQueryTest.RepeatedKeysUseOneCreditEvenWhenTheLastPageDropsOut") {
+    QueryCache cache(4, FullAndStates(4, 4, 1), 32);
+    // Dropping the last occurrence of "a" cannot free the first one's credit.
+    const std::array<std::string, 5> hashes{"a", "b", "a", "c", "a"};
+    const PromptPrefix prefix{.prefix_hashes = hashes, .max_tokens = 20};
+    const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, 3);
+    const std::vector<CacheKey> expected{{.group_id = 0, .content_hash = ContentHash{"a"}},
+                                         {.group_id = 0, .content_hash = ContentHash{"b"}},
+                                         {.group_id = 1, .content_hash = ContentHash{"a"}}};
+    CHECK(query.keys == expected);
+    CHECK(query.max_tokens == 12);
+}
+
+TEST_CASE("StorageQueryTest.LargePageAndUnboundedKeyBudgetKeepTokenCountsInRange") {
+    constexpr auto grain = std::numeric_limits<std::int32_t>::max() / 2;
+    QueryCache cache(grain, FullAndStates(grain, grain, 1), 16);
+    const std::array<std::string, 2> hashes{"first", "second"};
+    const PromptPrefix prefix{.prefix_hashes = hashes, .max_tokens = 2 * grain};
+    const auto query = cache.coordinator.Storage().MissingStorageKeys(prefix, std::numeric_limits<std::size_t>::max());
+    CHECK(query.max_tokens == 2 * grain);
+    CHECK(query.key_tokens == std::vector<std::int32_t>(4, grain));
 }
 
 TEST_CASE("StorageQueryTest.MissingHighestStateFallsBackToTheNextCompleteCheckpoint") {

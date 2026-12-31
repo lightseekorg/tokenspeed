@@ -5,8 +5,9 @@ include dependencies, reproduce sanitizer builds, and run the custom
 `clang-tidy` checks. Run commands from the repository root unless the command
 specifies a different working directory.
 
-The route refresh and KV event tests count visited nodes using the same
-algorithms as the scheduler. Only builds with
+The route refresh and KV event tests count visited nodes. The L3 query tests
+count key visits while planning candidates after the initial local probe.
+These tests run the same algorithms as the scheduler. Only builds with
 `TOKENSPEED_SCHEDULER_BUILD_TESTS=ON` instantiate the versions that collect
 these counters. The standalone wheel and embedded scheduler use the
 uninstrumented versions.
@@ -14,7 +15,7 @@ uninstrumented versions.
 CI runs `tokenspeed-scheduler/tests/check_scheduler_instrumentation.py` on the
 existing CMake build directories. It checks the compile definitions and the
 core archive before linking can discard unused counters. The GCC test build
-must contain both counter specializations so a rename cannot silently disable
+must contain all counter specializations so a rename cannot silently disable
 the production checks.
 
 ## Benchmark admission with a full prefix cache

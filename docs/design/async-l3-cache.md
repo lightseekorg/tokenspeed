@@ -147,15 +147,23 @@ request bound, but cannot discover an arbitrary older nonaligned checkpoint
 in a longer prompt without a local hint. There is no shared tail directory
 or scan of every token position. These misses use ordinary computation.
 
-Query planning uses the same matcher masks and key traversal as reservation
-and admission, with temporary existence assumptions standing in for Host
-entries and no cache-block allocation. It considers only boundaries beyond the
-complete local hit, and at each one the Device's KV prefix and the Device's
-checkpoints count as they are: only the Host suffix's missing keys are asked
-for, never KV or a checkpoint the Device holds below the split. Reservation
-always matches again above the Device-only hit and pins the real Host
-dependencies before allocation; eviction between QUERY and GET can shorten
-the restore, never establish a hit.
+Query planning uses the matcher's recovery ranges above the local hit. It
+assumes every Host dependency can be supplied and charges only distinct keys
+absent from Host. The Device prefix, whole KV tail and State checkpoints
+follow the same routing rules as reservation. A shorter window can move the
+split and expose more Full pages even after a longer boundary fits.
+
+The planner walks boundaries longest first. It updates the missing keys only
+where Full, sink and window ranges change, and checks the tail and State at
+each endpoint. For sliding windows it reuses consecutive Device hits in the
+sink and the window without scanning the gap between them.
+A rejected boundary spends no credits. An accepted one emits
+new keys in group and logical block order. Since the ends of the full-page
+ranges only move left, later candidates can skip the part already covered.
+The query acquires no cache references. Reservation matches again above the
+Device-only hit and pins the real Host dependencies before allocation.
+Eviction between QUERY and GET can shorten the restore. It cannot establish
+a hit.
 
 `max_host_blocks` counts logical references across all groups and outstanding
 storage operations, including recurrent-state checkpoints, up to the Host

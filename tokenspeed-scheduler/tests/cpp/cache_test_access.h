@@ -123,6 +123,13 @@ struct CacheCoordinatorTestAccess {
         return coordinator.store_.Boundaries();
     }
 
+    using QueryStats = StorageQueries::QueryStats;
+    static StorageQuery MissingStorageKeysWithStats(const StorageQueries& storage, const PromptPrefix& prompt,
+                                                    std::size_t max_keys, QueryStats& stats) {
+        stats = {};
+        return storage.missingStorageKeysImpl<true>(prompt, max_keys, &stats);
+    }
+
     using BoundaryRouteRefreshStats = CacheCoordinator::BoundaryRouteRefreshStats;
     static std::vector<ContentHash> RefreshBoundaryRoutesWithStats(CacheCoordinator& coordinator, bool disk_enabled,
                                                                    BoundaryRouteRefreshStats& stats) {
