@@ -55,7 +55,7 @@ struct CheckpointRetentionHints {
     // Minimum resume depth, maximum checkpoint advance and maximum reply length, in tokens.
     using ShortReplyLimits = std::array<std::int32_t, 3>;
 
-    bool demote_superseded;
+    bool demote_superseded{};
     std::optional<ShortReplyLimits> short_reply;
 
     bool PreferResumedCheckpoint(std::int32_t resume_tokens, std::int32_t extension_tokens,
@@ -67,8 +67,8 @@ struct CheckpointRetentionHints {
     }
 };
 struct CheckpointConfig {
-    CheckpointProductionConfig production;
-    CheckpointPublicationRules publication;
+    CheckpointProductionConfig production{};
+    CheckpointPublicationRules publication{};
     CheckpointRetentionHints retention;
 };
 
