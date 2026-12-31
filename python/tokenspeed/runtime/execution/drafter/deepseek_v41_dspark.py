@@ -1806,8 +1806,6 @@ class DeepseekV41DSpark(BaseDrafter):
         logits_input = (
             draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
         )
-        # Only a vocabulary-parallel head keeps an E4M3 copy (an attention-DP
-        # head is a ReplicatedLinear).
         fp8 = (
             self.lm_head.fp8_weight
             if isinstance(self.lm_head, ParallelLMHead)

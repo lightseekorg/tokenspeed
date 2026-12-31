@@ -783,13 +783,7 @@ class RuntimeStates:
     def publish_draft_window(
         self, slots: torch.Tensor, window: torch.Tensor, *, proposed: bool
     ) -> None:
-        """Publish to the slots captured before the draft tail released the stream.
-
-        One launch on a GPU: the window bounded to the output vocabulary (a
-        point proposal's draws stay unbounded so validation sees invalid IDs),
-        written to ``future_input_map``; a proposed window also records its
-        draws and marks the slots' candidates real.
-        """
+        """Publish to the slots captured before the draft tail released the stream."""
         commit_drafted_rows(
             window,
             slots,

@@ -493,9 +493,7 @@ class DeepseekV41Monokernel:
         return [bool(flag) for flag in mask.tolist()]
 
     def refresh(self) -> None:
-        # After a weight update: the copies the launches read, in place
-        # (captured graphs hold them). Every rank checks its shards first,
-        # then each layer encodes and copies alone (one temporary at a time).
+        # After a weight update, in place: captured graphs hold the copies.
         layers = sorted(self._woa)
         exact = self._on_every_rank(
             [

@@ -791,7 +791,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             # launch writes them all when the context launch serves the rows,
             # else each stage runs its own row chain.
             records = tuple(_fp8_window(window) for window in stage_windows)
-            monokernel = getattr(self, "monokernel", None)
+            monokernel = self.monokernel
             if monokernel is not None and monokernel.draft_context(
                 captured_hidden_states.reshape(-1, captured_hidden_states.shape[-1]),
                 positions,
@@ -1189,10 +1189,7 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
         if lm_head.weight is None:
             raise ValueError("Draft model requires the target's lm_head weight.")
         self.set_embed_and_head(embed, lm_head.weight)
-        # The block logits read the target head's E4M3 copy when it keeps one
-        # (local_base_logits); the target refreshes it in place. Only a
-        # vocabulary-parallel head keeps one (an attention-DP head is a
-        # ReplicatedLinear).
+        # Share the target head's E4M3 copy; the target refreshes it in place.
         if isinstance(lm_head, ParallelLMHead) and isinstance(
             self.lm_head, ParallelLMHead
         ):

@@ -109,11 +109,8 @@ class CommBackend(ABC):
     def vocab_argmax(
         self, logits: torch.Tensor, group: Group, vocab_offset: int
     ) -> torch.Tensor | None:
-        """Each row's argmax over ``group``'s vocabulary shards of ``logits``
-        (``[rows, shard]``, this rank's from global index ``vocab_offset``) in
-        one launch, as int64 ``[rows]``, where the group's prepared word MAX
-        serves it; None lets the caller pack keys and reduce them. Only
-        group-wide facts decide, so every rank takes the same path."""
+        """Each row's global argmax over the group's vocabulary shards in one
+        launch, or None when the prepared word MAX cannot serve it."""
         return None
 
     def prepare_word_max(self, group: Group, max_rows: int) -> bool:
