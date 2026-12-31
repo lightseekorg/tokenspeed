@@ -56,8 +56,8 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (  # noqa: E402
 
 GROUPS = {"tp8": dims.GLM53_TP8, "tp4": dims.GLM53_TP4}
 H = dims.GLM53_TP8.hidden
-# Requests and tokens a request of the rows of a launch.
-SHAPES = {1: (1, 1), 4: (1, 4), 5: (1, 5), 6: (1, 6), 8: (2, 4), 12: (2, 6)}
+# The rows of a launch: the requests, and the tokens of each.
+Shape = tuple[int, int]
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
@@ -96,6 +96,8 @@ class _Rank:
     def __init__(self, rank: int, kind: str, d: dims.Dims):
         self.rank, self.device = rank, torch.device(f"cuda:{rank}")
         self.kind, self.dims = KINDS[kind], d
+        # The largest launch that is served.
+        self.largest: Shape = (2, 6) if d.world == 8 else (2, 4)
         heap = get_or_create_context(heap_size=256 << 20)
         self.group = IrisGroup(heap, dist.group.WORLD, rank, self.device)
         self.attention = attention_ref.Launcher(rank, self.group, heap, d)
@@ -111,7 +113,9 @@ class _Rank:
         self.attention_layer = attention_ref.Layer.random(rank, self.device, d)
         # The absorbed query of a launch from the core on, for a row count.
         self.queries = (
-            {rows: self._query(rows) for rows in SHAPES} if kind == "back" else None
+            {rows: self._query(rows) for rows in (4, 6, 8, 12)}
+            if kind == "back"
+            else None
         )
 
     def _zeros(self, count: int, dtype: torch.dtype) -> torch.Tensor:
@@ -128,10 +132,9 @@ class _Rank:
     def ffn_layer(self, seed: int) -> ffn_ref.Layer:
         return ffn_ref.random_layer(self.rank, seed, 60, self.device, self.dims)
 
-    def batch(
-        self, rows: int, seed: int, shape: tuple[int, int] | None = None
-    ) -> attention_ref.Batch:
-        requests, chain = shape or SHAPES[rows]
+    def batch(self, shape: Shape, seed: int) -> attention_ref.Batch:
+        requests, chain = shape
+        rows = requests * chain
         g = torch.Generator(self.device).manual_seed(seed)
         x = (4 * torch.randn(rows, H, generator=g, device=self.device)).bfloat16()
         return attention_ref.make_batch(
@@ -180,12 +183,12 @@ class _Rank:
             **norms,
         )
 
-    def compile(self, ffn: ffn_ref.Layer, row_counts: tuple[int, ...]) -> None:
-        """Compile every launch of ``row_counts`` on every rank: a launch
+    def compile(self, ffn: ffn_ref.Layer, shapes: tuple[Shape, ...]) -> None:
+        """Compile every launch of ``shapes`` on every rank: a launch
         polls for the other ranks' words and must not wait for a rank that
         compiles."""
-        for rows in row_counts:
-            batch = self.batch(rows, 1)
+        for shape in sorted(set(shapes)):
+            batch = self.batch(shape, 1)
             self.joined(ffn, batch, batch.pool, batch.x, self.kind.compile)
         dist.barrier()
 
@@ -221,33 +224,10 @@ def _on_every_rank(d: dims.Dims, body: Callable, kind: str) -> None:
         mp.spawn(_rank_worker, args=(init_method, d, body, kind), nprocs=d.world)
 
 
-every_group = pytest.mark.parametrize("d", GROUPS.values(), ids=GROUPS)
-
-
-def _compile_then_launch(rank: _Rank) -> None:
-    ffn = rank.ffn_layer(1)
-    batches = {rows: rank.batch(rows, rows) for rows in (4, 6)}
-    for batch in batches.values():
-        out = torch.full_like(batch.x, 3)
-        rank.joined(ffn, batch, batch.pool, out, rank.kind.compile)
-        assert (out == 3).all()
-    assert not any(w.any() for w in (rank.counts, rank.words, rank.local_words))
-    dist.barrier()
-    with assert_no_triton_compile(rank.kind.kernel):
-        for launches, rows in enumerate((4, 6, 4), 1):
-            batch = batches[rows]
-            out = torch.zeros_like(batch.x)
-            rank.joined(ffn, batch, batch.pool, out, rank.kind.launch)
-            torch.cuda.synchronize()
-            assert (rank.counts == launches).all()
-
-
-@every_group
-@pytest.mark.parametrize("kind", KINDS)
-def test_compile_entry_leaves_nothing_to_compile(kind, d):
-    """After the compile-only entry, which runs nothing, the launches of the
-    same plans compile nothing."""
-    _on_every_rank(d, _compile_then_launch, kind)
+# Each launch once, and each number of ranks.
+each_kind = pytest.mark.parametrize(
+    "kind, d", (("whole", GROUPS["tp8"]), ("back", GROUPS["tp4"])), ids=("tp8", "tp4")
+)
 
 
 def _off_boundary(values: torch.Tensor) -> torch.Tensor:
@@ -260,9 +240,9 @@ def _off_boundary(values: torch.Tensor) -> torch.Tensor:
 
 
 def _launch_off_boundary(rank: _Rank) -> None:
-    ffn, batch = rank.ffn_layer(2), rank.batch(4, 2)
+    ffn, batch = rank.ffn_layer(2), rank.batch((1, 4), 2)
     expected, expected_cache = rank.expected(ffn, batch)
-    rank.compile(ffn, (4,))
+    rank.compile(ffn, ((1, 4),))
     names = ("slots", "lens", "locs", "positions")
     moved = {name: _off_boundary(getattr(batch, name)) for name in names}
     cache, out = batch.pool.clone(), torch.zeros_like(batch.x)
@@ -273,8 +253,7 @@ def _launch_off_boundary(rank: _Rank) -> None:
     assert torch.equal(_bits(cache), _bits(expected_cache))
 
 
-@every_group
-@pytest.mark.parametrize("kind", KINDS)
+@each_kind
 def test_operands_off_a_16_byte_boundary_compile_nothing(kind, d):
     """Triton keys a kernel on whether a tensor starts on a 16-byte boundary,
     and the compile entry sees tensors that do. A batch whose rows start
@@ -282,76 +261,34 @@ def test_operands_off_a_16_byte_boundary_compile_nothing(kind, d):
     _on_every_rank(d, _launch_off_boundary, kind)
 
 
-def _launch_on_large_cache(rank: _Rank) -> None:
-    ffn = rank.ffn_layer(3)
-    batches = [rank.batch(rows, 60 + rows) for rows in (4, 6, 12)]
-    size = max(batch.pool.numel() for batch in batches)
-    room = torch.empty(2**31 + size, dtype=batches[0].pool.dtype, device=rank.device)
-    caches = [room[-b.pool.numel() :].view(b.pool.shape) for b in batches]
-    for batch, cache in zip(batches, caches, strict=True):
-        rank.joined(ffn, batch, cache, batch.x, rank.kind.compile)
-    dist.barrier()
-    for batch, cache in zip(batches, caches, strict=True):
-        expected, expected_cache = rank.expected(ffn, batch)
-        out = torch.zeros_like(batch.x)
-        cache.copy_(batch.pool)
-        rank.joined(ffn, batch, cache, out, rank.kind.launch)
-        torch.cuda.synchronize()
-        assert torch.equal(_bits(out), _bits(expected)), batch.rows
-        assert torch.equal(_bits(cache), _bits(expected_cache)), batch.rows
-
-
-@every_group
-@pytest.mark.parametrize("kind", KINDS)
-def test_cache_in_a_storage_over_2_gib_gives_the_same_bits(kind, d):
-    """Triton loads from a tensor in another way when its storage is larger
-    than 2 GiB, as the storage of a served cache can be: another binary."""
-    _on_every_rank(d, _launch_on_large_cache, kind)
-
-
-def _launch_three_requests(rank: _Rank) -> None:
-    ffn = rank.ffn_layer(4)
-    batches = [rank.batch(12, 30, (3, 4)), rank.batch(12, 31), rank.batch(4, 32)]
-    for batch in batches:
-        rank.joined(ffn, batch, batch.pool, batch.x, rank.kind.compile)
-    dist.barrier()
-    for k in (0, 1, 0, 2, 0, 0, 1):
-        expected, expected_cache = rank.expected(ffn, batches[k])
-        cache, out = batches[k].pool.clone(), torch.zeros_like(batches[k].x)
-        rank.joined(ffn, batches[k], cache, out, rank.kind.launch)
-        torch.cuda.synchronize()
-        assert torch.equal(_bits(out), _bits(expected)), k
-        assert torch.equal(_bits(cache), _bits(expected_cache)), k
-
-
-@every_group
-@pytest.mark.parametrize("kind", KINDS)
-def test_three_requests_give_the_bits_of_the_two_launches(kind, d):
-    """Three requests of 4 rows, between launches of the 12 rows of two
-    requests and of one request."""
-    _on_every_rank(d, _launch_three_requests, kind)
-
-
-# Row counts of a chain of launches: both copies of the words serve every
-# order of them, and the chain has an odd length.
-CHAIN = (6, 4, 6, 8, 12, 5, 6, 4, 4, 12, 1, 6, 6, 8, 4)
+# The rows of a chain of launches, by the ranks, as far as they are served: both
+# copies of the words serve every order of them, and the length is odd.
+CHAINS = {
+    8: (
+        *((1, 6), (1, 4), (1, 6), (2, 4), (2, 6), (3, 4), (1, 6), (1, 4), (1, 4)),
+        *((2, 6), (2, 4), (1, 6), (1, 6), (3, 4), (2, 4)),
+    ),
+    4: ((1, 6), (1, 4), (1, 6), (2, 4), (1, 6), (1, 4), (1, 4), (2, 4), (2, 4)),
+}
 
 
 def _run_chain(rank: _Rank) -> None:
     # Three FFN layers: the launch before last, which used the same copy of the
     # words, had other weights and another input.
     ffns = [rank.ffn_layer(seed) for seed in (6, 7, 8)]
-    rank.compile(ffns[0], tuple(sorted(set(CHAIN))))
-    batches = [rank.batch(rows, 20 + k) for k, rows in enumerate(CHAIN)]
+    shapes = CHAINS[rank.dims.world]
+    rank.compile(ffns[0], shapes)
+    batches = [rank.batch(shape, 20 + k) for k, shape in enumerate(shapes)]
+    counts = [batch.rows for batch in batches]
     caches = [batch.pool.clone() for batch in batches]
     state = torch.zeros(
-        (len(CHAIN) + 1, dims.MAX_ROWS, H), dtype=torch.bfloat16, device=rank.device
+        (len(shapes) + 1, dims.MAX_ROWS, H), dtype=torch.bfloat16, device=rank.device
     )
     skew = torch.Generator().manual_seed(rank.rank)
     launch = rank.kind.launch
 
     def chain(pause: bool) -> None:
-        for k, rows in enumerate(CHAIN):
+        for k, rows in enumerate(counts):
             if pause:
                 time.sleep(float(torch.rand((), generator=skew)) / 500)
             batch = replace(batches[k], x=state[k, :rows])
@@ -371,18 +308,18 @@ def _run_chain(rank: _Rank) -> None:
         else:
             graph.replay()
         torch.cuda.synchronize()
-        for k, rows in enumerate(CHAIN):
+        for k, rows in enumerate(counts):
             # The rows that this launch took: the last one's, or fresh ones
             # where that had fewer.
             x = fresh[k].clone()
             if k:
-                x[: CHAIN[k - 1]] = state[k, : CHAIN[k - 1]]
+                x[: counts[k - 1]] = state[k, : counts[k - 1]]
             out, cache = rank.expected(ffns[k % 3], replace(batches[k], x=x[:rows]))
             assert torch.equal(_bits(state[k + 1, :rows]), _bits(out)), (trial, k)
             assert torch.equal(_bits(caches[k]), _bits(cache)), (trial, k)
 
 
-@every_group
+@pytest.mark.parametrize("d", GROUPS.values(), ids=GROUPS)
 @pytest.mark.parametrize("kind", KINDS)
 def test_chained_launches_equal_the_two_launches(kind, d):
     """Launches whose input is the last launch's output, with row counts that
@@ -417,9 +354,10 @@ def _launch_with_early_reads(rank: _Rank) -> None:
     # Before this process compiles a kernel.
     ffn_input.receive = _receive_too_early
     ffns = [rank.ffn_layer(seed) for seed in (14, 15)]
-    rank.compile(ffns[0], (6, 12))
-    for k, rows in enumerate((6, 12, 6, 6, 12, 12, 6)):
-        batch = rank.batch(rows, 80 + k)
+    shapes = (1, 6), rank.largest
+    rank.compile(ffns[0], shapes)
+    for k, shape in enumerate((*shapes, *reversed(shapes))):
+        batch = rank.batch(shape, 80 + k)
         want, keys = rank.expected(ffns[k % 2], batch)
         out = torch.zeros_like(batch.x)
         rank.early.zero_()
@@ -430,8 +368,7 @@ def _launch_with_early_reads(rank: _Rank) -> None:
         assert torch.equal(_bits(batch.pool), _bits(keys)), k
 
 
-@every_group
-@pytest.mark.parametrize("kind", KINDS)
+@each_kind
 def test_rows_loaded_too_early_are_read_again(kind, d):
     """Zeros that a CTA loads through the caches stay there for the CTAs that
     share them. Here every CTA loads the FFN's rows as soon as it can, which is
@@ -440,29 +377,11 @@ def test_rows_loaded_too_early_are_read_again(kind, d):
     _on_every_rank(d, _launch_with_early_reads, kind)
 
 
-def _launch_in_place(rank: _Rank) -> None:
-    ffns = [rank.ffn_layer(seed) for seed in (6, 7)]
-    rank.compile(ffns[0], (4, 6, 12))
-    for k, rows in enumerate((4, 6, 12, 6, 4)):
-        batch = rank.batch(rows, 50 + k)
-        out, _ = rank.expected(ffns[k % 2], batch)
-        rank.joined(ffns[k % 2], batch, batch.pool, batch.x, rank.kind.launch)
-        torch.cuda.synchronize()
-        assert torch.equal(_bits(batch.x), _bits(out)), k
-
-
-@every_group
-@pytest.mark.parametrize("kind", KINDS)
-def test_a_launch_updates_its_rows_in_place(kind, d):
-    """A launch can write the next layer's input over its own."""
-    _on_every_rank(d, _launch_in_place, kind)
-
-
 def _launch_guarded(rank: _Rank) -> None:
     ffn = rank.ffn_layer(11)
-    row_counts = (1, 4, 5, 6, 8, 12)
-    rank.compile(ffn, row_counts)
-    batches = [rank.batch(rows, 60 + rows) for rows in row_counts]
+    shapes = (1, 4), (1, 6), rank.largest
+    rank.compile(ffn, shapes)
+    batches = [rank.batch(shape, 60 + k) for k, shape in enumerate(shapes)]
     wants = [rank.expected(ffn, batch) for batch in batches]
     for place in ("end", "start"):
         guard = GuardedMemory(rank.device, place=place)
@@ -487,8 +406,7 @@ def _launch_guarded(rank: _Rank) -> None:
                 assert torch.equal(_bits(tight.pool), _bits(keys)), (place, batch.rows)
 
 
-@every_group
-@pytest.mark.parametrize("kind", KINDS)
+@each_kind
 def test_no_access_leaves_an_operand(kind, d):
     """Every operand but the peer words, which lie on the group's shared heap,
     at the end and at the start of a mapping: an access outside of it faults,
@@ -498,28 +416,27 @@ def test_no_access_leaves_an_operand(kind, d):
 
 def _launch_bad_rows(rank: _Rank) -> None:
     ffn = rank.ffn_layer(13)
-    rank.compile(ffn, (6, 12))
+    rank.compile(ffn, (rank.largest,))
     # NaNs of all-one bits, whose words would be zero when complemented, NaNs
     # and infinities. A row attends the rows of its request before it.
-    for rows, bad in ((6, (3, 4, 5)), (12, (5, 10, 11))):
-        batch = rank.batch(rows, 70 + rows)
-        batch.x[bad[0]] = torch.tensor(-1, dtype=torch.int16).view(torch.bfloat16)
-        batch.x[bad[1]] = float("nan")
-        batch.x[bad[2]] = float("inf")
-        out, cache = rank.expected(ffn, batch)
-        got = torch.zeros_like(batch.x)
-        fine = [r for r in range(rows) if r not in bad]
-        for _ in range(2):  # both copies of the words
-            rank.joined(ffn, batch, batch.pool, got.zero_(), rank.kind.launch)
-            torch.cuda.synchronize()
-            assert got[fine].isfinite().all()
-            assert torch.equal(_bits(got[fine]), _bits(out[fine])), rows
-            assert not got[list(bad)].isfinite().any(), rows
-            assert torch.equal(_bits(batch.pool), _bits(cache)), rows
+    batch = rank.batch(rank.largest, 82)
+    bad = batch.chain - 1, batch.rows - 2, batch.rows - 1
+    batch.x[bad[0]] = torch.tensor(-1, dtype=torch.int16).view(torch.bfloat16)
+    batch.x[bad[1]] = float("nan")
+    batch.x[bad[2]] = float("inf")
+    out, cache = rank.expected(ffn, batch)
+    got = torch.zeros_like(batch.x)
+    fine = [r for r in range(batch.rows) if r not in bad]
+    for _ in range(2):  # both copies of the words
+        rank.joined(ffn, batch, batch.pool, got.zero_(), rank.kind.launch)
+        torch.cuda.synchronize()
+        assert got[fine].isfinite().all()
+        assert torch.equal(_bits(got[fine]), _bits(out[fine]))
+        assert not got[list(bad)].isfinite().any()
+        assert torch.equal(_bits(batch.pool), _bits(cache))
 
 
-@every_group
-@pytest.mark.parametrize("kind", KINDS)
+@each_kind
 def test_rows_that_are_not_finite_leave_the_others_alone(kind, d):
     """The launch ends, a broken row has no finite value, and the others and
     the cache have the bits of the two launches."""

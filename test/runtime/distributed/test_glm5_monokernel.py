@@ -62,7 +62,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=500, suite="runtime-8gpu", exclusive_group="process-groups")
+register_cuda_ci(est_time=750, suite="runtime-8gpu", exclusive_group="process-groups")
 
 HIDDEN, EXPERTS, TOP_K, INDEX_TOPK = 6144, 256, 8, 2048
 PAGE = 64
@@ -82,9 +82,6 @@ STEPS = {
     4: (4, 8, 12, 16, 4),
     6: (12, 6, 12, 18, 6),
 }
-# The rows of the launches that join two parts, by the rows a request, instead of
-# the kernel's own: the parts launch one by one at the others (8).
-JOINED_ROWS = {4: (4, 12)}
 # First written position of each request: more and fewer keys than the
 # selection takes, and windows across a page boundary (64 k - 1).
 STARTS = (
@@ -787,12 +784,6 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         mapping=mapping,
         tokens_per_request=tokens_per_request,
     )
-    if tokens_per_request in JOINED_ROWS:
-        for part in ("layer", "layer_back"):
-            gluon._ROWS[part] = {
-                ranks: tuple(r for r in JOINED_ROWS[tokens_per_request] if r in rows)
-                for ranks, rows in gluon._ROWS[part].items()
-            }
     monokernel.pack()
     # As at startup: the launches' words create the heap, then the ordinary
     # all-reduces join it.

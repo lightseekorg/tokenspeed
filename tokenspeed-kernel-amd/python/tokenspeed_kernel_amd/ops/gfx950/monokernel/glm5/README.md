@@ -208,7 +208,7 @@ regular path's arithmetic; the MXFP4 rows are equal bit for bit. Two things
 differ, and both are closer to exact arithmetic: the router keeps FP32 partial
 sums up to one rounding, and a row's routes and the shared expert add in FP32
 up to one BF16 rounding, not one a route. So the output is not bit-equal to
-the regular path's. The tests compare both with an FP64 reference.
+the regular path's. The tests compare it with an FP64 reference.
 
 A row with a NaN or an infinity ends, stays non-finite through the residual,
 and leaves the other rows finite. A row's last bits can depend on the other
