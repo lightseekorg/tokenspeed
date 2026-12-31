@@ -515,6 +515,9 @@ class FP8PrefillMQALogitsKernel:
             self.num_sms if cutlass.const_expr(launch_ctas is None) else launch_ctas
         )
         num_ctas = min(num_q_blocks, max(1, launch_sms // self.splits)) * self.splits
+        if cutlass.const_expr(self.mode == "recover"):
+            # Each active split group owns one block of recovery scratch.
+            num_ctas = min(num_ctas, (logits.shape[0] // self.block_q) * self.splits)
         if cutlass.const_expr(
             self.mode == "filter" or (self.mode == "sample" and self.persistent_sample)
         ):

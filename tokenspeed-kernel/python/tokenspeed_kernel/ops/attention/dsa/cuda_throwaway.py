@@ -126,22 +126,29 @@ if _CAPABILITY.satisfied_by(_PLATFORM) and has_optional_package(
         if q.shape[0] == 0:
             return out, lens_out
         width = block_table.shape[1] * page_size
-        if width < topk:
-            raise ValueError("The page table must hold at least topk keys")
-        folded = mxfp4_scoring_weights(weights, softmax_scale, logits_dtype)
+        if width == 0:
+            raise ValueError("Throwaway decode requires a nonempty page table")
         kernels = module()
         scores = torch.empty((q.shape[0], width), device=q.device, dtype=logits_dtype)
-        kernels.paged_scores(
-            q,
-            q_scales,
-            index_k_cache,
-            folded,
-            seq_lens,
-            block_table,
-            scores,
-            plan,
-        )
+        # Short rows publish the causal slots directly without reading scores.
+        if width > topk:
+            folded = mxfp4_scoring_weights(weights, softmax_scale, logits_dtype)
+            kernels.paged_scores(
+                q,
+                q_scales,
+                index_k_cache,
+                folded,
+                seq_lens,
+                block_table,
+                scores,
+                plan,
+            )
+        slots = out
+        if not out.is_contiguous() or out.storage_offset() % 4:
+            slots = out.new_empty(out.shape)
         kernels.select_slots(
-            scores, seq_lens, block_table, out, lens_out, _PLATFORM.sm_count
+            scores, seq_lens, block_table, slots, lens_out, _PLATFORM.sm_count
         )
+        if slots is not out:
+            out.copy_(slots)
         return out, lens_out

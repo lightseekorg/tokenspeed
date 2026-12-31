@@ -422,8 +422,7 @@ def _throwaway_history_case(rank: int):
         (leaf,) = [x for x in router.leaves.values() if isinstance(x, DSABackend)]
         tables = [list(range(1, keys // _BLOCK + 1))]
         _extend_context(router, pool, [0], [(keys - rows - 1, keys - 1)], tables)
-        if not leaf._history_rows_sharded:
-            assert leaf.history_prefill_plan() is None
+        assert leaf.history_prefill_plan() is not None
         ctx = _extend_context(router, pool, [0], [(keys - rows, keys)], tables)
         plan = leaf.history_prefill_plan()
         assert plan is not None

@@ -148,7 +148,7 @@ __device__ __forceinline__ int sample_cut(Scratch &s, const u16 *row, int n) {
     atomicAdd(s.bins + (key(pair >> 16) >> 8), 1);
   }
   float mu = float(K * count) / n;
-  float margin = mu >= 32 ? 4.5f : 5.75f;
+  float margin = mu >= 32 ? 4.5f : 5.0f;
   int target = min(count, max(1, int(mu + margin * sqrtf(mu))));
   scan_bins<1, 256>(s, target, s.bins);
   int hi = s.cutoff, remain = s.remaining;
@@ -232,18 +232,14 @@ __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int str
     int off = atomicAdd(tally + stripe, 1) * Stripes + stripe;
     if (off < CAP) candidates[off] = make_uint2(col, pair);
   };
-#pragma unroll 4
+  constexpr int Unroll = C == 3 ? 2 : 4;
+#pragma unroll Unroll
   for (int off = base; off < end; off += step) {
     Vec raw = *reinterpret_cast<const Vec *>(row + off);
     auto a = reinterpret_cast<bf2 *>(&raw);
-    auto mx = a[0];
 #pragma unroll
-    for (int j = 1; j < V / 2; j++) mx = __hmax2(mx, a[j]);
-    if (__hge2_mask(mx, th)) {
-#pragma unroll
-      for (int j = 0; j < V / 2; j++)
-        if (__hge2_mask(a[j], th)) append(off + 2 * j, reinterpret_cast<u32 *>(&raw)[j]);
-    }
+    for (int j = 0; j < V / 2; j++)
+      if (__hge2_mask(a[j], th)) append(off + 2 * j, reinterpret_cast<u32 *>(&raw)[j]);
   }
   // The absent half of a tail pair has radix key zero, below even -infinity.
   if (part == 0 && tid + end < n) {
@@ -294,7 +290,7 @@ __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int str
     scan_bins<C, H>(s, K, s.bins);
     cut = s.cutoff;
   }
-  bool fail = cut < 0 || cut >= H - 1 || cut + start < low;
+  bool fail = low == 0 || cut < 0 || cut >= H - 1 || cut + start < low;
 
   if (fail) {
     __syncthreads();

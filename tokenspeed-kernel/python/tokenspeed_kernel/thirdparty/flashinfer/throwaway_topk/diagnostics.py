@@ -253,11 +253,7 @@ def record_prefill_dispatch(directory, kernel, lengths, rows, workspace_keys):
     elif workspace_keys > MAX_KEY_ROWS:
         route = "workspace_capacity"
     else:
-        route = (
-            "below_64k"
-            if lengths is not None and int(lengths.max()) < 65536
-            else "standard"
-        )
+        route = "standard"
     record = dict(
         time_unix_ns=time.time_ns(),
         kernel=kernel,

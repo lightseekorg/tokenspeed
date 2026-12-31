@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     gather_fp8_index_k_workspace,
     gather_index_k_workspace,
     gather_mxfp4_index_k_workspace,
+    gather_mxfp4_index_k_workspace_into,
     store_throwaway_positions,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
@@ -381,10 +382,38 @@ def test_kimi_gather_mxfp4_last_page_beyond_int32_byte_offset():
     gathered, words = gather_mxfp4_index_k_workspace(
         pages, slots, page_size=page_size, capacity=8
     )
+    packed_codes = torch.empty_like(gathered)
+    packed_scales = torch.empty_like(words)
+    gather_mxfp4_index_k_workspace_into(
+        pages, slots, page_size=page_size, codes=packed_codes, scales=packed_scales
+    )
+    assert torch.equal(packed_codes, gathered)
+    assert torch.equal(packed_scales, words)
     assert torch.equal(gathered[0], code)
     assert torch.equal(words[0], scales)
     assert torch.count_nonzero(gathered[1:]) == 0
     assert torch.count_nonzero(words[1:]) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("offset,extra", [(0, 0), (1, 0), (0, 1)])
+def test_kimi_prepared_gather_handles_partial_pages(offset, extra):
+    page_size = 64
+    raw = torch.randint(256, (7, 4356), device="cuda", dtype=torch.uint8)
+    pages = raw[:, offset : offset + 4352 + extra]
+    codes = pages[:, :4096].reshape(-1, 64)
+    scales = pages[:, 4096:4352].reshape(-1, 4)
+    order = torch.randperm(len(codes), device="cuda")
+    for count in (259, 127, 1):
+        slots = order[1 : 1 + count]
+        dst = torch.full((count + 3, 64), 255, device="cuda", dtype=torch.uint8)
+        sf = torch.full((count + 3, 4), 255, device="cuda", dtype=torch.uint8)
+        gather_mxfp4_index_k_workspace_into(
+            pages, slots, page_size=page_size, codes=dst, scales=sf
+        )
+        assert torch.equal(dst[:count], codes[slots])
+        assert torch.equal(sf[:count], scales[slots])
+        assert not dst[count:].any() and not sf[count:].any()
 
 
 def test_dispatch_bypass_only_records_metadata(tmp_path):
@@ -868,8 +897,8 @@ def test_bind_mxfp4_query_workspace_refreshes_padding_and_large_strides():
     check(far)
 
 
-@pytest.mark.parametrize("rows", [513, 1024])
-def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows):
+@pytest.mark.parametrize("rows,keys", [(513, 131072), (1024, 131072), (24, 2097216)])
+def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows, keys):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
         (10, 0),
         (10, 3),
@@ -879,7 +908,6 @@ def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows):
     from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_workspaces
 
     device = torch.device("cuda", torch.cuda.current_device())
-    keys = 131072
     torch.manual_seed(19)
     codes = torch.randn(keys, 128, device=device).to(torch.float8_e4m3fn)
     pages = torch.cat(
@@ -893,9 +921,11 @@ def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows):
     q = torch.randn(rows, 32, 128, device=device)
     weights = torch.randn(rows, 32, device=device)
     starts = torch.zeros(rows, device=device, dtype=torch.int32)
-    starts[rows // 2 :] = 65536
+    starts[rows // 2 :] = keys - 65536
     ends = starts + 65536
-    with dsa_prefill_workspaces(enabled=True):
+    with kernel_warmup(enabled=True):
+        warmup_dsa_prefill_topk(device, torch.float32, "fp8_scaled", page_size=64)
+    with dsa_prefill_workspaces(enabled=True), assert_no_cute_compile():
         for live in (rows, rows - 9, rows):
             values = q[:live].to(torch.float8_e4m3fn)
             scales = torch.rand((live, 32), device=device)
@@ -930,7 +960,20 @@ def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows):
 
 
 @pytest.mark.parametrize("primsts", ["0", "1"])
-def test_packed_mxfp4_causal_runs_rebind_keys(monkeypatch, primsts):
+@pytest.mark.parametrize(
+    "histories",
+    [
+        (65536, 131072, 98304),
+        (65537, 131135, 98304),
+        (65663, 131073, 98304),
+        (393216, 196608, 65536),
+        (524288, 524288, 16384),
+        (524352, 131072, 16384),
+        (1048640, 4096, 8192),
+        (2097216, 4096, 8192),
+    ],
+)
+def test_packed_mxfp4_causal_runs_rebind_keys(monkeypatch, primsts, histories):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
         (10, 0),
         (10, 3),
@@ -949,7 +992,6 @@ def test_packed_mxfp4_causal_runs_rebind_keys(monkeypatch, primsts):
     monkeypatch.setenv("TOKENSPEED_THROWAWAY_PRIMSTS", primsts)
     torch.manual_seed(133)
     counts = (901, 789, 891)
-    histories = (65536, 131072, 98304)
     rows, keys = sum(counts), sum(histories)
     width = max(histories)
     slots = torch.arange(keys, dtype=torch.int64, device="cuda")
@@ -957,22 +999,25 @@ def test_packed_mxfp4_causal_runs_rebind_keys(monkeypatch, primsts):
         torch.randn(rows, 32, 128, dtype=torch.bfloat16, device="cuda")
     )
     weights = torch.randn(rows, 32, device="cuda", dtype=torch.bfloat16)
-    lengths = torch.cat(
-        [
-            torch.arange(history - count + 1, history + 1, dtype=torch.int32)
-            for count, history in zip(counts, histories, strict=True)
-        ]
-    )
-    bases = torch.tensor(histories, dtype=torch.int32).cumsum(0) - torch.tensor(
-        histories
-    )
-    starts = bases.repeat_interleave(torch.tensor(counts)).int().cuda()
-    ends = starts + lengths.cuda()
 
-    def check():
-        k, ks = dsa_quantize_index_query_mxfp4(
+    def quantize_keys():
+        return dsa_quantize_index_query_mxfp4(
             torch.randn(keys, 1, 128, dtype=torch.bfloat16, device="cuda")
         )
+
+    def check(counts, k, ks):
+        lengths = torch.cat(
+            [
+                torch.arange(history - count + 1, history + 1, dtype=torch.int32)
+                for count, history in zip(counts, histories, strict=True)
+            ]
+        )
+        bases = torch.tensor(histories, dtype=torch.int32).cumsum(0) - torch.tensor(
+            histories
+        )
+        starts = bases.repeat_interleave(torch.tensor(counts)).int().cuda()
+        ends = starts + lengths.cuda()
+
         plane = torch.cat(
             (k.reshape(-1, 64 * 64), ks.view(torch.uint8).reshape(-1, 64 * 4)), 1
         )
@@ -1016,8 +1061,16 @@ def test_packed_mxfp4_causal_runs_rebind_keys(monkeypatch, primsts):
             torch.testing.assert_close(scores, logits.topk(2048).values, rtol=0, atol=0)
 
     with dsa_prefill_workspaces(enabled=True):
-        check()
+        packed = quantize_keys()
+        if keys > 1 << 21 and primsts == "0":
+            with kernel_warmup(enabled=True):
+                warmup_dsa_prefill_topk(q.device, torch.bfloat16, "mxfp4", page_size=64)
+            with assert_no_cute_compile():
+                check(counts, *packed)
+        else:
+            check(counts, *packed)
+        packed = quantize_keys()
         with assert_no_triton_compile(
             _bind_mxfp4_index_queries, _store_throwaway_positions
         ), assert_no_cute_compile():
-            check()
+            check(counts[::-1], *packed)

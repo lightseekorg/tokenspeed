@@ -1484,7 +1484,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                             kv_idx + self.native_loop_unroll - 1
                             < min(num_kv, min(upper[0], upper[1]) // 128)
                         )
-                        & (kv_idx * 128 >= max(lower[0], lower[1]))
+                        & ((kv_idx + 1) * 128 >= max(lower[0], lower[1]))
                         & (first_row + 1 < num_q_tokens)
                     ):
                         for _unroll_tile in cutlass.range_constexpr(
@@ -1559,8 +1559,13 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                                             self.native_dtype, accum[0], accum[1]
                                         ),
                                     )
-                            valid0 = cutlass.Boolean(True)
-                            valid1 = cutlass.Boolean(True)
+                            # A packed request can begin inside the first KV block.
+                            if cutlass.const_expr(_unroll_tile == 0):
+                                valid0 = kv_pos >= lower[0]
+                                valid1 = kv_pos >= lower[1]
+                            else:
+                                valid0 = cutlass.Boolean(True)
+                                valid1 = cutlass.Boolean(True)
                             cursors[0], cursors[1] = publish_pair(
                                 row_ptr,
                                 row_ptr + candidates.stride[0],

@@ -56,6 +56,7 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
     MAX_KEY_ROWS,
     MAX_QUERY_TILE,
     MIN_KEY_ROWS,
+    PACKED_TWO_WAVE_KEYS,
     TWO_WAVE_KEYS,
     prepare_kimi_prefill,
     query_tile_limit,
@@ -106,7 +107,7 @@ class _CandidateWorkspace:
             self.pool.reacquire_frozen(self.pointer)
 
 
-def _aligned_query_rows(lengths, device):
+def _aligned_query_rows(lengths, device, *, reverse_groups):
     """Keep each eight-row MMA group inside one causal run where possible."""
     # Lengths normally increase by one. A missed boundary only affects work
     # balance, since K2 still checks every row's actual start and end.
@@ -125,10 +126,15 @@ def _aligned_query_rows(lengths, device):
     rows = torch.empty(padded, dtype=torch.int32, device="cpu", pin_memory=True)
     base = 0
     for begin, end in runs:
+        start = base
         stop = base + end - begin
         torch.arange(begin, end, out=rows[base:stop])
         base = (stop + 7) // 8 * 8
         rows[stop:base] = -end
+        # Schedule long scans first without changing causal order within an MMA group.
+        if reverse_groups:
+            groups = rows[start:base].view(-1, 8)
+            groups.copy_(groups.flip(0))
     return rows.to(device, non_blocking=True)
 
 
@@ -145,7 +151,7 @@ class _PrefillWorkspace:
         self.padding = None
         self.mapped_output = None
         self.row_map = None
-        self.mapped_count = 0
+        self.mapped_lengths = None
         self.k = torch.empty((capacity, width), dtype=storage, device=device)
         self.k_scales = (
             torch.empty((capacity, 4), dtype=torch.uint8, device=device)
@@ -256,13 +262,20 @@ class _PrefillWorkspace:
         binding = object() if _CAPTURE_DIR and not is_warming_up() else None
         mapping = None
         if candidate_lens_cpu is not None and binding is None and tile >= 1024:
-            if (
-                self.mapped_count != len(q)
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                self.row_map = _aligned_query_rows(candidate_lens_cpu, q.device)
-                self.mapped_count = len(q)
-            if self.mapped_count == len(q):
+            # One forward can contain equally sized groups with different boundaries.
+            same_group = (
+                self.mapped_lengths is not None
+                and self.mapped_lengths.is_set_to(candidate_lens_cpu)
+            )
+            if not same_group and not torch.cuda.is_current_stream_capturing():
+                self.row_map = _aligned_query_rows(
+                    candidate_lens_cpu,
+                    q.device,
+                    reverse_groups=self.mxfp4 and self.shape[1] > 65536,
+                )
+                self.mapped_lengths = candidate_lens_cpu
+                same_group = True
+            if same_group:
                 mapping = self.row_map
         total = len(q) if mapping is None else len(mapping)
         for begin in range(0, total, tile):
@@ -334,11 +347,14 @@ def _forward_workspace(q, capacity, topk, logits_dtype, *, candidate_lens_cpu=No
         and q.dtype == torch.uint8
         and candidate_lens_cpu is not None
         and len(q) >= 1024
-        and int(candidate_lens_cpu.max()) <= TWO_WAVE_KEYS
     ):
-        max_row_keys = TWO_WAVE_KEYS
+        longest = int(candidate_lens_cpu.max())
+        if longest <= TWO_WAVE_KEYS:
+            max_row_keys = TWO_WAVE_KEYS
+        elif capacity > PACKED_TWO_WAVE_KEYS and longest <= PACKED_TWO_WAVE_KEYS:
+            max_row_keys = PACKED_TWO_WAVE_KEYS
     limit = query_tile_limit(
-        max_row_keys or capacity,
+        TWO_WAVE_KEYS if max_row_keys is not None else capacity,
         logits_dtype,
         "mxfp4" if q.dtype == torch.uint8 else "fp8_scaled",
         num_sms=torch.cuda.get_device_properties(q.device).multi_processor_count,
@@ -364,11 +380,10 @@ def _forward_workspace(q, capacity, topk, logits_dtype, *, candidate_lens_cpu=No
 
 
 def _accepts(*, workspace_capacity, page_size):
-    # The raw selective operator addresses at most 2**20 continuous keys.
     return (
         page_size is not None
         and page_size > 0
-        and 2048 < workspace_capacity <= MAX_KEY_ROWS
+        and MIN_KEY_ROWS <= workspace_capacity <= MAX_KEY_ROWS
     )
 
 
@@ -444,7 +459,11 @@ def _warmup_index_gather(device, page_size, index_k_format, enable_pdl):
         (1, page_size * (68 if mxfp4 else 132)), dtype=torch.uint8, device=device
     )
     slots = torch.arange(page_size, device=device, dtype=torch.int64)
-    gather(pages, slots, page_size=page_size, capacity=page_size)
+    codes, scales = gather(pages, slots, page_size=page_size, capacity=page_size)
+    if mxfp4:
+        gather_mxfp4_index_k_workspace_into(
+            pages, slots, page_size=page_size, codes=codes, scales=scales
+        )
     ids = torch.full((1, 2048), -1, dtype=torch.int32, device=device)
     bounds = torch.zeros(1, dtype=torch.int32, device=device)
     store_throwaway_positions(
@@ -459,11 +478,7 @@ def warmup_dsa_prefill_topk(
     *,
     page_size: int,
 ) -> None:
-    """Prepare the opted-in model's long-context kernels during startup.
-
-    The startup queries themselves can have fewer than 65,536 visible keys.
-    The compiled shapes use dummy data and retain no device storage.
-    """
+    """Compile prefill plans at startup without retaining device storage."""
     if not is_warming_up():
         return
     if supports_prefill_throwaway(current_platform()):

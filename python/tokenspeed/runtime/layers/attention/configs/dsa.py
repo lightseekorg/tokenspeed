@@ -146,9 +146,12 @@ DSA_KVP_HISTORY_TOKENS = 128 * 1024
 
 def dsa_kvp_history_gather_tokens(config: AttnConfig, max_model_len: int) -> int:
     """History tokens the gathered-history workspace holds: the model length,
-    or, for a KVP prefill over gathered histories that splits its rows
+    or, for non-selective KVP prefill that splits its rows
     (:func:`dsa_kvp_history_rows_sharded`), at most ``DSA_KVP_HISTORY_TOKENS``."""
-    if dsa_kvp_history_rows_sharded(config):
+    if (
+        dsa_kvp_history_rows_sharded(config)
+        and not global_server_args_dict["enable_prefill_throwaway"]
+    ):
         return min(int(max_model_len), DSA_KVP_HISTORY_TOKENS)
     return int(max_model_len)
 
@@ -217,13 +220,11 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
 
 
 def dsa_kvp_history_rows_sharded(config: AttnConfig) -> bool:
-    """Whether the KVP prefill over gathered histories splits its rows over
-    the group: each rank attends its share of every group's rows with every
-    head and hands each rank its heads back, instead of attending every row
-    with its own heads. Where the sparse prefill core declares ``row_shard``
-    (:func:`_dsa_prefill_core_shards_rows`). Such an arm gathers at most
-    ``DSA_KVP_HISTORY_TOKENS`` of history, and an extend whose gather
-    overflows it keeps the sharded arm."""
+    """Whether each KVP rank attends a shard of rows with all heads.
+
+    Selective prefill reserves full histories. Other row-sharded gathers
+    stop at DSA_KVP_HISTORY_TOKENS and use sharded KV for larger extends.
+    """
     return dsa_kvp_history_prefill(config) and _dsa_prefill_core_shards_rows(config)
 
 

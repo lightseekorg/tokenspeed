@@ -537,9 +537,11 @@ def _gather_index_k_workspace_kernel(
     page = slot // PAGE_SIZE
     offset = slot % PAGE_SIZE
     page_base = page * page_stride
-    d = tl.arange(0, CODE_BYTES)
+    words: tl.constexpr = pages_ptr.dtype.element_ty == tl.int32
+    width: tl.constexpr = CODE_BYTES // 4 if words else CODE_BYTES
+    d = tl.arange(0, width)
     codes = tl.load(
-        pages_ptr + page_base[:, None] + offset[:, None] * CODE_BYTES + d[None, :],
+        pages_ptr + page_base[:, None] + offset[:, None] * width + d[None, :],
         mask=mask[:, None],
         other=0,
     )
@@ -548,7 +550,12 @@ def _gather_index_k_workspace_kernel(
         codes,
         mask=(row < capacity)[:, None],
     )
-    if scales_out_ptr.dtype.element_ty == tl.float32:
+    if words:
+        sf = tl.load(
+            pages_ptr + page_base + PAGE_SIZE * width + offset, mask=mask, other=0
+        )
+        tl.store(scales_out_ptr + row, sf, mask=row < capacity)
+    elif scales_out_ptr.dtype.element_ty == tl.float32:
         exponent = tl.load(
             pages_ptr + page_base + PAGE_SIZE * CODE_BYTES + offset * 4,
             mask=mask,
@@ -849,18 +856,30 @@ def _gather_index_k(
         slots_flat = slots.reshape(-1)
         if not slots_flat.is_contiguous() or slots_flat.device != pages.device:
             slots_flat = slots_flat.to(device=pages.device).contiguous()
-        block = 32 if code_bytes <= 64 else 16
+        # A prepared MXFP4 tile packs 16 words of codes and one word of scales.
+        words = (
+            outputs is not None
+            and packed
+            and code_bytes == 64
+            and pages.shape[1] % 4 == 0
+            and pages.stride(0) % 4 == 0
+            and all(t.storage_offset() % 4 == 0 for t in (pages, codes, scales))
+        )
+        src = pages.view(torch.int32) if words else pages
+        dst = codes.view(torch.int32) if words else codes
+        sf = scales.view(torch.int32) if words else scales
+        block = 128 if words else (32 if code_bytes <= 64 else 16)
         enable_pdl = pdl_enabled()
         _gather_index_k_workspace_kernel[(triton.cdiv(capacity, block),)](
-            pages,
+            src,
             slots_flat,
-            codes,
-            scales,
+            dst,
+            sf,
             num_slots,
             capacity,
-            pages.stride(0),
-            codes.stride(0),
-            scales.stride(0),
+            src.stride(0),
+            dst.stride(0),
+            sf.stride(0),
             PAGE_SIZE=int(page_size),
             CODE_BYTES=int(code_bytes),
             BLOCK=block,

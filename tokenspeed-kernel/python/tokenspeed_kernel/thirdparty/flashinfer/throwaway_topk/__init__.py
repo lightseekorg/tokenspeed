@@ -34,8 +34,10 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._tiles import (
     query_rows_per_tile,
 )
 
-MIN_KEY_ROWS = 1 << 16
-MAX_KEY_ROWS = 1 << 20
+PACKED_TWO_WAVE_KEYS = 2 * TWO_WAVE_KEYS
+MIN_KEY_ROWS = 2049
+# Power-of-two plans must fit the 24-bit candidate count even for tied keys.
+MAX_KEY_ROWS = 1 << 23
 CANDIDATE_MAX_FACTOR = 18
 
 
@@ -79,6 +81,8 @@ def warmup_kimi_prefill(
     Include the final hardware-specific tile even when it is not a power of two.
     Preparing the plan compiles each stage before the first launch.
     """
+    # The first wide-index bucket covers larger physical key pools too.
+    max_keys = min(max_keys, 1 << 21)
     mxfp4 = index_k_format == "mxfp4"
     width = 64 if mxfp4 else 128
     dtype = torch.uint8 if mxfp4 else torch.float8_e4m3fn
@@ -94,16 +98,20 @@ def warmup_kimi_prefill(
     bounds = torch.zeros(max_tile, device=device, dtype=torch.int32)
     out = torch.empty((max_tile, 2048), device=device, dtype=torch.int32)
     num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-    for key_exp in range(MIN_KEY_ROWS.bit_length() - 1, max_keys.bit_length()):
+    for key_exp in range((MIN_KEY_ROWS - 1).bit_length(), max_keys.bit_length()):
         capacity = 1 << key_exp
         bounds_to_warm = [None]
-        if mxfp4 and logits_dtype == torch.bfloat16 and capacity > TWO_WAVE_KEYS:
-            bounds_to_warm.append(TWO_WAVE_KEYS)
+        if mxfp4 and logits_dtype == torch.bfloat16:
+            bounds_to_warm.extend(
+                bound
+                for bound in (TWO_WAVE_KEYS, PACKED_TWO_WAVE_KEYS)
+                if capacity > bound
+            )
         for max_row_keys in bounds_to_warm:
             limit = min(
                 max_tile,
                 query_tile_limit(
-                    max_row_keys or capacity,
+                    TWO_WAVE_KEYS if max_row_keys is not None else capacity,
                     logits_dtype,
                     index_k_format,
                     num_sms=num_sms,
@@ -188,18 +196,12 @@ def prepare_kimi_prefill(
     candidate_workspace=None,
     max_row_keys: int | None = None,
 ):
-    """Bind contiguous indexer tensors and return the prepared prefill operator.
+    """Prepare top-2048 selection over each query's [start, end) key range.
 
-    MXFP4 Q and K store 64 packed E2M1 bytes per head, with int32 query
-    scale words and four UE8M0 bytes per key. For the FP8 format,
-    Q is E4M3 [rows, 32, 128], keys are E4M3 [keys, 128], and key_scales
-    holds one FP32 multiplier per key. Weights include the per-head Q scales.
-    Starts and exclusive ends describe each query's visible workspace rows.
-    The operator writes int32 indices into out [rows, 2048] on every run.
-    An optional candidate_workspace(words, device) lends frozen stream-local
-    scratch. The caller must reacquire it before each reuse of the plan.
-    max_row_keys bounds the visible history for sampling in a packed batch.
-    Key addresses and recovery storage always use the full physical capacity.
+    MXFP4 uses packed E2M1 and separate query scales. FP8 folds query
+    scales into the weights. Each run writes int32 indices to out.
+    Reacquire borrowed candidate storage before reuse. max_row_keys bounds
+    sampling only, leaving the full key range available for recovery.
     """
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.api import (
         ThrowawayTopK,
@@ -208,10 +210,16 @@ def prepare_kimi_prefill(
     mxfp4 = query_scales is not None
     native_mxfp4 = mxfp4 and logits_dtype == torch.bfloat16
     policy = {"candidate_max_factor": candidate_max_factor}
-    if native_mxfp4 and len(q) >= 1024:
-        policy.update(kv_pairing=True, shared_kv_queries=True, prepare_kv_scales=True)
+    if native_mxfp4:
+        if len(q) >= 1024:
+            policy.update(
+                kv_pairing=True, shared_kv_queries=True, prepare_kv_scales=True
+            )
+        elif len(keys) <= TWO_WAVE_KEYS:
+            policy.update(prepare_kv_scales=True)
         if len(keys) <= 65536:
-            policy.update(samples=max(512, len(keys) // 64), sigma=4.25)
+            minimum = 128 if len(q) <= 2048 or len(keys) <= 8192 else 512
+            policy.update(samples=max(minimum, len(keys) // 64), sigma=4.25)
         elif len(keys) <= TWO_WAVE_KEYS or (
             max_row_keys is not None and max_row_keys <= TWO_WAVE_KEYS
         ):

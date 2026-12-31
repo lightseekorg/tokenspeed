@@ -960,19 +960,8 @@ class FP8PrefillMQALogitsKernel:
 
         storage = smem.allocate(SharedStorage)
         if cutlass.const_expr(self.rescale_q):
-            # One more barrier per Q stage: the Q tile of the stage has been rescaled.
-            # This is not a second pipeline and needs no "empty" side: the rescale is in place, inside the lifetime
-            # of the stage that q_pipeline guards.
-            #   write:  the rescaling threads wait for the stage's full barrier first (the load is complete), store,
-            #           fence, and only then are the 64 arrivals made.
-            #   read:   the MMA warp waits for the full barrier and then for this one before the first MMA of the
-            #           Q block.
-            #   reload: the next load into the stage needs q_pipeline's empty barrier, i.e. every math thread has
-            #           released the block. A math warp releases only after it has waited for a UMMA barrier of a
-            #           tile of the block (the dummy tile of an empty block included), and that MMA came after this
-            #           barrier.
-            # The barrier completes once per load of the stage and starts in the phase of the full barrier, so the
-            # MMA warp waits for it with the phase of its Q consumer state.
+            # Rescale Q in place after the load. MMA waits for all 64 writers
+            # in the consumer phase. The Q pipeline already guards stage reuse.
             qs_mbar = smem.allocate_tensor(
                 element_type=cutlass.Int64,
                 layout=cute.make_layout(self.num_q_stages),

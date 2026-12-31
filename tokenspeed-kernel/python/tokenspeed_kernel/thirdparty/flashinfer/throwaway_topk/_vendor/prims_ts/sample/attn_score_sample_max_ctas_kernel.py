@@ -13,18 +13,7 @@
 # limitations under the License.
 # Modified for TokenSpeed Kimi prefill. See the adjacent NOTICE.
 
-"""K1 decode samplers outside the K2 scorer template, and the threshold proposals.
-
-The ``max_ctas`` sampler (DecodeSamplerMaxCtas, SamplePipelineMaxCtas) is a
-hand-scheduled K1 kernel that does not derive from the K2 scorer. The proposal
-kernels (ParallelSampleProposal and its variants, StandaloneSampleProposal,
-DecodeProposalPipeline) turn a sampler's score plane into the per-row threshold
-that K2 reads. This module also validates sampler tactics and sizes their work
-items.
-
-attn_score_sample_kernel.py holds the other K1 implementation: the ``pipeline``
-sampler and the prefill sampler, built from the K2 scorer template.
-"""
+"""Sample scores and propose per-row thresholds for the candidate filter."""
 
 from __future__ import annotations
 

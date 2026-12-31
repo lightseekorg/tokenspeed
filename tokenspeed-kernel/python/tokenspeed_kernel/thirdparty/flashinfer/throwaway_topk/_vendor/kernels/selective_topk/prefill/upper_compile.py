@@ -206,7 +206,7 @@ def _sampler_options(
             and not block_fp8
             and native_bf16
             and heads == 32
-            and k == 512
+            and k in (512, 2048)
             and count_override >= 256
         )
         attrs.update(inline_extrema=True, math_registers=104, store_registers=40)
@@ -217,7 +217,7 @@ def _sampler_options(
             and native_bf16
             and inline_extrema
             and heads == 32
-            and k == 512
+            and k in (512, 2048)
         )
         attrs["async_gather"] = True
     if native_bf16:

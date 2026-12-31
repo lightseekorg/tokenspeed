@@ -66,6 +66,74 @@ def _cache(pages):
     ).view(-1, 68)
 
 
+def _decode_config():
+    return DSADecodeTopKConfig(
+        page_size=64,
+        index_heads=32,
+        head_dim=128,
+        topk=2048,
+        q_dtype=torch.uint8,
+        weights_dtype=torch.bfloat16,
+        logits_dtype=torch.bfloat16,
+        slot_order="selection",
+        batch_invariant=False,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+        index_k_format="mxfp4",
+        index_k_layout="packed",
+    )
+
+
+@pytest.mark.parametrize("pages", [1, 31, 32])
+def test_short_page_table_selects_every_causal_slot(pages):
+    width = pages * 64
+    seq = torch.tensor([0, 3, width], device="cuda", dtype=torch.int32)
+    table = torch.arange(pages, device="cuda", dtype=torch.int32).flip(0)
+    table = table.repeat(len(seq), 1)
+    rows = (seq[:, None] + seq.new_tensor(range(-5, 1))).clamp_min(0)
+    plan = dsa_plan(
+        config=_decode_config(), seq_lens_2d=rows, solution="cuda_throwaway"
+    )
+    q, scales = dsa_quantize_index_query_mxfp4(
+        torch.ones(rows.numel(), 32, 128, device="cuda", dtype=torch.bfloat16)
+    )
+    padded = table.new_full((rows.numel(), 2049), -2)
+    out, lens = dsa_decode_topk(
+        q,
+        torch.ones(rows.numel(), 32, device="cuda", dtype=torch.bfloat16),
+        seq,
+        table,
+        plan=plan,
+        q_scales=scales,
+        softmax_scale=1.0,
+        index_k_cache=_cache(pages),
+        seq_lens_2d=rows,
+        out=padded[:, :2048],
+    )
+    pos = torch.arange(2048, device="cuda")
+    expected = (pages - 1 - pos // 64) * 64 + pos % 64
+    assert torch.equal(lens, rows.flatten())
+    assert torch.equal(out, torch.where(pos < lens[:, None], expected, -1))
+    assert torch.equal(out, padded[:, :-1])
+    assert (padded[:, -1] == -2).all()
+
+
+def test_negative_nan_tail_does_not_publish_padding():
+    pages = 132
+    scores = torch.full((6, pages * 64), -1, dtype=torch.int16, device="cuda")
+    table = torch.arange(pages, device="cuda", dtype=torch.int32)[None, :]
+    seq = table.new_tensor([pages * 64 - 1])
+    out = table.new_full((6, 2048), -1)
+    lens = table.new_empty(6)
+    module().select_slots(
+        scores.view(torch.bfloat16), seq, table, out, lens, current_platform().sm_count
+    )
+    ends = seq + seq.new_tensor(range(-5, 1))
+    assert (lens == 2048).all()
+    assert ((out >= 0) & (out < ends[:, None])).all()
+    assert (out.sort(1).values.diff(dim=1) > 0).all()
+
+
 @pytest.mark.parametrize("batch", [2, 5, 8, 16, 21, 32, 64])
 def test_paged_six_token_decode_replay(batch):
     import deep_gemm
@@ -84,21 +152,7 @@ def test_paged_six_token_decode_replay(batch):
     out = table.new_empty(batch * 6, 2048)
     lens = table.new_empty(batch * 6)
 
-    config = DSADecodeTopKConfig(
-        page_size=64,
-        index_heads=32,
-        head_dim=128,
-        topk=2048,
-        q_dtype=torch.uint8,
-        weights_dtype=torch.bfloat16,
-        logits_dtype=torch.bfloat16,
-        slot_order="selection",
-        batch_invariant=False,
-        forced_initial_local=False,
-        topk_layout="global_slots",
-        index_k_format="mxfp4",
-        index_k_layout="packed",
-    )
+    config = _decode_config()
     rows = (seq[:, None] + seq.new_tensor(range(-5, 1))).clamp_min(0)
     plan = dsa_plan(config=config, seq_lens_2d=rows, solution="cuda_throwaway")
     assert plan.solution == "cuda_throwaway"
@@ -270,3 +324,29 @@ def test_decode_selector_skewed_candidates(batch):
         )
         _verify(scores, seq, table, out, lens)
         scores.uniform_()
+
+
+@pytest.mark.parametrize("batch", [14, 18, 20])
+def test_selector_replays_mixed_lengths_in_physical_row_order(batch):
+    torch.manual_seed(802)
+    pages = 8193
+    width = pages * 64
+    table = torch.rand(batch, pages, device="cuda").argsort(1).int()
+    seq = table.new_full((batch,), width)
+    scores = torch.randn(batch * 6, width, device="cuda", dtype=torch.bfloat16)
+    out = table.new_full((batch * 6, 2048), -2)
+    lens = table.new_full((batch * 6,), -2)
+    kernels = module()
+    sm_count = current_platform().sm_count
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        kernels.select_slots(scores, seq, table, out, lens, sm_count)
+
+    mixed = seq.new_tensor([6, 65536, 65537, 262144, 262145, width, 8200, 2048])
+    lengths = mixed.repeat(3)[:batch]
+    for current in (seq.clone(), lengths, lengths.flip(0)):
+        seq.copy_(current)
+        lens.fill_(-2)
+        out.fill_(-2)
+        graph.replay()
+        _verify(scores, seq, table, out, lens)

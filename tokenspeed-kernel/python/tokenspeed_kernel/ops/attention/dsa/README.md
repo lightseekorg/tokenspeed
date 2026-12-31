@@ -37,14 +37,16 @@ without a matching native registration.
 ## Kimi-K3.1-Pro selective prefill
 
 On SM100/103, `--enable-prefill-throwaway` selects the Kimi H32 prefill
-scorer when any query in the scoring batch sees at least 65,536 keys.
-The decision precedes TP row splitting and applies to the whole batch
-or gathered KVP history group. Each group gathers only its own slots.
-Row-sharded KVP retains the ordinary distributed scorer when gathering
-would exceed the history budget or the per-request workspace.
-Short batches and packed workspaces over
-1,048,576 keys keep the ordinary scorer. Each rank reuses a plan across
-layers for a given tile shape. Each launch passes the live query count.
+scorer for every batch that needs scoring. If every row has at most
+2,048 candidates, the model returns them directly. KVP gathers histories
+even for short extends and budgets space for a full request. Above
+1,048,576 packed keys, the scorer stores indices separately from the
+score prefix. A plan covers up to 8,388,608 keys. Larger batches split at
+request boundaries so that each top-k still sees the full causal history.
+Each rank reuses a plan across layers for a given tile shape. Each launch
+passes the live query count. The recovery grid is bounded by the number
+of query blocks that fit in scratch at launch. This lets larger pools reuse
+the first wide-index plan compiled at startup.
 H32 MMA consumes groups of eight query rows. Only live results reach
 the caller, as request-relative positions with `-1` padding.
 
@@ -67,11 +69,16 @@ Aligned slices bind directly. For packed MXFP4 batches, the CPU mirror
 of visible lengths identifies causal runs. If a request boundary falls
 inside an eight-row group, the filter can end up scanning both histories.
 The plan aligns the runs, groups longer scans together, and scatters
-the results back in query order. It reuses a tile-sized output buffer.
+the results back in query order. Above 64K keys, mapped MXFP4 runs
+schedule eight-row groups from the longest scan to the shortest. The
+rows within each group stay in causal order. The filter checks the first
+block of each unrolled span for a partial start, so an unaligned request
+can still use the fast loop. The plan reuses a tile-sized output buffer.
 Empty padding rows never write to the caller. The original GPU bounds
 determine visibility even when the CPU lengths hide a boundary.
 
-The row map is scoped to one forward and capped at 12.5% extra rows.
+The row map is reused for the same view of the host lengths within a
+forward. It adds at most 12.5% padding.
 Recovery diagnostics preserve the input order for request accounting.
 Without a CPU mirror, or when first binding inside graph capture, the
 operator keeps contiguous tiles.
@@ -81,14 +88,17 @@ scores and publishing candidates. CuTeDSL assigns these operations to warps
 directly. PrimsTS schedules the same operations as tasks. The schedule is
 fixed at compile time.
 
-Both backends use the same sampling and storage limits. Tiles with
-at least 1,024 queries share K across eight queries and transpose K scales
-once per gather above 64K. Compact tiles refresh the per-row thresholds
-with the scale transpose. Through 64K keys they sample
-one key per 64 positions, at least 512, with rank sigma 4.25. Above 64K
-through 256K they sample 1,024 keys per row. Rank sigma increases from
-4.5 to 5 above 128K to limit underfilled rows. Larger capacities and
-smaller query tiles use 2,048 samples and rank sigma 5.
+Both backends use the same MXFP4 sampling and storage limits. Aligned K
+pages are gathered in 32-bit words. Tiles with at least 1,024 queries
+share K across eight queries. Through 64K keys the sampler takes one
+key per 64 positions with rank sigma 4.25. The minimum is 128 samples
+for tiles of at most 2,048 queries or capacities up to 8K, and 512
+otherwise. Above 64K through 256K the sampler takes 1,024 keys per row.
+Rank sigma increases from 4.5 to 5 above 128K to limit underfilled rows.
+Longer histories use 2,048 samples and rank sigma 5.
+For MXFP4 tiles with at least 1,024 rows and more than 64K keys, the
+sampler gathers keys asynchronously and tracks extrema while reducing
+the sampled scores.
 The selector can copy a full cache of candidates in 128-bit transfers
 when every bank has reserved enough space. It only scores valid entries.
 In the compact sampled path, a row with up to 128 more visible keys than
@@ -98,13 +108,16 @@ through exact recovery.
 
 MXFP4 with BF16 logits uses up to 8,192 rows through 64K keys. For longer
 contexts, a wave has one group of eight queries per SM, bounded by the
-candidate budget. A tile holds two waves through 256K visible keys and one
-wave above that. For packed batches with a CPU length mirror and at least
-1,024 queries, the longest visible history sets this limit and the sample
-count. Addressing and recovery storage still cover the full packed pool.
-Startup prepares both limits and smaller power-of-two tiles.
+candidate budget. A tile holds two waves through 256K keys and one wave
+above that. For packed pools larger than 512K, two waves can also cover
+histories up to 512K each. This reduces launch overhead while keeping the
+larger sample for histories above 256K. The packed plan uses the longest
+visible history when CPU lengths are available and there are at least
+1,024 queries. Addressing and recovery storage cover the full pool.
+Startup prepares both wave counts and the smaller power-of-two tiles.
 Candidate records use four bytes through 64K and eight bytes above it.
-Their count is capped to fit a 256 MiB arena, including row headers.
+Sampled rows target a 256 MiB arena including row headers. At 8K keys,
+storing every candidate for 8K queries also needs 256 KiB of headers.
 FP8 with FP32 logits uses at most
 1,024 rows for 64K or more keys and a candidate factor of 8 for long tiles.
 The plan borrows frozen stream-local scratch when the arena fits and
@@ -137,16 +150,20 @@ TokenSpeed and uses the FlashInfer JIT build utility and CUTLASS headers.
 
 The plan balances 256-key tiles across SMs once per forward. The scorer
 reuses each key for all six rows. Row `j` sees `max(0, length - 5 + j)`
-keys. Rows of at most 2048 keys pass through directly. Up to 8192 keys,
+keys. Rows of at most 2048 keys pass through directly. A page table
+covering at most 2048 keys skips the scoring launch. Up to 8192 keys,
 the selector finds the cutoff with two radix passes. When a two-block
 cluster handles a request of at most 8192 keys, its blocks select adjacent
 rows independently to avoid cross-block synchronization.
 For longer rows, a cluster samples BF16 logits to estimate a threshold.
+Each thread compares four BF16 pairs directly against the
+threshold and retains both scores of a pair if either qualifies.
 Clusters with fewer blocks expand the sample on long rows to keep the
 candidate count within the shared buffer. Each block appends score pairs to
 four interleaved queues in shared memory to reduce atomic contention.
 A radix histogram gives the exact cutoff. If any queue overflows or the
-sample leaves too few candidates, the cluster rescans the row. Output entries are physical slots with -1 padding. Equal scores at
+sample leaves too few candidates, the cluster rescans the row. Output
+entries are physical slots with -1 padding. Equal scores at
 the cutoff may yield different valid subsets, so bitwise mode is unsupported.
 
 The scorer materializes a temporary BF16 matrix with one row per query

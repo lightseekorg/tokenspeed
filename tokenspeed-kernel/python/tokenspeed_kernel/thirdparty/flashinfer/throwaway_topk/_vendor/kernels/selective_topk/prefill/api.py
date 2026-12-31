@@ -128,7 +128,9 @@ class ThrowawayTopK:
         if heads != 32:
             raise ValueError("Kimi prefill requires 32 query heads")
         native_bf16 = math_mode == "native_bf16"
-        max_keys = 1048576
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import MAX_KEY_ROWS
+
+        max_keys = MAX_KEY_ROWS
         if m == 0 or not 0 < n <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} keys")
         if weights.shape != q.shape[:2] or weights.dtype not in (
@@ -143,8 +145,10 @@ class ThrowawayTopK:
         use_banked = self._prims_banked_candidates = (
             backend == "primsts" and not self.prims_mxfp4
         )
+        # A full causal MXFP4 tile still benefits from sampling its longer rows.
         exhaustive = backend == "cutedsl" and (
-            (n <= 8 * top_k and n * compression_ratio <= m) or n <= 2 * top_k
+            n <= 2 * top_k
+            or (not native_bf16 and n <= 8 * top_k and n * compression_ratio <= m)
         )
         if any(t.shape != (m,) or t.dtype != torch.int32 for t in (starts, ends)):
             raise ValueError("bounds must be INT32 [M]")
@@ -456,7 +460,6 @@ class ThrowawayTopK:
             self.upper_samples,
             self.recovery_queue,
         )
-        batch_tasks = self.recovery_rows // qtile
         recovery_args = (
             *gemm_inputs,
             dense,
@@ -582,17 +585,17 @@ class ThrowawayTopK:
             and native_bf16
             and self.packed
             and (m >= 1024)
-            and (4 * top_k < n <= 65536)
+            and (2 * top_k < n <= 65536)
             and (n % 256 == 0)
             and (m <= n)
             and (not exhaustive)
         )
-        mid_mxfp4 = (
+        wide_mxfp4 = (
             separate_scales
             and native_bf16
             and (not self.packed)
             and (m >= 1024)
-            and (65536 < n <= 262144)
+            and n > 65536
             and (not exhaustive)
         )
         self._sampler_args = sample_args
@@ -620,10 +623,10 @@ class ThrowawayTopK:
             native_bf16=native_bf16,
             native_fp16=False,
             cache_native_weights=False,
-            separate_span_loops=compact_mxfp4 or mid_mxfp4,
+            separate_span_loops=compact_mxfp4 or wide_mxfp4,
             pair_native_queries=False,
-            async_gather=False,
-            inline_extrema=False,
+            async_gather=wide_mxfp4,
+            inline_extrema=wide_mxfp4,
             sampler_tactic=(),
         )
         if use_banked and self.qkv_dtype == "fp8" and (logits_dtype == torch.float32):
@@ -787,10 +790,13 @@ class ThrowawayTopK:
             if compile_selection is compile_precounted_selector:
                 if compact_mxfp4:
                     capacity_policy["glm_mid_bins"] = True
-                if compact_mxfp4 or mid_mxfp4:
+                if compact_mxfp4 or wide_mxfp4:
                     capacity_policy["copy_full_cache"] = (
                         self.candidates.shape[1] >= 4096 + 8
                     )
+            if n > 1 << 20:
+                # Keep the full index in the candidate record, separate from the bucket.
+                capacity_policy["wide_indices"] = True
             wide_cache = n >= 256 * top_k
             if compile_selection is compile_mxfp4_selector:
                 capacity_policy["native_bf16"] = native_bf16
@@ -844,14 +850,13 @@ class ThrowawayTopK:
         if self.qkv_dtype == "fp8":
             tuning["max_umma_pipeline"] = True
         recovery_splits = 16 if self.qkv_dtype == "fp8" else 8
-        recovery_ctas = min(sms // recovery_splits, batch_tasks) * recovery_splits
         # Preserve the scratch addressing of the recovery scorer. Its TopK,
         # output width and record capacity stay fixed by the instance.
         recovery_signature = signature(
             recovery_args, (len(recovery_args) - 12, len(recovery_args) - 7)
         )
         if use_banked:
-            recovery_args = (recovery_args, recovery_ctas)
+            recovery_args = (recovery_args, sms)
         recovery = _compile_gemm(
             self.qkv_dtype,
             "recover",
@@ -859,7 +864,7 @@ class ThrowawayTopK:
             self.capacity,
             False,
             dtype,
-            0 if use_banked else recovery_ctas,
+            0 if use_banked else sms,
             recovery_splits,
             512,
             recovery_signature,

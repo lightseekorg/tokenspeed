@@ -7168,8 +7168,8 @@ class ServerArgs:
         parser.add_argument(
             "--enable-prefill-throwaway",
             action="store_true",
-            help="Enable Kimi-K3.1-Pro throwaway top-k for prefill batches where "
-            "any query sees at least 65,536 keys on NVIDIA SM100/103. Disabled by "
+            help="Enable Kimi-K3.1-Pro throwaway top-k for all prefill KV "
+            "lengths on NVIDIA SM100/103. Disabled by "
             "default. In disaggregated serving, set only on the prefill worker.",
         )
         parser.add_argument(

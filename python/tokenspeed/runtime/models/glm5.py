@@ -32,7 +32,6 @@ from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
     PREFILL_THROWAWAY_MAX_KEYS,
-    PREFILL_THROWAWAY_MIN_KEYS,
     dsa_decode_dcp_records_supported,
     dsa_decode_dcp_records_workspace_bytes,
     dsa_decode_index_candidates_take_folded_fp8,
@@ -194,6 +193,25 @@ def _int32_to_device(
         on_device[start : start + tensor.numel()]
         for tensor, start in zip(tensors, starts)
     )
+
+
+def _prefill_request_groups(
+    extend_lens_cpu: torch.Tensor, candidate_lens_cpu: torch.Tensor
+) -> list[tuple[slice, slice]]:
+    """Keep each request in one plan when the packed batch exceeds its capacity."""
+    groups = []
+    row_start = key_start = rows = keys = 0
+    for count in torch.as_tensor(extend_lens_cpu).tolist():
+        length = int(candidate_lens_cpu[rows + count - 1])
+        if length > PREFILL_THROWAWAY_MAX_KEYS:
+            raise ValueError(f"One prefill request exceeds the plan capacity: {length}")
+        if keys + length - key_start > PREFILL_THROWAWAY_MAX_KEYS:
+            groups.append((slice(row_start, rows), slice(key_start, keys)))
+            row_start, key_start = rows, keys
+        rows += count
+        keys += length
+    groups.append((slice(row_start, rows), slice(key_start, keys)))
+    return groups
 
 
 def _select_every_candidate(
@@ -1343,18 +1361,10 @@ class GlmDsaSparseAttentionMixin:
         query_proj: Callable[[torch.Tensor], torch.Tensor] | None = None,
         index_k_format: str | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prefill top-k over the whole index-K plane, rows split over TP.
+        """Select request-relative indices, splitting query rows across TP when useful.
 
-        Without the split (or with too few rows to pay for the gather) every
-        rank selects for every row. With it, rank ``r`` selects for rows
-        ``[r * per_rank, (r + 1) * per_rank)`` and the ranks all-gather the
-        ``[rows, topk]`` request-relative positions and the per-row lengths.
-        A visible history of at most 65535 tokens fits unsigned 16-bit
-        positions with 0xFFFF reserved for empty entries.
-        With ``query_proj`` set, ``q`` holds its input rows and each rank
-        projects (and, see :meth:`_scorer_index_query`, quantizes) only the
-        rows it selects for. When no row has more than ``topk`` candidates,
-        every rank selects all of them by position without scoring.
+        Each rank projects only its assigned rows. Gathered positions use
+        uint16 encoding through 65,535 keys, with 0xFFFF reserved for padding.
         """
         # The host lengths are equal on every rank, so all skip the gather together.
         max_visible_keys = int(candidate_lens_cpu.max()) if len(q) else 0
@@ -1363,7 +1373,6 @@ class GlmDsaSparseAttentionMixin:
 
         def select(rows: slice, out=None, lens_out=None):
             return self._score_prefill_topk_rows(
-                max_visible_keys=max_visible_keys,
                 query=q[rows] if query_proj is None else query_proj(q[rows]),
                 weights=weights[rows],
                 kv_workspace_slots=kv_workspace_slots,
@@ -1504,7 +1513,6 @@ class GlmDsaSparseAttentionMixin:
         self,
         *,
         query: torch.Tensor,
-        max_visible_keys: int,
         weights: torch.Tensor,
         kv_workspace_slots: torch.Tensor,
         row_starts: torch.Tensor,
@@ -1523,19 +1531,13 @@ class GlmDsaSparseAttentionMixin:
         query, q_scales, row_weights, softmax_scale = (
             self._scorer_index_query_and_weights(query, weights, index_k_cache)
         )
-        # Decide before row sharding so every share uses the same scorer.
-        selective = (
-            self.enable_prefill_throwaway
-            and max_visible_keys >= PREFILL_THROWAWAY_MIN_KEYS
-            and len(kv_workspace_slots) <= PREFILL_THROWAWAY_MAX_KEYS
-        )
         return dsa_prefill_topk(
             query,
             row_weights,
             kv_workspace_slots,
             row_starts,
             row_ends,
-            solution="flashinfer_throwaway" if selective else None,
+            solution="flashinfer_throwaway" if self.enable_prefill_throwaway else None,
             topk=topk,
             softmax_scale=softmax_scale,
             batch_invariant=False,
@@ -1678,26 +1680,45 @@ class GlmDsaSparseAttentionMixin:
                 q_scales=q_scales,
             )
         else:
-            with observe_prefill_requests(
-                self,
-                keys=slice(0, len(kv_workspace_slots)),
-                rows_sharded=False,
-                rows=len(q),
-            ):
-                positions, topk_lens = self._select_prefill_topk_rows(
-                    q=q,
-                    weights=weights,
-                    kv_workspace_slots=kv_workspace_slots,
-                    row_starts=row_starts.to(torch.int32).contiguous(),
-                    row_ends=row_ends.to(torch.int32).contiguous(),
-                    candidate_lens_cpu=candidate_lens_cpu,
-                    index_k_cache=index_k_cache,
-                    page_size=slot_page_size,
-                    max_logits_bytes=max_logits_bytes,
-                    topk=topk,
-                    query_proj=indexer_output.query_proj,
-                    index_k_format=ctx.token_to_kv_pool.index_k_format,
+            num_keys = len(kv_workspace_slots)
+            groups = [(slice(0, len(q)), slice(0, num_keys))]
+            if self.enable_prefill_throwaway and num_keys > PREFILL_THROWAWAY_MAX_KEYS:
+                meta = ctx.attn_backend.chunked_prefill_metadata
+                groups = _prefill_request_groups(
+                    meta.extend_seq_lens_cpu[: ctx.num_extends], candidate_lens_cpu
                 )
+            selections = []
+            for rows, keys in groups:
+                starts = row_starts[rows].to(torch.int32).contiguous()
+                ends = row_ends[rows].to(torch.int32).contiguous()
+                if keys.start:
+                    starts, ends = starts - keys.start, ends - keys.start
+                with observe_prefill_requests(
+                    self, keys=keys, rows_sharded=False, rows=len(starts)
+                ):
+                    positions, topk_lens = self._select_prefill_topk_rows(
+                        q=q[rows],
+                        weights=weights[rows],
+                        kv_workspace_slots=kv_workspace_slots[keys],
+                        row_starts=starts,
+                        row_ends=ends,
+                        candidate_lens_cpu=candidate_lens_cpu[rows],
+                        index_k_cache=index_k_cache,
+                        page_size=slot_page_size,
+                        max_logits_bytes=max_logits_bytes,
+                        topk=topk,
+                        query_proj=indexer_output.query_proj,
+                        index_k_format=ctx.token_to_kv_pool.index_k_format,
+                    )
+                if len(groups) > 1:
+                    # TP gathers may encode positions above 32767 as unsigned int16.
+                    if positions.dtype == torch.int16:
+                        positions = torch.where(
+                            positions == -1, -1, positions.int() & 0xFFFF
+                        )
+                    selections.append((positions, topk_lens))
+            if selections:
+                positions, topk_lens = (torch.cat(parts) for parts in zip(*selections))
         if history is None:
             topk_slots = prefill_topk_to_global_slots(
                 positions=positions,
@@ -1851,7 +1872,6 @@ class GlmDsaSparseAttentionMixin:
         if query.shape[0] == 0 or int(candidate_lens_cpu[rows].max()) <= topk:
             return _select_every_candidate(row_starts, row_ends, topk)
         return self._score_prefill_topk_rows(
-            max_visible_keys=max_visible_keys,
             query=query,
             weights=weights[rows],
             kv_workspace_slots=kv_workspace_slots,

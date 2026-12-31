@@ -31,8 +31,6 @@ import torch
 from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
-    PREFILL_THROWAWAY_MAX_KEYS,
-    PREFILL_THROWAWAY_MIN_KEYS,
     DSADecodeTopKConfig,
     dsa_decode,
     dsa_decode_dcp_records,
@@ -407,6 +405,7 @@ class DSABackend(PagedAttentionBackend):
     _history_prefill: bool = False
     _history_rows_sharded: bool = False
     _row_shard_prefill: bool = False
+    _selective_history: bool = False
     history_prefill: HistoryPrefillPlan | None = None
 
     def __init__(self, config: AttnConfig, spec: DSAConfig, *, kernel_page_size: int):
@@ -697,12 +696,12 @@ class DSABackend(PagedAttentionBackend):
         # inside the break and narrows the captured segments to live rows.
         self._history_prefill: bool = dsa_kvp_history_prefill(config)
         self._history_rows_sharded: bool = dsa_kvp_history_rows_sharded(config)
-        if (
+        self._selective_history = (
             global_server_args_dict["enable_prefill_throwaway"]
             and not config.is_draft
             and config.kvp_size > 1
-            and not self._history_prefill
-        ):
+        )
+        if self._selective_history and not self._history_prefill:
             raise ValueError(
                 "--enable-prefill-throwaway with KVP requires gathered-history prefill"
             )
@@ -1209,7 +1208,7 @@ class DSABackend(PagedAttentionBackend):
         sizing the arena. Returns the bytes allocated so the caller can check
         them against the plan.
         """
-        if self._history_rows_sharded:
+        if self._history_rows_sharded and not self._selective_history:
             max_model_len = min(int(max_model_len), DSA_KVP_HISTORY_TOKENS)
         rows = dsa_history_gather_workspace_rows(
             max_model_len, page_size=self.kernel_page_size
@@ -1746,8 +1745,10 @@ class DSABackend(PagedAttentionBackend):
                     extend_seq_lens_cpu=extend_seq_lens_cpu,
                     extend_prefix_lens_cpu=extend_prefix_lens_cpu,
                 )
-                if not self._history_rows_sharded or self._history_fits_workspace(
-                    histories
+                if (
+                    self._selective_history
+                    or not self._history_rows_sharded
+                    or self._history_fits_workspace(histories)
                 ):
                     self.history_prefill = self._plan_history_prefill(histories)
         # Target mixed batches carry decode rows needing the per-token plan.
@@ -1832,16 +1833,9 @@ class DSABackend(PagedAttentionBackend):
         self, extend: torch.Tensor, prefix: torch.Tensor
     ) -> bool:
         """Use the same host lengths on every rank before starting collectives."""
-        if self._history_rows_sharded:
+        if self._history_rows_sharded and not self._selective_history:
             return self._row_shards_kvp_extend(
                 rows=int(extend.sum()), history_tokens=int((prefix + extend).sum())
-            )
-        if global_server_args_dict["enable_prefill_throwaway"]:
-            # With local heads on NVIDIA, gather only for a selective batch.
-            lengths = prefix + extend
-            return (
-                int(lengths.max()) >= PREFILL_THROWAWAY_MIN_KEYS
-                and int(lengths.sum()) <= PREFILL_THROWAWAY_MAX_KEYS
             )
         return True
 
