@@ -306,11 +306,14 @@ Spark's full layer gives each attention task two of a request's key splits,
 one a key group, so its attention runs in one round of the grid. From
 `WIDE_KEYS` cached keys a split is a contiguous range of keys and uses both
 key groups, and the cached lengths decide which task runs it (the model's
-gfx950 README). Each request's attention sums there differ in order from
-those of a launch of fewer rows. They do not depend on the other request: a
-request keeps its 128 splits when two share the launch. Its tests check those
-rows against the regular path's math, and against the request's own launch
-(the model's gfx950 README).
+gfx950 README). Each request's attention sums there differ in order from those
+of a launch of fewer rows. They do not depend on the other request: a request
+keeps its 128 splits when two share the launch. From `LONG_SPLIT_KEYS` cached
+keys in an FP8 cache, a launch of one request already has contiguous splits.
+It cuts its keys at other places than a launch of two, and adds in another
+order. Its tests check those rows against the regular path's math, and against
+the request's own launch, or against a launch of the request twice where the
+orders differ (the model's gfx950 README).
 
 **A speculative verify is a chain of rows, not a mode.** The plan's chain
 length is the number of consecutive rows that are one request's tokens (1 in
