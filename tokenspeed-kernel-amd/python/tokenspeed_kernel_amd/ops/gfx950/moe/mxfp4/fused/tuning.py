@@ -46,9 +46,9 @@ class _GroupedMoEConfig(NamedTuple):
     ``wide_tiles`` runs E2M1 package prefill on the wide tiles: stage 1's
     64- or 128-row x 128-output tile and, in reduce mode on 64-row sort
     blocks, stage 2's 64 x 256 x 256 tile. Both keep every output element's
-    K order, so they write the bits the general kernels write; only shapes
-    whose table rows set it take them (``_stage1_wide_tile``,
-    ``_stage2_wide_tile``).
+    K order, so they write the bits the general kernels write. The grouped
+    and sorted tables request wide tiles. Each launch also checks eligibility
+    with ``_stage1_wide_tile`` or ``_stage2_wide_tile``.
     """
 
     block_m: int
@@ -182,6 +182,31 @@ _GROUPED_MOE_CONFIGS = {
     for local_experts in (32, 64)
 }
 
+# Sorted prefill keyed by hidden width, local intermediate width, experts, top-k.
+# TP8 gathers eight 512-column slices before down. The ordinary deferred
+# path has the same gate/up shape but only a 512-wide down K.
+_SORTED_MOE_CONFIGS = {
+    # On one MI355X the projection pair ran faster on recorded routes at
+    # 2049, 2062, 3072, 4096, 4097, 6144 and 8192 rows. Start where the
+    # density heuristic switches to 128-row sort blocks. Below that boundary
+    # the gains varied by layer, including a regression at 1536 rows.
+    # The gain depends on routing. At 4096 rows one synthetic distribution
+    # cut padding by only 192 slots and took 10.6% longer including the sort.
+    (4096, 512, 256, 8): (
+        (
+            2049,
+            8192,
+            _GroupedMoEConfig(
+                64,
+                2,
+                use_minimum_route_chunks=False,
+                runtime_rows=False,
+                wide_tiles=True,
+            ),
+        ),
+    ),
+}
+
 # On the deferred EP4 wide GDOT128 path, one histogram with nine 256-route
 # scatter programs saved 4.04 us per layer (2.19%) through the owner reduction
 # on MI355X. This covers up to 36 eight-token verify blocks. At 289 rows a
@@ -229,18 +254,21 @@ _GROUPED_SITU_MOE_CONFIGS = {
 
 
 class _RouteTileStage(NamedTuple):
-    """Tile widths, prefetch depth, and wave count of one route-tiled GEMM.
+    """Tile widths, prefetch depth, wave count and scale loads for one GEMM.
 
     ``block_n`` and ``block_k`` are the output and K tile widths.
     ``prefetch_tiles`` (``PREFETCH_TILES``) is how many K tiles' loads it
     keeps in flight ahead of the MFMA. ``num_warps`` is the launch's
     ``num_warps``, which on gfx950 counts waves (wavefronts) per program.
+    ``pair_scales`` lets each lane read both weight scales for a 256-wide
+    K tile in one aligned word. Byte-offset panels use separate loads.
     """
 
     block_n: int
     block_k: int
     prefetch_tiles: int
     num_warps: int
+    pair_scales: bool
 
 
 class _RouteTileConfig(NamedTuple):
@@ -256,26 +284,30 @@ class _RouteTileConfig(NamedTuple):
     tiles mean fewer weight reads for experts with many routes. It does not
     change any row's K order, so results are bitwise identical across values.
     Both are compile-time parameters, fixed per table entry at server start.
+    ``pack_members`` selects a prefix scan over 16-slot runs for stage 1
+    when it groups routes directly from the top-k IDs.
     """
 
     route_capacity: int
     stage1: _RouteTileStage
     stage2: _RouteTileStage
     block_m: int
+    pack_members: bool
 
 
-_WIDE_STAGE1 = _RouteTileStage(128, 256, 1, 4)
+_WIDE_STAGE1 = _RouteTileStage(128, 256, 1, 4, pair_scales=False)
 # At EP1, overlapping the next K tile's loads did not help at 17-128 rows,
-# so pipelining is off.
-_EP1_STAGE = _RouteTileStage(128, 256, 0, 4)
-_EP1_STAGE2 = _RouteTileStage(128, 256, 0, 1)
+# so pipelining is off. Load the scales for the two 128-wide MFMA steps
+# together from one word per lane.
+_EP1_STAGE = _RouteTileStage(128, 256, 0, 4, pair_scales=True)
+_EP1_STAGE2 = _RouteTileStage(128, 256, 0, 1, pair_scales=True)
 # Grouping routes in the GEMMs leaves one program per expert and 64-column
 # slice, fewer than one per route, so each keeps up to eight K tiles of loads
 # in flight to keep HBM busy.
-_ID_GROUPS_STAGE = _RouteTileStage(64, 128, 8, 4)
+_ID_GROUPS_STAGE = _RouteTileStage(64, 128, 8, 4, pair_scales=False)
 # At EP1, 128-column stage 2 tiles (four K tiles each) beat 64-column tiles
 # at 14-16 rows.
-_EP1_ID_STAGE2 = _RouteTileStage(128, 128, 8, 4)
+_EP1_ID_STAGE2 = _RouteTileStage(128, 128, 8, 4, pair_scales=False)
 
 # Key: hidden width, intermediate width, local experts, global experts, top-k.
 # Entries: inclusive row bounds and the route-tile schedule. Rows outside every
@@ -296,7 +328,13 @@ _EP1_ID_STAGE2 = _RouteTileStage(128, 128, 8, 4)
 # kernels it replaced, with verify and with plain decode routing. The
 # EP4 4-16 row entries were not re-measured.
 _ID_ROUTE_TILES = (
-    (4, 16, _RouteTileConfig(16, _ID_GROUPS_STAGE, _ID_GROUPS_STAGE, block_m=16)),
+    (
+        4,
+        16,
+        _RouteTileConfig(
+            16, _ID_GROUPS_STAGE, _ID_GROUPS_STAGE, block_m=16, pack_members=False
+        ),
+    ),
 )
 # EP8 (32 local experts), 49-256 rows: faster than the staged package with
 # uniform and Zipf routing, except one very skewed 224-row sample. Zipf
@@ -308,65 +346,82 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
     (
         17,
         64,
-        _RouteTileConfig(64, _WIDE_STAGE1, _RouteTileStage(64, 256, 1, 1), block_m=16),
+        _RouteTileConfig(
+            64,
+            _WIDE_STAGE1,
+            _RouteTileStage(64, 256, 1, 1, pair_scales=False),
+            block_m=16,
+            pack_members=False,
+        ),
     ),
     (
         65,
         128,
-        _RouteTileConfig(128, _WIDE_STAGE1, _RouteTileStage(64, 128, 1, 1), block_m=16),
+        _RouteTileConfig(
+            128,
+            _WIDE_STAGE1,
+            _RouteTileStage(64, 128, 1, 1, pair_scales=False),
+            block_m=16,
+            pack_members=False,
+        ),
     ),
     # More routes per expert favor the longer down-projection K tile.
     (
         129,
         256,
-        _RouteTileConfig(256, _WIDE_STAGE1, _RouteTileStage(64, 256, 1, 1), block_m=16),
+        _RouteTileConfig(
+            256,
+            _WIDE_STAGE1,
+            _RouteTileStage(64, 256, 1, 1, pair_scales=False),
+            block_m=16,
+            pack_members=False,
+        ),
     ),
 )
-# EP4 (64 local experts), 17-256 rows: wider output tiles in both stages. Each
-# program streams one K-tiled weight slice per job and keeps only one or two K
-# tiles of loads in flight, so a call's time follows its job count (16-route
-# groups x output tiles) more than the bytes of the experts it reads; wider
-# tiles mean fewer jobs with more bytes in flight each. Measured on MI355X
-# against the entries above at every eighth row count from 17 to 256: one MoE
-# layer per call in graph replay over three cold weight copies, with
-# served-like (a Zipf(0.75) subset of experts, the busiest rank's share),
-# uniform and Zipf(1.0) routing, three samples each. Each entry is the fastest
-# candidate on average over the three routings that is no slower on any of
-# them, except at 17-23 rows, where the previous schedule was slightly faster;
-# one entry per route capacity, as above, keeps the number of compiled
-# variants unchanged. The tile shapes do not change any row's K order, so
-# results are bitwise identical to the entries above.
+# At 17-256 rows EP4 streams twice as many gate/up columns per program as
+# EP8. At 56-128 rows, popular experts in captured verification traffic
+# often fill several 16-route tiles. A full 32-route tile reads the weights
+# once for twice as many routes. The down projection takes 64 columns per
+# program and 256 K elements per iteration to keep enough programs active.
+# On MI355X this cut mean time through the routed sum and all-reduce for
+# captured top-k IDs at 56, 64, 80 and 96 rows. Uniform and Zipf controls
+# were up to 3% slower per row count on average with just the tile changes.
+_EP4_WIDE_STAGE1 = _RouteTileStage(256, 256, 1, 4, pair_scales=True)
+_EP4_VERIFY_STAGE2 = _RouteTileStage(64, 256, 1, 1, pair_scales=True)
 _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
     (
         17,
+        55,
+        _RouteTileConfig(
+            64,
+            _RouteTileStage(256, 256, 1, 4, pair_scales=False),
+            _RouteTileStage(128, 128, 1, 1, pair_scales=False),
+            block_m=16,
+            pack_members=False,
+        ),
+    ),
+    # Packing the lookup saved 1.07–2.19% at 56–128 rows on these 32-route
+    # tiles. It slowed the earlier 16-route EP4 tiles at 56 and 64 rows.
+    (
+        56,
         64,
         _RouteTileConfig(
             64,
-            _RouteTileStage(256, 256, 1, 4),
-            _RouteTileStage(128, 128, 1, 1),
-            block_m=16,
+            _EP4_WIDE_STAGE1,
+            _EP4_VERIFY_STAGE2,
+            block_m=32,
+            pack_members=True,
         ),
     ),
     (
         65,
-        95,
-        _RouteTileConfig(
-            128,
-            _RouteTileStage(256, 256, 1, 4),
-            _RouteTileStage(64, 128, 1, 1),
-            block_m=16,
-        ),
-    ),
-    # 96-128 rows: the 32-route schedule of the 129-256 entry below. Fewer rows
-    # keep the 16-route schedule above, which is faster there.
-    (
-        96,
         128,
         _RouteTileConfig(
             128,
-            _RouteTileStage(256, 256, 1, 4),
-            _RouteTileStage(128, 128, 1, 1),
+            _EP4_WIDE_STAGE1,
+            _EP4_VERIFY_STAGE2,
             block_m=32,
+            pack_members=True,
         ),
     ),
     # 129-256 rows: 32-route tiles. A popular expert holds more than 16 routes
@@ -377,9 +432,10 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
         256,
         _RouteTileConfig(
             256,
-            _RouteTileStage(256, 256, 1, 4),
-            _RouteTileStage(128, 128, 1, 1),
+            _EP4_WIDE_STAGE1,
+            _RouteTileStage(128, 128, 1, 1, pair_scales=False),
             block_m=32,
+            pack_members=False,
         ),
     ),
 )
@@ -393,12 +449,36 @@ _ROUTE_TILE_CONFIGS = {
     # them. 17-128 rows: faster than the staged package; with uniform and
     # Zipf routing it breaks even at 160 rows.
     (4096, 512, 256, 256, 8): (
-        (10, 16, _RouteTileConfig(16, _ID_GROUPS_STAGE, _EP1_ID_STAGE2, block_m=16)),
+        (
+            10,
+            16,
+            _RouteTileConfig(
+                16, _ID_GROUPS_STAGE, _EP1_ID_STAGE2, block_m=16, pack_members=False
+            ),
+        ),
         # Stage 1's grouping cost grows with the route capacity, so 17-32
         # rows take a 32-route capacity.
-        (17, 32, _RouteTileConfig(32, _EP1_STAGE, _EP1_STAGE2, block_m=16)),
-        (33, 64, _RouteTileConfig(64, _EP1_STAGE, _EP1_STAGE2, block_m=16)),
-        (65, 128, _RouteTileConfig(128, _EP1_STAGE, _EP1_STAGE2, block_m=16)),
+        (
+            17,
+            32,
+            _RouteTileConfig(
+                32, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+            ),
+        ),
+        (
+            33,
+            64,
+            _RouteTileConfig(
+                64, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+            ),
+        ),
+        (
+            65,
+            128,
+            _RouteTileConfig(
+                128, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+            ),
+        ),
     ),
 }
 assert all(
@@ -406,6 +486,10 @@ assert all(
     and config.block_m in (16, 32)
     and config.block_m <= config.route_capacity
     and config.route_capacity >= max_rows
+    and all(
+        not stage.pair_scales or stage.block_k == 256
+        for stage in (config.stage1, config.stage2)
+    )
     for entries in _ROUTE_TILE_CONFIGS.values()
     for _, max_rows, config in entries
 )
@@ -482,13 +566,10 @@ _ROUTE_TILE_MAX_M = max(
 # programs. One program a job removes the tail where a few persistent programs
 # run a second job alone after the rest finish.
 _ROUTE_TILE_STAGE2_SINGLE_ROUND_JOBS = {
-    # EP4, 65-128 rows, measured on MI350X and MI355X with uniform, Zipf and
-    # served-like routing under the 16-route schedule (64-wide output tiles):
-    # one program a job won from 33 to 41 groups (2112-2624 jobs) and was
-    # slower past 41. At 96-128 rows the 32-route schedule (128-wide output
-    # tiles) keeps the same bound, which then covers up to 82 groups; that
-    # schedule was measured with this bound in place, not re-tuned for it.
-    (4096, 4096, 64, 256, 8): ((65, 128, 2624),),
+    # With 64 columns per program, 3072 programs cover up to 48 groups
+    # in one round. The same limit for both capacities lets 56-128 rows
+    # share one down-projection specialization.
+    (4096, 4096, 64, 256, 8): ((56, 128, 3072),),
 }
 
 
@@ -605,6 +686,37 @@ def _select_grouped_moe_config(
     )
 
 
+def _select_sorted_moe_config(
+    rows: int,
+    *,
+    hidden_dim: int,
+    inter_dim: int,
+    num_experts: int,
+    top_k: int,
+    swiglu_args: tuple[float, float, float],
+) -> _GroupedMoEConfig:
+    """Choose the shared sort and GEMM tiles for the two sorted calls."""
+    if swiglu_args == (1.0, 0.0, 0.0):
+        shape = (hidden_dim, inter_dim, num_experts, top_k)
+        for min_rows, max_rows, config in _SORTED_MOE_CONFIGS.get(shape, ()):
+            if min_rows <= rows <= max_rows:
+                return config
+    return _select_grouped_moe_config(
+        rows,
+        hidden_dim=hidden_dim,
+        inter_dim=inter_dim,
+        stage2_k=inter_dim,
+        num_local_experts=num_experts,
+        num_experts=num_experts,
+        top_k=top_k,
+        activation_format="e2m1",
+        do_finalize=False,
+        precomputed_routes=True,
+        swiglu_args=swiglu_args,
+        situ_linear_beta=None,
+    )
+
+
 def package_prefill_row_families(
     min_rows: int,
     max_rows: int,
@@ -627,19 +739,13 @@ def package_prefill_row_families(
 
     first_rows: dict[tuple, int] = {}
     for rows in range(min_rows, max_rows + 1):
-        config = _select_grouped_moe_config(
+        config = _select_sorted_moe_config(
             rows,
             hidden_dim=hidden_dim,
             inter_dim=inter_dim,
-            stage2_k=inter_dim,
-            num_local_experts=num_experts,
             num_experts=num_experts,
             top_k=top_k,
-            activation_format="e2m1",
-            do_finalize=False,
-            precomputed_routes=True,
             swiglu_args=swiglu_args,
-            situ_linear_beta=None,
         )
         _, _, route_tile = route_chunks(
             rows * top_k,

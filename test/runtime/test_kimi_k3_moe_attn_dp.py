@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 from tokenspeed_kernel.ops.moe.types import MoEInputQuantizer
 from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.platform import current_platform
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -259,6 +260,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     def scope(*, enable, overlap):
         assert enable == graph_phase
         assert overlap == capture_mode
+        fork.overlaps = enable and overlap
         events.append("fork")
         yield fork
         events.append("join")
@@ -275,8 +277,11 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         with branch():
             yield
 
+    shared_carveouts = []
+
     def shared(value, *, down_out):
         events.append("shared")
+        shared_carveouts.append(torch._C._get_sm_carveout_experimental())
         return value * 3
 
     def shared_gather(value, physical_counts):
@@ -466,6 +471,14 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
     )
 
+    # Shared GEMMs overlapping the all-to-all leave it half the SMs, and only there.
+    beside_dispatch = use_alltoall and graph_phase and capture_mode and not shared_tp
+    assert shared_carveouts == (
+        [current_platform().sm_count // 2 if beside_dispatch else None]
+        if rows or shared_tp
+        else []
+    )
+    assert torch._C._get_sm_carveout_experimental() is None
     expected_latent = latent[rank, :rows] * 3
     if with_norm:
         expected_latent = torch.nn.functional.rms_norm(
@@ -553,6 +566,7 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
 
     @contextmanager
     def scope(*, enable, overlap):
+        fork.overlaps = enable and overlap
         yield fork
 
     @contextmanager
@@ -748,6 +762,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
 
     @contextmanager
     def scope(*, enable, overlap):
+        fork.overlaps = enable and overlap
         yield fork
 
     fork = SimpleNamespace(

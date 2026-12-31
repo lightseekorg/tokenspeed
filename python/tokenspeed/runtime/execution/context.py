@@ -138,6 +138,14 @@ class InputLogprobRows:
     # The plan's ``top_k``: how many most likely next tokens every row also
     # returns (0 for none).
     top_k: int = 0
+    # The requests' own token ids (``token_ids_logprob_rows``), flat in row
+    # order: ``token_ids[j]`` is scored at result row ``token_id_rows[j]``
+    # (both int64 on the device), and ``token_id_offsets[r]`` counts the ids
+    # of the rows before row ``r`` (host ints, so a chunk finds its slice
+    # without a device sync). None and () when no planned row names an id.
+    token_id_rows: torch.Tensor | None = None
+    token_ids: torch.Tensor | None = None
+    token_id_offsets: tuple[int, ...] = ()
 
     @property
     def num_result_rows(self) -> int:
@@ -212,6 +220,10 @@ class ForwardContext:
     # means the fixed output_layout.decode_width stride. Proposal/output
     # storage stays fixed-width even when the target queries are packed.
     decode_query_indptr: torch.Tensor | None = None
+    # Persistent bool [num_tokens] mask marking live packed decode rows (True
+    # before decode_query_indptr[actual_bs], False on padded request anchors
+    # and trailing graph padding); None when no packed live mask is bound.
+    decode_live_rows: torch.Tensor | None = None
     # Borrowed stable views: W describes candidate/state capacity, T input rows.
     adaptive_verify_layout: AdaptiveVerifyLayout | None = None
     adaptive_verify_native_required: bool = False

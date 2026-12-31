@@ -236,7 +236,13 @@ finalize and the reduction as two launches.
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
 gather can also route the rows: the Lamport gather, RMSNorm and MXFP4 programs
-share one launch with independent per-row top-k programs. Both
+share one launch with independent per-row top-k programs. TP4 decode batches of
+33 to 96 rows fold the router and the pre-expert GEMM in as well
+(`route_and_quantize`): one launch stores both kernels' split-K parts, and the
+next one sums the GEMM's parts into the mailboxes and the router's parts ahead
+of each row's top-k. The launch boundary between them completes the parts, so
+no program waits for one, and the rows keep the separate launches' bits. Past 96
+rows the router is hipBLASLt, which rounds differently. Both
 topologies keep the same global token cutoffs for Lamport, push, pull, and
 owned-row paths. Owned rows use ceil(global rows / world size), with padded
 rows masked; QKVG exchange derives each rank's head widths from the group size.
@@ -271,6 +277,21 @@ The MoE input gather copies a 2048-byte packet tile with two 64-lane
 subgroups at 16 bytes per lane on TP4 and for TP8 MXFP4. TP8 BF16 retains
 four subgroups. Both launches use the same packet layout and peer waits.
 
+Two launches fuse the row-local work of an owned-row layer with the gather
+behind it, with the same bits as the separate kernels:
+
+- **MoE input gather, up to 128 rows a rank:** RMSNorm, MXFP4 quantization and
+  top-k of the owned rows, then the packet gather. It replaces four launches.
+- **MLP boundary and row gather, up to 64 rows a rank:** post-norm, gated
+  residual and the next layer's pre-norm, then the gather of its input rows.
+
+Each program writes its rows into a symmetric source, meets the same program
+of every other rank, and reads the same rows from them: the MoE packet goes to
+the producer's post-expert region, as in the separate MoE input gather, and the
+MLP rows go to the pull scratch. Without exit waits each source must stay intact
+until the next collective enters, as for the separate kernels. Larger batches
+and TP8 keep the separate kernels.
+
 The column-owned path completes routes in one launch with its own mailboxes
 and per-(token, owner) stages. Rank q sums
 the partials of columns [512q, 512q + 512) of every route and publishes them
@@ -279,6 +300,21 @@ and sums all columns. The final BF16 sum preserves the sign of zero through
 the two-shot window (up to 43 rows). Only a full two-shot heap serves larger
 batches on this path. For rows 44 through 64, it converts negative zero to
 positive zero to match the token-owner gather.
+
+At TP4 with EP4, one launch normalizes and sums each token's local routes and
+reduces the sums across the ranks with a Lamport two-shot. It serves the rows
+past the one-shot window, from 44 through 256 in multiples of 4. Other counts
+keep the separate sum and all-reduce. It adds the ranks in the order of the
+collective it replaces, so the result is the same bit for bit: in pairs like
+the plain two-shot, or in rank order like the pull reduce-scatter for owned
+rows, except that a negative zero from the pull becomes zero here. Its
+mailboxes are separate and take at most 12 MiB on each GPU: three stages of
+both phases for 256 rows. Owned-row layers (from 192 rows) run only
+the reduce-scatter phase and ignore `exit_wait`. The launch pushes its sums
+into the peers' mailboxes, so no peer reads its buffers. Every rank owns at
+least one row and returns only after the parts of all three peers have arrived.
+A peer sends its part after its earlier launches, so its reads of the MoE-input
+packet have ended by then.
 
 For TP4 prefill with BF16 exchanges and FP8 attention, Muse can offer a
 return destination when all four ranks own the same number of rows.
@@ -301,6 +337,13 @@ FP32 scale per 16 elements (`payload.py`), and the pulls decode every element
 to BF16 before their unchanged arithmetic, at 1.25 bytes an element. Both
 modes share each kernel; the int8 reduce-scatter runs a wider grid on its own
 ready flags.
+
+With the `bf16` payload and unit-scale FP8 KV, large cached TP4 prefills
+on equal shards can instead exchange FP8 Q/K/V when returning heads to
+token owners. Token owners normalize Q and K only and apply rotary
+embeddings to them where configured. Q rounds through BF16 before the
+FP8 cast. The packet borrows the return region until the exchange's exit
+wait. Each head owner receives FP8 Q/K/V and writes K and V to its cache.
 
 ## Heap configuration
 

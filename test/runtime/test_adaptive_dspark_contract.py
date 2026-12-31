@@ -103,6 +103,7 @@ def test_oversized_adaptive_buckets_keep_native_capture(width):
     drafter.verify_graph_token_step = 16
     drafter._verify_rows = None
     drafter._verify_indptr = None
+    drafter._verify_live_rows = None
     largest_supported = VERIFY_LAYOUT_MAX_TOKENS // width
 
     supported = drafter.decode_graph_query_capacities(largest_supported)

@@ -30,12 +30,16 @@ of one CTA a CU runs the work between two MoE layer tails:
   v, then f_a, beta and the padding), spread over every CTA past the partials
   so that they land early; each is stored past the caches and then flagged.
   The CTAs that host no verify task then stream a tile of the output-gate
-  columns, which only the next launch (the MoE tail's gated norm) reads.
+  columns, which only the next launch (the MoE tail's gated norm) reads. At
+  twelve rows or more, those CTAs load the activation rows as whole cache
+  lines and move them to the MFMA operand layout through LDS.
 * ``kver``: the split verify window of one (request, head, value split), on
   the first tile CTAs. It issues its own loads (gate weights, records, state,
   ring rows) first, streams its phase-A tile, replays the accepted records,
   waits for the flags of the tiles that hold its columns and reads them past
-  the caches. A head's splits run on the CTAs of one or two XCDs, so they
+  the caches. The launch may verify with fewer value splits than the split
+  verify's plan, each over more value rows: the splits shape the launch, not
+  the arithmetic. A head's splits run on the CTAs of one or two XCDs, so they
   share those loads through the XCD's L2.
 
 The results equal the partials-GEMV launch followed by the split verify
@@ -78,6 +82,9 @@ _CUS_PER_XCD = 32
 # The verify CTAs issue their own loads before their phase-A tile: their tiles take this many fewer columns
 # than an even split.
 _VERIFY_TILE_SHORTFALL = 3
+# Measured: rows from which the tile CTAs that host no verify task load the activation as whole cache lines
+# (``_tile_sums``); below, the trip through LDS costs more than whole lines save.
+_X_LINES_MIN_ROWS = gl.constexpr(12)
 # Lanes of wave 0 that poll one column range's tiles (``_front_wait``).
 _POLL_LANES = 12
 
@@ -168,9 +175,13 @@ def _tile_sums(
     BLOCK_K_: gl.constexpr,
     QKV: gl.constexpr,
     GATE: gl.constexpr,
+    X_LINES: gl.constexpr,
 ):
     """gemv._mfma_tile_sums over columns ``_column(first + i)`` for ``i < width``: the same loads, MFMAs and wave sum
-    in the same order, so every column's FP32 sum is bitwise the GEMV's."""
+    in the same order, so every column's FP32 sum is bitwise the GEMV's. With ``X_LINES`` the activation rows load
+    as whole cache lines (sixteen lanes a row) and move to the MFMA operand layout through LDS; otherwise they load
+    straight in the operand layout, as the GEMV loads them, which touches half of each line a load.
+    """
     KS: gl.constexpr = gl.num_warps()
     VEC: gl.constexpr = 8
     KITER: gl.constexpr = KS * BLOCK_K_
@@ -188,9 +199,15 @@ def _tile_sums(
     w_offs = k + wrow[None, None, :] * K
     w_mask = row_ok[None, None, :] & (k < K)
     w = gemv._mfma_load_iter(w_ptr, w_offs, w_mask, k, 0, K, KITER)
-    a_s = gl.arange(0, KS, gl.SliceLayout(1, gl.SliceLayout(2, a_l)))
-    a_m = gl.arange(0, BLOCK_M, gl.SliceLayout(0, gl.SliceLayout(2, a_l)))
-    a_k = gl.arange(0, BLOCK_K_, gl.SliceLayout(0, gl.SliceLayout(1, a_l)))
+    if X_LINES:
+        XL: gl.constexpr = gl.BlockedLayout(
+            [1, 1, VEC], [1, 4, 16], [KS, 1, 1], [2, 1, 0]
+        )
+    else:
+        XL: gl.constexpr = a_l
+    a_s = gl.arange(0, KS, gl.SliceLayout(1, gl.SliceLayout(2, XL)))
+    a_m = gl.arange(0, BLOCK_M, gl.SliceLayout(0, gl.SliceLayout(2, XL)))
+    a_k = gl.arange(0, BLOCK_K_, gl.SliceLayout(0, gl.SliceLayout(1, XL)))
     ak = a_s[:, None, None] * BLOCK_K_ + a_k[None, None, :]
     a_offs = a_m[None, :, None] * K + ak
     a_mask = (a_m < M)[None, :, None] & (ak < K)
@@ -273,11 +290,14 @@ def _phase_a(
     AV: gl.constexpr,
     TILES: gl.constexpr,
     NEED: gl.constexpr,
+    X_LINES: gl.constexpr,
 ):
     """Phase-A tile ``t``: stored write-through, then its flag."""
     mb0.stamp("kproj", trace.START)
     first, width = _phase_a_span(t, NV, AV, TILES, NEED)
-    out = _tile_sums(first, width, False, x, w, M, K, 16, BLOCK_N, BLOCK_K_, QKV, GATE)
+    out = _tile_sums(
+        first, width, False, x, w, M, K, 16, BLOCK_N, BLOCK_K_, QKV, GATE, X_LINES
+    )
     mb0.stamp("kproj", trace.COMPUTED)
     _store_tile(out, first, width, False, proj, M, N, 16, BLOCK_N, QKV, GATE, ".wt")
     mb = _mailbox(mb0, count)
@@ -300,10 +320,13 @@ def _gate_tile(
     QKV: gl.constexpr,
     GATE: gl.constexpr,
     NG: gl.constexpr,
+    X_LINES: gl.constexpr,
 ):
     mb0.stamp("kgate", trace.START)
     first, width = _gate_span(g, NG, GATE)
-    out = _tile_sums(first, width, True, x, w, M, K, 16, BLOCK_N, BLOCK_K_, QKV, GATE)
+    out = _tile_sums(
+        first, width, True, x, w, M, K, 16, BLOCK_N, BLOCK_K_, QKV, GATE, X_LINES
+    )
     _store_tile(out, first, width, True, proj, M, N, 16, BLOCK_N, QKV, GATE, "")
     mb0.stamp("kgate", trace.END)
 
@@ -712,6 +735,8 @@ def _verify_window(
         AV,
         TILES,
         NEED,
+        # Measured: on a verify CTA the activation's trip through LDS costs more than whole lines save.
+        False,
     )
 
     valid = (
@@ -1005,6 +1030,7 @@ def gluon_kimi_k3_kda_front_gfx950(
     QKV: gl.constexpr = 3 * H * D
     GATE: gl.constexpr = H * D
     NEED: gl.constexpr = N - GATE
+    X_LINES: gl.constexpr = M >= _X_LINES_MIN_ROWS
     count = _count(steps)
     table = trace.allocate(trace_buf)
     mb0 = mailbox.Mailbox(scratch, gl.full((), 0, gl.uint32), PLAN, table)
@@ -1085,10 +1111,13 @@ def gluon_kimi_k3_kda_front_gfx950(
             AV,
             TILES,
             NEED,
+            X_LINES,
         )
         g, has_gate = schedule.stage_task(PLAN, "kgate")
         if has_gate:
-            _gate_tile(mb0, g, x, w, proj, M, N, K, BLOCK_N_G, BLOCK_K, QKV, GATE, NG)
+            _gate_tile(
+                mb0, g, x, w, proj, M, N, K, BLOCK_N_G, BLOCK_K, QKV, GATE, NG, X_LINES
+            )
     gl.barrier()
     # The next launch's count, for every CTA (its tags never repeat a pair of this launch).
     one = gl.arange(0, 1, gl.BlockedLayout([1], [64], [gl.num_warps()], [0]))
@@ -1249,7 +1278,41 @@ def _layout(
     # Correctness: the launch reproduces the split verify window, at four waves.
     if verify.kernel != "split" or verify.warps != 4:
         return None
-    programs = num_heads * verify.value_splits
+    # Not a bound: the value splits shape the split window's launch, not its arithmetic (every value row reduces in
+    # the same lane order at any split). Where the plan's splits do not tile the launch (``_split_layout``), fewer
+    # splits, each verifying more value rows, may.
+    value_splits = verify.value_splits
+    while value_splits >= 1:
+        layout = _split_layout(
+            rows,
+            batch,
+            value_splits,
+            verify.staged_records,
+            block_k,
+            num_heads,
+            head_dim,
+            projection_rows,
+            cus,
+        )
+        if layout is not None:
+            return layout
+        value_splits //= 2
+    return None
+
+
+def _split_layout(
+    rows: int,
+    batch: int,
+    value_splits: int,
+    staged_records: int,
+    block_k: int,
+    num_heads: int,
+    head_dim: int,
+    projection_rows: int,
+    cus: int,
+) -> _Layout | None:
+    """``_layout`` at ``value_splits`` verify tasks a request head, or None where those do not tile the launch."""
+    programs = num_heads * value_splits
     verify_tasks = batch * programs
     tiles = cus - rows
     need = projection_rows - num_heads * head_dim
@@ -1262,11 +1325,13 @@ def _layout(
     gate_tiles = cus - rows - verify_tasks
     gate_width = triton.cdiv(num_heads * head_dim, gate_tiles)
     if (
+        # Measured: past half the tile CTAs, the verify tasks leave the CTAs that host none too many columns, and
+        # fewer value splits run faster.
+        2 * verify_tasks > tiles
         # Measured: the decode GEMV's widest MFMA tile (``gemv._MFMA_MAX_BLOCK_N``); wider tiles spill.
-        max(widest, gate_width) > gemv._MFMA_MAX_BLOCK_N
+        or max(widest, gate_width) > gemv._MFMA_MAX_BLOCK_N
         # Correctness: a verify task's wait has one lane a tile of each column range.
-        or _most_tiles_polled(spans, num_heads, head_dim, verify.value_splits)
-        > _POLL_LANES
+        or _most_tiles_polled(spans, num_heads, head_dim, value_splits) > _POLL_LANES
     ):
         return None
     # Not a bound (measured): a head's verify programs share an XCD's L2 where the programs and the rows split
@@ -1275,8 +1340,8 @@ def _layout(
     xcds = xcds if xcds > 1 and programs % xcds == 0 and rows % xcds == 0 else 0
     return _Layout(
         plan=_plan(rows, verify_tasks, cus),
-        value_splits=verify.value_splits,
-        staged_records=verify.staged_records,
+        value_splits=value_splits,
+        staged_records=staged_records,
         block_k=block_k,
         verify_tiles=verify_tasks,
         verify_width=verify_width,
