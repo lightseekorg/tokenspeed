@@ -453,7 +453,9 @@ def test_a_bf16_states_narrower_commits_replay_on_the_windows_kernel(nodes, widt
     ):
         pytest.skip("GDN ReplaySSM kernel unavailable on this platform")
     utils = _kernel_test_utils()
-    heads, head_dim = 2, 128
+    # Four heads keep a BF16 payload row 16-byte aligned (2,064 bytes; two
+    # heads give 1,032), so the pipelined kernel is open to widths up to 8.
+    heads, head_dim = 4, 128
     conv = torch.zeros(8, 3 * heads * head_dim, 3, dtype=torch.bfloat16, device=DEVICE)
     recurrent = torch.zeros(
         8, heads, head_dim, head_dim, dtype=torch.bfloat16, device=DEVICE
