@@ -57,11 +57,15 @@ of another config reads none of it. ``caps``: the measured rounds' depth and
 verify widths per verify cap, the controller's priors. ``prev``: the lines a
 later run of the key replaced.
 
-A run merges into the file only the lines it fitted, each line it replaces
-kept as its key's ``prev``, and a reader checks the lines against their
-neighbours', reading a key's ``prev`` (or between its neighbours) in place of
-a line off them: no line is lost, whatever order the round passes of one
-sweep split across GPUs write in.
+A run merges into the file only the lines it fitted, a key it measures
+again keeping as its ``prev`` the line the file's reader read for it. A
+reader reads per key its own line, its ``prev`` or neither (reading between
+its neighbours): of the choices none of whose lines is off the others' (a
+roofline's knee is on both lines of the keys either side of it), the one
+reading the most keys, then the most own lines; where two do, each key its
+own, with a warning. A disturbed pass over keys the file holds reads their
+clean lines, whatever order the round passes of one sweep split across GPUs
+write in.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -118,8 +122,9 @@ _MAX_GAP_MS = 5.0
 # disturbed (another job on the host or device): its depths run the same
 # kernels at one context.
 _DISTURBED_DEPTH = 1.3
-# A key's line further than this off the line between its held neighbours
-# (at the anchor contexts) was measured while disturbed: dropped.
+# A key's line further than this off the line across the keys read beside
+# it (at the anchor contexts, see _off_keys) was measured while disturbed:
+# passed over.
 _OFF_NEIGHBOURS = 0.15
 _ANCHOR_CTX = (1000.0, 4000.0)
 
@@ -293,12 +298,12 @@ def load_round_costs(cost_dir: str, config: dict) -> RoundCosts | None:
 
 
 def _merge_graph(old: dict[str, dict], new: dict[str, dict]) -> dict[str, dict]:
-    """``new``'s entries (a run's fit) merged into ``old``'s (the file's),
-    losing no line: a key measured again takes each line the run fitted,
-    the line it replaces kept as the key's ``prev`` (where the file read the
-    key's ``prev`` in its place, that stays), and keeps the lines the run did
-    not fit (off its neighbours'); the run's caps' priors replace the file's.
-    """
+    """``new``'s entries (a run's fit) merged into ``old``'s (the file's):
+    a key measured again takes each line the run fitted, keeping as its
+    ``prev`` the line the file's reader read for it (its own or its
+    ``prev``; with neither, its ``prev``, or its own if it has none), and
+    keeps the lines the run did not fit (off its neighbours'); the run's
+    caps' priors replace the file's."""
     graph = copy.deepcopy(old)
     read, _ = _read_lines(old, warn=False)
     for key, entry in copy.deepcopy(new).items():
@@ -311,12 +316,10 @@ def _merge_graph(old: dict[str, dict], new: dict[str, dict]) -> dict[str, dict]:
             line, own = _get(entry, term), _get(was, term)
             if not line:
                 continue
-            kept = _get(prev, term)
             if own and own != line:
-                # Where the file read the key's prev in place of its own
-                # line, the prev stays.
-                if not kept or kept == own or read[term].get(int(key)) != kept:
-                    _set(prev, term, own)
+                seen = read[term].get(int(key))
+                if seen or not _get(prev, term):
+                    _set(prev, term, seen or own)
             _set(was, term, line)
         if prev["verify"] or prev["depth"]:
             was["prev"] = prev
@@ -329,10 +332,10 @@ def _merge_graph(old: dict[str, dict], new: dict[str, dict]) -> dict[str, dict]:
 def write_round_costs(cost_dir: str, fitted: dict) -> str:
     """Write ``fitted`` (:func:`fit_round_costs`), merged into the existing
     file of its config (:func:`_merge_graph`: a key measured again takes the
-    new lines, and keeps the ones they replace as its ``prev``, and the old
-    ones its new rounds dropped); a file of another config is replaced.
-    Writers read, merge and write one at a time (an exclusive lock on
-    ``round_costs.json.lock``): each keeps the keys the others added.
+    new lines, keeping as its ``prev`` the ones the file's reader read, and
+    the old ones its new rounds dropped); a file of another config is
+    replaced. Writers read, merge and write one at a time (an exclusive lock
+    on ``round_costs.json.lock``): each keeps the keys the others added.
 
     Raises:
         ValueError: ``fitted`` prices no decode graph.
@@ -556,100 +559,184 @@ def _lines(graph: dict[str, dict], term: str) -> dict[int, list]:
     return out
 
 
-def _off_keys(lines: dict[int, list], name: str, warn: bool = True) -> list[int]:
-    """The keys whose line of one term (``lines``, per key) is further than
-    ``_OFF_NEIGHBOURS`` off the line between their held neighbours' at an
-    anchor context, in the order they go, the furthest first. A key off its
-    neighbours' line, yet on the line of the two keys on one side of it, was
-    thrown off by its neighbour on the other side, which goes instead (a
-    disturbed first or last key, or the first of disturbed keys side by
-    side). A line at or below zero (past a disturbed key) holds no key.
-    Three keys off each other cannot tell which one is: none goes (with a
-    warning, if ``warn``)."""
+def _on(m: tuple, a: tuple, b: tuple) -> bool:
+    """Whether candidate ``m``'s line is within ``_OFF_NEIGHBOURS`` of the
+    line across ``a``'s and ``b``'s (past them too) at each anchor context;
+    a line at or below zero there (pricing nothing) holds none. Candidates
+    as :func:`_choose_lines` holds them: ``(place, key, values at the
+    anchor contexts, 1 if own else 0)``."""
+    t = (m[1] - a[1]) / (b[1] - a[1])
+    for ya, yb, ym in zip(a[2], b[2], m[2]):
+        ref = (1 - t) * ya + t * yb
+        if ref <= 0 or abs(ym / ref - 1) > _OFF_NEIGHBOURS:
+            return False
+    return True
 
-    def at(line, ctx):
-        return line[0] + line[1] * ctx / 1000.0
 
-    def off(k, a, b):
-        # Key k's line off the line across keys a and b (past them too), at
-        # its worst anchor context.
-        t = (k - a) / (b - a)
-        worst = 0.0
-        for ctx in _ANCHOR_CTX:
-            ref = (1 - t) * at(lines[a], ctx) + t * at(lines[b], ctx)
-            if ref <= 0:
-                return float("inf")
-            worst = max(worst, abs(at(lines[k], ctx) / ref - 1))
-        return worst
-
-    held = sorted(lines)
+def _off_keys(path: list[tuple]) -> list[int]:
+    """The keys of ``path`` (candidates read, ascending) off the others
+    (:func:`_on`): of three or more, the first or last off the line of the
+    two beside it, or one between two off the line across theirs and not
+    on both lines of the two keys either side of it (a knee, where a
+    roofline turns)."""
     out = []
-    while True:
-        worst, i = _OFF_NEIGHBOURS, None
-        for j in range(1, len(held) - 1):
-            o = off(held[j], held[j - 1], held[j + 1])
-            if o > worst:
-                worst, i = o, j
-        if i is None:
-            return out
-        if len(held) < 4:
-            if warn:
-                logger.warning(
-                    f"EAGLE-Harness round costs: the {name} lines of keys {held} "
-                    f"are {worst:.0%} off each other, too few to tell which: kept"
-                )
-            return out
-        k = held[i]
-        if i + 2 < len(held) and off(k, held[i + 1], held[i + 2]) <= _OFF_NEIGHBOURS:
-            i -= 1
-        elif i >= 2 and off(k, held[i - 2], held[i - 1]) <= _OFF_NEIGHBOURS:
-            i += 1
-        out.append(held.pop(i))
+    for j, m in enumerate(path if len(path) > 2 else ()):
+        if j == 0:
+            on = _on(m, *path[1:3])
+        elif j == len(path) - 1:
+            on = _on(m, *path[-3:-1])
+        else:
+            on = _on(m, path[j - 1], path[j + 1]) or (
+                2 <= j < len(path) - 2
+                and _on(m, *path[j - 2 : j])
+                and _on(m, *path[j + 1 : j + 3])
+            )
+        if not on:
+            out.append(m[1])
+    return out
+
+
+def _best_reads(nodes: list[tuple], places: int, bound: int) -> tuple | None:
+    """Of the paths through ``nodes`` (candidates ascending in place, one
+    per place at most) none of whose keys is off (:func:`_off_keys`) and
+    passing over at most ``bound`` of the ``places``, the best one's (the
+    most candidates, then own lines) count (1, or 2 for more) and
+    candidates (indices into ``nodes``); None: none passes over so few.
+
+    A path's last two candidates ``u`` and ``v``, whether ``u`` must still
+    be on the line of ``v`` and the next (the first, or a knee: off the
+    line across its neighbours') and whether ``v`` is on the line of the
+    two before it (as a knee or the last must be) tell which candidates may
+    come next: the best paths to each such state extend to the best ones.
+    """
+
+    def better(have: list | None, score: tuple, count: int) -> bool:
+        # Whether ``score`` replaces ``have`` (``[score, count, ...]``); an
+        # equal one adds its count.
+        if have is None or score > have[0]:
+            return True
+        if score == have[0]:
+            have[1] = min(2, have[1] + count)
+        return False
+
+    # Per path end v: {(u, due, on_left): [score, count, back]}, back the
+    # state before (None: the path starts at u).
+    table: list[dict] = [{} for _ in nodes]
+    # The best path's score, count and end: its candidates (of one or two),
+    # or its last state.
+    best: list | None = None
+    for v, node in enumerate(nodes):
+        place = node[0]
+        if places - 1 <= bound and better(best, (1, node[3]), 1):
+            best = [(1, node[3]), 1, [v]]
+        for u in range(v) if place - 1 <= bound else ():
+            if nodes[u][0] == place:
+                continue
+            score = (2, nodes[u][3] + node[3])
+            if places - 2 <= bound and better(best, score, 1):
+                best = [score, 1, [u, v]]
+            if better(table[v].get((u, True, False)), score, 1):
+                table[v][(u, True, False)] = [score, 1, None]
+        for state, (score, count, _) in table[v].items():
+            u, due, on_left = state
+            passed = place + 1 - score[0]
+            if on_left and not due and passed + places - 1 - place <= bound:
+                if better(best, score, count):
+                    best = [score, count, (v, state)]
+            for w in range(v + 1, len(nodes)):
+                if nodes[w][0] == place:
+                    continue
+                if passed + nodes[w][0] - place - 1 > bound:
+                    break
+                if due and not _on(nodes[u], node, nodes[w]):
+                    continue
+                knee = not _on(node, nodes[u], nodes[w])
+                if knee and not on_left:
+                    continue
+                nxt = (v, knee, _on(nodes[w], nodes[u], node))
+                new = (score[0] + 1, score[1] + nodes[w][3])
+                if better(table[w].get(nxt), new, count):
+                    table[w][nxt] = [new, count, (v, state)]
+    if best is None:
+        return None
+    if isinstance(best[2], list):
+        return best[1], best[2]
+    v, state = best[2]
+    path = [v]
+    while state is not None:
+        path.append(state[0])
+        v, state = table[v][state][2] or (None, None)
+    return best[1], path[::-1]
+
+
+def _choose_lines(
+    own: dict[int, list], prev: dict[int, list], name: str, warn: bool = True
+) -> dict[int, list]:
+    """The lines of one term a reader reads, per key (``own``'s and
+    ``prev``'s): its own line, its ``prev`` or neither (the key reads
+    between its neighbours), as the choice of them none of whose lines is
+    off the others' (:func:`_off_keys`) reading the most keys, then the most
+    own lines. Where more than one does, the lines cannot tell which keys
+    are off: each key reads its own (with a warning, if ``warn``)."""
+    keys = sorted(own.keys() | prev.keys())
+    nodes = [
+        (i, key, tuple(line[0] + line[1] * c / 1000.0 for c in _ANCHOR_CTX), mine)
+        for i, key in enumerate(keys)
+        for line, mine in ((own.get(key), 1), (prev.get(key), 0))
+        if line
+    ]
+    off = _off_keys([node for node in nodes if node[3]])
+    if not off and len(own) == len(keys):
+        return dict(own)
+    # The keys passed over, bounded: the bound raised until a path passes
+    # over no more (a key on its own passes over all the others).
+    bound = 0
+    while (best := _best_reads(nodes, len(keys), bound)) is None:
+        bound = 2 * bound + 1
+    count, path = best
+    if count == 1:
+        return {nodes[i][1]: (own if nodes[i][3] else prev)[nodes[i][1]] for i in path}
+    if warn:
+        logger.warning(
+            f"EAGLE-Harness round costs: the {name} lines of keys {off or keys} "
+            "are off their neighbours', and more than one choice of keys to "
+            "pass over fits the rest, so cannot tell which: kept"
+        )
+    return dict(own)
 
 
 def _drop_off_neighbours(graph: dict[str, dict]) -> None:
     """Drop from ``graph`` (one run's fit), in place and with a warning,
-    each term's lines off their neighbours' (:func:`_off_keys`). A dropped
-    key reads between its neighbours; a dropped depth is ``None``."""
+    each term's lines a reader would pass over (:func:`_choose_lines`, of
+    the run's lines alone). A dropped key reads between its neighbours; a
+    dropped depth is ``None``."""
     for term in _terms(graph):
         lines = _lines(graph, term)
-        for key in _off_keys(lines, _name(term)):
-            del lines[key]
+        kept = _choose_lines(lines, {}, _name(term))
+        for key in sorted(lines.keys() - kept.keys()):
             logger.warning(
                 f"EAGLE-Harness round costs: dropped key {key}'s {_name(term)} "
                 "line, off its neighbours'"
             )
         for key, entry in graph.items():
-            _set(entry, term, lines.get(int(key)))
+            _set(entry, term, kept.get(int(key)))
 
 
 def _read_lines(
     graph: dict[str, dict], warn: bool = True
 ) -> tuple[dict[str, dict[int, list]], dict[int, list[str]]]:
     """The lines a reader of ``graph`` (a file's) reads: per term
-    (:func:`_terms`), each key's own line, or where that is off its
-    neighbours' (:func:`_off_keys`) the key's ``prev`` line, checked in its
-    place, or with none (or that off too) none, the key reading between its
-    neighbours; and per key, the terms (``"width <w>"``, ``"depth"``) whose
-    own line it passes over (with a warning, if ``warn``)."""
+    (:func:`_terms`), per key its own line, its ``prev`` or none (the key
+    reading between its neighbours), as :func:`_choose_lines` chooses; and
+    per key, the terms (``"width <w>"``, ``"depth"``) whose own line it
+    passes over (with a warning, if ``warn``)."""
     prevs = {k: e["prev"] for k, e in graph.items() if e.get("prev")}
     read: dict[str, dict[int, list]] = {}
     passed: dict[int, list[str]] = collections.defaultdict(list)
     for term in _terms(graph, prevs):
         name = _name(term)
-        own, back = _lines(graph, term), _lines(prevs, term)
-        lines = dict(own)
-        while True:
-            # The keys that go before the first one with a line to try in
-            # its place, then that one's: checked again.
-            off = _off_keys(lines, name, warn)
-            first = next((i for i, k in enumerate(off) if k in back), len(off))
-            for key in off[:first]:
-                del lines[key]
-            if first == len(off):
-                break
-            lines[off[first]] = back.pop(off[first])
-        read[term] = lines
+        own = _lines(graph, term)
+        lines = read[term] = _choose_lines(own, _lines(prevs, term), name, warn)
         for key in sorted(own):
             if lines.get(key) == own[key]:
                 continue

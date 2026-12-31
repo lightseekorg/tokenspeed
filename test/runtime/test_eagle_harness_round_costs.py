@@ -212,6 +212,37 @@ def _scaled(key: int, scale: float) -> list[dict]:
     ]
 
 
+# The default ladder's first keys, and eight keys 8 apart.
+_LADDER = (1, 2, 4, 8, 16, 24, 32)
+_EIGHT = (8, 16, 24, 32, 40, 48, 56, 64)
+
+
+def _flat(key: int) -> float:
+    return 1.0
+
+
+def _rising(key: int) -> float:
+    """A cost per key, over the fixture's, rising linearly in the batch."""
+    return 1.0 + key / 20.0
+
+
+def _fitted(scales: dict[int, float]) -> dict:
+    """A run's fit (:func:`fit_round_costs`) of each key's rounds
+    ``scales[key]`` times as long as the fixture's."""
+    return {
+        "config": _CONFIG,
+        "graph": {
+            str(key): {
+                "verify": {str(w): [s * _f(w, 0.0), s] for w in _CAPS},
+                "depth": [s * 0.5, s * 0.1],
+                "caps": {},
+                "samples": 360,
+            }
+            for key, s in scales.items()
+        },
+    }
+
+
 def test_fit_round_costs_trims_one_sided_slow_rounds() -> None:
     """Slow rounds are one-sided: a fifth of the rounds up to 3 ms slower
     pull the least-squares line up, off the clean rounds, and are trimmed
@@ -263,22 +294,35 @@ def test_fit_round_costs_drops_a_first_or_last_key_off_its_neighbours() -> None:
             assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
 
 
-def test_fit_round_costs_reads_no_key_on_a_line_below_zero(caplog) -> None:
-    """Past a disturbed last key, the line of the two keys beside the first
-    one falls below zero: no key is on it, so the disturbed key beside the
-    first goes, not the first."""
-    records = _records(8)
-    for key, extra in ((16, 12.0), (24, 6.0), (32, 36.0)):
-        for r in _records(key):
-            if r.get("t") == "r":
-                records.append({**r, "cycle": r["cycle"] + extra})
+def _roofline(key: int) -> float:
+    """A roofline's cost per key, over the fixture's: flat up to batch 16,
+    then rising half the batch-16 cost every 10 batches."""
+    return 1.0 + 0.05 * max(key - 16, 0)
+
+
+def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
+    """Where a roofline turns, the knee is off the line across its
+    neighbours' but on both lines of the two keys on either side of it:
+    every key is kept. A disturbed knee is on neither: it is dropped."""
+    keys = (1, 2, 4, 8, 16, 32, 64, 128)
     with caplog.at_level(logging.WARNING):
-        fitted = fit_round_costs(records)
-    widths = {k: sorted(e["verify"], key=int) for k, e in fitted["graph"].items()}
-    assert widths == {
-        str(k): [] if k == 16 else ["4", "8", "16"] for k in (8, 16, 24, 32)
-    }
-    assert any("too few to tell which: kept" in m for m in caplog.messages)
+        fitted = fit_round_costs(sum((_scaled(k, _roofline(k)) for k in keys), []))
+    assert not caplog.messages
+    costs = RoundCosts({"version": 1, **fitted})
+    for key in keys:
+        assert costs.verify(key, 2000, 8) == pytest.approx(_roofline(key) * _f(8, 2000))
+    records = []
+    for key in keys:
+        records += _scaled(key, _roofline(key) * (2.0 if key == 16 else 1.0))
+    fitted = fit_round_costs(records)
+    assert [k for k, e in fitted["graph"].items() if not e["verify"]] == ["16"]
+    assert fitted["graph"]["16"]["depth"] is None
+    costs = RoundCosts({"version": 1, **fitted})
+    for key in keys:
+        if key != 16:
+            assert costs.verify(key, 2000, 8) == pytest.approx(
+                _roofline(key) * _f(8, 2000)
+            )
 
 
 def test_fit_round_costs_keeps_three_keys_off_each_other(caplog) -> None:
@@ -293,8 +337,36 @@ def test_fit_round_costs_keeps_three_keys_off_each_other(caplog) -> None:
             fitted = fit_round_costs(records)
         for entry in fitted["graph"].values():
             assert sorted(entry["verify"], key=int) == ["4", "8", "16"]
-        assert any("too few to tell which: kept" in m for m in caplog.messages)
+        assert any("cannot tell which: kept" in m for m in caplog.messages)
         assert not any("dropped" in m for m in caplog.messages)
+
+
+@pytest.mark.parametrize(
+    "keys, shape, slow, scale",
+    [
+        (_EIGHT, _flat, (24, 32, 40), 2.0),
+        (_EIGHT, _flat, (24, 32, 40), 2.5),
+        (_EIGHT, _flat, (24, 32, 40), 3.0),
+        (_EIGHT, _rising, (8, 16, 24), 2.0),
+        (_EIGHT[:6], _flat, (24, 32), 1.5),
+    ],
+)
+def test_fit_round_costs_drops_disturbed_keys_side_by_side(
+    keys, shape, slow, scale
+) -> None:
+    """Keys side by side one run measured disturbed alike are on each
+    other's line, off the others': the fewest keys to drop for the rest to
+    be on each other's are those, and every clean key is kept."""
+    records = []
+    for key in keys:
+        records += _scaled(key, shape(key) * (scale if key in slow else 1.0))
+    fitted = fit_round_costs(records)
+    dropped = [int(k) for k, e in fitted["graph"].items() if not e["verify"]]
+    assert dropped == list(slow)
+    costs = RoundCosts({"version": 1, **fitted})
+    for key in keys:
+        if key not in slow:
+            assert costs.verify(key, 2000, 8) == pytest.approx(shape(key) * _f(8, 2000))
 
 
 def test_round_costs_interpolate_between_keys() -> None:
@@ -586,6 +658,101 @@ def test_round_costs_pass_over_disturbed_keys_side_by_side(tmp_path) -> None:
         assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
     widths = ["width 4", "width 8", "width 16"]
     assert costs.passed_over == {40: widths, 48: widths}
+
+
+@pytest.mark.parametrize(
+    "keys, shape, slow, scale",
+    [
+        (_LADDER, _flat, (8, 16, 24), 2.0),
+        (_EIGHT, _rising, (8, 16, 24), 2.0),
+        (_EIGHT, _flat, (24, 32, 40), 2.5),
+        (_EIGHT, _flat, (32, 40, 48), 2.0),
+        (_EIGHT[:6], _flat, (24, 32), 2.0),
+    ],
+)
+def test_round_costs_read_a_disturbed_pass_over_keys_the_file_holds_as_before(
+    tmp_path, caplog, keys, shape, slow, scale
+) -> None:
+    """A disturbed pass over keys side by side the file holds is written as
+    it ran; its keys, on each other's line, are off the others': they read
+    their ``prev`` lines, and every other key its own."""
+    cost_dir = str(tmp_path)
+    clean = sum((_scaled(key, shape(key)) for key in keys), [])
+    write_round_costs(cost_dir, fit_round_costs(clean))
+    disturbed = sum((_scaled(key, scale * shape(key)) for key in slow), [])
+    write_round_costs(cost_dir, fit_round_costs(disturbed))
+    with caplog.at_level(logging.WARNING):
+        costs = load_round_costs(cost_dir, _CONFIG)
+    for key in keys:
+        assert costs.verify(key, 2000, 8) == pytest.approx(shape(key) * _f(8, 2000))
+        assert costs.depth(key, 2000) == pytest.approx(shape(key) * _dep(2000))
+    terms = ["width 4", "width 8", "width 16", "depth"]
+    assert costs.passed_over == {key: terms for key in slow}
+    assert not any("cannot tell" in m for m in caplog.messages)
+
+
+def test_round_costs_read_disturbed_keys_side_by_side_anywhere_as_before(
+    tmp_path,
+) -> None:
+    """A pass over one to four keys side by side anywhere on a ladder of 7
+    to 19 keys, flat or rising, disturbed 1.5 to 3 times as slow: every key
+    reads its clean lines, the pass's keys their ``prev``."""
+    terms = ["width 4", "width 8", "width 16", "depth"]
+    runs = itertools.product((32, 64, 128), (_flat, _rising), (1.5, 2.0, 3.0))
+    for n, (top, shape, scale) in enumerate(runs):
+        keys = [1, 2, 4, *range(8, top + 1, 8)]
+        clean = {key: shape(key) for key in keys}
+        for size, first in itertools.product(range(1, 5), range(len(keys))):
+            slow = keys[first : first + size]
+            if len(slow) < size:
+                continue
+            cost_dir = str(tmp_path / f"{n}_{size}_{first}")
+            write_round_costs(cost_dir, _fitted(clean))
+            write_round_costs(cost_dir, _fitted({k: scale * clean[k] for k in slow}))
+            costs = load_round_costs(cost_dir, _CONFIG)
+            for key in keys:
+                assert costs.verify(key, 2000, 8) == pytest.approx(
+                    clean[key] * _f(8, 2000)
+                )
+            assert costs.passed_over == {key: terms for key in slow}
+
+
+def test_round_costs_read_a_new_disturbed_key_beside_one_measured_again(
+    tmp_path,
+) -> None:
+    """A disturbed pass over a key new to the file (no ``prev``) and one it
+    holds: the new key reads between its neighbours, the other its
+    ``prev``."""
+    cost_dir = str(tmp_path)
+    clean = sum((_records(key) for key in _EIGHT if key != 24), [])
+    write_round_costs(cost_dir, fit_round_costs(clean))
+    write_round_costs(cost_dir, fit_round_costs(_scaled(24, 2.0) + _scaled(32, 2.0)))
+    costs = load_round_costs(cost_dir, _CONFIG)
+    for key in _EIGHT:
+        assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
+    assert sorted(costs.passed_over) == [24, 32]
+
+
+def test_write_round_costs_keeps_the_lines_read_as_prev(tmp_path) -> None:
+    """Keys the file reads their ``prev`` for, measured disturbed again, keep
+    it: the line a key measured again replaces is kept as its ``prev`` only
+    where the file read it."""
+    cost_dir = str(tmp_path)
+    keys = (8, 16, 24, 32)
+    clean = fit_round_costs(sum((_records(key) for key in keys), []))
+    write_round_costs(cost_dir, clean)
+    for scale in (2.0, 2.1):
+        pass_ = fit_round_costs(_scaled(24, scale) + _scaled(32, scale))
+        write_round_costs(cost_dir, pass_)
+        with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
+            graph = json.load(f)["graph"]
+        for key in ("24", "32"):
+            assert graph[key]["verify"] == pass_["graph"][key]["verify"]
+            assert graph[key]["prev"]["verify"] == clean["graph"][key]["verify"]
+        costs = load_round_costs(cost_dir, _CONFIG)
+        for key in keys:
+            assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
+        assert sorted(costs.passed_over) == [24, 32]
 
 
 def test_write_round_costs_keeps_a_ladder_measured_again_in_split_passes(
