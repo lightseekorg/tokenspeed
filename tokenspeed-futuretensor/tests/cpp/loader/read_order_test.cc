@@ -245,7 +245,7 @@ CATCH_TEST_CASE("ReadAssignerModelTest.RandomClaimsGrantEachTargetedEntryToOneOf
 
     const std::size_t staging_buffer_size = random.Pick(std::vector<std::size_t>{64 * kMiB, 512 * kMiB, 4096 * kMiB});
     const std::vector<std::size_t> free_bytes_choices{
-        0, 1, PageSize(), 20 * kMiB, staging_buffer_size / 2, staging_buffer_size};
+        0, 1, PageSize(), 2 * PageSize(), 12 * PageSize(), 20 * kMiB, staging_buffer_size / 2, staging_buffer_size};
     std::vector<bool> claimed(entries.size(), false);
     std::size_t unclaimed_count = 0;
     for (const LoadEntry& entry : entries) {
