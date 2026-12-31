@@ -252,8 +252,10 @@ def resolve_numerics_envelope(server_args: ServerArgs) -> None:
 # Canonical greedy ties select the smallest token ID in every batch shape.
 RL_BITWISE_SAMPLING_BACKENDS = frozenset({"deepinfer", "greedy"})
 
-# DeepInfer keys target and proposal Philox streams by request and position.
-SAMPLING_STREAMS = ("per-request",)
+# Spellings ``--sampling-stream`` still accepts. The flag selects nothing:
+# FlashInfer draws from its batch stream, DeepInfer and draft proposals from
+# per-request (seed, position) streams.
+SAMPLING_STREAMS = ("batch", "per-request")
 
 # ``--yarn-ramp-mask-device`` selects the deepseek_yarn linear ramp device;
 # ``--yarn-frequency-device`` selects powers, divisions and interpolation.

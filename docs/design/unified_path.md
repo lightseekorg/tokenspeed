@@ -1535,17 +1535,21 @@ without top-k, top-p or min-p from its whole vocabulary, by
 
 Admission uses the selected sampling backend's finite top-k bound. DeepInfer
 has no backend-specific top-k cap; values above vocabulary size mean the whole
-vocabulary. Triton and Sonic retain their existing finite top-k bounds. The
-same request pools feed eager sampling and captured chain verification.
-DeepInfer applies min-p, penalties and bias through the full-vocabulary path;
-see [Sampling backends](../configuration/backends.md#sampling-backends) for
-selection and migration.
+vocabulary. FlashInfer, Triton and Sonic retain their existing finite top-k
+bounds. The same request pools feed eager sampling and captured chain
+verification. DeepInfer applies min-p, penalties and bias through the
+full-vocabulary path; see [Sampling backends](../configuration/backends.md#sampling-backends)
+for selection and migration.
 
 Synthetic acceptance length shares executor scheduling, logit processing,
 persistent output buffers and downstream state updates with ordinary
-verification. The greedy and Sonic samplers support this benchmark mode.
-Each runs its ordinary full-width verification before overriding the result
-with a forced draft prefix and a target token at the selected cutoff.
+verification. The greedy, Sonic, and FlashInfer (over sampled drafts) samplers
+support this benchmark mode. Each runs its ordinary full-width verification
+before overriding the result with a forced draft prefix and a target token at
+the selected cutoff. With FlashInfer batch-DP sampling, each rank verifies
+whole requests and applies their forced lengths before the group gathers the
+outputs. A sharded head must share the attention TP group so every peer starts
+with the same request rows.
 The sampler refreshes the persistent length buffer in `prepare_step` or
 `prepare_capture` using a private device generator outside graph capture.
 Preparation stays asynchronous so it does not stall forward launches.
@@ -1565,8 +1569,9 @@ draft candidates. Without a drafter, `output_length == 1` — a one-column
 window that accepts nothing and resolves to exactly one sampled token
 through the same pool kernels, `accept_length == 1`
 (`test_decode_verify_n1_equivalence.py`; DeepInfer and Triton use the same draw
-in `sample()` and `verify(N=1)`; Sonic resolves the width-1 window through its
-single-step kernel, pinned by `test_sonic_backend.py`). `future_input_map` is
+in `sample()` and `verify(N=1)`; FlashInfer retains its batch/coin route; Sonic
+resolves the width-1 window through its single-step kernel, pinned by
+`test_sonic_backend.py`). `future_input_map` is
 `[pool, output_length]` for the same reason: single-token decode is a width-1
 candidate window.
 

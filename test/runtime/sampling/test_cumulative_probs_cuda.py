@@ -38,10 +38,21 @@ VOCAB = 32768
 POOL = 8
 
 
-@pytest.fixture
-def backend_pair():
+@pytest.fixture(params=["flashinfer", "deepinfer"])
+def backend_pair(request):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+
+    if request.param == "flashinfer" and torch.version.hip is not None:
+        pytest.skip("FlashInfer requires an NVIDIA CUDA GPU")
+    cls = (
+        FlashInferSamplingBackend
+        if request.param == "flashinfer"
+        else DeepInferSamplingBackend
+    )
 
     def create(*, stream, logprob_order):
         config = SamplingBackendConfig(
@@ -56,9 +67,7 @@ def backend_pair():
             device="cuda",
             enable_packed_verify=False,
         )
-        return DeepInferSamplingBackend(config), DeepInferSamplingBackend(
-            replace(config, enable_output_cumulative_probs=True)
-        )
+        return cls(config), cls(replace(config, enable_output_cumulative_probs=True))
 
     return create
 

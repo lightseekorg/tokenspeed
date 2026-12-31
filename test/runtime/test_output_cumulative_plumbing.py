@@ -138,7 +138,7 @@ def test_logprob_servability_derives_blockwise_support_from_numerical_config():
         )
 
 
-@pytest.mark.parametrize("backend", ["deepinfer", "triton", "greedy"])
+@pytest.mark.parametrize("backend", ["deepinfer", "flashinfer", "triton", "greedy"])
 def test_cumulative_diagnostics_accept_supported_tp8_sampling(backend):
     args = _args(sampling_backend=backend, world_size=8)
     assert args.mapping.attn.tp_size == 8
@@ -146,7 +146,7 @@ def test_cumulative_diagnostics_accept_supported_tp8_sampling(backend):
 
 
 @pytest.mark.parametrize("algorithm", ["DUMMY", "MTP"])
-@pytest.mark.parametrize("backend", ["deepinfer", "triton", "greedy"])
+@pytest.mark.parametrize("backend", ["deepinfer", "flashinfer", "triton", "greedy"])
 def test_cumulative_diagnostics_accept_real_chain_verification(algorithm, backend):
     args = _args(
         speculative_algorithm=algorithm,

@@ -282,7 +282,7 @@ const glm53Amd = (id: string, gpus: number, args: string[], concurrency: Option)
   options: [concurrency],
   verify: readiness,
   notes: [
-    "Keep --sampling-backend triton to retain this recipe's selected sampler. AMD defaults to greedy (which ignores per-request sampling parameters); pass --sampling-backend triton or --sampling-backend deepinfer explicitly for sampling on AMD."
+    "Keep --sampling-backend triton: without it, AMD uses greedy sampling and ignores temperature, top_p, and top_k."
   ]
 });
 
@@ -382,7 +382,7 @@ const glm53FlashAmd = (id: string, weights: string, model: string, fp8: boolean)
   ],
   verify: readiness,
   notes: [
-    "Keep --sampling-backend triton to retain this recipe's selected sampler. AMD defaults to greedy (which ignores per-request sampling parameters); pass --sampling-backend triton or --sampling-backend deepinfer explicitly for sampling on AMD."
+    "Keep --sampling-backend triton: without it, AMD uses greedy sampling and ignores temperature, top_p, and top_k."
   ]
 });
 
@@ -925,7 +925,7 @@ const qwen38FlashNextNvidia: Variant = {
     "--enable-state-checkpoint-in-forward",
     "--checkpoint-retention-requests 0",
     "--stream-interval 20",
-    "--sampling-backend deepinfer",
+    "--sampling-backend flashinfer",
     "--draft-model-path-use-base",
     "--speculative-algorithm MTP",
     ...draftSteps(3)
@@ -986,7 +986,7 @@ const dsv41FlashAgg: Variant = {
     "--prefill-decode-interval 192",
     "--speculative-algorithm DSPARK",
     ...draftSteps(5),
-    "--sampling-backend sonic",
+    "--sampling-backend deepinfer",
     "--stream-interval 20",
     "--max-concurrent-requests 2",
     "--disable-worker-overload-protection",
@@ -1031,12 +1031,11 @@ const dsv41FlashMi355x: Variant = {
     "--decode-monokernel",
     "--deepseek-v41-indexer-query-parallel-size 4",
     "--speculative-algorithm DSPARK",
-    "--sampling-backend greedy",
     ...draftSteps(5)
   ],
   verify: readiness,
   notes: [
-    "This command explicitly selects greedy sampling: requests' temperature, top_p, and top_k are ignored."
+    "This command samples greedily, the AMD default: requests' temperature, top_p, and top_k are ignored."
   ]
 };
 
@@ -1089,7 +1088,7 @@ const dsv41FlashVeraRubin: Variant = {
       label: "Sampling parameters",
       help: "Samples with each request's temperature, top_p, and top_k instead of greedily.",
       default: "off",
-      on: { set: ["--sampling-backend sonic"] }
+      on: { set: ["--sampling-backend deepinfer"] }
     }
   ],
   verify: readiness
@@ -1151,7 +1150,7 @@ const dsv41FlashPd: Variant = {
     "--kvstore-write-policy write_back",
     "--speculative-algorithm DSPARK",
     ...draftSteps(5),
-    "--sampling-backend sonic",
+    "--sampling-backend deepinfer",
     "--stream-interval 20",
     ...pdEngine("prefill")
   ],
@@ -1311,7 +1310,7 @@ const kimiK31Gb300Pd: Variant = {
     "--speculative-algorithm DSPARK",
     "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
     ...draftSteps(5),
-    "--sampling-backend triton",
+    "--sampling-backend flashinfer",
     ...pdEngine("prefill"),
     ...pdMultiTray(2)
   ],
@@ -1371,7 +1370,7 @@ const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
   "--speculative-algorithm DSPARK",
   "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
   ...draftSteps(5),
-  "--sampling-backend triton",
+  "--sampling-backend flashinfer",
   ...pdEngine(mode),
   ...pdMultiTray(4)
 ];
@@ -1812,7 +1811,7 @@ export const recipes: Recipe[] = [
         verify: kimiK3Verify("kimi-k3"),
         notes: [
           "To raise --max-num-seqs, extend --cudagraph-capture-sizes and --max-cudagraph-capture-size with it.",
-          "AMD defaults to greedy, which ignores per-request sampling parameters. Pass --sampling-backend triton or --sampling-backend deepinfer explicitly for stochastic sampling on AMD."
+          "AMD defaults to greedy sampling, which ignores per-request temperature, top_p, and top_k."
         ]
       },
       {
@@ -2665,7 +2664,7 @@ export const recipes: Recipe[] = [
           "--max-num-seqs 8",
           "--cudagraph-capture-sizes 1 2 4 8",
           "--max-cudagraph-capture-size 8",
-          "--sampling-backend deepinfer"
+          "--sampling-backend flashinfer"
         ],
         options: [
           {

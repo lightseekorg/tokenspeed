@@ -33,6 +33,9 @@ leaves a finished request's scalars live for its slot's next tenant.
 
 Tests below cover:
   * greedy backend opts out of pool state (prepare_step is a no-op).
+  * flashinfer backend scatters temperature/top_k/top_p/seed on flip.
+  * steady-state: same rid+slot across steps → no redundant _reset_slot.
+  * slot recycle: slot reassigned to a new rid → _reset_slot fires.
   * DeepInfer scatters sampling parameters, penalties and bias on flip.
   * Triton selects its sampling route on changes to the batch.
   * boundary asserts: misaligned rid/pool/sp lists, out-of-range pool_idx.
@@ -70,6 +73,9 @@ from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
 )
 from tokenspeed.runtime.sampling.backends.deepinfer import (  # noqa: E402
     DeepInferSamplingBackend,
+)
+from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
+    FlashInferSamplingBackend,
 )
 from tokenspeed.runtime.sampling.backends.greedy import (  # noqa: E402
     GreedySamplingBackend,
@@ -179,6 +185,81 @@ class TestGreedyNoPoolState:
             request_pool_indices=[999, -1],  # would fail bounds check otherwise
             sampling_params_list=[_sp("a"), _sp("b")],
         )
+
+
+class TestFlashInferFlipDetection:
+    """flashinfer's pool-indexed scalar buffers are core scheduler state.
+    These tests pin flip semantics down at the Python state-machine level
+    (no kernel invocation needed)."""
+
+    def setup_method(self):
+        self.backend = FlashInferSamplingBackend(_make_config())
+
+    def test_dp_verify_buffers_are_lazy(self):
+        assert self.backend._predict_local_buf is None
+        assert self.backend._accept_index_local_buf is None
+        assert self.backend._accept_length_local_buf is None
+
+    def test_first_admission_flips_and_scatters(self):
+        sp_a = _sp("a", temperature=0.7, top_k=50, top_p=0.9, seed=42)
+        sp_b = _sp("b", temperature=1.2, top_k=20, top_p=0.8, seed=123)
+        self.backend.prepare_step(
+            admission_ids=[1, 2],
+            request_pool_indices=[1, 3],
+            sampling_params_list=[sp_a, sp_b],
+        )
+        assert self.backend._last_admission_per_slot[1] == 1
+        assert self.backend._last_admission_per_slot[3] == 2
+        assert self.backend._temperature_pool[1].item() == pytest.approx(0.7)
+        assert self.backend._top_k_pool[1].item() == 50
+        assert self.backend._top_p_pool[1].item() == pytest.approx(0.9)
+        assert self.backend._seed_pool[1].item() == 42
+        assert self.backend._temperature_pool[3].item() == pytest.approx(1.2)
+        assert self.backend._top_k_pool[3].item() == 20
+        # Unused slots keep their neutral init values.
+        assert self.backend._temperature_pool[0].item() == 1.0
+        assert self.backend._temperature_pool[5].item() == 1.0
+
+    def test_steady_state_no_reflip(self):
+        """Same rid on same slot across steps → _reset_slot must not fire
+        a second time. Guard against an off-by-one in the comparison."""
+        sp_a = _sp("a", temperature=0.7)
+        self.backend.prepare_step(
+            admission_ids=[1],
+            request_pool_indices=[2],
+            sampling_params_list=[sp_a],
+        )
+        # Mutate the pool scalar from outside to prove _reset_slot did NOT
+        # re-fire. If prepare_step mistakenly re-scatters, our sentinel
+        # will be overwritten.
+        self.backend._temperature_pool[2] = 9.999
+        self.backend.prepare_step(
+            admission_ids=[1],
+            request_pool_indices=[2],
+            sampling_params_list=[sp_a],
+        )
+        assert self.backend._temperature_pool[2].item() == pytest.approx(9.999)
+
+    def test_slot_recycle_flips(self):
+        """Slot reused by a different rid → _reset_slot fires, scalars
+        overwritten, new generator seeded."""
+        sp_a = _sp("a", temperature=0.7, seed=1)
+        self.backend.prepare_step(
+            admission_ids=[1],
+            request_pool_indices=[2],
+            sampling_params_list=[sp_a],
+        )
+        gen_a = self.backend._cpu_generator_per_slot[2]
+        sp_b = _sp("b", temperature=0.3, seed=99)
+        self.backend.prepare_step(
+            admission_ids=[2],
+            request_pool_indices=[2],
+            sampling_params_list=[sp_b],
+        )
+        assert self.backend._last_admission_per_slot[2] == 2
+        assert self.backend._temperature_pool[2].item() == pytest.approx(0.3)
+        assert self.backend._seed_pool[2].item() == 99
+        assert self.backend._cpu_generator_per_slot[2] is not gen_a
 
 
 class TestTritonRouteSelection:

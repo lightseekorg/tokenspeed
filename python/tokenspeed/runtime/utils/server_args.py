@@ -126,7 +126,7 @@ STEP_SPEC_ALGORITHMS = ("EAGLE3", "EAGLE4", "MTP")
 #: Drafters whose prefill rounds replay graphs recorded at each request count.
 EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 # Drafters whose topk=1 chain can record sampled proposals for block
-# verification on Triton.
+# verification (flashinfer or triton) or synthetic rejection (flashinfer).
 # Block verification reads a dense q, which every DFLASH draft records under
 # it: a base draft's rows, a v2 Domino corrector's candidate pool and a DFlash2
 # walk's candidates.
@@ -840,8 +840,9 @@ class ServerArgs:
     enable_qsa_prefill_bf16_scratch: bool | None = None
     enable_ple_hot_cache: bool = False
     sampling_backend: str | None = None
-    # Keep the explicit spelling for configurations that pin the RNG stream.
-    sampling_stream: str = "per-request"
+    # Accepted for compatibility and ignored: flashinfer always samples from
+    # its batch stream, deepinfer and draft proposals from per-request streams.
+    sampling_stream: str | None = None
     dp_sampling: bool = False
     dp_sampling_min_bs: int | None = None
     attention_use_fp4_indexer_cache: bool | None = None
@@ -1331,9 +1332,21 @@ class ServerArgs:
                 "DP-local CUDA graphs require attention/dense/MoE/LM-head TP1, "
                 "no head TP, PP1/KVP1/DCP1/QCP1 and no DP sampling"
             )
-        if self.sampling_backend not in ("deepinfer", "greedy", "sonic"):
+        # Block or synthetic verification of sampled drafts runs on the
+        # fixed-width flashinfer verifier. Its collectives span only the
+        # attention TP group, one rank here, so each rank replays it at its own
+        # capacity.
+        flashinfer_fixed_verify = (
+            self.sampling_backend == "flashinfer"
+            and self.speculative_rejection_sample_method in ("block", "synthetic")
+        )
+        if (
+            self.sampling_backend not in ("deepinfer", "greedy", "sonic")
+            and not flashinfer_fixed_verify
+        ):
             raise ValueError(
-                "DP-local CUDA graphs require deepinfer, greedy or sonic sampling"
+                "DP-local CUDA graphs require deepinfer, greedy or sonic sampling, "
+                "or flashinfer with block or synthetic verification"
             )
 
     def normalize_adaptive_verify(self):
@@ -1377,9 +1390,10 @@ class ServerArgs:
                 raise ValueError(
                     "adaptive DFlash requires chain sampling without DP sampling"
                 )
-            if self.sampling_backend != "triton":
+            if self.sampling_backend not in ("flashinfer", "triton"):
                 raise ValueError(
-                    "adaptive DFlash requires a packed-capable sampler (--sampling-backend triton)"
+                    "adaptive DFlash requires a packed-capable sampler "
+                    "(--sampling-backend flashinfer or triton)"
                 )
         if (
             type(self.dsv41_dspark_min_batch_size) is not int
@@ -1819,17 +1833,25 @@ class ServerArgs:
             self.dense_gemm_backend,
             ("auto", "trtllm_cutedsl", "deepgemm"),
         )
-        from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_name
+        from tokenspeed.runtime.sampling.registry import (
+            DEFAULT_SAMPLING_BACKEND,
+            resolve_sampling_backend_name,
+        )
 
-        self.sampling_backend = resolve_sampling_backend_name(self.sampling_backend)
-        if self.sampling_stream == "batch":
-            raise ValueError(
-                "--sampling-stream batch was removed; omit the flag or use "
-                "--sampling-stream per-request"
+        if self.sampling_backend is None and self.numerics in BITWISE_ENVELOPES:
+            self.sampling_backend = (
+                "greedy" if current_platform().is_amd else DEFAULT_SAMPLING_BACKEND
+            )
+        else:
+            self.sampling_backend = resolve_sampling_backend_name(self.sampling_backend)
+        if self.sampling_stream is not None:
+            _require_choice("--sampling-stream", self.sampling_stream, SAMPLING_STREAMS)
+            logger.warning(
+                f"--sampling-stream {self.sampling_stream} is ignored: flashinfer "
+                "samples from its batch stream, deepinfer from per-request streams"
             )
         # The numerics switches (docs/design/numerics.md) are closed sets.
         for flag, value, choices in (
-            ("--sampling-stream", self.sampling_stream, SAMPLING_STREAMS),
             (
                 "--yarn-ramp-mask-device",
                 self.yarn_ramp_mask_device,
@@ -2563,9 +2585,10 @@ class ServerArgs:
                     f"[1, {self.speculative_num_draft_tokens}] "
                     "(the speculative verify width including the target token)"
                 )
-            if self.sampling_backend not in ("greedy", "sonic"):
+            if self.sampling_backend not in ("greedy", "sonic", "flashinfer"):
                 raise ValueError(
-                    "--synthetic-acceptance-length requires --sampling-backend greedy or sonic"
+                    "--synthetic-acceptance-length requires --sampling-backend "
+                    "greedy or sonic, or --sampling-backend flashinfer"
                 )
             if self.speculative_eagle_topk != 1:
                 raise ValueError(
@@ -2661,17 +2684,38 @@ class ServerArgs:
                 f"speculative_num_draft_tokens={self.speculative_num_draft_tokens}"
             )
 
-        if self.speculative_rejection_sample_method == "block" and (
-            self.speculative_algorithm not in BLOCK_REJECTION_ALGORITHMS
-            or self.speculative_eagle_topk != 1
-            or self.sampling_backend != "triton"
-            or self.pipeline_parallel_size != 1
-        ):
-            raise ValueError(
-                "--speculative-rejection-sample-method block requires a DSPARK, "
-                "EAGLE3 or DFLASH chain (--speculative-eagle-topk 1), "
-                "--sampling-backend triton and no pipeline parallelism"
-            )
+        # Block verification, and synthetic rejection over sampled drafts, run
+        # the sampled-chain verify on the flashinfer backend (block also on
+        # triton); greedy and sonic force the synthetic length over their own
+        # verify.
+        sampled_chain_verify = self.speculative_rejection_sample_method == "block" or (
+            self.speculative_rejection_sample_method == "synthetic"
+            and self.sampling_backend not in ("greedy", "sonic")
+        )
+        if sampled_chain_verify:
+            if (
+                self.speculative_algorithm not in BLOCK_REJECTION_ALGORITHMS
+                or self.speculative_eagle_topk != 1
+                or not (
+                    self.sampling_backend == "flashinfer"
+                    or self._block_verifies_on_triton
+                )
+                or self.pipeline_parallel_size != 1
+            ):
+                raise ValueError(
+                    f"--speculative-rejection-sample-method "
+                    f"{self.speculative_rejection_sample_method} with sampled drafts "
+                    "requires a DSPARK, EAGLE3 or DFLASH chain "
+                    "(--speculative-eagle-topk 1), "
+                    "the flashinfer sampling backend (or triton for block), and "
+                    "no pipeline parallelism"
+                )
+            if self.speculative_rejection_sample_method == "synthetic":
+                logger.warning(
+                    "Synthetic rejection over sampled drafts: drafts are sampled "
+                    "and recorded, but the accepted length is forced and the "
+                    "verify outcome is discarded."
+                )
         if self.speculative_greedy_drafts and (
             self.speculative_algorithm != "MTP"
             or self.speculative_eagle_topk != 1
@@ -2685,6 +2729,14 @@ class ServerArgs:
             )
         if self.speculative_algorithm is not None:
             self._validate_speculative_sampling()
+
+    @property
+    def _block_verifies_on_triton(self) -> bool:
+        """Block verification on the triton backend, which reads the dense q."""
+        return (
+            self.speculative_rejection_sample_method == "block"
+            and self.sampling_backend == "triton"
+        )
 
     @property
     def eagle_harness(self) -> bool:
@@ -2748,6 +2800,7 @@ class ServerArgs:
     def _validate_speculative_sampling(self):
         """Check capabilities that are known before loading the draft model."""
         if self.speculative_draft_tree and self.sampling_backend not in (
+            "flashinfer",
             "triton",
             "greedy",
         ):
@@ -4330,10 +4383,8 @@ class ServerArgs:
             if not sampling_backend_supports_dp_verify(self.sampling_backend):
                 raise ValueError(
                     f"--dp-sampling is not supported by sampling backend "
-                    f"{self.sampling_backend!r}: no built-in sampling backend "
-                    "supports Batch-DP spec-verify after removing flashinfer and "
-                    "ascend_full; omit --dp-sampling or select a DP-capable "
-                    "plugin sampling backend"
+                    f"{self.sampling_backend!r}; use --sampling-backend flashinfer "
+                    "or a DP-capable plugin sampling backend"
                 )
         if self.prefill_interval_min_decoding < 0:
             raise ValueError("--prefill-interval-min-decoding must be non-negative")
@@ -5923,10 +5974,13 @@ class ServerArgs:
             type=str,
             default=ServerArgs.sampling_backend,
             help="Sampling backend, including names registered by runtime plugins. "
-            "'deepinfer' (default on NVIDIA and Ascend): per-request temperature, "
+            "'flashinfer' (default on NVIDIA): temperature/top_k/top_p via fused "
+            "softmax + top_k_top_p_sampling_from_probs on FlashInfer's batch "
+            "stream; min_p and penalties silently ignored; finite top_k < 128. "
+            "'deepinfer' (default on Ascend): per-request temperature, "
             "top-k, top-p, min-p, penalties, logit bias, grammar and dense chain "
-            "verification. Uses full vocabulary rows and slot-indexed count and "
-            "bias tables. "
+            "verification; the --numerics rl-bitwise sampler. Uses full "
+            "vocabulary rows and slot-indexed count and bias tables. "
             "'greedy' (default on AMD): argmax and exact-match verification. "
             "'triton': temperature/top_k/top_p via logits-to-Gumbel-Max. "
             "Does not apply min_p or penalties. "
@@ -5945,17 +5999,18 @@ class ServerArgs:
             "--sampling-stream",
             type=str,
             default=ServerArgs.sampling_stream,
-            help="Sampled rows always use per-request random streams. "
-            "Remove --sampling-stream batch from older configurations.",
+            choices=list(SAMPLING_STREAMS),
+            help="Ignored; kept for compatibility. flashinfer always samples "
+            "from its batch stream, deepinfer and draft proposals from "
+            "per-request (seed, position) streams.",
         )
         parser.add_argument(
             "--dp-sampling",
             action="store_true",
             default=ServerArgs.dp_sampling,
             help=(
-                "Enable Batch-DP spec-verify sampling. No built-in sampling "
-                "backend currently supports DP verification; requires a "
-                "DP-capable plugin backend. Backend selection defaults "
+                "Enable Batch-DP spec-verify sampling. Requires flashinfer or "
+                "a DP-capable plugin sampling backend. Backend selection defaults "
                 "to auto; override with TOKENSPEED_DP_SAMPLING_BACKEND."
             ),
         )
@@ -6212,7 +6267,8 @@ class ServerArgs:
             help="Select decode CUDA graph capacities independently on attention-DP "
             "ranks. Currently requires a supported DSPARK drafter, target and draft "
             "MegaMoE, and TP1 for attention/dense/MoE/LM head. The sampler must be "
-            "deepinfer, greedy or sonic.",
+            "deepinfer, greedy, sonic, or flashinfer with "
+            "--speculative-rejection-sample-method block or synthetic.",
         )
         parser.add_argument(
             "--enable-adaptive-verify",
@@ -6365,7 +6421,7 @@ class ServerArgs:
             "target token, in [1, speculative_num_draft_tokens]. Forces a "
             "floor/ceil acceptance distribution; generated text is not valid "
             "for correctness evaluation. Selects the synthetic rejection method. "
-            "Requires greedy or sonic without DP sampling or output logprobs.",
+            "Requires greedy, sonic or flashinfer without DP sampling or output logprobs.",
         )
         parser.add_argument(
             "--speculative-rejection-sample-method",
@@ -6374,8 +6430,8 @@ class ServerArgs:
             default=ServerArgs.speculative_rejection_sample_method,
             help="Verify rule, as vLLM's rejection_sample_method. 'standard': the "
             "existing token-wise rule. 'block': block verification of a sampled "
-            "DSPARK, DFLASH or EAGLE3 chain (--speculative-eagle-topk 1) with "
-            "triton. Synthetic forces acceptance lengths for benchmarking.",
+            "DSPARK, DFLASH or EAGLE3 chain (--speculative-eagle-topk 1); requires "
+            "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
         )
         parser.add_argument(
             "--speculative-greedy-drafts",

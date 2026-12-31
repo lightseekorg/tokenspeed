@@ -82,6 +82,7 @@ def test_executor_factory_preserves_adaptive_verify(adaptive):
 @pytest.mark.parametrize(
     "algorithm,adaptive,numerics,backend",
     [
+        ("DFLASH", True, "auto", "flashinfer"),
         ("DFLASH", True, "auto", "triton"),
         ("DFLASH", False, "rl-bitwise", "deepinfer"),
         ("DSPARK", True, "rl-bitwise", "greedy"),

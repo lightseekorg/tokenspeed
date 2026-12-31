@@ -77,9 +77,15 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 
 def uses_sampled_dspark_proposals(backend: type[SamplingBackend]) -> bool:
     """Whether this backend samples V4.1 proposals over the full vocabulary."""
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
-    return issubclass(backend, (SonicSamplingBackend, DeepInferSamplingBackend))
+    return issubclass(
+        backend,
+        (FlashInferSamplingBackend, SonicSamplingBackend, DeepInferSamplingBackend),
+    )
 
 
 class DSparkVanillaMarkov(nn.Module):

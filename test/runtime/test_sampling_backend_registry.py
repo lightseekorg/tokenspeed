@@ -34,9 +34,29 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 from tokenspeed.runtime.sampling import registry  # noqa: E402
 
 
-@pytest.mark.parametrize(
-    "name", ["flashinfer", "flashinfer_full", "triton_full", "ascend_full"]
-)
+def _platform_default() -> str:
+    from tokenspeed_kernel.platform import current_platform
+
+    platform = current_platform()
+    if platform.is_nvidia:
+        return "flashinfer"
+    if platform.is_amd:
+        return "greedy"
+    return "deepinfer"
+
+
+def _nvidia_only(name: str):
+    from tokenspeed_kernel.platform import current_platform
+
+    return pytest.param(
+        name,
+        marks=pytest.mark.skipif(
+            not current_platform().is_nvidia, reason=f"{name} is NVIDIA-only"
+        ),
+    )
+
+
+@pytest.mark.parametrize("name", ["flashinfer_full", "triton_full", "ascend_full"])
 def test_retired_backend_is_not_an_alias(name):
     with pytest.raises(ValueError, match="Unknown sampling backend"):
         registry.validate_sampling_backend_name(name)
@@ -44,17 +64,34 @@ def test_retired_backend_is_not_an_alias(name):
         registry.resolve_sampling_backend_class(name)
 
 
-@pytest.mark.parametrize("name", [None, "deepinfer", "greedy", "sonic", "triton"])
-def test_resolve_sampling_defaults_and_explicit_choices(name):
+def test_flashinfer_resolves_only_on_nvidia():
     from tokenspeed_kernel.platform import current_platform
 
+    if current_platform().is_nvidia:
+        from tokenspeed.runtime.sampling.backends.flashinfer import (
+            FlashInferSamplingBackend,
+        )
+
+        assert (
+            registry.resolve_sampling_backend_class("flashinfer")
+            is FlashInferSamplingBackend
+        )
+    else:
+        with pytest.raises(ValueError, match="Unknown sampling backend"):
+            registry.resolve_sampling_backend_class("flashinfer")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [None, "deepinfer", "greedy", "triton", _nvidia_only("flashinfer"), "sonic"],
+)
+def test_resolve_sampling_defaults_and_explicit_choices(name):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    expected_default = "greedy" if current_platform().is_amd else "deepinfer"
+    expected_default = _platform_default()
     args = ServerArgs(model="unused", sampling_backend=name)
     args.resolve_kernel_backends()
     assert args.sampling_backend == (name or expected_default)
-    assert args.sampling_stream == "per-request"
     assert registry.resolve_sampling_backend_class(
         None
     ) is registry.resolve_sampling_backend_class(expected_default)
@@ -62,14 +99,12 @@ def test_resolve_sampling_defaults_and_explicit_choices(name):
 
 @pytest.mark.parametrize(
     ("vendor", "expected"),
-    [("nvidia", "deepinfer"), ("ascend", "deepinfer"), ("amd", "greedy")],
+    [("nvidia", "flashinfer"), ("ascend", "deepinfer"), ("amd", "greedy")],
 )
 def test_default_sampling_backend_follows_platform(monkeypatch, vendor, expected):
     from dataclasses import replace
 
     from tokenspeed_kernel.platform import current_platform
-
-    from tokenspeed.runtime.utils.server_args import ServerArgs
 
     monkeypatch.setattr(
         registry,
@@ -77,31 +112,52 @@ def test_default_sampling_backend_follows_platform(monkeypatch, vendor, expected
         lambda: replace(current_platform(), vendor=vendor),
     )
     assert registry.resolve_sampling_backend_name(None) == expected
-    args = ServerArgs(model="unused")
-    args.resolve_kernel_backends()
-    assert args.sampling_backend == expected
 
 
-@pytest.mark.parametrize("backend", [None, "deepinfer", "greedy", "sonic", "triton"])
-def test_retired_batch_stream_is_rejected(backend):
-    from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
+@pytest.mark.parametrize("stream", ["batch", "per-request"])
+@pytest.mark.parametrize(
+    "backend", [None, "deepinfer", "greedy", "triton", _nvidia_only("flashinfer")]
+)
+def test_sampling_stream_flag_is_accepted_and_ignored(backend, stream):
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
 
-    with pytest.raises(
-        ValueError, match="--sampling-stream batch was removed.*per-request"
-    ):
-        ServerArgs(model="unused", sampling_backend=backend, sampling_stream="batch")
-
-    argv = ["--model", "unused", "--sampling-stream", "batch"]
+    argv = ["--model", "unused"]
     if backend is not None:
         argv += ["--sampling-backend", backend]
-    with pytest.raises(
-        ValueError, match="--sampling-stream batch was removed.*per-request"
-    ):
-        prepare_server_args(argv)
+    without_flag = prepare_server_args(argv)
+    with_flag = prepare_server_args(argv + ["--sampling-stream", stream])
+    # The flag stays parseable for old launch scripts but selects nothing.
+    assert with_flag.sampling_backend == without_flag.sampling_backend
+    assert with_flag.sampling_backend == (backend or _platform_default())
 
 
-@pytest.mark.parametrize("backend", [None, "deepinfer", "greedy", "sonic", "triton"])
-def test_dp_sampling_rejects_builtin_backends(backend):
+def test_sampling_stream_flag_rejects_unknown_values():
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+    with pytest.raises(SystemExit):
+        prepare_server_args(["--model", "unused", "--sampling-stream", "philox"])
+
+
+@pytest.mark.parametrize(
+    ("name", "supports_dp"),
+    [
+        ("flashinfer", True),
+        ("deepinfer", False),
+        ("greedy", False),
+        ("sonic", False),
+        ("triton", False),
+    ],
+)
+def test_builtin_dp_verify_capability(name, supports_dp):
+    from tokenspeed_kernel.platform import current_platform
+
+    if name == "flashinfer" and not current_platform().is_nvidia:
+        pytest.skip("flashinfer is NVIDIA-only")
+    assert registry.sampling_backend_supports_dp_verify(name) is supports_dp
+
+
+@pytest.mark.parametrize("backend", ["deepinfer", "greedy", "sonic", "triton"])
+def test_dp_sampling_rejects_builtin_backends_without_dp_verify(backend):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
     with pytest.raises(ValueError, match="--dp-sampling is not supported"):
@@ -111,6 +167,25 @@ def test_dp_sampling_rejects_builtin_backends(backend):
             sampling_backend=backend,
             dp_sampling=True,
         )
+
+
+@pytest.mark.parametrize("backend", [None, "flashinfer"])
+def test_dp_sampling_accepted_on_flashinfer(backend):
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    if not current_platform().is_nvidia:
+        pytest.skip("flashinfer is NVIDIA-only")
+    args = ServerArgs(
+        model="unused",
+        world_size=2,
+        sampling_backend=backend,
+        dp_sampling=True,
+    )
+    args.resolve_kernel_backends()
+    assert args.dp_sampling
+    assert args.sampling_backend == "flashinfer"
 
 
 @pytest.mark.parametrize("name", ["test_dp_plugin", "triton", "deepinfer"])

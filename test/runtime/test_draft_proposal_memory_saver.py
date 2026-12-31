@@ -301,8 +301,8 @@ def _build_dspark_inplace_state(saver, *, base_dtype: torch.dtype):
         dspark_sampled_workspace,
     )
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.sonic import (
-        SonicSamplingBackend,
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
     )
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
@@ -334,7 +334,7 @@ def _build_dspark_inplace_state(saver, *, base_dtype: torch.dtype):
         saver.named_region("runtime_states"),
         torch.device("cuda"),
     ):
-        backend = SonicSamplingBackend(config)
+        backend = FlashInferSamplingBackend(config)
         ws = dspark_sampled_workspace(
             max_rows=rows,
             vocab_size=vocab,

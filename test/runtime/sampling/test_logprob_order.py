@@ -30,6 +30,7 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.sampling import blockwise_logprobs
 
+import tokenspeed.runtime.sampling.backends.flashinfer as flashinfer_module
 from tokenspeed.runtime.configs.numerics import BLOCKWISE_VOCAB_BLOCK
 from tokenspeed.runtime.execution.context import InputLogprobRows
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -39,6 +40,7 @@ from tokenspeed.runtime.layers.logits_processor import (
     LogitsProcessorOutput,
 )
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+from tokenspeed.runtime.sampling.backends.flashinfer import FlashInferSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.sampling.utils import (
@@ -105,6 +107,66 @@ def test_blockwise_order_logprob_form(dtype, order, block, form):
     got = gather_token_logprobs(logits, tokens, logprob_order=order)
     expected = torch.full((2,), -0.0 if form == "negative-cross-entropy" else 0.0)
     assert torch.equal(got.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("order,block,form", ORDER_CASES)
+def test_flashinfer_backend_reports_blockwise_logprobs(monkeypatch, order, block, form):
+    def fake_gather(req_pool_indices, **pools):
+        order = ("temperature", "top_k", "top_p", "min_p", "seed", "offsets")
+        return tuple(
+            None if pools.get(n) is None else pools[n][req_pool_indices] for n in order
+        )
+
+    monkeypatch.setattr(flashinfer_module, "_FUSED_TOPK_TOPP_AVAILABLE", False)
+    monkeypatch.setattr(flashinfer_module, "softmax", lambda logits, **_: logits)
+    monkeypatch.setattr(
+        flashinfer_module,
+        "top_k_top_p_sampling_from_probs",
+        lambda *_, **__: torch.tensor([7, 60001], dtype=torch.int32),
+    )
+    monkeypatch.setattr(flashinfer_module, "gather_and_expand_scalars", fake_gather)
+    backend = FlashInferSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order=order,
+            enable_output_logprobs=True,
+            max_bs=2,
+            max_draft_tokens_per_req=1,
+            max_req_pool_size=POOL,
+            vocab_size=VOCAB,
+            device="cpu",
+            enable_packed_verify=False,
+        )
+    )
+    params = []
+    for rid in ("a", "b"):
+        sp = SamplingParams(temperature=1.0, top_k=-1, top_p=1.0)
+        sp.resolve_seed(rid)
+        sp.normalize(None)
+        params.append(sp)
+    backend.prepare_step([1, 2], [1, 2], params)
+    logits = _logits(2)
+    output = LogitsProcessorOutput(next_token_logits=logits)
+    sampled, _ = backend.sample(
+        output,
+        SamplingBatchInfo(
+            req_pool_indices=torch.tensor([1, 2]),
+            valid_cache_lengths=torch.zeros(POOL + 1, dtype=torch.int32),
+            vocab_size=VOCAB,
+            device="cpu",
+        ),
+    )
+    assert sampled.tolist() == [7, 60001]
+    assert torch.equal(
+        output.next_token_logprobs,
+        blockwise_logprobs(
+            logits,
+            sampled,
+            vocab_block=block,
+            form=form,
+        ),
+    )
 
 
 def _processor(order: str, monkeypatch, vocab_size: int = VOCAB) -> LogitsProcessor:

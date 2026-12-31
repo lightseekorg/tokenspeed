@@ -257,7 +257,7 @@ lanes and nodes are always fully written.
 
 ### Sampled verify keys noise by position
 
-Triton computes the filtered target distribution at each
+FlashInfer and Triton compute the filtered target distribution at each
 node and use `TreeRejectionSampler` to walk the tree. Sampled siblings
 share the parent's recorded conditional distribution. A deterministic child
 is a point proposal. Greedy requests follow the canonical argmax path.
@@ -273,7 +273,7 @@ executor refuses tree drafting with them at startup.
 ## Scope
 
 EAGLE3 and EAGLE-style MTP drafters (the `Eagle` drafter; the multi-depth `Mtp`
-drafter refuses trees at startup) and EAGLE4; explicitly selected `greedy` and `triton` sampling backends; the `trtllm`
+drafter refuses trees at startup) and EAGLE4; `greedy`, `triton` and `flashinfer` sampling backends; the `trtllm`
 attention backend, the `mha` backend with bf16 KV (or unit-scale FP8 E4M3 KV
 on gfx950, through the Gluon `tree_decode`), or `trtllm_mla` / `tokenspeed_mla` for MLA targets and drafts (no
 KV parallelism), with bf16 or FP8 E4M3 KV in full-history KV cache groups, alone or inside the

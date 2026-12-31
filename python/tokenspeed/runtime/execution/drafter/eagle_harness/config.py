@@ -269,7 +269,7 @@ _T = TypeVar("_T")
 
 # The sampling backends that verify a sampled draft tree by tree rejection
 # sampling (TreeRejectionSampler) against their own target p'.
-TREE_REJECTION_SAMPLING_BACKENDS = ("triton",)
+TREE_REJECTION_SAMPLING_BACKENDS = ("flashinfer", "triton")
 
 
 def first_rank_value(load: Callable[[], _T], group: dist.ProcessGroup | None) -> _T:

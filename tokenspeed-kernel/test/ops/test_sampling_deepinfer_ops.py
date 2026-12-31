@@ -202,9 +202,7 @@ def test_prepare_verify_meta_and_gather_and_finalize_match_torch(
     top_k_pool = torch.arange(1, pool_rows + 1, dtype=torch.int32, device=device)
     top_p_pool = torch.full((pool_rows,), 0.95, dtype=torch.float32, device=device)
     seed_pool = torch.arange(100, 100 + pool_rows, dtype=torch.int64, device=device)
-    min_p_gap_pool = torch.full(
-        (pool_rows,), 2.5, dtype=torch.float32, device=device
-    )
+    min_p_gap_pool = torch.full((pool_rows,), 2.5, dtype=torch.float32, device=device)
     min_p_gap_pool[2] = float("inf")
 
     candidates = None
@@ -501,7 +499,9 @@ def test_deepinfer_helper_kernels_no_recompile_on_dynamic_shapes(device: str) ->
     top_k_pool = torch.full((pool_rows,), 32, dtype=torch.int32, device=device)
     top_p_pool = torch.full((pool_rows,), 0.95, dtype=torch.float32, device=device)
     seed_pool = torch.arange(pool_rows, dtype=torch.int64, device=device)
-    gap_pool = torch.full((pool_rows,), float("inf"), dtype=torch.float32, device=device)
+    gap_pool = torch.full(
+        (pool_rows,), float("inf"), dtype=torch.float32, device=device
+    )
     valid_cache = torch.arange(pool_rows, dtype=torch.int32, device=device)
     sample_weights = torch.ones((32,), dtype=torch.int32, device=device)
 

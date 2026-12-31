@@ -68,7 +68,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     DRAFT_SAMPLE_OFFSET_SALT,
 )
 
-from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES, SAMPLING_STREAMS
 from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -101,8 +101,9 @@ class DraftProposalSampler:
                 ``draft_probs_vocab_start``) and ``valid_cache_lengths``.
             input_buffers: The executor's batch-ordered pool index buffers.
             spec_num_tokens: Verify chain width N; steps ``0..N-2`` record.
-            sampling_stream: Must be ``per-request``. Proposals are keyed
-                by the accepted frontier of this round.
+            sampling_stream: Ignored compatibility spelling (``batch`` or
+                ``per-request``). Proposals are always keyed by the accepted
+                frontier of this round.
             vocab_map: ``[V_draft]`` full-vocab id of each draft logit column
                 (Eagle3 hot tokens), or None when the draft vocab is the
                 target's. Bound once: the recorded rows scatter through it,
@@ -132,8 +133,11 @@ class DraftProposalSampler:
         )
         self._spec_num_tokens = spec_num_tokens
         max_bs = input_buffers.max_bs
-        if sampling_stream != "per-request":
-            raise ValueError("Draft sampling requires the per-request stream")
+        if sampling_stream not in SAMPLING_STREAMS:
+            raise ValueError(
+                f"Unknown sampling_stream {sampling_stream!r}; "
+                f"expected one of {SAMPLING_STREAMS}"
+            )
         self._round_offsets = torch.zeros(max_bs, dtype=torch.int64, device=device)
         self._seq_lens_buf = input_buffers.seq_lens_buf
         pool_rows = self._valid_cache_lengths.shape[0]

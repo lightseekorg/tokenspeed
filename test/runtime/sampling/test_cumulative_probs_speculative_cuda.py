@@ -47,10 +47,19 @@ BATCH_ROWS = 6
 POOL = 8
 
 
-@pytest.fixture
-def backend_pair():
+@pytest.fixture(params=["flashinfer", "deepinfer"])
+def backend_pair(request):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+
+    backend_type = (
+        FlashInferSamplingBackend
+        if request.param == "flashinfer"
+        else DeepInferSamplingBackend
+    )
 
     def create(*, stream, logprob_order, recorded_proposals):
         config = SamplingBackendConfig(
@@ -65,7 +74,7 @@ def backend_pair():
             device="cuda",
             enable_packed_verify=False,
         )
-        return DeepInferSamplingBackend(config), DeepInferSamplingBackend(
+        return backend_type(config), backend_type(
             replace(config, enable_output_cumulative_probs=True)
         )
 

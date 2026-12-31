@@ -178,9 +178,7 @@ def test_adaptive_dspark_cli_reaches_runtime_and_resets():
         global_server_args_dict.update(original)
 
 
-def test_sampled_adaptive_dspark_defaults_to_platform_backend():
-    from tokenspeed_kernel.platform import current_platform
-
+def test_sampled_adaptive_dspark_validates_supported_backends():
     argv = [
         "--model",
         "x",
@@ -189,12 +187,13 @@ def test_sampled_adaptive_dspark_defaults_to_platform_backend():
         "--disable-prefill-graph",
         "--enable-dsv41-adaptive-dspark",
     ]
-    args = prepare_server_args(argv)
-    expected = "greedy" if current_platform().is_amd else "deepinfer"
-    assert args.sampling_backend == expected
-    assert args.speculative_rejection_sample_method == "standard"
-    with pytest.raises(ValueError, match="deepinfer, greedy or sonic"):
-        prepare_server_args(argv + ["--sampling-backend", "triton"])
+    for backend in ("deepinfer", "greedy", "sonic"):
+        args = prepare_server_args(argv + ["--sampling-backend", backend])
+        assert args.sampling_backend == backend
+        assert args.speculative_rejection_sample_method == "standard"
+    for rejected in ("triton", "flashinfer"):
+        with pytest.raises(ValueError, match="deepinfer, greedy or sonic"):
+            prepare_server_args(argv + ["--sampling-backend", rejected])
 
 
 @pytest.mark.parametrize("backend", ["sonic", "deepinfer"])

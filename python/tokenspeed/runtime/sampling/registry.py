@@ -34,10 +34,15 @@ if TYPE_CHECKING:
 
 
 DEFAULT_SAMPLING_BACKEND = "deepinfer"
+_NVIDIA_ONLY_BACKENDS = frozenset({"flashinfer", "sonic"})
 _BUILTIN_BACKEND_SPECS: dict[str, tuple[str, str]] = {
     "deepinfer": (
         "tokenspeed.runtime.sampling.backends.deepinfer",
         "DeepInferSamplingBackend",
+    ),
+    "flashinfer": (
+        "tokenspeed.runtime.sampling.backends.flashinfer",
+        "FlashInferSamplingBackend",
     ),
     "greedy": (
         "tokenspeed.runtime.sampling.backends.greedy",
@@ -56,7 +61,7 @@ BUILTIN_SAMPLING_BACKENDS = frozenset(_BUILTIN_BACKEND_SPECS)
 _BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
     name: ImportRef(*spec)
     for name, spec in _BUILTIN_BACKEND_SPECS.items()
-    if name != "sonic" or current_platform().is_nvidia
+    if name not in _NVIDIA_ONLY_BACKENDS or current_platform().is_nvidia
 }
 
 
@@ -64,15 +69,20 @@ def resolve_sampling_backend_name(name: str | None) -> str:
     """Resolve an optional sampling backend name using the platform default."""
     if name is not None:
         return name
-    return "greedy" if current_platform().is_amd else DEFAULT_SAMPLING_BACKEND
+    platform = current_platform()
+    if platform.is_nvidia:
+        return "flashinfer"
+    if platform.is_amd:
+        return "greedy"
+    return DEFAULT_SAMPLING_BACKEND
 
 
 def sampling_backend_supports_dp_verify(name: str | None) -> bool:
     """Whether the resolved sampling backend supports Batch-DP verification.
 
-    Returns False for unmodified built-in backends without importing device
-    modules, while checking ``_SUPPORTS_DP_VERIFY`` for plugin backends and
-    overridden built-in names.
+    Resolves unmodified built-in backends without importing device modules,
+    while checking ``_SUPPORTS_DP_VERIFY`` for plugin backends and overridden
+    built-in names.
     """
     resolved_name = resolve_sampling_backend_name(name)
     entry = _BACKEND_REGISTRY.get(resolved_name)
@@ -85,7 +95,7 @@ def sampling_backend_supports_dp_verify(name: str | None) -> bool:
             and (entry.__module__, entry.__qualname__) == expected
         )
     ):
-        return False
+        return resolved_name == "flashinfer"
     return bool(resolve_sampling_backend_class(resolved_name)._SUPPORTS_DP_VERIFY)
 
 

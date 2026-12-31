@@ -78,7 +78,7 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
     --speculative-num-draft-tokens 6 \
     --drafter-attention-backend mha \
-    --sampling-backend sonic \
+    --sampling-backend flashinfer \
     --enable-metrics \
     --metrics-host 0.0.0.0 \
     --enable-log-request-stats \

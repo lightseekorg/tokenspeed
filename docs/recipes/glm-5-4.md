@@ -69,10 +69,7 @@ decode rounds pass before the next chunk. For faster single answers, decrease
 more requests at the same time, increase it and add the new batch sizes to
 `--cudagraph-capture-sizes`.
 
-Keep `--sampling-backend triton` to use this recipe's selected sampler.
-Omitting it selects DeepInfer on NVIDIA, and `greedy` on AMD (which ignores
-per-request sampling parameters; pass `--sampling-backend triton` or
-`--sampling-backend deepinfer` explicitly for sampling on AMD). The first start
-compiles the kernels and takes longer than later starts. The gateway ends a
-request after 1,800 seconds. For longer answers, set a higher limit with
-`--request-timeout-secs`.
+Keep `--sampling-backend triton`. Without it, AMD uses greedy sampling and
+ignores `temperature` and `top_p`. The first start compiles the kernels and
+takes longer than later starts. The gateway ends a request after 1,800 seconds.
+For longer answers, set a higher limit with `--request-timeout-secs`.

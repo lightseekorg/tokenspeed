@@ -105,9 +105,13 @@ def _backend(name: str):
 
 
 @requires_cuda
-@pytest.mark.parametrize("backend_name", ["triton", "deepinfer"])
+@pytest.mark.parametrize("backend_name", ["triton", "deepinfer", "flashinfer"])
 @pytest.mark.parametrize("greedy", [True, False], ids=["greedy", "stochastic"])
 def test_verify_n1_matches_sample(backend_name, greedy):
+    if backend_name == "flashinfer" and torch.version.hip is not None:
+        pytest.skip("FlashInfer requires NVIDIA CUDA")
+    if backend_name == "flashinfer" and not greedy:
+        pytest.skip("flashinfer stochastic verify draws a different (valid) stream")
     torch.manual_seed(31)
     bs = MAX_BS
     # Pool-indexed philox offsets: both calls must consume identical ones.
@@ -138,8 +142,37 @@ def test_verify_n1_matches_sample(backend_name, greedy):
 
 
 @requires_cuda
-@pytest.mark.parametrize("backend_name", ["triton", "deepinfer"])
+def test_verify_n1_flashinfer_stochastic_is_valid():
+    if torch.version.hip is not None:
+        pytest.skip("FlashInfer requires NVIDIA CUDA")
+    torch.manual_seed(37)
+    bs = MAX_BS
+    backend = _backend("flashinfer")
+    req = _prepare(backend, bs, greedy=False)
+    frontier = torch.zeros(POOL + 1, dtype=torch.int32, device="cuda")
+    logits = torch.randn(bs, VOCAB, device="cuda", dtype=torch.float32)
+    candidates = torch.randint(0, VOCAB, (bs, 1), dtype=torch.int32, device="cuda")
+
+    predict, accept = backend.verify(
+        _logits_output(logits.clone()), _info(req, frontier), candidates, tree=None
+    )
+    predict = predict.view(bs)
+    assert ((predict >= 0) & (predict < VOCAB)).all()
+    torch.testing.assert_close(accept.cpu(), torch.ones(bs, dtype=torch.int32))
+    # Per-request determinism: the same slots and coins reproduce the draw.
+    backend2 = _backend("flashinfer")
+    req2 = _prepare(backend2, bs, greedy=False)
+    predict2, _ = backend2.verify(
+        _logits_output(logits.clone()), _info(req2, frontier), candidates, tree=None
+    )
+    torch.testing.assert_close(predict.cpu(), predict2.view(bs).cpu())
+
+
+@requires_cuda
+@pytest.mark.parametrize("backend_name", ["triton", "deepinfer", "flashinfer"])
 def test_verify_n1_ignores_candidate_content(backend_name):
+    if backend_name == "flashinfer" and torch.version.hip is not None:
+        pytest.skip("FlashInfer requires NVIDIA CUDA")
     """The one-column window has no acceptable candidate: its content must
     not influence the output token."""
     torch.manual_seed(41)

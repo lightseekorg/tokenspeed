@@ -653,18 +653,16 @@ class TestCLIConfigCompat:
         assert sa.speculative_rejection_sample_method == "synthetic"
 
     def test_synthetic_acceptance_length_rejects_unsupported_modes(self, subtests):
-        from tokenspeed_kernel.platform import current_platform
-
         unsupported = [
-            *(
-                []
-                if current_platform().is_amd
-                else [([], "requires --sampling-backend greedy")]
-            ),
+            ([], "requires --sampling-backend greedy"),
             *[
                 (["--sampling-backend", name], "requires --sampling-backend greedy")
                 for name in ("triton", "deepinfer")
             ],
+            (
+                ["--sampling-backend", "flashinfer"],
+                "with sampled drafts requires a DSPARK, EAGLE3 or DFLASH chain",
+            ),
             (
                 ["--sampling-backend", "greedy", "--enable-output-logprobs"],
                 "does not support --enable-output-logprobs",

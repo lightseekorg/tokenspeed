@@ -57,7 +57,7 @@ MAX_N = 4
 def _make_config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="per-request",
+        sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=MAX_N,
@@ -98,7 +98,9 @@ def _tie_free_logits(rows: int) -> torch.Tensor:
 
 
 def _sampling_info(req_pool_indices: torch.Tensor) -> SamplingBatchInfo:
-    # Use the cache frontier as the per-request RNG position.
+    # Pool-indexed philox offsets: production always supplies these (the
+    # request's cache length), and flashinfer's seeded sampling needs them —
+    # offset=None falls back to global RNG state.
     offsets = torch.arange(100, 100 + POOL + 1, dtype=torch.int32, device="cuda")
     return SamplingBatchInfo(
         req_pool_indices=req_pool_indices,
@@ -115,13 +117,19 @@ def _logits_output(logits: torch.Tensor):
 
 
 def _backends():
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
     from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
 
-    return {"triton": TritonSamplingBackend}
+    return {
+        "triton": TritonSamplingBackend,
+        "flashinfer": FlashInferSamplingBackend,
+    }
 
 
 @requires_cuda
-@pytest.mark.parametrize("backend_name", ["triton"])
+@pytest.mark.parametrize("backend_name", ["triton", "flashinfer"])
 def test_sample_top_k1_equals_argmax(backend_name):
     torch.manual_seed(7)
     backend = _backends()[backend_name](_make_config())
@@ -138,9 +146,16 @@ def test_sample_top_k1_equals_argmax(backend_name):
     torch.testing.assert_close(sampled.cpu(), expected.cpu())
     torch.testing.assert_close(lengths.cpu(), torch.ones(bs, dtype=torch.int32))
 
+    if backend_name == "flashinfer":
+        # sample() must land its outputs in the packed region so the
+        # single-D2H fast path fires on the eager path too.
+        packed = backend.get_packed_output_d2h(sampled, lengths)
+        assert packed is not None, "sample() outputs must alias _output_pack_buf"
+        torch.testing.assert_close(packed[0], expected.cpu())
+
 
 @requires_cuda
-@pytest.mark.parametrize("backend_name", ["triton"])
+@pytest.mark.parametrize("backend_name", ["triton", "flashinfer"])
 def test_sample_top_k1_tie_rows_pick_a_max(backend_name):
     torch.manual_seed(11)
     backend = _backends()[backend_name](_make_config())
@@ -199,7 +214,7 @@ def _chain_greedy_reference(
 
 
 @requires_cuda
-@pytest.mark.parametrize("backend_name", ["triton"])
+@pytest.mark.parametrize("backend_name", ["triton", "flashinfer"])
 def test_verify_top_k1_equals_greedy_chain(backend_name):
     torch.manual_seed(13)
     backend = _backends()[backend_name](_make_config())

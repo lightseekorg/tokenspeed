@@ -97,9 +97,9 @@ def _deepinfer_prepare_target_scores_kernel(
     has_bias = tl.load(has_bias_pool_ptr + slot) != 0
     has_pen = (rep != 1.0) | (freq != 0.0) | (pres != 0.0)
 
-    x = tl.load(
-        logits_ptr + row * logits_row_stride + cols, mask=mask, other=0.0
-    ).to(tl.float32)
+    x = tl.load(logits_ptr + row * logits_row_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
 
     if has_pen:
         c = tl.load(counts_ptr + slot * counts_row_stride + cols, mask=mask, other=0)
@@ -941,8 +941,18 @@ def _deepinfer_init_draft_step_kernel(
 
 
 @triton.jit(
-    do_not_specialize=["vocab_size", "logits_row_stride", "bias_row_stride", "out_row_stride"],
-    do_not_specialize_on_alignment=["logits_ptr", "bias_ptr", "out_ptr", "row_flags_ptr"],
+    do_not_specialize=[
+        "vocab_size",
+        "logits_row_stride",
+        "bias_row_stride",
+        "out_row_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "logits_ptr",
+        "bias_ptr",
+        "out_ptr",
+        "row_flags_ptr",
+    ],
 )
 def _deepinfer_prepare_draft_logits_kernel(
     logits_ptr,
@@ -961,9 +971,9 @@ def _deepinfer_prepare_draft_logits_kernel(
     cols = tile * BLOCK_V + tl.arange(0, BLOCK_V)
     mask = cols < vocab_size
 
-    val = tl.load(
-        logits_ptr + row * logits_row_stride + cols, mask=mask, other=0.0
-    ).to(tl.float32)
+    val = tl.load(logits_ptr + row * logits_row_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
     if HAS_BIAS:
         val = val + tl.load(
             bias_ptr + row * bias_row_stride + cols, mask=mask, other=0.0
@@ -1190,9 +1200,7 @@ def triton_deepinfer_publish_draft_probs(
     write_ids = ids is not None and out_ids is not None
     sink_slot = table.shape[0] - 1
     out_ids_row_stride = out_ids.stride(0) if write_ids else 0
-    out_ids_col_stride = (
-        out_ids.stride(1) if (write_ids and out_ids.ndim == 2) else 0
-    )
+    out_ids_col_stride = out_ids.stride(1) if (write_ids and out_ids.ndim == 2) else 0
     grid = (rows, triton.cdiv(vocab_size, _BLOCK_V))
     _deepinfer_publish_draft_probs_kernel[grid](
         probs,

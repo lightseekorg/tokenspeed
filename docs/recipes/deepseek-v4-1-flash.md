@@ -111,7 +111,7 @@ sessions with 50,000-token first turns, at 1 to 16 concurrent requests.
 
 The command samples greedily, so requests' `temperature`, `top_p`, and `top_k`
 are ignored. To sample with them, turn on **Sampling parameters**, which
-passes `--sampling-backend sonic`. Recheck performance for the selected sampler.
+passes `--sampling-backend deepinfer`. Recheck performance with sampling on.
 
 ## Serve agentic traffic on MI355X
 
@@ -134,7 +134,7 @@ concurrent sessions:
   prefill chunk. A longer interval raises the running requests' tokens per
   second at the cost of a later first token for new requests.
 
-The command passes `--sampling-backend greedy`, so requests' `temperature`,
+The command samples greedily, the AMD default, so requests' `temperature`,
 `top_p`, and `top_k` are ignored.
 
 ## Prefix replay and prefill graphs
@@ -202,13 +202,13 @@ versions and block widths on both roles. The first block travels with its
 [proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
 so Decode can verify it on its first step.
 
-Omit the backend on NVIDIA and Ascend to use DeepInfer for the Markov draft and
-target sampling. AMD defaults to `greedy` (which ignores per-request sampling
-parameters), so pass `--sampling-backend deepinfer` explicitly on AMD for
-sampled DSpark. Select `--sampling-backend sonic` explicitly for Sonic on
-NVIDIA, or `--sampling-backend greedy` for argmax. Fixed-width sampled DSpark supports
-attention TP greater than one. Adaptive sampled DSpark requires attention TP1.
-Triton sampling and experimental block verification are unsupported for this drafter.
+For sampled DSpark, pass `--sampling-backend deepinfer` on every platform; it
+samples both the Markov draft and the target. Fixed-width sampling also
+accepts `flashinfer` and `sonic` on NVIDIA and supports attention TP greater
+than one.
+[Block verification](../configuration/speculative-decoding.md#block-verification-experimental)
+requires `flashinfer`. Adaptive sampled DSpark requires attention TP1 and
+`deepinfer` or `sonic`. This drafter does not support Triton sampling.
 
 ## Adaptive DSpark verification
 
@@ -272,8 +272,7 @@ Before enabling adaptive verification, configure the deployment as follows:
 
    ```bash
    --speculative-algorithm DSPARK --sampling-backend deepinfer \
-   --enable-dsv41-adaptive-dspark \
-   --sampling-stream per-request --disable-prefill-graph \
+   --enable-dsv41-adaptive-dspark --disable-prefill-graph \
    --dsv41-dspark-min-batch-size 4
    ```
 
@@ -361,7 +360,9 @@ local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
 Fixed-width DeepInfer, greedy and Sonic verification can use this flag
-independently. Adaptive sampling uses the requirements above. With adaptive DSpark
+independently. Fixed-width FlashInfer supports DP-local graphs with
+`--speculative-rejection-sample-method block` or benchmark-only
+`--synthetic-acceptance-length`. Adaptive sampling uses the requirements above. With adaptive DSpark
 enabled at attention TP1, DP-local graphs evaluate the budget policy directly
 on GPU in `finish_round` (`dsv41.select_verify_budget`) using a 3-`int32`
 pinned ring transfer and replay the captured `verify_layout` graph against live

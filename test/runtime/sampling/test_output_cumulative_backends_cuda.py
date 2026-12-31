@@ -46,14 +46,20 @@ VOCAB = 32768
 POOL = 8
 
 
-@pytest.fixture(params=["deepinfer", "triton", "greedy"])
+@pytest.fixture(params=["flashinfer", "deepinfer", "triton", "greedy"])
 def backend_pair(request):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
     from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
 
+    if request.param == "flashinfer" and torch.version.hip is not None:
+        pytest.skip("FlashInfer requires an NVIDIA CUDA GPU")
     implementations = {
+        "flashinfer": FlashInferSamplingBackend,
         "deepinfer": DeepInferSamplingBackend,
         "triton": TritonSamplingBackend,
         "greedy": GreedySamplingBackend,

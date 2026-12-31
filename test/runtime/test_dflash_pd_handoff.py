@@ -39,6 +39,7 @@ from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOut
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+from tokenspeed.runtime.sampling.backends.flashinfer import FlashInferSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -47,9 +48,12 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 register_cuda_ci(est_time=45, suite="runtime-1gpu")
 
 
+@pytest.mark.parametrize(
+    "backend_cls", [FlashInferSamplingBackend, DeepInferSamplingBackend]
+)
 @pytest.mark.parametrize("graph", [False, True])
 @torch.inference_mode()
-def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(graph):
+def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(backend_cls, graph):
     if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("requires DeepInfer on CUDA")
     from test.runtime.test_deepseek_v41_inputs import _op, _state
@@ -62,7 +66,7 @@ def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(graph):
     slots.copy_(torch.tensor([2, 1], device="cuda"))
     records = {rid: _state([1, 2], [5]) for rid in ("reuse", "healthy")}
     op = _op(records, list(records), [2, 1], [2, 2], [], [], [5, 5])
-    backend = DeepInferSamplingBackend(
+    backend = backend_cls(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
             sampling_stream="per-request",

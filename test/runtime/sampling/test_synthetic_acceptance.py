@@ -53,7 +53,7 @@ class _BufferBackend(SamplingBackend):
 
 def _config(al, bs, width, device):
     return SamplingBackendConfig(
-        sampling_stream="per-request",
+        sampling_stream="batch",
         logprob_order="torch",
         synthetic_acceptance_length=al,
         max_bs=bs,
@@ -72,7 +72,7 @@ def test_config_requires_explicit_synthetic_acceptance():
     for length in (None, 2.6):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=length,
-            sampling_stream="per-request",
+            sampling_stream="batch",
             logprob_order="torch",
             enable_packed_verify=False,
         )
@@ -396,6 +396,112 @@ def test_capture_count_does_not_change_synthetic_acceptance_sequence():
         reference_backend.prepare_step([], [], [], width)
         expected.append(reference_backend._synthetic_lengths.cpu())
     torch.testing.assert_close(single, torch.stack(expected), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="FlashInfer chain verification requires an NVIDIA CUDA GPU",
+)
+@pytest.mark.parametrize("al", [1.0, 2.6, 4.0])
+def test_sampled_draft_synthetic_verify_and_cuda_graph_replay(monkeypatch, al):
+    """Probabilistic-draft synthetic mode on the real flashinfer verify path."""
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends import flashinfer as fi
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "synthetic"
+    )
+    pool, width, vocab = 6, 4, 512
+    config = SamplingBackendConfig(
+        sampling_stream="batch",
+        logprob_order="torch",
+        synthetic_acceptance_length=al,
+        max_bs=5,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=pool,
+        vocab_size=vocab,
+        device="cuda",
+        random_seed=48,
+        enable_packed_verify=False,
+    )
+    backend = fi.FlashInferSamplingBackend(config)
+    rids = [f"block-synthetic-{i}" for i in range(5)]
+    params = []
+    for i, rid in enumerate(rids):
+        # Mix sampled and greedy requests in one captured batch.
+        sp = SamplingParams(temperature=0.0 if i % 2 else 1.0, top_k=-1, top_p=0.95)
+        sp.resolve_seed(rid)
+        sp.normalize(None)
+        params.append(sp)
+
+    def prepare():
+        backend.prepare_step(rids, list(range(1, 6)), params, width)
+        backend.limit_synthetic_acceptance(
+            torch.tensor([True, False, False, False], device="cuda"), 1
+        )
+
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.arange(2, 6, dtype=torch.int64, device="cuda"),
+        valid_cache_lengths=torch.zeros(pool + 1, dtype=torch.int32, device="cuda"),
+        draft_probs=torch.softmax(
+            torch.randn(pool + 1, width, vocab, device="cuda"), -1
+        ),
+        vocab_size=vocab,
+        device="cuda",
+        batch_row_offset=1,
+    )
+    torch.manual_seed(3)
+    logits = torch.randn(16, vocab, device="cuda") * 4
+    support = torch.zeros(16, vocab, dtype=torch.bool, device="cuda")
+    support[:, : vocab // 2] = True
+    logits.masked_fill_(~support, float("-inf"))
+    candidates = torch.randint(0, vocab, (4, width), dtype=torch.int32, device="cuda")
+
+    def verify():
+        return backend.verify(
+            LogitsProcessorOutput(next_token_logits=logits.clone()),
+            info,
+            candidates,
+            tree=None,
+        )
+
+    def check(tokens, lengths):
+        torch.testing.assert_close(lengths, backend._synthetic_lengths[1:5])
+        assert lengths[0].item() == 1
+        for row, length in enumerate(lengths.tolist()):
+            row_tokens = tokens.reshape(4, width)[row]
+            assert (
+                row_tokens[: length - 1].tolist() == candidates[row, 1:length].tolist()
+            )
+            assert support[row * width + length - 1, row_tokens[length - 1]].item()
+
+    prepare()
+    with patch.object(
+        fi, "block_speculative_sampling", side_effect=AssertionError("not run")
+    ):
+        check(*verify())
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            prepare()
+            verify()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        prepare()
+        with torch.cuda.graph(graph):
+            output, lengths = verify()
+    observed = set()
+    for _ in range(12):
+        prepare()
+        graph.replay()
+        check(output, lengths)
+        observed.update(lengths[1:].tolist())
+    if al == 2.6:
+        assert observed == {2, 3}
 
 
 if __name__ == "__main__":

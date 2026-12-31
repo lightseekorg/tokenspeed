@@ -57,6 +57,11 @@ from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"
 )
+requires_flashinfer_kernels = pytest.mark.skipif(
+    not torch.cuda.is_available() or bool(torch.version.hip),
+    reason="flashinfer sampling kernels require CUDA (not ROCm)",
+)
+
 VOCAB = 256
 POOL = 8
 MAX_BS = 6
@@ -76,6 +81,91 @@ def test_slice_accumulates_batch_row_offset():
     assert tail[1:].batch_row_offset == 3
     # A no-start slice adds nothing.
     assert info[:4].batch_row_offset == 0
+
+
+@requires_flashinfer_kernels
+def test_verify_reads_decode_rows_own_coins():
+    """verify() over a MIXED round's decode suffix must consume the decode
+    rows' coin draws, not the prefill rows' (buffer head)."""
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+
+    config = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="torch",
+        max_bs=MAX_BS,
+        max_draft_tokens_per_req=MAX_N,
+        max_req_pool_size=POOL,
+        vocab_size=VOCAB,
+        device="cuda",
+        enable_output_logprobs=False,
+        enable_nan_detection=False,
+        enable_packed_verify=False,
+    )
+    backend = FlashInferSamplingBackend(config)
+
+    num_extends, num_decodes, n = 2, 2, 2
+    bs = num_extends + num_decodes
+    rids = [f"r{i}" for i in range(bs)]
+    pool = list(range(bs))
+    sp = [
+        SamplingParams(temperature=0.8, top_k=50, top_p=0.9, seed=7 + i)
+        for i in range(bs)
+    ]
+    for p in sp:
+        p.verify(VOCAB)
+
+    backend.prepare_step(
+        admission_ids=list(range(1, len(rids) + 1)),
+        request_pool_indices=pool,
+        sampling_params_list=sp,
+        num_tokens_per_req=n,
+    )
+    # The full-batch coin fill: rows 0..1 are prefill draws, rows 2..3 decode.
+    decode_coins = backend._coins_buf[num_extends:bs, :n].clone()
+    prefill_coins = backend._coins_buf[:num_decodes, :n].clone()
+    assert not torch.equal(decode_coins, prefill_coins)
+
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.tensor(pool, device="cuda"),
+        valid_cache_lengths=torch.zeros(POOL + 1, dtype=torch.int32, device="cuda"),
+        device="cuda",
+    )
+    decode_info = info[num_extends:]
+    assert decode_info.batch_row_offset == num_extends
+
+    seen = {}
+    import tokenspeed.runtime.sampling.backends.flashinfer as fi
+
+    original = fi.chain_speculative_sampling_target_only
+
+    def probe(**kwargs):
+        seen["coins"] = kwargs["uniform_samples"].clone()
+        return original(**kwargs)
+
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+
+    logits = torch.randn(num_decodes * n, VOCAB, device="cuda")
+    candidates = torch.randint(
+        0, VOCAB, (num_decodes, n), device="cuda", dtype=torch.int64
+    )
+    decode_info.draft_probs = point_proposals(
+        decode_info.req_pool_indices, candidates, POOL, VOCAB
+    )
+    fi.chain_speculative_sampling_target_only = probe
+    try:
+        backend.verify(
+            LogitsProcessorOutput(next_token_logits=logits),
+            decode_info,
+            candidates,
+            tree=None,
+        )
+    finally:
+        fi.chain_speculative_sampling_target_only = original
+
+    torch.testing.assert_close(seen["coins"], decode_coins)
 
 
 @requires_cuda

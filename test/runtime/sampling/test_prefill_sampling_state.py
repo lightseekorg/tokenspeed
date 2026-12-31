@@ -58,17 +58,21 @@ def test_provisional_draws_preserve_the_next_emitted_draw(width):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires NVIDIA CUDA",
 )
-@pytest.mark.parametrize("name", ["deepinfer", "sonic"])
+@pytest.mark.parametrize("name", ["flashinfer", "deepinfer", "sonic"])
 def test_cuda_chunk_preserves_request_state(name, monkeypatch):
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     backend_type = {
+        "flashinfer": FlashInferSamplingBackend,
         "sonic": SonicSamplingBackend,
         "deepinfer": DeepInferSamplingBackend,
     }[name]

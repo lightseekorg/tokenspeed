@@ -151,10 +151,8 @@ The following settings mean the same in every agentic configuration:
 
 Where an MI355X command sets the following settings, they mean the same:
 
-- `--sampling-backend triton` explicitly selects temperature, top-p and top-k
-  sampling. AMD defaults to `greedy` (which ignores per-request sampling
-  parameters), so sampling on AMD requires an explicit `--sampling-backend
-  triton` or `--sampling-backend deepinfer`.
+- `--sampling-backend triton` samples with per-request `temperature`, `top_p`,
+  and `top_k`. Without it, AMD defaults to greedy sampling, which ignores them.
 - `GPU_MAX_HW_QUEUES=2` gives each stream priority one hardware queue per
   compute pipe. With ROCm's default of 4, two queues share a pipe, so
   prefill's high-priority side kernels can wait behind the forward's GEMMs.

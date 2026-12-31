@@ -90,15 +90,18 @@ This flag is off by default, and `rl-bitwise` does not fold it in. Under
 
 ### `--sampling-stream` option
 
-The only supported value is `per-request`. It is the default. Existing
-`--sampling-stream per-request` arguments can stay. Remove
-`--sampling-stream batch` when upgrading.
+Syntax: `--sampling-stream {batch,per-request}`. Accepted for compatibility and
+ignored: the flag no longer selects a runtime execution path.
 
-A request seed and logical position determine the random draw, independent
-of the row number. Draft proposals use the final prompt chunk's end or the
-cache frontier plus the number of tokens just committed. The previous
-pre-round offset could yield a different draft for the same history.
-Identical seeds do not compensate for changes in model logits.
+- `flashinfer` (the NVIDIA default) always draws from FlashInfer's batch stream
+  (Philox keyed by batch row, per-slot CPU coin generators for verify), so it is
+  not accepted under `--numerics rl-bitwise`.
+- `deepinfer` (the Ascend default, opt-in on NVIDIA and AMD) always keys target
+  and draft proposal random draws by request seed and logical position,
+  independent of batch composition. Select `--sampling-backend deepinfer` (or
+  `greedy`) for `--numerics rl-bitwise`. Draft proposals anchor to the final
+  prompt chunk's end or the cache frontier plus the tokens just committed.
+  Identical seeds do not compensate for changes in model logits.
 
 ## Trainer operation order
 

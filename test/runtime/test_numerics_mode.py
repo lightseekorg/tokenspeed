@@ -156,6 +156,8 @@ class TestNumericsMode:
         assert args.draft_moe_backend == "auto"
         with pytest.raises((ValueError), match=("--sampling-backend triton")):
             ServerArgs(model="x", numerics="rl-bitwise", sampling_backend="triton")
+        with pytest.raises((ValueError), match=("--sampling-backend flashinfer")):
+            ServerArgs(model="x", numerics="rl-bitwise", sampling_backend="flashinfer")
         args = ServerArgs(
             model="x", numerics="rl-bitwise", sampling_backend="deepinfer"
         )
@@ -225,12 +227,14 @@ class TestNumericsMode:
         with pytest.raises((ValueError), match=("rl-bitwise")):
             ServerArgs(model="x", numerics="bitwise")
 
-    def test_rl_bitwise_folds_the_per_request_sampling_stream(self):
-        assert ServerArgs(model="x").sampling_stream == "per-request"
-        args = ServerArgs(model="x", numerics="rl-bitwise")
-        assert (args.sampling_stream) == ("per-request")
+    def test_sampling_stream_is_compat_noop(self):
+        assert ServerArgs(model="x").sampling_stream is None
+        args = ServerArgs(model="x", sampling_stream="batch")
+        assert args.sampling_stream == "batch"
         args = ServerArgs(model="x", sampling_stream="per-request")
-        assert (args.sampling_stream) == ("per-request")
+        assert args.sampling_stream == "per-request"
+        args = ServerArgs(model="x", numerics="rl-bitwise")
+        assert args.sampling_backend in ("deepinfer", "greedy")
         with pytest.raises((ValueError), match=("--sampling-stream")):
             ServerArgs(model="x", sampling_stream="philox")
 
@@ -815,7 +819,7 @@ class TestModelNumericsPolicy:
         assert args.logprob_order == "blockwise-direct"
         assert args.disable_tf32 and args.disable_autotune
         assert args.batch_invariant_collectives
-        assert args.sampling_stream == "per-request"
+        assert args.sampling_stream is None
 
     def test_model_policy_rejects_unsupported_launch(self, model_numerics_policy):
         path, _, _ = model_numerics_policy

@@ -158,7 +158,7 @@ def _prepare_requests(drafter, verifier, order, *, filtered: bool):
 
 @torch.no_grad()
 def _check_tp_drafts(rank, world_size, device, group):
-    for backend in ("deepinfer", "sonic"):
+    for backend in ("flashinfer", "deepinfer", "sonic"):
         drafter, verifier, ctx = _build_drafter(
             rank, world_size, device, group, backend, memory_saver=False
         )

@@ -26,6 +26,7 @@ import torch
 from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+from tokenspeed.runtime.sampling.backends.flashinfer import FlashInferSamplingBackend
 from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
@@ -53,7 +54,7 @@ def _config(logprobs: bool) -> SamplingBackendConfig:
         device="cuda",
         enable_output_logprobs=logprobs,
         draft_tree=True,
-        sampling_stream="per-request",
+        sampling_stream="batch",
         logprob_order="torch",
         enable_packed_verify=False,
     )
@@ -61,9 +62,9 @@ def _config(logprobs: bool) -> SamplingBackendConfig:
 
 def _backend(
     route: str,
-    cls: type[TritonSamplingBackend],
+    cls: type[TritonSamplingBackend | FlashInferSamplingBackend],
     logprobs: bool = False,
-) -> tuple[TritonSamplingBackend, torch.Tensor]:
+) -> tuple[TritonSamplingBackend | FlashInferSamplingBackend, torch.Tensor]:
     backend = cls(_config(logprobs))
     params = []
     for i in range(BS):
@@ -179,7 +180,7 @@ def test_sibling_rejection_uses_the_accepted_parents_distribution(route):
     assert torch.equal(*observed)
 
 
-@pytest.mark.parametrize("backend_name", ["greedy", "triton"])
+@pytest.mark.parametrize("backend_name", ["greedy", "triton", "flashinfer"])
 def test_greedy_tree_verify_walks_the_argmax_with_logprobs(backend_name):
     torch.manual_seed(2)
     offsets = torch.arange(30, 30 + POOL + 1, dtype=torch.int32, device="cuda")
@@ -189,7 +190,11 @@ def test_greedy_tree_verify_walks_the_argmax_with_logprobs(backend_name):
         backend = GreedySamplingBackend(_config(True))
         req = torch.tensor([2, 5, 7], dtype=torch.int64, device="cuda")
     else:
-        cls = TritonSamplingBackend
+        cls = (
+            FlashInferSamplingBackend
+            if backend_name == "flashinfer"
+            else TritonSamplingBackend
+        )
         backend, req = _backend("greedy", cls, logprobs=True)
 
     # Node 1 misses, node 2 (its sibling) matches, node 3 under node 2 matches for request 0 only.

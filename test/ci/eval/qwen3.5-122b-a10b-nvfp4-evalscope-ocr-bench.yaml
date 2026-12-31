@@ -30,7 +30,7 @@ server:
     --trust-remote-code
     --attention-backend trtllm
     --moe-backend flashinfer_trtllm
-    --sampling-backend deepinfer
+    --sampling-backend flashinfer
     --quantization nvfp4
     --kv-cache-dtype fp8_e4m3
     --load-format auto

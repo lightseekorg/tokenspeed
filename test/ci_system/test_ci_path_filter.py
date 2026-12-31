@@ -108,7 +108,7 @@ def test_gb300_slurm_path_filter_ignores_other_vendor_workflows():
         f"{KERNEL}/ops/attention/mha/_triton/decode.py",
         f"{KERNEL}/ops/gemm/triton.py",
         f"{KERNEL}/thirdparty/__init__.py",
-        "python/tokenspeed/runtime/sampling/backends/deepinfer.py",
+        "python/tokenspeed/runtime/sampling/backends/flashinfer.py",
         "tokenspeed-engine/crates/ts-control/src/event_loop.rs",
     ],
 )

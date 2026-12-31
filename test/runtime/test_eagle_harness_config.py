@@ -77,7 +77,7 @@ class TestEagleHarnessConfig:
             "max_num_seqs": 64,
         }
         sampled = {
-            "sampling_backend": "triton",
+            "sampling_backend": "flashinfer",
         }
         # Lanes draft past the verify budget: (12 - 1) * 4 = 44 lane slots for 16 nodes.
         sa = self._resolve_tree("EAGLE4", 4, 12, 16, **harness)
@@ -93,6 +93,13 @@ class TestEagleHarnessConfig:
             "EAGLE4", 1, 15, 16, **{**chain, "speculative_exec_mode": 1}
         )
         assert sa.eagle_harness
+        for backend in ("flashinfer", "triton"):
+            backend_sampled = {**sampled, "sampling_backend": backend}
+            sa = self._resolve_tree("EAGLE4", 4, 12, 16, **harness, **backend_sampled)
+            assert sa.eagle_harness and sa.sampling_backend == backend
+            # A sampled chain draws each node's one child, as a tree its children.
+            sa = self._resolve_tree("EAGLE4", 1, 15, 16, **chain, **backend_sampled)
+            assert sa.eagle_harness and sa.sampling_backend == backend
         # A narrower chain serves from that data; its measurement is 15 steps / 16 tokens.
         sa = self._resolve_tree("EAGLE4", 1, 7, 8, **chain)
         assert sa.eagle_harness
@@ -125,12 +132,12 @@ class TestEagleHarnessConfig:
             (
                 ("EAGLE4", 1, 15, 16),
                 {**chain, **sampled, "sampling_backend": "deepinfer"},
-                "--sampling-backend triton",
+                "flashinfer or triton",
             ),
             (
                 tree,
                 {**harness, **sampled, "sampling_backend": "greedy"},
-                "--sampling-backend triton",
+                "flashinfer or triton",
             ),
             (
                 ("EAGLE3", 4, 5, 16),

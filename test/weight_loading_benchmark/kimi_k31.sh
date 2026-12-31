@@ -37,7 +37,7 @@ case "$ranks" in
     fi
     if (( ranks == 48 )); then
       layout+=(--attn-tp-size 4 --data-parallel-size 12 --kv-parallel-size 4
-               --decode-context-parallel-size 4)
+               --decode-context-parallel-size 4 --dp-sampling)
     else
       layout+=(--attn-tp-size 1 --data-parallel-size "$ranks")
       export TOKENSPEED_KIMI_K3_QKV_PROJ_TP_SIZE=4

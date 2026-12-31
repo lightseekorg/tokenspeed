@@ -392,6 +392,7 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         assert flag_value(server_tokens, "--max-cudagraph-capture-size") == "32"
         assert "--disable-kvstore" in server_tokens
         assert "--trust-remote-code" in server_tokens
+        assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
         # Both gates exercise the split prefill graph (encoder and decoder
         # graphs around the eager narrowing layer).
         assert "--disable-prefill-graph" not in server_tokens

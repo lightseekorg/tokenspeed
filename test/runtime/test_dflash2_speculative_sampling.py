@@ -1112,3 +1112,47 @@ def test_sparse_pd_export_rejects_invalid_unselected_id(bad_id):
     rows = states.bootstrap_draft_probs(slots)
     assert rows[0, 0, 2] == 0
     assert torch.equal(rows[1], table.dense_chain(slots[1:], VOCAB)[0])
+
+
+@pytest.mark.parametrize(
+    ("rejection_method", "width", "adaptive", "expected_fi"),
+    [
+        ("standard", 8, False, True),
+        ("block", 8, False, True),
+        ("block", 32, False, True),
+        ("block", 33, False, False),
+        ("standard", 8, True, False),
+    ],
+)
+def test_flashinfer_reads_sparse_q_capability(
+    monkeypatch,
+    rejection_method: str,
+    width: int,
+    adaptive: bool,
+    expected_fi: bool,
+):
+    from tokenspeed_kernel.ops.sampling.cuda import (
+        sparse_speculative_sampling_available,
+    )
+
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", rejection_method
+    )
+    monkeypatch.setitem(global_server_args_dict, "enable_adaptive_verify", adaptive)
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="torch",
+        max_bs=MAX_BS,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=POOL,
+        vocab_size=VOCAB,
+        device="cpu",
+        enable_packed_verify=False,
+    )
+    expected = expected_fi and sparse_speculative_sampling_available
+    assert FlashInferSamplingBackend(cfg).reads_sparse_draft_q() is expected

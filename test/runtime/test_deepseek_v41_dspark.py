@@ -307,6 +307,8 @@ def dspark_backend_aliases():
     "backend,role,attn_tp,replicated",
     [
         ("greedy", "null", 4, False),
+        ("flashinfer", "prefill", 4, True),
+        ("flashinfer", "decode", 4, True),
         ("sonic", "prefill", 4, True),
         ("sonic", "decode", 4, True),
         ("sonic", "null", 4, True),
@@ -315,12 +317,13 @@ def dspark_backend_aliases():
         ("deepinfer", "null", 4, True),
         ("sonic_alias", "decode", 4, True),
         ("greedy", "decode", 1, True),
+        ("flashinfer", "decode", 1, True),
         ("sonic", "decode", 1, True),
     ],
 )
 def test_tp_markov_projection_loading(monkeypatch, backend, role, attn_tp, replicated):
-    if backend == "sonic" and not current_platform().is_nvidia:
-        pytest.skip("Sonic requires NVIDIA CUDA")
+    if backend in ("sonic", "flashinfer") and not current_platform().is_nvidia:
+        pytest.skip(f"{backend} requires NVIDIA CUDA")
     from test.runtime.test_deepseek_v41_model import _mock_loader_hardware
 
     from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
@@ -2583,6 +2586,8 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
 @pytest.mark.parametrize(
     "head_tp,backend,extra,expected",
     [
+        (1, "flashinfer", [], None),
+        (2, "flashinfer", [], (120, 100)),
         (1, "sonic", [], None),
         (2, "sonic", [], (120, 100)),
         (4, "sonic", [], (120, 100)),
@@ -2598,8 +2603,8 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
 def test_only_native_v41_prepares_coordinated_sharded_projections(
     head_tp, backend, extra, expected
 ):
-    if backend == "sonic" and not current_platform().is_nvidia:
-        pytest.skip("Sonic requires NVIDIA CUDA")
+    if backend in ("sonic", "flashinfer") and not current_platform().is_nvidia:
+        pytest.skip(f"{backend} requires NVIDIA CUDA")
     from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkModel
 
     args = prepare_server_args(
@@ -2693,7 +2698,7 @@ def _dp_local_sampled_dspark_cli(*extra: str) -> list[str]:
                 "per-request",
                 "--disable-prefill-graph",
             ],
-            "block requires.*--sampling-backend triton",
+            "with sampled drafts requires.*flashinfer sampling backend",
         ),
         # Adaptive verification requires real acceptance, not synthetic.
         (
@@ -2810,7 +2815,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
         return_value=SimpleNamespace(multi_processor_count=4),
     ):
         triton_backend = TritonSamplingBackend(sonic_cfg)
-    with pytest.raises(ValueError, match="sonic"):
+    with pytest.raises(ValueError, match="flashinfer, sonic or deepinfer"):
         _drafter(adaptive=False).bind_sampling_backend(triton_backend)
 
     unallocated_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")

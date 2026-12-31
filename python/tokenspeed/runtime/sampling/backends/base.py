@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.sampling import (
     write_synthetic_verify_outputs,
 )
 
+from tokenspeed.runtime.configs.numerics import SAMPLING_STREAMS
 from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.execution.slot_state import (
     PREPARED_MARKER_BYTES,
@@ -93,7 +94,9 @@ class SpeculativeSamplingPools:
 @dataclass
 class SamplingBackendConfig:
     synthetic_acceptance_length: float | None
-    # Only the per-request stream is supported, including direct API callers.
+    # Compatibility field: accepts "batch" or "per-request" and selects no path.
+    # FlashInfer always uses its batch stream; DeepInfer and draft proposals
+    # always use per-request (seed, position) streams.
     sampling_stream: str
     # Selected-token logprob recipe (see
     # ServerArgs.logprob_order). Behaviour-selecting, so no default either.
@@ -138,8 +141,11 @@ class SamplingBackendConfig:
     eos_token_id: int = 0
 
     def __post_init__(self) -> None:
-        if self.sampling_stream != "per-request":
-            raise ValueError("Only --sampling-stream per-request is supported")
+        if self.sampling_stream not in SAMPLING_STREAMS:
+            raise ValueError(
+                f"Unknown sampling_stream {self.sampling_stream!r}; "
+                f"expected one of {SAMPLING_STREAMS}"
+            )
 
     @classmethod
     def from_server_args(
@@ -166,7 +172,12 @@ class SamplingBackendConfig:
             synthetic_acceptance_length=(
                 None if prefill_only else server_args.synthetic_acceptance_length
             ),
-            sampling_stream=server_args.sampling_stream,
+            # --sampling-stream is an ignored compatibility flag.
+            sampling_stream=(
+                server_args.sampling_stream
+                if server_args.sampling_stream is not None
+                else "per-request"
+            ),
             logprob_order=server_args.logprob_order,
             disaggregation_mode=server_args.disaggregation_mode,
             eos_token_id=0 if eos is None else eos,
@@ -272,7 +283,7 @@ class SamplingBackend(ABC):
             if not self._SUPPORTS_SYNTHETIC_ACCEPTANCE:
                 raise ValueError(
                     "synthetic acceptance requires the greedy or sonic sampling "
-                    "backend"
+                    "backend, or the flashinfer backend over sampled drafts"
                 )
             al = config.synthetic_acceptance_length
             if not math.isfinite(al) or not 1 <= al <= config.max_draft_tokens_per_req:
@@ -521,6 +532,30 @@ class SamplingBackend(ABC):
                     device=device,
                 )
             )
+
+    def warmup_prefill_sampling(self, logits: torch.Tensor | None) -> None:
+        """Compile eager prefill sampling kernels during startup warmup.
+
+        Implementations must address only scratch/padding state and must not
+        advance any request RNG state. Default is a no-op.
+        """
+        del logits
+
+    def warmup_verify_sampling(
+        self,
+        logits: torch.Tensor | None,
+        *,
+        num_tokens_per_req: int,
+        draft_probs: torch.Tensor | None,
+        draft_q: DraftTreeQ | None,
+        variants: Sequence[str] | None = None,
+    ) -> None:
+        """Compile eager speculative verification kernels for declared variants.
+
+        Implementations must address only scratch/padding state and must not
+        advance any request RNG state. Default is a no-op.
+        """
+        del logits, num_tokens_per_req, draft_probs, draft_q, variants
 
     def broadcast_verify_outputs(self) -> None:
         """Broadcast the packed verify triple from tp_group[0] in one collective.

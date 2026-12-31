@@ -91,6 +91,9 @@ from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
 from tokenspeed.runtime.sampling.backends.deepinfer import (  # noqa: E402
     DeepInferSamplingBackend,
 )
+from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
+    FlashInferSamplingBackend,
+)
 from tokenspeed.runtime.sampling.backends.greedy import (  # noqa: E402
     GreedySamplingBackend,
 )
@@ -101,9 +104,11 @@ from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
     TritonSamplingBackend,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
+from tokenspeed.runtime.sampling.utils import coin_eps  # noqa: E402
 
 SAMPLING_BACKENDS = (
     GreedySamplingBackend,
+    FlashInferSamplingBackend,
     DeepInferSamplingBackend,
     TritonSamplingBackend,
     SonicSamplingBackend,
@@ -502,6 +507,13 @@ def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls, dst
         if row.ndim == 1 and row.dtype == torch.int32:  # the penalty counts
             row[::3] = 2
     expected = [row.clone() for row in rows]
+    # The victim's own generator stays where its last step left it: it is
+    # the oracle for what an unretracted next step would have drawn.
+    generator = (
+        backend._cpu_generator_per_slot[src_slot]
+        if isinstance(backend, FlashInferSamplingBackend)
+        else None
+    )
 
     assert backend.slot_state_bytes() % SLOT_STATE_ALIGNMENT == 0
     image = torch.full((backend.slot_state_bytes(),), 0xEE, dtype=torch.uint8)
@@ -522,6 +534,15 @@ def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls, dst
         assert backend.slot_state_bytes() == 0
         return
     assert backend._last_admission_per_slot[dst_slot] == victim
+    if generator is not None:
+        assert backend._cpu_generator_per_slot[dst_slot] is not generator
+        lo = coin_eps(torch.float32)
+        unretracted_coins = torch.empty((1, 2), dtype=torch.float32)
+        unretracted_coins[0, :2].uniform_(lo, 1.0, generator=generator)
+        unretracted_final = torch.empty((1,), dtype=torch.float32)
+        unretracted_final[0].uniform_(lo, 1.0, generator=generator)
+        assert torch.equal(backend._coins_buf[0, :2], unretracted_coins[0])
+        assert torch.equal(backend._final_coins_buf[0], unretracted_final[0])
     assert all(
         torch.equal(a, b) for a, b in zip(backend.slot_state_rows(dst_slot), expected)
     )

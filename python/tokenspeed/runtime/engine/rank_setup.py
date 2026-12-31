@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 logger = get_colorful_logger(__name__)
 
 
+_SAMPLED_DSPARK_BACKENDS = frozenset({"flashinfer", "sonic"})
 _DSV41_DSPARK_ARCHITECTURE = "DeepseekV41ForCausalLMDSpark"
 
 
@@ -78,6 +79,7 @@ def uses_draft_position_hash(
     *,
     speculative_algorithm: str | None,
     sampling_backend: str | None,
+    enable_adaptive_verify: bool,
     enable_dsv41_adaptive_dspark: bool,
     draft_architecture: str | None = None,
 ) -> bool:
@@ -85,13 +87,19 @@ def uses_draft_position_hash(
     if speculative_algorithm in (None, "DUMMY"):
         # The model-free drafter generates deterministic point proposals.
         return False
+    if sampling_backend == "deepinfer":
+        return True
+    if (
+        sampling_backend == "flashinfer"
+        and enable_adaptive_verify
+        and speculative_algorithm == "DFLASH"
+    ):
+        return True
     is_dsv41_dspark = enable_dsv41_adaptive_dspark or (
         speculative_algorithm == "DSPARK"
         and draft_architecture == _DSV41_DSPARK_ARCHITECTURE
     )
-    return sampling_backend == "deepinfer" or (
-        is_dsv41_dspark and sampling_backend == "sonic"
-    )
+    return is_dsv41_dspark and sampling_backend in _SAMPLED_DSPARK_BACKENDS
 
 
 def rank_process_title(mapping) -> str:

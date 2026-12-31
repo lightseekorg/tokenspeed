@@ -114,19 +114,21 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │                                   tiers, distributed argmax). Not folded by
 │                                   the envelope; under it the only change is
 │                                   that gathers move to NCCL
-├── sampling.deterministic          sampling_stream=per-request: random draws
-│                                   are keyed by the request seed and logical
-│                                   target position. DeepInfer requires this
-│                                   stream and uses stateless draws for
-│                                   ordinary and dense-chain verification.
+├── sampling.deterministic          DeepInfer keys random draws by the request
+│                                   seed and logical target position (stateless
+│                                   draws for ordinary and dense-chain verify).
 │                                   Prefill adds its chunk length to the KV
 │                                   frontier; decode adds one. Neither chunk
 │                                   counts nor prefix hits enter the key.
 │                                   Draft proposal draws use a separate seed
 │                                   domain. N=1 verify uses the ordinary draw.
+│                                   FlashInfer uses its batch stream (Philox
+│                                   keyed by batch row and per-slot CPU coins)
+│                                   and is refused by bitwise envelopes;
+│                                   --sampling-stream is an ignored compat flag.
 │                                   Greedy rows take the canonical lowest-ID
-│                                   argmax; bitwise envelopes refuse backends
-│                                   without the required tie behavior.
+│                                   argmax; bitwise envelopes admit deepinfer
+│                                   and greedy only.
 ├── invariance.batch                per-row-independent reductions
 │   ├── speculative softmax         verification and canonical drafting use
 │   │                               per-row-independent reductions

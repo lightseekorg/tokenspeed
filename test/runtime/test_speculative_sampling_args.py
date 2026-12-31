@@ -49,7 +49,7 @@ def test_autoregressive_default_has_no_proposal_requirement():
 @pytest.mark.parametrize("algorithm", ["EAGLE3", "MTP", "DSPARK", "DFLASH"])
 @pytest.mark.parametrize(
     "backend",
-    ["deepinfer", "triton", "sonic", "greedy"],
+    ["flashinfer", "deepinfer", "triton", "sonic", "greedy"],
 )
 def test_chain_drafters_with_a_draft_prob_verifier_resolve(algorithm, backend):
     args = _args(speculative_algorithm=algorithm, sampling_backend=backend)
@@ -65,12 +65,11 @@ def local_model(tmp_path):
     return str(tmp_path)
 
 
-def test_rl_bitwise_uses_standard_rejection_with_the_default_verifier(local_model):
-    from tokenspeed_kernel.platform import current_platform
-
-    args = _args(model=local_model, numerics="rl-bitwise")
-    expected = "greedy" if current_platform().is_amd else "deepinfer"
-    assert args.sampling_backend == expected
+def test_rl_bitwise_uses_standard_rejection_with_deepinfer(local_model):
+    args = _args(model=local_model, numerics="rl-bitwise", sampling_backend="deepinfer")
+    assert args.sampling_backend == "deepinfer"
+    with pytest.raises(ValueError, match="--sampling-backend flashinfer"):
+        _args(model=local_model, numerics="rl-bitwise", sampling_backend="flashinfer")
 
 
 @pytest.mark.parametrize("disable_prefill_graph", [True, False])
@@ -91,10 +90,14 @@ def test_bitwise_dflash_prefill_samples_proposals(local_model, disable_prefill_g
 @pytest.mark.parametrize(
     "algorithm,backend,method",
     [
+        ("DFLASH", "flashinfer", "standard"),
+        ("DFLASH", "flashinfer", "block"),
         ("DFLASH", "deepinfer", "standard"),
         ("DFLASH", "triton", "standard"),
         ("DFLASH", "triton", "block"),
+        ("EAGLE3", "flashinfer", "standard"),
         ("EAGLE3", "deepinfer", "standard"),
+        ("MTP", "flashinfer", "standard"),
         ("MTP", "deepinfer", "standard"),
     ],
 )
@@ -170,23 +173,15 @@ def test_default_cannot_sample_static_eagle4_candidate_heads():
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3", "DFLASH"])
-def test_default_rejects_block_verification(algorithm):
-    with pytest.raises(ValueError, match="--sampling-backend triton"):
-        _args(
-            speculative_algorithm=algorithm, speculative_rejection_sample_method="block"
-        )
-
-
-@pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3", "DFLASH"])
-def test_block_verification_resolves_on_the_triton_verifier(algorithm):
-    # The triton verifier runs block verification over the dense recorded q.
+@pytest.mark.parametrize("backend", ["flashinfer", "triton"])
+def test_block_verification_resolves_on_supported_verifiers(algorithm, backend):
     args = _args(
         speculative_algorithm=algorithm,
-        sampling_backend="triton",
+        sampling_backend=backend,
         speculative_rejection_sample_method="block",
     )
     assert args.speculative_rejection_sample_method == "block"
-    assert args.sampling_backend == "triton"
+    assert args.sampling_backend == backend
 
 
 def test_triton_refuses_synthetic_rules_over_sampled_drafts():
@@ -231,7 +226,7 @@ def test_block_verification_refuses_unvalidated_execution_modes(changes):
         "speculative_rejection_sample_method": "block",
     }
     kwargs.update(changes)
-    with pytest.raises(ValueError, match="block requires"):
+    with pytest.raises(ValueError, match="with sampled drafts requires"):
         _args(**kwargs)
 
 
@@ -243,6 +238,16 @@ def test_deepinfer_rejects_synthetic_acceptance(algorithm):
             sampling_backend="deepinfer",
             synthetic_acceptance_length=3.36,
         )
+
+
+@pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3", "DFLASH"])
+def test_flashinfer_accepts_synthetic_acceptance(algorithm):
+    args = _args(
+        speculative_algorithm=algorithm,
+        sampling_backend="flashinfer",
+        synthetic_acceptance_length=3.36,
+    )
+    assert args.speculative_rejection_sample_method == "synthetic"
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3"])
@@ -289,7 +294,9 @@ def test_sampled_verification_supports_dp_and_pd_roles(role, method, topology):
 @pytest.mark.parametrize(
     ("algorithm", "backend", "prefill_handoff"),
     [
+        ("EAGLE3", "flashinfer", True),
         ("EAGLE3", "deepinfer", True),
+        ("DFLASH", "flashinfer", True),
         ("DFLASH", "deepinfer", True),
         ("DFLASH", "triton", True),
         ("DFLASH", "sonic", True),

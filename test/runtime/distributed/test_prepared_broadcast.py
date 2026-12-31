@@ -78,6 +78,9 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
     from tokenspeed.runtime.sampling.backends.deepinfer import (
         DeepInferSamplingBackend,
     )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -157,11 +160,13 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             enable_packed_verify=False,
         )
         greedy = GreedySamplingBackend(config)
+        flashinfer = FlashInferSamplingBackend(config)
         deepinfer = DeepInferSamplingBackend(config)
+        assert flashinfer._output_pack_buf.numel() * 4 == pack_bytes
         # Dense chain verification reconstructs the accepted indices locally.
         assert deepinfer._output_pack_buf.numel() == rows * (MAX_N + 1)
         assert greedy._output_pack_buf.numel() == verify_outputs_words(MAX_BS, MAX_N)
-        for sampler in (greedy, deepinfer):
+        for sampler in (greedy, flashinfer, deepinfer):
             pack = sampler._output_pack_buf
             expected = _bits(pack.numel(), 70, device)
             pack.copy_(expected if rank == 0 else ~expected)
