@@ -29,11 +29,6 @@ from tokenspeed_kernel.ops.layernorm import nextn_input_rmsnorm
 from torch import nn
 
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
-from tokenspeed.runtime.distributed.comm_ops import (
-    acquire_all_reduce_outputs,
-    all_reduce,
-    can_acquire_all_reduce_outputs,
-)
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
     ForwardContext,
@@ -54,6 +49,11 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from tokenspeed.runtime.models.deepseek_nextn import (
+    nextn_zero_residual,
+    project_nextn_input,
+    warm_nextn_projection,
+)
 from tokenspeed.runtime.models.deepseek_v3 import absorb_mla_kv_b_proj
 from tokenspeed.runtime.models.glm53_flash import (
     Glm53FlashAttention,
@@ -61,7 +61,6 @@ from tokenspeed.runtime.models.glm53_flash import (
     Glm53FlashMoE,
     load_glm53_flash_text_weights,
 )
-from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 class Glm53FlashModelNextN(nn.Module):
@@ -112,17 +111,9 @@ class Glm53FlashModelNextN(nn.Module):
             config.hidden_size,
             eps=config.rms_norm_eps,
         )
-        # The decoder's opening norm completes eh_proj's all-reduce where it
-        # fuses one (``--comm-fusion-max-num-tokens`` rows): it adds a
-        # residual, which for the first layer is zero.
-        fused_rows = global_server_args_dict["comm_fusion_max_num_tokens"]
         self.register_buffer(
             "zero_residual",
-            (
-                torch.zeros((fused_rows, config.hidden_size))
-                if mapping.attn.tp_size > 1 and fused_rows > 0
-                else None
-            ),
+            nextn_zero_residual(mapping, config.hidden_size),
             persistent=False,
         )
 
@@ -139,11 +130,8 @@ class Glm53FlashModelNextN(nn.Module):
         One launch gathers this rank's rows and normalizes the input columns
         its eh_proj shard multiplies (bitwise those columns of the two norms'
         concatenation); the group sums the BF16 partial products, each an
-        FP32 sum rounded once, as a row-parallel projection does. Returns
-        ``(hidden_states, residual)`` for the decoder: the summed rows and
-        None, or, where the decoder's opening norm fuses the all-reduce
-        (``should_fuse_input`` for these rows and ``ctx``, as the norm asks),
-        this rank's partial and a zero residual for it to complete.
+        FP32 sum rounded once, as a row-parallel projection does
+        (``project_nextn_input``, which also gives the residual).
         """
         eh_proj = self.eh_proj
         width = eh_proj.input_size_per_partition
@@ -158,24 +146,13 @@ class Glm53FlashModelNextN(nn.Module):
             column_start=eh_proj.tp_rank * width,
             width=width,
         )
-        rows = window.shape[0]
-        if eh_proj.tp_size == 1:
-            return eh_proj(window)[0], None
-        if (
-            self.zero_residual is not None
-            and rows <= self.zero_residual.shape[0]
-            and self.decoder.comm_manager.should_fuse_input(rows, ctx=ctx)
-        ):
-            return eh_proj(window)[0], self.zero_residual[:rows]
-        group = eh_proj.tp_group
-        shape = (rows, eh_proj.output_size)
-        if can_acquire_all_reduce_outputs((shape,), window, group):
-            # The projection writes its partial into the reduction's producer
-            # memory, which the reduction reads in place.
-            (partial,) = acquire_all_reduce_outputs((shape,), window, group)
-            eh_proj(window, out=partial)
-            return all_reduce((partial,), group)[0], None
-        return all_reduce(eh_proj(window)[0], group), None
+        return project_nextn_input(
+            eh_proj,
+            window,
+            self.zero_residual,
+            self.decoder.comm_manager,
+            ctx=ctx,
+        )
 
     def forward(
         self,
@@ -322,6 +299,15 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
             hidden_states,
             self.lm_head,
             LogitsMetadata.from_forward_context(ctx),
+        )
+
+    def warmup_prefill_boundaries(self, num_tokens: int) -> None:
+        """Warm the all-reduce between a prompt's projection and its layer."""
+        warm_nextn_projection(
+            self.model.eh_proj,
+            self.model.zero_residual,
+            self.model.decoder.comm_manager,
+            num_tokens,
         )
 
     def get_hot_token_id(self) -> None:

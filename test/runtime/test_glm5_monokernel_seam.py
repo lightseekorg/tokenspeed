@@ -93,8 +93,8 @@ def test_the_ffn_of_every_moe_layer_launches() -> None:
     assert launched_ffn_layers(layers) == (4, 6)
 
 
-# A dense layer that selects its slots, one that shares them, and a MoE layer of
-# each kind.
+# A dense layer that selects its slots, one that shares them, a MoE layer of each
+# kind, and the head behind the last one.
 LAYERS = {
     "attention": (1, 3),
     "index_front": (0, 2),
@@ -102,6 +102,7 @@ LAYERS = {
     "ffn": (2, 3),
     "layer": (3,),
     "layer_back": (2,),
+    "head": (3,),
 }
 
 
@@ -186,11 +187,14 @@ def test_the_trainers_operation_orders_are_refused(monkeypatch, flag, value) -> 
     )
     with pytest.raises(ValueError, match=flag.replace("_", "-")):
         Glm5Monokernel(
+            "GLM-5.3",
             None,
             {0: None},
             attention_layers=(0,),
             front_layers=(),
             ffn_layers=(),
+            head=None,
+            required=True,
             mapping=mapping,
             tokens_per_request=6,
         )

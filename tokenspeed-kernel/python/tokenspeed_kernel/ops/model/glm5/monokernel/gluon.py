@@ -54,6 +54,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import dims as _dims
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import ffn_layer as _ffn
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import head as _head
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import index_front as _front
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import index_proj as _index
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
@@ -82,7 +83,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # Of these, the rows of the launches that join two parts.
         "layer": {4: (4, 6, 8), 8: (4, 6, 8, 12)},
         "layer_back": {4: (4, 6, 8), 8: (4, 6, 8, 12)},
+        "head": {8: (1, 2)},
     }
+    # How the head launch cuts a shard: vocabulary rows and waves of a CTA, and
+    # pairs of columns that a lane loads at once.
+    _HEAD_CUT = (8, 4, 4)
     # The model constants that the FFN kernel bakes in.
     _FFN_CONSTANTS = {
         "norm_eps": _dims.RMS_EPS,
@@ -923,3 +928,91 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     ) -> None:
         args, options = _layer_back_call(weights, state, inputs, x, out)
         _layer.compile_gluon_glm5_layer_back_gfx950(*args, **options)
+
+    @register_kernel(
+        "monokernel",
+        "glm5_head_prepare",
+        name="gluon_glm5_head_prepare_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_head_prepare_gfx950(
+        vocab_rows: int, hidden: int, norm_eps: float, world: int
+    ) -> tuple[Any, tuple[int, ...], Glm5LaunchSizes]:
+        _require(world in _ROWS["head"], f"TP {world} of the head launch")
+        _require(norm_eps == _dims.RMS_EPS, f"final norm epsilon {norm_eps}")
+        dims = _head.HeadDims(hidden, vocab_rows, world, *_HEAD_CUT)
+        sizes = Glm5LaunchSizes(
+            heap_words=_head.head_pairs(dims), local_words=0, counts=1
+        )
+        return dims, _ROWS["head"][world], sizes
+
+    def _head_operands(
+        weights: Any,
+        state: Glm5LaunchState,
+        norm: torch.Tensor,
+        head: torch.Tensor,
+        a: torch.Tensor,
+        normed: torch.Tensor,
+        tokens: torch.Tensor,
+    ) -> tuple[Any, ...]:
+        """The arguments that the launch and its compile-only entry share."""
+        return (
+            _head.head_plan(weights, a.shape[0]),
+            state.heap_words,
+            state.counts,
+            state.bases,
+            state.rank,
+            a,
+            norm,
+            head,
+            normed,
+            tokens,
+            None,
+        )
+
+    @register_kernel(
+        "monokernel",
+        "glm5_head_decode",
+        name="gluon_glm5_head_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_head_gfx950(
+        weights: Any,
+        state: Glm5LaunchState,
+        norm: torch.Tensor,
+        head: torch.Tensor,
+        a: torch.Tensor,
+        normed: torch.Tensor,
+        tokens: torch.Tensor,
+    ) -> None:
+        _head.launch_gluon_glm5_head_gfx950(
+            *_head_operands(weights, state, norm, head, a, normed, tokens)
+        )
+
+    @register_kernel(
+        "monokernel",
+        "glm5_head_compile",
+        name="gluon_glm5_head_compile_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_glm5_head_compile_gfx950(
+        weights: Any,
+        state: Glm5LaunchState,
+        norm: torch.Tensor,
+        head: torch.Tensor,
+        a: torch.Tensor,
+        normed: torch.Tensor,
+        tokens: torch.Tensor,
+    ) -> None:
+        _head.compile_gluon_glm5_head_gfx950(
+            *_head_operands(weights, state, norm, head, a, normed, tokens)
+        )

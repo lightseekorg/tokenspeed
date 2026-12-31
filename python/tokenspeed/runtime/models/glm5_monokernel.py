@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The decode monokernel seam of a GLM-5.3 target (``docs/design/monokernel.md``).
+"""The decode monokernel seam of a GLM-5.3 target and of its MTP draft
+(``docs/design/monokernel.md``).
 
 With ``--decode-monokernel``, a small decode step runs a layer's parts as
 persistent launches of a TP rank
@@ -43,17 +44,20 @@ the regular code. So does the attention of the dense layers' fronts, and the
 dense MLPs keep the regular code.
 
 A launch takes complete rows without the next norm, and all but the index
-front return them, which the parts pass on as ``(rows, None)``. An attention
-that the regular code ends returns this rank's rows and the residual. The
-regular code already meets that
-boundary: its all-reduce also returns the complete rows (the residual), so a
-launch after a regular part needs no kernel more, and a regular part after a
-launch starts with one RMSNorm.
+front and the head return them, which the parts pass on as ``(rows, None)``. An
+attention that the regular code ends returns this rank's rows and the residual.
+The regular code already meets that boundary: its all-reduce also returns the
+complete rows (the residual), so a launch after a regular part needs no kernel
+more, and a regular part after a launch starts with one RMSNorm.
 
 A part launches at the row counts that its kernel serves on this number of
 ranks (``glm5_launch_rows``), and only in decode steps, so every layer and every
 rank decides the same from the forward alone. The regular code runs a part that
 has no launch there.
+
+The draft is one MoE layer with launches and launch states of its own: its
+FFN, which runs one row a request in every draft step, and the head behind it,
+up to the greedy tokens. Its attention keeps the regular code.
 """
 
 from __future__ import annotations
@@ -83,6 +87,8 @@ from tokenspeed_kernel.ops.model.glm5.monokernel import (
     glm5_attention_decode,
     glm5_ffn_compile,
     glm5_ffn_decode,
+    glm5_head_compile,
+    glm5_head_decode,
     glm5_index_front_compile,
     glm5_index_front_decode,
     glm5_index_front_outputs,
@@ -95,6 +101,7 @@ from tokenspeed_kernel.ops.model.glm5.monokernel import (
     glm5_layer_decode,
     prepare_glm5_attention,
     prepare_glm5_ffn,
+    prepare_glm5_head,
     prepare_glm5_index_front,
     prepare_glm5_index_select,
     prepare_glm5_layer,
@@ -157,8 +164,9 @@ def whole_request_rows(
 
     ``requests`` are the request counts of the decode graphs
     (:func:`graph_requests`), whose warm-up steps compile the launches at the
-    start; those of a step of any other count would compile while serving. None
-    keeps every count."""
+    start. A draft round after a prompt can have any other count, one request
+    for each prompt that ended, and its launches would compile while serving.
+    None keeps every count."""
     return tuple(
         rows
         for rows in kernel_rows
@@ -206,6 +214,7 @@ def rows_by_launch(
         "ffn": alone("ffn", joined),
         "layer": served["layer"],
         "layer_back": back,
+        "head": served["head"],
     }
 
 
@@ -347,6 +356,60 @@ class Glm5FfnLaunches(Glm5PartLaunches):
         )
         glm5_ffn_decode(part, self.state, a, out)
         return out
+
+
+class Glm5HeadLaunches(Glm5PartLaunches):
+    """The launch from the last layer's rows to a model's greedy tokens: the
+    final norm, the LM head, and each row's best token over the ranks.
+
+    Args:
+        layer_id: The last layer.
+        part: The planned part.
+        rows, cpu_group: As for :class:`Glm5PartLaunches`.
+        norm: The final norm.
+        lm_head: The LM head. A launch reads its weight when it runs, so a
+            draft may get its target's head after this.
+    """
+
+    def __init__(
+        self,
+        layer_id: int,
+        part: Glm5Part,
+        rows: tuple[int, ...],
+        cpu_group: dist.ProcessGroup,
+        norm: torch.nn.Module,
+        lm_head: torch.nn.Module,
+    ) -> None:
+        super().__init__({layer_id: part}, rows, cpu_group)
+        self.layer_id = layer_id
+        self.norm = norm
+        self.lm_head = lm_head
+        # Set by allocate().
+        self.tokens: torch.Tensor | None = None
+
+    def allocate(
+        self,
+        heap_words: torch.Tensor,
+        bases: torch.Tensor,
+        rank: int,
+        hidden_size: int,
+        device: torch.device,
+    ) -> None:
+        super().allocate(heap_words, bases, rank, hidden_size, device)
+        self.tokens = torch.zeros(max(self.rows), dtype=torch.int64, device=device)
+
+    def run(self, a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Launch from the last layer's complete rows ``a``. Returns the normed
+        rows and the tokens, valid until the next head launch."""
+        rows = a.shape[0]
+        out, tokens = self.out[:rows], self.tokens[:rows]
+        weights = self.norm.weight, self.lm_head.weight
+        operands = self.sample, self.state, *weights, a, out, tokens
+        self.before_first(
+            self.layer_id, rows, (), partial(glm5_head_compile, *operands)
+        )
+        glm5_head_decode(*operands)
+        return out, tokens
 
 
 def latent_write_target(attn, ctx: ForwardContext, rows: int) -> LatentKVCache:
@@ -548,6 +611,10 @@ class Glm5AttentionLaunches(Glm5PartLaunches):
 
     decode, compile_only = glm5_attention_decode, glm5_attention_compile
 
+    def serves(self, rows: int, ctx: ForwardContext) -> bool:
+        # A draft's first step narrows its rows inside the regular attention.
+        return ctx.draft_narrowing is None and super().serves(rows, ctx)
+
     def run(
         self,
         layer_id: int,
@@ -607,15 +674,21 @@ class Glm5LayerBackLaunches(Glm5PartLaunches):
 
 
 class Glm5Monokernel:
-    """The packed launches of a GLM-5.3 target.
+    """The packed launches of a GLM-5.3 target, or of its draft.
 
     Args:
+        name: Names the model in errors and logs, and its words on the heap.
         config: The model's text config.
         layers: The decoder layers by layer id, built from the monokernel
             layer class.
         attention_layers: The layers whose attention part launches.
         front_layers: The layers whose index front launches.
         ffn_layers: The layers whose FFN part launches.
+        head: The final norm and the LM head of a model that launches from its
+            last layer to its greedy tokens, None for the regular code.
+        required: Whether a deployment in which nothing launches is an error.
+            Otherwise the regular kernels run the model, as a draft whose
+            target launches.
         mapping: The parallel mapping: attention TP, MoE TP and dense TP must
             be one group of whole rows, with MoE EP 1, no attention DP, KV or
             query parallelism, and one pipeline stage.
@@ -626,12 +699,15 @@ class Glm5Monokernel:
 
     def __init__(
         self,
+        name: str,
         config,
         layers: LayerMap[int, torch.nn.Module],
         *,
         attention_layers: tuple[int, ...],
         front_layers: tuple[int, ...],
         ffn_layers: tuple[int, ...],
+        head: tuple[torch.nn.Module, torch.nn.Module] | None,
+        required: bool,
         mapping,
         tokens_per_request: int,
     ) -> None:
@@ -670,11 +746,14 @@ class Glm5Monokernel:
                 "--monokernel-stuck-record-dir: the GLM-5.3 launches write no "
                 "stuck-poll records; serve this checkpoint without it"
             )
+        self.name = name
         self.config = config
         self.layers = layers
         self.attention_layers = attention_layers
         self.front_layers = front_layers
         self.ffn_layers = ffn_layers
+        self.head_modules = head
+        self.required = required
         self.mapping = mapping
         self.tokens_per_request = tokens_per_request
         # Set by pack(); None for launches that no layer runs.
@@ -686,6 +765,8 @@ class Glm5Monokernel:
         # Of two parts at once.
         self.layer: Glm5LayerLaunches | None = None
         self.layer_back: Glm5LayerBackLaunches | None = None
+        # After the last layer; None without a head.
+        self.head: Glm5HeadLaunches | None = None
         # Set by prepare_communication(): each part's words, if it has any, and
         # the group's heap bases.
         self.heap_words: dict[str, torch.Tensor] = {}
@@ -813,6 +894,21 @@ class Glm5Monokernel:
         )
         return whole_request_rows(rows, self.tokens_per_request, requests)
 
+    def _pack_head(self, norm: torch.nn.Module, lm_head: torch.nn.Module) -> Glm5Part:
+        """Raises ValueError or NoKernelFoundError when no launch serves it."""
+        world, shard = self.mapping.attn.tp_size, lm_head.num_embeddings_per_partition
+        if shard * world != self.config.vocab_size:
+            raise ValueError(
+                f"the {self.name} head has {shard * world} rows for "
+                f"{self.config.vocab_size} tokens: a launch cannot leave out padding"
+            )
+        return prepare_glm5_head(
+            vocab_rows=shard,
+            hidden=self.config.hidden_size,
+            norm_eps=norm.variance_epsilon,
+            world=world,
+        )
+
     def _pack_part(
         self, name: str, layer_ids: tuple[int, ...], pack_layer
     ) -> dict[int, Glm5Part]:
@@ -825,41 +921,46 @@ class Glm5Monokernel:
             except (NoKernelFoundError, ValueError) as error:
                 unserved[layer_id] = [str(error)]
         if unserved:
-            raise ValueError(unserved_error(f"GLM-5.3 {name}", unserved))
+            raise ValueError(unserved_error(f"{self.name} {name}", unserved))
         return parts
 
     def pack(self) -> None:
         """Pack the launched parts from the loaded weights, and join two parts
         of a layer where a launch serves both. The kernels' row counts for this
         number of ranks decide which parts launch; the regular kernels run the
-        others. Reserve the launches' words on the Iris heap, which does not
-        grow once it exists.
+        others. Reserve the launches' words on the Iris heap: the heap does not
+        grow once it exists, and a target prepares its launches, which creates
+        the heap, before its draft.
 
         Raises:
             ValueError: A layer cannot be packed (the error names every such
-                layer with its reasons), no part launches in a decode step of
-                whole requests, or the latent cache is not FP8.
+                layer with its reasons), launches are required and no part
+                launches in a decode step of whole requests, or the latent cache
+                of an attention or index launch is not FP8.
         """
         if global_server_args_dict["disaggregation_mode"] == "prefill":
             # The warm-up steps of the decode graphs compile the launches, and a
-            # prefill worker records none.
-            logger.info("Decode monokernel: no GLM-5.3 launch on a prefill worker")
+            # prefill worker records none. Its draft's steps after a prompt would
+            # compile them while serving.
+            logger.info(f"Decode monokernel: no {self.name} launch on a prefill worker")
             return
-        # The loader resolved "auto" from the checkpoint before this.
-        dtype = global_server_args_dict["kv_cache_dtype"]
-        if dtype not in ("fp8", "fp8_e4m3"):
-            raise ValueError(
-                "--decode-monokernel needs --kv-cache-dtype fp8 for GLM-5.3: its "
-                f"launches write and read an FP8 latent cache, got {dtype}"
-            )
         requests = graph_requests()
         shared, selecting = self.attention_layers, self.front_layers
+        # The loader resolved "auto" from the checkpoint before this.
+        dtype = global_server_args_dict["kv_cache_dtype"]
+        if (shared or selecting) and dtype not in ("fp8", "fp8_e4m3"):
+            raise ValueError(
+                f"--decode-monokernel needs --kv-cache-dtype fp8 for {self.name}: "
+                f"its launches write and read an FP8 latent cache, got {dtype}"
+            )
         moe = self.ffn_layers
         whole = tuple(layer for layer in shared if layer in moe)
         back = tuple(layer for layer in selecting if layer in moe)
-        # The layers that each kind of launch can serve. The joined launch keeps
-        # the slots in its own order, so with --dsa-slot-order sorted the front
-        # launches alone and the regular top-k follows it.
+        last = max(self.layers)
+        # The layers that each kind of launch can serve. The head follows the
+        # last layer. The joined index launch keeps the slots in its own order,
+        # so with --dsa-slot-order sorted the front launches alone and the
+        # regular top-k follows it.
         ordered = global_server_args_dict["dsa_slot_order"] == "sorted"
         layers = {
             "attention": shared,
@@ -868,24 +969,28 @@ class Glm5Monokernel:
             "ffn": moe,
             "layer": whole,
             "layer_back": back,
+            "head": () if self.head_modules is None else (last,),
         }
         rows = {
             part: self.served_rows(part, requests) if layers[part] else ()
             for part in layers
         }
         none = [part for part in layers if layers[part] and not rows[part]]
+        launched = any(rows.values())
         steps = (
             f"on {self.mapping.attn.tp_size} ranks for decode steps of "
             f"{self.tokens_per_request} rows a request"
         )
         if requests is not None:
             steps += f" and graphs of {', '.join(map(str, requests))} requests"
-        if not any(rows.values()):
-            raise ValueError(f"--decode-monokernel has no GLM-5.3 launch {steps}")
+        if self.required and not launched:
+            raise ValueError(f"--decode-monokernel has no {self.name} launch {steps}")
         if none:
             logger.info(
-                f"Decode monokernel: no GLM-5.3 {', '.join(none)} launch {steps}"
+                f"Decode monokernel: no {self.name} {', '.join(none)} launch {steps}"
             )
+        if not launched:
+            return
         rows = rows_by_launch(layers, rows)
 
         def needed(*kinds: str) -> tuple[int, ...]:
@@ -945,16 +1050,24 @@ class Glm5Monokernel:
                 rows["layer_back"],
                 cpu_group,
             )
+        if rows["head"]:
+            self.head = Glm5HeadLaunches(
+                last,
+                self._pack_head(*self.head_modules),
+                rows["head"],
+                cpu_group,
+                *self.head_modules,
+            )
         for part in self.launches():
             words = part.sample.sizes.heap_words
             if words:
                 reserve_iris_heap(
-                    f"GLM-5.3 {part.sample.part} launches",
+                    f"{self.name} {part.sample.part} launches",
                     iris_heap_bytes((words,), torch.int64),
                 )
 
     def launches(self) -> tuple[Glm5PartLaunches, ...]:
-        """The launches that some layer runs."""
+        """The launches that some layer runs, and the head's."""
         parts = (
             self.attention,
             self.front,
@@ -962,6 +1075,7 @@ class Glm5Monokernel:
             self.ffn,
             self.layer,
             self.layer_back,
+            self.head,
         )
         return tuple(part for part in parts if part is not None)
 
@@ -1027,7 +1141,7 @@ class Glm5Monokernel:
                 self.layers[layer_id].back_launches = self.layer_back
         for part in self.launches():
             logger.info(
-                f"Decode monokernel: GLM-5.3 {part.sample.part} launches for "
+                f"Decode monokernel: {self.name} {part.sample.part} launches for "
                 f"{len(part.layers)} layers, steps of "
                 f"{', '.join(map(str, part.rows))} rows "
                 f"({self.tokens_per_request} a request)"
@@ -1147,6 +1261,7 @@ class Glm5MonokernelLayer:
 __all__ = [
     "Glm5AttentionLaunches",
     "Glm5FfnLaunches",
+    "Glm5HeadLaunches",
     "Glm5IndexFrontLaunches",
     "Glm5IndexSelectLaunches",
     "Glm5LayerBackLaunches",

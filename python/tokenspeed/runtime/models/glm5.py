@@ -3510,11 +3510,14 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
         """The decode launches of this model's layers."""
         layers = dict(enumerate(self.model.layers))
         return Glm5Monokernel(
+            "GLM-5.3",
             self.config,
             layers,
             attention_layers=launched_attention_layers(self.config),
             front_layers=launched_front_layers(self.config),
             ffn_layers=launched_ffn_layers(layers),
+            head=None,
+            required=True,
             mapping=self.mapping,
             tokens_per_request=self.config.decode_tokens_per_request,
         )
