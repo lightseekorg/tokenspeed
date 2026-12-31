@@ -78,6 +78,7 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
     _USES_HOST_COINS = False
     _SUPPORTS_DP_VERIFY = False
     supports_packed_verify = True
+    supports_packed_verify_filters = True
     validates_local_drafts = True
     dspark_adaptive_min_gain = 0.0
     dspark_uses_latest_confidence = True
@@ -150,6 +151,9 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
         return SpeculativeSamplingPools(
             self._temperature_pool, self._top_k_pool, self._top_p_pool, self._seed_pool
         )
+
+    def packed_verify_kinds(self) -> frozenset[str]:
+        return frozenset(("dense",))
 
     @staticmethod
     def validate_remote_draft(ids: list[int], rows: np.ndarray) -> bool:

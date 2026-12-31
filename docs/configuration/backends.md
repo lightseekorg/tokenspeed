@@ -63,14 +63,15 @@ Other built-in backends:
 | `triton` | Temperature, top-k and top-p sampling, dense or sparse chain verification, and recursive tree verification. Does not apply min-p, penalties or logit bias. Finite top-k must be below 128. Supports adaptive DFlash and experimental block verification. |
 | `sonic` | NVIDIA fused sampling and chain verification with filters, penalties, bias and grammar. Unfiltered requests sample the whole vocabulary; filtered requests select among the top 128 candidates. BF16 candidates are ranked at BF16 resolution. Vocabulary-parallel heads gather shard candidates where possible. Uses slot-indexed count and bias tables; see CLI help for their memory cost. |
 
-DeepInfer does not support trees, sparse selector verification, adaptive
-DFlash, DP sampling, synthetic acceptance or `--speculative-greedy-drafts`.
-Use `flashinfer`, `greedy` or `triton` for trees, `flashinfer` or `triton` for
-adaptive DFlash and experimental block verification, and `flashinfer` (or a
-DP-capable plugin backend) for `--dp-sampling`. Adaptive DeepSeek V4.1 DSpark
-accepts `deepinfer`, `greedy`, or `sonic`. Unsupported combinations fail at
-startup; no alternate sampler is selected automatically. Runtime plugins can
-register additional sampling backends.
+DeepInfer does not support trees, sparse selector verification, DP sampling,
+synthetic acceptance or `--speculative-greedy-drafts`. Use `flashinfer`,
+`greedy` or `triton` for trees, `flashinfer`, `triton` or `deepinfer` (dense
+proposals) for adaptive DFlash, `flashinfer` or `triton` for experimental block
+verification, and `flashinfer` (or a DP-capable plugin backend) for
+`--dp-sampling`. Adaptive DeepSeek V4.1 DSpark accepts `deepinfer`, `greedy`,
+or `sonic`. Unsupported combinations fail at startup; no alternate sampler is
+selected automatically. Runtime plugins can register additional sampling
+backends.
 
 ### Migrating sampling configurations
 

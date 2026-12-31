@@ -157,9 +157,9 @@ the captured graph. Sparse packed and native rows share position-keyed random
 streams. Dense block and packed chain trajectories may differ, so compare
 their distributions.
 
-Adaptive DFlash requires the `flashinfer` or `triton` sampling backend.
-Neither is admitted by `--numerics rl-bitwise`, which requires `deepinfer` or
-`greedy`, so adaptive DFlash is unavailable under that envelope.
+Adaptive DFlash requires `flashinfer`, `triton`, or `deepinfer` (dense
+proposals). Under `--numerics rl-bitwise`, only `deepinfer` is admitted among
+the adaptive DFlash samplers (`flashinfer` and `triton` are rejected).
 
 The distributed device state keeps one common veto collective even when no
 measured tier can win. A packed tier's reward cannot exceed native reward, so

@@ -84,6 +84,8 @@ def test_executor_factory_preserves_adaptive_verify(adaptive):
     [
         ("DFLASH", True, "auto", "flashinfer"),
         ("DFLASH", True, "auto", "triton"),
+        ("DFLASH", True, "auto", "deepinfer"),
+        ("DFLASH", True, "rl-bitwise", "deepinfer"),
         ("DFLASH", False, "rl-bitwise", "deepinfer"),
         ("DSPARK", True, "rl-bitwise", "greedy"),
     ],
@@ -103,16 +105,16 @@ def test_verify_supported_modes(algorithm, adaptive, numerics, backend):
     assert args.sampling_backend == backend
 
 
-def test_deepinfer_rejects_packed_dflash():
+@pytest.mark.parametrize("backend", ["greedy", "sonic"])
+def test_non_packed_dflash_backends_rejected(backend):
     with pytest.raises(ValueError, match="adaptive DFlash.*packed-capable"):
         ServerArgs(
             model="unused",
             device="cuda",
             speculative_algorithm="DFLASH",
             speculative_draft_model_path="draft",
-            sampling_backend="deepinfer",
+            sampling_backend=backend,
             enable_adaptive_verify=True,
-            numerics="rl-bitwise",
         )
 
 

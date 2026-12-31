@@ -1573,5 +1573,12 @@ def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
         assert mock.call_count == 0, f"{kernel.fn.__name__} compiled during live sample"
 
 
+def test_packed_verify_capabilities(device):
+    backend = _backend(device, "decode", 4, logprobs=False)
+    assert backend.supports_packed_verify is True
+    assert backend.supports_packed_verify_filters is True
+    assert backend.packed_verify_kinds() == frozenset(("dense",))
+
+
 if __name__ == "__main__":
     _release_resume()
