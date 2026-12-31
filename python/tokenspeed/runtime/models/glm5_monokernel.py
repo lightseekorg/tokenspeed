@@ -390,6 +390,11 @@ class Glm5Monokernel:
                 "--batch-invariant-collectives: a step that launches sums the ranks "
                 "in another way than a larger step"
             )
+        if global_server_args_dict["monokernel_stuck_record_dir"] is not None:
+            raise ValueError(
+                "--monokernel-stuck-record-dir: the GLM-5.3 launches write no "
+                "stuck-poll records; serve this checkpoint without it"
+            )
         self.config = config
         self.layers = layers
         self.attention_layers = attention_layers
