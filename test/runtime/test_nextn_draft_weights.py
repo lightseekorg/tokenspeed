@@ -90,6 +90,7 @@ def make_draft(monkeypatch):
         config.scoring_func = "sigmoid"
         config.rope_scaling = None
         config.moe_layer_freq = 1
+        config.decode_monokernel = False
         if mapping is None:
             mapping = Mapping(rank=0, world_size=1)
         with torch.device("cuda"):

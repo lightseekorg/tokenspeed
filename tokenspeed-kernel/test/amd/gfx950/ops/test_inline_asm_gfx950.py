@@ -38,7 +38,7 @@ Compiles without a GPU, at 8 rows and at 16 where a 16-row launch compiles a
 different variant (the few-row GEMV at 4, the largest row count it serves).
 The Muse Spark monokernels compile through their own launchers, at the row
 counts serving launches (1, 8 and 16 target rows; the DFlash2 draft's 8 and
-16, its head's 7 and 14).
+16, its head's 7 and 14). The GLM-5.3 attention launch compiles at 12.
 Inline asm that existed before this gate is listed separately in
 ``INLINE_ASM_ON_MAIN``.
 """
@@ -714,6 +714,10 @@ _F32 = torch.float32
 _I32 = torch.int32
 
 
+def _meta(dtype, *shape):
+    return torch.empty(shape or (16,), dtype=dtype, device="meta")
+
+
 @cache
 def _layer_weights(full):
     from muse_spark_reference import preprocessed_experts
@@ -856,6 +860,36 @@ def _draft_context(rows):
     )  # fmt: skip
 
 
+def _glm5_attn(rows, chain):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
+        attn_layer,
+        attn_words,
+        dims,
+    )
+
+    d = dims.GLM53_TP8
+    plan = attn_layer.attn_plan(d, rows, chain)
+    x, bf16 = _meta(torch.bfloat16, rows, d.hidden), _meta(torch.bfloat16)
+    fp8, f32 = _meta(torch.float8_e4m3fn), _meta(_F32)
+    cache, i32, i64 = _meta(torch.float8_e4m3fn, 1 << 20, 576), _meta(_I32), _meta(_I64)
+    words = _meta(_I64, attn_words.buffer_words(plan))
+    kernel, compiled = attn_layer.gluon_glm5_attn_gfx950, []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kernel, "warmup", _offline_warmup(kernel, compiled))
+        attn_layer.compile_gluon_glm5_attn_gfx950(
+            plan,
+            (
+                words, _meta(_I64, attn_layer.peer_table(d).words), i32, i64,
+                (x, bf16, fp8, f32, bf16, bf16, fp8, f32, bf16, cache, i64, i32, f32),
+                (cache, i32, i32, i64, bf16, fp8),
+                (x, fp8, f32, x),
+            ),
+            None, rank=5, softmax_scale=0.0625, input_eps=1e-5, latent_eps=1e-6,
+        )  # fmt: skip
+    (kernel,) = compiled
+    return kernel
+
+
 VARIANTS = {
     "mha_decode_split": _mha_decode_split,
     "mha_decode_sliding_split": _mha_decode_sliding_split,
@@ -900,6 +934,8 @@ VARIANTS = {
     "muse_draft_head-rows14": lambda: _draft_head(2),
     "muse_draft_context-rows8": lambda: _draft_context(8),
     "muse_draft_context-rows16": lambda: _draft_context(16),
+    # The attention of a GLM-5.3 layer.
+    "glm5_attn-rows12": lambda: _glm5_attn(12, 6),
 }
 
 
@@ -978,6 +1014,13 @@ INLINE_ASM = {
         _MONO + "muse_spark.moe_experts:_slot_expert_ballot",
         "a slot's expert by a ballot, s_ff1 and v_readlane (8 rows)",
         "a Gluon ballot (wave vote) op and a lane read at a scalar lane",
+    ),
+    # The GLM-5.3 launches: polls of untagged words.
+    "poll": (
+        _MONO + "glm5.words:poll",
+        "a loop of uncached loads of zero-sentinel words that retries only the"
+        " late lanes",
+        "a volatile load that a loop keeps, and a not-equal poll",
     ),
     # The Kimi-K3 MoE tail's two empty type bridges (no instruction).
     "wave_pending": (

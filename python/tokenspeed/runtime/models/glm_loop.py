@@ -641,7 +641,7 @@ class GlmLoopModel(GlmMoeDsaModel):
                 GlmLoopMonokernelDecoderLayer,
             )
 
-            self.layer_cls = GlmLoopMonokernelDecoderLayer
+            self.monokernel_layer_cls = GlmLoopMonokernelDecoderLayer
         widths = {mapping.dense.tp_size, mapping.moe.tp_ep_size}
         if mapping.has_attn_tp and widths != {mapping.attn.tp_size}:
             # Other widths scatter a layer's rows; the loop blends whole ones.
