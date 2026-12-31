@@ -57,9 +57,9 @@ struct RemotePrefilling : PrefillChunk {
 // needs the bootstrap token that arrives with it. A destination grant
 // may arrive first. Only the token-bearing result ends this wait.
 struct PrefillAwaitingResult : PrefillChunk {
-    PrefillAwaitingResult(ForwardResources resources, TokenContainer::Window window, std::int32_t reserve,
-                          DecodeDestination destination)
-        : PrefillChunk{std::move(resources), window, reserve}, destination{destination} {}
+    PrefillAwaitingResult(ForwardResources initial_resources, TokenContainer::Window initial_window,
+                          std::int32_t reserve, DecodeDestination initial_destination)
+        : PrefillChunk{std::move(initial_resources), initial_window, reserve}, destination{initial_destination} {}
 
     DecodeDestination destination;
 };

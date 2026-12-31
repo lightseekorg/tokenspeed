@@ -271,13 +271,14 @@ bool Scheduler::CanClearCacheRetainingStorage() const {
     std::vector<const CacheBlockRef*> retained;
     if (storage_transfers_) {
         std::vector<std::uint64_t> leases;
+        // Operation IDs are unique only within their issuing manager.
+        const auto collect_l3_lease = [&](const StorageLease& lease) {
+            if (lease.IssuedBy(*storage_transfers_)) leases.push_back(lease.OperationId());
+        };
         for (const auto& request : requests_) {
-            if (const auto* prefetch = request->GetIf<fsm::Prefetching>(); prefetch && prefetch->lease) {
-                leases.push_back(prefetch->lease.OperationId());
-            }
+            if (const auto* prefetch = request->GetIf<fsm::Prefetching>()) collect_l3_lease(prefetch->lease);
             if (const auto* admission = request->AdmissionResourcesPtr()) {
-                if (const auto* local = admission->LocalHold()) leases.push_back(local->lease.OperationId());
-                if (const auto* peer = admission->peer.Ready()) leases.push_back(peer->hold.lease.OperationId());
+                if (const auto* ready = admission->storage.Ready()) collect_l3_lease(ready->lease);
             }
         }
         if (!storage_transfers_->CanRetainForClear(leases)) return false;

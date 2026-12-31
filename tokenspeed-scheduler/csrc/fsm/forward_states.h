@@ -222,8 +222,10 @@ inline PrefillInfo MakePrefillInfo(const ForwardResources& resources, TokenConta
 // A window and its reserve travel together until the first decode. Only
 // an unfinished local chunk needs pacing and an early destination grant.
 struct PrefillChunk {
-    PrefillChunk(ForwardResources resources, TokenContainer::Window window, std::int32_t reserve)
-        : resources{std::move(resources)}, window{window}, reserve_num_tokens_in_next_schedule_event_{reserve} {}
+    PrefillChunk(ForwardResources initial_resources, TokenContainer::Window initial_window, std::int32_t reserve)
+        : resources{std::move(initial_resources)},
+          window{initial_window},
+          reserve_num_tokens_in_next_schedule_event_{reserve} {}
 
     PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
     std::int32_t ReserveNumTokensInNextScheduleEvent() const { return reserve_num_tokens_in_next_schedule_event_; }
@@ -236,8 +238,9 @@ private:
 };
 
 struct Prefilling : PrefillChunk {
-    Prefilling(ForwardResources resources, TokenContainer::Window window, std::int32_t reserve, PrefillProgress prefill)
-        : PrefillChunk{std::move(resources), window, reserve}, prefill{prefill} {}
+    Prefilling(ForwardResources initial_resources, TokenContainer::Window initial_window, std::int32_t reserve,
+               PrefillProgress initial_prefill)
+        : PrefillChunk{std::move(initial_resources), initial_window, reserve}, prefill{initial_prefill} {}
 
     PrefillProgress prefill;
 };
@@ -258,9 +261,10 @@ private:
 // The final P-side result carries candidates through a possible destination
 // wait until remote decode takes them. Other roles have no candidates to send.
 struct PrefillHandoff : PrefillChunk {
-    PrefillHandoff(ForwardResources resources, TokenContainer::Window window, std::int32_t reserve,
-                   std::vector<std::int32_t> spec_candidate_ids = {})
-        : PrefillChunk{std::move(resources), window, reserve}, spec_candidate_ids{std::move(spec_candidate_ids)} {}
+    PrefillHandoff(ForwardResources initial_resources, TokenContainer::Window initial_window, std::int32_t reserve,
+                   std::vector<std::int32_t> initial_spec_candidate_ids = {})
+        : PrefillChunk{std::move(initial_resources), initial_window, reserve},
+          spec_candidate_ids{std::move(initial_spec_candidate_ids)} {}
 
     void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
 

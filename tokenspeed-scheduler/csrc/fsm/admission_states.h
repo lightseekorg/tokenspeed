@@ -73,7 +73,9 @@ public:
     void Finish() { state_ = Done{}; }
     void Hold(StorageReadyHold hold) { state_ = std::move(hold); }
     const StorageReadyHold* Ready() const { return std::get_if<StorageReadyHold>(&state_); }
-    std::optional<StorageReadyHold> TakeReady() {
+    // A successful peer landing closes local preparation even if Disk has
+    // not probed yet or is waiting to retry. Only the peer may hold the base.
+    std::optional<StorageReadyHold> TakeReadyAndFinish() {
         auto* ready = std::get_if<StorageReadyHold>(&state_);
         std::optional<StorageReadyHold> result;
         if (ready) result.emplace(std::move(*ready));
@@ -125,23 +127,32 @@ public:
     bool Prepared() const { return std::holds_alternative<Done>(lookup_) || HasHit(); }
     bool WaitForDisk(std::int64_t now_us, std::int64_t deadline_us) {
         if (std::holds_alternative<Unprobed>(lookup_)) lookup_ = WaitingForDisk{deadline_us};
-        return now_us < std::get<WaitingForDisk>(lookup_).deadline_us;
+        const auto* wait = std::get_if<WaitingForDisk>(&lookup_);
+        _assert(wait != nullptr, "only a pending peer lookup can wait for Disk");
+        return now_us < wait->deadline_us;
     }
     void Finish() { lookup_ = Done{}; }
     void Offer(PeerHit hit) { lookup_ = std::move(hit); }
     bool HasHit() const { return std::holds_alternative<PeerHit>(lookup_); }
     PeerHit TakeHit() {
-        PeerHit hit = std::move(std::get<PeerHit>(lookup_));
+        auto* offered = std::get_if<PeerHit>(&lookup_);
+        _assert(offered != nullptr, "taking a peer hit requires a live offer");
+        PeerHit hit = std::move(*offered);
         Finish();
         return hit;
     }
     const std::optional<PeerLandingOutcome>& Landing() const { return landing_; }
     const PeerReady* Ready() const { return landing_ ? std::get_if<PeerReady>(&landing_->state) : nullptr; }
     void Land(std::int32_t begin, std::int32_t end, bool has_tail, StorageReadyHold hold, StoragePreparation& storage) {
+        _assert(!Ready(), "a peer landing cannot replace a live Ready hold");
         const auto attempt = landing_ ? PeerReady::Attempt::kRepair : PeerReady::Attempt::kInitial;
-        landing_ = PeerLandingOutcome{begin, end, has_tail, PeerReady{std::move(hold), storage.TakeReady(), attempt}};
+        landing_ =
+            PeerLandingOutcome{begin, end, has_tail, PeerReady{std::move(hold), storage.TakeReadyAndFinish(), attempt}};
     }
-    void Expire() { landing_->state = PeerLandingOutcome::Released::kExpired; }
+    void Expire() {
+        _assert(Ready() != nullptr, "only a live peer Ready hold can expire");
+        landing_->state = PeerLandingOutcome::Released::kExpired;
+    }
     void Clear() {
         if (landing_) landing_->state = PeerLandingOutcome::Released::kCleared;
     }
@@ -155,6 +166,7 @@ public:
         return ready && ready->attempt == PeerReady::Attempt::kInitial;
     }
     void Retry() {
+        _assert(CanRepair(), "only an initial live peer landing can be repaired");
         std::get<PeerReady>(landing_->state).attempt = PeerReady::Attempt::kRepair;
         lookup_ = Unprobed{};
     }
@@ -223,7 +235,11 @@ public:
             state_ = Settled{std::move(hit)};
     }
     bool IsSettled() const { return std::holds_alternative<Settled>(state_); }
-    const Hit& SettledHit() const { return std::get<Settled>(state_).hit; }
+    const Hit& SettledHit() const {
+        const auto* settled = std::get_if<Settled>(&state_);
+        _assert(settled != nullptr, "shared L2 admission requires a settled lookup");
+        return settled->hit;
+    }
 };
 
 // Both limits span chunks, including a suspension between two chunks.

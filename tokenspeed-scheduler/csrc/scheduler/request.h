@@ -113,7 +113,9 @@ public:
         } else if (auto* chunk = GetIf<fsm::Prefilling>()) {
             ++chunk->prefill.pacing.deferred_rounds;
         } else if (auto* suspended = GetIf<fsm::Retracted>()) {
-            ++std::get<fsm::ResumePrefilling>(suspended->shape).pacing.deferred_rounds;
+            if (auto* resuming = std::get_if<fsm::ResumePrefilling>(&suspended->shape)) {
+                ++resuming->pacing.deferred_rounds;
+            }
         }
     }
 

@@ -3327,6 +3327,7 @@ TEST_CASE("RetractionStateFsmTest.ADecodingVictimSuspendsAndResumesDecodingWithT
     }
     const auto* retracted = request.GetIf<fsm::Retracted>();
     REQUIRE(std::holds_alternative<fsm::ResumeDecoding>(retracted->shape));
+    CHECK_NOTHROW(request.NotePrefillDeferred());
     CHECK(retracted->ResumesGeneration());
     {
         INFO("the progress survives");
@@ -3436,6 +3437,7 @@ TEST_CASE("SnapshotRetractEvent.APrefillDoneVictimResumesAsPrefillDone") {
     const auto* retracted = request.GetIf<fsm::Retracted>();
     const auto* shape = std::get_if<fsm::ResumePrefillDone>(&retracted->shape);
     REQUIRE(shape != nullptr);
+    CHECK_NOTHROW(request.NotePrefillDeferred());
     CHECK(shape->window.begin + shape->window.size == 4);
     {
         INFO("every group is imaged");

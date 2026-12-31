@@ -87,8 +87,9 @@ the request from the ticket. The transfer manager owns the Host references.
 A Ready hold does not promise a complete prefix hit.
 
 Peer lookup has an independent wait for Disk credits and can retain an
-offer until a Host landing starts. Only a successful landing takes the
-local Ready hold as its base. Both holds then expire on the peer clock.
+offer until a Host landing starts. A successful landing closes local
+preparation even if Disk has yet to probe or is waiting to retry. It takes
+any local Ready hold as its base. Both holds then expire on the peer clock.
 A failed landing leaves the local hold on the storage clock. If a Device
 dependency disappears, a live landing permits one repair attempt. Starting
 the new lookup returns the base to local preparation. The last successful
@@ -493,7 +494,10 @@ is agreed across the replica and attention-DP ranks. Configure the same budget
 on all cooperating ranks; exhaustion on any member selects isolation for all.
 The budget applies only to healthy completion draining, not the ordinary
 synchronous remote namespace purge RPC. Preflight still refuses Device/PD/tier transfers,
-suspended retraction images and owners outside the storage tickets. The cache
+suspended retraction images and owners outside the storage tickets. Peer
+landings must drain, including completed landings held for admission.
+Each manager allocates its own operation IDs, so the L3 retention check
+counts only request leases issued by the L3 transfer manager. The cache
 owner checks the exact block identities and reference counts, including
 unindexed GET destinations, before changing any index. Requests drop their
 storage leases normally; all old tickets detach. The Host and Device indexes,

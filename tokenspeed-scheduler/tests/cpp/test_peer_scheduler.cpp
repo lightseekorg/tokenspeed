@@ -1517,6 +1517,7 @@ PARAMETERIZED_TEST_CASE(PeerHostLandingTest, ALandingIntoHostIsAdmittedAsAHostHi
     {
         INFO("landed: held for the admission");
         CHECK_FALSE(reader_.StorageProgressPending());
+        CHECK_FALSE(reader_.CanClearCacheRetainingStorage());
     }
     const ExecutionPlan admitted = Plan(reader_);
     {

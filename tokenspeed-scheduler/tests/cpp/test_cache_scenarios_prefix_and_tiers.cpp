@@ -51,6 +51,18 @@ std::pair<bool, std::string> ClearL1CacheWithCapturedLog(Scheduler* scheduler) {
 
 }  // namespace
 
+TEST_CASE("SharedL2Preparation.OnlyTheFinalAnswerCanSupplyAnAdmissionHit") {
+    fsm::SharedL2Preparation lookup;
+    lookup.Ask(/*provisional=*/true);
+    lookup.Answer({.kv_tokens = 4, .prefix_pages = 1});
+    CHECK_THROWS_AS(lookup.SettledHit(), std::runtime_error);
+    lookup.Ask(/*provisional=*/false);
+    CHECK_THROWS_AS(lookup.SettledHit(), std::runtime_error);
+    lookup.Answer({.kv_tokens = 8, .prefix_pages = 2});
+    CHECK(lookup.SettledHit().kv_tokens == 8);
+    CHECK(lookup.SettledHit().prefix_pages == 2);
+}
+
 class SharedL2AdmissionSuite : public SchedulerTestSuite {
 protected:
     SchedulerConfig MakeConfig() override {
@@ -328,6 +340,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<L3LeaseLifetimeSuite>,
         REQUIRE(scheduler_->StorageProgressPending());
     }
     REQUIRE(scheduler_->StorageNonStorageClearable());
+    CHECK(scheduler_->CanClearCacheRetainingStorage());
 
     scheduler_->CancelStorageForClear();
     CHECK_FALSE(scheduler_->StorageCurrentPending());
@@ -344,6 +357,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<L3LeaseLifetimeSuite>,
     Tick(1, /*allow_forward=*/true);
     const auto query = std::get<StorageQueryOperation>(OnlyStorageOp(PlanOnce()));
     REQUIRE(scheduler_->StorageNonStorageClearable());
+    CHECK(scheduler_->CanClearCacheRetainingStorage());
     scheduler_->CancelStorageForClear();
     CHECK(scheduler_->StorageCurrentPending());
     CHECK(scheduler_->GetStorageStats().waiting_requests == 0u);
