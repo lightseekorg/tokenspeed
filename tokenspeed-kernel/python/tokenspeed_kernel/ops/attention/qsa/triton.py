@@ -1828,43 +1828,30 @@ def triton_qsa_block_scores(
     page_size: int,
     queries_per_request: int | None,
     enable_pdl: bool,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Portable QSA block scoring; see ``qsa_block_scores``."""
+    """Score QSA blocks, optionally reusing a contiguous FP32 logits tile."""
 
     rows = query.shape[0]
     num_blocks = page_table.shape[1] * page_size
-    logits = torch.empty((rows, num_blocks), dtype=torch.float32, device=query.device)
-    score_qsa_blocks_into(
-        query,
-        key_cache,
-        page_table,
-        request_indices,
-        complete_blocks,
-        logits,
-        page_size=page_size,
-        queries_per_request=queries_per_request,
-        enable_pdl=enable_pdl,
-    )
-    return logits
-
-
-def score_qsa_blocks_into(
-    query: torch.Tensor,
-    key_cache: torch.Tensor,
-    page_table: torch.Tensor,
-    request_indices: torch.Tensor,
-    complete_blocks: torch.Tensor,
-    logits: torch.Tensor,
-    *,
-    page_size: int,
-    queries_per_request: int | None,
-    enable_pdl: bool,
-) -> None:
-    """Write valid block scores into contiguous FP32 rows of the supplied logits tile."""
-    rows, num_blocks = logits.shape
-    if rows == 0 or num_blocks == 0:
-        return
     use_pdl = _is_nvidia and enable_pdl
+    if out is None:
+        logits = torch.empty(
+            (rows, num_blocks), dtype=torch.float32, device=query.device
+        )
+    elif (
+        out.shape != (rows, num_blocks)
+        or out.dtype != torch.float32
+        or out.device != query.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "QSA scores require a contiguous FP32 output matching the score matrix"
+        )
+    else:
+        logits = out
+    if rows == 0 or num_blocks == 0:
+        return logits
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     block_h = triton.next_power_of_2(query.shape[1])
     if _is_ppu:
@@ -1979,6 +1966,7 @@ def score_qsa_blocks_into(
             break
         constants["LOOP_QUERY_GROUPS"] = True
     kernel[grid](*args, *constants.values())
+    return logits
 
 
 def triton_qsa_block_topk_select(
@@ -2730,6 +2718,8 @@ def triton_qsa_sparse_attention(
     """
 
     del max_seqlen_q, metadata_capacity_rows
+    if _is_ppu and q.dtype is torch.float8_e4m3fn:
+        raise TypeError("Triton QSA sparse attention requires an unquantized query")
     rows, num_heads, head_dim = q.shape
     fp4 = k_cache.dtype == torch.uint8
     if fp4:
@@ -2837,7 +2827,7 @@ register_kernel(
     "qsa_sparse_attention",
     name="triton_qsa_sparse_attention",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=frozenset(
         {
             format_signature(

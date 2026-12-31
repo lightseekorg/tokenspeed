@@ -19,9 +19,8 @@ The SDK provider supports 256-wide heads, 1–32 query heads per KV head,
 and BF16 or FP8 E4M3 caches. It accepts strided KV storage with a contiguous
 head dimension and 16-byte aligned base addresses and outer strides.
 It discards non-positive slots and returns zero for a row with no valid key.
-FP8 caches use scalar descales and unit-scale E4M3 queries. A compatible
-GQA prologue rounds Q through BF16 before storing E4M3, preserving the
-same bytes as a separate reader-side conversion.
+With FP8 caches, the attention kernel converts BF16 queries to E4M3
+at unit scale and uses scalar descales for keys and values.
 
 For small BF16 batches, splitting long sparse rows across more blocks
 increases parallelism. This can change softmax rounding while preserving

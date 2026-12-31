@@ -1226,17 +1226,18 @@ def test_qsa_score_grid_covers_excess_groups(
     )
     lengths = torch.ones_like(owners)
     logits = torch.full((rows, page_size), float("nan"), device=device)
-    qsa_ops.score_qsa_blocks_into(
+    result = qsa_ops.triton_qsa_block_scores(
         query,
         keys,
         table,
         owners,
         lengths,
-        logits,
         page_size=page_size,
         queries_per_request=width,
         enable_pdl=False,
+        out=logits,
     )
+    assert result is logits
     torch.testing.assert_close(
         logits[:, 0], values.float() * heads * dim, rtol=0, atol=0
     )

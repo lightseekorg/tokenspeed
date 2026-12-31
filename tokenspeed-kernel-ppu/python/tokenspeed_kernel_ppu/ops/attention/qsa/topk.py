@@ -269,7 +269,7 @@ def can_use_grouped_scores(
     )
 
 
-def _prefer_prefill_topk(
+def prefer_prefill_topk(
     query: torch.Tensor,
     cols: int,
     queries_per_request: int | None,
@@ -299,46 +299,6 @@ def _prefer_prefill_topk(
     score_fraction = cols / (cols + CANDIDATES)
     effective_scores *= score_fraction * sqrt(queries_per_tile / logits_group)
     return effective_scores > (4 << 20)
-
-
-def auto_prefill_topk(
-    query: torch.Tensor,
-    keys: torch.Tensor,
-    table: torch.Tensor,
-    owners: torch.Tensor,
-    lengths: torch.Tensor,
-    *,
-    page_size: int,
-    block_topk: int,
-    queries_per_request: int | None,
-    max_partial_bytes: int,
-    fits_logits: bool,
-    warming_up: bool,
-) -> bool:
-    """Choose the native prefill path within budget, warming eligible shapes at startup."""
-    cols = table.shape[1] * page_size
-    preferred = _prefer_prefill_topk(
-        query,
-        cols,
-        queries_per_request,
-        table.shape[0],
-        max_partial_bytes=max_partial_bytes,
-        fits_logits=fits_logits,
-    )
-    if not (preferred or warming_up) or not can_use_prefill_topk(
-        query,
-        keys,
-        table,
-        owners,
-        lengths,
-        page_size=page_size,
-        block_topk=block_topk,
-        max_partial_bytes=max_partial_bytes,
-    ):
-        return False
-    # A short, eligible warmup prepares all tiles while still returning its usual path.
-    available = load_prefill_topk(query.device, query.dtype, required=False) is not None
-    return preferred and available
 
 
 @cache

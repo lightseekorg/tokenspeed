@@ -237,70 +237,40 @@ def test_union_large_physical_addresses(pool):
             )
 
 
-def test_sdk_handles_scaled_and_strided_cache():
-    from tokenspeed_kernel.ops.attention.qsa import select_qsa_sparse_attention_kernel
-
-    q = torch.zeros((8, 24, 256), device="cuda", dtype=torch.bfloat16)
-    k = q.new_zeros((256, 2, 256), dtype=torch.float8_e4m3fn)
-    v = k.clone()
-    ids = torch.ones(8, 2051, dtype=torch.int32, device=q.device)
-    for key, value, ks, vs in ((k, v, 0.5, 2.0), (k[::2], v[::2], 1.0, 1.0)):
-        chosen = select_qsa_sparse_attention_kernel(
-            q,
-            key,
-            value,
-            ids,
-            max_seqlen_q=1,
-            k_scale=ks,
-            v_scale=vs,
-            sparse_metadata=None,
-            solution="ppu",
-            override=None,
-        )
-        assert chosen.name == "ppu_flash_attention_qsa_fp8"
-        with pytest.raises(ValueError, match="KV or slot layout"):
-            select_qsa_sparse_attention_kernel(
-                q,
-                key,
-                value,
-                ids,
-                max_seqlen_q=1,
-                k_scale=ks,
-                v_scale=vs,
-                sparse_metadata=None,
-                solution=None,
-                override="ppu_tilelang_sparse_qsa",
-            )
-
-
 @pytest.mark.parametrize(
-    "dtype,query_width,expected",
+    "dtype,query_width,stride,scales,expected",
     [
-        (torch.float8_e4m3fn, 1, "ppu_tilelang_sparse_qsa"),
-        (torch.float8_e4m3fn, None, "ppu_flash_attention_qsa_fp8"),
-        (torch.float8_e4m3fn, 4, "ppu_flash_attention_qsa_fp8"),
-        (torch.bfloat16, 1, "ppu_flash_attention_qsa_bf16"),
+        (torch.float8_e4m3fn, 1, 1, (None, None), "ppu_tilelang_sparse_qsa"),
+        (torch.float8_e4m3fn, None, 1, (None, None), "ppu_flash_attention_qsa_fp8"),
+        (torch.float8_e4m3fn, 4, 1, (None, None), "ppu_flash_attention_qsa_fp8"),
+        (torch.bfloat16, 1, 1, (None, None), "ppu_flash_attention_qsa_bf16"),
+        (torch.float8_e4m3fn, 1, 1, (0.5, 2.0), "ppu_flash_attention_qsa_fp8"),
+        (torch.float8_e4m3fn, 1, 2, (1.0, 1.0), "ppu_flash_attention_qsa_fp8"),
     ],
 )
-def test_default_with_physical_slots_only(dtype, query_width, expected):
+def test_physical_slot_dispatch(dtype, query_width, stride, scales, expected):
     from tokenspeed_kernel.ops.attention.qsa import select_qsa_sparse_attention_kernel
 
     q = torch.empty((8, 24, 256), device="cuda", dtype=torch.bfloat16)
-    k = q.new_empty((64, 2, 256), dtype=dtype)
-    slots = q.new_empty((8, 2051), dtype=torch.int32)
-    selected = select_qsa_sparse_attention_kernel(
+    k = q.new_empty((256, 2, 256), dtype=dtype)
+    select = partial(
+        select_qsa_sparse_attention_kernel,
         q,
-        k,
-        k,
-        slots,
+        k[::stride],
+        k[::stride],
+        q.new_empty((8, 2051), dtype=torch.int32),
         max_seqlen_q=query_width,
-        k_scale=None,
-        v_scale=None,
+        k_scale=scales[0],
+        v_scale=scales[1],
         sparse_metadata=None,
-        solution=None,
-        override=None,
     )
-    assert selected.name == expected
+    unsupported = stride != 1 or scales[0] not in (None, 1.0)
+    assert (
+        select(solution="ppu" if unsupported else None, override=None).name == expected
+    )
+    if unsupported:
+        with pytest.raises(ValueError, match="KV or slot layout"):
+            select(solution=None, override="ppu_tilelang_sparse_qsa")
 
 
 @pytest.mark.parametrize("page_size", [16, 6])
