@@ -4325,20 +4325,10 @@ class ServerArgs:
             )
         if self.dp_sampling:
             from tokenspeed.runtime.sampling.registry import (
-                BUILTIN_SAMPLING_BACKENDS,
-                resolve_sampling_backend_class,
+                sampling_backend_supports_dp_verify,
             )
 
-            supports_dp_verify = (
-                False
-                if self.sampling_backend in BUILTIN_SAMPLING_BACKENDS
-                else bool(
-                    resolve_sampling_backend_class(
-                        self.sampling_backend
-                    )._SUPPORTS_DP_VERIFY
-                )
-            )
-            if not supports_dp_verify:
+            if not sampling_backend_supports_dp_verify(self.sampling_backend):
                 raise ValueError(
                     f"--dp-sampling is not supported by sampling backend "
                     f"{self.sampling_backend!r}: no built-in sampling backend "

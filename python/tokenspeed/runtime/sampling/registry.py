@@ -34,24 +34,57 @@ if TYPE_CHECKING:
 
 
 DEFAULT_SAMPLING_BACKEND = "deepinfer"
-BUILTIN_SAMPLING_BACKENDS = frozenset({"deepinfer", "greedy", "sonic", "triton"})
-_BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
-    name: ImportRef(f"tokenspeed.runtime.sampling.backends.{name}", cls)
-    for name, cls in (
-        ("deepinfer", "DeepInferSamplingBackend"),
-        ("greedy", "GreedySamplingBackend"),
-        ("triton", "TritonSamplingBackend"),
-    )
+_BUILTIN_BACKEND_SPECS: dict[str, tuple[str, str]] = {
+    "deepinfer": (
+        "tokenspeed.runtime.sampling.backends.deepinfer",
+        "DeepInferSamplingBackend",
+    ),
+    "greedy": (
+        "tokenspeed.runtime.sampling.backends.greedy",
+        "GreedySamplingBackend",
+    ),
+    "sonic": (
+        "tokenspeed.runtime.sampling.backends.sonic",
+        "SonicSamplingBackend",
+    ),
+    "triton": (
+        "tokenspeed.runtime.sampling.backends.triton",
+        "TritonSamplingBackend",
+    ),
 }
-if current_platform().is_nvidia:
-    _BACKEND_REGISTRY["sonic"] = ImportRef(
-        "tokenspeed.runtime.sampling.backends.sonic", "SonicSamplingBackend"
-    )
+BUILTIN_SAMPLING_BACKENDS = frozenset(_BUILTIN_BACKEND_SPECS)
+_BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
+    name: ImportRef(*spec)
+    for name, spec in _BUILTIN_BACKEND_SPECS.items()
+    if name != "sonic" or current_platform().is_nvidia
+}
 
 
 def resolve_sampling_backend_name(name: str | None) -> str:
     """Resolve an optional sampling backend name using the default."""
     return DEFAULT_SAMPLING_BACKEND if name is None else name
+
+
+def sampling_backend_supports_dp_verify(name: str | None) -> bool:
+    """Whether the resolved sampling backend supports Batch-DP verification.
+
+    Returns False for unmodified built-in backends without importing device
+    modules, while checking ``_SUPPORTS_DP_VERIFY`` for plugin backends and
+    overridden built-in names.
+    """
+    resolved_name = resolve_sampling_backend_name(name)
+    entry = _BACKEND_REGISTRY.get(resolved_name)
+    expected = _BUILTIN_BACKEND_SPECS.get(resolved_name)
+    if expected is not None and (
+        entry is None
+        or (isinstance(entry, ImportRef) and (entry.module, entry.qualname) == expected)
+        or (
+            isinstance(entry, type)
+            and (entry.__module__, entry.__qualname__) == expected
+        )
+    ):
+        return False
+    return bool(resolve_sampling_backend_class(resolved_name)._SUPPORTS_DP_VERIFY)
 
 
 def validate_sampling_backend_name(name: str | None) -> None:

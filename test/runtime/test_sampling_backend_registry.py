@@ -80,20 +80,21 @@ def test_dp_sampling_rejects_builtin_backends(backend):
         )
 
 
+@pytest.mark.parametrize("name", ["test_dp_plugin", "triton", "deepinfer"])
 @pytest.mark.parametrize("supports_dp", [False, True])
-def test_dp_sampling_honors_plugin_backend_capability(monkeypatch, supports_dp):
+def test_dp_sampling_honors_plugin_backend_capability(monkeypatch, name, supports_dp):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
     class _PluginBackend(SamplingBackend):
         _SUPPORTS_DP_VERIFY = supports_dp
 
-    monkeypatch.setitem(registry._BACKEND_REGISTRY, "test_dp_plugin", _PluginBackend)
+    monkeypatch.setitem(registry._BACKEND_REGISTRY, name, _PluginBackend)
     if supports_dp:
         args = ServerArgs(
             model="unused",
             world_size=2,
-            sampling_backend="test_dp_plugin",
+            sampling_backend=name,
             dp_sampling=True,
         )
         assert args.dp_sampling
@@ -102,7 +103,7 @@ def test_dp_sampling_honors_plugin_backend_capability(monkeypatch, supports_dp):
             ServerArgs(
                 model="unused",
                 world_size=2,
-                sampling_backend="test_dp_plugin",
+                sampling_backend=name,
                 dp_sampling=True,
             )
 

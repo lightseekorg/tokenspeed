@@ -3129,6 +3129,7 @@ def test_prefill_first_block_survives_pd(monkeypatch, sampling_backend):
     _check_markov_verification(verifier, dest, slots[:1], candidates, adaptive=False)
 
     if sampling_backend == "deepinfer":
+        assert source.validate_local_drafts
         # An ordinary local round has no explicit handoff ID. Its independent
         # draw record and selected probability must still be checked.
         for corrupt in ("id", "mass"):

@@ -54,6 +54,8 @@ def make_v41_drafter(adapter, sampler: SamplingBackend, saver: TorchMemorySaverA
         if isinstance(sampler, GreedySamplingBackend):
             states.init_point_proposals(width)
         else:
+            states.validate_remote_draft = sampler.validate_remote_draft
+            states.validate_local_drafts = sampler.validates_local_drafts
             states.init_draft_probs(
                 spec_num_tokens=width, reject_threshold=DRAFT_REJECT_THRESHOLD
             )
