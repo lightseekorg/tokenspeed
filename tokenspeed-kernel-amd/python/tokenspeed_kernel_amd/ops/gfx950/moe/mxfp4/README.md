@@ -48,6 +48,9 @@ unused slots at the end of a 32-route group. The host therefore launches
 per group. Each workgroup handles one tile or exits if its group is past
 the actual count. No count needs to be copied back to the host.
 
+For EP4 route tiles at 129-256 rows, stage 1 uses ordinary gate and up
+weight loads for experts spanning multiple groups and streams the rest.
+
 `fused/tuning.py:_ROUTE_TILE_CONFIGS` sets which shapes and rows take this path
 and each GEMM's tile widths, waves, and how many K tiles' loads it keeps in
 flight ahead of the MFMA (`PREFETCH_TILES`); the direct decode stage 1 takes
