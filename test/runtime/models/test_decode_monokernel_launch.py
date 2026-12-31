@@ -73,6 +73,18 @@ def test_a_stuck_record_dir_off_tmpfs_fails(checkpoints) -> None:
         server_args(checkpoints["other"], monokernel_stuck_record_dir=disk_dir)
 
 
+def test_glm5_refuses_a_stuck_record_dir(tmp_path) -> None:
+    """Its launches write no stuck-poll records."""
+    if server_args_module._filesystem_type("/dev/shm") != "tmpfs":
+        pytest.skip("no tmpfs at /dev/shm here")
+    config = {"architectures": ["GlmMoeDsaForCausalLM"], "model_type": "glm_moe_dsa"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="GLM-5.3 launches write no stuck-poll"):
+        server_args(
+            tmp_path, decode_monokernel=True, monokernel_stuck_record_dir="/dev/shm/x"
+        )
+
+
 @pytest.mark.parametrize("switch", [False, True])
 def test_the_switch_reaches_the_model_config(tmp_path, switch) -> None:
     """A Qwen4-Exp model builds its monokernel layers when its text config

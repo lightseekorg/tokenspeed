@@ -1620,6 +1620,14 @@ class ServerArgs:
             refusal = decode_monokernel_refusal(architectures)
             if refusal is not None:
                 raise ValueError(refusal)
+            if (
+                self.monokernel_stuck_record_dir is not None
+                and "GlmMoeDsaForCausalLM" in architectures
+            ):
+                raise ValueError(
+                    "--monokernel-stuck-record-dir: the GLM-5.3 launches write no "
+                    "stuck-poll records; serve this checkpoint without it"
+                )
         if architectures is not None:
             for flag, value, served in self._draft_quantization_options():
                 if value == "none":
@@ -6167,7 +6175,8 @@ class ServerArgs:
                 "waited for there before the launch traps, so the record "
                 "outlives the process; a run without a stuck poll removes the "
                 "files at exit. Without it the records stay in pinned memory "
-                "and are logged when the failure reaches Python."
+                "and are logged when the failure reaches Python. GLM-5.3's "
+                "launches write no records, so its startup refuses the option."
             ),
         )
         parser.add_argument(

@@ -384,6 +384,12 @@ class Glm5Monokernel:
                     f"--decode-monokernel needs --{flag.replace('_', '-')} {want}: a "
                     "launch adds and rounds a layer boundary in one order"
                 )
+        if global_server_args_dict["batch_invariant_collectives"]:
+            raise ValueError(
+                "--decode-monokernel cannot serve GLM-5.3 with "
+                "--batch-invariant-collectives: a step that launches sums the ranks "
+                "in another way than a larger step"
+            )
         self.config = config
         self.layers = layers
         self.attention_layers = attention_layers
@@ -466,14 +472,28 @@ class Glm5Monokernel:
 
         Raises:
             ValueError: A layer cannot be packed (the error names every such
-                layer with its reasons), or no part launches in a decode step of
-                whole requests.
+                layer with its reasons), no part launches in a decode step of
+                whole requests, no layer reuses a selection, or the latent cache
+                is not FP8.
         """
         if global_server_args_dict["disaggregation_mode"] == "prefill":
             # The warm-up steps of the decode graphs compile the launches, and a
             # prefill worker records none.
             logger.info("Decode monokernel: no GLM-5.3 launch on a prefill worker")
             return
+        if not self.attention_layers:
+            raise ValueError(
+                "--decode-monokernel launches the attention of the GLM-5.3 layers "
+                "that reuse an earlier layer's token selection, and this "
+                "checkpoint has none; serve it without --decode-monokernel"
+            )
+        # The loader resolved "auto" from the checkpoint before this.
+        dtype = global_server_args_dict["kv_cache_dtype"]
+        if dtype not in ("fp8", "fp8_e4m3"):
+            raise ValueError(
+                "--decode-monokernel needs --kv-cache-dtype fp8 for GLM-5.3: an "
+                f"attention launch writes and reads an FP8 latent cache, got {dtype}"
+            )
         requests = graph_requests()
         rows = self.served_rows("attention", requests)
         if not rows:

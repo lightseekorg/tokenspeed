@@ -56,11 +56,11 @@ from tokenspeed.runtime.models.glm5_monokernel import (  # noqa: E402
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
 
-def _seam(mapping: Mapping) -> Glm5Monokernel:
+def _seam(mapping: Mapping, attention_layers: tuple[int, ...] = (0,)) -> Glm5Monokernel:
     return Glm5Monokernel(
         None,
         {0: None},
-        attention_layers=(0,),
+        attention_layers=attention_layers,
         mapping=mapping,
         tokens_per_request=6,
     )
@@ -197,10 +197,32 @@ def test_layouts_without_one_whole_row_group_are_refused() -> None:
 def test_ranks_without_a_launch_are_refused(monkeypatch) -> None:
     monkeypatch.setattr(glm5_monokernel, "glm5_launch_rows", lambda part, **_: ())
     monkeypatch.setitem(global_server_args_dict, "enforce_eager", True)
+    monkeypatch.setitem(global_server_args_dict, "kv_cache_dtype", "fp8_e4m3")
     mapping = Mapping(
         rank=0, world_size=4, attn_tp_size=4, moe_tp_size=4, moe_ep_size=1
     )
     with pytest.raises(ValueError, match="no GLM-5.3 launch on 4 ranks"):
+        _seam(mapping).pack()
+
+
+def test_a_model_without_a_shared_selection_is_refused(monkeypatch) -> None:
+    """Every layer selects its own slots, so no attention would launch."""
+    monkeypatch.setitem(global_server_args_dict, "kv_cache_dtype", "fp8_e4m3")
+    mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8, moe_ep_size=1
+    )
+    with pytest.raises(ValueError, match="without --decode-monokernel"):
+        _seam(mapping, attention_layers=()).pack()
+
+
+@pytest.mark.parametrize("dtype", ["auto", "bfloat16", "mxfp8"])
+def test_a_latent_cache_that_is_not_plain_fp8_is_refused(monkeypatch, dtype) -> None:
+    """At the start, not in the first decode step."""
+    monkeypatch.setitem(global_server_args_dict, "kv_cache_dtype", dtype)
+    mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8, moe_ep_size=1
+    )
+    with pytest.raises(ValueError, match=f"--kv-cache-dtype fp8 .* got {dtype}"):
         _seam(mapping).pack()
 
 
@@ -215,7 +237,12 @@ def test_a_prefill_worker_launches_nothing(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "flag, value", [("layer_boundary_norm", "unfused"), ("moe_combine_order", "slot")]
+    "flag, value",
+    [
+        ("layer_boundary_norm", "unfused"),
+        ("moe_combine_order", "slot"),
+        ("batch_invariant_collectives", True),
+    ],
 )
 def test_the_trainers_operation_orders_are_refused(monkeypatch, flag, value) -> None:
     monkeypatch.setitem(global_server_args_dict, flag, value)
