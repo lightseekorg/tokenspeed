@@ -23,6 +23,7 @@ on top of the size its creator planned."""
 
 import pytest
 import torch
+import torch.distributed as dist
 
 # The Iris heap ships only with AMD's communication stack.
 pytest.importorskip("iris")
@@ -44,6 +45,8 @@ def created_sizes(monkeypatch) -> list[int]:
         return object()
 
     monkeypatch.setattr(_iris, "_reserved", {})
+    monkeypatch.setattr(_iris, "_leading", {})
+    monkeypatch.setattr(_iris, "_leading_buffers", {})
     monkeypatch.setattr(_iris, "_context", None)
     monkeypatch.setattr(_iris, "_heap_size", None)
     monkeypatch.setattr(_iris, "_spans_hosts", False)
@@ -79,6 +82,99 @@ def test_a_live_heap_takes_no_reservation() -> None:
     _iris.get_or_create_context(heap_size=300 * MiB)
     with pytest.raises(RuntimeError, match="late_owner reserved 1048576 bytes"):
         _iris.reserve_heap("late_owner", 1 * MiB)
+
+
+class _Heap:
+    """Records the heap's size and the bytes of each allocation in it. The
+    heap of rank ``r`` begins at ``bases[r]``; this process is rank 1."""
+
+    bases: list[int]
+
+    def __init__(self, heap_size, device, **options):
+        self.size = heap_size
+        self.allocated: list[int] = []
+
+    def get_rank(self) -> int:
+        return 1
+
+    def get_num_ranks(self) -> int:
+        return len(self.bases)
+
+    def get_heap_bases(self) -> torch.Tensor:
+        return torch.tensor(self.bases)
+
+    def empty(self, shape, dtype) -> torch.Tensor:
+        self.allocated.append(_iris.allocation_bytes(tuple(shape), dtype))
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    def zeros(self, shape, dtype) -> torch.Tensor:
+        self.allocated.append(_iris.allocation_bytes(tuple(shape), dtype))
+        return torch.zeros(shape, dtype=dtype)
+
+
+def _world_of_two(monkeypatch, bases: list[int]) -> dist.Store:
+    """Make this process rank 1 of two, whose heaps begin at ``bases``, with
+    rank 0's gap already in the returned store."""
+    store = dist.HashStore()
+    gap = -bases[0] % _iris.LEADING_BOUNDARY
+    store.set("tokenspeed_iris_leading_gap/0", str(gap))
+    monkeypatch.setattr(dist.distributed_c10d, "_get_default_store", lambda: store)
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(_Heap, "bases", bases, raising=False)
+    monkeypatch.setattr(_iris.iris, "iris", _Heap)
+    return store
+
+
+@pytest.mark.parametrize(
+    ("bases", "gap"),
+    [
+        ([64 * MiB, 64 * MiB], 0),
+        ([(64 + 10) * MiB, (640 + 10) * MiB], 54 * MiB),
+        ([(64 + 10) * MiB, (64 + 12) * MiB], 0),
+        ([(64 + 10) * MiB, 64 * MiB], 0),
+    ],
+    ids=["at-the-boundary", "equal-starts", "unequal-starts", "one-at-the-boundary"],
+)
+def test_leading_buffers_lie_at_a_boundary_on_every_rank(
+    monkeypatch, bases, gap
+) -> None:
+    """Creating the heap allocates the leading buffer before its creator can,
+    behind one gap for all ranks: peers use equal heap offsets, so ranks whose
+    heaps begin at different places leave none. The reservation covers both."""
+    store = _world_of_two(monkeypatch, bases)
+    _iris.reserve_heap("collectives", 40 * MiB)
+    _iris.reserve_leading_buffer("scratch", (130,), torch.int64)
+    heap = _iris.get_or_create_context(heap_size=300 * MiB)
+    own = -bases[1] % _iris.LEADING_BOUNDARY
+    assert int(store.get("tokenspeed_iris_leading_gap/1")) == own
+    assert heap.allocated == ([gap] if gap else []) + [2048]
+    assert heap.size == (340 + 64) * MiB + 2048
+    # A later caller of the live heap allocates neither again.
+    before = list(heap.allocated)
+    assert _iris.get_or_create_context(heap_size=300 * MiB) is heap
+    assert heap.allocated == before
+
+
+def test_a_leading_buffer_is_taken_once(monkeypatch) -> None:
+    _world_of_two(monkeypatch, [0, 0])
+    _iris.reserve_leading_buffer("scratch", (130,), torch.int64)
+    with pytest.raises(RuntimeError, match="no leading buffer for scratch"):
+        _iris.take_leading_buffer("scratch")
+    _iris.get_or_create_context(heap_size=300 * MiB)
+    assert _iris.take_leading_buffer("scratch").shape == (130,)
+    with pytest.raises(RuntimeError, match="no leading buffer for scratch"):
+        _iris.take_leading_buffer("scratch")
+    with pytest.raises(RuntimeError, match="after it was created"):
+        _iris.reserve_leading_buffer("late", (1,), torch.int64)
+
+
+def test_a_heap_without_leading_buffers_has_no_gap(monkeypatch) -> None:
+    _world_of_two(monkeypatch, [10 * MiB, 10 * MiB])
+    _iris.reserve_heap("collectives", 40 * MiB)
+    heap = _iris.get_or_create_context(heap_size=300 * MiB)
+    assert heap.allocated == []
+    assert heap.size == 340 * MiB
 
 
 def test_only_the_preparation_creates_the_heap(created_sizes) -> None:

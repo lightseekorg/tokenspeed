@@ -213,7 +213,10 @@ pairs in all of them or plain words in all of them, since two plain words can
 have the bits of a pair. A plan can declare which regions hold plain words
 (`Plan.words`); a kernel that uses a region in the other format then does not
 compile. All layers share the scratch buffer, and nothing
-clears it but the stages that zero zero-sentinel words (below).
+clears it but the stages that zero zero-sentinel words (below). The time of a
+launch depends on where the scratch lies in the address space. Muse Spark
+therefore takes it as the first buffer of the Iris heap, behind a gap that puts
+it at a fixed place within 64 MiB (`reserve_iris_leading_buffer`).
 
 A captured block draft can combine its length broadcast and KV slot
 lookup with input preparation. The attention leaf must expose every
