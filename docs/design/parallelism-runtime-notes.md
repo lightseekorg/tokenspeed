@@ -181,10 +181,9 @@ rank's heads of every row. The core then reads each selected KV row once for
 all heads instead of once per rank. The bitwise numerics envelopes keep the
 head shard.
 
-On gfx950 the cutoff counts tiles of 16 heads. The split starts at 3072 rows if
-it at least halves them, as for 64 heads at TP8 (8 tiles to 4). For 96 heads (8
-to 6) it starts at 4096. The core reads the selection once per tile, except that
-a 64-head BF16 prefill shares one read across all heads.
+On gfx950 the split starts at 3072 rows if it at least halves the 16-head tiles,
+else at 4096. The rule separates two cases measured at TP8: 64 heads (8 tiles to
+4) gain at 3072 rows, 96 heads (8 to 6) lose there on a fresh prompt.
 
 On gfx950 the same split also runs under KV parallelism with BF16 KV, where the
 prefill gathers the whole history on every rank first.

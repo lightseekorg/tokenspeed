@@ -495,9 +495,10 @@ class DSABackend(PagedAttentionBackend):
         self._row_shard_prefill = (
             row_shard and len(self.kvp_group) == 1 and platform.is_nvidia
         )
-        # Estimate the gfx950 core's reads as one per tile of 16 heads; a 64-head
-        # BF16 prefill shares one read across all heads. This checks the core's
-        # geometry; configure_runtime asks the registry for the core.
+        # On gfx950 the split pays from 3072 rows when it at least halves the
+        # 16-head tiles. Measured at TP8: 64 heads (8 tiles to 4) gain there, 96
+        # heads (8 to 6) lose on a fresh prompt. This checks the core's geometry;
+        # configure_runtime asks the registry for the core.
         split_tiles = math.ceil(self.num_attention_heads / 16)
         local_tiles = spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
         self._gfx950_row_shard = (
