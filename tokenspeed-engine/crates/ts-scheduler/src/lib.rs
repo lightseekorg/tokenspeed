@@ -1142,7 +1142,6 @@ mod ffi {
         fn plan_forward_batches(plan: &ExecutionPlan) -> Vec<ForwardBatchView>;
         fn plan_completed_prompts(plan: &ExecutionPlan) -> Vec<String>;
         fn plan_needs_device(plan: &ExecutionPlan) -> bool;
-        fn plan_has_decode_override(plan: &ExecutionPlan) -> bool;
         fn plan_has_pages_to_copy(plan: &ExecutionPlan) -> bool;
         fn plan_remote_decode(plan: &ExecutionPlan) -> Vec<ForwardBatchView>;
         fn plan_remote_prefill(plan: &ExecutionPlan) -> Vec<ForwardBatchView>;
@@ -2068,11 +2067,6 @@ impl ExecutionPlan {
     /// the pool client's, not the data plane's.
     pub fn needs_device(&self) -> bool {
         ffi::plan_needs_device(&self.0)
-    }
-
-    /// Whether a local decode row has a scheduler-provided input token.
-    pub fn has_decode_override(&self) -> bool {
-        ffi::plan_has_decode_override(&self.0)
     }
 
     /// Whether the plan includes any Device-to-Device block copies

@@ -2680,13 +2680,6 @@ the preceding round's releases, even when its inputs arrived earlier.
 Device pins, cache clear and drain wait until every member has completed
 the latest issued fence.
 
-### Decode input overrides in attention DP
-
-The round all-gather carries one bit indicating whether a local forward has
-any scheduler-supplied decode IDs. The control plane sends the group-wide OR
-to active and idle forwards, including frozen ranks. This keeps graph padding
-consistent across a restore without adding a collective on the forward thread.
-
 ### Peer progress during attention-DP control agreement
 
 A versioned peer can borrow the scheduler during the round-head control

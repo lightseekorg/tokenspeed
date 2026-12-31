@@ -1098,11 +1098,7 @@ class HostDataPlane:
     def execute(
         self,
         plan,
-        dp: (
-            tuple[list[int], list[int], list[int], list[int], bool]
-            | tuple[list[int], list[int], list[int], list[int], bool, bool]
-            | None
-        ),
+        dp: tuple[list[int], list[int], list[int], list[int], bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
         logprobs: (
@@ -1121,8 +1117,7 @@ class HostDataPlane:
             plan: The round's plan.
             dp: With attention DP, every rank's batch: tokens, requests and
                 prefill rows each, ranks scoring prompts, and whether this rank
-                runs an idle forward in place of its batch. The last flag says
-                whether any rank has a decode override. None without attention DP.
+                runs an idle forward in place of its batch. None without attention DP.
             ngram: Engram's input windows and positions for the batch, None
                 for a model without Engram.
             grammar_advance: With a grammar row in the batch, whether each
@@ -1141,16 +1136,13 @@ class HostDataPlane:
         dp_metadata = None
         idle_forward = False
         if dp is not None:
-            num_tokens, batch_sizes, dp_num_extends, prompt_ranks, idle_forward = dp[:5]
+            num_tokens, batch_sizes, dp_num_extends, prompt_ranks, idle_forward = dp
             dp_metadata = DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=dp_num_extends,
                 prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=idle_forward,
-                # Older hosts lack the shared vote. Only graphs with embedded
-                # refresh require it.
-                has_decode_override=dp[5] if len(dp) == 6 else True,
             )
         forward_ops = plan.forward
         planned = None
@@ -1470,15 +1462,11 @@ class HostDataPlane:
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
     def idle_forward(
-        self,
-        dp: (
-            tuple[list[int], list[int], list[int], list[int]]
-            | tuple[list[int], list[int], list[int], list[int], bool]
-        ),
+        self, dp: tuple[list[int], list[int], list[int], list[int]]
     ) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
         prefill rows, plus the ranks scoring prompts."""
-        num_tokens, batch_sizes, num_extends, prompt_ranks = dp[:4]
+        num_tokens, batch_sizes, num_extends, prompt_ranks = dp
         self._device.run_idle_forward(
             DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
@@ -1486,7 +1474,6 @@ class HostDataPlane:
                 global_num_extends=num_extends,
                 prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=True,
-                has_decode_override=dp[4] if len(dp) == 5 else True,
             )
         )
 

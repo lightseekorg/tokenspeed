@@ -104,27 +104,33 @@ def _context(
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_restored_decode_forces_eager_on_live_and_idle_peers(local):
+def test_explicit_decode_tokens_keep_graph_replay_on_live_and_idle_peers(local):
+    """Disaggregated first decodes and restored requests stay on graph replay
+    across active and idle DP peers when in-graph decode refresh is enabled."""
     from tokenspeed.runtime.execution.types import DpForwardMetadata
 
     runner = _runner(local=local, capture_bs=[1, 2, 4, 8])
     runner.in_graph_decode_refresh_enabled = True
     sizes = [5, 3, 2, 0]
-    for rank, bs in enumerate(sizes):
+    expected_padded = [8, 4, 2, 1] if local else [8, 8, 8, 8]
+    for rank, (bs, expected) in enumerate(zip(sizes, expected_padded, strict=True)):
         metadata = DpForwardMetadata.from_ranks(
             global_num_tokens=sizes,
             global_batch_size=sizes,
             global_num_extends=[0] * 4,
             need_idle_forward=bs == 0,
             prompt_logprob_ranks=frozenset(),
-            has_decode_override=True,
         )
         ctx = _context(bs, sizes)
         if rank == 2:
             ctx.decode_input_ids = [42, -1]
         ctx.apply_dp_metadata(metadata, required=True)
-        assert not runner.can_run(bs, ctx)
-        assert runner.decode_padded_bs(bs, metadata) == bs
+        assert runner.can_run(bs, ctx)
+        assert runner.padded_bs(bs, ctx) == expected
+        if bs > 0:
+            assert runner.decode_padded_bs(bs, metadata) == expected
+        else:
+            assert runner.decode_padded_bs(bs, metadata) == 0
 
 
 def test_global_graph_padding_uses_max_dp_batch_for_every_rank():

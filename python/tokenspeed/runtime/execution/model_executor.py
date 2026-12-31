@@ -3432,7 +3432,6 @@ class ModelExecutor:
                 global_num_decodes=dp_metadata.global_num_decodes,
                 prompt_logprob_ranks=dp_metadata.prompt_logprob_ranks,
                 all_decode_or_idle=dp_metadata.all_decode_or_idle,
-                has_decode_override=dp_metadata.has_decode_override,
             )
             sampling_info = SamplingBatchInfo(
                 req_pool_indices=self.input_buffers.req_pool_indices_buf[:0],
@@ -4073,7 +4072,6 @@ class ModelExecutor:
                     in_graph_decode_refresh = (
                         self._in_graph_decode_refresh_enabled
                         and all_slot_tables
-                        and not has_decode_override
                         and input_lengths[0] == self.config.output_length
                     )
                     if exec_slots is not None and not has_decode_override:

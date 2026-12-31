@@ -1041,19 +1041,6 @@ bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
     return false;
 }
 
-bool plan_has_decode_override(const tokenspeed::ExecutionPlan& plan) {
-    for (const auto& operation : plan.Operations()) {
-        if (const auto* batch = std::get_if<tokenspeed::ForwardBatch>(&operation)) {
-            for (const auto token : batch->decode_input_ids) {
-                if (token != -1) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
 bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan) {
     for (const auto& [group_id, pairs] : plan.pages_to_copy) {
         if (!pairs.empty()) {

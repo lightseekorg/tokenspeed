@@ -254,9 +254,6 @@ class ForwardContext:
     # Dummy prefill histories warm up kernels needed by later graph replays.
     is_prefill_graph_dummy: bool = False
 
-    # Shared attention-DP vote, including peers with explicit input IDs.
-    has_decode_override: bool = False
-
     def apply_dp_metadata(
         self, metadata: DpForwardMetadata | None, *, required: bool
     ) -> None:
@@ -274,7 +271,6 @@ class ForwardContext:
         self.prompt_logprob_ranks = metadata.prompt_logprob_ranks
         self.all_decode_or_idle = metadata.all_decode_or_idle
         self.all_extend = metadata.all_extend
-        self.has_decode_override = metadata.has_decode_override
 
 
 @contextmanager

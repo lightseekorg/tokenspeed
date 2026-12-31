@@ -534,8 +534,6 @@ pub struct DpRound {
     /// This rank has no batch while another has: it runs an idle forward so
     /// the model's collectives see every rank.
     pub idle_forward: bool,
-    /// A peer or this rank must consume an explicit decode token.
-    pub has_decode_override: bool,
 }
 
 /// The ranks a loop agrees with every round.
@@ -1448,7 +1446,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 )?;
             }
             let mut forwarded = false;
-            if let Some(dp) = self.dp_round(None, false, false, &mut stop, true)? {
+            if let Some(dp) = self.dp_round(None, false, &mut stop, true)? {
                 if dp.idle_forward && memory_resident {
                     let data_plane = &mut self.data_plane;
                     ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.idle_forward(&dp))?;
@@ -1897,14 +1895,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .as_ref()
             .map(|batch| self.outputs.logprob_plan(batch));
         let has_prompt_rows = logprobs.as_ref().is_some_and(|plan| plan.input.is_some());
-        let has_decode_override = self.ranks.dp.is_some() && plan.has_decode_override();
-        let dp = self.dp_round(
-            forward.as_ref(),
-            has_prompt_rows,
-            has_decode_override,
-            stop,
-            dp_unlock,
-        )?;
+        let dp = self.dp_round(forward.as_ref(), has_prompt_rows, stop, dp_unlock)?;
         if dp.as_ref().is_some_and(|dp| dp.idle_forward) {
             // Padding for a peer is not a local request batch.
             forward = None;
@@ -4753,7 +4744,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         &mut self,
         forward: Option<&ForwardBatchView>,
         has_prompt_rows: bool,
-        has_decode_override: bool,
         stop: &mut bool,
         allow_unlock: bool,
     ) -> Result<Option<DpRound>, LoopError> {
@@ -4798,7 +4788,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(wants_prefill),
             i64::from(has_decode_work),
             i64::from(has_prompt_rows),
-            i64::from(has_decode_override),
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -4837,7 +4826,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .filter_map(|(&rank, row)| (row[6] != 0).then_some(rank))
                 .collect(),
             idle_forward: num_tokens == 0 && any_work,
-            has_decode_override: rows.iter().any(|row| row[7] != 0),
         }))
     }
 

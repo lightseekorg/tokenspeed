@@ -1324,7 +1324,6 @@ fn run(
                     dp.num_extends,
                     dp.prompt_logprob_ranks,
                     dp.idle_forward,
-                    dp.has_decode_override,
                 )
             });
             let history = history.map(|seeds| (seeds.slots, seeds.prefix_lengths, seeds.tokens));
@@ -1420,7 +1419,6 @@ fn run(
                         dp.batch_sizes,
                         dp.num_extends,
                         dp.prompt_logprob_ranks,
-                        dp.has_decode_override,
                     ),),
                 )
                 .map(drop)

@@ -144,12 +144,15 @@ request-token history, eager grammar, or `TOKENSPEED_VALIDATE_PAGE_IDS`:
   contiguous buffer comparison returning a cached `MappingProxyType`,
   composites (`HybridLinearAttnBackend`, `Qwen4ExpBackend`) cache their merged
   view by child identity, and the executor reuses the validated all-slot
-  `BatchBlockTables` view. Any step that cannot run in-graph refresh (such as a
-  `decode_input_ids` handoff override or a dense fallback group) runs eager
-  decode with pre-forward refresh so a captured in-graph-refresh graph never
-  reads stale control state. Attention DP shares the presence of explicit
-  decode IDs in the existing round all-gather. When a graph embeds refresh,
-  every rank including idle peers then selects eager execution before padding.
+  `BatchBlockTables` view. Steps with explicit `decode_input_ids` (such as a
+  disaggregated first decode or a restored request after retraction) skip
+  steady-state no-op elision so `_prepare_decode_handoff` writes the explicit
+  token into `future_input_map` before replay, while staying eligible for
+  in-graph refresh and CUDA graph replay across active and idle DP peers
+  because the captured `gather_decode_input_ids` reads from
+  `future_input_map`. Any step that cannot run in-graph refresh (such as a
+  dense fallback group) runs eager decode with pre-forward refresh so a
+  captured in-graph-refresh graph never reads stale control state.
   The QSA host refresh uses the current incremental page counts when the
   shared slot-table view carries no spans.
 * For composite verified-state commits (`Qwen4ExpBackend`),
