@@ -101,9 +101,12 @@ probability materialization when rows use finite small Top-K
   logit when `greedy_raw_logit_argmax=True` to match deferred large-vocabulary
   verification or FP32 probabilities otherwise) then Top-P renormalization
   over the `<= 128` candidates. `_small_k_sparse_chain_verify_kernel` checks
-  acceptance and draws the residual `max(p - q, 0)` or bonus token using at
-  most `K` scalar 64-bit gathers from `draft_probs`, sorted in ascending
-  token-ID order to match `_triton_chain_verify_sample`.
+  acceptance and draws the residual `max(p - q, 0)` or bonus token using
+  either dense `draft_probs` (`<= K` scalar 64-bit gathers) or sparse
+  `DraftTreeQ` tables (`draft_q`, `draft_q_ids`, `draft_q_slot`,
+  `draft_q_pos`, matching `chain_speculative_sampling_sparse_q` including its
+  degenerate zero-residual target fallback), sorted in ascending token-ID
+  order to match `_triton_chain_verify_sample`.
 * **Zero-sync conditional fallback**: Rows with `top_k > 128` (including pure
   Top-P and unfiltered rows), tie overflow, or non-finite inputs set a
   per-row/per-request device flag handled by a single-CTA streaming fallback

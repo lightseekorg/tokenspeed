@@ -157,7 +157,7 @@ def fused_small_k_chain_verify(
     candidates: torch.Tensor,
     coins: torch.Tensor,
     final_coins: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: torch.Tensor | None,
     draft_pool_indices: torch.Tensor | None,
     predicts: torch.Tensor,
     accept_index: torch.Tensor,
@@ -168,12 +168,18 @@ def fused_small_k_chain_verify(
     seed_unscored_argmax: bool,
     greedy_raw_logit_argmax: bool,
     enable_pdl: bool | None,
+    draft_q: torch.Tensor | None = None,
+    draft_q_ids: torch.Tensor | None = None,
+    draft_q_slot: torch.Tensor | None = None,
+    draft_q_pos: torch.Tensor | None = None,
 ) -> None:
     """Verify draft chains directly from target logits under Top-K-first then Top-P.
 
     Avoids materializing full-vocabulary FP32 ``probs`` and ``target_probs``
     and replaces the full-vocabulary ``draft_probs`` scan with ``<= max_k``
-    scalar gathers per verified request.
+    scalar gathers per verified request. Accepts either dense ``draft_probs``
+    or sparse ``DraftTreeQ`` tables (``draft_q``, ``draft_q_ids``,
+    ``draft_q_slot``, ``draft_q_pos``).
 
     Args:
         logits: ``[bs * N, vocab]`` BF16/FP16/FP32 CUDA target logits.
@@ -183,7 +189,8 @@ def fused_small_k_chain_verify(
         candidates: Contiguous int32 ``[bs, N]`` draft token chains.
         coins: Contiguous FP32 ``[bs, N]`` acceptance uniforms.
         final_coins: Contiguous FP32 ``[bs]`` residual/bonus uniforms.
-        draft_probs: Contiguous FP32 ``[pool_or_bs, N, vocab]`` proposal table.
+        draft_probs: Optional contiguous FP32 ``[pool_or_bs, N, vocab]`` dense
+            proposal table (mutually exclusive with sparse ``draft_q``).
         draft_pool_indices: Optional contiguous int32 ``[bs]`` pool slots.
         predicts: Contiguous int32 ``[>= bs * N]`` output token buffer.
         accept_index: Contiguous int32 ``[bs, N]`` accepted index buffer.
@@ -196,6 +203,11 @@ def fused_small_k_chain_verify(
             lowest-index maximum raw logit (matching deferred large-vocabulary
             verification) rather than ranking FP32 softmax probabilities.
         enable_pdl: Explicit PDL override, or None to follow ``pdl_enabled()``.
+        draft_q: Optional contiguous FP32 ``[pool_or_bs, S, K_q]`` sparse
+            proposal probabilities (with ``S >= N - 1`` and ``K_q >= 1``).
+        draft_q_ids: Optional contiguous int32 ``[pool_or_bs, S, K_q]`` token IDs.
+        draft_q_slot: Optional contiguous int32 ``[pool_or_bs, >= N]`` step slots.
+        draft_q_pos: Optional contiguous int32 ``[pool_or_bs, >= N]`` position hints.
     """
     if (
         candidates.ndim != 2
@@ -250,22 +262,79 @@ def fused_small_k_chain_verify(
         raise ValueError(
             f"fused_small_k_chain_verify: predicts must be contiguous int32 of length >= {rows}"
         )
-    if (
-        draft_probs.ndim != 3
-        or draft_probs.shape[1:] != (num_draft, vocab_size)
-        or draft_probs.dtype != torch.float32
-        or draft_probs.device != device
-        or not draft_probs.is_contiguous()
-    ):
-        raise ValueError(
-            f"fused_small_k_chain_verify: draft_probs must be contiguous fp32 "
-            f"[*, {num_draft}, {vocab_size}] on {device}"
+
+    sparse_args = (draft_q, draft_q_ids, draft_q_slot, draft_q_pos)
+    has_any_sparse = any(t is not None for t in sparse_args)
+    if has_any_sparse:
+        if draft_probs is not None:
+            raise ValueError(
+                "fused_small_k_chain_verify: draft_probs and sparse draft_q "
+                "tables are mutually exclusive"
+            )
+        if any(t is None for t in sparse_args):
+            raise ValueError(
+                "fused_small_k_chain_verify: draft_q, draft_q_ids, draft_q_slot, "
+                "and draft_q_pos must all be provided together"
+            )
+        assert (
+            draft_q is not None
+            and draft_q_ids is not None
+            and draft_q_slot is not None
+            and draft_q_pos is not None
         )
-    if draft_pool_indices is None and draft_probs.shape[0] != batch_size:
-        raise ValueError(
-            f"fused_small_k_chain_verify: draft_probs.shape[0] ({draft_probs.shape[0]}) "
-            f"must equal batch_size ({batch_size}) when draft_pool_indices is None"
-        )
+        if (
+            draft_q.ndim != 3
+            or draft_q_ids.shape != draft_q.shape
+            or draft_q_slot.ndim != 2
+            or draft_q_pos.shape != draft_q_slot.shape
+            or draft_q.shape[0] != draft_q_slot.shape[0]
+            or draft_q.shape[1] < num_draft - 1
+            or draft_q.shape[2] < 1
+            or draft_q_slot.shape[1] < num_draft
+            or draft_q.dtype != torch.float32
+            or draft_q_ids.dtype != torch.int32
+            or draft_q_slot.dtype != torch.int32
+            or draft_q_pos.dtype != torch.int32
+            or draft_q.device != device
+            or draft_q_ids.device != device
+            or draft_q_slot.device != device
+            or draft_q_pos.device != device
+            or not draft_q.is_contiguous()
+            or not draft_q_ids.is_contiguous()
+            or not draft_q_slot.is_contiguous()
+            or not draft_q_pos.is_contiguous()
+        ):
+            raise ValueError(
+                "fused_small_k_chain_verify: invalid sparse draft_q table "
+                "shapes, dtypes, devices, or contiguity"
+            )
+        if draft_pool_indices is None and draft_q.shape[0] < batch_size:
+            raise ValueError(
+                f"fused_small_k_chain_verify: draft_q.shape[0] ({draft_q.shape[0]}) "
+                f"must be >= batch_size ({batch_size}) when draft_pool_indices is None"
+            )
+    else:
+        if draft_probs is None:
+            raise ValueError(
+                "fused_small_k_chain_verify: either draft_probs or sparse "
+                "draft_q tables must be provided"
+            )
+        if (
+            draft_probs.ndim != 3
+            or draft_probs.shape[1:] != (num_draft, vocab_size)
+            or draft_probs.dtype != torch.float32
+            or draft_probs.device != device
+            or not draft_probs.is_contiguous()
+        ):
+            raise ValueError(
+                f"fused_small_k_chain_verify: draft_probs must be contiguous fp32 "
+                f"[*, {num_draft}, {vocab_size}] on {device}"
+            )
+        if draft_pool_indices is None and draft_probs.shape[0] != batch_size:
+            raise ValueError(
+                f"fused_small_k_chain_verify: draft_probs.shape[0] ({draft_probs.shape[0]}) "
+                f"must equal batch_size ({batch_size}) when draft_pool_indices is None"
+            )
     if draft_pool_indices is not None and (
         draft_pool_indices.shape != (batch_size,)
         or draft_pool_indices.dtype != torch.int32
@@ -306,6 +375,10 @@ def fused_small_k_chain_verify(
         seed_unscored_argmax=seed_unscored_argmax,
         greedy_raw_logit_argmax=bool(greedy_raw_logit_argmax),
         enable_pdl=resolve_enable_pdl(enable_pdl),
+        draft_q=draft_q,
+        draft_q_ids=draft_q_ids,
+        draft_q_slot=draft_q_slot,
+        draft_q_pos=draft_q_pos,
     )
 
 

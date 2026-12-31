@@ -649,6 +649,7 @@ class SamplingBackend(ABC):
         *,
         num_tokens_per_req: int,
         draft_probs: torch.Tensor | None,
+        draft_q: DraftTreeQ | None = None,
         variants: Sequence[str] | None = None,
     ) -> None:
         """Compile eager speculative verification kernels for declared variants.
@@ -656,7 +657,7 @@ class SamplingBackend(ABC):
         Implementations must address only scratch/padding state and must not
         advance any request RNG state. Default is a no-op.
         """
-        del logits, num_tokens_per_req, draft_probs, variants
+        del logits, num_tokens_per_req, draft_probs, draft_q, variants
 
     def broadcast_verify_outputs(self) -> None:
         """Broadcast the packed verify triple from tp_group[0] in one collective.

@@ -887,10 +887,16 @@ class ForwardStepRunner:
         draft_probs = (
             self.runtime_states.draft_probs if self.runtime_states is not None else None
         )
+        draft_q = (
+            self.runtime_states.future_draft_q
+            if self.runtime_states is not None
+            else None
+        )
         self.sampling_backend.warmup_verify_sampling(
             logits,
             num_tokens_per_req=self.max_tokens_per_req,
             draft_probs=draft_probs,
+            draft_q=draft_q,
             variants=self.sampler_capture_variants(),
         )
 

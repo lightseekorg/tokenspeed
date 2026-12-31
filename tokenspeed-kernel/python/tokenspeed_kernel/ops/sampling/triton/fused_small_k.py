@@ -839,10 +839,69 @@ def _small_k_verify_merge_renorm_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit
+def _lookup_sparse_q_scalar(
+    draft_q_ptr,
+    draft_q_ids_ptr,
+    draft_q_pos_ptr,
+    slot,
+    node_idx,
+    q_slot,
+    target_id,
+    dq_top_k,
+    dq_slot_stride,
+    dq_step_stride,
+    dq_node_stride,
+    Q_BLOCK: tl.constexpr,
+):
+    """Look up draft q(target_id) from DraftTreeQ matching lookup_sparse_q."""
+    q_base = slot * dq_slot_stride.to(tl.int64) + q_slot.to(
+        tl.int64
+    ) * dq_step_stride.to(tl.int64)
+    hint = tl.load(draft_q_pos_ptr + slot * dq_node_stride.to(tl.int64) + node_idx).to(
+        tl.int32
+    )
+    hint_ok = (hint >= 0) & (hint < dq_top_k)
+    hint_id = tl.load(
+        draft_q_ids_ptr + q_base + tl.where(hint_ok, hint, 0).to(tl.int64),
+        mask=hint_ok,
+        other=-1,
+    )
+    q_val = tl.full((), 0.0, tl.float32)
+    if hint_ok & (hint_id == target_id):
+        q_val = tl.load(draft_q_ptr + q_base + hint.to(tl.int64)).to(tl.float32)
+    else:
+        found = tl.full((), 0, tl.int32)
+        c_base = tl.zeros((), dtype=tl.int32)
+        q_offs = tl.arange(0, Q_BLOCK)
+        while (c_base < dq_top_k) & (found == 0):
+            c_idx = c_base + q_offs
+            c_mask = c_idx < dq_top_k
+            q_ids = tl.load(
+                draft_q_ids_ptr + q_base + c_idx.to(tl.int64),
+                mask=c_mask,
+                other=-1,
+            )
+            eq = c_mask & (q_ids == target_id)
+            first_c = tl.min(tl.where(eq, c_idx, dq_top_k), axis=0)
+            if first_c < dq_top_k:
+                q_val = tl.load(draft_q_ptr + q_base + first_c.to(tl.int64)).to(
+                    tl.float32
+                )
+                found = 1
+            c_base += Q_BLOCK
+    return q_val
+
+
 @triton.jit(
     do_not_specialize=[
         "dp_slot_stride",
         "dp_step_stride",
+        "dq_num_slots",
+        "dq_top_k",
+        "dq_slot_stride",
+        "dq_step_stride",
+        "dq_node_stride",
         "reject_thresh",
     ],
     do_not_specialize_on_alignment=[
@@ -853,6 +912,10 @@ def _small_k_verify_merge_renorm_kernel(
         "coins_ptr",
         "final_coins_ptr",
         "draft_probs_ptr",
+        "draft_q_ptr",
+        "draft_q_ids_ptr",
+        "draft_q_slot_ptr",
+        "draft_q_pos_ptr",
         "pool_idx_ptr",
     ],
 )
@@ -867,14 +930,24 @@ def _small_k_sparse_chain_verify_kernel(
     coins_ptr,
     final_coins_ptr,
     draft_probs_ptr,
+    draft_q_ptr,
+    draft_q_ids_ptr,
+    draft_q_slot_ptr,
+    draft_q_pos_ptr,
     pool_idx_ptr,
     dp_slot_stride,
     dp_step_stride,
+    dq_num_slots,
+    dq_top_k,
+    dq_slot_stride,
+    dq_step_stride,
+    dq_node_stride,
     reject_thresh,
     vocab_size: tl.constexpr,
     K_PAD: tl.constexpr,
     NUM_DRAFT: tl.constexpr,
     HAS_POOL_IDX: tl.constexpr,
+    HAS_SPARSE_Q: tl.constexpr,
     SEED_UNSCORED_ARGMAX: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
@@ -896,6 +969,12 @@ def _small_k_sparse_chain_verify_kernel(
     else:
         slot = req
 
+    dp_slot_stride64 = dp_slot_stride.to(tl.int64)
+    dp_step_stride64 = dp_step_stride.to(tl.int64)
+    dq_slot_stride64 = dq_slot_stride.to(tl.int64)
+    dq_step_stride64 = dq_step_stride.to(tl.int64)
+    dq_node_stride64 = dq_node_stride.to(tl.int64)
+
     ranks = tl.arange(0, K_PAD)
     if SEED_UNSCORED_ARGMAX:
         for s in tl.static_range(0, NUM_DRAFT):
@@ -915,13 +994,43 @@ def _small_k_sparse_chain_verify_kernel(
             t_prob = tl.sum(
                 tl.where(c_ids.to(tl.int64) == draft_id, c_probs, 0.0), axis=0
             )
-            d_prob = tl.load(
-                draft_probs_ptr
-                + slot * dp_slot_stride
-                + (zero64 + step) * dp_step_stride
-                + draft_id
-            ).to(tl.float32)
-            if (d_prob <= reject_thresh) & (coin * d_prob < t_prob):
+            if HAS_SPARSE_Q:
+                q_slot = tl.load(draft_q_slot_ptr + slot * dq_node_stride64 + i).to(
+                    tl.int32
+                )
+                slot_ok = (
+                    (q_slot >= 0)
+                    & (q_slot < dq_num_slots)
+                    & (draft_id >= 0)
+                    & (draft_id < vocab_size)
+                )
+                if slot_ok:
+                    d_prob = _lookup_sparse_q_scalar(
+                        draft_q_ptr,
+                        draft_q_ids_ptr,
+                        draft_q_pos_ptr,
+                        slot,
+                        i,
+                        q_slot,
+                        draft_id.to(tl.int32),
+                        dq_top_k,
+                        dq_slot_stride64,
+                        dq_step_stride64,
+                        dq_node_stride64,
+                        64,
+                    )
+                    accepted = coin * d_prob < t_prob
+                else:
+                    accepted = tl.full((), False, tl.int1)
+            else:
+                d_prob = tl.load(
+                    draft_probs_ptr
+                    + slot * dp_slot_stride64
+                    + (zero64 + step) * dp_step_stride64
+                    + draft_id
+                ).to(tl.float32)
+                accepted = (d_prob <= reject_thresh) & (coin * d_prob < t_prob)
+            if accepted:
                 tl.store(predicts_ptr + base_idx + step, draft_id.to(tl.int32))
                 acc = acc + 1
                 tl.store(accept_index_ptr + base_idx + i, (base_idx + i).to(tl.int32))
@@ -938,11 +1047,66 @@ def _small_k_sparse_chain_verify_kernel(
     valid = (c_ids < vocab_size) & (c_probs > 0.0)
 
     if acc < NUM_DRAFT - 1:
-        draft_base = draft_probs_ptr + slot * dp_slot_stride + acc64 * dp_step_stride
-        safe_ids = tl.where(valid, c_ids.to(tl.int64), 0)
-        d_probs = tl.load(draft_base + safe_ids, mask=valid, other=0.0).to(tl.float32)
-        d_probs = tl.where(d_probs > reject_thresh, 0.0, d_probs)
-        diff = tl.where(valid, tl.maximum(c_probs - d_probs, 0.0), 0.0)
+        if HAS_SPARSE_Q:
+            q_slot = tl.load(draft_q_slot_ptr + slot * dq_node_stride64 + acc64 + 1).to(
+                tl.int32
+            )
+            if (q_slot >= 0) & (q_slot < dq_num_slots):
+                q_base = (
+                    slot * dq_slot_stride64 + q_slot.to(tl.int64) * dq_step_stride64
+                )
+                d_probs = tl.zeros((K_PAD,), dtype=tl.float32)
+                c_base = tl.zeros((), dtype=tl.int32)
+                q_offs = tl.arange(0, 16)
+                while c_base < dq_top_k:
+                    c_idx = c_base + q_offs
+                    c_mask = c_idx < dq_top_k
+                    q_v = tl.load(
+                        draft_q_ptr + q_base + c_idx.to(tl.int64),
+                        mask=c_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    q_id = tl.load(
+                        draft_q_ids_ptr + q_base + c_idx.to(tl.int64),
+                        mask=c_mask,
+                        other=-1,
+                    )
+                    q_ok = c_mask & (q_v > 0.0) & (q_id >= 0) & (q_id < vocab_size)
+                    match = (
+                        valid[:, None]
+                        & q_ok[None, :]
+                        & (c_ids[:, None] == q_id[None, :])
+                    )
+                    has_match = tl.sum(match.to(tl.int32), axis=1) > 0
+                    last_lane = tl.max(tl.where(match, q_offs[None, :], -1), axis=1)
+                    matched_v = tl.sum(
+                        tl.where(
+                            q_offs[None, :] == last_lane[:, None],
+                            q_v[None, :],
+                            0.0,
+                        ),
+                        axis=1,
+                    )
+                    d_probs = tl.where(has_match, matched_v, d_probs)
+                    c_base += 16
+                diff = tl.where(valid, tl.maximum(c_probs - d_probs, 0.0), 0.0)
+                # Degenerate zero-residual rejection caused by FP32 rounding:
+                # match SparseChainVerifyDrawKernel target fallback.
+                res_total = tl.sum(tl.where(valid & (diff > 0.0), diff, 0.0), axis=0)
+                if not (res_total > 0.0):
+                    diff = tl.where(valid, c_probs, 0.0)
+            else:
+                diff = tl.where(valid, c_probs, 0.0)
+        else:
+            draft_base = (
+                draft_probs_ptr + slot * dp_slot_stride64 + acc64 * dp_step_stride64
+            )
+            safe_ids = tl.where(valid, c_ids.to(tl.int64), 0)
+            d_probs = tl.load(draft_base + safe_ids, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            d_probs = tl.where(d_probs > reject_thresh, 0.0, d_probs)
+            diff = tl.where(valid, tl.maximum(c_probs - d_probs, 0.0), 0.0)
     else:
         diff = tl.where(valid, c_probs, 0.0)
 
@@ -1322,6 +1486,11 @@ def _fallback_verify_row_filter(
     do_not_specialize=[
         "dp_slot_stride",
         "dp_step_stride",
+        "dq_num_slots",
+        "dq_top_k",
+        "dq_slot_stride",
+        "dq_step_stride",
+        "dq_node_stride",
         "reject_thresh",
     ],
     do_not_specialize_on_alignment=[
@@ -1332,6 +1501,10 @@ def _fallback_verify_row_filter(
         "coins_ptr",
         "final_coins_ptr",
         "draft_probs_ptr",
+        "draft_q_ptr",
+        "draft_q_ids_ptr",
+        "draft_q_slot_ptr",
+        "draft_q_pos_ptr",
         "pool_idx_ptr",
     ],
 )
@@ -1348,14 +1521,24 @@ def _small_k_fallback_verify_kernel(
     coins_ptr,
     final_coins_ptr,
     draft_probs_ptr,
+    draft_q_ptr,
+    draft_q_ids_ptr,
+    draft_q_slot_ptr,
+    draft_q_pos_ptr,
     pool_idx_ptr,
     dp_slot_stride,
     dp_step_stride,
+    dq_num_slots,
+    dq_top_k,
+    dq_slot_stride,
+    dq_step_stride,
+    dq_node_stride,
     reject_thresh,
     vocab_size: tl.constexpr,
     logits_row_stride: tl.constexpr,
     NUM_DRAFT: tl.constexpr,
     HAS_POOL_IDX: tl.constexpr,
+    HAS_SPARSE_Q: tl.constexpr,
     SEED_UNSCORED_ARGMAX: tl.constexpr,
     BLOCK_V: tl.constexpr,
     GREEDY_RAW_LOGIT_ARGMAX: tl.constexpr,
@@ -1378,6 +1561,12 @@ def _small_k_fallback_verify_kernel(
     else:
         slot = req
 
+    dp_slot_stride64 = dp_slot_stride.to(tl.int64)
+    dp_step_stride64 = dp_step_stride.to(tl.int64)
+    dq_slot_stride64 = dq_slot_stride.to(tl.int64)
+    dq_step_stride64 = dq_step_stride.to(tl.int64)
+    dq_node_stride64 = dq_node_stride.to(tl.int64)
+
     tiles: tl.constexpr = tl.cdiv(vocab_size, BLOCK_V)
     acc = tl.zeros((), dtype=tl.int32)
     rejected = tl.zeros((), dtype=tl.int32)
@@ -1394,14 +1583,42 @@ def _small_k_fallback_verify_kernel(
 
             draft_id = tl.load(candidates_ptr + base_idx + i).to(tl.int64)
             coin = tl.load(coins_ptr + base_idx + step).to(tl.float32)
-            d_prob = tl.load(
-                draft_probs_ptr
-                + slot * dp_slot_stride
-                + (zero64 + step) * dp_step_stride
-                + draft_id
-            ).to(tl.float32)
+            if HAS_SPARSE_Q:
+                q_slot = tl.load(draft_q_slot_ptr + slot * dq_node_stride64 + i).to(
+                    tl.int32
+                )
+                can_check = (
+                    (q_slot >= 0)
+                    & (q_slot < dq_num_slots)
+                    & (draft_id >= 0)
+                    & (draft_id < vocab_size)
+                )
+                d_prob = tl.full((), 0.0, tl.float32)
+                if can_check:
+                    d_prob = _lookup_sparse_q_scalar(
+                        draft_q_ptr,
+                        draft_q_ids_ptr,
+                        draft_q_pos_ptr,
+                        slot,
+                        i,
+                        q_slot,
+                        draft_id.to(tl.int32),
+                        dq_top_k,
+                        dq_slot_stride64,
+                        dq_step_stride64,
+                        dq_node_stride64,
+                        64,
+                    )
+            else:
+                d_prob = tl.load(
+                    draft_probs_ptr
+                    + slot * dp_slot_stride64
+                    + (zero64 + step) * dp_step_stride64
+                    + draft_id
+                ).to(tl.float32)
+                can_check = d_prob <= reject_thresh
 
-            if d_prob > reject_thresh:
+            if not can_check:
                 rejected = rejected + 1
             else:
                 (
@@ -1494,11 +1711,31 @@ def _small_k_fallback_verify_kernel(
 
     inv_surv = tl.where(surv_mass > 0.0, 1.0 / surv_mass, 0.0)
     is_residual = acc < NUM_DRAFT - 1
-    draft_base = draft_probs_ptr + slot * dp_slot_stride + acc64 * dp_step_stride
+    draft_base = draft_probs_ptr + slot * dp_slot_stride64 + acc64 * dp_step_stride64
+    if HAS_SPARSE_Q:
+        res_q_slot = tl.where(
+            is_residual,
+            tl.load(draft_q_slot_ptr + slot * dq_node_stride64 + acc64 + 1).to(
+                tl.int32
+            ),
+            tl.full((), -1, tl.int32),
+        )
+        subtract_q = is_residual & (res_q_slot >= 0) & (res_q_slot < dq_num_slots)
+        res_q_base = (
+            slot * dq_slot_stride64
+            + tl.maximum(res_q_slot, 0).to(tl.int64) * dq_step_stride64
+        )
+    else:
+        subtract_q = is_residual
+        res_q_base = zero64
 
     if only_col >= 0:
         if only_col >= vocab_size:
             sampled = tl.full((), vocab_size - 1, tl.int32)
+        elif HAS_SPARSE_Q:
+            # One-hot target at only_col: either residual has positive mass at
+            # only_col, or zero-residual fallback draws from target (only_col).
+            sampled = only_col
         elif is_residual:
             dp_only = tl.load(draft_base + only_col.to(tl.int64)).to(tl.float32)
             dp_only = tl.where(dp_only > reject_thresh, 0.0, dp_only)
@@ -1528,15 +1765,85 @@ def _small_k_fallback_verify_kernel(
                 & ((p > p_pivot) | ((p == p_pivot) & (cols <= p_max_col)))
             )
             q = tl.where(keep, p * inv_surv, 0.0)
-            if is_residual:
-                dp = tl.load(draft_base + cols.to(tl.int64), mask=valid, other=0.0).to(
-                    tl.float32
-                )
-                dp = tl.where(dp > reject_thresh, 0.0, dp)
-                diff = tl.maximum(q - dp, 0.0)
+            if subtract_q:
+                if HAS_SPARSE_Q:
+                    dp = tl.zeros((BLOCK_V,), dtype=tl.float32)
+                    if tl.sum(keep.to(tl.int32), axis=0) > 0:
+                        tile_start = t * BLOCK_V
+                        tile_end = tile_start + BLOCK_V
+                        c_base = tl.zeros((), dtype=tl.int32)
+                        q_offs = tl.arange(0, 64)
+                        while c_base < dq_top_k:
+                            c_idx = c_base + q_offs
+                            c_mask = c_idx < dq_top_k
+                            q_v = tl.load(
+                                draft_q_ptr + res_q_base + c_idx.to(tl.int64),
+                                mask=c_mask,
+                                other=0.0,
+                            ).to(tl.float32)
+                            q_id = tl.load(
+                                draft_q_ids_ptr + res_q_base + c_idx.to(tl.int64),
+                                mask=c_mask,
+                                other=-1,
+                            )
+                            in_tile = (
+                                c_mask
+                                & (q_v > 0.0)
+                                & (q_id >= tile_start)
+                                & (q_id < tile_end)
+                            )
+                            next_c = tl.min(tl.where(in_tile, c_idx, dq_top_k), axis=0)
+                            while next_c < dq_top_k:
+                                id_h = tl.load(
+                                    draft_q_ids_ptr + res_q_base + next_c.to(tl.int64)
+                                )
+                                v_h = tl.load(
+                                    draft_q_ptr + res_q_base + next_c.to(tl.int64)
+                                ).to(tl.float32)
+                                dp = tl.where(cols == id_h, v_h, dp)
+                                in_tile = in_tile & (c_idx > next_c)
+                                next_c = tl.min(
+                                    tl.where(in_tile, c_idx, dq_top_k), axis=0
+                                )
+                            c_base += 64
+                    diff = tl.maximum(q - dp, 0.0)
+                else:
+                    dp = tl.load(
+                        draft_base + cols.to(tl.int64), mask=valid, other=0.0
+                    ).to(tl.float32)
+                    dp = tl.where(dp > reject_thresh, 0.0, dp)
+                    diff = tl.maximum(q - dp, 0.0)
             else:
                 diff = q
             total += tl.sum(diff, axis=0)
+
+        if HAS_SPARSE_Q:
+            if subtract_q & (not (total > 0.0)):
+                # Degenerate zero-residual rejection: fall back to target law.
+                subtract_q = tl.full((), False, tl.int1)
+                total = tl.full((), 0.0, tl.float32)
+                for t in tl.range(0, tiles):
+                    cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                    valid = cols < vocab_size
+                    x = tl.load(
+                        row_base + cols.to(tl.int64),
+                        mask=valid,
+                        other=-float("inf"),
+                    ).to(tl.float32)
+                    p = tl.where(
+                        valid & ((x != -float("inf")) | zero_inv_t),
+                        tl.exp2((x - gshift) * inv_t) * inv_z,
+                        0.0,
+                    )
+                    in_topk = valid & (
+                        (p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col))
+                    )
+                    keep = (
+                        in_topk
+                        & (p > 0.0)
+                        & ((p > p_pivot) | ((p == p_pivot) & (cols <= p_max_col)))
+                    )
+                    total += tl.sum(tl.where(keep, p * inv_surv, 0.0), axis=0)
 
         sampled = tl.full((), vocab_size - 1, tl.int32)
         if total > 0.0:
@@ -1565,12 +1872,64 @@ def _small_k_fallback_verify_kernel(
                         & ((p > p_pivot) | ((p == p_pivot) & (cols <= p_max_col)))
                     )
                     q = tl.where(keep, p * inv_surv, 0.0)
-                    if is_residual:
-                        dp = tl.load(
-                            draft_base + cols.to(tl.int64), mask=valid, other=0.0
-                        ).to(tl.float32)
-                        dp = tl.where(dp > reject_thresh, 0.0, dp)
-                        diff = tl.maximum(q - dp, 0.0)
+                    if subtract_q:
+                        if HAS_SPARSE_Q:
+                            dp = tl.zeros((BLOCK_V,), dtype=tl.float32)
+                            if tl.sum(keep.to(tl.int32), axis=0) > 0:
+                                tile_start = t * BLOCK_V
+                                tile_end = tile_start + BLOCK_V
+                                c_base = tl.zeros((), dtype=tl.int32)
+                                q_offs = tl.arange(0, 64)
+                                while c_base < dq_top_k:
+                                    c_idx = c_base + q_offs
+                                    c_mask = c_idx < dq_top_k
+                                    q_v = tl.load(
+                                        draft_q_ptr + res_q_base + c_idx.to(tl.int64),
+                                        mask=c_mask,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    q_id = tl.load(
+                                        draft_q_ids_ptr
+                                        + res_q_base
+                                        + c_idx.to(tl.int64),
+                                        mask=c_mask,
+                                        other=-1,
+                                    )
+                                    in_tile = (
+                                        c_mask
+                                        & (q_v > 0.0)
+                                        & (q_id >= tile_start)
+                                        & (q_id < tile_end)
+                                    )
+                                    next_c = tl.min(
+                                        tl.where(in_tile, c_idx, dq_top_k), axis=0
+                                    )
+                                    while next_c < dq_top_k:
+                                        id_h = tl.load(
+                                            draft_q_ids_ptr
+                                            + res_q_base
+                                            + next_c.to(tl.int64)
+                                        )
+                                        v_h = tl.load(
+                                            draft_q_ptr
+                                            + res_q_base
+                                            + next_c.to(tl.int64)
+                                        ).to(tl.float32)
+                                        dp = tl.where(cols == id_h, v_h, dp)
+                                        in_tile = in_tile & (c_idx > next_c)
+                                        next_c = tl.min(
+                                            tl.where(in_tile, c_idx, dq_top_k), axis=0
+                                        )
+                                    c_base += 64
+                            diff = tl.maximum(q - dp, 0.0)
+                        else:
+                            dp = tl.load(
+                                draft_base + cols.to(tl.int64),
+                                mask=valid,
+                                other=0.0,
+                            ).to(tl.float32)
+                            dp = tl.where(dp > reject_thresh, 0.0, dp)
+                            diff = tl.maximum(q - dp, 0.0)
                     else:
                         diff = q
                     pos_m = valid & (diff > 0.0)
@@ -1760,7 +2119,7 @@ def triton_fused_small_k_chain_verify(
     candidates: torch.Tensor,
     coins: torch.Tensor,
     final_coins: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: torch.Tensor | None,
     draft_pool_indices: torch.Tensor | None,
     predicts: torch.Tensor,
     accept_index: torch.Tensor,
@@ -1771,6 +2130,10 @@ def triton_fused_small_k_chain_verify(
     seed_unscored_argmax: bool,
     greedy_raw_logit_argmax: bool,
     enable_pdl: bool,
+    draft_q: torch.Tensor | None = None,
+    draft_q_ids: torch.Tensor | None = None,
+    draft_q_slot: torch.Tensor | None = None,
+    draft_q_pos: torch.Tensor | None = None,
 ) -> None:
     """Direct-from-logits small-K Top-K/Top-P renorm + sparse chain verification."""
     batch_size, num_draft = candidates.shape
@@ -1787,6 +2150,40 @@ def triton_fused_small_k_chain_verify(
     has_pool = draft_pool_indices is not None
     pool_ptr = draft_pool_indices if has_pool else accept_token_num
     thresh = float(reject_draft_prob_threshold)
+    has_sparse_q = draft_q is not None
+    if has_sparse_q:
+        assert (
+            draft_q is not None
+            and draft_q_ids is not None
+            and draft_q_slot is not None
+            and draft_q_pos is not None
+        )
+        dp_ptr = draft_q
+        dp_slot_stride = 0
+        dp_step_stride = 0
+        dq_ptr = draft_q
+        dq_ids_ptr = draft_q_ids
+        dq_slot_ptr = draft_q_slot
+        dq_pos_ptr = draft_q_pos
+        dq_num_slots = draft_q.shape[1]
+        dq_top_k = draft_q.shape[2]
+        dq_slot_stride = draft_q.stride(0)
+        dq_step_stride = draft_q.stride(1)
+        dq_node_stride = draft_q_slot.stride(0)
+    else:
+        assert draft_probs is not None
+        dp_ptr = draft_probs
+        dp_slot_stride = draft_probs.stride(0)
+        dp_step_stride = draft_probs.stride(1)
+        dq_ptr = draft_probs
+        dq_ids_ptr = accept_token_num
+        dq_slot_ptr = accept_token_num
+        dq_pos_ptr = accept_token_num
+        dq_num_slots = 0
+        dq_top_k = 0
+        dq_slot_stride = 0
+        dq_step_stride = 0
+        dq_node_stride = 0
 
     device = logits.device
     safe_bounds = torch.empty((rows,), dtype=torch.int64, device=device)
@@ -1873,15 +2270,25 @@ def triton_fused_small_k_chain_verify(
             candidates,
             coins,
             final_coins,
-            draft_probs,
+            dp_ptr,
+            dq_ptr,
+            dq_ids_ptr,
+            dq_slot_ptr,
+            dq_pos_ptr,
             pool_ptr,
-            draft_probs.stride(0),
-            draft_probs.stride(1),
+            dp_slot_stride,
+            dp_step_stride,
+            dq_num_slots,
+            dq_top_k,
+            dq_slot_stride,
+            dq_step_stride,
+            dq_node_stride,
             thresh,
             vocab_size=vocab_size,
             K_PAD=k_pad,
             NUM_DRAFT=num_draft,
             HAS_POOL_IDX=has_pool,
+            HAS_SPARSE_Q=has_sparse_q,
             SEED_UNSCORED_ARGMAX=seed_unscored_argmax,
             ENABLE_PDL=enable_pdl,
             num_warps=2,
@@ -1899,15 +2306,25 @@ def triton_fused_small_k_chain_verify(
             candidates,
             coins,
             final_coins,
-            draft_probs,
+            dp_ptr,
+            dq_ptr,
+            dq_ids_ptr,
+            dq_slot_ptr,
+            dq_pos_ptr,
             pool_ptr,
-            draft_probs.stride(0),
-            draft_probs.stride(1),
+            dp_slot_stride,
+            dp_step_stride,
+            dq_num_slots,
+            dq_top_k,
+            dq_slot_stride,
+            dq_step_stride,
+            dq_node_stride,
             thresh,
             vocab_size=vocab_size,
             logits_row_stride=logits.stride(0),
             NUM_DRAFT=num_draft,
             HAS_POOL_IDX=has_pool,
+            HAS_SPARSE_Q=has_sparse_q,
             SEED_UNSCORED_ARGMAX=seed_unscored_argmax,
             BLOCK_V=_FUSED_SMALL_K_FALLBACK_BLOCK,
             GREEDY_RAW_LOGIT_ARGMAX=greedy_raw_logit_argmax,
