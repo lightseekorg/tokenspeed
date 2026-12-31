@@ -899,3 +899,66 @@ def test_a_candidate_without_benchmarks_is_an_error(tmp_path):
         ]
     )
     assert exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("inherited", "expected"),
+    [
+        (None, "glibc.malloc.tcache_count=65535"),
+        (
+            "glibc.malloc.arena_max=1",
+            "glibc.malloc.arena_max=1:glibc.malloc.tcache_count=65535",
+        ),
+    ],
+)
+def test_only_callgrind_runs_use_the_large_thread_cache(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    inherited: str | None,
+    expected: str,
+) -> None:
+    if inherited is None:
+        monkeypatch.delenv("GLIBC_TUNABLES", raising=False)
+    else:
+        monkeypatch.setenv("GLIBC_TUNABLES", inherited)
+    seen = tmp_path / "seen"
+    seen.mkdir()
+    valgrind_script = tmp_path / "fake-valgrind"
+    _write_executable(
+        valgrind_script,
+        f"""#!/bin/sh
+set -eu
+printf '%s' "${{GLIBC_TUNABLES-}}" > "{seen}/valgrind"
+for arg do
+  case "$arg" in
+    --callgrind-out-file=*) out="${{arg#--callgrind-out-file=}}" ;;
+  esac
+done
+stem="${{out%.callgrind}}"
+printf 'totals: %d\\n' "$((1000 + ${{stem##*-}} * 100))" > "$out"
+""",
+    )
+    annotate_script = tmp_path / "fake-annotate"
+    _write_executable(
+        annotate_script,
+        f"""#!/bin/sh
+printf '%s' "${{GLIBC_TUNABLES-}}" > "{seen}/annotate"
+""",
+    )
+    case = guard.InstructionCase(
+        "forward_batch",
+        guard.FORWARD_BATCH,
+        ("64", "4096"),
+        2,
+        12,
+        guard.FORWARD_BATCH_FUNCTIONS,
+        guard.FORWARD_BATCH_METRICS,
+    )
+
+    counts = guard.measure_instructions(
+        case, tmp_path, str(valgrind_script), str(annotate_script), tmp_path
+    )
+
+    assert counts == {"build": 100.0}
+    assert (seen / "valgrind").read_text(encoding="utf-8") == expected
+    assert (seen / "annotate").read_text(encoding="utf-8") == (inherited or "")
