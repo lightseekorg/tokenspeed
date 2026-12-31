@@ -5,7 +5,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | Parameter | Purpose |
 | --- | --- |
 | `--speculative-config` | JSON speculative decoding configuration. |
-| `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
+| `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, `DFLY`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
 | `--enable-adaptive-verify` | Off by default. [Adaptive verification](../design/adaptive-verify.md) uses completed feedback and measured graph costs to choose how many target rows to verify. Requires chain decoding with graphs and no DP sampling. `DFLASH` supports Triton or FlashInfer (no bitwise mode with FlashInfer), with packed MHA limited to Hopper on CUDA. [Ascend DFlash](../design/npu-adaptive-verify.md) requires ACLGraph, `ascend_full` with dense proposals, and a packed-capable target model and attention backend. On Ascend, `--enable-output-logprobs` disables adaptive verification and falls back to full-width verification. DeepSeek-V4.1 `DSPARK` supports greedy, FlashInfer or Sonic on CUDA with `--disable-prefill-graph`. |
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
@@ -445,12 +445,13 @@ rejection. `--sampling-backend triton` (the ROCm path) runs it too. Because
 block verification needs whole target rows, the Triton backend skips its
 vocabulary-shard candidate selection and, unless the batch's top-k bounds the
 candidates, sorts whole rows. The JSON key is `rejection_sample_method`.
-Block verification supports `DSPARK`, `EAGLE3` with `--speculative-eagle-topk 1`
-and `DFLASH` chains. EAGLE3 records its hot-token distribution
-over the full vocabulary with zeros outside the draft vocabulary. Base `DFLASH`
-and `DFlash2Domino` record dense, whole-vocabulary `q` rows here; a `DFlash2`
-selector records sparse `future_draft_q` rows on NVIDIA CUDA `flashinfer` up to
-verify width `32` (and dense rows on Triton or wider windows). The
+Block verification supports `DSPARK`, `DFLY`, `EAGLE3` with
+`--speculative-eagle-topk 1` and `DFLASH` chains. EAGLE3 records its hot-token
+distribution over the full vocabulary with zeros outside the draft vocabulary.
+Base `DFLASH` and `DFlash2Domino` record dense, whole-vocabulary `q` rows here;
+a `DFlash2` selector records sparse `future_draft_q` rows on NVIDIA CUDA
+`flashinfer` up to verify width `32` (and dense rows on Triton or wider
+windows). The
 verifier supports attention DP and PD decode; the FlashInfer backend also
 supports DP sampling. Prefill-only workers perform no verification.
 [Dense proposals across PD](#dense-proposals-across-pd) describes when Prefill
