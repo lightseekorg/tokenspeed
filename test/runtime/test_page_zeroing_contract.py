@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import sys
 import types
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -49,14 +50,18 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa:
 register_cuda_ci(est_time=15, suite="runtime-1gpu")
 
 
-class _DefaultStream:
+class _Stream:
     """Records the streams it was asked to wait on, in call order."""
 
-    def __init__(self, trace):
+    def __init__(self, trace, *, idle):
         self._trace = trace
+        self._idle = idle
+
+    def query(self):
+        return self._idle
 
     def wait_stream(self, stream):
-        self._trace.append(("wait", stream))
+        self._trace.append(("wait", self, stream))
 
 
 def _as_lists(pages):
@@ -71,53 +76,80 @@ class TestZeroCachePagesContractTest:
     _GROUPS = ("full", "state", "history", "target_only")
 
     @classmethod
-    def _fake(cls, pool, draft_pool, trace):
-        return types.SimpleNamespace(
-            token_to_kv_pool=pool,
-            draft_token_to_kv_pool=draft_pool,
-            device="cpu",
-            default_stream=_DefaultStream(trace),
-            execution_stream="execution-stream",
-            _cache_runtime_contract=types.SimpleNamespace(
-                group_specs=tuple(
-                    types.SimpleNamespace(group_id=group_id, shard_count=1)
-                    for group_id in cls._GROUPS
-                ),
-                virtual_block_counts={group_id: 64 for group_id in cls._GROUPS},
+    def _fake(cls, pool, draft_pool, trace, *, default_idle=True):
+        from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+        @contextmanager
+        def on_stream(stream):
+            trace.append(("on", stream))
+            yield
+
+        fake = ModelExecutor.__new__(ModelExecutor)
+        fake.token_to_kv_pool = pool
+        fake.draft_token_to_kv_pool = draft_pool
+        fake.device = "cpu"
+        fake.device_module = types.SimpleNamespace(stream=on_stream)
+        fake.default_stream = _Stream(trace, idle=default_idle)
+        fake.execution_stream = _Stream(trace, idle=False)
+        fake._cache_runtime_contract = types.SimpleNamespace(
+            group_specs=tuple(
+                types.SimpleNamespace(group_id=group_id, shard_count=1)
+                for group_id in cls._GROUPS
             ),
-            _cache_kvp_rank=0,
+            virtual_block_counts={group_id: 64 for group_id in cls._GROUPS},
         )
+        fake._cache_kvp_rank = 0
+        return fake
 
     @classmethod
     def _call(cls, pool, page_ids, draft_pool=None):
-        from tokenspeed.runtime.execution.model_executor import ModelExecutor
-
         fake = cls._fake(pool, draft_pool, trace=[])
-        return ModelExecutor.zero_cache_pages(fake, page_ids)
+        return fake.zero_cache_pages(page_ids, stream=fake.default_stream)
 
     def test_empty_page_list_is_a_noop(self):
-        from tokenspeed.runtime.execution.model_executor import ModelExecutor
-
         trace = []
         fake = self._fake(types.SimpleNamespace(), None, trace)
-        assert (ModelExecutor.zero_cache_pages(fake, [])) is None
+        assert (fake.zero_cache_pages([], stream=fake.default_stream)) is None
         assert (trace) == ([]), "an empty list places no fence either"
 
-    def test_zeroing_orders_itself_behind_the_execution_stream(self):
+    @pytest.mark.parametrize("default_idle", [True, False])
+    @pytest.mark.parametrize("on_default", [True, False])
+    def test_zeroing_orders_itself_behind_both_streams(self, on_default, default_idle):
         # The pages' previous owner may still be writing them from a forward
-        # in flight on the execution stream: the default stream waits on it
-        # before the pool touches a byte, and the function places that wait
-        # itself rather than relying on a caller-side fence.
-        from tokenspeed.runtime.execution.model_executor import ModelExecutor
-
+        # in flight on the execution stream, and a store pending on the
+        # default stream may still be reading them. The function places the
+        # wait for the other stream itself, before the pool touches a byte; an
+        # idle default stream leaves nothing to wait for.
         trace = []
         pool = types.SimpleNamespace(
             requires_page_zeroing=True,
             zero_pages=lambda page_ids: trace.append(("zero", list(page_ids))),
         )
-        fake = self._fake(pool, None, trace)
-        assert (ModelExecutor.zero_cache_pages(fake, [4, 5])) is None
-        assert (trace) == ([("wait", "execution-stream"), ("zero", [4, 5])])
+        fake = self._fake(pool, None, trace, default_idle=default_idle)
+        default, execution = fake.default_stream, fake.execution_stream
+        stream = default if on_default else execution
+        assert (fake.zero_cache_pages([4, 5], stream=stream)) is None
+        if on_default:
+            waits = [("wait", default, execution)]
+        else:
+            waits = [] if default_idle else [("wait", execution, default)]
+        assert (trace) == ([*waits, ("on", stream), ("zero", [4, 5])])
+
+    def test_ascend_waits_even_when_the_default_stream_looks_idle(self):
+        # Its query may miss a stream that holds only an event wait.
+        trace = []
+        fake = self._fake(types.SimpleNamespace(), None, trace, default_idle=True)
+        fake.device = "npu"
+        default, execution = fake.default_stream, fake.execution_stream
+        fake.zero_cache_pages([4], stream=execution)
+        assert trace == [("wait", execution, default), ("on", execution)]
+
+    def test_another_stream_is_rejected(self):
+        trace = []
+        fake = self._fake(types.SimpleNamespace(), None, trace)
+        with pytest.raises(ValueError, match="default or the execution stream"):
+            fake.zero_cache_pages([4], stream=_Stream(trace, idle=True))
+        assert trace == []
 
     def test_pure_attention_pool_ignores_page_reuse_list(self):
         # No zero_pages and not flagged as state-aliasing -> skip, no raise.
@@ -280,6 +312,68 @@ def test_mha_pool_zeroes_reused_pages_in_every_field():
         view = buffer.view(pages, 16, -1)
         assert torch.equal(view[[2, 5]], torch.zeros_like(view[[2, 5]]))
         assert torch.isnan(view[[0, 1, 3, 4]]).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="orders real GPU streams")
+def test_zeroing_waits_for_a_store_the_default_stream_only_fences():
+    """An event wait alone makes the default stream busy, and zeroing sees it.
+
+    A store reads the pages on its own stream, and the default stream holds
+    nothing but a wait for that store's event. Zeroing on the execution stream
+    has to run after the store.
+    """
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=16,
+        entry_stride_tokens=1,
+        replayable=False,
+    )
+    pool = make_mha_pool_for_groups((group,), device="cuda")
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cuda"
+    executor.device_module = torch.cuda
+    executor.default_stream = torch.cuda.default_stream()
+    executor.execution_stream = torch.cuda.Stream()
+    executor.token_to_kv_pool = pool
+    executor.draft_token_to_kv_pool = None
+    executor._cache_runtime_contract = types.SimpleNamespace(
+        group_specs=(types.SimpleNamespace(group_id="full_attention", shard_count=1),),
+        virtual_block_counts={"full_attention": 32},
+    )
+    executor._cache_kvp_rank = 0
+    pages = {"full_attention": [2, 5]}
+    # Compile the zeroing kernel now, so that the launch below is quick, and
+    # let it finish before the fill below writes the same pages.
+    executor.zero_cache_pages(pages, stream=executor.execution_stream)
+    torch.cuda.synchronize()
+
+    key = pool.get_key_buffer(0)
+    key.fill_(7)
+    stored = torch.zeros_like(key)
+    busy = torch.full((4096, 4096), 1e-4, device="cuda")
+    product = torch.empty_like(busy)
+    torch.cuda.synchronize()
+    assert executor.default_stream.query()
+
+    store_stream = torch.cuda.Stream()
+    with torch.cuda.stream(store_stream):
+        for _ in range(200):
+            torch.mm(busy, busy, out=product)
+        stored.copy_(key)
+    store_done = store_stream.record_event()
+    executor.default_stream.wait_event(store_done)
+    default_idle = executor.default_stream.query()
+    executor.zero_cache_pages(pages, stream=executor.execution_stream)
+    assert not store_done.query(), "the store ended too early to test the order"
+    assert not default_idle
+
+    torch.cuda.synchronize()
+    assert torch.equal(stored, torch.full_like(stored, 7))
+    view = key.view(key.shape[0] // 16, 16, -1)
+    assert torch.equal(view[[2, 5]], torch.zeros_like(view[[2, 5]]))
 
 
 if __name__ == "__main__":

@@ -671,7 +671,13 @@ kernel's products. On MI350X, 16 cold layers of GLM-5.3-Flash's TP4 shape
   row scale multiplies the sum once, and the output rounds once.
 - `gemm.mv_fp8_weight` selects it up to 32 rows, where it measured faster
   than the BF16 GEMVs on 8192-hidden MLP, output-projection and LM-head
-  shards (MI355X, cold weights); larger calls run as 32-row chunks.
+  shards (MI355X, cold weights); larger calls run as 32-row chunks, except
+  that the shapes in `_A16W8_WIDE_TILES` take one launch through 128 rows
+  (kernel warmup compiles each of their row buckets).
+- A row tile's input and output must each span less than 2 GiB from the
+  program's base for the raw-buffer instructions. If a row stride takes
+  even one tile past that limit, the launcher splits the rows across
+  launches with fresh base pointers and keeps the same MFMA tile.
 - `gemm.mm` also selects it, as `gluon_mm_fp8_channel_gemv_gfx950`, for the
   16-bit rows of an online-quantized per-channel FP8 call
   (`mm(x, w.t(), B_scales=s, quant="fp8")`, a W8A8 linear's decode rows) at
@@ -682,13 +688,14 @@ kernel's products. On MI350X, 16 cold layers of GLM-5.3-Flash's TP4 shape
   quantizer launch is skipped. Kernel warmup compiles every row bucket it
   takes (`warm_gluon_gemv_a16w8_gfx950`).
 - One binary per (shape, row bucket 16 / 32 / 64 / 128; with measured tiles
-  1 / 2-4 / 5-8 / 9-16 / 17-32); `M` is a runtime argument, and a row's bits
-  do not depend on the other rows of its bucket.
+  1 / 2-4 / 5-8 / 9-16 / 17-32, and 33-64 / 65-128 with wide tiles); `M` is
+  a runtime argument, and a row's bits do not depend on the other rows of
+  its bucket.
 
 #### Algorithm
 
-The dense GEMV's MFMA tile with 16-byte weight loads of 16 E4M3 values. The
-tile's `BLOCK_M` covers every row, so each weight byte is read once; the K
+The dense GEMV's MFMA tile with 16-byte weight loads of 16 E4M3 values. By
+default `BLOCK_M` covers every row, so each weight byte is read once; the K
 step shrinks with `BLOCK_M` to keep the activation tile within 32 VGPRs a
 buffer. At most 32 outputs per program, so wide outputs (a vocabulary shard)
 launch several programs per CU; from 256 outputs per CU (a whole-vocabulary
@@ -698,11 +705,21 @@ head, MI350X; 1-8 rows stream the E4M3 weight at about 5 TB/s). Weights
 pass through LDS in E4M3 and upcast (`v_cvt_scalef32_pk_bf16_fp8`) in the
 MFMA operand layout.
 
-Weight shapes with measured tiles (`_A16W8_TILES`, the Qwen3.8-Flash-Next
-TP1 FP8 projections) take a 128-wide K step (256 at 1-4 rows of the
-6144-deep output projection) and 16-64 columns a program, 2-4 programs a
-CU; at decode rows these tiles beat the generic rule and the BF16 GEMVs of
-the same shapes.
+Weight shapes with measured tiles (`_A16W8_TILES`: the Qwen3.8-Flash-Next
+TP1 FP8 projections on MI355X, the Qwen3.8-27B DFlash2 draft's on MI350X)
+take a 128-wide K step (256 at 1-4 rows of the 6144-deep output projection)
+and 16-64 columns a program, 1-4 programs a CU; at decode rows these tiles
+beat the generic rule and the BF16 GEMVs of the same shapes.
+
+For the Qwen3.8-27B DFlash2 TP1 projections, the gate/up tile covers
+every row through 128. For down and attention output at 65-128 rows,
+only 160 column tiles of 32 outputs would be available. Instead, adjacent
+programs take 32-row slices of the same columns in one grid, giving the
+device more workgroups while keeping weight reuse local. At 128 rows,
+cold-weight BF16-activation graph replay on MI350X took 64/67/45 us for
+gate/up, down and output, versus 123/93/67 us with four 32-row launches
+each. A BF16 GEMM of the same shapes took 51/36/26 us: past 32 rows these
+FP8 weights save memory, not time.
 
 ### gfx950 skinny FP8 projection
 
@@ -1900,18 +1917,18 @@ of four 1.18 times). A program takes
 row), and walks the union of their selections in 128-key tiles:
 
 1. `gluon_dsa_prefill_union_build_gfx950` builds each group's union once per
-   launch. First the entries whose slot falls in a one-in-eight hash sample
-   set the slot's bit in an 8 KB LDS sketch; those that find it set count
-   the group's repeated slots (false repeats stay under 1/64), and one
+   launch. First the entries at every eighth slot of a KV block, the sample,
+   set their slot's hashed bit in an 8 KB LDS sketch; those that find it set
+   count the group's repeated slots (false repeats stay under 1/32), and one
    reduction chooses:
-   - More than one sampled entry in 16 repeats a slot: every live entry
-     joins an LDS hash table (`slot << 4 | bits` words, at most a quarter
-     full where 64 KB allows), claiming an empty word by compare-and-swap
-     or ORing its bit into its slot's word, through the extern library's
-     masked LDS atomics (three probes unconditionally, then a loop until
-     none is pending); then each entry whose slot no lower row selected
-     writes `slot << ROWS | bits` in row-major entry order (first
-     selection order), positions from one scan.
+   - More than one sampled entry in 16 repeats a slot, or the sample holds
+     more than 2,048 entries: every live entry joins an LDS hash table
+     (`slot << 4 | bits` words, at most a quarter full where 64 KB allows),
+     claiming an empty word by compare-and-swap or ORing its bit into its
+     slot's word, through the extern library's masked LDS atomics (three
+     probes unconditionally, then a loop until none is pending); then each
+     entry whose slot no lower row selected writes `slot << ROWS | bits` in
+     row-major entry order (first selection order), positions from one scan.
    - Otherwise the union is the rows' live entries in row order, one row
      bit each, at their own positions when every entry is live (one
      coalesced store) or compacted by a scan. A slot two rows share
@@ -1919,16 +1936,25 @@ row), and walks the union of their selections in 128-key tiles:
      deduplicating costs the build 3-8 ps an entry, so below about 1/16
      repeated entries it costs more than it saves.
 
-   The count does not depend on the order of the atomic updates, and the
-   union's order not on the slot values or the build's timing, so pools of
-   any size reproduce the same bits. An entry's first probe is its slot's
-   Fibonacci hash, which spreads a run of consecutive slots evenly over the
-   table; each later probe is a fresh word, murmur3's finalizer of the slot
-   plus the probe number in golden-ratio steps. Double hashing (a fixed odd
-   stride on from the first word) took hundreds of probes on strided slot
-   sets (arithmetic progressions, every 64th slot): their first words fall
-   on a lattice that the strides keep landing on. Sixteen waves of a
-   program at 8 waves a SIMD (`waves_per_eu`) let two programs share a CU;
+   The count does not depend on the order of the atomic updates, and the order
+   of either list not on the slot values or the build's timing. The sample holds
+   the same keys in any blocks of the pool, so a prompt's sums round the same
+   way wherever its blocks lie, with one exception: two slots may share a bit of
+   the sketch, and which do follows the blocks. In a group whose repeats are
+   just below the limit, about 4% of the sampled entries or more, these false
+   repeats can take the count over it in some blocks and not in others.
+   Neighbouring rows of one prompt repeat far more: with the unions above, 45%
+   of a pair's entries and 70% of a group of four's. A group with rows of two
+   requests can fall in that range, for example when they share a cached
+   prefix that makes up about 4% to 6% of the group's keys.
+
+   An entry's first probe is its slot's Fibonacci hash, which spreads a run of
+   consecutive slots evenly over the table; each later probe is a fresh word,
+   murmur3's finalizer of the slot plus the probe number in golden-ratio steps.
+   Double hashing (a fixed odd stride on from the first word) took hundreds of
+   probes on strided slot sets (arithmetic progressions, every 64th slot): their
+   first words fall on a lattice that the strides keep landing on. Sixteen waves
+   of a program at 8 waves a SIMD (`waves_per_eu`) let two programs share a CU;
    the 4-row build otherwise took registers for one.
 2. The attention gathers each tile's 128 rows from the pool into LDS once
    for all `ROWS` rows (asynchronous buffer copies; the tile's entries reach

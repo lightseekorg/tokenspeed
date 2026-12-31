@@ -116,7 +116,7 @@ inline void SetTestSnapshotPool(SchedulerConfig& cfg) {
     cfg.max_retracted_requests = std::max(cfg.max_batch_size, 1);
 }
 
-class SchedulerTestSuite : public ::testing::Test {
+class SchedulerTestSuite : public scheduler_test::Fixture {
 protected:
     // Subclasses can override this to customize the config.
     virtual SchedulerConfig MakeConfig() {
@@ -359,7 +359,10 @@ inline std::size_t CollectDisjointRealPages(const std::vector<std::vector<std::i
         for (std::int32_t id : row) {
             if (id > 0) {
                 ++real_entries;
-                EXPECT_TRUE(seen.insert(id).second) << context << ": page " << id << " handed out more than once";
+                {
+                    INFO(context << ": page " << id << " handed out more than once");
+                    CHECK(seen.insert(id).second);
+                }
             }
         }
     }
