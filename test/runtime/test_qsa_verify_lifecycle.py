@@ -471,6 +471,9 @@ def test_a_tree_verify_replay_declares_its_rows_per_request(
         def set_verify_query_width(self, width):
             widths.append(width)
 
+        def wait_pending_decode_prep(self):
+            pass
+
         def commit_state_after_acceptance(
             self, accepted, *, num_extends, accepted_path
         ):
