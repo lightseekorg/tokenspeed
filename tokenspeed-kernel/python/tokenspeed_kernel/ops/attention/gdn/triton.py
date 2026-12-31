@@ -2812,6 +2812,7 @@ def triton_gdn_replay_commit(
     request_workspace: torch.Tensor | None,
     selected_requests: torch.Tensor | None,
     draft_token_num: int,
+    verify_window: int | None = None,
     num_k_heads: int,
     num_v_heads: int,
     head_k_dim: int,
@@ -2840,6 +2841,11 @@ def triton_gdn_replay_commit(
         selected_requests: Optional precompacted row indices, followed by
             the count at offset B, for a replay without a request mask.
         draft_token_num: Verify-window length ``T``.
+        verify_window: The window that ``T`` narrows (``None``: ``T``). It
+            picks the kernel: a window past the pipelined kernel's 8 tokens
+            keeps its narrower verifies on the per-tile kernel, which the
+            window compiled, rather than compile the pipelined one while
+            serving.
         num_k_heads: Key-head count ``H``.
         num_v_heads: Value/state-head count ``HV``.
         head_k_dim: Key/state dimension ``K``.
@@ -2874,7 +2880,7 @@ def triton_gdn_replay_commit(
         and rows_aligned
         and _ring_replay_supported(
             payload,
-            draft_token_num,
+            draft_token_num if verify_window is None else verify_window,
             num_k_heads,
             num_v_heads,
             head_k_dim,
