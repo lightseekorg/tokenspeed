@@ -18,15 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""EAGLE-Harness round costs: what one serving round costs, which the online
-verify width controller (:mod:`online_w`) prices each verify cap with.
+"""EAGLE-Harness round costs: what one serving round costs, which an online
+verify width controller prices each verify cap with.
 
 A round is one cycle of the forward's stream, ``F_w(ctx) + D * dep(ctx)``:
 the verify forward at graph width ``w`` with everything a round runs
 whatever its depth, plus ``D`` draft depths (none in a W=0 round), each a
 line ``a + b * ctx / 1000`` (ms) in the batch's mean context per decode graph
 key. They are fitted from serving's own rounds (every cap's, run in turn by
-:class:`online_w.SweepVerifyWidth` and timed by :class:`RoundTimer`):
+a sweep of the verify caps and timed by :class:`RoundTimer`):
 the per-stage costs (:mod:`cost`) miss the cycle's fixed part (1 to 11 ms on
 MI355X) and price a draft step as growing with the context about twice as
 fast as the rounds show (batches of 1 to 128 on MI355X). Rounds that another
