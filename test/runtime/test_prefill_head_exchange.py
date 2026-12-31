@@ -229,6 +229,29 @@ def test_row_exchange_pads_every_rank_heads_and_hands_them_back(
         assert torch.equal(back, out[:, rank * heads : (rank + 1) * heads])
 
 
+def test_nccl_returns_the_rows_outside_a_lent_workspace(monkeypatch):
+    # The push serves only a lent group's BF16 outputs that fit its workspace.
+    monkeypatch.setattr(exchange, "_HEAD_ROW_WORKSPACES", {})
+    group, heads, dim = (4, 5), 2, 5
+    out = torch.zeros(3, 4, dim, dtype=torch.bfloat16)
+
+    class Handle:
+        buffer_ptrs = (16, 32)
+
+    assert exchange.head_row_workspace(out, heads, group, [3, 3]) is None
+    exchange.lend_head_row_workspace(
+        group, torch.zeros(6 * heads * dim, dtype=torch.bfloat16), Handle()
+    )
+    assert exchange.head_row_workspace(out, heads, group, [3, 3]) is not None
+    assert exchange.head_row_workspace(out.float(), heads, group, [3, 3]) is None
+    assert exchange.head_row_workspace(out, heads, group, [3, 4]) is None
+    assert exchange.head_row_workspace(out, heads, (4, 5, 6), [3, 3, 0]) is None
+    with pytest.raises(ValueError):
+        exchange.lend_head_row_workspace(
+            (4, 5, 6), torch.zeros(4, dtype=torch.bfloat16), Handle()
+        )
+
+
 def test_the_row_exchange_connects_with_a_byte_per_peer(monkeypatch):
     group = tuple(range(4, 12))
     calls = []

@@ -194,6 +194,19 @@ def _worker(rank: int, rendezvous: str) -> None:
         sharded = attend()
         assert exchanged == [_ROWS]
         k31._assert_attention_close(sharded, plain)
+        # A lent workspace carries the outputs back by one-hop stores, bit for bit.
+        import torch.distributed._symmetric_memory as symm_mem
+
+        from tokenspeed.runtime.layers.attention import prefill_head_exchange
+
+        workspace = symm_mem.empty(
+            (_ROWS * local_heads * 512,), dtype=torch.bfloat16, device="cuda"
+        )
+        prefill_head_exchange.lend_head_row_workspace(
+            (0, 1), workspace, symm_mem.rendezvous(workspace, dist.group.WORLD)
+        )
+        pushed = attend()
+        assert torch.equal(pushed, sharded)
     finally:
         dist.destroy_process_group()
 

@@ -146,3 +146,11 @@ waits on and the addresses decode graphs captured stay valid. Those rows and
 (`residual_rows_stay_owned`, the junction's `keeps_rows`), and the column
 blocks only on eight ranks. Its mailboxes and gather buffers are symmetric and
 keep the communication lifecycle.
+
+The row junction's gather buffer (`gathered`) is also lent to the DSA prefill's
+inverse row exchange (`lend_head_row_workspace`): every rank stores its rows of
+each peer's attention heads straight into that peer's copy, between two
+barriers of the buffer's symmetric handle, and the rows it returns are a view
+the o-projection reads. The buffer is idle then: a gather starts with a barrier
+of every rank's launch, which follows each rank's earlier o-projection on its
+stream, so no gather overlaps the exchange or the rows' reader.

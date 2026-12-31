@@ -20,7 +20,10 @@
 
 """Operator-level QCP via query/head exchange around replicated-KV prefill attention."""
 
+from dataclasses import dataclass
+
 import torch
+import torch.distributed as dist
 from tokenspeed_kernel.ops.attention import dsv41
 
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -96,6 +99,66 @@ def selected_prefill_with_head_exchange(
         lse=None,
     )
     return all_to_all_head_scatter(output, group, counts, backend=None)
+
+
+@dataclass(frozen=True)
+class HeadRowWorkspace:
+    """A symmetric BF16 buffer that :func:`return_head_rows` stores into.
+
+    Its owner lends it for the span from the sparse core's output to the
+    consumer of the exchanged rows, which the buffer's own uses never overlap.
+    """
+
+    buffer: torch.Tensor
+    peers: torch.Tensor
+    handle: object
+
+
+_HEAD_ROW_WORKSPACES: dict[tuple[int, ...], HeadRowWorkspace] = {}
+
+
+def lend_head_row_workspace(
+    group: tuple[int, ...], buffer: torch.Tensor, handle
+) -> None:
+    """Let the inverse row exchange over ``group`` push into ``buffer``.
+
+    Collective-free; every rank of ``group`` lends its copy of one symmetric
+    allocation, whose rendezvous ``handle`` maps the peers in group order.
+    The buffer must be idle between a sparse core's output and the consumer
+    of the rows :func:`return_head_rows` returns, and its next use must
+    synchronize with every rank (as a symmetric collective's start does).
+
+    Args:
+        group: The ranks the row exchange spans, in group order.
+        buffer: This rank's BF16 copy of the symmetric allocation.
+        handle: The allocation's symmetric-memory handle.
+    """
+    if buffer.dtype != torch.bfloat16 or len(handle.buffer_ptrs) != len(group):
+        raise ValueError("a head-row workspace is a BF16 buffer over the group")
+    peers = torch.tensor(
+        [int(pointer) for pointer in handle.buffer_ptrs],
+        dtype=torch.int64,
+        device=buffer.device,
+    )
+    _HEAD_ROW_WORKSPACES[tuple(group)] = HeadRowWorkspace(
+        buffer.view(-1), peers, handle
+    )
+
+
+def head_row_workspace(
+    out: torch.Tensor, heads: int, group: tuple[int, ...], counts: list[int]
+) -> HeadRowWorkspace | None:
+    """The workspace :func:`return_head_rows` pushes into, or None for NCCL.
+
+    NCCL serves a group no owner lent a workspace for (layouts without a
+    row junction), outputs other than BF16 and rows past the lent buffer.
+    """
+    workspace = _HEAD_ROW_WORKSPACES.get(tuple(group))
+    if workspace is None or out.dtype != torch.bfloat16:
+        return None
+    if sum(counts) * heads * out.shape[2] > workspace.buffer.numel():
+        return None
+    return workspace
 
 
 def connect_row_exchange(group: tuple[int, ...], device: torch.device | str) -> None:
@@ -188,10 +251,14 @@ def return_head_rows(
 
     Returns:
         ``[sum(counts), heads, dim]``: this rank's heads of every row, the
-        rows rank-major.
+        rows rank-major. Where a workspace serves (:func:`head_row_workspace`),
+        a view of it that the workspace owner's next use overwrites.
     """
     rows, _, dim = out.shape
     world = len(group)
+    workspace = head_row_workspace(out, heads, group, counts)
+    if workspace is not None:
+        return _push_head_rows(out, heads, group, counts, workspace)
     sent = out.new_empty((world, rows, heads, dim))
     sent.copy_(out[:, : world * heads].unflatten(1, (world, heads)).transpose(0, 1))
     received = out.new_empty((sum(counts), heads * dim))
@@ -203,3 +270,24 @@ def return_head_rows(
         input_split_sizes=[rows] * world,
     )
     return received.view(-1, heads, dim)
+
+
+def _push_head_rows(
+    out: torch.Tensor,
+    heads: int,
+    group: tuple[int, ...],
+    counts: list[int],
+    workspace: HeadRowWorkspace,
+) -> torch.Tensor:
+    """:func:`return_head_rows` by one-hop stores into every rank's workspace."""
+    # Communication kernels are not in the kernel registry; the comm backends call them directly too.
+    from tokenspeed_kernel.ops.communication.triton import triton_push_head_rows
+
+    rank = group.index(dist.get_rank())
+    dim = out.shape[2]
+    # Every rank is past its previous use of the workspace before any peer stores.
+    workspace.handle.barrier(channel=0)
+    triton_push_head_rows(out, heads, workspace.peers, sum(counts[:rank]), rank)
+    workspace.handle.barrier(channel=1)
+    total = sum(counts)
+    return workspace.buffer[: total * heads * dim].view(total, heads, dim)
