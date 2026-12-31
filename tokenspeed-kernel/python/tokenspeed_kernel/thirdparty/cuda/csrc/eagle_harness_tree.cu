@@ -560,6 +560,8 @@ __global__ void tree_reject_sample_kernel(
     const int64_t row = (int64_t)b * num_nodes + node;
     float* p = probas + row * probas_stride;
     int child = next_child(s_parent, node, node, num_nodes);
+    // A node past the tree is never reached: its target row may be unset.
+    if (node > 0 && s_parent[node] < 0) child = -1;
     int accepted = -1;
     const bool greedy = top_ks[row] == 1;
     const int32_t slot =

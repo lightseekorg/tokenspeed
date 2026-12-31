@@ -35,6 +35,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
+import tokenspeed.runtime.sampling.backends.triton as triton_backend
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
@@ -62,6 +63,7 @@ def _backend(
     *,
     tree: bool,
     backend_cls=TritonSamplingBackend,
+    vocab: int = VOCAB,
 ) -> TritonSamplingBackend:
     backend = backend_cls(
         SamplingBackendConfig(
@@ -72,7 +74,7 @@ def _backend(
             max_bs=BS,
             max_draft_tokens_per_req=n,
             max_req_pool_size=BS,
-            vocab_size=VOCAB,
+            vocab_size=vocab,
             device="cuda",
             enable_packed_verify=False,
         )
@@ -92,7 +94,9 @@ def _backend(
     return backend
 
 
-def _info(position: int, draft_probs: torch.Tensor | None) -> SamplingBatchInfo:
+def _info(
+    position: int, draft_probs: torch.Tensor | None, vocab: int = VOCAB
+) -> SamplingBatchInfo:
     """Every request at ``position``: a new position draws fresh coins."""
     return SamplingBatchInfo(
         req_pool_indices=torch.arange(1, BS + 1, device="cuda"),
@@ -100,7 +104,7 @@ def _info(position: int, draft_probs: torch.Tensor | None) -> SamplingBatchInfo:
             (BS + 1,), position, dtype=torch.int32, device="cuda"
         ),
         draft_probs=draft_probs,
-        vocab_size=VOCAB,
+        vocab_size=vocab,
         device="cuda",
     )
 
@@ -313,6 +317,115 @@ def test_sampled_tree_emits_the_target_distribution(route):
         assert ((lengths >= 1) & (lengths <= 2)).all()
         first.append(predict.view(BS, n)[:, 0].cpu())
     _assert_follows(torch.cat(first), p_root, "first token")
+
+
+def _random_trees(n, nc, logits, widths, best_first, generator):
+    """One tree per request, of ``widths[b]`` nodes (the rest past the
+    tree), whose children are some of their parent's ``nc`` best tokens, at
+    distinct positions (a ``best_first`` request's first child holds the
+    best); a parent's children are drawn from its q, or (one parent in
+    three) deterministic."""
+    bs = widths.numel()
+    rows = bs + 1
+    q = torch.softmax(torch.randn(rows, n, nc, generator=generator), -1)
+    q_ids = torch.zeros(rows, n, nc, dtype=torch.int32)
+    q_ids[1:] = (
+        torch.sort(logits.view(bs, n, -1), dim=-1, descending=True, stable=True)
+        .indices[..., :nc]
+        .int()
+    )
+    parents = torch.full((bs, n), -1, dtype=torch.int32)
+    depths = torch.zeros(bs, n, dtype=torch.int32)
+    candidates = torch.zeros(bs, n, dtype=torch.int32)
+    slot = torch.full((rows, n), -1, dtype=torch.int32)
+    pos = torch.zeros(rows, n, dtype=torch.int32)
+    for b in range(bs):
+        for i in range(1, int(widths[b])):
+            parents[b, i] = int(torch.randint(0, i, (1,), generator=generator))
+        for p in range(int(widths[b])):
+            children = (parents[b] == p).nonzero().view(-1)
+            if children.numel() == 0:
+                continue
+            drawn = torch.randperm(nc, generator=generator)
+            if best_first[b]:
+                drawn = torch.cat((drawn[drawn == 0], drawn[drawn != 0]))
+            drawn = drawn[: children.numel()]
+            sampled = bool(torch.randint(0, 3, (1,), generator=generator) > 0)
+            for child, at in zip(children.tolist(), drawn.tolist()):
+                depths[b, child] = depths[b, p] + 1
+                candidates[b, child] = q_ids[b + 1, p, at]
+                pos[b + 1, child] = at
+                slot[b + 1, child] = p if sampled else -1
+    draft_q = DraftTreeQ(
+        q=q.cuda(), q_ids=q_ids.cuda(), slot=slot.cuda(), pos=pos.cuda()
+    )
+    return (
+        candidates.cuda(),
+        TreeVerifyBatch(parents=parents.cuda(), depths=depths.cuda(), draft_q=draft_q),
+    )
+
+
+@pytest.mark.parametrize(
+    "params",
+    [dict(temperature=0.8, top_k=12, top_p=1.0), ROUTES["top_k_top_p"]],
+    ids=["top_k", "top_k_top_p"],
+)
+def test_top_k_tree_verify_matches_the_full_target_probs(params, monkeypatch):
+    """A batch of greedy and sampled requests whose trees have nodes past
+    them (or only a root): the top-k routes keep no p' for greedy rows and
+    the nodes past a tree, and take the greedy token from their own best
+    candidate, yet verify exactly as with every row's p' and the logits'
+    argmax."""
+    n, nc, vocab = 6, 8, 3000
+    generator = torch.Generator().manual_seed(4)
+    greedy = dict(temperature=0.0, top_k=-1, top_p=1.0)
+    backend = _backend(
+        n,
+        [greedy if i % 3 == 0 else params for i in range(BS)],
+        "tree_rows",
+        tree=True,
+        vocab=vocab,
+    )
+    assert backend._sample_route in triton_backend._TOP_K_TARGET_ROUTES
+    # Half the trees start each child list with the parent's best token.
+    best_first = torch.arange(BS) % 2 == 0
+    lengths = []
+    for step, widths in enumerate(
+        (
+            torch.randint(1, n + 1, (BS,), generator=generator),
+            torch.full((BS,), n),
+            torch.ones(BS, dtype=torch.int64),
+        )
+    ):
+        logits = torch.randn(BS * n, vocab, generator=generator) * 3
+        # Tied best logits: the lowest id is the argmax.
+        logits[::5, 2900] = logits[::5, 7] = 40.0
+        candidates, tree = _random_trees(n, nc, logits, widths, best_first, generator)
+        logits = logits.cuda()
+
+        def verify():
+            predict, length = backend.verify(
+                LogitsProcessorOutput(next_token_logits=logits.clone()),
+                _info(16 * step, None, vocab),
+                candidates,
+                tree=tree,
+            )
+            path = backend._accept_index_buf[: BS * n]
+            return predict.clone(), length.clone(), path.clone()
+
+        # Rows read without being written would show their NaN.
+        backend._target_probs.fill_(float("nan"))
+        got = verify()
+        with monkeypatch.context() as patch:
+            patch.setattr(triton_backend, "_TOP_K_TARGET_ROUTES", ())
+            want = verify()
+        for name, g, w in zip(("predict", "accept_length", "path"), got, want):
+            assert torch.equal(g, w), f"step {step}: {name}"
+        lengths.append(got[1].cpu())
+    # Deep paths and rejections in both kinds of request.
+    for kind in (slice(0, None, 3), slice(1, None, 3)):
+        assert (lengths[1][kind] >= 3).any() and (lengths[1][kind] == 1).any()
+    assert (lengths[2] == 1).all()
 
 
 if __name__ == "__main__":
