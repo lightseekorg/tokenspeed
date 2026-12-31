@@ -510,7 +510,11 @@ class DSABackend(PagedAttentionBackend):
             and self.num_local_heads * spec.attn_tp_size == self.num_attention_heads
             and split_tiles < local_tiles
         )
-        self._gfx950_split_halves_tiles = 2 * split_tiles <= local_tiles
+        self._gfx950_row_shard_min_rows = (
+            _GFX950_ROW_SHARD_MIN_ROWS
+            if 2 * split_tiles <= local_tiles
+            else _ROW_SHARD_MIN_ROWS
+        )
         if self._row_shard_prefill:
             # NCCL connects the exchange's peers on its first all-to-all.
             connect_row_exchange(self.attn_tp_group, self.device)
@@ -2918,12 +2922,7 @@ class DSABackend(PagedAttentionBackend):
         return (
             self._gfx950_row_shard
             and self._row_shard_prefill
-            and q.shape[0]
-            >= (
-                _GFX950_ROW_SHARD_MIN_ROWS
-                if self._gfx950_split_halves_tiles
-                else _ROW_SHARD_MIN_ROWS
-            )
+            and q.shape[0] >= self._gfx950_row_shard_min_rows
             and q.dtype == torch.bfloat16
         )
 
