@@ -398,7 +398,9 @@ def test_settings_ignore_flat_kv_flag_for_an_unchanged_layout(
     assert with_flat_kv.deployment_id == without_flat_kv.deployment_id
 
 
-def test_qwen4_cache_layouts_have_distinct_namespaces(construction, monkeypatch):
+def test_qwen4_flat_and_ordinary_layouts_have_distinct_namespaces(
+    construction, monkeypatch
+):
     from test.runtime.test_flat_kv_cache import _qwen4_exp_pool
 
     from tokenspeed.runtime.cache.l3.identity import (
@@ -409,9 +411,7 @@ def test_qwen4_cache_layouts_have_distinct_namespaces(construction, monkeypatch)
 
     args, _, _, _ = construction
     identities = {}
-    index_flag = "TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX"
-    for flat, fp8 in ((False, False), (True, False), (True, True)):
-        monkeypatch.setenv(index_flag, str(int(fp8)))
+    for flat in (False, True):
         _, arena, (target, draft) = _qwen4_exp_pool(
             flat=flat,
             device="cpu",
@@ -426,8 +426,7 @@ def test_qwen4_cache_layouts_have_distinct_namespaces(construction, monkeypatch)
         signature = cache_layout_signature(layout, cache_dtype="bfloat16")
         for flag in (False, True):
             monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "1" if flag else "0")
-            monkeypatch.setenv(index_flag, str(int(flag)))
-            identities[flat, fp8, flag] = storage_deployment_id(
+            identities[flat, flag] = storage_deployment_id(
                 "qwen4-exp-test",
                 revision="checkpoint",
                 model_overrides={},
@@ -447,8 +446,9 @@ def test_qwen4_cache_layouts_have_distinct_namespaces(construction, monkeypatch)
                     args, draft_dtype="bfloat16", plugin_runtime_config=False
                 ),
             )
-        assert identities[flat, fp8, False] == identities[flat, fp8, True]
-    assert len(set(identities.values())) == 3
+    assert identities[False, False] == identities[False, True]
+    assert identities[True, False] == identities[True, True]
+    assert identities[False, False] != identities[True, False]
 
 
 def test_settings_refuse_head_partitioned_payload_on_cyclic_owners(construction):

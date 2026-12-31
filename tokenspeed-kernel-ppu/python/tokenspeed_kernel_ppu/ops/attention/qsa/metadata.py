@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_ppu._triton import tl, triton
+from tokenspeed_kernel_ppu.thirdparty.sail_attention import qsa_attention
 
 
 @triton.jit(
@@ -144,3 +145,51 @@ def prepare_metadata(q, k_cache, selected_slots, *, k_scale, v_scale, warming_up
             num_warps=warps,
         )
     return slots, counts, cu_seqlens_q, q_descale, k_descale, v_descale
+
+
+def flash_attention(
+    q,
+    k_cache,
+    v_cache,
+    selected_slots,
+    *,
+    scale,
+    k_scale,
+    v_scale,
+    warming_up,
+    max_seqlen_q,
+    metadata_capacity_rows,
+    q_scale=None,
+):
+    """Translate physical slots to the SAIL ragged attention ABI."""
+    del max_seqlen_q, metadata_capacity_rows
+    if q_scale is not None:
+        scale *= q_scale
+    if selected_slots.dtype not in (torch.int32, torch.int64):
+        raise TypeError("PPU QSA slots must be int32 or int64")
+    rows, width = selected_slots.shape
+    if rows == 0 or width == 0:
+        dtype = torch.bfloat16 if q.dtype is torch.float8_e4m3fn else q.dtype
+        return torch.zeros_like(q, dtype=dtype)
+
+    slots, counts, cu_seqlens_q, q_descale, k_descale, v_descale = prepare_metadata(
+        q,
+        k_cache,
+        selected_slots,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        warming_up=warming_up,
+    )
+    return qsa_attention(
+        q,
+        k_cache,
+        v_cache,
+        slots,
+        counts,
+        scale=scale,
+        cu_seqlens_q=cu_seqlens_q,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        num_splits=sparse_decode_splits(q, k_cache, width),
+    )

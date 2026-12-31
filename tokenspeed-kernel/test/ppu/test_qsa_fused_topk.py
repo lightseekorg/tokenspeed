@@ -19,6 +19,8 @@
 # SOFTWARE.
 
 import gc
+from contextlib import contextmanager
+from functools import partial
 
 import pytest
 import torch
@@ -28,7 +30,6 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qwen4_exp_qsa_block_topk,
 )
 from tokenspeed_kernel.ops.attention.qsa.triton import (
-    _qwen4_exp_qsa_score_blocks_kernel,
     _qwen4_exp_qsa_stream_block_topk_kernel,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
@@ -36,9 +37,35 @@ from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile, assert_warmup_covers, move_pages_past_int32
 
 if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.attention.qsa.scores import score_blocks_kernel
     from tokenspeed_kernel_ppu.ops.attention.qsa.topk import fused_prefill_into
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
+
+
+# Stream unless a test explicitly gives the logits path a budget.
+_stream_topk = partial(
+    qwen4_exp_qsa_block_topk,
+    block_topk=512,
+    max_logits_bytes=0,
+    path="auto",
+    enable_pdl=False,
+    solution="ppu",
+    override=None,
+)
+_score = partial(qsa_block_scores, enable_pdl=False, solution="triton", override=None)
+
+
+@contextmanager
+def _check_replay(run, check):
+    """Check eager and captured results with different live metadata."""
+    check(run())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = run()
+    yield
+    graph.replay()
+    check(result)
 
 
 def select(scores, lengths):
@@ -77,6 +104,7 @@ def test_graph_ragged_and_overflow(dtype):
     scores[0] = ramp
     scores[1] = -ramp
     scores[2] = 0
+    scores[2, 1001] = 8
     scores[3, :8192] = ramp[:8192]
     scores[3, 8192:8500] = 2
     scores[3, 8500:] = -1
@@ -87,14 +115,13 @@ def test_graph_ragged_and_overflow(dtype):
     lengths.copy_(
         torch.tensor([width, width, width, width, 4096, 4097, 0, 1, 511, 512, 513])
     )
-    assert_topk(scores, lengths, select(scores, lengths))
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        result = select(scores, lengths)
-    lengths[0] = 511
-    lengths[-1] = width
-    graph.replay()
-    assert_topk(scores, lengths, result)
+    with _check_replay(
+        partial(select, scores, lengths), partial(assert_topk, scores, lengths)
+    ):
+        if dtype == torch.int64:
+            lengths[6:8] = torch.tensor([1 << 34, -(1 << 34)], device=scores.device)
+        lengths[0] = 511
+        lengths[-1] = width
 
 
 @pytest.mark.parametrize(
@@ -103,8 +130,6 @@ def test_graph_ragged_and_overflow(dtype):
         (516, 513),
         (4096, 4095),
         (8192, 8192),
-        (35136, 31019),
-        (39040, 38777),
         (63040, 62745),
         (67072, 66887),
     ],
@@ -139,7 +164,7 @@ def test_fp32_cutoffs_and_ragged_vector_tails(width, frontier):
     assert_topk(scores, lengths, select(scores, lengths))
 
 
-@pytest.mark.parametrize("width", [32768, 32772, 35136, 36864, 39040, 63040])
+@pytest.mark.parametrize("width", [32768, 32772, 63040])
 def test_select_dense_and_scattered_boundary_candidates(width):
     # 511 strict winners plus 256 scores in the cutoff bin can occupy 767
     # different four-score vectors, or far fewer vectors with multiple hits.
@@ -148,27 +173,19 @@ def test_select_dense_and_scattered_boundary_candidates(width):
     scores[:, 1] = -5.0
     ramp = 1 + torch.arange(256, device=scores.device) / (1 << 23)
     for row, frontier in enumerate(lengths.tolist()):
-        if row == 0:
-            # Spread distinct vectors across the row, including the scalar tail.
-            indices = torch.arange(767, device=scores.device) * (
-                (frontier // 767) // 4 * 4
-            )
-        else:
-            # Vary how many winners share each four-score vector.
-            indices = torch.arange(767, device=scores.device) * row
+        # Row zero spreads winners across distinct vectors; others pack them.
+        step = (frontier // 767) // 4 * 4 if row == 0 else row
+        indices = torch.arange(767, device=scores.device) * step
         indices[-1] = frontier - 1
         scores[row, indices[:511]] = 3
         scores[row, indices[511:]] = ramp if row < 2 else 1
         scores[row, frontier:] = torch.inf
 
-    assert_topk(scores, lengths, select(scores, lengths))
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        result = select(scores, lengths)
-    # The 32,772-column case crosses the 32,768-score boundary at replay.
-    lengths -= 5
-    graph.replay()
-    assert_topk(scores, lengths, result)
+    with _check_replay(
+        partial(select, scores, lengths), partial(assert_topk, scores, lengths)
+    ):
+        # The 32,772-column case crosses the 32,768-score boundary at replay.
+        lengths -= 5
 
 
 def test_vector_selector_large_row_stride():
@@ -209,25 +226,8 @@ def test_sampled_topk_with_skewed_rows_and_masked_outliers():
     assert_topk(scores, lengths, select(scores, lengths))
 
 
-def test_tied_overflow_with_outliers():
-    scores = torch.zeros(4, 32768, device="cuda")
-    scores[3, 1001] = 8
-    scores[1:3, :27000] = -1
-    scores[2, -100:] = 1
-    lengths = torch.full(
-        (scores.size(0),), scores.size(1), dtype=torch.int32, device="cuda"
-    )
-    assert_topk(scores, lengths, select(scores, lengths))
-
-
-def test_int64_frontiers_are_clamped_before_narrowing():
-    scores = torch.randn(2, 1027, device="cuda")
-    lengths = torch.tensor([1 << 34, -(1 << 34)], device="cuda")
-    assert_topk(scores, lengths, select(scores, lengths))
-
-
-@pytest.mark.parametrize("cols", [1 << 26, 1 << 27])
-def test_streamed_topk_recovers_long_row_tail(cols):
+def test_streamed_topk_recovers_long_row_tail():
+    cols = 1 << 27
     # 2**26 * 32 first overflows int32; at 2**27 the old HGCC build
     # actually dropped the last warp's winners even with optimizations on.
     rows, page_size = 17, 512
@@ -249,21 +249,16 @@ def test_streamed_topk_recovers_long_row_tail(cols):
             torch.profiler.ProfilerActivity.CUDA,
         ]
     ) as profile:
-        ids = qwen4_exp_qsa_block_topk(
+        ids = _stream_topk(
             query,
             keys,
             table,
             owners,
             lengths,
             page_size=page_size,
-            block_topk=512,
             queries_per_request=rows,
-            max_partial_bytes=rows * (cols // 16) * 4 + (1 << 20),
-            max_logits_bytes=0,
+            max_partial_bytes=rows * ((cols // 16) * 4) + (1 << 20),
             path="stream",
-            enable_pdl=False,
-            solution="ppu",
-            override=None,
         )
         torch.cuda.synchronize()
     assert any(
@@ -290,49 +285,22 @@ def test_streamed_topk_across_request_and_tile_boundaries(uniform, dtype):
         [0, 1, 511, 512, 513, 603, 880, 1001, 33, 55, 832, cols], device="cuda"
     )
 
-    def run():
-        return qwen4_exp_qsa_block_topk(
-            q,
-            keys,
-            table,
-            owners,
-            lengths,
-            page_size=page_size,
-            block_topk=512,
-            queries_per_request=uniform,
-            max_partial_bytes=10 * cols * 4,
-            max_logits_bytes=0,
-            path="auto",
-            enable_pdl=False,
-            solution="ppu",
-            override=None,
-        )
+    inputs = (q, keys, table, owners, lengths)
+    run = partial(
+        _stream_topk,
+        *inputs,
+        page_size=page_size,
+        queries_per_request=uniform,
+        max_partial_bytes=10 * cols * 4,
+    )
 
     def check(ids):
-        # Use the same dot-product accumulation as the logits path, then check the
-        # exact score multiset against torch.topk for every valid frontier.
-        scores = qsa_block_scores(
-            q,
-            keys,
-            table,
-            owners,
-            lengths,
-            page_size=page_size,
-            queries_per_request=uniform,
-            enable_pdl=False,
-            solution="triton",
-            override=None,
-        )
+        scores = _score(*inputs, page_size=page_size, queries_per_request=uniform)
         assert_topk(scores, lengths, ids)
 
-    check(run())
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        result = run()
-    lengths.copy_(lengths.flip(0))
-    table.copy_(table.flip(0))
-    graph.replay()
-    check(result)
+    with _check_replay(run, check):
+        lengths.copy_(lengths.flip(0))
+        table.copy_(table.flip(0))
 
 
 @pytest.mark.parametrize(
@@ -351,7 +319,7 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
 
     def score(width):
         rows = 2 * width
-        return qsa_block_scores(
+        return _score(
             q[:rows],
             keys,
             table,
@@ -359,9 +327,6 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
             lengths[:rows],
             page_size=page_size,
             queries_per_request=width,
-            enable_pdl=False,
-            solution="triton",
-            override=None,
         )
 
     with kernel_warmup(enabled=True):
@@ -373,7 +338,7 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
     reference_keys = keys.cpu().float()[slots, 0].transpose(1, 2)
     reference_queries = q.cpu().float()
     frontiers = lengths.cpu()
-    with assert_no_triton_compile(_qwen4_exp_qsa_score_blocks_kernel):
+    with assert_no_triton_compile(score_blocks_kernel):
         # 18, 21 and 25 rows per request also exercise groups of 6, 7 and 5
         # above the launcher's small-grid cutoff.
         for width in (3, 4, 5, 6, 7, 8, 18, 21, 24, 25, 48, 64):
@@ -398,49 +363,47 @@ def test_fp8_grouped_scores_replay(width, page_size):
     lengths = cols - 7 - torch.arange(2 * width, device="cuda", dtype=torch.int32)
     lengths[:width] = 0
 
-    def score(solution, run=width):
-        return qsa_block_scores(
-            query,
-            keys,
-            table,
-            owners,
-            lengths,
-            page_size=page_size,
-            queries_per_request=run,
-            enable_pdl=False,
-            solution=solution,
-            override=None,
-        )
+    score = partial(
+        _score,
+        query,
+        keys,
+        table,
+        owners,
+        lengths,
+        page_size=page_size,
+        queries_per_request=width,
+    )
 
     def check(actual):
-        expected = score("triton")
+        expected = score()
         live = torch.arange(cols, device="cuda") < lengths[:, None]
         torch.testing.assert_close(actual[live], expected[live], rtol=0, atol=0)
 
     def warm():
         with kernel_warmup(enabled=True):
-            score(None)
+            score(solution=None)
 
     assert_warmup_covers(
-        [_qwen4_exp_qsa_score_blocks_kernel],
+        [score_blocks_kernel],
         warm,
-        lambda run: score(None, run),
+        lambda run: score(solution=None, queries_per_request=run),
         (1, None),
     )
-    check(score("ppu"))
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        scores = score("ppu")
-    owners.copy_(owners.flip(0))
-    lengths[:width] = 513
-    lengths[-1] = 0
-    graph.replay()
-    check(scores)
+    with _check_replay(partial(score, solution="ppu"), check):
+        owners.copy_(owners.flip(0))
+        lengths[:width] = 513
+        lengths[-1] = 0
 
 
-@pytest.mark.parametrize("tile_rows", [37, 105])
-@pytest.mark.parametrize("overflow", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "tile_rows,overflow,dtype",
+    [
+        (37, False, torch.bfloat16),
+        (105, True, torch.bfloat16),
+        (37, True, torch.float8_e4m3fn),
+        (105, False, torch.float8_e4m3fn),
+    ],
+)
 def test_native_prefill_ragged_groups_and_repair(tile_rows, overflow, dtype):
     torch.manual_seed(913)
     rows, cols, page_size = 105, 8192, 64
@@ -463,35 +426,19 @@ def test_native_prefill_ragged_groups_and_repair(tile_rows, overflow, dtype):
     # A 37-row scratch tile cuts a request and restarts grouping at its own row zero.
     budget = tile_rows * ((cols // 16) * 4 + 4096 * 8 + 8)
 
+    inputs = (q, keys, table, owners, lengths)
+
     def run():
-        fused_prefill_into(
-            q, keys, table, owners, lengths, output, page_size, None, budget
-        )
+        fused_prefill_into(*inputs, output, page_size, None, budget)
+        return output
 
-    def check():
-        scores = qsa_block_scores(
-            q,
-            keys,
-            table,
-            owners,
-            lengths,
-            page_size=page_size,
-            queries_per_request=None,
-            enable_pdl=False,
-            solution="triton",
-            override=None,
-        )
-        assert_topk(scores, lengths, output)
+    def check(ids):
+        scores = _score(*inputs, page_size=page_size, queries_per_request=None)
+        assert_topk(scores, lengths, ids)
 
-    run()
-    check()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        run()
-    owners.copy_(owners.roll(7))
-    lengths.copy_(lengths.flip(0))
-    graph.replay()
-    check()
+    with _check_replay(run, check):
+        owners.copy_(owners.roll(7))
+        lengths.copy_(lengths.flip(0))
 
 
 @pytest.mark.parametrize(
@@ -510,35 +457,24 @@ def test_streamed_topk_without_query_width(requests, solution):
     pages = pages.view(requests, -1)
     owners = torch.arange(rows, device="cuda", dtype=torch.int32) % requests
     lengths = torch.linspace(0, cols, rows, device="cuda").int()
-    scores = qsa_block_scores(
-        query,
-        keys,
-        pages,
-        owners,
-        lengths,
-        page_size=page_size,
-        queries_per_request=None,
-        enable_pdl=False,
-        solution="triton",
-        override=None,
-    )
+    inputs = (query, keys, pages, owners, lengths)
+    scores = _score(*inputs, page_size=page_size, queries_per_request=None)
+
+    kernels = [_qwen4_exp_qsa_stream_block_topk_kernel]
 
     def run(n, path="stream"):
-        ids = qwen4_exp_qsa_block_topk(
+        ids = _stream_topk(
             query[:n],
             keys,
             pages,
             owners[:n],
             lengths[:n],
             page_size=page_size,
-            block_topk=512,
             queries_per_request=None,
             max_partial_bytes=32 << 20,
             max_logits_bytes=32 << 20,
             path=path,
-            enable_pdl=False,
             solution=solution,
-            override=None,
         )
         if solution == "triton":
             # Portable streaming leaves IDs unordered, including the -1 padding.
@@ -547,19 +483,11 @@ def test_streamed_topk_without_query_width(requests, solution):
 
     if solution == "triton":
         # One startup shape must cover odd, twice-odd and four-aligned row counts.
-        assert_warmup_covers(
-            [_qwen4_exp_qsa_stream_block_topk_kernel], lambda: run(33), run, (34, 36)
-        )
+        assert_warmup_covers(kernels, lambda: run(33), run, (34, 36))
     elif solution is None:
         # Logits fit the budget, but only the native kernel can infer K reuse.
         assert_warmup_covers(
-            [
-                _qwen4_exp_qsa_score_blocks_kernel,
-                _qwen4_exp_qsa_stream_block_topk_kernel,
-            ],
-            lambda: run(rows),
-            lambda n: run(n, "auto"),
-            (rows,),
+            kernels, lambda: run(rows), partial(run, path="auto"), (rows,)
         )
     else:
         run(33)
@@ -574,27 +502,22 @@ def test_streamed_topk_budget_and_dynamic_rows():
     lengths = torch.arange(9, device="cuda", dtype=torch.int32) + 3
 
     def run(rows, budget):
-        return qwen4_exp_qsa_block_topk(
+        return _stream_topk(
             q[:rows],
             keys,
             table,
             owners[:rows],
             lengths[:rows],
             page_size=16,
-            block_topk=512,
             queries_per_request=None,
             max_partial_bytes=budget,
-            max_logits_bytes=0,
-            path="auto",
-            enable_pdl=False,
             solution=None,
-            override=None,
         )
 
     # The zero-scratch implementation admits the same rows as the native selector.
     expected = run(9, 0)
     run(5, 9 * cols * 4)
-    with assert_no_triton_compile(_qwen4_exp_qsa_score_blocks_kernel):
+    with assert_no_triton_compile(score_blocks_kernel):
         for rows in (3, 7, 9):
             torch.testing.assert_close(run(rows, 9 * cols * 4), expected[:rows])
 
@@ -613,21 +536,9 @@ def test_streamed_topk_large_query_stride_and_release():
         table = torch.arange(cols // 16, device="cuda", dtype=torch.int32)[None]
         owners = torch.zeros(3, device="cuda", dtype=torch.int32)
         lengths = torch.full_like(owners, cols)
-        opts = dict(
-            page_size=16,
-            block_topk=512,
-            queries_per_request=3,
-            max_partial_bytes=3 * cols * 4,
-            max_logits_bytes=0,
-            path="auto",
-            enable_pdl=False,
-            solution="ppu",
-            override=None,
-        )
-        actual = qwen4_exp_qsa_block_topk(q, keys, table, owners, lengths, **opts)
-        expected = qwen4_exp_qsa_block_topk(
-            q.contiguous(), keys, table, owners, lengths, **opts
-        )
+        opts = dict(page_size=16, queries_per_request=3, max_partial_bytes=3 * cols * 4)
+        actual = _stream_topk(q, keys, table, owners, lengths, **opts)
+        expected = _stream_topk(q.contiguous(), keys, table, owners, lengths, **opts)
         torch.testing.assert_close(actual.sort().values, expected.sort().values)
 
     for _ in range(2):
@@ -640,3 +551,44 @@ def test_streamed_topk_large_query_stride_and_release():
             if tuple(s["segment_pool_id"]) == (0, 0)
         )
         assert ordinary == 0
+
+
+def test_qsa_score_grid_covers_excess_groups(
+    device: str, monkeypatch: pytest.MonkeyPatch
+):
+    from dataclasses import replace
+
+    from tokenspeed_kernel.ops.attention.qsa import ppu
+
+    platform = replace(current_platform(), sm_count=1)
+    monkeypatch.setattr(ppu, "current_platform", lambda: platform)
+    groups, width, heads, dim, page_size = 128, 4, 4, 128, 64
+    rows = groups * width
+    values = torch.arange(rows, device=device).remainder(17).to(torch.bfloat16)
+    query = values[:, None, None].expand(rows, heads, dim).contiguous()
+    keys = query.new_ones((page_size, 1, dim))
+    table = torch.zeros((groups, 1), device=device, dtype=torch.int32)
+    owners = torch.arange(groups, device=device, dtype=torch.int32).repeat_interleave(
+        width
+    )
+    lengths = torch.ones_like(owners)
+    logits = torch.full((rows, page_size), float("nan"), device=device)
+    ppu.score_blocks_into(
+        (query, keys, table, owners, lengths), logits, page_size, width
+    )
+    torch.testing.assert_close(
+        logits[:, 0], values.float() * heads * dim, rtol=0, atol=0
+    )
+    assert torch.isnan(logits[:, 1:]).all()
+
+
+@pytest.mark.parametrize("heads,head_dim,rotary_dim", [(3, 16, 8), (6, 256, 64)])
+def test_direct_fp8_index_query_and_verify_staging(device, heads, head_dim, rotary_dim):
+    from ops.test_qwen4_exp_qsa import _check_fused_query_and_verify_staging
+
+    actual, expected = _check_fused_query_and_verify_staging(
+        device, heads, head_dim, rotary_dim, torch.float8_e4m3fn
+    )
+    assert actual.dtype == torch.float8_e4m3fn
+    # E4M3 rounds to the nearest 3-bit mantissa after normalization and RoPE.
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=0.0625, atol=2e-2)

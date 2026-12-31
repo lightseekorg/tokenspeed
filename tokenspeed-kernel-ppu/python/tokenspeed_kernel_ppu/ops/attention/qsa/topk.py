@@ -342,3 +342,122 @@ def score_query_groups(
         g for g in score_groups(limit) if width % g == 0 and rows - rows % g >= min_rows
     )
     return group, warm_limit
+
+
+def grouped_scores(
+    query,
+    key_cache,
+    page_table,
+    request_indices,
+    complete_blocks,
+    *,
+    page_size,
+    queries_per_request,
+    current_platform,
+    is_warming_up,
+    warmup_score,
+    enable_pdl,
+):
+    """Warm up the ragged path and score grouped queries into the same buffer."""
+    inputs = (query, key_cache, page_table, request_indices, complete_blocks)
+    scores = query.new_empty(
+        (query.shape[0], page_table.shape[1] * page_size), dtype=torch.float32
+    )
+    if is_warming_up():
+        # Later single-row and ragged batches still use the Triton scorer.
+        warmup_score(inputs, scores, page_size, queries_per_request)
+    platform = current_platform()
+    with torch.cuda.device(query.device):
+        load_prefill_topk(query.device, query.dtype).block_scores(
+            *inputs,
+            page_size,
+            queries_per_request,
+            platform.sm_count * platform.max_threads_per_sm,
+            scores,
+        )
+    return scores
+
+
+def stream_topk(
+    query,
+    key_cache,
+    page_table,
+    request_indices,
+    complete_blocks,
+    *,
+    page_size,
+    block_topk,
+    queries_per_request,
+    max_partial_bytes,
+    enable_pdl,
+    use_native_prefill,
+    score_tile_into,
+):
+    """Bound FP32 scratch while keeping query groups within a single request."""
+    rows = query.shape[0]
+    cols = page_table.shape[1] * page_size
+    selected = query.new_empty((rows, block_topk), dtype=torch.int32)
+    if rows == 0 or cols == 0:
+        return selected.fill_(-1)
+    if use_native_prefill:
+        fused_prefill_into(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            selected,
+            page_size,
+            queries_per_request,
+            max_partial_bytes,
+        )
+        return selected
+    tile_rows = min(rows, max_partial_bytes // (cols * 4))
+    if tile_rows < 1:
+        raise ValueError("PPU QSA selection requires scratch for one FP32 score row")
+    # Keep every score group within one request even when scratch splits a run.
+    run, _ = score_query_groups(query, tile_rows, cols, queries_per_request)
+    tile_rows -= tile_rows % run
+    scores = query.new_empty((tile_rows, cols), dtype=torch.float32)
+    for start in range(0, rows, tile_rows):
+        end = min(start + tile_rows, rows)
+        tile = scores[: end - start]
+        lengths = complete_blocks[start:end]
+        inputs = (
+            query[start:end],
+            key_cache,
+            page_table,
+            request_indices[start:end],
+            lengths,
+        )
+        score_tile_into(inputs, tile, page_size, run)
+        select_blocks_into(tile, lengths, selected[start:end])
+    return selected
+
+
+def use_native_topk(inputs, *, page_size, block_topk, max_partial_bytes, plan, warming):
+    """Check the score budget and build only variants that can be reached."""
+    query, _, table, _, _ = inputs
+    if plan is not None:
+        preferred = prefer_prefill_topk(
+            query,
+            plan.num_blocks,
+            plan.queries_per_request,
+            table.shape[0],
+            max_partial_bytes=max_partial_bytes,
+            fits_logits=plan.fits_logits,
+        )
+        if not (preferred or warming):
+            return False
+    if not can_use_prefill_topk(
+        *inputs,
+        page_size=page_size,
+        block_topk=block_topk,
+        max_partial_bytes=max_partial_bytes,
+    ):
+        return False
+    if plan is None:
+        return True
+    # Short warmups prepare the native module but retain their normal route.
+    module = load_prefill_topk(query.device, query.dtype, required=False)
+    return preferred and module is not None

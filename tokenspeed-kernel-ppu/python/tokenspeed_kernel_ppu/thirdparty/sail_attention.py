@@ -23,11 +23,6 @@
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._optional import has_optional_package
-
-
-def available() -> bool:
-    return has_optional_package("flash_attn_interface")
 
 
 def qsa_attention(

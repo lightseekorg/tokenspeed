@@ -32,11 +32,7 @@ from tokenspeed_kernel.ops.attention._signature import (
 )
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
-from tokenspeed_kernel.ops.tuning import (
-    get_autotune_max_num_tokens,
-    get_decode_warmup_bounds,
-    is_warming_up,
-)
+from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
@@ -192,24 +188,6 @@ def select_qsa_sparse_attention_kernel(
             q, k_cache, v_cache, selected_slots, sparse_metadata
         ),
     }
-    forced = None
-    if current_platform().is_ppu:
-        forced = resolve_kernel_override("attention", "qsa_sparse_attention", override)
-        traits.update(
-            ppu.sparse_layout_traits(
-                q,
-                k_cache,
-                v_cache,
-                selected_slots,
-                max_seqlen_q=max_seqlen_q,
-                sparse_metadata=sparse_metadata,
-                scale=scale,
-                unit_scales=scalar_scales
-                and k_scale in (None, 1.0)
-                and v_scale in (None, 1.0),
-                forced=forced,
-            )
-        )
     if fp4_kv:
         traits["supported_nvfp4_prefill_layout"] = (
             max_seqlen_q is None
@@ -227,6 +205,15 @@ def select_qsa_sparse_attention_kernel(
         )
     else:
         signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
+    forced = None
+    if current_platform().is_ppu:
+        inputs = q, k_cache, v_cache, selected_slots
+        scales = scale, k_scale, v_scale
+        forced = ppu.sparse_override(override)
+        layout = ppu.sparse_layout_traits(
+            inputs, max_seqlen_q, sparse_metadata, scales, scalar_scales, forced
+        )
+        traits.update(layout)
     kernel = select_kernel(
         "attention",
         "qsa_sparse_attention",
@@ -237,7 +224,8 @@ def select_qsa_sparse_attention_kernel(
         override=override,
     )
     if forced is not None:
-        ppu.validate_sparse_override(kernel.name, forced, signature, traits)
+        spec = KernelRegistry.get().get_by_name(kernel.name)
+        ppu.validate_sparse_override(spec, forced, signature, traits)
     return kernel
 
 
@@ -356,28 +344,14 @@ def qsa_sparse_attention(
             )
     elif isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
         raise ValueError("block-scale planes require an FP4 KV cache")
-    if is_warming_up() and max_seqlen_q is not None and current_platform().is_ppu:
-        bounds = get_decode_warmup_bounds()
-        if bounds is not None:
-            from tokenspeed_kernel.ops.attention.qsa.ppu_tilelang_warmup import (
-                warmup_decode,
+    if current_platform().is_ppu:
+        if is_warming_up() and max_seqlen_q is not None:
+            inputs = q, k_cache, v_cache, selected_slots
+            scales = (scale * q_scale if fp8_q else scale), k_scale, v_scale
+            ppu.warmup_sparse(
+                inputs, max_seqlen_q, sparse_metadata, scales, solution, override
             )
-
-            warmup_decode(
-                q,
-                k_cache,
-                v_cache,
-                selected_slots,
-                max_batch=bounds[0],
-                query_width=max_seqlen_q,
-                scale=scale * q_scale if fp8_q else scale,
-                k_scale=k_scale,
-                v_scale=v_scale,
-                sparse_metadata=sparse_metadata,
-                solution=solution,
-                override=override,
-            )
-    if (
+    elif (
         not fp8_q
         and is_warming_up()
         and k_cache.dtype != torch.uint8
@@ -415,11 +389,9 @@ def qsa_sparse_attention(
     metadata_kwargs = {}
     if kernel.name == "ppu_tilelang_sparse_qsa":
         metadata_kwargs["allow_compile_fallback"] = (
-            resolve_kernel_override("attention", "qsa_sparse_attention", override)
-            is None
+            ppu.sparse_override(override) is None
         )
-    features = KernelRegistry.get().get_by_name(kernel.name).features
-    if "qsa_sparse_metadata" in features:
+    if "qsa_sparse_metadata" in KernelRegistry.get().get_by_name(kernel.name).features:
         metadata_kwargs["sparse_metadata"] = sparse_metadata
         # Grouped attention reads request boundaries from its logical metadata.
         query_width = max_seqlen_q
@@ -734,24 +706,10 @@ def qsa_block_scores(
     """
 
     traits = {"num_heads": query.shape[1], "head_dim": query.shape[2]}
-    if query.dtype == torch.float8_e4m3fn and ppu.PPU_QSA_CAPABILITY.satisfied_by(
-        current_platform()
-    ):
-        from tokenspeed_kernel_ppu.ops.attention.qsa.topk import can_use_grouped_scores
-
-        traits["ppu_grouped_scores"] = (
-            solution in (None, "ppu")
-            and resolve_kernel_override("attention", "qsa_block_scores", override)
-            in (None, "ppu", "ppu_qsa_block_scores")
-            and can_use_grouped_scores(
-                query,
-                key_cache,
-                page_table,
-                request_indices,
-                complete_blocks,
-                page_size=page_size,
-                queries_per_request=queries_per_request,
-            )
+    if current_platform().is_ppu and query.dtype == torch.float8_e4m3fn:
+        inputs = query, key_cache, page_table, request_indices, complete_blocks
+        traits["ppu_grouped_scores"] = ppu.can_group_scores(
+            inputs, page_size, queries_per_request, solution, override
         )
     kernel = select_kernel(
         "attention",
@@ -871,39 +829,6 @@ def qsa_block_topk_stream(
         invalid entries are ``-1``.
     """
 
-    return _qsa_block_topk_stream(
-        query,
-        key_cache,
-        page_table,
-        request_indices,
-        complete_blocks,
-        page_size=page_size,
-        block_topk=block_topk,
-        queries_per_request=queries_per_request,
-        max_partial_bytes=max_partial_bytes,
-        enable_pdl=enable_pdl,
-        override=override,
-        solution=solution,
-        native_prefill=None,
-    )
-
-
-def _qsa_block_topk_stream(
-    query,
-    key_cache,
-    page_table,
-    request_indices,
-    complete_blocks,
-    *,
-    page_size,
-    block_topk,
-    queries_per_request,
-    max_partial_bytes,
-    enable_pdl,
-    override,
-    solution,
-    native_prefill,
-):
     from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
         can_use_cute_dsl_qwen4_exp_qsa_block_topk,
     )
@@ -938,27 +863,17 @@ def _qsa_block_topk_stream(
             max_partial_bytes=max_partial_bytes,
             enable_pdl=enable_pdl,
         )
-    traits = {
-        "num_q_heads": query.shape[1],
-        "head_dim": query.shape[2],
-        "page_size": page_size,
-        "block_topk": block_topk,
-        "supported_layout": supported_layout,
-    }
     if current_platform().is_ppu:
-        if native_prefill is None:
-            native_prefill = ppu.use_native_topk(
-                (query, key_cache, page_table, request_indices, complete_blocks),
-                page_size=page_size,
-                block_topk=block_topk,
-                max_partial_bytes=max_partial_bytes,
-                plan=None,
-                override=override,
-                solution=solution,
-            )
-        score_row_bytes = page_table.shape[1] * page_size * 4
-        traits["ppu_stream_fits"] = (
-            native_prefill or 0 < score_row_bytes <= max_partial_bytes
+        return ppu.stream_blocks(
+            (query, key_cache, page_table, request_indices, complete_blocks),
+            layout=(page_size, queries_per_request, supported_layout),
+            plan=None,
+            path="stream",
+            block_topk=block_topk,
+            max_partial_bytes=max_partial_bytes,
+            enable_pdl=enable_pdl,
+            solution=solution,
+            override=override,
         )
     kernel = select_kernel(
         "attention",
@@ -967,18 +882,17 @@ def _qsa_block_topk_stream(
             query=dense_tensor_format(query.dtype),
             key_cache=dense_tensor_format(key_cache.dtype),
         ),
-        traits=traits,
+        traits={
+            "num_q_heads": query.shape[1],
+            "head_dim": query.shape[2],
+            "page_size": page_size,
+            "block_topk": block_topk,
+            "supported_layout": supported_layout,
+        },
         solution=solution,
         override=override,
         features=frozenset({"stream"}),
     )
-    kwargs = {}
-    if kernel.name == "ppu_qsa_block_topk_stream":
-        if not traits.get("ppu_stream_fits") or block_topk != 512:
-            raise ValueError(
-                "PPU QSA streaming requires top-512 and workspace for at least one row"
-            )
-        kwargs["use_native_prefill"] = native_prefill
     return kernel(
         query,
         key_cache,
@@ -990,7 +904,6 @@ def _qsa_block_topk_stream(
         queries_per_request=queries_per_request,
         max_partial_bytes=max_partial_bytes,
         enable_pdl=enable_pdl,
-        **kwargs,
     )
 
 
@@ -1283,7 +1196,6 @@ def qwen4_exp_qsa_block_topk(
             (rows, block_topk), -1, dtype=torch.int32, device=query.device
         )
 
-    native_prefill = None
     if path == "auto":
         plan = qwen4_exp_qsa_block_topk_auto_plan(
             rows=rows,
@@ -1314,17 +1226,19 @@ def qwen4_exp_qsa_block_topk(
         # Host spans complement shape routing without reading device frontiers.
         path = plan.path(live_page_counts)
         if current_platform().is_ppu:
-            native_prefill = ppu.use_native_topk(
+            streamed = ppu.stream_blocks(
                 (query, key_cache, page_table, request_indices, complete_blocks),
-                page_size=page_size,
+                layout=(page_size, queries_per_request, supported_layout),
+                plan=plan,
+                path=path,
                 block_topk=block_topk,
                 max_partial_bytes=max_partial_bytes,
-                plan=plan,
-                override=override,
+                enable_pdl=enable_pdl,
                 solution=solution,
+                override=override,
             )
-            if native_prefill:
-                path = "stream"
+            if streamed is not None:
+                return streamed
         # A logits startup must still prepare later stream calls. Stream calls
         # share the warmup in qsa_block_topk_stream below.
         if (
@@ -1374,7 +1288,7 @@ def qwen4_exp_qsa_block_topk(
             solution=solution,
             override=override,
         )
-    return _qsa_block_topk_stream(
+    return qsa_block_topk_stream(
         query,
         key_cache,
         page_table,
@@ -1387,7 +1301,6 @@ def qwen4_exp_qsa_block_topk(
         enable_pdl=enable_pdl,
         solution=solution,
         override=override,
-        native_prefill=native_prefill,
     )
 
 
@@ -1406,7 +1319,6 @@ from tokenspeed_kernel.ops.attention.qsa.ppu import (  # noqa: E402
 )
 
 # isort: on
-
 
 __all__ = [
     "prefer_qsa_block_prefill",

@@ -500,16 +500,21 @@ def _check_compress_and_store(
     ("heads", "head_dim", "rotary_dim"),
     [(3, 16, 8), (6, 256, 64)],
 )
-@pytest.mark.parametrize("index_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
     device: str,
-    index_dtype: torch.dtype,
     heads: int,
     head_dim: int,
     rotary_dim: int,
 ) -> None:
-    if index_dtype is torch.float8_e4m3fn and not qsa_ops.current_platform().is_ppu:
-        pytest.skip("Direct FP8 index queries require PPU")
+    actual, expected = _check_fused_query_and_verify_staging(
+        device, heads, head_dim, rotary_dim, torch.bfloat16
+    )
+    torch.testing.assert_close(actual, expected.bfloat16(), rtol=2e-2, atol=2e-2)
+
+
+def _check_fused_query_and_verify_staging(
+    device, heads, head_dim, rotary_dim, index_dtype
+):
     torch.manual_seed(7)
     rows, ratio = 6, 4
     section = rotary_dim // 6
@@ -607,12 +612,6 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         stage_draft=False,
     )
 
-    assert actual_query.dtype == index_dtype
-    # E4M3 rounds to the nearest 3-bit mantissa after normalization and RoPE.
-    rtol = 0.0625 if index_dtype is torch.float8_e4m3fn else 0.02
-    torch.testing.assert_close(
-        actual_query.float(), expected_query.float(), rtol=rtol, atol=2e-2
-    )
     # The query's own program must leave the compressed keys' bits unchanged.
     assert torch.equal(
         actual_compressed.view(torch.uint8), expected_compressed.view(torch.uint8)
@@ -621,6 +620,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
     torch.testing.assert_close(staged[1], position_values[-4:].reshape_as(staged[1]))
     torch.testing.assert_close(staged[2], logical[-4:].reshape_as(staged[2]))
     torch.testing.assert_close(staged[3], recent_locs[-4:].reshape_as(staged[3]))
+    return actual_query, expected_query
 
 
 def test_qwen4_exp_qsa_fused_draft_staging_reads_old_ring_first(
@@ -1207,41 +1207,6 @@ def test_qwen4_exp_qsa_scores_leave_invalid_blocks_unwritten(
     valid = torch.arange(num_blocks, device=device)[None, :] < complete[:, None]
     torch.testing.assert_close(logits[valid], expected[valid], rtol=1e-5, atol=1e-4)
     assert torch.isnan(logits[~valid]).all()
-
-
-def test_qsa_score_grid_covers_excess_groups(
-    device: str, monkeypatch: pytest.MonkeyPatch
-):
-    # Limit the resident grid so scoring all groups requires another iteration.
-    platform = replace(qsa_ops.current_platform(), sm_count=1)
-    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
-    groups, width, heads, dim, page_size = 128, 4, 4, 128, 64
-    rows = groups * width
-    values = torch.arange(rows, device=device).remainder(17).to(torch.bfloat16)
-    query = values[:, None, None].expand(rows, heads, dim).contiguous()
-    keys = query.new_ones((page_size, 1, dim))
-    table = torch.zeros((groups, 1), device=device, dtype=torch.int32)
-    owners = torch.arange(groups, device=device, dtype=torch.int32).repeat_interleave(
-        width
-    )
-    lengths = torch.ones_like(owners)
-    logits = torch.full((rows, page_size), float("nan"), device=device)
-    result = qsa_ops.triton_qsa_block_scores(
-        query,
-        keys,
-        table,
-        owners,
-        lengths,
-        page_size=page_size,
-        queries_per_request=width,
-        enable_pdl=False,
-        out=logits,
-    )
-    assert result is logits
-    torch.testing.assert_close(
-        logits[:, 0], values.float() * heads * dim, rtol=0, atol=0
-    )
-    assert torch.isnan(logits[:, 1:]).all()
 
 
 def test_qwen4_exp_qsa_score_grid_refreshes_without_recompile(device: str) -> None:

@@ -1635,7 +1635,6 @@ def _qwen4_exp_qsa_score_blocks_kernel(
         tl.extra.cuda.gdc_wait()
         # Successors may prepare now; their waits still protect these outputs.
         tl.extra.cuda.gdc_launch_dependents()
-    QUERY_TILE: tl.constexpr = triton.next_power_of_2(QUERY_GROUP_SIZE)
     group_start = tl.program_id(0)
     group_step = tl.num_programs(0)
     if LOOP_QUERY_GROUPS:
@@ -1649,21 +1648,15 @@ def _qwen4_exp_qsa_score_blocks_kernel(
         # Every group stays within one request, but each query keeps its own
         # complete-block frontier and output row.
         request = tl.load(request_indices + row).to(tl.int64)
-        query_offsets = tl.arange(0, QUERY_TILE)
-        complete = tl.load(
-            complete_blocks + row + query_offsets,
-            mask=query_offsets < QUERY_GROUP_SIZE,
-            other=0,
-        ).to(tl.int64)
+        query_offsets = tl.arange(0, QUERY_GROUP_SIZE)
+        complete = tl.load(complete_blocks + row + query_offsets).to(tl.int64)
         max_complete = tl.minimum(tl.max(complete, axis=0), num_blocks)
         # The grid stays bounded during graph replay. Each CTA walks only its
         # valid tiles, reusing Q when a request outgrows the launch width.
         if tile * BLOCK_N < max_complete:
-            head_offsets = tl.arange(0, BLOCK_H * QUERY_TILE)
+            head_offsets = tl.arange(0, BLOCK_H * QUERY_GROUP_SIZE)
             dim_offsets = tl.arange(0, BLOCK_D)
             head_mask = head_offsets % BLOCK_H < num_heads
-            if QUERY_GROUP_SIZE != QUERY_TILE:
-                head_mask &= head_offsets < BLOCK_H * QUERY_GROUP_SIZE
             dim_mask = dim_offsets < head_dim
             q = tl.load(
                 query
@@ -1700,7 +1693,7 @@ def _qwen4_exp_qsa_score_blocks_kernel(
                 scores = tl.sum(
                     tl.reshape(
                         tl.where(head_mask[:, None], scores, 0.0),
-                        (QUERY_TILE, BLOCK_H, BLOCK_N),
+                        (QUERY_GROUP_SIZE, BLOCK_H, BLOCK_N),
                     ),
                     axis=1,
                 )
@@ -1828,53 +1821,40 @@ def triton_qsa_block_scores(
     page_size: int,
     queries_per_request: int | None,
     enable_pdl: bool,
-    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Score QSA blocks, optionally reusing a contiguous FP32 logits tile."""
+    """Portable QSA block scoring; see ``qsa_block_scores``."""
 
     rows = query.shape[0]
     num_blocks = page_table.shape[1] * page_size
     use_pdl = _is_nvidia and enable_pdl
-    if out is None:
-        logits = torch.empty(
-            (rows, num_blocks), dtype=torch.float32, device=query.device
-        )
-    elif (
-        out.shape != (rows, num_blocks)
-        or out.dtype != torch.float32
-        or out.device != query.device
-        or not out.is_contiguous()
-    ):
-        raise ValueError(
-            "QSA scores require a contiguous FP32 output matching the score matrix"
-        )
-    else:
-        logits = out
+    logits = torch.empty((rows, num_blocks), dtype=torch.float32, device=query.device)
     if rows == 0 or num_blocks == 0:
         return logits
+    if _is_ppu:
+        from tokenspeed_kernel.ops.attention.qsa.ppu import score_blocks_into
+
+        return score_blocks_into(
+            (query, key_cache, page_table, request_indices, complete_blocks),
+            logits,
+            page_size,
+            queries_per_request,
+        )
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     block_h = triton.next_power_of_2(query.shape[1])
-    if _is_ppu:
-        from tokenspeed_kernel_ppu.ops.attention.qsa import topk as ppu_topk
-
-        query_group_size, warm_query_group = ppu_topk.score_query_groups(
-            query, rows, num_blocks, queries_per_request
-        )
-    else:
-        # Long uniform runs reuse K across 32 queries. With four index heads this
-        # exposes a 128-row dot to Blackwell tensor cores instead of padding a
-        # four-row dot to mma.sync's 16-row instruction. Small/ragged batches keep
-        # their latency-oriented grouping; every group stays within one request.
-        max_query_group = max(1, min(4, 16 // block_h))
-        warm_query_group = (
-            32
-            if _is_nvidia and block_h == 4 and query.shape[2] == 128
-            else max_query_group
-        )
-        if rows >= 1024:
-            max_query_group = warm_query_group
-        query_group_size = math.gcd(queries_per_request or 1, max_query_group)
-    block_n, num_stages = ppu_topk.score_tile(query_group_size) if _is_ppu else (128, 2)
+    # Long uniform runs reuse K across 32 queries. With four index heads this
+    # exposes a 128-row dot to Blackwell tensor cores instead of padding a
+    # four-row dot to mma.sync's 16-row instruction. Small/ragged batches keep
+    # their latency-oriented grouping; every group stays within one request.
+    max_query_group = max(1, min(4, 16 // block_h))
+    warm_query_group = (
+        32 if _is_nvidia and block_h == 4 and query.shape[2] == 128 else max_query_group
+    )
+    if rows >= 1024:
+        max_query_group = warm_query_group
+    query_group_size = math.gcd(queries_per_request or 1, max_query_group)
+    # The old 512-block tile used 129 KiB shared memory for 4x128 BF16 heads,
+    # limiting a B300 SM to one CTA. 128 blocks leave room for concurrent CTAs.
+    block_n = 128
     query_groups = rows // query_group_size
     sm_count = current_platform().sm_count
     args = (
@@ -1904,7 +1884,7 @@ def triton_qsa_block_scores(
         "QUERY_GROUP_SIZE": query_group_size,
         # Two buckets bound specialization. The small bucket fits even at
         # one resident CTA/SM and folds away the outer loop during decode.
-        "LOOP_QUERY_GROUPS": not _is_ppu and query_groups > _SCORE_MAX_WAVES * sm_count,
+        "LOOP_QUERY_GROUPS": query_groups > _SCORE_MAX_WAVES * sm_count,
         "ENABLE_PDL": use_pdl,
     }
     if is_warming_up():
@@ -1913,58 +1893,43 @@ def triton_qsa_block_scores(
         # Keep those alignment hints and compile every reachable class before
         # live table widths and request-run lengths select another variant.
         warm_args = list(args)
-        warm_groups = (
-            ppu_topk.score_groups(warm_query_group)
-            if _is_ppu
-            else tuple(1 << i for i in range(warm_query_group.bit_length()))
-        )
         # Whole pages already align both block counts and logits row strides.
         column_classes = (1,) if page_size % 16 == 0 else (1, 16, 17)
         for columns in column_classes:
             warm_args[8] = warm_args[-1] = columns * page_size
             for table_stride in (1, 16, 17):
                 warm_args[-2] = table_stride
-                for warm_group in warm_groups:
-                    warm_block_n, warm_stages = (
-                        ppu_topk.score_tile(warm_group) if _is_ppu else (128, 2)
-                    )
+                for power in range(warm_query_group.bit_length()):
                     for loop_groups in (False, True):
                         variant = _qwen4_exp_qsa_score_blocks_kernel.warmup(
                             *warm_args,
                             **{
                                 **constants,
-                                "QUERY_GROUP_SIZE": warm_group,
-                                "BLOCK_N": warm_block_n,
+                                "QUERY_GROUP_SIZE": 1 << power,
                                 "LOOP_QUERY_GROUPS": loop_groups,
                             },
                             grid=(1,),
                             num_warps=4,
-                            num_stages=warm_stages,
+                            num_stages=2,
                             **pdl_kwargs,
                         )
                         max_active_ctas(variant)
     # Warmup performs the usual JIT cache lookup without launching. Launch the
     # same compiled kernel after sizing the grid; no device lengths are read.
-    # On PPU the loop uses more registers even on a single iteration. Use the
-    # actual occupancy of the loop-free kernel to decide if groups must repeat.
-    while True:
-        kernel = _qwen4_exp_qsa_score_blocks_kernel.warmup(
-            *args,
-            **constants,
-            grid=(1,),
-            num_warps=4,
-            num_stages=num_stages,
-            **pdl_kwargs,
-        )
-        grid = _score_grid(
-            kernel,
-            query_groups,
-            triton.cdiv(num_blocks, block_n),
-            sm_count,
-        )
-        if constants["LOOP_QUERY_GROUPS"] or grid[0] == query_groups:
-            break
-        constants["LOOP_QUERY_GROUPS"] = True
+    kernel = _qwen4_exp_qsa_score_blocks_kernel.warmup(
+        *args,
+        **constants,
+        grid=(1,),
+        num_warps=4,
+        num_stages=2,
+        **pdl_kwargs,
+    )
+    grid = _score_grid(
+        kernel,
+        query_groups,
+        triton.cdiv(num_blocks, block_n),
+        sm_count,
+    )
     kernel[grid](*args, *constants.values())
     return logits
 

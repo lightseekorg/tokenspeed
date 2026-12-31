@@ -215,3 +215,125 @@ def warmup_variant(
         zeroed_state=zeroed_state,
     )
     launches.add(key)
+
+
+def warmup_decode(
+    inputs,
+    query_width,
+    sparse_metadata,
+    scales,
+    solution,
+    override,
+    *,
+    warmup_bounds,
+    sparse_override,
+    zeroed_state,
+    select_kernel,
+):
+    bounds = warmup_bounds()
+    if bounds is None:
+        return
+    forced = sparse_override(override)
+    if forced not in (None, "ppu", "ppu_tilelang_sparse_qsa"):
+        return
+
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.heuristics import (
+        decode_variants,
+    )
+
+    q, k, v, slots = inputs
+    scale, k_scale, v_scale = scales
+    for batch, cfg in decode_variants(
+        q,
+        k,
+        slots,
+        max_batch=bounds[0],
+        query_width=query_width,
+    ):
+        rows = batch * query_width
+        probe = q[:rows]
+        selected = slots[:rows]
+        kernel = select_kernel(
+            probe,
+            k,
+            v,
+            selected,
+            max_seqlen_q=query_width,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            sparse_metadata=sparse_metadata,
+            override=override,
+            solution=solution,
+            scale=scale,
+        )
+        if kernel.name != "ppu_tilelang_sparse_qsa":
+            continue
+        try:
+            warmup_variant(
+                probe,
+                k,
+                v,
+                selected,
+                config=cfg,
+                scale=scale,
+                queries_per_req=query_width,
+                batches=batch,
+                prefill_metadata=sparse_metadata,
+                zeroed_state=zeroed_state,
+            )
+        except TileLangCompileError:
+            if forced is not None:
+                raise
+
+
+def run_sparse_attention(
+    q,
+    k_cache,
+    v_cache,
+    selected_slots,
+    *,
+    scale,
+    max_seqlen_q,
+    metadata_capacity_rows,
+    k_scale,
+    v_scale,
+    zeroed_state,
+    flash_attention,
+    allow_compile_fallback,
+    q_scale=None,
+    sparse_metadata=None,
+):
+    """Attend to unions of physical cache slots."""
+    if q_scale is not None:
+        scale *= q_scale
+    batches = (
+        len(sparse_metadata.query_start_loc) - 1
+        if sparse_metadata is not None
+        else q.shape[0] // (max_seqlen_q or 1)
+    )
+    try:
+        return attention(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            queries_per_req=max_seqlen_q,
+            batches=batches,
+            prefill_metadata=sparse_metadata,
+            zeroed_state=zeroed_state,
+        )
+    except TileLangCompileError:
+        if not allow_compile_fallback:
+            raise
+        return flash_attention(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            max_seqlen_q=max_seqlen_q,
+            metadata_capacity_rows=metadata_capacity_rows,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
