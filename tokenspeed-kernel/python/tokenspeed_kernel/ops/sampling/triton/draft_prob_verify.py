@@ -194,7 +194,7 @@ def target_probs_from_pools(
         if (
             tree_parents.dtype != torch.int32
             or not tree_parents.is_contiguous()
-            or tree_parents.numel() != rows
+            or tree_parents.shape != (req_pool_indices.shape[0], num_tokens_per_req)
             or argmax_out.dtype != torch.int64
             or argmax_out.shape != (rows,)
             or argmax_out.stride(0) != 1

@@ -307,6 +307,8 @@ def test_tree_verify_arguments_are_checked(device: str) -> None:
     with pytest.raises(ValueError, match="contiguous int32"):
         run(tree_parents=parents.t(), argmax_out=argmax)
     with pytest.raises(ValueError, match="contiguous int32"):
+        run(tree_parents=parents.reshape(1, rows), argmax_out=argmax)
+    with pytest.raises(ValueError, match="contiguous int32"):
         run(tree_parents=parents, argmax_out=argmax.int())
     run(tree_parents=parents, argmax_out=argmax)
 

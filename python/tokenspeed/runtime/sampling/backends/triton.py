@@ -1435,6 +1435,7 @@ class TritonSamplingBackend(SamplingBackend):
             self._tree_sampler is None
             or self._tree_coins is None
             or self._tree_final_coins is None
+            or self._tree_argmax is None
         ):
             raise RuntimeError(
                 "verify received a sampled draft tree but the triton sampling "
