@@ -21,6 +21,7 @@ on:
         type: choice
         options:
           - all
+          - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-aime26.yaml
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k-amd.yaml
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml
           - test/ci/eval/ergo-mxfp4-dspark-evalscope-gsm8k.yaml
