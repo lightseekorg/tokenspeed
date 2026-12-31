@@ -681,6 +681,41 @@ def test_online_leaves_a_cost_below_zero_unpriced() -> None:
     assert ctrl.cur == 4 and ctrl.switches == switches
 
 
+def test_online_leaves_a_depth_below_zero_unpriced() -> None:
+    """A depth line whose intercept is below zero prices a short context's
+    draft depth below zero: every cap is unpriced there rather than made
+    cheaper by its depths, and the next round takes the widest cap."""
+    fitted = fit_round_costs(_records())
+    fitted["graph"]["8"]["depth"] = [-0.5, 0.1]
+    ctrl = _controller(RoundCosts({"version": 1, **fitted}), dwell=2)
+    _feed(ctrl, {4: 2.5, 8: 2.5, 16: 2.5}, 60, ctx=8000)
+    assert ctrl.cur == 4
+    # A depth of -0.3 ms at 2000.
+    for cap in _CAPS:
+        assert ctrl.rate(8, 2000, cap, 10) is None
+    assert ctrl.rate(8, 8000, 16, 10) is not None
+    assert ctrl.plan(8, 2000, 10) == 16
+
+
+def test_online_prices_a_cap_without_a_width_it_stopped_running() -> None:
+    """A width the cap's rounds no longer run (its share decayed to 0) is not
+    priced: its line falling below zero at a short context leaves the cap
+    priced, and the cheaper cap wins."""
+    fitted = fit_round_costs(_records())
+    fitted["graph"]["8"]["verify"]["8"] = [-2.0, 1.43]
+    costs = RoundCosts({"version": 1, **fitted})
+    ctrl = _controller(costs, alpha=1.0, full_bs=10, dwell=0)
+    for width in (8, 16):
+        ctrl.start_round(16, 10)
+        ctrl.observe_round(16, 7)
+        ctrl.observe_width(16, width, 10)
+        ctrl.observe(16, 10, [25, 25, 25])
+    assert ctrl.mix[(size_band(10), 16)] == {8: 0.0, 16: 1.0}
+    assert costs.verify(8, 32, 8) < 0
+    assert ctrl.rate(8, 32, 16, 10) == pytest.approx(2.5 / (_f(16, 32) + 7 * _dep(32)))
+    assert ctrl.plan(8, 32, 10) == 4
+
+
 def test_online_prices_each_size_bands_verify_graph_widths() -> None:
     """A cap's verify widths are priced as this server's graphs (the
     narrowest holding a measured width: these graphs have no 4), and kept
