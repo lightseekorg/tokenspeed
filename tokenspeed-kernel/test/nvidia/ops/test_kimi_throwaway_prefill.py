@@ -187,6 +187,44 @@ def test_filter_inputs_reject_incompatible_storage():
             prepare_filter_inputs(*args[:slot], invalid, *args[slot + 1 :], 2048)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3)},
+    reason="requires Blackwell selective MQA",
+)
+def test_fp8_prefill_tiles_fit_frozen_workspace():
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
+        MAX_KEY_ROWS,
+        MIN_KEY_ROWS,
+        prepare_kimi_prefill,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    for exponent in range((MIN_KEY_ROWS - 1).bit_length(), MAX_KEY_ROWS.bit_length()):
+        keys = 1 << exponent
+        limit = query_tile_limit(keys, torch.float32, "fp8_scaled", num_sms=num_sms)
+        k = torch.empty((keys, 128), device=device, dtype=torch.float8_e4m3fn)
+        scales = torch.ones(keys, device=device)
+        for power in range(3, (limit - 1).bit_length() + 1):
+            rows = min(1 << power, limit)
+            plan = prepare_kimi_prefill(
+                torch.empty((rows, 32, 128), device=device, dtype=k.dtype),
+                k,
+                scales,
+                torch.ones((rows, 32), device=device),
+                torch.zeros(rows, device=device, dtype=torch.int32),
+                torch.full((rows,), keys, device=device, dtype=torch.int32),
+                torch.empty((rows, 2048), device=device, dtype=torch.int32),
+                logits_dtype=torch.float32,
+                enable_pdl=False,
+                candidate_max_factor=serving_candidate_factor(
+                    rows, "fp8_scaled", torch.float32, key_capacity=keys
+                ),
+            )
+            assert plan._candidate_arena.nbytes <= 256 << 20, (keys, rows)
+
+
 @pytest.mark.parametrize("num_sms", [148, 152, 192])
 @pytest.mark.parametrize("rows", [8192, 16384, 24576])
 @pytest.mark.parametrize("keys", [65536, 131072, 262144, 524288, 1048576])
@@ -897,7 +935,9 @@ def test_bind_mxfp4_query_workspace_refreshes_padding_and_large_strides():
     check(far)
 
 
-@pytest.mark.parametrize("rows,keys", [(513, 131072), (1024, 131072), (24, 2097216)])
+@pytest.mark.parametrize(
+    "rows,keys", [(8192, 32768), (513, 131072), (1024, 131072), (24, 2097216)]
+)
 def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows, keys):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
         (10, 0),
@@ -921,8 +961,9 @@ def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows, keys):
     q = torch.randn(rows, 32, 128, device=device)
     weights = torch.randn(rows, 32, device=device)
     starts = torch.zeros(rows, device=device, dtype=torch.int32)
-    starts[rows // 2 :] = keys - 65536
-    ends = starts + 65536
+    span = min(65536, keys // 2)
+    starts[rows // 2 :] = keys - span
+    ends = starts + span
     with kernel_warmup(enabled=True):
         warmup_dsa_prefill_topk(device, torch.float32, "fp8_scaled", page_size=64)
     with dsa_prefill_workspaces(enabled=True), assert_no_cute_compile():

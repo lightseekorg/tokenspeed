@@ -854,7 +854,6 @@ def test_prefill_index_topk_warmup_covers_a_long_prefill() -> None:
         ]
         attention._score_prefill_topk_rows(
             query=q,
-            max_visible_keys=int(ends_cpu.max()),
             weights=weights,
             kv_workspace_slots=kv_slots,
             row_starts=torch.zeros(rows, device="cuda", dtype=torch.int32),

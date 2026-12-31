@@ -37,6 +37,6 @@ def query_rows_per_tile(
         max_rows = (256 << 20) // (8 * (12 * 2048 + 8))
         wave = 8 * min(num_sms, max_rows // 8)
         return wave * (2 if key_capacity <= TWO_WAVE_KEYS else 1)
-    if key_capacity >= 65536 and index_k_format == "fp8_scaled" and score_bytes == 4:
+    if index_k_format == "fp8_scaled" and score_bytes == 4:
         return 1024
     return MAX_QUERY_TILE

@@ -1449,7 +1449,6 @@ class GlmDsaSparseAttentionMixin:
         candidate_lens_cpu = torch.full((1,), keys, dtype=torch.int32)
         self._score_prefill_topk_rows(
             query=query,
-            max_visible_keys=keys,
             weights=weights,
             kv_workspace_slots=torch.zeros(keys, dtype=torch.int64, device=device),
             row_starts=torch.zeros(1, dtype=torch.int32, device=device),

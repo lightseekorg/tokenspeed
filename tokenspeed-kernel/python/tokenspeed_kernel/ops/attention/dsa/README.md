@@ -118,8 +118,9 @@ Startup prepares both wave counts and the smaller power-of-two tiles.
 Candidate records use four bytes through 64K and eight bytes above it.
 Sampled rows target a 256 MiB arena including row headers. At 8K keys,
 storing every candidate for 8K queries also needs 256 KiB of headers.
-FP8 with FP32 logits uses at most
-1,024 rows for 64K or more keys and a candidate factor of 8 for long tiles.
+FP8 with FP32 logits uses at most 1,024 query rows at every key capacity.
+At 1,024 rows the candidate factor is 8, so even 16,384 candidates per
+row plus headers fit in 129 MiB.
 The plan borrows frozen stream-local scratch when the arena fits and
 reacquires the same address before each reuse. Capture, a different stream
 or insufficient capacity requires a private arena.
