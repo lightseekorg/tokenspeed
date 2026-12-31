@@ -18,7 +18,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "parameterized_test.h"
+#include <array>
+#include "scheduler_test.h"
 #include <cstdint>
 #include <numeric>
 #include <optional>
@@ -44,7 +46,7 @@ void PrintTo(const LandingCase& c, std::ostream* out) {
     *out << c.name;
 }
 
-class PdReplayableLandingTestSuite : public SchedulerTestSuite, public ::testing::WithParamInterface<LandingCase> {
+class PdReplayableLandingTestSuite : public SchedulerTestSuite, public scheduler_test::Parameter<LandingCase> {
 protected:
     SchedulerConfig MakeConfig() override {
         const auto& c = GetParam();
@@ -95,80 +97,93 @@ protected:
     }
 };
 
-TEST_P(PdReplayableLandingTestSuite, RetainedWindowHasRealLandingPages) {
+const auto kPdReplayableLandingTestSuiteCases = scheduler_test::NamedCases<PdReplayableLandingTestSuite::ParamType>(
+    std::array{LandingCase{"sink_cold", false, false, false, 0, 128, 1, 2},
+               LandingCase{"sink_overlap", false, false, false, 0, 6, 1, 2},
+               LandingCase{"sink_hit", false, false, false, 16, 128, 1, 2},
+               LandingCase{"sink_tail_hit", false, false, false, 13, 128, 1, 2},
+               LandingCase{"sink_disabled", false, false, true, 0, 128, 4, 2},
+               LandingCase{"cold", false, true, false, 0, 6, 1},
+               LandingCase{"tail_same_block", false, true, false, 5, 6, 1},
+               LandingCase{"tail_cross_block", false, true, false, 5, 9, 1},
+               LandingCase{"aligned_hit", false, true, false, 8, 9, 1},
+               LandingCase{"window_past_hit", false, true, false, 5, 32, 1},
+               LandingCase{"prefix_disabled", false, true, true, 5, 6, 1},
+               LandingCase{"cached_window_control", false, false, false, 13, 14, 1},
+               LandingCase{"v41_tail_exception", true, true, false, 257, 258, 1},
+               LandingCase{"v41_tail_hole", true, true, false, 257, 320, 1},
+               LandingCase{"v41_aligned_hit", true, true, false, 256, 320, 1},
+               LandingCase{"v41_spec_width4", true, true, false, 257, 260, 4},
+               LandingCase{"v41_window_past_hit", true, true, false, 256, 512, 1}},
+    [](const LandingCase& param) { return param.name; });
+
+PARAMETERIZED_TEST_CASE(PdReplayableLandingTestSuite, RetainedWindowHasRealLandingPages, "Cases") {
     const auto& c = GetParam();
     if (c.hit > 0) {
         SubmitPrompt("warm", c.hit);
         const auto warm = PlanOnce();
-        ASSERT_TRUE(warm.remote_prefill.has_value());
-        EXPECT_EQ(warm.remote_prefill->extend_prefix_lens.at(0), 0);
+        REQUIRE(warm.remote_prefill.has_value());
+        REQUIRE(warm.remote_prefill->extend_prefix_lens.at(0) == 0);
         Land("warm");
         SendFinish("warm");
         PlanOnce();
     }
     SubmitPrompt("reuse", c.prompt);
-    SCOPED_TRACE(c.name);
+    INFO(c.name);
     ExecutionPlan plan;
-    ASSERT_NO_THROW(plan = PlanOnce());
-    ASSERT_TRUE(plan.remote_prefill.has_value());
+    REQUIRE_NOTHROW(plan = PlanOnce());
+    REQUIRE(plan.remote_prefill.has_value());
     const auto& remote = *plan.remote_prefill;
-    ASSERT_EQ(remote.extend_prefix_lens.at(0), c.disable_prefix_cache ? 0 : c.hit);
-    EXPECT_EQ(remote.extend_replay_lens.at(0), 0);
+    REQUIRE(remote.extend_prefix_lens.at(0) == (c.disable_prefix_cache ? 0 : c.hit));
+    REQUIRE(remote.extend_replay_lens.at(0) == 0);
     for (const auto& group : config_.cache_groups) {
         if (group.attn_kind == AttnKind::kFull) {
             const auto full_row = remote.BlockTables().at(group.group_id).at(0);
             const auto end = (c.prompt + group.block_granularity - 1) / group.block_granularity;
-            ASSERT_GE(full_row.size(), static_cast<std::size_t>(end));
+            REQUIRE(full_row.size() >= static_cast<std::size_t>(end));
             for (auto slot = 0; slot < end; ++slot) {
-                EXPECT_GT(full_row.at(slot), 0) << group.group_id << " required logical slot " << slot;
+                {
+                    INFO(group.group_id << " required logical slot " << slot);
+                    REQUIRE(full_row.at(slot) > 0);
+                }
             }
             continue;
         }
         const auto row = remote.BlockTables().at(group.group_id).at(0);
         const auto first = std::max(0, c.prompt - *group.sliding_window_tokens + 1) / group.block_granularity;
         const auto end = (c.prompt + c.decode_width + group.block_granularity - 1) / group.block_granularity;
-        ASSERT_GE(row.size(), static_cast<std::size_t>(end));
+        REQUIRE(row.size() >= static_cast<std::size_t>(end));
         for (std::int32_t slot = 0; slot < (group.sink_tokens + group.block_granularity - 1) / group.block_granularity;
              ++slot) {
-            EXPECT_GT(row.at(slot), 0) << "sink logical slot " << slot;
+            {
+                INFO("sink logical slot " << slot);
+                REQUIRE(row.at(slot) > 0);
+            }
         }
         if (group.replayable) {
             for (std::int32_t slot = 0; slot < first; ++slot) {
-                EXPECT_EQ(row.at(slot), 0) << group.group_id << " expired logical slot " << slot;
+                {
+                    INFO(group.group_id << " expired logical slot " << slot);
+                    REQUIRE(row.at(slot) == 0);
+                }
             }
         }
         for (auto slot = first; slot < end; ++slot) {
-            EXPECT_GT(row.at(slot), 0) << group.group_id << " required logical slot " << slot;
+            {
+                INFO(group.group_id << " required logical slot " << slot);
+                REQUIRE(row.at(slot) > 0);
+            }
         }
     }
-    if (::testing::Test::HasFailure()) return;
+
     Land("reuse");
     const auto decode = PlanOnce();
     const auto* batch = FindForwardBatch(decode);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, std::vector<std::string>{"reuse"});
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == std::vector<std::string>{"reuse"});
     SendForwardDone("reuse", {30001});
     SendFinish("reuse");
     PlanOnce();
 }
 
-INSTANTIATE_TEST_SUITE_P(Cases, PdReplayableLandingTestSuite,
-                         ::testing::Values(LandingCase{"sink_cold", false, false, false, 0, 128, 1, 2},
-                                           LandingCase{"sink_overlap", false, false, false, 0, 6, 1, 2},
-                                           LandingCase{"sink_hit", false, false, false, 16, 128, 1, 2},
-                                           LandingCase{"sink_tail_hit", false, false, false, 13, 128, 1, 2},
-                                           LandingCase{"sink_disabled", false, false, true, 0, 128, 4, 2},
-                                           LandingCase{"cold", false, true, false, 0, 6, 1},
-                                           LandingCase{"tail_same_block", false, true, false, 5, 6, 1},
-                                           LandingCase{"tail_cross_block", false, true, false, 5, 9, 1},
-                                           LandingCase{"aligned_hit", false, true, false, 8, 9, 1},
-                                           LandingCase{"window_past_hit", false, true, false, 5, 32, 1},
-                                           LandingCase{"prefix_disabled", false, true, true, 5, 6, 1},
-                                           LandingCase{"cached_window_control", false, false, false, 13, 14, 1},
-                                           LandingCase{"v41_tail_exception", true, true, false, 257, 258, 1},
-                                           LandingCase{"v41_tail_hole", true, true, false, 257, 320, 1},
-                                           LandingCase{"v41_aligned_hit", true, true, false, 256, 320, 1},
-                                           LandingCase{"v41_spec_width4", true, true, false, 257, 260, 4},
-                                           LandingCase{"v41_window_past_hit", true, true, false, 256, 512, 1}),
-                         [](const ::testing::TestParamInfo<LandingCase>& info) { return info.param.name; });
 }  // namespace tokenspeed::test

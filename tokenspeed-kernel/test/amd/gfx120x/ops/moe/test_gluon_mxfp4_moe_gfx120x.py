@@ -39,6 +39,8 @@ from tokenspeed_kernel.ops.moe import (  # noqa: E402
     moe_plan,
     moe_process_weights,
 )
+from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel.selection import kernel_override  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (  # noqa: E402
     gluon_mm_mxfp4_decode_quantize_gfx120x,
@@ -46,12 +48,21 @@ from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx120x.moe.mxfp4 import (  # noqa: E402
     gluon_mxfp4_moe_gfx120x,
 )
+from tokenspeed_kernel_amd.ops.gfx120x.moe.mxfp4_decode import (  # noqa: E402
+    gluon_mxfp4_moe_decode_gfx120x,
+    gluon_mxfp4_moe_decode_swiglu_quantize_gfx120x,
+    launch_gluon_mxfp4_moe_decode_gfx120x,
+)
 
 HIDDEN = 2048
 # The kernel pads the experts' route counts to a power of two.
 EXPERTS = 40
 TOP_K = 8
 KERNEL = "gluon_mxfp4_moe_gfx120x"
+# Launches of the grouped kernel and of the per-route projections. Up to half a
+# route per expert, two rows here, a batch runs route by route.
+GROUPED, PER_ROUTE = (1, 0), (0, 2)
+BANKS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 PORTABLE = "triton_mxfp4_precomputed_moe_apply"
 
 
@@ -139,15 +150,23 @@ def _apply(plan: dict, w: torch.nn.Module, inputs) -> torch.Tensor:
 
 
 def _apply_recorded(plan: dict, w: torch.nn.Module, inputs):
-    """Apply, and count the launches of the RDNA4 experts."""
+    """Apply, and count the launches of both kinds of RDNA4 experts."""
     with recorded_triton_launches() as launched:
         result = _apply(plan, w, inputs)
-    return result, launched.count(KERNEL)
+    names = (KERNEL, "gluon_mxfp4_moe_decode_gfx120x")
+    return result, tuple(launched.count(name) for name in names)
 
 
-def _reference(w: torch.nn.Module, inputs) -> torch.Tensor:
-    """FP64 projections, BF16 rounding boundaries and FP32 slot-order sum."""
-    x, weights, ids = inputs
+def _run_per_route(w: torch.nn.Module, inputs) -> torch.Tensor:
+    """The unweighted routes of the per-route launcher, which has no limit."""
+    x, _, ids = inputs
+    banks = (getattr(w, name) for name in BANKS)
+    return launch_gluon_mxfp4_moe_decode_gfx120x(x, *banks, ids)
+
+
+def _reference_routes(w: torch.nn.Module, inputs) -> torch.Tensor:
+    """FP64 projections with BF16 rounding boundaries, [tokens, top_k, hidden]."""
+    x, _, ids = inputs
     xq = fake_quantize_mxfp4_even(x).double()
     routes = x.new_zeros((*ids.shape, x.shape[1]))
     for expert in range(w.w13_weight.shape[0]):
@@ -159,21 +178,51 @@ def _reference(w: torch.nn.Module, inputs) -> torch.Tensor:
         gate, up = (xq[tokens] @ w13.double().T).bfloat16().chunk(2, dim=-1)
         act = fake_quantize_mxfp4_even(torch.nn.functional.silu(gate) * up)
         routes[tokens, slots] = (act.double() @ w2.double().T).bfloat16()
+    return routes
+
+
+def _reference(w: torch.nn.Module, inputs) -> torch.Tensor:
+    """The reference routes in an FP32 slot-order sum."""
+    x, weights, ids = inputs
+    routes = _reference_routes(w, inputs)
     result = torch.zeros_like(x, dtype=torch.float32)
     for slot in range(ids.shape[1]):
         result.addcmul_(routes[:, slot].float(), weights[:, slot, None])
     return result.bfloat16()
 
 
-# From one route per expert to several full blocks for the favored ones.
-@pytest.mark.parametrize("m", [1, 2, 16, 65, 300])
+# From a few routes to several full blocks for the favored experts.
+@pytest.mark.parametrize("m", [1, 2, 3, 16, 65, 300])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_matches_reference(banks, m: int, dtype: torch.dtype) -> None:
     w, auto = banks
     inputs = _inputs(m, dtype)
     actual, launches = _apply_recorded(auto, w, inputs)
-    assert launches == 1
+    assert launches == (PER_ROUTE if m <= 2 else GROUPED)
     torch.testing.assert_close(actual, _reference(w, inputs), rtol=0, atol=0)
+
+
+def test_route_limit_scales_with_experts(banks) -> None:
+    # Twice the experts take twice the routes, five rows, one by one.
+    w, _ = banks
+    wide = torch.nn.Module()
+    for name in BANKS:
+        setattr(wide, name, getattr(w, name).repeat(2, 1, 1))
+    plan = _plan(w.w13_weight.shape[1] // 2, num_experts=2 * EXPERTS)
+    moe_process_weights(plan, wide)
+    for m, expected in ((5, PER_ROUTE), (6, GROUPED)):
+        inputs = _inputs(m, torch.int32)
+        actual, launches = _apply_recorded(plan, wide, inputs)
+        assert launches == expected
+        torch.testing.assert_close(actual, _reference(wide, inputs), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("m", [1, 7, 256])
+def test_per_route_launcher(banks, m: int) -> None:
+    w, _ = banks
+    inputs = _inputs(m, torch.int32)
+    expected = _reference_routes(w, inputs).reshape(-1, HIDDEN)
+    torch.testing.assert_close(_run_per_route(w, inputs), expected, rtol=0, atol=0)
 
 
 def test_block_sizes(banks) -> None:
@@ -186,24 +235,28 @@ def test_block_sizes(banks) -> None:
     x, _, _ = _inputs(len(ids), torch.int32)
     inputs = (x, torch.ones(len(ids), 1, device="cuda"), ids[:, None].int().cuda())
     actual, launches = _apply_recorded(auto, w, inputs)
-    assert launches == 1
+    assert launches == GROUPED
     torch.testing.assert_close(actual, _reference(w, inputs), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("m", [1, 40])
 @pytest.mark.parametrize("hidden", [512, 1536])
-def test_other_hidden_sizes(hidden: int) -> None:
+def test_other_hidden_sizes(hidden: int, m: int) -> None:
+    # Only hidden size 2048 has the per-route kernel.
     w, plan = _bank(256, hidden), _plan(256, hidden=hidden)
     assert plan["apply_kernel_name"] == KERNEL
     moe_process_weights(plan, w)
-    inputs = _inputs(40, torch.int32, hidden)
-    actual = _apply(plan, w, inputs)
+    inputs = _inputs(m, torch.int32, hidden)
+    actual, launches = _apply_recorded(plan, w, inputs)
+    assert launches == GROUPED
     torch.testing.assert_close(actual, _reference(w, inputs), rtol=0, atol=0)
 
 
-def test_invalid_routes_contribute_zero(banks) -> None:
+@pytest.mark.parametrize("m", [2, 3])
+def test_invalid_routes_contribute_zero(banks, m: int) -> None:
     # The portable routing narrows int64 ids: 2**32 becomes expert 0 there.
     w, auto = banks
-    inputs = _inputs(3, torch.int64)
+    inputs = _inputs(m, torch.int64)
     inputs[2][:] = inputs[2].new_tensor([2**32, -(2**32), -1, EXPERTS] * 2)
     assert _apply(auto, w, inputs).count_nonzero().item() == 0
 
@@ -217,14 +270,14 @@ def test_power_of_two_experts(banks) -> None:
     # As in Qwen4-35B-A3B: no padding follows the last expert's route count.
     w, _ = banks
     few = torch.nn.Module()
-    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+    for name in BANKS:
         setattr(few, name, getattr(w, name)[:32])
     plan = _plan(w.w13_weight.shape[1] // 2, num_experts=32)
     moe_process_weights(plan, few)
     x, weights, ids = _inputs(65, torch.int32)
     inputs = (x, weights, ids.clamp(max=32))
     actual, launches = _apply_recorded(plan, few, inputs)
-    assert launches == 1
+    assert launches == GROUPED
     torch.testing.assert_close(actual, _reference(few, inputs), rtol=0, atol=0)
 
 
@@ -258,13 +311,37 @@ def test_override_cannot_requantize_weight_only_input(banks) -> None:
         _apply(plan, w, _inputs(1, torch.int32))
 
 
-def test_batch_sizes_share_one_binary(banks) -> None:
+@pytest.mark.parametrize("m", [1, 40])
+def test_override_cannot_change_the_width(m: int) -> None:
+    with kernel_override("moe", "apply", KERNEL):
+        plan = _plan(64)
+    with pytest.raises(ValueError, match="registered intermediate size"):
+        _apply(plan, _bank(64), _inputs(m, torch.int32))
+
+
+def test_startup_batch_warms_every_batch_size(banks) -> None:
+    # Startup runs one large batch. It also compiles the per-route kernels.
     w, auto = banks
+
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            _apply(auto, w, _inputs(128, torch.int32))
+
+    def run(m: int) -> None:
+        inputs = _inputs(m, torch.int32)
+        _apply(auto, w, inputs)
+        _run_per_route(w, inputs)
+
     assert_warmup_covers(
-        (gluon_mm_mxfp4_decode_quantize_gfx120x, gluon_mxfp4_moe_gfx120x),
-        lambda: _apply(auto, w, _inputs(1, torch.int32)),
-        lambda m: _apply(auto, w, _inputs(m, torch.int32)),
-        (2, 3, 16, 17, 100, 128),
+        (
+            gluon_mm_mxfp4_decode_quantize_gfx120x,
+            gluon_mxfp4_moe_gfx120x,
+            gluon_mxfp4_moe_decode_gfx120x,
+            gluon_mxfp4_moe_decode_swiglu_quantize_gfx120x,
+        ),
+        warm,
+        run,
+        (1, 2, 3, 16, 17, 100),
     )
 
 
@@ -281,16 +358,17 @@ def test_registers(banks) -> None:
         return compiled[-1]
 
     with patch.object(gluon_mxfp4_moe_gfx120x, "run", record):
-        _apply(auto, w, _inputs(1, torch.int32))
+        _apply(auto, w, _inputs(3, torch.int32))
     assembly = compiled[0].asm["amdgcn"]
     assert re.search(r"\.vgpr_spill_count:\s+0\b", assembly)
     if w.w13_weight.shape[1] // 2 == 512:  # 16 waves
         assert int(re.search(r"\.vgpr_count:\s+(\d+)", assembly)[1]) <= 192
 
 
-def test_replay_reads_new_routes(banks) -> None:
+@pytest.mark.parametrize("m", [2, 40])
+def test_replay_reads_new_routes(banks, m: int) -> None:
     w, auto = banks
-    inputs = _inputs(40, torch.int32)
+    inputs = _inputs(m, torch.int32)
     _apply(auto, w, inputs)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -300,6 +378,64 @@ def test_replay_reads_new_routes(banks) -> None:
         inputs[2][:] = ids
         graph.replay()
         torch.testing.assert_close(actual, _reference(w, inputs), rtol=0, atol=0)
+
+
+def test_per_route_requantization(banks) -> None:
+    w, _ = banks
+    i = w.w13_weight.shape[1] // 2
+    # Include zero groups, both signs, ties between E2M1 codes and saturation.
+    edges = torch.tensor(
+        [0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 5, 6, 6.25],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    up = torch.cat((edges, -edges)).repeat(4, i // 32)
+    # A tiny nonzero value beside a much larger group maximum must round to
+    # zero, even when the gap in binary exponents exceeds 32.
+    up[3, 0] = 2.0**-33
+    up[3, 1] = -(2.0**-33)
+    gate = torch.tensor([0, -1, 1, 8], device="cuda", dtype=torch.bfloat16)[
+        :, None
+    ].expand_as(up)
+    packed, expected_scales = mxfp4_quantize(torch.nn.functional.silu(gate) * up)
+    lut = torch.tensor(
+        [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12],
+        device="cuda",
+        dtype=torch.int8,
+    )
+    expected = torch.cat((lut[(packed & 15).long()], lut[(packed >> 4).long()]), dim=1)
+    a = up.new_empty((4, i // 4), dtype=torch.int32)
+    scales = torch.empty_like(expected_scales)
+    gluon_mxfp4_moe_decode_swiglu_quantize_gfx120x[(4,)](
+        torch.cat((gate, up), dim=1), a, scales, i, num_warps=1
+    )
+    assert a.view(torch.int8)[3, 0].item() == a.view(torch.int8)[3, i // 2].item() == 0
+    torch.testing.assert_close(a.view(torch.int8), expected)
+    torch.testing.assert_close(scales, expected_scales)
+
+
+def test_per_route_expert_beyond_int32() -> None:
+    # Only touch the last expert, whose offset in the uint32 bank exceeds 2**31.
+    n, k = 1024, HIDDEN
+    last = 2**31 // (n * (k // 8)) + 1
+    if torch.cuda.mem_get_info()[0] < 9 * 2**30:
+        pytest.skip("The far expert requires an 8 GiB bank and its E8M0 scales")
+    words = torch.empty((last + 1, n, k // 8), dtype=torch.int32, device="cuda")
+    scales = torch.empty((last + 1, n, k // 32), dtype=torch.uint8, device="cuda")
+    words[last].fill_(0x22222222)  # E2M1 ones
+    scales[last].fill_(127)
+    a = torch.full((1, k // 4), 0x02020202, device="cuda", dtype=torch.int32)
+    a_scale = torch.full((1, k // 32), 127, device="cuda", dtype=torch.uint8)
+    ids = torch.tensor([[last]], dtype=torch.int32, device="cuda")
+    out = torch.empty((1, n), dtype=torch.bfloat16, device="cuda")
+    gluon_mxfp4_moe_decode_gfx120x[(n // 4, 1)](
+        a, a_scale, words, scales, ids, out, last + 1, n, k, 1, 32, 4, num_warps=4
+    )
+    expected = torch.full_like(out, k)
+    # Return the bank before later tests size themselves by free memory.
+    del words, scales
+    torch.cuda.empty_cache()
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 def test_route_rows_beyond_int32() -> None:

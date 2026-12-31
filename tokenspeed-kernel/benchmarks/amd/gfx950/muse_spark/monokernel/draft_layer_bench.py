@@ -24,7 +24,8 @@ Five layers' weights rotate, as a draft forward streams them from HBM, and
 the fifth launch is the last layer's (with the draft's final norm). The
 launches replay in a CUDA graph with the step bumped once per five launches
 inside it, as serving bumps it once per draft forward: the launches then
-alternate their peer copy. The time is the mean of the five layers. Then one
+alternate their peer copy. They are chained as in serving: each hands its
+partial to the next. The time is the mean of the five layers. Then one
 traced launch (layer 0) prints each stage's first start, last ready, last
 computed and last end (us from the launch's first stamp).
 
@@ -102,6 +103,7 @@ def worker(rank: int, port: int, args) -> None:
             layer=i % LAYERS,
             trace_buf=trace_buf,
             compile_only=False,
+            chained=True,
         )
 
     # Compile both binaries (the last layer's is another) before the capture.

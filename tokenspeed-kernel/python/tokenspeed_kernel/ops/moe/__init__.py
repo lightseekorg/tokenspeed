@@ -1604,6 +1604,9 @@ def moe_topk(
     image_token_mask: torch.Tensor | None = None,
     random_routing: tuple[torch.Tensor, int] | None = None,
     bias_space: Literal["logit", "score"] | None = None,
+    *,
+    token_mask: torch.Tensor | None = None,
+    expert_dispatch: tuple[ExpertDispatch, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
 
@@ -1647,6 +1650,9 @@ def moe_topk(
         random_routing: Optional (valid rows, EP rank) for fused random routing.
             Active rows receive distinct random expert IDs and raw random weights.
             Other rows receive no experts. The rank selects the random stream.
+        expert_dispatch: Optional ``(ExpertDispatch, ep_rank)`` pair for fused
+            sqrt-softplus routing to map selected logical experts directly to
+            physical replica slots inside the router launch.
         prepared_routing: The experts' routing buffers (``moe_plan``'s
             ``prepare_routing``) for a fused router kernel to fill in the
             same launch. Only forwarded when given; kernels that cannot fill
@@ -1660,6 +1666,9 @@ def moe_topk(
             rows ``image_token_mask`` marks (multimodal image tokens).
         image_token_mask: Boolean ``[tokens]`` mask paired with
             ``image_bias``.
+        token_mask: Optional contiguous boolean ``[tokens]`` live-row mask for
+            fused sqrt-softplus routing; rows marked False receive expert ID
+            ``-1`` and weight ``0.0`` in every slot.
     Returns:
         Weights and expert ids shaped [tokens, top_k], using the requested
         output dtypes, or the supplied out buffers.
@@ -1714,6 +1723,58 @@ def moe_topk(
             )
     if isinstance(router_logits, RouterLogitPartials) and score_function != "sigmoid":
         raise ValueError("Only biased sigmoid routing takes router logit partials")
+    if expert_dispatch is not None:
+        if not isinstance(expert_dispatch, tuple) or len(expert_dispatch) != 2:
+            raise ValueError(
+                "expert_dispatch must be an (ExpertDispatch, ep_rank) pair"
+            )
+        dispatch, ep_rank = expert_dispatch
+        if (
+            score_function != "sqrt_softplus"
+            or selection_method != "topk"
+            or router_logits is not None
+            or hidden_states is None
+            or gate_weight is None
+            or prepared_routing is not None
+            or random_routing is not None
+            or logical_to_physical_map is not None
+            or not isinstance(dispatch, ExpertDispatch)
+            or isinstance(ep_rank, bool)
+            or not isinstance(ep_rank, int)
+            or ep_rank < 0
+        ):
+            raise ValueError(
+                "expert_dispatch requires fused sqrt-softplus routing with an "
+                "ExpertDispatch and a non-negative EP rank"
+            )
+        if (
+            dispatch.replicas.shape[0] != gate_weight.shape[0]
+            or dispatch.max_replicas == 0
+            or dispatch.replicas.device != hidden_states.device
+            or dispatch.num_replicas.device != hidden_states.device
+        ):
+            raise ValueError(
+                "expert_dispatch requires colocated replica tables for every expert"
+            )
+    if token_mask is not None:
+        if (
+            score_function != "sqrt_softplus"
+            or selection_method != "topk"
+            or router_logits is not None
+            or hidden_states is None
+            or gate_weight is None
+            or prepared_routing is not None
+            or random_routing is not None
+            or logical_to_physical_map is not None
+            or token_mask.shape != hidden_states.shape[:1]
+            or token_mask.dtype != torch.bool
+            or not token_mask.is_contiguous()
+            or token_mask.device != hidden_states.device
+        ):
+            raise ValueError(
+                "token_mask requires fused sqrt-softplus routing and a "
+                "contiguous boolean per token on hidden_states' device"
+            )
     if selection_method not in {"topk", "hash"}:
         raise ValueError(f"unsupported MoE selection method: {selection_method!r}")
     if selection_method == "hash":
@@ -1830,6 +1891,8 @@ def moe_topk(
                 None,
                 None,
                 None,
+                None,
+                None,
             )
         topk_weights, topk_ids = _moe_sigmoid_bias_topk(
             router_logits,
@@ -1923,8 +1986,10 @@ def moe_topk(
             prepared_routing,
             image_bias,
             image_token_mask,
+            token_mask,
             out,
             random_routing,
+            expert_dispatch,
         )
     traits = {
         "tokens": int(tokens),
@@ -2022,16 +2087,23 @@ def _fused_router_topk(
     prepared_routing: object | None,
     image_bias: torch.Tensor | None,
     image_token_mask: torch.Tensor | None,
+    token_mask: torch.Tensor | None,
     out: tuple[torch.Tensor, torch.Tensor] | None,
     random_routing: tuple[torch.Tensor, int] | None,
+    expert_dispatch: tuple[ExpertDispatch, int] | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route ``hidden_states`` with a fused router GEMM and top-k kernel."""
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
-    features = frozenset()
+    feature_set: set[str] = set()
     if isinstance(prepared_routing, MaskedGateRouting):
-        features = frozenset({"masked_routing"})
+        feature_set.add("masked_routing")
     elif random_routing is not None:
-        features = frozenset({"random_routing"})
+        feature_set.add("random_routing")
+    if expert_dispatch is not None:
+        feature_set.add("expert_dispatch")
+    if token_mask is not None:
+        feature_set.add("token_mask")
+    features = frozenset(feature_set)
     kernel, fused_traits = _router_topk_kernel(
         hidden_states,
         gate_weight,
@@ -2055,8 +2127,8 @@ def _fused_router_topk(
         kernel_name=kernel.name,
         **fused_traits,
     ):
-        # Kernels see the optional arguments only when given; the traits
-        # above select kernels that take them.
+        # Kernels see the optional arguments only when given; the traits and
+        # features above select kernels that take them.
         prepared_kwargs = (
             {"prepared_routing": prepared_routing}
             if prepared_routing is not None
@@ -2065,6 +2137,10 @@ def _fused_router_topk(
         if image_bias is not None:
             prepared_kwargs["image_bias"] = image_bias
             prepared_kwargs["image_token_mask"] = image_token_mask
+        if token_mask is not None:
+            prepared_kwargs["token_mask"] = token_mask
+        if expert_dispatch is not None:
+            prepared_kwargs["expert_dispatch"] = expert_dispatch
         if out is not None:
             prepared_kwargs["out"] = out
         topk_weights, topk_ids = kernel(
@@ -2642,6 +2718,8 @@ def _check_bf16_route_destination(
 # still compile once. On NVIDIA the deep-pipeline tile switch sits at 32
 # routes per local expert instead, past these counts, so the first larger
 # prefill batch there compiles once too.
+# A kernel that switches binaries at a larger count of its own lists the counts
+# past these in ``_tokenspeed_warmup_token_counts``, in ascending order.
 _BF16_ROUTES_WARMUP_TOKENS = (1, 2, 16, 17, 18, 32)
 
 
@@ -2666,6 +2744,17 @@ def bf16_moe_routes_warmup(
     """
     num_experts, _, hidden = w13.shape
     intermediate_size = w2.shape[2]
+    small_batch_kernel = _select_bf16_routes_kernel(
+        w13.dtype,
+        hidden,
+        intermediate_size,
+        top_k,
+        buffer_offsets_fit_int32=True,
+        batch_invariant=batch_invariant,
+    )
+    token_counts = _BF16_ROUTES_WARMUP_TOKENS + getattr(
+        small_batch_kernel.impl, "_tokenspeed_warmup_token_counts", ()
+    )
     # Batches past the 2 GiB offset bound select another kernel. Its binaries
     # depend only on token classes the counts below already cover above 16
     # tokens, so compile it on those counts too.
@@ -2681,17 +2770,9 @@ def bf16_moe_routes_warmup(
             buffer_offsets_fit_int32=False,
             batch_invariant=batch_invariant,
         )
-        small_batch_kernel = _select_bf16_routes_kernel(
-            w13.dtype,
-            hidden,
-            intermediate_size,
-            top_k,
-            buffer_offsets_fit_int32=True,
-            batch_invariant=batch_invariant,
-        )
         if large_batch_kernel.name == small_batch_kernel.name:
             large_batch_kernel = None
-    for num_tokens in _BF16_ROUTES_WARMUP_TOKENS:
+    for num_tokens in token_counts:
         if num_tokens > max_num_tokens:
             break
         topk_ids = (
@@ -3080,6 +3161,9 @@ def moe_plan(
         ),
         "prepare_mega_moe_inputs": getattr(
             kernel.impl, "_tokenspeed_prepare_mega_moe_inputs", None
+        ),
+        "can_split_expert_return": getattr(
+            kernel.impl, "_tokenspeed_can_split_expert_return", None
         ),
         "warmup": getattr(kernel.impl, "_tokenspeed_warmup", None),
         "fuse_shared_expert": getattr(

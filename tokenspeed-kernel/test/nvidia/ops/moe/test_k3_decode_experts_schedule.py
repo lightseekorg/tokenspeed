@@ -22,15 +22,17 @@
 """The Kimi-K3 TP8 decode experts' static schedule against the metadata walk.
 
 At four to eight rows the MMA warp walks the producer's static schedule and FC2
-tile-pair jobs are claimed from one grid-wide counter. Both only move work, so
-every output row must equal the slot-metadata engine's bit for bit, across row
-counts sharing a workspace, repeated calls that re-arm the claim counter, and
-CUDA-graph replays. One rank's TP8 expert shards run on one GPU, unpublished.
+tile-pair jobs are claimed from one grid-wide counter; at 9-64 rows FC2 jobs
+alternate between two MMA warps. All of them only move work, so every output row
+must equal the slot-metadata, one-warp engine's bit for bit, across row counts
+sharing a workspace, repeated calls that re-arm the claim counters, and CUDA-graph
+replays. One rank's TP8 expert shards run on one GPU, unpublished.
 """
 
 from __future__ import annotations
 
 import pathlib
+import random
 import subprocess
 import sys
 import types
@@ -90,13 +92,14 @@ def _engine(weights, batches, monkeypatch, *, scheduled):
     """Experts prepared for ``batches``, with or without the static schedule.
 
     B<=8 and B>8 keep separate workspaces, as the chain does; without the static
-    schedule the FC2 jobs are not claimed either.
+    schedule the FC2 jobs are not claimed either, and run on one MMA warp.
     """
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe import experts_runtime
 
     if not scheduled:
         monkeypatch.setattr(experts_runtime, "STATIC", "")
         monkeypatch.setattr(experts_runtime, "DYNAMIC", "")
+        monkeypatch.setattr(experts_runtime, "SPLIT", "")
     engine = experts_runtime.PersistentExperts(
         weights.w13_weight,
         weights.w13_weight_scale,
@@ -163,6 +166,87 @@ def test_static_schedule_replays_in_cuda_graphs(experts_weights, monkeypatch):
             expected = walked.run(*inputs[b]).clone()
             torch.cuda.synchronize()
             assert torch.equal(static_out[b], expected), (replay, b)
+
+
+# Grouped row counts: odd, at the capacity edges and in between.
+SPLIT_SEQUENCE = (16, 9, 24, 17, 64, 32, 33, 12, 48, 63, 40, 16, 56, 31, 24, 9)
+
+
+def _pooled(batch, seed):
+    """Routes concentrated on a 24-expert pool: units of up to eight tokens and
+    experts split over several units."""
+    x, _, live = _routing(batch, seed)
+    g = torch.Generator(device="cuda").manual_seed(seed + 1)
+    scores = torch.rand(batch, EXPERTS, device="cuda", generator=g)
+    pool = torch.randperm(EXPERTS, device="cuda", generator=g)[:24]
+    scores[:, pool] += 1.0
+    return x, scores.topk(TOP_K, dim=-1).indices.to(torch.int32), live
+
+
+def test_two_fc2_mma_warps_match_one(experts_weights, monkeypatch):
+    batches = sorted(set(SPLIT_SEQUENCE))
+    one, _ = _engine(experts_weights, batches, monkeypatch, scheduled=False)
+    two, _ = _engine(experts_weights, batches, monkeypatch, scheduled=True)
+    for step, b in enumerate(SPLIT_SEQUENCE):
+        for routes in (_routing, _pooled):
+            x, ids, live = routes(b, 1300 + step)
+            expected = one.run(x, ids, live).clone()
+            actual = two.run(x, ids, live).clone()
+            torch.cuda.synchronize()
+            assert actual.isfinite().all() and actual.abs().amax() > 0, (step, b)
+            assert torch.equal(actual, expected), (step, b, routes.__name__)
+
+
+def _stress_two_fc2_mma_warps(calls=1500):
+    """Random grouped row counts, routes and live counts, eagerly and in replayed
+    CUDA graphs, each checked against the one-warp engine."""
+    weights, monkeypatch = _serving_weights(), pytest.MonkeyPatch()
+    batches = sorted(set(SPLIT_SEQUENCE))
+    one, _ = _engine(weights, batches, monkeypatch, scheduled=False)
+    two, outputs = _engine(weights, batches, monkeypatch, scheduled=True)
+    rng = random.Random(3)
+    for step in range(calls):
+        b = rng.choice(batches)
+        routes = rng.choice((_routing, _pooled))
+        x, ids, _ = routes(b, 2000 + step)
+        live = torch.tensor([rng.randint(1, b)], dtype=torch.int32, device="cuda")
+        actual = two.run(x, ids, live).clone()
+        if step % 25 == 0:
+            expected = one.run(x, ids, live)
+            rows = 16 * int(live.item())
+            assert torch.equal(actual[:rows], expected[:rows]), (step, b)
+    sequence = [rng.choice(batches) for _ in range(32)]
+    inputs = {b: _routing(b, 3000 + b) for b in set(sequence)}
+    for b in sequence:
+        two.run(*inputs[b])
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for b in sequence:
+            two.run(*inputs[b])
+    for replay in range(20):
+        for b in set(sequence):
+            fresh = _pooled(b, 4000 + 100 * replay + b)
+            inputs[b][0].copy_(fresh[0])
+            inputs[b][1].copy_(fresh[1])
+        graph.replay()
+        torch.cuda.synchronize()
+        for b in set(sequence):
+            expected = one.run(*inputs[b]).clone()
+            torch.cuda.synchronize()
+            assert torch.equal(outputs[b], expected), (replay, b)
+
+
+def test_two_fc2_mma_warps_survive_a_stress_loop():
+    # A release-order slip stalls the experts: run apart so a hang fails on the timeout.
+    result = subprocess.run(
+        [sys.executable, str(pathlib.Path(__file__).resolve()), "stress"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 
 def test_run_refuses_a_prefetch_table_the_batch_was_not_prepared_for(
@@ -285,7 +369,10 @@ def test_grids_follow_the_sm_count(experts_weights, monkeypatch, sms):
 
 
 def main() -> None:
-    _share_workspaces_across_grids()
+    if sys.argv[1:] == ["stress"]:
+        _stress_two_fc2_mma_warps()
+    else:
+        _share_workspaces_across_grids()
 
 
 if __name__ == "__main__":

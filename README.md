@@ -31,6 +31,7 @@ More importantly, TokenSpeed is the **Switzerland** of open-source LLM inference
 
 ## News
 
+- [2026/12] [FutureTensor](https://github.com/lightseekorg/tokenspeed/tree/main/tokenspeed-futuretensor): A successor to Safetensors that loads Kimi K3.1 Pro weights up to 25× faster [[blog](https://lightseek.org/blog/lightseek-futuretensor.html)]
 - [2026/12] OpenAI shares GPT-Ada Voyager kernel-optimization results for Kimi K3.1-Pro on NVIDIA GB300 NVL72 and AMD Instinct MI355X, with TokenSpeed as the MI355X baseline. [[OpenAI blog](https://openai.com/index/voyager/#kernel-optimization)]
 - [2026/12] TokenSpeed sets the SOTA for GLM-5.3-Flash on AMD Instinct MI355X in InferenceX AgentX, driven by Gluon kernels [[AMD blog](https://www.amd.com/en/developer/resources/technical-articles/2026/tokenspeed-sets-the-state-of-the-art-for-glm-5-3-flash.html)]
 - [2026/11] Advancing Muse Spark Open Agentic Inference on AMD Instinct MI355X GPUs with TokenSpeed [[AMD blog](https://www.amd.com/en/developer/resources/technical-articles/2026/advancing-muse-spark-open-agentic-inference-on-amd-gpus-with-tok.html)]

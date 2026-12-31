@@ -77,6 +77,8 @@ class QSASparseMetadata:
     capture must run inside ``tokenspeed_kernel.workspace.capture_session``.
     ``decode_warmup_shape`` optionally supplies the maximum decode request
     count and the verification query width for startup kernel preparation.
+    ``num_target_extends`` counts target prefill requests in a ragged batch.
+    Omit it when the caller cannot use prefill-specific tactics.
     """
 
     selected_blocks: torch.Tensor
@@ -90,6 +92,7 @@ class QSASparseMetadata:
     seq_lens: torch.Tensor
     decode_warmup_shape: tuple[int, int] | None = None
     cu_query_lens: torch.Tensor | None = None
+    num_target_extends: int | None = None
 
     def validate(
         self, rows: int, selected_width: int, *, query_width: int | None

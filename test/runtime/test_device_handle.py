@@ -715,8 +715,8 @@ def test_one_plan_orders_write_backs_zeroing_then_load_backs(wire_ops):
         ),
         fence_l2_transfers_before_forward=False,
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
-        ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
+        ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()}, stream)
     )
 
     _execute(handle, plan, None)
@@ -724,7 +724,7 @@ def test_one_plan_orders_write_backs_zeroing_then_load_backs(wire_ops):
     default = handle._executor.default_stream
     assert trace == [
         ("write_backs", (store, load), "execution-stream", default),
-        ("zero", {"kv": (3, 4)}),
+        ("zero", {"kv": (3, 4)}, default),
         ("default waits", "execution-stream"),
         ("load_backs", (store, load), default),
     ]
@@ -760,7 +760,7 @@ def test_page_copies_follow_the_stores_and_precede_the_zeroing(wire_ops):
     handle._executor.copy_cache_pages = lambda pairs: trace.append(
         ("copy", {gid: arr.tolist() for gid, arr in pairs.items()})
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
         ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
     )
 
@@ -799,7 +799,7 @@ def _peer_handle(trace, host_cache_executor=None):
     )
     executor = handle._executor
     executor.copy_cache_pages = lambda pairs: trace.append("copy")
-    executor.zero_cache_pages = lambda pages: trace.append("zero")
+    executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
 
     class _Event:
         def record(self, stream) -> None:
@@ -865,7 +865,7 @@ def test_a_failed_page_copy_fails_the_plan(wire_ops):
         raise IndexError("local block ID 99 outside [0, 8)")
 
     handle._executor.copy_cache_pages = failing_copy
-    handle._executor.zero_cache_pages = lambda pages: trace.append("zero")
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
     with pytest.raises(IndexError, match="99"):
         _execute(
             handle,
@@ -909,7 +909,7 @@ def test_snapshot_stores_fence_before_zeroing_and_restores_follow_it(wire_ops):
         ),
         fence_l2_transfers_before_forward=False,
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
         ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
     )
 
@@ -1039,15 +1039,15 @@ def test_state_commit_fence_orders_behind_copy_cache_pages_without_forward(wire_
     handle._executor.copy_cache_pages = lambda copies: trace.append(
         ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
-        ("zero", dict(pages))
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
+        ("zero", dict(pages), stream)
     )
 
     assert _execute(handle, plan, None) is None
     assert trace == [
         ("copy", {"kv": [[44, 13]]}),
         ("commit recorded", "execution-stream"),
-        ("zero", {"kv": [7]}),
+        ("zero", {"kv": [7]}, handle._executor.default_stream),
     ]
     assert handle.poll_cache_results() == []
     committed = True
@@ -1075,15 +1075,15 @@ def test_state_commit_fence_orders_behind_copy_cache_pages_without_forward(wire_
     lane_handle._executor.copy_cache_pages = lambda copies: lane_trace.append(
         ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
     )
-    lane_handle._executor.zero_cache_pages = lambda pages: lane_trace.append(
-        ("zero", dict(pages))
+    lane_handle._executor.zero_cache_pages = lambda pages, *, stream: lane_trace.append(
+        ("zero", dict(pages), stream)
     )
 
     assert _execute(lane_handle, plan, None) is None
     assert lane_trace == [
         ("copy", {"kv": [[44, 13]]}),
         ("emit", 2, "StateCommitDoneEvent", [19], "execution-stream"),
-        ("zero", {"kv": [7]}),
+        ("zero", {"kv": [7]}, lane_handle._executor.default_stream),
     ]
     assert lane_handle.poll_cache_results() == []
 
@@ -1114,7 +1114,7 @@ def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
         ),
         fence_l2_transfers_before_forward=False,
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append("zero")
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
     handle._executor.execute_forward_op = lambda op, *a, **k: trace.append(
         ("forward", list(op.request_pool_indices))
     )
@@ -1160,15 +1160,17 @@ def test_a_refused_images_folds_run_with_no_cache_op():
 
 
 def test_page_zeroing_without_l2_runs_only_zeroing():
+    """Nothing of the plan is on the default stream, so the zeroing joins the
+    forward's stream."""
     trace: list = []
     handle = _handle(trace, fence_l2_transfers_before_forward=False)
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
-        ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
+        ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()}, stream)
     )
 
     _execute(handle, _plan(pages_to_zero=[3, 4]), None)
 
-    assert trace == [("zero", {"kv": (3, 4)})]
+    assert trace == [("zero", {"kv": (3, 4)}, "execution-stream")]
 
 
 def test_a_plan_with_no_device_work_only_points_the_load_waits_at_no_load():
@@ -1308,7 +1310,7 @@ def _receiving_handle(
         lambda slots, *, remote_prefill: trace.append(("prepare", slots))
     )
     executor.reset_remote_prefill_cache_lengths = lambda op: trace.append("reset")
-    executor.zero_cache_pages = lambda pages: trace.append("zero")
+    executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
 
     class _Event:
         def record(self, stream) -> None:
@@ -2081,7 +2083,7 @@ def test_every_task_but_a_forward_runs_behind_a_pending_draft_round():
     trace: list = []
     handle = _handle(trace, fence_l2_transfers_before_forward=False)
     handle._executor.complete_pending_drafting = lambda: trace.append("settle")
-    handle._executor.zero_cache_pages = lambda pages: trace.append("zero")
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
     handle._executor.execute_idle_forward = lambda dp: trace.append("idle")
     handle._executor.device_module = SimpleNamespace(
         synchronize=lambda: trace.append("synchronize")
@@ -2500,8 +2502,9 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
     executor.model_runner = SimpleNamespace(memory_saver_adapter=saver)
     executor.device = "npu"
     executor.device_module = torch.npu
+    executor.default_stream = torch.npu.default_stream()
     executor.copy_cache_pages = arena.copy_blocks
-    executor.zero_cache_pages = lambda pages: arena.zero_blocks(
+    executor.zero_cache_pages = lambda pages, *, stream: arena.zero_blocks(
         {group: np.asarray(ids, np.int32) for group, ids in pages.items()}
     )
     handle = AscendMemorySaverDeviceHandle(

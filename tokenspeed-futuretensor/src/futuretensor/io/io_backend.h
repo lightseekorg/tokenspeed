@@ -18,6 +18,7 @@
 #include "futuretensor/io/host_staging_buffer.h"
 #include "futuretensor/io/io_types.h"
 #include "futuretensor/io/mmap_backend.h"
+#include "futuretensor/io/mooncake_backend.h"
 #include "futuretensor/io/uring_backend.h"
 
 namespace futuretensor {
@@ -32,6 +33,7 @@ struct IoContext {
   HostStagingBuffer staging_buffer{};
   ReadEndedCallback on_read_ended{};
   babylon::ConcurrentAdder& read_retries;
+  MooncakeReader mooncake_reader{};
 };
 
 Result<> OpenFilesWithFlags(IoContext& context, int flags);
@@ -105,7 +107,7 @@ class IoBackend {
 
  private:
   IoContext& context_;
-  std::variant<UringBackend, MmapBackend> backend_;
+  std::variant<UringBackend, MmapBackend, MooncakeBackend> backend_;
   Reactor::Registration poller_registration_;
 };
 

@@ -1395,6 +1395,15 @@ def _validate_unsharded_draft_storage(
             )
 
 
+def _resolve_qsa_prefill_policy(
+    enabled: bool | None, plan: QSABf16ScratchPlan | None
+) -> bool:
+    """Keep an explicit producer policy even on decode holders without scratch."""
+    if enabled is not None:
+        return enabled
+    return plan is not None
+
+
 def create_attn_components(
     server_args: ServerArgs,
     model_config: ModelConfig,
@@ -1546,6 +1555,10 @@ def create_attn_components(
     # Reserved from the budget by the recipe, allocated below; a family
     # without QSA layers refuses --enable-qsa-prefill-bf16-scratch here.
     qsa_bf16_scratch = recipe.qsa_bf16_scratch_plan
+    # L3 and peer identities read the resolved producer policy from server_args.
+    server_args.enable_qsa_prefill_bf16_scratch = _resolve_qsa_prefill_policy(
+        server_args.enable_qsa_prefill_bf16_scratch, qsa_bf16_scratch
+    )
     num_draft_cache_layers = recipe.num_draft_layers
     num_target_cache_layers = len(recipe.layer_types) - num_draft_cache_layers
     from tokenspeed.runtime.distributed.pp_stage import pp_target_cache_windows

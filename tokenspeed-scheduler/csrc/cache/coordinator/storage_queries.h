@@ -36,15 +36,11 @@
 #include "cache/coordinator/cache_store.h"
 #include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/prefix_prober.h"
+#include "cache/coordinator/warm_host_block.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 
 namespace tokenspeed {
-
-struct WarmHostBlock {
-    std::uint32_t group;
-    CacheBlockRef ref;
-};
 
 struct StorageReservation {
     // The boundary the reservation resumes the prompt at; 0 when empty.

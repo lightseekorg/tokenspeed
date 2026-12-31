@@ -23,5 +23,11 @@
 from tokenspeed_kernel_amd.ops.gfx120x.moe.mxfp4 import (
     launch_gluon_mxfp4_moe_gfx120x,
 )
+from tokenspeed_kernel_amd.ops.gfx120x.moe.mxfp4_decode import (
+    launch_gluon_mxfp4_moe_decode_gfx120x,
+)
 
-__all__ = ["launch_gluon_mxfp4_moe_gfx120x"]
+__all__ = [
+    "launch_gluon_mxfp4_moe_decode_gfx120x",
+    "launch_gluon_mxfp4_moe_gfx120x",
+]

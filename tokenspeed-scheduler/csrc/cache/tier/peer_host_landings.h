@@ -28,11 +28,17 @@
 #include <unordered_map>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/recovery_metadata.h"
+#include "cache/coordinator/warm_host_block.h"
+#include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_types.h"
 #include "cache/tier/peer.h"
 #include "cache/tier/storage_lease.h"
 
 namespace tokenspeed {
+
+class CacheCoordinator;
+struct PromptPrefix;
 
 // A reader's peer landings into Host (PeerLandingTier::kHost,
 // docs/rfcs/0006-disk-tier.md): before its admission, a prompt the holder
@@ -101,7 +107,7 @@ private:
         std::optional<TailPublication> tail;
         bool detached{false};
         bool completed{false};
-        CacheCoordinator::RecoveryMetadata recovery_metadata;
+        RecoveryMetadata recovery_metadata;
     };
 
     std::uint64_t nextId();

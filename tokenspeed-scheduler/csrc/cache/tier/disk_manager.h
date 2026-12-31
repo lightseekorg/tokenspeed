@@ -27,11 +27,18 @@
 #include <span>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/recovery_metadata.h"
+#include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_types.h"
+#include "cache/prefix/prefix_index.h"
+#include "cache/tier/cleaning_ticket.h"
 #include "cache/tier/disk.h"
 #include "cache/tier/storage_lease.h"
 
 namespace tokenspeed {
+
+class CacheCoordinator;
+struct PromptPrefix;
 
 // The Disk tier's transfers (docs/rfcs/0006-disk-tier.md): a request's
 // prefetch, which reads the Disk part of its prefix into Host before its
@@ -118,28 +125,7 @@ public:
 
 private:
     struct Ticket {
-        struct Branch {
-            std::size_t first_row{0};
-            std::size_t past_end_row{0};
-            // Prerequisites that must be indexed on Disk before publishing
-            // this branch's rows: both pre-existing Disk dependencies and any
-            // shared prefix rows deduplicated into an earlier branch of the
-            // same ticket.
-            std::vector<CacheKey> required_published_deps;
-            // Device-tier prerequisites along the recovery route (prefix below
-            // `split`, `device_tail`, or split Device State groups). History
-            // keys must remain cleanable on Device so `split` stays valid;
-            // State keys may remain cleanable on Device or be published on Disk.
-            std::vector<CacheKey> required_device_deps;
-            // When this branch writes rows of a published tail (or repairs
-            // ancestors under a published tail), its tail hint must remain
-            // live in BoundaryTree::Tails() before issue and publication.
-            std::optional<ContentHash> required_tail_hash;
-            // Pin handles for prerequisites (and co-parent Host siblings)
-            // already on Disk when the write was planned, keeping Disk eviction
-            // from reclaiming them before ACK.
-            std::vector<CacheBlockRef> disk_dependencies;
-        };
+        using Branch = CleaningTicket::Branch;
 
         DiskOpKind kind{DiskOpKind::kRead};
         std::vector<CacheKey> keys;
@@ -156,7 +142,7 @@ private:
         bool detached{false};
         bool completed{false};
         bool quarantined{false};
-        CacheCoordinator::RecoveryMetadata recovery_metadata;
+        RecoveryMetadata recovery_metadata;
     };
 
     struct CleaningWakeState {
@@ -174,12 +160,11 @@ private:
     std::size_t numOperations(DiskOpKind kind) const;
     std::size_t heldHostBlocks(DiskOpKind kind) const;
     DiskOperation command(std::uint64_t id, const Ticket& ticket) const;
-    bool mayClean(const CacheKey& key) const;
     bool branchDependenciesIndexed(const Ticket::Branch& branch) const;
-    bool deviceCleanable(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
     CleaningWakeState captureCleaningWakeState() const;
     bool cleaningWakeStateChanged() const;
+    void recordEmptyCleaningScan(bool woke_from_signal);
     void resetIdleScanBackoff() noexcept;
 
     CacheCoordinator& coordinator_;

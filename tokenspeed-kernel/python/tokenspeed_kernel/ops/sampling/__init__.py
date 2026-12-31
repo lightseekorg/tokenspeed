@@ -37,9 +37,14 @@ from tokenspeed_kernel.ops.sampling._constants import (
     VOCAB_SHARD_DRAFT_BLOCK,
     VOCAB_SHARD_DRAFT_FIELDS,
 )
+from tokenspeed_kernel.ops.sampling._deferred_target import DeferredTargetProbs
 from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
+)
+from tokenspeed_kernel.ops.sampling.cuda import (
+    capturing_cuda_graph_for_if_node,
+    single_stream_fused_topk_topp,
 )
 from tokenspeed_kernel.ops.sampling.draft import (
     DraftSampleWorkspace,
@@ -47,6 +52,15 @@ from tokenspeed_kernel.ops.sampling.draft import (
     draft_sample_workspace,
 )
 from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
+from tokenspeed_kernel.ops.sampling.fused_small_k import (
+    FUSED_SMALL_K_MAX_DRAFT,
+    FUSED_SMALL_K_MAX_K,
+    FUSED_SMALL_K_MAX_VOCAB,
+    FUSED_SMALL_K_MIN_VOCAB,
+    fused_small_k_chain_verify,
+    fused_small_k_sample,
+    fused_small_k_supports,
+)
 from tokenspeed_kernel.ops.sampling.logprob import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.positions import prepare_sampling_offsets
 from tokenspeed_kernel.ops.sampling.synthetic import (
@@ -59,6 +73,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "DeferredTargetProbs",
     "DraftSampleWorkspace",
     "draft_sample_and_record",
     "draft_sample_workspace",
@@ -69,15 +84,26 @@ __all__ = [
     "dspark_markov_sample_workspace",
     "dspark_markov_softmax",
     "dspark_markov_softmax_inplace",
+    "dspark_probs_sample_direct",
     "dspark_probs_scatter_and_sample",
+    "dspark_probs_scatter_filtered",
     "eagle4_candidate_supports",
     "eagle4_candidate_tail",
     "eagle4_shard_topk",
     "blockwise_logprobs",
+    "capturing_cuda_graph_for_if_node",
     "chain_verify_coins",
+    "FUSED_SMALL_K_MAX_DRAFT",
+    "FUSED_SMALL_K_MAX_K",
+    "FUSED_SMALL_K_MAX_VOCAB",
+    "FUSED_SMALL_K_MIN_VOCAB",
     "FullVocabTopK",
+    "fused_small_k_chain_verify",
+    "fused_small_k_sample",
+    "fused_small_k_supports",
     "prepare_sampling_offsets",
     "sample_synthetic_targets",
+    "single_stream_fused_topk_topp",
     "VOCAB_SHARD_DRAFT_BLOCK",
     "VOCAB_SHARD_DRAFT_FIELDS",
     "vocab_shard_draft_record",
@@ -428,6 +454,7 @@ def vocab_shard_topk(
     vocab_mask: _torch.Tensor | None,
     values_out: _torch.Tensor | None,
     halo_out: _torch.Tensor | None,
+    skip_nan: bool = False,
 ) -> None:
     """One vocab shard's ``k`` best logits and their global ids, packed for
     the all-gather ``vocab_topk_merge`` reads.
@@ -462,6 +489,10 @@ def vocab_shard_topk(
             logits of the shard's first ``H`` columns (the halo of
             :func:`vocab_shard_logprob_layout`), or None. Given with
             ``values_out``.
+        skip_nan: Select as :func:`argmax` documents: NaNs (after the mask) are no
+            candidates and -0.0 ties with +0.0. A slot without a candidate
+            gets value NaN and id -1. By default a NaN ranks largest, as in
+            ``torch.topk``.
     """
     signature = format_signature(logits=dense_tensor_format(logits.dtype))
     traits = {
@@ -472,6 +503,7 @@ def vocab_shard_topk(
         "vocab_mask": vocab_mask is not None,
         "values_out": values_out is not None,
         "halo_out": halo_out is not None,
+        "skip_nan": skip_nan,
     }
     kernel = select_kernel("sampling", "vocab_shard_topk", signature, traits=traits)
     kernel(
@@ -485,6 +517,7 @@ def vocab_shard_topk(
         vocab_mask=vocab_mask,
         values_out=values_out,
         halo_out=halo_out,
+        skip_nan=skip_nan,
     )
 
 
@@ -494,6 +527,7 @@ def vocab_topk_merge(
     softcap: float | None,
     ids_out: _torch.Tensor,
     values_out: _torch.Tensor,
+    skip_nan: bool = False,
 ) -> None:
     """Every rank's ``vocab_shard_topk`` pairs to each row's sorted ``k`` best.
 
@@ -506,13 +540,16 @@ def vocab_topk_merge(
         ids_out: Contiguous ``[M, k]`` int64 or int32 global ids, descending
             value order, lowest rank-major slot first among equal values.
         values_out: Contiguous ``[M, k]`` fp32 values, in the same order.
+        skip_nan: The pairs come from a ``skip_nan`` selection: those whose
+            value is NaN are no candidates, and a slot without a candidate
+            gets value NaN and id -1.
     """
     kernel = select_kernel(
         "sampling",
         "vocab_topk_merge",
         format_signature(pairs=dense_tensor_format(pairs.dtype)),
     )
-    kernel(pairs, k, softcap, ids_out, values_out)
+    kernel(pairs, k, softcap, ids_out, values_out, skip_nan=skip_nan)
 
 
 def vocab_shard_draft_stats_width(shard_columns: int) -> int:
@@ -972,6 +1009,101 @@ def dspark_markov_softmax_inplace(
     )
 
 
+def dspark_probs_scatter_filtered(
+    probs: _torch.Tensor,
+    write_slots: _torch.Tensor,
+    draft_probs: _torch.Tensor,
+    step: int,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+) -> None:
+    """Scatter filtered DSpark proposal rows and block draw statistics.
+
+    Args:
+        probs: ``[rows, vocab_size]`` contiguous FP32 filtered probabilities.
+        write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` FP32 proposal table.
+        step: Block step column written in ``draft_probs``.
+        workspace: Direct-recording workspace with allocated ``draw_stats``.
+        vocab_size: Normalized vocabulary width matching ``workspace``.
+
+    Returns:
+        None. Updates filtered rows of ``draft_probs`` and ``workspace`` in
+        place.
+    """
+    kernel = select_kernel(
+        "sampling",
+        "dspark_probs_scatter_filtered",
+        format_signature(probs=dense_tensor_format(probs.dtype)),
+    )
+    kernel(
+        probs,
+        write_slots,
+        draft_probs,
+        step,
+        workspace,
+        vocab_size,
+    )
+
+
+def dspark_probs_sample_direct(
+    write_slots: _torch.Tensor,
+    draft_probs: _torch.Tensor,
+    step: int,
+    seeds: _torch.Tensor,
+    base_positions: _torch.Tensor,
+    position_delta: int,
+    rng_tag: int,
+    embedding: _torch.Tensor,
+    next_tokens_out: _torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    gather_next_embed: bool,
+) -> None:
+    """Sample one DSpark Markov token from direct-recorded ``draft_probs``.
+
+    Args:
+        write_slots: ``[rows]`` pool rows holding recorded step distributions.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` FP32 proposal table.
+        step: Block step column read from ``draft_probs`` and written in
+            ``next_tokens_out``.
+        seeds: ``[rows]`` int64 Philox seeds.
+        base_positions: ``[rows]`` int64 per-row base positions.
+        position_delta: Additive step offset applied modulo ``2**64``.
+        rng_tag: Philox counter namespace tag.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        next_tokens_out: ``[rows, > step]`` int32 destination token table.
+        workspace: Direct-recording workspace populated with ``draw_stats``.
+        vocab_size: Normalized vocabulary width matching ``workspace``.
+        gather_next_embed: Whether to prefetch sampled tokens' embeddings into
+            ``workspace.markov_embed`` for ``step + 1``.
+
+    Returns:
+        None. Updates ``next_tokens_out`` and optionally
+        ``workspace.markov_embed`` in place.
+    """
+    kernel = select_kernel(
+        "sampling",
+        "dspark_probs_sample_direct",
+        format_signature(draft_probs=dense_tensor_format(draft_probs.dtype)),
+    )
+    kernel(
+        write_slots,
+        draft_probs,
+        step,
+        seeds,
+        base_positions,
+        position_delta,
+        rng_tag,
+        embedding,
+        next_tokens_out,
+        workspace,
+        vocab_size,
+        gather_next_embed=gather_next_embed,
+    )
+
+
 def dspark_probs_scatter_and_sample(
     probs: _torch.Tensor,
     write_slots: _torch.Tensor,
@@ -1043,6 +1175,7 @@ import tokenspeed_kernel.ops.sampling.cuda_full_vocab  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.torch  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.canonical_draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.dspark_markov  # noqa: E402,F401
