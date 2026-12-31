@@ -82,6 +82,7 @@ def test_denied_thread_list_requires_a_matching_mount_root(hierarchy, tmp_path, 
     assert cgroup.query_limits() == (((4, inode),), ((3072, inode),))
 
 
+@pytest.mark.usefixtures("host_cgroup")
 def test_this_machines_own_cgroup_is_found():
     try:
         directories = next(cgroup.visible_hierarchies(cgroup.mount_points()), None)

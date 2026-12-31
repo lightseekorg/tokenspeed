@@ -1,5 +1,6 @@
 """Resource sharing across ranks, hosts and cgroups."""
 
+import collections
 from dataclasses import replace
 import math
 
@@ -10,6 +11,7 @@ from futuretensor._runtime import cgroup_limits as cgroup
 from futuretensor._runtime.budget_plan import RankReport
 from futuretensor._runtime.budget_plan import ResourceBudget
 from futuretensor._runtime.budget_plan import Scope
+from futuretensor._runtime.budget_plan import UNLIMITED
 
 HOST, OTHER_HOST, MASK, OTHER_MASK, CGROUP, OTHER_CGROUP = range(1, 7)
 
@@ -38,6 +40,65 @@ ALONE = reporting()
 ])
 def test_each_limit_is_divided_among_the_ranks_that_share_it(ranks, shares):
     assert resources.divide_scopes(ranks) == shares
+
+
+def random_ranks(rng):
+    """Reports of ranks spread over hosts, each inside some of the masks and cgroups of its host."""
+
+    def limit(most):
+        return rng.choice((UNLIMITED, 0, 1, rng.randint(0, most)))
+
+    hosts = []
+    for host in range(rng.randint(1, 3)):
+        inner = [
+            Scope(resources.scope_key(host, name), limit(256), limit(1 << 40)) for name in range(rng.randint(0, 4))
+        ]
+        hosts.append((host, rng.randint(1, 256), rng.randint(0, 1 << 40), inner))
+    ranks = []
+    for _ in range(rng.randint(1, 16)):
+        host, cpus, memory, inner = rng.choice(hosts)
+        # Ranks of a host read its available memory at different times.
+        ranks.append(
+            reporting(*rng.sample(inner, rng.randint(0, len(inner))),
+                      host=resources.scope_key(host),
+                      cpus=cpus,
+                      memory=rng.randint(memory // 2, memory)))
+    return ranks
+
+
+def test_shares_of_any_ranks_stay_within_every_limit(rng):
+    for _ in range(500):
+        ranks = random_ranks(rng)
+        shares = resources.divide_scopes(ranks)
+        assert len(shares) == len(ranks)
+        members = collections.defaultdict(list)
+        for report, (cpus, memory) in zip(ranks, shares):
+            # Each rank can start a reader, and no rank has more than its machine reports.
+            assert 1 <= cpus <= report.scopes[0].cpus and 0 <= memory <= report.scopes[0].memory, ranks
+            for scope in report.scopes:
+                members[scope.key].append((cpus, memory, scope))
+        for sharing in members.values():
+            cpus, memory = (sum(share[index] for share in sharing) for index in range(2))
+            # A rank is not left without a CPU, even in a scope that has fewer CPUs than ranks.
+            assert cpus <= max(len(sharing), *(scope.cpus for *_, scope in sharing)), ranks
+            assert memory <= max(scope.memory for *_, scope in sharing), ranks
+
+
+def test_every_rank_divides_the_limits_the_same_way(rng):
+    for _ in range(500):
+        ranks = random_ranks(rng)
+        shares = resources.divide_scopes(ranks)
+        # What a rank works with is the records of the exchange, padded to the longest.
+        width = max(len(report.pack()) for report in ranks)
+        received = [RankReport.unpack(report.pack().ljust(width, b"\0")) for report in ranks]
+        assert received == ranks and resources.divide_scopes(received) == shares
+        # The share of a rank depends neither on its place in the group nor on the order it lists its scopes in.
+        order = rng.sample(range(len(ranks)), len(ranks))
+        moved = [
+            replace(ranks[rank], scopes=tuple(rng.sample(ranks[rank].scopes, len(ranks[rank].scopes))))
+            for rank in order
+        ]
+        assert resources.divide_scopes(moved) == [shares[rank] for rank in order], ranks
 
 
 @pytest.fixture(name="negotiate")
@@ -86,6 +147,17 @@ def test_report_survives_the_exchange():
                              in_memory_files=True), reporting(open_failed=True, gpu_available=-1)):
         padded = report.pack() + b"\0" * 24
         assert RankReport.unpack(padded) == report
+
+
+def test_any_report_survives_the_exchange(rng):
+
+    def word():
+        return rng.randint(-(1 << 63), (1 << 63) - 1)
+
+    for _ in range(500):
+        scopes = tuple(Scope(word(), word(), word()) for _ in range(rng.randint(0, 8)))
+        report = RankReport(scopes, word(), rng.random(), rng.random() < 0.5, rng.random() < 0.5)
+        assert RankReport.unpack(report.pack() + bytes(rng.randint(0, 64))) == report
 
 
 @pytest.mark.parametrize("cgroup_limits, share", [

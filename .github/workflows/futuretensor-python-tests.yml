@@ -1,0 +1,85 @@
+name: FutureTensor Python tests
+
+on:
+  pull_request:
+    paths:
+      - "tokenspeed-futuretensor/**"
+      - ".github/workflows/futuretensor-python-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tokenspeed-futuretensor/**"
+      - ".github/workflows/futuretensor-python-tests.yml"
+  workflow_dispatch:
+    inputs:
+      gpu_runner:
+        description: "Runner for the tests that need GPUs; none runs the CPU tests only"
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - b200v2-4gpu
+          - gb200-4gpu
+
+permissions:
+  contents: read
+
+concurrency:
+  group: futuretensor-python-tests-${{ github.event.pull_request.number || github.sha }}-${{ inputs.gpu_runner || 'none' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cpu:
+    name: CPU tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: tokenspeed-futuretensor
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build the wheel
+        run: python -m pip wheel --no-deps --wheel-dir dist ./tokenspeed-futuretensor
+
+      # The tests import the installed wheel: the source tree is not on their path.
+      - name: Install the wheel with CPU PyTorch
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "$(ls dist/futuretensor-*.whl)[test]" "pytest>=9"
+
+      # A test may skip only for the GPUs it needs. Any other skip fails, so a test that should run here cannot
+      # stop running unnoticed; -rs lists the tests left to the GPU job.
+      - name: Run the tests that need no GPU
+        working-directory: tokenspeed-futuretensor/tests/python
+        run: python -m pytest -rs --expect-gpus=0
+
+  # The same tests with none skipped, as a CI task on an ARC runner, the way K8s Dispatch runs a task.
+  gpu:
+    name: GPU tests (${{ inputs.gpu_runner }})
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu_runner != 'none'
+    runs-on: ${{ inputs.gpu_runner || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ut-futuretensor-python
+          config: tokenspeed-futuretensor/tests/python/ci/ut-futuretensor-python.yaml
+          runner: ${{ inputs.gpu_runner }}
+          type: ut
+          workflow-stage: unit-test
+          install-tokenspeed-mla-from-source: "0"
+          b200-runner-label: b200v2

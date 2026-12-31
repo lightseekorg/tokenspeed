@@ -1,0 +1,27 @@
+# The Python tests on GPUs, as a task of test/ci_system/pipeline.py. FutureTensor Python tests
+# (.github/workflows/futuretensor-python-tests.yml) runs it on request. It is beside the tests it runs until
+# it is listed in test/ci, the home of task specs, and in the `yaml` options of the dispatch workflows.
+api_version: ci.tokenspeed.io/v1
+name: ut-futuretensor-python
+type: ut
+workflow_stage: unit-test
+triggers:
+  - manual
+# test_row_ranges.py starts four ranks, each on a GPU of its own.
+runner:
+  labels:
+    - b200-4gpu
+    - gb200-4gpu
+env:
+  CI: "true"
+install:
+  # For the PyTorch build of the runner's GPUs. It installs the released futuretensor, which the next line replaces.
+  - bash test/ci_system/install_deps.sh
+  - python3 -m pip install --force-reinstall --no-deps ./tokenspeed-futuretensor
+  - python3 -m pip install safetensors numpy "pytest>=9"
+ut:
+  commands:
+    # No test may skip on four GPUs: see --expect-gpus in tokenspeed-futuretensor/tests/python/conftest.py.
+    - python3 -m pytest -rs --expect-gpus=4 tokenspeed-futuretensor/tests/python
+report:
+  github_step_summary: true

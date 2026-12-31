@@ -83,6 +83,21 @@ def test_address_other_hosts_reach_a_rank_at(interfaces, physical, host_name, se
     assert (address, count) == (selected and ip_address(selected), guessed_among)
 
 
+def test_any_peer_survives_the_exchange(rng):
+    for _ in range(500):
+        peer = transport.Peer(session_token=rng.randint(-(1 << 63), (1 << 63) - 1),
+                              boot_id=rng.randbytes(16),
+                              network_namespace=rng.randrange(1 << 63),
+                              guessed_among=rng.randrange(1 << 32),
+                              port=rng.randrange(1 << 16),
+                              address=rng.randbytes(rng.choice((0, 4, 16))))
+        record = peer.pack()
+        # The exchange gathers records of one length from all ranks.
+        assert len(record) == len(transport.Peer().pack())
+        assert transport.Peer.unpack(record) == peer
+        assert not peer.address or peer.ip.packed == peer.address
+
+
 class Recorded(Exception):
     """Ends an exchange once the rank's own record is known."""
 

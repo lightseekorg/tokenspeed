@@ -12,19 +12,27 @@
 #include "futuretensor/base/monotonic_clock.h"
 #include "futuretensor/base/status.h"
 #include "futuretensor/fiber/condition.h"
+#include "futuretensor/fiber/future.h"
 #include "futuretensor/fiber/reactor.h"
+#include "support/fake_clock.h"
 
 namespace futuretensor::test {
 
 CATCH_TEST_CASE("TimerTest.WithTimeoutFailsALateOperationAndLetsItsOwnerEndIt") {
   Reactor reactor;
   SocketPair pair;
-  const Status late = reactor.Run(WithTimeout(MonotonicNow() + absl::Milliseconds(10), pair.left.Readable(), [&] {
+  FakeClock clock;
+  Future<> late = WithTimeout(MonotonicNow() + absl::Hours(1), pair.left.Readable(), [&] {
     Status timeout = Unavailable("too late");
     pair.left.Abort(timeout);
     return timeout;
-  }));
-  CATCH_CHECK(late.message() == "too late");
+  });
+  CATCH_REQUIRE(reactor.Run(reactor.Yield()).ok());
+  CATCH_CHECK_FALSE(late.Available());
+  clock.Advance(absl::Hours(1));
+  CATCH_REQUIRE(reactor.Run(reactor.Yield()).ok());
+  CATCH_REQUIRE(late.Available());
+  CATCH_CHECK(std::move(late).Get().message() == "too late");
   CATCH_CHECK(reactor.Run(pair.left.Readable()).message() == "too late");
 
   const Status in_time = reactor.Run(

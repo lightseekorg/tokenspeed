@@ -8,7 +8,7 @@
 
 #include <algorithm>
 #include <array>
-#include <ctime>
+#include <cstddef>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -22,6 +22,8 @@
 #include "futuretensor/fiber/future.h"
 #include "futuretensor/fiber/join.h"
 #include "futuretensor/fiber/pollable_fd.h"
+#include "support/fake_clock.h"
+#include "support/test_random.h"
 
 namespace futuretensor::test {
 
@@ -68,18 +70,70 @@ CATCH_TEST_CASE("ReactorTest.SleepsWhileOnlyDescriptorsAndTimersCanWakeIt") {
     CATCH_CHECK(::eventfd_write(wake_fd, 1) == 0);
   }};
   bool timer_fired = false;
-  const auto cpu_time = [] {
-    timespec used{};
-    CATCH_CHECK(::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used) == 0);
-    return absl::DurationFromTimespec(used);
-  };
-  const auto cpu_before = cpu_time();
+  // Every pass reads the clock while a timer is armed, so the reads bound the passes. This timer never fires.
+  Timer armed;
+  armed.Arm(MonotonicNow() + absl::Hours(1), [] {});
+  FakeClock clock;
   AbortSource abort;
   CATCH_CHECK(
       reactor.Run(RunFibers(abort, wake.Readable(), After(Sleep(absl::Milliseconds(20)), [&] { timer_fired = true; })))
           .ok());
   CATCH_CHECK(timer_fired);
-  CATCH_CHECK((cpu_time() - cpu_before) < absl::Milliseconds(50));
+  // A reactor that kept passing instead of sleeping would read the clock far more often than this.
+  CATCH_CHECK(clock.MonotonicReads() < 100);
+}
+
+// Without descriptors the reactor sleeps on the real clock instead of in epoll_wait.
+CATCH_TEST_CASE("TimerTest.WakesAReactorWithoutDescriptorsOnTheRealClock") {
+  Reactor reactor;
+  const absl::Duration start = MonotonicNow();
+  CATCH_CHECK(reactor.Run(Sleep(absl::Milliseconds(1))).ok());
+  CATCH_CHECK(MonotonicNow() - start >= absl::Milliseconds(1));
+}
+
+CATCH_TEST_CASE("TimerTest.FiresInDeadlineOrderOnceTheClockReachesEachDeadline") {
+  Reactor reactor;
+  FakeClock clock;
+  TestRandom random;
+  std::array<int, 5> hours{1, 2, 3, 4, 5};
+  random.Shuffle(hours);
+  CATCH_CAPTURE(hours);
+  const absl::Duration start = MonotonicNow();
+  std::vector<int> fired;
+  std::array<Timer, 5> timers;
+  for (std::size_t i = 0; i < timers.size(); ++i) {
+    timers[i].Arm(start + absl::Hours(hours[i]), [&fired, hour = hours[i]] { fired.push_back(hour); });
+  }
+  std::vector<int> expected;
+  CATCH_REQUIRE(reactor.Run(reactor.Yield()).ok());
+  CATCH_CHECK(fired == expected);
+
+  // Two deadlines pass at once.
+  clock.Advance(absl::Hours(2));
+  expected = {1, 2};
+  CATCH_REQUIRE(reactor.Run(reactor.Yield()).ok());
+  CATCH_CHECK(fired == expected);
+
+  // The next deadline is still half an hour away.
+  clock.Advance(absl::Minutes(30));
+  CATCH_REQUIRE(reactor.Run(reactor.Yield()).ok());
+  CATCH_CHECK(fired == expected);
+
+  clock.Advance(absl::Hours(3));
+  expected = {1, 2, 3, 4, 5};
+  CATCH_REQUIRE(reactor.Run(reactor.Yield()).ok());
+  CATCH_CHECK(fired == expected);
+}
+
+// The expected values pin the sequence, so a printed seed replays the same choices with any standard library.
+CATCH_TEST_CASE("TestRandomTest.TheSeedAloneDecidesEveryChoice") {
+  TestRandom random{42};
+  std::array<int, 8> order{0, 1, 2, 3, 4, 5, 6, 7};
+  random.Shuffle(order);
+  const std::array<int, 8> shuffled{3, 1, 6, 2, 4, 0, 7, 5};
+  CATCH_CHECK(order == shuffled);
+  CATCH_CHECK(random.Below(1000) == 908);
+  CATCH_CHECK(random.Pick(order) == 0);
 }
 
 CATCH_TEST_CASE("TimerTest.OnlyTheCurrentDeadlineCanFireBeforeDestruction") {

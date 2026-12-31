@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <fstream>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -64,6 +66,32 @@ bool SupportsDirectIo(const std::string& path) {
   }
   ::close(file_fd);
   return true;
+}
+
+// A host that must cover io_uring sets FUTURETENSOR_REQUIRE_URING=1 so that its tests fail instead of skipping.
+bool UringIsRequired() {
+  const char* const value = std::getenv("FUTURETENSOR_REQUIRE_URING");
+  const std::string_view required{value == nullptr ? "" : value};
+  if (!required.empty() && required != "0" && required != "1") {
+    CATCH_FAIL("Invalid FUTURETENSOR_REQUIRE_URING='" << required << "', must be 0 or 1");
+  }
+  return required == "1";
+}
+
+// Ends the test when `file` cannot be read with O_DIRECT through io_uring.
+void SkipWithoutUring(const PatternFile& file) {
+  std::string reason;
+  if (!SupportsDirectIo(file.Path())) {
+    reason = "the working directory does not support O_DIRECT";
+  } else if (const std::string unavailable = UringUnavailableReason(); !unavailable.empty()) {
+    reason = fmt::format("io_uring is unavailable: {}", unavailable);
+  } else {
+    return;
+  }
+  if (UringIsRequired()) {
+    CATCH_FAIL("FUTURETENSOR_REQUIRE_URING=1 but " << reason);
+  }
+  CATCH_SKIP(reason);
 }
 
 struct OpenedBackend {
@@ -143,11 +171,8 @@ CATCH_TEST_CASE("IoBackendReadTest.ReadsAFileThatEndsInsideAPage") {
   const Backend backend = GENERATE(Backend::kUring, Backend::kMmap);
   CATCH_INFO((backend == Backend::kUring ? "io_uring" : "mmap"));
   const PatternFile file(3 * 1024 * 1024 + 777);
-  if (backend == Backend::kUring && !SupportsDirectIo(file.Path())) {
-    CATCH_SKIP("the working directory does not support O_DIRECT");
-  }
-  if (backend == Backend::kUring && !UringUnavailableReason().empty()) {
-    CATCH_SKIP("io_uring is unavailable: " << UringUnavailableReason());
+  if (backend == Backend::kUring) {
+    SkipWithoutUring(file);
   }
   CATCH_CHECK(ReadWholeFile(backend, file, 16 * PageSize(), 4) == file.Content());
   CATCH_CHECK(ReadWholeFile(backend, file, 1024 * PageSize(), 1) == file.Content());
@@ -267,12 +292,7 @@ CATCH_TEST_CASE("IoBackendTest.ClosingMmapFilesLeavesNoWorkForTheNextLoadToWaitF
 
 CATCH_TEST_CASE("IoBackendTest.AUringReadThatCannotFinishEndsWithTheFailure") {
   const PatternFile file(2 * PageSize());
-  if (!SupportsDirectIo(file.Path())) {
-    CATCH_SKIP("the working directory does not support O_DIRECT");
-  }
-  if (!UringUnavailableReason().empty()) {
-    CATCH_SKIP("io_uring is unavailable: " << UringUnavailableReason());
-  }
+  SkipWithoutUring(file);
   OpenedBackend opened{Backend::kUring, file, 2};
   opened.context.read_requests[0] =
       ReadRequest{.aligned_size = PageSize(), .readable_size = PageSize(), .file_offset = 4 * PageSize()};
@@ -308,12 +328,7 @@ CATCH_TEST_CASE("IoBackendTest.AUringReadThatCannotFinishEndsWithTheFailure") {
 // Simulate truncation after open. Both the ring and the tail helper can only reread the last page's first 512 bytes.
 CATCH_TEST_CASE("IoBackendTest.AUringReadCutShortAtTheSameByteEveryTimeEndsWithTheFailure") {
   const PatternFile file(PageSize() + 512);
-  if (!SupportsDirectIo(file.Path())) {
-    CATCH_SKIP("the working directory does not support O_DIRECT");
-  }
-  if (!UringUnavailableReason().empty()) {
-    CATCH_SKIP("io_uring is unavailable: " << UringUnavailableReason());
-  }
+  SkipWithoutUring(file);
   OpenedBackend opened{Backend::kUring, file, 2};
   opened.context.read_requests[0] =
       ReadRequest{.aligned_size = PageSize(), .readable_size = PageSize(), .file_offset = PageSize()};
@@ -380,12 +395,7 @@ CATCH_TEST_CASE("UringSubmissionTest.TransientErrorsKeepTheSameEntryPendingUntil
 // entry with a later read could leave Abort() unaware of writes to staging.
 CATCH_TEST_CASE("IoBackendTest.AUringSubmitThatFailsEndsEveryLaterRead") {
   const PatternFile file(2 * PageSize());
-  if (!SupportsDirectIo(file.Path())) {
-    CATCH_SKIP("the working directory does not support O_DIRECT");
-  }
-  if (!UringUnavailableReason().empty()) {
-    CATCH_SKIP("io_uring is unavailable: " << UringUnavailableReason());
-  }
+  SkipWithoutUring(file);
   OpenedBackend opened{Backend::kUring, file, 2};
   opened.context.read_requests[0] = ReadRequest{.aligned_size = PageSize(), .readable_size = PageSize()};
   opened.context.read_requests[1] =

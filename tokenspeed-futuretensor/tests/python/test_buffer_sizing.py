@@ -7,6 +7,9 @@ import os
 import pytest
 
 from futuretensor import Backend
+from futuretensor._runtime.buffer_sizing import ENTRIES_PER_BUFFER
+from futuretensor._runtime.buffer_sizing import entry_size_limit
+from futuretensor._runtime.buffer_sizing import MAX_ENTRY_SIZE
 from futuretensor._runtime.buffer_sizing import resolve_buffer_sizes
 from futuretensor._runtime.buffer_sizing import TENSOR_ALIGNMENT
 
@@ -102,6 +105,113 @@ def test_explicit_sizes_are_taken_as_they_are():
 def test_size_that_cannot_work_is_refused(sizes, settings, reason):
     with pytest.raises(ValueError, match=reason):
         resolve(sizes, **settings)
+
+
+def round_up(size, unit):
+    return -(-size // unit) * unit
+
+
+def random_sizing(rng):
+    """Arguments of resolve_buffer_sizes for tensors anywhere in their pages, with budgets that may not fit them."""
+
+    def up_to(bits):
+        """A size of any magnitude below 2**bits, so that small and large ones are equally likely."""
+        return rng.randint(1, 1 << rng.randint(0, bits))
+
+    def requested(budget, unit):
+        """No size, or one near the budget that is usually a multiple of the unit."""
+        if rng.random() < 0.6:
+            return None
+        size = rng.randint(0, budget + budget // 4)
+        return size if rng.random() < 0.1 else size // unit * unit
+
+    page_size = rng.choice((4096, 16384, 65536))
+    sizes = [up_to(rng.choice((12, 24, 36))) for _ in range(rng.choice((0, 1, 2, 8, 64)))]
+    largest_span = max([page_size, *(rng.randrange(page_size) + size for size in sizes)])
+    staging_budget, device_budget = (rng.choice((up_to(46), largest_span * rng.randint(1, 64))) for _ in range(2))
+    return sizes, largest_span, dict(page_size=page_size,
+                                     chunk_size=min(page_size * up_to(14), GIB),
+                                     io_depth=up_to(10),
+                                     max_local_world_size=rng.randint(1, 16),
+                                     mooncake_ranks=rng.choice((0, 0, 1, 2, 8, 64)),
+                                     memory_fraction=rng.choice((1.0, 0.5, rng.uniform(0.01, 1.0))),
+                                     staging_budget=staging_budget,
+                                     device_budget=device_budget,
+                                     staging_buffer_size=requested(staging_budget, page_size),
+                                     device_buffer_size=requested(device_budget, TENSOR_ALIGNMENT))
+
+
+def test_sizes_are_refused_or_fit_the_native_loader(rng):
+    """The native loader does not check the sizes again: each buffer must be aligned and hold the largest entry.
+
+    Nothing is said here about which sizes the defaults choose within those bounds.
+    """
+    resolved = refused = 0
+    for _ in range(3000):
+        sizes, largest_span, settings = random_sizing(rng)
+        case = dict(sizes=sizes, largest_span=largest_span, **settings)
+        page_size, staging_budget, device_budget = (
+            settings[name] for name in ("page_size", "staging_budget", "device_budget"))
+        smallest_staging = round_up(largest_span, page_size)
+        largest_tensor = round_up(max(sizes, default=1), TENSOR_ALIGNMENT)
+
+        def works(requested, unit, smallest, budget):
+            """Whether the requested size can be used, or any size if none is requested."""
+            if requested is None:
+                return smallest <= budget // unit * unit
+            return smallest <= requested <= budget and requested % unit == 0
+
+        can_work = (works(settings["staging_buffer_size"], page_size, smallest_staging, staging_budget) and
+                    works(settings["device_buffer_size"], TENSOR_ALIGNMENT, 2 * largest_tensor, device_budget))
+        try:
+            staging, device, largest = resolve_buffer_sizes(sizes, largest_span, **settings)
+        except ValueError:
+            assert not can_work, case
+            refused += 1
+            continue
+        resolved += 1
+        assert can_work, case
+        assert settings["staging_buffer_size"] in (None, staging), case
+        assert settings["device_buffer_size"] in (None, device), case
+        # Whole pages that hold the pages of any one tensor, within the budget.
+        assert staging % page_size == 0 and smallest_staging <= staging <= staging_budget, case
+        # The escape region and the common region are each aligned and hold the largest tensor.
+        assert largest == largest_tensor, case
+        assert device % TENSOR_ALIGNMENT == 0 and 2 * largest <= device <= device_budget, case
+        # Entries coalesced up to the limit leave room for several in each buffer and fit a region of the device's.
+        limit = entry_size_limit(staging, device)
+        assert limit <= MAX_ENTRY_SIZE and ENTRIES_PER_BUFFER * limit <= min(staging, device), case
+        assert 2 * round_up(limit, TENSOR_ALIGNMENT) <= device, case
+    assert min(resolved, refused) > 300, (resolved, refused)
+
+
+def prepare_adjacent_tensors(machine, tmp_path, **settings):
+    """A loader for two tensors that are coalesced into one entry of 496 bytes, which begins 96 bytes before a page."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    path = write_safetensors(tmp_path / "adjacent.safetensors",
+                             byte_tensors({
+                                 "before": 96,
+                                 "after": 400
+                             }),
+                             header_size=page_size - 96 - 8,
+                             hole=496)
+    loader = machine.prepare(path, backend=Backend.MMAP, **settings)
+    assert loader._plan.targeted_sizes() == [496]
+    return loader, page_size
+
+
+def test_coalesced_entry_fits_both_buffers(machine, tmp_path):
+    loader, page_size = prepare_adjacent_tensors(machine, tmp_path)
+    assert round_up(loader._plan.largest_span(page_size), page_size) <= loader.staging_buffer_size
+    assert 2 * round_up(loader._plan.largest_targeted_size, TENSOR_ALIGNMENT) <= loader.device_buffer_size
+
+
+@pytest.mark.xfail(strict=True,
+                   reason="tensors of at most a page are coalesced across a page boundary "
+                   "although the staging buffer holds one page")
+def test_coalesced_entry_fits_a_staging_buffer_of_one_page(machine, tmp_path):
+    loader, page_size = prepare_adjacent_tensors(machine, tmp_path, staging_buffer_size=os.sysconf("SC_PAGE_SIZE"))
+    assert round_up(loader._plan.largest_span(page_size), page_size) <= loader.staging_buffer_size
 
 
 def test_only_tensors_some_rank_selected_count(machine, tmp_path):

@@ -7,8 +7,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <map>
+#include <random>
 #include <set>
 #include <utility>
 #include <vector>
@@ -21,6 +23,12 @@ namespace futuretensor::test {
 namespace {
 
 constexpr std::size_t kNoLimit = INT64_MAX;
+
+// FUTURETENSOR_TEST_SEED replays one random trace. FUTURETENSOR_TEST_ITERATIONS sets how many seeds run.
+std::uint32_t FromEnvironment(const char* name, std::uint32_t fallback) {
+  const char* value = std::getenv(name);
+  return value == nullptr ? fallback : static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+}
 
 LoadEntry Entry(std::size_t file_index, std::size_t pages, std::vector<int> targets) {
   return LoadEntry{
@@ -212,6 +220,145 @@ CATCH_TEST_CASE("ReadAssignerTest.RanksThatAskFirstDoNotReadMoreThanTheOthers") 
   // The smallest claim is two entries, so the last ones cannot come out exactly even.
   CATCH_CAPTURE(read_entries);
   CATCH_CHECK(std::ranges::max(read_entries) <= 64 + 2);
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.RandomClaimOrdersReadEveryTensorOnceAndStopOnlyForTheBudget") {
+  const std::uint32_t first_seed = FromEnvironment("FUTURETENSOR_TEST_SEED", 1);
+  const std::uint32_t iterations = FromEnvironment("FUTURETENSOR_TEST_ITERATIONS", 32);
+  for (std::uint32_t seed = first_seed; seed != first_seed + iterations; ++seed) {
+    std::minstd_rand rng{seed};
+    const int world_size = 1 + static_cast<int>(rng() % 16);
+    std::vector<LoadEntry> entries(rng() % 96);
+    std::size_t unclaimed_entries = 0;
+    for (LoadEntry& entry : entries) {
+      // Some tensors go to every rank, the others to a random subset that may be empty.
+      const bool everyone = rng() % 3 == 0;
+      std::vector<int> targets;
+      for (int rank = 0; rank < world_size; ++rank) {
+        if (everyone || rng() % 4 == 0) {
+          targets.push_back(rank);
+        }
+      }
+      unclaimed_entries += targets.empty() ? 0 : 1;
+      // Empty tensors and payloads that spill onto one more page are included.
+      entry = Entry(rng() % 3, rng() % 6, std::move(targets));
+      entry.file_offset = rng() % 2;
+    }
+    ReadAssigner assigner{entries, static_cast<std::size_t>(world_size)};
+    std::vector<bool> claimed(entries.size());
+    for (int step = 0; unclaimed_entries != 0; ++step) {
+      const int rank = static_cast<int>(rng() % static_cast<unsigned>(world_size));
+      // These tensors are far below the claim limit's floor, so free staging alone bounds a batch.
+      const std::size_t free_bytes = rng() % 4 == 0 ? kNoLimit : (rng() % 12) * PageSize();
+      const std::vector<std::int64_t> batch = Claim(assigner, rank, free_bytes);
+      CATCH_CAPTURE(seed, step, world_size, rank, free_bytes, batch);
+      std::size_t batch_bytes = 0;
+      for (const std::int64_t entry_index : batch) {
+        CATCH_REQUIRE(static_cast<std::size_t>(entry_index) < entries.size());
+        const LoadEntry& entry = entries[static_cast<std::size_t>(entry_index)];
+        CATCH_REQUIRE(entry.IsTargetedAt(rank));
+        CATCH_REQUIRE_FALSE(claimed[static_cast<std::size_t>(entry_index)]);
+        claimed[static_cast<std::size_t>(entry_index)] = true;
+        batch_bytes += entry.StagingSize();
+        --unclaimed_entries;
+      }
+      std::size_t left_entries = 0;
+      std::size_t largest_left_bytes = 0;
+      for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (!claimed[i] && entries[i].IsTargetedAt(rank)) {
+          ++left_entries;
+          largest_left_bytes = std::max(largest_left_bytes, entries[i].StagingSize());
+        }
+      }
+      if (batch.empty()) {
+        CATCH_REQUIRE(left_entries == 0);
+      }
+      if (batch.size() > 1) {
+        CATCH_REQUIRE(batch_bytes <= free_bytes);
+      }
+      // A batch stops short of the rank's tensors only when the next one does not fit.
+      if (left_entries != 0) {
+        CATCH_REQUIRE(batch_bytes + largest_left_bytes > free_bytes);
+      }
+    }
+    for (int rank = 0; rank < world_size; ++rank) {
+      CATCH_CAPTURE(seed, rank);
+      CATCH_REQUIRE(Claim(assigner, rank, kNoLimit).empty());
+    }
+  }
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.ABatchIsTheLongestRunOfTheBacklogWithinTheClaimLimit") {
+  constexpr std::size_t kMiB = std::size_t{1} << 20U;
+  struct Backlog {
+    std::vector<std::size_t> entry_indices{};
+    std::size_t next{0};
+    std::size_t remaining_bytes{0};
+  };
+  const std::uint32_t first_seed = FromEnvironment("FUTURETENSOR_TEST_SEED", 1);
+  const std::uint32_t iterations = FromEnvironment("FUTURETENSOR_TEST_ITERATIONS", 16);
+  for (std::uint32_t seed = first_seed; seed != first_seed + iterations; ++seed) {
+    std::minstd_rand rng{seed};
+    const int world_size = 1 + static_cast<int>(rng() % 16);
+    // With one target per tensor and one file, a rank is preassigned exactly its own tensors, nobody can steal
+    // them, and it reads them largest first. A backlog of gigabytes puts an eighth of it above the 128 MiB floor.
+    std::vector<LoadEntry> entries(static_cast<std::size_t>(world_size) * (8 + rng() % 48));
+    std::vector<Backlog> backlogs(static_cast<std::size_t>(world_size));
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      const std::size_t size = rng() % 16 == 0 ? 0 : 1 + rng() % (96 * kMiB);
+      const int rank = static_cast<int>(rng() % static_cast<unsigned>(world_size));
+      entries[i] =
+          LoadEntry{.file_offset = rng() % 2 == 0 ? 0 : rng() % PageSize(), .size = size, .target_ranks = {rank}};
+      backlogs[static_cast<std::size_t>(rank)].entry_indices.push_back(i);
+      backlogs[static_cast<std::size_t>(rank)].remaining_bytes += size;
+    }
+    for (Backlog& backlog : backlogs) {
+      std::ranges::stable_sort(backlog.entry_indices, std::ranges::greater{},
+                               [&entries](std::size_t entry_index) { return entries[entry_index].size; });
+    }
+    ReadAssigner assigner{entries, static_cast<std::size_t>(world_size)};
+    std::size_t unclaimed_entries = entries.size();
+    for (int step = 0; unclaimed_entries != 0; ++step) {
+      const int rank = static_cast<int>(rng() % static_cast<unsigned>(world_size));
+      Backlog& backlog = backlogs[static_cast<std::size_t>(rank)];
+      // No free staging, no bound, exactly the next few tensors of the backlog, or any amount.
+      std::size_t free_bytes = 0;
+      switch (rng() % 4) {
+        case 0:
+          break;
+        case 1:
+          free_bytes = kNoLimit;
+          break;
+        case 2: {
+          const std::size_t end = std::min(backlog.next + 1 + rng() % 4, backlog.entry_indices.size());
+          for (std::size_t i = backlog.next; i < end; ++i) {
+            free_bytes += entries[backlog.entry_indices[i]].StagingSize();
+          }
+          break;
+        }
+        default:
+          free_bytes = rng() % (512 * kMiB);
+          break;
+      }
+      const std::size_t claim_limit_bytes = std::min(free_bytes, std::max(backlog.remaining_bytes / 8, 128 * kMiB));
+      CATCH_CAPTURE(seed, step, world_size, rank, free_bytes, backlog.remaining_bytes, claim_limit_bytes);
+      // The first tensor is granted whatever the limit.
+      std::vector<std::int64_t> expected;
+      std::size_t batch_bytes = 0;
+      while (backlog.next < backlog.entry_indices.size()) {
+        const std::size_t entry_index = backlog.entry_indices[backlog.next];
+        batch_bytes += entries[entry_index].StagingSize();
+        if (!expected.empty() && batch_bytes > claim_limit_bytes) {
+          break;
+        }
+        expected.push_back(static_cast<std::int64_t>(entry_index));
+        backlog.remaining_bytes -= entries[entry_index].size;
+        ++backlog.next;
+      }
+      CATCH_REQUIRE(Claim(assigner, rank, free_bytes) == expected);
+      unclaimed_entries -= expected.size();
+    }
+  }
 }
 
 }  // namespace futuretensor::test

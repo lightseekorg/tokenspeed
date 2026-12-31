@@ -2,12 +2,10 @@
 
 # pylint: disable=protected-access
 
-from contextlib import nullcontext
 import ctypes
 import hashlib
 import json
 import os
-import sys
 import types
 from unittest.mock import Mock
 
@@ -17,8 +15,30 @@ import torch
 from futuretensor import MooncakeBackend
 from futuretensor._runtime import mooncake
 
+from fake_mooncake import FakeStore
 from support import byte_tensors
 from support import write_safetensors
+
+MASTER = "127.0.0.1:50051"
+# Statuses of a transfer that may still be running when the call returns, unlike a missing object.
+UNRETIRED_READS = (-800, -705, -200, -1)
+
+
+@pytest.fixture(name="store")
+def store_fixture(monkeypatch):
+    """The Mooncake Store that preloads and readers connect to, in memory."""
+    store = FakeStore()
+    store.install(monkeypatch)
+    return store
+
+
+@pytest.fixture(name="retained")
+def retained_fixture(monkeypatch):
+    """The transfers the module keeps alive, none at first: each is a client followed by what its transfer uses."""
+    transfers = []
+    monkeypatch.setattr(mooncake, "_RETAINED_TRANSFERS", transfers)
+    monkeypatch.setattr(mooncake, "_RETAINED_STORE_IDS", set())
+    return transfers
 
 
 def _write_manifest(directory, paths, manifest_path=None):
@@ -34,19 +54,6 @@ def _write_manifest(directory, paths, manifest_path=None):
     manifest.write_text(json.dumps(dict(version=1, master="unused:50051", protocol="tcp", files=files)),
                         encoding="utf-8")
     return manifest, digests
-
-
-def _fake_mooncake_module(store):
-    module = types.ModuleType("mooncake")
-    store_module = types.ModuleType("mooncake.store")
-
-    class FakeReplicateConfig:  # pylint: disable=too-few-public-methods
-        with_hard_pin = False
-
-    store_module.MooncakeDistributedStore = lambda: store
-    store_module.ReplicateConfig = FakeReplicateConfig
-    module.store = store_module
-    return {"mooncake": module, "mooncake.store": store_module}
 
 
 def test_rdma_reader_prefers_gpu_local_ports_without_restricting_preload(tmp_path, monkeypatch):
@@ -70,7 +77,7 @@ def test_rdma_reader_prefers_gpu_local_ports_without_restricting_preload(tmp_pat
     assert mooncake._rdma_devices(0) == "nic0,nic1,nic2"
 
 
-def test_read_checkpoint_without_disk_fallback(tmp_path, monkeypatch):
+def test_read_checkpoint_without_disk_fallback(store, tmp_path, monkeypatch):
     monkeypatch.delenv("FUTURETENSOR_MOONCAKE_MANIFEST", raising=False)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     directory = tmp_path / "weights"
@@ -85,34 +92,27 @@ def test_read_checkpoint_without_disk_fallback(tmp_path, monkeypatch):
     manifest.parent.mkdir(parents=True)
     files = {str(path.resolve()): [[stat.st_size, stat.st_mtime_ns, stat.st_ino], digest]}
     manifest.write_text(json.dumps(dict(version=1, master="unused", protocol="rdma", files=files)), encoding="utf-8")
-    store = Mock()
-    store.register_buffer.return_value = store.unregister_buffer.return_value = 0
-
-    def read(addresses, keys, targets, sources, sizes):
-        assert keys == [[f"futuretensor/v1/{digest}/0", f"futuretensor/v1/{digest}/2"]]
-        assert targets == [[[3], [4]]] and sources == [[[1], [0]]] and sizes == [[[1], [2]]]
-        ctypes.memmove(addresses[0] + 3, b"arm", 3)
-        return sizes
-
-    store.get_into_ranges.side_effect = read
-    monkeypatch.setattr(mooncake, "_connect", lambda *_: nullcontext(store))
+    keys = [f"futuretensor/v1/{digest}/0", f"futuretensor/v1/{digest}/2"]
+    store.objects.update(zip(keys, (b"wa", b"rm")))
     monkeypatch.setattr(mooncake, "_CHUNK_BYTES", 2)
     with MooncakeBackend.for_checkpoint(tmp_path / "another" / "weights") as missing:
         with pytest.raises(FileNotFoundError, match="preload the checkpoint"):
             missing.records([path])
     with MooncakeBackend.for_checkpoint(alias) as backend:
         reader = backend.reader([path], backend.records([path]))
+        client, = store.clients
         buffer = ctypes.create_string_buffer(8)
         address = ctypes.addressof(buffer)
         reader(address, 8, [(0, 1, 3, 3)])
+        assert client.called("get_into_ranges") == [[[keys], [[[3], [4]]], [[[1], [0]]], [[[1], [2]]]]]
         assert buffer.raw == bytes(3) + b"arm" + bytes(2)
-        store.get_into_ranges.side_effect = None
-        store.get_into_ranges.return_value = [[[1]]]
+        # The Store returns fewer bytes than asked for.
+        store.objects[keys[0]] = b"w"
         with pytest.raises(RuntimeError, match="Fail to read Mooncake ranges"):
             reader(address, 8, [(0, 0, 2, 0)])
         reader(address, 8, [])
-        store.register_buffer.assert_called_once_with(address, 8)
-        store.unregister_buffer.assert_called_once_with(address)
+        assert client.called("register_buffer") == [[address, 8]]
+        assert client.called("unregister_buffer") == [[address]]
         path.write_bytes(b"replaced")
         with pytest.raises(ValueError, match="No matching Mooncake checkpoint"):
             backend.records([path])
@@ -140,40 +140,30 @@ def test_batch_copies_survive_window_reuse(machine, save, monkeypatch):
         assert dict([first, *tensors]) == weights
 
 
-def test_preload_creates_manifest_parent_and_cleans_up_temp_file(tmp_path, monkeypatch):
+def test_preload_creates_manifest_parent_and_cleans_up_temp_file(store, tmp_path, monkeypatch):
     directory = tmp_path / "weights"
     directory.mkdir()
     shard = directory / "model.safetensors"
     shard.write_bytes(b"abcd")
-    store = Mock()
-    store.setup.return_value = store.register_buffer.return_value = store.unregister_buffer.return_value = 0
-    store.batch_put_from.return_value = [0]
-    for name, mod in _fake_mooncake_module(store).items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.setenv("FUTURETENSOR_MOONCAKE_HOST", "127.0.0.1")
 
     manifest = tmp_path / "nested" / "dir" / "manifest.json"
-    mooncake.preload(directory, manifest, "127.0.0.1:50051", "tcp")
+    mooncake.preload(directory, manifest, MASTER, "tcp")
     assert manifest.is_file()
-    store.close.assert_called_once_with()
+    client, = store.clients
+    assert client.called("close") == [[]]
 
     failing_manifest = tmp_path / "fail_dir" / "manifest.json"
     monkeypatch.setattr(os, "replace", Mock(side_effect=OSError("replace failed")))
     with pytest.raises(OSError, match="replace failed"):
-        mooncake.preload(directory, failing_manifest, "127.0.0.1:50051", "tcp")
+        mooncake.preload(directory, failing_manifest, MASTER, "tcp")
     assert not list(failing_manifest.parent.iterdir())
 
 
+@pytest.mark.usefixtures("store")
 def test_preload_worker_failure_preserves_previous_manifest(tmp_path, monkeypatch):
     (tmp_path / "model.safetensors").write_bytes(b"abcd")
     manifest = tmp_path / "manifest.json"
     manifest.write_bytes(b"previous")
-    store = Mock()
-    store.setup.return_value = store.register_buffer.return_value = store.unregister_buffer.return_value = 0
-    store.batch_put_from.return_value = [0]
-    for name, mod in _fake_mooncake_module(store).items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.setenv("FUTURETENSOR_MOONCAKE_HOST", "127.0.0.1")
     monkeypatch.setattr(mooncake.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(mooncake.dist, "get_world_size", lambda group: 2)
 
@@ -183,61 +173,47 @@ def test_preload_worker_failure_preserves_previous_manifest(tmp_path, monkeypatc
 
     monkeypatch.setattr(mooncake.dist, "all_gather_object", report_failure)
     with pytest.raises(RuntimeError, match="rank=1: transfer failed"):
-        mooncake.preload(tmp_path, manifest, "127.0.0.1:50051", "tcp", process_group=object())
+        mooncake.preload(tmp_path, manifest, MASTER, "tcp", process_group=object())
     assert manifest.read_bytes() == b"previous"
 
 
-def test_unretired_transfer_retains_buffer_and_blocks_client_reuse(tmp_path, monkeypatch):
+def test_unretired_transfer_retains_buffer_and_blocks_client_reuse(store, retained, tmp_path):
     directory = tmp_path / "weights"
     directory.mkdir()
     shard = directory / "model.safetensors"
     shard.write_bytes(b"abcd")
     manifest, _ = _write_manifest(directory, [shard], tmp_path / "manifest.json")
 
-    retained = []
-    retained_ids = set()
-    monkeypatch.setattr(mooncake, "_RETAINED_TRANSFERS", retained)
-    monkeypatch.setattr(mooncake, "_RETAINED_STORE_IDS", retained_ids)
-    monkeypatch.setenv("FUTURETENSOR_MOONCAKE_HOST", "127.0.0.1")
-
-    store = Mock()
-    store.setup.return_value = store.register_buffer.return_value = store.unregister_buffer.return_value = 0
-    for name, mod in _fake_mooncake_module(store).items():
-        monkeypatch.setitem(sys.modules, name, mod)
-
     try:
         with MooncakeBackend(manifest) as backend:
             reader = backend.reader([shard], backend.records([shard]))
+            client, = store.clients
             buffer = ctypes.create_string_buffer(4)
             address = ctypes.addressof(buffer)
-            store.get_into_ranges.return_value = [[[mooncake._OBJECT_NOT_FOUND]]]
+            # The Store holds no object of this shard.
             with pytest.raises(RuntimeError, match="-704"):
                 reader(address, 4, [(0, 0, 4, 0)])
             reader(address, 4, [])
-            assert store.unregister_buffer.call_count == 1
+            assert len(client.called("unregister_buffer")) == 1
             assert not retained
 
-            store.get_into_ranges.return_value = [[[-800]]]
+            store.transfer_result = -800
             with pytest.raises(RuntimeError, match="-800"):
                 reader(address, 4, [(0, 0, 4, 0)])
             with pytest.raises(RuntimeError, match="still be writing"):
                 reader(address, 4, [])
-            assert store.unregister_buffer.call_count == 1
+            assert len(client.called("unregister_buffer")) == 1
             assert len(retained) == 1
             with pytest.raises(RuntimeError, match="cannot be reused"):
                 backend.records([shard])
-        store.close.assert_not_called()
+        assert not client.called("close")
 
         # Preload also retains buffer and client on an unretired PUT failure.
-        put_store = Mock()
-        put_store.setup.return_value = put_store.register_buffer.return_value = 0
-        put_store.batch_put_from.return_value = [-800]
-        for name, mod in _fake_mooncake_module(put_store).items():
-            monkeypatch.setitem(sys.modules, name, mod)
         with pytest.raises(RuntimeError, match="result=-800"):
-            mooncake.preload(directory, tmp_path / "out" / "manifest.json", "127.0.0.1:50051", "tcp")
-        put_store.unregister_buffer.assert_not_called()
-        put_store.close.assert_not_called()
+            mooncake.preload(directory, tmp_path / "out" / "manifest.json", MASTER, "tcp")
+        put_client = store.clients[1]
+        assert not put_client.called("unregister_buffer")
+        assert not put_client.called("close")
         assert len(retained) == 2
     finally:
         for _, buf, handle in retained[1:]:
@@ -245,7 +221,118 @@ def test_unretired_transfer_retains_buffer_and_blocks_client_reuse(tmp_path, mon
             handle.close()
 
 
-def test_deferred_load_rejects_retargeted_symlink_to_same_sized_shard(machine, tmp_path, monkeypatch):
+@pytest.mark.parametrize("result, retired", [(mooncake._OBJECT_ALREADY_EXISTS, True),
+                                             (mooncake._NO_AVAILABLE_HANDLE, True), (-800, False), (-1, False)])
+def test_failed_preload_gives_its_client_up_only_after_the_transfer_retired(store, retained, tmp_path, result, retired):
+    (tmp_path / "model.safetensors").write_bytes(b"abcd")
+    manifest = tmp_path / "out" / "manifest.json"
+    store.transfer_result = result
+    try:
+        with pytest.raises(RuntimeError, match=f"result={result}"):
+            mooncake.preload(tmp_path, manifest, MASTER, "tcp")
+        client, = store.clients
+        assert (client.closed, not client.registered, not retained) == (retired, retired, retired)
+        assert not manifest.exists()
+    finally:
+        for _, buffer, source in retained:
+            buffer.close()
+            source.close()
+
+
+def test_client_with_an_unretired_transfer_is_never_closed_unregistered_or_reused(store, retained, tmp_path, rng):
+    directory = tmp_path / "weights"
+    directory.mkdir()
+    shard = directory / "model.safetensors"
+    shard.write_bytes(b"abcd")
+    manifest = tmp_path / "manifest.json"
+    mooncake.preload(directory, manifest, MASTER, "tcp")
+    buffer = ctypes.create_string_buffer(4)
+    address = ctypes.addressof(buffer)
+    read = [(0, 0, 4, 0)]
+    for _ in range(60):
+        steps = rng.choices(("read", "missing", "unretired", "drain", "reuse"), k=rng.randint(1, 12))
+        store.transfer_result = None
+        with MooncakeBackend(manifest) as backend:
+            records = backend.records([shard])
+            reader = backend.reader([shard], records)
+            client = store.clients[-1]
+            unretired = False
+            for step in steps:
+                unregistered = len(client.called("unregister_buffer"))
+                if step == "read":
+                    store.transfer_result = None
+                    buffer.raw = bytes(4)
+                    reader(address, 4, read)
+                    assert buffer.raw == b"abcd"
+                elif step in ("missing", "unretired"):
+                    store.transfer_result = FakeStore.OBJECT_NOT_FOUND if step == "missing" else rng.choice(
+                        UNRETIRED_READS)
+                    with pytest.raises(RuntimeError, match="Fail to read Mooncake ranges"):
+                        reader(address, 4, read)
+                    unretired = unretired or step == "unretired"
+                elif step == "drain" and unretired:
+                    with pytest.raises(RuntimeError, match="still be writing"):
+                        reader(address, 4, [])
+                elif step == "drain":
+                    reader(address, 4, [])
+                    assert not client.registered, steps
+                elif unretired:
+                    with pytest.raises(RuntimeError, match="cannot be reused"):
+                        backend.reader([shard], records)
+                else:
+                    assert backend.records([shard]) == records, steps
+                if unretired:
+                    assert len(client.called("unregister_buffer")) == unregistered, steps
+                    assert any(kept[0] is client for kept in retained), steps
+        # Leaving the backend closes the client unless a transfer may still use it.
+        assert client.closed != unretired, steps
+
+
+@pytest.mark.parametrize("chunk_bytes", [1, 7, 64, 4096])
+def test_reader_returns_the_bytes_of_the_files_that_preload_stored(store, tmp_path, monkeypatch, rng, chunk_bytes):
+    monkeypatch.setattr(mooncake, "_CHUNK_BYTES", chunk_bytes)
+    directory = tmp_path / "weights"
+    directory.mkdir()
+    files = [
+        (directory / f"{index}.safetensors", rng.randbytes(rng.randint(1, 5 * chunk_bytes + 1))) for index in range(3)
+    ]
+    for path, content in files:
+        path.write_bytes(content)
+    manifest = tmp_path / "manifest.json"
+    mooncake.preload(directory, manifest, MASTER, "tcp")
+    # A reader numbers the files in the order that the plan lists them in.
+    rng.shuffle(files)
+    paths = [path for path, _ in files]
+    capacity = 256
+    buffer = ctypes.create_string_buffer(capacity)
+    address = ctypes.addressof(buffer)
+    with MooncakeBackend(manifest) as backend:
+        reader = backend.reader(paths, backend.records(paths))
+        client = store.clients[-1]
+        for _ in range(60):
+            # Ranges of any files, some empty, to targets that leave gaps: the bytes between them stay as they were.
+            requests, before, target = [], rng.randbytes(capacity), rng.randint(0, 8)
+            expected = bytearray(before)
+            while True:
+                file_index = rng.randrange(len(files))
+                content = files[file_index][1]
+                offset = rng.randint(0, len(content))
+                size = rng.randint(0, min(len(content) - offset, 48))
+                if target + size > capacity:
+                    break
+                requests.append((file_index, offset, size, target))
+                expected[target:target + size] = content[offset:offset + size]
+                target += size + rng.randint(0, 8)
+            rng.shuffle(requests)
+            buffer.raw = before
+            reader(address, capacity, requests)
+            assert buffer.raw == bytes(expected), requests
+        reader(address, capacity, [])
+        assert not client.registered
+    assert client.closed
+
+
+def test_deferred_load_rejects_retargeted_symlink_to_same_sized_shard(machine, store, tmp_path):
     directory = tmp_path / "weights"
     directory.mkdir()
     shard_a = directory / "a.safetensors"
@@ -258,15 +345,12 @@ def test_deferred_load_rejects_retargeted_symlink_to_same_sized_shard(machine, t
     link = tmp_path / "active.safetensors"
     link.symlink_to(shard_a)
 
-    store = Mock()
-    store.register_buffer.return_value = store.unregister_buffer.return_value = 0
-    monkeypatch.setattr(mooncake, "_connect", lambda *_: nullcontext(store))
-
     with MooncakeBackend(manifest) as backend:
         loader = machine.prepare(link, backend=backend)
-        store.get_into_ranges.assert_not_called()
+        client, = store.clients
+        assert not client.called("get_into_ranges")
         link.unlink()
         link.symlink_to(shard_b)
         with pytest.raises(ValueError, match="Mooncake checkpoint changed"), loader:
             pytest.fail("open succeeded")
-        store.get_into_ranges.assert_not_called()
+        assert not client.called("get_into_ranges")

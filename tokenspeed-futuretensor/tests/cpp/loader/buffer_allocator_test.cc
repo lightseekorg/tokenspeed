@@ -6,13 +6,41 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
+#include <optional>
 #include <random>
 #include <vector>
 
 #include "base/test_macros.h"
 
 namespace futuretensor::test {
+
+namespace {
+
+// FUTURETENSOR_TEST_SEED replays one random trace. FUTURETENSOR_TEST_ITERATIONS sets how many seeds run.
+std::uint32_t FromEnvironment(const char* name, std::uint32_t fallback) {
+  const char* value = std::getenv(name);
+  return value == nullptr ? fallback : static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+}
+
+// One flag per alignment unit, set while the unit is allocated.
+using UsedUnits = std::vector<bool>;
+
+// A first-fit scan must pick the lowest run of free units in [begin, end) that is long enough.
+std::optional<std::size_t> LowestFreeRun(const UsedUnits& used, std::size_t begin, std::size_t end, std::size_t units) {
+  const auto last = used.begin() + static_cast<std::ptrdiff_t>(end);
+  const auto run = std::search_n(used.begin() + static_cast<std::ptrdiff_t>(begin), last, units, false);
+  return run == last ? std::nullopt : std::optional{static_cast<std::size_t>(run - used.begin())};
+}
+
+struct UnitRange {
+  std::size_t first_unit;
+  std::size_t units;
+};
+
+}  // namespace
 
 CATCH_TEST_CASE("BufferAllocatorTest.RoundsUpAndGivesEmptyRequestsOneUnit") {
   BufferAllocator allocator{64, 16};
@@ -103,6 +131,52 @@ CATCH_TEST_CASE("BufferAllocatorTest.MatchesFreeSpaceThroughFragmentationAndReus
   }
 }
 
+CATCH_TEST_CASE("BufferAllocatorTest.MatchesABitmapModelThatPicksTheLowestSufficientRun") {
+  const std::uint32_t first_seed = FromEnvironment("FUTURETENSOR_TEST_SEED", 1);
+  const std::uint32_t iterations = FromEnvironment("FUTURETENSOR_TEST_ITERATIONS", 24);
+  for (std::uint32_t seed = first_seed; seed != first_seed + iterations; ++seed) {
+    std::minstd_rand rng{seed};
+    const std::size_t alignment = std::size_t{1} << (rng() % 13);
+    const std::size_t capacity_units = 1 + rng() % 40;
+    const std::size_t largest_units = 1 + rng() % 8;
+    // Seeds differ in how full the buffer runs.
+    const std::size_t release_one_in = 2 + rng() % 3;
+    BufferAllocator allocator{capacity_units * alignment, alignment};
+    UsedUnits used(capacity_units);
+    std::vector<UnitRange> live;
+    for (int step = 0; step < 384; ++step) {
+      CATCH_CAPTURE(seed, step, alignment, capacity_units);
+      if (!live.empty() && rng() % release_one_in == 0) {
+        const std::size_t index = rng() % live.size();
+        const auto [first_unit, units] = live[index];
+        CATCH_REQUIRE(allocator.Release(first_unit * alignment).ok());
+        std::fill_n(used.begin() + static_cast<std::ptrdiff_t>(first_unit), units, false);
+        live[index] = live.back();
+        live.pop_back();
+      } else {
+        const std::size_t bytes = rng() % (largest_units * alignment + 1);
+        const std::size_t units = bytes == 0 ? 1 : 1 + (bytes - 1) / alignment;
+        const std::optional<std::size_t> first_unit = LowestFreeRun(used, 0, capacity_units, units);
+        const std::optional<std::size_t> offset = allocator.Allocate(bytes);
+        CATCH_CAPTURE(bytes, offset.value_or(SIZE_MAX), first_unit.value_or(SIZE_MAX));
+        CATCH_REQUIRE(offset.has_value() == first_unit.has_value());
+        if (offset) {
+          CATCH_REQUIRE(*offset == *first_unit * alignment);
+          std::fill_n(used.begin() + static_cast<std::ptrdiff_t>(*first_unit), units, true);
+          live.push_back({*first_unit, units});
+        }
+      }
+      // Only the first unit of a live allocation names it.
+      const std::size_t probed_unit = rng() % capacity_units;
+      if (!std::ranges::contains(live, probed_unit, &UnitRange::first_unit)) {
+        CATCH_REQUIRE(allocator.Release(probed_unit * alignment).code() == StatusCode::kInternal);
+      }
+      const auto free_units = static_cast<std::size_t>(std::count(used.begin(), used.end(), false));
+      CATCH_REQUIRE(allocator.FreeBytes() == free_units * alignment);
+    }
+  }
+}
+
 CATCH_TEST_CASE("DeviceBufferAllocatorTest.OnlyTensorsPastTheWrapMayUseTheEscapeRegion") {
   DeviceBufferAllocator allocator{96, 32, 16};
   CATCH_REQUIRE(allocator.Allocate(32, 0) == 0u);
@@ -144,6 +218,55 @@ CATCH_TEST_CASE("DeviceBufferAllocatorTest.FreeSpaceCannotSpanTheEscapeBoundary"
       }
     }
   } while (std::ranges::next_permutation(order).found);
+}
+
+CATCH_TEST_CASE("DeviceBufferAllocatorTest.MatchesATwoRegionBitmapModel") {
+  const std::uint32_t first_seed = FromEnvironment("FUTURETENSOR_TEST_SEED", 1);
+  const std::uint32_t iterations = FromEnvironment("FUTURETENSOR_TEST_ITERATIONS", 24);
+  for (std::uint32_t seed = first_seed; seed != first_seed + iterations; ++seed) {
+    std::minstd_rand rng{seed};
+    const std::size_t alignment = std::size_t{1} << (rng() % 13);
+    const std::size_t escape_begin_unit = 1 + rng() % 24;
+    const std::size_t capacity_units = escape_begin_unit + 1 + rng() % 12;
+    const std::size_t largest_units = 1 + rng() % 6;
+    const std::size_t release_one_in = 2 + rng() % 3;
+    DeviceBufferAllocator allocator{capacity_units * alignment, (capacity_units - escape_begin_unit) * alignment,
+                                    alignment};
+    UsedUnits used(capacity_units);
+    std::vector<UnitRange> live;
+    for (int step = 0; step < 384; ++step) {
+      CATCH_CAPTURE(seed, step, alignment, escape_begin_unit, capacity_units);
+      if (!live.empty() && rng() % release_one_in == 0) {
+        const std::size_t index = rng() % live.size();
+        const auto [first_unit, units] = live[index];
+        CATCH_REQUIRE(allocator.Release(first_unit * alignment).ok());
+        std::fill_n(used.begin() + static_cast<std::ptrdiff_t>(first_unit), units, false);
+        live[index] = live.back();
+        live.pop_back();
+        continue;
+      }
+      const int ring_phase = static_cast<int>(rng() % 2);
+      const std::size_t bytes = rng() % (largest_units * alignment + 1);
+      const std::size_t units = bytes == 0 ? 1 : 1 + (bytes - 1) / alignment;
+      // Phase 1 tries the escape region first. No run spans the boundary between the regions.
+      std::optional<std::size_t> first_unit =
+          ring_phase == 1 ? LowestFreeRun(used, escape_begin_unit, capacity_units, units) : std::nullopt;
+      if (!first_unit) {
+        first_unit = LowestFreeRun(used, 0, escape_begin_unit, units);
+      }
+      const std::optional<std::size_t> offset = allocator.Allocate(bytes, ring_phase);
+      CATCH_CAPTURE(ring_phase, bytes, offset.value_or(SIZE_MAX), first_unit.value_or(SIZE_MAX));
+      CATCH_REQUIRE(offset.has_value() == first_unit.has_value());
+      if (offset) {
+        CATCH_REQUIRE(*offset == *first_unit * alignment);
+        if (ring_phase == 0) {
+          CATCH_REQUIRE(*offset + units * alignment <= escape_begin_unit * alignment);
+        }
+        std::fill_n(used.begin() + static_cast<std::ptrdiff_t>(*first_unit), units, true);
+        live.push_back({*first_unit, units});
+      }
+    }
+  }
 }
 
 }  // namespace futuretensor::test

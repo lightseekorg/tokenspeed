@@ -13,7 +13,9 @@
 
 #include "base/test_macros.h"
 #include "fiber/fiber_test_helpers.h"
+#include "futuretensor/base/status.h"
 #include "futuretensor/fiber/abort_source.h"
+#include "futuretensor/fiber/future.h"
 #include "futuretensor/fiber/join.h"
 #include "futuretensor/fiber/reactor.h"
 
@@ -54,9 +56,15 @@ CATCH_TEST_CASE("PollableFdTest.ClosingFailsTheWaitInProgress") {
   Reactor reactor;
   SocketPair pair;
   Future<> waiting = pair.left.Readable();
-  Future<> closing = After(Sleep(absl::Milliseconds(5)), [&] { pair.left.Close(); });
+  const auto close_registered_wait = [&]() -> Future<> {
+    // The reactor hands the wait to epoll between its first two passes.
+    co_await reactor.Yield();
+    co_await reactor.Yield();
+    pair.left.Close();
+    co_return OkStatus();
+  };
   AbortSource abort;
-  const Status ended = reactor.Run(RunFibers(abort, std::move(waiting), std::move(closing)));
+  const Status ended = reactor.Run(RunFibers(abort, std::move(waiting), close_registered_wait()));
   CATCH_CHECK(ended.code() == StatusCode::kCancelled);
   CATCH_CHECK(reactor.Run(pair.left.Readable()).code() == StatusCode::kCancelled);
 }

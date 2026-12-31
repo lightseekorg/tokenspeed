@@ -217,12 +217,14 @@ if(FUTURETENSOR_BUILD_TESTS)
         tests/cpp/io/page_cache_test.cc
         tests/cpp/io/read_attempt_test.cc
         tests/cpp/io/read_completions_test.cc
+        tests/cpp/io/host_staging_buffer_test.cc
 
         tests/cpp/loader/buffer_allocator_test.cc
         tests/cpp/loader/device_affinity_test.cc
         tests/cpp/loader/device_tensors_test.cc
         tests/cpp/loader/load_outcome_test.cc
         tests/cpp/loader/load_plan_test.cc
+        tests/cpp/loader/load_stats_test.cc
         tests/cpp/loader/offer_admissions_test.cc
         tests/cpp/loader/put_sequences_test.cc
         tests/cpp/loader/read_assigner_test.cc
@@ -234,6 +236,9 @@ if(FUTURETENSOR_BUILD_TESTS)
         tests/cpp/loader/staging_reservations_test.cc
         tests/cpp/loader/tensor_index_test.cc
         tests/cpp/loader/transfer_ring_test.cc
+        tests/cpp/loader/read_scheduler_model_test.cc
+        tests/cpp/loader/read_order_test.cc
+        tests/cpp/loader/transfer_ring_model_test.cc
     )
 
     # Keep the test CUDA stream and event definitions out of the other tests.
@@ -243,6 +248,8 @@ if(FUTURETENSOR_BUILD_TESTS)
         tests/cpp/loader/loader_test.cc
     )
     add_executable(tcp_deadline_tests tests/cpp/control/tcp_deadline_test.cc)
+    # tests/cpp/support/fake_clock.h replaces the clock in the targets whose tests include it.
+    target_link_options(futuretensor_tests PRIVATE "LINKER:--wrap=clock_gettime")
     target_link_options(tcp_deadline_tests PRIVATE "LINKER:--wrap=clock_gettime")
     add_dependencies(futuretensor_tests stream_queue_tests loader_simulation_tests tcp_deadline_tests)
 

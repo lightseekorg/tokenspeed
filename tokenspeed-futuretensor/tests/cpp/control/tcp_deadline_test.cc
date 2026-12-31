@@ -1,8 +1,7 @@
 // Copyright (c) 2026 LightSeek Foundation
 // SPDX-License-Identifier: MIT
 
-#include <absl/cleanup/cleanup.h>
-#include <time.h>
+#include <absl/time/time.h>
 
 #include <utility>
 #include <vector>
@@ -15,22 +14,7 @@
 #include "futuretensor/control/tcp_transport.h"
 #include "futuretensor/control/tcp_transport_stats.h"
 #include "futuretensor/fiber/reactor.h"
-
-namespace {
-
-thread_local bool advance_clock = false;
-
-}  // namespace
-
-extern "C" int __real_clock_gettime(clockid_t clock, timespec* now);
-extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* now) {
-  const int result = __real_clock_gettime(clock, now);
-  if (result == 0 && clock == CLOCK_MONOTONIC && advance_clock) {
-    // Advance past both the handshake and initial admission deadlines.
-    now->tv_sec += 60;
-  }
-  return result;
-}
+#include "support/fake_clock.h"
 
 namespace futuretensor::test {
 
@@ -54,8 +38,9 @@ CATCH_TEST_CASE("TcpTransportTest.TimesOutWhenAPeerNeverJoinsOrAnswers") {
   const auto expire = [&](TcpTransport& transport, int listener) {
     auto running = transport.Run(listener, 42, endpoints, events, /*root_rank=*/0);
     CATCH_REQUIRE_FALSE(running.Available());
-    advance_clock = true;
-    absl::Cleanup reset = [] { advance_clock = false; };
+    // Advance past both the handshake and initial admission deadlines.
+    FakeClock clock;
+    clock.Advance(absl::Seconds(60));
     return reactor.Run(std::move(running));
   };
   CATCH_SECTION("no initial connection to root") {

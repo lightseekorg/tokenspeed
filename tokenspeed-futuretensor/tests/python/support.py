@@ -17,7 +17,8 @@ from futuretensor import _C
 
 
 def gpus(count):
-    return pytest.mark.skipif(torch.cuda.device_count() < count, reason=f"needs {count} GPU(s)")
+    """Mark a test that needs `count` GPUs: conftest.py skips it on a host with fewer."""
+    return pytest.mark.gpus(count)
 
 
 def byte_tensors(sizes, dtype="U8"):
