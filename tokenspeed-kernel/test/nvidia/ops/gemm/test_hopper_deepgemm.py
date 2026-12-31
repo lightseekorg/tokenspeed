@@ -21,6 +21,9 @@
 import pytest
 import torch
 from tokenspeed_kernel.ops.gemm import _gemm_format_signature, mm
+from tokenspeed_kernel.ops.gemm.hopper_small_m_fp8 import (
+    hopper_small_m_fp8_shape_eligible,
+)
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.selection import select_kernel
 
@@ -74,7 +77,12 @@ def test_selection_values_out_and_graph(m, n, k):
     if m == 17:
         sa = sa.t().contiguous().t()
 
-    assert choose(a, b, sa, sb, None) == "triton_mm_fp8_blockscale"
+    expected_auto = (
+        "triton_mm_fp8_blockscale_hopper_small_m"
+        if hopper_small_m_fp8_shape_eligible(m, n, k)
+        else "triton_mm_fp8_blockscale"
+    )
+    assert choose(a, b, sa, sb, None) == expected_auto
     assert choose(a, b, sa, sb, "deepgemm") == "deepgemm_mm_fp8_blockscale"
     out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
 

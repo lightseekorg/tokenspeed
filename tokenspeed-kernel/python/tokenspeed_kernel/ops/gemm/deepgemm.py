@@ -309,6 +309,7 @@ _BLOCK_FP8_TRAITS = {
         "block_scale_layout": frozenset({"canonical"}),
         "b_scales_contiguous": frozenset({True}),
     },
+    features=frozenset({"prefers_tma_mn_major_scales"}),
     priority=Priority.PERFORMANT,
 )
 @register_kernel(

@@ -244,6 +244,7 @@ _KERNELS_WITH_PDL: frozenset[str] = frozenset(
         "flashinfer_cute_dsl_mm_nvfp4_a16",
         "flashinfer_mm_nvfp4",
         "flashinfer_mm_bf16_small_n_splitk",
+        "triton_mm_fp8_blockscale_hopper_small_m",
     }
 )
 
@@ -405,6 +406,20 @@ def _online_quantize_mxfp8(
         "gluon_mm_mxfp8_ue8m0_gfx1250",
         "gluon_mm_mxfp8_ue8m0_largem_gfx1250",
     }
+    if (
+        kernel_name is not None
+        and _reads_tma_mn_major_scales(kernel_name)
+        and scale_encoding == "float32"
+        and A.dtype == torch.bfloat16
+    ):
+        return quantize_fp8(
+            A.contiguous(),
+            granularity="token_group",
+            group_size=block_size[1],
+            scale_encoding=scale_encoding,
+            scale_layout="mn_major_tma",
+            enable_pdl=False,
+        )
     return quantize_fp8(
         A,
         granularity="token_group",
@@ -450,6 +465,11 @@ def _reads_mn_major_scales(kernel_name: str) -> bool:
     return spec is not None and spec.traits.get("a_scales_layout") == frozenset(
         {"mn_major"}
     )
+
+
+def _reads_tma_mn_major_scales(kernel_name: str) -> bool:
+    spec = KernelRegistry.get().get_by_name(kernel_name)
+    return spec is not None and "prefers_tma_mn_major_scales" in spec.features
 
 
 def _validate_gemm_out(
@@ -834,8 +854,9 @@ def mm_activation_scale_layout(
     Returns:
         ``"online"`` when the kernel ``mm`` selects takes 16-bit ``A``
         itself (feature ``a16_activations``; pass ``A`` unquantized),
-        ``"mn_major"`` when it reads MN-major activation scales, otherwise
-        ``"k_major"``.
+        ``"mn_major_tma"`` when it reads 16-byte TMA-aligned MN-major
+        activation scales, ``"mn_major"`` when it reads dense MN-major
+        activation scales, otherwise ``"k_major"``.
     """
     override = resolve_kernel_override("gemm", "mm", override)
     out_dtype = out_dtype or (out.dtype if out is not None else A.dtype)
@@ -866,6 +887,8 @@ def mm_activation_scale_layout(
     )
     if _kernel_reads_16bit_rows(kernel.name):
         return "online"
+    if _reads_tma_mn_major_scales(kernel.name):
+        return "mn_major_tma"
     return "mn_major" if _reads_mn_major_scales(kernel.name) else "k_major"
 
 
@@ -5839,6 +5862,7 @@ import tokenspeed_kernel.numerics.torch.gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.deepgemm  # noqa: E402,F401
+import tokenspeed_kernel.ops.gemm.hopper_small_m_fp8  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.gluon  # noqa: E402,F401
