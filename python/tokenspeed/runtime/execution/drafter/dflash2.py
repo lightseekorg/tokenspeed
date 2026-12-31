@@ -65,6 +65,7 @@ from tokenspeed.runtime.execution.drafter.speculative_sampling import (
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.layers.vocab_parallel_topk import (
     _MAX_EXACT_ID,
     VocabParallelTopK,
@@ -484,14 +485,11 @@ class DFlash2(DFlash):
             return False
         if vocab_size > _MAX_EXACT_ID:
             return False
-        per_partition = int(head.num_embeddings_per_partition)
         return (
-            int(head.num_added_embeddings) == 0
-            and int(head.org_vocab_size) == vocab_size
-            and int(head.num_embeddings) == vocab_size
-            and int(head.num_embeddings_padded) == vocab_size
-            and per_partition >= self.selector_top_k
-            and per_partition * processor.tp_size == vocab_size
+            isinstance(head, VocabParallelEmbedding)
+            and head.tp_size == processor.tp_size
+            and head.tiles_vocab(vocab_size)
+            and int(head.num_embeddings_per_partition) >= self.selector_top_k
         )
 
     def _project_shared_shard_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

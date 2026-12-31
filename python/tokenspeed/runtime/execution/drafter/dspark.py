@@ -124,6 +124,7 @@ class DSpark(DFlash):
             and processor.logit_scale is None
             and not processor.final_logit_softcapping
             and isinstance(markov, VanillaMarkov)
+            and int(head.org_vocab_size) <= int(markov.markov_w2.weight.shape[0])
             and int(head.shard_indices.org_vocab_start_index)
             + int(head.shard_indices.num_org_elements)
             <= int(markov.markov_w2.weight.shape[0])
@@ -142,8 +143,6 @@ class DSpark(DFlash):
         return (
             self._markov_shard_fits()
             and self.logits_processor.gathers_shard_projections(self.lm_head)
-            and int(self.lm_head.org_vocab_size)
-            <= int(self.markov_head.markov_w2.weight.shape[0])
         )
 
     @override

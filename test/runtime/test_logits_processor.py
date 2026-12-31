@@ -51,6 +51,7 @@ from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
 )
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
     ParallelLMHead,
+    VocabParallelEmbedding,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
@@ -2156,44 +2157,50 @@ def test_sampled_rows_stay_sharded_when_the_vocabulary_ends_in_the_last_shard(
     vocab,
 ):
     """A head padded past the vocabulary keeps its sampled rows sharded while
-    the padding stays inside the last shard; the shard selects from its real
-    columns only, and the sampler is asked about the narrowest one."""
+    the padding stays inside the final shard; both full and final shard widths
+    must be accepted by the sampler on every rank."""
     from transformers import PretrainedConfig
 
-    asked = []
+    def _run(supports):
+        kept_by_rank = []
+        shards = []
+        for rank in (0, 1):
+            processor = LogitsProcessor(
+                PretrainedConfig(vocab_size=vocab),
+                tp_rank=rank,
+                tp_size=2,
+                tp_group=(0, 1),
+                attn_tp_size=1,
+                dp_lm_head_tp=False,
+            )
+            head = ParallelLMHead(
+                8,
+                2,
+                params_dtype=torch.bfloat16,
+                padding_size=1,
+                tp_rank=rank,
+                tp_size=2,
+                tp_group=(0, 1),
+            )
+            kept = processor.keep_sampled_logits_vocab_sharded(head, supports)
+            kept_by_rank.append(kept)
+            if kept:
+                logits = torch.zeros(3, 4, dtype=torch.bfloat16)
+                shards.append(processor.sampled_vocab_shard(logits, head).columns)
+        return kept_by_rank, shards
 
-    def supports(dtype, columns, tp_size):
-        asked.append(columns)
-        return True
-
-    shards = []
-    for rank in (0, 1):
-        processor = LogitsProcessor(
-            PretrainedConfig(vocab_size=vocab),
-            tp_rank=rank,
-            tp_size=2,
-            tp_group=(0, 1),
-            attn_tp_size=1,
-            dp_lm_head_tp=False,
-        )
-        head = ParallelLMHead(
-            8,
-            2,
-            params_dtype=torch.bfloat16,
-            padding_size=1,
-            tp_rank=rank,
-            tp_size=2,
-            tp_group=(0, 1),
-        )
-        kept = processor.keep_sampled_logits_vocab_sharded(head, supports)
-        # The last shard would hold only padding.
-        assert kept == (vocab > 4)
-        if kept:
-            logits = torch.zeros(3, 4, dtype=torch.bfloat16)
-            shards.append(processor.sampled_vocab_shard(logits, head).columns)
+    kept_all, shards = _run(lambda dtype, columns, tp_size: True)
+    # The final shard would hold only padding when vocab <= 4.
+    assert kept_all == [vocab > 4, vocab > 4]
     if vocab > 4:
-        assert asked == [vocab - 4, vocab - 4]
         assert shards == [4, vocab - 4]
+        # Rejecting either the full width (4) or the final shard width must
+        # disable sharded sampling on every rank.
+        reject_full, _ = _run(lambda dtype, columns, tp_size: columns != 4)
+        assert reject_full == [False, False]
+        if vocab < 8:
+            reject_last, _ = _run(lambda dtype, columns, tp_size: columns != vocab - 4)
+            assert reject_last == [False, False]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -2509,3 +2516,304 @@ def test_deferred_greedy_head_reads_the_verify_mask_and_retains_the_shard_fallba
     )
     assert prefill.num_rows == 2
     torch.testing.assert_close(prefill.vocab_shard.logits, hidden[[1, 6]])
+
+
+def _make_sharded_vocab_heads(
+    weights: torch.Tensor,
+    base_vocab: int,
+    head_type: type[VocabParallelEmbedding] = ParallelLMHead,
+    *,
+    tp_size: int = 2,
+) -> list[VocabParallelEmbedding]:
+    group = tuple(range(tp_size))
+    heads: list[VocabParallelEmbedding] = []
+    for rank in range(tp_size):
+        head = head_type(
+            weights.shape[0],
+            weights.shape[1],
+            org_num_embeddings=base_vocab,
+            tp_rank=rank,
+            tp_size=tp_size,
+            tp_group=group,
+            params_dtype=weights.dtype,
+        )
+        shard = head.shard_indices
+        with torch.no_grad():
+            head.weight.fill_(99)  # Padding rows must never win a selection.
+            head.weight[: shard.num_org_elements].copy_(
+                weights[shard.org_vocab_start_index : shard.org_vocab_end_index]
+            )
+            first = shard.num_org_elements_padded
+            head.weight[first : first + shard.num_added_elements].copy_(
+                weights[shard.added_vocab_start_index : shard.added_vocab_end_index]
+            )
+        heads.append(head)
+    return heads
+
+
+@pytest.mark.parametrize(
+    ("base", "added", "winner", "greedy", "dp_head", "head_type"),
+    [
+        (67, 39, 105, False, False, ParallelLMHead),
+        (64, 64, 64, True, False, VocabParallelEmbedding),
+        (67, 39, 105, False, True, ParallelLMHead),
+    ],
+)
+@torch.no_grad()
+def test_vocab_parallel_added_tokens_restore_global_order(
+    monkeypatch, base, added, winner, greedy, dp_head, head_type
+):
+    """Gathered logits preserve global ID order across base and added vocab regions."""
+    vocab = base + added
+    weights = torch.zeros(vocab, 8, dtype=torch.bfloat16)
+    weights[:, 0] = torch.arange(vocab, dtype=torch.bfloat16) / vocab
+    weights[winner, 0] = 3.0
+    weights[2, 1] = 3.0
+    hidden = torch.zeros(2, 8, dtype=torch.bfloat16)
+    hidden[0, 0] = hidden[1, 1] = 1.0
+    peer, head = _make_sharded_vocab_heads(weights, base, head_type)
+    proc = LogitsProcessor(
+        SimpleNamespace(vocab_size=vocab),
+        tp_rank=1,
+        tp_size=2,
+        tp_group=(0, 1),
+        attn_tp_size=2,
+        do_argmax=greedy,
+        skip_all_gather=dp_head,
+        dp_lm_head_tp=dp_head,
+    )
+    proc.prepare_communication(head)
+    proc._all_gather_state = None
+
+    def gather(output, local, group):
+        torch.testing.assert_close(local, hidden @ head.weight.T)
+        output.copy_(torch.cat((hidden @ peer.weight.T, local)))
+
+    monkeypatch.setattr(logits_processor_module, "all_gather_single", gather)
+    metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+    result = proc(None, hidden, head, metadata)
+    torch.testing.assert_close(result.next_token_logits, hidden @ weights.T)
+    if greedy:
+        torch.testing.assert_close(result.next_token_ids, torch.tensor([winner, 2]))
+
+
+@pytest.mark.parametrize(
+    (
+        "base",
+        "added",
+        "config_vocab",
+        "padding",
+        "tp",
+        "expect_sampled",
+        "expect_greedy",
+    ),
+    [
+        (1024, 0, 1024, 64, 2, True, True),
+        (1023, 0, 1023, 64, 2, True, False),
+        (63, 0, 64, 64, 2, False, False),
+        (64, 1, 64, 64, 2, False, False),
+        (2045, 1, 2046, 64, 4, False, False),
+    ],
+)
+def test_vocab_shard_gates_agree_across_all_ranks(
+    base, added, config_vocab, padding, tp, expect_sampled, expect_greedy
+):
+    """Both sampled and greedy shard gates must agree across every TP rank."""
+    group = tuple(range(tp))
+    sampled_decisions = []
+    greedy_decisions = []
+    for rank in range(tp):
+        proc = LogitsProcessor(
+            SimpleNamespace(vocab_size=config_vocab),
+            tp_rank=rank,
+            tp_size=tp,
+            tp_group=group,
+            attn_tp_size=tp,
+            dp_lm_head_tp=False,
+        )
+        head = ParallelLMHead(
+            base + added,
+            2,
+            org_num_embeddings=base,
+            padding_size=padding,
+            params_dtype=torch.bfloat16,
+            tp_rank=rank,
+            tp_size=tp,
+            tp_group=group,
+        )
+        kept = proc.keep_sampled_logits_vocab_sharded(
+            head, lambda dtype, columns, size: columns >= 32
+        )
+        sampled_decisions.append(kept)
+        greedy_decisions.append(proc.gathers_shard_projections(head))
+        if kept:
+            width = head.num_embeddings_per_partition
+            shard = proc.sampled_vocab_shard(torch.empty(1, width), head)
+            assert shard.vocab_start == rank * width
+            assert shard.columns == min(width, config_vocab - rank * width)
+    assert sampled_decisions == [expect_sampled] * tp
+    assert greedy_decisions == [expect_greedy] * tp
+
+
+@pytest.mark.parametrize("rows", [0, 3])
+@pytest.mark.parametrize(
+    ("base", "added", "tp", "vocab_limit"),
+    [
+        (67, 0, 2, None),
+        (67, 39, 2, None),
+        (67, 39, 2, 67),
+        (2045, 1, 4, None),
+        (63, 2, 1, None),
+    ],
+)
+def test_restore_vocab_order_matches_dense_reference(
+    rows, base, added, tp, vocab_limit
+):
+    """restore_vocab_order removes base and added padding and honors vocab_size."""
+    vocab = base + added
+    weights = torch.randn(vocab, 4, dtype=torch.float32)
+    hidden = torch.randn(rows, 4, dtype=torch.float32)
+    heads = _make_sharded_vocab_heads(weights, base, ParallelLMHead, tp_size=tp)
+    gathered = torch.cat([hidden @ h.weight.T for h in heads], dim=1)
+    expected = (hidden @ weights.T)[:, :vocab_limit]
+    for head in heads:
+        torch.testing.assert_close(
+            head.restore_vocab_order(gathered, vocab_size=vocab_limit), expected
+        )
+
+
+@torch.no_grad()
+def test_tp1_split_vocab_embedding_and_projection_round_trip():
+    """TP=1 split vocabulary maps added tokens past the base-padding gap on both input and output."""
+    base, added = 63, 2
+    vocab = base + added
+    weights = torch.arange(vocab * 4, dtype=torch.float32).reshape(vocab, 4)
+    (emb,) = _make_sharded_vocab_heads(weights, base, VocabParallelEmbedding, tp_size=1)
+    token_ids = torch.tensor([0, 62, 63, 64], dtype=torch.long)
+    torch.testing.assert_close(emb(token_ids), weights[token_ids])
+
+    proc = LogitsProcessor(
+        SimpleNamespace(vocab_size=vocab),
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+    hidden = torch.randn(2, 4, dtype=torch.float32)
+    result = proc(
+        None,
+        hidden,
+        emb,
+        LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None),
+    )
+    torch.testing.assert_close(result.next_token_logits, hidden @ weights.T)
+
+
+@torch.no_grad()
+def test_cross_dp_all_to_all_with_added_tokens_restores_global_order(monkeypatch):
+    """Cross-DP all_to_all_transpose with added tokens and an idle rank preserves global IDs."""
+    base, added = 63, 2
+    vocab = base + added
+    weights = torch.zeros(vocab, 8, dtype=torch.bfloat16)
+    weights[:, 0] = torch.arange(vocab, dtype=torch.bfloat16) / vocab
+    weights[vocab - 1, 0] = 3.0
+    hidden_r0 = torch.zeros(2, 8, dtype=torch.bfloat16)
+    hidden_r0[0, 0] = 1.0
+    hidden_r0[1, 1] = 1.0
+    weights[1, 1] = 3.0
+    hidden_r1 = torch.empty(0, 8, dtype=torch.bfloat16)
+    heads = _make_sharded_vocab_heads(weights, base, ParallelLMHead, tp_size=2)
+    all_hidden = torch.cat((hidden_r0, hidden_r1), dim=0)
+
+    for rank, (head, local_hidden) in enumerate(zip(heads, (hidden_r0, hidden_r1))):
+        proc = LogitsProcessor(
+            SimpleNamespace(vocab_size=vocab),
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=1,
+            skip_all_gather=True,
+            dp_lm_head_tp=True,
+            do_argmax=True,
+        )
+        proc.prepare_communication(head)
+
+        def gather_rows(tensor, ranks, row_counts):
+            assert ranks == (0, 1) and row_counts == [2, 0]
+            torch.testing.assert_close(tensor, local_hidden)
+            return all_hidden.clone()
+
+        def transpose(tensor, ranks, *, input_split_sizes, return_untransposed=False):
+            assert not return_untransposed
+            assert ranks == (0, 1) and input_split_sizes == [2, 0]
+            torch.testing.assert_close(tensor, all_hidden @ head.weight.T)
+            if rank == 1:
+                return tensor.new_empty((0, head.num_embeddings_padded))
+            return torch.cat([all_hidden @ h.weight.T for h in heads], dim=1)
+
+        monkeypatch.setattr(logits_processor_module, "token_all_gather", gather_rows)
+        monkeypatch.setattr(logits_processor_module, "all_to_all_transpose", transpose)
+        metadata = LogitsMetadata(
+            forward_mode=ForwardMode.DECODE,
+            query_shard=None,
+            global_num_tokens=[2, 0],
+            all_decode_or_idle=True,
+            logits_rows_selected=True,
+            lm_head_row_counts=[2, 0],
+        )
+        result = proc(None, local_hidden, head, metadata)
+        expected = local_hidden @ weights.T
+        torch.testing.assert_close(result.next_token_logits, expected)
+        if local_hidden.shape[0]:
+            torch.testing.assert_close(
+                result.next_token_ids, torch.tensor([vocab - 1, 1])
+            )
+        else:
+            assert result.next_token_ids.shape == (0,)
+
+
+@pytest.mark.parametrize(("base", "added"), [(63, 2), (3, 1)])
+@torch.no_grad()
+def test_skip_all_gather_with_added_tokens_preserves_local_shard(base, added):
+    """Rank-local skip_all_gather preserves full physical shards even when shard width > vocab_size."""
+    vocab = base + added
+    weights = torch.randn(vocab, 8, dtype=torch.bfloat16)
+    hidden = torch.randn(2, 8, dtype=torch.bfloat16)
+    heads = _make_sharded_vocab_heads(weights, base, ParallelLMHead, tp_size=2)
+    for rank, head in enumerate(heads):
+        proc = LogitsProcessor(
+            SimpleNamespace(vocab_size=vocab),
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=2,
+            skip_all_gather=True,
+            dp_lm_head_tp=False,
+        )
+        metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+        result = proc(None, hidden, head, metadata)
+        expected_local = hidden @ head.weight.T
+        torch.testing.assert_close(result.next_token_logits, expected_local)
+
+    # A replicated TP=1 head under a TP=2 processor still produces the full
+    # padded vocabulary and must reorder past the base-vocabulary gap.
+    replicated_head = _make_sharded_vocab_heads(
+        weights, base, ParallelLMHead, tp_size=1
+    )[0]
+    replicated_proc = LogitsProcessor(
+        SimpleNamespace(vocab_size=vocab),
+        tp_rank=0,
+        tp_size=2,
+        tp_group=(0, 1),
+        attn_tp_size=2,
+        skip_all_gather=True,
+        dp_lm_head_tp=False,
+    )
+    replicated_result = replicated_proc(
+        None,
+        hidden,
+        replicated_head,
+        LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None),
+    )
+    torch.testing.assert_close(replicated_result.next_token_logits, hidden @ weights.T)

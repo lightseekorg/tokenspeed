@@ -456,9 +456,12 @@ def test_sampled_steps_sample_the_biased_shard_of_their_own_position() -> None:
         assert torch.equal(out[:, k], torch.argmax(got, dim=-1) + start)
 
 
-def _gate_head(columns: int, start: int, dtype=torch.bfloat16):
+def _gate_head(
+    columns: int, start: int, dtype=torch.bfloat16, org_vocab_size: int = VOCAB
+):
     head = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
     head.shard_indices = _ShardIndices(columns, start)
+    head.org_vocab_size = org_vocab_size
     head.weight = torch.zeros(columns, HIDDEN, dtype=dtype)
     return head
 
@@ -758,8 +761,9 @@ def _sharded_point_drafter(
     logit_scale: float | None = None,
     softcap: float | None = None,
     processor: str = "base",
+    tp_rank: int = 0,
 ) -> DSpark:
-    """Rank 0 of a vocab-parallel head, bound for greedy point proposals.
+    """One rank of a vocab-parallel head, bound for greedy point proposals.
 
     ``processor`` builds the base processor or a model's own: ``ergo`` projects
     FP32 logits, ``beam`` and ``inkling2`` cap the gathered logits by ``softcap``.
@@ -775,7 +779,7 @@ def _sharded_point_drafter(
     from tokenspeed.runtime.models.ergo import ErgoLogitsProcessor
     from tokenspeed.runtime.models.inkling2 import Inkling2LogitsProcessor
 
-    tp = {"tp_rank": 0, "tp_size": tp_size, "tp_group": tuple(range(tp_size))}
+    tp = {"tp_rank": tp_rank, "tp_size": tp_size, "tp_group": tuple(range(tp_size))}
     drafter = _drafter(vocab=markov_rows)
     drafter.markov_head = drafter.markov_head.to(torch.bfloat16)
     drafter.lm_head = ParallelLMHead(
@@ -787,7 +791,7 @@ def _sharded_point_drafter(
         **tp,
     )
     config = PretrainedConfig(vocab_size=vocab, final_logit_softcapping=softcap)
-    mapping = Mapping(rank=0, world_size=tp_size, attn_tp_size=tp_size)
+    mapping = Mapping(rank=tp_rank, world_size=tp_size, attn_tp_size=tp_size)
     drafter.logits_processor = {
         "base": lambda: LogitsProcessor(
             config,
@@ -822,6 +826,8 @@ def _sharded_point_drafter(
         {"softcap": 30.0},
         {"padding": 48},
         {"added": 4},
+        {"added": 1, "padding": 64},
+        {"vocab": 63, "padding": 64},
         {"markov_rows": 60},
         {"head_dtype": torch.float16},
         {"processor": "beam", "softcap": 30.0},
@@ -829,18 +835,37 @@ def _sharded_point_drafter(
     ],
 )
 def test_point_walk_keeps_gathered_rows_unless_the_shards_tile_the_vocab(variant):
-    """Shards that tile the vocabulary keep the walk on this rank's shard, an
+    """Shards that tile the vocabulary keep the walk on each rank's shard, an
     FP32 projection and uncapped model processors included. A single rank, a
     scaled or capped head (the cap after the gather too), padded or added
-    rows, a Markov head short of the vocabulary and other weights keep the
-    gathered walk."""
+    rows (including sparse added tokens owned by only one rank), a Markov head
+    short of the vocabulary and other weights keep the gathered walk on every
+    TP rank."""
     for processor in ("ergo", "beam", "inkling2"):
-        assert _sharded_point_drafter(processor=processor)._greedy_keys is not None
+        for rank in (0, 1):
+            assert (
+                _sharded_point_drafter(processor=processor, tp_rank=rank)._greedy_keys
+                is not None
+            )
     sharded = _sharded_point_drafter()
     assert sharded._greedy_workspace is not None
     # Odd rows send a spare key: the one-hop exchange moves 16-byte units.
     assert tuple(sharded._greedy_keys.shape) == (4,)
     assert tuple(sharded._greedy_gathered_keys.shape) == (8,)
-    gathered = _sharded_point_drafter(**variant)
-    assert gathered._greedy_workspace is not None
-    assert gathered._greedy_keys is None and gathered._greedy_gathered_keys is None
+    tp_size = variant.get("tp_size", 2)
+    for rank in range(tp_size):
+        gathered = _sharded_point_drafter(tp_rank=rank, **variant)
+        assert gathered._greedy_workspace is not None
+        assert gathered._greedy_keys is None and gathered._greedy_gathered_keys is None
+
+
+def test_sampled_dspark_declines_vocab_sharding_uniformly_on_partial_markov_coverage():
+    """Partial Markov coverage must disable sampled vocab sharding on every TP rank."""
+    supports = lambda _dtype, _full, _width: True  # noqa: E731
+    for rank in (0, 1):
+        drafter = _sharded_point_drafter(
+            vocab=64, markov_rows=48, tp_size=2, tp_rank=rank
+        )
+        vocab_start = int(drafter.lm_head.shard_indices.org_vocab_start_index)
+        assert not drafter.keep_draft_logits_vocab_sharded(supports, vocab_start)
+        assert not drafter._samples_vocab_shard

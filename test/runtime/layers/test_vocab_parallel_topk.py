@@ -117,21 +117,66 @@ def _nvfp4_head(shard: int, hidden: int, logits: torch.Tensor):
     return head
 
 
-def test_a_padded_or_offset_shard_declines_the_shard_local_topk() -> None:
-    """A shard-local index is a global token id only without padding."""
-    head = SimpleNamespace(weight=torch.zeros(8, 4))
-    exact = SimpleNamespace(
-        num_org_elements=8,
-        num_org_elements_padded=8,
-        num_added_elements=0,
-        org_vocab_start_index=8,
+@pytest.mark.parametrize(
+    ("base", "added", "vocab_size", "padding", "expected"),
+    [
+        (16, 0, 16, 1, True),
+        (64, 1, 64, 64, False),
+        (63, 0, 64, 64, False),
+        (16, 0, 16, 12, False),
+    ],
+)
+def test_a_padded_or_offset_shard_declines_the_shard_local_topk(
+    base, added, vocab_size, padding, expected
+) -> None:
+    """Every TP rank agrees on shard-local top-k eligibility using global tiling."""
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    decisions = []
+    for rank in (0, 1):
+        head = ParallelLMHead(
+            base + added,
+            4,
+            org_num_embeddings=base,
+            padding_size=padding,
+            params_dtype=torch.bfloat16,
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+        )
+        decisions.append(
+            VocabParallelTopK(
+                head,
+                tp_size=2,
+                tp_rank=rank,
+                tp_group=(0, 1),
+                vocab_size=vocab_size,
+                top_k=2,
+                max_rows=4,
+                logit_scale=None,
+                softcapping=None,
+                skip_all_gather=False,
+                dp_sampling_enabled=False,
+                fp8_weight=None,
+            ).enabled
+        )
+    assert decisions == [expected, expected]
+
+    # A head with a mismatched TP rank must also decline.
+    mismatched = ParallelLMHead(
+        16,
+        4,
+        padding_size=1,
+        params_dtype=torch.bfloat16,
+        tp_rank=0,
+        tp_size=2,
+        tp_group=(0, 1),
     )
-    head.shard_indices = exact
-    assert VocabParallelTopK(
-        head,
+    assert not VocabParallelTopK(
+        mismatched,
         tp_size=2,
         tp_rank=1,
-        tp_group=None,
+        tp_group=(0, 1),
         vocab_size=16,
         top_k=2,
         max_rows=4,
@@ -141,27 +186,6 @@ def test_a_padded_or_offset_shard_declines_the_shard_local_topk() -> None:
         dp_sampling_enabled=False,
         fp8_weight=None,
     ).enabled
-
-    for broken in (
-        SimpleNamespace(**{**vars(exact), "num_added_elements": 1}),
-        SimpleNamespace(**{**vars(exact), "num_org_elements_padded": 12}),
-        SimpleNamespace(**{**vars(exact), "org_vocab_start_index": 0}),
-    ):
-        head.shard_indices = broken
-        assert not VocabParallelTopK(
-            head,
-            tp_size=2,
-            tp_rank=1,
-            tp_group=None,
-            vocab_size=16,
-            top_k=2,
-            max_rows=4,
-            logit_scale=None,
-            softcapping=None,
-            skip_all_gather=False,
-            dp_sampling_enabled=False,
-            fp8_weight=None,
-        ).enabled
 
 
 @_needs_nvfp4
@@ -422,3 +446,42 @@ def test_a_bf16_shard_ships_its_best_scaled_logits_lowest_column_first(
     else:
         capped = (2 * torch.sigmoid(2 * (best / softcapping)) - 1) * softcapping
         torch.testing.assert_close(values, capped, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("top_k", "expected_enabled"),
+    [(32, True), (33, False), (64, False)],
+)
+def test_vocab_parallel_topk_disables_when_shard_smaller_than_top_k(
+    top_k: int, expected_enabled: bool
+) -> None:
+    """Plain TP top-k requires each rank's physical shard to hold at least top_k columns."""
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+    from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
+
+    for rank in (0, 1):
+        head = ParallelLMHead(
+            num_embeddings=64,
+            embedding_dim=8,
+            org_num_embeddings=64,
+            padding_size=1,
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            params_dtype=torch.bfloat16,
+        )
+        selector = VocabParallelTopK(
+            head,
+            tp_size=2,
+            tp_rank=rank,
+            tp_group=(0, 1),
+            vocab_size=64,
+            top_k=top_k,
+            max_rows=4,
+            logit_scale=None,
+            softcapping=None,
+            skip_all_gather=False,
+            dp_sampling_enabled=False,
+            fp8_weight=None,
+        )
+        assert selector.enabled is expected_enabled

@@ -612,9 +612,13 @@ class LogitsProcessor(nn.Module):
     def _projects_head_columns(self, lm_head: VocabParallelEmbedding) -> bool:
         """Whether every rank projects whole columns of one unquantized
         vocab-parallel head, without DP sampling."""
-        # Plain vocab-parallel heads only (a replicated or absent head has no
-        # vocabulary shard).
-        if not isinstance(lm_head, VocabParallelEmbedding):
+        # Plain vocab-parallel heads only (a replicated or mismatched head has
+        # no vocabulary shard matching this processor).
+        if (
+            not isinstance(lm_head, VocabParallelEmbedding)
+            or lm_head.tp_size != self.tp_size
+            or lm_head.tp_rank != self.tp_rank
+        ):
             return False
         return not (
             self.tp_size <= 1
@@ -642,24 +646,18 @@ class LogitsProcessor(nn.Module):
         An attention-DP head within one attention TP group also qualifies: its
         ranks project the same rows and gather the shards without a row exchange.
         """
-        if not (
-            self.projects_vocab_shards(lm_head)
-            or (
-                self.dp_lm_head_tp
-                and self.head_rows_replicated
-                and self._projects_head_columns(lm_head)
-            )
-        ):
-            return False
-        shard = lm_head.shard_indices
-        columns = int(shard.num_org_elements)
         return (
-            self.logit_scale is None
+            (
+                self.projects_vocab_shards(lm_head)
+                or (
+                    self.dp_lm_head_tp
+                    and self.head_rows_replicated
+                    and self._projects_head_columns(lm_head)
+                )
+            )
+            and self.logit_scale is None
             and self.sampled_shard_softcap() == (None, None)
-            and int(shard.num_added_elements) == 0
-            and int(shard.num_org_elements_padded) == columns
-            and columns * self.tp_size == self.config.vocab_size
-            and int(shard.org_vocab_start_index) == columns * self.tp_rank
+            and lm_head.tiles_vocab(self.config.vocab_size)
         )
 
     def keep_sampled_logits_vocab_sharded(
@@ -686,30 +684,32 @@ class LogitsProcessor(nn.Module):
         Returns:
             Whether the head's layout allows it (then it is on): plain TP
             vocabulary sharding of a dense 16-bit head (its rows padded past
-            the vocabulary at most in the last shards) whose token ids are
+            the vocabulary at most in the final shard) whose token ids are
             exact in the fp32 the candidates travel in, in shards the sampler
             takes.
         """
         if (
             not self.projects_vocab_shards(lm_head)
             or self.do_argmax
+            or lm_head.num_added_embeddings
             or self.config.vocab_size > 2**24
         ):
             return False
-        shard = lm_head.shard_indices
         weight = lm_head.weight
-        columns = int(shard.num_org_elements)
+        # Every rank must choose the same sampling collective, including the
+        # last rank when its physical shard contains padding.
+        columns = lm_head.num_embeddings_per_partition
         vocab_size = self.config.vocab_size
         # The real vocabulary ends in the last shard; the head's padding
         # rows past it are never sampled (the gathered rows drop them).
         last = vocab_size - columns * (self.tp_size - 1)
+        shard_dtype = self.sampled_shard_dtype(lm_head)
         if (
-            int(shard.num_added_elements) != 0
-            or int(shard.num_org_elements_padded) != columns
-            or not 0 < last <= columns
-            or int(shard.org_vocab_start_index) != columns * self.tp_rank
+            not 0 < last <= columns
+            or vocab_size > lm_head.org_vocab_size
             or weight.dtype not in (torch.bfloat16, torch.float16)
-            or not supports(self.sampled_shard_dtype(lm_head), last, self.tp_size)
+            or not supports(shard_dtype, columns, self.tp_size)
+            or (last != columns and not supports(shard_dtype, last, self.tp_size))
         ):
             return False
         self._sampled_shard_start = columns * self.tp_rank
@@ -993,7 +993,15 @@ class LogitsProcessor(nn.Module):
         replacement reprobes only when its shard width, device or the
         sampling gate changes.
         """
-        enabled = self.do_argmax and self._dist_argmax_eligible()
+        # With added tokens, rank * shard width is not a global token ID offset.
+        enabled = (
+            self.do_argmax
+            and self._dist_argmax_eligible()
+            and not (
+                isinstance(lm_head, VocabParallelEmbedding)
+                and lm_head.num_added_embeddings
+            )
+        )
         geometry = (
             (lm_head.num_embeddings_per_partition, lm_head.weight.device)
             if enabled
@@ -1840,11 +1848,10 @@ class LogitsProcessor(nn.Module):
         the owning DP slot selected before projection; plain TP has no slice.
         """
         dp_sampling = plan is not None
-        # Each gathered shard stores independently padded base and added
-        # vocabulary blocks. Reassemble them before slicing by global token ID.
+        # Each shard stores independently padded base and added vocabulary
+        # blocks. Reassemble them before slicing by global token ID.
         split_vocab = (
-            self.dp_lm_head_tp
-            and isinstance(lm_head, VocabParallelEmbedding)
+            isinstance(lm_head, VocabParallelEmbedding)
             and lm_head.num_added_embeddings > 0
         )
         # With a softcap, the softcap kernel applies the scale after the
@@ -1918,17 +1925,20 @@ class LogitsProcessor(nn.Module):
                 logits, lm_head, require_full_vocab=require_full_vocab
             )
 
-        if split_vocab:
-            shards = logits.unflatten(
-                1, (self.tp_size, lm_head.num_embeddings_per_partition)
-            )
-            base_width = lm_head.shard_indices.num_org_elements_padded
-            base = shards[:, :, :base_width].flatten(1)[:, : lm_head.org_vocab_size]
-            added = shards[:, :, base_width:].flatten(1)[
-                :, : lm_head.num_added_embeddings
-            ]
-            logits = torch.cat((base, added), dim=1)
-        logits = self._vocab_logits(logits[:, : self.config.vocab_size])
+        rank_local_shard = (
+            not dp_sampling
+            and local_dp_rows is None
+            and lm_head_tp_row_counts is None
+            and self.skip_all_gather
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.tp_size > 1
+        )
+        if not rank_local_shard:
+            if split_vocab:
+                logits = lm_head.restore_vocab_order(logits, self.config.vocab_size)
+            else:
+                logits = logits[:, : self.config.vocab_size]
+        logits = self._vocab_logits(logits)
 
         if self.final_logit_softcapping:
             fused_softcap_generic(
